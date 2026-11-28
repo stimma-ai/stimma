@@ -1,4 +1,4 @@
-import { addToast } from '../composables/useToasts.ts'
+import { addToast, reportActionError } from '../composables/useToasts.ts'
 
 export const MOBILE_SHARE_LIMIT = 64 * 1024 * 1024
 
@@ -20,7 +20,7 @@ export async function saveDownloadBlob(blob: Blob, filename: string, bridge: {
   // A computer saves without a word otherwise; say where, and open it in one tap.
   if (typeof saved === 'string' && bridge.openPath) {
     const openPath = bridge.openPath
-    addToast(`Saved ${filename} to Downloads`, 'success', 8000, { label: 'Open', onClick: () => { void openPath(saved) } })
+    addToast(`Saved ${filename} to Downloads`, 'success', 8000, { label: 'Open', onClick: () => { openPath(saved).catch(error => reportActionError(`Couldn't open ${filename}.`, error)) } })
   }
   return true
 }

@@ -1292,12 +1292,12 @@
             @update:reasoning-effort="effort => chat.reasoning_effort = effort"
           />
         </template>
-        <template #actions="{ text }">
+        <template #actions="{ text, uploading }">
           <SendButton v-if="showStopButton" icon="stop" title="Stop" @click="stopAgent" />
           <SendButton
             v-else
-            :disabled="(!text.trim() && inputAttachments.length === 0) || sending || isChatModelUnavailable || Boolean(imageUnsupportedMessage)"
-            :title="modelUnavailableMessage || 'Send'"
+            :disabled="(!text.trim() && inputAttachments.length === 0) || uploading || sending || isChatModelUnavailable || Boolean(imageUnsupportedMessage)"
+            :title="modelUnavailableMessage || (uploading ? 'Uploading…' : 'Send')"
             @click="sendMessage()"
           />
         </template>
@@ -3928,6 +3928,8 @@ function agentBusyForComposer() {
 // Queue a message (when agent is busy). 'steer' (plain Enter) goes into the
 // running turn at its next step; 'queue' (Alt+Enter) waits for the turn to end.
 function queueMessage(mode: 'steer' | 'queue' = 'steer') {
+  // Photos still uploading would be left out of the queued message.
+  if (chatInputBoxRef.value?.uploading) return
   const hasMessage = messageInput.value.trim()
   const hasAttachments = inputAttachments.value.length > 0
 
@@ -4221,6 +4223,8 @@ async function sendMessage(queuedMessage = null) {
     if (queuedMessage) messageQueue.value.unshift(queuedMessage)
     return
   }
+
+  if (!queuedMessage && chatInputBoxRef.value?.uploading) return
 
   const pendingAttachments = queuedMessage?.attachments || inputAttachments.value
   const model = selectedChatModel.value

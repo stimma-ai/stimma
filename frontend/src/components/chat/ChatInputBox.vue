@@ -68,7 +68,7 @@
           :placeholder="placeholder"
           :rows="rows"
           class="chat-input-textarea w-full bg-transparent text-content p-0 coarse:py-2.5 focus:outline-none resize-none block overflow-y-auto"
-          @keydown.enter.exact.prevent="$emit('submit')"
+          @keydown.enter.exact.prevent="uploadingCount === 0 && $emit('submit')"
           @keydown="onTextareaKeydown"
           @keyup="onTextareaKeyup"
         />
@@ -229,6 +229,8 @@ defineExpose({
   focus: () => textareaRef.value?.focus(),
   focusQuietly,
   autoResize,
+  // Photos still uploading: a message sent now would go without them.
+  uploading: computed(() => uploadingCount.value > 0),
   addAttachmentFromMediaId
 })
 
@@ -309,45 +311,66 @@ async function handleUploadSelect(event) {
 }
 
 const uploadingCount = ref(0)
-// A few at a time: a phone picking dozens of photos must not open dozens of
-// uploads at once. Attachments keep the order the files were picked in.
+// One queue for every pick, a few uploads at a time: a phone picking dozens
+// of photos (or picking again mid-batch) must not open dozens at once.
 const UPLOAD_CONCURRENCY = 3
+const uploadQueue = []
+let activeUploads = 0
 
-async function uploadFilesToAttachments(files) {
-  if (!files.length) return
+function uploadFilesToAttachments(files) {
+  if (!files.length) return Promise.resolve()
   const images = files.filter(file => file.type.startsWith('image/'))
   if (images.length < files.length) addToast('Only images can be attached.', 'error')
-  if (!images.length) return
-  const draft = props.draft
-  const results = new Array(images.length)
-  let next = 0
-  let failed = 0
-  uploadingCount.value += images.length
-  async function worker() {
-    while (next < images.length) {
-      const index = next++
-      try {
-        results[index] = await uploadOne(images[index])
-      } catch (error) {
-        failed++
-        if (failed === 1) reportActionError(images.length > 1 ? "Couldn't upload some photos." : "Couldn't upload file.", error)
-      } finally {
-        uploadingCount.value--
-      }
-    }
+  if (!images.length) return Promise.resolve()
+  // Where the photos land is fixed when they are picked, even if the person
+  // moves on to another chat or project before they finish.
+  const batch = {
+    draft: props.draft,
+    projectId: uploadProjectId.value,
+    results: new Array(images.length),
+    remaining: images.length,
+    failed: 0,
+    done: null,
   }
-  await Promise.all(Array.from({ length: Math.min(UPLOAD_CONCURRENCY, images.length) }, worker))
-  const added = results.filter(Boolean)
-  if (!added.length) return
-  // An upload may finish after navigation. Attach to its original draft.
-  if (draft) draft.attachments.push(...added)
-  else updateAttachments([...currentAttachments(), ...added])
+  const finished = new Promise(resolve => { batch.done = resolve })
+  uploadingCount.value += images.length
+  images.forEach((file, index) => uploadQueue.push({ batch, file, index }))
+  pumpUploads()
+  return finished
 }
 
-async function uploadOne(file) {
+function pumpUploads() {
+  while (activeUploads < UPLOAD_CONCURRENCY && uploadQueue.length) {
+    const { batch, file, index } = uploadQueue.shift()
+    activeUploads++
+    uploadOne(file, batch.projectId)
+      .then(result => { batch.results[index] = result })
+      .catch(error => {
+        if (++batch.failed === 1) reportActionError(batch.results.length > 1 ? "Couldn't upload some photos." : "Couldn't upload file.", error)
+      })
+      .finally(() => {
+        activeUploads--
+        uploadingCount.value--
+        if (--batch.remaining === 0) finishBatch(batch)
+        pumpUploads()
+      })
+  }
+}
+
+function finishBatch(batch) {
+  const added = batch.results.filter(Boolean)
+  // An upload may finish after navigation. Attach to its original draft.
+  if (added.length) {
+    if (batch.draft) batch.draft.attachments.push(...added)
+    else updateAttachments([...currentAttachments(), ...added])
+  }
+  batch.done()
+}
+
+async function uploadOne(file, projectId) {
   const formData = new FormData()
   formData.append('file', file)
-  appendProjectId(formData, uploadProjectId.value)
+  appendProjectId(formData, projectId)
   const response = await axios.post('/api/generate/upload-reference', formData, {
     headers: { 'Content-Type': 'multipart/form-data' }
   })

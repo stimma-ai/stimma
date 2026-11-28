@@ -21,7 +21,7 @@ function mimeOf(filename: string, mime?: string): string {
           : 'application/octet-stream'
 }
 
-/** The system viewer: Files/Quick Look on phones, the default app on a computer, a new tab in a browser. */
+/** The system viewer: another app or Quick Look on phones, the default app on a computer, a new tab in a browser. */
 export function canOpenFile(): boolean {
   if (isMobileShell()) return hasMobileFeature('openFile')
   return true
@@ -49,30 +49,15 @@ export async function openFile(blob: Blob, filename: string): Promise<void> {
     await mobileNative('openFile', { filename, mime: mimeOf(filename, blob.type || undefined), base64: bytesToBase64(await bytesOf(blob)) })
     return
   }
-  if (desktop.kind !== 'browser') {
-    const path = await desktop.cacheRemoteFile(filename, await bytesOf(blob))
-    if (!path) throw new Error(`Couldn't open ${filename}.`)
-    await desktop.openPath(path)
-    return
-  }
-  const typed = blob.type ? blob : new Blob([blob], { type: mimeOf(filename) })
-  const url = URL.createObjectURL(typed)
-  window.open(url, '_blank', 'noopener')
-  // The new tab has loaded the file by then; the URL is only a handle.
-  setTimeout(() => URL.revokeObjectURL(url), 60000)
+  // A browser opens the file's own address instead (see FileActions).
+  const path = await desktop.cacheRemoteFile(filename, await bytesOf(blob))
+  if (!path) throw new Error(`Couldn't open ${filename}.`)
+  await desktop.openPath(path)
 }
 
-/** Resolves false when the person closes the share sheet. */
+/** The phone's share sheet. A browser shares from the click itself (see FileActions). Resolves false when closed. */
 export async function shareFile(blob: Blob, filename: string): Promise<boolean> {
-  if (isMobileShell()) return await shareOnPhone(filename, await bytesOf(blob))
-  const file = new File([blob], filename, { type: blob.type || mimeOf(filename) })
-  try {
-    await navigator.share({ files: [file] })
-    return true
-  } catch (error) {
-    if ((error as Error)?.name === 'AbortError') return false
-    throw error
-  }
+  return await shareOnPhone(filename, await bytesOf(blob))
 }
 
 export async function printFile(blob: Blob, filename: string): Promise<void> {
