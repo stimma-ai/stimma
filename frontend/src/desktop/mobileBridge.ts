@@ -6,7 +6,7 @@ import { mobileNative as native, mobilePlatform } from './mobileNative.ts'
 import type { ConnectionState, DesktopBridge, DeviceRecord, LocalAuthResponse, MultiDeviceState, VoiceTranscriptEvent } from './types'
 
 /** Native commands newer phone shells add; older shells list none of them. */
-export type MobileFeature = 'print' | 'saveFile' | 'shareBase64' | 'voice'
+export type MobileFeature = 'print' | 'saveFile' | 'shareBase64' | 'voice' | 'openFile' | 'printFile'
 
 export function hasMobileFeature(feature: MobileFeature): boolean {
   if (typeof window === 'undefined') return false
@@ -157,7 +157,11 @@ export const mobileBridge: DesktopBridge = {
     checkMobileDownloadSize(data.byteLength, mobileBridge.kind)
     const saved = await native<{ location: string } | false>('saveFile', { filename, base64: bytesToBase64(data) })
     if (!saved) return false
-    addToast(SAVED_MESSAGE[saved.location] ?? 'Saved', 'success')
+    // The point of a download is usually to look at it or print it next.
+    const open = hasMobileFeature('openFile')
+      ? { label: 'Open', onClick: () => { void native('openFile', { filename, base64: bytesToBase64(data) }).catch((error) => addToast(error?.message || `Couldn't open ${filename}.`, 'error')) } }
+      : undefined
+    addToast(SAVED_MESSAGE[saved.location] ?? 'Saved', 'success', open ? 8000 : 4000, open)
     return true
   },
   // Dictation uses the phone's own speech recognizer: nothing to download.

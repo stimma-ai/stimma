@@ -349,6 +349,19 @@ struct StimmaWebView: UIViewRepresentable {
                         // Answers when the dialog closes, so the page keeps its print layout until then.
                         await PhoneExports.print(webView, title: title.isEmpty ? "Stimma" : String(title.prefix(80)))
                         result = NSNull()
+                    case "openFile":
+                        guard !connectionScreen else { throw ShellError.message("Open your library to open files.") }
+                        let file = try writeExport(args, tooLarge: "This file is too large to open on the phone")
+                        defer { removeExport(file) }
+                        await PhoneExports.preview(file, from: try PhoneExports.presenter(for: webView))
+                        result = true
+                    case "printFile":
+                        guard !connectionScreen else { throw ShellError.message("Open your library to print.") }
+                        let file = try writeExport(args, tooLarge: "This file is too large to print from the phone")
+                        defer { removeExport(file) }
+                        guard file.pathExtension.lowercased() == "pdf" else { throw ShellError.message("Only PDFs print directly.") }
+                        await PhoneExports.printDocument(file)
+                        result = NSNull()
                     case "voiceStatus":
                         result = ["available": dictation.available, "permission": dictation.permissionGranted ? "granted" : "prompt"]
                     case "voiceStart":

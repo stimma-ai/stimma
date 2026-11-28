@@ -1,5 +1,5 @@
 <template>
-  <div v-if="attachments.length > 0" class="chat-attachments flex gap-2 overflow-x-auto px-4 pt-3">
+  <div v-if="attachments.length > 0 || uploading > 0" class="chat-attachments flex gap-2 overflow-x-auto px-4 pt-3">
     <div
       v-for="(attachment, index) in attachments"
       :key="attachment.id || index"
@@ -30,11 +30,21 @@
         <XMarkIcon class="w-3.5 h-3.5" />
       </IconButton>
     </div>
+    <div
+      v-for="n in uploading"
+      :key="`uploading-${n}`"
+      class="w-16 h-16 flex-shrink-0 rounded-media bg-matte flex items-center justify-center"
+      data-attachment-uploading
+      title="Uploading…"
+    >
+      <Spinner size="sm" />
+    </div>
   </div>
 </template>
 
 <script setup>
 import IconButton from '../ui/IconButton.vue'
+import Spinner from '../ui/Spinner.vue'
 import ElementAttachmentTile from '../elements/ElementAttachmentTile.vue'
 import { XMarkIcon } from '@heroicons/vue/24/outline'
 import { MediaImage, AppImage } from '../media'
@@ -46,7 +56,9 @@ const props = defineProps({
   attachments: {
     type: Array,
     required: true
-  }
+  },
+  // Photos still uploading; each shows as a placeholder tile.
+  uploading: { type: Number, default: 0 }
 })
 
 const emit = defineEmits(['remove'])

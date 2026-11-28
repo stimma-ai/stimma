@@ -6,9 +6,11 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
+import android.content.ActivityNotFoundException
 import android.print.PageRange
 import android.print.PrintAttributes
 import android.print.PrintDocumentAdapter
+import android.print.PrintDocumentInfo
 import android.print.PrintManager
 import android.util.Base64
 import android.webkit.MimeTypeMap
@@ -50,6 +52,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -117,8 +120,18 @@ class MainActivity : ComponentActivity() {
     }
     private var picker: ValueCallback<Array<Uri>>? = null
     private val filePicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        picker?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)); picker = null
+        picker?.onReceiveValue(pickedFiles(result.resultCode, result.data)); picker = null
     }
+    /**
+     * Stimma's own picker, share sheet, print dialog or a file it opened is in
+     * front. The page keeps working behind it (uploads already started must
+     * finish), so the connection is not suspended for that pause, up to
+     * [HANDOFF_GRACE_MILLIS]. Anything else that pauses the app suspends it.
+     */
+    private var handingOff = false
+    private var connectionHeld = false
+    private var heldConnectionTimeout: Job? = null
+    private fun handOff() { handingOff = true }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
@@ -329,7 +342,7 @@ class MainActivity : ComponentActivity() {
         view.webChromeClient = object : WebChromeClient() {
             override fun onShowFileChooser(webView: WebView, callback: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
                 picker?.onReceiveValue(null); picker = callback
-                return try { filePicker.launch(params.createIntent()); true } catch (_: Exception) { picker = null; false }
+                return try { handOff(); filePicker.launch(params.createIntent()); true } catch (_: Exception) { picker = null; handingOff = false; false }
             }
         }
         if (devOrigin != null) {
@@ -389,16 +402,14 @@ class MainActivity : ComponentActivity() {
             val name = args.getString("filename")
             require(validExportName(name))
             val file = withContext(Dispatchers.IO) {
-                val root = File(cacheDir, "exports").apply { mkdirs() }
-                root.listFiles().orEmpty().filter { it.lastModified() < System.currentTimeMillis() - 86400000 }.forEach { it.deleteRecursively() }
-                val file = File(File(root, UUID.randomUUID().toString()).apply { mkdirs() }, name)
-                if (args.has("base64")) file.writeBytes(exportBytes(args))
-                else {
-                    val bytes = args.getJSONArray("bytes")
-                    require(bytes.length() <= EXPORT_LIMIT)
-                    file.outputStream().buffered().use { output -> for (index in 0 until bytes.length()) { val value = bytes.getInt(index); require(value in 0..255); output.write(value) } }
+                stagedExport(name) { file ->
+                    if (args.has("base64")) file.writeBytes(exportBytes(args))
+                    else {
+                        val bytes = args.getJSONArray("bytes")
+                        require(bytes.length() <= EXPORT_LIMIT)
+                        file.outputStream().buffered().use { output -> for (index in 0 until bytes.length()) { val value = bytes.getInt(index); require(value in 0..255); output.write(value) } }
+                    }
                 }
-                file
             }
             val uri = FileProvider.getUriForFile(this, "$packageName.exports", file)
             val result = CompletableDeferred<Boolean>()
@@ -407,6 +418,7 @@ class MainActivity : ComponentActivity() {
                 PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_MUTABLE)
             var handedOff = false
             try {
+                handOff()
                 sharePicker.launch(Intent.createChooser(Intent(Intent.ACTION_SEND).setType(contentResolver.getType(uri) ?: "application/octet-stream")
                     .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "Share", selected.intentSender))
                 handedOff = withTimeoutOrNull(600000) { result.await() } ?: false
@@ -431,6 +443,7 @@ class MainActivity : ComponentActivity() {
                 check(documentAnswer == null) { "A save is already open." }
                 val answer = CompletableDeferred<Uri?>()
                 documentAnswer = answer
+                handOff()
                 documentPicker.launch(Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
                     .setType(mimeType).putExtra(Intent.EXTRA_TITLE, name))
                 val uri = answer.await()
@@ -449,6 +462,7 @@ class MainActivity : ComponentActivity() {
             view.setBackgroundColor(Color.WHITE)
             val pages = view.createPrintDocumentAdapter(title)
             // Resolves when the print dialog closes, so the page keeps its print content until then.
+            handOff()
             (getSystemService(PRINT_SERVICE) as PrintManager).print(title, object : PrintDocumentAdapter() {
                 override fun onStart() = pages.onStart()
                 override fun onLayout(old: PrintAttributes?, new: PrintAttributes, cancel: CancellationSignal?, callback: LayoutResultCallback, extras: Bundle?) =
@@ -458,6 +472,44 @@ class MainActivity : ComponentActivity() {
                 override fun onFinish() { pages.onFinish(); finished.complete(Unit) }
             }, null)
             try { withTimeoutOrNull(600000) { finished.await() } } finally { view.setBackgroundColor(BACKGROUND) }
+            null
+        }
+        "openFile" -> {
+            require(view === mainView && !model.showConnections)
+            val name = args.getString("filename")
+            require(validExportName(name))
+            val file = withContext(Dispatchers.IO) { stagedExport(name) { it.writeBytes(exportBytes(args)) } }
+            val uri = FileProvider.getUriForFile(this, "$packageName.exports", file)
+            val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, exportMime(name, args))
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            try { handOff(); startActivity(intent) }
+            catch (_: ActivityNotFoundException) { handingOff = false; error("No app on this phone opens ${name.substringAfterLast('.', "this kind of").uppercase()} files.") }
+            true
+        }
+        "printFile" -> {
+            require(view === mainView && !model.showConnections)
+            val name = args.getString("filename")
+            require(validExportName(name))
+            require(exportMime(name, args) == "application/pdf") { "Only PDFs print directly." }
+            val file = withContext(Dispatchers.IO) { stagedExport(name) { it.writeBytes(exportBytes(args)) } }
+            val finished = CompletableDeferred<Unit>()
+            handOff()
+            // A PDF goes to the print system as it is: its own pages, sizes and margins.
+            (getSystemService(PRINT_SERVICE) as PrintManager).print(name.substringBeforeLast('.'), object : PrintDocumentAdapter() {
+                override fun onLayout(old: PrintAttributes?, new: PrintAttributes, cancel: CancellationSignal?, callback: LayoutResultCallback, extras: Bundle?) {
+                    if (cancel?.isCanceled == true) { callback.onLayoutCancelled(); return }
+                    callback.onLayoutFinished(PrintDocumentInfo.Builder(name).setContentType(PrintDocumentInfo.CONTENT_TYPE_DOCUMENT)
+                        .setPageCount(PrintDocumentInfo.PAGE_COUNT_UNKNOWN).build(), old == null)
+                }
+                override fun onWrite(range: Array<out PageRange>, destination: ParcelFileDescriptor, cancel: CancellationSignal?, callback: WriteResultCallback) {
+                    try {
+                        file.inputStream().use { input -> ParcelFileDescriptor.AutoCloseOutputStream(destination).use { input.copyTo(it) } }
+                        if (cancel?.isCanceled == true) callback.onWriteCancelled() else callback.onWriteFinished(arrayOf(PageRange.ALL_PAGES))
+                    } catch (error: Exception) { callback.onWriteFailed(error.message) }
+                }
+                override fun onFinish() { finished.complete(Unit) }
+            }, null)
+            try { withTimeoutOrNull(600000) { finished.await() } } finally { withContext(Dispatchers.IO) { file.parentFile?.deleteRecursively() } }
             null
         }
         "voiceStatus" -> JSONObject().put("available", dictation.available)
@@ -491,6 +543,25 @@ class MainActivity : ComponentActivity() {
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
     /** Bytes sent as base64, refused before decoding when over the export limit. */
+    /** A fresh file under the exports cache, which the FileProvider serves; day-old ones are cleared. */
+    private fun stagedExport(name: String, write: (File) -> Unit): File {
+        val root = File(cacheDir, "exports").apply { mkdirs() }
+        root.listFiles().orEmpty().filter { it.lastModified() < System.currentTimeMillis() - 86400000 }.forEach { it.deleteRecursively() }
+        val file = File(File(root, UUID.randomUUID().toString()).apply { mkdirs() }, name)
+        write(file)
+        return file
+    }
+    private fun exportMime(name: String, args: JSONObject): String =
+        MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
+            ?: args.optString("mime").takeIf { it.matches(Regex("^[a-z]+/[a-z0-9.+-]+$")) } ?: "application/octet-stream"
+    /** Every file the picker returns: several arrive as clip data, which the platform's own parser ignores. */
+    private fun pickedFiles(resultCode: Int, data: Intent?): Array<Uri>? {
+        if (resultCode != RESULT_OK || data == null) return null
+        val clip = data.clipData
+        if (clip != null && clip.itemCount > 0) return Array(clip.itemCount) { clip.getItemAt(it).uri }
+        return WebChromeClient.FileChooserParams.parseResult(resultCode, data)
+    }
+
     private fun exportBytes(args: JSONObject): ByteArray {
         val encoded = args.getString("base64")
         require(encoded.length <= base64Length(EXPORT_LIMIT.toLong()))
@@ -532,7 +603,10 @@ class MainActivity : ComponentActivity() {
         mainView?.onResume()
         mainView?.evaluateJavascript("window.dispatchEvent(new CustomEvent('stimma:app-active',{detail:${!model.showConnections}}))", null)
         applyPresentationPolicy()
-        model.foreground(true)
+        handingOff = false
+        heldConnectionTimeout?.cancel(); heldConnectionTimeout = null
+        // Back from Stimma's own sheet with the connection never suspended: nothing to recover.
+        if (connectionHeld) connectionHeld = false else model.foreground(true)
     }
     override fun onPause() {
         foreground = false
@@ -540,7 +614,13 @@ class MainActivity : ComponentActivity() {
         if (::setupView.isInitialized) setupView.onPause()
         mainView?.onPause()
         applyPresentationPolicy()
-        model.foreground(false)
+        if (handingOff && !isFinishing) {
+            connectionHeld = true
+            heldConnectionTimeout = lifecycleScope.launch {
+                delay(HANDOFF_GRACE_MILLIS)
+                if (!foreground && connectionHeld) { connectionHeld = false; model.foreground(false) }
+            }
+        } else model.foreground(false)
         super.onPause()
     }
     override fun onStop() {
@@ -561,5 +641,7 @@ class MainActivity : ComponentActivity() {
     companion object {
         private val BACKGROUND = Color.rgb(11, 14, 20)
         private const val EXPORT_LIMIT = 64 * 1024 * 1024
+        /** How long a picker or share sheet may stay open before the connection is suspended as usual. */
+        private const val HANDOFF_GRACE_MILLIS = 5 * 60 * 1000L
     }
 }

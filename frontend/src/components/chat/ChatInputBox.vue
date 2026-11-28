@@ -50,8 +50,9 @@
 
       <!-- Attachments preview -->
       <ChatInputAttachments
-        v-if="!agentUnavailable && attachments.length > 0"
+        v-if="!agentUnavailable && (attachments.length > 0 || uploadingCount > 0)"
         :attachments="attachments"
+        :uploading="uploadingCount"
         @remove="removeAttachment"
       />
 
@@ -120,10 +121,10 @@
 
           <!-- Right: slot for custom buttons, or default send -->
           <SendButton v-if="agentUnavailable" disabled title="Send unavailable" />
-          <slot v-else name="actions" :text="inputText">
+          <slot v-else name="actions" :text="inputText" :uploading="uploadingCount > 0">
             <SendButton
-              title="Send"
-              :disabled="(!inputText.trim() && attachments.length === 0) || disabled"
+              :title="uploadingCount > 0 ? 'Uploading…' : 'Send'"
+              :disabled="(!inputText.trim() && attachments.length === 0) || uploadingCount > 0 || disabled"
               @click="$emit('submit')"
             />
           </slot>
@@ -136,6 +137,7 @@
       ref="uploadInputRef"
       type="file"
       accept="image/jpeg,image/png,image/webp"
+      multiple
       class="hidden"
       :disabled="agentUnavailable"
       @change="handleUploadSelect"
@@ -269,20 +271,30 @@ function resizeTextarea() {
 
 // ==================== Attachments ====================
 
+// Several uploads can finish before the host re-renders with the list this
+// composer last emitted. Build on that list, not the possibly stale prop, so
+// no finished upload overwrites another.
+let emittedAttachments = null
+watch(() => props.attachments, () => { emittedAttachments = null })
+function currentAttachments() {
+  return emittedAttachments ?? props.attachments
+}
+
 function updateAttachments(newAttachments) {
+  emittedAttachments = newAttachments
   emit('update:attachments', newAttachments)
 }
 
 function removeAttachment(index) {
-  const updated = [...props.attachments]
+  const updated = [...currentAttachments()]
   updated.splice(index, 1)
   updateAttachments(updated)
 }
 
 function addAttachmentFromMediaId(mediaId) {
   if (props.agentUnavailable) return
-  if (props.attachments.some(a => a.media_id === mediaId)) return
-  updateAttachments([...props.attachments, { media_id: mediaId }])
+  if (currentAttachments().some(a => a.media_id === mediaId)) return
+  updateAttachments([...currentAttachments(), { media_id: mediaId }])
 }
 
 function openUploadPicker() {
@@ -291,35 +303,58 @@ function openUploadPicker() {
 }
 
 async function handleUploadSelect(event) {
-  const file = event.target.files?.[0]
-  if (!file) return
+  const files = Array.from(event.target.files || [])
   event.target.value = ''
-  await uploadFileToAttachments(file)
+  await uploadFilesToAttachments(files)
 }
 
-async function uploadFileToAttachments(file) {
-  if (!file.type.startsWith('image/')) {
-    addToast('Only images can be attached.', 'error')
-    return
-  }
+const uploadingCount = ref(0)
+// A few at a time: a phone picking dozens of photos must not open dozens of
+// uploads at once. Attachments keep the order the files were picked in.
+const UPLOAD_CONCURRENCY = 3
+
+async function uploadFilesToAttachments(files) {
+  if (!files.length) return
+  const images = files.filter(file => file.type.startsWith('image/'))
+  if (images.length < files.length) addToast('Only images can be attached.', 'error')
+  if (!images.length) return
   const draft = props.draft
-  try {
-    const formData = new FormData()
-    formData.append('file', file)
-    appendProjectId(formData, uploadProjectId.value)
-    const response = await axios.post('/api/generate/upload-reference', formData, {
-      headers: { 'Content-Type': 'multipart/form-data' }
-    })
-    const attachment = {
-      media_id: response.data.media_id,
-      path: response.data.path,
-      filename: response.data.filename
+  const results = new Array(images.length)
+  let next = 0
+  let failed = 0
+  uploadingCount.value += images.length
+  async function worker() {
+    while (next < images.length) {
+      const index = next++
+      try {
+        results[index] = await uploadOne(images[index])
+      } catch (error) {
+        failed++
+        if (failed === 1) reportActionError(images.length > 1 ? "Couldn't upload some photos." : "Couldn't upload file.", error)
+      } finally {
+        uploadingCount.value--
+      }
     }
-    // An upload may finish after navigation. Attach to its original draft.
-    if (draft) draft.attachments.push(attachment)
-    else updateAttachments([...props.attachments, attachment])
-  } catch (error) {
-    reportActionError("Couldn't upload file.", error)
+  }
+  await Promise.all(Array.from({ length: Math.min(UPLOAD_CONCURRENCY, images.length) }, worker))
+  const added = results.filter(Boolean)
+  if (!added.length) return
+  // An upload may finish after navigation. Attach to its original draft.
+  if (draft) draft.attachments.push(...added)
+  else updateAttachments([...currentAttachments(), ...added])
+}
+
+async function uploadOne(file) {
+  const formData = new FormData()
+  formData.append('file', file)
+  appendProjectId(formData, uploadProjectId.value)
+  const response = await axios.post('/api/generate/upload-reference', formData, {
+    headers: { 'Content-Type': 'multipart/form-data' }
+  })
+  return {
+    media_id: response.data.media_id,
+    path: response.data.path,
+    filename: response.data.filename
   }
 }
 
@@ -357,7 +392,7 @@ async function onDrop(event) {
   try {
     const items = JSON.parse(event.dataTransfer?.getData('application/x-stimma-assets') || '{}').items || []
     if (items.length > 1 && items.every(item => item.media_id)) {
-      updateAttachments([...props.attachments, ...items.filter(item => !props.attachments.some(a => a.media_id === item.media_id)).map(item => ({ media_id: item.media_id }))])
+      updateAttachments([...currentAttachments(), ...items.filter(item => !currentAttachments().some(a => a.media_id === item.media_id)).map(item => ({ media_id: item.media_id }))])
       nextTick(() => textareaRef.value?.focus())
       return
     }
@@ -374,9 +409,9 @@ async function onDrop(event) {
   // Check for files (external drag)
   const files = event.dataTransfer?.files
   if (files && files.length > 0) {
-    const imageFile = Array.from(files).find(f => f.type.startsWith('image/'))
-    if (imageFile) {
-      await uploadFileToAttachments(imageFile)
+    const images = Array.from(files).filter(f => f.type.startsWith('image/'))
+    if (images.length) {
+      await uploadFilesToAttachments(images)
       nextTick(() => textareaRef.value?.focus())
     }
   }

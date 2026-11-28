@@ -3,8 +3,8 @@ import Foundation
 @main
 struct PhoneFeatureChecks {
     static func main() throws {
-        precondition(nativeFeatures == ["print", "saveFile", "shareBase64", "voice"])
-        precondition(nativeFeaturesScript() == #"window.stimmaNativeFeatures=Object.freeze(["print","saveFile","shareBase64","voice"])"#)
+        precondition(nativeFeatures == ["print", "saveFile", "shareBase64", "voice", "openFile", "printFile"])
+        precondition(nativeFeaturesScript() == #"window.stimmaNativeFeatures=Object.freeze(["print","saveFile","shareBase64","voice","openFile","printFile"])"#)
 
         precondition(saveTarget("sunset.PNG") == .photo && saveTarget("a.b.jpeg") == .photo)
         precondition(saveTarget("clip.mov") == .video && saveTarget("clip.mp4") == .video)

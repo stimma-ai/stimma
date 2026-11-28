@@ -8,7 +8,7 @@ import android.provider.MediaStore
 import androidx.annotation.RequiresApi
 
 /** Native commands added after the first shell release; the UI checks this list before using them. */
-val NATIVE_FEATURES = listOf("print", "saveFile", "shareBase64", "voice")
+val NATIVE_FEATURES = listOf("print", "saveFile", "shareBase64", "voice", "openFile", "printFile")
 
 /** Where a saved file lands on the phone, and what the person is told. */
 /** Folders are the platform's standard Pictures, Movies and Download directories. */

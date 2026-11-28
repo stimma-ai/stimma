@@ -55,6 +55,6 @@ class PhoneFeaturesTest {
     }
 
     @Test fun featureListNamesEveryNewCommand() {
-        assertEquals(listOf("print", "saveFile", "shareBase64", "voice"), NATIVE_FEATURES)
+        assertEquals(listOf("print", "saveFile", "shareBase64", "voice", "openFile", "printFile"), NATIVE_FEATURES)
     }
 }

@@ -1,7 +1,7 @@
 import Foundation
 
 /// Native commands added after the first shell release; the UI checks this list before using them.
-let nativeFeatures = ["print", "saveFile", "shareBase64", "voice"]
+let nativeFeatures = ["print", "saveFile", "shareBase64", "voice", "openFile", "printFile"]
 
 /// Runs at document start so the page knows these commands before its first script.
 func nativeFeaturesScript() -> String {
