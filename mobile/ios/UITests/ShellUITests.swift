@@ -70,8 +70,9 @@ final class ShellUITests: XCTestCase {
                 let html = """
                 <!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
                 <body><p id="features">Features: none</p><p id="voice">Waiting for voice status</p>
+                <button id="open" onclick="native('openFile',{filename:'cards.pdf',base64:'JVBERi0xLjQKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4KZW5kb2JqCjMgMCBvYmoKPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCA2MTIgNzkyXSA+PgplbmRvYmoKeHJlZgowIDQKMDAwMDAwMDAwMCA2NTUzNSBmIAowMDAwMDAwMDA5IDAwMDAwIG4gCjAwMDAwMDAwNTggMDAwMDAgbiAKMDAwMDAwMDExNSAwMDAwMCBuIAp0cmFpbGVyCjw8IC9TaXplIDQgL1Jvb3QgMSAwIFIgPj4Kc3RhcnR4cmVmCjE4NgolJUVPRgo='}).then(r=>document.getElementById('opened').textContent='Opened '+r)">Open cards</button><p id="opened">Not opened</p>
                 <script>
-                const native = (method) => window.webkit.messageHandlers.stimma.postMessage({method, args: {}});
+                const native = (method, args = {}) => window.webkit.messageHandlers.stimma.postMessage({method, args});
                 const features = window.stimmaNativeFeatures;
                 document.getElementById('features').textContent = 'Features: ' + (Object.isFrozen(features) ? features.join(' ') : 'missing');
                 native('voiceStatus').then(status => {
@@ -104,8 +105,14 @@ final class ShellUITests: XCTestCase {
         address.tap()
         address.typeText("127.0.0.1:\(port)")
         app.webViews.buttons["Connect to dev server"].tap()
-        XCTAssertTrue(app.webViews.staticTexts["Features: print saveFile shareBase64 voice"].waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(app.webViews.staticTexts["Features: print saveFile shareBase64 voice openFile printFile"].waitForExistence(timeout: 15), app.debugDescription)
         XCTAssertTrue(app.webViews.staticTexts["Voice status answered"].waitForExistence(timeout: 10), app.debugDescription)
+        // A file opens in Quick Look, which has sharing and printing of its own, and answers when it closes.
+        app.webViews.buttons["Open cards"].tap()
+        let done = app.buttons["Done"]
+        XCTAssertTrue(done.waitForExistence(timeout: 10), app.debugDescription)
+        done.tap()
+        XCTAssertTrue(app.webViews.staticTexts["Opened true"].waitForExistence(timeout: 10), app.debugDescription)
     }
 
     func testAuthEndpointConnectivity() {

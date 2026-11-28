@@ -10,6 +10,9 @@ import androidx.annotation.RequiresApi
 /** Native commands added after the first shell release; the UI checks this list before using them. */
 val NATIVE_FEATURES = listOf("print", "saveFile", "shareBase64", "voice", "openFile", "printFile")
 
+/** A failure the page shows as it is; every other native failure reaches the page as a generic message. */
+class PhoneMessage(message: String) : Exception(message)
+
 /** Where a saved file lands on the phone, and what the person is told. */
 /** Folders are the platform's standard Pictures, Movies and Download directories. */
 enum class SaveTarget(val folder: String, val location: String) {

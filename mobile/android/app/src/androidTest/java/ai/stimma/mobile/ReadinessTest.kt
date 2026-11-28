@@ -82,6 +82,8 @@ class ReadinessTest {
                     request.path == "/api/provider-manage/test/" -> MockResponse().addHeader("Content-Type", "text/html").setBody(panel)
                     request.path == "/api/profiles" -> MockResponse().setBody("[]")
                     request.path == "/api/multi-device/health" -> MockResponse().setBody("{\"status\":\"ok\"}")
+                    // Answers only after a pause, as a real upload of a phone photo does.
+                    request.path == "/api/slow-upload" -> MockResponse().setBody("stored ${request.bodySize}").setHeadersDelay(3, TimeUnit.SECONDS)
                     else -> MockResponse().setResponseCode(404)
                 }
             }
@@ -179,6 +181,33 @@ class ReadinessTest {
         assertEquals("null", evaluate(scenario, "replies[$id].error"))
     }
 
+    @Test fun uploadsStartedBeforeASheetOpensFinishBehindIt() = fixture { scenario ->
+        // Picking the next photo opens a system sheet over Stimma while the last one is still uploading.
+        val before = evaluate(scenario, "events.length")
+        evaluate(scenario, "fetch('/api/slow-upload',{method:'POST',body:'x'.repeat(200000)}).then(r=>r.text().then(t=>window.upload=r.status+' '+t),e=>window.upload='failed '+e)")
+        val id = evaluate(scenario, "native('share',{filename:'next.txt',base64:'aGk='})")
+        eventually { scenario.state != Lifecycle.State.RESUMED }
+        Thread.sleep(1000)
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+        eventually { scenario.state == Lifecycle.State.RESUMED }
+        eventually { evaluate(scenario, "Boolean(replies[$id]) && typeof upload === 'string'") == "true" }
+        assertEquals("\"200 stored 200000\"", evaluate(scenario, "upload"))
+        // Nothing was suspended, so coming back runs no connection recovery.
+        assertEquals("0", evaluate(scenario, "events.slice($before).filter(e=>e[0]==='transport-state'&&e[1].phase==='checking').length"))
+    }
+
+    @Test fun pdfOpensThePrintDialogAndAnswersWhenItCloses() = fixture { scenario ->
+        val id = evaluate(scenario, "native('printFile',{filename:'cards.pdf',base64:'$PDF'})")
+        eventually { scenario.state != Lifecycle.State.RESUMED }
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+        eventually { scenario.state == Lifecycle.State.RESUMED }
+        eventually { evaluate(scenario, "Boolean(replies[$id])") == "true" }
+        assertEquals("null", evaluate(scenario, "replies[$id].error"))
+        val refused = evaluate(scenario, "native('printFile',{filename:'notes.txt',base64:'aGk='})")
+        eventually { evaluate(scenario, "Boolean(replies[$refused])") == "true" }
+        assertEquals("\"Only PDFs print directly.\"", evaluate(scenario, "replies[$refused].error"))
+    }
+
     @Test fun preferencesRestoreBeforePageScriptsAcrossNewPortsAndStayIsolated() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         LocalPreferences(context, "emulator", "emulator").save(org.json.JSONObject())
@@ -192,5 +221,10 @@ class ReadinessTest {
         assertFalse(LocalPreferences(context, "another-account", "emulator").load().has("readiness-test"))
         assertFalse(LocalPreferences(context, "emulator", "another-server").load().has("readiness-test"))
         LocalPreferences(context, "emulator", "emulator").save(org.json.JSONObject())
+    }
+
+    private companion object {
+        /** A one-page, blank US Letter PDF. */
+        const val PDF = "JVBERi0xLjQKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4KZW5kb2JqCjMgMCBvYmoKPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCA2MTIgNzkyXSA+PgplbmRvYmoKeHJlZgowIDQKMDAwMDAwMDAwMCA2NTUzNSBmIAowMDAwMDAwMDA5IDAwMDAwIG4gCjAwMDAwMDAwNTggMDAwMDAgbiAKMDAwMDAwMDExNSAwMDAwMCBuIAp0cmFpbGVyCjw8IC9TaXplIDQgL1Jvb3QgMSAwIFIgPj4Kc3RhcnR4cmVmCjE4NgolJUVPRgo="
     }
 }

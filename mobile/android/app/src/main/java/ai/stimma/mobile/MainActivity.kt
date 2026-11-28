@@ -301,7 +301,7 @@ class MainActivity : ComponentActivity() {
                 try {
                     val result = command(view, request.getString("method"), request.optJSONObject("args") ?: JSONObject())
                     response.put("result", result ?: JSONObject.NULL)
-                } catch (error: Exception) { response.put("error", if (error is IllegalArgumentException && error.message == DevServerAddress.HELP) error.message else "The mobile request could not be completed. Please try again.") }
+                } catch (error: Exception) { response.put("error", if (error is PhoneMessage || error is IllegalArgumentException && error.message == DevServerAddress.HELP) error.message else "The mobile request could not be completed. Please try again.") }
                 if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) reply.postMessage(response.toString())
             }
         }
@@ -483,14 +483,14 @@ class MainActivity : ComponentActivity() {
             val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, exportMime(name, args))
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             try { handOff(); startActivity(intent) }
-            catch (_: ActivityNotFoundException) { handingOff = false; error("No app on this phone opens ${name.substringAfterLast('.', "this kind of").uppercase()} files.") }
+            catch (_: ActivityNotFoundException) { handingOff = false; throw PhoneMessage("No app on this phone opens ${name.substringAfterLast('.', "these").uppercase()} files.") }
             true
         }
         "printFile" -> {
             require(view === mainView && !model.showConnections)
             val name = args.getString("filename")
             require(validExportName(name))
-            require(exportMime(name, args) == "application/pdf") { "Only PDFs print directly." }
+            if (exportMime(name, args) != "application/pdf") throw PhoneMessage("Only PDFs print directly.")
             val file = withContext(Dispatchers.IO) { stagedExport(name) { it.writeBytes(exportBytes(args)) } }
             val finished = CompletableDeferred<Unit>()
             handOff()
