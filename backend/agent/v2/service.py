@@ -334,6 +334,79 @@ async def _on_background_finished(run, output: str) -> None:
     await deliver_background_notification(run.chat_id, note, run.ws_manager or global_ws, wake=run.wake)
 
 
+# Chats the agent asked to move into another project during their own turn:
+# {chat key: project id}. A running turn holds its workspace path (tool calls,
+# code sandboxes, shells), so the move waits until the turn ends.
+_pending_chat_moves: dict[tuple[str, int], int] = {}
+
+
+def request_chat_move(chat_id: int, project_id: Optional[int]) -> None:
+    """Move this chat into ``project_id`` when its current turn ends.
+
+    ``None`` cancels a move asked for earlier in the turn.
+    """
+    if project_id is None:
+        _pending_chat_moves.pop(_chat_key(chat_id), None)
+    else:
+        _pending_chat_moves[_chat_key(chat_id)] = project_id
+
+
+def pending_chat_move(chat_id: int) -> Optional[int]:
+    return _pending_chat_moves.get(_chat_key(chat_id))
+
+
+async def apply_pending_chat_move(chat_id: int, ws_manager) -> bool:
+    """Carry out a move the agent asked for this turn. Returns True if it moved.
+
+    Runs on a session of its own, so it works however the turn ended.
+    """
+    project_id = _pending_chat_moves.pop(_chat_key(chat_id), None)
+    if project_id is None:
+        return False
+    from . import background as bg
+    if bg.list_runs(chat_id, include_finished=False):
+        # Work the agent left running still writes to the current workspace.
+        log.warning(f"Chat {chat_id}: not moving to project {project_id} while background work runs")
+        return False
+    from core.profile_context import get_current_profile
+    from database_registry import get_database_registry
+    from project_service import is_live_project
+    from routes.chats import _commit_with_workspace_moves
+
+    db = get_database_registry().get_database(get_current_profile())
+    async with db.async_session_maker() as session:
+        chat = await session.get(Chat, chat_id)
+        if (
+            chat is None
+            or chat.deleted_at is not None
+            or chat.project_id == project_id
+            or not await is_live_project(session, project_id)
+        ):
+            return False
+        previous_project_id = chat.project_id
+        chat.project_id = project_id
+        await _commit_with_workspace_moves(session, [(chat.id, previous_project_id, project_id)])
+        await session.refresh(chat)
+        if ws_manager is not None:
+            await ws_manager.broadcast("chat_updated", {
+                "chat_id": chat.id,
+                "project_id": chat.project_id,
+                "chat": chat.to_dict(),
+                "settings_changed": False,
+            })
+    return True
+
+
+async def _finish_execution(chat_id: int, ws_manager) -> None:
+    """End a run: apply any move it asked for, then release the chat."""
+    try:
+        await apply_pending_chat_move(chat_id, ws_manager)
+    except Exception as e:  # noqa: BLE001 - the run must still end
+        log.error(f"Chat {chat_id}: moving to its new project failed: {type(e).__name__}: {e}")
+    finally:
+        _end_execution(chat_id, ws_manager)
+
+
 def _end_execution(chat_id: int, ws_manager) -> None:
     """Bookkeeping when a run ends, however it ends."""
     _active_chat_executions.discard(_chat_key(chat_id))
@@ -1530,7 +1603,7 @@ async def run_agent(
         _track_agent_turn("failed", error_type=_error_type)
 
     finally:
-        _end_execution(chat_id, ws_manager)
+        await _finish_execution(chat_id, ws_manager)
 
 
 class _PermissionPause(Exception):
@@ -2653,7 +2726,7 @@ async def resume_after_hitl(
         await ws_manager.broadcast("agent_stopped", {"chat_id": chat_id, "reason": "error", "error": str(e)})
 
     finally:
-        _end_execution(chat_id, ws_manager)
+        await _finish_execution(chat_id, ws_manager)
 
 
 async def resume_after_ask_user(
@@ -2771,7 +2844,7 @@ async def resume_after_ask_user(
         await ws_manager.broadcast("agent_stopped", {"chat_id": chat_id, "reason": "error", "error": str(e)})
 
     finally:
-        _end_execution(chat_id, ws_manager)
+        await _finish_execution(chat_id, ws_manager)
 
 
 STOP_MARKER_TEXT = "The user interrupted the current operation."

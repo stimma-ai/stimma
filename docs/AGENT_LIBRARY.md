@@ -99,6 +99,34 @@ by a query.
 The lineage action now returns graph pages; callers that previously read
 `lineage()["history"]` should use `inspect()["items"][0]["history"]`.
 
+## Organize into projects
+
+`library(action="project", operation=...)` lets the agent put finished work in a
+project without the user leaving the chat:
+
+| Operation | Does |
+|---|---|
+| `list` | Live projects (`project_id`, `name`), plus this chat's project |
+| `create` | New project named `project_name` (empty is fine; the UI shows Untitled) |
+| `rename` | `target_project_id` gets the new `project_name` |
+| `add` | Assets (`asset_ids`/`media_ids`) and/or a collection (`collection_id`/`collection_name`) into the project; a collection brings its Assets |
+| `remove` | Assets out of the project |
+| `move_chat` | This chat, its workspace and its history into the project |
+
+Every change broadcasts the same websocket events as the HTTP routes
+(`project_created`, `project_updated`, `project_assets_changed`,
+`collection_updated`, `chat_updated`), so open views update live.
+
+`move_chat` is deferred to the end of the turn. A running turn holds its
+workspace path in tool calls, shells and code sandboxes, and the HTTP route
+refuses to move a running chat for the same reason. The request is held in
+memory (`agent.v2.service.request_chat_move`) and applied when the run ends,
+however it ends, including a pause for permission or `ask_user`. The next
+turn then starts in the project workspace, with `stimma.project_path` and
+the project memory available. It is refused while the chat has background
+work running, since that work still writes to the old workspace. A server
+restart before the turn ends drops the move.
+
 ## Similarity and embeddings
 
 Background indexing stores a CLIP embedding for every library image and an

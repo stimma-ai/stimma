@@ -24,7 +24,7 @@ from database import (
     Asset, AssetMarker, AssetRevision, AssetTag, CollectionAssetItem, ProjectAsset,
     MediaItem, MediaLineage, Tag,
     Collection, CollectionItem, CollectionSection, Marker,
-    MediaToolLineage, Face,
+    MediaToolLineage, Face, Project,
 )
 from generation_metadata import build_parameters, dump_generation_metadata
 
@@ -1009,16 +1009,18 @@ async def resolve_params_from(
     name="library",
     description=(
         "Search, retrieve, save, and browse the media library. "
-        "Manage tags, markers, and collections on Assets. For tag/marker/collection actions you can "
+        "Manage tags, markers, collections and projects on Assets. For tag/marker/collection/project actions you can "
         "target an item by the media_id you already have (from show/create_layout/media_info/"
         "generation) — it resolves to the owning Asset automatically; you do NOT need to look up "
         "an asset_id first. Browse/search results return both asset_id and media_id. "
         "Find with browse (structured filters, glob matching, pagination); discover fields/values with browse_schema/browse_options. "
         "Inspect batches without file copies using inspect. Traverse parents/children or ancestors/descendants with lineage, which returns source/output edges for pairing. "
-        "Use generation_params to get a call_tool-ready flow for reproducing an existing image (tweak one field, then call_tool)."
+        "Use generation_params to get a call_tool-ready flow for reproducing an existing image (tweak one field, then call_tool). "
+        "To organize work into a project, use the project action: create the project, add Assets and collections to it, "
+        "and move this chat into it with move_chat — the conversation carries over, so never ask the user to start a new chat for that."
     ),
     parameters=[
-        ToolParameter("action", "string", "search | inspect | get | generation_params | browse | browse_schema | browse_options | save | lineage | tag | marker | collection"),
+        ToolParameter("action", "string", "search | inspect | get | generation_params | browse | browse_schema | browse_options | save | lineage | tag | marker | collection | project"),
         ToolParameter("query", "string", "Text query. Search matches against generation prompts by default (best signal). Use search_fields to broaden.", required=False),
         ToolParameter("search_fields", "string", "prompt (default) | all — which fields search.query matches. Structured filters compose with search too.", required=False),
         ToolParameter("media_id", "integer", "Exact Media payload ID. Used for get/lineage, and ALSO accepted as the target for tag/marker/collection actions (resolved to its owning Asset — just pass the media_id you already have).", required=False),
@@ -1044,7 +1046,9 @@ async def resolve_params_from(
         ToolParameter("collection_id", "integer", "Collection ID (collection action)", required=False),
         ToolParameter("section_name", "string", "Section name (collection action)", required=False),
         ToolParameter("section_id", "integer", "Section ID (collection action)", required=False),
-        ToolParameter("operation", "string", "Default: add. Supported ops differ by action — tag: add | remove | list ('add' creates missing tags); marker: add | remove | list ('add' applies an existing marker only — markers cannot be created here); collection: add | remove | move | list | contents | create | delete | rename | create_section | rename_section | delete_section | set_collapsed. Collection 'add' auto-creates the collection if collection_name doesn't exist yet — no separate create needed. Move relocates items to a target section.", required=False),
+        ToolParameter("project_name", "string", "Project name (project action): the name for create/rename, or to pick a project by name.", required=False),
+        ToolParameter("target_project_id", "integer", "Project ID (project action), from project list or create. Picks the project to add to, remove from, rename, or move this chat into.", required=False),
+        ToolParameter("operation", "string", "Default: add. Supported ops differ by action — tag: add | remove | list ('add' creates missing tags); marker: add | remove | list ('add' applies an existing marker only — markers cannot be created here); collection: add | remove | move | list | contents | create | delete | rename | create_section | rename_section | delete_section | set_collapsed. Collection 'add' auto-creates the collection if collection_name doesn't exist yet — no separate create needed. Move relocates items to a target section. project: list | create | rename | add | remove | move_chat. Project 'add' puts Assets (asset_ids/media_ids) and/or a whole collection (collection_id/collection_name) into the project; 'remove' takes Assets out of it; 'move_chat' moves this chat, its files and history into the project (it happens when your turn ends).", required=False),
     ],
 )
 async def library(
@@ -1074,6 +1078,8 @@ async def library(
     collection_id: Optional[int] = None,
     section_name: Optional[str] = None,
     section_id: Optional[int] = None,
+    project_name: Optional[str] = None,
+    target_project_id: Optional[int] = None,
     operation: Optional[str] = None,
     **kwargs,
 ) -> str:
@@ -1103,7 +1109,7 @@ async def library(
         if unknown:
             raise ValueError(f"Unknown library arguments: {sorted(unknown)}. Put supported criteria in filters; see browse_schema.")
         arguments = locals().copy()
-        parameter_names = {"query", "search_fields", "media_id", "media_ids", "asset_id", "asset_ids", "tags", "limit", "offset", "filters", "scope", "direction", "relationship", "sort_by", "random_seed", "facet", "cursor", "path", "save_tags", "sources", "marker_name", "collection_name", "collection_id", "section_name", "section_id", "operation"}
+        parameter_names = {"query", "search_fields", "media_id", "media_ids", "asset_id", "asset_ids", "tags", "limit", "offset", "filters", "scope", "direction", "relationship", "sort_by", "random_seed", "facet", "cursor", "path", "save_tags", "sources", "marker_name", "collection_name", "collection_id", "section_name", "section_id", "project_name", "target_project_id", "operation"}
         invalid = [name for name in parameter_names - query_actions[action] if arguments[name] is not None]
         if invalid:
             raise ValueError(f"{action} does not accept {sorted(invalid)}; use browse_schema for query capabilities")
@@ -1158,11 +1164,26 @@ async def library(
             op,
             project_id=project_id,
         )
+    elif action == "project":
+        return await _project(
+            session,
+            operation=op,
+            asset_id=asset_id,
+            asset_ids=asset_ids,
+            media_id=media_id,
+            media_ids=media_ids,
+            collection_name=collection_name,
+            collection_id=collection_id,
+            project_name=project_name,
+            target_project_id=target_project_id,
+            chat_id=kwargs.get("chat_id"),
+            current_project_id=kwargs.get("project_id"),
+        )
     else:
         return (
             "Error: Unknown action "
             f"'{action}'. Use: search, inspect, get, generation_params, browse, browse_schema, browse_options, "
-            "save, lineage, tag, marker, collection"
+            "save, lineage, tag, marker, collection, project"
         )
 
 
@@ -2395,6 +2416,196 @@ async def _collection(
 
     return f"Error: Unknown operation '{operation}'. Use: add, remove, move, list, create, delete, rename, contents, create_section, rename_section, delete_section, set_collapsed"
 
+
+
+PROJECT_OPERATIONS = "list, create, rename, add, remove, move_chat"
+
+
+def _project_summary(project: Project) -> Dict[str, Any]:
+    return {"project_id": project.id, "name": project.name or "Untitled"}
+
+
+async def _project(
+    session: AsyncSession,
+    *,
+    operation: str,
+    asset_id: Optional[int],
+    asset_ids: Optional[List[int]],
+    media_id: Optional[int],
+    media_ids: Optional[List[int]],
+    collection_name: Optional[str],
+    collection_id: Optional[int],
+    project_name: Optional[str],
+    target_project_id: Optional[int],
+    chat_id: Optional[int],
+    current_project_id: Optional[int],
+) -> str:
+    """Create projects and put Assets, collections and this chat into them."""
+    from utils.websocket import ws_manager
+    from routes.projects import _serialize_project
+
+    if operation not in {"list", "create", "rename", "add", "remove", "move_chat"}:
+        return f"Error: Unknown operation '{operation}'. Use: {PROJECT_OPERATIONS}"
+
+    if operation == "list":
+        projects = (await session.scalars(
+            select(Project)
+            .where(Project.deleted_at.is_(None))
+            .order_by(Project.updated_at.desc(), Project.id.desc())
+        )).all()
+        moving_to = None
+        if chat_id is not None:
+            from ..service import pending_chat_move
+            moving_to = pending_chat_move(chat_id)
+        return json.dumps({
+            "projects": [_project_summary(p) for p in projects],
+            "this_chat_project_id": current_project_id,
+            **({"this_chat_moving_to_project_id": moving_to} if moving_to else {}),
+        })
+
+    if operation == "create":
+        name = (project_name or "").strip()
+        project = Project(name=name)
+        session.add(project)
+        await session.flush()
+        from project_service import initialize_project_root
+        await initialize_project_root(session, project)
+        await session.commit()
+        await session.refresh(project)
+        try:
+            from object_hash import salted_hash
+            from telemetry import get_telemetry_client
+            get_telemetry_client().track("project_created", {
+                "projectHash": salted_hash(f"project:{project.id}"),
+            }, category="organize")
+        except Exception:  # noqa: BLE001 - telemetry is best effort
+            pass
+        payload = (await _serialize_project(project, session)).model_dump()
+        await ws_manager.broadcast("project_created", {"project": payload})
+        return json.dumps({"status": "ok", "project": _project_summary(project)})
+
+    # Every other operation works on one existing project.
+    project = None
+    if target_project_id is not None:
+        project = await session.scalar(
+            select(Project).where(Project.id == target_project_id, Project.deleted_at.is_(None))
+        )
+    elif project_name and project_name.strip():
+        matches = list(await session.scalars(
+            select(Project)
+            .where(Project.name == project_name.strip(), Project.deleted_at.is_(None))
+            .limit(2)
+        ))
+        if len(matches) > 1:
+            return "Error: More than one project has that name; use target_project_id"
+        project = matches[0] if matches else None
+    else:
+        return "Error: Say which project with target_project_id (or project_name). Use operation='list' to see them."
+    if project is None:
+        return "Error: Project not found. Use operation='list' to see projects, or operation='create' to make one."
+
+    if operation == "rename":
+        new_name = (project_name or "").strip()
+        if not new_name or target_project_id is None:
+            return "Error: rename needs target_project_id and the new project_name"
+        old_name = project.name
+        project.name = new_name
+        project.updated_at = datetime.utcnow()
+        await session.commit()
+        await session.refresh(project)
+        payload = (await _serialize_project(project, session)).model_dump()
+        await ws_manager.broadcast("project_updated", {"project": payload})
+        return json.dumps({"status": "ok", "old_name": old_name, "project": _project_summary(project)})
+
+    if operation == "move_chat":
+        if chat_id is None:
+            return "Error: There is no chat to move"
+        from database import Chat
+        from ..service import request_chat_move
+        chat = await session.get(Chat, chat_id)
+        if chat is None:
+            return "Error: There is no chat to move"
+        if chat.flow_id is not None:
+            return "Error: This chat belongs to a flow; move the flow instead"
+        if chat.project_id == project.id:
+            request_chat_move(chat_id, None)
+            return json.dumps({"status": "ok", "chat_moved": False, "note": "This chat is already in that project.",
+                               "project": _project_summary(project)})
+        from .. import background as bg
+        running = [run.id for run in bg.list_runs(chat_id, include_finished=False)]
+        if running:
+            return (
+                "Error: This chat can't move while background work is running "
+                f"({', '.join(running)}). Wait for it to finish, then try again."
+            )
+        request_chat_move(chat_id, project.id)
+        return json.dumps({
+            "status": "ok",
+            "chat_moved": "when_turn_ends",
+            "project": _project_summary(project),
+            "note": (
+                "This chat, its files and its history move into the project as soon as you finish this turn. "
+                "Until then your workspace stays where it is; new chat results join the project from your next turn."
+            ),
+        })
+
+    # add / remove: Assets and (for add) whole collections.
+    ids, error = await _resolve_org_asset_ids(session, asset_id, asset_ids, media_id, media_ids)
+    if error:
+        return error
+    collection = None
+    if collection_id is not None or collection_name:
+        if operation != "add":
+            return "Error: remove takes Assets only; to take a collection out, use the collection action"
+        collection_query = select(Collection).where(Collection.deleted_at.is_(None))
+        if collection_id is not None:
+            collection_query = collection_query.where(Collection.id == collection_id)
+        else:
+            collection_query = collection_query.where(
+                Collection.name == collection_name,
+                Collection.project_id == current_project_id
+                if current_project_id is not None
+                else Collection.project_id.is_(None),
+            )
+        matches = list(await session.scalars(collection_query.limit(2)))
+        if len(matches) > 1:
+            return "Error: Collection name is ambiguous; use collection_id"
+        if not matches:
+            return "Error: Collection not found. Use library(action='collection', operation='list') to see collections."
+        collection = matches[0]
+    if not ids and collection is None:
+        return "Error: pass asset_ids/media_ids (or, to add, collection_id/collection_name) to say what goes in the project"
+
+    from asset_association_service import attach_asset_to_project, detach_asset_from_project
+    from project_service import broadcast_project_assets_changed_for_assets
+
+    if operation == "remove":
+        removed = [aid for aid in ids if await detach_asset_from_project(session, project.id, aid)]
+        await session.commit()
+        await broadcast_project_assets_changed_for_assets(session, project.id, removed, action="removed")
+        return json.dumps({"status": "ok", "removed": len(removed), "project": _project_summary(project)})
+
+    collection_payload = None
+    if collection is not None and collection.project_id != project.id:
+        from routes.collections import _attach_assets_to_collection_project, _collection_asset_ids
+        collection.project_id = project.id
+        collection.updated_at = datetime.utcnow()
+        # A collection moving into a project brings its Assets with it.
+        ids = list(dict.fromkeys(ids + await _attach_assets_to_collection_project(
+            session, collection, await _collection_asset_ids(session, collection.id)
+        )))
+    for aid in ids:
+        await attach_asset_to_project(session, project.id, aid)
+    project.updated_at = datetime.utcnow()
+    await session.commit()
+    if collection is not None:
+        collection_payload = (await serialize_collection(collection, session)).model_dump()
+        await ws_manager.broadcast("collection_updated", {"collection": collection_payload})
+    await broadcast_project_assets_changed_for_assets(session, project.id, ids, action="added")
+    result: Dict[str, Any] = {"status": "ok", "added_assets": len(ids), "project": _project_summary(project)}
+    if collection is not None:
+        result["collection"] = {"collection_id": collection.id, "name": collection.name}
+    return json.dumps(result)
 
 
 def _collect_media_ids(
