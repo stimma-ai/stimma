@@ -7,6 +7,7 @@ import { desktop } from '../desktop'
 import { bytesToBase64, hasMobileFeature, isMobileShell, shareOnPhone } from '../desktop/mobileBridge'
 import { mobileNative } from '../desktop/mobileNative'
 import { checkMobileDownloadSize } from './mobileDownload'
+import { systemCanView } from './systemViewable'
 
 /** Files the phones' system print dialog takes as they are. */
 const PRINTABLE = /^application\/pdf$/
@@ -22,9 +23,10 @@ function mimeOf(filename: string, mime?: string): string {
 }
 
 /** The system viewer: another app or Quick Look on phones, the default app on a computer, a new tab in a browser. */
-export function canOpenFile(): boolean {
-  if (isMobileShell()) return hasMobileFeature('openFile')
-  return true
+export function canOpenFile(filename: string): boolean {
+  if (desktop.kind === 'browser') return true
+  if (isMobileShell() && !hasMobileFeature('openFile')) return false
+  return systemCanView(filename)
 }
 
 export function canShareFile(file?: File): boolean {

@@ -146,6 +146,33 @@ async def test_move_chat_waits_for_the_turn_to_end(db_session, monkeypatch):
     assert service.pending_chat_move(chat_id) is None
 
 
+async def test_move_chat_waits_out_a_permission_or_question_pause(db_session, monkeypatch):
+    _capture_broadcasts(monkeypatch)
+    async with db_session() as session:
+        chat = Chat(name="Asks first", generation_settings=json.dumps({"_v2_ask_pending": {"turn": 2}}))
+        project = Project(name="Later")
+        session.add_all([chat, project])
+        await session.commit()
+        chat_id, project_id = chat.id, project.id
+
+    service.request_chat_move(chat_id, project_id)
+    # Paused for the user's answer: the resumed turn still runs its planned calls here.
+    await service._finish_execution(chat_id, _Ws())
+    async with db_session() as session:
+        assert (await session.get(Chat, chat_id)).project_id is None
+    assert service.pending_chat_move(chat_id) == project_id
+
+    # The resumed turn clears its pause and ends for real: now it moves.
+    async with db_session() as session:
+        paused = await session.get(Chat, chat_id)
+        paused.generation_settings = "{}"
+        await session.commit()
+    await service._finish_execution(chat_id, _Ws())
+    async with db_session() as session:
+        assert (await session.get(Chat, chat_id)).project_id == project_id
+    assert service.pending_chat_move(chat_id) is None
+
+
 async def test_move_chat_refuses_flow_chats_and_background_work(db_session, monkeypatch):
     _capture_broadcasts(monkeypatch)
     async with db_session() as session:

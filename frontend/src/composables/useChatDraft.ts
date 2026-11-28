@@ -5,6 +5,8 @@ import { syncedStorage } from '../utils/workspaceStore'
 interface ChatDraft {
   text: string
   attachments: any[]
+  /** Photos still uploading into this draft; this device only, never saved. */
+  uploading?: number
 }
 
 // Drafts belong to conversations, not mounted views. Keep the reactive object
@@ -41,7 +43,7 @@ export function getChatDraft(chatId: string | number): ChatDraft {
     try {
       applyingRemote || (!state.text && !state.attachments.length
         ? syncedStorage.removeItem(key)
-        : syncedStorage.setItem(key, JSON.stringify(state), { delayMs: DRAFT_SYNC_DELAY_MS }))
+        : syncedStorage.setItem(key, JSON.stringify({ text: state.text, attachments: state.attachments }), { delayMs: DRAFT_SYNC_DELAY_MS }))
     } catch { /* Keep the in-memory draft even if browser storage is full. */ }
   }, { deep: true, flush: 'sync' }))
   return state

@@ -155,6 +155,7 @@ import AgentUnavailableInput from './AgentUnavailableInput.vue'
 import SendButton from '../ui/SendButton.vue'
 import { useOwnerProject } from '../../composables/useProjectScope'
 import { appendProjectId } from '../../utils/projectScope'
+import { limitUpload } from '../../utils/uploadLimit'
 
 const props = defineProps({
   modelValue: { type: String, default: '' },
@@ -310,61 +311,37 @@ async function handleUploadSelect(event) {
   await uploadFilesToAttachments(files)
 }
 
-const uploadingCount = ref(0)
-// One queue for every pick, a few uploads at a time: a phone picking dozens
-// of photos (or picking again mid-batch) must not open dozens at once.
-const UPLOAD_CONCURRENCY = 3
-const uploadQueue = []
-let activeUploads = 0
+// Photos still uploading. A chat's draft carries the count, so every
+// composer showing that chat (full size or docked) holds Send until they land.
+const localUploading = ref(0)
+const uploadingCount = computed(() => props.draft ? (props.draft.uploading || 0) : localUploading.value)
+function addUploading(draft, delta) {
+  if (draft) draft.uploading = Math.max(0, (draft.uploading || 0) + delta)
+  else localUploading.value += delta
+}
 
-function uploadFilesToAttachments(files) {
-  if (!files.length) return Promise.resolve()
+async function uploadFilesToAttachments(files) {
+  if (!files.length) return
   const images = files.filter(file => file.type.startsWith('image/'))
   if (images.length < files.length) addToast('Only images can be attached.', 'error')
-  if (!images.length) return Promise.resolve()
+  if (!images.length) return
   // Where the photos land is fixed when they are picked, even if the person
   // moves on to another chat or project before they finish.
-  const batch = {
-    draft: props.draft,
-    projectId: uploadProjectId.value,
-    results: new Array(images.length),
-    remaining: images.length,
-    failed: 0,
-    done: null,
-  }
-  const finished = new Promise(resolve => { batch.done = resolve })
-  uploadingCount.value += images.length
-  images.forEach((file, index) => uploadQueue.push({ batch, file, index }))
-  pumpUploads()
-  return finished
-}
-
-function pumpUploads() {
-  while (activeUploads < UPLOAD_CONCURRENCY && uploadQueue.length) {
-    const { batch, file, index } = uploadQueue.shift()
-    activeUploads++
-    uploadOne(file, batch.projectId)
-      .then(result => { batch.results[index] = result })
-      .catch(error => {
-        if (++batch.failed === 1) reportActionError(batch.results.length > 1 ? "Couldn't upload some photos." : "Couldn't upload file.", error)
-      })
-      .finally(() => {
-        activeUploads--
-        uploadingCount.value--
-        if (--batch.remaining === 0) finishBatch(batch)
-        pumpUploads()
-      })
-  }
-}
-
-function finishBatch(batch) {
-  const added = batch.results.filter(Boolean)
-  // An upload may finish after navigation. Attach to its original draft.
-  if (added.length) {
-    if (batch.draft) batch.draft.attachments.push(...added)
-    else updateAttachments([...currentAttachments(), ...added])
-  }
-  batch.done()
+  const draft = props.draft
+  const projectId = uploadProjectId.value
+  let failed = 0
+  addUploading(draft, images.length)
+  const results = await Promise.all(images.map(file => limitUpload(() => uploadOne(file, projectId))
+    .catch(error => {
+      if (++failed === 1) reportActionError(images.length > 1 ? "Couldn't upload some photos." : "Couldn't upload file.", error)
+      return null
+    })
+    .finally(() => addUploading(draft, -1))))
+  const added = results.filter(Boolean)
+  if (!added.length) return
+  // An upload may finish after navigation. Attach to its original draft, in pick order.
+  if (draft) draft.attachments.push(...added)
+  else updateAttachments([...currentAttachments(), ...added])
 }
 
 async function uploadOne(file, projectId) {

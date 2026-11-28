@@ -25,21 +25,24 @@ defineEmits<{ attach: []; save: [] }>()
 const { downloadUrl } = useDesktopDownload()
 
 const inBrowser = desktop.kind === 'browser'
-const showOpen = computed(() => canOpenFile())
+const showOpen = computed(() => canOpenFile(props.file.name))
 const showPrint = computed(() => canPrintFile(props.file.name, props.file.mime))
 const openLabel = isMobileShell() ? 'Open in another app' : 'Open'
 
 // A browser shares only from the click itself, so the file is fetched ahead
 // of it, and the button shows only once the browser says it can share it.
+// Large files stay download-only rather than being fetched just in case.
+const BROWSER_SHARE_LIMIT = 20 * 1024 * 1024
 const browserShareFile = ref<File | null>(null)
-watch(() => props.url, async (url) => {
+watch(() => props.url, (url, _old, onCleanup) => {
   browserShareFile.value = null
-  if (!inBrowser || !canShareFile()) return
-  try {
-    const blob = (await axios.get(url, { responseType: 'blob' })).data as Blob
-    const file = new File([blob], props.file.name, { type: blob.type || props.file.mime || '' })
-    if (url === props.url && canShareFile(file)) browserShareFile.value = file
-  } catch { /* Share simply stays hidden. */ }
+  if (!inBrowser || !canShareFile() || !(props.file.size <= BROWSER_SHARE_LIMIT)) return
+  const request = new AbortController()
+  onCleanup(() => request.abort())
+  axios.get(url, { responseType: 'blob', signal: request.signal }).then(({ data }) => {
+    const file = new File([data as Blob], props.file.name, { type: (data as Blob).type || props.file.mime || '' })
+    if (!request.signal.aborted && canShareFile(file)) browserShareFile.value = file
+  }).catch(() => { /* Share simply stays hidden. */ })
 }, { immediate: true })
 const showShare = computed(() => inBrowser ? browserShareFile.value !== null : canShareFile())
 

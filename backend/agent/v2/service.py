@@ -360,7 +360,7 @@ async def apply_pending_chat_move(chat_id: int, ws_manager) -> bool:
 
     Runs on a session of its own, so it works however the turn ended.
     """
-    project_id = _pending_chat_moves.pop(_chat_key(chat_id), None)
+    project_id = _pending_chat_moves.get(_chat_key(chat_id))
     if project_id is None:
         return False
     from . import background as bg
@@ -376,6 +376,11 @@ async def apply_pending_chat_move(chat_id: int, ws_manager) -> bool:
     db = get_database_registry().get_database(get_current_profile())
     async with db.async_session_maker() as session:
         chat = await session.get(Chat, chat_id)
+        if chat is not None and chat.deleted_at is None and _turn_paused(chat):
+            # Waiting on a permission or a question: the turn resumes with the
+            # calls it already planned, so the move waits for its real end.
+            return False
+        _pending_chat_moves.pop(_chat_key(chat_id), None)
         if (
             chat is None
             or chat.deleted_at is not None
@@ -395,6 +400,15 @@ async def apply_pending_chat_move(chat_id: int, ws_manager) -> bool:
                 "settings_changed": False,
             })
     return True
+
+
+def _turn_paused(chat: Chat) -> bool:
+    """The turn stopped for a permission prompt or ask_user and will resume."""
+    try:
+        settings = json.loads(chat.generation_settings or "{}")
+    except json.JSONDecodeError:
+        return False
+    return isinstance(settings, dict) and ("_v2_pending" in settings or "_v2_ask_pending" in settings)
 
 
 async def _finish_execution(chat_id: int, ws_manager) -> None:
