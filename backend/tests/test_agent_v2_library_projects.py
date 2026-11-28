@@ -173,6 +173,24 @@ async def test_move_chat_waits_out_a_permission_or_question_pause(db_session, mo
     assert service.pending_chat_move(chat_id) is None
 
 
+async def test_a_new_message_ending_the_pause_moves_the_chat_first(db_session, monkeypatch):
+    _capture_broadcasts(monkeypatch)
+    async with db_session() as session:
+        chat = Chat(name="Asked, then moved on", generation_settings=json.dumps({"_v2_ask_pending": {"turn": 1}}))
+        project = Project(name="Destination")
+        session.add_all([chat, project])
+        await session.commit()
+        chat_id, project_id = chat.id, project.id
+
+    service.request_chat_move(chat_id, project_id)
+    async with db_session() as session:
+        chat = await session.get(Chat, chat_id)
+        await service.interrupt_execution(chat, session, _Ws())
+        # The caller's own copy already reads the new project.
+        assert chat.project_id == project_id
+    assert service.pending_chat_move(chat_id) is None
+
+
 async def test_move_chat_refuses_flow_chats_and_background_work(db_session, monkeypatch):
     _capture_broadcasts(monkeypatch)
     async with db_session() as session:

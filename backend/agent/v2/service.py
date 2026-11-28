@@ -2968,6 +2968,14 @@ async def interrupt_execution(
                 "chat_id": chat_id,
                 "item": item.to_dict(),
             })
+        # The paused turn has ended for good, so a move it asked for happens
+        # now, before anything that follows reads this chat's project.
+        if pending_chat_move(chat_id) is not None and not is_execution_active(chat_id):
+            try:
+                if await apply_pending_chat_move(chat_id, ws_manager):
+                    await session.refresh(chat)
+            except Exception as e:  # noqa: BLE001 - interrupting must still finish
+                log.error(f"Chat {chat_id}: moving to its new project failed: {type(e).__name__}: {e}")
 
     if stop_marker:
         marker = ChatItem(

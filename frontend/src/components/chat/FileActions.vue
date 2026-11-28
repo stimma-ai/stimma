@@ -73,9 +73,12 @@ const busy = ref(false)
 async function run(action: (blob: Blob, filename: string) => Promise<unknown>, failure: string) {
   if (busy.value) return
   busy.value = true
+  // The file clicked, even if the stage moves on to another while it loads.
+  const url = props.url
+  const name = props.file.name
   try {
-    const response = await axios.get(props.url, { responseType: 'blob' })
-    await action(response.data, props.file.name)
+    const response = await axios.get(url, { responseType: 'blob' })
+    await action(response.data, name)
   } catch (error: any) {
     reportActionError(error?.message?.includes('phone export limit') ? error.message : failure, error)
   } finally {
