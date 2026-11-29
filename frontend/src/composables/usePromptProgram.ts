@@ -621,7 +621,7 @@ export function usePromptProgram(o: Options) {
 
   return {
     program, status, error, unsupported, typing, doneTyping, leftSlot, slots, choices, byId, slotById, pools, fresh, states, openCard, openId, marks,
-    lookup, prepare, needsRead, ensureReady, payload, fetchProgramText, previewRuns,
+    lookup, prepare, fetchPools, needsRead, ensureReady, payload, fetchProgramText, previewRuns,
     poolOf, optionsOf, moreLikeThese, addOwn, removeVariant, unremoveVariant, modeOf, setMode, clearMode, retrySlots, retrying, unreachable, setState, setStates, setValues, reset, resetAll, lookOfSlot,
     slotFor, toggleRow, openEditorList, openEditorSlot, close,
   }
