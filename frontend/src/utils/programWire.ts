@@ -162,6 +162,8 @@ export interface ChoicePool {
   keep?: string[]
   /** A person's comprehensive lists. */
   person?: { descent?: DescentPicker; gender?: GenderPicker; age?: AgePicker }
+  /** How many variants have been removed from this slot's pool. */
+  removed_count?: number
 }
 
 /** POST /prompt-programs/pools. `more`: the slots with a write in flight. */

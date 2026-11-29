@@ -3503,6 +3503,7 @@ import { useToolElements, provideToolElements, withoutElementInputs } from '../c
 import FluentControl from '../components/generation/FluentControl.vue'
 import { PROMPT_BRAND } from '../components/generation/promptBrand'
 import { firstStage, promptVaries, promptWrites, stageTile, type PromptStage, fallbackNotice, isPrepareFailureCode, programRunActions, shapePromptOptions } from '../utils/fluentSubmit'
+import { serializePromptOptions, serializePromptChoices, runSetPrompting, runSetChoice, runSetSlot, runRemoveSlotVariant } from '../utils/promptAgentFluent'
 import { useWildcards, useSegments } from '../composables/useWildcards'
 import UseFromImage from '../components/generation/UseFromImage.vue'
 import type { LoraPoolItem } from '../composables/useLoraPool'
@@ -6682,12 +6683,14 @@ function getStateContext(): Record<string, any> {
   if (hasPrompt.value) {
     ctx.prompt = globalPrefs.value.prompt || ''
     // The prompt menu, in set_prompting's words.
-    ctx.prompt_options = {
-      mode: rawMode.value ? 'raw' : directMode.value ? 'direct' : 'vary',
-      mode_names: { vary: PROMPT_BRAND, direct: 'Direct', raw: 'Raw' },
-      ...(llmUnconfigured.value && !rawMode.value ? { note: 'No chat model is set up, so every run is direct.' } : {}),
-      detail: AGENT_DETAIL_NAMES[enhanceLevel.value],
-    }
+    ctx.prompt_options = serializePromptOptions({
+      rawMode: rawMode.value,
+      directMode: directMode.value,
+      promptBrand: PROMPT_BRAND,
+      llmUnconfigured: llmUnconfigured.value,
+      detailName: AGENT_DETAIL_NAMES[enhanceLevel.value],
+      variety: globalPrefs.value.promptOptions?.variety,
+    })
   }
 
   // Parameters: current values + schema.
@@ -6789,13 +6792,9 @@ function getStateContext(): Record<string, any> {
   if (Object.keys(res).length) ctx.resolution = res
 
   // The prepared prompt's choices: what each image draws (see generate's draw_seed).
-  if (promptProgram.status.value === 'ready' && promptProgram.choices.value.length) {
-    ctx.prompt_choices = promptProgram.choices.value.map(c => ({
-      id: c.id,
-      label: c.label,
-      options: promptProgram.optionsOf(c).slice(0, 12),
-      ...(promptProgram.states.value[c.id]?.values?.length ? { limited_to: promptProgram.states.value[c.id].values } : {}),
-    }))
+  const serializedChoices = serializePromptChoices(promptProgram)
+  if (serializedChoices?.length) {
+    ctx.prompt_choices = serializedChoices
   }
 
   // LoRAs (selected only — never dump available).
@@ -7268,37 +7267,33 @@ async function runTool(name: string, args: any): Promise<string> {
 
     // ── Prompting (the prompt menu) and choices ──
     case 'set_prompting': {
-      const said: string[] = []
-      if (args.mode != null) {
-        const way = ({ vary: 'fluent', direct: 'direct', raw: 'raw' } as Record<string, string>)[String(args.mode)]
-        if (!way) return `Unknown mode "${args.mode}". Use vary, direct or raw.`
-        globalPrefs.value.promptOptions = { ...(globalPrefs.value.promptOptions || {}), raw: way === 'raw' || undefined, direct: way === 'direct' || undefined }
-        said.push(`${way === 'fluent' ? PROMPT_BRAND : way === 'raw' ? 'Raw' : 'Direct'}`)
-      }
-      if (args.detail != null) {
-        const level = (Object.entries(AGENT_DETAIL_NAMES).find(([, name]) => name === String(args.detail)) || [])[0] as EnhanceLevel | undefined
-        if (!level) return `Unknown detail "${args.detail}". Use off, medium or high.`
-        setDetailLevel(level)
-        said.push(`detail ${args.detail}`)
-      }
-      return said.length ? said.join(', ') : 'Pass mode, detail, or both.'
+      return runSetPrompting(args, {
+        promptBrand: PROMPT_BRAND,
+        detailNames: AGENT_DETAIL_NAMES,
+        setMode: (way) => {
+          globalPrefs.value.promptOptions = {
+            ...(globalPrefs.value.promptOptions || {}),
+            raw: way === 'raw' || undefined,
+            direct: way === 'direct' || undefined,
+          }
+        },
+        setDetail: (level) => setDetailLevel(level as EnhanceLevel),
+        setVariety: (value) => {
+          globalPrefs.value.promptOptions = {
+            ...(globalPrefs.value.promptOptions || {}),
+            variety: value,
+          }
+        },
+      })
     }
     case 'set_choice': {
-      const visible = promptProgram.choices.value
-      if (promptProgram.status.value !== 'ready' || !visible.length) {
-        return 'The prompt has no choices right now: it has none, or it is still being read.'
-      }
-      const key = String(args.choice ?? '').trim().toLowerCase()
-      const c = visible.find(x => x.id.toLowerCase() === key) || visible.find(x => (x.label || '').toLowerCase() === key)
-      if (!c) return `"${args.choice}" isn't a choice in this prompt. Its choices are: ${visible.map(x => x.id).join(', ')}.`
-      const wanted = (Array.isArray(args.values) ? args.values : args.values != null ? [args.values] : []).map((v: any) => String(v))
-      const opts = promptProgram.optionsOf(c)
-      const stray = wanted.filter((v: string) => !opts.includes(v))
-      if (stray.length) {
-        return `"${stray[0]}" isn't one of ${c.label}'s options: ${opts.slice(0, 12).join(' | ')}. To offer it, add it to the prompt's list.`
-      }
-      promptProgram.setValues(c.id, opts.filter(o => wanted.includes(o)))
-      return !wanted.length ? `${c.label} varies freely` : wanted.length === 1 ? `pinned ${c.label}` : `limited ${c.label}`
+      return runSetChoice(args, promptProgram)
+    }
+    case 'set_slot': {
+      return runSetSlot(args, promptProgram)
+    }
+    case 'remove_slot_variant': {
+      return await runRemoveSlotVariant(args, promptProgram)
     }
 
     // ── Per-tool Instructions ──

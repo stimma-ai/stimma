@@ -33,23 +33,27 @@ def _fn(name: str, description: str, properties: Dict[str, Any], required: List[
 _PROMPT_TOOLS = [
     _fn(
         "set_prompt",
-        "Replace the ENTIRE prompt text. Use for big rewrites or starting over. "
-        "Preserve [bracketed] verbatim segments, <angle-bracketed> parts, {a|b|c} lists and {{name}}s unless "
-        "asked to change them. "
+        "Replace the ENTIRE prompt text. Use for large rewrites, starting over, or ANY structural "
+        "change that alters subject count, pronouns, composition, or <angle-bracketed> slot topology "
+        "(e.g., turning a solo <person> into <person 1: ...> and <person 2: ...> plus <pose>). "
+        "Each <angle-bracketed> slot draws one independent variant per image and supports `label: words` "
+        "syntax; never put a plural quantifier like 'two ' in front of a single <person> slot. "
+        "Preserve [bracketed] verbatim segments, <angle-bracketed> slots, {a|b|c} lists, saved "
+        "wildcards/segments, and '#' comment lines unless asked to change them. "
         "An empty string clears the prompt.",
         {"text": {"type": "string"}},
         ["text"],
     ),
     _fn(
         "edit_prompt",
-        "Change part of the prompt by exact string replacement. This is the normal way to edit: it "
-        "applies instantly, while copying text you aren't changing makes the user wait. old_string is "
-        "ONLY the words that change, plus just enough neighbors to match once; new_string is what "
-        "replaces them. To turn 'in a yellow oilskin coat climbing' into a red coat: old_string "
-        "'yellow oilskin', new_string 'red oilskin'. To add something: old_string is a few words where "
-        "it goes, new_string is those words plus the addition. Several separate changes are several "
-        "calls in one response. old_string must match the current prompt exactly (including "
-        "whitespace). Replaces the first occurrence unless replace_all is true.",
+        "Change part of the prompt by exact string replacement. Use for local wording, color, prop, "
+        "or detail tweaks that preserve sentence structure and <angle-bracketed> slot topology (it "
+        "applies instantly). Do NOT use edit_prompt for structural changes like changing subject "
+        "count or prefixing 'two ' onto a single <person> slot — use set_prompt instead. old_string "
+        "is ONLY the words that change, plus just enough neighbors to match once; new_string is what "
+        "replaces them. Several separate local changes are several calls in one response. old_string "
+        "must match the current prompt exactly (including whitespace). Replaces the first occurrence "
+        "unless replace_all is true.",
         {
             "old_string": {"type": "string"},
             "new_string": {"type": "string"},
@@ -361,28 +365,96 @@ _MARKER_TOOLS = [
 _OPTION_TOOLS = [
     _fn(
         "set_prompting",
-        "Set how the prompt is read when generating, like the prompt menu. Pass mode, detail, or both. "
+        "Set how the prompt is read when generating, like the prompt menu. Pass mode, detail, variety, "
+        "or any combination. "
         "mode: 'vary' reads the prompt once and gives each image its own choices (listed in "
-        "state_context.prompt_choices): its own take on each <angle-bracketed> part, keeping its words, "
-        "and one option from each {a|b} list. 'direct' sends the words as written (<words> as their words, "
-        "{a|b} picks one, saved wildcards fill, [brackets] unwrap, # lines drop) with no chat model; 'raw' "
-        "sends the text exactly as typed.state_context.prompt_options.mode_names gives the name the user sees for each mode. "
-        "detail (Increase Detail in the menu): how much is added when the prompt is read: 'off' nothing, 'medium' what "
-        "this model needs to read them well, 'high' a full, rich prompt that may add choices of its own.",
-        {"mode": {"type": "string", "enum": ["vary", "direct", "raw"]},
-         "detail": {"type": "string", "enum": ["off", "medium", "high"]}},
+        "state_context.prompt_choices): one independent variant per <angle-bracketed> slot, keeping its "
+        "words, and one option from each {a|b} list. 'direct' sends the words as written (<words> as "
+        "their words, {a|b} picks one, saved wildcards fill, [brackets] unwrap, # lines drop) with no "
+        "chat model; 'raw' sends the text exactly as typed. state_context.prompt_options.mode_names "
+        "gives the name the user sees for each mode. "
+        "detail (Increase Detail in the menu): how much is added when the prompt is read: 'off' nothing, "
+        "'medium' what this model needs to read them well, 'high' a full, rich prompt that may add "
+        "choices of its own. "
+        "variety: 0.0 (most grounded/typical) to 1.0 (most varied/adventurous), default 0.55.",
+        {
+            "mode": {"type": "string", "enum": ["vary", "direct", "raw"]},
+            "detail": {"type": "string", "enum": ["off", "medium", "high"]},
+            "variety": {
+                "type": "number",
+                "description": "Variety dial for mode 'vary': 0.0 (grounded) to 1.0 (wild), default 0.55.",
+                "minimum": 0.0,
+                "maximum": 1.0,
+            },
+        },
     ),
     _fn(
         "set_choice",
-        "Hold one of the prompt's choices, like ticking options on its card: one value pins it for every "
-        "image, several limit each image to those, an empty list lets it vary freely again. choice is an "
-        "id from state_context.prompt_choices (or its label); values come from that choice's options. To "
-        "offer a new option for a {a|b|c} list, edit the list; to steer an <angle-bracketed> part, edit "
-        "its words.",
-        {"choice": {"type": "string", "description": "A choice id from state_context.prompt_choices."},
-         "values": {"type": "array", "items": {"type": "string"},
-                    "description": "Options to hold. Empty: draw from every option again."}},
+        "Pin or limit one of the prompt's choices (either a {a|b|c} list or an <angle-bracketed> slot), "
+        "like ticking options on its card: one value pins it for every image, several limit each image "
+        "to those, and [] lets it vary freely again. choice is an id or label from "
+        "state_context.prompt_choices; values come from that choice's options (for slots, exact option "
+        "text or an unambiguous substring match). To permanently drop unwanted slot options, use "
+        "remove_slot_variant; to change a slot's mode or person filters, use set_slot; to add an option "
+        "to a {a|b|c} list, edit the list; to change what a slot is about, edit its <words>.",
+        {
+            "choice": {"type": "string", "description": "A choice id or label from state_context.prompt_choices."},
+            "values": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Options to hold. Empty []: draw from every option again.",
+            },
+        },
         ["choice", "values"],
+    ),
+    _fn(
+        "set_slot",
+        "Configure an <angle-bracketed> slot from state_context.prompt_choices (type 'slot'). "
+        "Set mode ('one' = Add Detail, keeping the specific thing and varying its details; "
+        "'kind' = Add Variety, drawing different members of its kind; to keep literal words with no "
+        "variation, remove the angle brackets with edit_prompt). "
+        "For person slots (kind 'person'), filter by gender, age, and/or descent — matching the slot "
+        "picker's filters directly without rewriting the prompt. Pass [] for gender/descent or '' / "
+        "'any' for age to clear a filter back to Any.",
+        {
+            "slot": {"type": "string", "description": "A slot id or label from state_context.prompt_choices."},
+            "mode": {
+                "type": "string",
+                "enum": ["one", "kind"],
+                "description": "'one' (Add Detail) or 'kind' (Add Variety).",
+            },
+            "gender": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Person slot only: gender filter values (e.g. ['woman']). Pass [] to clear.",
+            },
+            "age": {
+                "type": "string",
+                "description": "Person slot only: age range or preset (e.g. '30-39', '25-34', '65+', '30s', '32', or stage id). Pass '' or 'any' to clear.",
+            },
+            "descent": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Person slot only: descent regions or heritages (e.g. ['East Asia'], ['Korean', 'Japanese']). Pass [] to clear.",
+            },
+        },
+        ["slot"],
+    ),
+    _fn(
+        "remove_slot_variant",
+        "Permanently remove one or more unwanted options from an <angle-bracketed> slot's pool so they "
+        "are never drawn or listed again (same as clicking the trash icon on a variant). slot is an id "
+        "or label from state_context.prompt_choices (type 'slot'). Each entry in variants may be exact "
+        "option text or an unambiguous substring matching one option in that slot's pool.",
+        {
+            "slot": {"type": "string", "description": "A slot id or label from state_context.prompt_choices."},
+            "variants": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "One or more option texts (exact or unambiguous substring) to permanently remove.",
+            },
+        },
+        ["slot", "variants"],
     ),
 ]
 
