@@ -33,7 +33,7 @@ import { computed, inject, nextTick, provide, ref, watch, type InjectionKey, typ
 import { makeStorageKey } from '../utils/storageKeys'
 import { syncedStorage } from '../utils/workspaceStore'
 import {
-  checkedRefs, elementOwnedLoraPaths, observeLoraEdits, planCheck, refId, renderGuidance, slotItemFor, syncElementLoras,
+  checkedRefs, elementOwnedLoraPaths, restoredLoraRows, observeLoraEdits, planCheck, refId, renderGuidance, slotItemFor, syncElementLoras,
   type ElementLora, type ImageChoice, type LineageElement, type LoraItem, type RefKey, type ResolvedLora, type ResolvedRef, type SlotItem,
 } from '../utils/elementSlots'
 
@@ -455,10 +455,29 @@ export function useToolElements(opts: ToolElementsOptions) {
     return request
   }
 
-  function schedule(immediate: boolean) {
-    if (timer) clearTimeout(timer)
-    if (immediate) { void resolveNow(); return }
-    timer = setTimeout(() => { timer = null; void resolveNow() }, debounceMs)
+  // Immediate requests made in one tick go out once, after the tick's changes settle (a
+  // hop restores elements, images and LoRAs together: one resolution, with all of them).
+  let immediatePending = false
+  // Between beginRestore() and the restore: the incoming LoRA list isn't the user's edit.
+  let restoring = false
+  // A handoff (hop, Remix) is on its way (holdForHandoff … endRestore): nothing resolves until it lands.
+  let held = false
+  function schedule(immediate: boolean, force = false) {
+    // A hop or Remix is about to land: it picks once, when it has restored everything.
+    if (!force && held) return
+    if (timer) { clearTimeout(timer); timer = null }
+    if (immediate) {
+      if (immediatePending) return
+      immediatePending = true
+      nextTick(() => {
+        immediatePending = false
+        if (!held || force) void resolveNow()
+      })
+      return
+    }
+    // One already goes out after this tick, with every change made in it.
+    if (immediatePending) return
+    timer = setTimeout(() => { timer = null; if (!held) void resolveNow() }, debounceMs)
   }
 
   /** Run's gate: the plan made for the inputs (prompt, images, checks, parameters) as they are now. */
@@ -500,7 +519,7 @@ export function useToolElements(opts: ToolElementsOptions) {
   watch(
     () => opts.toolLoras.value.map(l => [l.lora, l.weight, l.enabled]),
     () => {
-      if (applying) return
+      if (applying || restoring) return
       const p = prefs.value
       if (!p.loras.length) return
       const next = observeLoraEdits(opts.toolLoras.value, p.loras)
@@ -586,32 +605,41 @@ export function useToolElements(opts: ToolElementsOptions) {
 
   /**
    * Another shot's elements come in (hop, Remix). Elements that stay keep their LoRA rows as
-   * this tool had them (weight, off, removed); rows of elements that leave go. Call it after
-   * the incoming LoRA list is applied. It always picks again, even for the same inputs.
+   * this tool had them (weight, off, removed); rows of elements that leave go, unless the
+   * incoming shot brings that LoRA as the user's (`incomingLoras`). Call it after the incoming
+   * LoRA list and images are applied. It always picks again (once), even for the same inputs.
    */
-  function restoreElements(attachedList: AttachedElement[], images: ImageChoice[]) {
+  /** A hop or Remix is about to apply another shot's LoRA list; restore*() follows. */
+  function beginRestore() { restoring = true }
+  /** The handoff failed or finished without a restore: LoRA edits are the user's again. */
+  function endRestore() {
+    restoring = false
+    if (!held) return
+    held = false
+    schedule(true, true)
+  }
+
+  /** The tool opened for a hop or Remix: resolve once, when endRestore() says it landed. */
+  function holdForHandoff() { held = true }
+
+  function restoreElements(attachedList: AttachedElement[], images: ImageChoice[], incomingLoras: string[] = []) {
+    restoring = false
+    held = false
     const p = prefs.value
-    const staying = new Set(attachedList.map(a => a.asset_id))
-    const keep = p.loras.filter(l => staying.has(l.element_asset_id))
-    const leaving = new Set(p.loras.filter(l => !staying.has(l.element_asset_id) && !l.prior && !l.removed && l.path).map(l => l.path))
-    let list = opts.toolLoras.value.filter(l => !leaving.has(l.lora))
-    for (const t of keep) {
-      if (t.prior || t.removed || !t.path) continue
-      const row = { lora: t.path, weight: t.weight, enabled: !t.off }
-      list = list.some(l => l.lora === t.path) ? list.map(l => (l.lora === t.path ? row : l)) : [...list, row]
-    }
+    const { list, keep } = restoredLoraRows(opts.toolLoras.value, p.loras, attachedList.map(a => a.asset_id), incomingLoras)
     setList(list)
     write({ attached: attachedList, images, loras: keep })
     planKey = null
     if (inflight) invalidate()
-    schedule(true)
+    schedule(true, true)
   }
 
   /** Arriving from a hop: the elements pick again for this tool and add their LoRAs if they fit. */
-  function restoreCarried(value: CarriedElements | null | undefined) {
+  function restoreCarried(value: CarriedElements | null | undefined, incomingLoras: string[] = []) {
     restoreElements(
       Array.isArray(value?.attached) ? value!.attached : [],
       Array.isArray(value?.images) ? value!.images : [],
+      incomingLoras,
     )
   }
 
@@ -620,7 +648,7 @@ export function useToolElements(opts: ToolElementsOptions) {
    * they were. The element's own picks are its to make again for the prompt (the same prompt
    * on the same tool gets the same plan back from the resolver's store).
    */
-  function restoreLineage(entries: LineageElement[] | null | undefined) {
+  function restoreLineage(entries: LineageElement[] | null | undefined, incomingLoras: string[] = []) {
     const list = (Array.isArray(entries) ? entries : []).filter(e => e && typeof e.asset_id === 'number')
     restoreElements(
       list.map(e => ({ asset_id: e.asset_id, revision_id: e.revision_id ?? null, name: e.name, kind: e.kind || '', media_id: null })),
@@ -628,6 +656,7 @@ export function useToolElements(opts: ToolElementsOptions) {
         ...(e.refs || []).filter(r => r.member_key && r.pinned).map(r => ({ element_asset_id: e.asset_id, key: r.member_key, state: 'on' as const })),
         ...(e.unchecked || []).filter(k => typeof k === 'string' && k).map(k => ({ element_asset_id: e.asset_id, key: k, state: 'off' as const })),
       ]),
+      incomingLoras,
     )
   }
 
@@ -635,7 +664,7 @@ export function useToolElements(opts: ToolElementsOptions) {
     attached, plan, working, attach, detach, forLora, ownedLoraPaths,
     ensureResolved, resolveNow, elementContext, fluentContext, jobElements, agentState,
     membersFor, isChecked, pickedBy, toggleImage, noticeFor, hasOverrides, resetChoices,
-    elementImageCount, elementImages, elementMediaId, noteFor, carried, restoreCarried, restoreLineage,
+    elementImageCount, elementImages, elementMediaId, noteFor, carried, holdForHandoff, beginRestore, endRestore, restoreCarried, restoreLineage,
   }
 }
 

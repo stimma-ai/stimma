@@ -4901,6 +4901,11 @@ async function loadTool(forceReload = false, silent = false) {
   // Check for pending input from "Send to Tool" action
   loadPendingInput()
 
+  // A hop or Remix is landing: the elements pick once, after it has restored the shot.
+  if (route.query.loadGeneration || route.query.remixFrom || route.query.inspireFrom || route.query.loadFromMedia) {
+    toolElements.holdForHandoff()
+  }
+
   // Check for pending generation config from "Generate more like this" action
   nextTick(() => {
     loadPendingGeneration()
@@ -5195,14 +5200,16 @@ function applyAdaptedConfig(update: GenerationConfigUpdate): string {
 
 // Load pending generation config from sessionStorage (used for "generate more like this" and "go to tool")
 async function loadPendingGeneration() {
-  if (pendingGenerationApplied.value) return
-  if (!route.query.loadGeneration || !tool.value) return
+  // Nothing to land: the elements stop waiting for a handoff.
+  if (pendingGenerationApplied.value) return toolElements.endRestore()
+  if (!route.query.loadGeneration || !tool.value) return toolElements.endRestore()
 
   const storageKey = makeToolDbKey(scopedToolId(tool.value.full_tool_id), 'pending_generation')
   const pendingConfig = sessionStorage.getItem(storageKey)
-  if (!pendingConfig) return
+  if (!pendingConfig) return toolElements.endRestore()
 
   pendingGenerationApplied.value = true
+  toolElements.holdForHandoff()
 
   try {
     const data = JSON.parse(pendingConfig)
@@ -5232,10 +5239,8 @@ async function loadPendingGeneration() {
     })
     if (!update) return
 
+    toolElements.beginRestore()
     applyAdaptedConfig(update)
-    // After the incoming LoRA list: elements that stay keep their rows as this tool had them.
-    if (data._elements_state) toolElements.restoreCarried(data._elements_state)
-    else toolElements.restoreLineage(data.elements)
     restoreKeyframes(data)
 
     // "Use these settings" from a lineage step is exact reproduction: the
@@ -5303,6 +5308,12 @@ async function loadPendingGeneration() {
       }
     }
 
+    // The elements last, after the incoming LoRA list and images: elements that stay keep
+    // their rows as this tool had them, and they pick once, for the shot as it now stands.
+    const incomingLoras = (update.loras || []).map((l: any) => l.lora)
+    if (data._elements_state) toolElements.restoreCarried(data._elements_state, incomingLoras)
+    else toolElements.restoreLineage(data.elements, incomingLoras)
+
     // Restore remix source if carried from a tool hop
     if (data._remixSource) {
       remixSource.value = data._remixSource
@@ -5316,6 +5327,8 @@ async function loadPendingGeneration() {
   } catch (err) {
     console.error('Failed to load pending generation config:', err)
     sessionStorage.removeItem(storageKey)
+  } finally {
+    toolElements.endRestore()
   }
 }
 
@@ -5368,7 +5381,8 @@ function handleRemixMedia(mediaId: number) {
 // them synchronously so an i2v remix never lands with an empty start frame.
 let loadRemixSeq = 0
 async function loadRemix(mediaId: string) {
-  if (!tool.value) return
+  if (!tool.value) return toolElements.endRestore()
+  toolElements.holdForHandoff()
 
   const mySeq = ++loadRemixSeq
   loadingGenerationConfig.value = true
@@ -5451,14 +5465,16 @@ async function loadRemix(mediaId: string) {
     // straight from old → restored with no empty intermediate frame.
     if (loadRemixSeq !== mySeq) return
     startAgentConversationOver()
+    toolElements.beginRestore()
     applyAdaptedConfig(update)
-    toolElements.restoreLineage(data.elements)
     if (restoreVideoFrames) {
       videoImages.startImage = resolvedStart
       videoImages.endImage = resolvedEnd
     } else if (resolvedInputs) {
       globalPrefs.value.inputImages = resolvedInputs
     }
+    // After the incoming LoRA list and images: one resolution for the shot as it now stands.
+    toolElements.restoreLineage(data.elements, (update.loras || []).map((l: any) => l.lora))
 
     // Set remix source
     remixSource.value = {
@@ -5479,6 +5495,7 @@ async function loadRemix(mediaId: string) {
   } catch (err) {
     console.error('Failed to load remix from media:', err)
   } finally {
+    toolElements.endRestore()
     if (loadRemixSeq === mySeq) loadingGenerationConfig.value = false
   }
 }

@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   checkedRefs, elementOwnedLoraPaths, observeLoraEdits, planCheck, renderGuidance, shortCaptions, syncElementLoras,
-  withoutElementInputs, withoutElements, keepOwnedLoraRows,
+  withoutElementInputs, withoutElements, keepOwnedLoraRows, restoredLoraRows,
 } from './elementSlots.ts'
 
 const ref = (id: number, key = `k${id}`, el = 1, pinned = false) => ({ element_asset_id: el, member_key: key, media_id: id, file_path: `/lib/${id}.png`, pinned })
@@ -143,4 +143,21 @@ test('a preset keeps no elements and none of the LoRA rows they added', () => {
   const out = withoutElements(state)
   assert.equal('elements' in out, false)
   assert.deepEqual(out.loras.map((l: any) => l.lora), ['style.safetensors', 'mine.safetensors'])
+})
+
+test('another shot arriving: staying elements keep their rows, leaving ones go unless the shot brings them as the user’s', () => {
+  const tracked = [
+    { element_asset_id: 1, lora_key: 'w', path: 'wen.safetensors', weight: 0.7, off: true },
+    { element_asset_id: 2, lora_key: 's', path: 'sk.safetensors', weight: 0.8 },
+    { element_asset_id: 3, lora_key: 'm', path: 'mug.safetensors', weight: 0.8 },
+  ]
+  // The incoming list switched everything off; it brings mug as the user's own.
+  const incoming = [
+    { lora: 'wen.safetensors', weight: 0.7, enabled: false },
+    { lora: 'sk.safetensors', weight: 0.8, enabled: false },
+    { lora: 'mug.safetensors', weight: 1, enabled: true },
+  ]
+  const out = restoredLoraRows(incoming, tracked, [1], ['mug.safetensors'])
+  assert.deepEqual(out.list, [{ lora: 'wen.safetensors', weight: 0.7, enabled: false }, { lora: 'mug.safetensors', weight: 1, enabled: true }])
+  assert.deepEqual(out.keep, [tracked[0]])
 })

@@ -1280,6 +1280,36 @@ class TestConfigFromMedia:
         assert "frame_count" not in data and "fps" not in data
         assert data["duration"] == 5
 
+    async def test_video_remix_returns_its_elements(
+        self,
+        generation_client: httpx.AsyncClient,
+        generation_db_session,
+        monkeypatch,
+    ):
+        """A remixed video gives its elements and their checks back, as an image remix does."""
+        from elements import lineage
+        from tests.helpers import create_media_item
+
+        recorded = [{"asset_id": 5, "name": "Mira", "refs": [], "loras": [], "unchecked": ["side"]}]
+
+        async def fake_remix_elements(_db, media_id):
+            return recorded if media_id == media.id else []
+
+        monkeypatch.setattr(lineage, "remix_elements", fake_remix_elements)
+        async with generation_db_session() as session:
+            media = await create_media_item(
+                session,
+                file_format="mp4",
+                generation_metadata=json.dumps({
+                    "tool_id": "test:image-to-video:wan", "prompt": "waves", "parameters": {"seed": 7},
+                }),
+            )
+
+        response = await generation_client.post(f"/api/generate/config-from-media/{media.id}")
+
+        assert response.status_code == 200
+        assert response.json()["elements"] == recorded
+
 
 # =============================================================================
 # Job Listing Tests

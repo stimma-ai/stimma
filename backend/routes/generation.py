@@ -3533,6 +3533,8 @@ async def generate_config_from_media(
                         log.warning(f"Lineage fallback failed for media {media_id}: {e}")
 
                 video_config["source_inputs"] = resolved
+                # The elements it was made with, as for an image remix.
+                video_config["elements"] = await _remix_elements(db, media_id)
                 return video_config
 
             # Check both top-level and parameters dict for negative_prompt (backward compatibility)

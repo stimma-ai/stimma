@@ -283,3 +283,27 @@ export function keepOwnedLoraRows(next: LoraItem[], current: LoraItem[], tracked
   if (!owned.size) return next
   return [...next.filter(l => !owned.has(l.lora)), ...current.filter(l => owned.has(l.lora))]
 }
+
+/**
+ * The LoRA list when another shot's elements arrive (hop, Remix), after its LoRA list was
+ * applied. Elements that stay keep their rows as this tool had them (weight, off; removed
+ * stays out); rows of elements that leave go, unless the incoming shot brings that LoRA as
+ * the user's own (`incoming`). Returns the list and the tracking that stays.
+ */
+export function restoredLoraRows(
+  list: LoraItem[], tracked: ElementLora[], staying: number[], incoming: string[] = [],
+): { list: LoraItem[]; keep: ElementLora[] } {
+  const stay = new Set(staying)
+  const theirs = new Set(incoming)
+  const keep = tracked.filter(l => stay.has(l.element_asset_id))
+  const leaving = new Set(tracked
+    .filter(l => !stay.has(l.element_asset_id) && !l.prior && !l.removed && l.path && !theirs.has(l.path))
+    .map(l => l.path))
+  let out = list.filter(l => !leaving.has(l.lora))
+  for (const t of keep) {
+    if (t.prior || t.removed || !t.path) continue
+    const row = { lora: t.path, weight: t.weight, enabled: !t.off }
+    out = out.some(l => l.lora === t.path) ? out.map(l => (l.lora === t.path ? row : l)) : [...out, row]
+  }
+  return { list: out, keep }
+}
