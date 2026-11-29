@@ -638,9 +638,7 @@ export async function runSetSlot(
     }
 
     if (!refreshedChoice || !refreshedSlot) {
-      return modeAction === 'kind'
-        ? `${actionPrefix}; the slot is still loading — call set_slot with slot="${prevId}" once ready to apply the filters.`
-        : `${actionPrefix}; the reloaded slot isn't ready yet — wait for it to finish loading before applying filters.`
+      return `${actionPrefix}; the reloaded slot isn't ready yet — wait for it to finish loading before applying filters.`
     }
     if (refreshedSlot.state === 'reading') {
       return `${actionPrefix}${idSuffix}; the slot is still being read — call set_slot with slot="${refreshedChoice.id}" once ready to apply the filters.`
