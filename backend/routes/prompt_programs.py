@@ -44,6 +44,8 @@ class PrepareRequest(BaseModel):
     # The elements attached on the tool ({elements: [{name, instructions: {fluent}}]}): the variant
     # writer keeps to what they fix (elements.resolver.fluent_element_text).
     element_context: Optional[Dict[str, Any]] = None
+    # Continuous 0.0-1.0 Fluent variety dial (quantized into coarse pool write buckets; exact float used at draw time).
+    variety: Optional[float] = None
 
 
 class PreviewRequest(PrepareRequest):
@@ -82,7 +84,8 @@ async def _prepare(req: PrepareRequest) -> Optional[Dict[str, Any]]:
     try:
         return await slots.prepare(req.prompt, profile_id=get_current_profile(), project_id=req.project_id,
                                    start=not req.cache_only, force=req.force, shown=req.key,
-                                   modes=modes(req.choices), elements=fluent_element_text(req.element_context))
+                                   modes=modes(req.choices), elements=fluent_element_text(req.element_context),
+                                   variety=req.variety)
     except Exception as e:
         http = program_http_error(e)
         if http is None:
@@ -145,7 +148,8 @@ async def prepare(req: PrepareRequest) -> Dict[str, Any]:
         out["readings"] = entry.get("readings")
         out["seeds"] = entry.get("seeds")
         try:
-            out["example"] = realize(entry, seed=0, profile_id=get_current_profile(), project_id=req.project_id).prompt
+            out["example"] = realize(entry, seed=0, profile_id=get_current_profile(), project_id=req.project_id,
+                                     variety=req.variety).prompt
         except Exception as e:
             out["example"] = f"(couldn't draw: {e})"
     return out
@@ -254,7 +258,7 @@ async def preview(req: PreviewRequest) -> Dict[str, Any]:
         pins, edits, chosen = expand(entry, req.choices)
         result, fix = await asyncio.to_thread(realize_and_fix, entry, seed=draw_seed(req.seed), pins=pins,
                                               edits=edits, chosen=chosen, profile_id=get_current_profile(),
-                                              project_id=req.project_id)
+                                              project_id=req.project_id, variety=req.variety)
     except DrawAborted as e:  # e.g. "Nothing left to draw for Hairstyle": shown at the choice
         raise HTTPException(status_code=422, detail=e.to_dict()) from None
     except ProgramError as e:

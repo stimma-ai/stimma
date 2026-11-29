@@ -504,7 +504,8 @@ async def _batch_prompt_preflight(parameters: Dict[str, Any], request) -> None:
         return
     from prompt_programs.choices import modes
     await _read_slots(prompt, profile_id=get_current_profile(), project_id=request.project_id,
-                      modes=modes(program_opts.get("choices")), elements=_fluent_elements(options))
+                      modes=modes(program_opts.get("choices")), elements=_fluent_elements(options),
+                      variety=_fluent_variety(options, program_opts))
 
 
 def _child_failure_message(e: BaseException) -> str:
@@ -817,6 +818,7 @@ async def _apply_generation_prompt_pipeline(
             hot_draws_for=generator_instance_id if forever else None,
             improve_ahead=improve_ahead, ahead=ahead,
             elements=_fluent_elements(prompt_options),
+            variety=_fluent_variety(prompt_options, program_opts),
         )
     filled: Optional[str] = None
     if direct_improve:
@@ -881,6 +883,18 @@ def _fluent_elements(prompt_options: Optional[Dict[str, Any]]) -> str:
     return fluent_element_text((prompt_options or {}).get("elementContext"))
 
 
+def _fluent_variety(prompt_options: Optional[Dict[str, Any]],
+                    program_opts: Optional[Dict[str, Any]] = None) -> Optional[float]:
+    """Continuous 0.0-1.0 Fluent variety value from program options or prompt options, or None for default."""
+    from prompt_programs.variants import clamp_variety
+    raw = (program_opts or {}).get("variety") if isinstance(program_opts, dict) else None
+    if raw is None and isinstance(prompt_options, dict):
+        raw = prompt_options.get("variety")
+    if raw is None:
+        return None
+    return clamp_variety(raw)
+
+
 def _element_context(prompt_options: Optional[Dict[str, Any]], fluent: bool) -> Optional[Dict[str, Any]]:
     """The run's element context, with each element's instructions as written for this writer."""
     context = (prompt_options or {}).get("elementContext")
@@ -919,7 +933,8 @@ def _slots_failed(e: Exception) -> HTTPException:
 
 
 async def _read_slots(prompt: str, *, profile_id: Optional[str], project_id: Optional[int],
-                      modes: Optional[Dict[str, str]] = None, elements: str = "") -> Optional[Dict[str, Any]]:
+                      modes: Optional[Dict[str, str]] = None, elements: str = "",
+                      variety: Optional[float] = None) -> Optional[Dict[str, Any]]:
     """The prompt's slots as they stand now (prompt_programs.slots.current): never waits on the
     slot reader or narrowing, and starts reading whatever isn't read yet for later images. Only
     a prompt too long to read fails, as _slots_failed. `modes`: the slots the user chose to flesh
@@ -928,7 +943,8 @@ async def _read_slots(prompt: str, *, profile_id: Optional[str], project_id: Opt
     from prompt_programs.program import ProgramError
 
     try:
-        return await slots.current(prompt, profile_id=profile_id, project_id=project_id, modes=modes, elements=elements)
+        return await slots.current(prompt, profile_id=profile_id, project_id=project_id, modes=modes, elements=elements,
+                                   variety=variety)
     except ProgramError as e:
         raise _slots_failed(e) from None
 
@@ -943,6 +959,7 @@ async def _run_slots(
     improve_ahead: Optional[Dict[str, Any]] = None,
     ahead: Optional[Dict[str, Any]] = None,
     elements: str = "",
+    variety: Optional[float] = None,
 ) -> Tuple[Optional[Dict[str, Any]], str, Optional[List[Tuple[int, int, str]]]]:
     """One image's draw of its prompt's slots and lists: (the record stored with the image,
     the filled prompt, where each drawn value stands in it). The filled prompt is the
@@ -961,8 +978,9 @@ async def _run_slots(
     from prompt_programs.program import ProgramError, draw_seed, model_failure, spans_of
 
     choices = dict(program_opts.get("choices") or {})
+    eff_variety = variety if variety is not None else program_opts.get("variety")
     entry = await _read_slots(prompt, profile_id=profile_id, project_id=project_id, modes=modes(choices),
-                              elements=elements)
+                              elements=elements, variety=eff_variety)
     if not entry or not entry.get("key"):
         return None, prompt, None
     attach_writer(entry, profile_id)
@@ -993,7 +1011,8 @@ async def _run_slots(
         hot = None
         if hot_draws_for and program_opts.get("draw_seed") is None and not fixed:
             hot = _take_hot_draw(hot_draws_for, entry, pins=pins, edits=edits, chosen=chosen,
-                                 profile_id=profile_id, project_id=project_id, improve_ahead=improve_ahead)
+                                 profile_id=profile_id, project_id=project_id, improve_ahead=improve_ahead,
+                                 variety=eff_variety)
         if hot is not None:
             result, fix = hot["result"], hot["fix"]
             if ahead is not None and isinstance(hot.get("sent"), str):
@@ -1002,7 +1021,8 @@ async def _run_slots(
             # In a thread: a judge on CPU must not hold up the event loop.
             result, fix = await asyncio.to_thread(
                 realize_and_fix, entry, seed=seed, pins=pins,
-                fixed=fixed, edits=edits, chosen=chosen, profile_id=profile_id, project_id=project_id)
+                fixed=fixed, edits=edits, chosen=chosen, profile_id=profile_id, project_id=project_id,
+                variety=eff_variety)
             # A shipped draw counts toward its pools, with the variants the judge refused on the way
             # (a hot draw was counted when its buffer drew it).
             count_draw(entry, result, profile_id=profile_id, project_id=project_id, chosen=chosen, fix=fix)
@@ -1079,16 +1099,17 @@ def _take_hot_fill(generator_instance_id: str, prompt: str, *, profile_id: Optio
 
 def hot_draw_signature(entry: Dict[str, Any], *, pins: Dict[str, Any], edits: Dict[str, Any],
                        chosen: Dict[str, Any], profile_id: Optional[str], project_id: Optional[int],
-                       improve: Optional[str] = None) -> str:
+                       improve: Optional[str] = None, variety: Optional[float] = None) -> str:
     """Everything a Fluent draw is made from: the prepared program as committed, the
-    pins, edits and slot choices the choices expand to, the profile and project, and the Fluent
-    settings (judges, cut, rounds, knobs); and, for a pool that improves its draws ahead,
-    everything the improved text depends on (`improve`, from improve_signature). A hot
-    draw is served only to a submit with the same signature."""
+    pins, edits and slot choices the choices expand to, the profile and project, the continuous
+    variety draw setting, and the Fluent settings (judges, cut, rounds, knobs); and, for a pool
+    that improves its draws ahead, everything the improved text depends on (`improve`, from
+    improve_signature). A hot draw is served only to a submit with the same signature."""
     import dataclasses
     import hashlib
     from prompt_programs.fix import judge_identity
     from prompt_programs.judge import settings
+    from prompt_programs.variants import clamp_variety
 
     cfg = settings()
     payload = {
@@ -1097,6 +1118,7 @@ def hot_draw_signature(entry: Dict[str, Any], *, pins: Dict[str, Any], edits: Di
         "pins": pins or {}, "edits": edits or {},
         "chosen": {k: [c.to_dict(), list(c.add)] for k, c in sorted((chosen or {}).items())},
         "profile_id": profile_id, "project_id": project_id, "settings": dataclasses.asdict(cfg),
+        "variety": round(clamp_variety(entry.get("variety") if variety is None else variety), 4),
         # the judge's version and readiness: draws made before it was ready
         # aren't served once it's ready, and a new judge version never serves old draws
         "judge": judge_identity(cfg, project_id),
@@ -1119,7 +1141,7 @@ async def improve_signature(pipeline: Dict[str, Any], mode: str) -> str:
     from prompt_programs.vocab import vocabulary
     from routes.prompt_enhancement import IMPROVE_VERSION, guide_template, length_target
 
-    options = {k: v for k, v in (pipeline.get("prompt_options") or {}).items() if k != "program"}
+    options = {k: v for k, v in (pipeline.get("prompt_options") or {}).items() if k not in ("program", "variety")}
     level = pipeline.get("level")
     family = model_family(pipeline.get("model"))
     guides = [guide_template(mode, fill=level == "off")]
@@ -1156,7 +1178,8 @@ _IMAGE_LED_GUIDES = {
 
 def _take_hot_draw(generator_instance_id: str, entry: Dict[str, Any], *, pins: Dict[str, Any],
                    edits: Dict[str, Any], chosen: Dict[str, Any], profile_id: Optional[str],
-                   project_id: Optional[int], improve_ahead: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+                   project_id: Optional[int], improve_ahead: Optional[Dict[str, Any]] = None,
+                   variety: Optional[float] = None) -> Optional[Dict[str, Any]]:
     """A current hot draw for this forever submit, or None to draw inline. With
     `improve_ahead` the pool improves each draw as well (an entry then has "sent" and
     "improve"). A broken pool never costs the submit."""
@@ -1165,12 +1188,14 @@ def _take_hot_draw(generator_instance_id: str, entry: Dict[str, Any], *, pins: D
     try:
         signature = hot_draw_signature(entry, pins=pins, edits=edits, chosen=chosen, profile_id=profile_id,
                                        project_id=project_id,
-                                       improve=(improve_ahead or {}).get("signature"))
+                                       improve=(improve_ahead or {}).get("signature"),
+                                       variety=variety)
 
         def spec() -> Dict[str, Any]:  # a copy the pool keeps while this signature is current
             return copy.deepcopy({"entry": entry, "pins": pins, "edits": edits, "chosen": chosen,
                                   "profile_id": profile_id, "project_id": project_id,
-                                  "improve": (improve_ahead or {}).get("pipeline")})
+                                  "improve": (improve_ahead or {}).get("pipeline"),
+                                  "variety": variety})
         return get_generation_queue().take_fluent_draw(generator_instance_id, signature, spec)
     except Exception as e:
         log.warning(f"Fluent hot draws: take failed for {generator_instance_id}: {e}")

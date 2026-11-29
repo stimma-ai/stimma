@@ -313,46 +313,46 @@
   "draws": [
    {
     "lines": [
-     "\"White American\", gender: \"man\", age: 21-year-old, develop: build and jewelry, glasses and other things they wear, ideas: \"kinky-coily\"; \"auburn\"",
-     "\"White American\", gender: \"woman\", age: 58-year-old, develop: face and how their age shows, ideas: \"muscular\"",
+     "\"White American\", gender: \"man\", age: 21-year-old, develop: build and jewelry, glasses and other things they wear, ideas: \"curly\"; \"dark blonde\"",
+     "\"White American\", gender: \"woman\", age: 58-year-old, develop: face and how their age shows, ideas: \"narrow-shouldered\"",
      "\"African American\", gender: \"woman\", age: 27-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
      "\"White American\", gender: \"man\", age: 53-year-old, develop: expression and face, ideas: \"light brown\"; \"short\"",
-     "\"Indonesian\", gender: \"man\", age: 37-year-old, develop: build and face, ideas: \"a brick red abaya over a cream ankle-length dress\"",
+     "\"Indonesian\", gender: \"man\", age: 37-year-old, develop: build and face, ideas: \"a brick red cotton sari with a tan short-sleeved blouse\"",
      "\"White American\", gender: \"woman\", age: 44-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Taiwanese\", gender: \"man\", age: 44-year-old, develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"broad-hipped\"",
+     "\"Taiwanese\", gender: \"man\", age: 44-year-old, develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"round-bellied\"",
      "\"White American\", gender: \"woman\", age: 43-year-old, develop: jewelry, glasses and other things they wear and how their age shows, ideas: \"chin-length\"",
      "\"Ashkenazi Jewish\", gender: \"woman\", age: 21-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Bengali\", gender: \"man\", age: 84-year-old, develop: styling and grooming and what they wear, ideas: \"a patched oatmeal canvas coat and faded cream cargo pants\"; \"mid-back\"",
-     "\"Tanzanian\", gender: \"man\", age: 38-year-old, develop: expression and build, ideas: \"shoulder-length\"; \"burly\"",
+     "\"Bengali\", gender: \"man\", age: 84-year-old, develop: styling and grooming and what they wear, ideas: \"a patched oatmeal canvas coat and faded cream cargo pants\"; \"shoulder-length\"",
+     "\"Tanzanian\", gender: \"man\", age: 38-year-old, develop: expression and build, ideas: \"chin-length\"; \"wiry\"",
      "\"White American\", gender: \"woman\", age: 43-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"White American\", gender: \"man\", age: 57-year-old, develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"straight\"",
-     "\"White American\", gender: \"man\", age: 64-year-old, develop: hair and how it is worn and expression, ideas: \"lean\"",
+     "\"White American\", gender: \"man\", age: 57-year-old, develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"salt-and-pepper\"; \"stocky\"",
+     "\"White American\", gender: \"man\", age: 64-year-old, develop: hair and how it is worn and expression, ideas: \"broad-shouldered\"",
      "\"Chilean\", gender: \"woman\", age: 44-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Salvadoran\", gender: \"man\", age: 47-year-old, develop: what they wear and how their age shows, ideas: \"curly\"; \"buzzed\"",
-     "\"Pakistani\", gender: \"woman\", age: 32-year-old, develop: hair and how it is worn and how their age shows, ideas: \"a sand side-fastening seated-cut overshirt and white elastic-waist canvas pants\"",
+     "\"Salvadoran\", gender: \"man\", age: 47-year-old, develop: what they wear and how their age shows, ideas: \"thinning\"",
+     "\"Pakistani\", gender: \"woman\", age: 32-year-old, develop: hair and how it is worn and how their age shows, ideas: \"chin-length\"; \"black\"",
      "\"Vietnamese\", gender: \"man\", age: 80-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"White American\", gender: \"woman\", age: 57-year-old, develop: what they wear and jewelry, glasses and other things they wear, ideas: \"ear-length\"; \"plus-size\"",
-     "\"Mexican\", gender: \"man\", age: 69-year-old, develop: styling and grooming and build, ideas: \"an embroidered jet black dashiki with charcoal stitching and slate gray pants\"; \"waist-length\"",
+     "\"White American\", gender: \"woman\", age: 57-year-old, develop: what they wear and jewelry, glasses and other things they wear, ideas: \"a sand side-fastening seated-cut overshirt and white elastic-waist canvas pants\"",
+     "\"Mexican\", gender: \"man\", age: 69-year-old, develop: styling and grooming and build, ideas: \"chin-length\"; \"muscular\"",
      "\"Puerto Rican\", gender: \"man\", age: 58-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"German\", gender: \"man\", age: 46-year-old, develop: hair and how it is worn and build, ideas: \"wavy\"",
-     "\"White American\", gender: \"woman\", age: 22-year-old, develop: expression and what they wear, ideas: \"blonde-highlighted brown\"",
+     "\"German\", gender: \"man\", age: 46-year-old, develop: hair and how it is worn and build, ideas: \"an eggplant velour zip hoodie and matching flared track pants\"",
+     "\"White American\", gender: \"woman\", age: 22-year-old, develop: expression and what they wear, ideas: \"dark brown\"",
      "\"White American\", gender: \"man\", age: 47-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"White American\", gender: \"woman\", age: 44-year-old, develop: build and how their age shows, ideas: \"a taupe crochet camisole and off-white wide-leg linen pants\"; \"ash brown\"",
-     "\"Mexican\", gender: \"woman\", age: 36-year-old, develop: face and jewelry, glasses and other things they wear, ideas: \"hip-length\"",
+     "\"White American\", gender: \"woman\", age: 44-year-old, develop: build and how their age shows, ideas: \"straight\"; \"auburn\"",
+     "\"Mexican\", gender: \"woman\", age: 36-year-old, develop: face and jewelry, glasses and other things they wear, ideas: \"straight\"; \"heavyset\"",
      "\"African American\", gender: \"woman\", age: 45-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Saudi\", gender: \"man\", age: 49-year-old, develop: hair and how it is worn and face, ideas: \"coily\"",
-     "\"White American\", gender: \"woman\", age: 20-year-old, develop: build and jewelry, glasses and other things they wear, ideas: \"thinning\"; \"an ivory sleeveless hooded jersey dress with a stepped hem over off-white cycling shorts\"",
+     "\"Saudi\", gender: \"man\", age: 49-year-old, develop: hair and how it is worn and face, ideas: \"wavy\"",
+     "\"White American\", gender: \"woman\", age: 20-year-old, develop: build and jewelry, glasses and other things they wear, ideas: \"average-built\"; \"light brown\"",
      "\"White American\", gender: \"woman\", age: 28-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"White American\", gender: \"man\", age: 64-year-old, develop: expression and jewelry, glasses and other things they wear, ideas: \"floor-length\"; \"athletic\"",
-     "\"White American\", gender: \"man\", age: 58-year-old, develop: expression and face, ideas: \"sparse\"",
+     "\"White American\", gender: \"man\", age: 64-year-old, develop: expression and jewelry, glasses and other things they wear, ideas: \"a scarlet cable-knit sweater and white corduroy pants\"; \"cropped\"",
+     "\"White American\", gender: \"man\", age: 58-year-old, develop: expression and face, ideas: \"hip-length\"",
      "\"African American\", gender: \"man\", age: 31-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"White Canadian\", gender: \"man\", age: 52-year-old, develop: hair and how it is worn and styling and grooming, ideas: \"a cotton kebaya with sand and navy floral motifs and a patterned white batik skirt\"",
-     "\"Chinese\", gender: \"woman\", age: 20-year-old, develop: hair and how it is worn and jewelry, glasses and other things they wear",
+     "\"White Canadian\", gender: \"man\", age: 52-year-old, develop: hair and how it is worn and styling and grooming, ideas: \"curly\"",
+     "\"Chinese\", gender: \"woman\", age: 20-year-old, develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"straight\"; \"a slate gray short-sleeved linen top and cream drawstring pants\"",
      "\"White American\", gender: \"woman\", age: 56-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"African American\", gender: \"woman\", age: 24-year-old, develop: what they wear and face, ideas: \"narrow-hipped\"",
-     "\"White American\", gender: \"man\", age: 36-year-old, develop: styling and grooming and what they wear, ideas: \"cropped\"",
+     "\"African American\", gender: \"woman\", age: 24-year-old, develop: what they wear and face, ideas: \"short\"; \"athletic\"",
+     "\"White American\", gender: \"man\", age: 36-year-old, develop: styling and grooming and what they wear, ideas: \"straight\"",
      "\"Korean\", gender: \"woman\", age: 27-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Mexican\", gender: \"man\", age: 27-year-old, develop: styling and grooming and how their age shows"
+     "\"Mexican\", gender: \"man\", age: 27-year-old, develop: styling and grooming and how their age shows, ideas: \"willowy\"; \"floor-length\""
     ],
     "seeds": [
      {
@@ -556,13 +556,13 @@
       "age": "27-year-old"
      }
     ],
-    "user": "b2eab355b668c429",
+    "user": "7cf429c1952e400b",
     "unseeded": "309f5b5be328b78d"
    },
    {
-    "lines": "a04b12b746fe7a32",
+    "lines": "d4c624e207de51b9",
     "seeds": "8c8cdbc092310e21",
-    "user": "c75537e942dee4a8",
+    "user": "1f119f8a8669ce55",
     "unseeded": "309f5b5be328b78d"
    }
   ]
@@ -826,46 +826,46 @@
   "draws": [
    {
     "lines": [
-     "\"Ethiopian Jewish\", develop: face and jewelry, glasses and other things they wear, ideas: \"ash blonde\"",
+     "\"Ethiopian Jewish\", develop: face and jewelry, glasses and other things they wear, ideas: \"dark brown\"",
      "\"Pakistani\", develop: what they wear and jewelry, glasses and other things they wear, ideas: \"a forest green gathered cotton peasant blouse and a charcoal tiered maxi skirt\"",
      "\"Spanish\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Chinese\", develop: styling and grooming and what they wear, ideas: \"heavyset\"; \"golden blonde\"",
+     "\"Chinese\", develop: styling and grooming and what they wear, ideas: \"heavyset\"; \"dark brown\"",
      "\"Iraqi\", develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"a cotton cobalt blue salwar kameez with straight sleeves and golden yellow embroidery\"",
      "\"Mongolian\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Dutch\", develop: hair and how it is worn and expression, ideas: \"coily\"; \"wiry\"",
-     "\"Taiwanese\", develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"platinum blonde\"; \"curvy\"",
+     "\"Dutch\", develop: hair and how it is worn and expression, ideas: \"wavy\"; \"curvy\"",
+     "\"Taiwanese\", develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"medium brown\"; \"small-framed\"",
      "\"Japanese\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"White Canadian\", develop: what they wear and face, ideas: \"soft-bodied\"",
+     "\"White Canadian\", develop: what they wear and face, ideas: \"lean\"",
      "\"Filipino\", develop: expression and styling and grooming, ideas: \"stocky\"; \"a burgundy cotton T-shirt and straight blue jeans\"",
      "\"Thai\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Ukrainian\", develop: styling and grooming and face, ideas: \"cropped\"; \"curly\"",
-     "\"Algerian\", develop: expression and what they wear, ideas: \"short\"",
+     "\"Ukrainian\", develop: styling and grooming and face, ideas: \"short\"; \"curly\"",
+     "\"Algerian\", develop: expression and what they wear, ideas: \"straight\"; \"plus-size\"",
      "\"Zimbabwean\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
      "\"Lao\", develop: what they wear and build, ideas: \"wavy\"",
-     "\"English\", develop: hair and how it is worn and build, ideas: \"dark brown\"; \"a pale blue cotton jumpsuit with wide legs\"",
+     "\"English\", develop: hair and how it is worn and build, ideas: \"dark blonde\"; \"straight\"",
      "\"Iranian\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Ecuadorian\", develop: hair and how it is worn and what they wear, ideas: \"hip-length\"; \"kinky-coily\"",
-     "\"Malay\", develop: build and face, ideas: \"buzzed\"",
+     "\"Ecuadorian\", develop: hair and how it is worn and what they wear, ideas: \"black\"; \"straight\"",
+     "\"Malay\", develop: build and face, ideas: \"thick\"",
      "\"African American\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Pashtun\", develop: face and jewelry, glasses and other things they wear, ideas: \"hourglass-shaped\"",
-     "\"Punjabi\", develop: what they wear and jewelry, glasses and other things they wear, ideas: \"ash brown\"",
+     "\"Pashtun\", develop: face and jewelry, glasses and other things they wear, ideas: \"a brick red cotton sari with a tan short-sleeved blouse\"",
+     "\"Punjabi\", develop: what they wear and jewelry, glasses and other things they wear, ideas: \"muscular\"",
      "\"Navajo\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Tajik\", develop: styling and grooming and what they wear, ideas: \"a patched oatmeal canvas coat and faded cream cargo pants\"; \"mid-back\"",
-     "\"Bengali\", develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"chin-length\"; \"large-framed\"",
+     "\"Tajik\", develop: styling and grooming and what they wear, ideas: \"chin-length\"",
+     "\"Bengali\", develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"a patched oatmeal canvas coat and faded cream cargo pants\"; \"shoulder-length\"",
      "\"White American\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Kenyan\", develop: hair and how it is worn and expression, ideas: \"strawberry blonde\"; \"plus-size\"",
-     "\"Bangladeshi\", develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"straight\"",
+     "\"Kenyan\", develop: hair and how it is worn and expression, ideas: \"chin-length\"; \"willowy\"",
+     "\"Bangladeshi\", develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"dark brown\"; \"athletic\"",
      "\"Fijian\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Ghanaian\", develop: what they wear and face, ideas: \"fine\"",
-     "\"Congolese\", develop: expression and styling and grooming, ideas: \"waist-length\"; \"auburn\"",
+     "\"Ghanaian\", develop: what they wear and face, ideas: \"curly\"",
+     "\"Congolese\", develop: expression and styling and grooming, ideas: \"thick\"",
      "\"Korean\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Guatemalan\", develop: styling and grooming and face, ideas: \"a cotton djellaba with charcoal and white stripes over loose heather gray pants\"",
-     "\"Brazilian\", develop: expression and what they wear, ideas: \"medium brown\"",
+     "\"Guatemalan\", develop: styling and grooming and face, ideas: \"chin-length\"; \"black\"",
+     "\"Brazilian\", develop: expression and what they wear, ideas: \"a sand cotton chore jacket over a navy henley and white canvas pants\"",
      "\"Korean\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Yemeni\", develop: what they wear and build, ideas: \"shoulder-length\"",
-     "\"Kazakh\", develop: hair and how it is worn and build, ideas: \"an ecru boubou over matching cotton pants\"",
+     "\"Yemeni\", develop: what they wear and build, ideas: \"chin-length\"; \"pear-shaped\"",
+     "\"Kazakh\", develop: hair and how it is worn and build, ideas: \"an ecru boubou over matching cotton pants\"; \"chin-length\"",
      "\"Argentinian\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Nepali\", develop: hair and how it is worn and what they wear"
+     "\"Nepali\", develop: hair and how it is worn and what they wear, ideas: \"large-framed\"; \"straight\""
     ],
     "seeds": [
      {
@@ -1029,13 +1029,13 @@
       "gender": "woman"
      }
     ],
-    "user": "ed97639a4eaf1eca",
+    "user": "85ddbdff0f031710",
     "unseeded": "d5b7a0be5d76d373"
    },
    {
-    "lines": "ecdd44a381a14451",
+    "lines": "afd4fed52d39f062",
     "seeds": "6f4a6feb51229b32",
-    "user": "f7e9f4177c55bd40",
+    "user": "95bcd33ed451a8d3",
     "unseeded": "d5b7a0be5d76d373"
    }
   ]
@@ -1405,43 +1405,43 @@
      "\"White American\", develop: face and jewelry, glasses and other things they wear, ideas: \"white\"",
      "\"African American\", develop: what they wear and jewelry, glasses and other things they wear, ideas: \"a faded beard\"",
      "\"White American\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Indian\", develop: styling and grooming and what they wear, ideas: \"dark red\"",
-     "\"White American\", develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"coily\"; \"short sideburns\"",
+     "\"Indian\", develop: styling and grooming and what they wear, ideas: \"white\"",
+     "\"White American\", develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"curly\"; \"short sideburns\"",
      "\"Syrian\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
      "\"White American\", develop: hair and how it is worn and expression, ideas: \"gray\"; \"straight\"",
-     "\"Punjabi\", develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"dark brown\"; \"a chevron mustache\"",
+     "\"Punjabi\", develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"gray\"; \"a chevron mustache\"",
      "\"Burmese\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
      "\"White American\", develop: what they wear and face, ideas: \"a short full beard\"",
-     "\"African American\", develop: expression and styling and grooming, ideas: \"a wispy beard\"",
+     "\"African American\", develop: expression and styling and grooming, ideas: \"a faded beard\"",
      "\"African American\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
      "\"White American\", develop: styling and grooming and face, ideas: \"stocky\"; \"a burgundy cotton T-shirt and straight blue jeans\"",
-     "\"White American\", develop: expression and what they wear, ideas: \"cropped\"; \"kinky-coily\"",
+     "\"White American\", develop: expression and what they wear, ideas: \"short\"; \"curly\"",
      "\"White American\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
      "\"African American\", develop: what they wear and build, ideas: \"wavy\"; \"plus-size\"",
      "\"White American\", develop: hair and how it is worn and build, ideas: \"an ivory henley shirt and off-white canvas pants\"",
      "\"White American\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Mexican\", develop: hair and how it is worn and what they wear, ideas: \"dark blonde\"; \"curly\"",
-     "\"African American\", develop: build and face, ideas: \"burgundy\"; \"floor-length\"",
+     "\"Mexican\", develop: hair and how it is worn and what they wear, ideas: \"gray\"; \"straight\"",
+     "\"African American\", develop: build and face, ideas: \"gray\"; \"wavy\"",
      "\"White American\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"White American\", develop: face and jewelry, glasses and other things they wear, ideas: \"slender\"; \"short\"",
-     "\"White American\", develop: what they wear and jewelry, glasses and other things they wear",
+     "\"White American\", develop: face and jewelry, glasses and other things they wear, ideas: \"thinning\"",
+     "\"White American\", develop: what they wear and jewelry, glasses and other things they wear, ideas: \"a circle beard\"",
      "\"Argentinian\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Italian\", develop: styling and grooming and what they wear",
-     "\"White American\", develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"broad-shouldered\"",
+     "\"Italian\", develop: styling and grooming and what they wear, ideas: \"buzzed\"",
+     "\"White American\", develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"soft-bodied\"",
      "\"White American\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"White American\", develop: hair and how it is worn and expression, ideas: \"a cotton djellaba with deep teal and rust stripes over loose cream pants\"; \"chin-length\"",
-     "\"White American\", develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"a patchy beard\"",
+     "\"White American\", develop: hair and how it is worn and expression, ideas: \"white\"",
+     "\"White American\", develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"short sideburns\"; \"shoulder-length\"",
      "\"Puerto Rican\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"White American\", develop: what they wear and face, ideas: \"ear-length\"; \"a short boxed beard\"",
-     "\"White American\", develop: expression and styling and grooming, ideas: \"an extended goatee\"; \"hip-length\"",
+     "\"White American\", develop: what they wear and face, ideas: \"shoulder-length\"; \"a circle beard\"",
+     "\"White American\", develop: expression and styling and grooming, ideas: \"a dark teal jersey T-shirt and charcoal cargo pants\"; \"gray\"",
      "\"Korean\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Mexican\", develop: styling and grooming and face, ideas: \"thinning\"; \"a Hollywoodian beard\"",
-     "\"Mexican\", develop: expression and what they wear, ideas: \"mid-back\"",
+     "\"Mexican\", develop: styling and grooming and face, ideas: \"heavyset\"",
+     "\"Mexican\", develop: expression and what they wear, ideas: \"wavy\"; \"short\"",
      "\"Taiwanese\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"White American\", develop: what they wear and build, ideas: \"light brown\"; \"waist-length\"",
-     "\"Zimbabwean\", develop: hair and how it is worn and build, ideas: \"light stubble\"; \"buzzed\"",
+     "\"White American\", develop: what they wear and build, ideas: \"a bushy beard\"",
+     "\"Zimbabwean\", develop: hair and how it is worn and build, ideas: \"a wispy beard\"",
      "\"Mexican\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"White American\", develop: hair and how it is worn and what they wear"
+     "\"White American\", develop: hair and how it is worn and what they wear, ideas: \"chin-length\"; \"a goatee\""
     ],
     "seeds": [
      {
@@ -1605,13 +1605,13 @@
       "gender": "man"
      }
     ],
-    "user": "6d59db1f5f8581b6",
+    "user": "c19728ed2b3e4769",
     "unseeded": "b0843c6c7f3ddaec"
    },
    {
-    "lines": "e55e1331c0add38f",
+    "lines": "d313f1af2906bb27",
     "seeds": "88a890253ad8c7bc",
-    "user": "553949aacb49e677",
+    "user": "f0b2e1c794c1168b",
     "unseeded": "b0843c6c7f3ddaec"
    }
   ]
@@ -1930,46 +1930,46 @@
   "draws": [
    {
     "lines": [
-     "\"Vietnamese\", gender: \"man\", age: 21-year-old, develop: build and jewelry, glasses and other things they wear, ideas: \"kinky-coily\"; \"auburn\"",
-     "\"Vietnamese\", gender: \"woman\", age: 58-year-old, develop: face and how their age shows, ideas: \"muscular\"",
+     "\"Vietnamese\", gender: \"man\", age: 21-year-old, develop: build and jewelry, glasses and other things they wear, ideas: \"wavy\"; \"dark brown\"",
+     "\"Vietnamese\", gender: \"woman\", age: 58-year-old, develop: face and how their age shows, ideas: \"narrow-shouldered\"",
      "\"Vietnamese\", gender: \"woman\", age: 27-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Vietnamese\", gender: \"man\", age: 53-year-old, develop: expression and face, ideas: \"light brown\"; \"short\"",
-     "\"Vietnamese\", gender: \"man\", age: 37-year-old, develop: build and face, ideas: \"a brick red abaya over a cream ankle-length dress\"",
+     "\"Vietnamese\", gender: \"man\", age: 53-year-old, develop: expression and face, ideas: \"black\"; \"short\"",
+     "\"Vietnamese\", gender: \"man\", age: 37-year-old, develop: build and face, ideas: \"a brick red cotton sari with a tan short-sleeved blouse\"",
      "\"Vietnamese\", gender: \"woman\", age: 44-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Vietnamese\", gender: \"man\", age: 44-year-old, develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"broad-hipped\"",
+     "\"Vietnamese\", gender: \"man\", age: 44-year-old, develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"round-bellied\"",
      "\"Vietnamese\", gender: \"woman\", age: 43-year-old, develop: jewelry, glasses and other things they wear and how their age shows, ideas: \"chin-length\"",
      "\"Vietnamese\", gender: \"woman\", age: 21-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Vietnamese\", gender: \"man\", age: 84-year-old, develop: styling and grooming and what they wear, ideas: \"a patched oatmeal canvas coat and faded cream cargo pants\"; \"mid-back\"",
-     "\"Vietnamese\", gender: \"man\", age: 38-year-old, develop: expression and build, ideas: \"shoulder-length\"; \"burly\"",
+     "\"Vietnamese\", gender: \"man\", age: 84-year-old, develop: styling and grooming and what they wear, ideas: \"a patched oatmeal canvas coat and faded cream cargo pants\"; \"shoulder-length\"",
+     "\"Vietnamese\", gender: \"man\", age: 38-year-old, develop: expression and build, ideas: \"chin-length\"; \"wiry\"",
      "\"Vietnamese\", gender: \"woman\", age: 43-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Vietnamese\", gender: \"man\", age: 57-year-old, develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"straight\"",
-     "\"Vietnamese\", gender: \"man\", age: 64-year-old, develop: hair and how it is worn and expression, ideas: \"lean\"",
+     "\"Vietnamese\", gender: \"man\", age: 57-year-old, develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"salt-and-pepper\"; \"stocky\"",
+     "\"Vietnamese\", gender: \"man\", age: 64-year-old, develop: hair and how it is worn and expression, ideas: \"broad-shouldered\"",
      "\"White Canadian\", gender: \"woman\", age: 44-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Saudi\", gender: \"man\", age: 47-year-old, develop: what they wear and how their age shows, ideas: \"curly\"; \"buzzed\"",
-     "\"Vietnamese\", gender: \"woman\", age: 32-year-old, develop: hair and how it is worn and how their age shows, ideas: \"a sand side-fastening seated-cut overshirt and white elastic-waist canvas pants\"",
+     "\"Saudi\", gender: \"man\", age: 47-year-old, develop: what they wear and how their age shows, ideas: \"thinning\"",
+     "\"Vietnamese\", gender: \"woman\", age: 32-year-old, develop: hair and how it is worn and how their age shows, ideas: \"chin-length\"; \"black\"",
      "\"Vietnamese\", gender: \"man\", age: 80-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Vietnamese\", gender: \"woman\", age: 57-year-old, develop: what they wear and jewelry, glasses and other things they wear, ideas: \"ear-length\"; \"plus-size\"",
-     "\"Bangladeshi\", gender: \"man\", age: 69-year-old, develop: styling and grooming and build, ideas: \"an embroidered jet black dashiki with charcoal stitching and slate gray pants\"; \"waist-length\"",
+     "\"Vietnamese\", gender: \"woman\", age: 57-year-old, develop: what they wear and jewelry, glasses and other things they wear, ideas: \"a sand side-fastening seated-cut overshirt and white elastic-waist canvas pants\"",
+     "\"Bangladeshi\", gender: \"man\", age: 69-year-old, develop: styling and grooming and build, ideas: \"chin-length\"; \"muscular\"",
      "\"Egyptian\", gender: \"man\", age: 58-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Vietnamese\", gender: \"man\", age: 46-year-old, develop: hair and how it is worn and build, ideas: \"wavy\"",
-     "\"Vietnamese\", gender: \"woman\", age: 22-year-old, develop: expression and what they wear, ideas: \"blonde-highlighted brown\"",
+     "\"Vietnamese\", gender: \"man\", age: 46-year-old, develop: hair and how it is worn and build, ideas: \"an eggplant velour zip hoodie and matching flared track pants\"",
+     "\"Vietnamese\", gender: \"woman\", age: 22-year-old, develop: expression and what they wear, ideas: \"black\"",
      "\"Vietnamese\", gender: \"man\", age: 47-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Vietnamese\", gender: \"woman\", age: 44-year-old, develop: build and how their age shows, ideas: \"a taupe crochet camisole and off-white wide-leg linen pants\"; \"ash brown\"",
-     "\"Cambodian\", gender: \"woman\", age: 36-year-old, develop: face and jewelry, glasses and other things they wear, ideas: \"hip-length\"",
+     "\"Vietnamese\", gender: \"woman\", age: 44-year-old, develop: build and how their age shows, ideas: \"straight\"; \"dark blonde\"",
+     "\"Cambodian\", gender: \"woman\", age: 36-year-old, develop: face and jewelry, glasses and other things they wear, ideas: \"straight\"; \"heavyset\"",
      "\"Vietnamese\", gender: \"woman\", age: 45-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Vietnamese\", gender: \"man\", age: 49-year-old, develop: hair and how it is worn and face, ideas: \"coily\"",
-     "\"Vietnamese\", gender: \"woman\", age: 20-year-old, develop: build and jewelry, glasses and other things they wear, ideas: \"thinning\"; \"an ivory sleeveless hooded jersey dress with a stepped hem over off-white cycling shorts\"",
+     "\"Vietnamese\", gender: \"man\", age: 49-year-old, develop: hair and how it is worn and face, ideas: \"wavy\"",
+     "\"Vietnamese\", gender: \"woman\", age: 20-year-old, develop: build and jewelry, glasses and other things they wear, ideas: \"average-built\"; \"black\"",
      "\"Vietnamese\", gender: \"woman\", age: 28-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Vietnamese\", gender: \"man\", age: 64-year-old, develop: expression and jewelry, glasses and other things they wear, ideas: \"floor-length\"; \"athletic\"",
-     "\"Vietnamese\", gender: \"man\", age: 58-year-old, develop: expression and face, ideas: \"sparse\"",
+     "\"Vietnamese\", gender: \"man\", age: 64-year-old, develop: expression and jewelry, glasses and other things they wear, ideas: \"a scarlet cable-knit sweater and white corduroy pants\"; \"cropped\"",
+     "\"Vietnamese\", gender: \"man\", age: 58-year-old, develop: expression and face, ideas: \"hip-length\"",
      "\"Vietnamese\", gender: \"man\", age: 31-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Vietnamese\", gender: \"man\", age: 52-year-old, develop: hair and how it is worn and styling and grooming, ideas: \"a cotton kebaya with sand and navy floral motifs and a patterned white batik skirt\"",
-     "\"Taiwanese\", gender: \"woman\", age: 20-year-old, develop: hair and how it is worn and jewelry, glasses and other things they wear",
+     "\"Vietnamese\", gender: \"man\", age: 52-year-old, develop: hair and how it is worn and styling and grooming, ideas: \"curly\"",
+     "\"Taiwanese\", gender: \"woman\", age: 20-year-old, develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"straight\"; \"a slate gray short-sleeved linen top and cream drawstring pants\"",
      "\"Vietnamese\", gender: \"woman\", age: 56-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Vietnamese\", gender: \"woman\", age: 24-year-old, develop: what they wear and face, ideas: \"narrow-hipped\"",
-     "\"Vietnamese\", gender: \"man\", age: 36-year-old, develop: styling and grooming and what they wear, ideas: \"cropped\"",
+     "\"Vietnamese\", gender: \"woman\", age: 24-year-old, develop: what they wear and face, ideas: \"short\"; \"athletic\"",
+     "\"Vietnamese\", gender: \"man\", age: 36-year-old, develop: styling and grooming and what they wear, ideas: \"straight\"",
      "\"Korean\", gender: \"woman\", age: 27-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Thai\", gender: \"man\", age: 27-year-old, develop: styling and grooming and how their age shows"
+     "\"Thai\", gender: \"man\", age: 27-year-old, develop: styling and grooming and how their age shows, ideas: \"willowy\"; \"floor-length\""
     ],
     "seeds": [
      {
@@ -2173,13 +2173,13 @@
       "age": "27-year-old"
      }
     ],
-    "user": "77f78696cb2a472e",
+    "user": "8890f8150ddcca1c",
     "unseeded": "6e70deff4673a79f"
    },
    {
-    "lines": "05df4d788d5828d8",
+    "lines": "72a5cbfcbf3d13a2",
     "seeds": "fb4a28bd9da417c0",
-    "user": "7fbcaf785e546cf7",
+    "user": "38fc6c6e51255045",
     "unseeded": "6e70deff4673a79f"
    }
   ]
@@ -2500,42 +2500,42 @@
      "\"White American\", who: \"a man and a woman\", age: 27-year-old, develop: face and how their age shows, ideas: \"a cotton djellaba with charcoal and white stripes over loose heather gray pants\"",
      "\"African American\", who: \"a man and a woman\", age: 52-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
      "\"White American\", who: \"a man and a woman\", age: 44-year-old, develop: expression and face, ideas: \"medium brown\"",
-     "\"Indonesian\", who: \"a man and a woman\", age: 38-year-old, develop: build and face, ideas: \"shoulder-length\"",
+     "\"Indonesian\", who: \"a man and a woman\", age: 38-year-old, develop: build and face, ideas: \"chin-length\"",
      "\"White American\", who: \"a man and a woman\", age: 21-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Taiwanese\", who: \"two women\", age: 48-year-old, develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"an embroidered jet black dashiki with charcoal stitching and slate gray pants\"; \"chin-length\"",
-     "\"White American\", who: \"a man and a woman\", age: 43-year-old, develop: jewelry, glasses and other things they wear and how their age shows, ideas: \"wiry\"; \"curly\"",
+     "\"Taiwanese\", who: \"two women\", age: 48-year-old, develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"an ecru boubou over matching cotton pants\"; \"chin-length\"",
+     "\"White American\", who: \"a man and a woman\", age: 43-year-old, develop: jewelry, glasses and other things they wear and how their age shows, ideas: \"curvy\"; \"wavy\"",
      "\"Ashkenazi Jewish\", who: \"a man and a woman\", age: 45-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Bengali\", who: \"a man and a woman\", age: 44-year-old, develop: styling and grooming and what they wear, ideas: \"plus-size\"; \"ear-length\"",
-     "\"Tanzanian\", who: \"a man and a woman\", age: 41-year-old, develop: expression and build, ideas: \"wavy\"",
+     "\"Bengali\", who: \"a man and a woman\", age: 44-year-old, develop: styling and grooming and what they wear, ideas: \"athletic\"; \"short\"",
+     "\"Tanzanian\", who: \"a man and a woman\", age: 41-year-old, develop: expression and build, ideas: \"coily\"",
      "\"White American\", who: \"a man and a woman\", age: 80-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"White American\" for one, \"Mexican\" for the other, who: \"a man and a woman\", age: 69-year-old, develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"blonde-highlighted brown\"",
-     "\"White American\", who: \"a man and a woman\", age: 44-year-old, develop: hair and how it is worn and expression, ideas: \"a taupe crochet camisole and off-white wide-leg linen pants\"; \"light brown\"",
+     "\"White American\" for one, \"Mexican\" for the other, who: \"a man and a woman\", age: 69-year-old, develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"average-built\"; \"gray\"",
+     "\"White American\", who: \"a man and a woman\", age: 44-year-old, develop: hair and how it is worn and expression, ideas: \"a scarlet cable-knit sweater and white corduroy pants\"; \"cropped\"",
      "\"Chilean\", who: \"a man and a woman\", age: 22-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Salvadoran\", who: \"a man and a woman\", age: 29-year-old, develop: what they wear and how their age shows, ideas: \"athletic\"",
-     "\"Pakistani\", who: \"a man and a woman\", age: 36-year-old, develop: hair and how it is worn and how their age shows, ideas: \"a charcoal knee-length jersey dress with short sleeves\"",
+     "\"Salvadoran\", who: \"a man and a woman\", age: 29-year-old, develop: what they wear and how their age shows, ideas: \"hip-length\"",
+     "\"Pakistani\", who: \"a man and a woman\", age: 36-year-old, develop: hair and how it is worn and how their age shows, ideas: \"curly\"",
      "\"Vietnamese\", who: \"a man and a woman\", age: 49-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"White American\", who: \"a man and a woman\", age: 20-year-old, develop: what they wear and jewelry, glasses and other things they wear, ideas: \"a cream short-sleeved blouse and a pale blue cotton pinafore dress\"; \"straight\"",
-     "\"Mexican\", who: \"a man and a woman\", age: 47-year-old, develop: styling and grooming and build, ideas: \"an ivory linen vest over a cream long-sleeved blouse and off-white palazzo pants\"",
+     "\"White American\", who: \"a man and a woman\", age: 20-year-old, develop: what they wear and jewelry, glasses and other things they wear, ideas: \"wavy\"; \"a slate gray short-sleeved linen top and cream drawstring pants\"",
+     "\"Mexican\", who: \"a man and a woman\", age: 47-year-old, develop: styling and grooming and build, ideas: \"ear-length\"; \"round-bellied\"",
      "\"Puerto Rican\", who: \"a man and a woman\", age: 58-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"German\", who: \"a man and a woman\", age: 61-year-old, develop: hair and how it is worn and build, ideas: \"floor-length\"; \"stocky\"",
-     "\"White American\", who: \"a man and a woman\", age: 20-year-old, develop: expression and what they wear, ideas: \"a plum sleeveless hooded jersey dress with a stepped hem over charcoal cycling shorts\"",
+     "\"German\", who: \"a man and a woman\", age: 61-year-old, develop: hair and how it is worn and build, ideas: \"ear-length\"; \"a slate gray cotton turtleneck and cream straight wool pants\"",
+     "\"White American\", who: \"a man and a woman\", age: 20-year-old, develop: expression and what they wear, ideas: \"willowy\"; \"floor-length\"",
      "\"White American\" for one, \"Mexican\" for the other, who: \"a man and a woman\", age: 24-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"White American\", who: \"a man and a woman\", age: 22-year-old, develop: build and how their age shows, ideas: \"a cotton kebaya with sand and navy floral motifs and a patterned white batik skirt\"",
-     "\"Mexican\", who: \"a man and a woman\", age: 27-year-old, develop: face and jewelry, glasses and other things they wear, ideas: \"coily\"",
+     "\"White American\", who: \"a man and a woman\", age: 22-year-old, develop: build and how their age shows, ideas: \"wavy\"; \"plus-size\"",
+     "\"Mexican\", who: \"a man and a woman\", age: 27-year-old, develop: face and jewelry, glasses and other things they wear, ideas: \"straight\"",
      "\"African American\", who: \"a man and a woman\", age: 41-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Saudi\", who: \"a man and a woman\", age: 20-year-old, develop: hair and how it is worn and face, ideas: \"white-streaked black\"",
-     "\"White American\", who: \"a man and a woman\", age: 28-year-old, develop: build and jewelry, glasses and other things they wear, ideas: \"lean\"",
+     "\"Saudi\", who: \"a man and a woman\", age: 20-year-old, develop: hair and how it is worn and face, ideas: \"broad-hipped\"",
+     "\"White American\", who: \"a man and a woman\", age: 28-year-old, develop: build and jewelry, glasses and other things they wear, ideas: \"short\"",
      "\"White American\" for one, \"Puerto Rican\" for the other, who: \"a man and a woman\", age: 29-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"White American\", who: \"a man and a woman\", age: 20-year-old, develop: expression and jewelry, glasses and other things they wear, ideas: \"a terracotta velour zip hoodie and matching flared track pants\"",
-     "\"White American\" for one, \"Thai\" for the other, who: \"a man and a woman\", age: 27-year-old, develop: expression and face, ideas: \"soft-bodied\"; \"a dusty rose short-sleeved cotton tunic and cream leggings\"",
+     "\"White American\", who: \"a man and a woman\", age: 20-year-old, develop: expression and jewelry, glasses and other things they wear, ideas: \"chin-length\"; \"pear-shaped\"",
+     "\"White American\" for one, \"Thai\" for the other, who: \"a man and a woman\", age: 27-year-old, develop: expression and face, ideas: \"narrow-hipped\"",
      "\"African American\", who: \"a man and a woman\", age: 46-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"White Canadian\", who: \"two women\", age: 58-year-old, develop: hair and how it is worn and styling and grooming, ideas: \"short\"",
-     "\"Chinese\", who: \"a man and a woman\", age: 51-year-old, develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"golden blonde\"",
+     "\"White Canadian\", who: \"two women\", age: 58-year-old, develop: hair and how it is worn and styling and grooming, ideas: \"a cotton kebaya with ivory and cream floral motifs and a patterned off-white batik skirt\"; \"wavy\"",
+     "\"Chinese\", who: \"a man and a woman\", age: 51-year-old, develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"shoulder-length\"",
      "\"White American\", who: \"a man and a woman\", age: 35-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"African American\", who: \"a man and a woman\", age: 33-year-old, develop: what they wear and face, ideas: \"an oversized navy cotton T-shirt and heather gray parachute pants\"; \"kinky-coily\"",
-     "\"White American\", who: \"a man and a woman\", age: 34-year-old, develop: styling and grooming and what they wear, ideas: \"slender\"",
+     "\"African American\", who: \"a man and a woman\", age: 33-year-old, develop: what they wear and face, ideas: \"slender\"",
+     "\"White American\", who: \"a man and a woman\", age: 34-year-old, develop: styling and grooming and what they wear, ideas: \"a navy abaya over a heather gray ankle-length dress\"; \"wavy\"",
      "\"Korean\", who: \"a man and a woman\", age: 77-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Mexican\", who: \"a man and a woman\", age: 31-year-old, develop: styling and grooming and how their age shows, ideas: \"a rust canvas coverall with rolled sleeves\"; \"thick\""
+     "\"Mexican\", who: \"a man and a woman\", age: 31-year-old, develop: styling and grooming and how their age shows, ideas: \"frizzy\""
     ],
     "seeds": [
      {
@@ -2739,13 +2739,13 @@
       "age": "31-year-old"
      }
     ],
-    "user": "ae78eb10533a953b",
+    "user": "af6977fa475dbf84",
     "unseeded": "b7caaa2983b3a1dd"
    },
    {
-    "lines": "13a1ba6f189d9325",
+    "lines": "15af427d7c859b1b",
     "seeds": "73016c9d406ca131",
-    "user": "ce71cd71b4b49cf5",
+    "user": "87493f22ace5feed",
     "unseeded": "b7caaa2983b3a1dd"
    }
   ]
@@ -2870,46 +2870,46 @@
   "draws": [
    {
     "lines": [
-     "\"White American\", develop: face and jewelry, glasses and other things they wear, ideas: \"a neon pink sleeveless hooded jersey dress with a stepped hem over charcoal cycling shorts\"",
+     "\"White American\", develop: face and jewelry, glasses and other things they wear, ideas: \"a neon pink quilted pinafore with a square bib over a neon yellow jersey turtleneck and charcoal tights\"",
      "\"African American\", develop: what they wear and jewelry, glasses and other things they wear, ideas: \"a black boubou over matching cotton pants\"",
      "\"White American\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
      "\"Cambodian\", develop: styling and grooming and what they wear, ideas: \"a slate blue jersey tank and blue-gray drawstring sweat shorts\"",
      "\"White American\", develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"a chocolate brown abaya over a cream ankle-length dress\"",
      "\"Sri Lankan\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
      "\"White American\", develop: hair and how it is worn and expression, ideas: \"a plum huipil and a charcoal skirt\"",
-     "\"Malay\", develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"a hot pink cropped jersey top and black low-rise cargo pants\"",
+     "\"Malay\", develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"an oversized hot pink cotton T-shirt and black parachute pants\"",
      "\"Tibetan\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
      "\"Mexican\", develop: what they wear and face, ideas: \"a camel zip-neck jersey pullover and off-white cropped sweatpants\"",
-     "\"Ashkenazi Jewish\", develop: expression and styling and grooming, ideas: \"a sage sweatshirt and off-white jersey leggings\"",
+     "\"Ashkenazi Jewish\", develop: expression and styling and grooming, ideas: \"a sage short-sleeved cotton tunic and off-white leggings\"",
      "\"Zimbabwean\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
      "\"White American\", develop: styling and grooming and face, ideas: \"a cotton kebaya with espresso and cocoa floral motifs and a patterned tan batik skirt\"",
-     "\"White American\", develop: expression and what they wear, ideas: \"a taupe thobe beneath a cropped dusty blue sleeveless brocade vest\"",
+     "\"White American\", develop: expression and what they wear, ideas: \"an embroidered sand dashiki with navy stitching and white pants\"",
      "\"White American\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Romanian\", develop: what they wear and build, ideas: \"an off-white cotton turtleneck and beige straight wool pants\"",
+     "\"Romanian\", develop: what they wear and build, ideas: \"a jet black long-sleeved jersey tunic and matching wide-leg pants\"",
      "\"White American\", develop: hair and how it is worn and build, ideas: \"a white linen vest over a scarlet long-sleeved blouse and charcoal palazzo pants\"",
      "\"White American\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
      "\"Mexican\", develop: hair and how it is worn and what they wear, ideas: \"a neon red cotton sari with an electric blue short-sleeved blouse\"",
-     "\"African American\", develop: build and face, ideas: \"an olive quilted pinafore with a square bib over a tan jersey turtleneck and cream tights\"",
+     "\"African American\", develop: build and face, ideas: \"a chocolate brown henley shirt and cream canvas pants\"",
      "\"White American\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"White American\", develop: face and jewelry, glasses and other things they wear, ideas: \"a violet cotton twill shop coat over a tangerine T-shirt and white straight jeans\"",
-     "\"White American\", develop: what they wear and jewelry, glasses and other things they wear, ideas: \"a cotton djellaba with burgundy and cream stripes over loose charcoal pants\"",
+     "\"White American\", develop: face and jewelry, glasses and other things they wear, ideas: \"a violet cotton chore jacket over a tangerine henley and white canvas pants\"",
+     "\"White American\", develop: what they wear and jewelry, glasses and other things they wear, ideas: \"a camel cotton turtleneck and off-white straight wool pants\"",
      "\"Native Hawaiian\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Ghanaian\", develop: styling and grooming and what they wear, ideas: \"a neon yellow cotton yukata with an electric purple obi\"",
-     "\"White American\", develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"a black jersey T-shirt and gray cargo pants\"",
+     "\"Ghanaian\", develop: styling and grooming and what they wear, ideas: \"a heather gray sleeveless hooded jersey dress with a stepped hem over charcoal cycling shorts\"",
+     "\"White American\", develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"a terracotta sweatshirt and off-white jersey leggings\"",
      "\"White American\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"White American\", develop: hair and how it is worn and expression, ideas: \"a dusty rose fine-knit crew-neck sweater and matching straight jersey pants\"",
-     "\"African American\", develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"a neon orange cardigan and a charcoal jersey maxi skirt\"",
+     "\"White American\", develop: hair and how it is worn and expression, ideas: \"a black sleeveless cable-knit vest over a neon green polo and gray Bermuda shorts\"",
+     "\"African American\", develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"a dusty rose fine-knit crew-neck sweater and matching straight jersey pants\"",
      "\"Puerto Rican\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"White American\", develop: what they wear and face, ideas: \"a golden yellow cotton jumpsuit with wide legs\"",
-     "\"White American\", develop: expression and styling and grooming, ideas: \"a camel short-sleeved linen top and off-white drawstring pants\"",
+     "\"White American\", develop: what they wear and face, ideas: \"a neon orange cotton midi shirt dress with a fabric belt\"",
+     "\"White American\", develop: expression and styling and grooming, ideas: \"an olive short-sleeved linen top and cream drawstring pants\"",
      "\"Korean\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"Mexican\", develop: styling and grooming and face, ideas: \"an embroidered neon orange dashiki with hot pink stitching and charcoal pants\"",
-     "\"Mexican\", develop: expression and what they wear, ideas: \"a cotton violet salwar kameez with straight sleeves and tangerine embroidery\"",
+     "\"Mexican\", develop: styling and grooming and face, ideas: \"an ivory cardigan and an off-white jersey maxi skirt\"",
+     "\"Mexican\", develop: expression and what they wear, ideas: \"a dark teal polo shirt and charcoal chinos\"",
      "\"Chinese\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"White American\", develop: what they wear and build, ideas: \"an off-white polo shirt and beige chinos\"",
-     "\"Afghan\", develop: hair and how it is worn and build, ideas: \"a brick red side-fastening seated-cut overshirt and cream elastic-waist canvas pants\"",
+     "\"White American\", develop: what they wear and build, ideas: \"a chocolate brown sleeveless linen shift dress with patch pockets\"",
+     "\"Afghan\", develop: hair and how it is worn and build, ideas: \"a brick red cotton twill shop coat over a tan T-shirt and cream straight jeans\"",
      "\"Haitian\", develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "\"African American\", develop: hair and how it is worn and what they wear, ideas: \"a patched dusty rose canvas coat and faded cream cargo pants\""
+     "\"African American\", develop: hair and how it is worn and what they wear, ideas: \"a cotton scarlet salwar kameez with straight sleeves and navy embroidery\""
     ],
     "seeds": [
      {
@@ -3033,13 +3033,13 @@
       "descent": "African American"
      }
     ],
-    "user": "3543d4e5fd6411ea",
+    "user": "0003aae0bd0de864",
     "unseeded": "b5333a93b92b764b"
    },
    {
-    "lines": "0db55e2164582c71",
+    "lines": "2496a02fbd6ac8e0",
     "seeds": "604c7b0f70673aae",
-    "user": "69c8618754a770d0",
+    "user": "471f7a88a8fb1299",
     "unseeded": "b5333a93b92b764b"
    }
   ]
@@ -3451,46 +3451,46 @@
   "draws": [
    {
     "lines": [
-     "gender: \"woman\", age: 51-year-old, develop: build and jewelry, glasses and other things they wear, ideas: \"gray-templed dark brown\"",
+     "gender: \"woman\", age: 51-year-old, develop: build and jewelry, glasses and other things they wear, ideas: \"sandy blonde\"",
      "gender: \"woman\", age: 68-year-old, develop: face and how their age shows, ideas: \"a cobalt blue cotton sari with a golden yellow short-sleeved blouse\"",
      "gender: \"man\", age: 82-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "gender: \"man\", age: 45-year-old, develop: expression and face, ideas: \"coily\"; \"burly\"",
-     "gender: \"man\", age: 77-year-old, develop: build and face, ideas: \"platinum blonde\"; \"small-framed\"",
+     "gender: \"man\", age: 45-year-old, develop: expression and face, ideas: \"coily\"; \"curvy\"",
+     "gender: \"man\", age: 77-year-old, develop: build and face, ideas: \"white\"; \"large-framed\"",
      "gender: \"man\", age: 36-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "gender: \"man\", age: 56-year-old, develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"soft-bodied\"",
+     "gender: \"man\", age: 56-year-old, develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"lean\"",
      "gender: \"man\", age: 75-year-old, develop: jewelry, glasses and other things they wear and how their age shows, ideas: \"stocky\"; \"a burgundy cotton T-shirt and straight blue jeans\"",
      "gender: \"woman\", age: 73-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "gender: \"man\", age: 24-year-old, develop: styling and grooming and what they wear, ideas: \"cropped\"; \"kinky-coily\"",
-     "gender: \"man\", age: 54-year-old, develop: expression and build, ideas: \"wavy\"; \"plus-size\"",
+     "gender: \"man\", age: 24-year-old, develop: styling and grooming and what they wear, ideas: \"short\"; \"coily\"",
+     "gender: \"man\", age: 54-year-old, develop: expression and build, ideas: \"straight\"; \"plus-size\"",
      "gender: \"woman\", age: 55-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "gender: \"man\", age: 83-year-old, develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"straight\"",
-     "gender: \"man\", age: 82-year-old, develop: hair and how it is worn and expression, ideas: \"golden blonde\"; \"thinning\"",
+     "gender: \"man\", age: 83-year-old, develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"coily\"",
+     "gender: \"man\", age: 82-year-old, develop: hair and how it is worn and expression, ideas: \"gray\"; \"straight\"",
      "gender: \"man\", age: 72-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "gender: \"woman\", age: 33-year-old, develop: what they wear and how their age shows, ideas: \"a brick red abaya over a cream ankle-length dress\"",
-     "gender: \"man\", age: 43-year-old, develop: hair and how it is worn and how their age shows, ideas: \"broad-hipped\"",
+     "gender: \"woman\", age: 33-year-old, develop: what they wear and how their age shows, ideas: \"light brown\"; \"wavy\"",
+     "gender: \"man\", age: 43-year-old, develop: hair and how it is worn and how their age shows, ideas: \"thinning\"",
      "gender: \"man\", age: 38-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "gender: \"man\", age: 42-year-old, develop: what they wear and jewelry, glasses and other things they wear, ideas: \"chin-length\"",
-     "gender: \"man\", age: 39-year-old, develop: styling and grooming and build, ideas: \"a patched oatmeal canvas coat and faded cream cargo pants\"; \"mid-back\"",
+     "gender: \"man\", age: 42-year-old, develop: what they wear and jewelry, glasses and other things they wear, ideas: \"a patched sage canvas coat and faded off-white cargo pants\"",
+     "gender: \"man\", age: 39-year-old, develop: styling and grooming and build, ideas: \"dark brown\"",
      "gender: \"man\", age: 37-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "gender: \"man\", age: 57-year-old, develop: hair and how it is worn and build, ideas: \"shoulder-length\"; \"muscular\"",
-     "gender: \"man\", age: 23-year-old, develop: expression and what they wear, ideas: \"slender\"; \"sparse\"",
+     "gender: \"man\", age: 57-year-old, develop: hair and how it is worn and build, ideas: \"salt-and-pepper\"",
+     "gender: \"man\", age: 23-year-old, develop: expression and what they wear, ideas: \"a white cotton turtleneck and gray straight wool pants\"; \"chin-length\"",
      "gender: \"man\", age: 24-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "gender: \"woman\", age: 61-year-old, develop: build and how their age shows, ideas: \"short\"; \"gray\"",
-     "gender: \"woman\", age: 55-year-old, develop: face and jewelry, glasses and other things they wear, ideas: \"a sand side-fastening seated-cut overshirt and white elastic-waist canvas pants\"",
+     "gender: \"woman\", age: 61-year-old, develop: build and how their age shows, ideas: \"a lavender boat-neck jersey top and off-white cropped cotton pants\"",
+     "gender: \"woman\", age: 55-year-old, develop: face and jewelry, glasses and other things they wear, ideas: \"salt-and-pepper\"; \"athletic\"",
      "gender: \"woman\", age: 34-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "gender: \"man\", age: 49-year-old, develop: hair and how it is worn and face, ideas: \"ear-length\"; \"curvy\"",
-     "gender: \"man\", age: 51-year-old, develop: build and jewelry, glasses and other things they wear, ideas: \"an embroidered jet black dashiki with charcoal stitching and slate gray pants\"; \"buzzed\"",
+     "gender: \"man\", age: 49-year-old, develop: hair and how it is worn and face, ideas: \"straight\"",
+     "gender: \"man\", age: 51-year-old, develop: build and jewelry, glasses and other things they wear, ideas: \"thinning\"",
      "gender: \"woman\", age: 30-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "gender: \"woman\", age: 29-year-old, develop: expression and jewelry, glasses and other things they wear, ideas: \"fine\"; \"lean\"",
-     "gender: \"man\", age: 46-year-old, develop: expression and face, ideas: \"curly\"",
+     "gender: \"woman\", age: 29-year-old, develop: expression and jewelry, glasses and other things they wear, ideas: \"chin-length\"; \"dark brown\"",
+     "gender: \"man\", age: 46-year-old, develop: expression and face, ideas: \"a sand side-fastening seated-cut overshirt and white elastic-waist canvas pants\"",
      "gender: \"woman\", age: 36-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "gender: \"man\", age: 36-year-old, develop: hair and how it is worn and styling and grooming, ideas: \"heavyset\"; \"dark blonde\"",
-     "gender: \"man\", age: 51-year-old, develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"a scarlet cable-knit sweater and white corduroy pants\"; \"hip-length\"",
+     "gender: \"man\", age: 36-year-old, develop: hair and how it is worn and styling and grooming, ideas: \"chin-length\"; \"muscular\"",
+     "gender: \"man\", age: 51-year-old, develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"an eggplant velour zip hoodie and matching flared track pants\"",
      "gender: \"man\", age: 55-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "gender: \"woman\", age: 64-year-old, develop: what they wear and face",
-     "gender: \"man\", age: 77-year-old, develop: styling and grooming and what they wear, ideas: \"floor-length\"; \"athletic\"",
+     "gender: \"woman\", age: 64-year-old, develop: what they wear and face, ideas: \"golden blonde\"",
+     "gender: \"man\", age: 77-year-old, develop: styling and grooming and what they wear, ideas: \"straight\"; \"white\"",
      "gender: \"man\", age: 25-year-old, develop: how someone like them is typically dressed here, from any headwear they typically wear down to their feet",
-     "gender: \"man\", age: 29-year-old, develop: styling and grooming and how their age shows"
+     "gender: \"man\", age: 29-year-old, develop: styling and grooming and how their age shows, ideas: \"wavy\"; \"heavyset\""
     ],
     "seeds": [
      {
@@ -3654,13 +3654,13 @@
       "age": "29-year-old"
      }
     ],
-    "user": "4f3ecfc175a8983f",
+    "user": "0e29594d1e36e6c3",
     "unseeded": "6980ca490e63328b"
    },
    {
-    "lines": "08282811ffbe095b",
+    "lines": "b704d6ed1ddce4f0",
     "seeds": "83af993c85dc4279",
-    "user": "e8a3cb604695bb77",
+    "user": "9cb2e4386d1837ca",
     "unseeded": "6980ca490e63328b"
    }
   ]
@@ -3903,45 +3903,45 @@
    {
     "lines": [
      "\"Ethiopian Jewish\", gender: \"woman\", age: 48-year-old, develop: jewelry, glasses and other things they wear and how their age shows, ideas: \"wavy\"; \"plus-size\"",
-     "\"Pakistani\", gender: \"man\", age: 62-year-old, develop: build and how their age shows, ideas: \"kinky-coily\"",
-     "\"Spanish\", gender: \"man\", age: 48-year-old, develop: face and how their age shows, ideas: \"dark blonde\"; \"coily\"",
-     "\"Chinese\", gender: \"woman\", age: 31-year-old, develop: styling and grooming and build, ideas: \"curly\"",
-     "\"Iraqi\", gender: \"man\", age: 39-year-old, develop: hair and how it is worn and how their age shows, ideas: \"cropped\"; \"white-streaked black\"",
-     "\"Mongolian\", gender: \"woman\", age: 46-year-old, develop: expression and jewelry, glasses and other things they wear, ideas: \"platinum blonde\"",
+     "\"Pakistani\", gender: \"man\", age: 62-year-old, develop: build and how their age shows, ideas: \"curly\"",
+     "\"Spanish\", gender: \"man\", age: 48-year-old, develop: face and how their age shows, ideas: \"dark brown\"; \"wavy\"",
+     "\"Chinese\", gender: \"woman\", age: 31-year-old, develop: styling and grooming and build, ideas: \"straight\"",
+     "\"Iraqi\", gender: \"man\", age: 39-year-old, develop: hair and how it is worn and how their age shows, ideas: \"short\"; \"white-streaked black\"",
+     "\"Mongolian\", gender: \"woman\", age: 46-year-old, develop: expression and jewelry, glasses and other things they wear, ideas: \"gray-templed dark brown\"",
      "\"Dutch\", gender: \"man\", age: 52-year-old, develop: hair and how it is worn and expression, ideas: \"buzzed\"",
-     "\"Taiwanese\", gender: \"woman\", age: 40-year-old, develop: styling and grooming and how their age shows, ideas: \"pear-shaped\"",
-     "\"Japanese\", gender: \"man\", age: 57-year-old, develop: hair and how it is worn and styling and grooming, ideas: \"salt-and-pepper\"",
-     "\"White Canadian\", gender: \"man\", age: 38-year-old, develop: build and jewelry, glasses and other things they wear, ideas: \"mid-back\"; \"straight\"",
-     "\"Filipino\", gender: \"woman\", age: 20-year-old, develop: expression and styling and grooming, ideas: \"waist-length\"; \"muscular\"",
-     "\"Thai\", gender: \"woman\", age: 53-year-old, develop: expression and how their age shows, ideas: \"sparse\"",
-     "\"Ukrainian\", gender: \"man\", age: 48-year-old, develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"chin-length\"; \"dark brown\"",
-     "\"Algerian\", gender: \"woman\", age: 27-year-old, develop: expression and build, ideas: \"floor-length\"",
-     "\"Zimbabwean\", gender: \"man\", age: 84-year-old, develop: styling and grooming and face, ideas: \"shoulder-length\"; \"thinning\"",
-     "\"Lao\", gender: \"man\", age: 45-year-old, develop: build and face, ideas: \"auburn\"",
-     "\"English\", gender: \"man\", age: 30-year-old, develop: hair and how it is worn and face, ideas: \"black\"; \"short\"",
-     "\"Iranian\", gender: \"man\", age: 79-year-old, develop: expression and face, ideas: \"hip-length\"; \"sandy blonde\"",
-     "\"Ecuadorian\", gender: \"man\", age: 41-year-old, develop: hair and how it is worn and build, ideas: \"round-bellied\"",
-     "\"Malay\", gender: \"woman\", age: 46-year-old, develop: face and jewelry, glasses and other things they wear, ideas: \"average-built\"; \"ear-length\"",
-     "\"African American\", gender: \"man\", age: 18-year-old, develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"lean\"",
-     "\"Pashtun\", gender: \"man\", age: 59-year-old, develop: jewelry, glasses and other things they wear and how their age shows",
-     "\"Punjabi\", gender: \"man\", age: 55-year-old, develop: build and how their age shows, ideas: \"narrow-hipped\"",
-     "\"Navajo\", gender: \"man\", age: 44-year-old, develop: face and how their age shows",
-     "\"Tajik\", gender: \"man\", age: 40-year-old, develop: styling and grooming and build, ideas: \"frizzy\"; \"white\"",
-     "\"Bengali\", gender: \"woman\", age: 66-year-old, develop: hair and how it is worn and how their age shows, ideas: \"golden blonde\"",
-     "\"White American\", gender: \"man\", age: 29-year-old, develop: expression and jewelry, glasses and other things they wear, ideas: \"fine\"",
-     "\"Kenyan\", gender: \"man\", age: 43-year-old, develop: hair and how it is worn and expression, ideas: \"thick\"",
-     "\"Bangladeshi\", gender: \"woman\", age: 36-year-old, develop: styling and grooming and how their age shows, ideas: \"dark red\"",
-     "\"Fijian\", gender: \"man\", age: 49-year-old, develop: hair and how it is worn and styling and grooming, ideas: \"burly\"",
-     "\"Ghanaian\", gender: \"man\", age: 41-year-old, develop: build and jewelry, glasses and other things they wear",
-     "\"Congolese\", gender: \"woman\", age: 30-year-old, develop: expression and styling and grooming",
-     "\"Korean\", gender: \"woman\", age: 47-year-old, develop: expression and how their age shows",
-     "\"Guatemalan\", gender: \"man\", age: 58-year-old, develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"dark-rooted blonde\"",
-     "\"Brazilian\", gender: \"man\", age: 59-year-old, develop: expression and build, ideas: \"curvy\"",
-     "\"Korean\", gender: \"woman\", age: 61-year-old, develop: styling and grooming and face",
-     "\"Yemeni\", gender: \"man\", age: 23-year-old, develop: build and face, ideas: \"light brown\"",
-     "\"Kazakh\", gender: \"woman\", age: 20-year-old, develop: hair and how it is worn and face, ideas: \"heavyset\"",
-     "\"Argentinian\", gender: \"man\", age: 31-year-old, develop: expression and face",
-     "\"Nepali\", gender: \"woman\", age: 49-year-old, develop: hair and how it is worn and build, ideas: \"gray\""
+     "\"Taiwanese\", gender: \"woman\", age: 40-year-old, develop: styling and grooming and how their age shows, ideas: \"soft-bodied\"",
+     "\"Japanese\", gender: \"man\", age: 57-year-old, develop: hair and how it is worn and styling and grooming, ideas: \"white\"",
+     "\"White Canadian\", gender: \"man\", age: 38-year-old, develop: build and jewelry, glasses and other things they wear, ideas: \"shoulder-length\"; \"wavy\"",
+     "\"Filipino\", gender: \"woman\", age: 20-year-old, develop: expression and styling and grooming, ideas: \"muscular\"",
+     "\"Thai\", gender: \"woman\", age: 53-year-old, develop: expression and how their age shows, ideas: \"salt-and-pepper\"; \"stocky\"",
+     "\"Ukrainian\", gender: \"man\", age: 48-year-old, develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"broad-shouldered\"",
+     "\"Algerian\", gender: \"woman\", age: 27-year-old, develop: expression and build, ideas: \"thick\"",
+     "\"Zimbabwean\", gender: \"man\", age: 84-year-old, develop: styling and grooming and face, ideas: \"chin-length\"; \"dark brown\"",
+     "\"Lao\", gender: \"man\", age: 45-year-old, develop: build and face, ideas: \"floor-length\"",
+     "\"English\", gender: \"man\", age: 30-year-old, develop: hair and how it is worn and face, ideas: \"shoulder-length\"; \"straight\"",
+     "\"Iranian\", gender: \"man\", age: 79-year-old, develop: expression and face, ideas: \"straight\"",
+     "\"Ecuadorian\", gender: \"man\", age: 41-year-old, develop: hair and how it is worn and build, ideas: \"short\"; \"auburn\"",
+     "\"Malay\", gender: \"woman\", age: 46-year-old, develop: face and jewelry, glasses and other things they wear, ideas: \"dark brown\"; \"heavyset\"",
+     "\"African American\", gender: \"man\", age: 18-year-old, develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"athletic\"; \"black\"",
+     "\"Pashtun\", gender: \"man\", age: 59-year-old, develop: jewelry, glasses and other things they wear and how their age shows, ideas: \"wavy\"",
+     "\"Punjabi\", gender: \"man\", age: 55-year-old, develop: build and how their age shows, ideas: \"average-built\"; \"ear-length\"",
+     "\"Navajo\", gender: \"man\", age: 44-year-old, develop: face and how their age shows, ideas: \"shoulder-length\"; \"burly\"",
+     "\"Tajik\", gender: \"man\", age: 40-year-old, develop: styling and grooming and build, ideas: \"wavy\"; \"short\"",
+     "\"Bengali\", gender: \"woman\", age: 66-year-old, develop: hair and how it is worn and how their age shows, ideas: \"chin-length\"; \"straight\"",
+     "\"White American\", gender: \"man\", age: 29-year-old, develop: expression and jewelry, glasses and other things they wear, ideas: \"dark brown\"",
+     "\"Kenyan\", gender: \"man\", age: 43-year-old, develop: hair and how it is worn and expression, ideas: \"ear-length\"",
+     "\"Bangladeshi\", gender: \"woman\", age: 36-year-old, develop: styling and grooming and how their age shows, ideas: \"large-framed\"; \"curly\"",
+     "\"Fijian\", gender: \"man\", age: 49-year-old, develop: hair and how it is worn and styling and grooming, ideas: \"kinky-coily\"; \"hip-length\"",
+     "\"Ghanaian\", gender: \"man\", age: 41-year-old, develop: build and jewelry, glasses and other things they wear, ideas: \"kinky-coily\"; \"lean\"",
+     "\"Congolese\", gender: \"woman\", age: 30-year-old, develop: expression and styling and grooming, ideas: \"slender\"",
+     "\"Korean\", gender: \"woman\", age: 47-year-old, develop: expression and how their age shows, ideas: \"black\"",
+     "\"Guatemalan\", gender: \"man\", age: 58-year-old, develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"short\"; \"curly\"",
+     "\"Brazilian\", gender: \"man\", age: 59-year-old, develop: expression and build, ideas: \"gray-templed dark brown\"",
+     "\"Korean\", gender: \"woman\", age: 61-year-old, develop: styling and grooming and face, ideas: \"straight\"; \"white\"",
+     "\"Yemeni\", gender: \"man\", age: 23-year-old, develop: build and face, ideas: \"shoulder-length\"",
+     "\"Kazakh\", gender: \"woman\", age: 20-year-old, develop: hair and how it is worn and face, ideas: \"long-limbed\"",
+     "\"Argentinian\", gender: \"man\", age: 31-year-old, develop: expression and face, ideas: \"black\"; \"narrow-shouldered\"",
+     "\"Nepali\", gender: \"woman\", age: 49-year-old, develop: hair and how it is worn and build, ideas: \"curvy\"; \"floor-length\""
     ],
     "seeds": [
      {
@@ -4145,13 +4145,13 @@
       "age": "49-year-old"
      }
     ],
-    "user": "8dc77f1b5a1de32e",
+    "user": "b01cfee6bbfc190f",
     "unseeded": "5156cb5af2a0206a"
    },
    {
-    "lines": "beb439bc5de407fc",
+    "lines": "061180d833cd7371",
     "seeds": "828fdd95a4d93ea9",
-    "user": "845b2302c1a1e262",
+    "user": "2c855a09985e214f",
     "unseeded": "5156cb5af2a0206a"
    }
   ]
@@ -4493,46 +4493,46 @@
   "draws": [
    {
     "lines": [
-     "\"Ethiopian Jewish\", gender: \"woman\", age: 48-year-old, develop: jewelry, glasses and other things they wear and how their age shows, ideas: \"a side shave\"; \"short\"",
+     "\"Ethiopian Jewish\", gender: \"woman\", age: 48-year-old, develop: jewelry, glasses and other things they wear and how their age shows, ideas: \"a butch cut\"; \"short\"",
      "\"Pakistani\", gender: \"man\", age: 62-year-old, develop: build and how their age shows, ideas: \"a high ponytail\"",
-     "\"Spanish\", gender: \"man\", age: 48-year-old, develop: face and how their age shows, ideas: \"a loc ponytail\"; \"cropped\"",
-     "\"Chinese\", gender: \"woman\", age: 31-year-old, develop: styling and grooming and build, ideas: \"two-strand twists\"; \"hip-length\"",
-     "\"Iraqi\", gender: \"man\", age: 39-year-old, develop: hair and how it is worn and how their age shows, ideas: \"side-swept bangs\"",
-     "\"Mongolian\", gender: \"woman\", age: 46-year-old, develop: expression and jewelry, glasses and other things they wear, ideas: \"buzzed\"",
-     "\"Dutch\", gender: \"man\", age: 52-year-old, develop: hair and how it is worn and expression, ideas: \"shoulder-length\"",
-     "\"Taiwanese\", gender: \"woman\", age: 40-year-old, develop: styling and grooming and how their age shows, ideas: \"beach waves\"",
-     "\"Japanese\", gender: \"man\", age: 57-year-old, develop: hair and how it is worn and styling and grooming, ideas: \"chin-length\"; \"a claw-clip updo\"",
-     "\"White Canadian\", gender: \"man\", age: 38-year-old, develop: build and jewelry, glasses and other things they wear, ideas: \"curled-under ends\"",
-     "\"Filipino\", gender: \"woman\", age: 20-year-old, develop: expression and styling and grooming, ideas: \"waist-length\"; \"a rolled updo\"",
-     "\"Thai\", gender: \"woman\", age: 53-year-old, develop: expression and how their age shows, ideas: \"a mullet\"",
-     "\"Ukrainian\", gender: \"man\", age: 48-year-old, develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"a pompadour\"",
-     "\"Algerian\", gender: \"woman\", age: 27-year-old, develop: expression and build",
-     "\"Zimbabwean\", gender: \"man\", age: 84-year-old, develop: styling and grooming and face, ideas: \"a butch cut\"; \"mid-back\"",
-     "\"Lao\", gender: \"man\", age: 45-year-old, develop: build and face, ideas: \"a loose side braid\"",
-     "\"English\", gender: \"man\", age: 30-year-old, develop: hair and how it is worn and face, ideas: \"a twist-out\"",
-     "\"Iranian\", gender: \"man\", age: 79-year-old, develop: expression and face, ideas: \"an undercut\"; \"ear-length\"",
-     "\"Ecuadorian\", gender: \"man\", age: 41-year-old, develop: hair and how it is worn and build, ideas: \"box braids\"; \"floor-length\"",
-     "\"Malay\", gender: \"woman\", age: 46-year-old, develop: face and jewelry, glasses and other things they wear, ideas: \"a chignon\"",
-     "\"African American\", gender: \"man\", age: 18-year-old, develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"two French braids\"",
-     "\"Pashtun\", gender: \"man\", age: 59-year-old, develop: jewelry, glasses and other things they wear and how their age shows, ideas: \"curtain bangs\"",
-     "\"Punjabi\", gender: \"man\", age: 55-year-old, develop: build and how their age shows",
-     "\"Navajo\", gender: \"man\", age: 44-year-old, develop: face and how their age shows, ideas: \"a Dutch braid\"",
-     "\"Tajik\", gender: \"man\", age: 40-year-old, develop: styling and grooming and build, ideas: \"a fountain ponytail\"",
-     "\"Bengali\", gender: \"woman\", age: 66-year-old, develop: hair and how it is worn and how their age shows, ideas: \"a half-up top knot\"",
-     "\"White American\", gender: \"man\", age: 29-year-old, develop: expression and jewelry, glasses and other things they wear, ideas: \"a side part\"",
-     "\"Kenyan\", gender: \"man\", age: 43-year-old, develop: hair and how it is worn and expression, ideas: \"a feathered cut\"",
-     "\"Bangladeshi\", gender: \"woman\", age: 36-year-old, develop: styling and grooming and how their age shows, ideas: \"a bouffant\"",
-     "\"Fijian\", gender: \"man\", age: 49-year-old, develop: hair and how it is worn and styling and grooming",
-     "\"Ghanaian\", gender: \"man\", age: 41-year-old, develop: build and jewelry, glasses and other things they wear",
-     "\"Congolese\", gender: \"woman\", age: 30-year-old, develop: expression and styling and grooming",
-     "\"Korean\", gender: \"woman\", age: 47-year-old, develop: expression and how their age shows",
-     "\"Guatemalan\", gender: \"man\", age: 58-year-old, develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"bottleneck bangs\"",
-     "\"Brazilian\", gender: \"man\", age: 59-year-old, develop: expression and build, ideas: \"a French twist\"",
-     "\"Korean\", gender: \"woman\", age: 61-year-old, develop: styling and grooming and face",
-     "\"Yemeni\", gender: \"man\", age: 23-year-old, develop: build and face, ideas: \"a slicked-back style\"",
-     "\"Kazakh\", gender: \"woman\", age: 20-year-old, develop: hair and how it is worn and face",
-     "\"Argentinian\", gender: \"man\", age: 31-year-old, develop: expression and face, ideas: \"a wrapped ponytail\"",
-     "\"Nepali\", gender: \"woman\", age: 49-year-old, develop: hair and how it is worn and build"
+     "\"Spanish\", gender: \"man\", age: 48-year-old, develop: face and how their age shows, ideas: \"a messy bun\"; \"short\"",
+     "\"Chinese\", gender: \"woman\", age: 31-year-old, develop: styling and grooming and build, ideas: \"two-strand twists\"; \"short\"",
+     "\"Iraqi\", gender: \"man\", age: 39-year-old, develop: hair and how it is worn and how their age shows, ideas: \"a low puff\"",
+     "\"Mongolian\", gender: \"woman\", age: 46-year-old, develop: expression and jewelry, glasses and other things they wear, ideas: \"side-swept bangs\"",
+     "\"Dutch\", gender: \"man\", age: 52-year-old, develop: hair and how it is worn and expression, ideas: \"buzzed\"",
+     "\"Taiwanese\", gender: \"woman\", age: 40-year-old, develop: styling and grooming and how their age shows, ideas: \"shoulder-length\"",
+     "\"Japanese\", gender: \"man\", age: 57-year-old, develop: hair and how it is worn and styling and grooming, ideas: \"beach waves\"",
+     "\"White Canadian\", gender: \"man\", age: 38-year-old, develop: build and jewelry, glasses and other things they wear, ideas: \"short\"; \"a mermaid braid\"",
+     "\"Filipino\", gender: \"woman\", age: 20-year-old, develop: expression and styling and grooming, ideas: \"curled-under ends\"; \"short\"",
+     "\"Thai\", gender: \"woman\", age: 53-year-old, develop: expression and how their age shows, ideas: \"ear-length\"",
+     "\"Ukrainian\", gender: \"man\", age: 48-year-old, develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"two Afro puffs\"",
+     "\"Algerian\", gender: \"woman\", age: 27-year-old, develop: expression and build, ideas: \"chin-length\"; \"a blunt cut\"",
+     "\"Zimbabwean\", gender: \"man\", age: 84-year-old, develop: styling and grooming and face, ideas: \"floor-length\"",
+     "\"Lao\", gender: \"man\", age: 45-year-old, develop: build and face, ideas: \"chin-length\"; \"box braids\"",
+     "\"English\", gender: \"man\", age: 30-year-old, develop: hair and how it is worn and face, ideas: \"a rolled updo\"",
+     "\"Iranian\", gender: \"man\", age: 79-year-old, develop: expression and face, ideas: \"ear-length\"; \"a Dutch braid\"",
+     "\"Ecuadorian\", gender: \"man\", age: 41-year-old, develop: hair and how it is worn and build, ideas: \"a long pixie cut\"; \"waist-length\"",
+     "\"Malay\", gender: \"woman\", age: 46-year-old, develop: face and jewelry, glasses and other things they wear, ideas: \"a loose side braid\"",
+     "\"African American\", gender: \"man\", age: 18-year-old, develop: hair and how it is worn and jewelry, glasses and other things they wear, ideas: \"a twist-out\"",
+     "\"Pashtun\", gender: \"man\", age: 59-year-old, develop: jewelry, glasses and other things they wear and how their age shows, ideas: \"a buzz cut\"; \"buzzed\"",
+     "\"Punjabi\", gender: \"man\", age: 55-year-old, develop: build and how their age shows, ideas: \"short\"",
+     "\"Navajo\", gender: \"man\", age: 44-year-old, develop: face and how their age shows, ideas: \"crimped waves\"",
+     "\"Tajik\", gender: \"man\", age: 40-year-old, develop: styling and grooming and build, ideas: \"a fishtail braid\"; \"ear-length\"",
+     "\"Bengali\", gender: \"woman\", age: 66-year-old, develop: hair and how it is worn and how their age shows, ideas: \"ear-length\"; \"Ghana braids\"",
+     "\"White American\", gender: \"man\", age: 29-year-old, develop: expression and jewelry, glasses and other things they wear, ideas: \"chin-length\"; \"a knot bun\"",
+     "\"Kenyan\", gender: \"man\", age: 43-year-old, develop: hair and how it is worn and expression, ideas: \"shoulder-length\"; \"a Bantu knot-out\"",
+     "\"Bangladeshi\", gender: \"woman\", age: 36-year-old, develop: styling and grooming and how their age shows, ideas: \"mini twists\"; \"short\"",
+     "\"Fijian\", gender: \"man\", age: 49-year-old, develop: hair and how it is worn and styling and grooming, ideas: \"a blunt bob\"",
+     "\"Ghanaian\", gender: \"man\", age: 41-year-old, develop: build and jewelry, glasses and other things they wear, ideas: \"chin-length\"",
+     "\"Congolese\", gender: \"woman\", age: 30-year-old, develop: expression and styling and grooming, ideas: \"short\"",
+     "\"Korean\", gender: \"woman\", age: 47-year-old, develop: expression and how their age shows, ideas: \"chin-length\"; \"a bubble ponytail\"",
+     "\"Guatemalan\", gender: \"man\", age: 58-year-old, develop: styling and grooming and jewelry, glasses and other things they wear, ideas: \"chin-length\"",
+     "\"Brazilian\", gender: \"man\", age: 59-year-old, develop: expression and build, ideas: \"a low fade\"; \"ear-length\"",
+     "\"Korean\", gender: \"woman\", age: 61-year-old, develop: styling and grooming and face, ideas: \"mid-back\"",
+     "\"Yemeni\", gender: \"man\", age: 23-year-old, develop: build and face, ideas: \"a pull-through braid\"; \"chin-length\"",
+     "\"Kazakh\", gender: \"woman\", age: 20-year-old, develop: hair and how it is worn and face, ideas: \"a side part\"",
+     "\"Argentinian\", gender: \"man\", age: 31-year-old, develop: expression and face, ideas: \"short\"; \"Bantu knots\"",
+     "\"Nepali\", gender: \"woman\", age: 49-year-old, develop: hair and how it is worn and build, ideas: \"a hime cut\"; \"short\""
     ],
     "seeds": [
      {
@@ -4736,13 +4736,13 @@
       "age": "49-year-old"
      }
     ],
-    "user": "02546b7f25192392",
+    "user": "64eee32af7fef8fd",
     "unseeded": "a25f2f1e1e6de03c"
    },
    {
-    "lines": "d230de1d89614867",
+    "lines": "c7c0588238d48080",
     "seeds": "828fdd95a4d93ea9",
-    "user": "b32417bf373d7156",
+    "user": "d65f4b7ce6d2c2ac",
     "unseeded": "a25f2f1e1e6de03c"
    }
   ]
@@ -4969,45 +4969,45 @@
    {
     "lines": [
      "\"Taiwanese\", age: 98-year-old, develop: expression and how their age shows, ideas: \"cropped\"; \"black\"",
-     "\"Burmese\", age: 25-year-old, develop: styling and grooming and how their age shows, ideas: \"wavy\"",
-     "\"Māori\", age: 54-year-old, develop: face and how their age shows, ideas: \"medium brown\"",
+     "\"Burmese\", age: 25-year-old, develop: styling and grooming and how their age shows, ideas: \"straight\"",
+     "\"Māori\", age: 54-year-old, develop: face and how their age shows, ideas: \"black\"",
      "\"Sudanese\", age: 77-year-old, develop: styling and grooming and face, ideas: \"short\"; \"gray\"",
-     "\"Chinese\", age: 59-year-old, develop: expression and face, ideas: \"light brown\"",
-     "\"White Australian\", age: 34-year-old, develop: hair and how it is worn and how their age shows, ideas: \"coily\"; \"dark brown\"",
-     "\"Palestinian\", age: 68-year-old, develop: hair and how it is worn and expression, ideas: \"curly\"; \"white-streaked black\"",
-     "\"Indian\", age: 44-year-old, develop: expression and styling and grooming, ideas: \"auburn\"",
-     "\"Venezuelan\", age: 21-year-old, develop: hair and how it is worn and styling and grooming, ideas: \"buzzed\"",
-     "\"Tibetan\", age: 58-year-old, develop: hair and how it is worn and face, ideas: \"shoulder-length\"",
-     "\"Russian\", age: 27-year-old, develop: expression and how their age shows, ideas: \"kinky-coily\"",
-     "\"Cambodian\", age: 53-year-old, develop: styling and grooming and how their age shows, ideas: \"dark-rooted blonde\"; \"chin-length\"",
-     "\"Swedish\", age: 37-year-old, develop: face and how their age shows, ideas: \"thick\"",
-     "\"Tamil\", age: 44-year-old, develop: styling and grooming and face, ideas: \"hip-length\"; \"straight\"",
-     "\"Ugandan\", age: 44-year-old, develop: expression and face, ideas: \"platinum blonde\"",
-     "\"Vietnamese\", age: 43-year-old, develop: hair and how it is worn and how their age shows, ideas: \"ear-length\"; \"salt-and-pepper\"",
-     "\"Pashtun\", age: 21-year-old, develop: hair and how it is worn and expression, ideas: \"burgundy\"; \"waist-length\"",
-     "\"Ethiopian\", age: 84-year-old, develop: expression and styling and grooming, ideas: \"sparse\"",
-     "\"Sri Lankan\", age: 38-year-old, develop: hair and how it is worn and styling and grooming, ideas: \"dark blonde\"; \"floor-length\"",
-     "\"Inuit\", age: 43-year-old, develop: hair and how it is worn and face, ideas: \"blonde-highlighted brown\"",
-     "\"Pakistani\", age: 57-year-old, develop: expression and how their age shows, ideas: \"golden blonde\"",
-     "\"Bolivian\", age: 64-year-old, develop: styling and grooming and how their age shows, ideas: \"ash blonde\"",
-     "\"White American\", age: 44-year-old, develop: face and how their age shows, ideas: \"mid-back\"",
-     "\"Nigerian\", age: 47-year-old, develop: styling and grooming and face, ideas: \"pink-tipped black\"; \"frizzy\"",
-     "\"Moroccan\", age: 32-year-old, develop: expression and face",
-     "\"Egyptian\", age: 80-year-old, develop: hair and how it is worn and how their age shows, ideas: \"cherry red\"",
-     "\"Dominican\", age: 57-year-old, develop: hair and how it is worn and expression",
-     "\"Indonesian\", age: 69-year-old, develop: expression and styling and grooming",
-     "\"Mexican\", age: 58-year-old, develop: hair and how it is worn and styling and grooming, ideas: \"thinning\"; \"strawberry blonde\"",
-     "\"Chinese\", age: 46-year-old, develop: hair and how it is worn and face, ideas: \"fine\"",
-     "\"Turkish\", age: 22-year-old, develop: expression and how their age shows, ideas: \"warm copper\"",
-     "\"Nepali\", age: 47-year-old, develop: styling and grooming and how their age shows",
-     "\"Afghan\", age: 44-year-old, develop: face and how their age shows, ideas: \"dark red\"",
-     "\"Polish\", age: 36-year-old, develop: styling and grooming and face, ideas: \"sandy blonde\"",
-     "\"Korean\", age: 45-year-old, develop: expression and face",
-     "\"German\", age: 49-year-old, develop: hair and how it is worn and how their age shows, ideas: \"gray-templed dark brown\"",
-     "\"Angolan\", age: 20-year-old, develop: hair and how it is worn and expression, ideas: \"cobalt blue\"",
-     "\"Japanese\", age: 28-year-old, develop: expression and styling and grooming",
-     "\"African American\", age: 64-year-old, develop: hair and how it is worn and styling and grooming",
-     "\"Uzbek\", age: 58-year-old, develop: hair and how it is worn and face"
+     "\"Chinese\", age: 59-year-old, develop: expression and face, ideas: \"dark brown\"",
+     "\"White Australian\", age: 34-year-old, develop: hair and how it is worn and how their age shows, ideas: \"wavy\"; \"dark brown\"",
+     "\"Palestinian\", age: 68-year-old, develop: hair and how it is worn and expression, ideas: \"wavy\"; \"gray\"",
+     "\"Indian\", age: 44-year-old, develop: expression and styling and grooming, ideas: \"thinning\"",
+     "\"Venezuelan\", age: 21-year-old, develop: hair and how it is worn and styling and grooming, ideas: \"medium brown\"",
+     "\"Tibetan\", age: 58-year-old, develop: hair and how it is worn and face, ideas: \"buzzed\"",
+     "\"Russian\", age: 27-year-old, develop: expression and how their age shows, ideas: \"shoulder-length\"",
+     "\"Cambodian\", age: 53-year-old, develop: styling and grooming and how their age shows, ideas: \"wavy\"",
+     "\"Swedish\", age: 37-year-old, develop: face and how their age shows, ideas: \"dark-rooted blonde\"; \"shoulder-length\"",
+     "\"Tamil\", age: 44-year-old, develop: styling and grooming and face, ideas: \"chin-length\"; \"dark brown\"",
+     "\"Ugandan\", age: 44-year-old, develop: expression and face, ideas: \"black\"; \"coily\"",
+     "\"Vietnamese\", age: 43-year-old, develop: hair and how it is worn and how their age shows, ideas: \"short\"",
+     "\"Pashtun\", age: 21-year-old, develop: hair and how it is worn and expression, ideas: \"thick\"",
+     "\"Ethiopian\", age: 84-year-old, develop: expression and styling and grooming, ideas: \"gray\"; \"short\"",
+     "\"Sri Lankan\", age: 38-year-old, develop: hair and how it is worn and styling and grooming, ideas: \"white-streaked black\"",
+     "\"Inuit\", age: 43-year-old, develop: hair and how it is worn and face, ideas: \"gray-templed dark brown\"",
+     "\"Pakistani\", age: 57-year-old, develop: expression and how their age shows, ideas: \"chin-length\"; \"dark brown\"",
+     "\"Bolivian\", age: 64-year-old, develop: styling and grooming and how their age shows, ideas: \"gray-templed dark brown\"",
+     "\"White American\", age: 44-year-old, develop: face and how their age shows, ideas: \"golden blonde\"; \"hip-length\"",
+     "\"Nigerian\", age: 47-year-old, develop: styling and grooming and face, ideas: \"wavy\"; \"golden blonde\"",
+     "\"Moroccan\", age: 32-year-old, develop: expression and face, ideas: \"straight\"; \"waist-length\"",
+     "\"Egyptian\", age: 80-year-old, develop: hair and how it is worn and how their age shows, ideas: \"wavy\"",
+     "\"Dominican\", age: 57-year-old, develop: hair and how it is worn and expression, ideas: \"ash brown\"; \"hip-length\"",
+     "\"Indonesian\", age: 69-year-old, develop: expression and styling and grooming, ideas: \"gray-templed dark brown\"; \"wavy\"",
+     "\"Mexican\", age: 58-year-old, develop: hair and how it is worn and styling and grooming, ideas: \"black\"",
+     "\"Chinese\", age: 46-year-old, develop: hair and how it is worn and face, ideas: \"short\"",
+     "\"Turkish\", age: 22-year-old, develop: expression and how their age shows, ideas: \"curly\"",
+     "\"Nepali\", age: 47-year-old, develop: styling and grooming and how their age shows, ideas: \"straight\"; \"dark brown\"",
+     "\"Afghan\", age: 44-year-old, develop: face and how their age shows, ideas: \"ear-length\"; \"medium brown\"",
+     "\"Polish\", age: 36-year-old, develop: styling and grooming and face, ideas: \"ear-length\"; \"golden blonde\"",
+     "\"Korean\", age: 45-year-old, develop: expression and face, ideas: \"chin-length\"; \"lavender\"",
+     "\"German\", age: 49-year-old, develop: hair and how it is worn and how their age shows, ideas: \"wavy\"; \"short\"",
+     "\"Angolan\", age: 20-year-old, develop: hair and how it is worn and expression, ideas: \"wavy\"",
+     "\"Japanese\", age: 28-year-old, develop: expression and styling and grooming, ideas: \"chin-length\"",
+     "\"African American\", age: 64-year-old, develop: hair and how it is worn and styling and grooming, ideas: \"short\"",
+     "\"Uzbek\", age: 58-year-old, develop: hair and how it is worn and face, ideas: \"chin-length\"; \"white\""
     ],
     "seeds": [
      {
@@ -5211,13 +5211,13 @@
       "age": "58-year-old"
      }
     ],
-    "user": "66ebd3e5832a9f00",
+    "user": "338b0548c28878ee",
     "unseeded": "104a2d2c870afa74"
    },
    {
-    "lines": "c8e3fae509b26060",
+    "lines": "99f3971724f36700",
     "seeds": "11818275af5ce22b",
-    "user": "a662b250b1475fde",
+    "user": "c28fb8bfc514dcde",
     "unseeded": "104a2d2c870afa74"
    }
   ]
@@ -5272,7 +5272,7 @@
   ],
   "place": null,
   "people": "",
-  "n": 30,
+  "n": 20,
   "descent": null,
   "seeds": {
    "descent": null,
@@ -5300,33 +5300,23 @@
    {
     "lines": [
      "ideas: \"dog\"",
-     "ideas: \"hamster\"",
      "ideas: \"cat\"",
-     "ideas: \"guinea pig\"",
+     "ideas: \"goldfish\"",
+     "ideas: \"hamster\"",
      "ideas: \"bearded dragon\"",
-     "ideas: \"ferret\"",
+     "ideas: \"guinea pig\"",
      "ideas: \"betta fish\"",
      "ideas: \"tortoise\"",
-     "ideas: \"koi\"",
-     "ideas: \"goldfish\"",
-     "",
-     "",
-     "",
-     "",
      "ideas: \"hedgehog\"",
-     "ideas: \"red-eared slider\"",
-     "",
-     "ideas: \"chinchilla\"",
-     "",
-     "ideas: \"axolotl\"",
+     "ideas: \"koi\"",
      "",
      "",
      "ideas: \"fancy rat\"",
+     "ideas: \"ferret\"",
      "",
      "",
-     "ideas: \"green iguana\"",
-     "",
-     "",
+     "ideas: \"chinchilla\"",
+     "ideas: \"red-eared slider\"",
      "",
      ""
     ],
@@ -5350,25 +5340,15 @@
      {},
      {},
      {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
      {}
     ],
-    "user": "396573905fb9f95c",
+    "user": "031d54b9c12762e5",
     "unseeded": "f52b27e2144de7c7"
    },
    {
-    "lines": "a1e3699341699f08",
-    "seeds": "a913b31fd283841e",
-    "user": "3f0c1d5c78387940",
+    "lines": "f120d0d5b0203755",
+    "seeds": "c4a6ef28f42f55da",
+    "user": "7995dbbcb661e229",
     "unseeded": "f52b27e2144de7c7"
    }
   ]
@@ -5551,7 +5531,7 @@
   ],
   "place": null,
   "people": "",
-  "n": 30,
+  "n": 20,
   "descent": null,
   "seeds": {
    "descent": null,
@@ -5579,35 +5559,25 @@
    {
     "lines": [
      "ideas: \"boxer\"",
-     "ideas: \"Cardigan Welsh corgi\"",
-     "ideas: \"Vizsla\"",
+     "ideas: \"Belgian sheepdog\"",
+     "ideas: \"German shorthaired pointer\"",
      "ideas: \"Pembroke Welsh corgi\"",
-     "ideas: \"Bernese mountain dog\"",
-     "ideas: \"miniature poodle\"",
+     "ideas: \"Rottweiler\"",
+     "ideas: \"Lhasa Apso\"",
      "ideas: \"Labrador retriever\"",
      "ideas: \"Cavalier King Charles spaniel\"",
      "ideas: \"miniature schnauzer\"",
-     "ideas: \"Scottish terrier\"",
-     "ideas: \"Brussels griffon\"",
-     "ideas: \"Lhasa Apso\"",
+     "ideas: \"Airedale terrier\"",
+     "ideas: \"Siberian husky\"",
+     "ideas: \"Chinese Shar-Pei\"",
      "ideas: \"Chihuahua\"",
      "ideas: \"miniature pinscher\"",
-     "ideas: \"bullmastiff\"",
-     "ideas: \"Cairn terrier\"",
-     "ideas: \"chow chow\"",
-     "ideas: \"German shepherd\"",
-     "ideas: \"Jack Russell terrier\"",
-     "ideas: \"Havanese\"",
      "ideas: \"Saint Bernard\"",
-     "ideas: \"Rhodesian ridgeback\"",
-     "ideas: \"Siberian husky\"",
-     "ideas: \"medium mixed-breed dog\"",
-     "ideas: \"Pomeranian\"",
-     "ideas: \"Alaskan malamute\"",
-     "ideas: \"golden retriever\"",
-     "ideas: \"Alaskan Klee Kai\"",
-     "ideas: \"West Highland white terrier\"",
-     "ideas: \"Lakeland terrier\""
+     "ideas: \"Norwich terrier\"",
+     "ideas: \"Eurasier\"",
+     "ideas: \"Australian shepherd\"",
+     "ideas: \"Jack Russell terrier\"",
+     "ideas: \"Havanese\""
     ],
     "seeds": [
      {},
@@ -5629,25 +5599,15 @@
      {},
      {},
      {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
      {}
     ],
-    "user": "80d0e6e355fb4a58",
+    "user": "d036c0ddb910c5d8",
     "unseeded": "9196c6f2a6ebffe8"
    },
    {
-    "lines": "08a72dd80cd22fd4",
-    "seeds": "a913b31fd283841e",
-    "user": "7fdc8cac2c99df19",
+    "lines": "96aa7ba5712e6890",
+    "seeds": "c4a6ef28f42f55da",
+    "user": "64e592bac81cc982",
     "unseeded": "9196c6f2a6ebffe8"
    }
   ]
@@ -5805,7 +5765,7 @@
   ],
   "place": null,
   "people": "",
-  "n": 30,
+  "n": 20,
   "descent": null,
   "seeds": {
    "descent": null,
@@ -5842,68 +5802,58 @@
   "draws": [
    {
     "lines": [
-     "kind of photo: \"food photography\", light: \"gentle, warm glow\", ideas: \"an overhead flat lay\"",
-     "kind of photo: \"catalog photography\", light: \"low late-afternoon sun with long shadows\", ideas: \"a three-quarter shot\"; \"a wide-angle lens\"",
-     "kind of photo: \"a school portrait\", light: \"warm pools of light in a dark room\", ideas: \"Ilford HP5 Plus film\"",
-     "kind of photo: \"wildlife photography\", light: \"soft top light\", ideas: \"Kodak Portra 800 film\"",
-     "kind of photo: \"editorial fashion photography\", light: \"soft, even light\", ideas: \"a normal lens\"; \"an establishing shot\"",
-     "kind of photo: \"environmental portraiture\", light: \"cool moonlight\", ideas: \"a 35mm lens\"",
-     "kind of photo: \"catalog photography\", light: \"soft, even light\", ideas: \"a three-quarter rear view\"; \"a 50mm lens\"",
-     "kind of photo: \"a studio portrait session\", light: \"stormy light under heavy clouds\", ideas: \"Kodak VISION3 500T cinema film\"",
-     "kind of photo: \"wedding photography\", light: \"moody low light\", ideas: \"a perspective-control lens\"",
-     "kind of photo: \"landscape photography\", light: \"soft, even light\", ideas: \"Instax Mini instant film\"",
-     "kind of photo: \"street photography\", light: \"flat, overcast light\", ideas: \"Kodak Portra 400 film\"; \"a telephoto lens with strong compression\"",
-     "kind of photo: \"seascape photography\", light: \"blue twilight\", ideas: \"Fujifilm Superia X-TRA 400 film\"; \"hip level\"",
-     "kind of photo: \"wedding photography\", light: \"cool moonlight\", ideas: \"a full-length shot\"",
-     "kind of photo: \"street photography\", light: \"cool, clear morning light\", ideas: \"a close-up\"; \"a profile view\"",
-     "kind of photo: \"a studio portrait session\", light: \"soft window light\", ideas: \"a head-and-shoulders portrait\"; \"an ultra-wide-angle lens\"",
-     "kind of photo: \"wedding photography\", light: \"low late-afternoon sun with long shadows\", ideas: \"a straight-on view\"",
-     "kind of photo: \"wedding photography\", light: \"warm pools of light in a dark room\", ideas: \"Kodak Ultramax 400 film\"; \"a high angle\"",
+     "kind of photo: \"editorial fashion photography\", light: \"gentle, warm glow\", ideas: \"a head-and-shoulders portrait\"; \"a straight-on view\"",
+     "kind of photo: \"boudoir photography\", light: \"low late-afternoon sun with long shadows\", ideas: \"a 24mm wide-angle lens\"; \"half-frame 35mm film\"",
+     "kind of photo: \"a studio portrait session\", light: \"cool moonlight\", ideas: \"35mm film\"; \"a high angle\"",
+     "kind of photo: \"wildlife photography\", light: \"backlight that rims the edges in gold\", ideas: \"Kodak Ektachrome E100 film\"; \"an overhead flat lay\"",
+     "kind of photo: \"editorial fashion photography\", light: \"soft, even light\", ideas: \"a three-quarter shot\"; \"a wide-angle lens\"",
+     "kind of photo: \"a Polaroid party snapshot\", light: \"cool moonlight\", ideas: \"Ilford HP5 Plus film\"",
+     "kind of photo: \"boudoir photography\", light: \"soft, even light\", ideas: \"Kodak Portra 800 film\"",
+     "kind of photo: \"photojournalism\", light: \"stormy light under heavy clouds\", ideas: \"a normal lens\"; \"an establishing shot\"",
+     "kind of photo: \"wedding photography\", light: \"moody low light\", ideas: \"a 35mm lens\"",
+     "kind of photo: \"landscape photography\", light: \"soft, even light\", ideas: \"a profile view\"; \"a 50mm lens\"",
+     "kind of photo: \"street photography\", light: \"flat, overcast light\", ideas: \"MiniDV home video\"",
+     "kind of photo: \"landscape photography\", light: \"blue twilight\", ideas: \"a telephoto lens with strong compression\"",
+     "kind of photo: \"wedding photography\", light: \"cool moonlight\", ideas: \"Polaroid color instant film\"",
+     "kind of photo: \"street photography\", light: \"cool, clear morning light\", ideas: \"Kodak Portra 400 film\"; \"a 14mm ultra-wide lens\"",
+     "kind of photo: \"photojournalism\", light: \"soft window light\", ideas: \"eye level\"",
+     "kind of photo: \"wedding photography\", light: \"cool, clear morning light\", ideas: \"a wide shot\"",
+     "kind of photo: \"wedding photography\", light: \"cool moonlight\", ideas: \"a close-up\"; \"an ultra-wide-angle lens\"",
      "kind of photo: \"sports action photography\", light: \"soft, even light\", ideas: \"a low angle\"",
-     "kind of photo: \"environmental portraiture\", light: \"flat, overcast light\", ideas: \"a top-down bird's-eye view\"",
-     "kind of photo: \"wildlife photography\", light: \"cool, clear morning light\", ideas: \"salted photographic paper\"",
-     "kind of photo: \"a group portrait\", light: \"bright, airy light\", ideas: \"a 24mm wide-angle lens\"",
-     "kind of photo: \"editorial fashion photography\", light: \"the last warm light of sunset\", ideas: \"a vintage lens with strong flare\"; \"ground level\"",
-     "kind of photo: \"boudoir photography\", light: \"stormy light under heavy clouds\", ideas: \"an aerial drone view\"",
-     "kind of photo: \"seascape photography\", light: \"cool moonlight\", ideas: \"a medium shot\"",
-     "kind of photo: \"environmental portraiture\", light: \"dappled sunlight\", ideas: \"a 14mm ultra-wide lens\"",
-     "kind of photo: \"sports action photography\", light: \"hazy, diffused sunlight\", ideas: \"Fujifilm Provia 100F film\"",
-     "kind of photo: \"landscape photography\", light: \"gentle, warm glow\", ideas: \"a full-frame fisheye lens\"",
-     "kind of photo: \"a school portrait\", light: \"hazy, diffused sunlight\", ideas: \"Kodak Gold 200 film\"",
-     "kind of photo: \"street photography\", light: \"low late-afternoon sun with long shadows\", ideas: \"eye level\"; \"cross-processed slide film\"",
-     "kind of photo: \"flat lay photography\", light: \"cool moonlight\", ideas: \"a three-quarter view\""
+     "kind of photo: \"a Polaroid party snapshot\", light: \"flat, overcast light\", ideas: \"Kodak Gold 200 film\"; \"a vintage lens with strong flare\"",
+     "kind of photo: \"travel photography\", light: \"cool, clear morning light\", ideas: \"an extreme close-up\"; \"Kodak Ektar 100 film\""
     ],
     "seeds": [
      {
-      "kind of photo": "food photography",
+      "kind of photo": "editorial fashion photography",
       "light": "gentle, warm glow"
      },
      {
-      "kind of photo": "catalog photography",
+      "kind of photo": "boudoir photography",
       "light": "low late-afternoon sun with long shadows"
      },
      {
-      "kind of photo": "a school portrait",
-      "light": "warm pools of light in a dark room"
+      "kind of photo": "a studio portrait session",
+      "light": "cool moonlight"
      },
      {
       "kind of photo": "wildlife photography",
-      "light": "soft top light"
+      "light": "backlight that rims the edges in gold"
      },
      {
       "kind of photo": "editorial fashion photography",
       "light": "soft, even light"
      },
      {
-      "kind of photo": "environmental portraiture",
+      "kind of photo": "a Polaroid party snapshot",
       "light": "cool moonlight"
      },
      {
-      "kind of photo": "catalog photography",
+      "kind of photo": "boudoir photography",
       "light": "soft, even light"
      },
      {
-      "kind of photo": "a studio portrait session",
+      "kind of photo": "photojournalism",
       "light": "stormy light under heavy clouds"
      },
      {
@@ -5919,7 +5869,7 @@
       "light": "flat, overcast light"
      },
      {
-      "kind of photo": "seascape photography",
+      "kind of photo": "landscape photography",
       "light": "blue twilight"
      },
      {
@@ -5931,77 +5881,37 @@
       "light": "cool, clear morning light"
      },
      {
-      "kind of photo": "a studio portrait session",
+      "kind of photo": "photojournalism",
       "light": "soft window light"
      },
      {
       "kind of photo": "wedding photography",
-      "light": "low late-afternoon sun with long shadows"
+      "light": "cool, clear morning light"
      },
      {
       "kind of photo": "wedding photography",
-      "light": "warm pools of light in a dark room"
+      "light": "cool moonlight"
      },
      {
       "kind of photo": "sports action photography",
       "light": "soft, even light"
      },
      {
-      "kind of photo": "environmental portraiture",
+      "kind of photo": "a Polaroid party snapshot",
       "light": "flat, overcast light"
      },
      {
-      "kind of photo": "wildlife photography",
+      "kind of photo": "travel photography",
       "light": "cool, clear morning light"
-     },
-     {
-      "kind of photo": "a group portrait",
-      "light": "bright, airy light"
-     },
-     {
-      "kind of photo": "editorial fashion photography",
-      "light": "the last warm light of sunset"
-     },
-     {
-      "kind of photo": "boudoir photography",
-      "light": "stormy light under heavy clouds"
-     },
-     {
-      "kind of photo": "seascape photography",
-      "light": "cool moonlight"
-     },
-     {
-      "kind of photo": "environmental portraiture",
-      "light": "dappled sunlight"
-     },
-     {
-      "kind of photo": "sports action photography",
-      "light": "hazy, diffused sunlight"
-     },
-     {
-      "kind of photo": "landscape photography",
-      "light": "gentle, warm glow"
-     },
-     {
-      "kind of photo": "a school portrait",
-      "light": "hazy, diffused sunlight"
-     },
-     {
-      "kind of photo": "street photography",
-      "light": "low late-afternoon sun with long shadows"
-     },
-     {
-      "kind of photo": "flat lay photography",
-      "light": "cool moonlight"
      }
     ],
-    "user": "deb978d288b946f0",
+    "user": "6495940e2e25d721",
     "unseeded": "b69b5fa2c8220b62"
    },
    {
-    "lines": "4aa87ce91663b834",
-    "seeds": "8ff143ff1b6d58ef",
-    "user": "6111e3204b728a14",
+    "lines": "53b73c4dd6b73110",
+    "seeds": "3741fbf787d83489",
+    "user": "6878efc8574a2a53",
     "unseeded": "b69b5fa2c8220b62"
    }
   ]
@@ -6048,18 +5958,18 @@
   ],
   "place": null,
   "people": "",
-  "n": 30,
+  "n": 20,
   "descent": null,
   "seeds": {
    "descent": null,
    "gender": null,
    "age": null,
-   "core": null,
-   "spread": [
+   "core": [
     "lighting.scene",
     22,
     "dbb50c94a11a168f"
    ],
+   "spread": null,
    "ideas": [],
    "minor": []
   },
@@ -6068,77 +5978,97 @@
   "draws": [
    {
     "lines": [
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     ""
+     "core: \"bright, even daylight\"",
+     "core: \"gentle, warm glow\"",
+     "core: \"backlight that rims the edges in gold\"",
+     "core: \"low late-afternoon sun with long shadows\"",
+     "core: \"soft window light\"",
+     "core: \"cool moonlight\"",
+     "core: \"dappled sunlight\"",
+     "core: \"bright, airy light\"",
+     "core: \"soft, even light\"",
+     "core: \"warm, low light from one side\"",
+     "core: \"moody low light\"",
+     "core: \"blue twilight\"",
+     "core: \"hazy, diffused sunlight\"",
+     "core: \"cool, clear morning light\"",
+     "core: \"flat, overcast light\"",
+     "core: \"stormy light under heavy clouds\"",
+     "core: \"the last warm light of sunset\"",
+     "core: \"crisp light with clean shadows\"",
+     "core: \"soft lamplight\"",
+     "core: \"warm pools of light in a dark room\""
     ],
     "seeds": [
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {}
+     {
+      "core": "bright, even daylight"
+     },
+     {
+      "core": "gentle, warm glow"
+     },
+     {
+      "core": "backlight that rims the edges in gold"
+     },
+     {
+      "core": "low late-afternoon sun with long shadows"
+     },
+     {
+      "core": "soft window light"
+     },
+     {
+      "core": "cool moonlight"
+     },
+     {
+      "core": "dappled sunlight"
+     },
+     {
+      "core": "bright, airy light"
+     },
+     {
+      "core": "soft, even light"
+     },
+     {
+      "core": "warm, low light from one side"
+     },
+     {
+      "core": "moody low light"
+     },
+     {
+      "core": "blue twilight"
+     },
+     {
+      "core": "hazy, diffused sunlight"
+     },
+     {
+      "core": "cool, clear morning light"
+     },
+     {
+      "core": "flat, overcast light"
+     },
+     {
+      "core": "stormy light under heavy clouds"
+     },
+     {
+      "core": "the last warm light of sunset"
+     },
+     {
+      "core": "crisp light with clean shadows"
+     },
+     {
+      "core": "soft lamplight"
+     },
+     {
+      "core": "warm pools of light in a dark room"
+     }
     ],
-    "user": "25b27fbb196ad823",
-    "unseeded": "3cd90f4151a0799a"
+    "user": "906c867eefd8c3aa",
+    "unseeded": "738793d2ab1bf1ea"
    },
    {
-    "lines": "a577a02c98f9a6b7",
-    "seeds": "a913b31fd283841e",
-    "user": "25b27fbb196ad823",
-    "unseeded": "3cd90f4151a0799a"
+    "lines": "8931611375bacd5d",
+    "seeds": "8fde923adf11aa33",
+    "user": "e6fd854238a5f683",
+    "unseeded": "738793d2ab1bf1ea"
    }
   ]
  },
@@ -6189,18 +6119,18 @@
   ],
   "place": null,
   "people": "",
-  "n": 30,
+  "n": 20,
   "descent": null,
   "seeds": {
    "descent": null,
    "gender": null,
    "age": null,
-   "core": null,
-   "spread": [
+   "core": [
     "lighting.studio",
     27,
     "e9cfb9954dc16ca6"
    ],
+   "spread": null,
    "ideas": [],
    "minor": []
   },
@@ -6209,77 +6139,97 @@
   "draws": [
    {
     "lines": [
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     ""
+     "core: \"butterfly (Paramount) lighting\"",
+     "core: \"shoot-through umbrella light\"",
+     "core: \"bounced flash\"",
+     "core: \"clamshell lighting\"",
+     "core: \"low-key lighting\"",
+     "core: \"three-point lighting\"",
+     "core: \"a ring light\"",
+     "core: \"negative-fill lighting\"",
+     "core: \"Rembrandt lighting\"",
+     "core: \"loop lighting\"",
+     "core: \"Fresnel lighting\"",
+     "core: \"softbox light\"",
+     "core: \"snoot lighting\"",
+     "core: \"short lighting\"",
+     "core: \"bare-bulb flash\"",
+     "core: \"gold-reflector fill\"",
+     "core: \"rim lighting\"",
+     "core: \"grazing light\"",
+     "core: \"book lighting\"",
+     "core: \"hair lighting\""
     ],
     "seeds": [
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {}
+     {
+      "core": "butterfly (Paramount) lighting"
+     },
+     {
+      "core": "shoot-through umbrella light"
+     },
+     {
+      "core": "bounced flash"
+     },
+     {
+      "core": "clamshell lighting"
+     },
+     {
+      "core": "low-key lighting"
+     },
+     {
+      "core": "three-point lighting"
+     },
+     {
+      "core": "a ring light"
+     },
+     {
+      "core": "negative-fill lighting"
+     },
+     {
+      "core": "Rembrandt lighting"
+     },
+     {
+      "core": "loop lighting"
+     },
+     {
+      "core": "Fresnel lighting"
+     },
+     {
+      "core": "softbox light"
+     },
+     {
+      "core": "snoot lighting"
+     },
+     {
+      "core": "short lighting"
+     },
+     {
+      "core": "bare-bulb flash"
+     },
+     {
+      "core": "gold-reflector fill"
+     },
+     {
+      "core": "rim lighting"
+     },
+     {
+      "core": "grazing light"
+     },
+     {
+      "core": "book lighting"
+     },
+     {
+      "core": "hair lighting"
+     }
     ],
-    "user": "be1db81791b5f875",
-    "unseeded": "8a080b88eeaf25b2"
+    "user": "554f9d6766560dee",
+    "unseeded": "dab4d48790b520bb"
    },
    {
-    "lines": "a577a02c98f9a6b7",
-    "seeds": "a913b31fd283841e",
-    "user": "be1db81791b5f875",
-    "unseeded": "8a080b88eeaf25b2"
+    "lines": "3b4c7481df995f6d",
+    "seeds": "09cea99dcf6eeb61",
+    "user": "e182326af530e44a",
+    "unseeded": "dab4d48790b520bb"
    }
   ]
  },
@@ -6432,7 +6382,7 @@
   ],
   "place": null,
   "people": "",
-  "n": 30,
+  "n": 20,
   "descent": null,
   "seeds": {
    "descent": null,
@@ -6452,46 +6402,36 @@
   "draws": [
    {
     "lines": [
-     "core: \"an A-line bob\"",
-     "core: \"arched bangs\"",
-     "core: \"crimped waves\"",
+     "core: \"a blunt cut\"",
+     "core: \"bottleneck bangs\"",
+     "core: \"a wet-look style\"",
      "core: \"a loose side braid\"",
      "core: \"a messy bun\"",
-     "core: \"locs\"",
+     "core: \"mini twists\"",
      "core: \"two low ponytails\"",
      "core: \"blunt bangs\"",
-     "core: \"a shag cut\"",
-     "core: \"a lob\"",
-     "core: \"peekaboo bangs\"",
-     "core: \"two-strand twists\"",
-     "core: \"a wet-look style\"",
-     "core: \"a blunt bob\"",
-     "core: \"thick locs\"",
-     "core: \"curled-under ends\"",
-     "core: \"a high fade\"",
-     "core: \"a side part\"",
-     "core: \"a low puff\"",
-     "core: \"a buzz cut\"",
      "core: \"an undercut\"",
-     "core: \"a chignon\"",
-     "core: \"a twist-out\"",
-     "core: \"a waterfall braid\"",
-     "core: \"a skin fade\"",
-     "core: \"side-swept cornrows\"",
-     "core: \"a layered cut\"",
-     "core: \"a single back braid\"",
-     "core: \"a loc bob\"",
-     "core: \"a half-up top knot\""
+     "core: \"a lob\"",
+     "core: \"finger waves\"",
+     "core: \"locs\"",
+     "core: \"curtain bangs\"",
+     "core: \"a blunt bob\"",
+     "core: \"passion twists\"",
+     "core: \"flipped-out ends\"",
+     "core: \"a temple fade\"",
+     "core: \"a side part\"",
+     "core: \"two Afro puffs\"",
+     "core: \"a buzz cut\""
     ],
     "seeds": [
      {
-      "core": "an A-line bob"
+      "core": "a blunt cut"
      },
      {
-      "core": "arched bangs"
+      "core": "bottleneck bangs"
      },
      {
-      "core": "crimped waves"
+      "core": "a wet-look style"
      },
      {
       "core": "a loose side braid"
@@ -6500,7 +6440,7 @@
       "core": "a messy bun"
      },
      {
-      "core": "locs"
+      "core": "mini twists"
      },
      {
       "core": "two low ponytails"
@@ -6509,79 +6449,49 @@
       "core": "blunt bangs"
      },
      {
-      "core": "a shag cut"
+      "core": "an undercut"
      },
      {
       "core": "a lob"
      },
      {
-      "core": "peekaboo bangs"
+      "core": "finger waves"
      },
      {
-      "core": "two-strand twists"
+      "core": "locs"
      },
      {
-      "core": "a wet-look style"
+      "core": "curtain bangs"
      },
      {
       "core": "a blunt bob"
      },
      {
-      "core": "thick locs"
+      "core": "passion twists"
      },
      {
-      "core": "curled-under ends"
+      "core": "flipped-out ends"
      },
      {
-      "core": "a high fade"
+      "core": "a temple fade"
      },
      {
       "core": "a side part"
      },
      {
-      "core": "a low puff"
+      "core": "two Afro puffs"
      },
      {
       "core": "a buzz cut"
-     },
-     {
-      "core": "an undercut"
-     },
-     {
-      "core": "a chignon"
-     },
-     {
-      "core": "a twist-out"
-     },
-     {
-      "core": "a waterfall braid"
-     },
-     {
-      "core": "a skin fade"
-     },
-     {
-      "core": "side-swept cornrows"
-     },
-     {
-      "core": "a layered cut"
-     },
-     {
-      "core": "a single back braid"
-     },
-     {
-      "core": "a loc bob"
-     },
-     {
-      "core": "a half-up top knot"
      }
     ],
-    "user": "f849b02c5fb112ea",
+    "user": "a6e1ad961a89bf6c",
     "unseeded": "fb34212106043887"
    },
    {
-    "lines": "007ce21e32736f78",
-    "seeds": "16a0ddba15ee92d2",
-    "user": "1c26d684c95e38a9",
+    "lines": "c8ac5d1ed1a6a00c",
+    "seeds": "bf0fe6004bdac70e",
+    "user": "46fe9794f61930d4",
     "unseeded": "fb34212106043887"
    }
   ]
@@ -6618,7 +6528,7 @@
   ],
   "place": null,
   "people": "",
-  "n": 30,
+  "n": 20,
   "descent": null,
   "seeds": {
    "descent": null,
@@ -6638,16 +6548,6 @@
   "draws": [
    {
     "lines": [
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
-     "",
      "",
      "",
      "",
@@ -6689,25 +6589,15 @@
      {},
      {},
      {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
      {}
     ],
-    "user": "5b5bec7c8a7c2971",
+    "user": "3d99011932478280",
     "unseeded": "26682f086255f804"
    },
    {
-    "lines": "a577a02c98f9a6b7",
-    "seeds": "a913b31fd283841e",
-    "user": "5b5bec7c8a7c2971",
+    "lines": "5c490bfd3f737bc8",
+    "seeds": "c4a6ef28f42f55da",
+    "user": "3d99011932478280",
     "unseeded": "26682f086255f804"
    }
   ]
@@ -6895,7 +6785,7 @@
   ],
   "place": null,
   "people": "",
-  "n": 30,
+  "n": 20,
   "descent": null,
   "seeds": {
    "descent": null,
@@ -6922,36 +6812,26 @@
   "draws": [
    {
     "lines": [
-     "ideas: \"1960s split-window camper van\"",
-     "ideas: \"hot pink\"; \"touring motorcycle\"",
+     "ideas: \"SUV\"",
+     "ideas: \"magenta\"; \"cruiser motorcycle\"",
      "ideas: \"crimson\"",
-     "ideas: \"chocolate brown\"; \"1950s finned cruiser\"",
-     "ideas: \"tandem bicycle\"",
+     "ideas: \"chocolate brown\"; \"sports car\"",
+     "ideas: \"road bicycle\"",
      "ideas: \"hatchback\"",
      "ideas: \"brown\"",
-     "ideas: \"café racer\"; \"bone\"",
-     "ideas: \"amber\"",
-     "ideas: \"gold\"",
-     "ideas: \"ivory\"",
-     "ideas: \"school bus\"",
+     "ideas: \"sidecar motorcycle\"; \"aubergine\"",
+     "ideas: \"pedal tricycle\"; \"slate gray\"",
+     "ideas: \"snowplow truck\"; \"sienna\"",
      "ideas: \"wheel loader\"; \"cyan\"",
-     "ideas: \"hot rod\"; \"rose gold\"",
-     "ideas: \"turquoise\"; \"cruiser motorcycle\"",
-     "ideas: \"bottle green\"; \"mountain bike\"",
-     "ideas: \"city bus\"; \"apricot\"",
-     "ideas: \"neon green\"",
+     "ideas: \"1960s split-window camper van\"; \"gold\"",
+     "ideas: \"turquoise\"; \"matatu minibus\"",
+     "ideas: \"avocado green\"; \"coach bus\"",
+     "ideas: \"apricot\"",
+     "ideas: \"bottle green\"",
      "ideas: \"cherry red\"",
-     "ideas: \"tow truck\"; \"champagne\"",
-     "ideas: \"dump truck\"",
-     "ideas: \"charcoal gray\"; \"snowplow truck\"",
-     "ideas: \"white\"",
-     "ideas: \"sedan\"",
-     "ideas: \"semi truck\"; \"moss green\"",
-     "ideas: \"black\"; \"police car\"",
-     "ideas: \"motor scooter\"",
-     "ideas: \"convertible\"; \"red\"",
-     "ideas: \"grass green\"",
-     "ideas: \"box truck\""
+     "ideas: \"tow truck\"; \"rose gold\"",
+     "ideas: \"semi truck\"",
+     "ideas: \"charcoal gray\"; \"school bus\""
     ],
     "seeds": [
      {},
@@ -6973,25 +6853,15 @@
      {},
      {},
      {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
      {}
     ],
-    "user": "fe54baccd0d628d3",
+    "user": "59afada9b56534d3",
     "unseeded": "0215299e86956148"
    },
    {
-    "lines": "35d31ba25d9ade49",
-    "seeds": "a913b31fd283841e",
-    "user": "79b5414a677b8bc3",
+    "lines": "6d08336fe0c681d8",
+    "seeds": "c4a6ef28f42f55da",
+    "user": "720e680c39024fa6",
     "unseeded": "0215299e86956148"
    }
   ]

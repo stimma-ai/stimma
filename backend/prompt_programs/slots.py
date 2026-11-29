@@ -306,6 +306,8 @@ class _Prompt:
     # What the tool's attached elements fix (elements.resolver.fluent_element_text): the variant
     # writer keeps to it, and the entry and its pools are keyed by it.
     elements: str = ""
+    # Quantized variety bucket (variants.variety_bucket): keys the entry and its variant pools.
+    variety: float = 0.55
 
     @property
     def root(self) -> str:
@@ -336,10 +338,11 @@ def _elements_mark(elements: str) -> str:
 
 
 def _key(model: Optional[str], masked: str, exact: Dict[str, str], modes: Optional[Dict[int, str]] = None,
-         elements: str = "") -> str:
+         elements: str = "", variety: Optional[float] = None) -> str:
     from prompt_programs.narrow import NARROW_VERSION
     from prompt_programs.reader import READER_VERSION
     from prompt_programs.store import program_key
+    from prompt_programs.variants import variety_mark
     from prompt_programs.vocab import vocabulary
     parts: Dict[str, Any] = {"v": SLOTS_VERSION, "reader": READER_VERSION, "model": model, "vocab": vocabulary().version,
                              "prompt": masked, "exact": exact, "narrow": NARROW_VERSION}
@@ -347,6 +350,9 @@ def _key(model: Optional[str], masked: str, exact: Dict[str, str], modes: Option
         parts["modes"] = {str(n): m for n, m in sorted(modes.items())}
     if elements:
         parts["elements"] = _elements_mark(elements)
+    vm = variety_mark(variety)
+    if vm:
+        parts["variety"] = vm
     return program_key(parts)
 
 
@@ -367,10 +373,11 @@ def slot_modes(parsed: Parsed, modes: Optional[Dict[str, str]]) -> Dict[int, str
 
 async def _read_prompt(prompt: str, profile_id: Optional[str], project_id: Optional[int],
                        shown: Optional[str] = None, modes: Optional[Dict[str, str]] = None,
-                       elements: str = "") -> Optional[_Prompt]:
+                       elements: str = "", variety: Optional[float] = None) -> Optional[_Prompt]:
     """The prompt as parsed for reading, or None when nothing in it varies."""
     from prompt_pipeline import _profile_wildcards_and_segments
     from prompt_programs import program as prep
+    from prompt_programs.variants import variety_bucket
 
     wildcards, segments = _profile_wildcards_and_segments(profile_id)
     source = prep.expand_named_lists(prompt, wildcards, segments).strip()
@@ -383,8 +390,9 @@ async def _read_prompt(prompt: str, profile_id: Optional[str], project_id: Optio
         return None
     model = await prep.model_fingerprint(project_id)
     by_n = slot_modes(parsed, modes)
-    return _Prompt(prompt, parsed, masked, exact, _key(model, masked, exact, by_n, elements), model,
-                   prep.store_for(profile_id), profile_id, project_id, shown, by_n, elements)
+    v_bucket = variety_bucket(variety)
+    return _Prompt(prompt, parsed, masked, exact, _key(model, masked, exact, by_n, elements, v_bucket), model,
+                   prep.store_for(profile_id), profile_id, project_id, shown, by_n, elements, v_bucket)
 
 
 _WORD = re.compile(r"\w+|\s+|[^\w\s]")
@@ -490,7 +498,8 @@ def _earlier(p: _Prompt) -> Dict[Tuple[str, int], Dict[str, Any]]:
             # the same reader, model and vocabulary: its key is this prompt's key for its own text
             if not prev or prev.get("key") != key or _key(p.model, str(prev.get("prompt") or ""),
                                                           prev.get("exact") or {}, _entry_modes(prev),
-                                                          str(prev.get("elements") or "")) != key:
+                                                          str(prev.get("elements") or ""),
+                                                          prev.get("variety")) != key:
                 continue
             parsed = parse(str(prev["prompt"]))
             got = prev.get("readings") or {}
@@ -617,6 +626,9 @@ async def _assemble(p: _Prompt, ask: Any) -> Dict[str, Any]:
         entry["modes"] = {str(n): m for n, m in sorted(p.modes.items())}
     if p.elements:
         entry["elements"] = p.elements
+    from prompt_programs.variants import variety_mark
+    if variety_mark(p.variety):
+        entry["variety"] = p.variety
     entry.update({"key": p.key, "version": SLOTS_VERSION, "exact": p.exact, "typed": p.typed, "model": p.model or "",
                   "readings": {"slots": [readings[n] for n in sorted(readings)],
                                "lists": [{"n": n, "label": labels[n], **({"seen": list_seen[n]} if n in list_seen else {})}
@@ -678,7 +690,7 @@ def _pools(entry: Dict[str, Any], p: _Prompt) -> None:
         seen = s.get("seen") if isinstance(s.get("seen"), dict) else seen_in(p.parsed, segs[s["n"]])
         s["pool"] = pool_key(p.model, s["words"], str(seen.get("marked") or ""), list(seen.get("notes") or []),
                              young_marks(record), scene=str(seen.get("scene") or ""), place=mark(record.get("place")),
-                             mode=str(s.get("mode") or ""), elements=_elements_mark(p.elements))
+                             mode=str(s.get("mode") or ""), elements=_elements_mark(p.elements), variety=p.variety)
 
 
 def _stand_ins(entry: Dict[str, Any], p: _Prompt) -> None:
@@ -906,7 +918,8 @@ def _settle(p: _Prompt) -> None:
 
 async def prepare(prompt: str, *, profile_id: Optional[str], project_id: Optional[int] = None,
                   start: bool = True, force: bool = False, shown: Optional[str] = None,
-                  modes: Optional[Dict[str, str]] = None, elements: str = "") -> Dict[str, Any]:
+                  modes: Optional[Dict[str, str]] = None, elements: str = "",
+                  variety: Optional[float] = None) -> Dict[str, Any]:
     """The prompt's entry now: every slot and list from the parse, each `ready` with its reading
     or still `reading`. Never waits on a model. `start` reads what isn't read yet in the
     background (`force`: everything again); `reading` says something is still out, `working`
@@ -919,8 +932,9 @@ async def prepare(prompt: str, *, profile_id: Optional[str], project_id: Optiona
     chose a slot to vary (Add Detail or Add Variety), over the reader's own reading; a prompt prepared with
     modes is an entry of its own, and each such slot a reading and a pool of its own. `elements`: what
     the tool's attached elements fix (elements.resolver.fluent_element_text), for the variant writer;
-    an entry and pools of its own too."""
-    p = await _read_prompt(prompt, profile_id, project_id, shown, modes, elements)
+    an entry and pools of its own too. `variety`: continuous 0.0-1.0 variety setting (quantized to
+    coarse buckets for entry/pool keys)."""
+    p = await _read_prompt(prompt, profile_id, project_id, shown, modes, elements, variety)
     if p is None:
         return {"key": None, "slots": [], "choices": []}
     entry = await _assemble(p, None)

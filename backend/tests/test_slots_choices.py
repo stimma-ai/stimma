@@ -89,7 +89,7 @@ async def test_pools_lists_each_slots_variants_and_echoes_its_choice(profile, mo
     got = client.post("/api/prompt-programs/pools", json=body).json()
     pet = got["choices"]["pet"]
     assert pet["kind"] == "variants" and pet["state"] == "ready" and pet["more"] is False and pet["chosen"] is None
-    assert pet["options"] == [v["text"] for v in pet["variants"]] and len(pet["options"]) == 30
+    assert pet["options"] == [v["text"] for v in pet["variants"]] and len(pet["options"]) == 20
     assert "person" in got["choices"][MAN] and "person" not in pet and got["more"] == []
     one = pet["options"][2]
     got = client.post("/api/prompt-programs/pools",

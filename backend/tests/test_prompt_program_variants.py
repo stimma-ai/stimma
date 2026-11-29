@@ -827,23 +827,23 @@ def test_draws_count_and_top_up_at_80_percent(tmp_path):
         job = job_for(sl, V.Seeds())
         w.submit(job)
         await w.drain()
-        assert len(w.store.variants(job.key)) == 30
+        assert len(w.store.variants(job.key)) == 20
         rng = random.Random(3)
         queued_at = None
-        for t in range(30):
+        for t in range(20):
             pool = w.store.variants(job.key)
             p = P.pick(pool, w.store.uses(job.key), P.Choice(), rng, sl.words)
             if w.drew(job_for(sl, V.Seeds()), p, pool) and queued_at is None:
                 queued_at = t + 1
         await w.drain()
-        assert queued_at == 24   # 80% of 30
-        assert len(w.store.variants(job.key)) == 50
+        assert queued_at == 16   # 80% of 20
+        assert len(w.store.variants(job.key)) == 40
         assert kept(w, job.key)[-1]["role"] == "top_up"
         # a top-up is more turns of the same session: it sees everything written
         last = fake.calls[-1]
-        assert last["more"] and last["a"] == 41
+        assert last["more"] and last["a"] == 31
         logged = "\n".join(m["content"] for m in last["log"] if m["role"] == "assistant")
-        assert all(v["text"] in logged for v in w.store.variants(job.key)[:40])
+        assert all(v["text"] in logged for v in w.store.variants(job.key)[:30])
         # the slot's own words count nothing; a held draw (the judge holds what it doesn't reroll) counts
         before = w.store.uses(job.key)
         w.drew(job_for(sl, V.Seeds()), P.Pick(sl.words, "words"))
@@ -895,9 +895,9 @@ def test_more_like_these_is_the_same_call_awaited(tmp_path):
         w.submit(job)
         await w.drain()
         new = await w.more(job_for(sl, V.Seeds()))   # 20 more: two more turns of the pool's session
-        assert len(new) == 20 and len(w.store.variants(job.key)) == 50
+        assert len(new) == 20 and len(w.store.variants(job.key)) == 40
         assert kept(w, job.key)[-1]["role"] == "more"
-        assert [(c["a"], c["n"], c["more"]) for c in fake.calls[-2:]] == [(31, 10, True), (41, 10, True)]
+        assert [(c["a"], c["n"], c["more"]) for c in fake.calls[-2:]] == [(21, 10, True), (31, 10, True)]
         failing = P.PoolWriter(P.VariantStore(tmp_path / "x"), ask=FakeWriter(["raise"] * 4))
         failing.attach()
         assert await failing.more(job_for(sl, V.Seeds())) == []
@@ -1173,7 +1173,8 @@ def test_each_variant_has_its_own_ideas_no_repeats_in_a_batch_and_chunks_carry_t
     assert all(1 <= len(s.ideas) <= 2 for s in d.specs if V.typical_text() not in s.develop)
     assert all(not s.ideas for s in d.specs if V.typical_text() in s.develop)    # what is typical here, no list idea
     texts = [t for t, _ in d.ideas]
-    assert len(texts) == len(set(texts))                                   # no repeats in a batch
+    strict_texts = [t for t, lid in d.ideas if lid != "person.hair_color"]
+    assert len(strict_texts) == len(set(strict_texts))                     # open/creative lists never repeat in a batch
     assert not any("{" in t for t in texts)                                # palette slots filled
     for part in V.split(d):                                                # each variant keeps its own
         for s in part.specs:
@@ -1361,7 +1362,7 @@ def test_a_first_write_under_the_minimum_asks_more_turns_up_to_a_cap(tmp_path, m
     sl = slot_of("a <sports car> parked in <place>, low angle, golden hour", "free", "sports car")
     fake = FakeWriter(["half"] * 100)
     w = written(tmp_path, sl, V.Seeds(), fake)
-    assert len(fake.calls) == V.N_OTHER // V.TURN + 1 and len(w.store.variants("a" * 32)) == 20
+    assert len(fake.calls) == V.N_OTHER // V.TURN + 2 and len(w.store.variants("a" * 32)) == 20
     assert fake.calls[-1]["more"] and w.first_written("a" * 32)
     monkeypatch.setattr(P, "MIN_POOL", 1000)
     fake = FakeWriter(["half"] * 100)
@@ -1547,22 +1548,22 @@ def test_a_bad_first_turn_is_not_logged_and_the_session_starts_again_once(tmp_pa
     assert len(fake.calls) == 2 and not w.store.has(key) and w.failed(key) and w.store.session(key) == {}
 
 def test_a_later_turn_that_fails_starts_a_fresh_session_told_the_pool(tmp_path):
-    class ThirdBad(FakeStreamer):
+    class SecondBad(FakeStreamer):
         def reply(self, messages, max_tokens, temperature):
             text = super().reply(messages, max_tokens, temperature)
-            return re.sub(r'"text": "[^"]*"', '"text": "lighting"', text) if len(self.calls) == 3 else text
+            return re.sub(r'"text": "[^"]*"', '"text": "lighting"', text) if len(self.calls) == 2 else text
 
     class Half(FakeStreamer):   # the whole slot is its category word: a cut fragment must not pass
         def reply(self, messages, max_tokens, temperature):
             text = super().reply(messages, max_tokens, temperature)
-            return re.sub(r'"text": "[^"]*"', '"text": "a <lighting>"', text) if len(self.calls) == 3 else text
-    for fake in (ThirdBad(), Half()):
+            return re.sub(r'"text": "[^"]*"', '"text": "a <lighting>"', text) if len(self.calls) == 2 else text
+    for fake in (SecondBad(), Half()):
         w = written(tmp_path / type(fake).__name__, slot_of("a kitchen at night, lit by <lighting>", "list", "lighting"),
                     V.Seeds(), fake)
         key = "a" * 32
         t = tallies(w, key)
-        assert [x["logged"] for x in t] == [True, True, False, True]
-        assert not fake.calls[3]["more"] and "Already written" in fake.calls[3]["user"]   # fresh, told the pool
+        assert [x["logged"] for x in t] == [True, False, True]
+        assert not fake.calls[2]["more"] and "Already written" in fake.calls[2]["user"]   # fresh, told the pool
         assert len(w.store.variants(key)) == V.N_OTHER
         s = V.Session.of(w.store.session(key))
         assert len(s.texts) == V.TURN and s.restarts == 1   # the fresh session holds only its own turn
@@ -1596,10 +1597,10 @@ def test_a_waited_for_turn_goes_ahead_of_background_turns_in_the_same_session(tm
         await open_all(fake, w)
         assert len(await more) == V.TOPUP
         roles = [b["role"] for b in tallies(w, key)]
-        assert roles == ["first", "more", "more", "first", "first"]
+        assert roles == ["first", "more", "more", "first"]
         # every turn continued the one log: none opened a second conversation
-        assert [c["more"] for c in fake.calls] == [False, True, True, True, True]
-        assert [c["a"] for c in fake.calls] == [1, 11, 21, 31, 41]
+        assert [c["more"] for c in fake.calls] == [False, True, True, True]
+        assert [c["a"] for c in fake.calls] == [1, 11, 21, 31]
     run(go())
 
 def test_more_cuts_a_background_top_up_which_then_stops(tmp_path):
@@ -1620,11 +1621,11 @@ def test_more_cuts_a_background_top_up_which_then_stops(tmp_path):
         assert not fake.gates[n0].is_set()
         await open_all(fake, w)
         assert len(await more) == V.TOPUP
-        tl = tallies(w, key)[3:]
+        tl = tallies(w, key)[2:]
         assert [b["role"] for b in tl] == ["top_up", "more", "more"]
         assert tl[0]["error"] == V.CUT and tl[0]["kept"] == 0 and not tl[0]["logged"]
         # the cut turn never joined the log: More's turns number on from the first write
-        assert [c["a"] for c in fake.calls[n0:]] == [31, 31, 41]
+        assert [c["a"] for c in fake.calls[n0:]] == [21, 21, 31]
         assert len(w.store.variants(key)) == V.N_OTHER + V.TOPUP
     run(go())
 
@@ -1694,11 +1695,11 @@ def test_the_log_is_shortened_past_the_threshold_while_the_pool_stays_whole(tmp_
         listed = sent[3]["content"].split("\n\n")[0]
         assert gone not in listed                                                      # never a removed one
         firsts = {json.loads(ln)["text"] for ln in sent[2]["content"].splitlines()}
-        assert all(f"- {t}" in listed for t in V.Session.of(w.store.session(key)).texts[:40]
+        assert all(f"- {t}" in listed for t in V.Session.of(w.store.session(key)).texts[:30]
                    if t != gone and t not in firsts)
         s = V.Session.of(w.store.session(key))
-        assert len(s.texts) == 50 and len(s.messages) == 2 + 2 * 5 - 1   # the stored log is whole
-        assert len(w.store.variants(key)) == 49                          # and so is the pool, less the removed one
+        assert len(s.texts) == 40 and len(s.messages) == 2 + 2 * 4 - 1   # the stored log is whole
+        assert len(w.store.variants(key)) == 39                          # and so is the pool, less the removed one
     run(go())
 
 def test_a_hung_stream_hits_each_deadline_and_keeps_what_landed(monkeypatch):

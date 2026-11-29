@@ -251,7 +251,7 @@ class Leaf:
         return tuple(out)
 
     def weigh(self, items: Sequence[Tuple[str, float]],
-              context: Sequence[Tuple[str, Sequence[str]]]) -> List[Tuple[str, float]]:
+              context: Sequence[Tuple[str, Sequence[str]]], *, relax: float = 0.0) -> List[Tuple[str, float]]:
         """A pool's (value, weight) pairs weighted by the context it is drawn in: for each facet
         this list takes, a value tagged on it that shares no family with the context pays the
         mismatch (rare: × factor; never: × 0), or, when it shares only a family the context gives
@@ -262,12 +262,17 @@ class Leaf:
         neutral values and anything not in this list (a user's addition, a generated option) keep
         their weight. A mismatch that would leave the tagged values no weight is not applied.
 
+        `relax` in [-1.0, 1.0] scales rare mismatch and less_common penalties around the list's
+        declared priors: 0.0 uses the declared factors, negative values tighten toward stricter
+        natural priors, positive values relax rare/less_common factors toward uniform (hard
+        "drop"/"never" mismatches always stay 0).
+
         A facet the context names with no families ((facet, ())) is unstated in the scope: on a
         facet the list takes with "unstated": "opt_in", the values tagged on it go to weight 0
         (drawn only when picked, the picker still shows them), after every stated facet is
         applied and only if something else in the pool is left to draw."""
         out = list(items)
-        for facet, mode, costs in self._facet_costs([o for o, _ in out], context):
+        for facet, mode, costs in self._facet_costs([o for o, _ in out], context, relax=relax):
             spoken = [c is not None for c in costs]
             nxt = [(o, w * c) if c is not None else (o, w) for (o, w), c in zip(out, costs)]
             before = sum(w for (_, w), s in zip(out, spoken) if s)
@@ -286,10 +291,12 @@ class Leaf:
             out = nxt
         return out
 
-    def _facet_costs(self, texts: Sequence[str], context: Sequence[Tuple[str, Sequence[str]]]):
+    def _facet_costs(self, texts: Sequence[str], context: Sequence[Tuple[str, Sequence[str]]], *,
+                     relax: float = 0.0):
         """For each context facet this list takes: (facet, mode, each text's cost), the cost
         None for a text the facet doesn't speak to (no tag, a neutral value, not in this list)."""
         neutral = vocabulary().context_neutral
+        r = max(-1.0, min(1.0, float(relax)))
         # Stated facets first, unstated ones last: what is held for want of a setting is held among
         # what the stated context left, so it can tell when holding would leave nothing to draw.
         for facet, families in sorted(context, key=lambda c: not c[1]):
@@ -303,8 +310,20 @@ class Leaf:
             want = {f for f in families if not f.startswith(LESS)}
             less = {f[len(LESS):] for f in families if f.startswith(LESS)} - want
             keep = set(neutral.get(facet, ()))
-            factor = 0.0 if mode[0] in ("never", "drop") else mode[1]
+            hard = mode[0] in ("never", "drop")
+            factor = 0.0 if hard else mode[1]
+            has_less = facet in self.less
             less_factor = self.less.get(facet, factor)
+            if r < 0.0:
+                if not hard:
+                    factor *= 1.0 + 0.75 * r
+                if not hard or has_less:
+                    less_factor *= 1.0 + 0.65 * r
+            elif r > 0.0:
+                if not hard:
+                    factor = factor + (0.85 - factor) * r
+                if not hard or has_less:
+                    less_factor = less_factor + (0.95 - less_factor) * r
 
             def cost(t: Optional[Tuple[str, ...]]) -> Optional[float]:
                 if t is None or set(t) & keep:

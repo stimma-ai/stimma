@@ -451,12 +451,12 @@ async def test_shipped_draws_count_and_top_up(monkeypatch, profile):
     entry = await settled(PROMPT, profile)
     store = P.store_for(profile)
     light = slot(entry, "lighting")
-    for seed in range(24):
+    for seed in range(16):
         r = prep.realize(entry, profile_id=profile, seed=seed)
         count_draw(entry, r, profile_id=profile)
     await P.writer_for(profile).drain()
-    assert len(store.variants(light["pool"])) == 50   # topped up at 80% of 30
-    assert sum(store.uses(light["pool"]).values()) == 24 and max(store.uses(light["pool"]).values()) == 1
+    assert len(store.variants(light["pool"])) == 40   # topped up at 80% of 20
+    assert sum(store.uses(light["pool"]).values()) == 16 and max(store.uses(light["pool"]).values()) == 1
     # previews count nothing
     before = dict(store.uses(light["pool"]))
     prep.realize(entry, profile_id=profile, seed=99)

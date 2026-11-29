@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { effectiveWay, firstStage, promptVaries, promptWrites, stageTile, isPrepareFailureCode, pollDelay, prepareBody, fallbackNotice, prepareErrorCode, prepareSettingsSig, readPending, shownKey, WORDS_AS_WRITTEN, programRunActions, shapePromptOptions, type PrepareInputs, type PromptOptionsContext } from './fluentSubmit.ts'
+import { DEFAULT_VARIETY, clampVariety, varietyBucket, effectiveWay, firstStage, promptVaries, promptWrites, stageTile, isPrepareFailureCode, pollDelay, prepareBody, fallbackNotice, prepareErrorCode, prepareSettingsSig, readPending, shownKey, WORDS_AS_WRITTEN, programRunActions, shapePromptOptions, type PrepareInputs, type PromptOptionsContext } from './fluentSubmit.ts'
 
 const saved = (extra: Record<string, any> = {}) => ({
   autoImprove: { enabled: true, instructions: '' },  // a new tool: Detail level High
@@ -229,4 +229,36 @@ test('the chat model writes the prompt for a Detail level or a translation', () 
   assert.equal(promptWrites({ autoImprove: { enabled: false }, translate: { enabled: true } }), true)
   assert.equal(promptWrites({ autoImprove: { enabled: false }, translate: { enabled: false } }), false)
   assert.equal(promptWrites(undefined), false)
+})
+
+test('variety clamps to [0, 1], quantizes prepareSettingsSig by bucket, and sends exact float in prepareBody', () => {
+  assert.equal(DEFAULT_VARIETY, 0.55)
+  assert.equal(clampVariety(undefined), 0.55)
+  assert.equal(clampVariety(Number.NaN), 0.55)
+  assert.equal(clampVariety(-0.4), 0)
+  assert.equal(clampVariety(1.7), 1)
+  assert.equal(clampVariety(0.65), 0.65)
+
+  // Coarse buckets match backend thresholds (<0.125, <0.375, <0.675, <0.875)
+  assert.equal(varietyBucket(0), 0)
+  assert.equal(varietyBucket(0.1), 0)
+  assert.equal(varietyBucket(0.25), 0.25)
+  assert.equal(varietyBucket(0.45), 0.55)
+  assert.equal(varietyBucket(0.55), 0.55)
+  assert.equal(varietyBucket(0.65), 0.55)
+  assert.equal(varietyBucket(0.8), 0.8)
+  assert.equal(varietyBucket(0.95), 1)
+
+  const plain: PrepareInputs = { toolId: 't', prompt: 'a <cat>', projectId: 3 }
+  // Fine tweaks within the default bucket keep prepareSettingsSig identical (no unnecessary /prepare),
+  // while prepareBody sends the exact continuous float.
+  assert.equal(prepareSettingsSig({ ...plain, variety: 0.45 }), prepareSettingsSig(plain))
+  assert.equal(prepareSettingsSig({ ...plain, variety: 0.55 }), prepareSettingsSig(plain))
+  assert.equal(prepareSettingsSig({ ...plain, variety: 0.65 }), prepareSettingsSig(plain))
+  assert.equal(prepareBody({ ...plain, variety: 0.65 }).variety, 0.65)
+  assert.equal(prepareBody({ ...plain, variety: 1.5 }).variety, 1)
+  // Crossing a write bucket changes prepareSettingsSig.
+  assert.notEqual(prepareSettingsSig({ ...plain, variety: 0.0 }), prepareSettingsSig(plain))
+  assert.notEqual(prepareSettingsSig({ ...plain, variety: 1.0 }), prepareSettingsSig(plain))
+  assert.equal(prepareSettingsSig({ ...plain, variety: 0.9 }), prepareSettingsSig({ ...plain, variety: 1.0 }))
 })

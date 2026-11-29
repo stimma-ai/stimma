@@ -69,6 +69,8 @@ export interface PromptOptions {
   // trigger words in the prompt (Fluent and Direct), and tell Fluent the LoRA notes.
   loraTriggers?: boolean
   loraNotes?: boolean
+  // Fluent variety dial (0.0 grounded -> 1.0 wild; absent: default 0.55).
+  variety?: number
 }
 
 export const DEFAULT_PROMPT_OPTIONS: PromptOptions = {

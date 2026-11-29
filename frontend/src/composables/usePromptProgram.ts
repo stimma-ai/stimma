@@ -1,7 +1,7 @@
 import { computed, nextTick, onUnmounted, ref, watch, type ComputedRef, type Ref } from 'vue'
 import axios from 'axios'
 import { getApiBase } from '../apiConfig'
-import { pollDelay, prepareBody, prepareErrorCode, prepareSettingsSig, readPending, shownKey, type PrepareInputs } from '../utils/fluentSubmit'
+import { clampVariety, pollDelay, prepareBody, prepareErrorCode, prepareSettingsSig, readPending, shownKey, type PrepareInputs } from '../utils/fluentSubmit'
 import {
   addOwn as addOwnTo, carriedIds, carryChoices, cleanState, dropVariant, followId, isChanged, keptPools, listChoiceAt, lookOf, numberRepeats, optionsOf as optionsIn, poolWithout,
   chosenModes, clearMode as clearModeIn, modeOf as modeIn, readChoices, resetState, setMode as setModeIn, slotIdsOf, wireState, type SlotLookKind,
@@ -77,6 +77,7 @@ export function usePromptProgram(o: Options) {
     projectId: o.projectId.value,
     modes: chosenModes(states.value),
     elements: o.elements?.() ?? null,
+    variety: o.promptOptions.value?.variety,
   })
   /** Everything but the prompt text: a prompt prepared under the same settings can still run. */
   const settingsSig = computed(() => prepareSettingsSig(inputs()))
@@ -332,9 +333,11 @@ export function usePromptProgram(o: Options) {
   /** What a submit carries as promptOptions.program. `fixed` replays an earlier image's draws exactly. */
   function payload(fixed?: Record<string, any>, drawSeed?: number) {
     if (status.value === 'off') return undefined
+    const v = o.promptOptions.value?.variety
     return {
       enabled: true,
       choices: wireChoices.value,
+      ...(v != null ? { variety: clampVariety(v) } : {}),
       ...(fixed ? { fixed } : {}),
       // Its own seed, never the image's. Absent: each image draws fresh.
       ...(drawSeed != null ? { draw_seed: drawSeed } : {}),

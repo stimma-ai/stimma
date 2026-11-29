@@ -227,13 +227,15 @@ def test_a_reading_that_names_a_list_there_isnt_stands_as_its_words():
     assert e["slots"][0]["degraded"] and fill(e, 0).prompt == "A thing"
 
 
-def test_articles_follow_the_variant_and_a_doubled_one_goes(store):
+def test_articles_follow_the_variant_and_a_doubled_one_goes(tmp_path):
     reading = {"slots": [{"n": 1, "kind": "free", "label": "Coat", "lead": "", "category": "coat",
                           "free": {"about": "her coat", "lists": []}}]}
-    e = stock(entry_of("a woman in a <coat>", reading), store, {"coat": ["olive trench coat"]})
-    assert draw(e, store, 0).prompt == "A woman in an olive trench coat"
-    e = stock(entry_of("a woman in a <coat>", reading), store, {"coat": ["a long wool coat"]})
-    assert draw(e, store, 0).prompt == "A woman in a long wool coat"
+    s1 = P.VariantStore(tmp_path / "v1")
+    e = stock(entry_of("a woman in a <coat>", reading), s1, {"coat": ["olive trench coat"]})
+    assert draw(e, s1, 0).prompt == "A woman in an olive trench coat"
+    s2 = P.VariantStore(tmp_path / "v2")
+    e = stock(entry_of("a woman in a <coat>", reading), s2, {"coat": ["a long wool coat"]})
+    assert draw(e, s2, 0).prompt == "A woman in a long wool coat"
 
 
 def test_spans_say_where_each_drawn_value_stands(store):

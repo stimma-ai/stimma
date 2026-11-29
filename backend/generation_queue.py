@@ -858,7 +858,8 @@ class GenerationQueue:
                     made = await asyncio.to_thread(
                         realize_and_fix_many, spec['entry'], seeds=seeds, pins=spec.get('pins'),
                         edits=spec.get('edits'), chosen=spec.get('chosen'),
-                        profile_id=spec.get('profile_id'), project_id=spec.get('project_id'))
+                        profile_id=spec.get('profile_id'), project_id=spec.get('project_id'),
+                        variety=spec.get('variety'))
             except asyncio.CancelledError:
                 raise
             except Exception as e:

@@ -37,6 +37,27 @@ function loraChoices(saved: any): { loraTriggers: boolean; loraNotes: boolean } 
   return { loraTriggers: saved?.loraTriggers !== false, loraNotes: saved?.loraNotes !== false }
 }
 
+/** Default Fluent variety (0.0 grounded -> 1.0 wild); matches backend DEFAULT_VARIETY. */
+export const DEFAULT_VARIETY = 0.55
+
+/** Clamp a raw variety value into [0, 1], defaulting to DEFAULT_VARIETY. */
+export function clampVariety(v: number | null | undefined): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return DEFAULT_VARIETY
+  const c = Math.max(0, Math.min(1, v))
+  return Math.round(c * 1000) / 1000
+}
+
+/** Coarse pool-write bucket matching backend variety_bucket() so fine slider tweaks
+    within a bucket react instantly at draw time without re-triggering /prepare. */
+export function varietyBucket(v: number | null | undefined): number {
+  const x = clampVariety(v)
+  if (x < 0.125) return 0
+  if (x < 0.375) return 0.25
+  if (x < 0.675) return DEFAULT_VARIETY
+  if (x < 0.875) return 0.8
+  return 1
+}
+
 /** What the editor asks /prompt-programs/prepare with. A program depends on the prompt and
     the tool, never on the model's settings, the LoRAs or the canvas. */
 export interface PrepareInputs {
@@ -49,6 +70,9 @@ export interface PrepareInputs {
   /** The tool's attached elements as Fluent's variant writer keeps to them
       ({elements: [{name, instructions: {fluent}}]}): a change means preparing again. */
   elements?: { elements: Array<{ name: string; instructions: { fluent: string } }> } | null
+  /** Continuous 0.0–1.0 Fluent variety dial. Fine tweaks within a write bucket react at draw
+      time without re-preparing; crossing a bucket prepares the matching pool. */
+  variety?: number
 }
 
 /** The body of a prepare (and options, pools, preview) request. */
@@ -59,6 +83,7 @@ export function prepareBody(i: PrepareInputs, extra: Record<string, any> = {}): 
     project_id: i.projectId ?? null,
     ...(i.modes && Object.keys(i.modes).length ? { choices: Object.fromEntries(Object.entries(i.modes).map(([id, mode]) => [id, { mode }])) } : {}),
     ...(i.elements?.elements?.length ? { element_context: i.elements } : {}),
+    ...(i.variety != null ? { variety: clampVariety(i.variety) } : {}),
     ...extra,
   }
 }
@@ -67,7 +92,13 @@ export function prepareBody(i: PrepareInputs, extra: Record<string, any> = {}): 
 export function prepareSettingsSig(i: PrepareInputs): string {
   const modes = i.modes && Object.keys(i.modes).length ? Object.fromEntries(Object.entries(i.modes).sort(([a], [b]) => a.localeCompare(b))) : null
   const elements = i.elements?.elements?.length ? i.elements.elements : null
-  return JSON.stringify({ tool: i.toolId, ...(modes ? { modes } : {}), ...(elements ? { elements } : {}) })
+  const vb = varietyBucket(i.variety)
+  return JSON.stringify({
+    tool: i.toolId,
+    ...(modes ? { modes } : {}),
+    ...(elements ? { elements } : {}),
+    ...(vb !== DEFAULT_VARIETY ? { variety: vb } : {}),
+  })
 }
 
 /** Whether the prompt in the box still has to be sent for reading: it is stale, or a look-up

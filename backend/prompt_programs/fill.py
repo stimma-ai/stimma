@@ -460,7 +460,9 @@ def fill(entry: Dict[str, Any], seed: int, pins: Optional[Dict[str, Sequence[str
                             as_written=choice.as_written, off=choice.off)
         if not variants and not choice.off and not choice.as_written and sid not in fixed:
             more.append(sid)
-        got = pick(variants, uses, choice, rng, s["words"], fixed=fixed.get(sid))
+        from prompt_programs.variants import DEFAULT_VARIETY
+        got = pick(variants, uses, choice, rng, s["words"], fixed=fixed.get(sid),
+                   variety=getattr(options, "variety", DEFAULT_VARIETY))
         values[sid] = got.text
         if got.text is None:
             continue

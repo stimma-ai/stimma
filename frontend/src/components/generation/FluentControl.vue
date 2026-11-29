@@ -95,6 +95,38 @@
               />
             </div>
             <div v-if="showsDetail" :class="['px-3 -mt-1 pb-2 text-[11px] leading-snug text-content-tertiary', llmUnconfigured ? 'opacity-40' : '']" data-detail-line>{{ LEVEL_LINES[enhance] }}</div>
+            <!-- Continuous 0.0-1.0 variety dial: grounded typicality at 0, sweet spot at 0.55, wild at 1. -->
+            <div
+              v-if="showsVariety"
+              :inert="llmUnconfigured || undefined"
+              :aria-disabled="llmUnconfigured || undefined"
+              :class="['px-3 py-2 coarse:py-3', llmUnconfigured ? 'opacity-40' : '']"
+              data-fluent-variety
+            >
+              <div class="flex items-center justify-between mb-1.5">
+                <span class="text-[12px] coarse:text-[13px] text-content">Variety</span>
+                <button
+                  type="button"
+                  :title="varietyValue !== DEFAULT_VARIETY ? `Reset to default (${DEFAULT_VARIETY.toFixed(2)})` : undefined"
+                  :class="['text-[11.5px] font-mono tabular-nums', varietyValue !== DEFAULT_VARIETY ? 'text-content hover:underline cursor-pointer' : 'text-content-tertiary cursor-default']"
+                  @click="varietyValue !== DEFAULT_VARIETY && emit('variety', DEFAULT_VARIETY)"
+                >{{ varietyValue.toFixed(2) }}</button>
+              </div>
+              <input
+                type="range"
+                min="0"
+                max="1"
+                step="0.05"
+                :value="varietyValue"
+                aria-label="Variety"
+                class="w-full h-1 bg-overlay-subtle rounded-full appearance-none cursor-pointer [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-3 [&::-webkit-slider-thumb]:h-3 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-accent [&::-moz-range-thumb]:appearance-none [&::-moz-range-thumb]:w-3 [&::-moz-range-thumb]:h-3 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-accent [&::-moz-range-thumb]:border-0"
+                @input="emit('variety', parseFloat(($event.target as HTMLInputElement).value))"
+              >
+              <div class="mt-1 flex items-center justify-between text-[10.5px] text-content-tertiary">
+                <span>Grounded</span>
+                <span>Wild</span>
+              </div>
+            </div>
             <!-- Where people are from when the prompt doesn't say: one setting for the whole app. -->
             <div
               v-if="showsPeopleFrom"
@@ -261,7 +293,7 @@ import Caret from '../ui/Caret.vue'
 import FluentVocabularyBrowser from './FluentVocabularyBrowser.vue'
 import { PROMPT_BRAND as BRAND } from './promptBrand'
 import { PROMPT_LANGUAGES, promptLanguageByCode, DEFAULT_TRANSLATE_LANGUAGE } from './promptLanguages'
-import { effectiveWay, fallbackNotice, type PromptWay } from '../../utils/fluentSubmit'
+import { DEFAULT_VARIETY, clampVariety, effectiveWay, fallbackNotice, type PromptWay } from '../../utils/fluentSubmit'
 
 const props = defineProps<{
   program: PromptProgram
@@ -284,6 +316,8 @@ const props = defineProps<{
   loraNotes?: boolean
   /** Translate the prompt before generating (not in Raw). */
   translate?: { enabled: boolean; language: string }
+  /** Continuous 0.0-1.0 Fluent variety dial (absent: default 0.55). */
+  variety?: number
   /** What the newest image made in this mode was sent with, for the developer dialog. */
   lastPrompt?: string | null
   /** That image's record (its job's `prompt_program`): the filled prompt, what was sent,
@@ -297,6 +331,8 @@ const emit = defineEmits<{
   (e: 'lora', key: 'loraTriggers' | 'loraNotes', on: boolean): void
   /** A language code to translate into, or null for off. */
   (e: 'translate', code: string | null): void
+  /** Continuous 0.0-1.0 Fluent variety value. */
+  (e: 'variety', value: number): void
 }>()
 
 const chip = ref<HTMLElement | null>(null)
@@ -377,6 +413,8 @@ const languageOptions = computed(() => [
 // the prompt fuller; Direct, where it sends the prompt as filled.
 const directDetail = computed(() => !props.ideogramJson)
 const showsDetail = computed(() => tab.value === 'direct' ? directDetail.value : !props.program.unsupported.value)
+const showsVariety = computed(() => tab.value === 'fluent' && !props.program.unsupported.value)
+const varietyValue = computed(() => clampVariety(props.variety))
 // Fluent draws the people in its slots; Direct and Raw have none.
 const peopleFrom = usePeopleFrom()
 const peopleFromOptions = computed(() => placeOptions(peopleFrom.places.value))

@@ -48,6 +48,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import random
 import re
 from collections import Counter
@@ -58,9 +59,9 @@ from core.logging import get_logger
 
 log = get_logger(__name__)
 
-VARIANTS_VERSION = "variants-35"   # variants-35: a person whose looks the prompt states is told them on their turn (the stated question's note), keeps them and leaves them unsaid, the rest of their look still varied. variants-34: each reply opens with what the prompt fixes that a variant could contradict ({"fixed"}), variety stays inside it (details, materials, parts and textures when fitting choices run short), every later turn quotes that line back, and an idea that contradicts anything the prompt states, about the picture or this very part, is rejected, what it states about the part left out of the variant. variants-33: a person whose face is another part of the prompt (reader: face_part) develops no face and no age-showing aspect, and is told to describe none of their face; a kind's answered question may carry its own line for the writer (its "note"). variants-32 (variants-27 to -31 were unlanded drafts of it): a whole camera is one description of how the photograph was taken (its kind of photo and light drawn per variant beside a deep-focus lens, a framing or a film idea, 8 to 16 words, no stock AI-photo looks), and a face is one whole face (pieces of three or four parts per variant, said in plain words), as the lists bound to a slot may now say (vocab "writer": {"note", "pieces"}); a face's pieces no one notices (nostrils, pores) are drawn only when asked, and a young prompt's extra face pieces fit its life stage. variants-26: a kind part's variants stay members of the kind its words name, every word of them still true: a category word becomes a more specific kind of itself or stays with words of its own added, never a neighboring thing, every later turn is reminded so, and an idea that would make the part something else is rejected. variants-25: a named thing the user chose to vary is written as other real members of the kind the reader says it is one of (kind_of), each with a few words showing it, none of its words kept, one that still has its words as a run dropped, in a first write of 30; one specific thing is never a narrower kind its words don't name (a forced flesh-out of "fox" wrote "fennec fox"). variants-24: a person is only who they are and how they look: no action, pose, held thing or scene (posture and carried things are no longer aspects; hair and worn accessories are, typical dress has no gear), and a person whose clothes the picture hides is told to describe none. variants-23: one specific thing is told each variant adds words of its own (a bare name was written back 10 of 10). variants-22: a part naming one specific thing is written as that thing every time: its words kept as typed, capitals and all, no member seeds, its state, condition, angle, moment, details and surroundings varied. variants-21: trans and non-binary genders are drawn only when the words ask for them (gender shares 0); the writer's worked example seeds no gender. variants-20: a typical-dress variant develops its dress alone, from any headwear down, shown no list and no grooming aspect (a short list is dealt out across the other variants instead of shown whole), and is two thirds of a person whose role and place imply their dress; a session started again after a turn that left out gender is told so; a list shown whole has its colors filled in; a camera part whole is how the picture is taken, never a device. variants-19: a typical-dress variant puts on the headwear people like them typically wear and leaves their hair unsaid. variants-18: a young prompt's every slot drops adult-only seeds and is told a child is in the picture; a child is seeded with their age and child words. variants-17: the writer is told each kind's rules from its vocabulary data, in the kinds' order; a heritage may come with its look. variants-16: a couple, a family and a group are written as such (who a couple is drawn by its list, one shared heritage); a third of a person's variants wear what is typical for who and where they are; light is described as light; a camera part is how the picture is taken. variants-15: one streamed session per pool, a turn joins the log only when it kept half; a list too short for cores is shown whole; a fragment cut at markup is dropped; a variant's descent seed may stand inside the kept words. variants-14: a variant cut at the next slot's markup drops its copy of the words up to it ("grandmother with"). variants-13: a variant that is an article or determiner alone is dropped (stored pools hold "a"). variants-12: a free slot's idea lists are narrowed by its words (stored pools hold a tractor for "sports car"); a gender needs only the words that tell it from the others its words allow. variants-11: a descent is written in only where it can be true (a picked one still must be); look ideas come per variant on its seed line. variants-10: a/an set right when stored. variants-9: a person's look ideas fit their age. variants-8: light seeded by ideas, held to the place. variants-7: people vary their shape; age shows only where open. variants-6: worked person examples, fuller people. variants-5: a person is authored, two aspects per variant; gender must be stated; cores the pool has come last. variants-4: a variant drops its article after a determined phrase. variants-3: the writer is shown the words around the slot and continues the phrase. variants-2: an age seed only where the words leave age open; a copied single word is cut
+VARIANTS_VERSION = "variants-36"   # variants-36: continuous 0.0-1.0 variety dial (temperature, tier weights, mismatch relaxation, soft frequency decay on natural-prior traits, typical share, rule phrasing), per-variant descent/age context re-weighting, N_OTHER 20, and per-variant typicality metadata. variants-35: a person whose looks the prompt states is told them on their turn (the stated question's note), keeps them and leaves them unsaid, the rest of their look still varied. variants-34: each reply opens with what the prompt fixes that a variant could contradict ({"fixed"}), variety stays inside it (details, materials, parts and textures when fitting choices run short), every later turn quotes that line back, and an idea that contradicts anything the prompt states, about the picture or this very part, is rejected, what it states about the part left out of the variant. variants-33: a person whose face is another part of the prompt (reader: face_part) develops no face and no age-showing aspect, and is told to describe none of their face; a kind's answered question may carry its own line for the writer (its "note"). variants-32 (variants-27 to -31 were unlanded drafts of it): a whole camera is one description of how the photograph was taken (its kind of photo and light drawn per variant beside a deep-focus lens, a framing or a film idea, 8 to 16 words, no stock AI-photo looks), and a face is one whole face (pieces of three or four parts per variant, said in plain words), as the lists bound to a slot may now say (vocab "writer": {"note", "pieces"}); a face's pieces no one notices (nostrils, pores) are drawn only when asked, and a young prompt's extra face pieces fit its life stage. variants-26: a kind part's variants stay members of the kind its words name, every word of them still true: a category word becomes a more specific kind of itself or stays with words of its own added, never a neighboring thing, every later turn is reminded so, and an idea that would make the part something else is rejected. variants-25: a named thing the user chose to vary is written as other real members of the kind the reader says it is one of (kind_of), each with a few words showing it, none of its words kept, one that still has its words as a run dropped, in a first write of 30; one specific thing is never a narrower kind its words don't name (a forced flesh-out of "fox" wrote "fennec fox"). variants-24: a person is only who they are and how they look: no action, pose, held thing or scene (posture and carried things are no longer aspects; hair and worn accessories are, typical dress has no gear), and a person whose clothes the picture hides is told to describe none. variants-23: one specific thing is told each variant adds words of its own (a bare name was written back 10 of 10). variants-22: a part naming one specific thing is written as that thing every time: its words kept as typed, capitals and all, no member seeds, its state, condition, angle, moment, details and surroundings varied. variants-21: trans and non-binary genders are drawn only when the words ask for them (gender shares 0); the writer's worked example seeds no gender. variants-20: a typical-dress variant develops its dress alone, from any headwear down, shown no list and no grooming aspect (a short list is dealt out across the other variants instead of shown whole), and is two thirds of a person whose role and place imply their dress; a session started again after a turn that left out gender is told so; a list shown whole has its colors filled in; a camera part whole is how the picture is taken, never a device. variants-19: a typical-dress variant puts on the headwear people like them typically wear and leaves their hair unsaid. variants-18: a young prompt's every slot drops adult-only seeds and is told a child is in the picture; a child is seeded with their age and child words. variants-17: the writer is told each kind's rules from its vocabulary data, in the kinds' order; a heritage may come with its look. variants-16: a couple, a family and a group are written as such (who a couple is drawn by its list, one shared heritage); a third of a person's variants wear what is typical for who and where they are; light is described as light; a camera part is how the picture is taken. variants-15: one streamed session per pool, a turn joins the log only when it kept half; a list too short for cores is shown whole; a fragment cut at markup is dropped; a variant's descent seed may stand inside the kept words. variants-14: a variant cut at the next slot's markup drops its copy of the words up to it ("grandmother with"). variants-13: a variant that is an article or determiner alone is dropped (stored pools hold "a"). variants-12: a free slot's idea lists are narrowed by its words (stored pools hold a tractor for "sports car"); a gender needs only the words that tell it from the others its words allow. variants-11: a descent is written in only where it can be true (a picked one still must be); look ideas come per variant on its seed line. variants-10: a/an set right when stored. variants-9: a person's look ideas fit their age. variants-8: light seeded by ideas, held to the place. variants-7: people vary their shape; age shows only where open. variants-6: worked person examples, fuller people. variants-5: a person is authored, two aspects per variant; gender must be stated; cores the pool has come last. variants-4: a variant drops its article after a determined phrase. variants-3: the writer is shown the words around the slot and continues the phrase. variants-2: an age seed only where the words leave age open; a copied single word is cut
 N_PERSON = 40          # the first write for a person
-N_OTHER = 30           # the first write for anything else
+N_OTHER = 20           # the first write for anything else (2 turns of 10; lazy top-up writes more when drawn down)
 TOPUP = 20             # a top-up, and More like these
 MIN_POOL = 12          # a first write that keeps fewer asks more turns (MORE_TURNS), then once more later
 MORE_TURNS = 3         # at most this many turns past a first write's planned ones, while it is under MIN_POOL
@@ -75,10 +76,95 @@ WRITE_TOKENS = 4500    # the reply budget for 40 variants of about 20 words, wit
 FIRST_TOKEN_SECONDS = 30.0   # a turn's first text, at most (measured: 0.2-0.6 s warm, 4.4 s for a cold 15k-token log)
 STALL_SECONDS = 20.0         # between two texts of a streamed turn, at most
 TURN_SECONDS = 120.0         # one turn, at most (a turn of 10 takes 3-7 s on a local model, a person ~10 s)
-WRITE_TEMPERATURE = 0.8
+DEFAULT_VARIETY = 0.55       # the sweet spot: natural priors, grounded everyday choices, genuine variety
+WRITE_TEMPERATURE = 0.65     # default LLM temperature at DEFAULT_VARIETY
 
 AGE = "person.age_band"   # the age list (vocab.AGE_LIST): the minors rules read it, so it is the engine's
 STAGE = "life_stage"   # the age list's facet the picker browses it by (baby, child, teen, young adult, ...)
+
+
+def clamp_variety(v: Any) -> float:
+    """Clamp a continuous variety value to [0.0, 1.0], falling back to DEFAULT_VARIETY."""
+    if v is None or isinstance(v, bool):
+        return DEFAULT_VARIETY
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return DEFAULT_VARIETY
+    if math.isnan(f) or math.isinf(f):
+        return DEFAULT_VARIETY
+    return max(0.0, min(1.0, f))
+
+
+VARIETY_BUCKETS = (0.0, 0.25, 0.55, 0.8, 1.0)
+
+
+def variety_bucket(v: Any) -> float:
+    """Quantize variety into 5 coarse pool write buckets (0.0, 0.25, 0.55, 0.8, 1.0) so fine
+    slider adjustments steer draw-time weighting immediately without spamming LLM rewrites, while
+    the default 0.55 lands squarely on its own bucket."""
+    f = clamp_variety(v)
+    if f < 0.125:
+        return 0.0
+    if f < 0.375:
+        return 0.25
+    if f < 0.675:
+        return 0.55
+    if f < 0.875:
+        return 0.8
+    return 1.0
+
+
+def variety_mark(v: Any) -> str:
+    """Stable key mark for a variety write bucket, empty for the default bucket so default keys
+    stay compact."""
+    b = variety_bucket(v)
+    return "" if b == variety_bucket(DEFAULT_VARIETY) else f"{b:.2f}"
+
+
+def _lerp3(v: float, lo: float, mid: float, hi: float, pivot: float = DEFAULT_VARIETY) -> float:
+    """Piecewise linear interpolation through (0.0, lo), (pivot, mid), (1.0, hi)."""
+    if v <= pivot:
+        t = v / pivot if pivot > 0 else 0.0
+        return lo + (mid - lo) * t
+    t = (v - pivot) / (1.0 - pivot) if pivot < 1.0 else 1.0
+    return mid + (hi - mid) * t
+
+
+@dataclass(frozen=True)
+class VarietyConfig:
+    """Write-time levers derived smoothly from continuous variety in [0.0, 1.0]."""
+    variety: float
+    temperature: float
+    tier_weights: Dict[str, float]
+    mismatch_relax: float   # [-1.0, 1.0]: -1 stricter priors, 0 vocab baseline, +1 near-uniform rare priors
+    decay_k: float          # soft frequency decay w /= (1 + k * count) on natural-prior traits
+    rule_mode: str          # "conservative" | "balanced" | "wild"
+
+    def typical_share_for(self, base: float) -> float:
+        """Scale a kind's typical-dress share: higher at low variety, lower at high variety."""
+        hi_share = max(base, 0.75)
+        lo_share = min(base, 0.10)
+        return max(0.0, min(1.0, _lerp3(self.variety, hi_share, base, lo_share)))
+
+
+def variety_config(variety: Any = DEFAULT_VARIETY) -> VarietyConfig:
+    """Compute write-time parameters for a continuous variety value in [0.0, 1.0]."""
+    v = clamp_variety(variety)
+    temp = round(_lerp3(v, 0.25, 0.65, 1.10), 4)
+    tiers = {
+        "typical": round(_lerp3(v, 1.0, 1.0, 0.60), 4),
+        "plausible": round(_lerp3(v, 0.02, 0.20, 1.00), 4),
+        "unusual": round(_lerp3(v, 0.001, 0.025, 1.40), 4),
+    }
+    if v <= DEFAULT_VARIETY:
+        relax = -(1.0 - v / DEFAULT_VARIETY)
+    else:
+        relax = ((v - DEFAULT_VARIETY) / (1.0 - DEFAULT_VARIETY)) ** 1.5
+    decay_k = round(_lerp3(v, 0.0, 0.08, 1.5), 4)
+    mode = "conservative" if v <= 0.25 else "wild" if v >= 0.80 else "balanced"
+    return VarietyConfig(variety=v, temperature=temp, tier_weights=tiers, mismatch_relax=round(relax, 4),
+                         decay_k=decay_k, rule_mode=mode)
 
 # askable chat model: (messages, project_id, max_tokens, temperature) -> reply text. One that can
 # stream also has `.stream(messages, project_id, max_tokens, temperature)`: an async iterator of
@@ -359,6 +445,7 @@ class Seeds:
     (kinds.ROLES; vocab/kinds/*.json)."""
     descent: Optional[Bank] = None        # the heritage role: one per variant, its look given, its word where it can be true
     descent_pinned: bool = False          # the heritages are the user's picks: each must appear
+    descent_context: Tuple[str, ...] = () # stated single heritage(s) whose context tags still weight look ideas when descent is None
     gender: Optional[Bank] = None         # the who role (a gender, who a couple is): one per variant, told
     gender_fits: Optional[Tuple[str, ...]] = None   # what the words allow of it (None: not narrowed); picks don't change it
     age: Optional[Bank] = None            # the age role: one per variant, told, only where the words leave it open
@@ -451,19 +538,22 @@ def kind_seeds(kind: Any, *, heritage: Optional[Tuple[str, Optional[Sequence[str
     answers = dict(answers or {})
     minor = tuple(dict.fromkeys([*(minor_ages(list(ages)) if ages else ()), *minor]))
     filt = bool(minor) or bool(young)   # `young`: the youngest stage of a young prompt
-    # What their age gives the lists of their look (graying, life stage: vocab tags), so a young
-    # woman's ideas hold no salt-and-pepper or thinning hair.
+    # Apply age context to the bank upfront ONLY when age is narrowed (not open across all adult
+    # ages, which would collapse graying/life_stage across 18-90 and leak gray/thinning onto
+    # 22-year-olds). Open age is applied per variant in draw_seeds() from each spec's drawn s.age.
     look = dict(stated or {})
     age_leaf = vocabulary().get(AGE)
-    if ages and age_leaf is not None:
+    if ages and age_leaf is not None and not _open_age(ages):
         for facet in age_leaf.gives:
             fams = sorted({f for a in ages for f in (age_leaf.context_tags(a, facet) or ())})
             if fams:
                 look[facet] = fams
     from prompt_programs.places import weigh
     d = bank(heritage[0], heritage[1], minor=filt) if heritage else None
+    descent_ctx: Tuple[str, ...] = ()
     if d is not None and stated_descent and len(d.values) == 1:
-        d = None   # their words name it already
+        descent_ctx = tuple(d.texts())
+        d = None   # their words name it already, but keep its context tags for draw_seeds()
     if d is not None:
         d = replace(d, values=weigh(d.values, place, heritage[0]))   # the context mix, within what their words allow
     notes, room, second = [], k.room, 0.0
@@ -504,6 +594,7 @@ def kind_seeds(kind: Any, *, heritage: Optional[Tuple[str, Optional[Sequence[str
     if one:
         notes, second = [], 0.0
         d = who = heritage = None
+        descent_ctx = ()
         idea_banks, core, spread, each_banks = [], None, None, ()
         dropped += list(asp.one_drop) if asp is not None else []
     if asp is not None:
@@ -515,7 +606,7 @@ def kind_seeds(kind: Any, *, heritage: Optional[Tuple[str, Optional[Sequence[str
         if asp.typical and not one:
             typical = not any(_answered(answers.get(x)) for x in (asp.typical.get("unless") or {}).get("answered") or ())
             share = asp.typical_share(answers)
-    return Seeds(descent=d, place=tuple(sorted(place.items())) if place else None,
+    return Seeds(descent=d, descent_context=descent_ctx, place=tuple(sorted(place.items())) if place else None,
                  heritage_list=heritage[0] if heritage else "",
                  gender=bank(who[0], asked_who(who[0], who[1])) if who else None, who_list=who[0] if who else "",
                  who_label=who_rule.label if who_rule else "gender", who_say=who_rule.say if who_rule else "short",
@@ -608,6 +699,7 @@ class Spec:
     room: int = 0                   # words it may add (0: MAX_ADDED_WORDS)
     each: Tuple[Tuple[str, str, bool], ...] = ()   # (label, value, must show)
     typical: bool = False           # one of the typical share: no list idea
+    tier_score: Optional[float] = None   # typicality signal [0.0..1.0] from drawn seed tiers / typical flag
 
     def line(self) -> str:
         def quoted(t: str, look: str) -> str:
@@ -744,31 +836,136 @@ class Drawn:
         return [x for s in self.specs for x in s.ideas]
 
 
-def draw_seeds(rng: random.Random, seeds: Seeds, n: int, words: str = "", used_cores: Sequence[str] = ()) -> Drawn:
+TIER_SCORES = {"typical": 1.0, "plausible": 0.5, "unusual": 0.15}
+
+
+def _reweight_tier(b: Bank, tier_weights: Dict[str, float], vocab: Any) -> Bank:
+    """Re-scale a bank's weights from baseline vocab TIER_WEIGHTS to variety-adjusted tier_weights,
+    preserving per-value scale and scene-level context weights."""
+    from prompt_programs.vocab import TIER_WEIGHTS
+    leaf = vocab.get(b.list_id)
+    if leaf is None:
+        return b
+    out: List[Tuple[str, float]] = []
+    for t, w in b.values:
+        v = leaf.value(t)
+        if v is None:
+            out.append((t, w))
+            continue
+        base_tw = TIER_WEIGHTS.get(v.tier, TIER_WEIGHTS["plausible"])
+        new_tw = tier_weights.get(v.tier, tier_weights["plausible"])
+        out.append((t, w * (new_tw / base_tw) if base_tw > 0 else w))
+    if not any(w > 0 for _, w in out):
+        return b
+    return replace(b, values=tuple(out))
+
+
+def _soft_decay_list(leaf: Any, vocab: Any) -> bool:
+    """Natural-prior closed person lists (hair color, eye color, hair texture, skin tone, etc.):
+    use soft frequency decay instead of hard batch-wide exclusion so natural traits like black hair
+    repeat realistically across a 40-person batch rather than exhausting into rare/dyed seeds."""
+    if leaf is None or not leaf.closed:
+        return False
+    return any((vocab.context.get(f) or {}).get("scope") == "person" for f in leaf.takes)
+
+
+def _merge_context_tags(leaf: Any, values: Sequence[str], facet: str) -> Tuple[str, ...]:
+    """Union context tags across one or more values on `facet`, preserving LESS (~) markers for
+    families that appear only as less common."""
+    from prompt_programs.vocab import LESS
+    want: Set[str] = set()
+    less: Set[str] = set()
+    for val in values:
+        for tag in leaf.context_tags(val, facet) or ():
+            if tag.startswith(LESS):
+                less.add(tag[len(LESS):])
+            else:
+                want.add(tag)
+    less -= want
+    return tuple(sorted(want)) + tuple(LESS + f for f in sorted(less))
+
+
+def _spec_context(s: Spec, seeds: Seeds, vocab: Any) -> List[Tuple[str, Tuple[str, ...]]]:
+    """Per-variant context facets from this variant's descent (or stated single heritage) and its
+    age (or narrowed age band when age isn't seeded per variant)."""
+    ctx: List[Tuple[str, Tuple[str, ...]]] = []
+    heritage_vals = [s.descent] if s.descent else list(seeds.descent_context)
+    heritage_lid = (seeds.descent.list_id if seeds.descent is not None else "") or seeds.heritage_list
+    heritage_leaf = vocab.get(heritage_lid) if heritage_lid else None
+    if heritage_vals and heritage_leaf is not None:
+        for facet in heritage_leaf.gives:
+            tags = _merge_context_tags(heritage_leaf, heritage_vals, facet)
+            if tags:
+                ctx.append((facet, tags))
+    age_leaf = vocab.get(AGE)
+    age_vals: Sequence[str] = ()
+    if s.age:
+        age_vals = (s.age,)
+    elif seeds.age_fits and not _open_age(seeds.age_fits):
+        age_vals = seeds.age_fits
+    if age_vals and age_leaf is not None:
+        for facet in age_leaf.gives:
+            tags = _merge_context_tags(age_leaf, age_vals, facet)
+            if tags:
+                ctx.append((facet, tags))
+    return ctx
+
+
+def _tier_score_of(items: Sequence[Tuple[str, str]], vocab: Any) -> Optional[float]:
+    """Typicality score [0.0..1.0] from a spec's raw drawn vocab seeds: blends mean and min so an
+    unusual seed visibly marks the variant as spicier."""
+    scores: List[float] = []
+    for text, lid in items:
+        leaf = vocab.get(lid) if lid else None
+        v = leaf.value(text) if leaf is not None else None
+        if v is not None:
+            scores.append(TIER_SCORES.get(v.tier, 0.5))
+    if not scores:
+        return None
+    return round(0.5 * (sum(scores) / len(scores)) + 0.5 * min(scores), 4)
+
+
+def draw_seeds(rng: random.Random, seeds: Seeds, n: int, words: str = "", used_cores: Sequence[str] = (),
+               *, variety: float = DEFAULT_VARIETY) -> Drawn:
     """Per variant its heritage (the write's heritages in proportion to the mix), who value and
     age (each by its list's weights), core (each value once before any repeats, the ones the pool
     hasn't built on first), its each-role values and, for a kind with aspects, the aspects to
     develop (every combination in a shuffled cycle, so the set doesn't share one template; the
     typical share instead develops what is typical and takes no list idea); its own 1-2 ideas from
-    the long idea lists, on its seed line, no repeats in a batch; short idea lists shown whole.
-    `words`: the slot's words (a who value they state, or that every value they allow shares, needs
-    no seed line: gender_needs)."""
+    the long idea lists, weighted per variant by its descent and age context (soft frequency decay
+    on natural-prior closed person traits, strict batch uniqueness on creative/open lists); short
+    idea lists shown whole. `variety` in [0.0, 1.0] scales tier weights, context mismatch penalty,
+    soft decay strength, and typical share. `words`: the slot's words (a who value they state, or
+    that every value they allow shares, needs no seed line: gender_needs)."""
     import itertools
     from prompt_programs.vocab import vocabulary
-    cores = _spread(rng, seeds.core, n, used_cores) if seeds.core is not None else []
+    vocab = vocabulary()
+    cfg = variety_config(variety)
+    core_bank = _reweight_tier(seeds.core, cfg.tier_weights, vocab) if seeds.core is not None else None
+    spread_bank = _reweight_tier(seeds.spread, cfg.tier_weights, vocab) if seeds.spread is not None else None
+    each_banks = tuple((label, _reweight_tier(b, cfg.tier_weights, vocab), say, show)
+                       for label, b, say, show in seeds.each)
+    idea_banks = [_reweight_tier(b, cfg.tier_weights, vocab) for b in seeds.ideas]
+    cores = _spread(rng, core_bank, n, used_cores) if core_bank is not None else []
     asp = seeds.aspects
-    present = {"heritage": seeds.descent, "who": seeds.gender, "age": seeds.age, "core": seeds.core}
+    present = {"heritage": seeds.descent, "who": seeds.gender, "age": seeds.age, "core": core_bank}
     gone = set(seeds.dropped) | {a for a, role in seeds.drop_if_none if present.get(role) is None}
     aspects = [a for a in asp.items if a not in gone] if asp is not None else []
     combos = list(itertools.combinations(aspects, asp.per_variant)) if asp is not None and len(aspects) >= asp.per_variant else []
     rng.shuffle(combos)
     typ = asp.typical if asp is not None and seeds.typical else None
-    heritage_leaf = vocabulary().get(seeds.descent.list_id) if seeds.descent is not None else None
+    eff_typical_share: Optional[float] = None
+    if typ is not None:
+        base_share = float(typ.get("share") or 0.0) if seeds.typical_share is None else seeds.typical_share
+        eff_typical_share = cfg.typical_share_for(base_share)
+    heritage_leaf = vocab.get(seeds.descent.list_id) if seeds.descent is not None else None
     specs: List[Spec] = []
+    raw_seeds: List[List[Tuple[str, str]]] = []   # per spec: raw (template/text, list_id) for tier_score
     descents = _in_proportion(rng, seeds.descent.values, n) if seeds.descent is not None else []
     room = seeds.room
     for i in range(n):
         s = Spec(who_label=seeds.who_label, room=room, several=room > MAX_ADDED_WORDS)
+        raw: List[Tuple[str, str]] = []
         if seeds.descent is not None:
             s.descent = descents[i]
             s.descent_required = seeds.descent_pinned
@@ -783,7 +980,7 @@ def draw_seeds(rng: random.Random, seeds: Seeds, n: int, words: str = "", used_c
             s.pair = seeds.who_say == "value"
         if seeds.person and combos:
             s.develop = combos[i % len(combos)]
-            if typ is not None and asp.typical_at(i, seeds.typical_share):
+            if typ is not None and asp.typical_at(i, eff_typical_share):
                 # No look ideas and no list: what is typical for who and where they are, beside
                 # aspects the typical share may develop (none of its `without`: their hair).
                 off = {typ.get("replaces"), *(typ.get("without") or ())}
@@ -795,44 +992,73 @@ def draw_seeds(rng: random.Random, seeds: Seeds, n: int, words: str = "", used_c
                 s.typical = True
         if seeds.age is not None:
             s.age = _weighted(rng, seeds.age.values)
-        if cores:
-            s.core = _palette_fill(cores[i], rng, seeds.core.list_id)
-        if seeds.each:
-            s.each = tuple((label, _palette_fill(_weighted(rng, b.values), rng, b.list_id), show == "must")
-                           for label, b, say, show in seeds.each)
+        if cores and core_bank is not None:
+            raw.append((cores[i], core_bank.list_id))
+            s.core = _palette_fill(cores[i], rng, core_bank.list_id)
+        if each_banks:
+            picked_each: List[Tuple[str, str, bool]] = []
+            for label, b, say, show in each_banks:
+                t = _weighted(rng, b.values)
+                raw.append((t, b.list_id))
+                picked_each.append((label, _palette_fill(t, rng, b.list_id), show == "must"))
+            s.each = tuple(picked_each)
         specs.append(s)
-    core_leaf = vocabulary().get(seeds.core.list_id) if seeds.core is not None else None
+        raw_seeds.append(raw)
+    core_leaf = vocab.get(core_bank.list_id) if core_bank is not None else None
     if core_leaf is not None and core_leaf.pieces:
-        _more_pieces(rng, specs, seeds.core, core_leaf, young=seeds.young)
-    short_ideas = [b for b in seeds.ideas if len(b.values) <= SHORTLIST]
-    long_ = [b for b in seeds.ideas if len(b.values) > SHORTLIST]
+        _more_pieces(rng, specs, core_bank, core_leaf, young=seeds.young)
+        for s, raw in zip(specs, raw_seeds):
+            raw.extend(s.ideas)
+    short_ideas = [b for b in idea_banks if len(b.values) <= SHORTLIST]
+    long_ = [b for b in idea_banks if len(b.values) > SHORTLIST]
     if short_ideas and any(s.typical for s in specs):
         # A list shown whole reaches every variant of the turn, so with a typical share in the
         # batch a short list is dealt out instead: one of its values to each other variant, each
         # value once before any repeats, and none to the typical share.
-        others = [s for s in specs if not s.typical]
+        others = [(idx, s) for idx, s in enumerate(specs) if not s.typical]
         for b in short_ideas:
-            for s, t in zip(others, _spread(rng, b, len(others))):
+            for (idx, s), t in zip(others, _spread(rng, b, len(others))):
+                raw_seeds[idx].append((t, b.list_id))
                 s.ideas = (*s.ideas, (_palette_fill(t, rng, b.list_id), b.list_id))
         short_ideas = []
-    short = [_filled(b, rng) for b in short_ideas + ([seeds.spread] if seeds.spread is not None else [])]
+    short = [_filled(b, rng) for b in short_ideas + ([spread_bank] if spread_bank is not None else [])]
     seen: set = set(t for s in specs for t, _ in s.ideas)
+    soft_counts: Dict[Tuple[str, str], int] = {}
     if long_:
-        for s in specs:
+        for idx, s in enumerate(specs):
             if s.typical:
                 continue
+            ctx = _spec_context(s, seeds, vocab)
             mine: List[Tuple[str, str]] = []
             for b in rng.sample(long_, min(len(long_), rng.choice([1, 2]))):
-                t = ""
-                for _ in range(8):   # breadth: no repeats within a batch
-                    t = _weighted(rng, b.values)
-                    if t not in seen:
-                        break
-                if t in seen:
+                leaf = vocab.get(b.list_id)
+                pairs: Sequence[Tuple[str, float]] = b.values
+                if leaf is not None and ctx:
+                    pairs = leaf.weigh(pairs, ctx, relax=cfg.mismatch_relax)
+                positive = [(t, w) for t, w in pairs if w > 0]
+                if not positive:
                     continue
-                seen.add(t)
-                mine.append((_palette_fill(t, rng, b.list_id), b.list_id))
+                if _soft_decay_list(leaf, vocab):
+                    decayed = [(t, w / (1.0 + cfg.decay_k * soft_counts.get((b.list_id, t), 0)))
+                               for t, w in positive]
+                    t = _weighted(rng, decayed)
+                    soft_counts[(b.list_id, t)] = soft_counts.get((b.list_id, t), 0) + 1
+                    raw_seeds[idx].append((t, b.list_id))
+                    mine.append((_palette_fill(t, rng, b.list_id), b.list_id))
+                else:
+                    t = ""
+                    for _ in range(8):   # breadth: no repeats within a batch
+                        t = _weighted(rng, positive)
+                        if t not in seen:
+                            break
+                    if t in seen:
+                        continue
+                    seen.add(t)
+                    raw_seeds[idx].append((t, b.list_id))
+                    mine.append((_palette_fill(t, rng, b.list_id), b.list_id))
             s.ideas = (*s.ideas, *mine)
+    for s, raw in zip(specs, raw_seeds):
+        s.tier_score = 1.0 if s.typical else _tier_score_of(raw, vocab)
     return Drawn(specs, short)
 
 
@@ -896,17 +1122,27 @@ EXAMPLES_FIRST = ('"⟦clothing slightly open in the front⟧" (keep "slightly o
 EXAMPLES_LAST = ('"a cozy ⟦room⟧ with a crackling fireplace" (category "room") -> "reading room lined with built-in bookshelves", '
                  'never "a cozy reading room with a crackling fireplace" (the words outside the marks are already in the prompt)')
 
-RULES = (
+RULES_HEAD = (
     "Vary only the thing the marked words name. For a single property (a camera angle, a shot size, a lens, a light, a time of day), say only that property: an angle says where the camera is, a shot size says how much of the subject is in frame, a light says only the light. No grain, style, lens, framing, mood or anything else.",
     'Each variant must read correctly in its exact place in the prompt: read the words right before the marks and right after them. When the words before already begin the phrase the part ends ("a low quality cell phone ⟦type of selfie⟧", "her ⟦outfit⟧", "two ⟦women⟧"), the variant continues that phrase: no article or determiner of its own, and never a word repeated from just before the marks.',
     "Fit the whole prompt: its place, time, medium, framing, number of people, and the notes (lines starting with #). Never move the scene somewhere else.",
     "Other parts in <angle brackets> vary on their own: don't fill them in, and don't repeat what the rest of the prompt already says.",
     "Never add a person or an animal the prompt doesn't have, including through framing: no group selfie, group portrait, two-shot or crowd unless the prompt has that many people.",
     "Visual and concrete: what it looks like, not mood or story.",
-    "Make the variants clearly different from each other, across the whole range the words allow, including uncommon but real choices, all inside what the prompt fixes. At most 20 words each beyond the kept words.",
+)
+
+VARIETY_RULE = {
+    "conservative": "Stick to classic, everyday, typical choices that immediately come to mind for these words—natural, grounded, and unforced—while still varying concrete details inside what the prompt fixes. At most 20 words each beyond the kept words.",
+    "balanced": "Make the variants clearly different from each other using natural, everyday, grounded choices across the range the words allow, all inside what the prompt fixes. At most 20 words each beyond the kept words.",
+    "wild": "Make the variants vividly different and surprising—push into unusual, offbeat, and striking real-world choices across the wildest range the words allow, all inside what the prompt fixes. At most 20 words each beyond the kept words.",
+}
+
+RULES_TAIL = (
     'Vary only inside what the prompt fixes: every variant must still be true with everything on your "fixed" line. A direction that would change any of it (another time of day, weather, season, place, number of people, framing or style) is never written, however different it would make the variant; when the fitting choices run short, vary details, materials, parts and textures instead.',
     'Each variant stands alone: never "another", "also", "again" or a reference to other variants.',
 )
+
+RULES = (*RULES_HEAD, VARIETY_RULE["balanced"], *RULES_TAIL)
 
 # The minors policy (stimma-plans MINORS_POLICY.md): the engine's, never a kind's.
 MINOR_RULES = (
@@ -914,23 +1150,38 @@ MINOR_RULES = (
     "If a person may be under 18, nothing sexual or adult-coded.",
 )
 
-SEED_RULES = (
-    'ideas: random ideas from vocabulary lists for this variant, for breadth and uncommon picks. Use each where it could be true here, adjusting its wording a little if needed, and name the ones used in the variant\'s "idea" field, separated by "; " ("" for none). Reject one that can\'t be true in this prompt, would make the part something other than what its words name (a ship for "rowboat", a shrub for "tree", a skyscraper in "quiet hamlet"), or doesn\'t suit this variant, listing it under "rejected", copied exactly. An idea that would change or contradict anything the prompt states, about the picture (its time, light, weather, place, people, framing or style) or about this very part (a person\'s skin, descent, hair, eyes, build, age, expression, clothing or jewelry), can\'t be true here: reject it, and leave what the prompt already states about this part out of the variant rather than restating or changing it.',
-    'core: build this variant on that value, adding a few words that place it in this prompt. If it can\'t be true in this prompt, use another value of the same kind and list the core under "rejected".',
+_IDEAS_RULE_TAIL = (
+    'adjusting its wording a little if needed, and name the ones used in the variant\'s "idea" field, separated by "; " ("" for none). '
+    'Reject one that can\'t be true in this prompt, would make the part something other than what its words name (a ship for "rowboat", a shrub for "tree", a skyscraper in "quiet hamlet"), '
+    'or doesn\'t suit this variant, listing it under "rejected", copied exactly. '
+    'An idea that would change or contradict anything the prompt states, about the picture (its time, light, weather, place, people, framing or style) '
+    'or about this very part (a person\'s skin, descent, hair, eyes, build, age, expression, clothing or jewelry), can\'t be true here: '
+    'reject it, and leave what the prompt already states about this part out of the variant rather than restating or changing it.'
 )
+
+VARIETY_IDEAS_RULE = {
+    "conservative": "ideas: suggested ideas from vocabulary lists for this variant. Use each only where it feels natural and typical here, " + _IDEAS_RULE_TAIL,
+    "balanced": "ideas: random ideas from vocabulary lists for this variant, for variety. Use each where it could be true here, " + _IDEAS_RULE_TAIL,
+    "wild": "ideas: random ideas from vocabulary lists for this variant, for breadth and unexpected picks. Lean into them wherever they could be true here, " + _IDEAS_RULE_TAIL,
+}
+
+_CORE_SEED_RULE = 'core: build this variant on that value, adding a few words that place it in this prompt. If it can\'t be true in this prompt, use another value of the same kind and list the core under "rejected".'
+
+SEED_RULES = (VARIETY_IDEAS_RULE["balanced"], _CORE_SEED_RULE)
 
 REPLY = """Reply with one JSON object per line and nothing else: no list around them, no code fence. First, one line saying in a few words what the prompt fixes that a variant of this part could contradict (its time of day, light or weather, season, place, who and how many, framing, medium or style): {"fixed": "..."}. Then, only if some ideas or cores don't fit, one line {"rejected": ["..."]}. Then one line per variant, in order:
 {"n": 1, "text": "...", "idea": "..."}"""
 
 
-def system_text(n: Any = "{n}") -> str:
+def system_text(n: Any = "{n}", *, variety: float = DEFAULT_VARIETY) -> str:
     """The writer's system prompt: the engine's framing and rules with every kind's writing rules
     (vocab/kinds/*.json writer: examples, rules, seed_rules), in the kinds' order."""
     from prompt_programs.vocab import vocabulary
+    mode = variety_config(variety).rule_mode
     kinds = vocabulary().ordered_kinds()
     examples = [EXAMPLES_FIRST, *(x for k in kinds for x in k.writer_examples), EXAMPLES_LAST]
-    rules = [*RULES, *(x for k in kinds for x in k.writer_rules), *MINOR_RULES]
-    seeds = [*(x for k in kinds for x in k.seed_rules), *SEED_RULES]
+    rules = [*RULES_HEAD, VARIETY_RULE[mode], *RULES_TAIL, *(x for k in kinds for x in k.writer_rules), *MINOR_RULES]
+    seeds = [*(x for k in kinds for x in k.seed_rules), VARIETY_IDEAS_RULE[mode], _CORE_SEED_RULE]
     return "\n".join([SYSTEM_HEAD.replace("{n}", str(n)), *(f"- {x}" for x in examples), "", "Rules:",
                       *(f"- {x}" for x in rules), "", "Per-variant seeds, one line per variant when given:",
                       *(f"- {x}" for x in seeds), "", REPLY])
@@ -1031,7 +1282,8 @@ class Slot:
         return kept_chunks(self.words, valid_category(self.words, self.category, self.kind))
 
 
-def messages(slot: Slot, drawn: Drawn, seeds: Seeds, have: Sequence[str] = ()) -> List[Dict[str, str]]:
+def messages(slot: Slot, drawn: Drawn, seeds: Seeds, have: Sequence[str] = (), *,
+             variety: float = DEFAULT_VARIETY) -> List[Dict[str, str]]:
     """The writer's request for one batch."""
     from prompt_programs.vocab import vocabulary
     kind = vocabulary().kind(slot.kind)
@@ -1082,7 +1334,7 @@ def messages(slot: Slot, drawn: Drawn, seeds: Seeds, have: Sequence[str] = ()) -
     if any(s.core for s in drawn.specs):
         lines += ["", CORE_NOTE]
     lines += ["", f"Write {n} variants."]
-    return [{"role": "system", "content": system_text(n)}, {"role": "user", "content": "\n".join(lines)}]
+    return [{"role": "system", "content": system_text(n, variety=variety)}, {"role": "user", "content": "\n".join(lines)}]
 
 
 # --------------------------------------------------------------------------- repair and check
@@ -1380,12 +1632,13 @@ def turn_tokens(n: int) -> int:
 FIRST_NOTE = "Number them from 1; I will ask for more in later turns."
 
 
-def first_turn(slot: Slot, drawn: Drawn, seeds: Seeds, have: Sequence[str] = (), again: str = "") -> List[Dict[str, str]]:
+def first_turn(slot: Slot, drawn: Drawn, seeds: Seeds, have: Sequence[str] = (), again: str = "", *,
+               variety: float = DEFAULT_VARIETY) -> List[Dict[str, str]]:
     """A session's opening: the system prompt and the first user turn (the prompt with the slot
     marked, the kept words, the rules, this turn's seed lines; `have`: what the pool holds already,
     when a session starts again over a pool; `again`: what the turn it starts again after got
     wrong, retry_note)."""
-    msgs = messages(slot, drawn, seeds, have)
+    msgs = messages(slot, drawn, seeds, have, variety=variety)
     msgs[1]["content"] += ("\n" + again if again else "") + "\n" + FIRST_NOTE
     return msgs
 
@@ -1414,16 +1667,28 @@ LATER_REMINDER = ("Every variant stays inside that: when the clearly different c
                   "details, materials, parts and textures within them, never what the prompt fixes.")
 
 
-def more_turn(drawn: Drawn, a: int, seeds: Seeds, *, unseeded_start: bool = False, fixed: str = "") -> str:
+def more_turn(drawn: Drawn, a: int, seeds: Seeds, *, unseeded_start: bool = False, fixed: str = "",
+              variety: float = DEFAULT_VARIETY) -> str:
     """A later turn: write n more, numbered on from `a`, with this turn's seed lines, reminded of
     what the writer said the prompt fixes (`fixed`, the session's first "fixed" line). When the
     session opened unseeded (written while the slot's seeds were narrowed), the lists it shows
     whole and the minors line come with the first seeded turn."""
     n = len(drawn.specs)
+    mode = variety_config(variety).rule_mode
     said = f'You said the prompt fixes: "{fixed}". ' if fixed else ""
-    lines = [f"Write {n} more variants of the same marked part, numbered {a} to {a + n - 1}, each clearly different "
-             "from every variant above: not a repeat, not a paraphrase, not the same idea reworded, and each still what "
-             "the first turn asks every variant to be, never a neighboring thing. " + said + LATER_REMINDER]
+    if mode == "conservative":
+        lead = (f"Write {n} more classic, everyday variants of the same marked part, numbered {a} to {a + n - 1}, "
+                "each distinct from the variants above in concrete details without drifting into odd or contrived "
+                "choices, and each still what the first turn asks every variant to be, never a neighboring thing. ")
+    elif mode == "wild":
+        lead = (f"Write {n} more bold, unexpected variants of the same marked part, numbered {a} to {a + n - 1}, "
+                "pushing into fresh, surprising territory clearly different from every variant above—not a repeat "
+                "or paraphrase—and each still what the first turn asks every variant to be, never a neighboring thing. ")
+    else:
+        lead = (f"Write {n} more variants of the same marked part, numbered {a} to {a + n - 1}, each clearly different "
+                "from every variant above: not a repeat, not a paraphrase, not the same idea reworded, and each still what "
+                "the first turn asks every variant to be, never a neighboring thing. ")
+    lines = [lead + said + LATER_REMINDER]
     if unseeded_start:
         if minors_lines(seeds):
             lines += ["", *minors_lines(seeds)]
@@ -1598,7 +1863,8 @@ async def _consume(it: Any, on_text: Callable[[str], None], t0: float,
 async def write_turn(slot: Slot, drawn: Drawn, sent: List[Dict[str, Any]], *, ask: Ask, a: int = 1,
                      project_id: Optional[int] = None, seen: Optional[set] = None,
                      landed: Optional[Callable[[Dict[str, Any]], bool]] = None,
-                     cut: Optional[asyncio.Event] = None) -> Turn:
+                     cut: Optional[asyncio.Event] = None,
+                     variety: float = DEFAULT_VARIETY) -> Turn:
     """One turn of a session: `sent` is what goes to the model, `drawn` this turn's seeds
     (numbered from `a`). Streamed where `ask` can stream (`ask.stream`), else the whole reply at
     once. Each variant is repaired and checked the moment its object completes, and handed to
@@ -1668,7 +1934,11 @@ async def write_turn(slot: Slot, drawn: Drawn, sent: List[Dict[str, Any]], *, as
         idea = _norm(obj.get("idea") or "") if isinstance(obj.get("idea"), str) else ""
         if idea and idea.lower() != spec.core.lower():
             got["idea"] = idea
-        v = {"text": fixed, "seeds": got}
+        v: Dict[str, Any] = {"text": fixed, "seeds": got}
+        if spec.typical:
+            v["typical"] = True
+        if spec.tier_score is not None:
+            v["score"] = round(spec.tier_score, 3)
         if landed is not None:
             try:
                 if landed(v) is False:
@@ -1713,17 +1983,18 @@ async def write_turn(slot: Slot, drawn: Drawn, sent: List[Dict[str, Any]], *, as
     t0 = time.monotonic()
     stream = getattr(ask, "stream", None)
     tokens_ = turn_tokens(len(drawn.specs))
+    temp = variety_config(variety).temperature
     whole = stream is None
     try:
         if stream is not None:
             try:
-                it = stream(sent, project_id, tokens_, temperature=WRITE_TEMPERATURE).__aiter__()
+                it = stream(sent, project_id, tokens_, temperature=temp).__aiter__()
                 out.first = await _consume(it, on_text, t0, cut)
                 out.streamed = True
             except StreamUnsupported:
                 whole = True   # this provider answers whole: the same turn, all at once
         if whole:
-            call = ask(sent, project_id, tokens_, temperature=WRITE_TEMPERATURE)
+            call = ask(sent, project_id, tokens_, temperature=temp)
             if cut is None:
                 async with asyncio.timeout(TURN_SECONDS):
                     reply = await call
@@ -1784,9 +2055,12 @@ def split(drawn: Drawn, size: int = TURN) -> List[Drawn]:
     return [Drawn(drawn.specs[a:b], drawn.short) for a, b in zip(bounds, bounds[1:])]
 
 
-__all__ = ["AGE", "CUT", "STAGE", "Ask", "Bank", "Deadline", "Drawn", "N_OTHER", "N_PERSON", "MIN_POOL", "MORE_TURNS",
-           "ObjectReader", "Pins", "SHORTLIST", "Seeds", "kind_seeds", "system_text", "typical_text", "Session", "Slot", "Spec", "TOPUP", "TURN", "Turn",
-           "VARIANTS_VERSION", "age_stages", "asked_who", "opt_in_who", "age_years", "allowed_ages", "article_before", "ask_writer", "bank",
-           "check", "context_words", "draw_seeds", "first_turn", "retry_note", "gender_mark", "gender_needs", "has_run", "kept_chunks", "list_seeds", "messages",
-           "minor_line", "minor_words", "minors_lines", "young_line", "more_turn", "parse_reply", "person_seeds", "repair", "reply_text", "split", "stages_of",
-           "tokens", "valid_category", "write_turn", "year_ages"]
+__all__ = ["AGE", "CUT", "DEFAULT_VARIETY", "STAGE", "Ask", "Bank", "Deadline", "Drawn", "N_OTHER", "N_PERSON",
+           "MIN_POOL", "MORE_TURNS", "ObjectReader", "Pins", "SHORTLIST", "Seeds", "VarietyConfig", "kind_seeds",
+           "system_text", "typical_text", "Session", "Slot", "Spec", "TOPUP", "TURN", "Turn", "VARIANTS_VERSION",
+           "age_stages", "asked_who", "opt_in_who", "age_years", "allowed_ages", "article_before", "ask_writer", "bank",
+           "check", "clamp_variety", "context_words", "draw_seeds", "first_turn", "retry_note", "gender_mark",
+           "gender_needs", "has_run", "kept_chunks", "list_seeds", "messages", "minor_line", "minor_words",
+           "minors_lines", "young_line", "more_turn", "parse_reply", "person_seeds", "repair", "reply_text", "split",
+           "stages_of", "tokens", "valid_category", "variety_bucket", "variety_config", "variety_mark", "write_turn",
+           "year_ages"]

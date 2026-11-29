@@ -717,7 +717,8 @@ def realize_and_fix(entry: Dict[str, Any], *, seed: int, pins: Optional[Dict[str
                     profile_id: Optional[str] = None, project_id: Optional[int] = None,
                     revision: Optional[Dict[str, Any]] = None, cfg: Any = None,
                     judge: Any = None, canceled: Optional[Callable[[], bool]] = None,
-                    chosen: Optional[Dict[str, Any]] = None) -> Tuple[Any, Optional[Dict[str, Any]]]:
+                    chosen: Optional[Dict[str, Any]] = None,
+                    variety: Optional[float] = None) -> Tuple[Any, Optional[Dict[str, Any]]]:
     """realize(), then the fix pass when a fix judge is set (fix_model) and the program
     has pick specs. An exact replay (`revision`) is never fixed. Returns the result and
     the fix record (None when no fix ran; {"judge", "skipped"} when the draw has fewer than
@@ -727,10 +728,11 @@ def realize_and_fix(entry: Dict[str, Any], *, seed: int, pins: Optional[Dict[str
     if revision:
         from prompt_programs.program import realize
         return realize(entry, seed=seed, pins=pins, fixed=fixed, edits=edits,
-                       profile_id=profile_id, project_id=project_id, revision=revision, chosen=chosen), None
+                       profile_id=profile_id, project_id=project_id, revision=revision, chosen=chosen,
+                       variety=variety), None
     out = realize_and_fix_many(entry, seeds=[seed], pins=pins, fixed=fixed, edits=edits,
                                profile_id=profile_id, project_id=project_id, cfg=cfg, judge=judge,
-                               canceled=canceled, chosen=chosen)[0]
+                               canceled=canceled, chosen=chosen, variety=variety)[0]
     if isinstance(out, Exception):
         raise out
     return out
@@ -741,7 +743,8 @@ def realize_and_fix_many(entry: Dict[str, Any], *, seeds: Sequence[int], pins: O
                          profile_id: Optional[str] = None, project_id: Optional[int] = None,
                          cfg: Any = None, judge: Any = None,
                          canceled: Optional[Callable[[], bool]] = None,
-                         chosen: Optional[Dict[str, Any]] = None) -> List[Any]:
+                         chosen: Optional[Dict[str, Any]] = None,
+                         variety: Optional[float] = None) -> List[Any]:
     """realize_and_fix() for several seeds of one program, their fix loops sharing each
     judge pass. Per seed: (result, fix record or None), exactly what realize_and_fix
     gives for that seed alone, or the exception its draw raised. Blocking.
@@ -753,7 +756,7 @@ def realize_and_fix_many(entry: Dict[str, Any], *, seeds: Sequence[int], pins: O
 
     from prompt_programs.fluent import runtime_for
     # One runtime for the batch: each first draw is noted, so the next takes another variant.
-    rt = runtime_for(entry, chosen=chosen, profile_id=profile_id, project_id=project_id)
+    rt = runtime_for(entry, chosen=chosen, profile_id=profile_id, project_id=project_id, variety=variety)
 
     def draw_once(s: int, fx: Optional[Dict[str, Any]], ed: Optional[Dict[str, Any]]) -> Any:
         return realize(entry, seed=s, pins=pins, fixed=fx, edits=ed, profile_id=profile_id,

@@ -181,7 +181,7 @@ class Kind:
     questions: Tuple[Question, ...] = ()
     details: Dict[str, Detail] = field(default_factory=dict)
     noun_default: str = ""
-    first_write: int = 30
+    first_write: int = 20
     room: int = 0
     draws: Tuple[DrawRule, ...] = ()
     aspects: Optional[Aspects] = None
@@ -386,7 +386,7 @@ def parse_kind(d: Any, where: str) -> Kind:
         v = d.get(k, 0)
         if not isinstance(v, int) or isinstance(v, bool) or v < 0:
             raise Bad(f"{w}: {k} must be a whole number")
-    first = d.get("first_write") or 30
+    first = d.get("first_write") or 20
     if not 1 <= first <= 100:
         raise Bad(f"{w}: first_write must be between 1 and 100")
     return Kind(kid, int(d.get("order", 100)), _strs(r, "recognize", w), _str(r, "heading", w), _str(r, "text", w),

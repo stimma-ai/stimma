@@ -200,7 +200,7 @@ def realize(entry: Dict[str, Any], *, seed: int, pins: Optional[Dict[str, Any]] 
             fixed: Optional[Dict[str, Any]] = None, edits: Optional[Dict[str, Any]] = None,
             profile_id: Optional[str] = None, project_id: Optional[int] = None,
             revision: Optional[Dict[str, Any]] = None, runtime: Any = None, unmask: bool = True,
-            chosen: Optional[Dict[str, Any]] = None) -> RunResult:
+            chosen: Optional[Dict[str, Any]] = None, variety: Optional[float] = None) -> RunResult:
     """One generation's prompt from a prepared entry (slots.prepare), each slot drawn from its
     pool of variants (prompt_programs.fluent). `chosen`: each slot's Choice (choices.expand);
     `pins` and `edits`: the user lists' (and the judge's removals). Pass a recorded `revision` to
@@ -212,7 +212,8 @@ def realize(entry: Dict[str, Any], *, seed: int, pins: Optional[Dict[str, Any]] 
     from prompt_programs.fluent import runtime_for
     clean_pins = {str(k): [str(x) for x in (v if isinstance(v, list) else [v])] for k, v in (pins or {}).items() if v}
     clean_edits = {str(k): v for k, v in (edits or {}).items() if isinstance(v, dict)}
-    rt = runtime or runtime_for(entry, chosen=chosen, profile_id=profile_id, project_id=project_id, revision=revision)
+    rt = runtime or runtime_for(entry, chosen=chosen, profile_id=profile_id, project_id=project_id,
+                                revision=revision, variety=variety)
     held = {**getattr(rt, "fixed", {}), **(fixed or {})}
     result = fill(entry, seed, clean_pins, held or None, clean_edits or None, options=rt)
     if unmask and entry.get("exact"):  # the user's [exact text], straight to the image model

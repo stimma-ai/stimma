@@ -320,6 +320,8 @@ interface PromptOptions {
   raw?: boolean
   /** Tool View's prompt menu: the prompt as written, no model. */
   direct?: boolean
+  /** Fluent variety dial (0.0 grounded -> 1.0 wild; absent: default 0.55). */
+  variety?: number
 }
 
 interface Props {

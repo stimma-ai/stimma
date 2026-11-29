@@ -18,7 +18,7 @@ from prompt_programs.fill import ProgramError
 from prompt_programs.variant_pools import (
     Choice, Job, Pick, PoolWriter, VariantStore, person_pickers, store_for, writer_for,
 )
-from prompt_programs.variants import Slot
+from prompt_programs.variants import DEFAULT_VARIETY, Slot, clamp_variety
 
 log = get_logger(__name__)
 
@@ -54,10 +54,11 @@ class Variants:
     """The options service a fill draws slots through (fill.OptionsService)."""
 
     def __init__(self, store: Optional[VariantStore], chosen: Optional[Dict[str, Choice]] = None,
-                 fixed: Optional[Dict[str, str]] = None):
+                 fixed: Optional[Dict[str, str]] = None, variety: float = DEFAULT_VARIETY):
         self.store = store
         self.chosen = dict(chosen or {})
         self.fixed = dict(fixed or {})          # a replay's texts, per slot
+        self.variety = clamp_variety(variety)
         self._overlay: Dict[str, Dict[str, int]] = {}   # draws already made in this batch, per pool
 
     def pool(self, slot: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
@@ -90,7 +91,8 @@ class Variants:
 
 def runtime_for(entry: Dict[str, Any], *, chosen: Optional[Dict[str, Choice]] = None,
                 profile_id: Optional[str] = None, project_id: Optional[int] = None,
-                revision: Optional[Dict[str, Any]] = None, store: Optional[VariantStore] = None) -> Variants:
+                revision: Optional[Dict[str, Any]] = None, store: Optional[VariantStore] = None,
+                variety: Optional[float] = None) -> Variants:
     """What realize() draws a prepared prompt's slots with. A recorded `revision` replays the
     texts it drew; one drawn by an earlier Fluent can't be redrawn (its image keeps its text)."""
     rev = revision if isinstance(revision, dict) else {}
@@ -104,7 +106,8 @@ def runtime_for(entry: Dict[str, Any], *, chosen: Optional[Dict[str, Choice]] = 
                                "and it can't be drawn again exactly.")
         fixed = {str(k): str(v.get("text")) for k, v in (rev.get("variants") or {}).items()
                  if isinstance(v, dict) and v.get("text")}
-    return Variants(store if store is not None else _store(profile_id), chosen, fixed)
+    v = clamp_variety(entry.get("variety") if variety is None else variety)
+    return Variants(store if store is not None else _store(profile_id), chosen, fixed, variety=v)
 
 
 def attach_writer(entry: Dict[str, Any], profile_id: Optional[str] = None) -> None:
@@ -131,7 +134,8 @@ def slot_job(entry: Dict[str, Any], slot: Dict[str, Any], *, model: str = "", pr
               kind=str(slot.get("kind") or "free"), category=str(slot.get("category") or ""),
               one=bool(slot.get("one")), kind_of=str(slot.get("kind_of") or ""),
               elements=str(entry.get("elements") or ""))
-    return Job(key=str(slot["pool"]), slot=sl, seeds=seeds_of(record), project_id=project_id, model=model)
+    return Job(key=str(slot["pool"]), slot=sl, seeds=seeds_of(record), project_id=project_id, model=model,
+               variety=clamp_variety(entry.get("variety")))
 
 
 def early_job(entry: Dict[str, Any], slot: Dict[str, Any], *, model: str = "", project_id: Optional[int] = None
@@ -166,7 +170,8 @@ def early_job(entry: Dict[str, Any], slot: Dict[str, Any], *, model: str = "", p
               kind=str(slot.get("kind") or "free"), category=str(slot.get("category") or ""),
               one=bool(slot.get("one")), kind_of=str(slot.get("kind_of") or ""),
               elements=str(entry.get("elements") or ""))
-    return Job(key=str(slot["pool"]), slot=sl, seeds=seeds, role="early", project_id=project_id, model=model)
+    return Job(key=str(slot["pool"]), slot=sl, seeds=seeds, role="early", project_id=project_id, model=model,
+               variety=clamp_variety(entry.get("variety")))
 
 
 def _model(entry: Dict[str, Any]) -> str:

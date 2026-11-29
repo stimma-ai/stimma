@@ -35,6 +35,7 @@ import hashlib
 import heapq
 import itertools
 import json
+import math
 import os
 import random
 import tempfile
@@ -46,14 +47,14 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from core.logging import get_logger
 from prompt_programs.variants import (
-    AGE, CUT, HAVE_SHOWN, MIN_POOL, MORE_TURNS, TOPUP, TURN, VARIANTS_VERSION, Ask, Pins, Seeds, Session, Slot, Turn,
-    age_stages, age_years, ask_writer, draw_seeds, first_turn, more_turn, reply_text, retry_note, split, stages_of, write_turn,
-    year_ages,
+    AGE, CUT, DEFAULT_VARIETY, HAVE_SHOWN, MIN_POOL, MORE_TURNS, TOPUP, TURN, VARIANTS_VERSION, Ask, Pins, Seeds,
+    Session, Slot, Turn, age_stages, age_years, ask_writer, clamp_variety, draw_seeds, first_turn, more_turn,
+    reply_text, retry_note, split, stages_of, variety_bucket, variety_mark, write_turn, year_ages,
 )
 
 log = get_logger(__name__)
 
-POOL_VERSION = "pool-4"   # pool-4: the pool check is gone (its LLM call per written batch cost more than the broken draws it saved); no check version in the key. pool-3: keyed by the pool check's version (pool_check.CHECK_VERSION): every pool is checked. pool-2: keyed by the minors rules' marks for the whole prompt (seeding.young_marks)
+POOL_VERSION = "pool-5"   # pool-5: keyed by quantized variety bucket (variants.variety_mark) and stores per-variant typicality metadata. pool-4: the pool check is gone (its LLM call per written batch cost more than the broken draws it saved); no check version in the key. pool-3: keyed by the pool check's version (pool_check.CHECK_VERSION): every pool is checked. pool-2: keyed by the minors rules' marks for the whole prompt (seeding.young_marks)
 TOPUP_AT = 0.8      # share of what a slot draws from drawn this round that starts a top-up
 MAX_POOL = 300      # a pool this big stops topping up and cycles least-used
 RETRY_AFTER = 120.0 # seconds a failed first write stands as written before a prepare or poll asks again
@@ -69,14 +70,16 @@ SEEDS_KEPT = 500    # draws with an explicit draw seed remembered per prompt
 
 
 def pool_key(model: Optional[str], words: str, marked: str, notes: Sequence[str], minor: Sequence[str] = (),
-             scene: str = "", place: str = "", mode: str = "", elements: str = "") -> str:
+             scene: str = "", place: str = "", mode: str = "", elements: str = "",
+             variety: Optional[float] = None) -> str:
     """A pool's key: the model, the slot's words, the line its reading was made in (marked) and
     the prompt's notes; a slot's minors marks (`minor`: seeding.young_marks, a child's ages and
     the youngest stage of a young prompt) key a pool of their own, and so does a slot
     read again because an edit elsewhere changed the scene (`scene`, reader.scene_mark), and a
     person whose place context differs (`place`, places.mark: "JP@prompt", "FR@default"), and a
     slot whose way of varying the user chose (`mode`: "one", flesh it out; "kind", vary it), and one
-    written under the tool's attached elements (`elements`: a hash of what the writer is told)."""
+    written under the tool's attached elements (`elements`: a hash of what the writer is told), and
+    a non-default quantized variety bucket (`variety`: variants.variety_mark)."""
     parts: Dict[str, Any] = {"v": POOL_VERSION, "writer": VARIANTS_VERSION, "model": model,
                              "words": words, "marked": marked, "notes": list(notes)}
     if minor:
@@ -89,6 +92,9 @@ def pool_key(model: Optional[str], words: str, marked: str, notes: Sequence[str]
         parts["mode"] = mode
     if elements:
         parts["elements"] = elements
+    vm = variety_mark(variety)
+    if vm:
+        parts["variety"] = vm
     blob = json.dumps(parts, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
 
@@ -140,11 +146,12 @@ class VariantStore:
         return out
 
     def variants(self, key: str) -> List[Dict[str, Any]]:
-        """The pool in order: {"text", "seeds", "batch"}; the first of two texts that differ only
-        in case and spacing wins. A text the user removed is never in it."""
+        """The pool in order: {"text", "seeds", "batch", ...}; the first of two texts that differ
+        only in case and spacing wins. A text the user removed is never in it."""
         seen: set = set(self.removed(key))
         out: List[Dict[str, Any]] = []
         for rec in self.batches(key):
+            turn = rec.get("turn")
             for v in rec.get("variants") or []:
                 if not isinstance(v, dict) or not isinstance(v.get("text"), str) or not v["text"].strip():
                     continue
@@ -152,7 +159,14 @@ class VariantStore:
                 if n in seen:
                     continue
                 seen.add(n)
-                out.append({"text": v["text"], "seeds": dict(v.get("seeds") or {}), "batch": rec.get("batch")})
+                item: Dict[str, Any] = {"text": v["text"], "seeds": dict(v.get("seeds") or {}), "batch": rec.get("batch")}
+                if isinstance(turn, int) and not isinstance(turn, bool):
+                    item["turn"] = turn
+                if v.get("typical"):
+                    item["typical"] = True
+                if isinstance(v.get("score"), (int, float)) and not isinstance(v.get("score"), bool):
+                    item["score"] = float(v["score"])
+                out.append(item)
         return out
 
     def has(self, key: str) -> bool:
@@ -368,6 +382,68 @@ def _least(rng: random.Random, items: Sequence[Dict[str, Any]], uses: Dict[str, 
     return rng.choice([v for v in items if uses.get(_norm(v["text"]), 0) == low])
 
 
+def _typicality(v: Dict[str, Any], idx: int, total: int) -> float:
+    """Typicality signal in [0.0, 1.0] (1.0 = most typical/earliest, 0.0 = spiciest/latest),
+    blending seed typicality (typical flag / tier score), turn index, and pool order."""
+    if v.get("own"):
+        return 0.85
+    pos = 1.0 - idx / max(1, total - 1) if total > 1 else 1.0
+    turn_val = v.get("turn")
+    turn_score = (1.0 / (1.0 + 0.5 * max(0, turn_val))) if isinstance(turn_val, int) and not isinstance(turn_val, bool) else None
+    if v.get("typical"):
+        seed_score: Optional[float] = 1.0
+    elif isinstance(v.get("score"), (int, float)) and not isinstance(v.get("score"), bool):
+        seed_score = max(0.0, min(1.0, float(v["score"])))
+    else:
+        seed_score = None
+    if seed_score is not None:
+        if turn_score is not None:
+            return 0.60 * seed_score + 0.25 * turn_score + 0.15 * pos
+        return 0.75 * seed_score + 0.25 * pos
+    if turn_score is not None:
+        return 0.55 * turn_score + 0.45 * pos
+    return 0.35 + 0.50 * pos
+
+
+def _draw(rng: random.Random, items: Sequence[Dict[str, Any]], uses: Dict[str, int],
+          variety: float = DEFAULT_VARIETY) -> Dict[str, Any]:
+    """Variety-controlled draw reacting immediately to continuous variety in [0.0, 1.0]:
+    - At 0.0: concentrates strongly on the most typical / earliest variants (soft use penalty so
+      repeated draws stay grounded near mode collapse).
+    - At default (~0.55): restricts to the strict least-used band while weighting grounded variants
+      strongly ahead of spicier ones so every round opens grounded and rotates without repeats.
+    - At 1.0: strict least-used band with flat-to-tail-boosted weights so unusual/wild variants
+      get full airtime."""
+    if len(items) <= 1:
+        return items[0]
+    v = clamp_variety(variety)
+    total = len(items)
+    counts = [uses.get(_norm(it["text"]), 0) for it in items]
+    low = min(counts)
+    if v <= DEFAULT_VARIETY:
+        beta = 8.0 + (2.4 - 8.0) * (v / DEFAULT_VARIETY)
+    else:
+        beta = 2.4 + (-1.5 - 2.4) * ((v - DEFAULT_VARIETY) / (1.0 - DEFAULT_VARIETY))
+    if v >= 0.35:
+        cands = [(idx, it) for idx, it in enumerate(items) if counts[idx] == low]
+        log_ws = [beta * _typicality(it, idx, total) for idx, it in cands]
+    else:
+        rot = 0.6 + (v / 0.35) * 6.0
+        cands = list(enumerate(items))
+        log_ws = [beta * _typicality(it, idx, total) - rot * (counts[idx] - low) for idx, it in cands]
+    max_lw = max(log_ws)
+    weights = [math.exp(lw - max_lw) for lw in log_ws]
+    tot = sum(weights)
+    if tot <= 0:
+        return rng.choice([it for _, it in cands])
+    x = rng.random() * tot
+    for (_, it), w in zip(cands, weights):
+        x -= w
+        if x <= 0:
+            return it
+    return cands[-1][1]
+
+
 def drawable(variants: Sequence[Dict[str, Any]], choice: Choice) -> List[Dict[str, Any]]:
     """What a slot draws from now: the pinned variants, else the pool's variants whose seeds match
     the picked seeds (with the user's own), else the pool and the user's own."""
@@ -396,7 +472,7 @@ def unasked(variants: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def pick(variants: Sequence[Dict[str, Any]], uses: Dict[str, int], choice: Choice, rng: random.Random, words: str,
-         fixed: Optional[str] = None) -> Pick:
+         fixed: Optional[str] = None, *, variety: float = DEFAULT_VARIETY) -> Pick:
     """One slot's value for one image. Never raises and never comes back with nothing to draw:
     a slot whose pool is empty (not written yet, failed, or nothing matching the picked seeds)
     goes in as its own words, with a single picked descent before them."""
@@ -412,7 +488,7 @@ def pick(variants: Sequence[Dict[str, Any]], uses: Dict[str, int], choice: Choic
         if picked and len(picked) == 1 and not choice.pins.regions:
             return Pick(f"{picked[0]} {words}", "words", {"descent": picked[0]})
         return Pick(words, "words")
-    v = _least(rng, items, uses)
+    v = _least(rng, items, uses) if choice.values else _draw(rng, items, uses, variety)
     source = "pinned" if v.get("pinned") else "own" if v.get("own") else "variant"
     return Pick(v["text"], source, dict(v.get("seeds") or {}))
 
@@ -603,6 +679,7 @@ class Job:
     pins: Pins = field(default_factory=Pins)
     project_id: Optional[int] = None
     model: str = ""
+    variety: float = DEFAULT_VARIETY
 
     @property
     def high(self) -> bool:
@@ -858,7 +935,9 @@ class PoolWriter:
             return []
         cores = [str(v["seeds"]["core"]) for v in have if (v.get("seeds") or {}).get("core")]
         base = len(self.store.batches(job.key))
-        parts = split(draw_seeds(random.Random(f"{job.key}|{base}"), seeds, n, job.slot.words, cores), TURN)
+        v_write = variety_bucket(job.variety)
+        parts = split(draw_seeds(random.Random(f"{job.key}|{base}"), seeds, n, job.slot.words, cores,
+                                 variety=v_write), TURN)
         out: List[str] = []
         restarted, again_note = False, ""
         fresh = False
@@ -871,7 +950,8 @@ class PoolWriter:
                 # Short of MIN_POOL after its planned turns (repeats, drops): one more turn, a few times.
                 more += 1
                 n = max(n, len(out) + TURN)
-                extra = draw_seeds(random.Random(f"{job.key}|{base}|more{more}"), seeds, TURN, job.slot.words, cores)
+                extra = draw_seeds(random.Random(f"{job.key}|{base}|more{more}"), seeds, TURN, job.slot.words, cores,
+                                   variety=v_write)
                 parts = parts + [extra]
             part = parts[i]
             async with self._turn(job, i):
@@ -887,12 +967,12 @@ class PoolWriter:
                 a = len(session.texts) + 1
                 if session.open:
                     user = {"role": "user", "content": more_turn(part, a, seeds, unseeded_start=not session.seeded,
-                                                                     fixed=session.fixed)}
+                                                                     fixed=session.fixed, variety=v_write)}
                     sent = session.sent(user["content"], removed)
                 else:   # a session's opening, or a fresh one over a pool that has variants already
                     a = 1
                     sent = first_turn(job.slot, part, seeds, have=[v["text"] for v in pool][-HAVE_SHOWN:],
-                                      again=again_note if restarted else "")
+                                      again=again_note if restarted else "", variety=v_write)
                     user = sent[1]
                 batch = base + asked   # one label per turn asked, restarts and extra turns too
                 asked += 1
@@ -910,7 +990,7 @@ class PoolWriter:
                     self._cuts[job.key] = cut
                 try:
                     turn = await write_turn(job.slot, part, sent, ask=self.ask, a=a, project_id=job.project_id,
-                                            seen=seen, landed=landed, cut=cut)
+                                            seen=seen, landed=landed, cut=cut, variety=v_write)
                 finally:
                     if cut is not None and self._cuts.get(job.key) is cut:
                         del self._cuts[job.key]
@@ -944,7 +1024,8 @@ class PoolWriter:
                 restarted, fresh = True, True
                 again_note = retry_note(job.slot, dict(turn.dropped), seeds)
                 left = sum(len(p.specs) for p in parts[i:])
-                again = draw_seeds(random.Random(f"{job.key}|{base}|again"), seeds, left, job.slot.words, cores)
+                again = draw_seeds(random.Random(f"{job.key}|{base}|again"), seeds, left, job.slot.words, cores,
+                                   variety=v_write)
                 parts = parts[:i] + split(again, TURN)
                 log.info(f"[variants] {job.slot.words!r}: a turn kept {len(turn.variants)} of {turn.asked} "
                          f"({turn.error or dict(turn.dropped)}); starting its session again")
