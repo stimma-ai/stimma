@@ -125,9 +125,9 @@ async def test_a_submit_waits_on_nothing_but_the_judge_and_improve(tool, monkeyp
     assert len(tool) == 1                            # the one model call in line: Improve
     record = out["prompt_program"]
     assert record["filled"].split("\n")[1] in AS_WRITTEN
-    # one judged part (the list; the slots stand as their words): nothing can conflict, so no judge call
-    assert {d["id"] for d in record["draws"]} == {"list1"} and not judge.asked
-    assert record["fix"] == {"judge": "fake-judge", "skipped": "one part"}
+    # one judged part (the list; the slots stand as their words): MIN_JUDGED = 1 judges single-part draws too
+    assert {d["id"] for d in record["draws"]} == {"list1"} and judge.asked
+    assert record["fix"]["judge"] == "fake-judge" and "rounds" in record["fix"]
 
     model.go.set()
     await slots.idle()

@@ -67,6 +67,9 @@ GATE_SETTLE = 0.01  # seconds turns arriving together are gathered before any is
                     # turn of every slot a prepare starts goes ahead of any one slot's later turns
 YIELD_POLL = 0.25   # seconds between looks while a background top-up gives way to a prepare
 SEEDS_KEPT = 500    # draws with an explicit draw seed remembered per prompt
+PRESCORE_QUARANTINE_CUT = 0.80   # background pre-score p_broken above this soft-quarantines a variant
+AUTO_QUARANTINE_REJECTIONS = 2   # broken rejections across draws that auto-quarantine a variant
+QUARANTINE_MIN_POOL = 2          # minimum active variants kept drawable when soft-quarantining
 
 
 def pool_key(model: Optional[str], words: str, marked: str, notes: Sequence[str], minor: Sequence[str] = (),
@@ -114,6 +117,7 @@ class VariantStore:
         self.root = Path(root)
         self._lock = threading.Lock()
         self._mem: Dict[str, Tuple[int, List[Dict[str, Any]]]] = {}
+        self._judge_mem: Dict[str, Tuple[int, int, Dict[str, Any]]] = {}
 
     def _path(self, key: str, suffix: str = ".jsonl") -> Path:
         from prompt_programs.store import valid_key
@@ -146,9 +150,13 @@ class VariantStore:
         return out
 
     def variants(self, key: str) -> List[Dict[str, Any]]:
-        """The pool in order: {"text", "seeds", "batch", ...}; the first of two texts that differ
-        only in case and spacing wins. A text the user removed is never in it."""
+        """The pool in order: {"text", "seeds", "batch", ...} (with optional typicality metadata
+        and local judge "judge"/"quarantined" fields); the first of two texts that differ only in
+        case and spacing wins. A text the user removed is never in it."""
         seen: set = set(self.removed(key))
+        meta = self._read_judge_meta(key)
+        jscores = meta.get("scores") or {}
+        qmap = meta.get("quarantined") or {}
         out: List[Dict[str, Any]] = []
         for rec in self.batches(key):
             turn = rec.get("turn")
@@ -166,6 +174,11 @@ class VariantStore:
                     item["typical"] = True
                 if isinstance(v.get("score"), (int, float)) and not isinstance(v.get("score"), bool):
                     item["score"] = float(v["score"])
+                sc = jscores.get(n)
+                if isinstance(sc, dict) and "broken" in sc:
+                    item["judge"] = {"broken": float(sc["broken"]), "weirdness": float(sc.get("weirdness", 0.0))}
+                if n in qmap:
+                    item["quarantined"] = True
                 out.append(item)
         return out
 
@@ -311,6 +324,208 @@ class VariantStore:
                 json.dump(got, f, ensure_ascii=False)
             os.replace(tmp, p)
 
+    # -- local judge metadata (scores, soft-quarantine, broken rejection counts)
+    def _read_judge_meta(self, key: str) -> Dict[str, Any]:
+        empty: Dict[str, Any] = {"scores": {}, "quarantined": {}, "rejections": {}}
+        try:
+            p = self._path(key, ".judge.json")
+            st = p.stat()
+        except (OSError, ValueError):
+            self._judge_mem.pop(key, None)
+            return empty
+        hit = self._judge_mem.get(key)
+        if hit and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+            return hit[2]
+        try:
+            got = json.loads(p.read_text("utf-8"))
+        except (OSError, ValueError):
+            return empty
+        if not isinstance(got, dict):
+            return empty
+        meta: Dict[str, Any] = {
+            "scores": got.get("scores") if isinstance(got.get("scores"), dict) else {},
+            "quarantined": got.get("quarantined") if isinstance(got.get("quarantined"), dict) else {},
+            "rejections": {str(k): int(v) for k, v in (got.get("rejections") or {}).items()
+                           if isinstance(v, int) and not isinstance(v, bool)}
+            if isinstance(got.get("rejections"), dict) else {},
+        }
+        self._judge_mem[key] = (st.st_mtime_ns, st.st_size, meta)
+        return meta
+
+    def _write_judge_meta_unlocked(self, key: str, meta: Dict[str, Any]) -> None:
+        p = self._path(key, ".judge.json")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=p.parent, suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False)
+        os.replace(tmp, p)
+        try:
+            st = p.stat()
+            self._judge_mem[key] = (st.st_mtime_ns, st.st_size, meta)
+        except OSError:
+            self._judge_mem.pop(key, None)
+
+    def _pool_norms(self, key: str) -> List[str]:
+        seen: set = set(self.removed(key))
+        out: List[str] = []
+        for rec in self.batches(key):
+            for v in rec.get("variants") or []:
+                if not isinstance(v, dict) or not isinstance(v.get("text"), str) or not v["text"].strip():
+                    continue
+                n = _norm(v["text"])
+                if n not in seen:
+                    seen.add(n)
+                    out.append(n)
+        return out
+
+    def judge_meta(self, key: str) -> Dict[str, Any]:
+        """Local judge metadata for a pool: scores, soft-quarantined entries, rejection counts."""
+        meta = self._read_judge_meta(key)
+        return {
+            "scores": {k: dict(v) for k, v in (meta.get("scores") or {}).items() if isinstance(v, dict)},
+            "quarantined": {k: dict(v) for k, v in (meta.get("quarantined") or {}).items() if isinstance(v, dict)},
+            "rejections": dict(meta.get("rejections") or {}),
+        }
+
+    def judge_scores(self, key: str) -> Dict[str, Dict[str, Any]]:
+        """Per-variant (normalized) local judge scores: {norm: {"broken", "weirdness", "judge"}}."""
+        return self.judge_meta(key)["scores"]
+
+    def quarantined(self, key: str) -> Dict[str, Dict[str, Any]]:
+        """Per-variant (normalized) soft-quarantine records."""
+        return self.judge_meta(key)["quarantined"]
+
+    def rejections(self, key: str) -> Dict[str, int]:
+        """Per-variant (normalized) draw-time broken rejection counts."""
+        return self.judge_meta(key)["rejections"]
+
+    def save_judge_scores(
+        self,
+        key: str,
+        scores: Dict[str, Tuple[float, float]],
+        *,
+        judge_version: str = "",
+        quarantine_cut: float = PRESCORE_QUARANTINE_CUT,
+        min_pool: int = QUARANTINE_MIN_POOL,
+    ) -> List[str]:
+        """Persist local ONNX pre-scores for a pool and soft-quarantine variants with
+        broken > quarantine_cut (worst first) while keeping at least `min_pool` active
+        variants drawable. Returns newly quarantined normalized texts."""
+        if not scores:
+            return []
+        newly: List[str] = []
+        with self._lock:
+            cur = self._read_judge_meta(key)
+            jscores = {k: dict(v) for k, v in (cur.get("scores") or {}).items() if isinstance(v, dict)}
+            qmap = {k: dict(v) for k, v in (cur.get("quarantined") or {}).items() if isinstance(v, dict)}
+            rejs = dict(cur.get("rejections") or {})
+            pool_norms = self._pool_norms(key)
+            pool_set = set(pool_norms)
+            jver = str(judge_version or "")
+            candidates: List[Tuple[float, str]] = []
+            for text, pair in scores.items():
+                n = _norm(text)
+                if not n:
+                    continue
+                broken = float(pair[0])
+                weird = float(pair[1])
+                jscores[n] = {"broken": round(broken, 4), "weirdness": round(weird, 4), "judge": jver}
+                if n in qmap and qmap[n].get("reason") == "prescore" and broken <= quarantine_cut:
+                    qmap.pop(n, None)
+                if n in pool_set and broken > quarantine_cut and n not in qmap:
+                    candidates.append((broken, n))
+            if candidates and pool_norms:
+                candidates.sort(reverse=True)
+                active = sum(1 for pn in pool_norms if pn not in qmap)
+                floor = min(len(pool_norms), max(0, int(min_pool)))
+                for broken, n in candidates:
+                    if active <= floor:
+                        break
+                    qmap[n] = {"reason": "prescore", "broken": round(broken, 4), "judge": jver, "at": time.time()}
+                    active -= 1
+                    newly.append(n)
+            self._write_judge_meta_unlocked(key, {"scores": jscores, "quarantined": qmap, "rejections": rejs})
+        if newly:
+            from prompt_programs.events import pool_changed
+            pool_changed(key)
+        return newly
+
+    def record_rejections(
+        self,
+        key: str,
+        texts: Sequence[str],
+        *,
+        threshold: int = AUTO_QUARANTINE_REJECTIONS,
+        min_pool: int = QUARANTINE_MIN_POOL,
+    ) -> List[str]:
+        """Increment broken rejection counts for known pool variants and auto-quarantine any
+        variant reaching `threshold` rejections while keeping at least `min_pool` active
+        variants drawable. Returns newly quarantined normalized texts."""
+        if not texts:
+            return []
+        newly: List[str] = []
+        with self._lock:
+            pool_norms = self._pool_norms(key)
+            if not pool_norms:
+                return []
+            pool_set = set(pool_norms)
+            matched = list(dict.fromkeys(_norm(t) for t in texts if _norm(t) in pool_set))
+            if not matched:
+                return []
+            cur = self._read_judge_meta(key)
+            jscores = {k: dict(v) for k, v in (cur.get("scores") or {}).items() if isinstance(v, dict)}
+            qmap = {k: dict(v) for k, v in (cur.get("quarantined") or {}).items() if isinstance(v, dict)}
+            rejs = dict(cur.get("rejections") or {})
+            for n in matched:
+                rejs[n] = rejs.get(n, 0) + 1
+            cut = max(1, int(threshold))
+            active = sum(1 for pn in pool_norms if pn not in qmap)
+            floor = min(len(pool_norms), max(0, int(min_pool)))
+            ordered = sorted(
+                matched,
+                key=lambda n: (rejs.get(n, 0), float((jscores.get(n) or {}).get("broken", 0.0))),
+                reverse=True,
+            )
+            for n in ordered:
+                if n in qmap or rejs.get(n, 0) < cut:
+                    continue
+                if active <= floor:
+                    break
+                qmap[n] = {"reason": "auto", "rejections": rejs[n], "at": time.time()}
+                active -= 1
+                newly.append(n)
+            self._write_judge_meta_unlocked(key, {"scores": jscores, "quarantined": qmap, "rejections": rejs})
+        if newly:
+            from prompt_programs.events import pool_changed
+            pool_changed(key)
+        return newly
+
+    def unquarantine(self, key: str, texts: Optional[Sequence[str]] = None) -> List[str]:
+        """Restore soft-quarantined variants (specified `texts`, or all when None) and clear
+        their rejection counts. Returns restored normalized texts."""
+        restored: List[str] = []
+        with self._lock:
+            cur = self._read_judge_meta(key)
+            jscores = {k: dict(v) for k, v in (cur.get("scores") or {}).items() if isinstance(v, dict)}
+            qmap = {k: dict(v) for k, v in (cur.get("quarantined") or {}).items() if isinstance(v, dict)}
+            rejs = dict(cur.get("rejections") or {})
+            targets = list(qmap) if texts is None else list(dict.fromkeys(_norm(t) for t in texts if str(t).strip()))
+            changed = False
+            for n in targets:
+                if n in qmap:
+                    qmap.pop(n, None)
+                    restored.append(n)
+                    changed = True
+                if n in rejs:
+                    rejs.pop(n, None)
+                    changed = True
+            if changed:
+                self._write_judge_meta_unlocked(key, {"scores": jscores, "quarantined": qmap, "rejections": rejs})
+        if restored:
+            from prompt_programs.events import pool_changed
+            pool_changed(key)
+        return restored
+
 
 # --------------------------------------------------------------------------- the user's choice
 
@@ -422,6 +637,16 @@ def _typicality(v: Dict[str, Any], idx: int, total: int) -> float:
     return 0.35 + 0.50 * pos
 
 
+def _judge_log_weight(it: Dict[str, Any], variety: float) -> float:
+    """Log-weight adjustment from local ONNX judge weirdness metadata (0.0 when unscored or at variety=1.0)."""
+    j = it.get("judge")
+    if not isinstance(j, dict) or "weirdness" not in j:
+        return 0.0
+    from prompt_programs.fix import weirdness_weight
+    w = weirdness_weight(float(j["weirdness"]), variety)
+    return math.log(max(1e-6, w))
+
+
 def _draw(rng: random.Random, items: Sequence[Dict[str, Any]], uses: Dict[str, int],
           variety: float = DEFAULT_VARIETY) -> Dict[str, Any]:
     """Variety-controlled draw reacting immediately to continuous variety in [0.0, 1.0]:
@@ -430,7 +655,9 @@ def _draw(rng: random.Random, items: Sequence[Dict[str, Any]], uses: Dict[str, i
     - At default (~0.55): restricts to the strict least-used band while weighting grounded variants
       strongly ahead of spicier ones so every round opens grounded and rotates without repeats.
     - At 1.0: strict least-used band with flat-to-tail-boosted weights so unusual/wild variants
-      get full airtime."""
+      get full airtime.
+    When variants carry local ONNX judge weirdness scores, high-weirdness variants are smoothly
+    down-weighted via weirdness_weight() at lower variety values."""
     if len(items) <= 1:
         return items[0]
     v = clamp_variety(variety)
@@ -443,11 +670,12 @@ def _draw(rng: random.Random, items: Sequence[Dict[str, Any]], uses: Dict[str, i
         beta = 2.4 + (-1.5 - 2.4) * ((v - DEFAULT_VARIETY) / (1.0 - DEFAULT_VARIETY))
     if v >= 0.35:
         cands = [(idx, it) for idx, it in enumerate(items) if counts[idx] == low]
-        log_ws = [beta * _typicality(it, idx, total) for idx, it in cands]
+        log_ws = [beta * _typicality(it, idx, total) + _judge_log_weight(it, v) for idx, it in cands]
     else:
         rot = 0.6 + (v / 0.35) * 6.0
         cands = list(enumerate(items))
-        log_ws = [beta * _typicality(it, idx, total) - rot * (counts[idx] - low) for idx, it in cands]
+        log_ws = [beta * _typicality(it, idx, total) - rot * (counts[idx] - low) + _judge_log_weight(it, v)
+                  for idx, it in cands]
     max_lw = max(log_ws)
     weights = [math.exp(lw - max_lw) for lw in log_ws]
     tot = sum(weights)
@@ -461,9 +689,26 @@ def _draw(rng: random.Random, items: Sequence[Dict[str, Any]], uses: Dict[str, i
     return cands[-1][1]
 
 
+def _active_pool(cands: Sequence[Dict[str, Any]], min_pool: int = QUARANTINE_MIN_POOL) -> List[Dict[str, Any]]:
+    """Filter soft-quarantined variants out of a candidate list (never filtering the user's own).
+    If no active variants remain (e.g. a narrow seed pin or every active option was removed),
+    rescue the least-broken quarantined variants up to `min_pool` so drawing never goes empty."""
+    if not any(v.get("quarantined") and not v.get("own") for v in cands):
+        return list(cands)
+    active = [v for v in cands if not v.get("quarantined") or v.get("own")]
+    if active:
+        return active
+    floor = min(len(cands), max(1, int(min_pool)))
+    quar = [(i, v) for i, v in enumerate(cands) if v.get("quarantined") and not v.get("own")]
+    quar.sort(key=lambda iv: (float((iv[1].get("judge") or {}).get("broken", 1.0)), iv[0]))
+    rescued = {i for i, _ in quar[:floor]}
+    return [v for i, v in enumerate(cands) if i in rescued]
+
+
 def drawable(variants: Sequence[Dict[str, Any]], choice: Choice) -> List[Dict[str, Any]]:
     """What a slot draws from now: the pinned variants, else the pool's variants whose seeds match
-    the picked seeds (with the user's own), else the pool and the user's own."""
+    the picked seeds (with the user's own), else the pool and the user's own. Soft-quarantined
+    variants are excluded while preserving pinned/own variants and a non-empty fallback."""
     by = {_norm(v["text"]): v for v in variants}
     own = [{"text": t, "seeds": {}, "own": True} for t in choice.add if _norm(t) not in by]
     if choice.values:
@@ -472,8 +717,8 @@ def drawable(variants: Sequence[Dict[str, Any]], choice: Choice) -> List[Dict[st
     pool = list(variants) if choice.pins.gender else unasked(variants)   # a gender is asked only by its pick
     if choice.pins:
         hit = [v for v in pool if matches(v.get("seeds") or {}, choice.pins)]
-        return hit + own if hit else []
-    return pool + own
+        return _active_pool(hit + own) if hit else []
+    return _active_pool(pool + own)
 
 
 def unasked(variants: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -697,6 +942,8 @@ class Job:
     project_id: Optional[int] = None
     model: str = ""
     variety: float = DEFAULT_VARIETY
+    label: str = ""
+    template: str = ""
 
     @property
     def high(self) -> bool:
@@ -751,6 +998,7 @@ class PoolWriter:
         self._failed: Dict[str, Tuple[str, float]] = {}   # key -> (why, when)
         self._early: set = set()   # pools an unseeded opening turn was asked for (once each)
         self._thin: set = set()    # pools whose short first write was asked again (once each)
+        self._prescore: set = set()   # background local-ONNX pre-score tasks
         self._gate: Optional[CallGate] = None
         self._turns: Dict[str, CallGate] = {}   # per pool: one turn at a time, by priority
         self._cuts: Dict[str, asyncio.Event] = {}   # per pool: set to cut its background top-up's turn now
@@ -993,12 +1241,14 @@ class PoolWriter:
                     user = sent[1]
                 batch = base + asked   # one label per turn asked, restarts and extra turns too
                 asked += 1
+                turn_written: List[str] = []
 
-                def landed(v: Dict[str, Any], batch: int = batch) -> bool:
+                def landed(v: Dict[str, Any], batch: int = batch, written: List[str] = turn_written) -> bool:
                     if not self._room(job, out, n):
                         return False
                     self.store.append(job.key, self._record(job, batch, turn=i, variants=[v]))
                     out.append(v["text"])
+                    written.append(v["text"])
                     return True
                 # A background top-up's turn gives its pool to More like these the moment it comes
                 # (more()): what closed is kept, and More's turn starts at once.
@@ -1025,6 +1275,8 @@ class PoolWriter:
                     self.store.save_session(job.key, session.to_dict())
                     fresh = False
                 self.store.append(job.key, self._tally(job, batch, turn, logged=logged, restarted=restarted))
+            if turn_written:
+                self._schedule_prescore(job, turn_written)
             if turn.error == CUT:
                 log.info(f"[variants] a top-up of {job.slot.words!r} gave way to More like these, "
                          f"keeping {len(turn.variants)}")
@@ -1118,16 +1370,75 @@ class PoolWriter:
             log.warning(f"[variants] counting a draw of {job.key} failed: {e}")
             return False
 
+    def _job_template(self, job: Job) -> Tuple[str, str]:
+        label = job.label or job.slot.words
+        if job.template:
+            return label, job.template
+        s0, s1 = job.slot.span
+        p = job.slot.prompt
+        if 0 <= s0 < s1 <= len(p):
+            raw = p[:s0] + f"[{label}]" + p[s1:]
+        else:
+            raw = p
+        from prompt_programs.program import realized_text
+        sentinel = "STIMMA_PRESCORE_SLOT_TOK"
+        masked = raw.replace(f"[{label}]", sentinel, 1) if f"[{label}]" in raw else raw
+        tmpl = realized_text(masked).replace(sentinel, f"[{label}]")
+        return label, tmpl
+
+    def _schedule_prescore(self, job: Job, texts: Sequence[str]) -> None:
+        """Kick off background local-ONNX pre-scoring for newly written variants when the local
+        ONNX judge is already loaded. Never triggers downloads, never calls an LLM, never blocks."""
+        if not texts:
+            return
+        try:
+            from prompt_programs import fix
+            judge = fix.ready_onnx_judge()
+        except Exception:
+            return
+        if judge is None:
+            return
+        label, tmpl = self._job_template(job)
+        if not tmpl or f"[{label}]" not in tmpl:
+            return
+        mode = "one" if job.slot.one else "kind"
+        batch_texts = list(texts)
+
+        async def _go() -> None:
+            try:
+                await asyncio.to_thread(
+                    fix.prescore_pool,
+                    self.store,
+                    job.key,
+                    label=label,
+                    about=job.slot.words,
+                    template=tmpl,
+                    user_prompt=job.slot.prompt,
+                    mode=mode,
+                    judge=judge,
+                    texts=batch_texts,
+                )
+            except Exception as e:
+                log.debug(f"[variants] background pre-score of {job.key} failed: {e}")
+
+        try:
+            task = asyncio.ensure_future(_go())
+        except RuntimeError:
+            return
+        self._prescore.add(task)
+        task.add_done_callback(self._prescore.discard)
+
     async def drain(self) -> None:
-        """Wait for every queued and running write (tests, scripts)."""
+        """Wait for every queued and running write and background ONNX pre-scoring (tests, scripts)."""
         if self.loop is None:
             self.attach()
         while True:
             with self._lock:
                 held = list(self._inflight.values())
-            if not held:
+            prescore = list(self._prescore)
+            if not held and not prescore:
                 return
-            running = [f for f in held if f is not None]
+            running = [f for f in held if f is not None] + prescore
             if running:
                 await asyncio.gather(*running, return_exceptions=True)
             await asyncio.sleep(0)
@@ -1180,5 +1491,7 @@ def writer_for(profile_id: Optional[str]) -> PoolWriter:
     return w
 
 
-__all__ = ["STREAMS", "CallGate", "Choice", "Job", "MAX_POOL", "MIN_MATCH", "RETRY_AFTER", "POOL_VERSION", "Pick", "PoolWriter", "TOPUP_AT", "VariantStore", "drawable",
-           "due", "in_pool", "in_pool_years", "matches", "person_pickers", "pick", "pool_key", "store_for", "writer_for"]
+__all__ = ["AUTO_QUARANTINE_REJECTIONS", "CallGate", "Choice", "Job", "MAX_POOL", "MIN_MATCH", "POOL_VERSION",
+           "PRESCORE_QUARANTINE_CUT", "Pick", "PoolWriter", "QUARANTINE_MIN_POOL", "RETRY_AFTER", "STREAMS",
+           "TOPUP_AT", "VariantStore", "drawable", "due", "in_pool", "in_pool_years", "matches", "person_pickers",
+           "pick", "pool_key", "store_for", "writer_for"]

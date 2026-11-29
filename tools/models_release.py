@@ -40,10 +40,11 @@ DEFAULT_BASE_URL = "https://models.stimma.ai"
 VERSION_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.[1-9]\d*$")
 NAME = "pick-judge"
 CONTRACT = 1
+CONTRACTS = (1, 2)
 MODEL_NAME = "model.int8.onnx"
 # Everything a pick-judge release may hold, and nothing else.
 ALLOWED = (MODEL_NAME, "tokenizer.json", "tokenizer_config.json", "io.json", "LICENSE")
-IO_FIELDS = ("kind", "inputs", "output", "maxlen", "cut")
+IO_FIELDS = ("contract", "kind", "inputs", "output", "heads", "second", "maxlen", "cut")
 CHUNK = 1 << 20
 # Neutral, made-up picks the pack step scores through the app's own OnnxJudge. Their
 # P(wrong) goes in the manifest, so any machine can check it runs the judge the same.
@@ -86,12 +87,18 @@ def read_manifest(release: Path) -> dict:
     return json.loads(p.read_text())
 
 
-def selftest_scores(release: Path, manifest: dict) -> list[float]:
-    """P(wrong) of the SELFTEST items through the app's OnnxJudge (needs the backend env)."""
+def selftest_axes(release: Path, manifest: dict) -> tuple[list[float], list[float]]:
+    """(p_wrong, weirdness) of the SELFTEST items through the app's OnnxJudge."""
     sys.path.insert(0, str(BACKEND))
     from prompt_programs.fix import Item, OnnxJudge
     j = OnnxJudge(release, threads=4, manifest=manifest)
-    return [round(p, 4) for p in j.p_wrong([Item(**x) for x in manifest.get("selftest", {}).get("items", SELFTEST)])]
+    scored = j.scores([Item(**x) for x in manifest.get("selftest", {}).get("items", SELFTEST)])
+    return [round(s.broken, 4) for s in scored], [round(s.weirdness, 4) for s in scored]
+
+
+def selftest_scores(release: Path, manifest: dict) -> list[float]:
+    """P(wrong) of the SELFTEST items through the app's OnnxJudge (needs the backend env)."""
+    return selftest_axes(release, manifest)[0]
 
 
 # --------------------------------------------------------------------------- pack
@@ -116,6 +123,9 @@ def pack(a: argparse.Namespace) -> None:
         io["cut"] = float(a.cut)
     if io.get("kind") not in ("enc", "dec") or not isinstance(io.get("cut"), (int, float)):
         die("io.json needs kind and cut")
+    contract = int(io.get("contract") or CONTRACT)
+    if contract not in CONTRACTS:
+        die(f"unsupported judge contract {contract}")
     shutil.copyfile(model, out / MODEL_NAME)
     shutil.copyfile(src / "tokenizer.json", out / "tokenizer.json")
     shutil.copyfile(src / "tokenizer_config.json", out / "tokenizer_config.json")
@@ -125,18 +135,33 @@ def pack(a: argparse.Namespace) -> None:
         if PRIVATE_PATH.search((out / name).read_text(errors="replace")):
             die(f"{name} contains a local filesystem path; fix the source before packing")
 
-    labels = ["fine", "odd", "wrong"]
-    manifest = {
-        "name": NAME, "version": a.version, "contract": CONTRACT,
-        "kind": io["kind"], "maxlen": int(io.get("maxlen") or 512), "output": "probs",
-        "labels": labels, "wrong": "wrong", "cut": round(float(io["cut"]), 6), "model": MODEL_NAME,
-        "files": [{"path": n, "size": (out / n).stat().st_size, "sha256": sha256_file(out / n)} for n in ALLOWED],
-        "base_model": a.base_model, "license": a.license_id,
-    }
+    if contract == 2:
+        manifest = {
+            "name": NAME, "version": a.version, "contract": 2,
+            "kind": io["kind"], "maxlen": int(io.get("maxlen") or 512),
+            "output": str(io.get("output") or "broken_weird"),
+            "heads": list(io.get("heads") or ["broken", "weirdness"]),
+            "second": str(io.get("second") or "{head}{mode_tag}: {value}"),
+            "cut": round(float(io["cut"]), 6), "model": MODEL_NAME,
+            "files": [{"path": n, "size": (out / n).stat().st_size, "sha256": sha256_file(out / n)} for n in ALLOWED],
+            "base_model": a.base_model, "license": a.license_id,
+        }
+    else:
+        labels = ["fine", "odd", "wrong"]
+        manifest = {
+            "name": NAME, "version": a.version, "contract": CONTRACT,
+            "kind": io["kind"], "maxlen": int(io.get("maxlen") or 512), "output": "probs",
+            "labels": labels, "wrong": "wrong", "cut": round(float(io["cut"]), 6), "model": MODEL_NAME,
+            "files": [{"path": n, "size": (out / n).stat().st_size, "sha256": sha256_file(out / n)} for n in ALLOWED],
+            "base_model": a.base_model, "license": a.license_id,
+        }
     if a.metrics:
         manifest["metrics"] = json.loads(a.metrics)
     manifest["selftest"] = {"items": SELFTEST}
-    manifest["selftest"]["p_wrong"] = selftest_scores(out, manifest)
+    broken, weird = selftest_axes(out, manifest)
+    manifest["selftest"]["p_wrong"] = broken
+    if contract == 2:
+        manifest["selftest"]["weirdness"] = weird
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")
     check_release(out)
     total = sum(f["size"] for f in manifest["files"])
@@ -166,12 +191,19 @@ def check_release(release: Path, selftest: bool = False) -> dict:
         if p.stat().st_size != f["size"] or sha256_file(p) != f["sha256"]:
             die(f"{f['path']} doesn't match its manifest")
     if selftest and m.get("selftest"):
-        got = selftest_scores(release, m)
-        want = m["selftest"]["p_wrong"]
-        worst = max(abs(x - y) for x, y in zip(got, want))
+        got_broken, got_weird = selftest_axes(release, m)
+        want_broken = m["selftest"]["p_wrong"]
+        worst = max(abs(x - y) for x, y in zip(got_broken, want_broken))
         if worst > SELFTEST_TOLERANCE:
-            die(f"selftest differs from the manifest by {worst:.4f} (got {got}, want {want})")
-        print(f"selftest: max |dP| {worst:.4f} over {len(got)} items")
+            die(f"selftest differs from the manifest by {worst:.4f} (got {got_broken}, want {want_broken})")
+        if m["selftest"].get("weirdness") is not None:
+            want_weird = m["selftest"]["weirdness"]
+            worst_w = max(abs(x - y) for x, y in zip(got_weird, want_weird))
+            if worst_w > SELFTEST_TOLERANCE:
+                die(f"selftest weirdness differs from the manifest by {worst_w:.4f} (got {got_weird}, want {want_weird})")
+            print(f"selftest: max |dP| {worst:.4f}, max |dW| {worst_w:.4f} over {len(got_broken)} items")
+        else:
+            print(f"selftest: max |dP| {worst:.4f} over {len(got_broken)} items")
     return m
 
 

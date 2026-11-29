@@ -112,20 +112,27 @@ def test_without_the_pinned_judge_or_the_tool_view_model_a_draw_ships_unjudged(t
     assert rec["skipped"] == "unavailable" and rec["judge"].startswith("pick-judge/")
 
 
-def test_a_draw_with_one_judged_part_asks_no_judge(monkeypatch, loop):
-    lp = loop(lambda k: "no")
+def test_a_draw_with_zero_judged_parts_asks_no_judge_and_one_part_is_judged(monkeypatch, loop):
+    lp = loop(lambda k: "no" if k[4] == "a stormy sky" else "yes")
     monkeypatch.setitem(llm_judge._judges, None, lp.judge)
     entry = entry_for("A field under <sky>.", (SKY,), {"sky": ["a clear sky", "a stormy sky"]}, key="k1")
-    r, rec = realize_and_fix(entry, seed=3, cfg=FluentSettings(), profile_id=PROFILE)
-    assert r.prompt in ("A field under a clear sky.", "A field under a stormy sky.")
+    # zero judged parts (the only slot is fixed/pinned): ships unjudged with no judge call
+    r, rec = realize_and_fix(entry, seed=3, fixed={"sky": "a clear sky"}, cfg=FluentSettings(), profile_id=PROFILE)
+    assert r.prompt == "A field under a clear sky."
     assert rec == {"judge": lp.judge.version, "skipped": "one part"} and lp.asked == []
-    # a user's own list counts as a judged part: a slot and a list are judged together
+    # MIN_JUDGED = 1: a single-slot prompt with a choice IS judged
+    r, rec = realize_and_fix(entry, seed=3, cfg=FluentSettings(), profile_id=PROFILE)
+    assert r.prompt == "A field under a clear sky."
+    assert "rounds" in rec and lp.asked
+    # a user's own list counts as a judged part too: a slot and a list are judged together
     entry = entry_for("A field of {wheat|rye} under <sky>.", (SKY,), {"sky": ["a clear sky", "a stormy sky"]}, key="k3")
     r, rec = realize_and_fix(entry, seed=3, cfg=FluentSettings(), profile_id=PROFILE)
-    assert "rounds" in rec and lp.asked
+    assert "rounds" in rec and len(lp.asked) >= 2
 
 
 def test_everything_refused_in_a_round_is_rerolled_together(monkeypatch, loop):
+    from prompt_programs import fix
+    monkeypatch.setattr(fix, "AUTO_QUARANTINE_REJECTIONS", 100)  # keep bad picks drawable across the 40-seed sweep
     lp = loop(lambda k: "no" if k[4] in ("a stormy sky", "wheat") else "yes")
     monkeypatch.setitem(llm_judge._judges, None, lp.judge)
     entry = entry_for("A field of <crop> under <sky>.", (CROP, {**SKY, "n": 2}),

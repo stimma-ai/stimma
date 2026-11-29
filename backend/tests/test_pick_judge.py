@@ -14,7 +14,7 @@ from prompt_programs import llm_judge, pick_judge
 from prompt_programs.fix import await_judge, fix_mode, judge_identity, realize_and_fix
 from prompt_programs.judge import FluentSettings
 from tests.test_models_release import mr
-from tests.test_prompt_program_fix import PROFILE, draw, entry_for, seed_where, tiny_model, values
+from tests.test_prompt_program_fix import PROFILE, draw, entry_for, profile, seed_where, tiny_model, values  # noqa: F401
 
 VERSION = "2026-01-02.1"
 DEFAULT = FluentSettings()  # fix_model: default

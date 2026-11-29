@@ -14,7 +14,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.logging import get_logger
-from prompt_programs.fill import ProgramError
+from prompt_programs.fill import ProgramError, Val, flatten, text_parts, tidy_text
 from prompt_programs.variant_pools import (
     Choice, Job, Pick, PoolWriter, VariantStore, person_pickers, store_for, writer_for,
 )
@@ -122,6 +122,42 @@ attach_filler = attach_writer   # (its old name, for callers that start backgrou
 
 # --------------------------------------------------------------------------- writing pools
 
+def slot_template(entry: Dict[str, Any], slot_id: str) -> str:
+    """The prompt formatted with `slot_id` (and other ready slots/lists) masked as [Label],
+    matching draw-time realized_text() normalization so 1-slot pre-scoring hits OnnxJudge._cache."""
+    from prompt_programs.program import realized_text
+    labels: Dict[str, str] = {str(s["id"]): str(s.get("label") or s.get("words") or s["id"])
+                              for s in entry.get("slots") or [] if isinstance(s, dict) and s.get("id")}
+    labels.update({str(l["id"]): str(l.get("label") or l["id"])
+                   for l in entry.get("lists") or [] if isinstance(l, dict) and l.get("id")})
+    if entry.get("segments"):
+        sentinels: Dict[str, str] = {}
+
+        def _val(cid: str) -> Val:
+            tok = sentinels.get(cid)
+            if tok is None:
+                tok = f"STIMMA_SLOT_{len(sentinels)}_TOK"
+                sentinels[cid] = tok
+            return Val(cid, tok)
+
+        parts = flatten(text_parts(entry, _val, held=[slot_id]))
+        text = realized_text(tidy_text([t for t, _ in parts]))
+        for cid, tok in sentinels.items():
+            text = text.replace(tok, f"[{labels.get(cid, cid)}]")
+        return text
+    s = next((x for x in entry.get("slots") or [] if isinstance(x, dict) and x.get("id") == slot_id), None)
+    prompt = str(entry.get("prompt") or "")
+    if not s or not prompt:
+        return ""
+    label = labels.get(slot_id, str(s.get("words") or slot_id))
+    span = s.get("span") or [0, 0]
+    s0, s1 = int(span[0]), int(span[1])
+    if 0 <= s0 < s1 <= len(prompt):
+        tok = "STIMMA_SLOT_0_TOK"
+        return realized_text(tidy_text([prompt[:s0] + tok + prompt[s1:]])).replace(tok, f"[{label}]")
+    return ""
+
+
 def slot_job(entry: Dict[str, Any], slot: Dict[str, Any], *, model: str = "", project_id: Optional[int] = None
              ) -> Optional[Job]:
     """The write a slot's pool needs, or None while its seeds aren't narrowed yet (or it has no pool)."""
@@ -134,8 +170,10 @@ def slot_job(entry: Dict[str, Any], slot: Dict[str, Any], *, model: str = "", pr
               kind=str(slot.get("kind") or "free"), category=str(slot.get("category") or ""),
               one=bool(slot.get("one")), kind_of=str(slot.get("kind_of") or ""),
               elements=str(entry.get("elements") or ""))
+    label = str(slot.get("label") or slot["words"])
     return Job(key=str(slot["pool"]), slot=sl, seeds=seeds_of(record), project_id=project_id, model=model,
-               variety=clamp_variety(entry.get("variety")))
+               variety=clamp_variety(entry.get("variety")), label=label,
+               template=slot_template(entry, str(slot["id"])))
 
 
 OPENING_NO_OUTFIT_NOTE = (
@@ -207,8 +245,10 @@ def early_job(entry: Dict[str, Any], slot: Dict[str, Any], *, model: str = "", p
               kind=str(slot.get("kind") or "free"), category=str(slot.get("category") or ""),
               one=bool(slot.get("one")), kind_of=str(slot.get("kind_of") or ""),
               elements=str(entry.get("elements") or ""))
+    label = str(slot.get("label") or slot["words"])
     return Job(key=str(slot["pool"]), slot=sl, seeds=seeds, role="early", project_id=project_id, model=model,
-               variety=clamp_variety(entry.get("variety")))
+               variety=clamp_variety(entry.get("variety")), label=label,
+               template=slot_template(entry, str(slot["id"])))
 
 
 def _model(entry: Dict[str, Any]) -> str:
@@ -410,4 +450,4 @@ def pool_view(entry: Dict[str, Any], chosen: Optional[Dict[str, Choice]] = None,
 
 
 __all__ = ["ENGINE", "Variants", "attach_filler", "attach_writer", "count_draw", "early_job", "has_draws", "refused", "more_like_these",
-           "pool_view", "runtime_for", "slot_job", "slot_state", "start_pools", "uncount"]
+           "pool_view", "runtime_for", "slot_job", "slot_state", "slot_template", "start_pools", "uncount"]
