@@ -40,11 +40,12 @@ from model_lifetime import IdleModelHandle, idle_seconds
 log = get_logger(__name__)
 
 NAME = "pick-judge"
-CONTRACTS = (1,)        # JUDGE_IO contract versions this code implements
+CONTRACTS = (1, 2)      # JUDGE_IO contract versions this code implements
 RETRY_SECONDS = 600.0        # the longest pause between background retries after a failure
 FIRST_RETRY_SECONDS = 30.0   # the first pause; doubles each failure up to RETRY_SECONDS
 LOCAL_LOAD_WAIT = 5.0   # a draw waits this long at most for a load from disk already under way
 IDLE_SECONDS = idle_seconds("STIMMA_PICK_JUDGE_IDLE_SECONDS", 900.0)
+SELFTEST_TOLERANCE = 0.05
 # False in the test suite (conftest), so no test starts a download; tests of this module set it.
 ENABLED = True
 MANIFEST_PATH = Path(__file__).resolve().parent.parent / "model_manifests" / f"{NAME}.json"
@@ -73,6 +74,69 @@ _load_lock = threading.Lock()   # one synchronous load from disk at a time
 _manifest_cache: Dict[str, Any] = {}
 
 
+def _check_selftest_block(m: Dict[str, Any]) -> None:
+    """Validate optional manifest['selftest'] shape for contract 1 (p_wrong) and contract 2
+    (p_wrong + optional weirdness)."""
+    st = m.get("selftest")
+    if st is None:
+        return
+    if not isinstance(st, dict):
+        raise model_cache.BundleError("manifest selftest must be an object")
+    items = st.get("items")
+    p_wrong = st.get("p_wrong")
+    if not isinstance(items, list) or not isinstance(p_wrong, list) or len(items) != len(p_wrong):
+        raise model_cache.BundleError("manifest selftest needs matching items and p_wrong lists")
+    if not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in p_wrong):
+        raise model_cache.BundleError("manifest selftest p_wrong entries must be numbers")
+    weirdness = st.get("weirdness")
+    if weirdness is not None:
+        if not isinstance(weirdness, list) or len(weirdness) != len(items):
+            raise model_cache.BundleError("manifest selftest weirdness must match items length")
+        if not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in weirdness):
+            raise model_cache.BundleError("manifest selftest weirdness entries must be numbers")
+
+
+def verify_selftest(judge: Any, m: Optional[Dict[str, Any]] = None,
+                    tolerance: float = SELFTEST_TOLERANCE) -> Dict[str, Any]:
+    """Run a manifest's selftest items through `judge` and check both contract 1 (p_wrong)
+    and contract 2 (p_wrong + optional weirdness) within `tolerance`. Raises
+    model_cache.BundleError on mismatch."""
+    from prompt_programs.fix import Item, Score
+    m = m if m is not None else manifest()
+    _check_selftest_block(m)
+    st = m.get("selftest") or {}
+    raw_items = st.get("items") or []
+    if not raw_items:
+        return {"p_wrong": [], "weirdness": [], "max_delta_broken": 0.0, "max_delta_weirdness": 0.0}
+    items = [Item(**x) for x in raw_items]
+    if hasattr(judge, "scores"):
+        scored = [s if isinstance(s, Score) else Score(float(s[0]), float(s[1])) for s in judge.scores(items)]
+    else:
+        scored = [Score(float(p), 0.0) for p in judge.p_wrong(items)]
+    got_broken = [round(s.broken, 4) for s in scored]
+    got_weird = [round(s.weirdness, 4) for s in scored]
+    want_broken = [float(x) for x in st["p_wrong"]]
+    worst_broken = max((abs(a - b) for a, b in zip(got_broken, want_broken)), default=0.0)
+    if worst_broken > tolerance:
+        raise model_cache.BundleError(
+            f"selftest p_wrong differs from manifest by {worst_broken:.4f} (got {got_broken}, want {want_broken})"
+        )
+    worst_weird = 0.0
+    if st.get("weirdness") is not None:
+        want_weird = [float(x) for x in st["weirdness"]]
+        worst_weird = max((abs(a - b) for a, b in zip(got_weird, want_weird)), default=0.0)
+        if worst_weird > tolerance:
+            raise model_cache.BundleError(
+                f"selftest weirdness differs from manifest by {worst_weird:.4f} (got {got_weird}, want {want_weird})"
+            )
+    return {
+        "p_wrong": got_broken,
+        "weirdness": got_weird,
+        "max_delta_broken": round(worst_broken, 4),
+        "max_delta_weirdness": round(worst_weird, 4),
+    }
+
+
 def manifest(path: Optional[Path] = None) -> Dict[str, Any]:
     """The pinned manifest (cached). Raises model_cache.BundleError if it's malformed."""
     p = Path(path or MANIFEST_PATH)
@@ -82,6 +146,7 @@ def manifest(path: Optional[Path] = None) -> Dict[str, Any]:
         if m.get("name") != NAME or not isinstance(m.get("version"), str):
             raise model_cache.BundleError(f"{p.name} isn't a {NAME} manifest")
         model_cache.bundle_files(m)
+        _check_selftest_block(m)
         _manifest_cache[key] = m
     return _manifest_cache[key]
 
@@ -222,6 +287,18 @@ def loaded(threads: int = 0) -> bool:
     """Whether the judge is loaded now (no load, no download, never blocks)."""
     with _state.lock:
         return _state.status == "ready" and _state.judge is not None and _state.threads == int(threads)
+
+
+def loaded_judge(threads: int = 0) -> Any:
+    """The already-loaded pinned judge, or None (never downloads, never loads from disk,
+    never blocks)."""
+    if not ENABLED:
+        return None
+    with _state.lock:
+        judge = _state.judge if _state.status == "ready" and _state.judge is not None and _state.threads == int(threads) else None
+    if judge is not None:
+        _touch()
+    return judge
 
 
 def note_stand_in() -> None:
@@ -379,5 +456,6 @@ def reset() -> None:
     _manifest_cache.clear()
 
 
-__all__ = ["CONTRACTS", "MANIFEST_PATH", "NAME", "identity", "kick", "label", "loaded", "manifest", "note_stand_in", "ready", "reset",
-           "shutdown", "status", "version_of", "wait"]
+__all__ = ["CONTRACTS", "MANIFEST_PATH", "NAME", "SELFTEST_TOLERANCE", "identity", "kick", "label", "loaded",
+           "loaded_judge", "manifest", "note_stand_in", "ready", "reset", "shutdown", "status", "verify_selftest",
+           "version_of", "wait"]
