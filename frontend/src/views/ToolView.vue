@@ -7295,12 +7295,22 @@ async function runTool(name: string, args: any): Promise<string> {
         varySlot: (s, kind) => aiPromptEditorRef.value?.varySlot(s, kind) ?? false,
         refreshSlot: async ({ id, n, words, rewritten, waitForFilters }) => {
           await nextTick()
+          const expectedPrompt = (globalPrefs.value.prompt || '').trim()
+          const inputsMatch = () => (globalPrefs.value.prompt || '').trim() === expectedPrompt
+            && (rewritten || promptProgram.states.value[id]?.mode === 'kind')
+          if (!inputsMatch()) return null
           const ok = await promptProgram.prepare()
-          if (!ok) return null
-          const locate = () => promptProgram.slotFor({ n, words }) ?? (rewritten ? null : promptProgram.slotById.value[id] ?? null)
+          if (!ok || !inputsMatch()) return null
+          // Match strictly by ordinal + words (never slotFor's unique-words fallback) and only when ready.
+          const locate = () => {
+            if (!inputsMatch() || promptProgram.status.value !== 'ready') return null
+            return promptProgram.slots.value.find(
+              s => s.n === n && s.words === words && (rewritten || s.id === id),
+            ) ?? null
+          }
           const refreshPools = async () => {
             await nextTick()
-            if (promptProgram.status.value === 'ready') await promptProgram.fetchPools()
+            if (inputsMatch() && promptProgram.status.value === 'ready') await promptProgram.fetchPools()
           }
           const readyForReturn = (s: ReturnType<typeof locate>) => {
             if (!s) return false
@@ -7309,16 +7319,20 @@ async function runTool(name: string, args: any): Promise<string> {
             if (s.state === 'reading') return false
             if (s.kind !== 'person' || promptProgram.modeOf(s.id) === 'one') return true
             const pool = promptProgram.poolOf(s.id)
-            return !!pool?.person || pool?.state === 'as_written'
+            return (!!pool?.person && !pool.person_pending) || pool?.state === 'as_written'
+          }
+          const settled = (s: ReturnType<typeof locate>) => {
+            if (!s || s.state === 'reading' || promptProgram.program.value?.working) return false
+            const pool = promptProgram.poolOf(s.id)
+            return !pool?.person_pending
           }
           await refreshPools()
           let s = locate()
-          if (readyForReturn(s) || (s && s.state !== 'reading' && !promptProgram.program.value?.working)) {
-            return s!.id
-          }
+          if (readyForReturn(s) || settled(s)) return s!.id
           const deadline = Date.now() + 8000
           while (Date.now() < deadline) {
             await new Promise(resolve => setTimeout(resolve, 250))
+            if (!inputsMatch()) return null
             if (promptProgram.status.value === 'ready') {
               await promptProgram.lookup()
               await refreshPools()
@@ -7329,9 +7343,7 @@ async function runTool(name: string, args: any): Promise<string> {
               break
             }
             s = locate()
-            if (readyForReturn(s) || (s && s.state !== 'reading' && !promptProgram.program.value?.working)) {
-              return s!.id
-            }
+            if (readyForReturn(s) || settled(s)) return s!.id
           }
           return locate()?.id ?? null
         },

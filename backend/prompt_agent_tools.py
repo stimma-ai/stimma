@@ -416,10 +416,10 @@ _OPTION_TOOLS = [
         "<woman> to <person>; to keep literal words with no variation, remove the angle brackets with "
         "edit_prompt). "
         "For person slots (kind 'person'), filter by gender, age, and/or descent — matching the slot "
-        "picker's filters directly without rewriting the prompt. If switching a slot to 'kind' to "
-        "unlock person filters, the mode change applies first and filters apply in a follow-up call "
-        "once the slot's options reload. Pass [] for gender/descent or '' / 'any' for age to clear a "
-        "filter back to Any.",
+        "picker's filters directly without rewriting the prompt. You can pass mode='kind' together "
+        "with person filters in one call; the tool refreshes the slot and applies the filters once "
+        "ready, or returns the refreshed slot id if it is still loading. Pass [] for gender/descent "
+        "or '' / 'any' for age to clear a filter back to Any.",
         {
             "slot": {"type": "string", "description": "A slot id or unique label from state_context.prompt_choices."},
             "mode": {

@@ -18,6 +18,7 @@ import type {
 } from './programWire.ts'
 
 export interface PromptProgramAgentAdapter {
+  program?: { value: { key: string | null } | null }
   status: { value: string }
   choices: { value: ProgramChoice[] }
   slotById: { value: Record<string, ProgramSlot> }
@@ -127,7 +128,7 @@ function allowedGenders(pool: ChoicePool | null): string[] {
 }
 
 function serializeAvailableFilters(pool: ChoicePool | null): AgentAvailablePersonFilters | undefined {
-  if (!pool?.person) return undefined
+  if (!pool?.person || pool.person_pending) return undefined
   const genders = allowedGenders(pool)
   const bounds = ageBounds(pool.person.age)
   const regions = allowedRegions(pool).map(r => r.id)
@@ -316,7 +317,22 @@ export function runSetChoice(args: Record<string, any>, program: PromptProgramAg
 
   const resolved = new Set<string>()
   for (const w of wanted) {
-    const m = matchOption(w, opts, !!slot)
+    // Check exact/CI matches in visible options first, then exact/CI matches in the full pool
+    // before falling back to substring matching so a hidden exact option (e.g. "Alex") never
+    // resolves by substring to a different visible option (e.g. "Alexandra").
+    const exactShown = matchOption(w, opts, false)
+    if (exactShown.ok) {
+      resolved.add(exactShown.value)
+      continue
+    }
+    if (seedsActive) {
+      const exactHidden = matchOption(w, allOpts, false)
+      if (exactHidden.ok) {
+        const shown = opts.length ? opts.slice(0, 12).join(' | ') : 'none'
+        return `"${w}" is hidden by ${label}'s active person filters. Adjust or clear the filters with set_slot first, or pick from the matching options: ${shown}.`
+      }
+    }
+    const m = slot ? matchOption(w, opts, true) : exactShown
     if (m.ok) {
       resolved.add(m.value)
       continue
@@ -569,11 +585,12 @@ export async function runSetSlot(
       return `"${activeLabel}" is a ${activeSlot.kind} slot, not a person slot — gender, age, and descent filters only apply to person slots.`
     }
     const prevId = activeChoice.id
+    const prevN = activeSlot.n
     const expectedWords = modeAction === 'rewrite' ? rewriteKind! : activeSlot.words
     if (modeAction === 'kind') {
       program.setMode(activeChoice.id, 'kind')
     } else {
-      const rewrote = host!.varySlot!({ n: activeSlot.n, words: activeSlot.words }, rewriteKind!)
+      const rewrote = host!.varySlot!({ n: prevN, words: activeSlot.words }, rewriteKind!)
       if (!rewrote) {
         return `Could not broaden "${activeLabel}" to <${rewriteKind}> because the slot could no longer be found in the editor.`
       }
@@ -586,14 +603,23 @@ export async function runSetSlot(
     const refreshedId = host?.refreshSlot
       ? await host.refreshSlot({
         id: prevId,
-        n: activeSlot.n,
+        n: prevN,
         words: expectedWords,
         rewritten: modeAction === 'rewrite',
         waitForFilters: wantsFilters || activeSlot.kind === 'person',
       })
       : null
-    const refreshedChoice = refreshedId ? program.choices.value.find(x => x.id === refreshedId) || null : null
-    const refreshedSlot = refreshedChoice ? program.slotById.value[refreshedChoice.id] || null : null
+    const rawChoice = refreshedId && program.status.value === 'ready'
+      ? program.choices.value.find(x => x.id === refreshedId) || null
+      : null
+    const rawSlot = rawChoice ? program.slotById.value[rawChoice.id] || null : null
+    // Require exact ordinal + words match so a cancelled/undone refresh can never hit another slot.
+    const matchesTarget = !!rawChoice && !!rawSlot
+      && rawSlot.n === prevN
+      && rawSlot.words === expectedWords
+      && (modeAction === 'rewrite' || rawChoice.id === prevId)
+    const refreshedChoice = matchesTarget ? rawChoice : null
+    const refreshedSlot = matchesTarget ? rawSlot : null
     const refreshedPool = refreshedChoice ? program.poolOf(refreshedChoice) : null
     const idNote = refreshedChoice && refreshedChoice.id !== prevId ? `slot id: ${refreshedChoice.id}` : null
     const idSuffix = idNote ? ` (${idNote})` : ''
@@ -602,7 +628,9 @@ export async function runSetSlot(
       const parts: string[] = []
       if (idNote) parts.push(idNote)
       parts.push('mode: kind')
-      if (refreshedSlot?.kind === 'person') {
+      if (refreshedSlot?.state === 'reading') {
+        parts.push('still reading')
+      } else if (refreshedSlot?.kind === 'person') {
         const summary = formatAvailableFiltersSummary(serializeAvailableFilters(refreshedPool))
         parts.push(summary || 'person filters still loading')
       }
@@ -612,13 +640,16 @@ export async function runSetSlot(
     if (!refreshedChoice || !refreshedSlot) {
       return `${actionPrefix}; the reloaded slot isn't ready yet — wait for it to finish loading before applying filters.`
     }
+    if (refreshedSlot.state === 'reading') {
+      return `${actionPrefix}${idSuffix}; the slot is still being read — call set_slot with slot="${refreshedChoice.id}" once ready to apply the filters.`
+    }
     if (refreshedSlot.kind !== 'person') {
       return `${actionPrefix}${idSuffix}, but "${refreshedSlot.label || refreshedChoice.label}" is a ${refreshedSlot.kind} slot — gender, age, and descent filters only apply to person slots.`
     }
     if (program.modeOf(refreshedChoice.id) === 'one') {
       return `${actionPrefix}${idSuffix}, but "${refreshedSlot.label || refreshedChoice.label}" is in 'one' (Add Detail) mode and has no person filters.`
     }
-    if (!refreshedPool?.person) {
+    if (!refreshedPool?.person || refreshedPool.person_pending) {
       return `${actionPrefix}${idSuffix}; person filters are still loading — call set_slot with slot="${refreshedChoice.id}" once ready to apply the filters.`
     }
 
@@ -637,13 +668,16 @@ export async function runSetSlot(
   // Filter-only, already in the requested mode with filters, or refreshed after a mode change.
   const pool = program.poolOf(activeChoice)
   if (wantsFilters) {
+    if (activeSlot.state === 'reading') {
+      return failFilter(`"${activeLabel}" is still being read — try again once it finishes loading.`)
+    }
     if (activeSlot.kind !== 'person') {
       return failFilter(`"${activeLabel}" is a ${activeSlot.kind} slot, not a person slot — gender, age, and descent filters only apply to person slots.`)
     }
     if (program.modeOf(activeChoice.id) === 'one') {
       return failFilter(`"${activeLabel}" is in 'one' (Add Detail) mode, which has no person filters. Switch mode to 'kind' or edit the slot's <words> in the prompt.`)
     }
-    if (!pool?.person) {
+    if (!pool?.person || pool.person_pending) {
       return failFilter(`"${activeLabel}" doesn't have person filters loaded yet.`)
     }
   }
@@ -803,13 +837,33 @@ export async function runRemoveSlotVariant(args: Record<string, any>, program: P
     return `"${q}" didn't match any variant in ${label}. Current options: ${opts.slice(0, 12).join(' | ')}.`
   }
 
+  const expectedKey = program.program?.value?.key ?? null
+  const expectedId = c.id
+  const expectedN = slot.n
+  const expectedWords = slot.words
+  const targetUnchanged = () => {
+    if (expectedKey !== null && program.program?.value?.key !== expectedKey) return false
+    if (program.status.value !== 'ready') return false
+    const nowChoice = program.choices.value.find(x => x.id === expectedId)
+    const nowSlot = nowChoice ? program.slotById.value[expectedId] : null
+    return !!nowChoice && !!nowSlot && nowSlot.n === expectedN && nowSlot.words === expectedWords
+  }
+
+  let removedCount = 0
   try {
     for (const text of resolved) {
-      await program.removeVariant(c.id, text)
+      if (!targetUnchanged()) {
+        if (removedCount > 0) {
+          return `removed ${removedCount} of ${resolved.length} variants from ${label}, then stopped because the slot changed during removal.`
+        }
+        return `Stopped removing variants from ${label} because the slot changed.`
+      }
+      await program.removeVariant(expectedId, text)
+      removedCount++
     }
   } catch (e: any) {
     return `Failed to remove variant from ${label}: ${e?.message || 'server error'}.`
   }
 
-  return `removed ${resolved.length} variant${resolved.length === 1 ? '' : 's'} from ${label}`
+  return `removed ${removedCount} variant${removedCount === 1 ? '' : 's'} from ${label}`
 }

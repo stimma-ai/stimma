@@ -162,6 +162,8 @@ export interface ChoicePool {
   keep?: string[]
   /** A person's comprehensive lists. */
   person?: { descent?: DescentPicker; gender?: GenderPicker; age?: AgePicker }
+  /** True while the person picker metadata is still provisional (seed narrowing in flight). */
+  person_pending?: boolean
   /** How many variants have been removed from this slot's pool. */
   removed_count?: number
 }

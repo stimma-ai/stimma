@@ -325,8 +325,8 @@ prompt_enhancement:
        Wrong: edit_prompt("a <person>", "two <person>")
        Right: set_prompt("A candid photo of a <person> and a <person> in a <cafe>, <pose>\n# natural interaction between the two")
     2. Open-ended vs. specific addition (mode 'vary'):
-       User: "add a dog" -> edit_prompt adding "a <dog>"
-       User: "add a sleeping corgi" -> edit_prompt adding "a sleeping corgi" (plain text, not a slot)
+       User: "add a dog" -> add "a <dog>" (use set_prompt if it changes subject count / slot topology)
+       User: "add a sleeping corgi" -> add "a sleeping corgi" (plain text, not a slot)
     3. Person slot filter (slot id "person", kind "person"):
        User: "only women in their 30s"
        Right: set_slot(slot="person", gender=["woman"], age="30-39")
