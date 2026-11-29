@@ -45,18 +45,53 @@ export interface PromptSyntaxOptions {
 }
 
 /**
- * A slot: `<` + 2 to 80 characters + `>` on one line, none of `< > { } [ ] | # : =`,
- * not starting with `/` or a space, not ending with a space. The Python side
- * (backend/prompt_programs/slots.py) writes the end check as a lookbehind; this
- * spells it as a last character so older WebKit can parse it. The start must
- * also not follow a letter, digit, `_` or `<` (see `findSlots`). Both sides are
- * tested against slotGrammar.cases.json.
+ * A slot: `<` + 2 to 200 characters + `>` on one line, none of `< > { } [ ] | # =`,
+ * not starting with `/` after trimming, containing at least one letter, not a bare
+ * math comparison (`x < 5 and y > 2`), and not following a letter, digit, `_` or `<`.
+ * Leading/trailing spaces inside `< ... >` are allowed and trimmed; optional `label: words`
+ * syntax sets a user label (see `parseSlotInner`). Technical tags (<lora:...>, <https://...>,
+ * <mailto:...>, <user@example.com>) and model input references (<Picture 1>) are excluded.
+ * Both sides (Python slots.py and here) are tested against slotGrammar.cases.json.
  */
-const SLOT_RE = /<(?![/\s])([^<>{}[\]|#:=\n]{1,79}[^<>{}[\]|#:=\s])>/g
+const SLOT_RE = /<([^<>{}[\]|#=\n]{2,200})>/g
 const SLOT_GUARD = /[<\p{L}\p{N}_]/u
 /** An input reference as models write them: <Picture 1> (MiniMax H3), <image1> (Qwen-Image).
     Same as REFERENCE_RE in slots.py; it takes the slot guard too. */
 const REFERENCE_RE = /<(?:picture|image|img|video|audio|frame|mask|ref|reference)[ _-]?\d{1,2}>/gi
+/** Technical tags that use `<...>` syntax and must never be treated as slots. */
+const TECH_TAG_RE = /<(?:(?:lora|lyco|hypernet|embedding|ti):[^><\n]+|https?:\/\/[^><\n]+|mailto:[^><\n]+|[^><\s\n]+@[^><\s\n]+)>/gi
+const BARE_MATH_RE = /^\d+(?:\.\d+)?\s+(?:and|or)\b/i
+const SLOT_LABEL_MAX = 28
+
+function isValidSlotInner(inner: string): boolean {
+  const trimmed = inner.trim()
+  if (trimmed.length < 2 || trimmed.startsWith('/')) return false
+  if (!/\p{L}/u.test(trimmed)) return false
+  if (BARE_MATH_RE.test(trimmed)) return false
+  return true
+}
+
+/**
+ * Trim `<...>` interior and split an optional `label: words` prefix.
+ * When a short prefix (1..28 chars before the first `:`) is followed by >= 2 chars of words
+ * (ignoring digit:digit like `10:30` or `16:9`), returns `{ label, words }`.
+ * Otherwise returns `{ label: null, words: trimmed }`.
+ */
+export function parseSlotInner(inner: string): { label: string | null; words: string } {
+  const trimmed = inner.trim()
+  const colon = trimmed.indexOf(':')
+  if (colon > 0 && colon <= SLOT_LABEL_MAX) {
+    const prev = trimmed[colon - 1]
+    const next = colon + 1 < trimmed.length ? trimmed[colon + 1] : ''
+    const digitColon = prev >= '0' && prev <= '9' && next >= '0' && next <= '9'
+    if (!digitColon) {
+      const label = trimmed.slice(0, colon).trim()
+      const rest = trimmed.slice(colon + 1).trim()
+      if (label.length > 0 && rest.length >= 2) return { label, words: rest }
+    }
+  }
+  return { label: null, words: trimmed }
+}
 
 /** The marked ranges of one line, sorted by start (ranges may nest). */
 export function lineSyntaxRanges(text: string, options: PromptSyntaxOptions = {}): PromptSyntaxRange[] {
@@ -71,7 +106,10 @@ export function lineSyntaxRanges(text: string, options: PromptSyntaxOptions = {}
   const lists = findBraceGroups(text, out, named)
   const verbatim = findVerbatim(text, out)
   const references = findReferences(text, out)
-  for (const [from, to] of lineSlots(text, [...named, ...lists, ...verbatim, ...references])) out.push({ from, to, kind: 'slot' })
+  const techTags = findTechTags(text)
+  for (const [from, to] of lineSlots(text, [...named, ...lists, ...verbatim, ...references, ...techTags])) {
+    out.push({ from, to, kind: 'slot' })
+  }
   return out.sort((a, b) => a.from - b.from)
 }
 
@@ -91,6 +129,17 @@ function findNamedWildcards(text: string, known: ReadonlySet<string> | undefined
   return skip
 }
 
+function findTechTags(text: string): Span[] {
+  const found: Span[] = []
+  const re = new RegExp(TECH_TAG_RE.source, 'gi')
+  let match
+  while ((match = re.exec(text)) !== null) {
+    if (match.index > 0 && SLOT_GUARD.test(text[match.index - 1])) continue
+    found.push({ from: match.index, to: match.index + match[0].length })
+  }
+  return found
+}
+
 function lineSlots(line: string, skip: Span[]): [number, number][] {
   const out: [number, number][] = []
   const re = new RegExp(SLOT_RE.source, 'g')
@@ -98,15 +147,16 @@ function lineSlots(line: string, skip: Span[]): [number, number][] {
   while ((match = re.exec(line)) !== null) {
     const from = match.index
     if (from > 0 && SLOT_GUARD.test(line[from - 1])) continue
+    if (!isValidSlotInner(match[1])) continue
     if (skip.some(r => from >= r.from && from < r.to)) continue
     out.push([from, from + match[0].length])
   }
   return out
 }
 
-/** A slot found in a whole prompt: its span (brackets included), its words, and `n`, its
-    1-based order among the prompt's slots. */
-export interface FoundSlot { n: number; from: number; to: number; words: string }
+/** A slot found in a whole prompt: its span (brackets included), its trimmed words (label
+    stripped), optional user-given `label`, and `n`, its 1-based order among the prompt's slots. */
+export interface FoundSlot { n: number; from: number; to: number; words: string; label?: string }
 
 /** The slot whose span holds `pos` (from <= pos < to), or null. */
 export function slotAt(text: string, pos: number): FoundSlot | null {
@@ -114,7 +164,10 @@ export function slotAt(text: string, pos: number): FoundSlot | null {
   const i = spans.findIndex(([from, to]) => pos >= from && pos < to)
   if (i < 0) return null
   const [from, to] = spans[i]
-  return { n: i + 1, from, to, words: text.slice(from + 1, to - 1) }
+  const parsed = parseSlotInner(text.slice(from + 1, to - 1))
+  return parsed.label
+    ? { n: i + 1, from, to, words: parsed.words, label: parsed.label }
+    : { n: i + 1, from, to, words: parsed.words }
 }
 
 /**
@@ -167,7 +220,10 @@ export function findSlots(text: string): [number, number][] {
       const lists = findBraceGroups(line, marks, named)
       const verbatim = findVerbatim(line, marks)
       const references = findReferences(line, marks)
-      for (const [from, to] of lineSlots(line, [...named, ...lists, ...verbatim, ...references])) out.push([at + from, at + to])
+      const techTags = findTechTags(line)
+      for (const [from, to] of lineSlots(line, [...named, ...lists, ...verbatim, ...references, ...techTags])) {
+        out.push([at + from, at + to])
+      }
     }
     at += line.length + 1
   }

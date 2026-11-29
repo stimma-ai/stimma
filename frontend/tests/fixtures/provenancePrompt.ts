@@ -55,13 +55,14 @@ const CASES: Record<string, ViewStep[]> = {
 
 const Thumb: FunctionalComponent = () => h('div', { class: 'w-full h-full bg-overlay-subtle' })
 
+const activeSteps = ref<ViewStep[]>([])
+
 const Host = defineComponent({
-  props: { steps: { type: Array, required: true } },
-  setup(props) {
+  setup() {
     provideProvenanceHost({ thumbnail: Thumb, copy: (text: string) => { copied.push(text) } })
     return () => h('div', { class: 'p-4', 'data-panel': '' }, [
       h('h4', { class: 'm-0 mb-2 text-xs font-semibold text-content-secondary' }, 'Lineage'),
-      h(ProvenanceSteps, { steps: props.steps as ViewStep[] }),
+      h(ProvenanceSteps, { steps: activeSteps.value }),
     ])
   },
 })
@@ -71,8 +72,12 @@ let app: ReturnType<typeof createApp> | null = null
   app?.unmount()
   const el = document.getElementById('app')!
   el.style.width = `${width}px`
-  app = createApp(Host, { steps: CASES[name] })
+  activeSteps.value = CASES[name]
+  app = createApp(Host)
   app.mount(el)
+}
+;(window as any).switchCase = (name: string) => {
+  activeSteps.value = CASES[name]
 }
 ;(window as any).TYPED = typed
 ;(window as any).MADE = made

@@ -103,3 +103,34 @@ test('Undo takes back only what that use added: use age, use descent, undo age k
   assert.deepEqual(undoUse(light, { light: { values: ['neon', 'soft window light'] } }, { values: ['neon'] }), { values: ['neon'] })
   assert.deepEqual(undoUse(light, { light: { values: ['neon'] } }, null), { values: ['neon'] })
 })
+
+test('imageParts marks list vs slot, carries pool key (draw or draw_revision fallback), and preserves user slot labels', () => {
+  const labeledWorld: ImageWorld = {
+    slots: [
+      { id: 'young_woman_in_a_coat', n: 1, kind: 'person', label: 'subject 1', words: 'young woman in a coat' },
+      { id: 'light', n: 2, kind: 'light', label: 'Lighting', words: 'lighting' },
+    ],
+    choices: [
+      { id: 'young_woman_in_a_coat', kind: 'variants', label: 'subject 1', slot: 'young_woman_in_a_coat' },
+      { id: 'light', kind: 'variants', label: 'Lighting', slot: 'light' },
+      { id: 'list1', kind: 'pick', label: 'Season', source: 'list', options: ['summer', 'autumn'] },
+    ],
+    states: {},
+    pools: {},
+  }
+  const runWithPools = {
+    key: 'k', version: 'slots-3',
+    draw_revision: { variants: { light: { pool: 'pool_from_rev', text: 'soft window light' } } },
+    draws: [
+      { id: 'young_woman_in_a_coat', value: 'a 26-year-old young woman in a coat', about: 'young woman in a coat', label: 'subject 1', pool: 'pool_direct' },
+      { id: 'light', value: 'soft window light', about: 'lighting' },
+      { id: 'list1', value: 'autumn', source: 'list' },
+    ],
+  }
+  const parts = imageParts(runWithPools, labeledWorld)
+  assert.deepEqual(parts.map(p => ({ key: p.key, label: p.label, isList: p.isList, pool: p.pool, here: p.here })), [
+    { key: 'young_woman_in_a_coat', label: 'subject 1', isList: false, pool: 'pool_direct', here: true },
+    { key: 'light', label: 'Lighting', isList: false, pool: 'pool_from_rev', here: true },
+    { key: 'list1', label: 'Season', isList: true, pool: undefined, here: true },
+  ])
+})

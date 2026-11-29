@@ -57,7 +57,7 @@ for (const [label, opts] of [
   ['compact', { width: 390, viewport: { width: 390, height: 844 } }],
   ['desktop-light', { theme: 'light' }],
 ]) {
-  test(`typed and improved (${label}): the improved prompt whole, what was typed one line until opened`, async t => {
+  test(`typed and improved (${label}): all stages open by default, earlier stages collapse on click`, async t => {
     const { page, panel, shot } = await open(t, 'pair', opts)
     const [made, typed] = await page.evaluate(() => [window.MADE, window.TYPED])
     await expect(stage(panel, 'filled')).toHaveCount(0)
@@ -66,16 +66,12 @@ for (const [label, opts] of [
     await expect(stageText(panel, 'typed')).toHaveText(typed)
     await expect(panel.getByText('Original prompt')).toHaveCount(0)
 
-    // Closed: one line. The header opens it, in the editor's syntax colors.
+    // Open by default: the whole prompt, in the editor's syntax colors.
     const typedLine = stageText(panel, 'typed')
     const lineHeight = async () => (await typedLine.boundingBox()).height
-    assert.ok(await lineHeight() < 24, 'closed: a single line')
-    await shot(`pair-closed-${label}`)
     const header = stage(panel, 'typed').getByRole('button', { name: 'Original' })
-    await expect(header).toHaveAttribute('aria-expanded', 'false')
-    await header.click()
     await expect(header).toHaveAttribute('aria-expanded', 'true')
-    assert.ok(await lineHeight() > 40, 'open: the whole prompt')
+    assert.ok(await lineHeight() > 40, 'open by default: the whole prompt')
     for (const kind of ['wildcard', 'named-wildcard', 'verbatim', 'comment']) {
       await expect(typedLine.locator(`[data-syntax="${kind}"]`).first()).toBeVisible()
     }
@@ -89,14 +85,21 @@ for (const [label, opts] of [
     await stageText(panel, 'final').click()
     await expect.poll(() => page.evaluate(() => window.copied.at(-1))).toBe(made)
 
-    // Keyboard: the header closes with Enter.
+    // Clicking the header collapses it to a single line.
+    await header.click()
+    await expect(header).toHaveAttribute('aria-expanded', 'false')
+    assert.ok(await lineHeight() < 24, 'collapsed: a single line')
+    await shot(`pair-closed-${label}`)
+
+    // Keyboard: the header re-opens with Enter.
     await header.focus()
     await page.keyboard.press('Enter')
-    await expect(header).toHaveAttribute('aria-expanded', 'false')
+    await expect(header).toHaveAttribute('aria-expanded', 'true')
+    assert.ok(await lineHeight() > 40, 're-opened: the whole prompt')
   })
 }
 
-test('Fluent: typed, filled in with its values marked, improved at its detail level', async t => {
+test('Fluent: typed, filled in with its values marked, improved at its detail level; collapses manually and resets on item change', async t => {
   const { page, panel, shot } = await open(t, 'fluent')
   const fluent = await page.evaluate(() => window.FLUENT)
   assert.deepEqual(await panel.locator('[data-stage]').evaluateAll(els => els.map(el => el.dataset.stage)), ['typed', 'filled', 'final'])
@@ -108,13 +111,28 @@ test('Fluent: typed, filled in with its values marked, improved at its detail le
   await expect(filled.locator('[data-syntax="slot"]')).toHaveText(['thin-rimmed glasses', 'a converted brick loft at golden hour'])
   await expect(filled.locator('[data-syntax="wildcard"]')).toHaveText('window seat')
   await expect(filled.locator('[data-syntax="slot"]').first()).toHaveAttribute('title', '<glasses>')
-  await shot('fluent-closed')
-  await stage(panel, 'filled').getByRole('button', { name: 'Filled in' }).click()
-  await stage(panel, 'typed').getByRole('button', { name: 'Original' }).click()
+
+  // Both earlier stages start expanded.
+  const typedBtn = stage(panel, 'typed').getByRole('button', { name: 'Original' })
+  const filledBtn = stage(panel, 'filled').getByRole('button', { name: 'Filled in' })
+  await expect(typedBtn).toHaveAttribute('aria-expanded', 'true')
+  await expect(filledBtn).toHaveAttribute('aria-expanded', 'true')
   await shot('fluent-open')
+
   await stage(panel, 'filled').hover()
   await stage(panel, 'filled').getByRole('button', { name: 'Copy' }).click()
   await expect.poll(() => page.evaluate(() => window.copied.at(-1))).toBe(fluent.filled)
+
+  // Manual collapse works independently on each stage.
+  await filledBtn.click()
+  await typedBtn.click()
+  await expect(filledBtn).toHaveAttribute('aria-expanded', 'false')
+  await expect(typedBtn).toHaveAttribute('aria-expanded', 'false')
+  await shot('fluent-closed')
+
+  // Switching to another item resets earlier stages back to expanded.
+  await page.evaluate(() => window.switchCase('pair'))
+  await expect(stage(panel, 'typed').getByRole('button', { name: 'Original' })).toHaveAttribute('aria-expanded', 'true')
 })
 
 test('nothing filled in (the prompt as typed): typed, then improved at its level', async t => {
@@ -142,7 +160,6 @@ test('filled in but not improved: the filled prompt is the last stage', async t 
 
 test('the editor marks the typed prompt as the read-only view does', async t => {
   const { page, panel } = await open(t, 'pair')
-  await panel.getByRole('button', { name: 'Original' }).click()
   const view = {}
   for (const kind of ['wildcard', 'named-wildcard', 'verbatim', 'comment']) {
     view[kind] = await stageText(panel, 'typed').locator(`[data-syntax="${kind}"]`).allTextContents()

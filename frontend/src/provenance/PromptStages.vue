@@ -3,8 +3,8 @@
   <PromptBlock v-if="stages.length < 2" :text="last?.text ?? null" :label="label" />
 
   <!-- Several: what the user wrote, the prompt filled in for this image, and what
-       the model got, on a small rail. The last is always shown whole; an earlier
-       one is a single line until its header opens it. -->
+       the model got, on a small rail. All stages open expanded by default; earlier
+       ones can be collapsed to a single line via their header. -->
   <div v-else data-testid="prompt-stages">
     <div v-if="label" class="mb-1 text-xs text-content-tertiary">{{ label }}</div>
     <div class="relative pl-3.5">
@@ -142,15 +142,15 @@ const stages = computed<Stage[]>(() => {
 })
 const last = computed(() => stages.value[stages.value.length - 1] ?? null)
 
-// Each item opens with its earlier stages closed; the choice doesn't carry over.
-const open = ref<Set<string>>(new Set())
-watch(() => [props.prompt, props.typed, props.filled], () => { open.value = new Set() })
-const isOpen = (key: string) => open.value.has(key)
+// Each item opens with all stages expanded; manual collapse doesn't carry over.
+const closed = ref<Set<string>>(new Set())
+watch(() => [props.prompt, props.typed, props.filled], () => { closed.value = new Set() })
+const isOpen = (key: string) => !closed.value.has(key)
 function toggle(key: string) {
-  const next = new Set(open.value)
+  const next = new Set(closed.value)
   if (next.has(key)) next.delete(key)
   else next.add(key)
-  open.value = next
+  closed.value = next
 }
 
 function copy(text: string) {

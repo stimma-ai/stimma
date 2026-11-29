@@ -793,6 +793,7 @@ async def test_a_person_keeps_the_words_that_say_what_they_wear_and_draws_no_out
     assert p["answers"]["clothes"] and not any(b["list"].startswith("person.outfit") for b in p["banks"])
     seeds = seeds_of({"kind": "person", "banks": [{**b, "narrowed": None} for b in p["banks"]], "answers": p["answers"]})
     assert "what they wear" in seeds.dropped and not seeds.typical
+    assert any('"in a red raincoat"' in n and "do not add, change" in n for n in seeds.notes)
     # Words that aren't the prompt's are dropped, and then the outfit list stands.
     made_up = {**dressed, "person": {**dressed["person"], "clothes": "in a tuxedo", "outfit": "person.outfit.casual"}}
     got = await reader.read(parse("a <young man> in a red raincoat"), ask=FakeModel(json.dumps({"slots": [made_up]})),
@@ -800,6 +801,48 @@ async def test_a_person_keeps_the_words_that_say_what_they_wear_and_draws_no_out
     assert "clothes" not in got["slots"][0]["person"] and not plan(got["slots"][0], "young man")["answers"].get("clothes")
     # The edit check is shown the clothes as part of what was read.
     assert '"clothes": "in a red raincoat"' in reader._read_as({"kind": "person", "person": person})
+
+
+async def test_clothes_read_across_lines_and_comma_separated_spans_produce_explicit_writer_notes():
+    from prompt_programs import variants as V
+    from prompt_programs.seeding import plan, seeds_of
+    import random
+
+    prompt = "A <young woman> stands by the window.\nShe wears a blue sundress and worn brown sandals."
+    reading = {"n": 1, "kind": "person", "label": "Young woman", "lead": "A",
+               "person": {"noun": "woman", "presentation": "feminine", "stated": {"age": "young"},
+                          "vary": ["age", "descent", "hair"],
+                          "clothes": "blue sundress, worn brown sandals", "outfit": ""}}
+    got = await reader.read(parse(prompt), ask=FakeModel(json.dumps({"slots": [reading]})), project_id=None, model="m")
+    person = got["slots"][0]["person"]
+    assert person["clothes"] == "blue sundress, worn brown sandals"
+    p = plan(got["slots"][0], "young woman")
+    assert not any(b["list"].startswith("person.outfit") for b in p["banks"])
+    seeds = seeds_of({"kind": "person", "banks": [{**b, "narrowed": None} for b in p["banks"]], "answers": p["answers"]})
+    assert "what they wear" in seeds.dropped and not seeds.typical
+    assert any('"blue sundress, worn brown sandals"' in n for n in seeds.notes)
+    slot = V.Slot(words="young woman", prompt=prompt, span=(2, 15), kind="person")
+    user_turn = V.messages(slot, V.draw_seeds(random.Random(1), seeds, 4, "young woman"), seeds)[1]["content"]
+    assert '"blue sundress, worn brown sandals"' in user_turn
+    # List-form clothes also accepted when every piece is copied, while mixed invented pieces are rejected.
+    as_list = {**reading, "person": {**reading["person"], "clothes": ["blue sundress", "worn brown sandals"]}}
+    got_list = await reader.read(parse(prompt), ask=FakeModel(json.dumps({"slots": [as_list]})), project_id=None, model="m")
+    assert got_list["slots"][0]["person"]["clothes"] == "blue sundress, worn brown sandals"
+    invented = {**reading, "person": {**reading["person"], "clothes": "blue sundress, silk scarf", "outfit": "person.outfit.summer"}}
+    got_inv = await reader.read(parse(prompt), ask=FakeModel(json.dumps({"slots": [invented]})), project_id=None, model="m")
+    assert "clothes" not in got_inv["slots"][0]["person"]
+    # clothes_part also adds an explicit writer note telling the writer to say nothing about what they wear.
+    part_reading = {"n": 1, "kind": "person", "label": "Dancer", "lead": "a",
+                    "person": {"noun": "dancer", "presentation": "", "stated": {}, "vary": ["age", "hair"],
+                               "clothes_part": 2, "clothes": "", "outfit": ""}}
+    part_other = {"n": 2, "kind": "free", "label": "Costume", "lead": " in a",
+                  "free": {"about": "the dancer's costume", "lists": []}}
+    got_part = await reader.read(parse("a <dancer> in a <costume>"),
+                                 ask=FakeModel(json.dumps({"slots": [part_reading, part_other]})), project_id=None, model="m")
+    p_part = plan(got_part["slots"][0], "dancer")
+    seeds_part = seeds_of({"kind": "person", "banks": [{**b, "narrowed": None} for b in p_part["banks"]], "answers": p_part["answers"]})
+    assert "what they wear" in seeds_part.dropped and not seeds_part.typical
+    assert any("Another part of the prompt describes what this person wears" in n for n in seeds_part.notes)
 
 
 async def test_a_person_whose_face_is_another_part_describes_no_face():

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
-import { findLists, findSlots, lineSyntaxRanges, promptSyntaxSpans, slotAt, slotWrapRange, usableVaryPhrases } from './promptSyntax.ts'
+import { findLists, findSlots, lineSyntaxRanges, parseSlotInner, promptSyntaxSpans, slotAt, slotWrapRange, usableVaryPhrases } from './promptSyntax.ts'
 import { processFinalPrompt, unwrapSlots } from './promptProcessor.ts'
 
 // Shared with backend/tests/test_slots_grammar.py: both sides must find the same slots.
@@ -60,6 +60,8 @@ test('spans cover the whole prompt, keep line breaks, and take the innermost mar
 
 test('slots: the shared case file', () => {
   for (const c of SLOT_CASES) assert.deepEqual(findSlots(c.text), c.slots, c.text)
+  assert.deepEqual(findSlots('<' + 'a'.repeat(200) + '>'), [[0, 202]])
+  assert.deepEqual(findSlots('<' + 'a'.repeat(201) + '>'), [])
 })
 
 test('a slot is marked beside a list, not inside one, a [verbatim] or a comment', () => {
@@ -74,10 +76,25 @@ test('a slot is marked beside a list, not inside one, a [verbatim] or a comment'
 
 test('outside Fluent a slot is its words', () => {
   assert.equal(unwrapSlots('a <young man> [x <y z>] {<a b>|c} <d>hi</d>'), 'a young man [x <y z>] {<a b>|c} <d>hi</d>')
+  assert.equal(unwrapSlots('a < dress > and <subject 1: young woman in a coat>'), 'a dress and young woman in a coat')
   assert.equal(
     processFinalPrompt('dorm room with a <young man>, <d>hi</d> <lora:x:0.8>'),
     'dorm room with a young man, <d>hi</d> <lora:x:0.8>',
   )
+  assert.equal(
+    processFinalPrompt('<subject 1: young woman> in < red coat > <https://example.com>'),
+    'young woman in red coat <https://example.com>',
+  )
+})
+
+test('parseSlotInner trims spaces and splits optional label: words', () => {
+  assert.deepEqual(parseSlotInner(' dress '), { label: null, words: 'dress' })
+  assert.deepEqual(parseSlotInner('subject 1: young woman in a coat'), { label: 'subject 1', words: 'young woman in a coat' })
+  assert.deepEqual(parseSlotInner('  hero : tall knight  '), { label: 'hero', words: 'tall knight' })
+  assert.deepEqual(parseSlotInner('at 10:30 pm'), { label: null, words: 'at 10:30 pm' })
+  assert.deepEqual(parseSlotInner('aspect 16:9 frame'), { label: null, words: 'aspect 16:9 frame' })
+  assert.deepEqual(parseSlotInner('a'.repeat(29) + ': young woman'), { label: null, words: 'a'.repeat(29) + ': young woman' })
+  assert.deepEqual(parseSlotInner('tag: x'), { label: null, words: 'tag: x' })
 })
 
 test('a slot is found by its place among the prompt\'s slots, comments and verbatim left out', () => {
@@ -89,6 +106,9 @@ test('a slot is found by its place among the prompt\'s slots, comments and verba
   assert.equal(slotAt(text, text.indexOf('<note>') + 1), null)
   assert.equal(slotAt(text, text.indexOf('<y z>') + 1), null)
   assert.equal(slotAt(text, text.indexOf('<light>') + 2)?.n, 2)
+  const labeled = '<subject 1: young woman> in < red coat >'
+  assert.deepEqual(slotAt(labeled, 5), { n: 1, from: 0, to: 24, words: 'young woman', label: 'subject 1' })
+  assert.deepEqual(slotAt(labeled, 30), { n: 2, from: 28, to: 40, words: 'red coat' })
 })
 
 test('selected words become a slot only where the grammar reads one', () => {
@@ -110,7 +130,9 @@ test('selected words become a slot only where the grammar reads one', () => {
   assert.equal(wrap(line, 'a'), null)  // one character
   assert.equal(wrap('# a young man', 'young man'), null)
   assert.equal(wrap('a young\nman', 'young\nman'), null)
-  assert.equal(wrap('weight: heavy', 'weight: heavy'), null)
+  assert.equal(wrap('subject 1: young woman', 'subject 1: young woman'), 'subject 1: young woman')
+  assert.equal(wrap('lora:x:0.8', 'lora:x:0.8'), null)
+  assert.equal(wrap('a=b', 'a=b'), null)
   assert.equal(wrap('   ', '  '), null)
   assert.deepEqual(slotWrapRange('a young man', 11, 2), [2, 11])  // a backwards selection
   assert.equal(wrap('# note\na young man', 'young man'), 'young man')

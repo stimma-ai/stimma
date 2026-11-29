@@ -297,7 +297,7 @@ import { useCodeMirrorPrompt } from '../../composables/useCodeMirrorPrompt'
 import { slotEditing, wholeWords, wrapSlot, unwrapSlot, rewriteSlot, replaceDocument, replaceWithSlot, rangeRect, setVaryEffect, setAddsEffect, shownSuggestions, usableAdds, type VaryPhrase } from '../../composables/promptSlotEditing'
 import { setSlotMarks, slotMarks as slotMarksExtension, type SlotMarks } from '../../composables/promptSlotMarks'
 import { insertAdd, NO_SUGGESTIONS, usePromptSuggestions, WAY_NAMES, type PhraseWay, type SuggestedAdd, type SuggestedPhrase, type Suggestions } from '../../composables/usePromptSuggestions'
-import { findSlots, slotAt, slotWrapRange, usableVaryPhrases } from '../../utils/promptSyntax'
+import { findSlots, parseSlotInner, slotAt, slotWrapRange, usableVaryPhrases } from '../../utils/promptSyntax'
 import { useAgentModelAvailability } from '../../composables/useAgentModelAvailability'
 import { useViewport } from '../../composables/useViewport'
 import { PROMPT_LANGUAGES, promptLanguageByCode, DEFAULT_TRANSLATE_LANGUAGE } from './promptLanguages'
@@ -594,7 +594,9 @@ function slotSpan(t: { n: number; words: string }) {
   const view = getView()
   if (!view) return null
   const text = view.state.doc.toString()
-  const spans = findSlots(text).map(([from, to], i) => ({ n: i + 1, from, to, words: text.slice(from + 1, to - 1) }))
+  const spans = findSlots(text).map(([from, to], i) => ({
+    n: i + 1, from, to, words: parseSlotInner(text.slice(from + 1, to - 1)).words,
+  }))
   const same = spans.filter(s => s.words === t.words)
   return spans.find(s => s.n === t.n && s.words === t.words) ?? (same.length === 1 ? same[0] : null)
 }
@@ -604,7 +606,11 @@ function slotKind(t: { n: number; words: string }): Promise<string | null> {
   const view = getView()
   const hit = slotSpan(t)
   if (!view || !hit) return Promise.resolve(null)
-  return kindOf(view.state.doc.toString(), hit.from + 1, hit.to - 1)
+  const text = view.state.doc.toString()
+  const ws = text.indexOf(hit.words, hit.from + 1)
+  const start = ws >= hit.from + 1 && ws + hit.words.length <= hit.to - 1 ? ws : hit.from + 1
+  const end = ws >= hit.from + 1 && ws + hit.words.length <= hit.to - 1 ? ws + hit.words.length : hit.to - 1
+  return kindOf(text, start, end)
 }
 /** Add Variety on a slot whose words read as a kind already (`<short bob>`): its kind takes
     their place (`<hairstyle>`), one undo step, and the new slot opens. */

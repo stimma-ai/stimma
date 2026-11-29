@@ -67,7 +67,8 @@
    {
     "key": "clothes_part",
     "type": "part",
-    "ask": "when another numbered part is what they wear, or some of it, its number: 2 in \"⟨1: woman⟩ in a ⟨2: kimono⟩\" or \"⟨1: man⟩ in ⟨2: pajamas⟩\"; else 0."
+    "ask": "when another numbered part is what they wear, or some of it, its number: 2 in \"⟨1: woman⟩ in a ⟨2: kimono⟩\" or \"⟨1: man⟩ in ⟨2: pajamas⟩\"; else 0.",
+    "note": "Another part of the prompt describes what this person wears: say nothing about their clothing, outfit, footwear, headwear, or worn accessories."
    },
    {
     "key": "face_part",
@@ -84,7 +85,8 @@
      "notes",
      "prompt"
     ],
-    "ask": "the words of the prompt or a note that say what they wear, copied exactly (\"in a red raincoat\", \"in a nurse's uniform\"); \"\" when nothing says so, which is most prompts."
+    "ask": "the words of the prompt or a note that say what this person wears, read anywhere in the prompt (even in a later sentence, another line, or a single piece such as a dress, coat, boots, or hat), copied exactly (\"in a red raincoat\", \"in a nurse's uniform\", \"blue sundress, brown sandals\"); only what is said of this very person, never of someone else; \"\" when nothing says so, which is most prompts.",
+    "note": "The prompt already says what this person wears: \"{words}\". Leave what they wear to the prompt — do not add, change, repeat, or cover their clothing, footwear, headwear, or worn accessories."
    },
    {
     "key": "shows",

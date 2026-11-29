@@ -180,3 +180,63 @@ def test_a_stated_build_or_hairstyle_drops_its_aspect_and_the_writer_is_told_the
     assert "build" not in plain.dropped and "hair and how it is worn" not in plain.dropped
     one = seeds_of({"kind": "person", "banks": [], "answers": p["answers"], "one": True})
     assert not any("already says how this person looks" in n for n in one.notes)   # one specific someone: no seeds, no line
+
+
+def test_contexts_includes_full_multiline_prompt_and_comments():
+    from prompt_programs.seeding import _contexts
+
+    prompt = "# snowy night in Hokkaido\nA <young woman> waits by the station.\nHeavy snow falls onto her winter boots."
+    entry = {
+        "prompt": prompt,
+        "segments": [{"kind": "comment", "text": "# snowy night in Hokkaido"}],
+        "slots": [{"id": "s1", "words": "young woman", "line": 2}],
+    }
+    ctx = _contexts(entry)["s1"]
+    assert "# snowy night in Hokkaido" in ctx
+    assert "A <young woman> waits by the station." in ctx
+    assert "Heavy snow falls onto her winter boots." in ctx
+
+    # With seen: uses notes, line, and rest (or read_rest when preserved through a kept edit).
+    entry_seen = {
+        "prompt": prompt,
+        "segments": [],
+        "slots": [{"id": "s1", "words": "young woman", "line": 2,
+                   "seen": {"notes": ["# snowy night"], "line": "A <young woman> waits.",
+                            "rest": "edited later line", "read_rest": "Heavy snow falls."}}],
+    }
+    ctx_seen = _contexts(entry_seen)["s1"]
+    assert "# snowy night" in ctx_seen and "A <young woman> waits." in ctx_seen and "Heavy snow falls." in ctx_seen
+    assert "edited later line" not in ctx_seen
+
+
+async def test_narrow_seeds_passes_full_prompt_to_scene_banks_and_scene_givers(monkeypatch):
+    from prompt_programs import ages as A
+    from prompt_programs import narrow, seeding
+
+    seen_calls = []
+
+    async def fake_subset(leaf, phrase, cache, ask, project_id, about="", prompt="", scene=False):
+        seen_calls.append((leaf.id, phrase, prompt, scene))
+        return [v.text for v in leaf.values[:3]]
+
+    async def fake_age(*a, **kw):
+        return "adult"
+
+    monkeypatch.setattr(narrow, "subset", fake_subset)
+    monkeypatch.setattr(A, "reading", fake_age)
+
+    prompt = "# winter gala\nA <young woman> smiles.\nSnow falls outside the grand ballroom."
+    reading = {"n": 1, "kind": "person", "label": "Young woman", "lead": "A", "category": "",
+               "person": {"noun": "woman", "presentation": "feminine", "stated": {"age": "young"},
+                          "vary": ["age", "descent", "hair"], "outfit": "person.outfit.casual",
+                          "people": "one", "being": "human"}}
+    entry = {"prompt": prompt, "segments": [{"kind": "comment", "text": "# winter gala"}],
+             "slots": [{"id": "s1", "n": 1, "words": "young woman", "state": "ready", "line": 2}],
+             "readings": {"slots": [reading]}, "lists": []}
+    await seeding.narrow_seeds(entry, None, object())
+
+    outfit_call = next(c for c in seen_calls if c[0] == "person.outfit.casual")
+    assert outfit_call[3] is True
+    assert "# winter gala" in outfit_call[2] and "Snow falls outside the grand ballroom." in outfit_call[2]
+    giver_calls = [c for c in seen_calls if c[0] != "person.outfit.casual" and "Snow falls outside the grand ballroom." in c[1]]
+    assert giver_calls   # _scene_givers receive the full multi-line prompt as phrase

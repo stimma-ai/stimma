@@ -449,16 +449,25 @@ export function usePromptProgram(o: Options) {
 
   /** Remove a variant from a slot's pool for good (never drawn or listed again); one the user
       added only leaves their own. Unpinned either way. Rejects when the server couldn't. */
-  async function removeVariant(id: string, text: string): Promise<void> {
+  async function removeVariant(id: string, text: string, poolKey?: string): Promise<void> {
     const pool = pools.value[id]
-    const own = !!pool?.variants?.find(v => v.text === text)?.own || !(pool?.variants || []).some(v => v.text === text)
+    const entry = pool?.variants?.find(v => v.text === text)
+    const own = !!entry?.own || (!!states.value[id]?.add?.includes(text) && !entry)
     if (!own) {
-      await axios.post(`${getApiBase()}/prompt-programs/remove-variant`, request({ key: program.value?.key, choice_id: id, text }))
+      await axios.post(`${getApiBase()}/prompt-programs/remove-variant`,
+        request({ key: program.value?.key, choice_id: id, text, ...(poolKey ? { pool_key: poolKey } : {}) }))
     }
     const now = pools.value[id]
     if (now) pools.value = { ...pools.value, [id]: poolWithout(now, text) }
     if (fresh.value[id]?.includes(text)) fresh.value = { ...fresh.value, [id]: fresh.value[id].filter(t => t !== text) }
     setState(id, dropVariant(states.value[id], text))
+  }
+
+  /** Restore a previously removed variant to a slot's pool (inverse of removeVariant). */
+  async function unremoveVariant(id: string, text: string, poolKey?: string): Promise<void> {
+    await axios.post(`${getApiBase()}/prompt-programs/unremove-variant`,
+      request({ key: program.value?.key, choice_id: id, text, ...(poolKey ? { pool_key: poolKey } : {}) }))
+    await fetchPools()
   }
 
   /** Try again: the parts standing as their words because their reading or their variants
@@ -613,7 +622,7 @@ export function usePromptProgram(o: Options) {
   return {
     program, status, error, unsupported, typing, doneTyping, leftSlot, slots, choices, byId, slotById, pools, fresh, states, openCard, openId, marks,
     lookup, prepare, needsRead, ensureReady, payload, fetchProgramText, previewRuns,
-    poolOf, optionsOf, moreLikeThese, addOwn, removeVariant, modeOf, setMode, clearMode, retrySlots, retrying, unreachable, setState, setStates, setValues, reset, resetAll, lookOfSlot,
+    poolOf, optionsOf, moreLikeThese, addOwn, removeVariant, unremoveVariant, modeOf, setMode, clearMode, retrySlots, retrying, unreachable, setState, setStates, setValues, reset, resetAll, lookOfSlot,
     slotFor, toggleRow, openEditorList, openEditorSlot, close,
   }
 }

@@ -223,6 +223,23 @@ class VariantStore:
                 json.dump(got, f, ensure_ascii=False)
             os.replace(tmp, p)
 
+    def unremove(self, key: str, texts: Sequence[str]) -> None:
+        """Restore previously removed variants to a pool (inverse of remove)."""
+        drop = {_norm(t) for t in texts if str(t).strip()}
+        if not drop:
+            return
+        p = self._path(key, ".removed.json")
+        with self._lock:
+            current = self.removed(key)
+            kept = [t for t in current if t not in drop]
+            if len(kept) == len(current):
+                return
+            p.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=p.parent, suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(kept, f, ensure_ascii=False)
+            os.replace(tmp, p)
+
     def uses(self, key: str) -> Dict[str, int]:
         try:
             got = json.loads(self._path(key, ".uses.json").read_text("utf-8"))

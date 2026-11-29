@@ -1,6 +1,6 @@
 """Prompt programs: prepare a prompt into a program, and preview a run of it."""
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -211,9 +211,26 @@ async def pools(req: PreviewRequest) -> Dict[str, Any]:
 
 
 class RemoveVariantRequest(PrepareRequest):
-    # The slot, and the variant to remove from its pool.
+    # The slot, and the variant to remove (or restore) from its pool.
     choice_id: str
     text: str = Field(min_length=1, max_length=4000)
+    # Optional pool key fallback (from a draw record) when the slot's current entry moved on.
+    pool_key: Optional[str] = Field(default=None, max_length=128)
+
+
+async def _variant_pools_for(req: RemoveVariantRequest) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """Resolve the pool key(s) for a remove/unremove request: the slot's pool and stand-in, plus
+    any valid fallback `pool_key` from a draw record."""
+    from prompt_programs.store import valid_key
+    entry = await _shown(req)
+    s = next((x for x in (entry or {}).get("slots") or [] if x.get("id") == req.choice_id), None)
+    raw = [s.get("pool") if s else None, s.get("stand_in") if s else None]
+    if req.pool_key and valid_key(req.pool_key):
+        raw.append(req.pool_key)
+    pools = list(dict.fromkeys(str(k) for k in raw if k))
+    if not pools:
+        raise HTTPException(status_code=404, detail={"code": "not_prepared", "message": "That part of the prompt isn't there any more."})
+    return entry, pools
 
 
 @router.post("/remove-variant")
@@ -222,15 +239,28 @@ async def remove_variant(req: RemoveVariantRequest) -> Dict[str, Any]:
     later batch that writes the same text doesn't bring it back."""
     from prompt_programs.events import prompt_changed
     from prompt_programs.variant_pools import store_for
-    entry = await _shown(req)
-    s = next((x for x in (entry or {}).get("slots") or [] if x.get("id") == req.choice_id), None)
-    if s is None or not s.get("pool"):
-        raise HTTPException(status_code=404, detail={"code": "not_prepared", "message": "That part of the prompt isn't there any more."})
+    entry, pools = await _variant_pools_for(req)
     store = store_for(get_current_profile())
-    for pool in dict.fromkeys(k for k in (s.get("pool"), s.get("stand_in")) if k):
-        store.remove(str(pool), [req.text])
-    prompt_changed(entry.get("key"), get_current_profile())
+    for pool in pools:
+        store.remove(pool, [req.text])
+    if entry and entry.get("key"):
+        prompt_changed(entry.get("key"), get_current_profile())
     return {"removed": True}
+
+
+@router.post("/unremove-variant")
+async def unremove_variant(req: RemoveVariantRequest) -> Dict[str, Any]:
+    """Restore a previously removed variant to a slot's pool (also unremoving from its stand-in
+    pool if present)."""
+    from prompt_programs.events import prompt_changed
+    from prompt_programs.variant_pools import store_for
+    entry, pools = await _variant_pools_for(req)
+    store = store_for(get_current_profile())
+    for pool in pools:
+        store.unremove(pool, [req.text])
+    if entry and entry.get("key"):
+        prompt_changed(entry.get("key"), get_current_profile())
+    return {"restored": True}
 
 
 @router.get("/vocabulary")

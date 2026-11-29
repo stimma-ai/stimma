@@ -12,7 +12,7 @@
 import { EditorView, Decoration, type DecorationSet, ViewPlugin, type ViewUpdate } from '@codemirror/view'
 import { StateEffect, StateField, RangeSetBuilder, type Extension } from '@codemirror/state'
 import { isolateHistory } from '@codemirror/commands'
-import { findSlots, slotWrapRange, usableVaryPhrases } from '../utils/promptSyntax'
+import { findSlots, parseSlotInner, slotWrapRange, usableVaryPhrases } from '../utils/promptSyntax'
 
 /** A phrase Suggest underlined: its kind ("hairstyle"), which way Suggest would take it
     (Add Detail or Add Variety), `mode` 'one' when it names one specific thing, and the
@@ -54,7 +54,7 @@ const addWords = (a: AddAt) => /<([^<>]+)>/.exec(a.text)?.[1]?.trim().toLowerCas
     their words in it yet. */
 export function usableAdds<T extends AddAt>(text: string, adds: readonly T[]): T[] {
   const slots = findSlots(text)
-  const have = new Set(slots.map(([a, b]) => text.slice(a + 1, b - 1).trim().toLowerCase()))
+  const have = new Set(slots.map(([a, b]) => parseSlotInner(text.slice(a + 1, b - 1)).words.toLowerCase()))
   return adds.filter(a => a.at >= 0 && a.at <= text.length && !have.has(addWords(a))
     && !slots.some(([f, t]) => a.at > f && a.at < t))
 }
@@ -120,27 +120,30 @@ export function replaceWithSlot(view: EditorView, from: number, to: number, word
 }
 
 /** Write `words` as the words of the slot spanning [from, to) (brackets included), as one undo
-    step (Add Variety on a slot: `<short bob>` becomes `<hairstyle>`); where the slot starts, or
-    null when [from, to) isn't a slot. */
+    step (Add Variety on a slot: `<short bob>` becomes `<hairstyle>`, preserving any user label);
+    where the slot starts, or null when [from, to) isn't a slot. */
 export function rewriteSlot(view: EditorView, from: number, to: number, words: string): number | null {
   const doc = view.state.doc
   if (doc.sliceString(from, from + 1) !== '<' || doc.sliceString(to - 1, to) !== '>' || !words.trim()) return null
+  const { label } = parseSlotInner(doc.sliceString(from + 1, to - 1))
+  const insert = label ? `${label}: ${words}` : words
   view.dispatch({
-    changes: { from: from + 1, to: to - 1, insert: words },
-    selection: { anchor: from + words.length + 2 },
+    changes: { from: from + 1, to: to - 1, insert },
+    selection: { anchor: from + insert.length + 2 },
     userEvent: 'input.slot',
     annotations: isolateHistory.of('full'),
   })
   return from
 }
 
-/** Take the brackets off the slot spanning [from, to) (brackets included), its words staying,
+/** Take the brackets (and any user label prefix) off the slot spanning [from, to), its words staying,
     as one undo step. */
 export function unwrapSlot(view: EditorView, from: number, to: number) {
   const doc = view.state.doc
   if (doc.sliceString(from, from + 1) !== '<' || doc.sliceString(to - 1, to) !== '>') return
+  const { words } = parseSlotInner(doc.sliceString(from + 1, to - 1))
   view.dispatch({
-    changes: [{ from, to: from + 1 }, { from: to - 1, to }],
+    changes: { from, to, insert: words },
     userEvent: 'delete.slot',
     annotations: isolateHistory.of('full'),
   })

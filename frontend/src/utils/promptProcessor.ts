@@ -8,7 +8,7 @@
  * - <words> - Slot: Fluent varies it; everywhere else it is its words
  */
 
-import { findSlots } from './promptSyntax.ts'
+import { findSlots, parseSlotInner } from './promptSyntax.ts'
 
 export interface WildcardInfo {
   count: number
@@ -176,7 +176,8 @@ export function unwrapVerbatim(prompt: string): string {
 export function unwrapSlots(prompt: string): string {
   let result = prompt
   for (const [from, to] of findSlots(prompt).reverse()) {
-    result = result.slice(0, from) + result.slice(from + 1, to - 1) + result.slice(to)
+    const { words } = parseSlotInner(result.slice(from + 1, to - 1))
+    result = result.slice(0, from) + words + result.slice(to)
   }
   return result
 }

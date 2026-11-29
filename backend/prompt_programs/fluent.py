@@ -138,6 +138,43 @@ def slot_job(entry: Dict[str, Any], slot: Dict[str, Any], *, model: str = "", pr
                variety=clamp_variety(entry.get("variety")))
 
 
+OPENING_NO_OUTFIT_NOTE = (
+    "For this opening batch only, leave what they wear unspecified (later batches will vary outfits)."
+)
+
+
+def _is_outfit_bank(bank: Dict[str, Any]) -> bool:
+    return str(bank.get("list") or "").startswith(("person.outfit", "clothing."))
+
+
+def _opening_person_seeds(record: Dict[str, Any]) -> Any:
+    """Seeds for a person's opening turn while idea/scene narrowings still run: omit pending banks
+    and, whenever an outfit bank hasn't finished narrowing or scene-weighting, suppress outfit
+    seeds, the 'what they wear' aspect, and typical dress so unnarrowed outfits never anchor the
+    session."""
+    from dataclasses import replace
+    from prompt_programs.seeding import seeds_of
+
+    banks = list(record.get("banks") or [])
+    scene_pending = bool(record.get("scene_pending"))
+    kept: List[Dict[str, Any]] = []
+    outfit_omitted = False
+    for b in banks:
+        is_outfit = _is_outfit_bank(b)
+        pending = bool(b.get("pending")) or (is_outfit and (scene_pending or (bool(b.get("phrase")) and b.get("narrowed") is None)))
+        if pending:
+            if is_outfit:
+                outfit_omitted = True
+            continue
+        kept.append(b)
+    seeds = seeds_of({**record, "banks": kept})
+    if outfit_omitted:
+        dropped = tuple(dict.fromkeys([*seeds.dropped, "what they wear"]))
+        notes = tuple(dict.fromkeys([*seeds.notes, OPENING_NO_OUTFIT_NOTE]))
+        seeds = replace(seeds, dropped=dropped, typical=False, notes=notes)
+    return seeds
+
+
 def early_job(entry: Dict[str, Any], slot: Dict[str, Any], *, model: str = "", project_id: Optional[int] = None
               ) -> Optional[Job]:
     """While a slot's seeds are still narrowed, one opening turn, so it shows variants without
@@ -147,9 +184,9 @@ def early_job(entry: Dict[str, Any], slot: Dict[str, Any], *, model: str = "", p
     MINORS_POLICY.md). A slot that isn't a person, nor a list of what one wears or looks like
     (person., clothing.), opens unseeded, from its words and the prompt alone. A person opens only
     once their heritage, who and age are narrowed (seeding: the record's `opening`), seeded with
-    those and with their other lists whole while those are narrowed, and only an adult in a
-    prompt with no one young. Structure only."""
-    from prompt_programs.seeding import _people_like, seeds_of
+    those while omitting pending/unnarrowed outfit banks and outfit aspects so wrong outfits never
+    anchor the session, and only an adult in a prompt with no one young. Structure only."""
+    from prompt_programs.seeding import _people_like
     from prompt_programs.variants import Seeds
     if not slot.get("pool") or slot["id"] not in (entry.get("seeds_pending") or []):
         return None
@@ -160,7 +197,7 @@ def early_job(entry: Dict[str, Any], slot: Dict[str, Any], *, model: str = "", p
     if person:
         if not record.get("opening") or record.get("young") or entry["ages"].get("young"):
             return None
-        seeds = seeds_of(record)
+        seeds = _opening_person_seeds(record)
     else:
         if any(str(b.get("list") or "").startswith(("person.", "clothing.")) for b in record.get("banks") or []):
             return None   # what a person wears or looks like waits for their seeds

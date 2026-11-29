@@ -13,7 +13,7 @@
  */
 import { Decoration, EditorView, ViewPlugin, type DecorationSet, type ViewUpdate } from '@codemirror/view'
 import { StateEffect, StateField, type Extension } from '@codemirror/state'
-import { findLists, findSlots } from '../utils/promptSyntax'
+import { findLists, findSlots, parseSlotInner } from '../utils/promptSyntax'
 import type { SlotLookKind } from '../utils/programChoices'
 
 export interface SlotLook {
@@ -62,7 +62,7 @@ function build(text: string, marks: SlotMarks | null, caret: number): Decoration
   const ranges = []
   for (const [i, [from, to]] of findSlots(text).entries()) {
     const n = i + 1
-    let look = lookFor(marks, n, text.slice(from + 1, to - 1))
+    let look = lookFor(marks, n, parseSlotInner(text.slice(from + 1, to - 1)).words)
     if (marks.typing && look.kind === 'writing' && caret >= from && caret <= to) look = { ...look, kind: 'varying' }
     ranges.push(Decoration.mark({ class: `cm-slot-mark cm-slot-${look.kind}`, attributes: { 'data-slot-n': String(n), 'data-slot-look': look.kind } }).range(from, to))
   }

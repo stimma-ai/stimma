@@ -122,7 +122,16 @@
   },
   {
     "text": "a < young man> and <young man >",
-    "slots": []
+    "slots": [
+      [
+        2,
+        14
+      ],
+      [
+        19,
+        31
+      ]
+    ]
   },
   {
     "text": "a </young man> here",
@@ -205,6 +214,69 @@
   },
   {
     "text": "x<Picture 1> and [<Picture 2> verbatim]",
+    "slots": []
+  },
+  {
+    "text": "a < dress>, <dress >, and < dress >",
+    "slots": [
+      [
+        2,
+        10
+      ],
+      [
+        12,
+        20
+      ],
+      [
+        26,
+        35
+      ]
+    ]
+  },
+  {
+    "text": "x < 5 and y > 2 and 1 < 2 and 3 > 4",
+    "slots": []
+  },
+  {
+    "text": "score < 10 or score > 20",
+    "slots": []
+  },
+  {
+    "text": "< /div> and <123> and <---> and < a > and <   >",
+    "slots": []
+  },
+  {
+    "text": "<subject 1: young woman in a coat> talking to <subject 2: older barista>",
+    "slots": [
+      [
+        0,
+        34
+      ],
+      [
+        46,
+        72
+      ]
+    ]
+  },
+  {
+    "text": "<lyco:style:0.7> <hypernet:foo:1> <embedding:bar> <ti:baz>",
+    "slots": []
+  },
+  {
+    "text": "<https://example.com/a> <http://example.com> <mailto:hi@example.com> <user@example.com>",
+    "slots": []
+  },
+  {
+    "text": "a <very detailed vintage wooden sailboat drifting across calm misty harbor water under soft morning light with red sails> here",
+    "slots": [
+      [
+        2,
+        121
+      ]
+    ]
+  },
+  {
+    "text": "a <this slot description is intentionally longer than two hundred characters so that both the python and typescript parsers agree that it exceeds the maximum allowed slot length and should be ignored here>",
     "slots": []
   }
 ]

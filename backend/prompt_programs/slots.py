@@ -1,13 +1,16 @@
-"""Slots: the parts of a prompt the user marked to vary, as <words>.
+"""Slots: the parts of a prompt the user marked to vary, as <words> or <label: words>.
 
     dorm room with a <young man>, lit by <light>
+    <subject 1: young woman in a coat> talking to <subject 2: older barista>
 
-A slot is `<` + 2 to 80 characters + `>` on one line, with none of `< > { } [ ] | # : =`,
-not starting with `/` or a space and not ending with a space, and not right after a letter,
-digit or `<`. Slots are not looked for on comment lines, inside [verbatim], or inside
-{a|b} lists and {{name}}s. A model's input reference (<Picture 1>, <image2>, <Video 1>,
-<Audio 1>) is not a slot: it names an input, so it is sent exactly as written. frontend/src/utils/promptSyntax.ts finds them the same way;
-both sides are tested against frontend/src/utils/slotGrammar.cases.json.
+A slot is `<` + 2 to 200 characters + `>` on one line, with none of `< > { } [ ] | # =`,
+not starting with `/` after trimming, containing at least one letter, not a bare math
+comparison (`x < 5 and y > 2`), and not right after a letter, digit, `_` or `<`. Leading
+and trailing spaces inside `< ... >` are allowed and trimmed. Slots are not looked for on
+comment lines, inside [verbatim], inside {a|b} lists and {{name}}s, or on model input
+references (<Picture 1>, <image2>, <Video 1>, <Audio 1>) or technical tags (<lora:...>,
+<https://...>, <mailto:...>, <user@example.com>). frontend/src/utils/promptSyntax.ts finds
+them the same way; both sides are tested against frontend/src/utils/slotGrammar.cases.json.
 """
 
 from __future__ import annotations
@@ -20,16 +23,56 @@ from core.logging import get_logger
 
 log = get_logger(__name__)
 
-SLOT_RE = re.compile(r"(?<![<\w])<(?![/\s])([^<>{}\[\]|#:=\n]{2,80})(?<!\s)>")
+SLOT_RE = re.compile(r"(?<![<\w])<([^<>{}\[\]|#=\n]{2,200})>")
 
 # An input reference as models write them: <Picture 1> (MiniMax H3), <image1> (Qwen-Image).
 REFERENCE_RE = re.compile(r"(?<![<\w])<(?:picture|image|img|video|audio|frame|mask|ref|reference)[ _-]?\d{1,2}>", re.IGNORECASE)
+
+# Technical tags that use `<...>` syntax and must never be treated as slots.
+TECH_TAG_RE = re.compile(
+    r"(?<![<\w])<(?:(?:lora|lyco|hypernet|embedding|ti):[^><\n]+|https?://[^><\n]+|mailto:[^><\n]+|[^><\s\n]+@[^><\s\n]+)>",
+    re.IGNORECASE,
+)
+
+_BARE_MATH_RE = re.compile(r"^\d+(?:\.\d+)?\s+(?:and|or)\b", re.IGNORECASE)
+SLOT_LABEL_MAX = 28
 
 _NAME = re.compile(r"\{\{[^{}]+\}\}")
 _VERBATIM = re.compile(r"\[[^\]]+\]")
 _COMMENT = re.compile(r"^\s*#")
 
 Span = Tuple[int, int]
+
+
+def _valid_slot_inner(inner: str) -> bool:
+    """Whether the text inside `<...>` is a valid slot (after trimming outer spaces)."""
+    trimmed = inner.strip()
+    if len(trimmed) < 2 or trimmed.startswith("/"):
+        return False
+    if not any(c.isalpha() for c in trimmed):
+        return False
+    if _BARE_MATH_RE.match(trimmed):
+        return False
+    return True
+
+
+def parse_slot_inner(inner: str) -> Tuple[str, str]:
+    """Trim `<...>` interior and split an optional `label: words` prefix.
+
+    When a short prefix (1..28 chars before the first `:`) is followed by >= 2 chars of words
+    (and the colon is not inside digits like `10:30` or `16:9`), returns `(label, words)`.
+    Otherwise returns `("", trimmed)`.
+    """
+    trimmed = inner.strip()
+    colon = trimmed.find(":")
+    if 0 < colon <= SLOT_LABEL_MAX:
+        digit_colon = trimmed[colon - 1].isdigit() and colon + 1 < len(trimmed) and trimmed[colon + 1].isdigit()
+        if not digit_colon:
+            label = trimmed[:colon].strip()
+            rest = trimmed[colon + 1:].strip()
+            if label and len(rest) >= 2:
+                return label, rest
+    return "", trimmed
 
 
 def is_comment(line: str) -> bool:
@@ -67,8 +110,18 @@ def _line_marks(line: str) -> Tuple[List[Span], List[Span], List[Span]]:
     """A non-comment line's slots, lists and {{names}}, in line offsets."""
     names = [m.span() for m in _NAME.finditer(line)]
     lists = _list_spans(line, names)
-    skip = names + lists + [m.span() for m in _VERBATIM.finditer(line)] + [m.span() for m in REFERENCE_RE.finditer(line)]
-    slots = [m.span() for m in SLOT_RE.finditer(line) if not any(a <= m.start() < b for a, b in skip)]
+    skip = (
+        names
+        + lists
+        + [m.span() for m in _VERBATIM.finditer(line)]
+        + [m.span() for m in REFERENCE_RE.finditer(line)]
+        + [m.span() for m in TECH_TAG_RE.finditer(line)]
+    )
+    slots = [
+        m.span()
+        for m in SLOT_RE.finditer(line)
+        if _valid_slot_inner(m.group(1)) and not any(a <= m.start() < b for a, b in skip)
+    ]
     return slots, lists, names
 
 
@@ -89,9 +142,10 @@ def find_slots(text: str) -> List[Span]:
 
 
 def unwrap_slots(text: str) -> str:
-    """Each <words> as its words: what a slot means where nothing varies it."""
+    """Each <words> (or <label: words>) as its trimmed words: what a slot means where nothing varies it."""
     for a, b in reversed(find_slots(text)):
-        text = text[:a] + text[a + 1:b - 1] + text[b:]
+        _, words = parse_slot_inner(text[a + 1:b - 1])
+        text = text[:a] + words + text[b:]
     return text
 
 
@@ -101,7 +155,8 @@ class Segment:
     text: str                  # as it stands in the prompt
     span: Span
     line: int                  # 1-based
-    words: str = ""            # slot: the words inside the brackets
+    words: str = ""            # slot: the trimmed words inside the brackets (label stripped)
+    label: str = ""            # slot: optional user-given label from <label: words>
     items: List[str] = field(default_factory=list)  # list: its items
 
 
@@ -163,7 +218,7 @@ def parse(prompt: str) -> Parsed:
             text(at + pos, at + a, n)
             seg = Segment(kind, line[a:b], (at + a, at + b), n)
             if kind == "slot":
-                seg.words = line[a + 1:b - 1]
+                seg.label, seg.words = parse_slot_inner(line[a + 1:b - 1])
             else:
                 seg.items = _items(line[a:b])
             segments.append(seg)
@@ -198,6 +253,8 @@ def _segment(seg: Segment) -> Dict[str, Any]:
     out: Dict[str, Any] = {"kind": seg.kind, "text": seg.text, "span": list(seg.span), "line": seg.line}
     if seg.kind == "slot":
         out["words"] = seg.words
+        if seg.label:
+            out["label"] = seg.label
     if seg.kind == "list":
         out["items"] = list(seg.items)
     return out
@@ -234,10 +291,11 @@ def compose(parsed: Parsed, readings: Dict[int, Dict[str, Any]], labels: Optiona
             continue
         slot_n += 1
         cid = ids[slot_n - 1]
+        default_label = seg.label or seg.words
         info: Dict[str, Any] = {"id": cid, "n": slot_n, "words": seg.words, "span": list(seg.span), "line": seg.line,
-                                "kind": "free", "label": seg.words, "details": [], "state": "reading"}
+                                "kind": "free", "label": default_label, "details": [], "state": "reading"}
         slots.append(info)
-        choices.append({"id": cid, "kind": "variants", "label": seg.words, "slot": cid})
+        choices.append({"id": cid, "kind": "variants", "label": default_label, "slot": cid})
         r = readings.get(slot_n)
         if r is None:
             continue
@@ -250,7 +308,7 @@ def compose(parsed: Parsed, readings: Dict[int, Dict[str, Any]], labels: Optiona
         except ReadingError:
             info["degraded"] = True
             continue
-        info.update(kind=r["kind"], label=str(r.get("label") or seg.words), lead=str(r.get("lead") or ""),
+        info.update(kind=r["kind"], label=seg.label or str(r.get("label") or seg.words), lead=str(r.get("lead") or ""),
                     category=str(r.get("category") or ""))
         if r.get("names") == "one":
             info["one"] = True   # one specific thing: shown in different ways, never swapped for another
@@ -838,8 +896,11 @@ async def _check_job(p: _Prompt, parts: List[Tuple[str, int, str, Dict[str, Any]
                 _scenes[(p.root, key)] = scene_mark(now["rest"])
             continue
         try:
-            # kept as read, its scene now the prompt's as it stands (what the next edit is checked against)
-            _carry(p, kind, key, {**was, "seen": {**was["seen"], "rest": now["rest"]}} if kind == "slot" else was)
+            # kept as read, its scene now the prompt's as it stands (what the next edit is checked against),
+            # while read_rest keeps the rest it was read in so kept narrowings stay cached
+            kept_seen = {**was["seen"], "rest": now["rest"],
+                         "read_rest": was["seen"].get("read_rest", was["seen"].get("rest", ""))}
+            _carry(p, kind, key, {**was, "seen": kept_seen} if kind == "slot" else was)
             kept += 1
         except Exception as e:
             log.warning(f"[slots] keeping a reading of {p.key} failed: {e}")
@@ -972,10 +1033,11 @@ def raw_spans(prompt: str, entry: Dict[str, Any]) -> List[Optional[Tuple[Span, i
     the two don't hold the same slots (a segment inlined with slots of its own)."""
     found = find_slots(prompt)
     slots = entry.get("slots") or []
-    if len(found) != len(slots) or any(prompt[a + 1:b - 1] != s.get("words") for (a, b), s in zip(found, slots)):
+    if len(found) != len(slots) or any(parse_slot_inner(prompt[a + 1:b - 1])[1] != s.get("words") for (a, b), s in zip(found, slots)):
         return [None for _ in slots]
     return [((a, b), prompt.count("\n", 0, a) + 1) for a, b in found]
 
 
-__all__ = ["Parsed", "SLOT_RE", "SLOTS_VERSION", "Segment", "compose", "current", "find_slots", "idle", "is_comment",
-           "match_marks", "parse", "prepare", "preparing", "raw_spans", "slot_ids", "unwrap_slots"]
+__all__ = ["Parsed", "SLOT_RE", "SLOTS_VERSION", "Segment", "TECH_TAG_RE", "compose", "current", "find_slots", "idle",
+           "is_comment", "match_marks", "parse", "parse_slot_inner", "prepare", "preparing", "raw_spans", "slot_ids",
+           "unwrap_slots"]

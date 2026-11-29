@@ -62,7 +62,7 @@ async function open(t, { theme = 'dark', width = 900, height = 760, mobile = fal
   const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 2, hasTouch: mobile, isMobile: mobile, colorScheme: theme })
   const errors = []
   page.on('pageerror', error => errors.push(error.message))
-  const calls = { prepare: [], suggest: [], pools: [], remove: [], kind: [] }
+  const calls = { prepare: [], suggest: [], pools: [], remove: [], unremove: [], kind: [] }
   // Slots whose variants failed (as_written) until a prepare asks again (retry), and variants
   // removed for good.
   const failed = new Set(failing)
@@ -91,6 +91,11 @@ async function open(t, { theme = 'dark', width = 900, height = 760, mobile = fal
       calls.remove.push(body)
       removed.add(body.text)
       return json({ removed: true })
+    }
+    if (url.endsWith('/prompt-programs/unremove-variant')) {
+      calls.unremove.push(body)
+      removed.delete(body.text)
+      return json({ restored: true })
     }
     if (url.endsWith('/prompt-programs/prepare')) {
       calls.prepare.push(body)
@@ -648,6 +653,59 @@ test('Use from an image after the prompt changed: the parts it lost are not in i
   const list = page.locator('[data-use-list]')
   await expect(list.locator('[data-use-part]')).toHaveCount(1)
   await expect(list.locator('[data-use-gone]')).toHaveCount(2)
+})
+
+test('Use from an image: Drop removes a bad option with inline + toast Undo and restores prior pins', async t => {
+  const runWithPool = {
+    key: 'k0', version: 'slots-3',
+    draws: [
+      { id: 'young_man', value: MEN[1], about: 'young man', pool: 'pool_ym', seeds: { age: '28-year-old', gender: 'man', descent: 'Irish' } },
+      { id: 'light', value: LIGHTS[0], about: 'light', pool: 'pool_light' },
+    ],
+  }
+  const { page, calls, mark } = await open(t, { start: 'dorm room with a <young man>, lit by <light>', run: runWithPool })
+  await expect(mark(2)).toHaveAttribute('data-slot-look', 'varying', { timeout: 4000 })
+  await page.locator('[data-results] .job-tile').nth(0).hover()
+  await page.locator('[data-results] .job-tile').nth(0).locator('[data-use-button]').click()
+  const list = page.locator('[data-use-list]')
+  const state = () => page.evaluate(() => window.options().programChoices ?? {})
+
+  // Pin light first so we also verify Drop unpins it and Undo restores the pin.
+  await list.locator('[data-use-part="light"]').click()
+  await expect.poll(state).toEqual({ light: { values: [LIGHTS[0]] } })
+
+  // Hover row and click Drop on light.
+  await list.locator('[data-use-row="light"]').hover()
+  await list.locator('[data-drop-part="light"]').click()
+  await expect.poll(() => calls.remove.length).toBe(1)
+  assert.equal(calls.remove[0].choice_id, 'light')
+  assert.equal(calls.remove[0].text, LIGHTS[0])
+  assert.equal(calls.remove[0].pool_key, 'pool_light')
+  await expect(list.locator('[data-use-row="light"][data-dropped]')).toHaveCount(1)
+  await expect(list.locator('[data-undo-drop="light"]')).toBeVisible()
+  await expect.poll(state).toEqual({})
+
+  // Inline Undo restores both the pool variant and the prior pin.
+  await list.locator('[data-undo-drop="light"]').click()
+  await expect.poll(() => calls.unremove.length).toBe(1)
+  assert.equal(calls.unremove[0].choice_id, 'light')
+  assert.equal(calls.unremove[0].text, LIGHTS[0])
+  assert.equal(calls.unremove[0].pool_key, 'pool_light')
+  await expect(list.locator('[data-use-row="light"][data-dropped]')).toHaveCount(0)
+  await expect.poll(state).toEqual({ light: { values: [LIGHTS[0]] } })
+
+  // Dropping a person hides its facets; closing the popover and clicking toast Undo still restores it.
+  await expect(list.locator('[data-use-facets="young_man"]')).toBeVisible()
+  await list.locator('[data-use-row="young_man"]').hover()
+  await list.locator('[data-drop-part="young_man"]').click()
+  await expect.poll(() => calls.remove.length).toBe(2)
+  await expect(list.locator('[data-use-facets="young_man"]')).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(list).toHaveCount(0)
+  await page.locator('div.pointer-events-auto').filter({ hasText: `Young man: dropped ${MEN[1]}` }).getByRole('button', { name: 'Undo' }).click()
+  await expect.poll(() => calls.unremove.length).toBe(2)
+  assert.equal(calls.unremove[1].choice_id, 'young_man')
+  assert.equal(calls.unremove[1].text, MEN[1])
 })
 
 // Touch: on a phone each row and the + ideas are full-size targets (44px), and no two overlap.

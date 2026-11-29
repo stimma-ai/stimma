@@ -29,7 +29,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from core.logging import get_logger
 from prompt_programs.narrow import Ask, NarrowCache
-from prompt_programs.slots import _VERBATIM, _line_marks, _lines, find_slots, is_comment
+from prompt_programs.slots import _VERBATIM, _line_marks, _lines, find_slots, is_comment, parse_slot_inner
 
 log = get_logger(__name__)
 
@@ -245,7 +245,7 @@ def check_suggestions(prompt: str, got: Dict[str, Any], previous: Optional[Dict[
             break
     phrases.sort(key=lambda v: v["from"])
 
-    slot_words = {prompt[a + 1:b - 1].strip().lower() for a, b in slots}
+    slot_words = {parse_slot_inner(prompt[a + 1:b - 1])[1].lower() for a, b in slots}
     medium = got.get("medium") if isinstance(got.get("medium"), str) else ""
     photo = medium.strip().lower() in ("", "photo", "photograph", "photography")
     adds: List[Dict[str, Any]] = []

@@ -34,7 +34,7 @@ from prompt_programs import variants as V
 
 log = get_logger(__name__)
 
-SEEDS_VERSION = "seeds-9"   # seeds-9: a person's stated look draws no seed (but age and descent, which narrow their lists as before), and stated skin with no stated descent narrows the heritage list. seeds-8: a named thing the user chose to vary (reader: kind_of) seeds no member lists: its writer names other members of that kind. seeds-7: a part naming one specific thing seeds no member of its kind (a person: only their age, for the minors rules). seeds-6: a person carries whether their role and place imply their dress (the typical share). seeds-5: a person is pinned child, teenager or adult by the natural reading of the whole prompt (ages.py), and one young flag holds for every slot of the prompt; a child or teenager draws their stage's ages, child words and no build. seeds-4: ages under 18 count only after the model says yes, the prompt's own words make this person a child or a teenager. seeds-3: kinds and their draw rules are vocabulary data; a heritage's place is its table's. seeds-2: groups, heritage, scene-narrowed clothes, hairstyle and light
+SEEDS_VERSION = "seeds-10"   # seeds-10: scene-narrowed lists and scene givers see the full prompt (all lines and notes); opening person records mark pending banks/scene so early_job omits unnarrowed outfits. seeds-9: a person's stated look draws no seed (but age and descent, which narrow their lists as before), and stated skin with no stated descent narrows the heritage list. seeds-8: a named thing the user chose to vary (reader: kind_of) seeds no member lists: its writer names other members of that kind. seeds-7: a part naming one specific thing seeds no member of its kind (a person: only their age, for the minors rules). seeds-6: a person carries whether their role and place imply their dress (the typical share). seeds-5: a person is pinned child, teenager or adult by the natural reading of the whole prompt (ages.py), and one young flag holds for every slot of the prompt; a child or teenager draws their stage's ages, child words and no build. seeds-4: ages under 18 count only after the model says yes, the prompt's own words make this person a child or a teenager. seeds-3: kinds and their draw rules are vocabulary data; a heritage's place is its table's. seeds-2: groups, heritage, scene-narrowed clothes, hairstyle and light
 
 # A draw rule's role as the bank records it (the roles' older names, which stored records and the picker use).
 BANK_ROLE = {"heritage": "descent", "who": "gender", "age": "age", "core": "core", "each": "each", "idea": "idea"}
@@ -299,18 +299,29 @@ def _people_like(kind: Any) -> bool:
 
 
 def _contexts(entry: Dict[str, Any]) -> Dict[str, str]:
-    """Per slot (by id), its line with the prompt's comment lines: what an age or a setting said
-    there is read in. A reading kept through an edit is read in what it was read in (its seen)."""
+    """Per slot (by id), the full prompt (comment lines and all non-comment lines): what scene-
+    narrowed lists (outfit, hairstyle, light), scene givers, and ages are read in. A reading kept
+    through an edit uses its `seen` (notes, line, and the rest of the prompt)."""
+    from prompt_programs.slots import is_comment
     lines = str(entry.get("prompt") or "").split("\n")
-    notes = [str(sg.get("text") or "").strip() for sg in entry.get("segments") or [] if sg.get("kind") == "comment"]
+    seg_notes = [str(sg.get("text") or "").strip() for sg in entry.get("segments") or [] if sg.get("kind") == "comment"]
+    prompt_notes = [ln.strip() for ln in lines if ln.strip() and is_comment(ln)]
+    notes = list(dict.fromkeys([*seg_notes, *prompt_notes]))
+    body = [ln.strip() for ln in lines if ln.strip() and not is_comment(ln)]
     out: Dict[str, str] = {}
     for s in entry.get("slots") or []:
         seen = s.get("seen")
         if isinstance(seen, dict):
-            out[s["id"]] = "\n".join(dict.fromkeys([*(str(t).strip() for t in seen.get("notes") or []),
-                                                    str(seen.get("line") or "").strip()]))
-        elif isinstance(s.get("line"), int) and 0 < s["line"] <= len(lines):
-            out[s["id"]] = "\n".join(dict.fromkeys([*notes, lines[s["line"] - 1].strip()]))
+            seen_notes = [str(t).strip() for t in seen.get("notes") or [] if str(t).strip()]
+            seen_line = str(seen.get("line") or "").strip()
+            rest_src = seen.get("read_rest") if "read_rest" in seen else seen.get("rest")
+            seen_rest = [ln.strip() for ln in str(rest_src or "").split("\n") if ln.strip()]
+            parts = [p for p in dict.fromkeys([*seen_notes, seen_line, *seen_rest]) if p]
+            out[s["id"]] = "\n".join(parts)
+        elif body or notes:
+            slot_line = lines[s["line"] - 1].strip() if isinstance(s.get("line"), int) and 0 < s["line"] <= len(lines) else ""
+            parts = [p for p in dict.fromkeys([*notes, *(body or ([slot_line] if slot_line else []))]) if p]
+            out[s["id"]] = "\n".join(parts)
     return out
 
 
@@ -526,16 +537,19 @@ def _records(entry: Dict[str, Any], plans: Dict[str, Dict[str, Any]], asks: Dict
     for sid, p in plans.items():
         waiting = state is None
         held = False   # an answer not in yet that an opening turn can't do without
+        scene_pending = False
         banks = []
         for b in p["banks"]:
             leaf = vocab.leaves[b["list"]]
             n: Optional[List[str]] = None
+            bank_pending = False
             if b["phrase"]:
                 f = next(f for bb, f in asks[sid] if bb is b)
                 answered, n = answer(f)
                 if not answered:
                     waiting = True
                     held = held or b["role"] not in ("idea", "each")
+                    bank_pending = opening and not final
                 elif n is None:
                     n = None if b["role"] == "age" else []   # failed: an age seeds nothing, a list drops
                     if b["role"] == "age":
@@ -543,12 +557,14 @@ def _records(entry: Dict[str, Any], plans: Dict[str, Dict[str, Any]], asks: Dict
             if b.get("where"):
                 within = [v.text for v in leaf.values if tags_match(v.tags, b["where"])]
                 n = [t for t in (n if n is not None else within) if t in set(within)] or (n if n is not None else None)
-            banks.append({**b, "narrowed": n})
+            banks.append({**b, "narrowed": n, **({"pending": True} if bank_pending else {})})
         stated: Dict[str, List[str]] = {}
         for g_, f in scene.get(sid, []):
             answered, got = answer(f)
             if not answered:
                 waiting = True
+                if opening and not final:
+                    scene_pending = True
             elif got and set(got) != {v.text for v in g_.eligible()}:
                 for facet in g_.gives:
                     fam = {x for t in got for x in (g_.context_tags(t, facet) or ())}
@@ -588,6 +604,8 @@ def _records(entry: Dict[str, Any], plans: Dict[str, Dict[str, Any]], asks: Dict
             pending.append(sid)
             if opening and not final and state is not None and not held and sid in stage_f:
                 out[sid]["opening"] = True
+                if scene_pending:
+                    out[sid]["scene_pending"] = True
     return out, pending, state
 
 

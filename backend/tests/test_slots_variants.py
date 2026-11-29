@@ -375,6 +375,13 @@ async def test_a_person_opens_seeded_while_their_outfits_are_narrowed_in_the_sce
     # "young woman" keeps woman (and trans woman, opt-in, not asked for): no line needs a gender
     assert len(lines) == V.TURN and not any('gender: "' in ln for ln in lines)
     assert not any(f"{a}-year-old" in ln for ln in lines for a in range(30, 100))
+    # While Casual outfits / Weather are still narrowing, the opening turn omits outfit seeds & aspect
+    from prompt_programs.fluent import OPENING_NO_OUTFIT_NOTE
+    from prompt_programs.vocab import vocabulary
+    outfit_texts = {v.text for v in vocabulary().get("person.outfit.casual").values}
+    assert not any("what they wear" in ln or "typically dressed" in ln for ln in lines)
+    assert not any(f'"{t}"' in ln for ln in lines for t in outfit_texts)
+    assert OPENING_NO_OUTFIT_NOTE in writer.calls[0]["first"]
     model.go.set()
     entry = await settled(CAFE, profile)
     person = slot(entry, "young_woman")
@@ -383,6 +390,51 @@ async def test_a_person_opens_seeded_while_their_outfits_are_narrowed_in_the_sce
     later = [c for c in writer.calls[1:] if c["words"] == "young woman"]
     assert later and all(c["more"] for c in later)          # the session the opening turn started
     assert len(store.variants(person["pool"])) == V.N_PERSON
+
+
+def test_person_early_job_omits_pending_or_scene_pending_outfits():
+    from prompt_programs.fluent import OPENING_NO_OUTFIT_NOTE, early_job, slot_job
+
+    slot_dict = {"id": "young_woman", "words": "young woman", "span": [2, 15], "kind": "person", "pool": "ab" * 16}
+    banks = [
+        {"role": "descent", "list": "person.ethnicity", "phrase": "", "narrowed": ["Korean", "Japanese"]},
+        {"role": "gender", "list": "person.gender", "phrase": "young woman", "narrowed": ["woman"]},
+        {"role": "age", "list": V.AGE, "phrase": "young woman", "age": True, "narrowed": ["22-year-old", "25-year-old"]},
+        {"role": "idea", "list": "person.outfit.casual", "phrase": "young woman", "scene": True,
+         "narrowed": None, "pending": True},
+    ]
+    opening_entry = {
+        "prompt": CAFE, "seeds_pending": ["young_woman"], "ages": {"young": False},
+        "seeds": {"young_woman": {"kind": "person", "banks": banks, "opening": True, "answers": {"outfit": "person.outfit.casual"}}},
+    }
+    job = early_job(opening_entry, slot_dict)
+    assert job is not None and job.role == "early"
+    assert not any(b.list_id == "person.outfit.casual" for b in job.seeds.ideas)
+    assert "what they wear" in job.seeds.dropped and not job.seeds.typical
+    assert OPENING_NO_OUTFIT_NOTE in job.seeds.notes
+
+    # Also omitted when outfit finished narrowing but scene givers (Weather) are still pending.
+    from prompt_programs.vocab import vocabulary
+    sample_outfit = vocabulary().get("person.outfit.casual").values[0].text
+    scene_pending_banks = [{**b, "pending": False, "narrowed": [sample_outfit]} if b["list"] == "person.outfit.casual" else b for b in banks]
+    scene_entry = {
+        "prompt": CAFE, "seeds_pending": ["young_woman"], "ages": {"young": False},
+        "seeds": {"young_woman": {"kind": "person", "banks": scene_pending_banks, "opening": True,
+                                  "scene_pending": True, "answers": {"outfit": "person.outfit.casual"}}},
+    }
+    job2 = early_job(scene_entry, slot_dict)
+    assert job2 is not None and not any(b.list_id == "person.outfit.casual" for b in job2.seeds.ideas)
+    assert "what they wear" in job2.seeds.dropped and not job2.seeds.typical
+
+    # Once settled, slot_job includes the narrowed outfit bank and normal outfit aspects.
+    settled_entry = {
+        "prompt": CAFE, "seeds_pending": [], "ages": {"young": False},
+        "seeds": {"young_woman": {"kind": "person", "banks": scene_pending_banks, "answers": {"outfit": "person.outfit.casual"}}},
+    }
+    full = slot_job(settled_entry, slot_dict)
+    assert full is not None and any(b.list_id == "person.outfit.casual" for b in full.seeds.ideas)
+    assert "what they wear" not in full.seeds.dropped and full.seeds.typical
+    assert OPENING_NO_OUTFIT_NOTE not in full.seeds.notes
 
 
 async def test_a_person_never_opens_before_who_they_are_is_narrowed_nor_in_a_young_prompt(monkeypatch, profile):
@@ -748,6 +800,59 @@ async def test_a_removed_variant_is_never_drawn_or_listed_again(monkeypatch, pro
     with pytest.raises(Exception) as gone:
         await rp.remove_variant(rp.RemoveVariantRequest(**base, choice_id="hat", text=bad))
     assert getattr(gone.value, "status_code", None) == 404
+
+
+async def test_unremove_restores_variant_including_stand_in_and_pool_key_fallback(monkeypatch, profile):
+    """VariantStore.unremove and POST /unremove-variant invert removal across primary + stand-in
+    pools, and pool_key fallback works even when the slot is no longer in the current prompt."""
+    use(monkeypatch)
+    rp = _routes(monkeypatch, profile)
+    entry = await settled(PROMPT, profile)
+    store = P.store_for(profile)
+    pool = slot(entry, "lighting")["pool"]
+    before = [v["text"] for v in store.variants(pool)]
+    first, second = before[0], before[1]
+
+    # Draw records carry the pool key for clean dropping/undo from an image.
+    r = prep.realize(entry, profile_id=profile, seed=1)
+    light_draw = next(d for d in r.draws if d.id == "lighting")
+    assert light_draw.pool == pool and light_draw.to_dict()["pool"] == pool
+
+    # Direct store remove + unremove keeps other removed entries untouched.
+    store.remove(pool, [first, second])
+    assert first not in [v["text"] for v in store.variants(pool)]
+    assert second not in [v["text"] for v in store.variants(pool)]
+    store.unremove(pool, [f"  {first.upper()}  "])
+    assert first in [v["text"] for v in store.variants(pool)]
+    assert second not in [v["text"] for v in store.variants(pool)]
+    # Noop when text isn't removed.
+    store.unremove(pool, ["not in removed list"])
+    assert second not in [v["text"] for v in store.variants(pool)]
+    store.unremove(pool, [second])
+    assert [v["text"] for v in store.variants(pool)] == before
+
+    # Route remove + unremove also covers a stand-in pool when present.
+    stand_in = slot(entry, "dominant_young_woman")["pool"]
+    stand_key = "a" * 32
+    stand_entry = {
+        **entry,
+        "key": stand_key,
+        "slots": [{**s, "stand_in": stand_in} if s["id"] == "lighting" else s for s in entry["slots"]],
+    }
+    prep.store_for(profile).put(stand_key, stand_entry)
+    base = {"tool_id": "t", "prompt": PROMPT, "key": stand_key}
+    assert (await rp.remove_variant(rp.RemoveVariantRequest(**base, choice_id="lighting", text=first))) == {"removed": True}
+    assert first not in [v["text"] for v in store.variants(pool)]
+    assert first.lower() in store.removed(stand_in)
+    assert (await rp.unremove_variant(rp.RemoveVariantRequest(**base, choice_id="lighting", text=first))) == {"restored": True}
+    assert first in [v["text"] for v in store.variants(pool)]
+    assert first.lower() not in store.removed(stand_in)
+
+    # pool_key fallback allows removing and restoring even if the choice_id is no longer in the entry.
+    assert (await rp.remove_variant(rp.RemoveVariantRequest(**base, choice_id="old_slot", text=first, pool_key=pool))) == {"removed": True}
+    assert first not in [v["text"] for v in store.variants(pool)]
+    assert (await rp.unremove_variant(rp.RemoveVariantRequest(**base, choice_id="old_slot", text=first, pool_key=pool))) == {"restored": True}
+    assert first in [v["text"] for v in store.variants(pool)]
 
 
 async def test_try_again_asks_a_failed_write_again_at_once(monkeypatch, profile):

@@ -29,6 +29,8 @@ export interface RecordedDraw {
   hidden?: boolean
   /** The seeds a person's variant was written from. */
   seeds?: { descent?: string; gender?: string; age?: string | number }
+  /** Optional pool key drawn from (fallback for dropping/undoing). */
+  pool?: string
 }
 
 export interface ImageWorld {
@@ -51,6 +53,10 @@ export interface ImagePart {
   words: string
   /** The current prompt still has this part. */
   here: boolean
+  /** True when this draw came from a user `{a|b}` list rather than a variant pool. */
+  isList: boolean
+  /** Optional variant pool key recorded when this image was drawn. */
+  pool?: string
   /** A person's broad strokes, with "her", "him" or "them" by gender. */
   person?: { pronoun: 'her' | 'him' | 'them'; facets: Facet[] }
 }
@@ -80,6 +86,9 @@ export function imageParts(run: any, w: ImageWorld): ImagePart[] {
   if (!isSlotRun(run)) return []
   const slots = new Map(w.slots.map(s => [s.id, s]))
   const live = new Map(w.choices.filter(c => !c.hidden).map(c => [c.id, c]))
+  const revVariants = run.draw_revision?.variants && typeof run.draw_revision.variants === 'object'
+    ? run.draw_revision.variants as Record<string, { pool?: string }>
+    : null
   const parts: ImagePart[] = []
   for (const d of run.draws as RecordedDraw[]) {
     if (!d || typeof d.id !== 'string' || d.hidden || d.value == null || d.source === 'words') continue
@@ -93,8 +102,11 @@ export function imageParts(run: any, w: ImageWorld): ImagePart[] {
     const here = !!c && (isList ? !c.slot : !!slot && c.slot === slot.id && slot.words === d.about)
     const label = (here ? (slot?.label ?? c?.label) : null) || d.label || d.about || d.id
     const facets = here && slot?.kind === 'person' ? facetsOf(d.seeds) : []
+    const revPool = revVariants?.[d.id]?.pool
+    const pool = isList ? undefined : (typeof d.pool === 'string' && d.pool ? d.pool : typeof revPool === 'string' && revPool ? revPool : undefined)
     parts.push({
-      key: d.id, label, text, words: d.about || '', here,
+      key: d.id, label, text, words: d.about || '', here, isList,
+      ...(pool ? { pool } : {}),
       ...(facets.length ? { person: { pronoun: pronounOf(d.seeds?.gender), facets } } : {}),
     })
   }

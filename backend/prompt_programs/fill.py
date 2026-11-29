@@ -53,6 +53,7 @@ class Draw:
     # A slot's way of varying: "one" (one specific thing, shown different ways), "kind" (a member
     # of its kind); "" for a list of the user's own. What the stand-in judge is told.
     mode: str = ""
+    pool: str = ""                 # the variant pool key drawn from (fallback for dropping/undoing)
 
     def to_dict(self) -> Dict[str, Any]:
         d = {"id": self.id, "value": self.value, "kind": self.kind, "label": self.label, "source": self.source}
@@ -61,7 +62,7 @@ class Draw:
         for k in ("hidden", "pinned"):
             if getattr(self, k):
                 d[k] = True
-        for k in ("about", "seeds"):
+        for k in ("about", "seeds", "pool"):
             if getattr(self, k):
                 d[k] = getattr(self, k)
         return d
@@ -469,7 +470,8 @@ def fill(entry: Dict[str, Any], seed: int, pins: Optional[Dict[str, Sequence[str
         shown = [v["text"] for v in drawable(variants, choice)] if got.source != "words" else []
         d = Draw(sid, got.text, "pick", str(s.get("label") or s["words"]), got.source, s.get("line"),
                  pinned=got.source == "pinned", options=shown, about=s["words"], own=got.source == "own",
-                 seeds={k: str(v) for k, v in (got.seeds or {}).items()}, mode="one" if s.get("one") else "kind")
+                 seeds={k: str(v) for k, v in (got.seeds or {}).items()}, mode="one" if s.get("one") else "kind",
+                 pool=str(s.get("pool") or ""))
         records[sid] = d
         if s.get("pool"):
             rev[sid] = {"pool": str(s["pool"]), "text": got.text}
