@@ -195,7 +195,7 @@ onUnmounted(() => {
           </Button>
           <div ref="menuRoot" class="relative" @keydown="menuKeydown" @focusout="(event) => { if (event.relatedTarget && !menuRoot?.contains(event.relatedTarget as Node)) closeMenu() }">
             <Button variant="ghost" class="min-h-11 min-w-11" aria-label="Connection options" aria-haspopup="menu" :aria-expanded="menuOpen" aria-controls="connection-options" @click="toggleMenu">
-              <svg class="h-5 w-5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg>
+              <svg class="h-5 w-5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
             </Button>
             <div v-if="menuOpen" id="connection-options" role="menu" aria-label="Connection options" class="absolute right-0 top-full z-menu w-64 max-w-[calc(100vw-3.5rem)] rounded-lg border border-edge-subtle bg-surface py-1 shadow-lg">
               <div class="border-b border-edge-subtle px-4 py-3">

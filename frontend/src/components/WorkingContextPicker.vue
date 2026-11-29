@@ -15,8 +15,10 @@ import { addToast } from '../composables/useToasts'
 import ConfirmModal from './ConfirmModal.vue'
 import Button from './ui/Button.vue'
 import Spinner from './ui/Spinner.vue'
+import Sheet from './ui/Sheet.vue'
+import RenameSheet from './compact/RenameSheet.vue'
 
-const { allowsAutofocus } = useViewport()
+const { allowsAutofocus, isCoarsePointer } = useViewport()
 
 // The project picker. The sidebar owns the triggers (project header, All
 // projects row, project row menus); this owns the one dialog they open.
@@ -48,6 +50,12 @@ const editing = ref<WorkingProject | null>(null)
 const name = ref('')
 const busy = ref(false)
 const deleting = ref<WorkingProject | null>(null)
+// "New project" asks for the name first; nothing is created until it has one.
+const naming = ref(false)
+// Touch: a project's long-press opens its actions as a sheet, and Rename
+// opens the phone rename sheet, instead of the inline editor card.
+const actionsFor = ref<WorkingProject | null>(null)
+const renaming = ref<WorkingProject | null>(null)
 const coords = ref({ x: 0, y: 0 })
 const { menuStyle } = useContextMenuPosition(menu, coords, open)
 const filtered = computed(() => orderedProjects.value
@@ -56,6 +64,7 @@ const filtered = computed(() => orderedProjects.value
 function close() {
   open.value = false
   editing.value = null
+  naming.value = false
   if (forDrop.value) { forDrop.value = false; return }
   trigger.value?.focus()
 }
@@ -93,6 +102,7 @@ function dropOnRow(id: number, event: DragEvent) {
 /** Opens straight into one project's rename/settings/delete view. */
 async function manage(project: WorkingProject, anchor?: HTMLElement | null) {
   if (draggedMediaItems.value.length) return
+  if (isCoarsePointer.value) { close(); actionsFor.value = { ...project }; return }
   anchorAt(anchor)
   open.value = true
   await edit(project)
@@ -102,25 +112,53 @@ async function choose(id: number | null) {
   if (await switchContext(id)) emit('selected')
 }
 async function edit(project: WorkingProject) {
+  if (isCoarsePointer.value) { await manage(project); return }
+  naming.value = false
   editing.value = { ...project }
   name.value = project.name || ''
   await nextTick()
   nameInput.value?.focus()
   nameInput.value?.select()
 }
+async function startCreate() {
+  editing.value = null
+  name.value = ''
+  naming.value = true
+  await nextTick()
+  nameInput.value?.focus()
+}
 async function create() {
-  if (busy.value) return
+  const projectName = name.value.trim()
+  if (busy.value || !projectName) return
   busy.value = true
   try {
-    const project = await createProject('')
+    const project = await createProject(projectName)
     rememberProject(project)
     selectProject(project.id)
+    close()
     await router.push({ name: 'project-overview', params: { id: project.id } })
-    // Keep the picker open for optional inline naming; no blocking naming modal.
-    open.value = true
-    await edit(project)
+    emit('selected')
   } catch { addToast('Could not create the project.', 'warning') }
   finally { busy.value = false }
+}
+async function submitName() {
+  if (naming.value) await create()
+  else await saveName()
+}
+async function renameFromSheet(newName: string) {
+  const target = renaming.value
+  if (!target) return
+  try {
+    rememberProject(await updateProject(target.id, { name: newName }))
+  } catch { addToast('Could not rename the project.', 'warning') }
+}
+function sheetAction(action: 'rename' | 'settings' | 'delete') {
+  const project = actionsFor.value
+  actionsFor.value = null
+  if (!project) return
+  if (action === 'rename') renaming.value = project
+  else if (action === 'settings') void openSettings(project.id)
+  else deleting.value = project
 }
 async function saveName() {
   if (!editing.value || busy.value) return
@@ -220,13 +258,13 @@ defineExpose({ toggle, manage, openForDrop })
     <Teleport to="body">
       <Transition name="menu">
         <div v-if="open" ref="menu" data-escape-layer :style="menuStyle" tabindex="-1" role="dialog" aria-label="Choose a project" class="fixed z-menu focus-visible:outline-none w-[288px] max-w-[calc(100vw-16px)] rounded-lg border border-edge-subtle bg-surface p-1.5 shadow-lg">
-          <template v-if="editing">
-            <button class="flex items-center gap-1 rounded px-2 py-1.5 text-xs text-content-muted transition-colors hover:text-content coarse:min-h-11" @click="editing = null"><ChevronLeftIcon class="h-3 w-3" />Projects</button>
-            <form class="px-2 pb-2 pt-1" @submit.prevent="saveName">
-              <input ref="nameInput" v-model="name" aria-label="Project name" placeholder="Untitled" class="block w-full rounded-md bg-overlay-subtle px-2.5 py-1.5 text-sm text-content placeholder:text-content-muted focus-visible:outline-none focus-visible:ring-2 ring-accent/60 coarse:min-h-11" />
-              <div class="mt-2 flex justify-end"><Button class="coarse:min-h-11 coarse:min-w-11" size="sm" :disabled="busy" type="submit">Save name</Button></div>
+          <template v-if="editing || naming">
+            <button class="flex items-center gap-1 rounded px-2 py-1.5 text-xs text-content-muted transition-colors hover:text-content coarse:min-h-11" @click="editing = null; naming = false"><ChevronLeftIcon class="h-3 w-3" />Projects</button>
+            <form class="px-2 pb-2 pt-1" @submit.prevent="submitName">
+              <input ref="nameInput" v-model="name" v-no-autocorrect aria-label="Project name" placeholder="Project name" class="block w-full rounded-md bg-overlay-subtle px-2.5 py-1.5 text-sm text-content placeholder:text-content-muted focus-visible:outline-none focus-visible:ring-2 ring-accent/60 coarse:min-h-11" />
+              <div class="mt-2 flex justify-end"><Button class="coarse:min-h-11 coarse:min-w-11" size="sm" :disabled="busy || (naming && !name.trim())" type="submit">{{ naming ? 'Create project' : 'Save name' }}</Button></div>
             </form>
-            <div class="mt-1 border-t border-edge-subtle pt-1.5">
+            <div v-if="editing" class="mt-1 border-t border-edge-subtle pt-1.5">
               <button class="w-full rounded px-2.5 py-1.5 text-left text-sm text-content-secondary transition-colors hover:bg-overlay-subtle hover:text-content coarse:min-h-11" @click="settings">Project settings</button>
               <button class="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-sm text-red-400 transition-colors hover:bg-overlay-subtle coarse:min-h-11" @click="requestDelete"><TrashIcon class="h-3.5 w-3.5" />Delete project</button>
             </div>
@@ -246,6 +284,7 @@ defineExpose({ toggle, manage, openForDrop })
                 @dragover="onDragOver(project.id, $event)"
                 @dragleave="onDragLeave(project.id)"
                 @drop="dropOnRow(project.id, $event)"
+                @contextmenu.prevent="edit(project)"
               >
                 <button class="flex min-w-0 flex-1 items-center gap-2 px-2.5 py-1.5 text-left text-sm coarse:min-h-11" :class="activeProjectId === project.id ? 'text-selection' : 'text-content-secondary hover:text-content'" @click="choose(project.id)">
                   <span class="truncate" :class="project.name ? '' : 'italic'">{{ project.name || 'Untitled project' }}</span>
@@ -254,18 +293,27 @@ defineExpose({ toggle, manage, openForDrop })
                     <CheckIcon v-if="activeProjectId === project.id" class="h-3.5 w-3.5" />
                   </span>
                 </button>
-                <button :aria-label="`Manage ${project.name || 'Untitled'}`" class="mr-1 flex h-6 w-6 items-center justify-center rounded text-content-muted opacity-0 transition-opacity hover:bg-overlay-light hover:text-content focus-visible:opacity-100 group-hover:opacity-100 coarse:h-11 coarse:w-11 [[data-pointer=coarse]_&]:opacity-100" @click="edit(project)"><EllipsisHorizontalIcon class="h-3.5 w-3.5" /></button>
+                <!-- Desktop hover accelerator; touch long-presses the row instead. -->
+                <button v-if="!isCoarsePointer" :aria-label="`Manage ${project.name || 'project'}`" class="mr-1 flex h-6 w-6 items-center justify-center rounded text-content-muted opacity-0 transition-opacity hover:bg-overlay-light hover:text-content focus-visible:opacity-100 group-hover:opacity-100" @click="edit(project)"><EllipsisHorizontalIcon class="h-3.5 w-3.5" /></button>
               </div>
               <p v-if="query && !filtered.length" class="px-2.5 py-3 text-xs text-content-muted">No matching projects</p>
               <p v-else-if="!projects.length && !loading && !error" class="px-2.5 py-3 text-xs text-content-muted">No projects yet</p>
             </div>
             <div v-if="loading && !projects.length" class="flex items-center gap-2 px-2.5 py-2 text-xs text-content-muted"><Spinner class="h-3 w-3" />Loading projects…</div>
             <button v-if="error" class="px-2.5 py-2 text-xs text-content-muted" @click="refreshProjects">{{ error }}</button>
-            <div class="mt-1 border-t border-edge-subtle pt-1"><button :disabled="busy" class="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-sm text-accent transition-colors hover:bg-overlay-subtle disabled:opacity-50 coarse:min-h-11" @click="create"><PlusIcon class="h-3.5 w-3.5" />New project</button></div>
+            <div class="mt-1 border-t border-edge-subtle pt-1"><button :disabled="busy" class="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-sm text-accent transition-colors hover:bg-overlay-subtle disabled:opacity-50 coarse:min-h-11" @click="startCreate"><PlusIcon class="h-3.5 w-3.5" />New project</button></div>
           </template>
         </div>
       </Transition>
     </Teleport>
+    <Sheet :show="actionsFor != null" :title="actionsFor?.name || 'Project'" @close="actionsFor = null">
+      <div class="pb-2">
+        <button type="button" class="sheet-row w-full" @click="sheetAction('rename')">Rename</button>
+        <button type="button" class="sheet-row w-full" @click="sheetAction('settings')">Settings</button>
+        <button type="button" class="sheet-row w-full !text-red-400" @click="sheetAction('delete')">Delete project</button>
+      </div>
+    </Sheet>
+    <RenameSheet :show="renaming != null" :name="renaming?.name || ''" label="Rename project" @close="renaming = null" @save="renameFromSheet" />
     <ConfirmModal :show="deleting != null" title="Delete project" :message="deleteMessage" confirm-text="Delete" @confirm="confirmDelete" @cancel="deleting = null" />
   </div>
 </template>

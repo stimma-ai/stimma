@@ -131,7 +131,7 @@ const rowClass = 'flex w-full items-center gap-2 rounded px-3 py-1.5 text-left t
       <div v-for="project in recent" :key="project.id" class="group/project relative">
         <button
           type="button"
-          :class="[rowClass, 'pr-8 text-content-secondary', dropTarget === project.id ? 'bg-accent/10 text-content ring-1 ring-accent' : 'hover:bg-overlay-subtle hover:text-content']"
+          :class="[rowClass, isCoarsePointer ? '' : 'pr-8', 'text-content-secondary', dropTarget === project.id ? 'bg-accent/10 text-content ring-1 ring-accent' : 'hover:bg-overlay-subtle hover:text-content']"
           :title="project.name || 'Untitled project'"
           @click="enter(project)"
           @contextmenu.prevent="manage(project, $event)"
@@ -143,10 +143,12 @@ const rowClass = 'flex w-full items-center gap-2 rounded px-3 py-1.5 text-left t
           <span class="truncate" :class="project.name ? '' : 'italic text-content-muted'">{{ project.name || 'Untitled project' }}</span>
           <Spinner v-if="isBusy(project.id)" size="sm" hue="border-t-blue-500" class="ml-auto shrink-0" title="Running" />
         </button>
+        <!-- Desktop hover accelerator only; touch long-presses the row. -->
         <button
+          v-if="!isCoarsePointer"
           type="button"
-          :aria-label="`Manage ${project.name || 'Untitled'}`"
-          class="absolute inset-y-0 right-1.5 my-auto flex h-6 w-6 items-center justify-center rounded text-content-muted opacity-0 transition-opacity hover:bg-overlay-light hover:text-content focus-visible:opacity-100 group-hover/project:opacity-100 coarse:h-11 coarse:w-11 coarse:opacity-100"
+          :aria-label="`Manage ${project.name || 'project'}`"
+          class="absolute inset-y-0 right-1.5 my-auto flex h-6 w-6 items-center justify-center rounded text-content-muted opacity-0 transition-opacity hover:bg-overlay-light hover:text-content focus-visible:opacity-100 group-hover/project:opacity-100"
           @click.stop="manage(project, $event)"
         >
           <EllipsisHorizontalIcon class="h-icon-nav w-icon-nav" />

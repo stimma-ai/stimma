@@ -63,7 +63,8 @@ function openSearch() {
 // that menu instead, ahead of the destructive rows, so the strip holds one
 // action. A detail without a menu keeps the icon. The tool view's strip is
 // Agent and Run, so it has none.
-const detailHasMenu = computed(() => !isHub.value && menuItems.value.length > 0)
+// A hub can own a menu too: a project's screens carry the project's.
+const detailHasMenu = computed(() => menuItems.value.length > 0)
 // The Tools hub carries its own filter field, its one search entry; global
 // search stays reachable from the other hubs.
 const hasOwnSearchField = computed(() => route.name === 'all-tools')
@@ -165,7 +166,7 @@ const sheetItems = computed(() => {
       </button>
       <!-- Detail screens: the entity's menu (rename, ...). -->
       <button
-        v-if="!isHub && menuItems.length"
+        v-if="menuItems.length"
         type="button"
         :class="compactIconButton"
         aria-label="More"

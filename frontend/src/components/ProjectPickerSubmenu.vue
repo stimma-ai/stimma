@@ -18,16 +18,42 @@
 
     <div class="overflow-y-auto flex-1">
       <!-- New Project button (move mode only) -->
-      <button
-        v-if="mode === 'move'"
-        :disabled="creating"
-        class="w-full compact:min-h-11 px-3 py-2 text-left text-xs text-content hover:bg-overlay-subtle flex items-center gap-2"
-        @click="handleCreateProject"
+      <!-- New project asks for its name in place; nothing is created unnamed. -->
+      <form
+        v-if="mode === 'move' && naming"
+        class="px-3 py-1.5 flex items-center gap-2"
+        @submit.prevent="handleCreateProject"
       >
         <svg class="w-4 h-4 flex-shrink-0 text-content-tertiary" fill="none" viewBox="0 0 24 24" stroke-width="1.75" stroke="currentColor">
           <path stroke-linecap="round" stroke-linejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
         </svg>
-        <span>{{ creating ? 'Creating...' : 'New project' }}</span>
+        <input
+          ref="nameInput"
+          v-model="newName"
+          v-no-autocorrect
+          type="text"
+          aria-label="Project name"
+          placeholder="Project name"
+          class="min-w-0 flex-1 compact:min-h-11 bg-overlay-subtle rounded px-2 py-1 text-xs text-content placeholder:text-content-muted focus:outline-none ring-1 ring-selection/60"
+          @keydown.esc.stop.prevent="naming = false"
+          @click.stop
+        />
+        <button
+          type="submit"
+          :disabled="creating || !newName.trim()"
+          class="flex-shrink-0 compact:min-h-11 px-2 py-1 rounded text-xs font-medium text-accent hover:bg-overlay-subtle disabled:opacity-40"
+          @click.stop
+        >{{ creating ? 'Creating…' : 'Create' }}</button>
+      </form>
+      <button
+        v-else-if="mode === 'move'"
+        class="w-full compact:min-h-11 px-3 py-2 text-left text-xs text-content hover:bg-overlay-subtle flex items-center gap-2"
+        @click.stop="startNaming"
+      >
+        <svg class="w-4 h-4 flex-shrink-0 text-content-tertiary" fill="none" viewBox="0 0 24 24" stroke-width="1.75" stroke="currentColor">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
+        </svg>
+        <span>New project</span>
       </button>
 
       <!-- "No Project" option (move mode only) -->
@@ -141,6 +167,9 @@ const searchInput = ref(null)
 const searchQuery = ref('')
 const loading = ref(false)
 const creating = ref(false)
+const naming = ref(false)
+const newName = ref('')
+const nameInput = ref(null)
 const projects = ref([])
 const addingToProjectId = ref(null)
 
@@ -215,11 +244,20 @@ async function handleProjectClick(project) {
   }
 }
 
+async function startNaming() {
+  // What was typed into the filter is usually the name being looked for.
+  newName.value = searchQuery.value.trim()
+  naming.value = true
+  await nextTick()
+  nameInput.value?.focus()
+}
+
 async function handleCreateProject() {
-  if (creating.value) return
+  const name = newName.value.trim()
+  if (creating.value || !name) return
   creating.value = true
   try {
-    const project = await createProject('')
+    const project = await createProject(name)
     projects.value.unshift(project)
     emit('select', project.id)
   } catch (err) {

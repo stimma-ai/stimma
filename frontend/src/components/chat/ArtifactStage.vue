@@ -92,7 +92,7 @@
           <IconButton v-if="heroKind !== 'package' && heroKind !== 'sheet' && heroKind !== 'element'" title="Download" aria-label="Download" @click="downloadRevision"><ArrowDownTrayIcon class="w-4 h-4" /></IconButton>
           <div ref="overflowButtonRef" class="flex">
             <IconButton title="Actions" @click="onOverflowClick">
-              <EllipsisVerticalIcon class="w-4 h-4" />
+              <EllipsisHorizontalIcon class="w-4 h-4" />
             </IconButton>
           </div>
         </template>
@@ -235,7 +235,7 @@ import { fileUrl, fileSize, dragWorkspaceFile, fileKind, type WorkspaceFile } fr
 import { computed, ref, watch, onBeforeUnmount, onMounted, onActivated, onDeactivated } from 'vue'
 import {
   ChevronDownIcon,
-  EllipsisVerticalIcon,
+  EllipsisHorizontalIcon,
   ArrowUpIcon,
   ArchiveBoxIcon,
   DocumentArrowDownIcon,
