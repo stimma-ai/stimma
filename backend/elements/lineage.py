@@ -26,7 +26,8 @@ async def record_media_elements(
     """Record ``[{asset_id, revision_id?, carrier?, refs?, loras?}]`` on ``media_id``. Unknown elements are skipped.
 
     ``refs`` (``[{member_key, media_id, pinned}]``) and ``loras`` (paths) say what the element
-    put on the run; they are kept in generation metadata only.
+    put on the run, ``unchecked`` (member keys) what the user took off it; they are kept in
+    generation metadata only.
 
     ``revision_id`` defaults to the element's current revision. Returns the
     entries written to generation metadata.
@@ -67,8 +68,12 @@ async def record_media_elements(
             for r in spec.get("refs") or [] if isinstance(r, dict) and r.get("member_key")
         ]
         loras = [str(p) for p in spec.get("loras") or [] if isinstance(p, str) and p]
+        # The images the user unchecked, so Remix leaves them unchecked.
+        unchecked = [str(k) for k in spec.get("unchecked") or [] if isinstance(k, str) and k]
         if refs:
             entry["refs"] = refs
+        if unchecked:
+            entry["unchecked"] = unchecked
         if loras:
             entry["loras"] = loras
         entries.append(entry)
@@ -167,7 +172,7 @@ async def elements_used_by(session: AsyncSession, media_id: int) -> list[dict[st
 
 async def remix_elements(session: AsyncSession, media_id: int) -> list[dict[str, Any]]:
     """The live elements a Media was made with, as Remix puts them back on a tool:
-    ``[{asset_id, revision_id, name, kind, media_id, refs, loras}]``. ``refs`` and ``loras`` are
+    ``[{asset_id, revision_id, name, kind, media_id, refs, loras, unchecked}]``. ``refs`` and ``loras`` are
     what each element put on the run (from generation metadata), so the tool can return them to
     the element instead of to the user's own images and LoRAs."""
     live = await elements_used_by(session, media_id)
@@ -193,6 +198,7 @@ async def remix_elements(session: AsyncSession, media_id: int) -> list[dict[str,
             "media_id": e["media_id"],
             "refs": [r for r in entry.get("refs") or [] if isinstance(r, dict)],
             "loras": [p for p in entry.get("loras") or [] if isinstance(p, str)],
+            "unchecked": [k for k in entry.get("unchecked") or [] if isinstance(k, str)],
         })
     return out
 

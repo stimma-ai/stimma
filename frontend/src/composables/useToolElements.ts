@@ -112,6 +112,8 @@ export function normalizeElementsPrefs(value: any): ElementsPrefs {
   // its LoRA picks are the element's rows. (Its kept picks are the user's images now.)
   for (const x of list(v.excluded)) {
     if (x?.kind === 'ref' && x.key) images.push({ element_asset_id: x.element_asset_id, key: x.key, state: 'off' })
+    // A LoRA the user turned off or removed stays off (its row isn't known: no path).
+    if (x?.kind === 'lora' && x.key) loras.push({ element_asset_id: x.element_asset_id, lora_key: x.key, path: '', weight: 0, off: true })
   }
   for (const l of list(v.loraPicks)) {
     if (l?.path) loras.push({ element_asset_id: l.element_asset_id, lora_key: l.lora_key, path: l.path, weight: l.weight, prior: !!l.prior })
@@ -150,6 +152,8 @@ export interface ToolElementsOptions {
   refsAllowed: () => boolean
   /** Whether the tool has a reference-image slot at all. */
   takesImages?: () => boolean
+  /** Take LoRA rows out of the tool's pool for good (the element's own rows it removes). */
+  removeLoraRows?: (paths: string[]) => void
   parameters: () => Record<string, any>
   projectId: () => number | null
   debounceMs?: number
@@ -180,6 +184,17 @@ export function useToolElements(opts: ToolElementsOptions) {
     opts.globalPrefs.value.elements = next.attached.length ? next : null
   }
 
+  /** The tool's LoRA list after the element changed its own rows; rows it took out leave the pool too. */
+  function setList(next: LoraItem[]) {
+    if (next === opts.toolLoras.value) return
+    const kept = new Set(next.map(l => l.lora))
+    const gone = opts.toolLoras.value.map(l => l.lora).filter(path => path && !kept.has(path))
+    applying = true
+    opts.toolLoras.value = next
+    if (gone.length) opts.removeLoraRows?.(gone)
+    nextTick(() => { applying = false })
+  }
+
   // The first version's picks lived in the user's images: take them back out, once.
   watch(() => opts.globalPrefs.value.elements, (raw) => {
     if (!raw || !Array.isArray(raw.refPicks) && !Array.isArray(raw.kept)) return
@@ -203,9 +218,9 @@ export function useToolElements(opts: ToolElementsOptions) {
   /** Removing an element takes its checks and the LoRA rows it added. */
   function detach(assetId: number) {
     const p = prefs.value
-    const gone = p.loras.filter(l => l.element_asset_id === assetId && !l.prior && !l.removed).map(l => l.path)
+    const gone = p.loras.filter(l => l.element_asset_id === assetId && !l.prior && !l.removed && l.path).map(l => l.path)
     applying = true
-    if (gone.length) opts.toolLoras.value = opts.toolLoras.value.filter(l => !gone.includes(l.lora))
+    if (gone.length) setList(opts.toolLoras.value.filter(l => !gone.includes(l.lora)))
     write({
       attached: p.attached.filter(a => a.asset_id !== assetId),
       images: p.images.filter(c => c.element_asset_id !== assetId),
@@ -293,13 +308,19 @@ export function useToolElements(opts: ToolElementsOptions) {
   /** The images the elements send, for the section's count. */
   const elementImageCount = computed(() => checked.value.length)
 
-  /** The elements' checked images as Run's input images, after the user's (needs a current plan). */
-  function elementImages(): SlotItem[] {
+  /** The elements' checked images that go out, in order (needs a current plan for their files). */
+  function sentRefs(): ResolvedRef[] {
+    if (!opts.refsAllowed()) return []
     const byId = new Map((plan.value?.selected_refs ?? []).map(r => [refId(r), r]))
     return checked.value.flatMap(k => {
       const r = byId.get(refId(k))
-      return r?.file_path ? [slotItemFor(r)] : []
+      return r?.file_path ? [r] : []
     })
+  }
+
+  /** The elements' checked images as Run's input images, after the user's. */
+  function elementImages(): SlotItem[] {
+    return sentRefs().map(slotItemFor)
   }
 
   /** The element's own library item, to open it. */
@@ -373,7 +394,7 @@ export function useToolElements(opts: ToolElementsOptions) {
     const p = prefs.value
     applying = true
     const synced = syncElementLoras(opts.toolLoras.value, p.loras, result.selected_loras, p.attached.map(a => a.asset_id))
-    if (synced.list !== opts.toolLoras.value) opts.toolLoras.value = synced.list
+    setList(synced.list)
     const revisions = new Map(result.elements.map(e => [e.asset_id, e]))
     const next = {
       ...p,
@@ -490,11 +511,6 @@ export function useToolElements(opts: ToolElementsOptions) {
 
   // --- what Run and the agent read --------------------------------------------------------------
 
-  /** Run's input images: the user's, then the elements' checked images. */
-  function mergedImages(): SlotItem[] {
-    return [...userImages.value, ...(opts.refsAllowed() ? elementImages() : [])]
-  }
-
   /** What the prompt writers read (promptOptions.elementContext). */
   function elementContext() {
     const current = plan.value
@@ -508,7 +524,7 @@ export function useToolElements(opts: ToolElementsOptions) {
   /** The plan's guidance, its images numbered as Run sends them (after the user's). */
   function guidance(current: ResolutionPlan | null) {
     if (!current?.resolved_guidance) return ''
-    return renderGuidance(current.resolved_guidance, current.selected_refs, mergedImages())
+    return renderGuidance(current.resolved_guidance, current.selected_refs, userImages.value.length, sentRefs())
   }
 
   /** What Fluent's variant writer keeps to: each element's own instructions, no per-prompt guidance. */
@@ -534,7 +550,9 @@ export function useToolElements(opts: ToolElementsOptions) {
       if (refs.length) carriers.push('refs')
       if (loras.length || current?.selected_loras.some(l => l.element_asset_id === a.asset_id && enabled.has(l.path))) carriers.push('lora')
       if (enhanceOn && current?.elements.some(e => e.asset_id === a.asset_id && (e.instructions?.enhance || '').trim())) carriers.push('prompt')
-      return { asset_id: a.asset_id, revision_id: a.revision_id ?? null, carrier: carriers.join(',') || null, refs, loras }
+      // The user's unchecks travel with the output, so Remix leaves them unchecked.
+      const unchecked = p.images.filter(c => c.element_asset_id === a.asset_id && c.state === 'off').map(c => c.key)
+      return { asset_id: a.asset_id, revision_id: a.revision_id ?? null, carrier: carriers.join(',') || null, refs, loras, unchecked }
     })
   }
 
@@ -566,36 +584,51 @@ export function useToolElements(opts: ToolElementsOptions) {
     return p.attached.length ? { attached: p.attached, images: p.images } : null
   }
 
-  /** Before another shot's elements come in: the rows the current ones added go. */
-  function dropOwnedLoras() {
-    const owned = ownedLoraPaths()
-    if (!owned.size) return
-    applying = true
-    opts.toolLoras.value = opts.toolLoras.value.filter(l => !owned.has(l.lora))
-    nextTick(() => { applying = false })
+  /**
+   * Another shot's elements come in (hop, Remix). Elements that stay keep their LoRA rows as
+   * this tool had them (weight, off, removed); rows of elements that leave go. Call it after
+   * the incoming LoRA list is applied. It always picks again, even for the same inputs.
+   */
+  function restoreElements(attachedList: AttachedElement[], images: ImageChoice[]) {
+    const p = prefs.value
+    const staying = new Set(attachedList.map(a => a.asset_id))
+    const keep = p.loras.filter(l => staying.has(l.element_asset_id))
+    const leaving = new Set(p.loras.filter(l => !staying.has(l.element_asset_id) && !l.prior && !l.removed && l.path).map(l => l.path))
+    let list = opts.toolLoras.value.filter(l => !leaving.has(l.lora))
+    for (const t of keep) {
+      if (t.prior || t.removed || !t.path) continue
+      const row = { lora: t.path, weight: t.weight, enabled: !t.off }
+      list = list.some(l => l.lora === t.path) ? list.map(l => (l.lora === t.path ? row : l)) : [...list, row]
+    }
+    setList(list)
+    write({ attached: attachedList, images, loras: keep })
+    planKey = null
+    if (inflight) invalidate()
+    schedule(true)
   }
 
   /** Arriving from a hop: the elements pick again for this tool and add their LoRAs if they fit. */
   function restoreCarried(value: CarriedElements | null | undefined) {
-    dropOwnedLoras()
-    const attachedList = Array.isArray(value?.attached) ? value!.attached : []
-    write({ attached: attachedList, images: Array.isArray(value?.images) ? value!.images : [], loras: [] })
+    restoreElements(
+      Array.isArray(value?.attached) ? value!.attached : [],
+      Array.isArray(value?.images) ? value!.images : [],
+    )
   }
 
   /**
-   * Remix: the image's elements come back on the tool, and the images the user had checked
-   * are checked again. The element's own picks are its to make again for the prompt (the
-   * same prompt on the same tool gets the same plan back from the resolver's store).
+   * Remix: the image's elements come back on the tool with the user's checks and unchecks as
+   * they were. The element's own picks are its to make again for the prompt (the same prompt
+   * on the same tool gets the same plan back from the resolver's store).
    */
   function restoreLineage(entries: LineageElement[] | null | undefined) {
-    dropOwnedLoras()
     const list = (Array.isArray(entries) ? entries : []).filter(e => e && typeof e.asset_id === 'number')
-    write({
-      attached: list.map(e => ({ asset_id: e.asset_id, revision_id: e.revision_id ?? null, name: e.name, kind: e.kind || '', media_id: null })),
-      images: list.flatMap(e => (e.refs || []).filter(r => r.member_key && r.pinned)
-        .map(r => ({ element_asset_id: e.asset_id, key: r.member_key, state: 'on' as const }))),
-      loras: [],
-    })
+    restoreElements(
+      list.map(e => ({ asset_id: e.asset_id, revision_id: e.revision_id ?? null, name: e.name, kind: e.kind || '', media_id: null })),
+      list.flatMap(e => [
+        ...(e.refs || []).filter(r => r.member_key && r.pinned).map(r => ({ element_asset_id: e.asset_id, key: r.member_key, state: 'on' as const })),
+        ...(e.unchecked || []).filter(k => typeof k === 'string' && k).map(k => ({ element_asset_id: e.asset_id, key: k, state: 'off' as const })),
+      ]),
+    )
   }
 
   return {

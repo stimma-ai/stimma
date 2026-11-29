@@ -138,7 +138,7 @@ export function syncElementLoras(
 export function observeLoraEdits(list: LoraItem[], tracked: ElementLora[]): ElementLora[] | null {
   let changed = false
   const next = tracked.flatMap(t => {
-    if (t.removed) return [t]
+    if (t.removed || !t.path) return [t]
     const item = list.find(l => l.lora === t.path)
     let n: ElementLora
     if (!item) {
@@ -156,7 +156,7 @@ export function observeLoraEdits(list: LoraItem[], tracked: ElementLora[]): Elem
 
 /** The rows the elements own (added, not the user's), for what a hop or a preset carries. */
 export function elementOwnedLoraPaths(tracked: ElementLora[] | null | undefined): Set<string> {
-  return new Set((tracked || []).filter(t => !t.prior && !t.removed).map(t => t.path))
+  return new Set((tracked || []).filter(t => !t.prior && !t.removed && t.path).map(t => t.path))
 }
 
 /**
@@ -196,13 +196,17 @@ export function shortCaptions(titles: string[]): string[] {
 /**
  * The resolver's guidance as the prompt writer reads it. The resolver names each image
  * `{ref:N}` (N: its place in selected_refs); here each becomes "image K", K its place in
- * what Run sends: the user's images first, then the elements' checked images.
+ * what Run sends: the user's `userCount` images first, then the elements' images (`sent`).
+ * Matched by element and member, so the user's own copy of the same picture doesn't count.
  */
-export function renderGuidance(guidance: string, selected: ResolvedRef[], items: SlotItem[]): string {
+export function renderGuidance(
+  guidance: string, selected: ResolvedRef[], userCount: number,
+  sent: Array<{ element_asset_id: number; member_key: string }>,
+): string {
   return guidance.replace(/\{ref:(\d+)\}/g, (_m, n, offset: number) => {
     const ref = selected[Number(n) - 1]
-    const index = ref ? items.findIndex(i => i.mediaId != null && i.mediaId === ref.media_id) : -1
-    const text = index >= 0 ? `image ${index + 1}` : 'a reference image'
+    const index = ref ? sent.findIndex(k => k.element_asset_id === ref.element_asset_id && k.member_key === ref.member_key) : -1
+    const text = index >= 0 ? `image ${userCount + index + 1}` : 'a reference image'
     // At the start of a sentence it starts with a capital.
     return /(^|[.!?]\s+)$/.test(guidance.slice(0, offset)) ? text[0].toUpperCase() + text.slice(1) : text
   })
@@ -230,6 +234,8 @@ export interface LineageElement {
   media_id?: number | null
   refs?: Array<{ member_key: string; media_id?: number | null; pinned?: boolean }>
   loras?: string[]
+  /** Member keys the user had unchecked. */
+  unchecked?: string[]
 }
 
 
@@ -267,3 +273,13 @@ export function withoutElements<T extends Record<string, any>>(state: T): T {
   return out
 }
 
+
+/**
+ * A preset's LoRA list, with the rows the attached elements own kept as they are now: a
+ * preset is a tool setup and doesn't carry elements, so applying one leaves them alone.
+ */
+export function keepOwnedLoraRows(next: LoraItem[], current: LoraItem[], tracked: ElementLora[] | null | undefined): LoraItem[] {
+  const owned = elementOwnedLoraPaths(tracked)
+  if (!owned.size) return next
+  return [...next.filter(l => !owned.has(l.lora)), ...current.filter(l => owned.has(l.lora))]
+}

@@ -405,9 +405,30 @@ async def test_remix_gives_the_elements_their_images_and_loras_back(db_session, 
             "asset_id": mira, "carrier": "refs,lora",
             "refs": [{"member_key": "face-front", "media_id": 7, "pinned": True}, {"bad": 1}],
             "loras": [LORA_PATH, 3],
+            "unchecked": ["face-side", 5],
         }]})
         await session.commit()
         restored = await remix_elements(session, output)
-    assert [(e["asset_id"], e["refs"], e["loras"]) for e in restored] == [
-        (mira, [{"member_key": "face-front", "media_id": 7, "pinned": True}], [LORA_PATH])]
+    assert [(e["asset_id"], e["refs"], e["loras"], e["unchecked"]) for e in restored] == [
+        (mira, [{"member_key": "face-front", "media_id": 7, "pinned": True}], [LORA_PATH], ["face-side"])]
     assert restored[0]["revision_id"] and restored[0]["name"] == "Mira"
+
+
+def test_a_slot_without_a_declared_limit_takes_what_the_picker_shows():
+    from elements.resolver import DEFAULT_REF_SLOTS, ref_slots
+
+    # The same rule as ToolView's picker (x-max-items || maxItems || 3), so a check it shows goes out.
+    assert DEFAULT_REF_SLOTS == 3
+    assert ref_slots({"type": "array"}) == 3 and ref_slots({"maxItems": 0}) == 3
+    assert ref_slots({"maxItems": 2}) == 2 and ref_slots({"x-max-items": 4, "maxItems": 1}) == 4
+    assert ref_slots(None) == 0 and ref_slots({}) == 0
+
+
+@pytest.mark.asyncio
+async def test_resolve_route_rejects_malformed_overrides(client):
+    for bad in ({"pinned_refs": 42}, {"excluded_refs": "x"}, {"pinned_refs": [1, 2]}, {"user_ref_count": "many"}):
+        resp = await client.post("/api/elements/resolve", json={"elements": [], "tool_id": "t", "overrides": bad})
+        assert resp.status_code == 422, (bad, resp.status_code)
+    from elements.resolver import Overrides
+    assert Overrides.parse({"pinned_refs": 42, "excluded_refs": None}).pinned_refs == []
+    assert Overrides.parse("nonsense").user_ref_count == 0

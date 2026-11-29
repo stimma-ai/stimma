@@ -79,11 +79,12 @@ class Overrides:
 
     @classmethod
     def parse(cls, raw: Optional[dict[str, Any]]) -> "Overrides":
-        raw = raw or {}
+        raw = raw if isinstance(raw, dict) else {}
 
         def pairs(name: str, key_field: str, ordered: bool = False) -> list[tuple[int, str]]:
             out = []
-            for item in raw.get(name) or []:
+            items = raw.get(name)
+            for item in items if isinstance(items, list) else []:
                 try:
                     out.append((int(item["element_asset_id"]), str(item[key_field])))
                 except (KeyError, TypeError, ValueError):
@@ -158,6 +159,18 @@ def _max_items(prop: dict[str, Any]) -> int:
     return 0
 
 
+# A reference-image slot without a declared limit takes this many, as ToolView's picker
+# shows it (useToolSchemaFeatures: x-max-items || maxItems || 3).
+DEFAULT_REF_SLOTS = 3
+
+
+def ref_slots(prop: Optional[dict[str, Any]]) -> int:
+    """How many images a tool's input_images slot takes (0: no slot)."""
+    if not prop:
+        return 0
+    return _max_items(prop) or DEFAULT_REF_SLOTS
+
+
 async def tool_info(tool_id: str, task_type: Optional[str] = None) -> ToolInfo:
     """What the resolver needs to know about a tool. Never raises: an unknown tool has no slots."""
     from lora_notes import LORAS_PARAMETER, _fetch_fingerprints, _lora_values
@@ -171,9 +184,7 @@ async def tool_info(tool_id: str, task_type: Optional[str] = None) -> ToolInfo:
         info.task_type = effective_task or ""
         info.media_kind = "video" if "video" in info.task_type else ("audio" if "audio" in info.task_type else "image")
         refs = schema_props.get("input_images") or {}
-        info.max_ref_images = _max_items(refs) if refs else 0
-        if refs and info.max_ref_images == 0:
-            info.max_ref_images = 1
+        info.max_ref_images = ref_slots(refs)
         from providers.registry import ProviderRegistry
         found = ProviderRegistry.get_instance().get_tool(tool_id)
         if found and LORAS_PARAMETER in schema_props:

@@ -8,7 +8,7 @@ import { emptyChain, normalizeChain, type PostProcessingChain } from '../utils/p
 import { AUDIO_TASK_TYPES } from '../utils/taskTypeIcons'
 import { syncedStorage } from '../utils/workspaceStore'
 import { normalizeElementsPrefs, withoutElements } from './useToolElements'
-import { elementOwnedLoraPaths } from '../utils/elementSlots'
+import { elementOwnedLoraPaths, keepOwnedLoraRows } from '../utils/elementSlots'
 
 // Tool state type (parameters, loras, etc.)
 export type ToolState = Record<string, any>
@@ -235,12 +235,16 @@ export function useToolState(options: UseToolStateOptions): UseToolStateReturn {
       }
     }
 
-    // Apply loras (including disabled ones)
-    toolLoras.value = (state.loras ?? []).map(l => ({
+    // Apply loras (including disabled ones). A preset (no elements in it) keeps the rows the
+    // attached elements own, as they are now.
+    const loras = (state.loras ?? []).map(l => ({
       lora: l.lora,
       weight: l.weight,
       enabled: l.enabled ?? true
     }))
+    toolLoras.value = 'elements' in state
+      ? loras
+      : keepOwnedLoraRows(loras, toolLoras.value, normalizeElementsPrefs(globalPrefs.value.elements).loras)
 
     // Apply post-processing chain (including disabled steps)
     toolChain.value = state.postProcessingChain

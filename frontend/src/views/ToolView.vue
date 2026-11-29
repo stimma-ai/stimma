@@ -4014,6 +4014,12 @@ const toolElements = useToolElements({
   maxRefs: () => (elementRefsAllowed() ? mediaInputConfig.value?.max ?? 0 : 0),
   refsAllowed: elementRefsAllowed,
   takesImages: () => mediaInputConfig.value?.paramKey === 'input_images',
+  // The rows an element adds are its own: when it takes one out, it leaves the shared pool
+  // too, so sibling tabs don't see it and it never reads as the user's later.
+  removeLoraRows: (paths) => {
+    const id = fullToolIdFromProps ? scopedToolId(fullToolIdFromProps) : null
+    if (id) for (const path of paths) _loraPool.removeFromPool(id, path)
+  },
   parameters: () => ({
     width: modelParams.value.width, height: modelParams.value.height, aspect_ratio: modelParams.value.aspect_ratio,
   }),
@@ -4403,14 +4409,22 @@ function onKeyframeToReferences(mediaId: number) {
   }).catch(() => addToast("Couldn't add that to Reference Images", 'error'))
 }
 
+/** Whether this many images Run sends fill the image slot (its minimum, at least one). */
+function inputImagesSatisfied(count: number): boolean {
+  const config = mediaInputConfig.value?.paramKey === 'input_images' ? mediaInputConfig.value : null
+  return count >= Math.max(1, config?.min ?? 1)
+}
+
 // Schema-driven field validation checks
 // Maps parameter_schema field names to UI state validation
 const inputFieldChecks: Record<string, () => boolean> = {
   'input_images': () => {
     // For videoFramePicker, check videoImages state
     if (hasVideoFrames.value) return !!videoImages.startImage
-    // An element's checked image counts: a tool that needs one image can run on it alone.
-    return globalPrefs.value.inputImages?.length > 0 || toolElements.elementImageCount.value > 0
+    if (globalPrefs.value.batchMode) return globalPrefs.value.inputImages?.length > 0
+    // The elements' checked images count: a tool that needs one image can run on an element's
+    // pick alone. Every image Run sends counts against the slot's minimum.
+    return inputImagesSatisfied((globalPrefs.value.inputImages?.length ?? 0) + toolElements.elementImageCount.value)
   },
   'input_videos': () => {
     const config = visualMediaInputConfigs.value.find(c => c.paramKey === 'input_videos')
@@ -5218,9 +5232,10 @@ async function loadPendingGeneration() {
     })
     if (!update) return
 
+    applyAdaptedConfig(update)
+    // After the incoming LoRA list: elements that stay keep their rows as this tool had them.
     if (data._elements_state) toolElements.restoreCarried(data._elements_state)
     else toolElements.restoreLineage(data.elements)
-    applyAdaptedConfig(update)
     restoreKeyframes(data)
 
     // "Use these settings" from a lineage step is exact reproduction: the
@@ -5436,8 +5451,8 @@ async function loadRemix(mediaId: string) {
     // straight from old → restored with no empty intermediate frame.
     if (loadRemixSeq !== mySeq) return
     startAgentConversationOver()
-    toolElements.restoreLineage(data.elements)
     applyAdaptedConfig(update)
+    toolElements.restoreLineage(data.elements)
     if (restoreVideoFrames) {
       videoImages.startImage = resolvedStart
       videoImages.endImage = resolvedEnd
@@ -5766,6 +5781,12 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
   // images and LoRAs it reads below are never stale.
   await toolElements.ensureResolved()
   if (!isForeverSubmissionCurrent(options)) return noSubmit(options, false)
+  // The fresh plan may have taken away images the run needed (an element's only pick).
+  if (!canSubmit.value || (elementRefsAllowed() && !globalPrefs.value.batchMode
+    && (tool.value.parameter_schema?.required || []).includes('input_images') && !hasVideoFrames.value
+    && !inputImagesSatisfied((globalPrefs.value.inputImages?.length ?? 0) + toolElements.elementImages().length))) {
+    return noSubmit(options)
+  }
 
   // Build state for payload builder. The elements' checked images go after the user's.
   const builderState: PayloadBuilderState = {

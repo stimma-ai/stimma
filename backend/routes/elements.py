@@ -102,6 +102,17 @@ async def get_element_by_media(media_id: int, session: AsyncSession = Depends(ge
         raise _http(exc)
 
 
+class ResolveOverrides(BaseModel):
+    """What the user decided on the tool (elements/resolver.py Overrides). Lists of
+    ``{element_asset_id, member_key | lora_key}``; wrong shapes are a 422, not a 500."""
+    user_ref_count: int = 0
+    max_ref_images: Optional[int] = None
+    pinned_refs: list[dict] = []
+    excluded_refs: list[dict] = []
+    pinned_loras: list[dict] = []
+    excluded_loras: list[dict] = []
+
+
 class ResolveRequest(BaseModel):
     elements: list[dict] = []
     tool_id: str
@@ -109,7 +120,7 @@ class ResolveRequest(BaseModel):
     parameters: dict = {}
     task_type: Optional[str] = None
     enhance_enabled: bool = True
-    overrides: dict = {}
+    overrides: ResolveOverrides = ResolveOverrides()
     project_id: Optional[int] = None
 
 
@@ -129,7 +140,7 @@ async def resolve_elements(body: ResolveRequest, session: AsyncSession = Depends
         parameters=body.parameters,
         task_type=body.task_type,
         enhance_enabled=body.enhance_enabled,
-        overrides=body.overrides,
+        overrides=body.overrides.model_dump(),
         project_id=body.project_id,
         profile_id=get_current_profile(),
     )

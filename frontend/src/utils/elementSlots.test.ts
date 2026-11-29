@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  checkedRefs, elementOwnedLoraPaths, observeLoraEdits, planCheck, renderGuidance, shortCaptions, slotItemFor, syncElementLoras,
-  withoutElementInputs, withoutElements,
+  checkedRefs, elementOwnedLoraPaths, observeLoraEdits, planCheck, renderGuidance, shortCaptions, syncElementLoras,
+  withoutElementInputs, withoutElements, keepOwnedLoraRows,
 } from './elementSlots.ts'
 
 const ref = (id: number, key = `k${id}`, el = 1, pinned = false) => ({ element_asset_id: el, member_key: key, media_id: id, file_path: `/lib/${id}.png`, pinned })
@@ -88,12 +88,35 @@ test('captions drop the parts every title shares, structurally', () => {
 
 test('guidance numbers images as Run sends them: the user’s first, then the elements’', () => {
   const selected = [ref(2), ref(3)]
-  const items = [{ mediaId: 9 }, slotItemFor(ref(2)), slotItemFor(ref(3))]
+  // The user's one image, then the elements' in the order they go out.
   assert.equal(
-    renderGuidance('Keep her face from {ref:1}; the stall is {ref:2}. Ignore {ref:5}.', selected, items),
+    renderGuidance('Keep her face from {ref:1}; the stall is {ref:2}. Ignore {ref:5}.', selected, 1, [ref(2), ref(3)]),
     'Keep her face from image 2; the stall is image 3. Ignore a reference image.',
   )
-  assert.equal(renderGuidance('{ref:2} sets the mood. {ref:9} is gone.', selected, items), 'Image 3 sets the mood. A reference image is gone.')
+  assert.equal(renderGuidance('{ref:2} sets the mood. {ref:9} is gone.', selected, 1, [ref(2), ref(3)]), 'Image 3 sets the mood. A reference image is gone.')
+  // The user added the same picture the element checks: the guidance still points at the element's copy.
+  assert.equal(renderGuidance('{ref:1} is her face.', [ref(2)], 2, [ref(2)]), 'Image 3 is her face.')
+  // An image that doesn't go out isn't numbered.
+  assert.equal(renderGuidance('{ref:1} is her face.', [ref(2)], 1, []), 'A reference image is her face.')
+})
+
+test('a preset keeps the elements’ own LoRA rows as they are', () => {
+  const tracked = [
+    { element_asset_id: 1, lora_key: 'w', path: 'wen.safetensors', weight: 0.8 },
+    { element_asset_id: 1, lora_key: 'm', path: 'mine.safetensors', weight: 1, prior: true },
+  ]
+  const current = [{ lora: 'mine.safetensors', weight: 1, enabled: true }, { lora: 'wen.safetensors', weight: 0.5, enabled: false }]
+  const preset = [{ lora: 'style.safetensors', weight: 0.6, enabled: true }]
+  assert.deepEqual(keepOwnedLoraRows(preset, current, tracked), [...preset, { lora: 'wen.safetensors', weight: 0.5, enabled: false }])
+  assert.equal(keepOwnedLoraRows(preset, current, []), preset)
+})
+
+test('a LoRA the first version had off stays off and owns no row', () => {
+  const tracked = [{ element_asset_id: 1, lora_key: 'wen', path: '', weight: 0, off: true }]
+  assert.equal(observeLoraEdits([], tracked), null)
+  assert.equal(elementOwnedLoraPaths(tracked).size, 0)
+  // Not wanted by a plan (it's excluded) and remembered.
+  assert.deepEqual(syncElementLoras([], tracked, [], [1]).tracked, tracked)
 })
 
 test('Remix gives an element its images and LoRAs back; the user’s stay theirs', () => {

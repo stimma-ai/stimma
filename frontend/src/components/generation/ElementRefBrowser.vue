@@ -125,8 +125,7 @@ const groups = computed(() => {
   return elements.attached.value.flatMap(a => {
     const members = elements.membersFor(a.asset_id)
     if (!members.length) return []
-    const captions = shortCaptions(members.map(m => m.title))
-    const tiles = members.map((m, i) => ({ ...m, caption: captions[i], checked: elements.isChecked(a.asset_id, m.member_key) }))
+    const tiles = members.map(m => ({ ...m, caption: m.title, checked: elements.isChecked(a.asset_id, m.member_key) }))
     const lead = tiles.filter(t => t.checked)
     const browsable = tiles.length > SMALL
     const filterable = tiles.length > FILTERABLE
@@ -135,12 +134,6 @@ const groups = computed(() => {
     const query = filterable && open ? (filters[a.asset_id] || '').trim().toLowerCase() : ''
     const rest = tiles.filter(t => !t.checked && (!query
       || [t.title, t.usage_hint, ...(t.labels || [])].some(text => (text || '').toLowerCase().includes(query))))
-    // While filtering, the matches drop the parts they all share too ("laughing" once
-    // the filter is "laugh"), so what's left tells them apart.
-    if (query && rest.length > 1) {
-      const short = shortCaptions(rest.map(t => t.title))
-      rest.forEach((t, i) => { t.caption = short[i] })
-    }
     let shown = !browsable ? [...lead, ...tiles.filter(t => !t.checked)] : open ? [...lead, ...rest] : lead
     // Phone: no scrolling inside the drawer; two rows, then Show all.
     let clipped = false
@@ -148,6 +141,10 @@ const groups = computed(() => {
       shown = shown.slice(0, PHONE_ROWS * 4)
       clipped = true
     }
+    // Captions drop the parts every tile on screen shares ("laughing" once the filter is
+    // "laugh"), so what's left tells them apart.
+    const captions = shortCaptions(shown.map(t => t.title))
+    shown = shown.map((t, i) => ({ ...t, caption: captions[i] }))
     return [{
       asset_id: a.asset_id, name: a.name, tiles, shown, rest, query, browsable, filterable, open, clipped,
       restTotal: lead.length + rest.length,
