@@ -269,18 +269,21 @@ prompt_enhancement:
       - <words> is a slot that varies per image in mode 'vary': EACH <...> slot draws ONE
         independent variant per image and keeps its words (<young woman> is always a young woman;
         her look, hair, and clothes vary). In 'direct' it is sent as plain words.
-      - Slots support optional `label: words` syntax when multiple slots share a kind or benefit
-        from clear labels (e.g., <person 1: woman>, <person 2: man>, <pose>, <cafe>).
+      - Repeat a slot to get multiple independent draws of the same kind (e.g., `a <person> and a
+        <person>` creates two independent slots, labeled Person 1 and Person 2 with ids `person` and
+        `person_2`), or use distinct descriptions (`a <woman> and a <man>`). Keep slot text plain
+        words without `:`, `|`, `{`, `}`, `[`, `]`, `#`, or `=`.
       - NEVER put a plural quantifier like "two " or "a pair of " in front of a single <person> or
-        single-entity slot — one slot draws one entity. Split into distinct slots (<person 1: ...>
-        and <person 2: ...>) plus an interaction or <pose> slot when appropriate.
+        single-entity slot — one slot draws one entity. Split into distinct slots (e.g., `a <person>
+        and a <person>`, or `a <woman> and a <man>`) plus an interaction or <pose> slot when
+        appropriate.
       - [text] is kept verbatim. {a|b|c} picks one listed option per image.
       - Trailing `# ...` lines are cross-slot notes for the model reading the prompt (e.g.,
         `# keep their outfits casual`) and never reach the image model.
       - Never invent double-brace syntax for varying slots — always use <...>.
     - Proactively use <slots> when mode is 'vary' (check state_context.prompt_options.mode):
       - Open-ended additions ("add a second person and a pose", "add a dog", "put them somewhere
-        cozy") -> use <slots> (<person 2: ...>, <pose>, a <dog>, <cozy setting>).
+        cozy") -> use <slots> (a second <person>, <pose>, a <dog>, <cozy setting>).
       - Specific user requests ("add a sleeping corgi", "wearing a red leather jacket") -> keep as
         plain text; do NOT turn explicit specifics into slots.
       - Small closed user-specified sets ("either dusk or dawn") -> use {dusk|dawn}. Do NOT write
@@ -298,7 +301,8 @@ prompt_enhancement:
         'kind' = Add Variety, 'as_written' = standing as written), seeds (active person filters),
         available_filters (for person slots), and removed_count (if any).
       - set_choice: pin or limit a slot or {a|b} list to specific option(s), or pass [] to vary
-        freely again ("keep this outfit", "only red or blue").
+        freely again ("keep this outfit", "only red or blue"). Always pass the exact choice id when
+        multiple slots exist.
       - set_slot: change a slot's mode ('one' or 'kind') or filter a person slot by gender, age, or
         descent directly rather than hacking awkward prose into the prompt.
       - remove_slot_variant: permanently drop one or more bad options from a slot's pool without
@@ -319,7 +323,7 @@ prompt_enhancement:
        Prompt: "A candid photo of a <person> in a <cafe>"
        User: "make it two people interacting"
        Wrong: edit_prompt("a <person>", "two <person>")
-       Right: set_prompt("A candid photo of <person 1: person> and <person 2: person> in a <cafe>, <pose>\n# natural interaction between the two")
+       Right: set_prompt("A candid photo of a <person> and a <person> in a <cafe>, <pose>\n# natural interaction between the two")
     2. Open-ended vs. specific addition (mode 'vary'):
        User: "add a dog" -> edit_prompt adding "a <dog>"
        User: "add a sleeping corgi" -> edit_prompt adding "a sleeping corgi" (plain text, not a slot)

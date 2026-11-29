@@ -7290,7 +7290,10 @@ async function runTool(name: string, args: any): Promise<string> {
       return runSetChoice(args, promptProgram)
     }
     case 'set_slot': {
-      return runSetSlot(args, promptProgram)
+      return await runSetSlot(args, promptProgram, {
+        slotKind: (s) => aiPromptEditorRef.value?.slotKind(s) ?? Promise.resolve(null),
+        varySlot: (s, kind) => aiPromptEditorRef.value?.varySlot(s, kind),
+      })
     }
     case 'remove_slot_variant': {
       return await runRemoveSlotVariant(args, promptProgram)

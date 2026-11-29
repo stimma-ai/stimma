@@ -392,13 +392,14 @@ _OPTION_TOOLS = [
         "set_choice",
         "Pin or limit one of the prompt's choices (either a {a|b|c} list or an <angle-bracketed> slot), "
         "like ticking options on its card: one value pins it for every image, several limit each image "
-        "to those, and [] lets it vary freely again. choice is an id or label from "
-        "state_context.prompt_choices; values come from that choice's options (for slots, exact option "
-        "text or an unambiguous substring match). To permanently drop unwanted slot options, use "
-        "remove_slot_variant; to change a slot's mode or person filters, use set_slot; to add an option "
-        "to a {a|b|c} list, edit the list; to change what a slot is about, edit its <words>.",
+        "to those, and [] lets it vary freely again (keeping any active slot filters). choice is an id "
+        "or unique label from state_context.prompt_choices; values come from that choice's options "
+        "(for slots, exact option text or an unambiguous substring match). To permanently drop unwanted "
+        "slot options, use remove_slot_variant; to change a slot's mode or person filters, use set_slot; "
+        "to add an option to a {a|b|c} list, edit the list; to change what a slot is about, edit its "
+        "<words>.",
         {
-            "choice": {"type": "string", "description": "A choice id or label from state_context.prompt_choices."},
+            "choice": {"type": "string", "description": "A choice id or unique label from state_context.prompt_choices."},
             "values": {
                 "type": "array",
                 "items": {"type": "string"},
@@ -411,13 +412,16 @@ _OPTION_TOOLS = [
         "set_slot",
         "Configure an <angle-bracketed> slot from state_context.prompt_choices (type 'slot'). "
         "Set mode ('one' = Add Detail, keeping the specific thing and varying its details; "
-        "'kind' = Add Variety, drawing different members of its kind; to keep literal words with no "
-        "variation, remove the angle brackets with edit_prompt). "
+        "'kind' = Add Variety, drawing different members of its kind or broadening specific words like "
+        "<woman> to <person>; to keep literal words with no variation, remove the angle brackets with "
+        "edit_prompt). "
         "For person slots (kind 'person'), filter by gender, age, and/or descent — matching the slot "
-        "picker's filters directly without rewriting the prompt. Pass [] for gender/descent or '' / "
-        "'any' for age to clear a filter back to Any.",
+        "picker's filters directly without rewriting the prompt. If switching a slot to 'kind' to "
+        "unlock person filters, the mode change applies first and filters apply in a follow-up call "
+        "once the slot's options reload. Pass [] for gender/descent or '' / 'any' for age to clear a "
+        "filter back to Any.",
         {
-            "slot": {"type": "string", "description": "A slot id or label from state_context.prompt_choices."},
+            "slot": {"type": "string", "description": "A slot id or unique label from state_context.prompt_choices."},
             "mode": {
                 "type": "string",
                 "enum": ["one", "kind"],

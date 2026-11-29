@@ -8,19 +8,14 @@
  * without a DOM.
  */
 
+import { DEFAULT_VARIETY, clampVariety } from './fluentSubmit.ts'
 import {
-  ageItems, clearSeed, descentItems, hasSeeds, lineString, lookOf, pickedYears, setAgeRange,
-  shownVariants, toggleGender, toggleHeritage, toggleRegion,
+  ageItems, cleanState, descentItems, hasSeeds, lineString, lookOf, pickedYears, setAgeRange,
+  shownVariants, slotWays, withSeeds,
 } from './programChoices.ts'
 import type {
-  AgePicker, ChoicePool, ChoiceState, ProgramChoice, ProgramChoices, ProgramSlot, SlotKind, SlotMode,
+  AgePicker, ChoicePool, ChoiceSeeds, ChoiceState, ProgramChoice, ProgramChoices, ProgramSlot, SlotKind, SlotMode,
 } from './programWire.ts'
-
-export const DEFAULT_PROMPT_VARIETY = 0.55
-
-export function clampVariety(value: number): number {
-  return Math.round(Math.min(1, Math.max(0, value)) * 100) / 100
-}
 
 export interface PromptProgramAgentAdapter {
   status: { value: string }
@@ -56,16 +51,15 @@ export interface AgentPromptOptions {
 
 export function serializePromptOptions(input: SerializePromptOptionsInput): AgentPromptOptions {
   const mode: 'vary' | 'direct' | 'raw' = input.rawMode ? 'raw' : input.directMode ? 'direct' : 'vary'
-  const parsedVariety = typeof input.variety === 'number' && Number.isFinite(input.variety)
-    ? clampVariety(input.variety)
-    : undefined
+  const hasVariety = typeof input.variety === 'number' && Number.isFinite(input.variety)
+  const parsedVariety = hasVariety ? clampVariety(input.variety) : undefined
   return {
     mode,
     mode_names: { vary: input.promptBrand, direct: 'Direct', raw: 'Raw' },
     ...(input.llmUnconfigured && !input.rawMode ? { note: 'No chat model is set up, so every run is direct.' } : {}),
     detail: input.detailName,
     ...(mode === 'vary'
-      ? { variety: parsedVariety ?? DEFAULT_PROMPT_VARIETY }
+      ? { variety: parsedVariety ?? DEFAULT_VARIETY }
       : parsedVariety !== undefined
         ? { variety: parsedVariety }
         : {}),
@@ -234,16 +228,37 @@ function matchOption(query: string, options: string[], allowSubstring: boolean):
   return { ok: false, reason: 'missing' }
 }
 
-function findChoice(program: PromptProgramAgentAdapter, rawKey: unknown): { choice: ProgramChoice; slot: ProgramSlot | null; label: string } | null {
+type ChoiceLookup =
+  | { ok: true; choice: ProgramChoice; slot: ProgramSlot | null; label: string }
+  | { ok: false; reason: 'missing' }
+  | { ok: false; reason: 'ambiguous'; candidates: ProgramChoice[] }
+
+function findChoice(program: PromptProgramAgentAdapter, rawKey: unknown): ChoiceLookup {
   const key = String(rawKey ?? '').trim().toLowerCase()
-  if (!key) return null
+  if (!key) return { ok: false, reason: 'missing' }
   const visible = program.choices.value
-  const match = visible.find(c => c.id.toLowerCase() === key)
-    || visible.find(c => (program.slotById.value[c.id]?.label || c.label || '').toLowerCase() === key)
-    || visible.find(c => (c.label || '').toLowerCase() === key)
-  if (!match) return null
-  const slot = program.slotById.value[match.id] || null
-  return { choice: match, slot, label: slot?.label || match.label }
+  const exactId = visible.find(c => c.id.toLowerCase() === key)
+  if (exactId) {
+    const slot = program.slotById.value[exactId.id] || null
+    return { ok: true, choice: exactId, slot, label: slot?.label || exactId.label }
+  }
+  const byDisplay = visible.filter(c => (program.slotById.value[c.id]?.label || c.label || '').toLowerCase() === key)
+  if (byDisplay.length === 1) {
+    const match = byDisplay[0]
+    const slot = program.slotById.value[match.id] || null
+    return { ok: true, choice: match, slot, label: slot?.label || match.label }
+  }
+  if (byDisplay.length > 1) return { ok: false, reason: 'ambiguous', candidates: byDisplay }
+
+  const byRaw = visible.filter(c => (c.label || '').toLowerCase() === key)
+  if (byRaw.length === 1) {
+    const match = byRaw[0]
+    const slot = program.slotById.value[match.id] || null
+    return { ok: true, choice: match, slot, label: slot?.label || match.label }
+  }
+  if (byRaw.length > 1) return { ok: false, reason: 'ambiguous', candidates: byRaw }
+
+  return { ok: false, reason: 'missing' }
 }
 
 export interface SetPromptingHost {
@@ -285,7 +300,10 @@ export function runSetChoice(args: Record<string, any>, program: PromptProgramAg
     return 'The prompt has no choices right now: it has none, or it is still being read.'
   }
   const found = findChoice(program, args.choice)
-  if (!found) {
+  if (!found.ok) {
+    if (found.reason === 'ambiguous') {
+      return `"${args.choice}" matches multiple choices (${found.candidates.map(x => x.id).join(', ')}). Pass the exact choice id.`
+    }
     return `"${args.choice}" isn't a choice in this prompt. Its choices are: ${visible.map(x => x.id).join(', ')}.`
   }
   const { choice: c, slot, label } = found
@@ -312,6 +330,19 @@ export function runSetChoice(args: Record<string, any>, program: PromptProgramAg
   }
 
   const ordered = opts.filter(o => resolved.has(o))
+  if (slot) {
+    // Preserve active person filters (seeds), user-added variants, and slot mode — matching the picker.
+    const existing = program.states.value[c.id]
+    const base: ChoiceState = existing?.off
+      ? { ...(existing.add?.length ? { add: existing.add } : {}), ...(existing.mode ? { mode: existing.mode } : {}) }
+      : { ...(existing || {}) }
+    delete base.from
+    const next = cleanState({ ...base, values: ordered })
+    program.setState(c.id, next)
+    if (!ordered.length) return hasSeeds(next) ? `${label} unpinned (filters kept)` : `${label} varies freely`
+    return ordered.length === 1 ? `pinned ${label}` : `limited ${label}`
+  }
+
   program.setValues(c.id, ordered)
   return !ordered.length ? `${label} varies freely` : ordered.length === 1 ? `pinned ${label}` : `limited ${label}`
 }
@@ -383,13 +414,25 @@ function normalizeStringList(raw: unknown): string[] {
   return items.map(x => String(x).trim()).filter(Boolean)
 }
 
-export function runSetSlot(args: Record<string, any>, program: PromptProgramAgentAdapter): string {
+export interface SetSlotHost {
+  slotKind?: (slot: { n: number; words: string }) => Promise<string | null>
+  varySlot?: (slot: { n: number; words: string }, kind: string) => void
+}
+
+export async function runSetSlot(
+  args: Record<string, any>,
+  program: PromptProgramAgentAdapter,
+  host?: SetSlotHost,
+): Promise<string> {
   const visible = program.choices.value
   if (program.status.value !== 'ready' || !visible.length) {
     return 'The prompt has no slots right now: it has none, or it is still being read.'
   }
   const found = findChoice(program, args.slot)
-  if (!found) {
+  if (!found.ok) {
+    if (found.reason === 'ambiguous') {
+      return `"${args.slot}" matches multiple slots (${found.candidates.map(x => x.id).join(', ')}). Pass the exact slot id.`
+    }
     const slots = visible.filter(c => !!program.slotById.value[c.id])
     const list = slots.length ? slots.map(c => c.id).join(', ') : 'none'
     return `"${args.slot}" isn't a slot in this prompt. Its slots are: ${list}.`
@@ -407,8 +450,6 @@ export function runSetSlot(args: Record<string, any>, program: PromptProgramAgen
     return 'Pass mode, gender, age, descent, or a combination.'
   }
 
-  const changes: string[] = []
-
   // Validate mode first before mutating anything.
   let targetMode: SlotMode | null = null
   if (hasMode) {
@@ -423,13 +464,74 @@ export function runSetSlot(args: Record<string, any>, program: PromptProgramAgen
   }
 
   const wantsFilters = hasGender || hasAge || hasDescent
-  const pool = program.poolOf(c)
+  const existingState = program.states.value[c.id] || null
 
+  // Match FluentSlotWay's exact action selection via slotWays().
+  let modeAction: 'none' | 'clear' | 'kind' | 'rewrite' = 'none'
+  let rewriteKind: string | null = null
+  if (targetMode) {
+    const ways = slotWays(slot, existingState)
+    if (targetMode === 'one') {
+      if (ways.detail === 'clear') {
+        modeAction = 'clear'
+      } else if (!wantsFilters) {
+        return `"${label}" is already in Add Detail ('one') mode.`
+      }
+    } else {
+      if (ways.way === 'any') {
+        if (!wantsFilters) return `"${label}" is already in Add Variety ('kind') mode.`
+      } else if (ways.variety === 'kind') {
+        modeAction = 'kind'
+      } else {
+        const wider = (await host?.slotKind?.({ n: slot.n, words: slot.words }))?.trim() || ''
+        const resolved = slotWays(slot, existingState, wider)
+        if (resolved.variety === 'rewrite' && wider && host?.varySlot) {
+          modeAction = 'rewrite'
+          rewriteKind = wider
+        } else if (!wantsFilters) {
+          return `"${label}" has no wider variety mode; edit its <words> in the prompt to broaden it.`
+        }
+      }
+    }
+  }
+
+  // Switching mode or broadening the slot triggers a fresh server prepare/pool, so apply the
+  // mode action now and instruct the agent to apply filters once the reloaded slot is ready.
+  if (modeAction === 'clear') {
+    if (wantsFilters && slot.one) {
+      return `"${label}" in 'one' (Add Detail) mode has no person filters. Keep mode 'kind' to filter it.`
+    }
+    program.clearMode(c.id)
+    if (wantsFilters) {
+      return `switched ${label} to Add Detail ('one'); call set_slot again once it reloads to apply the filters`
+    }
+    return `updated ${label} (mode: one)`
+  }
+  if (modeAction === 'kind') {
+    if (wantsFilters && slot.kind !== 'person') {
+      return `"${label}" is a ${slot.kind} slot, not a person slot — gender, age, and descent filters only apply to person slots.`
+    }
+    program.setMode(c.id, 'kind')
+    if (wantsFilters) {
+      return `switched ${label} to mode 'kind' (Add Variety); person filters will be available once the slot reloads — call set_slot again to apply the filters`
+    }
+    return `updated ${label} (mode: kind)`
+  }
+  if (modeAction === 'rewrite') {
+    host!.varySlot!({ n: slot.n, words: slot.words }, rewriteKind!)
+    if (wantsFilters) {
+      return `broadened ${label} to <${rewriteKind}> (Add Variety); call set_slot again once the new slot loads to apply the filters`
+    }
+    return `broadened ${label} to <${rewriteKind}> (mode: kind)`
+  }
+
+  // Filter-only (or already in the requested mode with filters).
+  const pool = program.poolOf(c)
   if (wantsFilters) {
     if (slot.kind !== 'person') {
       return `"${label}" is a ${slot.kind} slot, not a person slot — gender, age, and descent filters only apply to person slots.`
     }
-    if (targetMode === 'one' || (!targetMode && program.modeOf(c.id) === 'one')) {
+    if (program.modeOf(c.id) === 'one') {
       return `"${label}" is in 'one' (Add Detail) mode, which has no person filters. Switch mode to 'kind' or edit the slot's <words> in the prompt.`
     }
     if (!pool?.person) {
@@ -437,15 +539,9 @@ export function runSetSlot(args: Record<string, any>, program: PromptProgramAgen
     }
   }
 
-  // Validate filters completely before applying any state writes.
-  let nextState: ChoiceState | null = program.states.value[c.id] || null
-  if (targetMode) {
-    // Switching mode clears old picks/seeds cleanly.
-    const currentMode = program.modeOf(c.id)
-    if (currentMode !== targetMode) {
-      nextState = null
-    }
-  }
+  // Build the complete target seeds first, then prune conflicting pins once via withSeeds().
+  const changes: string[] = []
+  const nextSeeds: ChoiceSeeds = { ...(existingState?.seeds || {}) }
 
   if (wantsFilters && pool?.person) {
     if (hasGender) {
@@ -455,7 +551,7 @@ export function runSetSlot(args: Record<string, any>, program: PromptProgramAgen
       }
       const list = normalizeStringList(args.gender)
       if (!list.length) {
-        nextState = clearSeed(nextState, 'gender', pool)
+        delete nextSeeds.gender
         changes.push('gender: Any')
       } else {
         const matched: string[] = []
@@ -468,8 +564,7 @@ export function runSetSlot(args: Record<string, any>, program: PromptProgramAgen
           }
           if (!matched.includes(hit)) matched.push(hit)
         }
-        nextState = clearSeed(nextState, 'gender', pool)
-        for (const g of matched) nextState = toggleGender(nextState, g, pool)
+        nextSeeds.gender = { values: matched }
         changes.push(`gender: ${matched.join(', ')}`)
       }
     }
@@ -481,15 +576,16 @@ export function runSetSlot(args: Record<string, any>, program: PromptProgramAgen
       }
       const rawAge = args.age === null ? '' : String(args.age).trim()
       if (!rawAge || rawAge.toLowerCase() === 'any') {
-        nextState = clearSeed(nextState, 'age', pool)
+        delete nextSeeds.age
         changes.push('age: Any')
       } else {
         const parsed = parseAgeSpec(rawAge, pool.person.age)
-        const updated = parsed ? setAgeRange(nextState, parsed.lo, parsed.hi, pool) : undefined
-        if (updated === undefined) {
+        const validated = parsed ? setAgeRange(null, parsed.lo, parsed.hi, pool) : undefined
+        if (validated === undefined) {
           return `Age "${rawAge}" is outside ${label}'s allowed range (${bounds.min}–${bounds.topLabel}).`
         }
-        nextState = updated
+        if (validated?.seeds?.age) nextSeeds.age = validated.seeds.age
+        else delete nextSeeds.age
         const ageLabel = parsed!.lo === parsed!.hi
           ? String(parsed!.lo)
           : bounds.open && parsed!.hi === bounds.max
@@ -506,7 +602,7 @@ export function runSetSlot(args: Record<string, any>, program: PromptProgramAgen
       }
       const list = normalizeStringList(args.descent)
       if (!list.length) {
-        nextState = clearSeed(nextState, 'descent', pool)
+        delete nextSeeds.descent
         changes.push('descent: Any')
       } else {
         const pickedRegions: string[] = []
@@ -529,39 +625,28 @@ export function runSetSlot(args: Record<string, any>, program: PromptProgramAgen
           }
           return `"${item}" isn't a valid descent region or heritage for ${label}. Available regions: ${regions.map(r => r.id).join(', ')}.`
         }
-        nextState = clearSeed(nextState, 'descent', pool)
-        for (const r of pickedRegions) nextState = toggleRegion(nextState, r, pool)
-        for (const h of pickedHeritages) {
-          if (!nextState?.seeds?.descent?.groups?.region?.some(rId =>
-            regions.find(r => r.id === rId)?.values.includes(h),
-          )) {
-            nextState = toggleHeritage(nextState, h, pool, true)
+        // Fold any region whose allowed heritages are all selected into pickedRegions (matching the picker).
+        const remaining = new Set(pickedHeritages)
+        for (const r of regions) {
+          if (pickedRegions.includes(r.id)) {
+            for (const h of r.values) remaining.delete(h)
+          } else if (r.values.length && r.values.every(h => remaining.has(h))) {
+            pickedRegions.push(r.id)
+            for (const h of r.values) remaining.delete(h)
           }
         }
-        changes.push(`descent: ${[...pickedRegions, ...pickedHeritages].join(', ')}`)
+        const finalHeritages = pickedHeritages.filter(h => remaining.has(h))
+        nextSeeds.descent = {
+          ...(finalHeritages.length ? { values: finalHeritages } : {}),
+          ...(pickedRegions.length ? { groups: { region: pickedRegions } } : {}),
+        }
+        changes.push(`descent: ${[...pickedRegions, ...finalHeritages].join(', ')}`)
       }
     }
   }
 
-  // Apply mutations now that all inputs validated cleanly.
-  if (targetMode) {
-    const existing = program.states.value[c.id]
-    if (targetMode === 'one') {
-      if (slot.one && existing?.mode === 'kind') program.clearMode(c.id)
-      else program.setMode(c.id, 'one')
-    } else {
-      if (!slot.one && existing?.mode === 'one') program.clearMode(c.id)
-      else program.setMode(c.id, 'kind')
-    }
-    changes.unshift(`mode: ${targetMode}`)
-  }
-
-  if (wantsFilters) {
-    const storedMode = program.states.value[c.id]?.mode
-    const finalState = storedMode && !nextState?.mode ? { ...(nextState || {}), mode: storedMode } : nextState
-    program.setState(c.id, finalState)
-  }
-
+  const finalState = withSeeds(existingState, nextSeeds, pool)
+  program.setState(c.id, finalState)
   return `updated ${label} (${changes.join('; ')})`
 }
 
@@ -571,7 +656,10 @@ export async function runRemoveSlotVariant(args: Record<string, any>, program: P
     return 'The prompt has no slots right now: it has none, or it is still being read.'
   }
   const found = findChoice(program, args.slot)
-  if (!found) {
+  if (!found.ok) {
+    if (found.reason === 'ambiguous') {
+      return `"${args.slot}" matches multiple slots (${found.candidates.map(x => x.id).join(', ')}). Pass the exact slot id so the wrong pool isn't modified.`
+    }
     const slots = visible.filter(c => !!program.slotById.value[c.id])
     const list = slots.length ? slots.map(c => c.id).join(', ') : 'none'
     return `"${args.slot}" isn't a slot in this prompt. Its slots are: ${list}.`

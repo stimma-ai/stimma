@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { DEFAULT_VARIETY } from './fluentSubmit.ts'
 import {
   cleanState, clearMode, modeOf, optionsOf, poolWithout, dropVariant, setMode, resetState,
 } from './programChoices.ts'
 import type { ChoicePool, ChoiceState, ProgramChoice, ProgramChoices, ProgramSlot, SlotMode } from './programWire.ts'
 import {
-  DEFAULT_PROMPT_VARIETY,
   runRemoveSlotVariant,
   runSetChoice,
   runSetPrompting,
@@ -165,14 +165,14 @@ test('serializePromptOptions exposes mode, detail, and variety dial defaults/cla
     mode: 'vary',
     mode_names: { vary: 'Fluent', direct: 'Direct', raw: 'Raw' },
     detail: 'medium',
-    variety: DEFAULT_PROMPT_VARIETY,
+    variety: DEFAULT_VARIETY,
   })
 
-  const varyClamped = serializePromptOptions({
+  const varyWithStored = serializePromptOptions({
     rawMode: false, directMode: false, promptBrand: 'Fluent', llmUnconfigured: true, detailName: 'high', variety: 1.4,
   })
-  assert.equal(varyClamped.variety, 1)
-  assert.match(varyClamped.note || '', /No chat model/)
+  assert.equal(varyWithStored.variety, 1)
+  assert.match(varyWithStored.note || '', /No chat model/)
 
   const directPlain = serializePromptOptions({
     rawMode: false, directMode: true, promptBrand: 'Fluent', llmUnconfigured: false, detailName: 'off',
@@ -276,25 +276,30 @@ test('runSetPrompting updates mode, detail, and clamped variety cleanly', () => 
   }
 
   assert.equal(runSetPrompting({ mode: 'vary', detail: 'high', variety: 0.85 }, host), 'Fluent, detail high, variety 0.85')
-  assert.deepEqual(applied, { mode: 'fluent', detail: 'high' === 'high' ? 'expand' : '', variety: 0.85 })
+  assert.deepEqual(applied, { mode: 'fluent', detail: 'expand', variety: 0.85 })
 
-  // Clamping out-of-range numbers
   assert.equal(runSetPrompting({ variety: 2.5 }, host), 'variety 1')
   assert.equal(applied.variety, 1)
   assert.equal(runSetPrompting({ variety: -0.4 }, host), 'variety 0')
   assert.equal(applied.variety, 0)
 
-  // Rejecting invalid values
   assert.match(runSetPrompting({ variety: 'wild' }, host), /Invalid variety/)
   assert.match(runSetPrompting({ variety: true }, host), /Invalid variety/)
   assert.match(runSetPrompting({ mode: 'bogus' }, host), /Unknown mode/)
+  assert.match(runSetPrompting({ detail: 'ultra' }, host), /Unknown detail/)
   assert.match(runSetPrompting({}, host), /Pass mode, detail, variety/)
 })
 
 // --- runSetChoice -----------------------------------------------------------
 
-test('runSetChoice pins lists and slots (with unambiguous substring matching for slots)', () => {
-  const { adapter, states } = makeFakeProgram()
+test('runSetChoice pins lists and slots and preserves active person filters on slots', () => {
+  const { adapter, states } = makeFakeProgram({
+    states: {
+      person: {
+        seeds: { gender: { values: ['woman'] } },
+      },
+    },
+  })
 
   // List exact match and unpin
   assert.equal(runSetChoice({ choice: 'list1', values: ['dusk'] }, adapter), 'pinned dusk / dawn')
@@ -305,6 +310,14 @@ test('runSetChoice pins lists and slots (with unambiguous substring matching for
   // List missing option tells agent to edit {a|b} list
   const listErr = runSetChoice({ choice: 'list1', values: ['noon'] }, adapter)
   assert.match(listErr, /edit the \{a\|b\} list/)
+
+  // Pinning and unpinning a person slot keeps active seeds intact (matching the picker)
+  assert.equal(runSetChoice({ choice: 'person', values: ['Korean descent'] }, adapter), 'pinned Person')
+  assert.deepEqual(states.person.values, ['32-year-old woman of Korean descent with a sharp bob'])
+  assert.deepEqual(states.person.seeds, { gender: { values: ['woman'] } })
+  assert.equal(runSetChoice({ choice: 'person', values: [] }, adapter), 'Person unpinned (filters kept)')
+  assert.equal(states.person.values, undefined)
+  assert.deepEqual(states.person.seeds, { gender: { values: ['woman'] } })
 
   // Slot unambiguous substring match
   assert.equal(runSetChoice({ choice: 'Outfit', values: ['linen blazer'] }, adapter), 'pinned Outfit')
@@ -323,61 +336,115 @@ test('runSetChoice pins lists and slots (with unambiguous substring matching for
 
 // --- runSetSlot -------------------------------------------------------------
 
-test('runSetSlot configures person filters atomically and clears them cleanly', () => {
-  const { adapter, states, counts } = makeFakeProgram()
+test('runSetSlot configures person filters atomically without dropping compatible pins', async () => {
+  const { adapter, states, counts } = makeFakeProgram({
+    states: {
+      person: {
+        values: ['28-year-old man of Swedish descent with wavy hair'],
+      },
+    },
+  })
 
-  // Set gender (with plural synonym), age (decade shorthand), and descent (region + heritage) in one call
-  const res = runSetSlot({
+  // Multi-value gender filter ["woman", "man"] must keep a pinned man (no intermediate pruning!)
+  const keepMan = await runSetSlot({ slot: 'person', gender: ['woman', 'man'] }, adapter)
+  assert.equal(keepMan, 'updated Person (gender: woman, man)')
+  assert.deepEqual(states.person.values, ['28-year-old man of Swedish descent with wavy hair'])
+  assert.deepEqual(states.person.seeds?.gender, { values: ['woman', 'man'] })
+
+  // Multi-value descent filter ["East Asia", "Swedish"] keeps a pinned Swedish variant
+  const keepSwedish = await runSetSlot({ slot: 'person', descent: ['East Asia', 'Swedish'] }, adapter)
+  assert.equal(keepSwedish, 'updated Person (descent: East Asia, Swedish)')
+  assert.deepEqual(states.person.values, ['28-year-old man of Swedish descent with wavy hair'])
+
+  // Set gender (plural synonym), age (decade shorthand), and descent in one call; prunes incompatible pin
+  const res = await runSetSlot({
     slot: 'Person',
     gender: ['women'],
     age: '30s',
     descent: ['East Asia', 'Danish'],
   }, adapter)
   assert.equal(res, 'updated Person (gender: woman; age: 30–39; descent: East Asia, Danish)')
-  assert.equal(counts().setStateCalls, 1)
+  assert.equal(counts().setStateCalls, 3)
+  assert.equal(states.person.values, undefined)
   assert.deepEqual(states.person.seeds?.gender, { values: ['woman'] })
   assert.deepEqual(states.person.seeds?.age, { years: [30, 31, 32, 33, 34, 35, 36, 37, 38, 39] })
   assert.deepEqual(states.person.seeds?.descent, { values: ['Danish'], groups: { region: ['East Asia'] } })
 
   // Open upper bound age ("65+") and single year ("42")
-  assert.equal(runSetSlot({ slot: 'person', age: '65+' }, adapter), 'updated Person (age: 65+)')
+  assert.equal(await runSetSlot({ slot: 'person', age: '65+' }, adapter), 'updated Person (age: 65+)')
   assert.equal(states.person.seeds?.age?.years?.[0], 65)
   assert.equal(states.person.seeds?.age?.years?.at(-1), 95)
 
-  assert.equal(runSetSlot({ slot: 'person', age: '42' }, adapter), 'updated Person (age: 42)')
+  assert.equal(await runSetSlot({ slot: 'person', age: '42' }, adapter), 'updated Person (age: 42)')
   assert.deepEqual(states.person.seeds?.age, { years: [42] })
 
   // Clear all filters back to Any
-  assert.equal(runSetSlot({ slot: 'person', gender: [], age: 'any', descent: [] }, adapter),
+  assert.equal(await runSetSlot({ slot: 'person', gender: [], age: 'any', descent: [] }, adapter),
     'updated Person (gender: Any; age: Any; descent: Any)')
   assert.equal(states.person, undefined)
 })
 
-test('runSetSlot switches slot modes and validates invalid inputs clearly', () => {
+test('runSetSlot matches picker Add Variety (setMode + rewrite) and two-step mode+filter flow', async () => {
   const { adapter, states, counts } = makeFakeProgram()
 
   // Switch 'one'-default slot to 'kind', then back to 'one' (uses clearMode)
-  assert.equal(runSetSlot({ slot: 'tower', mode: 'kind' }, adapter), 'updated Eiffel Tower (mode: kind)')
+  assert.equal(await runSetSlot({ slot: 'tower', mode: 'kind' }, adapter), 'updated Eiffel Tower (mode: kind)')
   assert.equal(states.tower.mode, 'kind')
-  assert.equal(runSetSlot({ slot: 'tower', mode: 'one' }, adapter), 'updated Eiffel Tower (mode: one)')
+  assert.equal(await runSetSlot({ slot: 'tower', mode: 'one' }, adapter), 'updated Eiffel Tower (mode: one)')
   assert.equal(states.tower, undefined)
   assert.equal(counts().clearModeCalls, 1)
 
+  // Specific-word slot (<woman>, slot.one falsy): Add Variety rewrites to wider kind (<person>) via host
+  const rewrites: Array<{ n: number; words: string; kind: string }> = []
+  const womanProg = makeFakeProgram({
+    slots: [{ id: 'woman', n: 1, kind: 'person', label: 'Woman', words: 'woman', state: 'ready' }],
+    choices: [{ id: 'woman', slot: 'woman', kind: 'variants', label: 'Woman' }],
+    pools: { woman: personPool },
+  })
+  const widened = await runSetSlot(
+    { slot: 'woman', mode: 'kind' },
+    womanProg.adapter,
+    {
+      slotKind: async () => 'person',
+      varySlot: (s, kind) => { rewrites.push({ ...s, kind }) },
+    },
+  )
+  assert.equal(widened, 'broadened Woman to <person> (mode: kind)')
+  assert.deepEqual(rewrites, [{ n: 1, words: 'woman', kind: 'person' }])
+
+  // Already-broad slot (<person>, no wider kind): mode='kind' does not falsely claim success
+  const noWider = await runSetSlot(
+    { slot: 'person', mode: 'kind' },
+    adapter,
+    { slotKind: async () => '' },
+  )
+  assert.match(noWider, /no wider variety mode/)
+
+  // Person slot in 'one' mode + filters in one call: switches mode first and instructs retry
+  const namedPerson = makeFakeProgram({
+    slots: [{ id: 'marie', n: 1, kind: 'person', label: 'Marie', words: 'Marie Curie', state: 'ready', one: true }],
+    choices: [{ id: 'marie', slot: 'marie', kind: 'variants', label: 'Marie' }],
+    pools: { marie: { kind: 'variants', state: 'ready', options: ['Marie Curie in a lab'] } },
+  })
+  const twoStep = await runSetSlot({ slot: 'marie', mode: 'kind', gender: ['woman'] }, namedPerson.adapter)
+  assert.equal(namedPerson.states.marie.mode, 'kind')
+  assert.match(twoStep, /switched Marie to mode 'kind'.*call set_slot again/)
+
   // as_written gives clear guidance to remove angle brackets
-  assert.match(runSetSlot({ slot: 'outfit', mode: 'as_written' }, adapter), /remove the <\.\.\.> brackets/)
+  assert.match(await runSetSlot({ slot: 'outfit', mode: 'as_written' }, adapter), /remove the <\.\.\.> brackets/)
 
   // Rejects person filters on non-person slots and lists
-  assert.match(runSetSlot({ slot: 'outfit', gender: ['woman'] }, adapter), /not a person slot/)
-  assert.match(runSetSlot({ slot: 'list1', mode: 'kind' }, adapter), /\{a\|b\} list, not a slot/)
+  assert.match(await runSetSlot({ slot: 'outfit', gender: ['woman'] }, adapter), /not a person slot/)
+  assert.match(await runSetSlot({ slot: 'list1', mode: 'kind' }, adapter), /\{a\|b\} list, not a slot/)
 
   // Rejects disallowed gender, out-of-range age, and unknown descent without mutating
-  assert.match(runSetSlot({ slot: 'person', gender: ['trans woman'] }, adapter), /isn't available for Person's gender filter/)
-  assert.match(runSetSlot({ slot: 'person', age: '10-15' }, adapter), /outside Person's allowed range \(18–80\+\)/)
-  assert.match(runSetSlot({ slot: 'person', descent: ['Martian'] }, adapter), /Available regions: East Asia, Northern Europe/)
+  assert.match(await runSetSlot({ slot: 'person', gender: ['trans woman'] }, adapter), /isn't available for Person's gender filter/)
+  assert.match(await runSetSlot({ slot: 'person', age: '10-15' }, adapter), /outside Person's allowed range \(18–80\+\)/)
+  assert.match(await runSetSlot({ slot: 'person', descent: ['Martian'] }, adapter), /Available regions: East Asia, Northern Europe/)
   assert.equal(states.person, undefined)
 })
 
-// --- runRemoveSlotVariant ---------------------------------------------------
+// --- runRemoveSlotVariant & ambiguous shared labels -------------------------
 
 test('runRemoveSlotVariant drops exact or unambiguous substring matches and rejects ambiguous ones', async () => {
   const { adapter, removedCalls, pools } = makeFakeProgram()
@@ -405,4 +472,37 @@ test('runRemoveSlotVariant drops exact or unambiguous substring matches and reje
   const failing = makeFakeProgram({ failRemove: true })
   const err = await runRemoveSlotVariant({ slot: 'outfit', variants: ['neon suit'] }, failing.adapter)
   assert.match(err, /Failed to remove variant from Outfit: network down/)
+})
+
+test('shared reader labels are rejected as ambiguous instead of silently picking the first slot', async () => {
+  const dup = makeFakeProgram({
+    slots: [
+      { id: 'woman', n: 1, kind: 'person', label: 'Person 1', words: 'woman', state: 'ready' },
+      { id: 'man', n: 2, kind: 'person', label: 'Person 2', words: 'man', state: 'ready' },
+    ],
+    choices: [
+      { id: 'woman', slot: 'woman', kind: 'variants', label: 'person' },
+      { id: 'man', slot: 'man', kind: 'variants', label: 'person' },
+    ],
+    pools: {
+      woman: personPool,
+      man: personPool,
+    },
+  })
+
+  // Ambiguous raw label "person" must NOT silently pick 'woman' and delete from it
+  const rem = await runRemoveSlotVariant({ slot: 'person', variants: ['Korean'] }, dup.adapter)
+  assert.match(rem, /matches multiple slots \(woman, man\)/)
+  assert.equal(dup.removedCalls.length, 0)
+
+  const set = await runSetSlot({ slot: 'person', gender: ['woman'] }, dup.adapter)
+  assert.match(set, /matches multiple slots \(woman, man\)/)
+
+  const ch = runSetChoice({ choice: 'person', values: ['Korean'] }, dup.adapter)
+  assert.match(ch, /matches multiple choices \(woman, man\)/)
+
+  // Exact id and unique display label ("Person 2") still resolve cleanly
+  const ok = await runRemoveSlotVariant({ slot: 'Person 2', variants: ['Korean'] }, dup.adapter)
+  assert.equal(ok, 'removed 1 variant from Person 2')
+  assert.deepEqual(dup.removedCalls, [{ id: 'man', text: '32-year-old woman of Korean descent with a sharp bob' }])
 })
