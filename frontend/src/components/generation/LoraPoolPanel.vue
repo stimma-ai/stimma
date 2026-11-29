@@ -1,9 +1,10 @@
 <template>
   <div :class="compact ? 'my-1' : 'mb-3 coarse:mb-1'">
-    <!-- Header: label + count + compact icon strip (＋ · ⌕ · disable-all · RAW · ⋯) -->
+    <!-- Header: label + compact icon strip (＋ · ⌕ · disable-all · RAW · ⋯). No on-count;
+         on touch, Clear all is in the ⋯ menu so the header fits the Fold's column. -->
     <ToolSectionHeader
       label="LoRAs"
-      :state="stateLabel"
+      :state="hasAnyItems ? undefined : 'None'"
       :addable="availableLoras.length > 0 || !!uploadConfig"
       add-title="Add LoRA"
       :class="hasAnyItems || filterOpen ? 'mb-1.5' : ''"
@@ -14,7 +15,7 @@
           v-if="enabledCount > 0"
           @click="disableAll"
           type="button"
-          class="text-[10px] rounded-full px-2 py-0.5 text-content-tertiary bg-overlay-subtle hover:text-content hover:bg-overlay-light transition-colors coarse:min-h-11 coarse:px-3 coarse:text-xs"
+          class="shrink-0 whitespace-nowrap text-[10px] rounded-full px-2 py-0.5 text-content-tertiary bg-overlay-subtle hover:text-content hover:bg-overlay-light transition-colors [[data-pointer=coarse]_&]:hidden"
           title="Disable all LoRAs (keeps the list)"
         >Clear all</button>
       </template>
@@ -222,6 +223,7 @@ import { computeDisplayNames, getRawDisplayName, getRawFileName } from '../../co
 import type { LoraDisplayName } from '../../composables/useLoraDisplayNames'
 import { makeProfileKey } from '../../utils/storageKeys'
 import { syncedStorage } from '../../utils/workspaceStore'
+import { useViewport } from '../../composables/useViewport'
 
 interface UploadConfig {
   extensions: string[]
@@ -319,7 +321,6 @@ const pool = computed(() => getPool(props.toolId))
 const allItems = computed(() => getAllItems(props.toolId))
 const hasAnyItems = computed(() => allItems.value.length > 0)
 // Quiet state at the header's right: how many are on, or that the pool is empty.
-const stateLabel = computed(() => (hasAnyItems.value ? (enabledCount.value > 0 ? `${enabledCount.value} on` : 'All off') : 'None'))
 
 // Availability: a pinned pool item is "unavailable" when its path is no longer in
 // the tool's supported LoRA list (e.g. after restoring an old image whose LoRAs the
@@ -855,6 +856,7 @@ function onChipContextMenu(event: MouseEvent, loraPath: string) {
 // ── Header overflow menu ───────────────────────────────────
 
 const headerMenu = ref({ visible: false, x: 0, y: 0 })
+const { isCoarsePointer } = useViewport()
 
 function onHeaderMenuClick(event: MouseEvent) {
   const btn = event.currentTarget as HTMLElement
@@ -870,6 +872,8 @@ const hasDisabledItems = computed(() => allItems.value.some(i => !i.enabled))
 
 const headerMenuActions = computed(() => {
   const actions: any[] = [
+    // On touch the header's Clear all chip is hidden (the header fits the Fold's column); it's here.
+    ...(isCoarsePointer.value && enabledCount.value > 0 ? [{ id: 'clear-all', label: 'Clear all', action: () => disableAll() }] : []),
     {
       id: 'remove-unavailable',
       label: unavailableCount.value > 0 ? `Remove unavailable (${unavailableCount.value})` : 'Remove unavailable',

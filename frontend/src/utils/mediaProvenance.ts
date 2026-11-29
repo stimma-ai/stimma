@@ -101,6 +101,8 @@ export interface ProvenanceSettings {
   model: string | null
   parameters: Record<string, unknown>
   sourceInputs: GenerationSourceInput[]
+  /** The elements it was made with, and what each put on the run (generation metadata). */
+  elements?: unknown[]
 }
 
 /** A run of the filled-in prompt: the user's own text, or a value filled into a slot or list. */
@@ -750,6 +752,7 @@ function buildStep(
         model,
         parameters: params,
         sourceInputs: Array.isArray(source.source_inputs) ? source.source_inputs : [],
+        ...(Array.isArray(source.elements) && source.elements.length ? { elements: source.elements } : {}),
       }
     : null
 

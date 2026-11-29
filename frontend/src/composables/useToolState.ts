@@ -7,6 +7,8 @@ import { makeToolProfileKey } from '../utils/storageKeys'
 import { emptyChain, normalizeChain, type PostProcessingChain } from '../utils/postProcessingChain'
 import { AUDIO_TASK_TYPES } from '../utils/taskTypeIcons'
 import { syncedStorage } from '../utils/workspaceStore'
+import { normalizeElementsPrefs, withoutElements } from './useToolElements'
+import { elementOwnedLoraPaths } from '../utils/elementSlots'
 
 // Tool state type (parameters, loras, etc.)
 export type ToolState = Record<string, any>
@@ -223,7 +225,8 @@ export function useToolState(options: UseToolStateOptions): UseToolStateReturn {
     globalPrefs.value.agentInstructions = state.agentInstructions ?? ''
     globalPrefs.value.batchMode = state.batchMode ?? false
     globalPrefs.value.batchField = state.batchField ?? 'input_images'
-    globalPrefs.value.elements = state.elements ?? null
+    // Presets don't carry elements (they're per shot): applying one keeps what's attached.
+    if ('elements' in state) globalPrefs.value.elements = state.elements ?? null
 
     // Apply ALL model params from state (except ephemeral)
     for (const [key, value] of Object.entries(state)) {
@@ -447,8 +450,10 @@ export function useToolState(options: UseToolStateOptions): UseToolStateReturn {
     if (!tool.value) return false
     if (Object.keys(baseState.value).length === 0) return false
 
-    const currentState = buildToolState()
-    const base = baseState.value
+    // Elements are per shot, like the images: neither they nor the LoRA rows they added make
+    // a preset modified.
+    const currentState = withoutElements(buildToolState())
+    const base = withoutElements(baseState.value)
 
     const allKeys = new Set([...Object.keys(base), ...Object.keys(currentState)])
 
@@ -470,10 +475,7 @@ export function useToolState(options: UseToolStateOptions): UseToolStateReturn {
         if ((currentState[key] ?? false) !== (base[key] ?? false)) return true
         continue
       }
-      if (key === 'elements') {
-        if (JSON.stringify(currentState[key] ?? null) !== JSON.stringify(base[key] ?? null)) return true
-        continue
-      }
+      if (key === 'elements') continue
       if (key === 'batchField') {
         if ((currentState[key] ?? 'input_images') !== (base[key] ?? 'input_images')) return true
         continue
@@ -585,8 +587,10 @@ export function useToolState(options: UseToolStateOptions): UseToolStateReturn {
       ? getToolDefaults(tool.value.parameter_schema)
       : {}
 
-    // Keep the existing LoRA pool entries and weights, but deselect all.
-    const preservedLoras = (toolLoras.value || []).map(l => ({
+    // Keep the existing LoRA pool entries and weights, but deselect all. The rows the
+    // elements added go with the elements.
+    const owned = elementOwnedLoraPaths(normalizeElementsPrefs(globalPrefs.value.elements).loras)
+    const preservedLoras = (toolLoras.value || []).filter(l => !owned.has(l.lora)).map(l => ({
       lora: l.lora,
       weight: l.weight,
       enabled: false
@@ -605,6 +609,7 @@ export function useToolState(options: UseToolStateOptions): UseToolStateReturn {
         varyPrompt: { enabled: false, instructions: '' }
       },
       autoMarkerIds: [],
+      elements: null,
       // Per-tool Instructions are durable scaffolding for the tool (like the
       // LoRA pool above) — a generation reset keeps them.
       agentInstructions: globalPrefs.value.agentInstructions ?? '',
@@ -639,7 +644,8 @@ export function useToolState(options: UseToolStateOptions): UseToolStateReturn {
   async function saveToActivePreset() {
     if (!activePreset.value) return
 
-    const state = buildToolState()
+    // A preset is a tool setup; elements are per shot.
+    const state = withoutElements(buildToolState())
 
     try {
       const { updatePreset } = usePresetsApi()
@@ -657,7 +663,7 @@ export function useToolState(options: UseToolStateOptions): UseToolStateReturn {
   async function saveAsToolDefaults() {
     if (!tool.value) return
 
-    const state = buildToolState()
+    const state = withoutElements(buildToolState())
 
     try {
       await saveToolState(tool.value.full_tool_id, state)

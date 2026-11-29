@@ -417,7 +417,7 @@
         </Teleport>
 
         <!-- Elements on this tool, above the slots and LoRAs they fill. -->
-        <ToolElements v-if="elementsSupported" :project-id="projectScopeId" />
+        <ToolElements v-if="elementsSupported" :project-id="projectScopeId" @view-media="openSingleImageSlideshow" />
 
         <!-- Media Input (images or videos, unified picker). In batch mode the slot
              collapses to a representative stack with a count; the same prep
@@ -437,6 +437,7 @@
           :controlnet-options="controlnetOptions"
           :batch-mode="globalPrefs.batchMode"
           :frame-mode-key="fullToolIdFromProps"
+          :elements="elementRefsAllowed()"
           @view-media="openSingleImageSlideshow"
           @view-media-batch="openMediaBatchSlideshow"
           @suggest-resolution="onSuggestResolution"
@@ -3496,7 +3497,7 @@ import { useLoraPool } from '../composables/useLoraPool'
 import { usePromptProgram, type EnhanceLevel } from '../composables/usePromptProgram'
 import FluentSlotList from '../components/generation/FluentSlotList.vue'
 import ToolElements from '../components/generation/ToolElements.vue'
-import { useToolElements, provideToolElements } from '../composables/useToolElements'
+import { useToolElements, provideToolElements, withoutElementInputs } from '../composables/useToolElements'
 import FluentControl from '../components/generation/FluentControl.vue'
 import { PROMPT_BRAND } from '../components/generation/promptBrand'
 import { firstStage, promptVaries, promptWrites, stageTile, type PromptStage, fallbackNotice, isPrepareFailureCode, programRunActions, shapePromptOptions } from '../utils/fluentSubmit'
@@ -4001,7 +4002,8 @@ const {
 })
 
 // Elements ---------------------------------------------------------------------------
-// Attached elements fill reference slots and LoRAs for the prompt (useToolElements.ts).
+// Attached elements send their checked images after the user's and add their LoRAs to the
+// list, picked for the prompt (useToolElements.ts).
 const elementsSupported = computed(() => hasPrompt.value)
 const elementRefsAllowed = () => mediaInputConfig.value?.paramKey === 'input_images' && !globalPrefs.value.batchMode && !hasMask.value
 const toolElements = useToolElements({
@@ -4011,6 +4013,7 @@ const toolElements = useToolElements({
   taskType: () => tool.value?.task_type ?? null,
   maxRefs: () => (elementRefsAllowed() ? mediaInputConfig.value?.max ?? 0 : 0),
   refsAllowed: elementRefsAllowed,
+  takesImages: () => mediaInputConfig.value?.paramKey === 'input_images',
   parameters: () => ({
     width: modelParams.value.width, height: modelParams.value.height, aspect_ratio: modelParams.value.aspect_ratio,
   }),
@@ -4176,7 +4179,7 @@ const enhanceInputImageCount = computed(() => {
   if (globalPrefs.value.batchMode) {
     return globalPrefs.value.batchField === 'input_images' ? 1 : 0
   }
-  return globalPrefs.value.inputImages?.length ?? 0
+  return (globalPrefs.value.inputImages?.length ?? 0) + toolElements.elementImageCount.value
 })
 
 // Audio-conditioned video (LTX image+audio-to-video, lip-sync, avatar): the tool
@@ -4406,7 +4409,8 @@ const inputFieldChecks: Record<string, () => boolean> = {
   'input_images': () => {
     // For videoFramePicker, check videoImages state
     if (hasVideoFrames.value) return !!videoImages.startImage
-    return globalPrefs.value.inputImages?.length > 0
+    // An element's checked image counts: a tool that needs one image can run on it alone.
+    return globalPrefs.value.inputImages?.length > 0 || toolElements.elementImageCount.value > 0
   },
   'input_videos': () => {
     const config = visualMediaInputConfigs.value.find(c => c.paramKey === 'input_videos')
@@ -4716,7 +4720,8 @@ function getCurrentState() {
     scheduler: modelParams.value.scheduler,
     shift: modelParams.value.shift,
     denoise: modelParams.value.denoise,
-    loras: toolLoras.value,
+    // A preset is a tool setup: the LoRA rows elements added stay with the elements.
+    loras: toolLoras.value.filter(l => !toolElements.ownedLoraPaths().has(l.lora)),
     prompt: globalPrefs.value.prompt,
     negative_prompt: modelParams.value.negative_prompt,
     promptOptions: globalPrefs.value.promptOptions,
@@ -5188,6 +5193,13 @@ async function loadPendingGeneration() {
   try {
     const data = JSON.parse(pendingConfig)
     sessionStorage.removeItem(storageKey)
+    // A recorded run's elements ("Use these settings") get their images and LoRAs back;
+    // a hop's elements arrive as they were on the other tool.
+    if (!data._elements_state && Array.isArray(data.elements)) {
+      const split = withoutElementInputs(data.source_inputs || [], data.loras || [], data.elements)
+      data.source_inputs = split.sourceInputs
+      data.loras = split.loras
+    }
     const pendingMaskKey = makeToolDbKey(scopedToolId(tool.value.full_tool_id), 'pending_generation_mask')
     const hoppedMask = data._hasMask
       ? await getBlob<{ mask: string; format: typeof maskFormat.value }>(pendingMaskKey).catch(() => null)
@@ -5206,6 +5218,8 @@ async function loadPendingGeneration() {
     })
     if (!update) return
 
+    if (data._elements_state) toolElements.restoreCarried(data._elements_state)
+    else toolElements.restoreLineage(data.elements)
     applyAdaptedConfig(update)
     restoreKeyframes(data)
 
@@ -5350,6 +5364,12 @@ async function loadRemix(mediaId: string) {
     )
     if (loadRemixSeq !== mySeq) return  // superseded by a newer remix
     const data = response.data
+    // The image's elements get back the images and LoRAs they put on; the user's own stay the user's.
+    if (Array.isArray(data.elements) && data.elements.length) {
+      const split = withoutElementInputs(data.source_inputs || [], data.loras || [], data.elements)
+      data.source_inputs = split.sourceInputs
+      data.loras = split.loras
+    }
 
     // Parse config into structured updates
     const update = parseGenerationConfig(data, {
@@ -5416,6 +5436,7 @@ async function loadRemix(mediaId: string) {
     // straight from old → restored with no empty intermediate frame.
     if (loadRemixSeq !== mySeq) return
     startAgentConversationOver()
+    toolElements.restoreLineage(data.elements)
     applyAdaptedConfig(update)
     if (restoreVideoFrames) {
       videoImages.startImage = resolvedStart
@@ -5459,8 +5480,10 @@ async function handleHopToTool(targetTool: { full_tool_id: string; name: string 
   loadingGenerationConfig.value = true
 
   try {
-    // Extract current state for transfer
-    const currentLoras = toolLoras.value.map(l => ({
+    // Extract current state for transfer. The LoRA rows the elements added stay behind: the
+    // elements travel and add their own on arrival, if they fit the target's model.
+    const elementLoras = toolElements.ownedLoraPaths()
+    const currentLoras = toolLoras.value.filter(l => !elementLoras.has(l.lora)).map(l => ({
       lora: l.lora,
       weight: l.weight,
       enabled: l.enabled
@@ -5533,6 +5556,10 @@ async function handleHopToTool(targetTool: { full_tool_id: string; name: string 
     if (remixSource.value) {
       payload._remixSource = remixSource.value
     }
+
+    // The attached elements and the user's checks travel separately from the user's images.
+    const carriedElements = toolElements.carried()
+    if (carriedElements) payload._elements_state = carriedElements
 
     // Masks are too large for sessionStorage. Stage them in IndexedDB beside
     // the pending handoff, then bind them to the target's copied image path
@@ -5736,16 +5763,17 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
   }
 
   // Attached elements: the run waits for the plan for the prompt as it is now, so the
-  // slots and LoRAs it reads below are never stale.
+  // images and LoRAs it reads below are never stale.
   await toolElements.ensureResolved()
   if (!isForeverSubmissionCurrent(options)) return noSubmit(options, false)
 
-  // Build state for payload builder
+  // Build state for payload builder. The elements' checked images go after the user's.
   const builderState: PayloadBuilderState = {
     globalPrefs: globalPrefs.value as any,
     modelParams: modelParams.value,
     videoImages,
     maskDataUrl: maskDataUrl.value,
+    elementImages: elementRefsAllowed() ? toolElements.elementImages() as PayloadBuilderState['elementImages'] : [],
     enabledLoras: getToolEnabledLoras(),
     inputImageWidth: inputImageWidth.value,
     inputImageHeight: inputImageHeight.value,

@@ -1,69 +1,204 @@
 /**
- * Applying an element resolution plan to a tool's slots, without touching what the user owns.
- * Pure functions; useToolElements.ts drives them.
+ * Pure helpers for elements on a tool; useToolElements.ts drives them.
+ *
+ * An element never writes into the user's images: its checked images go out after the
+ * user's at Run. Its LoRA is a normal row in the tool's LoRA list that the element keeps
+ * track of (ElementLora), so the user's own rows are never touched.
  */
 
-export interface RefPick { element_asset_id: number; member_key: string; mediaId: number }
-export interface LoraPick {
-  element_asset_id: number
-  lora_key: string
-  path: string
-  weight: number
-  /** What the user's pool had for this LoRA before the element switched it on (null: nothing). */
-  prior: { weight: number; enabled: boolean } | null
-}
 export interface ResolvedRef {
   element_asset_id: number
   member_key: string
   media_id: number
+  /** The user checked it (it isn't the element's own pick). */
+  pinned?: boolean
   file_hash?: string
   file_path?: string
   width?: number
   height?: number
+  title?: string
 }
 export interface ResolvedLora { element_asset_id: number; lora_key: string; path: string; weight: number }
 
 export type SlotItem = { mediaId?: number; path?: string; [k: string]: any }
 export type LoraItem = { lora: string; weight: number; enabled: boolean }
 
+/** The user's say over one of an element's images: checked (on) or unchecked (off). */
+export interface ImageChoice { element_asset_id: number; key: string; state: 'on' | 'off' }
+
 /**
- * The slots after a plan: the element's picks swap in place, the user's images stay where
- * they are, new picks fill the end up to `maxItems`. Returns the new items and picks.
+ * An element's LoRA in the tool's list, and what the user did to it.
+ * `prior`: the user already had it when the element came; it stays theirs (no tag, not removed).
+ * `off`: the user switched it off; the element doesn't switch it back on.
+ * `removed`: the user took it out of the list; the element doesn't put it back.
  */
-export function applyRefs(
-  items: SlotItem[], picks: RefPick[], selected: ResolvedRef[], maxItems: number,
-): { items: SlotItem[]; picks: RefPick[] } {
-  const owned = new Set(picks.map(p => p.mediaId))
-  const wanted = selected.filter(r => r.media_id != null)
-  const wantedIds = new Set(wanted.map(r => r.media_id))
-  const userIds = new Set(items.filter(i => i.mediaId == null || !owned.has(i.mediaId)).map(i => i.mediaId))
-  // The user's own copy of an image wins: it's never placed twice.
-  const toPlace = wanted.filter(r => !userIds.has(r.media_id))
-  const present = new Set(items.filter(i => i.mediaId != null && owned.has(i.mediaId) && wantedIds.has(i.mediaId)).map(i => i.mediaId))
-  const fresh = toPlace.filter(r => !present.has(r.media_id))
-  const out: SlotItem[] = []
-  for (const item of items) {
-    if (item.mediaId == null || !owned.has(item.mediaId) || wantedIds.has(item.mediaId)) {
-      out.push(item)
-      continue
-    }
-    const next = fresh.shift()
-    if (next) out.push(slotItem(next))
-  }
-  for (const r of fresh) {
-    if (out.length >= maxItems) break
-    out.push(slotItem(r))
-  }
-  const placed = new Set(out.map(i => i.mediaId))
-  return {
-    items: out,
-    picks: toPlace.filter(r => placed.has(r.media_id)).map(r => ({
-      element_asset_id: r.element_asset_id, member_key: r.member_key, mediaId: r.media_id,
-    })),
-  }
+export interface ElementLora {
+  element_asset_id: number
+  lora_key: string
+  path: string
+  weight: number
+  prior?: boolean
+  off?: boolean
+  removed?: boolean
 }
 
-function slotItem(r: ResolvedRef): SlotItem {
+export interface RefKey { element_asset_id: number; member_key: string; pinned: boolean }
+
+export const refId = (r: { element_asset_id: number; member_key?: string; key?: string }) =>
+  `${r.element_asset_id}:${r.member_key ?? r.key}`
+
+/**
+ * What's checked now, in the order Run sends it (element by element, each element's
+ * checks before its own picks). The user's checks take the room first; the element's
+ * picks fill what's left, least relevant (last) dropped first. `bumped` are picks a
+ * check just displaced, until the next plan accounts for it.
+ */
+export function checkedRefs(opts: {
+  attached: number[]
+  choices: ImageChoice[]
+  members: Map<number, Set<string>>
+  selected: ResolvedRef[]
+  cap: number
+  bumped?: Set<string>
+}): RefKey[] {
+  const { attached, choices, members, selected, bumped } = opts
+  const cap = Math.max(0, opts.cap)
+  const state = new Map(choices.map(c => [refId(c), c.state]))
+  const pins: RefKey[] = []
+  for (const id of attached) {
+    for (const c of choices) {
+      if (c.element_asset_id !== id || c.state !== 'on' || !members.get(id)?.has(c.key)) continue
+      if (pins.length < cap) pins.push({ element_asset_id: id, member_key: c.key, pinned: true })
+    }
+  }
+  const attachedSet = new Set(attached)
+  const picks = selected
+    .filter(r => !r.pinned && attachedSet.has(r.element_asset_id) && !state.has(refId(r)) && !bumped?.has(refId(r)))
+    .slice(0, cap - pins.length)
+    .map(r => ({ element_asset_id: r.element_asset_id, member_key: r.member_key, pinned: false }))
+  const rank = new Map(attached.map((id, i) => [id, i]))
+  return [...pins, ...picks]
+    .map((r, i) => ({ r, i }))
+    .sort((a, b) => ((rank.get(a.r.element_asset_id) ?? 0) - (rank.get(b.r.element_asset_id) ?? 0))
+      || (Number(b.r.pinned) - Number(a.r.pinned)) || (a.i - b.i))
+    .map(x => x.r)
+}
+
+/**
+ * The check the user makes on an unchecked image: whether it takes, and which of the
+ * elements' own picks it bumps when the tool is full. A user's check never bumps another
+ * user's check or the user's own images: then it doesn't take (`full`).
+ */
+export function planCheck(opts: { assetId: number; checked: RefKey[]; userCount: number; max: number }):
+  { ok: true; bump: RefKey | null } | { ok: false } {
+  const { assetId, checked, userCount, max } = opts
+  if (userCount + checked.length < max) return { ok: true, bump: null }
+  const own = checked.filter(r => !r.pinned)
+  if (userCount >= max || !own.length) return { ok: false }
+  const bump = [...own].reverse().find(r => r.element_asset_id === assetId) ?? own[own.length - 1]
+  return { ok: true, bump }
+}
+
+/**
+ * The tool's LoRA list after a plan, and the element LoRAs tracked on it.
+ *
+ * A LoRA a plan switches on is appended once (unless the user already had it: `prior`).
+ * After that it's the element's row: the user's weight stays, off and removed are
+ * remembered. A row the element added that its plan no longer wants goes away (unless
+ * the user switched it off, which is remembered). Elements no longer attached take
+ * their rows with them.
+ */
+export function syncElementLoras(
+  list: LoraItem[], tracked: ElementLora[], selected: ResolvedLora[], attached: number[],
+): { list: LoraItem[]; tracked: ElementLora[] } {
+  const attachedSet = new Set(attached)
+  const wanted = new Set(selected.map(s => `${s.element_asset_id}:${s.path}`))
+  let out = list
+  const keep: ElementLora[] = []
+  for (const t of tracked) {
+    const gone = !attachedSet.has(t.element_asset_id)
+    const unwanted = !wanted.has(`${t.element_asset_id}:${t.path}`) && !t.off && !t.removed
+    if (gone || unwanted) {
+      if (!t.prior && !t.removed) out = out.filter(l => l.lora !== t.path)
+      continue
+    }
+    keep.push(t)
+  }
+  for (const s of selected) {
+    if (!attachedSet.has(s.element_asset_id)) continue
+    if (keep.some(t => t.element_asset_id === s.element_asset_id && t.path === s.path)) continue
+    const prior = out.some(l => l.lora === s.path)
+    keep.push({ element_asset_id: s.element_asset_id, lora_key: s.lora_key, path: s.path, weight: s.weight, prior })
+    if (!prior) out = [...out, { lora: s.path, weight: s.weight, enabled: true }]
+  }
+  return { list: out, tracked: keep }
+}
+
+/** What the user did to the element's rows in the LoRA list: off, a new weight, or removed. */
+export function observeLoraEdits(list: LoraItem[], tracked: ElementLora[]): ElementLora[] | null {
+  let changed = false
+  const next = tracked.flatMap(t => {
+    if (t.removed) return [t]
+    const item = list.find(l => l.lora === t.path)
+    let n: ElementLora
+    if (!item) {
+      if (t.prior) { changed = true; return [] }   // the user's own row, gone: nothing to remember
+      n = { ...t, removed: true }
+    } else {
+      n = { ...t, weight: item.weight, off: !item.enabled || undefined }
+      if (!n.off) delete n.off
+    }
+    if (JSON.stringify(n) !== JSON.stringify(t)) changed = true
+    return [n]
+  })
+  return changed ? next : null
+}
+
+/** The rows the elements own (added, not the user's), for what a hop or a preset carries. */
+export function elementOwnedLoraPaths(tracked: ElementLora[] | null | undefined): Set<string> {
+  return new Set((tracked || []).filter(t => !t.prior && !t.removed).map(t => t.path))
+}
+
+/**
+ * Shorter captions for an element's images: the comma-separated parts every title shares
+ * at the start or the end are dropped ("Front, laughing, outfit 2" among "Front, …, outfit N"
+ * shows "laughing"). Structural only: whole parts compared as written. A title that would
+ * be left empty keeps its full text; titles with nothing in common stay as they are.
+ */
+export function shortCaptions(titles: string[]): string[] {
+  const parts = titles.map(t => (t || '').split(',').map(p => p.trim()))
+  const named = parts.filter((p, i) => titles[i]?.trim())
+  if (named.length < 2) return titles.map(t => t || '')
+  const shortest = Math.min(...named.map(p => p.length))
+  let head = 0
+  while (head < shortest - 1 && named.every(p => p[head] === named[0][head])) head++
+  let tail = 0
+  while (tail < shortest - 1 - head && named.every(p => p[p.length - 1 - tail] === named[0][named[0].length - 1 - tail])) tail++
+  if (!head && !tail) return titles.map(t => t || '')
+  return titles.map((t, i) => {
+    if (!t?.trim()) return t || ''
+    const rest = parts[i].slice(head, parts[i].length - tail).join(', ')
+    return rest || t
+  })
+}
+
+/**
+ * The resolver's guidance as the prompt writer reads it. The resolver names each image
+ * `{ref:N}` (N: its place in selected_refs); here each becomes "image K", K its place in
+ * what Run sends: the user's images first, then the elements' checked images.
+ */
+export function renderGuidance(guidance: string, selected: ResolvedRef[], items: SlotItem[]): string {
+  return guidance.replace(/\{ref:(\d+)\}/g, (_m, n, offset: number) => {
+    const ref = selected[Number(n) - 1]
+    const index = ref ? items.findIndex(i => i.mediaId != null && i.mediaId === ref.media_id) : -1
+    const text = index >= 0 ? `image ${index + 1}` : 'a reference image'
+    // At the start of a sentence it starts with a capital.
+    return /(^|[.!?]\s+)$/.test(guidance.slice(0, offset)) ? text[0].toUpperCase() + text.slice(1) : text
+  })
+}
+
+/** An element's image as one of Run's input images. */
+export function slotItemFor(r: ResolvedRef): SlotItem {
   const path = r.file_path || ''
   return {
     path,
@@ -75,50 +210,49 @@ function slotItem(r: ResolvedRef): SlotItem {
   }
 }
 
-/** The LoRA list after a plan. The user's own (enabled) LoRAs are never touched. */
-export function applyLoras(
-  loras: LoraItem[], picks: LoraPick[], selected: ResolvedLora[],
-): { loras: LoraItem[]; picks: LoraPick[] } {
-  let out = loras.map(l => ({ ...l }))
-  const wanted = new Map(selected.map(s => [s.path, s]))
-  const kept: LoraPick[] = []
-  // Undo the element's picks that are no longer wanted.
-  for (const pick of picks) {
-    if (wanted.has(pick.path)) { kept.push(pick); continue }
-    const index = out.findIndex(l => l.lora === pick.path)
-    if (index < 0) continue
-    if (pick.prior) out[index] = { lora: pick.path, ...pick.prior }
-    else out = out.filter((_, i) => i !== index)
-  }
-  const ownedPaths = new Set(kept.map(p => p.path))
-  for (const s of selected) {
-    const index = out.findIndex(l => l.lora === s.path)
-    const pick = kept.find(p => p.path === s.path)
-    if (pick) {
-      if (index >= 0) out[index] = { ...out[index], weight: s.weight, enabled: true }
-      pick.weight = s.weight
-      continue
-    }
-    if (index >= 0 && out[index].enabled && !ownedPaths.has(s.path)) continue  // the user's
-    const prior = index >= 0 ? { weight: out[index].weight, enabled: out[index].enabled } : null
-    if (index >= 0) out[index] = { lora: s.path, weight: s.weight, enabled: true }
-    else out = [{ lora: s.path, weight: s.weight, enabled: true }, ...out]
-    kept.push({ element_asset_id: s.element_asset_id, lora_key: s.lora_key, path: s.path, weight: s.weight, prior })
-  }
-  return { loras: out, picks: kept }
+/** What Remix gets back from an image's lineage (/config-from-media `elements`). */
+export interface LineageElement {
+  asset_id: number
+  revision_id?: number | null
+  name: string
+  kind?: string
+  media_id?: number | null
+  refs?: Array<{ member_key: string; media_id?: number | null; pinned?: boolean }>
+  loras?: string[]
 }
 
+
 /**
- * The resolver's guidance as the prompt writer reads it. The resolver names each chosen image
- * `{ref:N}` (N: its place in selected_refs); here each becomes "image K", K its place among the
- * tool's input images now, which the user's own images and the order picks landed in decide.
+ * A recorded run's inputs and LoRAs without what its elements put on (Remix gives those back
+ * to the elements). The elements' images went out after the user's, so they're taken off
+ * the end; LoRAs by path.
  */
-export function renderGuidance(guidance: string, selected: ResolvedRef[], items: SlotItem[]): string {
-  return guidance.replace(/\{ref:(\d+)\}/g, (_m, n, offset: number) => {
-    const ref = selected[Number(n) - 1]
-    const index = ref ? items.findIndex(i => i.mediaId != null && i.mediaId === ref.media_id) : -1
-    const text = index >= 0 ? `image ${index + 1}` : 'a reference image'
-    // At the start of a sentence it starts with a capital.
-    return /(^|[.!?]\s+)$/.test(guidance.slice(0, offset)) ? text[0].toUpperCase() + text.slice(1) : text
-  })
+export function withoutElementInputs<S extends { media_id?: number | null; role?: string | null }, L>(
+  sourceInputs: S[], loras: L[], lineage: LineageElement[] | null | undefined,
+): { sourceInputs: S[]; loras: L[] } {
+  const entries = Array.isArray(lineage) ? lineage : []
+  const ids = entries.flatMap(e => (e.refs || []).map(r => r.media_id).filter((id): id is number => typeof id === 'number'))
+  const inputs = [...sourceInputs]
+  const pending = [...ids]
+  for (let i = inputs.length - 1; i >= 0 && pending.length; i--) {
+    const at = pending.lastIndexOf(inputs[i].media_id as number)
+    if (inputs[i].role === 'start_image' || inputs[i].role === 'end_image' || at < 0) break
+    pending.splice(at, 1)
+    inputs.splice(i, 1)
+  }
+  const paths = new Set(entries.flatMap(e => e.loras || []))
+  const keep = (l: any) => !paths.has(typeof l === 'string' ? l : l?.lora ?? l?.path ?? l?.name)
+  return { sourceInputs: inputs, loras: paths.size ? loras.filter(keep) : loras }
 }
+
+/** A tool state without what belongs to one shot: the elements and the LoRA rows they added (presets). */
+export function withoutElements<T extends Record<string, any>>(state: T): T {
+  const tracked = state.elements && typeof state.elements === 'object' ? state.elements : {}
+  // The first version tracked them as loraPicks.
+  const owned = elementOwnedLoraPaths([...(Array.isArray(tracked.loras) ? tracked.loras : []), ...(Array.isArray(tracked.loraPicks) ? tracked.loraPicks.map((l: any) => ({ ...l, prior: !!l?.prior })) : [])])
+  const out: any = { ...state }
+  delete out.elements
+  if (Array.isArray(out.loras) && owned.size) out.loras = out.loras.filter((l: any) => !owned.has(l?.lora))
+  return out
+}
+

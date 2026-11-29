@@ -42,7 +42,8 @@ defineExpose({ addEl })
   >
     <span class="text-ctl text-content-secondary" :class="empty ? 'font-medium' : 'font-semibold'">{{ label }}</span>
     <slot name="label-extra" />
-    <div class="ml-auto flex items-center gap-1.5" :class="disclosure ? '' : '-mr-2'">
+    <!-- Pull right only when a button sits at the edge; a bare state stays inside. -->
+    <div class="ml-auto flex items-center gap-1.5" :class="disclosure || !(addable || $slots.trailing) ? '' : '-mr-2'">
       <span v-if="state && !empty" class="min-w-0 truncate text-ctl font-normal tabular-nums text-content-tertiary">{{ state }}</span>
       <button
         v-if="addable"

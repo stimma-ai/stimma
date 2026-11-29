@@ -1,9 +1,15 @@
 """The element resolver: which reference images and LoRAs the attached elements put on a tool.
 
 ToolView sends the attached elements, the tool, the prompt and what the user owns
-(their own reference images, and picks they kept or removed). The answer is a plan:
-the references and LoRAs to place, guidance for the prompt writer, and each element's
-instructions rendered for Enhance, Fluent and the tool's agent.
+(how many of their own reference images there are, and the element images they checked
+or unchecked). The answer is a plan: every element's images (``members``), the ones that
+go out with the run (``selected_refs``: element by element, each element's checks before
+its own picks; the user's checks take the room first), the LoRAs to switch on, guidance for the prompt writer, and
+each element's instructions rendered for Enhance, Fluent and the tool's agent.
+
+The element never writes into the user's images: ToolView sends the user's images first
+and the selected refs after them, so the guidance's ``{ref:N}`` (N: a place in
+``selected_refs``) is numbered after the user's images.
 
 Three ways to a plan, cheapest first:
 
@@ -32,7 +38,7 @@ from prompt_programs.store import ProgramStore, program_key
 
 log = get_logger(__name__)
 
-RESOLVER_VERSION = 4   # 2: guidance names chosen images as {ref:N}; 3: pick per shot; 4: don't re-describe what an image shows
+RESOLVER_VERSION = 5   # 2: guidance names chosen images as {ref:N}; 3: pick per shot; 4: don't re-describe what an image shows; 5: the user's checks are selected refs, in element order
 SURFACES = ("enhance", "fluent", "tool_agent")
 LLM_TIMEOUT_SECONDS = 40.0
 _MAX_REASON = 160
@@ -56,35 +62,52 @@ class ToolInfo:
 
 @dataclass
 class Overrides:
+    """What the user decided on the tool.
+
+    ``user_ref_count``: the user's own reference images (Run sends them first).
+    ``pinned_refs``: element images the user checked, in the order they checked them.
+    ``excluded_refs``: element images the user unchecked; the element doesn't pick them.
+    ``max_ref_images``: the slot count ToolView fills now (0 when element images can't go,
+    e.g. batch mode); None means the tool's own.
+    """
     user_ref_count: int = 0
     pinned_refs: list[tuple[int, str]] = field(default_factory=list)
     excluded_refs: list[tuple[int, str]] = field(default_factory=list)
     pinned_loras: list[tuple[int, str]] = field(default_factory=list)
     excluded_loras: list[tuple[int, str]] = field(default_factory=list)
+    max_ref_images: Optional[int] = None
 
     @classmethod
     def parse(cls, raw: Optional[dict[str, Any]]) -> "Overrides":
         raw = raw or {}
 
-        def pairs(name: str, key_field: str) -> list[tuple[int, str]]:
+        def pairs(name: str, key_field: str, ordered: bool = False) -> list[tuple[int, str]]:
             out = []
             for item in raw.get(name) or []:
                 try:
                     out.append((int(item["element_asset_id"]), str(item[key_field])))
                 except (KeyError, TypeError, ValueError):
                     continue
-            return sorted(set(out))
+            return list(dict.fromkeys(out)) if ordered else sorted(set(out))
 
-        try:
-            user = max(0, int(raw.get("user_ref_count") or 0))
-        except (TypeError, ValueError):
-            user = 0
+        def count(name: str) -> Optional[int]:
+            value = raw.get(name)
+            if value is None:
+                return None
+            try:
+                return max(0, int(value))
+            except (TypeError, ValueError):
+                return None
+
+        excluded = pairs("excluded_refs", "member_key")
         return cls(
-            user_ref_count=user,
-            pinned_refs=pairs("pinned_refs", "member_key"),
-            excluded_refs=pairs("excluded_refs", "member_key"),
+            user_ref_count=count("user_ref_count") or 0,
+            # A check and an uncheck of the same image: the uncheck wins.
+            pinned_refs=[p for p in pairs("pinned_refs", "member_key", ordered=True) if p not in excluded],
+            excluded_refs=excluded,
             pinned_loras=pairs("pinned_loras", "lora_key"),
             excluded_loras=pairs("excluded_loras", "lora_key"),
+            max_ref_images=count("max_ref_images"),
         )
 
     def as_key(self) -> dict[str, Any]:
@@ -92,6 +115,7 @@ class Overrides:
             "user": self.user_ref_count,
             "pr": self.pinned_refs, "xr": self.excluded_refs,
             "pl": self.pinned_loras, "xl": self.excluded_loras,
+            "max": self.max_ref_images,
         }
 
 
@@ -112,8 +136,13 @@ class Element:
     name: str
     kind: str = ""
     instructions: str = ""          # ELEMENT.md source, front matter removed
-    media: list[dict[str, Any]] = field(default_factory=list)   # usable canonical menu entries
+    media: list[dict[str, Any]] = field(default_factory=list)   # what the element may pick: usable, not checked or unchecked
+    members: list[dict[str, Any]] = field(default_factory=list)  # every usable image, in menu order
+    pinned: list[dict[str, Any]] = field(default_factory=list)   # the ones the user checked, in their order
     cover_key: Optional[str] = None
+    media_id: Optional[int] = None  # the element's own library item (its bundle)
+    cover_media_id: Optional[int] = None
+    has_loras: bool = False
     loras: list[LoraMatch] = field(default_factory=list)        # matching this tool, not excluded
     lora_elsewhere: bool = False    # has LoRAs, none for this tool
     referenced_vars: frozenset[str] = frozenset()
@@ -219,12 +248,14 @@ async def load_elements(session, specs: list[dict[str, Any]], info: ToolInfo, ov
             warnings.append("An attached element is no longer in the library.")
             continue
         excluded_refs = {k for a, k in overrides.excluded_refs if a == asset_id}
-        pinned_refs = {k for a, k in overrides.pinned_refs if a == asset_id}
-        media = [
+        pinned_keys = [k for a, k in overrides.pinned_refs if a == asset_id]
+        members = [
             m for m in detail["media"]
             if m["status"] == "canonical" and not m["missing"] and m["media_id"] is not None
-            and m["key"] not in excluded_refs and m["key"] not in pinned_refs
         ]
+        by_key = {m["key"]: m for m in members}
+        pinned = [by_key[k] for k in pinned_keys if k in by_key]
+        media = [m for m in members if m["key"] not in excluded_refs and m["key"] not in pinned_keys]
         excluded_loras = {k for a, k in overrides.excluded_loras if a == asset_id}
         pinned_loras = {k for a, k in overrides.pinned_loras if a == asset_id}
         entries = [e for e in detail["loras"] if e.get("key") not in excluded_loras and e.get("key") not in pinned_loras]
@@ -237,7 +268,12 @@ async def load_elements(session, specs: list[dict[str, Any]], info: ToolInfo, ov
             kind=detail["kind"],
             instructions=source,
             media=media,
+            members=members,
+            pinned=pinned,
             cover_key=(detail.get("cover") or {}).get("key"),
+            media_id=detail.get("media_id"),
+            cover_media_id=(detail.get("cover") or {}).get("media_id"),
+            has_loras=bool(detail["loras"]),
             loras=loras,
             lora_elsewhere=elsewhere and not pinned_loras,
             referenced_vars=template.referenced_vars(source),
@@ -297,8 +333,20 @@ def _param_key(elements: list[Element], parameters: dict[str, Any]) -> dict[str,
 
 # --------------------------------------------------------------------------- planning
 
-def remaining_slots(info: ToolInfo, overrides: Overrides) -> int:
-    return max(0, info.max_ref_images - overrides.user_ref_count - len(overrides.pinned_refs))
+def slot_cap(info: ToolInfo, overrides: Overrides) -> int:
+    """The images the elements may send: the tool's slots (as ToolView fills them) less the user's own."""
+    cap = info.max_ref_images if overrides.max_ref_images is None else min(info.max_ref_images, overrides.max_ref_images)
+    return max(0, cap - overrides.user_ref_count)
+
+
+def pinned_refs(elements: list[Element], cap: int) -> list[dict[str, Any]]:
+    """The user's checks that fit, in element order (each element's in the order they were checked)."""
+    out: list[dict[str, Any]] = []
+    for e in elements:
+        for m in e.pinned:
+            if len(out) < cap:
+                out.append(_ref_out(e, m, pinned=True))
+    return out
 
 
 def needs_judgment(elements: list[Element], remaining: int) -> bool:
@@ -317,7 +365,7 @@ def needs_judgment(elements: list[Element], remaining: int) -> bool:
     return any(len(e.loras) > 1 for e in elements)
 
 
-def _ref_out(element: Element, entry: dict[str, Any], reason: str = "") -> dict[str, Any]:
+def _ref_out(element: Element, entry: dict[str, Any], reason: str = "", pinned: bool = False) -> dict[str, Any]:
     return {
         "element_asset_id": element.asset_id,
         "member_key": entry["key"],
@@ -329,7 +377,35 @@ def _ref_out(element: Element, entry: dict[str, Any], reason: str = "") -> dict[
         "height": entry.get("height"),
         "title": entry.get("title") or "",
         "reason": reason,
+        "pinned": pinned,
     }
+
+
+def _member_out(entry: dict[str, Any]) -> dict[str, Any]:
+    """One of an element's images, as the tool's browser shows it."""
+    return {
+        "member_key": entry["key"],
+        "title": entry.get("title") or "",
+        "labels": list(entry.get("labels") or []),
+        "usage_hint": entry.get("usage_hint") or "",
+        "asset_id": entry.get("asset_id"),
+        "media_id": entry.get("media_id"),
+        "file_hash": entry.get("file_hash"),
+        "file_format": entry.get("file_format"),
+        "width": entry.get("width"),
+        "height": entry.get("height"),
+        "is_cover": bool(entry.get("is_cover")),
+    }
+
+
+def _in_element_order(refs: list[dict[str, Any]], elements: list[Element], guidance: str) -> tuple[list[dict[str, Any]], str]:
+    """The refs as Run sends them: element by element, each element's checks before its picks.
+    The guidance's {ref:N} follow the images to their new places."""
+    rank = {e.asset_id: i for i, e in enumerate(elements)}
+    order = sorted(range(len(refs)), key=lambda i: (rank.get(refs[i]["element_asset_id"], len(rank)),
+                                                     not refs[i].get("pinned"), i))
+    places = {old + 1: new + 1 for new, old in enumerate(order)}
+    return [refs[i] for i in order], _retoken(guidance, _REF_TOKEN, places)
 
 
 def _lora_out(element: Element, lora: LoraMatch, weight: Optional[float] = None, reason: str = "") -> dict[str, Any]:
@@ -343,8 +419,9 @@ def _lora_out(element: Element, lora: LoraMatch, weight: Optional[float] = None,
     }
 
 
-def deterministic_plan(elements: list[Element], remaining: int, *, fallback: bool = False) -> dict[str, Any]:
-    """Refs and LoRAs without a model.
+def deterministic_plan(elements: list[Element], remaining: int, *, fallback: bool = False,
+                       pinned: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
+    """Refs and LoRAs without a model, after the user's checks (``pinned``).
 
     Not a fallback: everything fits, so every reference goes on in menu order.
     Fallback: each element's first LoRA, and its main image (the cover, else its first
@@ -368,7 +445,8 @@ def deterministic_plan(elements: list[Element], remaining: int, *, fallback: boo
                         e, m = q.pop(0)
                         refs.append(_ref_out(e, m))
     loras = [_lora_out(e, e.loras[0]) for e in elements if e.loras]
-    return {"selected_refs": refs, "selected_loras": loras, "resolved_guidance": ""}
+    ordered, _ = _in_element_order([*(pinned or []), *refs], elements, "")
+    return {"selected_refs": ordered, "selected_loras": loras, "resolved_guidance": ""}
 
 
 _SYSTEM = """You help set up an image or video generation. The user attached elements: reusable \
@@ -385,8 +463,8 @@ leaves something open (an expression, a pose), prefer a neutral, versatile image
 - loras: which of each element's LoRAs to switch on, and at what weight (default unless the \
 instructions say otherwise). At most one per element unless its instructions ask for more.
 - guidance: two to four plain sentences for the writer who turns the prompt into the final text: \
-what must stay the same, and what each chosen reference image is for (write [image N] for each, N \
-being its place in your references list). A chosen image or an active LoRA already carries how the \
+what must stay the same, and what each reference image is for (write [image N] for each: the \
+images the user already chose come first, numbered as listed, then your references in order). A chosen image or an active LoRA already carries how the \
 subject looks: say to point at the image ("the woman in [image 1]") and never to describe the face, \
 hair, build or product it shows, since a second description drifts from the image. Spend the words on \
 what changes in this shot. Name things as a person would; never write keys, file names or the word LoRA. No lists, no headings.
@@ -395,8 +473,23 @@ Reply with JSON only, exactly this shape:
 {"references": [{"element": 1, "key": "...", "why": "..."}], "loras": [{"element": 1, "key": "...", "weight": 0.8}], "guidance": "..."}"""
 
 
+def _describe(m: dict[str, Any], cover_key: Optional[str]) -> list[str]:
+    bits = []
+    if m.get("title"):
+        bits.append(m["title"])
+    if m.get("labels"):
+        bits.append("labels: " + ", ".join(m["labels"]))
+    if m.get("usage_hint"):
+        bits.append("use when: " + m["usage_hint"])
+    if m["key"] == cover_key:
+        bits.append("main image")
+    return bits
+
+
 def build_messages(elements: list[Element], info: ToolInfo, prompt: str, remaining: int,
-                   parameters: dict[str, Any], overrides: Overrides) -> list[dict[str, Any]]:
+                   parameters: dict[str, Any], overrides: Overrides,
+                   pinned: Optional[list[dict[str, Any]]] = None) -> list[dict[str, Any]]:
+    pinned = pinned or []
     parts = [
         f"Model: {info.model_family}. Task: {info.task_type or 'image'}.",
         f"Free reference image slots: {remaining}.",
@@ -404,6 +497,13 @@ def build_messages(elements: list[Element], info: ToolInfo, prompt: str, remaini
         "Prompt:",
         prompt.strip() or "(empty)",
     ]
+    if pinned:
+        names = {e.asset_id: e for e in elements}
+        parts += ["", "Images the user already chose (they go out with the run; don't choose them again):"]
+        for n, r in enumerate(pinned, 1):
+            e = names[r["element_asset_id"]]
+            entry = next(m for m in e.pinned if m["key"] == r["member_key"])
+            parts.append("; ".join([f"- [image {n}] {e.name}"] + _describe(entry, e.cover_key)))
     for n, e in enumerate(elements, 1):
         parts += ["", f"## Element {n}: {e.name}" + (f" ({e.kind})" if e.kind else "")]
         rendered = render_for(e, info, parameters, "resolver", None).strip()
@@ -412,16 +512,7 @@ def build_messages(elements: list[Element], info: ToolInfo, prompt: str, remaini
         if e.media and remaining > 0:
             parts.append("Reference images:")
             for m in e.media:
-                bits = [f'- key "{m["key"]}"']
-                if m.get("title"):
-                    bits.append(m["title"])
-                if m.get("labels"):
-                    bits.append("labels: " + ", ".join(m["labels"]))
-                if m.get("usage_hint"):
-                    bits.append("use when: " + m["usage_hint"])
-                if m["key"] == e.cover_key:
-                    bits.append("main image")
-                parts.append("; ".join(bits))
+                parts.append("; ".join([f'- key "{m["key"]}"'] + _describe(m, e.cover_key)))
         if e.loras:
             parts.append("LoRAs:")
             for lo in e.loras:
@@ -431,9 +522,6 @@ def build_messages(elements: list[Element], info: ToolInfo, prompt: str, remaini
                 if lo.notes:
                     bits.append(lo.notes)
                 parts.append("; ".join(bits))
-        kept = [k for a, k in overrides.pinned_refs if a == e.asset_id]
-        if kept:
-            parts.append("Already placed by the user: " + ", ".join(kept))
     return [{"role": "system", "content": _SYSTEM}, {"role": "user", "content": "\n".join(parts)}]
 
 
@@ -475,17 +563,21 @@ def _retoken(text: str, pattern: re.Pattern, places: dict[int, int]) -> str:
     return pattern.sub(sub, text)
 
 
-def parse_reply(text: str, elements: list[Element], remaining: int) -> tuple[Optional[dict[str, Any]], list[str]]:
-    """The model's plan, kept to what exists and what fits. None when nothing usable came back."""
+def parse_reply(text: str, elements: list[Element], remaining: int,
+                pinned: Optional[list[dict[str, Any]]] = None) -> tuple[Optional[dict[str, Any]], list[str]]:
+    """The model's plan, kept to what exists and what fits. None when nothing usable came back.
+
+    The model numbers the user's checks (``pinned``) first, then its own references."""
     data = _json_object(text)
     if data is None:
         return None, []
+    pinned = list(pinned or [])
     warnings: list[str] = []
-    refs: list[dict[str, Any]] = []
-    seen: set[tuple[int, str]] = set()
-    places: dict[int, int] = {}   # the model's numbering of its references -> place in refs
+    refs: list[dict[str, Any]] = list(pinned)
+    seen: set[tuple[int, str]] = {(r["element_asset_id"], r["member_key"]) for r in pinned}
+    places: dict[int, int] = {n: n for n in range(1, len(pinned) + 1)}   # the model's numbering -> place in refs
     dropped = 0
-    for n, item in enumerate(data.get("references") or [], 1):
+    for n, item in enumerate(data.get("references") or [], len(pinned) + 1):
         if not isinstance(item, dict):
             continue
         e = _element_for(item.get("element"), elements)
@@ -495,14 +587,16 @@ def parse_reply(text: str, elements: list[Element], remaining: int) -> tuple[Opt
             dropped += 1
             continue
         if (e.asset_id, key) in seen:
-            places[n] = next(i for i, r in enumerate(refs, 1) if (r["element_asset_id"], r["member_key"]) == (e.asset_id, key))
+            place = next((i for i, r in enumerate(refs, 1) if (r["element_asset_id"], r["member_key"]) == (e.asset_id, key)), None)
+            if place:
+                places[n] = place
             continue
         seen.add((e.asset_id, key))
         refs.append(_ref_out(e, entry, str(item.get("why") or "")[:_MAX_REASON]))
         places[n] = len(refs)
     if dropped:
         log.info(f"[elements] resolver named {dropped} reference(s) that don't exist; dropped")
-    refs = refs[:remaining]
+    refs = refs[:len(pinned) + remaining]
     loras: list[dict[str, Any]] = []
     lseen: set[tuple[int, str]] = set()
     for item in data.get("loras") or []:
@@ -520,9 +614,10 @@ def parse_reply(text: str, elements: list[Element], remaining: int) -> tuple[Opt
         loras.append(_lora_out(e, lora, weight))
     guidance = data.get("guidance")
     guidance = guidance.strip() if isinstance(guidance, str) else ""
-    guidance = _retoken(guidance, _MODEL_IMAGE, {n: p for n, p in places.items() if p <= remaining})
-    if not refs and not loras and not guidance:
+    guidance = _retoken(guidance, _MODEL_IMAGE, {n: p for n, p in places.items() if p <= len(refs)})
+    if len(refs) == len(pinned) and not loras and not guidance:
         return None, warnings
+    refs, guidance = _in_element_order(refs, elements, guidance)
     return {"selected_refs": refs, "selected_loras": loras, "resolved_guidance": guidance}, warnings
 
 
@@ -571,19 +666,25 @@ def _scope(session, profile_id: Optional[str]) -> str:
     return f"{profile or ''}|{getattr(bind, 'url', '') or ''}"
 
 
-def _rehydrate(plan: dict[str, Any], elements: list[Element], remaining: int) -> dict[str, Any]:
+def _rehydrate(plan: dict[str, Any], elements: list[Element], remaining: int, cap: Optional[int] = None) -> dict[str, Any]:
     """A stored plan's choices (by element and member key) bound to the menus as loaded now: a
     linked image follows its asset's current revision, and a choice gone from the menu (removed,
-    excluded or kept since) is dropped with its guidance reference."""
+    or checked or unchecked since) is dropped with its guidance reference. The user's checks
+    bind to the images they checked."""
     by_id = {e.asset_id: e for e in elements}
+    cap = remaining if cap is None else cap
     refs: list[dict[str, Any]] = []
     places: dict[int, int] = {}
+    picks = 0
     for n, r in enumerate(plan.get("selected_refs") or [], 1):
         e = by_id.get(r.get("element_asset_id"))
-        entry = next((m for m in e.media if m["key"] == r.get("member_key")), None) if e else None
-        if entry is None or len(refs) >= remaining:
+        pinned = bool(r.get("pinned"))
+        menu = (e.pinned if pinned else e.media) if e else []
+        entry = next((m for m in menu if m["key"] == r.get("member_key")), None)
+        if entry is None or len(refs) >= cap or (not pinned and picks >= remaining):
             continue
-        refs.append(_ref_out(e, entry, str(r.get("reason") or "")))
+        refs.append(_ref_out(e, entry, str(r.get("reason") or ""), pinned=pinned))
+        picks += 0 if pinned else 1
         places[n] = len(refs)
     loras: list[dict[str, Any]] = []
     for lo in plan.get("selected_loras") or []:
@@ -616,14 +717,21 @@ def _finish(plan: dict[str, Any], elements: list[Element], info: ToolInfo, param
             overrides: Overrides, warnings: list[str], enhance_enabled: bool) -> dict[str, Any]:
     """Stage two: each element's instructions rendered with its LoRA's and images' actual state, per surface."""
     active = {lo["element_asset_id"] for lo in plan["selected_loras"]} | {a for a, _k in overrides.pinned_loras}
-    with_refs = {r["element_asset_id"] for r in plan["selected_refs"]} | {a for a, _k in overrides.pinned_refs}
+    with_refs = {r["element_asset_id"] for r in plan["selected_refs"]}
     out_elements = []
     for e in elements:
         rendered = {s: render_for(e, info, parameters, s, e.asset_id in active, e.asset_id in with_refs)
                     for s in SURFACES}
         out_elements.append({
             "asset_id": e.asset_id, "revision_id": e.revision_id, "name": e.name, "kind": e.kind,
+            "media_id": e.media_id,
+            "cover_media_id": e.cover_media_id,
             "instructions": rendered,
+            # Every image the element has, for the tool's browser; selected_refs says which go out.
+            "members": [_member_out(m) for m in e.members],
+            "lora_elsewhere": e.lora_elsewhere,
+            # Acts only through the prompt: no images and no LoRAs at all.
+            "prompt_only": not e.members and not e.has_loras,
         })
         if e.lora_elsewhere:
             warnings.append(f"{e.name}'s LoRA is for another model.")
@@ -676,19 +784,21 @@ async def resolve(
     ov = Overrides.parse(overrides)
     info = info or await tool_info(tool_id, task_type)
     loaded, warnings = await load_elements(session, elements, info, ov)
-    remaining = remaining_slots(info, ov)
+    cap = slot_cap(info, ov)
+    pinned = pinned_refs(loaded, cap)
+    remaining = max(0, cap - len(pinned))
 
     base_key = {
         "v": RESOLVER_VERSION,
         "elements": [(e.asset_id, e.revision_id) for e in loaded],
-        "tool": (tool_id, info.model_family, info.task_type, remaining,
+        "tool": (tool_id, info.model_family, info.task_type, cap, remaining,
                  sorted(lo.path for e in loaded for lo in e.loras)),
         "overrides": ov.as_key(),
         "params": _param_key(loaded, parameters),
     }
 
     if not loaded or not needs_judgment(loaded, remaining):
-        plan = deterministic_plan(loaded, remaining)
+        plan = deterministic_plan(loaded, remaining, pinned=pinned)
         result = _finish(plan, loaded, info, parameters, ov, warnings, enhance_enabled)
         return await _with_paths(session, {**result, "mode": "deterministic", "key": program_key(base_key)})
 
@@ -702,7 +812,7 @@ async def resolve(
     scope = _scope(session, profile_id)
     hit = _cached(store if use_store else None, key, scope) if use_store else None
     if hit is not None:
-        hit = _rehydrate(hit, loaded, remaining)
+        hit = _rehydrate(hit, loaded, remaining, cap)
         result = _finish(hit, loaded, info, parameters, ov, list(warnings), enhance_enabled)
         return await _with_paths(session, {**result, "mode": "cached", "key": key})
 
@@ -711,7 +821,7 @@ async def resolve(
     pending = _inflight.get(flight)
     if pending is None:
         pending = asyncio.ensure_future(_judge(loaded, info, prompt, remaining, parameters, ov, project_id,
-                                               ask_model, timeout))
+                                               ask_model, timeout, pinned))
         _inflight[flight] = pending
         pending.add_done_callback(lambda _f, k=flight: _inflight.pop(k, None))
     plan, judged = await asyncio.shield(pending)
@@ -733,14 +843,15 @@ async def resolve(
 
 async def _judge(elements: list[Element], info: ToolInfo, prompt: str, remaining: int,
                  parameters: dict[str, Any], ov: Overrides, project_id: Optional[int],
-                 ask_model: Optional[AskModel], timeout: float) -> tuple[dict[str, Any], bool]:
-    messages = build_messages(elements, info, prompt, remaining, parameters, ov)
+                 ask_model: Optional[AskModel], timeout: float,
+                 pinned: Optional[list[dict[str, Any]]] = None) -> tuple[dict[str, Any], bool]:
+    messages = build_messages(elements, info, prompt, remaining, parameters, ov, pinned)
     try:
         if ask_model is not None:
             reply = await asyncio.wait_for(ask_model(messages), timeout)
         else:
             reply = await asyncio.wait_for(default_ask_model(messages, project_id), timeout)
-        plan, _w = parse_reply(reply, elements, remaining)
+        plan, _w = parse_reply(reply, elements, remaining, pinned)
         if plan is not None:
             return plan, True
         log.warning(f"[elements] resolver reply wasn't usable; using the main images: {(reply or '')[:200]!r}")
@@ -748,7 +859,7 @@ async def _judge(elements: list[Element], info: ToolInfo, prompt: str, remaining
         log.warning("[elements] resolver timed out; using the main images")
     except Exception as exc:
         log.warning(f"[elements] resolver failed ({type(exc).__name__}: {str(exc)[:200]}); using the main images")
-    return deterministic_plan(elements, remaining, fallback=True), False
+    return deterministic_plan(elements, remaining, fallback=True, pinned=pinned), False
 
 
 # --------------------------------------------------------------------------- downstream

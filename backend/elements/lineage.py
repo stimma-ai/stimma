@@ -23,7 +23,10 @@ from utils.query_builder import asset_not_expired, browser_payload_visible
 async def record_media_elements(
     session: AsyncSession, media_id: int, elements: Iterable[dict[str, Any]]
 ) -> list[dict[str, Any]]:
-    """Record ``[{asset_id, revision_id?, carrier?}]`` on ``media_id``. Unknown elements are skipped.
+    """Record ``[{asset_id, revision_id?, carrier?, refs?, loras?}]`` on ``media_id``. Unknown elements are skipped.
+
+    ``refs`` (``[{member_key, media_id, pinned}]``) and ``loras`` (paths) say what the element
+    put on the run; they are kept in generation metadata only.
 
     ``revision_id`` defaults to the element's current revision. Returns the
     entries written to generation metadata.
@@ -56,7 +59,19 @@ async def record_media_elements(
             element_order=len(entries),
             carrier=carrier,
         ))
-        entries.append({"asset_id": asset.id, "revision_id": revision.id, "name": asset.title, "carrier": carrier})
+        entry = {"asset_id": asset.id, "revision_id": revision.id, "name": asset.title, "carrier": carrier}
+        # Which of its images and LoRAs the run sent, so Remix gives them back to the element
+        # (not to the user's own images or LoRA list).
+        refs = [
+            {"member_key": str(r["member_key"]), "media_id": r.get("media_id"), "pinned": bool(r.get("pinned"))}
+            for r in spec.get("refs") or [] if isinstance(r, dict) and r.get("member_key")
+        ]
+        loras = [str(p) for p in spec.get("loras") or [] if isinstance(p, str) and p]
+        if refs:
+            entry["refs"] = refs
+        if loras:
+            entry["loras"] = loras
+        entries.append(entry)
     if entries:
         try:
             metadata = json.loads(media.generation_metadata) if media.generation_metadata else {}
@@ -104,7 +119,7 @@ async def scrub_element_lineage(session: AsyncSession, asset_ids: Iterable[int])
 
 
 async def record_job_elements(session: AsyncSession, media_id: int, params: dict[str, Any]) -> list[dict[str, Any]]:
-    """A finished job's ``_elements`` (``[{asset_id, revision_id?, carrier?}]``), recorded on its output."""
+    """A finished job's ``_elements`` (``[{asset_id, revision_id?, carrier?, refs?, loras?}]``), recorded on its output."""
     specs = (params or {}).get("_elements")
     if not isinstance(specs, list) or not specs:
         return []
@@ -146,6 +161,38 @@ async def elements_used_by(session: AsyncSession, media_id: int) -> list[dict[st
             "revision_number": used_rev.revision_number,
             "is_current_revision": used_rev.id == current_rev.id,
             "carrier": link.carrier,
+        })
+    return out
+
+
+async def remix_elements(session: AsyncSession, media_id: int) -> list[dict[str, Any]]:
+    """The live elements a Media was made with, as Remix puts them back on a tool:
+    ``[{asset_id, revision_id, name, kind, media_id, refs, loras}]``. ``refs`` and ``loras`` are
+    what each element put on the run (from generation metadata), so the tool can return them to
+    the element instead of to the user's own images and LoRAs."""
+    live = await elements_used_by(session, media_id)
+    if not live:
+        return []
+    media = await session.get(MediaItem, int(media_id))
+    try:
+        metadata = json.loads(media.generation_metadata) if media and media.generation_metadata else {}
+    except (json.JSONDecodeError, TypeError):
+        metadata = {}
+    recorded = {
+        e.get("asset_id"): e for e in (metadata.get("elements") if isinstance(metadata, dict) else None) or []
+        if isinstance(e, dict)
+    }
+    out = []
+    for e in live:
+        entry = recorded.get(e["asset_id"]) or {}
+        out.append({
+            "asset_id": e["asset_id"],
+            "revision_id": entry.get("revision_id"),
+            "name": e["name"],
+            "kind": e["kind"],
+            "media_id": e["media_id"],
+            "refs": [r for r in entry.get("refs") or [] if isinstance(r, dict)],
+            "loras": [p for p in entry.get("loras") or [] if isinstance(p, str)],
         })
     return out
 

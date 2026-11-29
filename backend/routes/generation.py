@@ -865,6 +865,16 @@ async def _apply_generation_prompt_pipeline(
     return updated
 
 
+async def _remix_elements(db: AsyncSession, media_id: int) -> List[Dict[str, Any]]:
+    """The elements a library item was made with, for Remix. Never fails a remix."""
+    from elements.lineage import remix_elements
+    try:
+        return await remix_elements(db, media_id)
+    except Exception as exc:
+        log.warning(f"[elements] No element lineage for media {media_id}: {exc}")
+        return []
+
+
 def _fluent_elements(prompt_options: Optional[Dict[str, Any]]) -> str:
     """What the run's attached elements fix, as Fluent's variant writer is told it."""
     from elements.resolver import fluent_element_text
@@ -3585,6 +3595,9 @@ async def generate_config_from_media(
                 "source_prompt_snippet": (effective_prompt or ""),
                 # Original source inputs (start/end frames, input images) with resolved file paths
                 "source_inputs": await _resolve_source_inputs(db, gen_meta.get("source_inputs", [])),
+                # The elements it was made with, and what each put on the run: Remix gives
+                # those images and LoRAs back to the elements, not to the user's own.
+                "elements": await _remix_elements(db, media_id),
                 # Compatibility info
                 "preserve_seed": preserve_seed,
                 "source_tool_id": source_tool_id,

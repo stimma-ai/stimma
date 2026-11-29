@@ -146,7 +146,8 @@ async def test_user_slots_pins_and_exclusions_are_respected(db_session, tmp_path
         mira = await _element(session, tmp_path, "mira", MIRA_MEDIA, MIRA_LORA)
         model = FakeModel({"references": [{"element": 1, "key": "expr-smile"}, {"element": 1, "key": "face-front"},
                                           {"element": 1, "key": "expr-angry"}],
-                           "loras": [{"element": 1, "key": "mira-klein-v2"}], "guidance": "g"})
+                           "loras": [{"element": 1, "key": "mira-klein-v2"}],
+                           "guidance": "[image 1] is her face; [image 2] her smile."})
         overrides = {
             "user_ref_count": 1,
             "pinned_refs": [{"element_asset_id": mira, "member_key": "face-front"}],
@@ -155,13 +156,62 @@ async def test_user_slots_pins_and_exclusions_are_respected(db_session, tmp_path
         }
         plan = await resolve(session, elements=[{"asset_id": mira}], tool_id="t", prompt="Mira laughing",
                              info=_info(3), ask_model=model, overrides=overrides, use_store=False)
-    # 3 slots - 1 user image - 1 kept pick = 1 free; the kept and removed picks aren't offered.
-    assert [r["member_key"] for r in plan["selected_refs"]] == ["expr-smile"]
+    # 3 slots - 1 user image - 1 check = 1 free. The user's check goes out first, with its file;
+    # the unchecked image isn't offered.
+    assert [(r["member_key"], r["pinned"]) for r in plan["selected_refs"]] == [("face-front", True), ("expr-smile", False)]
+    assert all(r["file_path"] for r in plan["selected_refs"])
     assert plan["selected_loras"] == []
+    # The model numbers the user's checks first, then its own references.
+    assert plan["resolved_guidance"] == "{ref:1} is her face; {ref:2} her smile."
     user = model.calls[0][1]["content"]
     assert "Free reference image slots: 1." in user
     assert 'key "face-front"' not in user and 'key "expr-angry"' not in user
-    assert "Already placed by the user: face-front" in user
+    assert "[image 1] Mira; Front, neutral" in user
+    # Every image is still in the browser, including the unchecked one.
+    members = plan["elements"][0]["members"]
+    assert [m["member_key"] for m in members] == ["face-front", "expr-angry", "expr-smile"]
+    assert members[1]["title"] == "Furious glare" and members[1]["usage_hint"] == "When the prompt asks for anger."
+    assert all(m["media_id"] for m in members)
+
+
+@pytest.mark.asyncio
+async def test_checks_go_out_in_element_order_and_count_against_the_limit(db_session, tmp_path):
+    async with db_session() as session:
+        mira = await _element(session, tmp_path, "mira", MIRA_MEDIA, MIRA_LORA)
+        place = await _element(session, tmp_path, "market", [{"key": "street"}, {"key": "stall"}], [], text="# Market")
+        model = FakeModel({"references": [{"element": 1, "key": "face-front"}, {"element": 2, "key": "street"}],
+                           "loras": [], "guidance": "[image 1] is the stall; [image 2] her face; [image 3] the street."})
+        overrides = {"user_ref_count": 1, "pinned_refs": [{"element_asset_id": place, "member_key": "stall"}]}
+        plan = await resolve(session, elements=[{"asset_id": mira}, {"asset_id": place}], tool_id="t",
+                             prompt="Mira at a stall", info=_info(3), ask_model=model, overrides=overrides, use_store=False)
+        # A check past the limit doesn't go out: the user's images come first.
+        full = await resolve(session, elements=[{"asset_id": mira}, {"asset_id": place}], tool_id="t",
+                             prompt="Mira at a stall", info=_info(2), use_store=False,
+                             ask_model=FakeModel({"references": [], "loras": [], "guidance": "g"}),
+                             overrides={"user_ref_count": 2, "pinned_refs": overrides["pinned_refs"]})
+    # 3 slots - 1 user image - 1 check = 1 pick; Run sends element by element (Mira's pick, then the
+    # market's check), and the guidance follows the images.
+    assert [(r["element_asset_id"], r["member_key"]) for r in plan["selected_refs"]] == [(mira, "face-front"), (place, "stall")]
+    assert plan["resolved_guidance"] == "{ref:2} is the stall; {ref:1} her face; a reference image the street."
+    assert full["selected_refs"] == []
+
+
+@pytest.mark.asyncio
+async def test_no_image_slot_sends_no_images_and_says_so_in_the_instructions(db_session, tmp_path):
+    text = "# Ada\n{{#if refs_active}}\nPoint at her image.\n{{else}}\nGray eyes, red braid.\n{{/if}}\n"
+    async with db_session() as session:
+        ada = await _element(session, tmp_path, "ada", [{"key": "face-front"}, {"key": "side"}], [], text=text)
+        style = await _element(session, tmp_path, "fox", [], [], text="# Fox picture book\nSoft gouache.")
+        model = FakeModel(AssertionError("nothing to choose without slots"))
+        plan = await resolve(session, elements=[{"asset_id": ada}, {"asset_id": style}], tool_id="t", prompt="Ada",
+                             info=_info(3), ask_model=model, use_store=False,
+                             overrides={"max_ref_images": 0, "pinned_refs": [{"element_asset_id": ada, "member_key": "side"}]})
+    assert plan["mode"] == "deterministic" and plan["selected_refs"] == []
+    by_id = {e["asset_id"]: e for e in plan["elements"]}
+    assert "Gray eyes" in by_id[ada]["instructions"]["enhance"]
+    assert len(by_id[ada]["members"]) == 2 and not by_id[ada]["prompt_only"]
+    assert by_id[style]["members"] == [] and by_id[style]["prompt_only"]
+    assert by_id[ada]["media_id"] and by_id[ada]["lora_elsewhere"] is False
 
 
 @pytest.mark.asyncio
@@ -342,3 +392,22 @@ async def test_refs_active_follows_the_images_placed_for_each_element(db_session
     assert "Point at her image." in with_room["elements"][0]["instructions"]["enhance"]
     assert "Gray eyes" not in with_room["elements"][0]["instructions"]["enhance"]
     assert "Gray eyes" in no_room["elements"][0]["instructions"]["enhance"]
+
+
+@pytest.mark.asyncio
+async def test_remix_gives_the_elements_their_images_and_loras_back(db_session, tmp_path):
+    from elements.lineage import record_job_elements, remix_elements
+
+    async with db_session() as session:
+        mira = await _element(session, tmp_path, "mira", MIRA_MEDIA[:1], MIRA_LORA)
+        _asset, output = await _library_image(session, _png(tmp_path / "out.png"))
+        await record_job_elements(session, output, {"_elements": [{
+            "asset_id": mira, "carrier": "refs,lora",
+            "refs": [{"member_key": "face-front", "media_id": 7, "pinned": True}, {"bad": 1}],
+            "loras": [LORA_PATH, 3],
+        }]})
+        await session.commit()
+        restored = await remix_elements(session, output)
+    assert [(e["asset_id"], e["refs"], e["loras"]) for e in restored] == [
+        (mira, [{"member_key": "face-front", "media_id": 7, "pinned": True}], [LORA_PATH])]
+    assert restored[0]["revision_id"] and restored[0]["name"] == "Mira"

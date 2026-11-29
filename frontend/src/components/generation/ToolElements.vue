@@ -34,16 +34,16 @@
         <div class="flex-1 min-w-0">
           <div class="flex items-center gap-1 min-w-0">
             <PuzzlePieceIcon class="w-3.5 h-3.5 flex-none text-content-tertiary" />
-            <span class="truncate text-[13px] font-medium text-content">{{ a.name }}</span>
+            <!-- The name opens the element (its viewer, in the slideshow). -->
+            <button type="button" class="truncate text-[13px] font-medium text-content hover:underline focus-visible:outline-none focus-visible:underline" data-element-open @click="openElement(a.asset_id)">{{ a.name }}</button>
           </div>
-          <div class="text-[11px] leading-snug text-content-tertiary truncate">{{ kindLabel(a.kind) }}</div>
+          <!-- The kind, plus the one note that matters on this tool, if any. -->
+          <div class="text-[11px] leading-snug text-content-tertiary truncate" data-element-kind-line>{{ kindLabel(a.kind) }}<template v-if="elements?.noteFor(a.asset_id)"> · {{ elements?.noteFor(a.asset_id) }}</template></div>
         </div>
-        <!-- Background work on this screen reads as the kit's small spinner, as on
-             the Fluent chip while it prepares a prompt. -->
-        <Spinner v-if="working" size="sm" class="flex-none" />
+        <!-- No spinner here: an element's browser in Reference images shows its picking. -->
         <button
           type="button"
-          class="flex-none w-6 h-6 coarse:w-11 coarse:h-11 flex items-center justify-center rounded-md text-content-tertiary opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [[data-pointer=coarse]_&]:opacity-100 hover:text-content hover:bg-overlay-subtle transition-opacity"
+          class="flex-none w-6 h-6 -mr-[5px] coarse:w-11 coarse:h-11 coarse:-mr-[15px] flex items-center justify-center rounded-md text-content-tertiary opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [[data-pointer=coarse]_&]:opacity-100 hover:text-content hover:bg-overlay-subtle transition-opacity"
           :title="`Remove ${a.name}`"
           :aria-label="`Remove ${a.name}`"
           @click="elements.detach(a.asset_id)"
@@ -70,17 +70,15 @@ import { computed, ref } from 'vue'
 import { PuzzlePieceIcon, XMarkIcon } from '@heroicons/vue/24/outline'
 import ToolSectionHeader from './ToolSectionHeader.vue'
 import MediaImage from '../media/MediaImage.vue'
-import Spinner from '../ui/Spinner.vue'
 import ElementPickerPopover, { type PickedElement } from './ElementPickerPopover.vue'
 import { injectToolElements } from '../../composables/useToolElements'
 import { kindLabel } from '../elements/useElements'
 
 defineProps<{ projectId?: number | null }>()
-const emit = defineEmits<{ new: [] }>()
+const emit = defineEmits<{ new: []; 'view-media': [mediaId: number] }>()
 
 const elements = injectToolElements()
 const attached = computed(() => elements?.attached.value ?? [])
-const working = computed(() => !!elements?.working.value)
 
 const header = ref<InstanceType<typeof ToolSectionHeader> | null>(null)
 const pickerOpen = ref(false)
@@ -92,6 +90,11 @@ function openPicker(e?: MouseEvent) {
 function onPick(el: PickedElement) {
   pickerOpen.value = false
   elements?.attach({ asset_id: el.asset_id, revision_id: el.revision_id, name: el.name, kind: el.kind, media_id: el.cover_media_id || el.media_id })
+}
+/** Open the element itself (its library item), as the library does. */
+function openElement(assetId: number) {
+  const mediaId = elements?.elementMediaId(assetId)
+  if (mediaId) emit('view-media', mediaId)
 }
 function onNew() {
   pickerOpen.value = false

@@ -5514,6 +5514,8 @@ function viewInTool(settings) {
     generator_name: settings.generator,
     model_name: settings.model,
     source_inputs: settings.sourceInputs || [],
+    // The elements it was made with get their images and LoRAs back on the tool.
+    ...(settings.elements ? { elements: settings.elements } : {}),
     input_media_id: settings.mediaId,
     // Exact reproduction: ToolView applies the recorded seed and locks it.
     preserve_seed: true,

@@ -13,7 +13,7 @@
     <ToolSectionHeader
       ref="headerRef"
       :label="displayLabel"
-      :state="collapsedEmpty ? (isDragging ? 'Drop here' : 'None') : (batchMode ? undefined : `${items.length}/${maxItems}`)"
+      :state="collapsedEmpty && !elementImageCount ? (isDragging ? 'Drop here' : 'None') : (batchMode ? undefined : `${items.length + elementImageCount}/${maxItems}`)"
       :addable="collapsedEmpty"
       :add-title="isCoarsePointer ? 'Add — tap to choose' : 'Add — drop, paste, or browse'"
       :class="isDragging ? 'relative isolate before:absolute before:inset-y-0 before:-inset-x-3 before:-z-10 before:rounded-md before:bg-accent/10 before:ring-1 before:ring-accent/50 before:pointer-events-none' : ''"
@@ -23,6 +23,9 @@
         <span class="min-w-0 truncate text-xs font-normal text-content-muted">{{ props.description }}</span>
       </template>
     </ToolSectionHeader>
+
+    <!-- Each attached element's images, above the user's own (useToolElements.ts). -->
+    <ElementRefBrowser v-if="elementsHere" @view-media="id => emit('view-media', id)" />
 
     <!-- Item Grid/Sequence -->
     <div v-if="!collapsedEmpty" :class="reorderable ? 'flex flex-wrap gap-3 items-start' : 'grid gap-3 items-start [grid-template-columns:repeat(auto-fill,minmax(min(100%,15rem),1fr))]'">
@@ -231,20 +234,6 @@
                 </svg>
                 <span class="text-[10px] font-semibold text-white leading-none">{{ formatFrameTime(item._frameTime) }}</span>
               </div>
-              <!-- An element put this image here for this prompt (the frame-grab badge's
-                   grammar). Replacing the image, or Keep, makes it the user's. -->
-              <button
-                v-else-if="elementOf(item)"
-                type="button"
-                class="absolute bottom-1 left-1 z-chrome max-w-[calc(100%-0.5rem)] bg-black/60 backdrop-blur-md rounded-md px-1.5 py-1 flex items-center gap-1 text-white"
-                :title="elementOf(item)!.name"
-                data-element-badge
-                @click.stop="openElementMenu(item, $event)"
-              >
-                <Spinner v-if="toolElements?.working.value" size="sm" class="flex-none !w-3 !h-3" />
-                <PuzzlePieceIcon v-else class="w-3 h-3 flex-none" />
-                <span class="truncate text-[10px] font-semibold leading-none">{{ elementOf(item)!.name }}</span>
-              </button>
 
             </div>
 
@@ -817,7 +806,7 @@
       {{ disabledReason }}
     </div>
     <!-- Min items validation message -->
-    <div v-else-if="items.length < minItems" class="text-xs text-yellow-500/70">
+    <div v-else-if="items.length + elementImageCount < minItems" class="text-xs text-yellow-500/70">
       Add at least {{ minItems }} {{ accept === 'image' ? 'images' : accept === 'audio' ? 'audio files' : 'videos' }}
     </div>
 
@@ -837,7 +826,6 @@
       @change="handleFileSelect"
     >
 
-    <ActionMenu v-if="elementMenu" :x="elementMenu.x" :y="elementMenu.y" :actions="elementMenuActions" @close="elementMenu = null" />
 
     <!-- In-app media picker: recents-first popover anchored to the add tile;
          "Browse Files…" inside it falls back to the OS dialog. -->
@@ -923,9 +911,8 @@ import { recordMediaInputUse, removeRecentMediaInput, type RecentInputKind } fro
 import { removeRecentMediaPick } from '../../composables/useRecentMediaPicks'
 import { getMediaType } from '../../utils/mediaTypes'
 import Spinner from '../ui/Spinner.vue'
-import { PuzzlePieceIcon } from '@heroicons/vue/24/outline'
-import ActionMenu from '../ActionMenu.vue'
 import { injectToolElements } from '../../composables/useToolElements'
+import ElementRefBrowser from './ElementRefBrowser.vue'
 import { useViewport } from '../../composables/useViewport'
 import Modal from '../ui/Modal.vue'
 import { useOwnerProject } from '../../composables/useProjectScope'
@@ -1036,6 +1023,8 @@ interface Props {
   frameGrabDefaults?: Array<'first' | 'last'>
   // Stable per-tool key used to persist the frame readout mode (time vs frames).
   frameModeKey?: string
+  /** This is the slot the tool's attached elements send their images to (their browsers show here). */
+  elements?: boolean
   // Block all interaction (add/drag/drop/reorder/remove) without touching
   // modelValue — driven by x-constraints (e.g. Kling: frames vs native audio
   // are mutually exclusive, so whichever the user set first locks the other).
@@ -1056,7 +1045,8 @@ const props = withDefaults(defineProps<Props>(), {
   disabled: false,
   batchMode: false,
   frameGrabDefaults: () => [],
-  frameModeKey: ''
+  frameModeKey: '',
+  elements: false
 })
 
 const emit = defineEmits<{
@@ -1068,23 +1058,11 @@ const emit = defineEmits<{
   (e: 'explode'): void
 }>()
 
-// Elements on this tool: a slot an element filled carries its glyph and name.
+// Elements on this tool: each element's images in a browser above the user's own; the
+// images they send count against the tool's slots too.
 const toolElements = injectToolElements()
-const elementOf = (item: any) => (props.accept === 'image' ? toolElements?.forMedia(item?.mediaId) ?? null : null)
-const elementMenu = ref<{ x: number; y: number; item: any } | null>(null)
-function openElementMenu(item: any, e: MouseEvent) {
-  const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
-  elementMenu.value = { x: r.left, y: r.bottom + 4, item }
-}
-const elementMenuActions = computed(() => {
-  const m = elementMenu.value
-  const el = m ? elementOf(m.item) : null
-  if (!m || !el) return []
-  return [
-    { label: 'Keep this image', action: () => toolElements?.keepMedia(m.item.mediaId) },
-    { label: `Open ${el.name}`, action: () => { if (el.media_id) emit('view-media', el.media_id) } },
-  ]
-})
+const elementsHere = computed(() => !!toolElements && props.elements && props.accept === 'image' && !props.batchMode)
+const elementImageCount = computed(() => (elementsHere.value ? toolElements!.elementImageCount.value : 0))
 
 const API_BASE = '/api'
 // Uploaded references become assets in the tool tab's project.

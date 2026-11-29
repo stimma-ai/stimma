@@ -31,6 +31,8 @@ export interface PayloadBuilderState {
     endImage: { path: string; mediaId?: number; _videoSource?: { mediaId?: number } | null } | null
   }
   maskDataUrl: string | null
+  /** The attached elements' checked images, sent after the user's own (useToolElements). */
+  elementImages?: Array<{ path: string; mediaId?: number; width?: number; height?: number }>
   enabledLoras: any[]
   inputImageWidth: number
   inputImageHeight: number
@@ -66,9 +68,10 @@ export function lineageMediaId(i: { mediaId?: number; _videoSource?: { mediaId?:
 }
 
 // All picked images in payload order: the primary input slot first, then any
-// inpaint reference images (target = input_images[0], refs after).
+// inpaint reference images (target = input_images[0], refs after), then the attached
+// elements' checked images, so "image 1" is always the user's own first image.
 function allPickedImages(s: PayloadBuilderState) {
-  return [...s.globalPrefs.inputImages, ...(s.globalPrefs.inpaintRefImages ?? [])]
+  return [...s.globalPrefs.inputImages, ...(s.globalPrefs.inpaintRefImages ?? []), ...(s.elementImages ?? [])]
 }
 
 function usesVideoFramePicker(config: PayloadBuilderConfig): boolean {
@@ -185,8 +188,7 @@ export function resolveEffectiveTaskType(config: PayloadBuilderConfig, state: Pa
   const primaryTaskType = config.tool.task_type
 
   // Check if input images are provided
-  const hasInputImages = state.globalPrefs.inputImages.length > 0 &&
-    state.globalPrefs.inputImages.some(img => img.path)
+  const hasInputImages = [...state.globalPrefs.inputImages, ...(state.elementImages ?? [])].some(img => img.path)
   const hasInputVideos = state.globalPrefs.inputVideos.length > 0 &&
     state.globalPrefs.inputVideos.some(video => video.path)
 
