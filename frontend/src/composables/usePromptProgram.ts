@@ -451,6 +451,7 @@ export function usePromptProgram(o: Options) {
       added only leaves their own. Unpinned either way. Rejects when the server couldn't. */
   async function removeVariant(id: string, text: string, poolKey?: string): Promise<void> {
     const startKey = program.value?.key ?? null
+    const startSig = signature.value
     const pool = pools.value[id]
     const entry = pool?.variants?.find(v => v.text === text)
     const own = !!entry?.own || (!!states.value[id]?.add?.includes(text) && !entry)
@@ -458,7 +459,7 @@ export function usePromptProgram(o: Options) {
       await axios.post(`${getApiBase()}/prompt-programs/remove-variant`,
         request({ key: startKey, choice_id: id, text, ...(poolKey ? { pool_key: poolKey } : {}) }))
     }
-    if (startKey !== (program.value?.key ?? null)) return
+    if (startKey !== (program.value?.key ?? null) || startSig !== signature.value) return
     const now = pools.value[id]
     if (now) pools.value = { ...pools.value, [id]: poolWithout(now, text) }
     if (fresh.value[id]?.includes(text)) fresh.value = { ...fresh.value, [id]: fresh.value[id].filter(t => t !== text) }

@@ -810,3 +810,18 @@ test('runSetSlot handles an unread slot with stored one mode combining mode=kind
   assert.match(res, /still being read.*slot="marie"/)
   assert.doesNotMatch(res, /free slot/)
 })
+
+test('runSetSlot omits unverified retry slot ID when mode=kind refresh is canceled (S3)', async () => {
+  const canceled = makeFakeProgram({
+    slots: [{ id: 'marie', n: 1, kind: 'person', label: 'Marie', words: 'Marie Curie', state: 'ready', one: true }],
+    choices: [{ id: 'marie', slot: 'marie', kind: 'variants', label: 'Marie' }],
+    pools: { marie: { kind: 'variants', state: 'ready', options: ['Marie Curie in a lab'] } },
+  })
+  const res = await runSetSlot(
+    { slot: 'marie', mode: 'kind', gender: ['woman'] },
+    canceled.adapter,
+    { refreshSlot: async () => null },
+  )
+  assert.match(res, /reloaded slot isn't ready yet/)
+  assert.doesNotMatch(res, /slot="marie"/)
+})
