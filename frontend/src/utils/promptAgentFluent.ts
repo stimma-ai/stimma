@@ -502,7 +502,7 @@ export async function runSetSlot(
     if (rawMode === 'one' || rawMode === 'detail') targetMode = 'one'
     else if (rawMode === 'kind' || rawMode === 'variety') targetMode = 'kind'
     else if (rawMode === 'as_written') {
-      return `Slots do not have an as_written mode. To keep "${activeSlot.words}" literal with no variation, remove the <...> brackets from the prompt with edit_prompt.`
+      return `Slots do not have an as_written mode. To keep "${activeSlot.words}" literal with no variation, remove the <...> brackets from the prompt with set_prompt.`
     } else {
       return `Unknown slot mode "${args.mode}". Use 'one' (Add Detail) or 'kind' (Add Variety).`
     }
@@ -581,7 +581,7 @@ export async function runSetSlot(
   }
 
   if (modeAction === 'kind' || modeAction === 'rewrite') {
-    if (modeAction === 'kind' && wantsFilters && activeSlot.kind !== 'person') {
+    if (modeAction === 'kind' && wantsFilters && activeSlot.state !== 'reading' && activeSlot.kind !== 'person') {
       return `"${activeLabel}" is a ${activeSlot.kind} slot, not a person slot — gender, age, and descent filters only apply to person slots.`
     }
     const prevId = activeChoice.id
@@ -638,7 +638,9 @@ export async function runSetSlot(
     }
 
     if (!refreshedChoice || !refreshedSlot) {
-      return `${actionPrefix}; the reloaded slot isn't ready yet — wait for it to finish loading before applying filters.`
+      return modeAction === 'kind'
+        ? `${actionPrefix}; the slot is still loading — call set_slot with slot="${prevId}" once ready to apply the filters.`
+        : `${actionPrefix}; the reloaded slot isn't ready yet — wait for it to finish loading before applying filters.`
     }
     if (refreshedSlot.state === 'reading') {
       return `${actionPrefix}${idSuffix}; the slot is still being read — call set_slot with slot="${refreshedChoice.id}" once ready to apply the filters.`
