@@ -178,4 +178,11 @@ test('each handoff owns its hold: only the last one out lets the elements pick',
   assert.equal(holds.held(), true)
   assert.equal(holds.release(newer), true)
   assert.equal(holds.held(), false)
+  // A handoff that starts after the last release holds again; the queued pick must look and skip.
+  const later = holds.take()
+  assert.equal(holds.held(), true)
+  // A newer Remix lets go of the one it replaces at once, without waiting for its request.
+  const replacing = holds.take()
+  assert.equal(holds.release(later), false)
+  assert.equal(holds.release(replacing), true)
 })

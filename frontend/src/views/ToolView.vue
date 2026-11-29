@@ -5202,6 +5202,8 @@ function applyAdaptedConfig(update: GenerationConfigUpdate): string {
 
 // Load pending generation config from sessionStorage (used for "generate more like this" and "go to tool")
 async function loadPendingGeneration() {
+  // Nothing to land and nothing held: an ordinary load, which resolves on its own.
+  if (startupHold == null && (pendingGenerationApplied.value || !route.query.loadGeneration)) return
   // This handoff's own hold on the elements' resolving, released when it's done (or has nothing to do).
   const hold = toolElements.holdForHandoff()
   if (startupHold != null) { toolElements.endRestore(startupHold); startupHold = null }
@@ -5384,17 +5386,27 @@ function handleRemixMedia(mediaId: number) {
 // clears the frame picker. Resolve all source input objects first, then apply
 // them synchronously so an i2v remix never lands with an empty start frame.
 let loadRemixSeq = 0
+// The Remix in flight: a newer one cancels it and lets go of its hold at once.
+let remixInFlight: { hold: number; abort: AbortController } | null = null
 async function loadRemix(mediaId: string) {
   if (!tool.value) return
   // This Remix's own hold: a newer one (or a hop) keeps its own until it lands.
   const hold = toolElements.holdForHandoff()
+  const abort = new AbortController()
+  if (remixInFlight) {
+    remixInFlight.abort.abort()
+    toolElements.endRestore(remixInFlight.hold)
+  }
+  remixInFlight = { hold, abort }
 
   const mySeq = ++loadRemixSeq
   loadingGenerationConfig.value = true
 
   try {
     const response = await axios.post(
-      `/api/generate/config-from-media/${mediaId}?target_tool_id=${tool.value.full_tool_id}`
+      `/api/generate/config-from-media/${mediaId}?target_tool_id=${tool.value.full_tool_id}`,
+      undefined,
+      { signal: abort.signal },
     )
     if (loadRemixSeq !== mySeq) return  // superseded by a newer remix
     const data = response.data
@@ -5498,8 +5510,9 @@ async function loadRemix(mediaId: string) {
     delete restQuery.loadFromMedia
     router.replace({ query: restQuery })
   } catch (err) {
-    console.error('Failed to load remix from media:', err)
+    if (!axios.isCancel(err)) console.error('Failed to load remix from media:', err)
   } finally {
+    if (remixInFlight?.hold === hold) remixInFlight = null
     toolElements.endRestore(hold)
     if (loadRemixSeq === mySeq) loadingGenerationConfig.value = false
   }

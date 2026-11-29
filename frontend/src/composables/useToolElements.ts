@@ -472,7 +472,8 @@ export function useToolElements(opts: ToolElementsOptions) {
       immediatePending = true
       nextTick(() => {
         immediatePending = false
-        if (!holds.held() || force) void resolveNow()
+        // A newer handoff took a hold meanwhile: its own final release picks.
+        if (!holds.held()) void resolveNow()
       })
       return
     }
