@@ -43,3 +43,14 @@ dependencies {
     androidTestImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
     androidTestImplementation("com.squareup.okhttp3:okhttp-tls:4.12.0")
 }
+
+// Instrumented tests install over the debug app and uninstall it afterwards,
+// so they refuse to run anywhere but one named emulator.
+tasks.matching { it.name.startsWith("connected") && it.name.endsWith("AndroidTest") }.configureEach {
+    doFirst {
+        val serial = System.getenv("ANDROID_SERIAL").orEmpty()
+        if (!serial.startsWith("emulator-")) {
+            throw GradleException("UI tests run only on an emulator: set ANDROID_SERIAL=emulator-NNNN, or use `stimma mobile android test-ui`.")
+        }
+    }
+}

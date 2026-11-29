@@ -116,15 +116,20 @@ def android_main(args):
         else:
             raise SystemExit('Android emulator did not boot within three minutes')
     if args.action == 'test-ui':
+        # Instrumented tests reinstall and then uninstall the app, so they run
+        # on one emulator only, never on a phone that happens to be connected.
+        serial = args.device or next(
+            (line.split('\t')[0] for line in run([adb, 'devices'], capture_output=True, text=True).stdout.splitlines()
+             if line.startswith('emulator-') and line.endswith('\tdevice')), None)
+        if not serial or not serial.startswith('emulator-'):
+            raise SystemExit('UI tests run only on an emulator. Pass --device emulator-NNNN.')
         command = [gradle(), '--console=plain', 'connectedDebugAndroidTest']
         if args.local_backend_port:
             if not 1024 <= args.local_backend_port <= 65535:
                 raise SystemExit('Invalid isolated backend port')
             run([*target, 'reverse', f'tcp:{args.local_backend_port}', f'tcp:{args.local_backend_port}'])
             command += [f'-Pandroid.testInstrumentationRunnerArguments.localBackendPort={args.local_backend_port}']
-        test_env = environment()
-        if args.device:
-            test_env['ANDROID_SERIAL'] = args.device
+        test_env = dict(environment(), ANDROID_SERIAL=serial)
         run(command, cwd=ANDROID, env=test_env)
         return
     run([*target, 'install', '-r', ANDROID / 'app/build/outputs/apk/debug/app-debug.apk'])
