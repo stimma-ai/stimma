@@ -294,7 +294,7 @@ defineExpose({ toggle, manage, openForDrop })
                   </span>
                 </button>
                 <!-- Desktop hover accelerator; touch long-presses the row instead. -->
-                <button v-if="!isCoarsePointer" :aria-label="`Manage ${project.name || 'project'}`" class="mr-1 flex h-6 w-6 items-center justify-center rounded text-content-muted opacity-0 transition-opacity hover:bg-overlay-light hover:text-content focus-visible:opacity-100 group-hover:opacity-100" @click="edit(project)"><EllipsisHorizontalIcon class="h-3.5 w-3.5" /></button>
+                <button v-if="!isCoarsePointer" :aria-label="`Manage ${project.name || 'project'}`" class="mr-1 flex h-6 w-6 items-center justify-center rounded text-content-muted opacity-0 transition-opacity hover:bg-overlay-light hover:text-content focus-visible:opacity-100 group-hover:opacity-100 [[data-pointer=coarse]_&]:opacity-100" @click="edit(project)"><EllipsisHorizontalIcon class="h-3.5 w-3.5" /></button>
               </div>
               <p v-if="query && !filtered.length" class="px-2.5 py-3 text-xs text-content-muted">No matching projects</p>
               <p v-else-if="!projects.length && !loading && !error" class="px-2.5 py-3 text-xs text-content-muted">No projects yet</p>
