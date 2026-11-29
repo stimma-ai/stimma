@@ -500,3 +500,44 @@ def test_pool_view_exposes_removed_count(tmp_path):
          patch("prompt_programs.fluent.start_pools", return_value=None):
         no_store = pool_view(entry)
         assert "removed_count" not in no_store["choices"]["outfit"]
+
+
+def test_pool_view_marks_provisional_person_filters_pending():
+    """pool_view flags person_pending while seed narrowing is still provisional."""
+    from prompt_programs.fluent import pool_view
+
+    base_slot = {
+        "id": "person",
+        "n": 1,
+        "kind": "person",
+        "label": "Person",
+        "words": "woman",
+        "state": "ready",
+        "pool": "c" * 32,
+    }
+    entry_reading = {
+        "key": "d" * 32,
+        "reading": True,
+        "slots": [base_slot],
+        "choices": [{"id": "person", "slot": "person", "kind": "variants", "label": "Person"}],
+        "picks": [],
+        "seeds": {},
+        "seeds_pending": ["person"],
+    }
+    entry_opening = {
+        **entry_reading,
+        "seeds": {"person": {"opening": True, "banks": []}},
+        "seeds_pending": ["person"],
+    }
+    entry_settled = {
+        **entry_reading,
+        "reading": False,
+        "seeds": {"person": {"banks": []}},
+        "seeds_pending": [],
+    }
+    with patch("prompt_programs.fluent._store", return_value=None), \
+         patch("prompt_programs.fluent._writer", return_value=None), \
+         patch("prompt_programs.fluent.start_pools", return_value=None):
+        assert pool_view(entry_reading)["choices"]["person"].get("person_pending") is True
+        assert "person_pending" not in pool_view(entry_opening)["choices"]["person"]
+        assert "person_pending" not in pool_view(entry_settled)["choices"]["person"]

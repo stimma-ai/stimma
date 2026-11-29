@@ -402,6 +402,9 @@ def pool_view(entry: Dict[str, Any], chosen: Optional[Dict[str, Choice]] = None,
                                             gender_list=(banks.get("gender") or {}).get("list") if record else first.get("who"),
                                             descent=heritage or None,
                                             age="age" in banks or (not record and "age" in first))
+            seeds_pending = sid in (entry.get("seeds_pending") or [])
+            if (seeds_pending and not record.get("opening")) or (not record and entry.get("reading")):
+                view["person_pending"] = True
         out[sid] = view
     return {"choices": out, "more": busy}
 

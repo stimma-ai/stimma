@@ -105,6 +105,7 @@ function makeFakeProgram(overrides: {
   let setModeCalls = 0
 
   const adapter: PromptProgramAgentAdapter = {
+    program: { value: { key: 'prog-1' } },
     status: { value: overrides.status ?? 'ready' },
     choices: { value: choices },
     slotById: { value: slotById },
@@ -679,4 +680,116 @@ test('shared reader labels are rejected as ambiguous across both display and raw
   const byId = await runRemoveSlotVariant({ slot: 'guest', variants: ['Swedish'] }, dup.adapter)
   assert.equal(byId, 'removed 1 variant from person')
   assert.equal(dup.removedCalls.length, 2)
+})
+
+test('runSetChoice rejects an exact hidden option instead of substring-matching a visible one (S9)', () => {
+  const alexPool: ChoicePool = {
+    ...personPool,
+    variants: [
+      { text: 'Alex', seeds: { gender: 'man', age: '30-year-old', descent: 'Swedish' } },
+      { text: 'Alexandra', seeds: { gender: 'woman', age: '30-year-old', descent: 'Swedish' } },
+    ],
+    options: ['Alex', 'Alexandra'],
+  }
+  const { adapter, states } = makeFakeProgram({
+    pools: { person: alexPool },
+    states: { person: { seeds: { gender: { values: ['woman'] } } } },
+  })
+
+  // Exact hidden "Alex" must NOT fall through to substring-match visible "Alexandra"
+  const res = runSetChoice({ choice: 'person', values: ['Alex'] }, adapter)
+  assert.match(res, /"Alex" is hidden by Person's active person filters/)
+  assert.equal(states.person.values, undefined)
+
+  // Substring of visible option that doesn't exactly match a hidden one still works
+  assert.equal(runSetChoice({ choice: 'person', values: ['andra'] }, adapter), 'pinned Person')
+  assert.deepEqual(states.person.values, ['Alexandra'])
+})
+
+test('runSetSlot ignores mismatched ordinal on refresh (S3-P1), handles reading timeout (S3-P2), and waits on provisional person_pending pickers (S12)', async () => {
+  // S3-P1: If rewrite is undone and refreshSlot returns the first <person> (n=1), never write filters to it
+  const undone = makeFakeProgram({
+    slots: [
+      { id: 'person', n: 1, kind: 'person', label: 'Person', words: 'person', state: 'ready' },
+      { id: 'woman', n: 2, kind: 'person', label: 'Woman', words: 'woman', state: 'ready' },
+    ],
+    choices: [
+      { id: 'person', slot: 'person', kind: 'variants', label: 'Person' },
+      { id: 'woman', slot: 'woman', kind: 'variants', label: 'Woman' },
+    ],
+    pools: { person: personPool, woman: personPool },
+  })
+  const undoneRes = await runSetSlot(
+    { slot: 'woman', mode: 'kind', gender: ['man'] },
+    undone.adapter,
+    {
+      slotKind: async () => 'person',
+      varySlot: () => true,
+      refreshSlot: async () => 'person', // wrong ordinal (n=1 instead of n=2)
+    },
+  )
+  assert.match(undoneRes, /reloaded slot isn't ready yet/)
+  assert.equal(undone.states.person, undefined)
+
+  // S3-P2: Timeout while person_2 is still state='reading' (placeholder kind='free') must instruct retry with person_2
+  const readingTimeout = makeFakeProgram({
+    slots: [
+      { id: 'person', n: 1, kind: 'person', label: 'Person', words: 'person', state: 'ready' },
+      { id: 'woman', n: 2, kind: 'person', label: 'Woman', words: 'woman', state: 'ready' },
+    ],
+    choices: [
+      { id: 'person', slot: 'person', kind: 'variants', label: 'Person' },
+      { id: 'woman', slot: 'woman', kind: 'variants', label: 'Woman' },
+    ],
+    pools: { person: personPool, woman: personPool },
+  })
+  const readingRes = await runSetSlot(
+    { slot: 'woman', mode: 'kind', gender: ['man'] },
+    readingTimeout.adapter,
+    {
+      slotKind: async () => 'person',
+      varySlot: () => true,
+      refreshSlot: async () => {
+        readingTimeout.adapter.choices.value = [
+          { id: 'person', slot: 'person', kind: 'variants', label: 'Person' },
+          { id: 'person_2', slot: 'person_2', kind: 'variants', label: 'person' },
+        ]
+        readingTimeout.adapter.slotById.value = {
+          person: { id: 'person', n: 1, kind: 'person', label: 'Person', words: 'person', state: 'ready' },
+          person_2: { id: 'person_2', n: 2, kind: 'free', label: 'person', words: 'person', state: 'reading' },
+        }
+        return 'person_2'
+      },
+    },
+  )
+  assert.match(readingRes, /still being read.*slot="person_2"/)
+  assert.doesNotMatch(readingRes, /free slot/)
+
+  // S12: Provisional person picker (person_pending: true) is omitted from serialization and rejected for filter writes
+  const pendingProg = makeFakeProgram({
+    pools: { person: { ...personPool, person_pending: true } },
+  })
+  const serialized = serializePromptChoices(pendingProg.adapter)!
+  assert.equal(serialized.find(c => c.id === 'person')?.available_filters, undefined)
+  const pendingFilter = await runSetSlot({ slot: 'person', age: '30s' }, pendingProg.adapter)
+  assert.match(pendingFilter, /doesn't have person filters loaded yet/)
+  assert.equal(pendingProg.states.person, undefined)
+})
+
+test('runRemoveSlotVariant stops mid-loop if the program key or target slot changes during an await (S13)', async () => {
+  const { adapter, removedCalls } = makeFakeProgram()
+  const origRemove = adapter.removeVariant
+  adapter.removeVariant = async (id, text) => {
+    await origRemove(id, text)
+    // Simulate a prompt edit reassigning slots after the first deletion finishes
+    adapter.program!.value = { key: 'prog-2' }
+  }
+
+  const res = await runRemoveSlotVariant(
+    { slot: 'outfit', variants: ['neon suit', 'linen blazer'] },
+    adapter,
+  )
+  assert.match(res, /removed 1 of 2 variants from Outfit, then stopped because the slot changed/)
+  assert.equal(removedCalls.length, 1)
+  assert.equal(removedCalls[0].text, 'garish neon suit with silver lapels')
 })

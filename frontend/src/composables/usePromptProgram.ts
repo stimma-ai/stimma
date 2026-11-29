@@ -450,17 +450,20 @@ export function usePromptProgram(o: Options) {
   /** Remove a variant from a slot's pool for good (never drawn or listed again); one the user
       added only leaves their own. Unpinned either way. Rejects when the server couldn't. */
   async function removeVariant(id: string, text: string, poolKey?: string): Promise<void> {
+    const start = program.value
     const pool = pools.value[id]
     const entry = pool?.variants?.find(v => v.text === text)
     const own = !!entry?.own || (!!states.value[id]?.add?.includes(text) && !entry)
     if (!own) {
       await axios.post(`${getApiBase()}/prompt-programs/remove-variant`,
-        request({ key: program.value?.key, choice_id: id, text, ...(poolKey ? { pool_key: poolKey } : {}) }))
+        request({ key: start?.key, choice_id: id, text, ...(poolKey ? { pool_key: poolKey } : {}) }))
     }
-    const now = pools.value[id]
-    if (now) pools.value = { ...pools.value, [id]: poolWithout(now, text) }
-    if (fresh.value[id]?.includes(text)) fresh.value = { ...fresh.value, [id]: fresh.value[id].filter(t => t !== text) }
-    setState(id, dropVariant(states.value[id], text))
+    const here = start?.key ? followId(id, start, program.value) : id
+    if (here === null) return
+    const now = pools.value[here]
+    if (now) pools.value = { ...pools.value, [here]: poolWithout(now, text) }
+    if (fresh.value[here]?.includes(text)) fresh.value = { ...fresh.value, [here]: fresh.value[here].filter(t => t !== text) }
+    setState(here, dropVariant(states.value[here], text))
   }
 
   /** Restore a previously removed variant to a slot's pool (inverse of removeVariant). */
