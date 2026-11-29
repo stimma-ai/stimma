@@ -4026,6 +4026,8 @@ const toolElements = useToolElements({
   projectId: () => projectScopeId.value ?? null,
 })
 provideToolElements(toolElements)
+// The hold a tool opened for a hop puts on its elements until loadPendingGeneration runs.
+let startupHold: number | null = null
 
 // Prompt programs ----------------------------------------------------------------
 // In Fluent the prompt is prepared once into a program and each run draws from it (no
@@ -4901,10 +4903,10 @@ async function loadTool(forceReload = false, silent = false) {
   // Check for pending input from "Send to Tool" action
   loadPendingInput()
 
-  // A hop or Remix is landing: the elements pick once, after it has restored the shot.
-  if (route.query.loadGeneration || route.query.remixFrom || route.query.inspireFrom || route.query.loadFromMedia) {
-    toolElements.holdForHandoff()
-  }
+  // A hop is landing (on the next tick): the elements wait for it, so they pick once, after it
+  // has restored the shot. loadPendingGeneration takes its own hold, then lets go of this one.
+  // (A Remix takes its own hold below, in this same tick.)
+  if (route.query.loadGeneration && startupHold == null) startupHold = toolElements.holdForHandoff()
 
   // Check for pending generation config from "Generate more like this" action
   nextTick(() => {
@@ -5200,18 +5202,20 @@ function applyAdaptedConfig(update: GenerationConfigUpdate): string {
 
 // Load pending generation config from sessionStorage (used for "generate more like this" and "go to tool")
 async function loadPendingGeneration() {
-  // Nothing to land: the elements stop waiting for a handoff.
-  if (pendingGenerationApplied.value) return toolElements.endRestore()
-  if (!route.query.loadGeneration || !tool.value) return toolElements.endRestore()
-
-  const storageKey = makeToolDbKey(scopedToolId(tool.value.full_tool_id), 'pending_generation')
-  const pendingConfig = sessionStorage.getItem(storageKey)
-  if (!pendingConfig) return toolElements.endRestore()
-
-  pendingGenerationApplied.value = true
-  toolElements.holdForHandoff()
-
+  // This handoff's own hold on the elements' resolving, released when it's done (or has nothing to do).
+  const hold = toolElements.holdForHandoff()
+  if (startupHold != null) { toolElements.endRestore(startupHold); startupHold = null }
+  let storageKey = ''
   try {
+    if (pendingGenerationApplied.value) return
+    if (!route.query.loadGeneration || !tool.value) return
+
+    storageKey = makeToolDbKey(scopedToolId(tool.value.full_tool_id), 'pending_generation')
+    const pendingConfig = sessionStorage.getItem(storageKey)
+    if (!pendingConfig) return
+
+    pendingGenerationApplied.value = true
+
     const data = JSON.parse(pendingConfig)
     sessionStorage.removeItem(storageKey)
     // A recorded run's elements ("Use these settings") get their images and LoRAs back;
@@ -5326,9 +5330,9 @@ async function loadPendingGeneration() {
     router.replace({ query: restQuery })
   } catch (err) {
     console.error('Failed to load pending generation config:', err)
-    sessionStorage.removeItem(storageKey)
+    if (storageKey) sessionStorage.removeItem(storageKey)
   } finally {
-    toolElements.endRestore()
+    toolElements.endRestore(hold)
   }
 }
 
@@ -5381,8 +5385,9 @@ function handleRemixMedia(mediaId: number) {
 // them synchronously so an i2v remix never lands with an empty start frame.
 let loadRemixSeq = 0
 async function loadRemix(mediaId: string) {
-  if (!tool.value) return toolElements.endRestore()
-  toolElements.holdForHandoff()
+  if (!tool.value) return
+  // This Remix's own hold: a newer one (or a hop) keeps its own until it lands.
+  const hold = toolElements.holdForHandoff()
 
   const mySeq = ++loadRemixSeq
   loadingGenerationConfig.value = true
@@ -5495,7 +5500,7 @@ async function loadRemix(mediaId: string) {
   } catch (err) {
     console.error('Failed to load remix from media:', err)
   } finally {
-    toolElements.endRestore()
+    toolElements.endRestore(hold)
     if (loadRemixSeq === mySeq) loadingGenerationConfig.value = false
   }
 }

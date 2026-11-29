@@ -33,7 +33,7 @@ import { computed, inject, nextTick, provide, ref, watch, type InjectionKey, typ
 import { makeStorageKey } from '../utils/storageKeys'
 import { syncedStorage } from '../utils/workspaceStore'
 import {
-  checkedRefs, elementOwnedLoraPaths, restoredLoraRows, observeLoraEdits, planCheck, refId, renderGuidance, slotItemFor, syncElementLoras,
+  checkedRefs, elementOwnedLoraPaths, handoffHolds, restoredLoraRows, observeLoraEdits, planCheck, refId, renderGuidance, slotItemFor, syncElementLoras,
   type ElementLora, type ImageChoice, type LineageElement, type LoraItem, type RefKey, type ResolvedLora, type ResolvedRef, type SlotItem,
 } from '../utils/elementSlots'
 
@@ -460,24 +460,25 @@ export function useToolElements(opts: ToolElementsOptions) {
   let immediatePending = false
   // Between beginRestore() and the restore: the incoming LoRA list isn't the user's edit.
   let restoring = false
-  // A handoff (hop, Remix) is on its way (holdForHandoff … endRestore): nothing resolves until it lands.
-  let held = false
+  // Handoffs (hop, Remix) on their way: nothing resolves until the last one lands. Each
+  // handoff takes its own hold (holdForHandoff) and releases only that one (endRestore).
+  const holds = handoffHolds()
   function schedule(immediate: boolean, force = false) {
     // A hop or Remix is about to land: it picks once, when it has restored everything.
-    if (!force && held) return
+    if (!force && holds.held()) return
     if (timer) { clearTimeout(timer); timer = null }
     if (immediate) {
       if (immediatePending) return
       immediatePending = true
       nextTick(() => {
         immediatePending = false
-        if (!held || force) void resolveNow()
+        if (!holds.held() || force) void resolveNow()
       })
       return
     }
     // One already goes out after this tick, with every change made in it.
     if (immediatePending) return
-    timer = setTimeout(() => { timer = null; if (!held) void resolveNow() }, debounceMs)
+    timer = setTimeout(() => { timer = null; if (!holds.held()) void resolveNow() }, debounceMs)
   }
 
   /** Run's gate: the plan made for the inputs (prompt, images, checks, parameters) as they are now. */
@@ -612,26 +613,26 @@ export function useToolElements(opts: ToolElementsOptions) {
   /** A hop or Remix is about to apply another shot's LoRA list; restore*() follows. */
   function beginRestore() { restoring = true }
   /** The handoff failed or finished without a restore: LoRA edits are the user's again. */
-  function endRestore() {
+  /** A handoff is done (landed, failed or superseded): release its hold; the last one out picks. */
+  function endRestore(hold: number) {
+    if (!holds.release(hold)) return
     restoring = false
-    if (!held) return
-    held = false
     schedule(true, true)
   }
 
-  /** The tool opened for a hop or Remix: resolve once, when endRestore() says it landed. */
-  function holdForHandoff() { held = true }
+  /** A hop or Remix starts landing: resolve once, when every handoff has called endRestore(). */
+  function holdForHandoff(): number { return holds.take() }
 
   function restoreElements(attachedList: AttachedElement[], images: ImageChoice[], incomingLoras: string[] = []) {
     restoring = false
-    held = false
     const p = prefs.value
     const { list, keep } = restoredLoraRows(opts.toolLoras.value, p.loras, attachedList.map(a => a.asset_id), incomingLoras)
     setList(list)
     write({ attached: attachedList, images, loras: keep })
+    // It picks again, even for the same inputs, once its handoff releases its hold.
     planKey = null
     if (inflight) invalidate()
-    schedule(true, true)
+    if (!holds.held()) schedule(true, true)
   }
 
   /** Arriving from a hop: the elements pick again for this tool and add their LoRAs if they fit. */

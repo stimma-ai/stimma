@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   checkedRefs, elementOwnedLoraPaths, observeLoraEdits, planCheck, renderGuidance, shortCaptions, syncElementLoras,
-  withoutElementInputs, withoutElements, keepOwnedLoraRows, restoredLoraRows,
+  withoutElementInputs, withoutElements, keepOwnedLoraRows, restoredLoraRows, handoffHolds,
 } from './elementSlots.ts'
 
 const ref = (id: number, key = `k${id}`, el = 1, pinned = false) => ({ element_asset_id: el, member_key: key, media_id: id, file_path: `/lib/${id}.png`, pinned })
@@ -160,4 +160,22 @@ test('another shot arriving: staying elements keep their rows, leaving ones go u
   const out = restoredLoraRows(incoming, tracked, [1], ['mug.safetensors'])
   assert.deepEqual(out.list, [{ lora: 'wen.safetensors', weight: 0.7, enabled: false }, { lora: 'mug.safetensors', weight: 1, enabled: true }])
   assert.deepEqual(out.keep, [tracked[0]])
+})
+
+test('each handoff owns its hold: only the last one out lets the elements pick', () => {
+  const holds = handoffHolds()
+  const startup = holds.take()
+  const remix = holds.take()
+  // The hop path finds nothing to land and lets go of its own hold and the startup one: the Remix still holds.
+  const hop = holds.take()
+  assert.equal(holds.release(hop), false)
+  assert.equal(holds.release(startup), false)
+  assert.equal(holds.held(), true)
+  // A superseded Remix lets go of its own only; the newer one still holds.
+  const newer = holds.take()
+  assert.equal(holds.release(remix), false)
+  assert.equal(holds.release(remix), false)
+  assert.equal(holds.held(), true)
+  assert.equal(holds.release(newer), true)
+  assert.equal(holds.held(), false)
 })

@@ -307,3 +307,18 @@ export function restoredLoraRows(
   }
   return { list: out, keep }
 }
+
+/**
+ * The holds handoffs (hop, Remix) put on resolving. Each takes its own; releasing one that
+ * isn't held (twice, or after a newer handoff replaced nothing) does nothing. `release` says
+ * whether that was the last hold, so the caller resolves once, when everything has landed.
+ */
+export function handoffHolds() {
+  const open = new Set<number>()
+  let next = 0
+  return {
+    take(): number { const id = ++next; open.add(id); return id },
+    release(id: number): boolean { return open.delete(id) && open.size === 0 },
+    held(): boolean { return open.size > 0 },
+  }
+}
