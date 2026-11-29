@@ -793,3 +793,20 @@ test('runRemoveSlotVariant stops mid-loop if the program key or target slot chan
   assert.equal(removedCalls.length, 1)
   assert.equal(removedCalls[0].text, 'garish neon suit with silver lapels')
 })
+
+test('runSetSlot handles an unread slot with stored one mode combining mode=kind and person filters (S3)', async () => {
+  const unreadOne = makeFakeProgram({
+    slots: [{ id: 'marie', n: 1, kind: 'free', label: 'Marie', words: 'Marie Curie', state: 'reading' }],
+    choices: [{ id: 'marie', slot: 'marie', kind: 'variants', label: 'Marie' }],
+    states: { marie: { mode: 'one' } },
+    pools: {},
+  })
+  const res = await runSetSlot(
+    { slot: 'marie', mode: 'kind', gender: ['woman'] },
+    unreadOne.adapter,
+    { refreshSlot: async ({ id }) => id },
+  )
+  assert.equal(unreadOne.states.marie.mode, 'kind')
+  assert.match(res, /still being read.*slot="marie"/)
+  assert.doesNotMatch(res, /free slot/)
+})
