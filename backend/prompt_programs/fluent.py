@@ -378,8 +378,10 @@ def pool_view(entry: Dict[str, Any], chosen: Optional[Dict[str, Choice]] = None,
         from prompt_programs.variants import kept_chunks, valid_category
         keep = ([] if s.get("kind_of") and not s.get("one") else kept_chunks(s["words"], exact=True) if s.get("one") else
                 kept_chunks(s["words"], valid_category(s["words"], s.get("category") or "", str(s.get("kind") or ""))))
+        removed_count = len(store.removed(str(s["pool"]))) if s.get("pool") else 0
         view: Dict[str, Any] = {"kind": "variants", "state": slot_state(entry, s, writer), "more": more, "keep": keep,
-                                "variants": listed, "options": [v["text"] for v in listed], "chosen": c.to_dict()}
+                                "variants": listed, "options": [v["text"] for v in listed], "chosen": c.to_dict(),
+                                **({"removed_count": removed_count} if removed_count else {})}
         from prompt_programs.seeding import _people_like
         # (one specific someone has no heritage, gender or age to pick: they are who the words say)
         if _people_like(s.get("kind")) and not s.get("degraded") and not s.get("one"):

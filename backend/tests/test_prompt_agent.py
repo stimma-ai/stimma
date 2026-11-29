@@ -49,33 +49,73 @@ def test_notes_tools_present():
 
 
 def test_prompting_tools_mirror_the_prompt_menu():
-    # The person's controls: how the prompt is read, Detail level, a card's ticks. The
-    # old toggle (with its no-op vary_prompt) is gone, and no schema names the feature.
-    assert {"set_prompting", "set_choice"} <= TOOL_NAMES
+    # The person's controls: how the prompt is read, Detail level, Variety dial,
+    # choice ticks, slot configuration, and variant removal. No schema names the brand.
+    assert {"set_prompting", "set_choice", "set_slot", "remove_slot_variant"} <= TOOL_NAMES
     assert "set_prompt_option" not in TOOL_NAMES
     by_name = {t["function"]["name"]: t["function"] for t in TOOL_SCHEMAS}
     props = by_name["set_prompting"]["parameters"]["properties"]
     assert props["mode"]["enum"] == ["vary", "direct", "raw"]
     assert props["detail"]["enum"] == ["off", "medium", "high"]
+    assert props["variety"]["type"] == "number"
+    assert props["variety"]["minimum"] == 0.0
+    assert props["variety"]["maximum"] == 1.0
     assert "fluent" not in json.dumps(TOOL_SCHEMAS).lower()
     from prompts import get_prompt
     sp = get_prompt("prompt_enhancement", "agent_system_prompt")
-    assert "{{name}}" in sp and "set_choice" in sp and "prompt_choices" in sp
+    assert "{{name}}" not in sp
+    assert "set_choice" in sp and "set_slot" in sp and "remove_slot_variant" in sp
+    assert "prompt_choices" in sp
 
 
-def test_agent_knows_fluent_parts_and_current_names():
-    """The chat bar writes Fluent's <parts>, and an unsaved {{name}} is not an open choice."""
-    import json
+def test_agent_knows_fluent_slot_rules_and_worked_examples():
+    """The system prompt teaches <slot> semantics, proactive slot use, structural edits, and worked examples."""
     from prompt_agent_tools import TOOL_SCHEMAS
     from prompts import get_prompt
     sp = get_prompt("prompt_enhancement", "agent_system_prompt")
     assert "<young woman>" in sp and "a <dog>" in sp
     assert "prompt_options.mode" in sp
     assert "open choice" not in sp
+    assert "{{name}}" not in sp
+    # Slot semantics: label: words, never pluralizing a single slot, trailing # notes
+    assert "label: words" in sp
+    assert "<person 1:" in sp and "<person 2:" in sp
+    assert 'two <person>' in sp
+    assert "# " in sp
+    # Structural vs low-touch edit rule
+    assert "edit_prompt" in sp and "set_prompt" in sp and "topology" in sp
+    # Worked examples covering all 4 core scenarios
+    assert "make it two people interacting" in sp
+    assert "a sleeping corgi" in sp
+    assert 'set_slot(slot="person", gender=["woman"], age="30-39")' in sp
+    assert 'remove_slot_variant(slot="outfit", variants=["neon suit"])' in sp
+    # All prompt/slot tools mention <angle-bracketed> and stay brand-neutral
     by_name = {t["function"]["name"]: t["function"] for t in TOOL_SCHEMAS}
-    for name in ("set_prompt", "set_prompting", "set_choice"):
+    for name in ("set_prompt", "edit_prompt", "set_prompting", "set_choice", "set_slot", "remove_slot_variant"):
         assert "<angle-bracketed>" in by_name[name]["description"], name
     assert "fluent" not in json.dumps(TOOL_SCHEMAS).lower()
+
+
+def test_slot_control_tool_schemas():
+    by_name = {t["function"]["name"]: t["function"] for t in TOOL_SCHEMAS}
+
+    set_slot = by_name["set_slot"]["parameters"]
+    assert set_slot["required"] == ["slot"]
+    sprops = set_slot["properties"]
+    assert sprops["slot"]["type"] == "string"
+    assert sprops["mode"]["enum"] == ["one", "kind"]
+    assert sprops["gender"]["type"] == "array"
+    assert sprops["gender"]["items"]["type"] == "string"
+    assert sprops["age"]["type"] == "string"
+    assert sprops["descent"]["type"] == "array"
+    assert sprops["descent"]["items"]["type"] == "string"
+
+    remove_var = by_name["remove_slot_variant"]["parameters"]
+    assert remove_var["required"] == ["slot", "variants"]
+    rprops = remove_var["properties"]
+    assert rprops["slot"]["type"] == "string"
+    assert rprops["variants"]["type"] == "array"
+    assert rprops["variants"]["items"]["type"] == "string"
 
 
 def test_agent_system_prompt_has_notes_principle():
@@ -382,3 +422,72 @@ def test_tool_schemas_match_frontend_command_surface():
     assert not missing_handlers, (
         f"prompt_agent_tools.py advertises tools with no ToolView.vue handler: {sorted(missing_handlers)}"
     )
+
+
+async def test_agent_step_dispatches_fluent_slot_tools():
+    from routes.prompt_enhancement import agent_step, AgentStepRequest
+
+    fake = _FakeResponse(
+        content="",
+        tool_calls=[
+            _FakeToolCall("c1", "set_slot", '{"slot": "person", "gender": ["woman"], "age": "30-39"}'),
+            _FakeToolCall("c2", "remove_slot_variant", '{"slot": "outfit", "variants": ["neon suit"]}'),
+            _FakeToolCall("c3", "set_prompting", '{"variety": 0.8}'),
+        ],
+    )
+    state_context = {
+        "prompt": "A photo of a <person> in an <outfit>",
+        "prompt_options": {"mode": "vary", "detail": "medium", "variety": 0.55},
+        "prompt_choices": [
+            {"id": "person", "label": "Person", "type": "slot", "words": "person", "kind": "person",
+             "mode": "kind", "options": ["34-year-old woman"], "total_options": 1},
+            {"id": "outfit", "label": "Outfit", "type": "slot", "words": "outfit", "kind": "free",
+             "mode": "kind", "options": ["neon suit", "linen blazer"], "total_options": 2},
+        ],
+    }
+    with patch("llm_resolver.get_effective_llm_config", new=AsyncMock(return_value=_FakeConfig())), \
+         patch("agent.v2.llm_options.agent_llm_options", return_value={}), \
+         patch("llm.llm_completion", new=AsyncMock(return_value=fake)) as mock_llm:
+        result = await agent_step(AgentStepRequest(
+            conversation_history=[{"role": "user", "content": "women in their 30s, drop neon suit, more variety"}],
+            state_context=state_context,
+        ))
+    assert [tc.name for tc in result.tool_calls] == ["set_slot", "remove_slot_variant", "set_prompting"]
+    assert all(tc.name in TOOL_NAMES for tc in result.tool_calls)
+    last_user = [m for m in mock_llm.call_args.kwargs["messages"] if m.get("role") == "user"][-1]
+    assert '"variety": 0.55' in last_user["content"]
+    assert '"type": "slot"' in last_user["content"]
+
+
+def test_pool_view_exposes_removed_count(tmp_path):
+    from prompt_programs.fluent import pool_view
+    from prompt_programs.variant_pools import VariantStore
+
+    pool_key = "a" * 32
+    store = VariantStore(tmp_path)
+    store.append(pool_key, [{"text": "neon suit"}, {"text": "linen blazer"}, {"text": "wool coat"}])
+    entry = {
+        "key": "b" * 32,
+        "slots": [{
+            "id": "outfit",
+            "n": 1,
+            "kind": "free",
+            "label": "Outfit",
+            "words": "outfit",
+            "state": "ready",
+            "pool": pool_key,
+        }],
+        "choices": [{"id": "outfit", "slot": "outfit", "kind": "variants", "label": "Outfit"}],
+        "picks": [],
+    }
+    with patch("prompt_programs.fluent._store", return_value=store), \
+         patch("prompt_programs.fluent._writer", return_value=None), \
+         patch("prompt_programs.fluent.start_pools", return_value=None):
+        before = pool_view(entry)
+        assert "removed_count" not in before["choices"]["outfit"]
+
+        store.remove(pool_key, ["neon suit"])
+        after = pool_view(entry)
+        assert after["choices"]["outfit"]["removed_count"] == 1
+        assert "neon suit" not in after["choices"]["outfit"]["options"]
+
