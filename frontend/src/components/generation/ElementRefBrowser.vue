@@ -135,6 +135,12 @@ const groups = computed(() => {
     const query = filterable && open ? (filters[a.asset_id] || '').trim().toLowerCase() : ''
     const rest = tiles.filter(t => !t.checked && (!query
       || [t.title, t.usage_hint, ...(t.labels || [])].some(text => (text || '').toLowerCase().includes(query))))
+    // While filtering, the matches drop the parts they all share too ("laughing" once
+    // the filter is "laugh"), so what's left tells them apart.
+    if (query && rest.length > 1) {
+      const short = shortCaptions(rest.map(t => t.title))
+      rest.forEach((t, i) => { t.caption = short[i] })
+    }
     let shown = !browsable ? [...lead, ...tiles.filter(t => !t.checked)] : open ? [...lead, ...rest] : lead
     // Phone: no scrolling inside the drawer; two rows, then Show all.
     let clipped = false

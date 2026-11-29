@@ -75,6 +75,11 @@ test('captions drop the parts every title shares, structurally', () => {
   )
   // Nothing shared: as written.
   assert.deepEqual(shortCaptions(['Front, laughing, outfit 2', 'Profile, neutral, outfit 1']), ['Front, laughing, outfit 2', 'Profile, neutral, outfit 1'])
+  // Same shape: a shared part in the middle goes too (a filter for "laugh" leaves these).
+  assert.deepEqual(
+    shortCaptions(['Front, laughing, outfit 2', '3/4, laughing, outfit 2', 'Front, laughing, outfit 3']),
+    ['Front, outfit 2', '3/4, outfit 2', 'Front, outfit 3'],
+  )
   // Every title keeps at least one part; untitled stays empty; one title stays whole.
   assert.deepEqual(shortCaptions(['Mug, front', 'Mug, front, label detail', '']), ['front', 'front, label detail', ''])
   assert.deepEqual(shortCaptions(['Mug', 'Mug, front']), ['Mug', 'Mug, front'])

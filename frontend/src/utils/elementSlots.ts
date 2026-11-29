@@ -169,16 +169,27 @@ export function shortCaptions(titles: string[]): string[] {
   const parts = titles.map(t => (t || '').split(',').map(p => p.trim()))
   const named = parts.filter((p, i) => titles[i]?.trim())
   if (named.length < 2) return titles.map(t => t || '')
-  const shortest = Math.min(...named.map(p => p.length))
-  let head = 0
-  while (head < shortest - 1 && named.every(p => p[head] === named[0][head])) head++
-  let tail = 0
-  while (tail < shortest - 1 - head && named.every(p => p[p.length - 1 - tail] === named[0][named[0].length - 1 - tail])) tail++
-  if (!head && !tail) return titles.map(t => t || '')
+  const width = named[0].length
+  let keep: (p: string[]) => string[]
+  if (named.every(p => p.length === width)) {
+    // Titles built the same way ("Front, laughing, outfit 2"): drop every position all of
+    // them share, wherever it sits.
+    const shared = new Set<number>()
+    for (let k = 0; k < width; k++) if (named.every(p => p[k] === named[0][k])) shared.add(k)
+    if (!shared.size || shared.size === width) return titles.map(t => t || '')
+    keep = p => p.filter((_s, k) => !shared.has(k))
+  } else {
+    const shortest = Math.min(...named.map(p => p.length))
+    let head = 0
+    while (head < shortest - 1 && named.every(p => p[head] === named[0][head])) head++
+    let tail = 0
+    while (tail < shortest - 1 - head && named.every(p => p[p.length - 1 - tail] === named[0][named[0].length - 1 - tail])) tail++
+    if (!head && !tail) return titles.map(t => t || '')
+    keep = p => p.slice(head, p.length - tail)
+  }
   return titles.map((t, i) => {
     if (!t?.trim()) return t || ''
-    const rest = parts[i].slice(head, parts[i].length - tail).join(', ')
-    return rest || t
+    return keep(parts[i]).join(', ') || t
   })
 }
 
