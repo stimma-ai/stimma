@@ -251,7 +251,7 @@ function dropConflicting(s: ChoiceState, pool: ChoicePool | null | undefined): C
   return { ...s, values }
 }
 
-function withSeeds(s: ChoiceState | null | undefined, seeds: ChoiceSeeds, pool: ChoicePool | null | undefined): ChoiceState | null {
+export function withSeeds(s: ChoiceState | null | undefined, seeds: ChoiceSeeds, pool: ChoicePool | null | undefined): ChoiceState | null {
   const base: ChoiceState = s?.off ? { ...own(s) } : { ...(s || {}) }
   delete base.from
   return cleanState(dropConflicting({ ...base, seeds }, pool))

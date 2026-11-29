@@ -49,8 +49,8 @@ def test_notes_tools_present():
 
 
 def test_prompting_tools_mirror_the_prompt_menu():
-    # The person's controls: how the prompt is read, Detail level, Variety dial,
-    # choice ticks, slot configuration, and variant removal. No schema names the brand.
+    # The person's controls: how the prompt is read, Detail level, choice ticks,
+    # slot configuration, and variant removal. No schema names the brand.
     assert {"set_prompting", "set_choice", "set_slot", "remove_slot_variant"} <= TOOL_NAMES
     assert "set_prompt_option" not in TOOL_NAMES
     by_name = {t["function"]["name"]: t["function"] for t in TOOL_SCHEMAS}
@@ -71,17 +71,21 @@ def test_prompting_tools_mirror_the_prompt_menu():
 def test_agent_knows_fluent_slot_rules_and_worked_examples():
     """The system prompt teaches <slot> semantics, proactive slot use, structural edits, and worked examples."""
     from prompt_agent_tools import TOOL_SCHEMAS
+    from prompt_programs.slots import parse as parse_slots
     from prompts import get_prompt
     sp = get_prompt("prompt_enhancement", "agent_system_prompt")
     assert "<young woman>" in sp and "a <dog>" in sp
     assert "prompt_options.mode" in sp
     assert "open choice" not in sp
     assert "{{name}}" not in sp
-    # Slot semantics: label: words, never pluralizing a single slot, trailing # notes
-    assert "label: words" in sp
-    assert "<person 1:" in sp and "<person 2:" in sp
+    # Slot semantics: repeated independent slots, never pluralizing a single slot, trailing # notes
     assert 'two <person>' in sp
     assert "# " in sp
+    # Verify Example 1's rewritten prompt actually parses into 4 slots with the current slot parser
+    ex1 = "A candid photo of a <person> and a <person> in a <cafe>, <pose>\n# natural interaction between the two"
+    assert ex1.replace("\n", "\\n") in sp
+    parsed = parse_slots(ex1)
+    assert [s.words for s in parsed.slots()] == ["person", "person", "cafe", "pose"]
     # Structural vs low-touch edit rule
     assert "edit_prompt" in sp and "set_prompt" in sp and "topology" in sp
     # Worked examples covering all 4 core scenarios
@@ -432,12 +436,12 @@ async def test_agent_step_dispatches_fluent_slot_tools():
         tool_calls=[
             _FakeToolCall("c1", "set_slot", '{"slot": "person", "gender": ["woman"], "age": "30-39"}'),
             _FakeToolCall("c2", "remove_slot_variant", '{"slot": "outfit", "variants": ["neon suit"]}'),
-            _FakeToolCall("c3", "set_prompting", '{"variety": 0.8}'),
+            _FakeToolCall("c3", "set_prompting", '{"mode": "vary", "detail": "high"}'),
         ],
     )
     state_context = {
         "prompt": "A photo of a <person> in an <outfit>",
-        "prompt_options": {"mode": "vary", "detail": "medium", "variety": 0.55},
+        "prompt_options": {"mode": "vary", "detail": "medium"},
         "prompt_choices": [
             {"id": "person", "label": "Person", "type": "slot", "words": "person", "kind": "person",
              "mode": "kind", "options": ["34-year-old woman"], "total_options": 1},
@@ -449,13 +453,13 @@ async def test_agent_step_dispatches_fluent_slot_tools():
          patch("agent.v2.llm_options.agent_llm_options", return_value={}), \
          patch("llm.llm_completion", new=AsyncMock(return_value=fake)) as mock_llm:
         result = await agent_step(AgentStepRequest(
-            conversation_history=[{"role": "user", "content": "women in their 30s, drop neon suit, more variety"}],
+            conversation_history=[{"role": "user", "content": "women in their 30s, drop neon suit, more detail"}],
             state_context=state_context,
         ))
     assert [tc.name for tc in result.tool_calls] == ["set_slot", "remove_slot_variant", "set_prompting"]
     assert all(tc.name in TOOL_NAMES for tc in result.tool_calls)
     last_user = [m for m in mock_llm.call_args.kwargs["messages"] if m.get("role") == "user"][-1]
-    assert '"variety": 0.55' in last_user["content"]
+    assert '"detail": "medium"' in last_user["content"]
     assert '"type": "slot"' in last_user["content"]
 
 
@@ -490,4 +494,10 @@ def test_pool_view_exposes_removed_count(tmp_path):
         after = pool_view(entry)
         assert after["choices"]["outfit"]["removed_count"] == 1
         assert "neon suit" not in after["choices"]["outfit"]["options"]
+
+    with patch("prompt_programs.fluent._store", return_value=None), \
+         patch("prompt_programs.fluent._writer", return_value=None), \
+         patch("prompt_programs.fluent.start_pools", return_value=None):
+        no_store = pool_view(entry)
+        assert "removed_count" not in no_store["choices"]["outfit"]
 
