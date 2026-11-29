@@ -500,4 +500,3 @@ def test_pool_view_exposes_removed_count(tmp_path):
          patch("prompt_programs.fluent.start_pools", return_value=None):
         no_store = pool_view(entry)
         assert "removed_count" not in no_store["choices"]["outfit"]
-

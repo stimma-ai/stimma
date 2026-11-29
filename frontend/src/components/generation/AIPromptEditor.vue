@@ -614,13 +614,15 @@ function slotKind(t: { n: number; words: string }): Promise<string | null> {
 }
 /** Add Variety on a slot whose words read as a kind already (`<short bob>`): its kind takes
     their place (`<hairstyle>`), one undo step, and the new slot opens. */
-function varySlot(t: { n: number; words: string }, kind: string) {
+function varySlot(t: { n: number; words: string }, kind: string): boolean {
   const view = getView()
   const hit = slotSpan(t)
-  if (!view || !hit || !kind.trim() || kind.trim() === hit.words.trim()) return
+  if (!view || !hit || !kind.trim() || kind.trim() === hit.words.trim()) return false
   offer.value = null
   const at = rewriteSlot(view, hit.from, hit.to, kind.trim())
-  if (at != null) void nextTick(() => openSlotAt(at + 1))
+  if (at == null) return false
+  void nextTick(() => openSlotAt(at + 1))
+  return true
 }
 function hideOffer() { offer.value = null }
 // The phone keyboard opening (or closing) moves the words: follow them.

@@ -7292,7 +7292,49 @@ async function runTool(name: string, args: any): Promise<string> {
     case 'set_slot': {
       return await runSetSlot(args, promptProgram, {
         slotKind: (s) => aiPromptEditorRef.value?.slotKind(s) ?? Promise.resolve(null),
-        varySlot: (s, kind) => aiPromptEditorRef.value?.varySlot(s, kind),
+        varySlot: (s, kind) => aiPromptEditorRef.value?.varySlot(s, kind) ?? false,
+        refreshSlot: async ({ id, n, words, rewritten, waitForFilters }) => {
+          await nextTick()
+          const ok = await promptProgram.prepare()
+          if (!ok) return null
+          const locate = () => promptProgram.slotFor({ n, words }) ?? (rewritten ? null : promptProgram.slotById.value[id] ?? null)
+          const refreshPools = async () => {
+            await nextTick()
+            if (promptProgram.status.value === 'ready') await promptProgram.fetchPools()
+          }
+          const readyForReturn = (s: ReturnType<typeof locate>) => {
+            if (!s) return false
+            if (!waitForFilters) return true
+            if (s.state === 'as_written') return true
+            if (s.state === 'reading') return false
+            if (s.kind !== 'person' || promptProgram.modeOf(s.id) === 'one') return true
+            const pool = promptProgram.poolOf(s.id)
+            return !!pool?.person || pool?.state === 'as_written'
+          }
+          await refreshPools()
+          let s = locate()
+          if (readyForReturn(s) || (s && s.state !== 'reading' && !promptProgram.program.value?.working)) {
+            return s!.id
+          }
+          const deadline = Date.now() + 8000
+          while (Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 250))
+            if (promptProgram.status.value === 'ready') {
+              await promptProgram.lookup()
+              await refreshPools()
+            } else if (promptProgram.status.value === 'stale') {
+              await promptProgram.prepare()
+              await refreshPools()
+            } else if (promptProgram.status.value === 'error' || promptProgram.status.value === 'off') {
+              break
+            }
+            s = locate()
+            if (readyForReturn(s) || (s && s.state !== 'reading' && !promptProgram.program.value?.working)) {
+              return s!.id
+            }
+          }
+          return locate()?.id ?? null
+        },
       })
     }
     case 'remove_slot_variant': {
