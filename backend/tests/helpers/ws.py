@@ -125,8 +125,17 @@ class MockWebSocketManager:
         self.connections: list = []
         self.undelivered_callbacks: dict = {}
 
-    async def broadcast(self, event: str, data: dict, include_profile: bool = True):
+    async def broadcast(
+        self,
+        event: str,
+        data: dict,
+        include_profile: bool = True,
+        *,
+        profile_id: Optional[str] = None,
+    ):
         """Capture a broadcast event."""
+        if profile_id is not None and include_profile:
+            data = {**data, "profile_id": profile_id}
         self.broadcasts.append((event, data))
 
     async def send_to_generator_instance(

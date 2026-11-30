@@ -1099,22 +1099,37 @@ class Project(Base):
 
     __table_args__ = {'sqlite_autoincrement': True}
 
-    def _memory_file_text(self) -> str:
+    def _memory_file_text(self, profile_id: Optional[str] = None) -> str:
         """Project memory lives in a file (see memory_store); ``memory`` is
         only the legacy text it was seeded from."""
         if self.id is None:
             return self.memory or ""
         from memory_store import read_project_memory
-        return read_project_memory(self)
+        return read_project_memory(self, profile_id=profile_id)
 
-    def to_dict(self):
+    def _resolved_root_path(self, profile_id: Optional[str] = None) -> Optional[str]:
+        if self.id is None or not self.root_path:
+            return self.root_path
+        from pathlib import Path
+        import app_dirs
+        from project_service import get_project_root
+
+        legacy_root = app_dirs.get_data_dir() / "projects" / str(self.id)
+        try:
+            if Path(self.root_path) == legacy_root:
+                return str(get_project_root(self.id, profile_id=profile_id))
+        except Exception:
+            pass
+        return self.root_path
+
+    def to_dict(self, profile_id: Optional[str] = None):
         import json
         return {
             "id": self.id,
             "name": self.name,
-            "root_path": self.root_path,
+            "root_path": self._resolved_root_path(profile_id=profile_id),
             "additional_instructions": self.additional_instructions,
-            "memory": self._memory_file_text(),
+            "memory": self._memory_file_text(profile_id=profile_id),
             "agent_tool_config": json.loads(self.agent_tool_config) if self.agent_tool_config else None,
             "chat_model_slug": self.chat_model_slug,
             "quick_task_model_slug": self.quick_task_model_slug,

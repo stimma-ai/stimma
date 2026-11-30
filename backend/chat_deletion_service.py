@@ -38,21 +38,39 @@ def _collect_chat_workspace_paths(
     chat_id: int,
     project_id: int | None,
     project_root_path: str | None = None,
+    *,
+    profile_id: str | None = None,
 ) -> list[Path]:
     """Return existing on-disk workspace directories belonging to ``chat_id``."""
     import app_dirs
     from agent.v2.workspace import get_chat_workspace_dir, get_legacy_chat_workspace_dir
+    from project_service import get_project_root
 
     candidates: list[Path] = [
-        # Non-project durable chat dir (<data_dir>/chats/<chat_id>, containing workspace/)
-        get_chat_workspace_dir(chat_id).parent,
-        get_legacy_chat_workspace_dir(chat_id),
+        # Non-project durable chat dir (<profile_dir>/chats/<chat_id>, containing workspace/)
+        get_chat_workspace_dir(chat_id, profile_id=profile_id).parent,
+        get_legacy_chat_workspace_dir(chat_id, profile_id=profile_id),
     ]
     if project_id is not None:
         # Compute without calling get_project_chat_workspace_dir(), which mkdir()s.
-        candidates.append(app_dirs.get_data_dir() / "projects" / str(project_id) / "chats" / str(chat_id))
+        candidates.append(
+            get_project_root(project_id, profile_id=profile_id) / "chats" / str(chat_id)
+        )
     if project_root_path:
-        candidates.append(Path(project_root_path) / "chats" / str(chat_id))
+        # Never treat a stale legacy unscoped <data_dir>/projects/<id> root_path as
+        # belonging to this profile; its migrated location is already covered above.
+        root_candidate = Path(project_root_path)
+        legacy_unscoped_root = (
+            app_dirs.get_data_dir() / "projects" / str(project_id)
+            if project_id is not None
+            else None
+        )
+        if (
+            legacy_unscoped_root is None
+            or root_candidate.resolve(strict=False)
+            != legacy_unscoped_root.resolve(strict=False)
+        ):
+            candidates.append(root_candidate / "chats" / str(chat_id))
 
     existing: list[Path] = []
     seen: set[str] = set()
@@ -161,7 +179,10 @@ async def _finalize_one_chat(
     )
     existing_locators = {artifact.locator for artifact in chat_artifacts}
     for workspace_dir in _collect_chat_workspace_paths(
-        chat_id, chat_project_id, project_root_path=project_root_path
+        chat_id,
+        chat_project_id,
+        project_root_path=project_root_path,
+        profile_id=profile_id,
     ):
         locator = str(workspace_dir)
         if locator not in existing_locators:

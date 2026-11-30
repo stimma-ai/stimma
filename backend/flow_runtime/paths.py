@@ -1,8 +1,9 @@
-"""On-disk layout for profile-scoped flows and the global equation store."""
+"""On-disk layout for profile-scoped flows and equation stores."""
 
 from __future__ import annotations
 
 from pathlib import Path
+import shutil
 
 # Import the module, not the bound function, so test patches applied via
 # patch.multiple("app_dirs", ...) take effect here too.
@@ -165,13 +166,93 @@ def get_flow_metadata_path(flow_id: int) -> Path:
     return get_flow_dir(flow_id) / "metadata.json"
 
 
-def get_equation_store_dir() -> Path:
-    return app_dirs.get_data_dir() / "equation_store"
+def get_equation_store_dir(profile_id: str | None = None) -> Path:
+    """Return the current profile's private equation store directory."""
+    resolved_profile_id = profile_id or get_current_profile()
+    return app_dirs.get_profile_dir(profile_id=resolved_profile_id) / "equation_store"
 
 
-def get_equation_store_db_path() -> Path:
-    return get_equation_store_dir() / "equations.db"
+def get_equation_store_db_path(profile_id: str | None = None) -> Path:
+    return get_equation_store_dir(profile_id=profile_id) / "equations.db"
 
 
-def get_equation_store_blobs_dir() -> Path:
-    return get_equation_store_dir() / "blobs"
+def get_equation_store_blobs_dir(profile_id: str | None = None) -> Path:
+    return get_equation_store_dir(profile_id=profile_id) / "blobs"
+
+
+def retire_legacy_equation_store(
+    profile_ids: list[str] | set[str] | tuple[str, ...] | None = None,
+) -> bool:
+    """Remove recognized files from the retired shared ``<data_dir>/equation_store``.
+
+    Because store keys now include ``profile_id`` and each profile owns
+    ``<profile_dir>/equation_store/``, entries in the old shared store can never
+    be looked up again and would otherwise stay on disk outside the reach of
+    per-profile permanent media deletion.
+
+    Safety checks:
+    - Never touch ``<data_dir>/equation_store`` if it is a configured profile's
+      root directory (e.g. a profile whose ID is literally ``"equation_store"``).
+    - Only remove recognized legacy store artifacts (``equations.db``,
+      ``equations.db-wal``, ``equations.db-shm``, and ``blobs/``) and remove
+      the parent directory only when empty.
+    """
+    legacy_dir = app_dirs.get_data_dir() / "equation_store"
+    if not legacy_dir.exists() and not legacy_dir.is_symlink():
+        return False
+
+    legacy_resolved = legacy_dir.resolve(strict=False)
+    resolved_profile_ids: list[str]
+    if profile_ids is not None:
+        resolved_profile_ids = list(profile_ids)
+    else:
+        try:
+            from config import get_settings
+
+            resolved_profile_ids = [p.id for p in get_settings().profiles]
+        except Exception:  # noqa: BLE001 — fallback when config not initialized
+            resolved_profile_ids = []
+
+    for pid in resolved_profile_ids:
+        profile_root = app_dirs.get_profile_dir(profile_id=pid).resolve(strict=False)
+        if profile_root == legacy_resolved:
+            log.info(
+                "skipping legacy equation store retirement; path is a configured profile root",
+                profile=pid,
+            )
+            return False
+
+    try:
+        if legacy_dir.is_symlink() or legacy_dir.is_file():
+            legacy_dir.unlink()
+            log.info("retired legacy shared equation store path: %s", legacy_dir)
+            return True
+        if not legacy_dir.is_dir():
+            return False
+
+        removed_any = False
+        for filename in ("equations.db", "equations.db-wal", "equations.db-shm"):
+            target = legacy_dir / filename
+            if target.is_file() or target.is_symlink():
+                target.unlink()
+                removed_any = True
+        blobs_dir = legacy_dir / "blobs"
+        if blobs_dir.is_symlink() or blobs_dir.is_file():
+            blobs_dir.unlink()
+            removed_any = True
+        elif blobs_dir.is_dir():
+            shutil.rmtree(blobs_dir)
+            removed_any = True
+
+        if removed_any:
+            if not any(legacy_dir.iterdir()):
+                legacy_dir.rmdir()
+            log.info("retired legacy shared equation store: %s", legacy_dir)
+        return removed_any
+    except OSError as exc:
+        log.warning(
+            "failed to retire legacy equation store %s: %s",
+            legacy_dir,
+            exc,
+        )
+        return False

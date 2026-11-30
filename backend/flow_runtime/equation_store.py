@@ -1,15 +1,16 @@
-"""Global equation store.
+"""Profile-scoped equation store.
 
 Stores computational results (tool outputs, LLM responses, code execution
-results) shared across flows when the computational identity matches.
-HITL results are NOT stored here — they live in each flow's state.db.
+results) shared across flows within the same profile when the computational
+identity matches. HITL results are NOT stored here — they live in each flow's
+state.db.
 
 The equation store is durable, not a cache (non-deterministic results
 cannot be faithfully recomputed).
 
 Storage layout:
 
-    <data_dir>/equation_store/
+    <profile_dir>/equation_store/
     ├── equations.db    # sqlite: metadata + lookup index
     └── blobs/
         └── <hash_prefix>/<content_hash>   # large result blobs
@@ -27,7 +28,7 @@ import sqlite3
 import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from .paths import (
     get_equation_store_blobs_dir,
@@ -58,7 +59,35 @@ _ENTRIES_INDEX = (
 )
 
 
-def blob_path_for_hash(content_hash: str, blobs_root: Optional[Path] = None) -> Path:
+def _value_references_media_ids(value: Any, target_ids: set[int]) -> bool:
+    """Return True if a parsed JSON payload references any media ID in ``target_ids``."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if (
+                key in ("media_id", "source_media_id", "result_media_id")
+                and isinstance(item, int)
+                and not isinstance(item, bool)
+                and item in target_ids
+            ):
+                return True
+            if key in ("media_ids", "result_media_ids") and isinstance(item, list):
+                if any(
+                    isinstance(mid, int) and not isinstance(mid, bool) and mid in target_ids
+                    for mid in item
+                ):
+                    return True
+            if _value_references_media_ids(item, target_ids):
+                return True
+    elif isinstance(value, list):
+        return any(_value_references_media_ids(item, target_ids) for item in value)
+    return False
+
+
+def blob_path_for_hash(
+    content_hash: str,
+    blobs_root: Optional[Path] = None,
+    profile_id: Optional[str] = None,
+) -> Path:
     """Compute the on-disk path for a blob given its content hash.
 
     Uses the first two hex characters as a prefix bucket so ~256 directories
@@ -66,19 +95,37 @@ def blob_path_for_hash(content_hash: str, blobs_root: Optional[Path] = None) -> 
     """
     if len(content_hash) < 3:
         raise ValueError(f"content_hash too short for prefix bucketing: {content_hash!r}")
-    root = blobs_root if blobs_root is not None else get_equation_store_blobs_dir()
+    root = (
+        blobs_root
+        if blobs_root is not None
+        else get_equation_store_blobs_dir(profile_id=profile_id)
+    )
     return root / content_hash[:2] / content_hash
 
 
 class EquationStore:
     """File-backed equation store. Thread-safe for concurrent writers."""
 
-    def __init__(self, store_dir: Optional[Path] = None) -> None:
-        self._store_dir = store_dir if store_dir is not None else get_equation_store_dir()
+    def __init__(
+        self,
+        store_dir: Optional[Path] = None,
+        *,
+        profile_id: Optional[str] = None,
+    ) -> None:
+        self._profile_id = profile_id
+        self._store_dir = (
+            store_dir
+            if store_dir is not None
+            else get_equation_store_dir(profile_id=profile_id)
+        )
         self._db_path = self._store_dir / "equations.db"
         self._blobs_dir = self._store_dir / "blobs"
         self._lock = threading.Lock()
         self._initialized = False
+
+    @property
+    def profile_id(self) -> Optional[str]:
+        return self._profile_id
 
     @property
     def db_path(self) -> Path:
@@ -250,30 +297,19 @@ class EquationStore:
         finally:
             conn.close()
 
-    def scrub_deleted_media(self, media_ids: set[int]) -> int:
+    def scrub_deleted_media(self, media_ids: Iterable[int]) -> int:
         """Delete equation-store entries referencing any permanently deleted media ID.
 
         Also deletes any unreferenced content-addressed blobs on disk and
         truncates the WAL so deleted rows leave no residual bytes.
         """
-        if not media_ids or not self._db_path.is_file():
+        target_ids = {int(mid) for mid in media_ids if mid is not None}
+        if not target_ids or not self._db_path.is_file():
             return 0
         self.initialize()
 
-        def _references_deleted(obj: Any) -> bool:
-            if isinstance(obj, dict):
-                for key, val in obj.items():
-                    if key in ("media_id", "source_media_id", "result_media_id") and isinstance(val, int) and val in media_ids:
-                        return True
-                    if key in ("media_ids", "result_media_ids") and isinstance(val, list):
-                        if any(isinstance(v, int) and v in media_ids for v in val):
-                            return True
-                    if _references_deleted(val):
-                        return True
-            elif isinstance(obj, list):
-                return any(_references_deleted(v) for v in obj)
-            return False
-
+        keys_to_delete: list[str] = []
+        candidate_blobs: set[str] = set()
         conn = self._connect()
         try:
             conn.row_factory = sqlite3.Row
@@ -282,23 +318,24 @@ class EquationStore:
                 "FROM equation_store_entries "
                 "WHERE result_media_ids IS NOT NULL OR result_small IS NOT NULL"
             ).fetchall()
-            keys_to_delete: list[str] = []
-            candidate_blobs: set[str] = set()
             for row in rows:
                 matched = False
                 if row["result_media_ids"]:
                     try:
-                        ids = json.loads(row["result_media_ids"])
-                        if isinstance(ids, list) and any(isinstance(v, int) and v in media_ids for v in ids):
+                        parsed_ids = json.loads(row["result_media_ids"])
+                        if isinstance(parsed_ids, list) and any(
+                            isinstance(mid, int) and not isinstance(mid, bool) and mid in target_ids
+                            for mid in parsed_ids
+                        ):
                             matched = True
-                    except (json.JSONDecodeError, TypeError):
+                    except (json.JSONDecodeError, ValueError, TypeError):
                         pass
                 if not matched and row["result_small"]:
                     try:
-                        small = json.loads(row["result_small"])
-                        if _references_deleted(small):
+                        parsed_small = json.loads(row["result_small"])
+                        if _value_references_media_ids(parsed_small, target_ids):
                             matched = True
-                    except (json.JSONDecodeError, TypeError):
+                    except (json.JSONDecodeError, ValueError, TypeError):
                         pass
                 if matched:
                     keys_to_delete.append(row["store_key"])
@@ -308,19 +345,29 @@ class EquationStore:
             if not keys_to_delete:
                 return 0
 
-            placeholders = ",".join("?" for _ in keys_to_delete)
-            conn.execute(
-                f"DELETE FROM equation_store_entries WHERE store_key IN ({placeholders})",
-                keys_to_delete,
-            )
-            orphaned_blobs: list[str] = []
-            for blob_hash in candidate_blobs:
-                still_used = conn.execute(
-                    "SELECT 1 FROM equation_store_entries WHERE result_blob_hash = ? LIMIT 1",
-                    (blob_hash,),
-                ).fetchone()
-                if still_used is None:
-                    orphaned_blobs.append(blob_hash)
+            chunk_size = 500
+            for i in range(0, len(keys_to_delete), chunk_size):
+                chunk = keys_to_delete[i : i + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                conn.execute(
+                    f"DELETE FROM equation_store_entries WHERE store_key IN ({placeholders})",
+                    chunk,
+                )
+            surviving_blobs: set[str] = set()
+            if candidate_blobs:
+                candidate_list = list(candidate_blobs)
+                for i in range(0, len(candidate_list), chunk_size):
+                    chunk = candidate_list[i : i + chunk_size]
+                    blob_placeholders = ",".join("?" for _ in chunk)
+                    surviving_blobs.update(
+                        row[0]
+                        for row in conn.execute(
+                            f"SELECT DISTINCT result_blob_hash FROM equation_store_entries "
+                            f"WHERE result_blob_hash IN ({blob_placeholders})",
+                            chunk,
+                        ).fetchall()
+                        if row[0]
+                    )
             conn.commit()
             try:
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -329,7 +376,7 @@ class EquationStore:
         finally:
             conn.close()
 
-        for blob_hash in orphaned_blobs:
+        for blob_hash in candidate_blobs - surviving_blobs:
             try:
                 self._blob_path(blob_hash).unlink(missing_ok=True)
             except OSError:
@@ -337,28 +384,53 @@ class EquationStore:
         return len(keys_to_delete)
 
 
-_store_singleton: Optional[EquationStore] = None
+_stores_by_profile: dict[str, EquationStore] = {}
 _store_singleton_lock = threading.Lock()
 
 
-def get_equation_store() -> EquationStore:
-    """Return the process-wide EquationStore singleton.
+def get_equation_store(profile_id: Optional[str] = None) -> EquationStore:
+    """Return the profile-scoped EquationStore instance.
 
     Tests that need isolation should construct their own EquationStore with an
-    explicit `store_dir` rather than using this singleton.
+    explicit `store_dir` rather than using this cache.
     """
-    global _store_singleton
-    if _store_singleton is None:
+    from core.profile_context import get_current_profile
+
+    resolved_profile_id = profile_id or get_current_profile()
+    expected_dir = get_equation_store_dir(profile_id=resolved_profile_id)
+    store = _stores_by_profile.get(resolved_profile_id)
+    if store is None or store._store_dir != expected_dir:
         with _store_singleton_lock:
-            if _store_singleton is None:
-                store = EquationStore()
+            store = _stores_by_profile.get(resolved_profile_id)
+            if store is None or store._store_dir != expected_dir:
+                store = EquationStore(
+                    store_dir=expected_dir,
+                    profile_id=resolved_profile_id,
+                )
                 store.initialize()
-                _store_singleton = store
-    return _store_singleton
+                _stores_by_profile[resolved_profile_id] = store
+    return store
 
 
-def reset_equation_store_singleton() -> None:
-    """Reset the process-wide singleton (for tests that rebind the data dir)."""
-    global _store_singleton
+def scrub_deleted_media(
+    media_ids: Iterable[int],
+    *,
+    profile_id: Optional[str] = None,
+) -> int:
+    """Scrub deleted media IDs from the active or specified profile's EquationStore only."""
+    from core.profile_context import get_current_profile
+
+    resolved_profile_id = profile_id or get_current_profile()
+    db_path = get_equation_store_db_path(profile_id=resolved_profile_id)
+    if not db_path.exists():
+        return 0
+    return get_equation_store(profile_id=resolved_profile_id).scrub_deleted_media(media_ids)
+
+
+def reset_equation_store_singleton(profile_id: Optional[str] = None) -> None:
+    """Reset cached profile EquationStore instance(s) (for tests that rebind the data dir)."""
     with _store_singleton_lock:
-        _store_singleton = None
+        if profile_id is None:
+            _stores_by_profile.clear()
+        else:
+            _stores_by_profile.pop(profile_id, None)

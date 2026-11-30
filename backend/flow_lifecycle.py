@@ -86,22 +86,27 @@ def _flow_inputs(flow: Flow) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-async def _apply_task_count_delta(flow_id: int, delta: int) -> Optional[int]:
+async def _apply_task_count_delta(
+    flow_id: int,
+    delta: int,
+    *,
+    profile_id: Optional[str] = None,
+) -> Optional[int]:
     """Apply a signed delta to flows.pending_task_count atomically.
 
-    Runs in whatever profile context the broadcast was fired under (the
-    engine is started from a profile-scoped request, and contextvars
-    propagate through loop.create_task). Returns the new count, or None
-    when we couldn't resolve a DB session.
+    Uses the explicitly bound ``profile_id`` when provided (so off-context
+    callbacks like provider tools-changed notifications never write to the
+    wrong profile), falling back to the active profile context. Returns the
+    new count, or None when we couldn't resolve a DB session.
 
     Clamps at zero so an out-of-order resolved event can't push the
     counter negative if the corresponding created event hasn't committed
     yet. The reconciliation pass will correct any drift regardless.
     """
     try:
-        profile_id = get_current_profile()
+        resolved_profile_id = profile_id or get_current_profile()
         registry = get_database_registry()
-        db = registry.get_database(profile_id)
+        db = registry.get_database(resolved_profile_id)
     except Exception:  # noqa: BLE001
         log.debug("task count delta skipped; no DB context", flow_id=flow_id)
         return None
@@ -129,27 +134,62 @@ async def _apply_task_count_delta(flow_id: int, delta: int) -> Optional[int]:
         return result.scalar_one_or_none()
 
 
-async def _broadcast(event: str, payload: dict[str, Any]) -> None:
-    # Maintain the denormalized counter before broadcasting so listeners
-    # that refetch on the event see the updated number.
-    flow_id = payload.get("flow_id") if isinstance(payload, dict) else None
-    if isinstance(flow_id, int):
-        if event == "flow_task_created":
-            new_count = await _apply_task_count_delta(flow_id, +1)
-            if new_count is not None:
-                payload["pending_task_count"] = new_count
-        elif event == "flow_task_resolved":
-            new_count = await _apply_task_count_delta(flow_id, -1)
-            if new_count is not None:
-                payload["pending_task_count"] = new_count
-    # Telemetry tap: flow run outcomes + HITL resolution latency derive
-    # from the same broadcast stream every runtime event flows through.
-    try:
-        import flow_telemetry
-        flow_telemetry.on_runtime_broadcast(event, payload)
-    except Exception:  # noqa: BLE001 — telemetry never affects the app
-        pass
-    await ws_manager.broadcast(event, payload)
+async def _broadcast(
+    event: str,
+    payload: dict[str, Any],
+    *,
+    profile_id: Optional[str] = None,
+) -> None:
+    from contextlib import nullcontext
+    from core.profile_context import ProfileScope
+
+    resolved_profile_id = profile_id
+    if resolved_profile_id is None and isinstance(payload, dict):
+        raw_profile = payload.get("profile_id")
+        if isinstance(raw_profile, str) and raw_profile:
+            resolved_profile_id = raw_profile
+    if resolved_profile_id is None:
+        try:
+            resolved_profile_id = get_current_profile()
+        except Exception:  # noqa: BLE001
+            resolved_profile_id = None
+
+    scope = ProfileScope(resolved_profile_id) if resolved_profile_id else nullcontext()
+    with scope:
+        # Maintain the denormalized counter before broadcasting so listeners
+        # that refetch on the event see the updated number.
+        flow_id = payload.get("flow_id") if isinstance(payload, dict) else None
+        if isinstance(flow_id, int):
+            if event == "flow_task_created":
+                new_count = await _apply_task_count_delta(
+                    flow_id, +1, profile_id=resolved_profile_id
+                )
+                if new_count is not None:
+                    payload["pending_task_count"] = new_count
+            elif event == "flow_task_resolved":
+                new_count = await _apply_task_count_delta(
+                    flow_id, -1, profile_id=resolved_profile_id
+                )
+                if new_count is not None:
+                    payload["pending_task_count"] = new_count
+        # Telemetry tap: flow run outcomes + HITL resolution latency derive
+        # from the same broadcast stream every runtime event flows through.
+        try:
+            import flow_telemetry
+            flow_telemetry.on_runtime_broadcast(event, payload)
+        except Exception:  # noqa: BLE001 — telemetry never affects the app
+            pass
+        await ws_manager.broadcast(
+            event, payload, profile_id=resolved_profile_id
+        )
+
+
+def _make_profile_broadcast(profile_id: str):
+    """Create a broadcast callback permanently bound to ``profile_id``."""
+    async def _scoped_broadcast(event: str, payload: dict[str, Any]) -> None:
+        await _broadcast(event, payload, profile_id=profile_id)
+
+    return _scoped_broadcast
 
 
 async def reconcile_pending_task_counts(session) -> dict[int, int]:
@@ -217,10 +257,15 @@ async def recover_running_flows(session) -> list[int]:
     return recovered
 
 
-def _build_runtime(flow: Flow) -> FlowRuntime:
+def _build_runtime(flow: Flow, *, profile_id: Optional[str] = None) -> FlowRuntime:
     """Construct a FlowRuntime for a flow row, wired to ws_manager."""
-    program_path = get_flow_program_path(flow.id)
-    state_db_path = get_flow_state_db_path(flow.id)
+    from core.profile_context import ProfileScope
+
+    resolved_profile_id = profile_id or get_current_profile()
+    with ProfileScope(resolved_profile_id):
+        program_path = get_flow_program_path(flow.id)
+        state_db_path = get_flow_state_db_path(flow.id)
+        store = get_equation_store(profile_id=resolved_profile_id)
     return FlowRuntime(
         flow.id,
         state_db_path,
@@ -233,9 +278,10 @@ def _build_runtime(flow: Flow) -> FlowRuntime:
                 flow.id, flow.project_id
             ),
         ),
-        store=get_equation_store(),
-        broadcast=_broadcast,
+        store=store,
+        broadcast=_make_profile_broadcast(resolved_profile_id),
         project_id=flow.project_id,
+        profile_id=resolved_profile_id,
         persist_media_results=True,
     )
 

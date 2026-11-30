@@ -438,6 +438,11 @@ class TestA4LocalDiskCachesAndWorkspaces:
         project_root.mkdir(parents=True, exist_ok=True)
         monkeypatch.setattr(app_dirs, "get_data_dir", lambda: data_dir)
         monkeypatch.setattr(app_dirs, "get_cache_dir", lambda: cache_dir)
+        monkeypatch.setattr(
+            app_dirs,
+            "get_profile_dir",
+            lambda modifier="", profile_id="default": data_dir / (profile_id or "default"),
+        )
 
         async with db_session() as session:
             proj = Project(name="Secret Project", root_path=str(project_root))
@@ -449,8 +454,8 @@ class TestA4LocalDiskCachesAndWorkspaces:
             await session.flush()
             chat_id = chat.id
 
-            default_ws = data_dir / "chats" / str(chat_id) / "workspace"
-            legacy_ws = cache_dir / "workspaces" / str(chat_id)
+            default_ws = data_dir / "default" / "chats" / str(chat_id) / "workspace"
+            legacy_ws = cache_dir / "profiles" / "default" / "workspaces" / str(chat_id)
             proj_ws = project_root / "chats" / str(chat_id) / "workspace"
             ephemeral_jpg = cache_dir / "agent-vision" / "ephemeral" / "chat_snap.jpg"
             for d in (default_ws, legacy_ws, proj_ws, ephemeral_jpg.parent):
@@ -480,7 +485,7 @@ class TestA4LocalDiskCachesAndWorkspaces:
 
         while await _process_profile("default"):
             pass
-        assert not (data_dir / "chats" / str(chat_id)).exists()
+        assert not (data_dir / "default" / "chats" / str(chat_id)).exists()
         assert not legacy_ws.exists()
         assert not (project_root / "chats" / str(chat_id)).exists()
         assert not ephemeral_jpg.exists()
@@ -771,7 +776,7 @@ class TestA6AndA8DatabaseScrubbing:
 
         eq_store = EquationStore(tmp_path / "eq-store")
         eq_store.initialize()
-        monkeypatch.setattr(eq_mod, "get_equation_store", lambda: eq_store)
+        monkeypatch.setattr(eq_mod, "get_equation_store", lambda profile_id=None: eq_store)
         eq_conn = eq_store._connect()
         assert eq_conn.execute("PRAGMA secure_delete").fetchone()[0] == 1
         eq_conn.close()

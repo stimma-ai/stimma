@@ -578,6 +578,11 @@ def isolated_dirs(monkeypatch, tmp_path):
 
     monkeypatch.setattr(app_dirs, "get_data_dir", lambda *a, **k: tmp_path)
     monkeypatch.setattr(app_dirs, "get_cache_dir", lambda *a, **k: tmp_path / "cache")
+    monkeypatch.setattr(
+        app_dirs,
+        "get_profile_dir",
+        lambda modifier="", profile_id="default": tmp_path / (profile_id or "default"),
+    )
     return tmp_path
 
 
@@ -622,7 +627,9 @@ class TestChatsStayInTheirProject:
 
     async def test_move_chat_moves_workspace_and_broadcasts(self, client, isolated_dirs, broadcasts):
         from agent.v2.workspace import get_workspace_dir
+        from core.profile_context import get_current_profile
 
+        profile_dir = isolated_dirs / get_current_profile()
         p = await _project(client, "Move from")
         q = await _project(client, "Move to")
         chat = (await client.post("/api/chats", json={"project_id": p})).json()
@@ -632,7 +639,7 @@ class TestChatsStayInTheirProject:
         response = await client.patch(f"/api/chats/{chat['id']}", json={"project_id": q})
         assert response.status_code == 200, response.text
         assert response.json()["project_id"] == q
-        moved = isolated_dirs / "projects" / str(q) / "chats" / str(chat["id"]) / "workspace"
+        moved = profile_dir / "projects" / str(q) / "chats" / str(chat["id"]) / "workspace"
         assert (moved / "notes.txt").read_text() == "keep me"
         assert not workspace.exists()
         updated = _events(broadcasts, "chat_updated")[-1]
@@ -641,7 +648,7 @@ class TestChatsStayInTheirProject:
         # Out to the top level, via PUT.
         response = await client.put(f"/api/chats/{chat['id']}", json={"project_id": None})
         assert response.status_code == 200, response.text
-        top = isolated_dirs / "chats" / str(chat["id"]) / "workspace"
+        top = profile_dir / "chats" / str(chat["id"]) / "workspace"
         assert (top / "notes.txt").read_text() == "keep me"
         assert not moved.exists()
 
@@ -667,7 +674,9 @@ class TestChatsStayInTheirProject:
     async def test_moving_flow_moves_its_chats(self, client, isolated_dirs, broadcasts):
         from agent.v2 import service
         from agent.v2.workspace import get_workspace_dir
+        from core.profile_context import get_current_profile
 
+        profile_dir = isolated_dirs / get_current_profile()
         p = await _project(client, "Flow from")
         q = await _project(client, "Flow to")
         flow = (await client.post("/api/flows", json={"name": "mover", "project_id": p})).json()
@@ -688,7 +697,7 @@ class TestChatsStayInTheirProject:
         assert response.json()["project_id"] == q
         moved_chat = (await client.get(f"/api/chats/{chat['id']}")).json()
         assert moved_chat["project_id"] == q
-        workspace = isolated_dirs / "projects" / str(q) / "chats" / str(chat["id"]) / "workspace"
+        workspace = profile_dir / "projects" / str(q) / "chats" / str(chat["id"]) / "workspace"
         assert (workspace / "a.txt").read_text() == "a"
         assert _events(broadcasts, "flow_updated")[-1]["project_id"] == q
         assert any(e["chat_id"] == chat["id"] and e["project_id"] == q for e in _events(broadcasts, "chat_updated"))

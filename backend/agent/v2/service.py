@@ -296,32 +296,35 @@ async def _flush_notifications(chat_id: int, notes: list[dict], ws_manager, *, a
 
 async def _wake_for_notification(chat_id: int, notification_id: int, profile_id: str) -> None:
     """Start a turn for a notification nobody has answered yet."""
-    prev = get_active_task(chat_id)
-    if prev and not prev.done() and prev is not asyncio.current_task():
-        await asyncio.gather(prev, return_exceptions=True)
-    from database_registry import get_database_registry
-    db = get_database_registry().get_database(profile_id)
-    async with db.async_session_maker() as session:
-        later = (await session.execute(
-            select(ChatItem.id).where(
-                ChatItem.chat_id == chat_id,
-                ChatItem.id > notification_id,
-                ChatItem.item_type.in_(("assistant_message", "tool_call", "user_message")),
-            ).limit(1)
-        )).scalar_one_or_none()
-        chat = await session.get(Chat, chat_id)
-        settings = {}
-        if chat is not None and chat.generation_settings:
-            try:
-                settings = json.loads(chat.generation_settings)
-            except (json.JSONDecodeError, TypeError):
-                settings = {}
-    if later is not None or is_execution_active(chat_id) or chat is None:
-        return  # a turn since then has seen it
-    if "_v2_pending" in settings or "_v2_ask_pending" in settings:
-        return  # waiting on the user; the receipt is in history for when they answer
-    from routes.chats import _run_agent_background
-    await _run_agent_background(chat_id, None, profile_id)
+    from core.profile_context import ProfileScope
+
+    with ProfileScope(profile_id):
+        prev = get_active_task(chat_id)
+        if prev and not prev.done() and prev is not asyncio.current_task():
+            await asyncio.gather(prev, return_exceptions=True)
+        from database_registry import get_database_registry
+        db = get_database_registry().get_database(profile_id)
+        async with db.async_session_maker() as session:
+            later = (await session.execute(
+                select(ChatItem.id).where(
+                    ChatItem.chat_id == chat_id,
+                    ChatItem.id > notification_id,
+                    ChatItem.item_type.in_(("assistant_message", "tool_call", "user_message")),
+                ).limit(1)
+            )).scalar_one_or_none()
+            chat = await session.get(Chat, chat_id)
+            settings = {}
+            if chat is not None and chat.generation_settings:
+                try:
+                    settings = json.loads(chat.generation_settings)
+                except (json.JSONDecodeError, TypeError):
+                    settings = {}
+        if later is not None or is_execution_active(chat_id) or chat is None:
+            return  # a turn since then has seen it
+        if "_v2_pending" in settings or "_v2_ask_pending" in settings:
+            return  # waiting on the user; the receipt is in history for when they answer
+        from routes.chats import _run_agent_background
+        await _run_agent_background(chat_id, None, profile_id)
 
 
 async def _on_background_finished(run, output: str) -> None:

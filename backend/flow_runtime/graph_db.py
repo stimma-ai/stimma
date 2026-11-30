@@ -866,7 +866,7 @@ def scrub_deleted_media_across_flows(
                 except sqlite3.Error:
                     pass
     try:
-        store = get_equation_store()
+        store = get_equation_store(profile_id=profile_id)
         if store.db_path.is_file():
             total += store.scrub_deleted_media(media_ids)
     except sqlite3.Error:
