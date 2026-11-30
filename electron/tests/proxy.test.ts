@@ -58,9 +58,10 @@ function get(
   port: number,
   reqPath: string,
   headers: Record<string, string> = {},
+  method = 'GET',
 ): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
   return new Promise((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port, path: reqPath, headers }, (res) => {
+    const req = http.request({ host: '127.0.0.1', port, path: reqPath, headers, method }, (res) => {
       let body = ''
       res.setEncoding('utf8')
       res.on('data', (chunk) => (body += chunk))
@@ -133,6 +134,22 @@ test('503s with no target rather than failing the connection', async () => {
   const res = await get(port, '/api/settings')
   assert.equal(res.status, 503)
   assert.equal(JSON.parse(res.body).detail, 'No active device')
+
+  stopProxy()
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('accepts CORS preflights while no target is available', async () => {
+  const dir = tmpDir()
+  const port = await startProxy(dir)
+  setProxyTarget(null)
+
+  const res = await get(port, '/', {
+    origin: 'app://stimma',
+    'access-control-request-method': 'GET',
+  }, 'OPTIONS')
+  assert.equal(res.status, 204)
+  assert.equal(res.headers['access-control-allow-origin'], 'app://stimma')
 
   stopProxy()
   fs.rmSync(dir, { recursive: true, force: true })
@@ -267,6 +284,26 @@ test('502s when the upstream is gone', async () => {
 
   const res = await get(port, '/api/settings')
   assert.equal(res.status, 502)
+
+  stopProxy()
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('accepts CORS preflights while an upstream is booting', async () => {
+  const dir = tmpDir()
+  const up = await upstream((_req, res) => res.end('ok'))
+  const deadPort = up.port
+  await closeUpstream(up)
+
+  const port = await startProxy(dir)
+  setProxyTarget({ host: '127.0.0.1', port: deadPort })
+
+  const res = await get(port, '/', {
+    origin: 'app://stimma',
+    'access-control-request-method': 'GET',
+  }, 'OPTIONS')
+  assert.equal(res.status, 204)
+  assert.equal(res.headers['access-control-allow-origin'], 'app://stimma')
 
   stopProxy()
   fs.rmSync(dir, { recursive: true, force: true })

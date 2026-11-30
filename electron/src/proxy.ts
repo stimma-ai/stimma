@@ -424,6 +424,15 @@ function corsHeadersFor(req: http.IncomingMessage): Record<string, string> {
 }
 
 function unavailable(req: http.IncomingMessage, res: http.ServerResponse): void {
+  // Chromium treats a failed CORS preflight as a network error, then may not
+  // retry the actual request after the backend has finished booting. Accept
+  // the preflight locally while there is no target so the following GET can
+  // receive a retryable 503 instead.
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, corsHeadersFor(req))
+    res.end()
+    return
+  }
   res.writeHead(503, { 'content-type': 'application/json', ...corsHeadersFor(req) })
   res.end(JSON.stringify({ detail: 'No active device' }))
 }
@@ -513,6 +522,14 @@ function forwardRequest(
       // Mid-stream: a JSON tail glued onto half an image is worse than a
       // truncated response the renderer can detect.
       res.destroy()
+      return
+    }
+    // See unavailable(): a non-2xx preflight is remembered by Chromium as a
+    // CORS failure, which strands renderer startup even once this local
+    // backend becomes reachable.
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, corsHeadersFor(req))
+      res.end()
       return
     }
     res.writeHead(502, { 'content-type': 'application/json', ...corsHeadersFor(req) })
