@@ -17,6 +17,11 @@ AGENT_IMAGE_JPEG_QUALITY = 85
 AGENT_IMAGE_CACHE_VERSION = 1
 
 
+def get_cache_dir() -> Path:
+    """Return the active cache directory (delegates dynamically to app_dirs)."""
+    return app_dirs.get_cache_dir()
+
+
 def encode_agent_jpeg(img: Image.Image) -> bytes:
     """Encode pixels for model vision input using the app-wide lossy policy."""
     if img.mode != "RGB":
@@ -44,12 +49,12 @@ def media_agent_jpeg_cache_path(
             f"q{AGENT_IMAGE_JPEG_QUALITY}:v{AGENT_IMAGE_CACHE_VERSION}"
         ).encode("utf-8")
     ).hexdigest()
-    return app_dirs.get_cache_dir() / "agent-vision" / key[:2] / key[2:4] / f"{key}.jpg"
+    return get_cache_dir() / "agent-vision" / key[:2] / key[2:4] / f"{key}.jpg"
 
 
 def ephemeral_agent_vision_dir() -> Path:
     """Directory for short-lived vision snapshots not tied to an immutable Media."""
-    return app_dirs.get_cache_dir() / "agent-vision" / "ephemeral"
+    return get_cache_dir() / "agent-vision" / "ephemeral"
 
 
 def is_ephemeral_vision_path(path_str: str | Path | None) -> bool:

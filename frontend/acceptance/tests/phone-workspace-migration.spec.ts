@@ -96,12 +96,20 @@ test.describe('carrying a local workspace onto the server', () => {
     expect(byKey.has(STATE_KEY('99')), 'a closed tab\'s state stays behind').toBe(false);
     expect(byKey.has('sidebar_width'), 'device state stays behind').toBe(false);
 
-    // Local copies are left alone, so a downgrade still has its workspace.
-    const local = await desktop.evaluate((id) => {
-      const key = Object.keys(localStorage).find(k => k.endsWith(`${id}_workspace_tabs`))!;
-      return JSON.parse(localStorage.getItem(key)!).length;
-    }, id);
-    expect(local).toBe(2);
+    // Migrated local copies are cleared once server migration is verified,
+    // while device-only keys and the migration marker stay behind.
+    const state7Key = STATE_KEY('7');
+    await expect.poll(() => desktop.evaluate(({ id, state7Key }) => ({
+      tabs: Object.keys(localStorage).find(k => k.endsWith(`${id}_workspace_tabs`)) ?? null,
+      state7: Object.keys(localStorage).find(k => k.endsWith(`${id}_${state7Key}`)) ?? null,
+      sidebar: Object.keys(localStorage).filter(k => k.endsWith(`${id}_sidebar_width`)).map(k => localStorage.getItem(k))[0] ?? null,
+      marker: Object.keys(localStorage).filter(k => k.endsWith(`${id}_workspace_migrated`)).map(k => localStorage.getItem(k))[0] ?? null,
+    }), { id, state7Key })).toEqual({
+      tabs: null,
+      state7: null,
+      sidebar: '400',
+      marker: 'claimed',
+    });
     await desktop.context().close();
   });
 
