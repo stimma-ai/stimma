@@ -159,15 +159,35 @@ export async function evictDragCachePaths(tempDir: string, paths: Iterable<strin
  * Called on permanent deletions, profile switches, and app quit so remote
  * full-size media never lingers in OS temp storage.
  */
-export async function clearDragCache(tempDir: string): Promise<void> {
+export async function clearDragCache(
+  tempDir: string,
+  options?: { strict?: boolean },
+): Promise<void> {
+  const strict = options?.strict === true
   dragCacheGeneration += 1
   return enqueueDragOp(async () => {
     const root = path.join(tempDir, ROOT_NAME)
-    await fs.promises.rm(root, { recursive: true, force: true }).catch(() => {})
-    const legacy = (await fs.promises.readdir(tempDir).catch(() => [] as string[]))
-      .filter((entry) => entry.startsWith(LEGACY_PREFIX))
+    if (strict) {
+      await fs.promises.rm(root, { recursive: true, force: true })
+    } else {
+      await fs.promises.rm(root, { recursive: true, force: true }).catch(() => {})
+    }
+    let entries: string[]
+    try {
+      entries = await fs.promises.readdir(tempDir)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code
+      if (strict && code !== 'ENOENT') throw error
+      entries = []
+    }
+    const legacy = entries.filter((entry) => entry.startsWith(LEGACY_PREFIX))
     for (const entry of legacy) {
-      await fs.promises.rm(path.join(tempDir, entry), { recursive: true, force: true }).catch(() => {})
+      const target = path.join(tempDir, entry)
+      if (strict) {
+        await fs.promises.rm(target, { recursive: true, force: true })
+      } else {
+        await fs.promises.rm(target, { recursive: true, force: true }).catch(() => {})
+      }
     }
   })
 }

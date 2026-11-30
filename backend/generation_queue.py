@@ -2774,6 +2774,7 @@ class GenerationQueue:
         *,
         failed_ttl: timedelta = FAILED_JOB_RETENTION,
         cancelled_ttl: timedelta = CANCELLED_JOB_RETENTION,
+        legacy_batch_ttl: timedelta = FAILED_JOB_RETENTION,
         now: Optional[datetime] = None,
     ) -> Dict[str, int]:
         """Hard-delete expired standalone failed/cancelled jobs and scrub parameters on
@@ -2781,6 +2782,7 @@ class GenerationQueue:
         current = now or datetime.utcnow()
         failed_cutoff = current - failed_ttl
         cancelled_cutoff = current - cancelled_ttl
+        legacy_batch_cutoff = current - legacy_batch_ttl
         deleted_failed = 0
         deleted_cancelled = 0
         scrubbed_batch = 0
@@ -2838,13 +2840,16 @@ class GenerationQueue:
                                 continue
                         else:
                             # Legacy rows without batch_total: wait until the newest row in
-                            # the batch is past the failed retention cutoff before scrubbing.
+                            # the batch is past legacy_batch_ttl (FAILED_JOB_RETENTION by
+                            # default, even during startup where standalone failed_ttl=0) so
+                            # recent legacy failed siblings stay retryable and their inputs
+                            # survive the startup privacy sweep.
                             timestamps = [
                                 (r.completed_at or r.created_at)
                                 for r in rows
                                 if (r.completed_at or r.created_at) is not None
                             ]
-                            if not timestamps or max(timestamps) > failed_cutoff:
+                            if not timestamps or max(timestamps) > legacy_batch_cutoff:
                                 continue
                         for r in rows:
                             if r.status not in ('failed', 'cancelled'):

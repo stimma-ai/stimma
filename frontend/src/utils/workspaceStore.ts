@@ -580,8 +580,9 @@ interface Snapshot {
   migration?: { claimed?: boolean }
 }
 
-export async function readSnapshot(): Promise<Snapshot> {
-  const { data } = await axios.get(`${getApiBase()}/workspace`)
+export async function readSnapshot(profile?: string | null): Promise<Snapshot> {
+  const config = profile ? ({ profileId: profile } as object) : undefined
+  const { data } = await axios.get(`${getApiBase()}/workspace`, config)
   return data
 }
 
@@ -644,7 +645,7 @@ export async function rehydrate(): Promise<void> {
   activeReads.add(touched)
   let again = false
   try {
-    const snapshot = await readSnapshot()
+    const snapshot = await readSnapshot(profile)
     if (readFor !== epoch || profile !== getCurrentProfileId() || !profile) return
     installSnapshot(snapshot, profile, false, touched)
   } catch {
@@ -738,9 +739,12 @@ function basePrefix(): string {
  * server, channel and profile, since the server's copy can't belong to anything
  * else. Keys it doesn't recognize are not this profile's, and stay local.
  */
-export function docKeyFor(fullKey: string, profile: string | null = getCurrentProfileId()): string | null {
+export function docKeyFor(
+  fullKey: string,
+  profile: string | null = getCurrentProfileId(),
+  dbGuid: string | null = getCurrentDbGuid(),
+): string | null {
   const base = basePrefix()
-  const dbGuid = getCurrentDbGuid()
   for (const token of [profile, dbGuid, 'global']) {
     if (!token) continue
     const prefix = `${base}_${token}_`
@@ -867,12 +871,20 @@ export async function fetchBlobDoc(key: string): Promise<string | null> {
   }
 }
 
-export async function storeBlobDoc(key: string, body: string, options?: { ifAbsent?: boolean }): Promise<void> {
+export async function storeBlobDoc(
+  key: string,
+  body: string,
+  options?: { ifAbsent?: boolean; profileId?: string | null },
+): Promise<void> {
+  const requestProfile = options?.profileId ?? boundProfile
+  const writeEpoch = epoch
   try {
     const { data } = await axios.put(`${getApiBase()}/workspace/blobs/${encodeURI(key)}`, body, {
       params: { origin: clientId, if_absent: options?.ifAbsent ?? false },
       headers: { 'Content-Type': 'application/octet-stream' },
-    })
+      ...(requestProfile ? { profileId: requestProfile } : {}),
+    } as object)
+    if (writeEpoch !== epoch || (requestProfile && boundProfile !== requestProfile)) return
     // Keep the listing current without waiting for the event we'll ignore.
     for (const change of data?.changes ?? []) {
       docs.set(docId(change.namespace, change.key), { value: {}, rev: change.rev })
