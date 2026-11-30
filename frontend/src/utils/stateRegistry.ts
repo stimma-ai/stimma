@@ -82,6 +82,7 @@ export const STATE_REGISTRY = {
     'mask_editor:editor_height', 'workspace_outbox',
     'workspace_migrated', 'workspace_blobs_migrated', 'workspace_client_id', 'tool:pending_input',
     'tool:pending_generation', 'tool:pending_generation_mask', 'stimma:deletion_epoch',
+    'stimma_privacy_sweep_v1',
   ],
   /** Names in the server's user_preferences, which was never client storage. */
   serverPreference: [

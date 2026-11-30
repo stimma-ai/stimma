@@ -18,7 +18,7 @@ import { readPackagedMetadata, resolveIdentity } from './identity'
 import { registerIpcHandlers } from './ipc'
 import { initDevices, startCachedDeviceConnection, setConnectionStateListener } from './devices'
 import { clearDragCacheSync } from './dragCache'
-import { clearLegacyHttpCacheOnce } from './mediaCache'
+import { runElectronPrivacySweepOnce } from './privacySweep'
 import { startProxy, stopProxy } from './proxy'
 import { initLog, log } from './log'
 import { installApplicationMenu } from './menu'
@@ -161,16 +161,27 @@ if (process.argv.includes('--prepare-python-runtime')) {
     } catch (e) {
       log.warn('legacy-storage', `Import preparation failed: ${e}`)
     }
-    // Clear any legacy 1-year immutable HTTP disk cache entries from prior
-    // releases before the first window renders so old cached bytes cannot
-    // bypass PIN checks or serve permanently deleted media.
+    // One-time upgrade privacy sweep: evict pre-Phase-2 Chromium HTTP disk
+    // cache bytes and any stale `<temp>/stimma-drag/` files before the first
+    // window loads, gated by `privacy-sweep-v1.json` in `userData`. Preserves
+    // cookies, localStorage, auth/PIN session state, and the surgical
+    // `media-cache` (reconciled via the backend's `deletion_epoch`).
     try {
-      const cleared = await clearLegacyHttpCacheOnce(identity.dataDir, () =>
-        session.defaultSession.clearCache(),
-      )
-      if (cleared) log.info('stimma', 'Cleared legacy Chromium HTTP cache on upgrade')
+      const sweep = await runElectronPrivacySweepOnce({
+        userDataDir: app.getPath('userData'),
+        tempDir: app.getPath('temp'),
+        sessions: [session.defaultSession],
+        fromPartition: (partition) => session.fromPartition(partition),
+        fromPath: (partitionPath) => session.fromPath(partitionPath),
+      })
+      if (!sweep.alreadyCompleted) {
+        log.info(
+          'stimma',
+          `Completed one-time Electron privacy sweep (sessions=${sweep.clearedSessions}, dragCache=${sweep.clearedDragCache})`,
+        )
+      }
     } catch (e) {
-      log.warn('stimma', `Failed to clear legacy Chromium HTTP cache: ${e}`)
+      log.warn('stimma', `Failed to run one-time Electron privacy sweep: ${e}`)
     }
     restoreWindows()
     log.info('stimma', 'Windows restored')

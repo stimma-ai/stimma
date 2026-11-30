@@ -450,3 +450,170 @@ test('a reread that skipped a just-acknowledged document reads again for its oth
   releaseRead()
   await expect.poll(() => page.evaluate(() => window.workspace.getDoc('kv', 'k'))).toEqual({ a: 5, b: 2 })
 })
+
+test('S6: mid-migration and mid-snapshot profile switches still carry the captured profile header', async t => {
+  const OTHER = 'profile-other'
+
+  // 1) Synchronous switch right after activateWorkspace() starts POST /api/workspace/migrate.
+  const { page } = await fixture(t, {
+    local: {
+      [`${P}workspace_tabs`]: JSON.stringify([{ id: 'tool:comfyui:flux:7', type: 'tool', instanceId: '7' }]),
+      [`${P}tool_comfyui_flux__i_7_state`]: JSON.stringify({ prompt: 'profile-a-prompt' }),
+    },
+  })
+
+  const migrateHeaders = []
+  await page.route('**/api/workspace/migrate', async route => {
+    migrateHeaders.push(route.request().headers()['x-profile-id'])
+    return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ applied: true, repeat: false, stats: {} }) })
+  })
+
+  const snapshotHeaders = []
+  await page.route('**/api/workspace', async route => {
+    const hdr = route.request().headers()['x-profile-id']
+    snapshotHeaders.push(hdr)
+    return route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify({
+        docs: [{ namespace: 'kv', key: 'profile_marker', value: { owner: hdr }, rev: snapshotHeaders.length }],
+        closed_tabs: [],
+        migration: { claimed: true },
+      }),
+    })
+  })
+
+  await page.evaluate(OTHER => {
+    window.__migrateAct = window.workspace.activateWorkspace({ workspace_sync: 1 })
+    window.workspace.setCurrentProfileId(OTHER)
+  }, OTHER)
+
+  await page.evaluate(() => window.__migrateAct)
+  await expect.poll(() => page.evaluate(() => window.workspace.getDoc('kv', 'profile_marker'))).toEqual({ owner: OTHER })
+  assert.deepEqual(migrateHeaders, [PROFILE])
+  assert.deepEqual(snapshotHeaders, [OTHER])
+  assert.equal(await page.evaluate(P => localStorage.getItem(`${P}workspace_migrated`), P), null)
+
+  // 2) Switch right after activateWorkspace() enters readSnapshot(PROFILE) (already migrated)
+  // before Axios request interceptors run.
+  const { page: page2 } = await fixture(t, {
+    local: {
+      [`${P}workspace_migrated`]: 'archived',
+    },
+  })
+  const snapHeaders2 = []
+  await page2.route('**/api/workspace', async route => {
+    const hdr = route.request().headers()['x-profile-id']
+    snapHeaders2.push(hdr)
+    return route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify({
+        docs: [{ namespace: 'kv', key: 'profile_marker', value: { owner: hdr }, rev: snapHeaders2.length }],
+        closed_tabs: [],
+        migration: { claimed: true },
+      }),
+    })
+  })
+
+  await page2.evaluate(async OTHER => {
+    window.__snapAct = window.workspace.activateWorkspace({ workspace_sync: 1 })
+    // Let migrateIfNeeded's already-resolved promise resume into readSnapshot(PROFILE),
+    // then switch before Axios's request interceptor runs.
+    await Promise.resolve()
+    window.workspace.setCurrentProfileId(OTHER)
+  }, OTHER)
+
+  await page2.evaluate(() => window.__snapAct)
+  await expect.poll(() => page2.evaluate(() => window.workspace.getDoc('kv', 'profile_marker'))).toEqual({ owner: OTHER })
+  assert.deepEqual(snapHeaders2, [PROFILE, OTHER])
+})
+
+test('S6: activation-driven IndexedDB blob upload sends captured GET/PUT headers and never pollutes the next profile', async t => {
+  const OTHER = 'profile-other'
+  const P_OTHER = `stimma_${BUNDLE}_default_${OTHER}_`
+  const blobKeyA = `${P}tool_comfyui_flux__i_7_mask`
+  const blobKeyB = `${P_OTHER}tool_comfyui_flux__i_9_mask`
+
+  const { page } = await fixture(t, {
+    local: {
+      [`${P}workspace_tabs`]: JSON.stringify([{ id: 'tool:comfyui:flux:7', type: 'tool', instanceId: '7' }]),
+      [`${P}tool_comfyui_flux__i_7_state`]: JSON.stringify({ prompt: 'profile-a-prompt' }),
+    },
+  })
+
+  // Seed real IndexedDB blobs for both PROFILE and OTHER before activation.
+  await page.evaluate(async ({ blobKeyA, blobKeyB }) => {
+    await window.workspace.putBlob(blobKeyA, 'data:image/png;base64,MASK_A')
+    await window.workspace.putBlob(blobKeyB, 'data:image/png;base64,MASK_B')
+  }, { blobKeyA, blobKeyB })
+
+  const migrateHeaders = []
+  await page.route('**/api/workspace/migrate', async route => {
+    migrateHeaders.push(route.request().headers()['x-profile-id'])
+    return route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify({ applied: true, repeat: false, stats: {} }),
+    })
+  })
+
+  const snapshotHeaders = []
+  await page.route('**/api/workspace', async route => {
+    const hdr = route.request().headers()['x-profile-id']
+    snapshotHeaders.push(hdr)
+    return route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify({
+        docs: [{ namespace: 'kv', key: 'profile_marker', value: { owner: hdr }, rev: snapshotHeaders.length }],
+        closed_tabs: [],
+        migration: { claimed: true },
+      }),
+    })
+  })
+
+  const blobHeaders = []
+  let releaseBlob
+  await page.route('**/api/workspace/blobs/**', async route => {
+    blobHeaders.push(route.request().headers()['x-profile-id'])
+    await new Promise(resolve => { releaseBlob = resolve })
+    return route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify({
+        changes: [{ namespace: 'blob', key: 'tool_comfyui_flux__i_7_mask', rev: 9 }],
+      }),
+    })
+  })
+
+  // Drive migration, snapshot read, and IndexedDB blob upload through activateWorkspace().
+  await page.evaluate(() => {
+    window.__profileAActivation = window.workspace.activateWorkspace({ workspace_sync: 1 })
+  })
+
+  await expect.poll(() => typeof releaseBlob).toBe('function')
+  assert.deepEqual(migrateHeaders, [PROFILE])
+  assert.deepEqual(snapshotHeaders, [PROFILE])
+  assert.deepEqual(blobHeaders, [PROFILE])
+
+  // Switch to OTHER while PROFILE's PUT /api/workspace/blobs/... is in flight, and wait
+  // for OTHER to finish hydrating its own workspace snapshot.
+  await page.evaluate(OTHER => window.workspace.setCurrentProfileId(OTHER), OTHER)
+  await expect.poll(() => page.evaluate(() => window.workspace.getDoc('kv', 'profile_marker'))).toEqual({ owner: OTHER })
+  assert.deepEqual(snapshotHeaders, [PROFILE, OTHER])
+
+  // Release the held PUT and deterministically await PROFILE's activation promise to settle.
+  releaseBlob()
+  await page.evaluate(() => window.__profileAActivation)
+
+  // PROFILE's late PUT response must NOT pollute OTHER's in-memory docs or wipe IndexedDB blobs.
+  assert.equal(
+    await page.evaluate(() => window.workspace.getDoc('blob', 'tool_comfyui_flux__i_7_mask')),
+    undefined,
+  )
+  assert.deepEqual(
+    await page.evaluate(() => window.workspace.getDoc('kv', 'profile_marker')),
+    { owner: OTHER },
+  )
+  assert.equal(await page.evaluate(P => localStorage.getItem(`${P}workspace_blobs_migrated`), P), null)
+  assert.equal(await page.evaluate(P => localStorage.getItem(`${P}stimma_privacy_sweep_v1`), P), null)
+  const remainingBlobs = await page.evaluate(() => window.workspace.listBlobKeys())
+  assert.ok(remainingBlobs.includes(blobKeyA), 'PROFILE blob should remain until retried')
+  assert.ok(remainingBlobs.includes(blobKeyB), 'OTHER blob must remain untouched')
+})

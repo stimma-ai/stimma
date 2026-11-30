@@ -15,14 +15,15 @@
 import axios from 'axios'
 import { getApiBase } from '../apiConfig'
 import { desktop } from '../desktop'
-import { getCurrentProfileId, setProfileSwitchHook } from '../composables/useProfile'
+import { getCurrentDbGuid, getCurrentProfileId, setProfileSwitchHook } from '../composables/useProfile'
 import { useWebSocket } from '../composables/useWebSocket'
 import {
   deleteBlob as deleteLocalBlob,
   getBlob as getLocalBlob,
   listBlobKeys as listLocalBlobs,
 } from './blobStorage'
-import { makeInstallKey, makeProfileKey } from './storageKeys'
+import { makeInstallKey, makeProfileKey, makeProfileKeyFor } from './storageKeys'
+import { runFrontendPrivacySweepOnce } from './privacySweep'
 import { instanceOfKey, isMigratedBlobKey, isMigratedKey } from './stateRegistry'
 import {
   TAB_NAMESPACE,
@@ -94,12 +95,16 @@ interface Upload {
   instances: Set<string>
 }
 
-/** What this client holds for the current profile, by the registry's rules. */
-export function collectLocalWorkspace(): Upload | null {
+/** What this client holds for the given (or current) profile, by the registry's rules. */
+export function collectLocalWorkspace(
+  profile: string | null = getCurrentProfileId(),
+  dbGuid: string | null = getCurrentDbGuid(),
+): Upload | null {
   prepareLocalTabs()
+  const tabsKey = profile ? makeProfileKeyFor(profile, 'workspace_tabs') : makeProfileKey('workspace_tabs')
   let tabs: any[] = []
   try {
-    const parsed = JSON.parse(localStorage.getItem(makeProfileKey('workspace_tabs')) || '[]')
+    const parsed = JSON.parse(localStorage.getItem(tabsKey) || '[]')
     if (Array.isArray(parsed)) tabs = parsed
   } catch { /* A broken tab list is an empty one. */ }
   tabs = tabs.filter(tab => tab?.id && (tab.type !== 'editor' || String(tab.entityId).startsWith('asset:')))
@@ -112,7 +117,7 @@ export function collectLocalWorkspace(): Upload | null {
   for (let i = 0; i < localStorage.length; i++) {
     const fullKey = localStorage.key(i)
     if (!fullKey) continue
-    const key = docKeyFor(fullKey)
+    const key = docKeyFor(fullKey, profile, dbGuid)
     if (key === null || !isMigratedKey(key)) continue
     const instance = instanceOfKey(key)
     if (instance && !instances.has(instance)) continue
@@ -122,17 +127,20 @@ export function collectLocalWorkspace(): Upload | null {
   return { docs, instances }
 }
 
-/** Remove migrated localStorage keys for the current profile once server sync is verified. */
-export function clearMigratedLocalStorageKeys(): number {
+/** Remove migrated localStorage keys for the given (or current) profile once server sync is verified. */
+export function clearMigratedLocalStorageKeys(
+  profile: string | null = getCurrentProfileId(),
+  dbGuid: string | null = getCurrentDbGuid(),
+): number {
   const keysToRemove: string[] = []
-  const tabsKey = makeProfileKey('workspace_tabs')
+  const tabsKey = profile ? makeProfileKeyFor(profile, 'workspace_tabs') : makeProfileKey('workspace_tabs')
   if (localStorage.getItem(tabsKey) !== null) {
     keysToRemove.push(tabsKey)
   }
   for (let i = 0; i < localStorage.length; i++) {
     const fullKey = localStorage.key(i)
     if (!fullKey || fullKey === tabsKey) continue
-    const key = docKeyFor(fullKey)
+    const key = docKeyFor(fullKey, profile, dbGuid)
     if (key !== null && isMigratedKey(key)) {
       keysToRemove.push(fullKey)
     }
@@ -143,13 +151,20 @@ export function clearMigratedLocalStorageKeys(): number {
   return keysToRemove.length
 }
 
-/** Remove migrated IndexedDB stimma-blobs entries for the current profile once server sync is verified. */
-export async function clearMigratedLocalBlobs(): Promise<number> {
+/** Remove migrated IndexedDB stimma-blobs entries for a fixed (profile, dbGuid) scope once server sync is verified. */
+export async function clearMigratedLocalBlobs(
+  profile: string | null = getCurrentProfileId(),
+  dbGuid: string | null = getCurrentDbGuid(),
+  shouldContinue?: () => boolean,
+): Promise<number> {
   try {
+    if (shouldContinue && !shouldContinue()) return 0
     const blobKeys = await listLocalBlobs()
+    if (shouldContinue && !shouldContinue()) return 0
     let removed = 0
     for (const fullKey of blobKeys) {
-      const key = docKeyFor(fullKey)
+      if (shouldContinue && !shouldContinue()) return removed
+      const key = docKeyFor(fullKey, profile, dbGuid)
       if (key !== null && isMigratedBlobKey(key)) {
         await deleteLocalBlob(fullKey)
         removed++
@@ -162,61 +177,80 @@ export async function clearMigratedLocalBlobs(): Promise<number> {
 }
 
 /** Masks and paint layers go separately, after the claim that decides them. */
-async function uploadLocalBlobs(instances: Set<string> | null): Promise<void> {
-  const marker = makeProfileKey('workspace_blobs_migrated')
-  if (localStorage.getItem(marker) !== null) {
-    clearMigratedLocalStorageKeys()
-    await clearMigratedLocalBlobs()
-    return
-  }
+async function uploadLocalBlobs(
+  instances: Set<string> | null,
+  profile: string,
+  dbGuid: string | null,
+  shouldContinue: () => boolean,
+): Promise<void> {
+  const marker = makeProfileKeyFor(profile, 'workspace_blobs_migrated')
+  if (localStorage.getItem(marker) !== null) return
   try {
+    if (!shouldContinue()) return
     let live = instances
-    if (!live) live = collectLocalWorkspace()?.instances ?? new Set()
+    if (!live) live = collectLocalWorkspace(profile, dbGuid)?.instances ?? new Set()
     const uploaded = new Set<string>()
-    for (const fullKey of await listLocalBlobs()) {
-      const key = docKeyFor(fullKey)
+    const blobKeys = await listLocalBlobs()
+    if (!shouldContinue()) return
+    for (const fullKey of blobKeys) {
+      if (!shouldContinue()) return
+      const key = docKeyFor(fullKey, profile, dbGuid)
       if (key === null || !isMigratedBlobKey(key)) continue
       const instance = instanceOfKey(key)
       if (!instance || !live.has(instance) || uploaded.has(key)) continue
       const value = await getLocalBlob(fullKey)
-      if (value !== null) await storeBlobDoc(key, JSON.stringify(value), { ifAbsent: true })
+      if (!shouldContinue()) return
+      if (value !== null) {
+        await storeBlobDoc(key, JSON.stringify(value), { ifAbsent: true, profileId: profile })
+        if (!shouldContinue()) return
+      }
       uploaded.add(key)
     }
+    if (!shouldContinue()) return
     localStorage.setItem(marker, '1')
-    await clearMigratedLocalBlobs()
-    clearMigratedLocalStorageKeys()
   } catch (error) {
     // Retried on the next launch; the claim doesn't depend on this.
     console.warn('[workspace] mask and paint upload incomplete:', error)
   }
 }
 
-async function migrateIfNeeded(): Promise<{ instances: Set<string> | null }> {
-  const marker = makeProfileKey('workspace_migrated')
+async function migrateIfNeeded(
+  profile: string,
+  dbGuid: string | null,
+  shouldContinue: () => boolean,
+): Promise<{ instances: Set<string> | null }> {
+  const marker = makeProfileKeyFor(profile, 'workspace_migrated')
   const state = localStorage.getItem(marker)
   if (state !== null || isPhone()) return { instances: null }
-  const upload = collectLocalWorkspace()
+  const upload = collectLocalWorkspace(profile, dbGuid)
   if (!upload) return { instances: null }
-  const { data } = await axios.post(`${getApiBase()}/workspace/migrate`, {
-    client_id: installationId(),
-    docs: upload.docs,
-    meta: { kind: desktop.kind ?? 'browser' },
-  })
+  const { data } = await axios.post(
+    `${getApiBase()}/workspace/migrate`,
+    {
+      client_id: installationId(),
+      docs: upload.docs,
+      meta: { kind: desktop.kind ?? 'browser' },
+    },
+    { profileId: profile } as object,
+  )
+  if (!shouldContinue()) return { instances: null }
   localStorage.setItem(marker, data.applied ? CLAIMED : 'archived')
   return { instances: upload.instances }
 }
 
-async function readWithRetry() {
+async function readWithRetry(profile: string, shouldContinue: () => boolean) {
   let lastError: unknown
   for (let attempt = 0; attempt < READ_ATTEMPTS; attempt++) {
+    if (!shouldContinue()) return null
     try {
-      return await readSnapshot()
+      return await readSnapshot(profile)
     } catch (error: any) {
       lastError = error
-      if (error?.response?.status === 403) break // Locked: unlocking re-activates.
+      if (error?.response?.status === 403 || !shouldContinue()) break // Locked or superseded.
       await new Promise(resolve => setTimeout(resolve, READ_RETRY_MS))
     }
   }
+  if (!shouldContinue()) return null
   throw lastError
 }
 
@@ -244,27 +278,44 @@ function listenOnce() {
 async function activate(): Promise<void> {
   const token = ++activation
   const profile = getCurrentProfileId()
+  const dbGuid = getCurrentDbGuid()
+  const isCurrent = () => token === activation
   startReading()
   beginHydration()
   try {
     if (!profile) return
-    const { instances } = await migrateIfNeeded()
-    if (token !== activation) return
-    const snapshot = await readWithRetry()
-    if (token !== activation) return
+    const { instances } = await migrateIfNeeded(profile, dbGuid, isCurrent)
+    if (!isCurrent()) return
+    const snapshot = await readWithRetry(profile, isCurrent)
+    if (!isCurrent() || !snapshot) return
     installSnapshot(snapshot, profile, true)
-    const migrationState = localStorage.getItem(makeProfileKey('workspace_migrated'))
+    const migrationState = localStorage.getItem(makeProfileKeyFor(profile, 'workspace_migrated'))
     if (migrationState === CLAIMED) {
-      await uploadLocalBlobs(instances)
-    } else if (migrationState !== null) {
-      clearMigratedLocalStorageKeys()
-      await clearMigratedLocalBlobs()
+      await uploadLocalBlobs(instances, profile, dbGuid, isCurrent)
+    }
+    if (!isCurrent()) return
+    if (migrationState !== null) {
+      try {
+        await runFrontendPrivacySweepOnce({
+          storage: localStorage,
+          makeProfileKey: (...parts) => makeProfileKeyFor(profile, ...parts),
+          resolveDocKey: fullKey => docKeyFor(fullKey, profile, dbGuid),
+          shouldContinue: isCurrent,
+          blobStore:
+            typeof indexedDB !== 'undefined'
+              ? { listBlobKeys: listLocalBlobs, deleteBlob: deleteLocalBlob }
+              : null,
+        })
+      } catch (error) {
+        // Retry on the next activation; do not block workspace readiness.
+        console.warn('[workspace] privacy upgrade sweep incomplete:', error)
+      }
     }
   } catch (error) {
     // The next connection, or unlocking the profile, tries again.
-    console.warn('[workspace] not available yet:', error)
+    if (isCurrent()) console.warn('[workspace] not available yet:', error)
   } finally {
-    if (token === activation) resolveReady()
+    if (isCurrent()) resolveReady()
   }
 }
 

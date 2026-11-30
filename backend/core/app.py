@@ -405,6 +405,17 @@ async def watch_config_file():
                                     run_migrations_for_profile(profile.id, profile.database)
                                     registry.register_profile(profile)
                                     await registry.init_database(profile.id)
+                                    try:
+                                        from privacy_upgrade_sweep import (
+                                            run_privacy_upgrade_sweep_for_profile,
+                                        )
+
+                                        await run_privacy_upgrade_sweep_for_profile(profile.id)
+                                    except Exception:
+                                        log.exception(
+                                            "failed to run privacy upgrade sweep for profile",
+                                            profile=profile.id,
+                                        )
                                 else:
                                     # Update existing profile config (handles renames, etc.)
                                     registry.register_profile(profile)
@@ -1141,6 +1152,33 @@ async def lifespan(app: FastAPI):
                     log.info("paused interrupted chain runs", profile=profile.id, count=reconciled)
         except Exception:
             log.exception("failed to reconcile interrupted chain runs")
+
+        # Phase 3 (Item 18): One-time idempotent privacy upgrade sweep for
+        # existing installs that had pre-Phase-1/2 deletions. Runs once per
+        # profile (gated by _meta marker) and once per install (gated by
+        # <data_dir>/privacy_upgrade_sweep_v1.json) before flow recovery and
+        # before accepting connections.
+        try:
+            from privacy_upgrade_sweep import run_privacy_upgrade_sweep
+
+            sweep_report = await run_privacy_upgrade_sweep(
+                profile_ids=[p.id for p in settings.profiles]
+            )
+            swept_profiles = [
+                pid
+                for pid, stats in sweep_report["profiles"].items()
+                if not stats.skipped
+            ]
+            install_stats = sweep_report["install"]
+            install_swept = install_stats is not None and not install_stats.skipped
+            if swept_profiles or install_swept:
+                log.info(
+                    "privacy upgrade sweep completed",
+                    swept_profiles=swept_profiles,
+                    install_swept=install_swept,
+                )
+        except Exception:
+            log.exception("failed to run one-time privacy upgrade sweep")
 
         # Reconcile denormalized flow.pending_task_count from each profile's
         # per-flow state.db. Catches drift from any missed WebSocket events
