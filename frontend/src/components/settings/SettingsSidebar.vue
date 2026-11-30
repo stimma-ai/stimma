@@ -101,7 +101,7 @@
 <script setup>
 import { ref, computed, h, onMounted, onUnmounted } from 'vue'
 import { devModeRef } from '../../appConfig'
-import { ChatBubbleBottomCenterTextIcon, LinkIcon, WrenchScrewdriverIcon } from '@heroicons/vue/24/outline'
+import { ChatBubbleBottomCenterTextIcon, WrenchScrewdriverIcon } from '@heroicons/vue/24/outline'
 // Monochrome Stimma pinwheel (logo.svg as a currentColor mask), matching the
 // treatment on the Generation Tools and Chat Models screens.
 const AccountIcon = () => h('span', {
@@ -273,7 +273,6 @@ const globalSectionGroups = [
     label: 'App',
     sections: [
       { id: 'account', label: 'Stimma account', icon: AccountIcon },
-      { id: 'shared-links', label: 'Shared links', icon: LinkIcon },
       { id: 'server', label: 'Stimma server', icon: ServerIcon },
       { id: 'tools', label: 'Generation tools', icon: WrenchScrewdriverIcon },
       { id: 'ai-services', label: 'Chat models', icon: ChatBubbleBottomCenterTextIcon },

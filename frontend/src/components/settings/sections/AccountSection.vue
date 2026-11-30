@@ -148,11 +148,21 @@
             <span class="text-xs text-content-tertiary flex-shrink-0">Email</span>
             <span class="text-xs font-mono text-content text-right min-w-0 truncate select-text">{{ user.email }}</span>
           </div>
-          <div class="flex items-baseline justify-between gap-4 py-1.5">
+          <div class="flex items-baseline justify-between gap-4 py-1.5 border-b border-edge-subtle">
             <span class="text-xs text-content-tertiary flex-shrink-0">Member since</span>
             <span v-if="isFirstLoad" class="h-4 w-28 animate-pulse rounded bg-overlay-light"></span>
             <span v-else-if="cloudUser?.createdAt" class="text-xs font-mono tabular-nums text-content text-right select-text">{{ formatDate(cloudUser.createdAt) }}</span>
             <span v-else class="text-xs font-mono text-content-muted text-right">—</span>
+          </div>
+          <div class="flex items-baseline justify-between gap-4 py-1.5">
+            <span class="text-xs text-content-tertiary flex-shrink-0">Shared links</span>
+            <button
+              type="button"
+              @click="openSharedLinks"
+              class="text-xs font-medium text-accent transition-colors hover:text-accent/90"
+            >
+              Manage on web
+            </button>
           </div>
         </div>
       </section>
@@ -237,6 +247,17 @@ async function openDashboard() {
     await desktop.openExternal(dashboardUrl)
   } else {
     window.open(dashboardUrl, '_blank')
+  }
+}
+
+async function openSharedLinks() {
+  await ensureCloudBaseUrl()
+  const sharesUrl = cloudBaseUrl.value + '/link/shares'
+  if (isDesktop()) {
+    const { desktop } = await import('../../../desktop')
+    await desktop.openExternal(sharesUrl)
+  } else {
+    window.open(sharesUrl, '_blank', 'noopener')
   }
 }
 

@@ -12,7 +12,6 @@
  *   GET    /api/share/check-username?username=
  *   POST   /api/share/setup-identity
  *   GET    /api/share/links?media_id=        this item's existing links
- *   GET    /api/share/links?limit=&offset=   every link (Settings › Shared links)
  *   DELETE /api/share/links/{shortcode}
  *   POST   /api/share/suggest-title
  *   POST   /api/share/pre-check
@@ -764,99 +763,4 @@ export type ShareSession = ReturnType<typeof createShareSession>
 /** Composable form: a fresh session per caller (never shared module state). */
 export function useShare(deps: ShareDeps = {}): ShareSession {
   return createShareSession(deps)
-}
-
-// --- Settings › Shared links ------------------------------------------------------
-
-export interface SharedLinksDeps {
-  fetch?: typeof fetch
-  pageSize?: number
-}
-
-function friendlyListError(message: unknown): string {
-  const m = typeof message === 'string' ? message.trim() : ''
-  return m && m.length <= 120 && !/traceback|exception|http\s*\d{3}/i.test(m) ? m : "Couldn't load your shared links"
-}
-
-export function createSharedLinksList(deps: SharedLinksDeps = {}) {
-  const doFetch: typeof fetch = deps.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args))
-  const pageSize = deps.pageSize ?? 30
-
-  const items = ref<ShareLink[]>([])
-  const status: Ref<ShareStatus | null> = ref(null)
-  const loading = ref(false)
-  const loadingMore = ref(false)
-  const hasMore = ref(false)
-  const error = ref<string | null>(null)
-  let gen = 0
-
-  async function fetchPage(offset: number) {
-    const response = await doFetch(`/api/share/links?limit=${pageSize}&offset=${offset}`)
-    const data = await readJson(response)
-    if (!response.ok || (data?.error && !linksFrom(data).length)) throw new Error(friendlyListError(data?.error))
-    const page = linksFrom(data).map(normalizeLink).filter(l => l.shortcode)
-    let more: boolean
-    if (typeof data?.has_more === 'boolean') more = data.has_more
-    else if (typeof data?.total === 'number') more = offset + page.length < data.total
-    else more = page.length === pageSize
-    return { page, more }
-  }
-
-  async function load() {
-    const g = ++gen
-    loading.value = true
-    error.value = null
-    try {
-      const sResponse = await doFetch('/api/share/status')
-      const sData = await readJson(sResponse)
-      if (g !== gen) return
-      status.value = sResponse.ok && sData
-        ? normalizeStatus(sData)
-        : { can_share: false, reason_code: 'unavailable', reason: null, identity_required: false, account: null }
-      // Signed out / lockdown: no list to show. Banned accounts still own
-      // (and may delete) their links, so they load.
-      const code = status.value.reason_code
-      if (code === 'signed_out' || code === 'auth_expired' || code === 'privacy_lockdown' || code === 'unavailable') {
-        items.value = []
-        hasMore.value = false
-        return
-      }
-      const { page, more } = await fetchPage(0)
-      if (g !== gen) return
-      items.value = page
-      hasMore.value = more
-    } catch (err) {
-      if (g === gen) error.value = (err as Error)?.message || "Couldn't load your shared links"
-    } finally {
-      if (g === gen) loading.value = false
-    }
-  }
-
-  async function loadMore() {
-    if (loadingMore.value || !hasMore.value) return
-    const g = gen
-    loadingMore.value = true
-    try {
-      const { page, more } = await fetchPage(items.value.length)
-      if (g !== gen) return
-      const seen = new Set(items.value.map(l => l.shortcode))
-      items.value = [...items.value, ...page.filter(l => !seen.has(l.shortcode))]
-      hasMore.value = more
-    } catch (err) {
-      if (g === gen) error.value = (err as Error)?.message || "Couldn't load more links"
-    } finally {
-      loadingMore.value = false
-    }
-  }
-
-  async function remove(shortcode: string) {
-    const response = await doFetch(`/api/share/links/${encodeURIComponent(shortcode)}`, { method: 'DELETE' })
-    if (!response.ok) {
-      const data = await readJson(response)
-      throw new Error(data?.error || "Couldn't delete that link")
-    }
-    items.value = items.value.filter(l => l.shortcode !== shortcode)
-  }
-
-  return { items, status, loading, loadingMore, hasMore, error, load, loadMore, remove }
 }

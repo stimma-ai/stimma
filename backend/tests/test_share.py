@@ -925,18 +925,28 @@ async def test_links_for_one_item_filter_by_source_hash(client, db_session, root
     }]
 
 
-async def test_links_all_paginates(client, monkeypatch):
+async def test_links_requires_media_id(client, monkeypatch):
     _fake_token(monkeypatch)
-    cloud = Cloud(monkeypatch, lambda req: httpx.Response(200, json={"shares": [CLOUD_ROW], "total": 30, "limit": 10, "offset": 20}))
-    body = (await client.get("/api/share/links?limit=10&offset=20")).json()
-    params = cloud.requests[0].url.params
-    assert "sourceHash" not in params and params["offset"] == "20"
-    assert body["total"] == 30 and body["offset"] == 20 and len(body["links"]) == 1
+    cloud = Cloud(monkeypatch, lambda req: httpx.Response(200, json={"shares": [CLOUD_ROW], "total": 1, "limit": 10, "offset": 0}))
+    resp = await client.get("/api/share/links?limit=10&offset=0")
+    assert resp.status_code == 422
+    assert cloud.requests == []
 
 
-async def test_links_signed_out(client, monkeypatch):
+async def test_links_unknown_media_id_returns_empty_without_cloud_call(client, monkeypatch):
+    _fake_token(monkeypatch)
+    cloud = Cloud(monkeypatch, lambda req: httpx.Response(200, json={"shares": [CLOUD_ROW], "total": 1, "limit": 10, "offset": 0}))
+    resp = await client.get("/api/share/links?media_id=999999")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["links"] == [] and body["error"] is None
+    assert cloud.requests == []
+
+
+async def test_links_signed_out(client, db_session, root, monkeypatch):
+    media = await _image_media(db_session, root, "signed-out.png")
     _fake_token(monkeypatch, None)
-    body = (await client.get("/api/share/links")).json()
+    body = (await client.get(f"/api/share/links?media_id={media.id}")).json()
     assert body["links"] == [] and body["error"]
 
 

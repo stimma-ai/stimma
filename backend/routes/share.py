@@ -713,23 +713,26 @@ def _normalize_link(row: dict, cloud_base_url: str) -> Optional[ShareLink]:
 
 @router.get("/links", response_model=ShareLinksResponse)
 async def list_links(
-    media_id: Optional[int] = None,
+    media_id: int = Query(..., ge=1),
     limit: int = Query(25, ge=1, le=100),
     offset: int = Query(0, ge=0),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """This account's links: all of them, or only those of one library item."""
+    """Existing share links for one library item in the active profile."""
     empty = ShareLinksResponse(limit=limit, offset=offset)
     if is_privacy_lockdown_enabled():
         empty.error = disabled_message("Stimma sharing")
         return empty
 
-    params: dict[str, Any] = {"limit": limit, "offset": offset}
-    if media_id is not None:
-        media_item = await session.get(MediaItem, media_id)
-        if media_item is None or not media_item.file_hash:
-            return empty
-        params["sourceHash"] = media_item.file_hash
+    media_item = await session.get(MediaItem, media_id)
+    if media_item is None or not media_item.file_hash:
+        return empty
+
+    params: dict[str, Any] = {
+        "sourceHash": media_item.file_hash,
+        "limit": limit,
+        "offset": offset,
+    }
 
     token = await _token()
     if not token:
