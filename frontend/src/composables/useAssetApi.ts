@@ -166,8 +166,10 @@ export function useAssetApi() {
     return (await axios.delete(`${api()}/assets/${assetId}`)).data
   }
 
-  async function trashMany(assetIds: number[]) {
-    return (await axios.post(`${api()}/assets/batch/trash`, { asset_ids: assetIds })).data
+  // `profileId` pins the request to one profile even if the window switches
+  // while it is being prepared.
+  async function trashMany(assetIds: number[], options: { profileId?: string } = {}) {
+    return (await axios.post(`${api()}/assets/batch/trash`, { asset_ids: assetIds }, options)).data
   }
 
   async function restore(assetId: number) {
@@ -182,14 +184,14 @@ export function useAssetApi() {
     return (await axios.delete(`${api()}/assets/${assetId}/permanent`)).data
   }
 
-  async function permanentlyDeleteMany(assetIds: number[]) {
+  async function permanentlyDeleteMany(assetIds: number[], options: { profileId?: string } = {}) {
     const uniqueAssetIds = [...new Set(assetIds)]
 
     // Submit the selection in one request; the global deletion queue reports
     // progress in Asset units regardless of how deletion was triggered.
     return (await axios.post(`${api()}/assets/batch/permanent`, {
       asset_ids: uniqueAssetIds,
-    })).data
+    }, options)).data
   }
 
   async function getTrashSourceFileCount(): Promise<{ count: number }> {

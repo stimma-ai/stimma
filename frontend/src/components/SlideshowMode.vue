@@ -5319,7 +5319,9 @@ async function deleteContainerMember(context, { permanent = false } = {}) {
   if (trashInFlightIds.has(assetId)) return
   trashInFlightIds.add(assetId)
   containerMemberRemovals.add(assetId)
-  setTimeout(() => containerMemberRemovals.delete(assetId), 10000)
+  // A permanent delete sends a second removal event when the queue purges the
+  // asset, which can be long after Trash; keep the member exclusion until then.
+  if (!permanent) setTimeout(() => containerMemberRemovals.delete(assetId), 10000)
   pruneContainerViewsForAssets([assetId])
   try {
     await trashAsset(assetId, permanent)

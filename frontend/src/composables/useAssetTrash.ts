@@ -57,21 +57,23 @@ export function useAssetTrash() {
   async function deleteAssetsPermanently(assetIds: number[]) {
     const ids = [...new Set(assetIds)]
     if (!ids.length) return null
-    const profile = getCurrentProfileId()
+    const profileId = getCurrentProfileId()
     const api = getApiBase()
-    const result = await trashMany(ids)
-    // Never queue ids against a different profile or server than the one
-    // these assets were trashed in.
-    if (profile !== getCurrentProfileId() || api !== getApiBase()) return result
-    void queuePermanentDeletion(ids)
+    const device = activeDeviceId.value
+    const database = currentDbGuid.value
+    const result = await trashMany(ids, { profileId })
+    // Never queue ids against a different profile, server or database than
+    // the one these assets were trashed in.
+    if (profileId !== getCurrentProfileId() || api !== getApiBase() || device !== activeDeviceId.value || (database && database !== currentDbGuid.value)) return result
+    void queuePermanentDeletion(ids, profileId)
     return result
   }
 
-  async function queuePermanentDeletion(ids: number[]) {
-    // One attempt, sent synchronously after the profile check above. If it
-    // fails (say one id could not be trashed), the assets stay in Trash.
+  async function queuePermanentDeletion(ids: number[], profileId: string) {
+    // One attempt, pinned to the trashing profile. If it fails (say one id
+    // could not be trashed), the assets stay in Trash.
     try {
-      const response = await permanentlyDeleteMany(ids)
+      const response = await permanentlyDeleteMany(ids, { profileId })
       const accepted = response?.accepted ?? ids.length
       addToast(`Permanently deleting ${accepted} ${accepted === 1 ? 'asset' : 'assets'}`, 'info')
     } catch {
