@@ -10,29 +10,32 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import app_dirs
 from core.logging import get_logger
+from core.profile_context import get_current_profile
 from database import Project, ProjectMedia
 
 log = get_logger(__name__)
 
 
-def get_projects_root() -> Path:
-    root = app_dirs.get_data_dir() / "projects"
-    root.mkdir(parents=True, exist_ok=True)
-    return root
+def get_projects_root(profile_id: str | None = None) -> Path:
+    """Return the current profile's private projects root."""
+    resolved_profile_id = profile_id or get_current_profile()
+    return app_dirs.get_profile_dir(profile_id=resolved_profile_id) / "projects"
 
 
-def get_project_root(project_id: int) -> Path:
-    return get_projects_root() / str(project_id)
+def get_project_root(project_id: int, profile_id: str | None = None) -> Path:
+    return get_projects_root(profile_id=profile_id) / str(project_id)
 
 
-def get_project_workspace_dir(project_id: int) -> Path:
-    path = get_project_root(project_id) / "workspace"
+def get_project_workspace_dir(project_id: int, profile_id: str | None = None) -> Path:
+    path = get_project_root(project_id, profile_id=profile_id) / "workspace"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
 
-def get_project_chat_workspace_dir(project_id: int, chat_id: int) -> Path:
-    path = get_project_root(project_id) / "chats" / str(chat_id) / "workspace"
+def get_project_chat_workspace_dir(
+    project_id: int, chat_id: int, profile_id: str | None = None
+) -> Path:
+    path = get_project_root(project_id, profile_id=profile_id) / "chats" / str(chat_id) / "workspace"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -42,22 +45,30 @@ def infer_project_id_from_workspace_path(workspace_dir: Path | str | None) -> Op
         return None
     path = Path(workspace_dir).resolve()
     parts = list(path.parts)
-    try:
-        projects_index = parts.index("projects")
-        return int(parts[projects_index + 1])
-    except (ValueError, IndexError):
-        return None
+    for idx in range(len(parts) - 2, -1, -1):
+        if parts[idx] != "projects":
+            continue
+        try:
+            project_id = int(parts[idx + 1])
+        except ValueError:
+            continue
+        tail = parts[idx + 2 :]
+        if not tail or tail[0] in ("workspace", "chats"):
+            return project_id
+    return None
 
 
-def ensure_project_directories(project_id: int) -> Path:
-    root = get_project_root(project_id)
-    get_project_workspace_dir(project_id)
+def ensure_project_directories(project_id: int, profile_id: str | None = None) -> Path:
+    root = get_project_root(project_id, profile_id=profile_id)
+    get_project_workspace_dir(project_id, profile_id=profile_id)
     return root
 
 
-async def initialize_project_root(session: AsyncSession, project: Project) -> Project:
+async def initialize_project_root(
+    session: AsyncSession, project: Project, profile_id: str | None = None
+) -> Project:
     """Ensure the on-disk project root exists and root_path is stored."""
-    root = ensure_project_directories(project.id)
+    root = ensure_project_directories(project.id, profile_id=profile_id)
     project.root_path = str(root)
     await session.flush()
     return project

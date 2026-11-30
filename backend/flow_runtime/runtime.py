@@ -72,12 +72,21 @@ class FlowRuntime:
         version_store: Optional[ProgramVersionStore] = None,
         broadcast: Optional[Callable[[str, dict], Awaitable[None]]] = None,
         project_id: Optional[int] = None,
+        profile_id: Optional[str] = None,
         persist_media_results: bool = False,
     ) -> None:
         if program_path is None and flow_callable is None:
             raise ValueError("program_path or flow_callable is required")
         self.flow_id = flow_id
         self.project_id = project_id
+        if profile_id is None:
+            try:
+                from core.profile_context import get_current_profile
+
+                profile_id = get_current_profile()
+            except Exception:
+                profile_id = None
+        self.profile_id = profile_id
         self.persist_media_results = persist_media_results
         self.state_db_path = state_db_path
         self.program_path = program_path
@@ -93,7 +102,11 @@ class FlowRuntime:
             setter = getattr(_eval, "set_graph_getter", None)
             if callable(setter):
                 setter(lambda: self.graph)
-        self.store = store if store is not None else get_equation_store()
+        self.store = (
+            store
+            if store is not None
+            else get_equation_store(profile_id=self.profile_id)
+        )
         self._concurrency = concurrency
         self._retry_backoff = retry_backoff_seconds
         # Version tracking is file-based next to program.py; derive the dir
@@ -507,12 +520,19 @@ class FlowRuntime:
         """
         if self._broadcast is None:
             return
+        if self.profile_id and "profile_id" not in payload:
+            payload = {**payload, "profile_id": self.profile_id}
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return  # no loop — likely a sync test path
+        from contextlib import nullcontext
+        from core.profile_context import ProfileScope
+
+        scope = ProfileScope(self.profile_id) if self.profile_id else nullcontext()
         try:
-            loop.create_task(self._broadcast(event, payload))
+            with scope:
+                loop.create_task(self._broadcast(event, payload))
         except Exception as exc:  # pragma: no cover
             log.warning(f"broadcast({event}) failed: {exc}")
 
@@ -584,64 +604,72 @@ class FlowRuntime:
             return
         if self.graph is None:
             self.build_initial_graph()
+        bound_profile_id = self.profile_id
         if self.persist_media_results:
-            from core.profile_context import get_current_profile
+            from core.profile_context import ProfileScope, get_current_profile
             from database_registry import get_database_registry
             from flow_result_service import reconcile_flow_media_results
 
-            db = get_database_registry().get_database(get_current_profile())
-            async with db.async_session_maker() as session:
-                await reconcile_flow_media_results(
-                    session,
-                    flow_id=self.flow_id,
-                    live_equation_keys=set(self.graph.keys()),
-                )
-                await session.commit()
+            resolved_profile = bound_profile_id or get_current_profile()
+            db = get_database_registry().get_database(resolved_profile)
+            with ProfileScope(resolved_profile):
+                async with db.async_session_maker() as session:
+                    await reconcile_flow_media_results(
+                        session,
+                        flow_id=self.flow_id,
+                        live_equation_keys=set(self.graph.keys()),
+                    )
+                    await session.commit()
         if self.run is None:
             async def finalize_media_results(
                 equation_key: str,
                 media_ids: list[int],
                 disposition: str,
             ) -> None:
-                from core.profile_context import get_current_profile
+                from core.profile_context import ProfileScope, get_current_profile
                 from database_registry import get_database_registry
                 from flow_result_service import finalize_flow_media_result
 
-                db = get_database_registry().get_database(get_current_profile())
-                async with db.async_session_maker() as session:
-                    await finalize_flow_media_result(
-                        session,
-                        flow_id=self.flow_id,
-                        equation_key=equation_key,
-                        media_ids=media_ids,
-                        disposition=disposition,
-                        project_id=self.project_id,
-                    )
-                    await session.commit()
+                resolved_profile = bound_profile_id or get_current_profile()
+                db = get_database_registry().get_database(resolved_profile)
+                with ProfileScope(resolved_profile):
+                    async with db.async_session_maker() as session:
+                        await finalize_flow_media_result(
+                            session,
+                            flow_id=self.flow_id,
+                            equation_key=equation_key,
+                            media_ids=media_ids,
+                            disposition=disposition,
+                            project_id=self.project_id,
+                        )
+                        await session.commit()
 
             async def release_media_results(
                 equation_keys: list[str],
                 ephemeral_only: bool,
             ) -> None:
-                from core.profile_context import get_current_profile
+                from core.profile_context import ProfileScope, get_current_profile
                 from database_registry import get_database_registry
                 from flow_result_service import release_flow_media_results
 
-                db = get_database_registry().get_database(get_current_profile())
-                async with db.async_session_maker() as session:
-                    await release_flow_media_results(
-                        session,
-                        flow_id=self.flow_id,
-                        equation_keys=equation_keys or None,
-                        ephemeral_only=ephemeral_only,
-                    )
-                    await session.commit()
+                resolved_profile = bound_profile_id or get_current_profile()
+                db = get_database_registry().get_database(resolved_profile)
+                with ProfileScope(resolved_profile):
+                    async with db.async_session_maker() as session:
+                        await release_flow_media_results(
+                            session,
+                            flow_id=self.flow_id,
+                            equation_keys=equation_keys or None,
+                            ephemeral_only=ephemeral_only,
+                        )
+                        await session.commit()
 
             self.run = FlowRun(
                 self.graph,
                 FlowRunConfig(
                     flow_id=self.flow_id,
                     project_id=self.project_id,
+                    profile_id=bound_profile_id,
                     state_db_path=self.state_db_path,
                     concurrency=self._concurrency,
                     retry_backoff_seconds=self._retry_backoff,

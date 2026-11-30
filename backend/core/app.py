@@ -1057,19 +1057,41 @@ async def lifespan(app: FastAPI):
             await sync_markers_for_profile(profile.id, profile_markers)
 
 
-        # Pre-profile releases stored flows at <data_dir>/flows, where IDs from
-        # separate profile databases could collide. Adopt that legacy root into
-        # the profile with the most Assets before any flow recovery/path access.
-        from database import Asset
-        from flow_runtime.paths import migrate_legacy_flow_dirs
+        # Pre-profile releases stored flows, chats, projects, legacy cache
+        # workspaces, and the shared equation store at sandbox-wide roots where
+        # IDs from separate profile databases could collide. Adopt unambiguous
+        # entries into their owning profile (leaving colliding entries unclaimed
+        # and queued deletion targets in place) and retire the unreachable
+        # shared equation store before any recovery or workspace access.
+        from agent.v2.workspace import migrate_legacy_workspace_dirs
+        from database import Asset, Chat, ManagedArtifact, Project
+        from flow_runtime.paths import (
+            migrate_legacy_flow_dirs,
+            retire_legacy_equation_store,
+        )
 
         profile_asset_counts: dict[str, int] = {}
+        chat_owners: dict[int, set[str]] = {}
+        project_owners: dict[int, set[str]] = {}
+        protected_workspace_paths: set[str] = set()
         for profile in settings.profiles:
             db = registry.get_database(profile.id)
             async with db.async_session_maker() as session:
-                profile_asset_counts[profile.id] = int(
+                asset_count = int(
                     await session.scalar(select(func.count(Asset.id))) or 0
                 )
+                profile_asset_counts[profile.id] = asset_count
+                for chat_id in await session.scalars(select(Chat.id)):
+                    chat_owners.setdefault(int(chat_id), set()).add(profile.id)
+                for project_id in await session.scalars(select(Project.id)):
+                    project_owners.setdefault(int(project_id), set()).add(profile.id)
+                for locator in await session.scalars(
+                    select(ManagedArtifact.locator).where(
+                        ManagedArtifact.deleted_at.is_(None)
+                    )
+                ):
+                    if locator:
+                        protected_workspace_paths.add(locator)
         if profile_asset_counts:
             legacy_flow_profile_id = max(
                 profile_asset_counts,
@@ -1082,6 +1104,18 @@ async def lifespan(app: FastAPI):
                 asset_count=profile_asset_counts.get(
                     migration_profile_id or legacy_flow_profile_id
                 ),
+            )
+            retire_legacy_equation_store(
+                profile_ids=[p.id for p in settings.profiles]
+            )
+            ws_stats = migrate_legacy_workspace_dirs(
+                chat_owners=chat_owners,
+                project_owners=project_owners,
+                protected_paths=protected_workspace_paths,
+            )
+            log.info(
+                "legacy workspace directory migration checked",
+                **ws_stats,
             )
 
         # Clean up stale generation jobs BEFORE accepting connections

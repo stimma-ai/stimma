@@ -117,6 +117,7 @@ class FlowRunConfig:
     flow_id: int
     state_db_path: Path
     project_id: Optional[int] = None
+    profile_id: Optional[str] = None
     concurrency: int = CONCURRENCY_CAP
     # Retry backoff base; doubled per attempt. Kept tiny so tests run fast.
     retry_backoff_seconds: float = 0.0
@@ -171,7 +172,19 @@ class FlowRun:
         self.graph = graph
         self.config = config
         self.evaluators = evaluators
-        self.store = store if store is not None else get_equation_store()
+        self._profile_id: Optional[str] = config.profile_id
+        if self._profile_id is None:
+            try:
+                from core.profile_context import get_current_profile
+
+                self._profile_id = get_current_profile()
+            except Exception:
+                self._profile_id = None
+        self.store = (
+            store
+            if store is not None
+            else get_equation_store(profile_id=self._profile_id)
+        )
         self._rebuild_graph = rebuild_graph
 
         self._state = RunState.IDLE
@@ -253,9 +266,14 @@ class FlowRun:
             self._start_loop_task()
 
     def _start_loop_task(self) -> None:
-        self._task = asyncio.create_task(
-            self._run_loop(), name=f"flow-run-{self.config.flow_id}"
-        )
+        from contextlib import nullcontext
+        from core.profile_context import ProfileScope
+
+        scope = ProfileScope(self._profile_id) if self._profile_id else nullcontext()
+        with scope:
+            self._task = asyncio.create_task(
+                self._run_loop(), name=f"flow-run-{self.config.flow_id}"
+            )
         self._task.add_done_callback(self._on_loop_done)
 
     def _on_loop_done(self, task: asyncio.Task[None]) -> None:
@@ -332,34 +350,39 @@ class FlowRun:
         """Reset any WAITING_FOR_TOOL equations whose tool is now available."""
         if self.graph is None or self._state != RunState.RUNNING:
             return
-        try:
-            from providers.registry import ProviderRegistry
-            registry = ProviderRegistry.get_instance()
-        except Exception:
-            return
-        reset_any = False
-        for eq in self.graph.all_equations():
-            if eq.status != EquationStatus.WAITING_FOR_TOOL:
-                continue
-            tool_id = eq.definition.get("tool_id") or eq.definition.get("tool")
-            if not tool_id:
-                continue
+        from contextlib import nullcontext
+        from core.profile_context import ProfileScope
+
+        scope = ProfileScope(self._profile_id) if self._profile_id else nullcontext()
+        with scope:
             try:
-                if registry.get_tool(tool_id) is None:
-                    continue
+                from providers.registry import ProviderRegistry
+                registry = ProviderRegistry.get_instance()
             except Exception:
-                continue
-            self._cancel_and_broadcast_pending_tasks(eq.key, reason="tool_available")
-            eq.error = None
-            eq.transition_to(EquationStatus.PENDING)
-            self._persist_status(eq.key, EquationStatus.PENDING, error=None)
-            reset_any = True
-            log.info(
-                "flow %s: tool %s now available — resetting %s to PENDING",
-                self.config.flow_id, tool_id, eq.key,
-            )
-        if reset_any:
-            self._wakeup.set()
+                return
+            reset_any = False
+            for eq in self.graph.all_equations():
+                if eq.status != EquationStatus.WAITING_FOR_TOOL:
+                    continue
+                tool_id = eq.definition.get("tool_id") or eq.definition.get("tool")
+                if not tool_id:
+                    continue
+                try:
+                    if registry.get_tool(tool_id) is None:
+                        continue
+                except Exception:
+                    continue
+                self._cancel_and_broadcast_pending_tasks(eq.key, reason="tool_available")
+                eq.error = None
+                eq.transition_to(EquationStatus.PENDING)
+                self._persist_status(eq.key, EquationStatus.PENDING, error=None)
+                reset_any = True
+                log.info(
+                    "flow %s: tool %s now available — resetting %s to PENDING",
+                    self.config.flow_id, tool_id, eq.key,
+                )
+            if reset_any:
+                self._wakeup.set()
 
     def _reset_stale_computing(self) -> None:
         """Reset COMPUTING equations that aren't backed by a live task.
@@ -1529,7 +1552,11 @@ class FlowRun:
             return
         equation_type_str = eq.equation_type.value
         store_key = compute_store_key(
-            equation_type_str, definition_hash, inputs_hash, eq.attempt,
+            equation_type_str,
+            definition_hash,
+            inputs_hash,
+            eq.attempt,
+            profile_id=self._profile_id,
         )
         hit = self.store.lookup(store_key)
         if hit is not None:
@@ -1880,12 +1907,19 @@ class FlowRun:
         fn = self.config.broadcast
         if fn is None:
             return
+        if self._profile_id and "profile_id" not in payload:
+            payload = {**payload, "profile_id": self._profile_id}
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
+        from contextlib import nullcontext
+        from core.profile_context import ProfileScope
+
+        scope = ProfileScope(self._profile_id) if self._profile_id else nullcontext()
         try:
-            loop.create_task(fn(event, payload))
+            with scope:
+                loop.create_task(fn(event, payload))
         except Exception:  # pragma: no cover — best-effort
             log.exception("broadcast(%s) failed", event)
 

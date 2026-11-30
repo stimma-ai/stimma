@@ -8,6 +8,8 @@ from agent.v2.workspace import (
 
 
 def test_non_project_chat_workspaces_live_in_data_dir(temp_appdata_dir):
+    from core.profile_context import get_current_profile
+
     chat_id = 123
 
     with patch("app_dirs.get_data_dir", return_value=temp_appdata_dir), patch(
@@ -15,7 +17,7 @@ def test_non_project_chat_workspaces_live_in_data_dir(temp_appdata_dir):
     ):
         workspace = get_workspace_dir(chat_id)
 
-        assert workspace == temp_appdata_dir / "chats" / str(chat_id) / "workspace"
+        assert workspace == temp_appdata_dir / get_current_profile() / "chats" / str(chat_id) / "workspace"
         assert workspace.exists()
         assert "cache" not in workspace.parts
 

@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Mapping
+from typing import Any, Mapping, Optional
 
 from .keys import canonical_json_hash
 
@@ -284,22 +284,36 @@ def compute_store_key(
     definition_hash: str,
     inputs_hash: str,
     attempt: int,
+    *,
+    profile_id: Optional[str] = None,
 ) -> str:
     """Final store key. See module docstring for layout.
 
-    We keep the exact structure of the store key
-    ("sha256(equation_type + ":" + definition_hash + ":" + inputs_hash
-    + ":" + str(attempt))") — including the explicit `:` separators — so
-    store keys produced by different implementations match byte-for-byte.
+    Includes ``profile_id`` (explicitly passed or resolved from the current
+    profile context when available) so identical equations evaluated against
+    matching local IDs in different profiles can never alias.
     """
     if equation_type not in STOREABLE_EQUATION_TYPES:
         raise StoreKeyError(
-            f"equation_type {equation_type!r} is not stored in the global "
-            f"equation store (HITL and control equations are per-flow)"
+            f"equation_type {equation_type!r} is not stored in the equation "
+            f"store (HITL and control equations are per-flow)"
         )
     if attempt < 1:
         raise StoreKeyError(f"attempt must be >= 1 (got {attempt})")
-    composite = f"{equation_type}:{definition_hash}:{inputs_hash}:{attempt}"
+    resolved_profile_id = profile_id
+    if resolved_profile_id is None:
+        try:
+            from core.profile_context import get_current_profile
+
+            resolved_profile_id = get_current_profile()
+        except Exception:
+            resolved_profile_id = ""
+    if resolved_profile_id:
+        composite = (
+            f"{resolved_profile_id}:{equation_type}:{definition_hash}:{inputs_hash}:{attempt}"
+        )
+    else:
+        composite = f"{equation_type}:{definition_hash}:{inputs_hash}:{attempt}"
     return hashlib.sha256(composite.encode("utf-8")).hexdigest()
 
 

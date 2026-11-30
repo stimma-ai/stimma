@@ -193,15 +193,28 @@ _FAILURE_STREAK_BLOCK = 5
 _TASK_TYPE_STREAK_BLOCK = 8
 
 
+def _current_profile_key() -> str:
+    try:
+        from core.profile_context import get_current_profile
+
+        return get_current_profile()
+    except Exception:
+        return ""
+
+
+def _tool_key(workspace_dir: Optional[str], tool_id: str) -> tuple:
+    return (_current_profile_key(), str(workspace_dir), tool_id)
+
+
 def _type_key(workspace_dir: Optional[str], task_type: Optional[str]) -> Optional[tuple]:
-    return (str(workspace_dir), f"type:{task_type}") if task_type else None
+    return (_current_profile_key(), str(workspace_dir), f"type:{task_type}") if task_type else None
 
 
 def _with_retry_guidance(
     workspace_dir: Optional[str], tool_id: str, error_msg: str,
     task_type: Optional[str] = None,
 ) -> str:
-    key = (str(workspace_dir), tool_id)
+    key = _tool_key(workspace_dir, tool_id)
     streak = _failure_streaks.get(key, 0) + 1
     _failure_streaks[key] = streak
     type_streak = 0
@@ -237,7 +250,7 @@ def _with_retry_guidance(
 def _clear_failure_streak(
     workspace_dir: Optional[str], tool_id: str, task_type: Optional[str] = None
 ) -> None:
-    _failure_streaks.pop((str(workspace_dir), tool_id), None)
+    _failure_streaks.pop(_tool_key(workspace_dir, tool_id), None)
     tkey = _type_key(workspace_dir, task_type)
     if tkey:
         _failure_streaks.pop(tkey, None)
@@ -248,7 +261,7 @@ def _check_failure_block(
 ) -> None:
     """Refuse execution outright once a tool (or its whole task type) has
     hard-failed repeatedly."""
-    streak = _failure_streaks.get((str(workspace_dir), tool_id), 0)
+    streak = _failure_streaks.get(_tool_key(workspace_dir, tool_id), 0)
     if streak >= _FAILURE_STREAK_BLOCK:
         raise RuntimeError(
             f"Refusing to run '{tool_id}': it has failed {streak} times in a row and further "

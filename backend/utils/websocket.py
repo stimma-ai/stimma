@@ -33,8 +33,10 @@ async def defer_broadcasts():
     else:
         _broadcast_buffer.reset(token)
         token = None
-        for manager, event, data, include_profile in events:
-            await manager.broadcast(event, data, include_profile)
+        for manager, event, data, include_profile, profile_id in events:
+            await manager.broadcast(
+                event, data, include_profile, profile_id=profile_id
+            )
     finally:
         if token is not None:
             _broadcast_buffer.reset(token)
@@ -1219,7 +1221,14 @@ class WebSocketManager:
             else:
                 return
 
-    async def broadcast(self, event: str, data: dict, include_profile: bool = True):
+    async def broadcast(
+        self,
+        event: str,
+        data: dict,
+        include_profile: bool = True,
+        *,
+        profile_id: Optional[str] = None,
+    ):
         """Broadcast an event to all connected clients.
 
         Delivery is queued per client and never waits on a client's socket,
@@ -1231,10 +1240,14 @@ class WebSocketManager:
             include_profile: If True, automatically adds profile_id to the data
                             for client-side filtering. Set to False for truly
                             global events (like processing_stats).
+            profile_id: Optional explicit profile ID to bind onto the outgoing
+                        event instead of reading the ambient profile context.
         """
         pending = _broadcast_buffer.get()
         if pending is not None and pending[0] is asyncio.current_task():
-            pending[1].append((self, event, deepcopy(data), include_profile))
+            pending[1].append(
+                (self, event, deepcopy(data), include_profile, profile_id)
+            )
             return
         if not self._clients:
             log.debug(f"No active WebSocket connections to broadcast '{event}' to")
@@ -1247,12 +1260,15 @@ class WebSocketManager:
             schedule_project_activity_broadcast()
 
         # Automatically include profile_id for profile-specific events
-        if include_profile and 'profile_id' not in data:
-            try:
-                data = {**data, 'profile_id': get_current_profile()}
-            except Exception:
-                # If we can't get profile, send without it (worker threads, etc.)
-                pass
+        if include_profile:
+            if profile_id is not None:
+                data = {**data, "profile_id": profile_id}
+            elif "profile_id" not in data:
+                try:
+                    data = {**data, "profile_id": get_current_profile()}
+                except Exception:
+                    # If we can't get profile, send without it (worker threads, etc.)
+                    pass
 
         # Serialize once; every client's queue shares the same frame (or the
         # same shared variant of it).

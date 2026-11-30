@@ -77,44 +77,74 @@ def write_global_memory(content: str, profile_id: Optional[str] = None) -> None:
 
 # -- project ----------------------------------------------------------------
 
-def project_memory_path(project_id: int, legacy: Optional[str] = None) -> Path:
+def project_memory_path(
+    project_id: int,
+    legacy: Optional[str] = None,
+    profile_id: Optional[str] = None,
+) -> Path:
     """The project's memory file, created (and seeded from ``legacy``) if missing."""
-    return _seed(get_project_root(project_id) / "memory.md", legacy)
+    return _seed(get_project_root(project_id, profile_id=profile_id) / "memory.md", legacy)
 
 
-def read_project_memory(project) -> str:
+def read_project_memory(project, profile_id: Optional[str] = None) -> str:
     """Memory for a ``Project`` row (seeds from its old ``memory`` column)."""
+    if profile_id is not None:
+        return _read(project_memory_path(project.id, project.memory, profile_id=profile_id))
     return _read(project_memory_path(project.id, project.memory))
 
 
-def read_project_memory_file(project_id: int) -> str:
+def read_project_memory_file(project_id: int, profile_id: Optional[str] = None) -> str:
     """Project memory by id, once the file exists (``read_project_memory`` seeds it)."""
+    if profile_id is not None:
+        return _read(project_memory_path(project_id, profile_id=profile_id))
     return _read(project_memory_path(project_id))
 
 
-def write_project_memory(project, content: str) -> None:
-    _write(project_memory_path(project.id, project.memory), content)
+def write_project_memory(
+    project, content: str, profile_id: Optional[str] = None
+) -> None:
+    if profile_id is not None:
+        _write(project_memory_path(project.id, project.memory, profile_id=profile_id), content)
+    else:
+        _write(project_memory_path(project.id, project.memory), content)
 
 
 # -- chat -------------------------------------------------------------------
 
-def chat_memory_path(chat_id: int, project_id: Optional[int] = None) -> Path:
+def chat_memory_path(
+    chat_id: int,
+    project_id: Optional[int] = None,
+    profile_id: Optional[str] = None,
+) -> Path:
     from agent.v2.workspace import get_workspace_dir
 
-    return get_workspace_dir(chat_id, project_id) / MEMORY_DIR / CHAT_FILE
+    return get_workspace_dir(chat_id, project_id, profile_id=profile_id) / MEMORY_DIR / CHAT_FILE
 
 
-def read_chat_memory(chat_id: int, project_id: Optional[int] = None) -> str:
-    return _read(chat_memory_path(chat_id, project_id))
+def read_chat_memory(
+    chat_id: int,
+    project_id: Optional[int] = None,
+    profile_id: Optional[str] = None,
+) -> str:
+    return _read(chat_memory_path(chat_id, project_id, profile_id=profile_id))
 
 
-def write_chat_memory(chat_id: int, content: str, project_id: Optional[int] = None) -> None:
-    _write(chat_memory_path(chat_id, project_id), content)
+def write_chat_memory(
+    chat_id: int,
+    content: str,
+    project_id: Optional[int] = None,
+    profile_id: Optional[str] = None,
+) -> None:
+    _write(chat_memory_path(chat_id, project_id, profile_id=profile_id), content)
 
 
 # -- workspace mount --------------------------------------------------------
 
-def resolve_memory_file(workspace_dir: Path, name: str) -> tuple[Optional[Path], Optional[str]]:
+def resolve_memory_file(
+    workspace_dir: Path,
+    name: str,
+    profile_id: Optional[str] = None,
+) -> tuple[Optional[Path], Optional[str]]:
     """Where ``memory/<name>`` in a workspace really lives.
 
     ``chat.md`` is a plain file in the workspace. ``global.md`` and
@@ -127,7 +157,8 @@ def resolve_memory_file(workspace_dir: Path, name: str) -> tuple[Optional[Path],
     if workspace_dir.name != "workspace" or workspace_dir.parent.parent.name != "chats":
         return None, None
     if name == GLOBAL_FILE:
-        return global_memory_path(), None
+        target = global_memory_path(profile_id) if profile_id is not None else global_memory_path()
+        return target, None
     if name == PROJECT_FILE:
         from project_service import infer_project_id_from_workspace_path
 
@@ -137,11 +168,20 @@ def resolve_memory_file(workspace_dir: Path, name: str) -> tuple[Optional[Path],
                 "Error: this chat isn't in a project, so there is no project memory. "
                 "Use memory/chat.md for this chat or memory/global.md for every chat."
             )
-        return project_memory_path(project_id), None
+        target = (
+            project_memory_path(project_id, profile_id=profile_id)
+            if profile_id is not None
+            else project_memory_path(project_id)
+        )
+        return target, None
     return None, None
 
 
-def ensure_memory_mount(workspace_dir: Path | str, project_id: Optional[int]) -> None:
+def ensure_memory_mount(
+    workspace_dir: Path | str,
+    project_id: Optional[int],
+    profile_id: Optional[str] = None,
+) -> None:
     """Make ``memory/`` in a workspace: chat.md, plus links to global.md and
     project.md so the shell sees them too. Best-effort; the file tools map
     the paths without the links."""
@@ -150,9 +190,16 @@ def ensure_memory_mount(workspace_dir: Path | str, project_id: Optional[int]) ->
         return
     memory_dir.mkdir(parents=True, exist_ok=True)
     _seed(memory_dir / CHAT_FILE, None)
-    targets = {GLOBAL_FILE: global_memory_path()}
+    global_target = (
+        global_memory_path(profile_id) if profile_id is not None else global_memory_path()
+    )
+    targets = {GLOBAL_FILE: global_target}
     if project_id is not None:
-        targets[PROJECT_FILE] = project_memory_path(project_id)
+        targets[PROJECT_FILE] = (
+            project_memory_path(project_id, profile_id=profile_id)
+            if profile_id is not None
+            else project_memory_path(project_id)
+        )
     for name, target in targets.items():
         link = memory_dir / name
         try:

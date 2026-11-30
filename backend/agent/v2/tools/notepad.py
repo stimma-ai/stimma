@@ -40,7 +40,9 @@ def _read_tasks(workspace_dir: str) -> dict:
 
 
 def _write_tasks(workspace_dir: str, data: dict) -> None:
-    _tasks_path(workspace_dir).write_text(json.dumps(data))
+    path = _tasks_path(workspace_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data))
 
 
 def _read_scratchpad(workspace_dir: str) -> str:
@@ -54,7 +56,9 @@ def _read_scratchpad(workspace_dir: str) -> str:
 
 
 def _write_scratchpad(workspace_dir: str, content: str) -> None:
-    _scratchpad_path(workspace_dir).write_text(content)
+    path = _scratchpad_path(workspace_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
 
 
 def _format_task_lines(tasks: list[dict]) -> str:

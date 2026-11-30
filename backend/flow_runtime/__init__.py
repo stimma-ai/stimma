@@ -21,6 +21,7 @@ from .paths import (
     get_equation_store_dir,
     get_equation_store_db_path,
     get_equation_store_blobs_dir,
+    retire_legacy_equation_store,
 )
 from .state_db import (
     create_flow_state_db,
@@ -33,6 +34,7 @@ from .equation_store import (
     get_equation_store,
     blob_path_for_hash,
     reset_equation_store_singleton,
+    scrub_deleted_media,
 )
 from .directory import (
     consume_user_program_edit_marker,
@@ -116,6 +118,7 @@ __all__ = [
     "get_equation_store_dir",
     "get_equation_store_db_path",
     "get_equation_store_blobs_dir",
+    "retire_legacy_equation_store",
     # state db
     "create_flow_state_db",
     "delete_pending_tasks",
@@ -126,6 +129,7 @@ __all__ = [
     "get_equation_store",
     "blob_path_for_hash",
     "reset_equation_store_singleton",
+    "scrub_deleted_media",
     # directory
     "consume_user_program_edit_marker",
     "create_flow_directory",
