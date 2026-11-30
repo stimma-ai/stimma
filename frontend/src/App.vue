@@ -38,6 +38,29 @@
        desktop keeps its existing reload-based recovery. -->
   <ConnectionScreen v-if="showConnectionScreen" />
 
+  <!-- Fail-closed startup gate when profile lock status could not be verified -->
+  <div v-else-if="pinStatusUnknown" class="fixed inset-0 z-top bg-surface-overlay" data-pin-status-unknown>
+    <div class="absolute top-0 left-0 right-0 h-14" data-window-drag-region />
+    <div class="flex h-full items-center justify-center px-6 pt-safe pb-safe">
+      <div class="flex w-full max-w-sm flex-col items-center gap-4 text-center">
+        <img src="/logo.svg" alt="" class="w-12 h-12 sm:w-14 sm:h-14" />
+        <div>
+          <h1 class="font-brand text-[22px] sm:text-[26px] font-semibold tracking-[-0.01em] text-content">Couldn’t verify profile lock</h1>
+          <p class="text-sm text-content-tertiary mt-1.5" role="status">Could not reach the server to check whether this profile requires a PIN.</p>
+        </div>
+        <button
+          type="button"
+          class="lock-unlock max-w-[200px]"
+          :disabled="retryingPinCheck"
+          @click="retryStartupPinCheck"
+        >
+          <Spinner v-if="retryingPinCheck" size="sm" hue="border-t-white" />
+          <span v-else>Retry</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
   <!-- Full-screen lock screen when PIN is required -->
   <div v-else-if="isLocked" class="fixed inset-0 z-top bg-surface-overlay">
     <!-- Draggable title bar region. The centered content panel below is
@@ -328,7 +351,7 @@ import DirectoryPickerModal from './components/DirectoryPickerModal.vue'
 import SettingsModal from './components/settings/SettingsModal.vue'
 import FeedbackRoot from '@stimma/feedback-root'
 import { getCurrentProfileId, getCurrentDbGuid } from './composables/useProfile'
-import { useProfile, initWindowProfile, reportWindowProfile, openProfileWindow } from './composables/useProfile'
+import { useProfile, initWindowProfile, reportWindowProfile, openProfileWindow, reloadToProfile } from './composables/useProfile'
 import { useAuth } from './composables/useAuth'
 import { useReadiness } from './composables/useReadiness'
 import { desktop } from './desktop'
@@ -365,7 +388,8 @@ import { useUnseenActivity } from './composables/useUnseenActivity'
 import { runStartupCleanup } from './utils/storageCleanup'
 import { setCloudBaseUrl, fetchCloudAccount } from './composables/useCloudAccount'
 import { refreshAvailableModels } from './composables/useAvailableModels'
-import { useRouteRestore, getSavedRouteForProfile } from './composables/useRouteRestore'
+import { useRouteRestore } from './composables/useRouteRestore'
+import { resolveDeferredRoute } from './router'
 import { useTabNavigation } from './composables/useTabNavigation'
 import './composables/useTheme' // applies data-theme at boot
 import { useWorkspaceTabs, toolTabRoute, toolRouteTabId, editorTabRoute, editorRouteTabId } from './composables/useWorkspaceTabs'
@@ -383,7 +407,7 @@ import { setPrivacyLockdownActive, isPrivacyLockdownActive } from './composables
 
 const route = useRoute()
 const router = useRouter()
-const { currentProfileId, profiles, loadProfiles, setCurrentProfileId } = useProfile()
+const { currentProfileId, profiles, loadProfiles } = useProfile()
 const { isAuthenticated, initAuth } = useAuth()
 const { checkStartupReadiness, refreshReadiness } = useReadiness()
 const { fetchSettings, updateDeveloperMode } = useSettingsApi()
@@ -435,6 +459,9 @@ function closeSettings() {
 
 // Lock screen state
 const isLocked = ref(false)
+const pinStatusUnknown = ref(false)
+const retryingPinCheck = ref(false)
+let persistenceSetup = false
 const lockScreenPin = ref('')
 const lockScreenError = ref('')
 const lockScreenSubmitting = ref(false)
@@ -446,9 +473,9 @@ const lockScreenShake = ref(false)
 // Auto-lock commonly happens in exactly that state, so retry after the window
 // becomes active instead of leaving keyboard entry dormant until a click.
 async function focusLockScreenPinInput() {
-  if (!isLocked.value) return
+  if (!isLocked.value || pinStatusUnknown.value) return
   await nextTick()
-  if (isLocked.value) lockScreenPinInput.value?.focus({ preventScroll: true })
+  if (isLocked.value && !pinStatusUnknown.value) lockScreenPinInput.value?.focus({ preventScroll: true })
 }
 
 
@@ -460,7 +487,7 @@ async function focusLockScreenPinInput() {
 // focus, so this path always works. Digits are appended manually and the
 // default is suppressed so a focused input does not also insert them.
 function handleLockScreenKeydown(e) {
-  if (!isLocked.value || showConnectionScreen.value) return
+  if (!isLocked.value || showConnectionScreen.value || pinStatusUnknown.value) return
   if (e.metaKey || e.ctrlKey || e.altKey) return
   if (e.isComposing) return
   const key = e.key
@@ -491,7 +518,7 @@ function handleLockScreenKeydown(e) {
 
 // Pasting a PIN should work without the hidden input focused, too.
 function handleLockScreenPaste(e) {
-  if (!isLocked.value || showConnectionScreen.value || lockScreenSubmitting.value) return
+  if (!isLocked.value || showConnectionScreen.value || pinStatusUnknown.value || lockScreenSubmitting.value) return
   const text = e.clipboardData?.getData('text') ?? ''
   const digits = text.replace(/\D/g, '')
   if (!digits) return
@@ -522,6 +549,8 @@ watch(showConnectionScreen, (show) => {
   if (show && isLocked.value) {
     lockScreenPin.value = ''
     lockScreenError.value = ''
+  } else if (!show && pinStatusUnknown.value && !startupPending.value) {
+    void retryStartupPinCheck()
   }
 })
 
@@ -666,7 +695,7 @@ installCompactNav(router)
 // Without the sidebar nothing would turn a visited tool/chat/collection into a
 // workspace tab (and tool state lives on the tab's instance), so the compact
 // chrome runs the same route → tab logic itself.
-installWorkspaceTabRoutes(route, () => isCompact.value)
+installWorkspaceTabRoutes(route, () => isCompact.value && !startupPending.value && !isLocked.value && !showConnectionScreen.value)
 installRemoteTabClose(router, route)
 
 function openSidebar() {
@@ -926,9 +955,9 @@ async function submitLockScreenPin() {
     })
 
     if (response.ok) {
-      // Cache the PIN and unlock
-      cachePin(currentProfileId.value, lockScreenPin.value)
-      isLocked.value = false
+      // Cache the PIN and reload settings / deferred route before unlocking
+      const unlockedProfileId = currentProfileId.value
+      cachePin(unlockedProfileId, lockScreenPin.value)
       lockScreenPin.value = ''
       lockScreenError.value = ''
       // The startup settings fetch was rejected while locked, so wildcards,
@@ -938,6 +967,16 @@ async function submitLockScreenPin() {
       } catch (e) {
         console.warn('[App] Failed to reload settings after PIN unlock:', e)
       }
+      if (!hasCachedPin(unlockedProfileId)) {
+        isLocked.value = true
+        return
+      }
+      await resolveDeferredRoute()
+      if (!hasCachedPin(unlockedProfileId)) {
+        isLocked.value = true
+        return
+      }
+      isLocked.value = false
       scheduleMarketplaceSync()
     } else {
       // The local proxy answers 502/503/504 itself when the active device is
@@ -962,10 +1001,6 @@ async function submitLockScreenPin() {
 
 const { track: trackTelemetry } = useTelemetry()
 
-// Route to land on once a lock-screen profile switch is unlocked. Set when
-// switching to a PIN-locked profile; consumed by the isLocked watcher.
-let pendingSwitchRoute = null
-
 async function switchToProfileFromLockScreen(profile) {
   // Close dropdown
   lockScreenProfileDropdownOpen.value = false
@@ -981,27 +1016,10 @@ async function switchToProfileFromLockScreen(profile) {
   // and shows its own lock screen there if it needs a PIN.
   if (await openProfileWindow(profile.id)) return
 
-  // The target profile's own last location — we land here after switching,
-  // instead of the current profile's URL (which references objects absent from
-  // the target profile).
-  const targetRoute = getSavedRouteForProfile(profile.id)
-
-  // If target profile has PIN and we don't have it cached, show lock for that
-  // profile. Remember where to land so the route restores on unlock.
-  if (profile.has_pin && !hasCachedPin(profile.id)) {
-    setCurrentProfileId(profile.id)
-    pendingSwitchRoute = targetRoute
-    lockScreenPin.value = ''
-    lockScreenError.value = ''
-    await nextTick()
-    lockScreenPinInput.value?.focus()
-    return
-  }
-
-  // Otherwise switch and reload onto the target profile's route to refresh
-  // profile-scoped data.
-  setCurrentProfileId(profile.id)
-  window.location.href = targetRoute
+  // Always switch and reload onto the target profile's saved route so no
+  // prior profile singletons or cached views survive. If the target profile
+  // requires a PIN and none is cached, startup lands directly on its lock screen.
+  await reloadToProfile(profile.id)
 }
 
 // Check if current profile requires PIN on startup
@@ -1074,7 +1092,18 @@ async function multiDeviceReady() {
 
 const FIRST_NAVIGATION_WAIT_MS = 3000
 
-async function checkStartupPin() {
+async function retryStartupPinCheck() {
+  if (retryingPinCheck.value) return
+  retryingPinCheck.value = true
+  try {
+    await checkStartupPin({ fresh: true })
+  } finally {
+    retryingPinCheck.value = false
+  }
+}
+
+async function checkStartupPin({ fresh = false } = {}) {
+  let pinVerified = false
   try {
     // In the desktop app each window is pinned to one profile; resolve it
     // before anything profile-scoped runs.
@@ -1084,16 +1113,20 @@ async function checkStartupPin() {
     initAuth()
 
     // main.js resolved the roster moments ago; validate this window's
-    // (possibly pinned) profile against that same snapshot.
-    await loadProfiles({ reuse: true })
+    // (possibly pinned) profile against that same snapshot. Fail closed if
+    // the roster cannot be read so startup never skips the lock check.
+    await loadProfiles({ reuse: !fresh, throwOnError: true })
 
     // Record where this window landed so the window registry can restore it
     // on relaunch (covers the bootstrap window, which has no pinned profile).
     void reportWindowProfile(currentProfileId.value)
 
     // The PIN requirement is roster metadata: known without another request.
+    // Throws on fetch failure so transient errors fail closed.
     const profileId = currentProfileId.value
     const requiresPin = await profileRequiresPin(profileId)
+    pinVerified = true
+    pinStatusUnknown.value = false
     const startLocked = requiresPin && !hasCachedPin(profileId)
 
     // Load settings to get bundle_id/sandbox for localStorage key namespacing.
@@ -1110,7 +1143,10 @@ async function checkStartupPin() {
     }
 
     // Start persisting route changes
-    setupPersistence()
+    if (!persistenceSetup) {
+      setupPersistence()
+      persistenceSetup = true
+    }
 
     // Marketplace maintenance is not required to render the saved workspace;
     // it runs after first paint, and completion announces live changes
@@ -1140,6 +1176,7 @@ async function checkStartupPin() {
         router.isReady().then(() => true, () => true),
         new Promise(resolve => setTimeout(() => resolve(false), FIRST_NAVIGATION_WAIT_MS)),
       ])
+      if (firstNavigationDone) await resolveDeferredRoute()
       const startupReady = isSettingsLoaded() && (await multiDeviceReady())
       // The server's copy lets a new client skip setup of a server that's already
       // set up. A profile added later has none, so this client's own memory of
@@ -1151,6 +1188,13 @@ async function checkStartupPin() {
       // an existing one over to this install before the gate, or the first
       // switch to another server would ask for it a second time.
       if (startupReady) adoptLegacyAcceptance(onboarded)
+      // A cached PIN can expire while startup awaits settings or navigation;
+      // re-verify synchronously before revealing the shell.
+      if (requiresPin && !hasCachedPin(profileId)) {
+        isLocked.value = true
+        return
+      }
+      isLocked.value = false
       // The native phone shell has already authenticated and selected a
       // configured server. Fresh web storage does not mean a fresh install.
       if (!['ios', 'android'].includes(desktop.kind) && startupReady && !onboarded) {
@@ -1165,6 +1209,13 @@ async function checkStartupPin() {
     }
   } catch (error) {
     console.error('[App] Failed to resolve startup state:', error)
+    // Fail closed: never expose an unlocked workspace when profile PIN
+    // status could not be verified. If the device is unreachable,
+    // ConnectionScreen takes precedence over the retry gate.
+    if (!pinVerified) {
+      pinStatusUnknown.value = true
+      isLocked.value = true
+    }
   } finally {
     // Subscribe before clearing startupPending so the very first paint after
     // startup already reflects a device that turned out to be unreachable.
@@ -1174,7 +1225,7 @@ async function checkStartupPin() {
     // The shell (or lock screen) is usable: optional maintenance may begin.
     markStartupUsable()
     void revealMobileInterface()
-    if (isLocked.value) {
+    if (isLocked.value && !pinStatusUnknown.value) {
       await nextTick()
       lockScreenPinInput.value?.focus()
     }
@@ -1184,17 +1235,9 @@ async function checkStartupPin() {
 // Focus PIN input when lock screen shows, restore route when unlocking
 watch(isLocked, async (locked, wasLocked) => {
   if (locked) {
-    await focusLockScreenPinInput()
+    if (!pinStatusUnknown.value) await focusLockScreenPinInput()
   } else if (wasLocked) {
-    // If we unlocked into a profile switch, land on that profile's route.
-    // Otherwise restore this profile's saved route (only acts at the app root).
-    if (pendingSwitchRoute) {
-      const target = pendingSwitchRoute
-      pendingSwitchRoute = null
-      if (target !== route.fullPath) router.replace(target)
-    } else {
-      restoreRoute()
-    }
+    restoreRoute()
     void checkStartupReadiness()
   }
 })

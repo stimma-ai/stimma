@@ -226,3 +226,76 @@ test('shortening the configured limit applies immediately without a server round
   await page.evaluate(() => pin.syncPinTimeouts([{ id: 'protected', has_pin: true, pin_idle_timeout_minutes: 0.25 }]))
   assert.equal(await page.locator('#lock').count(), 1)
 })
+
+test('profileRequiresPin and ensurePinForProfile fail closed on transient roster fetch errors', async t => {
+  const page = await fixture(t)
+  const results = await page.evaluate(async () => {
+    // fixture() starts idle tracking against a never-resolving fetch; stop it
+    // and drop that in-flight roster snapshot before installing test fetches.
+    pin.stopIdleTracking()
+    const resetRoster = () => window.dispatchEvent(new Event('stimma:workspace-changing'))
+    const capture = promise => promise.then(
+      value => ({ ok: true, value }),
+      error => ({ ok: false, message: error?.message || String(error) }),
+    )
+    const out = {}
+
+    // Network error rejects rather than returning false / null.
+    resetRoster()
+    window.fetch = async () => { throw new TypeError('Failed to fetch') }
+    out.networkRequires = await capture(pin.profileRequiresPin('protected'))
+    out.networkEnsure = await capture(pin.ensurePinForProfile('protected'))
+
+    // Non-OK HTTP status rejects rather than failing open.
+    resetRoster()
+    window.fetch = async () => new Response('Service unavailable', { status: 503 })
+    out.httpRequires = await capture(pin.profileRequiresPin('protected'))
+    out.httpEnsure = await capture(pin.ensurePinForProfile('protected'))
+
+    // Malformed payload without a profiles array rejects rather than failing open.
+    resetRoster()
+    window.fetch = async () => new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    out.malformedRequires = await capture(pin.profileRequiresPin('protected'))
+
+    // Roster entry missing explicit boolean has_pin rejects rather than failing open.
+    resetRoster()
+    window.fetch = async () => new Response(
+      JSON.stringify({ profiles: [{ id: 'protected' }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    )
+    out.missingFlagRequires = await capture(pin.profileRequiresPin('protected'))
+
+    // Duplicate profile IDs (e.g. conflicting has_pin values) reject rather than failing open.
+    resetRoster()
+    window.fetch = async () => new Response(
+      JSON.stringify({ profiles: [{ id: 'protected', has_pin: false }, { id: 'protected', has_pin: true }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    )
+    out.duplicateIdRequires = await capture(pin.profileRequiresPin('protected'))
+
+    // Once /profiles answers normally, protected and open profiles resolve accurately,
+    // while an absent target profile still fails closed.
+    resetRoster()
+    window.fetch = async () => new Response(
+      JSON.stringify({ profiles: [{ id: 'protected', has_pin: true }, { id: 'open', has_pin: false }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    )
+    out.missingTargetRequires = await capture(pin.profileRequiresPin('ghost'))
+    out.protectedRequires = await capture(pin.profileRequiresPin('protected'))
+    out.openRequires = await capture(pin.profileRequiresPin('open'))
+    out.openEnsure = await capture(pin.ensurePinForProfile('open'))
+    return out
+  })
+
+  assert.equal(results.networkRequires.ok, false)
+  assert.equal(results.networkEnsure.ok, false)
+  assert.equal(results.httpRequires.ok, false)
+  assert.equal(results.httpEnsure.ok, false)
+  assert.equal(results.malformedRequires.ok, false)
+  assert.equal(results.missingFlagRequires.ok, false)
+  assert.equal(results.duplicateIdRequires.ok, false)
+  assert.equal(results.missingTargetRequires.ok, false)
+  assert.deepEqual(results.protectedRequires, { ok: true, value: true })
+  assert.deepEqual(results.openRequires, { ok: true, value: false })
+  assert.deepEqual(results.openEnsure, { ok: true, value: null })
+})

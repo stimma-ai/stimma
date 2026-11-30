@@ -15,8 +15,7 @@ import DeviceMenuList from '../DeviceMenuList.vue'
 import { useAuth } from '../../composables/useAuth'
 import { useCloudAccount } from '../../composables/useCloudAccount'
 import { useMultiDevice } from '../../composables/useMultiDevice'
-import { useProfile, openProfileWindow } from '../../composables/useProfile'
-import { getSavedRouteForProfile } from '../../composables/useRouteRestore'
+import { useProfile, openProfileWindow, reloadToProfile } from '../../composables/useProfile'
 import { clearCachedPin, hasCachedPin } from '../../composables/usePinLock'
 import { useFeedback } from '../../composables/useFeedback'
 import { usePrivacyLockdown } from '../../composables/usePrivacyLockdown'
@@ -31,7 +30,7 @@ const emit = defineEmits<{ close: []; openSettings: [section: string] }>()
 const { isAuthenticated, user } = useAuth()
 const { cloudUser, formatBalance, getPlanDisplayName } = useCloudAccount()
 const md = useMultiDevice()
-const { profiles, currentProfileId, setCurrentProfileId, getCurrentProfile } = useProfile()
+const { profiles, currentProfileId, getCurrentProfile } = useProfile()
 const { openMenuFeedback } = useFeedback()
 const { privacyLockdownActive } = usePrivacyLockdown()
 const { track } = useTelemetry()
@@ -76,9 +75,7 @@ async function pickProfile(profileId: string) {
   if (profileId === currentProfileId.value) return
   track('profile_switched', {}, 'settings')
   if (await openProfileWindow(profileId)) return
-  const targetRoute = getSavedRouteForProfile(profileId)
-  setCurrentProfileId(profileId)
-  window.location.href = targetRoute
+  await reloadToProfile(profileId)
 }
 
 function lockProfile(profileId: string) {

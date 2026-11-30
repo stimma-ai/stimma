@@ -20,10 +20,31 @@ import { createScopedSnapshot } from '../utils/scopedSnapshot.js'
 // the next reader starts a new one.
 const PROFILES_REQUEST_TIMEOUT_MS = 10_000
 
+function validateProfilesRoster(data) {
+  if (!Array.isArray(data?.profiles)) {
+    throw new Error('Failed to load profiles: invalid profiles response')
+  }
+  const seen = new Set()
+  for (const profile of data.profiles) {
+    if (
+      !profile ||
+      typeof profile !== 'object' ||
+      typeof profile.id !== 'string' ||
+      !profile.id ||
+      typeof profile.has_pin !== 'boolean' ||
+      seen.has(profile.id)
+    ) {
+      throw new Error('Failed to load profiles: invalid profile entry')
+    }
+    seen.add(profile.id)
+  }
+  return data
+}
+
 const profiles = createScopedSnapshot(async (_scope, signal) => {
   const response = await fetch(`${getApiBase()}/profiles`, { signal })
   if (!response.ok) throw new Error(`Failed to load profiles: ${response.status}`)
-  return response.json()
+  return validateProfilesRoster(await response.json())
 }, { timeoutMs: PROFILES_REQUEST_TIMEOUT_MS })
 
 // The server refused this profile's settings (PIN required or wrong, unknown

@@ -2,7 +2,8 @@
 // the same window), driven against a stubbed server that answers per profile.
 import { activateWorkspace } from '../../src/utils/workspaceBoot'
 import { getDoc, handleWorkspaceEvent } from '../../src/utils/workspaceStore'
-import { loadProfiles, setCurrentProfileId } from '../../src/composables/useProfile'
+import { loadProfiles, reloadToProfile, setCurrentProfileId } from '../../src/composables/useProfile'
+import { cachePin, getCachedPin, syncPinTimeouts } from '../../src/composables/usePinLock'
 import { useToolAutoDeleteDuration } from '../../src/composables/useToolAutoDeleteDuration'
 import { useMarkers } from '../../src/composables/useMarkers'
 import { applyCloudAccount, fetchCloudAccount, getCloudUser } from '../../src/composables/useCloudAccount'
@@ -19,7 +20,11 @@ Object.assign(window, {
     activateWorkspace,
     handleWorkspaceEvent,
     loadProfiles,
+    reloadToProfile,
     setCurrentProfileId,
+    cachePin,
+    getCachedPin,
+    syncPinTimeouts,
     autoDelete: useToolAutoDeleteDuration(),
     markers: useMarkers(),
     applyCloudAccount,

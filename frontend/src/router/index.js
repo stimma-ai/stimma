@@ -30,6 +30,7 @@ import { useWorkingContext } from '../composables/useWorkingContext'
 import { assetLinkContext, contextRoute, contextSection, entityFallbackSection, projectIdFrom } from '../utils/workingContext'
 import { addToast } from '../composables/useToasts'
 import { mobilePageChanged } from '../composables/useMobileRecovery.js'
+import { isCurrentProfileLocked } from '../composables/useProfile'
 import axios from 'axios'
 import { getApiBase } from '../apiConfig'
 
@@ -270,7 +271,12 @@ async function assetProjectIds(to) {
   }
 }
 
-router.beforeEach(async (to, from) => {
+// When a profile boots (or switches via reload) onto a protected detail route
+// while locked or before PIN status is verified, defer route-guard fetches
+// until unlock so PIN-required rejections do not discard the saved destination.
+let deferredDestination = null
+
+async function runNavigationGuard(to, from) {
   if (['ios', 'android'].includes(desktop.kind) && to.name === 'onboarding') return { name: 'home', replace: true }
   if (['flow', 'flows', 'project-flows'].includes(to.name)) {
     try { await loadFlowsPreference() } catch { /* Unavailable preferences keep Flows hidden. */ }
@@ -352,6 +358,17 @@ router.beforeEach(async (to, from) => {
     hash: to.hash,
     replace: true
   }
+}
+
+router.beforeEach(async (to, from) => {
+  if (isCurrentProfileLocked()) {
+    deferredDestination = to.fullPath
+    to.meta.deferredWhileLocked = true
+    return true
+  }
+  deferredDestination = null
+  delete to.meta.deferredWhileLocked
+  return runNavigationGuard(to, from)
 })
 
 // Track screen navigation with the catalog's `screen_viewed` event. Only
@@ -359,12 +376,40 @@ router.beforeEach(async (to, from) => {
 // (/collections/<id>, /lineage/<mediaId>). Dev-only routes are excluded.
 const { track: trackNav } = useTelemetry()
 router.afterEach((to, _from, failure) => {
-  if (failure) return
+  if (failure || to.meta?.deferredWhileLocked) return
   if ('workingProjectId' in to.meta) useWorkingContext().selectProject(to.meta.workingProjectId)
   const screen = typeof to.name === 'string' ? to.name : null
   if (!screen || screen.startsWith('dev-')) return
   trackNav('screen_viewed', { screen }, 'navigation')
 })
+
+/**
+ * Replay the navigation guard for a destination that was held while locked.
+ * Call after unlock (or after startup PIN status resolves) and settings load.
+ */
+export async function resolveDeferredRoute() {
+  if (!deferredDestination || isCurrentProfileLocked()) return
+  const current = router.currentRoute.value
+  const expected = deferredDestination
+  deferredDestination = null
+  if (current.fullPath !== expected) return
+  const target = { ...current, meta: { ...current.meta } }
+  delete target.meta.deferredWhileLocked
+  const outcome = await runNavigationGuard(target, { matched: [] })
+  if (outcome === true) {
+    delete current.meta.deferredWhileLocked
+    if ('workingProjectId' in target.meta) {
+      current.meta.workingProjectId = target.meta.workingProjectId
+      useWorkingContext().selectProject(target.meta.workingProjectId)
+    } else {
+      delete current.meta.workingProjectId
+    }
+    const screen = typeof target.name === 'string' ? target.name : null
+    if (screen && !screen.startsWith('dev-')) trackNav('screen_viewed', { screen }, 'navigation')
+  } else if (outcome && outcome !== false) {
+    await router.replace(outcome)
+  }
+}
 
 // A write held while the phone reconnects belongs to the page that sent it;
 // leaving that page rejects it unsent rather than letting it land later.

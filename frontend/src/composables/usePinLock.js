@@ -283,15 +283,22 @@ async function getProfilePinTimeout(profileId) {
 
 /**
  * Check if a profile requires PIN entry.
+ * Propagates roster fetch failures so callers fail closed rather than
+ * assuming an unreachable profile has no PIN.
  */
 async function profileRequiresPin(profileId) {
-  try {
-    const data = await readProfiles({ maxAgeMs: PIN_REQUIREMENT_MAX_AGE_MS })
-    const profile = data.profiles?.find(p => p.id === profileId)
-    return profile?.has_pin === true
-  } catch {
-    return false
+  if (!profileId) {
+    throw new Error('Failed to verify profile PIN requirement: missing profile id')
   }
+  const data = await readProfiles({ maxAgeMs: PIN_REQUIREMENT_MAX_AGE_MS })
+  if (!Array.isArray(data?.profiles)) {
+    throw new Error('Failed to verify profile PIN requirement: invalid profiles response')
+  }
+  const profile = data.profiles.find(p => p.id === profileId)
+  if (!profile || typeof profile.has_pin !== 'boolean') {
+    throw new Error(`Failed to verify profile PIN requirement: invalid or missing profile "${profileId}"`)
+  }
+  return profile.has_pin
 }
 
 /**
@@ -454,6 +461,7 @@ function cancelPinEntry() {
 /**
  * Ensure PIN is available for a profile before proceeding.
  * If profile requires PIN and none is cached, prompts user.
+ * Propagates errors if profile PIN status cannot be verified.
  *
  * @param {string} profileId - The profile ID to check
  * @returns {Promise<string|null>} - The PIN if required, null if no PIN needed

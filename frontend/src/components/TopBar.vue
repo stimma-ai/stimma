@@ -196,8 +196,7 @@ import { hasBackOverride, consumeBackOverride } from '../composables/useBackOver
 import { useTelemetry } from '../composables/useTelemetry'
 import { useRouter, useRoute } from 'vue-router'
 import { useWebSocket } from '../composables/useWebSocket'
-import { useProfile, openProfileWindow } from '../composables/useProfile'
-import { getSavedRouteForProfile } from '../composables/useRouteRestore'
+import { useProfile, openProfileWindow, reloadToProfile } from '../composables/useProfile'
 import { clearCachedPin, hasCachedPin } from '../composables/usePinLock'
 import { useAppUpdater } from '../composables/useAppUpdater'
 import UpdateControls from './UpdateControls.vue'
@@ -270,7 +269,6 @@ const {
   currentProfileId,
   profiles,
   isLoadingProfiles,
-  setCurrentProfileId,
   loadProfiles,
 } = useProfile()
 
@@ -392,9 +390,7 @@ async function selectProfile(profileId) {
   // not the current profile's URL — which points at objects that don't exist
   // in the profile we're switching to. This reloads to refresh profile-scoped
   // data; the lock screen still shows if the target profile requires a PIN.
-  const targetRoute = getSavedRouteForProfile(profileId)
-  setCurrentProfileId(profileId)
-  window.location.href = targetRoute
+  await reloadToProfile(profileId)
 }
 
 function openProfilesSettings() {
