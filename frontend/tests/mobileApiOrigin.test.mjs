@@ -39,3 +39,27 @@ for (const [kind, origin, expected] of [
     assert.equal(axios.defaults.baseURL, expected)
   })
 }
+
+test('electron emits startup health check response to native desktop.log', async () => {
+  const nativeLogs = []
+  const axios = { defaults: {}, interceptors: { request: { use() {} } } }
+  const context = vm.createContext({
+    axios,
+    window: { location: { origin: 'app://stimma' } },
+    console: { log() {} },
+    desktop: {
+      kind: 'electron',
+      getBackendPort: async () => 54321,
+      mdGetState: async () => ({ connectionState: 'ready', activeDeviceId: 'local' }),
+      mdOnConnectionState() {},
+      log: async (level, message) => { nativeLogs.push([level, message]) },
+    },
+    isDesktop: () => true,
+    waitForBackendHealth: async () => ({ status: 200 }),
+    getStartupWaitMessage: () => null,
+  })
+  vm.runInContext(source, context)
+  await context.initApiConfig()
+  assert.deepEqual(nativeLogs, [['info', '[apiConfig] Health check response: 200']])
+})
+

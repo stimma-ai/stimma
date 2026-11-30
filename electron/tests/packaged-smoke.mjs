@@ -113,8 +113,8 @@ try {
   const portMatch = readLog().match(/Detected port: (\d+)/)
   const port = portMatch ? Number(portMatch[1]) : 0
 
-  // The renderer console is forwarded into the shell log; a 200 health check
-  // proves renderer → app://stimma origin → CORS → backend end to end.
+  // The renderer logs its startup health status to the shell log; a 200 health
+  // check proves renderer → app://stimma origin → CORS → backend end to end.
   check(
     'renderer health check against the backend returned 200',
     await waitForLog('Health check response: 200', 120000),

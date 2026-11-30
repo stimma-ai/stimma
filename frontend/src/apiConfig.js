@@ -206,7 +206,17 @@ export async function initApiConfig() {
         console.log('[apiConfig] Active device unreachable; mounting anyway')
         startedUnreachable = true
       } else {
-        console.log('[apiConfig] Health check response:', response.status)
+        const message = `[apiConfig] Health check response: ${response.status}`
+        console.log(message)
+        // consoleBridge only forwards warn/error (A7 privacy), so send this
+        // non-sensitive startup readiness status explicitly to the native log.
+        if (isDesktop() && typeof desktop.log === 'function') {
+          try {
+            void Promise.resolve(desktop.log('info', message)).catch(() => {})
+          } catch {
+            // Logging must never block app startup.
+          }
+        }
       }
       initialized = true
       return

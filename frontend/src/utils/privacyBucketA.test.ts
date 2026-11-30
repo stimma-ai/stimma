@@ -64,6 +64,12 @@ test('A7: consoleBridge only forwards warn and error levels without JSON.stringi
   assert.ok(!bridgeSrc.includes('JSON.stringify'))
 })
 
+test('A7: apiConfig emits startup health check status to native desktop log for packaged smoke checks', () => {
+  const apiConfigSrc = readFileSync(new URL('../apiConfig.js', import.meta.url), 'utf8')
+  assert.match(apiConfigSrc, /\[apiConfig\] Health check response: \$\{response\.status\}/)
+  assert.match(apiConfigSrc, /desktop\.log\('info',\s*message\)/)
+})
+
 // ---------------------------------------------------------------------------
 // A8: SlideshowMode complete in-memory cache eviction
 // ---------------------------------------------------------------------------
