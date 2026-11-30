@@ -93,18 +93,9 @@
       <div class="absolute bottom-0 left-0 right-0 p-4 bg-gradient-to-t from-black/80 to-transparent opacity-0 hover:opacity-100 transition-opacity pointer-events-none">
         <div class="text-xs text-white line-clamp-2">{{ getJobPrompt(job) }}</div>
       </div>
-      <!-- Fluent (Tool View only): use parts of what this image drew in the prompt. The list
-           hangs from the image's lower edge. -->
-      <button
-        v-if="use?.can(job)"
-        type="button"
-        class="absolute left-1.5 top-1.5 z-chrome px-2 py-0.5 coarse:py-1.5 rounded-md text-xs text-white bg-black/60 hover:bg-black/80 backdrop-blur-sm opacity-0 group-hover:opacity-100 focus-visible:opacity-100 coarse:opacity-100 transition-opacity outline-none focus-visible:ring-1 focus-visible:ring-white/70"
-        aria-haspopup="menu"
-        data-use-button
-        @click.stop="openUse"
-      >Use</button>
     </div>
-    <!-- Control strip below the artwork: markers left; facts + actions right.
+    <!-- Control strip below the artwork, the same order as Stage's bar: markers and
+         auto-trash left; generation time, then Fluent, Remix, Trash right.
          Ghost buttons on the rail surface — nothing occludes the image. -->
     <div v-if="!compactOverlays && job.result_media_id" class="flex items-center gap-0.5 pt-1 pb-3">
       <!-- Marker toggles -->
@@ -121,27 +112,47 @@
       >
         <span class="w-4 h-4 flex items-center justify-center icon-container" :class="hasMarker(job.result_media_id, marker.id) ? '' : 'marker-glyph-off'" v-html="sanitizeSvg(marker.icon_svg)" />
       </button>
-      <div class="flex-1" />
-      <!-- Auto-delete time remaining -->
-      <span
+      <!-- Auto-trash sits with the markers: something attached to the image, which you
+           switch off (Keep) by clicking it. Just the clock, in a marker's box; the time
+           left shows only in the last hour, in red. -->
+      <button
         v-if="job.expires_at && formatRemainingTime(job.expires_at)"
-        class="flex items-center gap-1 px-1 text-[11px] font-mono text-amber-400 leading-none whitespace-nowrap"
+        type="button"
+        :class="[
+          'h-6 min-w-6 rounded-md flex items-center justify-center transition-colors hover:bg-overlay-subtle',
+          expiresSoon ? 'pr-1.5 text-red-400' : 'text-amber-400'
+        ]"
+        :title="`Auto-trash in ${formatRemainingTime(job.expires_at)} · click to keep`"
+        :aria-label="`Auto-trash in ${formatRemainingTime(job.expires_at)}. Keep`"
+        data-keep-button
+        @click.stop="keepAsset(job.result_asset_id)"
       >
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" class="w-3 h-3">
-          <path fill-rule="evenodd" d="M5 3.25V4H2.75a.75.75 0 0 0 0 1.5h.3l.815 8.15A1.5 1.5 0 0 0 5.357 15h5.285a1.5 1.5 0 0 0 1.493-1.35l.815-8.15h.3a.75.75 0 0 0 0-1.5H11v-.75A2.25 2.25 0 0 0 8.75 1h-1.5A2.25 2.25 0 0 0 5 3.25Zm2.25-.75a.75.75 0 0 0-.75.75V4h3v-.75a.75.75 0 0 0-.75-.75h-1.5ZM6.05 6a.75.75 0 0 1 .787.713l.275 5.5a.75.75 0 0 1-1.498.075l-.275-5.5A.75.75 0 0 1 6.05 6Zm3.9 0a.75.75 0 0 1 .712.787l-.275 5.5a.75.75 0 0 1-1.498-.075l.275-5.5a.75.75 0 0 1 .786-.711Z" clip-rule="evenodd" />
-        </svg>
-        {{ formatRemainingTime(job.expires_at) }}
-      </span>
-      <!-- Gen-time + info: click opens generation details -->
+        <span class="w-6 h-6 flex items-center justify-center"><ClockIcon class="w-4 h-4" aria-hidden="true" /></span>
+        <span v-if="expiresSoon" class="-ml-0.5 text-[11px] font-mono tabular-nums leading-none">{{ formatRemainingTime(job.expires_at) }}</span>
+      </button>
+      <div class="flex-1" />
+      <!-- Details: generation time in the tooltip; click opens generation details -->
       <button
         @click.stop="$emit('show-job-info', job)"
-        class="h-6 flex items-center justify-center gap-1 px-1.5 rounded-md text-[11px] font-mono text-content-tertiary hover:text-content hover:bg-overlay-subtle transition-colors"
-        title="Generation details"
+        class="w-6 h-6 rounded-md flex items-center justify-center text-content-muted/60 hover:text-content hover:bg-overlay-subtle transition-colors"
+        :title="getGenerationTime(job) ? `Generated in ${getGenerationTime(job)}s · click for details` : 'Generation details'"
+        aria-label="Generation details"
+        data-info-button
       >
-        <span v-if="getGenerationTime(job)">{{ getGenerationTime(job) }}s</span>
-        <svg v-else xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" class="w-3.5 h-3.5">
-          <path fill-rule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7-4a1 1 0 11-2 0 1 1 0 012 0zM9 9a.75.75 0 000 1.5h.253a.25.25 0 01.244.304l-.459 2.066A1.75 1.75 0 0010.747 15H11a.75.75 0 000-1.5h-.253a.25.25 0 01-.244-.304l.459-2.066A1.75 1.75 0 009.253 9H9z" clip-rule="evenodd" />
-        </svg>
+        <InformationCircleIcon class="w-4 h-4" aria-hidden="true" />
+      </button>
+      <!-- Fluent (Tool View only): use parts of what this image drew in the prompt. -->
+      <button
+        v-if="use?.can(job)"
+        type="button"
+        class="w-6 h-6 rounded-md flex items-center justify-center text-content-muted/60 hover:text-content hover:bg-overlay-subtle transition-colors"
+        title="Use in your prompt"
+        aria-label="Use in your prompt"
+        aria-haspopup="menu"
+        data-use-button
+        @click.stop="openUse"
+      >
+        <FluentIcon class="w-4 h-4" />
       </button>
       <button
         @click.stop="$emit('remix-media', job.result_media_id)"
@@ -168,6 +179,9 @@
 <script setup lang="ts">
 import { ref, computed, inject, nextTick, onBeforeUnmount, onDeactivated } from 'vue'
 import { RESULT_USE } from '../../composables/resultUse'
+import { ClockIcon, InformationCircleIcon } from '@heroicons/vue/24/solid'
+import FluentIcon from '../icons/FluentIcon.vue'
+import { keepAsset } from '../../utils/keepAsset'
 import { useExpirationClock } from '../../composables/useExpirationClock'
 import { MediaImage, AppImage } from '../media'
 import { useManagedMediaElement } from '../../composables/useMediaPlayback'
@@ -266,14 +280,13 @@ const emit = defineEmits<{
 
 const { getMediaFileUrl, getThumbnailUrl, getMseLoopUrls } = useMediaApi()
 const { formatRemainingTime } = useExpirationClock()
+// Last hour: the countdown shows next to the clock (formatRemainingTime gives minutes then).
+const expiresSoon = computed(() => /^\d+m$/.test(formatRemainingTime(props.job.expires_at) ?? ''))
 const contextMenu = useMediaContextMenu()
-// Tool View's Use, for images made from slots: the list hangs from the image's lower edge.
+// Tool View's Use, for images made from slots: the list hangs from its button in the strip.
 const use = inject(RESULT_USE, null)
 function openUse(e: MouseEvent) {
-  const tile = (e.currentTarget as Element).closest('.jobs-tile')
-  if (!tile) return
-  const r = tile.getBoundingClientRect()
-  use?.open(props.job, new DOMRect(r.left, r.bottom - 34, r.width, 34))
+  use?.open(props.job, e.currentTarget as Element)
 }
 
 function getMediaHash(mediaId?: number): string { return (mediaId && props.mediaHashes[mediaId]) || '' }

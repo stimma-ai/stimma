@@ -20,7 +20,7 @@
       <Spinner v-if="busy" size="sm" />
       <CodeBracketSquareIcon v-else-if="running === 'raw'" class="w-3.5 h-3.5" />
       <Bars3BottomLeftIcon v-else-if="running === 'direct'" class="w-3.5 h-3.5" />
-      <WandSparklesIcon v-else class="w-3.5 h-3.5" />
+      <FluentIcon v-else class="w-3.5 h-3.5" />
       <span>{{ chipText }}</span>
       <LanguageIcon v-if="translating" class="w-3.5 h-3.5 opacity-70" :aria-label="`Translating to ${languageLabel}`" />
       <span v-if="failed" class="w-[6px] h-[6px] rounded-full bg-content-tertiary" :aria-label="fallback.head" />
@@ -60,7 +60,7 @@
             <SegmentedControl
               class="!flex !w-full [&>button]:flex-1 [&>button]:justify-center"
               :model-value="tab"
-              :options="[{ label: BRAND, value: 'fluent', icon: WandSparklesIcon }, { label: 'Direct', value: 'direct', icon: Bars3BottomLeftIcon }, { label: 'Raw', value: 'raw', icon: CodeBracketSquareIcon }]"
+              :options="[{ label: BRAND, value: 'fluent', icon: FluentIcon }, { label: 'Direct', value: 'direct', icon: Bars3BottomLeftIcon }, { label: 'Raw', value: 'raw', icon: CodeBracketSquareIcon }]"
               aria-label="How the prompt is sent"
               @update:model-value="(v) => pickWay(v as Way)"
             />
@@ -287,7 +287,7 @@ import Toggle from '../ui/Toggle.vue'
 import type { EnhanceLevel, PromptProgram } from '../../composables/usePromptProgram'
 import { devModeRef } from '../../appConfig'
 import ReadOnlyCode from '../viewers/ReadOnlyCode.vue'
-import WandSparklesIcon from '../icons/WandSparklesIcon.vue'
+import FluentIcon from '../icons/FluentIcon.vue'
 import Spinner from '../ui/Spinner.vue'
 import Caret from '../ui/Caret.vue'
 import FluentVocabularyBrowser from './FluentVocabularyBrowser.vue'

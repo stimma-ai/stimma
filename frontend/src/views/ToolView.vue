@@ -930,7 +930,7 @@
           </button>
         </div>
 
-        <!-- Control bar beneath the image: markers · facts | volume · remix · trash -->
+        <!-- Control bar beneath the image, the same order as a Studio tile: markers · auto-trash | time · volume · Fluent · remix · trash -->
         <div
           v-if="stageCurrentJob && !stageLiveShowing"
           class="flex-none flex items-center gap-1.5 pt-2 compact:pt-1"
@@ -951,8 +951,24 @@
             </button>
           </template>
 
-          <!-- Facts: generation time and auto-delete countdown. A fact is a quiet
-               mono readout, not an outlined action; the time opens the details,
+          <!-- Auto-trash sits with the markers: something attached to the image, which you
+               switch off (Keep) by clicking it. -->
+          <button
+            v-if="stageAutoDeleteTime"
+            type="button"
+            class="inline-flex h-9 flex-none items-center gap-1.5 rounded-md pl-1.5 pr-2 font-mono text-xs tabular-nums leading-none whitespace-nowrap text-amber-500 transition-colors duration-150 hover:bg-overlay-subtle focus-visible:outline-none focus-visible:ring-2 ring-accent/60 coarse:h-11"
+            :title="`Auto-trash in ${stageAutoDeleteTime} · click to keep`"
+            :aria-label="`Auto-trash in ${stageAutoDeleteTime}. Keep`"
+            data-keep-button
+            @click.stop="keepAsset(stageCurrentJob.result_asset_id)"
+          >
+            <ClockIcon class="w-icon-nav h-icon-nav" aria-hidden="true" />
+            {{ stageAutoDeleteTime }}
+          </button>
+
+          <span class="flex-1"></span>
+
+          <!-- The one fact: generation time, a quiet mono readout; it opens the details,
                which the small caret says. -->
           <button
             @click.stop="showJobInfo(stageCurrentJob)"
@@ -961,19 +977,10 @@
             aria-label="Generation details"
           >
             <span v-if="stageGenerationTime">{{ stageGenerationTime }}s</span>
-            <span v-else>Details</span>
+            <InformationCircleIcon v-else class="h-icon-inline w-icon-inline" aria-hidden="true" />
             <Caret class="opacity-70" />
           </button>
-          <div
-            v-if="stageAutoDeleteTime"
-            class="inline-flex h-9 items-center gap-1.5 px-1 font-mono text-xs tabular-nums text-amber-500 coarse:min-h-11"
-            title="Auto-trash time remaining"
-          >
-            <TrashIcon class="h-icon-inline w-icon-inline" aria-hidden="true" />
-            <span class="leading-none whitespace-nowrap">{{ stageAutoDeleteTime }}</span>
-          </div>
-
-          <span class="flex-1"></span>
+          <span class="w-px h-4 bg-edge-subtle" aria-hidden="true"></span>
 
           <div v-if="stageCurrentMediaId != null" class="flex gap-1">
             <VideoAuditionControl
@@ -988,12 +995,15 @@
             <button
               v-if="stageUse"
               type="button"
-              class="inline-flex h-9 flex-none items-center rounded-md px-2 text-xs text-content-tertiary transition-colors duration-150 hover:bg-overlay-subtle hover:text-accent-hi focus-visible:outline-none focus-visible:ring-2 ring-accent/60 coarse:h-11"
-              :class="useOpen?.stage ? 'bg-overlay-subtle text-content' : ''"
+              :class="[RESULT_ACTION, useOpen?.stage ? 'bg-overlay-light text-content' : 'hover:bg-overlay-subtle hover:text-accent-hi']"
+              title="Use in your prompt"
+              aria-label="Use in your prompt"
               aria-haspopup="menu"
               data-use-button
               @click.stop="openUse(stageRun, $event.currentTarget as Element, true)"
-            >Use</button>
+            >
+              <FluentIcon class="w-icon-nav h-icon-nav" />
+            </button>
             <button
               @click.stop="handleRemixMedia(stageCurrentMediaId)"
               :class="[RESULT_ACTION, 'hover:bg-overlay-subtle hover:text-accent-hi']"
@@ -1291,7 +1301,10 @@ const props = defineProps<{
 
 import { useRouter, useRoute } from 'vue-router'
 import axios from 'axios'
-import { ArchiveBoxIcon, ArrowsPointingOutIcon, PencilIcon, PhotoIcon, SparklesIcon, TrashIcon } from '@heroicons/vue/24/outline'
+import { ArchiveBoxIcon, ArrowsPointingOutIcon, PencilIcon, PhotoIcon, SparklesIcon } from '@heroicons/vue/24/outline'
+import { ClockIcon, InformationCircleIcon } from '@heroicons/vue/24/solid'
+import FluentIcon from '../components/icons/FluentIcon.vue'
+import { keepAsset } from '../utils/keepAsset'
 import AgentIcon from '../components/icons/AgentIcon.vue'
 import { pageHeaderClass } from '../components/ui/pageHeader'
 import IconButton from '../components/ui/IconButton.vue'

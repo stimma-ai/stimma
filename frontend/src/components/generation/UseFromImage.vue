@@ -17,7 +17,7 @@
         :style="menuStyle"
         @click.stop
       >
-        <div class="shrink-0 px-2 pt-1 pb-1 text-[11px] text-content-tertiary">Use in your prompt</div>
+        <div class="shrink-0 flex items-center gap-1.5 px-2 pt-1 pb-1 text-[11px] text-content-tertiary"><FluentIcon class="w-3.5 h-3.5" />Use in your prompt</div>
         <template v-for="p in parts" :key="p.key">
           <div v-if="!p.here" class="flex items-baseline gap-2 px-2 py-1.5 text-xs coarse:text-[13px] text-content-muted" :data-use-gone="p.key">
             <span class="w-20 shrink-0 break-words">{{ p.label }}</span>
@@ -93,6 +93,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { TrashIcon } from '@heroicons/vue/24/outline'
+import FluentIcon from '../icons/FluentIcon.vue'
 import { useAnchoredMenuPosition } from '../../composables/useContextMenuPosition'
 import { addToast } from '../../composables/useToasts'
 import { flashSlot } from '../../composables/slotFlash'

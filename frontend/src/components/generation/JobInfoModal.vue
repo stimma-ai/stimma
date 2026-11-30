@@ -34,7 +34,7 @@
                prompt as it is now. -->
           <div v-if="runActions" class="mt-3 flex flex-wrap items-center gap-2">
             <Button size="sm" :disabled="!runActions.replay" :title="runActions.reason" @click="$emit('program-replay', programRun); $emit('close')">Same draws, new seed</Button>
-            <Button v-if="runActions.use" size="sm" variant="secondary" aria-haspopup="menu" data-use-button @click="$emit('program-use', programRun, $event.currentTarget)">Use in your prompt</Button>
+            <Button v-if="runActions.use" size="sm" variant="secondary" aria-haspopup="menu" data-use-button @click="$emit('program-use', programRun, $event.currentTarget)"><FluentIcon class="w-3.5 h-3.5 mr-1.5" />Use in your prompt</Button>
             <span v-if="runActions.reason" class="text-[11px] text-content-muted">{{ runActions.reason }}</span>
           </div>
         </div>
@@ -45,6 +45,7 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import FluentIcon from '../icons/FluentIcon.vue'
 import { useProvidersApi } from '../../composables/useProvidersApi'
 import { useMediaApi } from '../../composables/useMediaApi'
 import { useMediaDetailsModal } from '../../composables/useMediaDetailsModal'
