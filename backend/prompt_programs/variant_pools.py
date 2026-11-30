@@ -31,21 +31,23 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import hashlib
 import heapq
 import itertools
 import json
 import math
-import os
 import random
-import tempfile
 import threading
 import time
+import weakref
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from core.logging import get_logger
+from prompt_programs.store import MAX_ROOT_CACHES
 from prompt_programs.variants import (
     AGE, CUT, DEFAULT_VARIETY, HAVE_SHOWN, MIN_POOL, MORE_TURNS, TOPUP, TURN, VARIANTS_VERSION, Ask, Pins, Seeds,
     Session, Slot, Turn, age_stages, age_years, ask_writer, clamp_variety, draw_seeds, first_turn, more_turn,
@@ -67,6 +69,8 @@ GATE_SETTLE = 0.01  # seconds turns arriving together are gathered before any is
                     # turn of every slot a prepare starts goes ahead of any one slot's later turns
 YIELD_POLL = 0.25   # seconds between looks while a background top-up gives way to a prepare
 SEEDS_KEPT = 500    # draws with an explicit draw seed remembered per prompt
+VARIANT_POOLS_CACHE_MAX = 512
+SEEDS_CACHE_MAX = 512
 PRESCORE_QUARANTINE_CUT = 0.80   # background pre-score p_broken above this soft-quarantines a variant
 AUTO_QUARANTINE_REJECTIONS = 2   # broken rejections across draws that auto-quarantine a variant
 QUARANTINE_MIN_POOL = 2          # minimum active variants kept drawable when soft-quarantining
@@ -108,17 +112,124 @@ def _norm(text: str) -> str:
 
 # --------------------------------------------------------------------------- the store
 
-class VariantStore:
-    """Pools on disk: `<key[:2]>/<key>.jsonl`, one line per stored variant and one per turn's
-    tally, `<key>.uses.json`, the variants the user removed, `<key>.removed.json`, and the pool's
-    session log, `<key>.session.json`."""
+def _empty_judge_meta() -> Dict[str, Any]:
+    return {"scores": {}, "quarantined": {}, "rejections": {}}
 
-    def __init__(self, root: Path, profile_id: Optional[str] = None):
+
+@dataclass
+class _PoolState:
+    batches: List[Dict[str, Any]] = field(default_factory=list)
+    session: Dict[str, Any] = field(default_factory=dict)
+    removed: List[str] = field(default_factory=list)
+    uses: Dict[str, int] = field(default_factory=dict)
+    judge: Dict[str, Any] = field(default_factory=_empty_judge_meta)
+
+
+class _VariantRootState:
+    def __init__(self, max_pools: int, max_seeds: int):
+        self.max_pools = max_pools
+        self.max_seeds = max_seeds
+        self.lock = threading.RLock()
+        self.pools: "OrderedDict[str, _PoolState]" = OrderedDict()
+        self.seeds: "OrderedDict[str, Dict[str, Dict[str, str]]]" = OrderedDict()
+
+
+_VARIANT_ROOTS_LOCK = threading.RLock()
+_VARIANT_ROOTS: "OrderedDict[str, _VariantRootState]" = OrderedDict()
+_LIVE_VARIANT_ROOTS: "weakref.WeakValueDictionary[str, _VariantRootState]" = weakref.WeakValueDictionary()
+_LIVE_WRITERS: "weakref.WeakValueDictionary[str, Any]" = weakref.WeakValueDictionary()
+
+
+def _touch_lru(cache: dict, key: str) -> None:
+    """Move ``key`` to the MRU end of an OrderedDict or plain dict."""
+    if key not in cache:
+        return
+    if isinstance(cache, OrderedDict):
+        cache.move_to_end(key)
+    else:
+        cache[key] = cache.pop(key)
+
+
+def _is_root_active_locked(key: str) -> bool:
+    writer = _writers.get(key) or _LIVE_WRITERS.get(key)
+    return writer is not None and writer.is_active()
+
+
+def _evict_idle_roots_locked(protect: Optional[str] = None) -> None:
+    """Evict oldest idle roots together across _VARIANT_ROOTS, _stores, and _writers
+    once caches exceed MAX_ROOT_CACHES. Roots with active PoolWriter work (or the
+    root currently being acquired) stay registered until their work drains."""
+    while len(_VARIANT_ROOTS) > MAX_ROOT_CACHES:
+        victim = next(
+            (k for k in _VARIANT_ROOTS if k != protect and not _is_root_active_locked(k)),
+            None,
+        )
+        if victim is None:
+            break
+        _VARIANT_ROOTS.pop(victim, None)
+        _stores.pop(victim, None)
+        _writers.pop(victim, None)
+    while len(_stores) > MAX_ROOT_CACHES:
+        victim = next(
+            (k for k in _stores if k != protect and not _is_root_active_locked(k)),
+            None,
+        )
+        if victim is None:
+            break
+        _stores.pop(victim, None)
+        _writers.pop(victim, None)
+        _VARIANT_ROOTS.pop(victim, None)
+    while len(_writers) > MAX_ROOT_CACHES:
+        victim = next(
+            (k for k in _writers if k != protect and not _is_root_active_locked(k)),
+            None,
+        )
+        if victim is None:
+            break
+        _writers.pop(victim, None)
+        _stores.pop(victim, None)
+        _VARIANT_ROOTS.pop(victim, None)
+
+
+def _evict_idle_roots() -> None:
+    with _VARIANT_ROOTS_LOCK:
+        _evict_idle_roots_locked()
+
+
+def _variant_root_state(root: Path, max_pools: int, max_seeds: int) -> _VariantRootState:
+    key = str(root)
+    with _VARIANT_ROOTS_LOCK:
+        state = _VARIANT_ROOTS.get(key)
+        if state is None:
+            live = _LIVE_VARIANT_ROOTS.get(key)
+            if live is not None and live.max_pools == max_pools and live.max_seeds == max_seeds:
+                state = live
+                _VARIANT_ROOTS[key] = state
+        if state is None or state.max_pools != max_pools or state.max_seeds != max_seeds:
+            state = _VariantRootState(max_pools, max_seeds)
+            _VARIANT_ROOTS[key] = state
+        _LIVE_VARIANT_ROOTS[key] = state
+        _touch_lru(_VARIANT_ROOTS, key)
+        _evict_idle_roots_locked(protect=key)
+        return state
+
+
+class VariantStore:
+    """Bounded in-memory LRU store for variant pools, sessions, removals, use counts,
+    seeds, and local judge metadata (zero disk writes)."""
+
+    def __init__(
+        self,
+        root: Path,
+        profile_id: Optional[str] = None,
+        *,
+        max_pools: int = VARIANT_POOLS_CACHE_MAX,
+        max_seeds: int = SEEDS_CACHE_MAX,
+    ):
         self.root = Path(root)
         self.profile_id = profile_id
-        self._lock = threading.Lock()
-        self._mem: Dict[str, Tuple[int, List[Dict[str, Any]]]] = {}
-        self._judge_mem: Dict[str, Tuple[int, int, Dict[str, Any]]] = {}
+        self._state = _variant_root_state(self.root, max_pools, max_seeds)
+        self._lock = self._state.lock
 
     def _notify_pool_changed(self, key: str) -> None:
         from prompt_programs.events import pool_changed
@@ -127,35 +238,37 @@ class VariantStore:
         else:
             pool_changed(key)
 
-    def _path(self, key: str, suffix: str = ".jsonl") -> Path:
+    @staticmethod
+    def _validate_key(key: str, label: str = "pool key") -> str:
         from prompt_programs.store import valid_key
-        if not valid_key(key):   # never a path out of the store
-            raise ValueError(f"not a pool key: {key!r}")
-        return self.root / key[:2] / f"{key}{suffix}"
+        if not valid_key(key):
+            raise ValueError(f"not a {label}: {key!r}")
+        return key
+
+    def _get_pool_unlocked(self, key: str, *, create: bool = False) -> Optional[_PoolState]:
+        pool = self._state.pools.get(key)
+        if pool is not None:
+            self._state.pools.move_to_end(key)
+            return pool
+        if not create:
+            return None
+        pool = _PoolState()
+        self._state.pools[key] = pool
+        self._state.pools.move_to_end(key)
+        while len(self._state.pools) > self._state.max_pools:
+            self._state.pools.popitem(last=False)
+        return pool
 
     def batches(self, key: str) -> List[Dict[str, Any]]:
         try:
-            p = self._path(key)
-            size = p.stat().st_size
-        except (OSError, ValueError):
+            self._validate_key(key)
+        except ValueError:
             return []
-        hit = self._mem.get(key)
-        if hit and hit[0] == size:
-            return hit[1]
-        out: List[Dict[str, Any]] = []
-        try:
-            text = p.read_text("utf-8")
-        except OSError:
-            return []
-        for ln in text.splitlines():
-            try:
-                rec = json.loads(ln)
-            except ValueError:
-                continue   # a line still being written
-            if isinstance(rec, dict):
-                out.append(rec)
-        self._mem[key] = (size, out)
-        return out
+        with self._lock:
+            pool = self._get_pool_unlocked(key)
+            if pool is None:
+                return []
+            return [copy.deepcopy(rec) for rec in pool.batches if isinstance(rec, dict)]
 
     def variants(self, key: str) -> List[Dict[str, Any]]:
         """The pool in order: {"text", "seeds", "batch", ...} (with optional typicality metadata
@@ -194,183 +307,156 @@ class VariantStore:
         return bool(self.variants(key))
 
     def append(self, key: str, record: Dict[str, Any]) -> None:
-        p = self._path(key)
-        line = json.dumps(record, ensure_ascii=False) + "\n"
+        self._validate_key(key)
         with self._lock:
-            p.parent.mkdir(parents=True, exist_ok=True)
-            with open(p, "a", encoding="utf-8") as f:
-                f.write(line)
-                f.flush()
-                os.fsync(f.fileno())
-            self._mem.pop(key, None)
+            pool = self._get_pool_unlocked(key, create=True)
+            assert pool is not None
+            pool.batches.append(copy.deepcopy(record))
         self._notify_pool_changed(key)
 
     def session(self, key: str) -> Dict[str, Any]:
         """The pool's session log as stored (variants.Session.to_dict), {} when there is none."""
         try:
-            got = json.loads(self._path(key, ".session.json").read_text("utf-8"))
-        except (OSError, ValueError):
+            self._validate_key(key)
+        except ValueError:
             return {}
-        return got if isinstance(got, dict) else {}
+        with self._lock:
+            pool = self._get_pool_unlocked(key)
+            if pool is None or not isinstance(pool.session, dict):
+                return {}
+            return copy.deepcopy(pool.session)
 
     def save_session(self, key: str, session: Dict[str, Any]) -> None:
-        """Replace the pool's session log (written whole after each turn that joins it)."""
-        p = self._path(key, ".session.json")
+        """Replace the pool's session log."""
+        self._validate_key(key)
         with self._lock:
-            p.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(dir=p.parent, suffix=".tmp")
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(session, f, ensure_ascii=False)
-            os.replace(tmp, p)
+            pool = self._get_pool_unlocked(key, create=True)
+            assert pool is not None
+            pool.session = copy.deepcopy(session) if isinstance(session, dict) else {}
 
     def removed(self, key: str) -> List[str]:
         """The texts removed from a pool (normalized)."""
         try:
-            got = json.loads(self._path(key, ".removed.json").read_text("utf-8"))
-        except (OSError, ValueError):
+            self._validate_key(key)
+        except ValueError:
             return []
-        return [str(t) for t in got if isinstance(t, str)] if isinstance(got, list) else []
+        with self._lock:
+            pool = self._get_pool_unlocked(key)
+            if pool is None:
+                return []
+            return list(pool.removed)
 
     def remove(self, key: str, texts: Sequence[str]) -> None:
         """Remove variants from a pool for good: never drawn or listed again, even when a later
         batch writes the same text."""
-        p = self._path(key, ".removed.json")
+        self._validate_key(key)
         with self._lock:
-            got = list(dict.fromkeys([*self.removed(key), *(_norm(t) for t in texts if str(t).strip())]))
-            p.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(dir=p.parent, suffix=".tmp")
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(got, f, ensure_ascii=False)
-            os.replace(tmp, p)
+            pool = self._get_pool_unlocked(key, create=True)
+            assert pool is not None
+            pool.removed = list(dict.fromkeys([*pool.removed, *(_norm(t) for t in texts if str(t).strip())]))
 
     def unremove(self, key: str, texts: Sequence[str]) -> None:
         """Restore previously removed variants to a pool (inverse of remove)."""
+        self._validate_key(key)
         drop = {_norm(t) for t in texts if str(t).strip()}
         if not drop:
             return
-        p = self._path(key, ".removed.json")
         with self._lock:
-            current = self.removed(key)
-            kept = [t for t in current if t not in drop]
-            if len(kept) == len(current):
+            pool = self._get_pool_unlocked(key)
+            if pool is None:
                 return
-            p.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(dir=p.parent, suffix=".tmp")
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(kept, f, ensure_ascii=False)
-            os.replace(tmp, p)
+            pool.removed = [t for t in pool.removed if t not in drop]
 
     def uses(self, key: str) -> Dict[str, int]:
         try:
-            got = json.loads(self._path(key, ".uses.json").read_text("utf-8"))
-        except (OSError, ValueError):
+            self._validate_key(key)
+        except ValueError:
             return {}
-        return {str(k): int(v) for k, v in got.items() if isinstance(v, int)} if isinstance(got, dict) else {}
-
-    def _seeds_path(self, entry_key: str) -> Path:
-        from prompt_programs.store import valid_key
-        if not valid_key(entry_key):
-            raise ValueError(f"not a prompt key: {entry_key!r}")
-        return self.root / "seeds" / entry_key[:2] / f"{entry_key}.json"
+        with self._lock:
+            pool = self._get_pool_unlocked(key)
+            if pool is None:
+                return {}
+            return dict(pool.uses)
 
     def seeded(self, entry_key: str, seed: int) -> Dict[str, str]:
         """What a draw with an explicit draw seed drew for a prompt before ({slot: text}), so the
         same seed and choices repeat it though use counts have moved since; {} when none."""
         try:
-            got = json.loads(self._seeds_path(entry_key).read_text("utf-8")).get(str(seed))
-        except (OSError, ValueError, AttributeError):
+            self._validate_key(entry_key, "prompt key")
+        except ValueError:
             return {}
-        return {str(k): str(v) for k, v in got.items()} if isinstance(got, dict) else {}
+        with self._lock:
+            bucket = self._state.seeds.get(entry_key)
+            if bucket is None:
+                return {}
+            self._state.seeds.move_to_end(entry_key)
+            got = bucket.get(str(seed))
+            return {str(k): str(v) for k, v in got.items()} if isinstance(got, dict) else {}
 
     def remember(self, entry_key: str, seed: int, texts: Dict[str, str]) -> None:
         """Keep a draw made with an explicit draw seed (the latest SEEDS_KEPT per prompt)."""
-        p = self._seeds_path(entry_key)
+        self._validate_key(entry_key, "prompt key")
         with self._lock:
-            try:
-                got = json.loads(p.read_text("utf-8"))
-            except (OSError, ValueError):
-                got = {}
-            got = {k: v for k, v in got.items() if k != str(seed)} if isinstance(got, dict) else {}
-            got[str(seed)] = dict(texts)
-            got = dict(list(got.items())[-SEEDS_KEPT:])
-            p.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(dir=p.parent, suffix=".tmp")
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(got, f, ensure_ascii=False)
-            os.replace(tmp, p)
+            bucket = self._state.seeds.get(entry_key)
+            if bucket is None:
+                bucket = {}
+                self._state.seeds[entry_key] = bucket
+            self._state.seeds.move_to_end(entry_key)
+            bucket.pop(str(seed), None)
+            bucket[str(seed)] = {str(k): str(v) for k, v in texts.items()}
+            if len(bucket) > SEEDS_KEPT:
+                trimmed = dict(list(bucket.items())[-SEEDS_KEPT:])
+                self._state.seeds[entry_key] = trimmed
+            while len(self._state.seeds) > self._state.max_seeds:
+                self._state.seeds.popitem(last=False)
 
     def mark_used(self, key: str, texts: Sequence[str]) -> Dict[str, int]:
         """Count one draw of each text; returns the counts after."""
-        p = self._path(key, ".uses.json")
+        self._validate_key(key)
         with self._lock:
-            got = self.uses(key)
+            pool = self._get_pool_unlocked(key, create=True)
+            assert pool is not None
             for t in texts:
-                got[_norm(t)] = got.get(_norm(t), 0) + 1
-            p.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(dir=p.parent, suffix=".tmp")
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(got, f, ensure_ascii=False)
-            os.replace(tmp, p)
-        return got
+                n = _norm(t)
+                pool.uses[n] = pool.uses.get(n, 0) + 1
+            return dict(pool.uses)
 
     def unmark_used(self, key: str, texts: Sequence[str]) -> None:
         """Take back one counted draw of each text (a buffered draw dropped before it shipped)."""
-        p = self._path(key, ".uses.json")
+        self._validate_key(key)
         with self._lock:
-            got = self.uses(key)
+            pool = self._get_pool_unlocked(key)
+            if pool is None:
+                return
             for t in texts:
                 n = _norm(t)
-                if got.get(n, 0) > 1:
-                    got[n] -= 1
+                if pool.uses.get(n, 0) > 1:
+                    pool.uses[n] -= 1
                 else:
-                    got.pop(n, None)
-            if not p.parent.is_dir():
-                return
-            fd, tmp = tempfile.mkstemp(dir=p.parent, suffix=".tmp")
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(got, f, ensure_ascii=False)
-            os.replace(tmp, p)
+                    pool.uses.pop(n, None)
 
     # -- local judge metadata (scores, soft-quarantine, broken rejection counts)
     def _read_judge_meta(self, key: str) -> Dict[str, Any]:
-        empty: Dict[str, Any] = {"scores": {}, "quarantined": {}, "rejections": {}}
         try:
-            p = self._path(key, ".judge.json")
-            st = p.stat()
-        except (OSError, ValueError):
-            self._judge_mem.pop(key, None)
-            return empty
-        hit = self._judge_mem.get(key)
-        if hit and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
-            return hit[2]
-        try:
-            got = json.loads(p.read_text("utf-8"))
-        except (OSError, ValueError):
-            return empty
-        if not isinstance(got, dict):
-            return empty
-        meta: Dict[str, Any] = {
-            "scores": got.get("scores") if isinstance(got.get("scores"), dict) else {},
-            "quarantined": got.get("quarantined") if isinstance(got.get("quarantined"), dict) else {},
-            "rejections": {str(k): int(v) for k, v in (got.get("rejections") or {}).items()
-                           if isinstance(v, int) and not isinstance(v, bool)}
-            if isinstance(got.get("rejections"), dict) else {},
-        }
-        self._judge_mem[key] = (st.st_mtime_ns, st.st_size, meta)
-        return meta
+            self._validate_key(key)
+        except ValueError:
+            return _empty_judge_meta()
+        with self._lock:
+            pool = self._get_pool_unlocked(key)
+            if pool is None:
+                return _empty_judge_meta()
+            got = pool.judge
+            return {
+                "scores": {k: dict(v) for k, v in (got.get("scores") or {}).items() if isinstance(v, dict)},
+                "quarantined": {k: dict(v) for k, v in (got.get("quarantined") or {}).items() if isinstance(v, dict)},
+                "rejections": dict(got.get("rejections") or {}),
+            }
 
     def _write_judge_meta_unlocked(self, key: str, meta: Dict[str, Any]) -> None:
-        p = self._path(key, ".judge.json")
-        p.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=p.parent, suffix=".tmp")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(meta, f, ensure_ascii=False)
-        os.replace(tmp, p)
-        try:
-            st = p.stat()
-            self._judge_mem[key] = (st.st_mtime_ns, st.st_size, meta)
-        except OSError:
-            self._judge_mem.pop(key, None)
+        self._validate_key(key)
+        pool = self._get_pool_unlocked(key, create=True)
+        assert pool is not None
+        pool.judge = copy.deepcopy(meta)
 
     def _pool_norms(self, key: str) -> List[str]:
         seen: set = set(self.removed(key))
@@ -387,12 +473,7 @@ class VariantStore:
 
     def judge_meta(self, key: str) -> Dict[str, Any]:
         """Local judge metadata for a pool: scores, soft-quarantined entries, rejection counts."""
-        meta = self._read_judge_meta(key)
-        return {
-            "scores": {k: dict(v) for k, v in (meta.get("scores") or {}).items() if isinstance(v, dict)},
-            "quarantined": {k: dict(v) for k, v in (meta.get("quarantined") or {}).items() if isinstance(v, dict)},
-            "rejections": dict(meta.get("rejections") or {}),
-        }
+        return self._read_judge_meta(key)
 
     def judge_scores(self, key: str) -> Dict[str, Dict[str, Any]]:
         """Per-variant (normalized) local judge scores: {norm: {"broken", "weirdness", "judge"}}."""
@@ -1007,9 +1088,20 @@ class PoolWriter:
         self._turns: Dict[str, CallGate] = {}   # per pool: one turn at a time, by priority
         self._cuts: Dict[str, asyncio.Event] = {}   # per pool: set to cut its background top-up's turn now
         self._streams = streams
+        self._active_runs = 0
         self.calls = 0   # turns asked
 
     # -- state
+    def is_active(self) -> bool:
+        with self._lock:
+            return bool(
+                self._inflight
+                or self._queued
+                or self._turns
+                or self._prescore
+                or self._active_runs > 0
+            )
+
     def busy(self, key: str) -> bool:
         with self._lock:
             return any(f"{key}{x}" in self._inflight for x in LANES) or any(j.key == key for j in self._queued)
@@ -1090,6 +1182,8 @@ class PoolWriter:
             if self._inflight.get(key) is fut:
                 del self._inflight[key]
         self.store._notify_pool_changed(key.split("|")[0])
+        if not self.is_active():
+            _evict_idle_roots()
 
     async def _guarded(self, job: Job) -> List[str]:
         while not job.high and self._paused():
@@ -1185,6 +1279,17 @@ class PoolWriter:
         write still under MIN_POOL after its planned turns asks up to MORE_TURNS more; one left
         short draws what it has and is asked again once after RETRY_AFTER. Returns the new
         variants' texts."""
+        with self._lock:
+            self._active_runs += 1
+        try:
+            return await self._run_job(job)
+        finally:
+            with self._lock:
+                self._active_runs -= 1
+            if not self.is_active():
+                _evict_idle_roots()
+
+    async def _run_job(self, job: Job) -> List[str]:
         if job.role == "early" and self.store.has(job.key):
             return []
         if job.role == "first":
@@ -1428,8 +1533,16 @@ class PoolWriter:
             task = asyncio.ensure_future(_go())
         except RuntimeError:
             return
-        self._prescore.add(task)
-        task.add_done_callback(self._prescore.discard)
+        with self._lock:
+            self._prescore.add(task)
+
+        def _prescore_done(done_task: Any) -> None:
+            with self._lock:
+                self._prescore.discard(done_task)
+            if not self.is_active():
+                _evict_idle_roots()
+
+        task.add_done_callback(_prescore_done)
 
     async def drain(self) -> None:
         """Wait for every queued and running write and background ONNX pre-scoring (tests, scripts)."""
@@ -1438,7 +1551,7 @@ class PoolWriter:
         while True:
             with self._lock:
                 held = list(self._inflight.values())
-            prescore = list(self._prescore)
+                prescore = list(self._prescore)
             if not held and not prescore:
                 return
             running = [f for f in held if f is not None] + prescore
@@ -1449,8 +1562,8 @@ class PoolWriter:
 
 # --------------------------------------------------------------------------- per profile
 
-_stores: Dict[str, VariantStore] = {}
-_writers: Dict[str, PoolWriter] = {}
+_stores: "OrderedDict[str, VariantStore]" = OrderedDict()
+_writers: "OrderedDict[str, PoolWriter]" = OrderedDict()
 # What a profile's writer asks: the app's chat model (tests replace it, so no write reaches a model).
 ASK: Ask = ask_writer
 
@@ -1476,20 +1589,45 @@ def store_for(profile_id: Optional[str]) -> VariantStore:
     from core.profile_context import get_current_profile
     pid = profile_id or get_current_profile()
     root = app_dirs.get_profile_dir(pid) / "prompt_programs" / "variants"
-    s = _stores.get(str(root))
-    if s is None:
-        s = _stores[str(root)] = VariantStore(root, profile_id=pid)
-    elif s.profile_id is None:
-        s.profile_id = pid
-    return s
+    key = str(root)
+    with _VARIANT_ROOTS_LOCK:
+        s = _stores.get(key)
+        if s is None:
+            live_writer = _LIVE_WRITERS.get(key)
+            if live_writer is not None:
+                s = live_writer.store
+                _stores[key] = s
+                _VARIANT_ROOTS[key] = s._state
+            else:
+                s = _stores[key] = VariantStore(root, profile_id=pid)
+        if s.profile_id is None:
+            s.profile_id = pid
+        _touch_lru(_stores, key)
+        _touch_lru(_VARIANT_ROOTS, key)
+        _evict_idle_roots_locked(protect=key)
+        return s
 
 
 def writer_for(profile_id: Optional[str]) -> PoolWriter:
-    store = store_for(profile_id)
-    w = _writers.get(str(store.root))
-    if w is None:
-        from prompt_programs.slots import preparing
-        w = _writers[str(store.root)] = PoolWriter(store, ask=_ask, paused=preparing)
+    with _VARIANT_ROOTS_LOCK:
+        store = store_for(profile_id)
+        key = str(store.root)
+        w = _writers.get(key)
+        if w is None:
+            live = _LIVE_WRITERS.get(key)
+            if live is not None:
+                w = live
+                _writers[key] = w
+                _stores[key] = w.store
+                _VARIANT_ROOTS[key] = w.store._state
+            else:
+                from prompt_programs.slots import preparing
+                w = _writers[key] = PoolWriter(store, ask=_ask, paused=preparing)
+        _LIVE_WRITERS[key] = w
+        _touch_lru(_writers, key)
+        _touch_lru(_stores, key)
+        _touch_lru(_VARIANT_ROOTS, key)
+        _evict_idle_roots_locked(protect=key)
     try:
         w.attach()
     except RuntimeError:

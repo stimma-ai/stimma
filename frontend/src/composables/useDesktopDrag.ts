@@ -11,6 +11,7 @@ import { useMediaApi } from './useMediaApi'
 import { getApiBase, isDesktop as checkIsDesktop, initApiConfig } from '../apiConfig'
 import { desktop } from '../desktop'
 import { getCurrentDbGuid } from './useProfile'
+import { shouldPrewarmDragSnapshot } from '../utils/mediaCache'
 
 const { isRemote, activeDeviceId } = useMultiDevice()
 
@@ -101,6 +102,23 @@ const thumbnailPathCache = new Map<number, string>()
 const snapshotPathCache = new Map<string, { path: string; expires: number }>()
 const snapshotRequests = new Map<string, Promise<string | null>>()
 const SNAPSHOT_PATH_TTL_MS = 5 * 60 * 1000
+let dragCacheGeneration = 0
+
+function clearLocalDragCaches(): void {
+  dragCacheGeneration += 1
+  snapshotPathCache.clear()
+  snapshotRequests.clear()
+  filePathCache.clear()
+  thumbnailPathCache.clear()
+}
+
+if (typeof window !== 'undefined') {
+  desktop.onDragCacheCleared(() => {
+    clearLocalDragCaches()
+  })
+  window.addEventListener('profile-will-change', clearLocalDragCaches)
+  window.addEventListener('profile-changed', clearLocalDragCaches)
+}
 
 function snapshotKey(mediaId: number): string {
   return `${activeDeviceId.value}:${getApiBase()}:${getCurrentDbGuid()}:${mediaId}`
@@ -135,24 +153,43 @@ async function getExportableSnapshotPath(mediaId: number): Promise<string | null
   try {
     return await request
   } finally {
-    snapshotRequests.delete(key)
+    if (snapshotRequests.get(key) === request) {
+      snapshotRequests.delete(key)
+    }
   }
 }
 
 async function resolveExportableSnapshotPath(mediaId: number, key: string): Promise<string | null> {
   if (!isDesktop.value) return null
+  const generation = dragCacheGeneration
   const expires = Date.now() + SNAPSHOT_PATH_TTL_MS
   try {
     const dbGuid = getCurrentDbGuid()
     if (!dbGuid) return null
     if (isRemote.value) {
-      const response = await fetch(`${getApiBase()}/db/${dbGuid}/media/${mediaId}/file`)
+      const mainGeneration =
+        typeof desktop.getDragCacheGeneration === 'function'
+          ? await desktop.getDragCacheGeneration().catch(() => undefined)
+          : undefined
+      const response = await fetch(`${getApiBase()}/db/${dbGuid}/media/${mediaId}/file`, {
+        cache: 'no-store',
+      })
       if (!response.ok) return null
       const disposition = response.headers.get('content-disposition') || ''
       const encoded = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1]
       const filename = encoded ? decodeURIComponent(encoded) : disposition.match(/filename="([^"]+)"/)?.[1] || `media-${mediaId}`
-      const path = await desktop.cacheRemoteFile(filename, new Uint8Array(await response.arrayBuffer()))
-      if (path) snapshotPathCache.set(key, { path, expires: Date.now() + SNAPSHOT_PATH_TTL_MS })
+      const path = await desktop.cacheRemoteFile(
+        filename,
+        new Uint8Array(await response.arrayBuffer()),
+        mainGeneration,
+      )
+      if (path) {
+        if (generation !== dragCacheGeneration) {
+          void desktop.evictDragCachePaths([path]).catch(() => {})
+          return null
+        }
+        snapshotPathCache.set(key, { path, expires: Date.now() + SNAPSHOT_PATH_TTL_MS })
+      }
       return path
     }
     const response = await fetch(
@@ -164,11 +201,14 @@ async function resolveExportableSnapshotPath(mediaId: number, key: string): Prom
     if (!payload?.source_path) return null
     if (payload.format === 'passthrough') {
       // Nothing to embed — drag the original.
-      snapshotPathCache.set(key, { path: payload.source_path, expires })
+      if (generation === dragCacheGeneration) {
+        snapshotPathCache.set(key, { path: payload.source_path, expires })
+      }
       return payload.source_path
     }
     const path = await desktop.embedMetadata(payload)
     if (path) {
+      if (generation !== dragCacheGeneration) return null
       snapshotPathCache.set(key, { path, expires })
       return path
     }
@@ -401,11 +441,12 @@ export function useDesktopDrag() {
    * synchronously from cache without awaiting a round-trip (which crashes the
    * macOS drag plugin — see handleDragStart). Call this when an item becomes
    * the likely drag target, e.g. when shown in the slideshow. No-op outside
-   * the desktop shell and safe to call repeatedly (cached after the first resolve).
+   * the desktop shell, and skipped in remote desktop mode so merely viewing a
+   * slide never downloads full-size media into `<temp>/stimma-drag/`.
    */
   async function prewarmDragSnapshot(mediaId: number): Promise<void> {
     await initDesktop()
-    if (!isDesktop.value) return
+    if (!shouldPrewarmDragSnapshot(isDesktop.value, isRemote.value)) return
     if (!cachedSnapshotPath(mediaId)) {
       getExportableSnapshotPath(mediaId).catch(() => {})
     }
@@ -423,6 +464,7 @@ export function useDesktopDrag() {
     cacheFilePath,
     getFilePath,
     prewarmDragSnapshot,
+    clearRemoteDragCache,
     async revealMediaFile(mediaId: number, filePath: string) {
       const path = await localMediaPath(mediaId, filePath)
       if (path) await desktop.revealItemInDir(path)
@@ -434,3 +476,48 @@ export function useDesktopDrag() {
     },
   }
 }
+
+export { shouldPrewarmDragSnapshot }
+
+/**
+ * Evict cached drag-out paths in memory and wipe `<temp>/stimma-drag/` on
+ * disk so permanently deleted media never lingers in OS temp storage.
+ */
+export async function clearRemoteDragCache(mediaIds?: Iterable<number>): Promise<void> {
+  if (mediaIds) {
+    const idSet = new Set<number>()
+    for (const id of mediaIds) {
+      if (typeof id === 'number' && Number.isFinite(id)) idSet.add(id)
+    }
+    if (idSet.size > 0) {
+      dragCacheGeneration += 1
+      for (const id of idSet) {
+        filePathCache.delete(id)
+        thumbnailPathCache.delete(id)
+      }
+      for (const key of [...snapshotPathCache.keys()]) {
+        const lastColon = key.lastIndexOf(':')
+        const parsedId = lastColon >= 0 ? Number(key.slice(lastColon + 1)) : NaN
+        if (idSet.has(parsedId)) {
+          snapshotPathCache.delete(key)
+        }
+      }
+      for (const key of [...snapshotRequests.keys()]) {
+        const lastColon = key.lastIndexOf(':')
+        const parsedId = lastColon >= 0 ? Number(key.slice(lastColon + 1)) : NaN
+        if (idSet.has(parsedId)) {
+          snapshotRequests.delete(key)
+        }
+      }
+    } else {
+      clearLocalDragCaches()
+    }
+  } else {
+    clearLocalDragCaches()
+  }
+
+  if (checkIsDesktop()) {
+    await desktop.clearDragCache().catch(() => {})
+  }
+}
+

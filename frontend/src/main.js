@@ -3,8 +3,9 @@ import { initApiConfig, isDesktop, setStartupStatusCallback, startedWithUnreacha
 import { initConsoleBridge, installVueConsoleHandlers } from './consoleBridge'
 // Import useProfile early to set up the global fetch interceptor before any API calls
 import './composables/useProfile'
-import { getCurrentProfileId, initializeCurrentProfile, initWindowProfile } from './composables/useProfile'
+import { getCurrentDbGuid, getCurrentDeletionEpoch, getCurrentProfileId, initializeCurrentProfile, initWindowProfile } from './composables/useProfile'
 import { invalidateSettingsSnapshots, readSettings } from './composables/useBootstrapSnapshot'
+import { mediaCacheCoordinator, registerMediaCacheServiceWorker } from './composables/useMediaCacheSync'
 import router from './router'
 import App from './App.vue'
 import './style.css'
@@ -121,10 +122,16 @@ async function bootstrapProfile() {
   if (guess) readSettings(guess).catch(() => {})
   const profileId = await initializeCurrentProfile()
   if (guess && guess !== profileId) invalidateSettingsSnapshots(profileId)
+  const dbGuid = getCurrentDbGuid()
+  const deletionEpoch = getCurrentDeletionEpoch()
+  if (dbGuid && typeof deletionEpoch === 'number') {
+    void mediaCacheCoordinator.reconcileDeletionEpoch(dbGuid, deletionEpoch)
+  }
 }
 
 // Initialize API config (handles Tauri port detection) before mounting
 initApiConfig().then(() => {
+  registerMediaCacheServiceWorker()
   // Profiles live on the active device. If it is unreachable there is nothing
   // to resolve them against — mount anyway so ConnectionScreen can explain
   // the situation and offer another server.

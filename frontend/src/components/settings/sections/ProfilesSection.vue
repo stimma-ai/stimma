@@ -452,6 +452,7 @@
 import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import { getApiBase } from '../../../apiConfig'
 import { cachePin, getCachedPin, rejectCachedPin, syncPinTimeouts } from '../../../composables/usePinLock'
+import { mediaCacheCoordinator } from '../../../composables/useMediaCacheSync'
 import Modal from '../../ui/Modal.vue'
 import Button from '../../ui/Button.vue'
 
@@ -848,6 +849,11 @@ async function submitSetPin() {
     })
 
     if (response.ok) {
+      const data = await response.json().catch(() => ({}))
+      const dbGuid = data?.db_guid || pinSettingsProfile.value.db_guid
+      if (dbGuid) {
+        void mediaCacheCoordinator.handleProfileUpdatedEvent({ db_guid: dbGuid, has_pin: true })
+      }
       // Cache the PIN immediately so user doesn't get locked out
       cachePin(pinSettingsProfile.value.id, newPin.value, { reauthorize: true })
       // Update local profile state
@@ -921,6 +927,11 @@ async function submitRemovePin() {
     })
 
     if (response.ok) {
+      const data = await response.json().catch(() => ({}))
+      const dbGuid = data?.db_guid || pinSettingsProfile.value.db_guid
+      if (dbGuid) {
+        void mediaCacheCoordinator.handleProfileUpdatedEvent({ db_guid: dbGuid, has_pin: false })
+      }
       // Update local profile state
       pinSettingsProfile.value = { ...pinSettingsProfile.value, has_pin: false }
       // Emit update to refresh profiles list

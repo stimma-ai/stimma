@@ -214,7 +214,7 @@ async def _serve_file(session: AsyncSession, asset_id: int, path: str, download:
     target = safe_bundle_file(media, path)
     if target is None:
         raise HTTPException(status_code=404, detail="Not found")
-    headers = {"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"}
+    headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
     if download:
         headers["Content-Disposition"] = content_disposition("attachment", target.name)
     return FileResponse(

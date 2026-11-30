@@ -50,7 +50,7 @@
             <KeyValueList :rows="jobDetailRows" />
 
             <!-- Prompt (collapsible if long) -->
-            <div v-if="params?.prompt">
+            <div v-if="params?.prompt && !isScrubbed">
               <div class="text-ctl font-semibold text-content-secondary mb-2">Prompt</div>
               <div class="bg-base rounded-lg p-3 text-sm text-content-secondary max-h-32 overflow-y-auto">
                 {{ params.prompt }}
@@ -62,7 +62,7 @@
       <Button variant="secondary" @click="dismiss">
         Dismiss
       </Button>
-      <Button variant="primary" @click="retry">
+      <Button v-if="canRetry" variant="primary" @click="retry">
         <template #icon>
           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" class="w-4 h-4">
             <path fill-rule="evenodd" d="M15.312 11.424a5.5 5.5 0 01-9.201 2.466l-.312-.311h2.433a.75.75 0 000-1.5H3.989a.75.75 0 00-.75.75v4.242a.75.75 0 001.5 0v-2.43l.31.31a7 7 0 0011.712-3.138.75.75 0 00-1.449-.39zm1.23-3.723a.75.75 0 00.219-.53V2.929a.75.75 0 00-1.5 0v2.43l-.31-.31A7 7 0 003.239 8.188a.75.75 0 101.448.389A5.5 5.5 0 0113.89 6.11l.311.31h-2.432a.75.75 0 000 1.5h4.243a.75.75 0 00.53-.219z" clip-rule="evenodd" />
@@ -75,8 +75,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { copyToClipboard } from '../../utils/clipboard'
+import { useWebSocket } from '../../composables/useWebSocket'
+import { getCurrentProfileId } from '../../composables/useProfile'
 import KeyValueList, { type KeyValueRow } from '../ui/KeyValueList.vue'
 import Modal from '../ui/Modal.vue'
 import IconButton from '../ui/IconButton.vue'
@@ -85,9 +87,11 @@ import Button from '../ui/Button.vue'
 interface Job {
   id: number
   status: string
+  batch_id?: string | null
   model_name?: string
   error?: string
   parameters?: string
+  inputs_scrubbed?: boolean
   created_at?: string
 }
 
@@ -103,6 +107,85 @@ const emit = defineEmits<{
 }>()
 
 const copied = ref(false)
+const liveScrubbed = ref(false)
+
+watch(
+  [() => props.job?.id, () => props.show],
+  () => {
+    liveScrubbed.value = false
+  },
+)
+
+watch(
+  () => props.job?.status,
+  (status) => {
+    if (props.show && status && status !== 'failed' && status !== 'cancelled') {
+      emit('close')
+    }
+  },
+)
+
+const { on: onWebSocketEvent } = useWebSocket()
+const unsubBatchCompleted = onWebSocketEvent('batch_completed', (data: any) => {
+  const current = props.job
+  if (!current) return
+  if (data?.profile_id && data.profile_id !== getCurrentProfileId()) return
+  if (Array.isArray(data?.scrubbed_job_ids)) {
+    if (data.scrubbed_job_ids.includes(current.id)) {
+      liveScrubbed.value = true
+    }
+    return
+  }
+  if (
+    current.batch_id &&
+    data?.batch_id === current.batch_id &&
+    (current.status === 'failed' || current.status === 'cancelled')
+  ) {
+    liveScrubbed.value = true
+  }
+})
+const unsubJobsScrubbed = onWebSocketEvent('generation_jobs_scrubbed', (data: any) => {
+  const current = props.job
+  if (!current) return
+  if (data?.profile_id && data.profile_id !== getCurrentProfileId()) return
+  if (Array.isArray(data?.job_ids) && data.job_ids.includes(current.id)) {
+    liveScrubbed.value = true
+  }
+})
+const unsubJobCancelled = onWebSocketEvent('generation_job_cancelled', (data: any) => {
+  const current = props.job
+  if (!current || data?.job?.id !== current.id) return
+  if (data.job.inputs_scrubbed) {
+    liveScrubbed.value = true
+    return
+  }
+  if (typeof data.job.parameters === 'string') {
+    try {
+      const parsed = JSON.parse(data.job.parameters)
+      if (parsed && parsed._scrubbed === true) liveScrubbed.value = true
+    } catch {
+      // ignore
+    }
+  }
+})
+const closeIfRequeued = (data: any) => {
+  const current = props.job
+  if (!props.show || !current || data?.job?.id !== current.id) return
+  if (data.job.status && data.job.status !== 'failed' && data.job.status !== 'cancelled') {
+    emit('close')
+  }
+}
+const unsubJobQueued = onWebSocketEvent('generation_job_queued', closeIfRequeued)
+const unsubJobStarted = onWebSocketEvent('generation_job_started', closeIfRequeued)
+const unsubJobCompleted = onWebSocketEvent('generation_job_completed', closeIfRequeued)
+onUnmounted(() => {
+  unsubBatchCompleted()
+  unsubJobsScrubbed()
+  unsubJobCancelled()
+  unsubJobQueued()
+  unsubJobStarted()
+  unsubJobCompleted()
+})
 
 async function copyError() {
   const errorText = props.job?.error || 'Unknown error'
@@ -124,15 +207,28 @@ const params = computed(() => {
   }
 })
 
+const isScrubbed = computed(() => {
+  if (liveScrubbed.value) return true
+  if (props.job?.inputs_scrubbed) return true
+  if (params.value && params.value._scrubbed === true) return true
+  return false
+})
+
+const canRetry = computed(() => {
+  if (!props.job) return false
+  if (props.job.status !== 'failed' && props.job.status !== 'cancelled') return false
+  return !isScrubbed.value
+})
+
 const jobDetailRows = computed<KeyValueRow[]>(() => {
   const rows: KeyValueRow[] = [
     { label: 'Job ID', value: `#${props.job?.id ?? ''}` },
     { label: 'Tool', value: props.job?.model_name || 'N/A', mono: false },
   ]
-  if (params.value?.width && params.value?.height) {
+  if (!isScrubbed.value && params.value?.width && params.value?.height) {
     rows.push({ label: 'Dimensions', value: `${params.value.width} × ${params.value.height}`, mono: false })
   }
-  if (params.value?.seed) {
+  if (!isScrubbed.value && params.value?.seed) {
     rows.push({ label: 'Seed', value: params.value.seed })
   }
   if (props.job?.created_at) {

@@ -49,6 +49,27 @@ _SCOPE_MESSAGES = {
 }
 
 
+async def _profile_cache_epoch_fields(profile_id: str | None) -> dict:
+    """Return {db_guid, deletion_epoch} for a profile so WS clients reconcile on connect."""
+    if not profile_id:
+        return {}
+    from database_registry import get_database_registry
+    from deletion_epoch import get_profile_deletion_epoch
+
+    registry = get_database_registry()
+    if not registry.has_profile(profile_id):
+        return {}
+    try:
+        db_guid = registry.get_db_guid(profile_id)
+    except Exception:
+        db_guid = None
+    epoch = await get_profile_deletion_epoch(profile_id)
+    fields: dict = {"deletion_epoch": epoch}
+    if db_guid:
+        fields["db_guid"] = db_guid
+    return fields
+
+
 async def _handle_scope_message(websocket: WebSocket, message: dict) -> None:
     """Apply a scope message and acknowledge it with the resulting scope.
 
@@ -64,9 +85,15 @@ async def _handle_scope_message(websocket: WebSocket, message: dict) -> None:
         await ws_manager.send_to(websocket, "realtime_scope_rejected", {"seq": seq, "reason": str(e)})
         return
     if applied is not None:
-        # The acknowledgement names the profile but carries none of its data.
+        epoch_fields = (
+            await _profile_cache_epoch_fields(applied.get("profile_id"))
+            if applied.get("authorized")
+            else {}
+        )
+        # The acknowledgement names the profile but carries none of its data
+        # unless the client is authorized for it.
         await ws_manager.send_to(
-            websocket, "realtime_scope_applied", {"seq": seq, **applied}, profile_scoped=False
+            websocket, "realtime_scope_applied", {"seq": seq, **applied, **epoch_fields}, profile_scoped=False
         )
 
 
@@ -116,6 +143,18 @@ async def websocket_endpoint(websocket: WebSocket):
         client = ws_manager.client_for(websocket)
         if scope is not None and client is not None:
             welcome["realtime"] = ws_manager.describe_scope(client)
+        profile_for_epoch = (
+            (scope.profile_id if scope is not None else None)
+            or websocket.query_params.get("profile")
+        )
+        if (
+            client is not None
+            and profile_for_epoch
+            and client.authorized_for(
+                profile_for_epoch, ws_manager.required_pin_hash(profile_for_epoch)
+            )
+        ):
+            welcome.update(await _profile_cache_epoch_fields(profile_for_epoch))
         await ws_manager.send_to(websocket, "connected", welcome)
 
         # Keep connection alive and handle incoming messages

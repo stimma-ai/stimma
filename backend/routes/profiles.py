@@ -40,13 +40,16 @@ async def list_profiles():
     """
     List all available profiles.
 
-    Returns list of profile objects with id, name, database, db_guid, has_pin, and pin_idle_timeout_minutes fields.
+    Returns list of profile objects with id, name, database, db_guid, deletion_epoch,
+    has_pin, and pin_idle_timeout_minutes fields.
     """
+    from deletion_epoch import get_profile_deletion_epoch
+
     registry = get_database_registry()
     profiles = registry.list_profiles()
     settings = get_settings()
 
-    # Add db_guid and PIN info to each profile
+    # Add db_guid, PIN info, and (for open profiles) deletion_epoch
     for profile in profiles:
         try:
             profile["db_guid"] = registry.get_db_guid(profile["id"])
@@ -62,17 +65,27 @@ async def list_profiles():
             profile["has_pin"] = False
             profile["pin_idle_timeout_minutes"] = 30
 
+        # Do not leak deletion activity of PIN-protected profiles on the
+        # unauthenticated roster; authenticated /api/profiles/current,
+        # /api/profiles/{id}, and authorized WebSockets provide it.
+        if not profile["has_pin"]:
+            profile["deletion_epoch"] = await get_profile_deletion_epoch(profile["id"])
+
     return {"profiles": profiles}
 
 
 @router.get("/current")
-async def get_current():
+async def get_current(request: Request):
     """
     Get the current profile from the request context.
 
     This is useful for the frontend to verify which profile
-    is currently active. Includes db_guid for URL construction.
+    is currently active. Includes db_guid and (when authorized) deletion_epoch
+    for URL construction and client media-cache reconciliation.
     """
+    from core.middleware import pin_denial, request_pin
+    from deletion_epoch import get_profile_deletion_epoch
+
     profile_id = get_current_profile()
     log.debug(f"/api/profiles/current - profile_id from context: {profile_id}")
     registry = get_database_registry()
@@ -83,6 +96,9 @@ async def get_current():
             profile["db_guid"] = registry.get_db_guid(profile_id)
         except Exception:
             profile["db_guid"] = None
+        pin = request.headers.get("X-Target-Profile-PIN") or request_pin(request)
+        if pin_denial(profile_id, pin) is None:
+            profile["deletion_epoch"] = await get_profile_deletion_epoch(profile_id)
         return profile
     return {"id": profile_id, "name": "Unknown", "database": "unknown", "db_guid": None}
 
@@ -93,6 +109,7 @@ async def get_profile(profile_id: str, request: Request):
     Get details for a specific profile. Its folders need its PIN, if it has one.
     """
     from core.middleware import require_profile_pin
+    from deletion_epoch import get_profile_deletion_epoch
 
     require_profile_pin(request, profile_id)
     registry = get_database_registry()
@@ -110,6 +127,7 @@ async def get_profile(profile_id: str, request: Request):
         "name": config.name,
         "database": config.database,
         "db_guid": db_guid,
+        "deletion_epoch": await get_profile_deletion_epoch(profile_id),
         "folders": [{"path": f.path} for f in config.folders],
         "markers": [{"name": m.name, "color": m.color} for m in config.markers],
     }
@@ -290,6 +308,22 @@ async def set_pin(profile_id: str, request: SetPinRequest):
     from mcp_server.jobs import revoke
     await revoke(profile_id)
 
+    db_guid = None
+    try:
+        db_guid = get_database_registry().get_db_guid(profile_id)
+    except Exception:
+        db_guid = None
+
+    from utils.websocket import ws_manager
+    await ws_manager.broadcast(
+        "profiles_updated",
+        {
+            "db_guid": db_guid,
+            "has_pin": new_hash is not None,
+        },
+        include_profile=False,
+    )
+
     from telemetry import get_telemetry_client
     get_telemetry_client().track(
         "profile_pin_set" if new_hash else "profile_pin_removed",
@@ -298,7 +332,8 @@ async def set_pin(profile_id: str, request: SetPinRequest):
 
     return {
         "success": True,
-        "has_pin": new_hash is not None
+        "has_pin": new_hash is not None,
+        "db_guid": db_guid,
     }
 
 

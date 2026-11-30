@@ -283,7 +283,7 @@ class TestPayloads:
         fetched = await client.get(f"/api/image-stack/{document_id}/payloads/01J0-mask.png")
         assert fetched.status_code == 200
         assert fetched.content == data
-        assert fetched.headers["cache-control"] == "no-cache"
+        assert fetched.headers["cache-control"] == "no-store"
 
     async def test_overwritten_payload_refetches_latest_bytes(
         self, client: httpx.AsyncClient, db_session, tmp_path
@@ -305,7 +305,7 @@ class TestPayloads:
         fetched = await client.get(url)
         assert fetched.status_code == 200
         assert fetched.content == latest
-        assert fetched.headers["cache-control"] == "no-cache"
+        assert fetched.headers["cache-control"] == "no-store"
 
     @pytest.mark.parametrize("label,name", [
         ("traversal", "../escape.png"),

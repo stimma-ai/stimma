@@ -286,7 +286,7 @@ class TestCall:
         assert len(ask.calls) == 1
         await sg.suggest(FARMER + " ", Fake(reply("farmer")), cache, model="m")   # another prompt, even by a space
         await sg.suggest(FARMER, Fake(reply("farmer")), cache, model="other")    # another model
-        assert len(list(tmp_path.rglob("*.json"))) == 3
+        assert len(cache._cache) == 3 and not list(tmp_path.rglob("*.json"))
 
     async def test_an_old_versions_cache_entry_is_not_read(self, tmp_path, monkeypatch):
         cache = NarrowCache(tmp_path)
@@ -318,7 +318,7 @@ class TestCall:
         assert "JSON" in ask.calls[1][-1]["content"]
         ask = Fake("no", "[1, 2]")
         assert await sg.suggest("a cat", ask, cache) == EMPTY
-        assert len(ask.calls) == 2 and len(list(tmp_path.rglob("*.json"))) == 1
+        assert len(ask.calls) == 2 and len(cache._cache) == 1 and not list(tmp_path.rglob("*.json"))
 
     async def test_the_parts_that_already_vary_are_named(self):
         ask = Fake(reply())
@@ -376,7 +376,7 @@ class TestKindOf:
         for _ in range(2):   # "none", then the words given back: each asked once, then cached as ""
             assert await sg.kind_of(self.PROMPT, *self.span("woman"), ask, cache, model="m") == ""
             assert await sg.kind_of(self.PROMPT, *self.span("bob"), ask, cache, model="m") == ""
-        assert len(ask.calls) == 4 and len(list(tmp_path.rglob("*.json"))) == 4
+        assert len(ask.calls) == 4 and len(cache._cache) == 4 and not list(tmp_path.rglob("*.json"))
 
     async def test_a_new_version_asks_again(self, tmp_path, monkeypatch):
         cache = NarrowCache(tmp_path)
@@ -426,7 +426,7 @@ class TestRoutes:
             again = await c.post("/api/prompt-programs/suggest", json={"prompt": FARMER})
             assert again.json() == r.json() and len(ask.calls) == 1
             assert (await c.post("/api/prompt-programs/suggest", json={"prompt": FARMER, "raw": True})).json() == EMPTY
-        assert list((tmp_path / "a" / "prompt_programs" / "suggest").rglob("*.json"))
+        assert not (tmp_path / "a" / "prompt_programs" / "suggest").exists()
 
     async def test_suggest_with_what_is_shown(self, client, monkeypatch):
         ask = Fake(reply("farmer"))
@@ -449,7 +449,7 @@ class TestRoutes:
             assert (await c.post("/api/prompt-programs/suggest-kind", json={"prompt": FARMER, "start": 30, "end": 40})).json() == {"kind": ""}
             assert (await c.post("/api/prompt-programs/suggest-kind", json={"prompt": FARMER})).status_code == 422
         assert "The phrase: rural Vietnam" in ask.calls[0][1]["content"]
-        assert list((tmp_path / "a" / "prompt_programs" / "suggest").rglob("*.json"))
+        assert not (tmp_path / "a" / "prompt_programs" / "suggest").exists()
 
     async def test_add_is_gone(self, client):
         async with client as c:

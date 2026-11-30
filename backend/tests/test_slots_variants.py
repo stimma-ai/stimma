@@ -787,8 +787,8 @@ async def test_a_removed_variant_is_never_drawn_or_listed_again(monkeypatch, pro
     base = {"tool_id": "t", "prompt": PROMPT, "key": entry["key"]}
     assert (await rp.remove_variant(rp.RemoveVariantRequest(**base, choice_id="lighting", text=bad))) == {"removed": True}
     assert [v["text"] for v in store.variants(pool)] == before[1:]
-    side = store._path(pool, ".removed.json")
-    assert side.parent == store._path(pool).parent and json.loads(side.read_text("utf-8")) == [" ".join(bad.split()).lower()]
+    assert store.removed(pool) == [" ".join(bad.split()).lower()]
+    assert not store.root.exists()
     got = await rp.pools(rp.PreviewRequest(**base, cache_only=True, choices={}))
     assert bad not in got["choices"]["lighting"]["options"] and len(got["choices"]["lighting"]["options"]) == len(before) - 1
     store.append(pool, {"batch": 99, "role": "top_up", "variants": [{"text": bad.upper(), "seeds": {}}]})

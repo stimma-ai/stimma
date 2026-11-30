@@ -45,14 +45,21 @@ async function bytesOf(blob: Blob): Promise<Uint8Array> {
   return new Uint8Array(await blob.arrayBuffer())
 }
 
-export async function openFile(blob: Blob, filename: string): Promise<void> {
+export async function openFile(
+  blob: Blob,
+  filename: string,
+  expectedGeneration?: number,
+): Promise<void> {
   if (isMobileShell()) {
     checkMobileDownloadSize(blob.size, desktop.kind)
     await mobileNative('openFile', { filename, mime: mimeOf(filename, blob.type || undefined), base64: bytesToBase64(await bytesOf(blob)) })
     return
   }
   // A browser opens the file's own address instead (see FileActions).
-  const path = await desktop.cacheRemoteFile(filename, await bytesOf(blob))
+  if (typeof expectedGeneration !== 'number' || !Number.isSafeInteger(expectedGeneration)) {
+    throw new Error(`Couldn't open ${filename}.`)
+  }
+  const path = await desktop.cacheRemoteFile(filename, await bytesOf(blob), expectedGeneration)
   if (!path) throw new Error(`Couldn't open ${filename}.`)
   await desktop.openPath(path)
 }

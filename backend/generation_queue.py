@@ -10,7 +10,7 @@ import functools
 import weakref
 from datetime import datetime, timedelta
 from typing import Optional, Dict, Any, List, Callable
-from sqlalchemy import select, update, func
+from sqlalchemy import delete, select, update, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -34,6 +34,81 @@ import uuid
 log = get_logger(__name__)
 
 MAX_DISCONNECT_RETRIES = 2  # Three execution attempts, including the first.
+
+FAILED_JOB_RETENTION = timedelta(hours=1)
+CANCELLED_JOB_RETENTION = timedelta(minutes=5)
+TERMINAL_JOB_CLEANUP_INTERVAL_SECONDS = 60
+_BATCH_BOOKKEEPING_PARAM_KEYS = (
+    "_batch_output_title",
+    "_batch_input_set_ids",
+    "_batch_presentation_only",
+    "_batch_index",
+)
+
+
+def _scrubbed_batch_parameters(raw_params: Optional[str]) -> str:
+    """Return a JSON string with user prompt/input params scrubbed while keeping
+    internal batch settlement metadata needed by queued completion handlers."""
+    kept: Dict[str, Any] = {"_scrubbed": True}
+    if raw_params:
+        try:
+            parsed = json.loads(raw_params)
+        except (json.JSONDecodeError, TypeError):
+            parsed = None
+        if isinstance(parsed, dict):
+            for k in _BATCH_BOOKKEEPING_PARAM_KEYS:
+                if k in parsed and parsed[k] is not None:
+                    kept[k] = parsed[k]
+    return json.dumps(kept, separators=(",", ":"))
+
+
+def _scrub_cancelled_job_parameters(job: GenerationJob) -> str:
+    """Scrub user prompts/inputs from a cancelled job's parameters.
+
+    For the first job of an active batch (carrying ``batch_total``), keep only
+    the minimal non-prompt batch settlement keys until the batch settles.
+    """
+    if job.batch_id and job.batch_total is not None:
+        return _scrubbed_batch_parameters(job.parameters)
+    return '{"_scrubbed":true}'
+
+
+async def _conditional_scrub_job_parameters(
+    session: AsyncSession,
+    job: GenerationJob,
+    scrubbed: str,
+) -> bool:
+    """Atomically scrub a failed/cancelled job's parameters only if the DB row
+    still matches the terminal snapshot read earlier (so a concurrent retry
+    that transitions the row back to queued cannot be overwritten)."""
+    if job.status not in ('failed', 'cancelled'):
+        return False
+    original_parameters = job.parameters
+    if original_parameters == scrubbed:
+        return False
+    params_match = (
+        GenerationJob.parameters.is_(None)
+        if original_parameters is None
+        else GenerationJob.parameters == original_parameters
+    )
+    completed_match = (
+        GenerationJob.completed_at.is_(None)
+        if job.completed_at is None
+        else GenerationJob.completed_at == job.completed_at
+    )
+    result = await session.execute(
+        update(GenerationJob)
+        .where(
+            GenerationJob.id == job.id,
+            GenerationJob.status == job.status,
+            params_match,
+            completed_match,
+        )
+        .values(parameters=scrubbed)
+        .execution_options(synchronize_session=False)
+    )
+    return (result.rowcount or 0) > 0
+
 
 PENDING_REQUEST_TTL = 30  # seconds — generous for WS→frontend→HTTP roundtrip
 # An expired reservation is remembered this long, so a client that answers late
@@ -1153,6 +1228,7 @@ class GenerationQueue:
                     job.status = 'cancelled'
                     job.error = error_message
                     job.completed_at = datetime.utcnow()
+                    job.parameters = _scrub_cancelled_job_parameters(job)
 
                 await session.commit()
                 total_cancelled += len(queued_jobs)
@@ -2511,14 +2587,20 @@ class GenerationQueue:
                 tool_id = job.tool_id
                 was_processing = job.status == 'processing'
 
-                # Mark as cancelled, only if it is still active (a finalizer
-                # may have completed it since the read).
+                # Mark as cancelled and immediately scrub prompt/input parameters,
+                # only if it is still active (a finalizer may have completed it since the read).
                 cancelled_at = datetime.utcnow()
+                scrubbed_params = _scrub_cancelled_job_parameters(job)
                 changed = await session.execute(
                     update(GenerationJob)
                     .where(GenerationJob.id == job_id,
                            GenerationJob.status.in_(['queued', 'assigned', 'processing']))
-                    .values(status='cancelled', error=error, completed_at=cancelled_at)
+                    .values(
+                        status='cancelled',
+                        error=error,
+                        completed_at=cancelled_at,
+                        parameters=scrubbed_params,
+                    )
                     .execution_options(synchronize_session=False)
                 )
                 await session.commit()
@@ -2528,7 +2610,8 @@ class GenerationQueue:
                 job.error = error
                 job.completed_at = cancelled_at
 
-                # Track cancellation telemetry (durationMs = elapsed-at-cancel)
+                # Track cancellation telemetry (durationMs = elapsed-at-cancel) before
+                # overwriting in-memory parameters so run_id_for_job can still inspect it.
                 try:
                     from telemetry import get_telemetry_client
                     from pipeline_telemetry import tool_job_props, emit_pipeline_settled
@@ -2543,6 +2626,7 @@ class GenerationQueue:
                     emit_pipeline_settled(job, "cancelled", completed_at=job.completed_at)
                 except Exception:
                     log.debug("cancel telemetry failed", exc_info=True)
+                job.parameters = scrubbed_params
 
                 # If job was processing, send cancel signal to the provider
                 if was_processing and tool_id:
@@ -2654,11 +2738,160 @@ class GenerationQueue:
                         job.completed_at = datetime.utcnow()
                         if job.batch_id:
                             affected_batches[job.batch_id] = job
+
+                    # Close interrupted batch submissions: no HTTP handler from a
+                    # previous process can create missing children after restart, so
+                    # clamp batch_total to the persisted child count.
+                    batch_rows = list(
+                        await session.scalars(
+                            select(GenerationJob).where(
+                                GenerationJob.batch_id.is_not(None)
+                            )
+                        )
+                    )
+                    by_batch: dict[str, list[GenerationJob]] = {}
+                    for row in batch_rows:
+                        if row.batch_id:
+                            by_batch.setdefault(row.batch_id, []).append(row)
+                    for batch_id, rows in by_batch.items():
+                        totals = [r.batch_total for r in rows if r.batch_total is not None]
+                        if totals and len(rows) < max(totals):
+                            actual_total = len(rows)
+                            for r in rows:
+                                if r.batch_total is not None:
+                                    r.batch_total = actual_total
+                            if all(r.status in terminal_statuses for r in rows):
+                                affected_batches.setdefault(batch_id, rows[0])
+
                     await session.commit()
                 for job in affected_batches.values():
                     await self._handle_batch_job_completion(job, None, profile_id)
             except Exception:
                 log.exception(f"Failed to cleanup stale jobs for profile {profile_id}")
+
+    async def purge_failed_and_cancelled_jobs(
+        self,
+        *,
+        failed_ttl: timedelta = FAILED_JOB_RETENTION,
+        cancelled_ttl: timedelta = CANCELLED_JOB_RETENTION,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, int]:
+        """Hard-delete expired standalone failed/cancelled jobs and scrub parameters on
+        settled batch failed/cancelled rows so failed/cancelled prompts aren't retained."""
+        current = now or datetime.utcnow()
+        failed_cutoff = current - failed_ttl
+        cancelled_cutoff = current - cancelled_ttl
+        deleted_failed = 0
+        deleted_cancelled = 0
+        scrubbed_batch = 0
+
+        for profile_id, db in self._get_all_jobs_dbs():
+            try:
+                async with db.async_session_maker() as session:
+                    job_ts = func.coalesce(GenerationJob.completed_at, GenerationJob.created_at)
+
+                    res_failed = await session.execute(
+                        delete(GenerationJob).where(
+                            GenerationJob.batch_id.is_(None),
+                            GenerationJob.status == 'failed',
+                            job_ts <= failed_cutoff,
+                        )
+                    )
+                    deleted_failed += res_failed.rowcount or 0
+
+                    res_cancelled = await session.execute(
+                        delete(GenerationJob).where(
+                            GenerationJob.batch_id.is_(None),
+                            GenerationJob.status == 'cancelled',
+                            job_ts <= cancelled_cutoff,
+                        )
+                    )
+                    deleted_cancelled += res_cancelled.rowcount or 0
+
+                    # Scrub parameters on failed/cancelled rows belonging to settled batches:
+                    # zero active jobs AND all expected batch_total children have been created
+                    # and reached a terminal state. Preserve internal settlement bookkeeping
+                    # keys so queued completion handlers still see batch flags.
+                    batch_rows = list(
+                        await session.scalars(
+                            select(GenerationJob).where(
+                                GenerationJob.batch_id.is_not(None)
+                            )
+                        )
+                    )
+                    by_batch: dict[str, list[GenerationJob]] = {}
+                    for row in batch_rows:
+                        if row.batch_id:
+                            by_batch.setdefault(row.batch_id, []).append(row)
+
+                    profile_scrubbed_ids: list[int] = []
+                    for rows in by_batch.values():
+                        if any(r.status in ('queued', 'assigned', 'processing') for r in rows):
+                            continue
+                        totals = [r.batch_total for r in rows if r.batch_total is not None]
+                        if totals:
+                            expected_total = max(totals)
+                            terminal_count = sum(
+                                1 for r in rows if r.status in ('completed', 'failed', 'cancelled')
+                            )
+                            if terminal_count < expected_total:
+                                continue
+                        else:
+                            # Legacy rows without batch_total: wait until the newest row in
+                            # the batch is past the failed retention cutoff before scrubbing.
+                            timestamps = [
+                                (r.completed_at or r.created_at)
+                                for r in rows
+                                if (r.completed_at or r.created_at) is not None
+                            ]
+                            if not timestamps or max(timestamps) > failed_cutoff:
+                                continue
+                        for r in rows:
+                            if r.status not in ('failed', 'cancelled'):
+                                continue
+                            scrubbed = _scrubbed_batch_parameters(r.parameters)
+                            if await _conditional_scrub_job_parameters(session, r, scrubbed):
+                                scrubbed_batch += 1
+                                profile_scrubbed_ids.append(r.id)
+
+                    await session.commit()
+                if profile_scrubbed_ids and self._websocket_manager:
+                    await self._websocket_manager.broadcast(
+                        "generation_jobs_scrubbed",
+                        {
+                            "profile_id": profile_id,
+                            "job_ids": profile_scrubbed_ids,
+                        },
+                    )
+            except Exception:
+                log.exception(f"Failed to purge failed/cancelled jobs for profile {profile_id}")
+
+        if deleted_failed or deleted_cancelled or scrubbed_batch:
+            log.info(
+                "purged failed/cancelled generation jobs",
+                deleted_failed=deleted_failed,
+                deleted_cancelled=deleted_cancelled,
+                scrubbed_batch=scrubbed_batch,
+            )
+        return {
+            "deleted_failed": deleted_failed,
+            "deleted_cancelled": deleted_cancelled,
+            "scrubbed_batch": scrubbed_batch,
+        }
+
+    async def cleanup_terminal_jobs_loop(
+        self,
+        interval_seconds: float = TERMINAL_JOB_CLEANUP_INTERVAL_SECONDS,
+    ) -> None:
+        """Periodically hard-delete expired failed/cancelled jobs and scrub settled batch failures."""
+        while True:
+            await asyncio.sleep(interval_seconds)
+            try:
+                await self.purge_failed_and_cancelled_jobs()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("periodic failed/cancelled job cleanup failed")
 
     async def cleanup_disconnected_backend(self, backend_name: str) -> int:
         """Clean up all queue state when a backend disconnects.
@@ -3219,6 +3452,18 @@ class GenerationQueue:
                         f"Media-batch {batch_id}: all jobs done "
                         f"(completed={completed_count}, failed={failed_count}, total={batch_total})"
                     )
+                    scrubbed_job_ids: List[int] = []
+                    if failed_count > 0:
+                        settled_ok, scrubbed_job_ids = await self._try_scrub_settled_batch_jobs(
+                            profile_id=profile_id,
+                            jobs_session=jobs_session,
+                            batch_jobs=batch_jobs,
+                        )
+                        if not settled_ok:
+                            log.info(
+                                f"Media-batch {batch_id}: deferring settlement because a child job was concurrently retried"
+                            )
+                            return
                     if self._websocket_manager:
                         await self._websocket_manager.broadcast('batch_completed', {
                             'profile_id': profile_id,
@@ -3228,6 +3473,7 @@ class GenerationQueue:
                             'failed': failed_count,
                             'total': batch_total,
                             'status': batch_status,
+                            'scrubbed_job_ids': scrubbed_job_ids,
                         })
                 return
 
@@ -3346,6 +3592,19 @@ class GenerationQueue:
                     except Exception as e:
                         log.error(f"Batch {batch_id}: Failed to reorder output set: {e}", exc_info=True)
 
+                scrubbed_job_ids: List[int] = []
+                if failed_count > 0:
+                    settled_ok, scrubbed_job_ids = await self._try_scrub_settled_batch_jobs(
+                        profile_id=profile_id,
+                        jobs_session=jobs_session,
+                        batch_jobs=batch_jobs,
+                    )
+                    if not settled_ok:
+                        log.info(
+                            f"Batch {batch_id}: deferring container finalization because a child job was concurrently retried"
+                        )
+                        return
+
                 finalized_asset = None
                 if output_set_id and completed_count:
                     finalized_asset = await self._finalize_batch_container_asset(
@@ -3369,7 +3628,72 @@ class GenerationQueue:
                         'status': batch_status,
                         'result_asset_id': finalized_asset['asset_id'] if finalized_asset else None,
                         'expires_at': finalized_asset['expires_at'] if finalized_asset else None,
+                        'scrubbed_job_ids': scrubbed_job_ids,
                     })
+
+    async def _try_scrub_settled_batch_jobs(
+        self,
+        *,
+        profile_id: str,
+        jobs_session: AsyncSession,
+        batch_jobs: list[GenerationJob],
+    ) -> tuple[bool, list[int]]:
+        """Atomically scrub failed/cancelled jobs in a settled batch before
+        finalizing its container asset.
+
+        Returns ``(settled_ok, scrubbed_job_ids)``. If any failed/cancelled
+        child was concurrently retried (leaving failed/cancelled state), rolls
+        back uncommitted scrubs and returns ``(False, [])`` so finalization and
+        ``batch_completed`` are deferred until the retried child finishes.
+        """
+        scrubbed_job_ids: list[int] = []
+        scrubbed_any = False
+        for bj in batch_jobs:
+            if bj.status not in ('failed', 'cancelled'):
+                continue
+            scrubbed = _scrubbed_batch_parameters(bj.parameters)
+            if bj.parameters == scrubbed:
+                scrubbed_job_ids.append(bj.id)
+                continue
+            if await _conditional_scrub_job_parameters(jobs_session, bj, scrubbed):
+                scrubbed_any = True
+                scrubbed_job_ids.append(bj.id)
+                continue
+            # Row changed after our snapshot read. Check latest committed state
+            # in a fresh session to distinguish a concurrent retry from a
+            # concurrent periodic-cleanup scrub.
+            async with self._get_db(profile_id).async_session_maker() as check_session:
+                latest = await check_session.get(GenerationJob, bj.id)
+            if latest is None:
+                continue
+            if latest.status not in ('failed', 'cancelled'):
+                await jobs_session.rollback()
+                return False, []
+            try:
+                latest_params = json.loads(latest.parameters or '{}')
+            except (json.JSONDecodeError, TypeError):
+                latest_params = {}
+            if isinstance(latest_params, dict) and latest_params.get('_scrubbed') is True:
+                scrubbed_job_ids.append(bj.id)
+                continue
+            latest_scrubbed = _scrubbed_batch_parameters(latest.parameters)
+            if await _conditional_scrub_job_parameters(jobs_session, latest, latest_scrubbed):
+                scrubbed_any = True
+                scrubbed_job_ids.append(bj.id)
+            else:
+                await jobs_session.rollback()
+                return False, []
+        if scrubbed_any:
+            await jobs_session.commit()
+            if scrubbed_job_ids and self._websocket_manager:
+                await self._websocket_manager.broadcast(
+                    "generation_jobs_scrubbed",
+                    {
+                        "profile_id": profile_id,
+                        "job_ids": scrubbed_job_ids,
+                    },
+                )
+        return True, scrubbed_job_ids
 
     async def _finalize_batch_container_asset(
         self,

@@ -65,7 +65,7 @@ async def test_screen_variant_is_2560_webp_with_icc_and_cache_record(client: Asy
         response = await client.get(_url(file_hash, "screen"))
         assert response.status_code == 200, response.text
         assert response.headers["content-type"] == "image/webp"
-        assert "immutable" in response.headers["cache-control"]
+        assert response.headers["cache-control"] == "no-store"
         with Image.open(io.BytesIO(response.content)) as img:
             assert img.format == "WEBP"
             assert img.size == (1892, 2560)

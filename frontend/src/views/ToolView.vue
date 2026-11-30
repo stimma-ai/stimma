@@ -1206,7 +1206,7 @@
     <!-- Error Modal -->
     <JobErrorModal
       :show="showErrorModal"
-      :job="errorModalJob"
+      :job="activeErrorModalJob"
       @close="closeErrorModal"
       @retry="handleErrorModalRetry"
       @dismiss="handleErrorModalDismiss"
@@ -3777,6 +3777,11 @@ watch(slideshowActive, (newValue) => {
 // Error modal state
 const errorModalJob = ref<any>(null)
 const showErrorModal = ref(false)
+const activeErrorModalJob = computed(() => {
+  const captured = errorModalJob.value
+  if (!captured) return null
+  return jobsManager?.jobs.value?.find((j: any) => j.id === captured.id) ?? captured
+})
 const infoModalJobId = ref<number | null>(null)
 const showInfoModal = ref(false)
 const infoModalJob = computed(() => {

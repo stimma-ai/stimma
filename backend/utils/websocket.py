@@ -256,6 +256,7 @@ _JOB_SUMMARY_FIELDS = (
     "result_media_id",
     "result_asset_id",
     "error",
+    "inputs_scrubbed",
     # Which chat a job belongs to, for that chat's "waiting in the queue" state.
     "output_context_kind",
     "output_context_id",

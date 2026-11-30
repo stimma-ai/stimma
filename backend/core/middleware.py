@@ -203,6 +203,7 @@ class ProfileMiddleware(BaseHTTPMiddleware):
 
         registry = get_database_registry()
         no_store = False
+        profile_open = False
         validated_profile_id: str | None = None
 
         # For non-exempt routes, validate profile is provided and exists
@@ -237,6 +238,7 @@ class ProfileMiddleware(BaseHTTPMiddleware):
                 validated_profile_id = target
                 target_config = get_settings().get_profile(target)
                 no_store = bool(target_config and target_config.pin_hash)
+                profile_open = not no_store
             elif not profile_id or not registry.has_profile(profile_id):
                 profile_id = self._resolve_fallback_profile_id(registry)
         else:
@@ -256,6 +258,12 @@ class ProfileMiddleware(BaseHTTPMiddleware):
             if no_store:
                 # Never leave a protected profile's media in the HTTP cache.
                 response.headers["Cache-Control"] = "no-store"
+                if "X-Stimma-Profile-Open" in response.headers:
+                    del response.headers["X-Stimma-Profile-Open"]
+                if "X-Stimma-Media-Cacheable" in response.headers:
+                    del response.headers["X-Stimma-Media-Cacheable"]
+            elif profile_open and response.status_code == 200:
+                response.headers["X-Stimma-Profile-Open"] = "1"
             return response
         except Exception as e:
             # Log the full exception with traceback

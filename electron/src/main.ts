@@ -7,7 +7,7 @@
  * lifecycle (delete the sandbox → next launch is a fresh profile).
  */
 
-import { app } from 'electron'
+import { app, session } from 'electron'
 import path from 'node:path'
 import fs from 'node:fs'
 import { APP_ORIGIN, installAppProtocolHandler, registerAppScheme } from './appProtocol'
@@ -17,6 +17,8 @@ import { prepareLegacyStorageImport } from './legacyStorage'
 import { readPackagedMetadata, resolveIdentity } from './identity'
 import { registerIpcHandlers } from './ipc'
 import { initDevices, startCachedDeviceConnection, setConnectionStateListener } from './devices'
+import { clearDragCacheSync } from './dragCache'
+import { clearLegacyHttpCacheOnce } from './mediaCache'
 import { startProxy, stopProxy } from './proxy'
 import { initLog, log } from './log'
 import { installApplicationMenu } from './menu'
@@ -131,6 +133,7 @@ if (process.argv.includes('--prepare-python-runtime')) {
     shutdownBackend()
   })
   app.on('will-quit', () => {
+    clearDragCacheSync(app.getPath('temp'))
     shutdownHelper()
     stopProxy()
   })
@@ -157,6 +160,17 @@ if (process.argv.includes('--prepare-python-runtime')) {
       await prepareLegacyStorageImport(identity)
     } catch (e) {
       log.warn('legacy-storage', `Import preparation failed: ${e}`)
+    }
+    // Clear any legacy 1-year immutable HTTP disk cache entries from prior
+    // releases before the first window renders so old cached bytes cannot
+    // bypass PIN checks or serve permanently deleted media.
+    try {
+      const cleared = await clearLegacyHttpCacheOnce(identity.dataDir, () =>
+        session.defaultSession.clearCache(),
+      )
+      if (cleared) log.info('stimma', 'Cleared legacy Chromium HTTP cache on upgrade')
+    } catch (e) {
+      log.warn('stimma', `Failed to clear legacy Chromium HTTP cache: ${e}`)
     }
     restoreWindows()
     log.info('stimma', 'Windows restored')

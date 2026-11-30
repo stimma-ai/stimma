@@ -37,6 +37,7 @@ from database import (
     ToolState,
 )
 from database_registry import get_database_registry
+from deletion_epoch import bump_deletion_epoch, get_deletion_epoch
 from trash_service import TrashService
 from utils.sql_chunks import SQL_IN_CHUNK_SIZE, sql_in_chunks  # noqa: F401 (re-exported)
 from utils.websocket import ws_manager
@@ -58,6 +59,42 @@ _worker_lock = asyncio.Lock()
 _worker_wake_event = asyncio.Event()
 _last_progress_broadcast_at: dict[str, float] = {}
 _last_lease_recovery_at: dict[str, float] = {}
+
+
+async def _evictable_file_hashes(session, candidate_hashes: list[str | None]) -> list[str]:
+    """Return deduplicated non-empty hashes that have no remaining live MediaItem row."""
+    unique = list(dict.fromkeys(h for h in candidate_hashes if isinstance(h, str) and h))
+    if not unique:
+        return []
+    still_live: set[str] = set()
+    for chunk in sql_in_chunks(unique):
+        still_live.update(
+            await session.scalars(
+                select(MediaItem.file_hash)
+                .where(
+                    MediaItem.file_hash.in_(chunk),
+                    MediaItem.deletion_pending_at.is_(None),
+                )
+                .distinct()
+            )
+        )
+    return [h for h in unique if h not in still_live]
+
+
+def _attach_cache_eviction_fields(
+    payload: dict[str, Any],
+    *,
+    file_hashes: list[str],
+    deletion_epoch: int,
+    db_guid: str | None,
+) -> dict[str, Any]:
+    payload["deletion_epoch"] = deletion_epoch
+    payload["file_hashes"] = file_hashes
+    if len(file_hashes) == 1:
+        payload["file_hash"] = file_hashes[0]
+    if db_guid:
+        payload["db_guid"] = db_guid
+    return payload
 
 
 class DependentEditorSnapshotError(RuntimeError):
@@ -697,6 +734,10 @@ def _unlink_staged_manifests(
         elif artifact.artifact_kind == "generation_receipt":
             from providers.result_receipt import purge_receipt_path
             purge_receipt_path(artifact.locator)
+        elif artifact.artifact_kind == "workspace_blob":
+            # Handled asynchronously under workspace_service.write_lock(profile_id)
+            # after rechecking live WorkspaceDoc blob references.
+            continue
         else:
             trash_service.permanently_delete(artifact.locator)
 
@@ -706,6 +747,51 @@ def _unlink_staged_manifests(
     if deleted_media_ids:
         from flow_runtime.graph_db import scrub_deleted_media_across_flows
         scrub_deleted_media_across_flows(deleted_media_ids, profile_id=profile_id)
+
+
+async def _unlink_workspace_blob_artifacts(
+    db,
+    *,
+    profile_id: str,
+    artifacts: list[ManagedArtifact],
+) -> None:
+    """Recheck live workspace blob references under the profile's workspace
+    write lock before unlinking staged workspace_blob files."""
+    workspace_blobs = [a for a in artifacts if a.artifact_kind == "workspace_blob"]
+    if not workspace_blobs:
+        return
+
+    import workspace_service
+    from database import WorkspaceDoc
+
+    async with workspace_service.write_lock(profile_id):
+        async with db.async_session_maker() as session:
+            referenced: set[str] = set()
+            for (value,) in (
+                await session.execute(
+                    select(WorkspaceDoc.value).where(
+                        WorkspaceDoc.namespace == workspace_service.BLOB
+                    )
+                )
+            ).all():
+                try:
+                    digest = (
+                        workspace_service._blob_digest(json.loads(value))
+                        if value
+                        else None
+                    )
+                except ValueError:
+                    digest = None
+                if digest:
+                    referenced.add(digest)
+        blob_root = workspace_service.blob_dir(profile_id).resolve(strict=False)
+        for artifact in workspace_blobs:
+            blob_path = Path(artifact.locator)
+            if blob_path.name in referenced:
+                continue
+            resolved = blob_path.resolve(strict=False)
+            if resolved.parent == blob_root:
+                blob_path.unlink(missing_ok=True)
 
 
 async def _finalize_staged_deletion(
@@ -839,6 +925,11 @@ async def _finalize_staged_deletion(
             protected_paths=protected_paths,
             retained_storage_ids=retained_storage_ids,
         )
+        await _unlink_workspace_blob_artifacts(
+            db,
+            profile_id=profile_id,
+            artifacts=artifacts,
+        )
     except Exception as exc:
         failure_payload = None
         # Never copy exception text into operation records — it can carry
@@ -961,6 +1052,13 @@ async def _finalize_staged_deletion(
                 operation.current_phase = "checkpointing"
             else:
                 operation.current_phase = "finalizing"
+        evict_hashes: list[str] = []
+        deletion_epoch = 0
+        if completed_ids:
+            evict_hashes = await _evictable_file_hashes(
+                session, [item.file_hash for item in staged_items]
+            )
+            deletion_epoch = await bump_deletion_epoch(session)
         await session.commit()
 
     # A delayed unlink retry may run after SQLite has reused the old integer
@@ -979,6 +1077,12 @@ async def _finalize_staged_deletion(
         }
         if len(broadcast_ids) <= 500:
             payload["media_ids"] = broadcast_ids
+        _attach_cache_eviction_fields(
+            payload,
+            file_hashes=evict_hashes,
+            deletion_epoch=deletion_epoch,
+            db_guid=getattr(db, "db_guid", None),
+        )
         with ProfileScope(profile_id):
             await ws_manager.broadcast(
                 "media_permanently_deleted", payload, include_profile=True
@@ -1108,6 +1212,16 @@ async def _finalize_staged_asset_batch(
         if exc is not None
     }
     successful_operation_ids = eligible_operation_ids - set(failures)
+    successful_artifacts = [
+        artifact
+        for op_id in successful_operation_ids
+        for artifact in artifacts_by_operation.get(op_id, [])
+    ]
+    await _unlink_workspace_blob_artifacts(
+        db,
+        profile_id=profile_id,
+        artifacts=successful_artifacts,
+    )
     completed_ids = [
         item.media_id
         for item in staged_items
@@ -1212,6 +1326,18 @@ async def _finalize_staged_asset_batch(
                 operation.last_error = None
                 operation.status = "checkpointing"
                 operation.current_phase = "checkpointing"
+        evict_hashes: list[str] = []
+        deletion_epoch = 0
+        if completed_ids:
+            evict_hashes = await _evictable_file_hashes(
+                session,
+                [
+                    item.file_hash
+                    for item in staged_items
+                    if item.operation_id in successful_operation_ids
+                ],
+            )
+            deletion_epoch = await bump_deletion_epoch(session)
         await session.commit()
 
         for operation in operations:
@@ -1236,6 +1362,12 @@ async def _finalize_staged_asset_batch(
         }
         if len(completed_ids) <= 500:
             payload["media_ids"] = completed_ids
+        _attach_cache_eviction_fields(
+            payload,
+            file_hashes=evict_hashes,
+            deletion_epoch=deletion_epoch,
+            db_guid=getattr(db, "db_guid", None),
+        )
         with ProfileScope(profile_id):
             await ws_manager.broadcast(
                 "media_permanently_deleted", payload, include_profile=True
@@ -1576,6 +1708,20 @@ async def _stage_queued_asset_identities(
                     operation.started_at = operation.started_at or staged_at
                     operation.updated_at = staged_at
 
+        evict_hashes: list[str] = []
+        deletion_epoch = 0
+        if valid_asset_ids:
+            staged_hashes = list(
+                await session.scalars(
+                    select(DeleteOperationItem.file_hash).where(
+                        DeleteOperationItem.operation_id.in_(valid_operation_ids),
+                        DeleteOperationItem.file_hash.is_not(None),
+                    )
+                )
+            )
+            evict_hashes = await _evictable_file_hashes(session, staged_hashes)
+            deletion_epoch = await bump_deletion_epoch(session)
+
         await session.commit()
         representative = operations[-1]
         await _broadcast_operation_update(
@@ -1585,11 +1731,17 @@ async def _stage_queued_asset_identities(
         )
 
     if valid_asset_ids:
-        event_payload = {
+        event_payload: dict[str, Any] = {
             "asset_ids": valid_asset_ids,
             "media_ids": revision_media_ids,
             "profile_id": profile_id,
         }
+        _attach_cache_eviction_fields(
+            event_payload,
+            file_hashes=evict_hashes,
+            deletion_epoch=deletion_epoch,
+            db_guid=getattr(db, "db_guid", None),
+        )
         with ProfileScope(profile_id):
             await ws_manager.broadcast(
                 "asset_identities_deleted", event_payload, include_profile=True
@@ -1598,11 +1750,17 @@ async def _stage_queued_asset_identities(
                 "assets_permanently_deleted", event_payload, include_profile=True
             )
             if len(valid_asset_ids) == 1:
-                singular_payload = {
+                singular_payload: dict[str, Any] = {
                     "asset_id": valid_asset_ids[0],
                     "media_ids": revision_media_ids,
                     "profile_id": profile_id,
                 }
+                _attach_cache_eviction_fields(
+                    singular_payload,
+                    file_hashes=evict_hashes,
+                    deletion_epoch=deletion_epoch,
+                    db_guid=getattr(db, "db_guid", None),
+                )
                 await ws_manager.broadcast(
                     "asset_identity_deleted", singular_payload, include_profile=True
                 )
@@ -2083,6 +2241,7 @@ async def _process_profile_scoped(profile_id: str) -> bool:
                 await session.execute(
                     delete(MediaItem).where(MediaItem.id.in_(active_media_ids))
                 )
+                await bump_deletion_epoch(session)
                 await session.execute(
                     update(DeleteOperationItem)
                     .where(
@@ -2135,6 +2294,7 @@ async def _process_profile_scoped(profile_id: str) -> bool:
                 op.updated_at = _utcnow()
             await session.commit()
 
+    deletion_epoch = 0
     async with db.async_session_maker() as session:
         refreshed = await session.get(DeleteOperation, operation.id)
         if refreshed:
@@ -2143,11 +2303,22 @@ async def _process_profile_scoped(profile_id: str) -> bool:
                 "delete_operation_progress",
                 refreshed,
             )
+        if completed_ids:
+            deletion_epoch = await get_deletion_epoch(session)
 
     if completed_ids:
-        payload = {"count": len(completed_ids), "profile_id": profile_id}
+        payload: dict[str, Any] = {
+            "count": len(completed_ids),
+            "profile_id": profile_id,
+        }
         if len(completed_ids) <= 500:
             payload["media_ids"] = completed_ids
+        _attach_cache_eviction_fields(
+            payload,
+            file_hashes=[],
+            deletion_epoch=deletion_epoch,
+            db_guid=getattr(db, "db_guid", None),
+        )
         await ws_manager.broadcast(
             "media_permanently_deleted", payload, include_profile=True
         )

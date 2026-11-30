@@ -147,9 +147,27 @@ const stimmaDesktop = {
   // ---- drag-out ------------------------------------------------------------
   startNativeDrag: (items: string[], previewImage?: string) =>
     invoke<void>('stimma:start-native-drag', items, previewImage ?? null),
-  cacheRemoteFile: (filename: string, data: Uint8Array) => invoke<string>('stimma:cache-remote-file', filename, data),
+  cacheRemoteFile: (filename: string, data: Uint8Array, expectedGeneration?: number) =>
+    invoke<string>('stimma:cache-remote-file', filename, data, expectedGeneration ?? null),
+  getDragCacheGeneration: () => invoke<number>('stimma:get-drag-cache-generation'),
+  clearDragCache: () => invoke<void>('stimma:clear-drag-cache'),
+  evictDragCachePaths: (paths: string[]) => invoke<number>('stimma:evict-drag-cache-paths', paths),
+  onDragCacheCleared: (onEvent: () => void) =>
+    subscribeStream('stimma:drag-cache-cleared', () => onEvent()),
   embedMetadata: (req: unknown) => invoke<string | null>('stimma:embed-metadata', req),
   isShiftKeyDown: () => invoke<boolean>('stimma:is-shift-key-down'),
+
+  // ---- surgical media cache ------------------------------------------------
+  evictMediaCacheHashes: (dbGuid: string, hashes: string[]) =>
+    invoke<number>('stimma:evict-media-cache-hashes', dbGuid, hashes),
+  invalidateMediaCacheWrites: (dbGuid: string) =>
+    invoke<void>('stimma:invalidate-media-cache-writes', dbGuid),
+  listMediaCacheHashes: (dbGuid: string) =>
+    invoke<string[]>('stimma:list-media-cache-hashes', dbGuid),
+  clearMediaCache: (dbGuid?: string) =>
+    invoke<void>('stimma:clear-media-cache', dbGuid ?? null),
+  syncMediaCacheProfileStates: (states: Array<{ dbGuid: string; hasPin: boolean }>) =>
+    invoke<void>('stimma:sync-media-cache-profile-states', states),
 
   // ---- voice ---------------------------------------------------------------
   voiceModelStatus: () => invoke<boolean>('stimma:voice-model-status'),

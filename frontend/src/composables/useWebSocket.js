@@ -7,13 +7,14 @@ import {
   onMobileTransportReady,
   setMobileSocketReady,
 } from './useMobileRecovery.js'
-import { getCurrentProfileId } from './useProfile'
+import { getCurrentProfileId, isCurrentProfileLocked } from './useProfile'
 import { getCachedPin, rejectCachedPin } from './usePinLock'
 import { getWsBase, isInitialized as isApiInitialized } from '../apiConfig'
 import { addToast, removeToast } from './useToasts'
 import { createReconnectBackoff, LOCAL_RECONNECT, REMOTE_RECONNECT } from '../utils/reconnectBackoff.js'
 import { PIN_REJECTED_CLOSE_CODE, realtimeScope } from './realtimeScope.js'
 import { installRealtimeScope } from './useRealtimeTopic.js'
+import { mediaCacheCoordinator } from './useMediaCacheSync.js'
 
 /**
  * Singleton WebSocket connection shared across all components
@@ -57,6 +58,7 @@ let isInitialized = false
 let remoteServer = false
 const backoff = createReconnectBackoff()
 let reconnectGeneration = 0
+let skipNextReconnectProfilesRefresh = false
 let optionalTimer = null
 let optionalToken = 0
 let lastMessageAt = 0
@@ -191,6 +193,23 @@ export function useWebSocket() {
         try {
           const message = JSON.parse(event.data)
           realtimeScope.handleServerMessage(message?.event, message?.data)
+          if (
+            (message?.event === 'connected' || message?.event === 'realtime_scope_applied') &&
+            typeof message?.data?.db_guid === 'string' &&
+            typeof message?.data?.deletion_epoch === 'number'
+          ) {
+            void mediaCacheCoordinator.reconcileDeletionEpoch(
+              message.data.db_guid,
+              message.data.deletion_epoch,
+            )
+          }
+          if (
+            (message?.event === 'connected' || message?.event === 'realtime_scope_applied') &&
+            message?.data?.authorized === false &&
+            !isCurrentProfileLocked()
+          ) {
+            window.dispatchEvent(new CustomEvent('profiles-changed'))
+          }
           handleMessage(message)
         } catch (error) {
           console.error('[WebSocket] Failed to parse message', {
@@ -223,6 +242,7 @@ export function useWebSocket() {
   /** A socket ended, by close event or because it stopped answering. */
   function lost(socket) {
     if (ws.value !== socket) return
+    skipNextReconnectProfilesRefresh = false
     stopConnectWatchdog()
     backoff.closed()
     stopLiveness()
@@ -326,6 +346,11 @@ export function useWebSocket() {
   function dispatchReconnect(extra = {}) {
     const generation = ++reconnectGeneration
     const data = { ...extra, generation }
+    const shouldRefreshProfiles = generation > 1 && !skipNextReconnectProfilesRefresh
+    skipNextReconnectProfilesRefresh = false
+    if (shouldRefreshProfiles) {
+      window.dispatchEvent(new CustomEvent('profiles-changed'))
+    }
     const results = handleMessage({ event: 'websocket_reconnected', data })
     const token = ++optionalToken
     if (optionalTimer) { clearTimeout(optionalTimer); optionalTimer = null }
@@ -542,9 +567,10 @@ export function useWebSocket() {
       window.dispatchEvent(new CustomEvent('markers-changed'))
     })
 
-    // Register global handler for profiles_updated (config hot-reload)
-    on('profiles_updated', () => {
+    // Register global handler for profiles_updated (config hot-reload / PIN toggle)
+    on('profiles_updated', (data) => {
       console.log('[WebSocket] Received profiles_updated, dispatching profiles-changed event')
+      void mediaCacheCoordinator.handleProfileUpdatedEvent(data)
       window.dispatchEvent(new CustomEvent('profiles-changed'))
     })
 
@@ -553,6 +579,14 @@ export function useWebSocket() {
       console.log('[WebSocket] Received tools_updated, dispatching tools-changed event')
       window.dispatchEvent(new CustomEvent('tools-changed'))
     })
+
+    // Surgically evict client media caches & remote dragCache on permanent delete
+    const onPermanentDelete = (data) => {
+      void mediaCacheCoordinator.handlePermanentDeletionEvent(data)
+    }
+    on('media_permanently_deleted', onPermanentDelete)
+    on('asset_permanently_deleted', onPermanentDelete)
+    on('assets_permanently_deleted', onPermanentDelete)
   }
 
   // Return the shared singleton state and methods
@@ -573,9 +607,10 @@ export function useWebSocket() {
 
 let stopTransportReady = () => {}
 
-function replaceAfterResume() {
+function replaceAfterResume(options) {
   const socket = useWebSocket()
   const wasConnected = socket.connected.value
+  skipNextReconnectProfilesRefresh = options?.refreshProfiles === false
   socket.disconnect()
   if (wasConnected) socket.notifyGap()
   socket.wake()
@@ -605,7 +640,7 @@ function reconnectWithNewPin(event) {
   const pin = getCachedPin(profileId)
   if (!pin) return
   if (!event.detail.reauthorize && realtimeScope.presentedPin(profileId) === pin) return
-  replaceAfterResume()
+  replaceAfterResume({ refreshProfiles: false })
 }
 
 /**
@@ -618,7 +653,7 @@ function reconnectWithoutPin(event) {
   if (!profileId || event?.detail?.profileId !== profileId) return
   if (!isLive(ws.value) || !realtimeScope.presentedPin(profileId)) return
   if (getCachedPin(profileId)) return
-  replaceAfterResume()
+  replaceAfterResume({ refreshProfiles: false })
 }
 
 /** Optional reconnect work for the previous profile is obsolete. */

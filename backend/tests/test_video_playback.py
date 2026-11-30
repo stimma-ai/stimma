@@ -44,7 +44,7 @@ async def test_serves_segmented_video_and_native_hls(client, db_session, tmp_pat
     for i in range(manifest["segment_count"]):
         segment = await client.get(f"{base}/v1/small/segment-{i}.m4s", params={"profile": "default"})
         assert segment.status_code == 200
-        assert "immutable" in segment.headers["cache-control"]
+        assert segment.headers["cache-control"] == "no-store"
         segments.append(segment.content)
     joined = tmp_path / "joined.mp4"
     joined.write_bytes(init.content + b"".join(segments))

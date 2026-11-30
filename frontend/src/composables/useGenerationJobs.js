@@ -326,6 +326,17 @@ export function useGenerationJobs(options = {}) {
 
   let jobLoadSequence = 0
   let dismissFailuresOnLoad = false
+  // Track scrub notifications arriving while loadJobs() GETs are in flight so
+  // stale HTTP responses cannot overwrite cleared inputs or restore Retry.
+  const inFlightLoadScrubs = new Map()
+
+  function recordInFlightScrub({ profileId, jobIds = [], batchIds = [] }) {
+    for (const entry of inFlightLoadScrubs.values()) {
+      if (profileId && entry.profileId !== profileId) continue
+      for (const id of jobIds) entry.jobIds.add(id)
+      for (const bid of batchIds) entry.batchIds.add(bid)
+    }
+  }
 
   // Load jobs from API
   /**
@@ -336,6 +347,8 @@ export function useGenerationJobs(options = {}) {
   async function loadJobs(quiet = false, { share = null } = {}) {
     const sequence = ++jobLoadSequence
     const profileId = getCurrentProfileId()
+    const pendingScrubs = { profileId, jobIds: new Set(), batchIds: new Set() }
+    inFlightLoadScrubs.set(sequence, pendingScrubs)
     // A full load hides failures from previous sessions. A quiet reload that
     // supersedes it (realtime confirmation) must carry that out instead.
     if (quiet !== true) dismissFailuresOnLoad = true
@@ -370,6 +383,22 @@ export function useGenerationJobs(options = {}) {
       // Filter by task type if specified
       if (taskType) {
         jobsList = jobsList.filter(j => j.task_type === taskType)
+      }
+
+      if (pendingScrubs.jobIds.size > 0 || pendingScrubs.batchIds.size > 0) {
+        jobsList = jobsList.map(job => {
+          const matchedById = pendingScrubs.jobIds.has(job.id)
+          const matchedByBatch =
+            Boolean(job.batch_id) &&
+            pendingScrubs.batchIds.has(job.batch_id) &&
+            (job.status === 'failed' || job.status === 'cancelled')
+          if (!matchedById && !matchedByBatch) return job
+          return {
+            ...job,
+            inputs_scrubbed: true,
+            parameters: scrubBatchParams(job.parameters),
+          }
+        })
       }
 
       jobs.value = jobsList
@@ -428,6 +457,8 @@ export function useGenerationJobs(options = {}) {
       }
     } catch (err) {
       console.error('Failed to load jobs:', err)
+    } finally {
+      inFlightLoadScrubs.delete(sequence)
     }
   }
 
@@ -655,7 +686,24 @@ export function useGenerationJobs(options = {}) {
 
   function handleJobCancelled(data) {
     if (!matchesFilters(data, 'job_cancelled')) return
-    if (data.job) clearJobProgress(data.job.id)
+    if (data.job) {
+      clearJobProgress(data.job.id)
+      let isJobScrubbed = Boolean(data.job.inputs_scrubbed)
+      if (!isJobScrubbed && typeof data.job.parameters === 'string') {
+        try {
+          const parsed = JSON.parse(data.job.parameters)
+          if (parsed && parsed._scrubbed === true) isJobScrubbed = true
+        } catch {
+          // ignore
+        }
+      }
+      if (isJobScrubbed) {
+        recordInFlightScrub({
+          profileId: data.job.profile_id || getCurrentProfileId(),
+          jobIds: [data.job.id],
+        })
+      }
+    }
 
     // Keep cancelled jobs in local state so media-batch groups can account for
     // them as terminal failed cells. Standalone cancelled jobs are still omitted
@@ -874,6 +922,56 @@ export function useGenerationJobs(options = {}) {
     }
   }
 
+  const BATCH_BOOKKEEPING_KEYS = [
+    '_batch_output_title',
+    '_batch_input_set_ids',
+    '_batch_presentation_only',
+    '_batch_index',
+  ]
+
+  function scrubBatchParams(rawParams) {
+    const kept = { _scrubbed: true }
+    if (typeof rawParams === 'string' && rawParams) {
+      try {
+        const parsed = JSON.parse(rawParams)
+        if (parsed && typeof parsed === 'object') {
+          for (const key of BATCH_BOOKKEEPING_KEYS) {
+            if (key in parsed && parsed[key] !== null && parsed[key] !== undefined) {
+              kept[key] = parsed[key]
+            }
+          }
+        }
+      } catch {
+        // ignore malformed JSON
+      }
+    }
+    return JSON.stringify(kept)
+  }
+
+  function handleJobsScrubbed(data) {
+    if (!data || !Array.isArray(data.job_ids) || data.job_ids.length === 0) return
+    const currentProfile = getCurrentProfileId()
+    if (data.profile_id && data.profile_id !== currentProfile) return
+    recordInFlightScrub({
+      profileId: data.profile_id || currentProfile,
+      jobIds: data.job_ids,
+    })
+    const scrubbedIdSet = new Set(data.job_ids)
+    let changed = false
+    const nextJobs = jobs.value.map(job => {
+      if (!scrubbedIdSet.has(job.id)) return job
+      changed = true
+      return {
+        ...job,
+        inputs_scrubbed: true,
+        parameters: scrubBatchParams(job.parameters),
+      }
+    })
+    if (changed) {
+      jobs.value = nextJobs
+    }
+  }
+
   async function handleBatchCompleted(data) {
     const {
       batch_id,
@@ -905,13 +1003,38 @@ export function useGenerationJobs(options = {}) {
       }
     }
 
-    if (result_asset_id) {
-      jobs.value = jobs.value.map(job => (
-        job.batch_id === batch_id
-          ? { ...job, result_asset_id, expires_at: expires_at ?? null }
-          : job
-      ))
+    const scrubbedIdSet = Array.isArray(data.scrubbed_job_ids)
+      ? new Set(data.scrubbed_job_ids)
+      : null
+
+    if (scrubbedIdSet) {
+      if (scrubbedIdSet.size > 0) {
+        recordInFlightScrub({
+          profileId: data.profile_id || currentProfile,
+          jobIds: data.scrubbed_job_ids,
+        })
+      }
+    } else {
+      recordInFlightScrub({
+        profileId: data.profile_id || currentProfile,
+        batchIds: [batch_id],
+      })
     }
+
+    jobs.value = jobs.value.map(job => {
+      if (job.batch_id !== batch_id) return job
+      const updated = result_asset_id
+        ? { ...job, result_asset_id, expires_at: expires_at ?? null }
+        : { ...job }
+      const shouldScrub = scrubbedIdSet
+        ? scrubbedIdSet.has(updated.id)
+        : (updated.status === 'failed' || updated.status === 'cancelled')
+      if (shouldScrub) {
+        updated.inputs_scrubbed = true
+        updated.parameters = scrubBatchParams(updated.parameters)
+      }
+      return updated
+    })
 
     // Always reload media hash for output set (hash changes as items are added)
     if (output_set_id) {
@@ -1418,6 +1541,7 @@ export function useGenerationJobs(options = {}) {
     unsubscribers.push(onWebSocketEvent('media_bulk_deleted', handleBulkMediaDeleted))
     unsubscribers.push(onWebSocketEvent('batch_job_completed', handleBatchJobCompleted))
     unsubscribers.push(onWebSocketEvent('batch_completed', handleBatchCompleted))
+    unsubscribers.push(onWebSocketEvent('generation_jobs_scrubbed', handleJobsScrubbed))
     unsubscribers.push(onWebSocketEvent('postprocessing_chain_progress', handleChainProgress))
     // This feed's jobs arrive in full (other clients get summaries) for as
     // long as the feed exists, including while its view is cached offscreen.
