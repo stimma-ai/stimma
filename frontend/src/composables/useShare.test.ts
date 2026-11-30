@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   createShareSession,
-  createSharedLinksList,
   formatBytes,
   friendlyShareError,
   normalizeStatus,
@@ -334,37 +333,6 @@ test('a late status response for a previous item never lands', async () => {
   assert.equal(s.phase.value, 'form')
   assert.equal(s.media.value?.id, 8)
   s.dispose()
-})
-
-test('shared links list: pagination, signed-out short-circuit, delete', async () => {
-  const all = Array.from({ length: 5 }, (_, i) => ({ shortcode: `s${i}`, url: `u${i}`, title: `T${i}`, status: 'approved', view_count: i, created_at: null }))
-  let signedIn = true
-  const { fetchImpl, calls } = mockFetch({
-    'GET /api/share/status': () => (signedIn ? OK_STATUS : { can_share: false, reason_code: 'signed_out' }),
-    'GET /api/share/links': (url: string) => {
-      const q = new URL(url, 'http://x').searchParams
-      const offset = Number(q.get('offset')), limit = Number(q.get('limit'))
-      return { links: all.slice(offset, offset + limit), total: all.length }
-    },
-    'DELETE /api/share/links/s1': { success: true },
-  })
-  const list = createSharedLinksList({ fetch: fetchImpl, pageSize: 2 })
-  await list.load()
-  assert.deepEqual(list.items.value.map(l => l.shortcode), ['s0', 's1'])
-  assert.equal(list.hasMore.value, true)
-  await list.loadMore()
-  await list.loadMore()
-  assert.equal(list.items.value.length, 5)
-  assert.equal(list.hasMore.value, false)
-  await list.remove('s1')
-  assert.ok(!list.items.value.some(l => l.shortcode === 's1'))
-
-  signedIn = false
-  const before = calls.filter(c => c.url.startsWith('/api/share/links?')).length
-  await list.load()
-  assert.equal(list.status.value?.reason_code, 'signed_out')
-  assert.equal(list.items.value.length, 0)
-  assert.equal(calls.filter(c => c.url.startsWith('/api/share/links?')).length, before)
 })
 
 test('useShareDialog is a singleton: open by id or object, reopen restarts', () => {

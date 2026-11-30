@@ -45,6 +45,10 @@
             <Button v-else-if="blockedCopy.action === 'retry'" variant="secondary" class="coarse:min-h-11" @click="session.recheck()">
               Try again
             </Button>
+            <Button v-else-if="blockedCopy.action === 'manage-links'" variant="secondary" class="coarse:min-h-11" @click="openAccountShares()">
+              <template #icon><ArrowTopRightOnSquareIcon class="h-4 w-4" :stroke-width="1.75" /></template>
+              {{ blockedCopy.actionLabel }}
+            </Button>
           </div>
         </div>
         <div :class="FOOTER">
@@ -112,9 +116,19 @@
       <!-- Existing links for this item --------------------------------------- -->
       <template v-else-if="session.phase.value === 'links'">
         <div class="px-6 pt-4 pb-2 compact:px-4">
-          <p class="text-xs font-semibold text-content-secondary">
-            {{ session.links.value.length === 1 ? 'This item already has a link' : `This item has ${session.links.value.length} links` }}
-          </p>
+          <div class="flex items-center justify-between gap-2">
+            <p class="text-xs font-semibold text-content-secondary">
+              {{ session.links.value.length === 1 ? 'This item already has a link' : `This item has ${session.links.value.length} links` }}
+            </p>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 text-xs font-medium text-content-tertiary transition-colors hover:text-content focus-visible:outline-none focus-visible:ring-2 ring-accent/60 rounded-md"
+              @click="openAccountShares()"
+            >
+              Manage all links
+              <ArrowTopRightOnSquareIcon class="h-3.5 w-3.5" :stroke-width="1.75" />
+            </button>
+          </div>
           <ul class="mt-1 divide-y divide-edge-subtle" data-testid="share-existing-links">
             <li v-for="link in session.links.value" :key="link.shortcode" class="flex items-center gap-3 py-2.5">
               <div class="min-w-0 flex-1">
@@ -400,6 +414,7 @@ import { useProvenanceBuilder } from '../composables/useMediaProvenance'
 import { publicStepCount, toPublicProvenance, type MediaLike, type PublicProvenance } from '../utils/mediaProvenance'
 import { useMediaApi } from '../composables/useMediaApi'
 import { useAuth } from '../composables/useAuth'
+import { useCloudAccount } from '../composables/useCloudAccount'
 import { copyToClipboard } from '../utils/clipboard'
 import { getMediaType } from '../utils/mediaTypes'
 import { bgClass, textClass, type StatusBucket } from '../utils/statusColors'
@@ -434,6 +449,7 @@ const { isCompact } = useViewport()
 const dialog = useShareDialog()
 const { getMediaItem } = useMediaApi()
 const { signInWithBrowser } = useAuth()
+const { cloudBaseUrl, ensureCloudBaseUrl } = useCloudAccount()
 
 const { build: buildProvenance } = useProvenanceBuilder()
 const session = useShare({ buildPublicProvenance: (item) => toPublicProvenance(buildProvenance(item as MediaLike)) })
@@ -486,7 +502,15 @@ const blockedCopy = computed(() => {
     case 'privacy_lockdown':
       return { icon: ShieldCheckIcon, title: 'Sharing is off in Privacy Lockdown', body: 'Privacy Lockdown keeps this install from contacting Stimma services, so links can’t be published.', action: null, actionLabel: '' }
     case 'banned':
-      return { icon: NoSymbolIcon, title: 'Sharing is suspended for this account', body: session.status.value?.reason && !/suspended/i.test(session.status.value.reason) ? session.status.value.reason : 'Links can’t be created from this account. Your existing links are listed in Settings.', action: null, actionLabel: '' }
+      return {
+        icon: NoSymbolIcon,
+        title: 'Sharing is suspended for this account',
+        body: session.status.value?.reason && !/suspended/i.test(session.status.value.reason)
+          ? session.status.value.reason
+          : 'Links can’t be created from this account. You can manage existing links in your Stimma account on the web.',
+        action: 'manage-links',
+        actionLabel: 'Manage links',
+      }
     default:
       return { icon: WifiIcon, title: 'Couldn’t check your account', body: 'Stimma didn’t answer. Check your connection and try again.', action: 'retry', actionLabel: '' }
   }
@@ -594,6 +618,11 @@ async function openUrl(url: string) {
   } catch {
     window.open(url, '_blank', 'noopener')
   }
+}
+
+async function openAccountShares() {
+  await ensureCloudBaseUrl()
+  await openUrl(`${cloudBaseUrl.value}/link/shares`)
 }
 
 async function confirmDelete() {
