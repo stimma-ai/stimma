@@ -4465,7 +4465,7 @@ function handleKeydown(event) {
   // current item, as in the browser grid. Ctrl+Delete (Option+Delete on
   // macOS) skips Trash and deletes it permanently.
   if (event.key === 'Delete' || event.key === 'Backspace') {
-    const permanent = isPermanentDeleteEvent(event)
+    const permanent = isPermanentDeleteEvent(event) && currentItemCanSkipTrash()
     if (permanent || (!event.ctrlKey && !event.altKey)) {
       event.preventDefault()
       handleDeleteCurrentItem({ permanent })
@@ -5330,6 +5330,15 @@ async function deleteContainerMember(context, { permanent = false } = {}) {
   } finally {
     trashInFlightIds.delete(assetId)
   }
+}
+
+// Only an Asset has a Trash to skip: not an embedded container member, not
+// bare Media.
+function currentItemCanSkipTrash() {
+  if (!currentItem.value || props.containerType) return false
+  const memberContext = containerMemberContext(currentItem.value)
+  if (memberContext) return !memberContext.embedded && (memberContext.type === 'set' || memberContext.type === 'grid')
+  return !!currentAssetId.value
 }
 
 async function handleDeleteCurrentItem({ permanent = false } = {}) {
@@ -6305,7 +6314,7 @@ function handleMediaDeletedWs(data) {
   const payloadIds = new Set(mediaIds)
 
   const externalIds = browserIdentitiesForPayloadIds(mediaIds)
-    .filter(id => !deletingItemIds.value.has(id))
+    .filter(id => !deletingItemIds.value.has(id) && !localRemovedIds.value.has(id))
   if (externalIds.length === 0) {
     // Still purge any metadata/decoded/source-stack caches for deleted payloads
     removeMediaIdsFromCache(new Set(), payloadIds)
@@ -6332,7 +6341,7 @@ function handleMediaBulkDeletedWs(data) {
   const payloadIds = new Set(media_ids)
 
   const externalIds = browserIdentitiesForPayloadIds(media_ids)
-    .filter(id => !deletingItemIds.value.has(id))
+    .filter(id => !deletingItemIds.value.has(id) && !localRemovedIds.value.has(id))
   if (externalIds.length === 0) {
     removeMediaIdsFromCache(new Set(), payloadIds)
     return
@@ -6356,7 +6365,10 @@ function handleAssetsRemovedWs(data) {
   const payloadIds = new Set(data.media_ids || (data.media_id ? [data.media_id] : []))
   // Trashed or deleted elsewhere: a set member leaves, a grid cell empties.
   const members = props.isTrashView ? new Set() : pruneContainerViewsForAssets(ids)
-  let externalIds = ids.filter((id) => !deletingItemIds.value.has(id))
+  // An item already removed here was counted once; a later event for it (the
+  // permanent-deletion queue purging an asset this view trashed) is not a
+  // second removal.
+  let externalIds = ids.filter((id) => !deletingItemIds.value.has(id) && !localRemovedIds.value.has(id))
   // A set or grid member is usually not in the list behind the container (a
   // list of sets, say); it counts against that list only when the list holds it.
   if (props.mediaList) {

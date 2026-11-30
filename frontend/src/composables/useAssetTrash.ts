@@ -50,26 +50,33 @@ export function useAssetTrash() {
 
   /**
    * Skip Trash: queue the assets for permanent deletion. The server only
-   * deletes assets that are in Trash, so trash them first, then queue every
-   * asset that is now there (including ones already in Trash).
+   * deletes assets that are in Trash, so trash them first. The caller resumes
+   * once they are in Trash, exactly as for a plain trash; the queue request
+   * follows, and if it fails the assets stay in Trash.
    */
   async function deleteAssetsPermanently(assetIds: number[]) {
     const ids = [...new Set(assetIds)]
     if (!ids.length) return null
-    const trashed = await trashMany(ids)
-    let response
+    const profile = getCurrentProfileId()
+    const api = getApiBase()
+    const result = await trashMany(ids)
+    // Never queue ids against a different profile or server than the one
+    // these assets were trashed in.
+    if (profile !== getCurrentProfileId() || api !== getApiBase()) return result
+    void queuePermanentDeletion(ids)
+    return result
+  }
+
+  async function queuePermanentDeletion(ids: number[]) {
+    // One attempt, sent synchronously after the profile check above. If it
+    // fails (say one id could not be trashed), the assets stay in Trash.
     try {
-      response = await permanentlyDeleteMany(ids)
-    } catch (error) {
-      // An id that could not be trashed (gone, or not deletable) rejects the
-      // whole batch; fall back to the ones this call moved to Trash.
-      const changed: number[] = trashed.asset_ids || []
-      if (!changed.length || changed.length === ids.length) throw error
-      response = await permanentlyDeleteMany(changed)
+      const response = await permanentlyDeleteMany(ids)
+      const accepted = response?.accepted ?? ids.length
+      addToast(`Permanently deleting ${accepted} ${accepted === 1 ? 'asset' : 'assets'}`, 'info')
+    } catch {
+      addToast('Could not delete permanently. The assets are in Trash.', 'error', 8000)
     }
-    const accepted = response?.accepted ?? ids.length
-    addToast(`Permanently deleting ${accepted} ${accepted === 1 ? 'asset' : 'assets'}`, 'info')
-    return response
   }
 
   /** Trash with Undo, or skip Trash when `permanent` is set. */

@@ -5,8 +5,6 @@ import { computed, onBeforeUnmount, ref } from 'vue'
 // so Option takes its place there, as in Finder's menus.
 export const IS_MAC = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent || '')
 
-export const PERMANENT_DELETE_KEY_LABEL = IS_MAC ? 'Option' : 'Ctrl'
-
 type ModifierEvent = Pick<KeyboardEvent, 'ctrlKey' | 'altKey' | 'metaKey' | 'shiftKey'>
 
 /** True when an event carries the skip-Trash modifier (and nothing else). */
