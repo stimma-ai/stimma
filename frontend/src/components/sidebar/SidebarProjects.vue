@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { ArchiveBoxIcon, EllipsisHorizontalIcon, PlusIcon } from '@heroicons/vue/24/outline'
+import { ArchiveBoxIcon, PlusIcon, RectangleStackIcon } from '@heroicons/vue/24/outline'
 import { useContextSwitch, useWorkingContext, type WorkingProject } from '../../composables/useWorkingContext'
 import { useSidebarSections } from '../../composables/useSidebarSections'
 import { useMediaApi } from '../../composables/useMediaApi'
@@ -128,10 +128,10 @@ const rowClass = 'flex w-full items-center gap-2 rounded px-3 py-1.5 text-left t
         />
       </div>
 
-      <div v-for="project in recent" :key="project.id" class="group/project relative">
+      <div v-for="project in recent" :key="project.id" class="relative">
         <button
           type="button"
-          :class="[rowClass, isCoarsePointer ? '' : 'pr-8', 'text-content-secondary', dropTarget === project.id ? 'bg-accent/10 text-content ring-1 ring-accent' : 'hover:bg-overlay-subtle hover:text-content']"
+          :class="[rowClass, 'text-content-secondary', dropTarget === project.id ? 'bg-accent/10 text-content ring-1 ring-accent' : 'hover:bg-overlay-subtle hover:text-content']"
           :title="project.name || 'Untitled project'"
           @click="enter(project)"
           @contextmenu.prevent="manage(project, $event)"
@@ -142,16 +142,6 @@ const rowClass = 'flex w-full items-center gap-2 rounded px-3 py-1.5 text-left t
           <ArchiveBoxIcon class="h-icon-nav w-icon-nav flex-shrink-0" />
           <span class="truncate" :class="project.name ? '' : 'italic text-content-muted'">{{ project.name || 'Untitled project' }}</span>
           <Spinner v-if="isBusy(project.id)" size="sm" hue="border-t-blue-500" class="ml-auto shrink-0" title="Running" />
-        </button>
-        <!-- Desktop hover accelerator only; touch long-presses the row. -->
-        <button
-          v-if="!isCoarsePointer"
-          type="button"
-          :aria-label="`Manage ${project.name || 'project'}`"
-          class="absolute inset-y-0 right-1.5 my-auto flex h-6 w-6 items-center justify-center rounded text-content-muted opacity-0 transition-opacity hover:bg-overlay-light hover:text-content focus-visible:opacity-100 group-hover/project:opacity-100"
-          @click.stop="manage(project, $event)"
-        >
-          <EllipsisHorizontalIcon class="h-icon-nav w-icon-nav" />
         </button>
       </div>
 
@@ -167,7 +157,7 @@ const rowClass = 'flex w-full items-center gap-2 rounded px-3 py-1.5 text-left t
         @dragleave="allRowDrag.onDragLeave"
         @drop="allRowDrag.onDrop"
       >
-        <EllipsisHorizontalIcon class="h-icon-nav w-icon-nav flex-shrink-0" />
+        <RectangleStackIcon class="h-icon-nav w-icon-nav flex-shrink-0" />
         <span class="flex-1 text-left">All projects</span>
         <span class="flex items-center gap-1.5">
           <Spinner v-if="busyBeyondRecent" size="sm" hue="border-t-blue-500" title="Running" />
