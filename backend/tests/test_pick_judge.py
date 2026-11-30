@@ -125,12 +125,13 @@ def test_the_judge_is_on_by_default(monkeypatch):
 def test_the_committed_pin_is_the_trained_judge():
     pick_judge.reset()
     m = pick_judge.manifest()
-    assert m["name"] == "pick-judge" and m["contract"] in pick_judge.CONTRACTS and m["version"] == "2026-11-17.1"
+    assert m["name"] == "pick-judge" and m["contract"] == 2 and m["version"] == "2026-11-30.1"
     assert {f["path"] for f in m["files"]} == set(mr.ALLOWED) and m["model"] == "model.int8.onnx"
-    assert m["kind"] == "enc" and m["maxlen"] == 512 and m["labels"] == ["fine", "odd", "wrong"]
-    assert m["cut"] == 0.4677 and m["base_model"] == "microsoft/deberta-v3-large"
+    assert m["kind"] == "enc" and m["maxlen"] == 512 and m["output"] == "broken_weird" and m["heads"] == ["broken", "weirdness"]
+    assert m["cut"] == 0.3599 and m["base_model"] == "microsoft/deberta-v3-large"
     assert pick_judge.version_of(m) == f"pick-judge/{m['version']}@{pick_judge.model_file(m)['sha256'][:12]}"
     assert len(m["selftest"]["p_wrong"]) == len(m["selftest"]["items"])
+    assert len(m["selftest"]["weirdness"]) == len(m["selftest"]["items"])
 
 
 @pytest.mark.parametrize("branch", ["dev", "canary", "beta", "production"])

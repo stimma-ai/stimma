@@ -1,23 +1,22 @@
 {
  "name": "pick-judge",
- "version": "2026-11-17.1",
- "contract": 1,
+ "version": "2026-11-30.1",
+ "contract": 2,
  "kind": "enc",
  "maxlen": 512,
- "output": "probs",
- "labels": [
-  "fine",
-  "odd",
-  "wrong"
+ "output": "broken_weird",
+ "heads": [
+  "broken",
+  "weirdness"
  ],
- "wrong": "wrong",
- "cut": 0.4677,
+ "second": "{head}{mode_tag}: {value}",
+ "cut": 0.3599,
  "model": "model.int8.onnx",
  "files": [
   {
    "path": "model.int8.onnx",
-   "size": 655893542,
-   "sha256": "cc517481ad0a519121bdd783a40c350ce13dac0dacb4774e620929435ff9210c"
+   "size": 655892378,
+   "sha256": "f651df1ee6f1dcd09fad2c3d1bd1eebcce93d73652df097e1101ab3ab065f0fd"
   },
   {
    "path": "tokenizer.json",
@@ -31,8 +30,8 @@
   },
   {
    "path": "io.json",
-   "size": 161,
-   "sha256": "e1d126191bf8496b72889563c8a0243057c27840df74bd73b6ad5a2dab66f18f"
+   "size": 247,
+   "sha256": "2341e3a73d25caf10e1b6747889dc06b5dace32c35838220be543bb4a7a627cb"
   },
   {
    "path": "LICENSE",
@@ -43,8 +42,12 @@
  "base_model": "microsoft/deberta-v3-large",
  "license": "MIT",
  "metrics": {
-  "gold_auroc": 0.877,
-  "test_auroc": 0.88
+  "real_majority_auroc": 0.9039,
+  "gold_auroc": 0.8885,
+  "pcreal_on_auroc": 0.8589,
+  "single_slot_auroc": 0.8922,
+  "synthetic_auroc": 0.9236,
+  "weird_eval_spearman": 0.8874
  },
  "selftest": {
   "items": [
@@ -92,12 +95,20 @@
    }
   ],
   "p_wrong": [
-   0.0007,
-   0.4167,
-   0.0014,
-   0.9976,
-   0.0061,
-   0.1213
+   0.0015,
+   0.2813,
+   0.0015,
+   0.9131,
+   0.0029,
+   0.0802
+  ],
+  "weirdness": [
+   0.1508,
+   0.3606,
+   0.155,
+   0.893,
+   0.0894,
+   0.8114
   ]
  }
 }
