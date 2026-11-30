@@ -1,4 +1,6 @@
 import SwiftUI
+import UIKit
+import QuartzCore
 import WebKit
 import OSLog
 import Network
@@ -29,7 +31,12 @@ final class ShellModel: ObservableObject {
     @Published var discoveryState = "connecting"
     @Published var discoveryError: String?
     private let presence = MobilePresence()
-    @Published var selected: MobileDevice?
+    @Published var selected: MobileDevice? {
+        didSet {
+            privacyState.setPresenting(selected != nil)
+            updatePrivacyCover()
+        }
+    }
     @Published var origin: URL?
     @Published private(set) var devServerURL: URL?
     var appOrigin: URL? { devServerURL ?? origin }
@@ -51,6 +58,7 @@ final class ShellModel: ObservableObject {
         transport = next
         origin = localOrigin
         resetPresentation()
+        resetPrivacyProtection()
         devServerURL = url
         selected = MobileDevice(deviceId: "dev:" + url.absoluteString, name: "Dev server", routes: [], certFingerprint: nil, serving: false)
         UserDefaults.standard.set(url.absoluteString, forKey: "mobile.devServerAddress")
@@ -67,11 +75,17 @@ final class ShellModel: ObservableObject {
     @Published var message: String?
     @Published var busy = false
     @Published var showConnections = false {
-        didSet { updateOrientation() }
+        didSet {
+            updateOrientation()
+            updatePrivacyCover()
+        }
     }
     private var slideshowActive = false
     private var keepAwakeRequested = false
-    private var appActive = true
+    @Published private(set) var appActive = true
+    private var privacyState = PrivacyCoverState()
+    private let privacyOverlay = PrivacyCoverOverlay()
+    private var lifecycleObservers: [NSObjectProtocol] = []
     @Published var revision = UUID()
     @Published var connectionState = "ready"
     /// Bumped once per recovery generation that ends ready after a disruption;
@@ -112,6 +126,29 @@ final class ShellModel: ObservableObject {
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.pathChanged(network) } }
         }
         pathMonitor.start(queue: DispatchQueue(label: "ai.stimma.mobile.network"))
+        // Observe scene/app deactivation synchronously on the posting main thread
+        // so the window-level privacy cover commits before iOS captures a snapshot.
+        lifecycleObservers = [
+            NotificationCenter.default.addObserver(
+                forName: UIScene.willDeactivateNotification, object: nil, queue: nil
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.setAppActive(false) }
+            },
+            NotificationCenter.default.addObserver(
+                forName: UIApplication.willResignActiveNotification, object: nil, queue: nil
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.setAppActive(false) }
+            },
+            NotificationCenter.default.addObserver(
+                forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.setAppActive(true) }
+            },
+        ]
+    }
+
+    deinit {
+        for observer in lifecycleObservers { NotificationCenter.default.removeObserver(observer) }
     }
 
     /// The physical network carrying the default path. A VPN such as Tailscale
@@ -160,8 +197,49 @@ final class ShellModel: ObservableObject {
         updateOrientation()
     }
 
+    var privacyActivationGeneration: UInt64 { privacyState.activationGeneration }
+    var privacyCoverVisible: Bool { privacyState.coverVisible }
+    private(set) var privacyLocked = false
+
+    func setPrivacyProtection(_ enabled: Bool, locked: Bool = false) {
+        privacyState.setProtected(enabled)
+        privacyLocked = enabled && locked
+        updatePrivacyCover()
+        if privacyLocked {
+            PhoneExports.dismissActivePreview()
+        }
+    }
+
+    func confirmPrivacyReady(generation: UInt64?) {
+        guard privacyState.isProtected || privacyState.awaitingResumeConfirmation else { return }
+        guard let generation, generation == privacyState.activationGeneration else { return }
+        PhoneExports.dismissActivePreview { [weak self] in
+            guard let self else { return }
+            self.privacyState.confirmResume(generation: generation)
+            self.updatePrivacyCover()
+        }
+    }
+
+    func resetPrivacyProtection() {
+        privacyState.reset()
+        privacyLocked = false
+        updatePrivacyCover()
+    }
+
+    private func updatePrivacyCover() {
+        let visible = privacyState.coverVisible && (!showConnections || !appActive)
+        privacyOverlay.setVisible(visible)
+        if visible {
+            PhoneExports.dismissActivePreview()
+        }
+    }
+
     func setAppActive(_ active: Bool) {
+        let changed = appActive != active
         appActive = active
+        privacyState.setActive(active)
+        updatePrivacyCover()
+        guard changed else { return }
         if active { startPresence() }
         else { presence.stop(); discoveryState = "paused" }
         updateOrientation()
@@ -458,6 +536,7 @@ final class ShellModel: ObservableObject {
             transport?.stop()
             transport = next
             resetPresentation()
+            resetPrivacyProtection()
             interfaceReady = false
             devServerURL = nil
             activeUIHash = package.hash
@@ -575,6 +654,7 @@ final class ShellModel: ObservableObject {
 
     func disconnect() {
         resetPresentation()
+        resetPrivacyProtection()
         connectionGeneration = UUID()
         connectionTask?.cancel(); connectionTask = nil
         recovery.cancel()
@@ -603,6 +683,54 @@ enum ShellError: LocalizedError {
     var errorDescription: String? { if case .message(let value) = self { return value }; return nil }
 }
 
+private let shellBackground = Color(red: 11/255, green: 14/255, blue: 20/255)
+
+/// Opaque window-level cover installed synchronously on scene deactivation so
+/// iOS app-switcher snapshots and native presentations (e.g. Quick Look) never
+/// leak unlocked PIN-protected content.
+@MainActor
+private final class PrivacyCoverOverlay {
+    private var windows: [UIWindow] = []
+
+    func setVisible(_ visible: Bool) {
+        if !visible {
+            guard !windows.isEmpty else { return }
+            for window in windows { window.isHidden = true }
+            windows.removeAll()
+            return
+        }
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let covered = Set(windows.compactMap { $0.windowScene.map(ObjectIdentifier.init) })
+        var changed = false
+        for scene in scenes where !covered.contains(ObjectIdentifier(scene)) {
+            let window = UIWindow(windowScene: scene)
+            window.windowLevel = UIWindow.Level(rawValue: UIWindow.Level.alert.rawValue + 1)
+            window.backgroundColor = UIColor(red: 11/255, green: 14/255, blue: 20/255, alpha: 1)
+            let controller = UIViewController()
+            controller.view.backgroundColor = window.backgroundColor
+            controller.view.accessibilityViewIsModal = true
+            let icon = UIImageView(image: UIImage(
+                systemName: "lock.fill",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 28, weight: .medium)))
+            icon.tintColor = UIColor.white.withAlphaComponent(0.22)
+            icon.translatesAutoresizingMaskIntoConstraints = false
+            icon.isAccessibilityElement = true
+            icon.accessibilityLabel = "Privacy cover"
+            controller.view.addSubview(icon)
+            NSLayoutConstraint.activate([
+                icon.centerXAnchor.constraint(equalTo: controller.view.centerXAnchor),
+                icon.centerYAnchor.constraint(equalTo: controller.view.centerYAnchor),
+            ])
+            window.rootViewController = controller
+            window.isHidden = false
+            window.layoutIfNeeded()
+            windows.append(window)
+            changed = true
+        }
+        if changed { CATransaction.flush() }
+    }
+}
+
 struct ShellView: View {
     @ObservedObject var model: ShellModel
     @State private var slowOpening = false
@@ -615,7 +743,7 @@ struct ShellView: View {
             }
             if !model.interfaceReady {
                 ZStack {
-                    Color(red: 11/255, green: 14/255, blue: 20/255).ignoresSafeArea()
+                    shellBackground.ignoresSafeArea()
                     VStack(spacing: 24) {
                         if model.connectionState == "unreachable", let message = model.message {
                             Text(message).font(.subheadline).padding()
@@ -641,7 +769,7 @@ struct ShellView: View {
                 }
             }
         }
-        .background(Color(red: 11/255, green: 14/255, blue: 20/255).ignoresSafeArea())
+        .background(shellBackground.ignoresSafeArea())
         .sheet(isPresented: $model.showConnections) {
             if let origin = model.origin {
                 StimmaWebView(model: model, origin: origin, connectionScreen: true)

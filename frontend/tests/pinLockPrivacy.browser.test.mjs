@@ -3,6 +3,7 @@ import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { build } from 'vite'
+import vue from '@vitejs/plugin-vue'
 import tailwind from 'tailwindcss'
 import loadConfig from 'tailwindcss/loadConfig.js'
 import { chromium } from '@playwright/test'
@@ -22,7 +23,7 @@ const built = await build({
       }
     },
     load(id) {
-      if (id === '\0profile') return `export const getCurrentProfileId = () => 'protected'`
+      if (id === '\0profile') return `let currentProfileId = 'protected'; export const getCurrentProfileId = () => currentProfileId; window.setProfileId = id => { currentProfileId = id }`
       if (id === '\0api') return `export const getApiBase = () => '/api'`
       if (id === '\0keys') return `export const makeGlobalKey = () => 'pin-cache'`
       if (id === entry) return `
@@ -298,4 +299,291 @@ test('profileRequiresPin and ensurePinForProfile fail closed on transient roster
   assert.deepEqual(results.protectedRequires, { ok: true, value: true })
   assert.deepEqual(results.openRequires, { ok: true, value: false })
   assert.deepEqual(results.openEnsure, { ok: true, value: null })
+})
+
+test('mobile shell receives privacy protection state and waits for post-lock paint before privacyReady', async t => {
+  const browser = await chromium.launch()
+  t.after(() => browser.close())
+  const page = await browser.newPage()
+  const errors = []
+  page.on('pageerror', e => errors.push(e.message))
+  t.after(() => assert.deepEqual(errors, []))
+  await page.route('**/*', route => route.fulfill({ contentType: 'text/html', body: '<html data-theme="dark"><body><div id="app"></div></body></html>' }))
+  await page.goto('http://pin-privacy.test/')
+  await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') })
+  await page.clock.pauseAt(new Date('2026-01-01T00:00:00Z'))
+  await page.addStyleTag({ content: css })
+  await page.evaluate(() => {
+    window.nativeCalls = []
+    window.webkit = {
+      messageHandlers: {
+        stimma: {
+          async postMessage(message) {
+            window.nativeCalls.push({
+              ...message,
+              locked: Boolean(document.getElementById('lock')),
+              privateVisible: Boolean(document.getElementById('private')),
+              covered: document.documentElement.hasAttribute('data-pin-privacy'),
+            })
+            return null
+          },
+        },
+      },
+    }
+  })
+  await page.addScriptTag({ content: script })
+
+  // Startup synced PIN protection (locked before cachePin, unlocked after cachePin).
+  assert.deepEqual(
+    await page.evaluate(() =>
+      window.nativeCalls
+        .filter(c => c.method === 'setPrivacyProtection' || c.method === 'privacyReady')
+        .map(c => [c.method, c.args]),
+    ),
+    [
+      ['setPrivacyProtection', { enabled: true, locked: true }],
+      ['setPrivacyProtection', { enabled: true, locked: false }],
+    ],
+  )
+
+  // Background, expire PIN while suspended, then resume.
+  await page.evaluate(() => {
+    window.__stimmaPrivacyToken = 41
+    window.dispatchEvent(new CustomEvent('stimma:app-active', { detail: false }))
+  })
+  await page.clock.setSystemTime(new Date('2026-01-01T00:01:01Z'))
+  await page.evaluate(() => {
+    window.__stimmaPrivacyToken = 42
+    window.dispatchEvent(new CustomEvent('stimma:app-active', { detail: true }))
+  })
+
+  // Expiry immediately notified native that the profile is locked so open
+  // native sheets dismiss even without a background cycle.
+  assert.deepEqual(
+    await page.evaluate(() => window.nativeCalls.filter(c => c.method === 'setPrivacyProtection').at(-1)?.args),
+    { enabled: true, locked: true },
+  )
+
+  // Before animation frames paint the lock screen, privacyReady must not fire.
+  assert.equal(await page.evaluate(() => window.nativeCalls.some(c => c.method === 'privacyReady')), false)
+
+  // Advance through two animation frames so the lock screen has painted.
+  await page.clock.runFor(50)
+  const readyCall = await page.evaluate(() => window.nativeCalls.find(c => c.method === 'privacyReady'))
+  assert.ok(readyCall, 'expected privacyReady after post-resume paint')
+  assert.deepEqual(readyCall.args, { token: 42 })
+  assert.equal(readyCall.locked, true)
+  assert.equal(readyCall.privateVisible, false)
+  assert.equal(readyCall.covered, false)
+
+  // A second suspension before frames complete cancels privacyReady.
+  await page.evaluate(() => {
+    window.nativeCalls.length = 0
+    window.dispatchEvent(new CustomEvent('stimma:app-active', { detail: false }))
+    window.dispatchEvent(new CustomEvent('stimma:app-active', { detail: true }))
+    window.dispatchEvent(new CustomEvent('stimma:app-active', { detail: false }))
+  })
+  await page.clock.runFor(50)
+  assert.equal(await page.evaluate(() => window.nativeCalls.some(c => c.method === 'privacyReady')), false)
+
+  // Switching from one locked PIN screen to another locked PIN screen stays in
+  // the same document and must still emit privacyReady after background/resume.
+  await page.evaluate(() => {
+    window.nativeCalls.length = 0
+    pin.syncPinTimeouts([
+      { id: 'protected', has_pin: true, pin_idle_timeout_minutes: 1 },
+      { id: 'other-protected', has_pin: true, pin_idle_timeout_minutes: 1 },
+    ])
+    window.setProfileId('other-protected')
+    window.dispatchEvent(new CustomEvent('profile-changed', { detail: { profileId: 'other-protected' } }))
+    window.dispatchEvent(new CustomEvent('stimma:app-active', { detail: false }))
+    window.dispatchEvent(new CustomEvent('stimma:app-active', { detail: true }))
+  })
+  await page.clock.runFor(50)
+  assert.equal(await page.evaluate(() => document.documentElement.hasAttribute('data-pin-privacy')), false)
+  assert.equal(await page.evaluate(() => window.nativeCalls.some(c => c.method === 'privacyReady')), true)
+
+  // Removing the PIN from the active protected profile disables native protection
+  // only after resuming and painting a safe frame.
+  await page.evaluate(() => {
+    window.nativeCalls.length = 0
+    window.dispatchEvent(new CustomEvent('stimma:app-active', { detail: false }))
+    pin.syncPinTimeouts([{ id: 'other-protected', has_pin: false }])
+  })
+  await page.clock.runFor(50)
+  assert.deepEqual(
+    await page.evaluate(() => window.nativeCalls.filter(c => c.method === 'setPrivacyProtection').map(c => c.args)),
+    [],
+  )
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('stimma:app-active', { detail: true })))
+  await page.clock.runFor(50)
+  assert.deepEqual(
+    await page.evaluate(() => window.nativeCalls.filter(c => c.method === 'setPrivacyProtection').map(c => c.args)),
+    [{ enabled: false, locked: false }],
+  )
+
+  // Switching from an unlocked protected profile to an unprotected one before
+  // navigation replaces the document keeps native protection and web cover armed,
+  // and never emits privacyReady even if the outgoing PIN expires while old DOM stays mounted.
+  await page.evaluate(() => {
+    window.nativeCalls.length = 0
+    window.setProfileId('protected')
+    pin.syncPinTimeouts([{ id: 'protected', has_pin: true, pin_idle_timeout_minutes: 1 }])
+    pin.cachePin('protected', '1234')
+    window.setProfileId('kids')
+    window.dispatchEvent(new CustomEvent('profile-changed', { detail: { profileId: 'kids' } }))
+  })
+  await page.clock.runFor(50)
+  assert.equal(await page.evaluate(() => document.documentElement.hasAttribute('data-pin-privacy')), true)
+  assert.deepEqual(
+    await page.evaluate(() => window.nativeCalls.filter(c => c.method === 'setPrivacyProtection').map(c => c.args)),
+    [
+      { enabled: true, locked: true },
+      { enabled: true, locked: false },
+    ],
+  )
+  await page.evaluate(() => {
+    window.nativeCalls.length = 0
+    window.dispatchEvent(new CustomEvent('stimma:app-active', { detail: false }))
+  })
+  await page.clock.setSystemTime(new Date('2026-01-01T00:05:00Z'))
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('stimma:app-active', { detail: true })))
+  await page.clock.runFor(50)
+  assert.equal(await page.evaluate(() => document.documentElement.hasAttribute('data-pin-privacy')), true)
+  assert.equal(await page.evaluate(() => window.nativeCalls.some(c => c.method === 'privacyReady')), false)
+  assert.deepEqual(
+    await page.evaluate(() => window.nativeCalls.filter(c => c.method === 'setPrivacyProtection').map(c => c.args)),
+    [{ enabled: true, locked: true }],
+  )
+})
+
+const settingsEntry = `${root}/tests/fixtures/settingsSwitch.js`
+const settingsBuilt = await build({
+  configFile: false, root, logLevel: 'silent',
+  plugins: [{
+    name: 'settings-switch-fixture', enforce: 'pre',
+    resolveId(id, importer) {
+      if (id.endsWith('settingsSwitch.js')) return settingsEntry
+      if (importer?.endsWith('/SettingsModal.vue')) {
+        if (id === './SettingsSidebar.vue') return '\0sidebar'
+        if (id === '../ui/Modal.vue') return '\0modal'
+        if (id.startsWith('./sections/') || id === '../PinEntryModal.vue' || id === '../ui/IconButton.vue' || id === '../ui/Button.vue' || id === '../ui/Spinner.vue') return '\0noop-comp'
+        if (id === '../../composables/useWebSocket') return '\0ws'
+        if (id === '../../composables/useTelemetry') return '\0telemetry'
+        if (id === '../../composables/useAuth') return '\0auth'
+        if (id === '../../composables/useCloudAccount') return '\0cloud'
+        if (id === '../../composables/useAvailableModels') return '\0models'
+        if (id === '../../composables/useToasts') return '\0toasts'
+        if (id === '../../composables/useWildcards') return '\0wildcards'
+        if (id === '../../composables/useViewport') return '\0viewport'
+        if (id === '../../appConfig') return '\0appConfig'
+      }
+      if (importer?.endsWith('/useRouteRestore.js') && id === 'vue-router') return '\0router'
+      if (importer?.endsWith('/useProfile.js') && id === '../desktop') return '\0desktop'
+    },
+    load(id) {
+      if (id === '\0sidebar') return `import { h } from 'vue'; export default { props: ['profiles'], emits: ['switch-profile', 'select'], setup(props, { emit }) { return () => h('div', (props.profiles || []).map(p => h('button', { 'data-switch': p.id, onClick: () => emit('switch-profile', p.id) }, p.name))) } }`
+      if (id === '\0modal') return `import { h } from 'vue'; export default { props: ['show'], setup(props, { slots }) { return () => props.show ? h('div', { id: 'settings-modal' }, [slots.header?.(), slots.default?.()]) : null } }`
+      if (id === '\0noop-comp') return `export default { setup() { return () => null } }`
+      if (id === '\0ws') return `export const useWebSocket = () => ({ on() {}, off() {} })`
+      if (id === '\0telemetry') return `export const useTelemetry = () => ({ track() {} })`
+      if (id === '\0auth') return `import { ref } from 'vue'; export const useAuth = () => ({ isAuthenticated: ref(false) })`
+      if (id === '\0cloud') return `import { ref } from 'vue'; export const useCloudAccount = () => ({ cloudUser: ref(null), fetchCloudAccount: async () => {} })`
+      if (id === '\0models') return `import { ref } from 'vue'; export const useAvailableModels = () => ({ models: ref([]), hasFetched: ref(false), fetchModels: async () => {} })`
+      if (id === '\0toasts') return `export const addToast = () => {}`
+      if (id === '\0wildcards') return `export const setWildcards = () => {}; export const setSegments = () => {}`
+      if (id === '\0viewport') return `import { ref } from 'vue'; export const useViewport = () => ({ isCompact: ref(false) })`
+      if (id === '\0appConfig') return `import { ref } from 'vue'; export const devModeRef = ref(false); export const setDevMode = () => {}`
+      if (id === '\0router') return `export const useRouter = () => ({ replace() {} }); export const useRoute = () => ({ fullPath: '/', name: 'browse', meta: {} })`
+      if (id === '\0desktop') return `export const desktop = { isDesktop: false }`
+      if (id === settingsEntry) return `
+        import { createApp, h, ref } from 'vue'
+        import SettingsModal from '../../src/components/settings/SettingsModal.vue'
+        import * as pin from '../../src/composables/usePinLock.js'
+        import * as profile from '../../src/composables/useProfile.js'
+        window.pin = pin
+        window.profile = profile
+        window.mountSettings = (initialSection = 'profiles') => {
+          const show = ref(false)
+          createApp({ setup: () => () => h(SettingsModal, { show: show.value, initialSection }) }).mount('#app')
+          show.value = true
+        }
+      `
+    },
+  }, vue()],
+  define: { 'process.env.NODE_ENV': '"production"' },
+  build: { write: false, lib: { entry: settingsEntry, formats: ['iife'], name: 'SettingsSwitchTest' } },
+})
+const settingsScript = (Array.isArray(settingsBuilt) ? settingsBuilt : [settingsBuilt])
+  .flatMap(r => r.output)
+  .find(item => item.type === 'chunk').code
+
+async function settingsFixture(t, { profiles, activeProfile, savedRoutes = {}, mobile = false }) {
+  const browser = await chromium.launch()
+  t.after(() => browser.close())
+  const page = await browser.newPage()
+  const errors = []
+  page.on('pageerror', e => errors.push(e.message))
+  t.after(() => assert.deepEqual(errors, []))
+  let settingsLoads = []
+  await page.route('**/*', async route => {
+    const url = new URL(route.request().url())
+    if (url.pathname.endsWith('/api/profiles')) {
+      return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ profiles }) })
+    }
+    if (url.pathname.endsWith('/api/settings')) {
+      settingsLoads.push(route.request().headers()['x-profile-id'] || '')
+      return route.fulfill({
+        contentType: 'application/json',
+        body: JSON.stringify({ profiles, folders: [], tool_providers: [], llm: {}, background_work: {} }),
+      })
+    }
+    if (url.pathname.startsWith('/api')) {
+      return route.fulfill({ contentType: 'application/json', body: '{}' })
+    }
+    return route.fulfill({ contentType: 'text/html', body: '<html><body><div id="app"></div></body></html>' })
+  })
+  await page.goto('http://pin-privacy.test/browse#old')
+  await page.evaluate(({ activeProfile, savedRoutes, mobile }) => {
+    localStorage.setItem('stimma_bundle_id', 'ai.stimma.stimma.test')
+    localStorage.setItem('stimma_sandbox', 'default')
+    localStorage.setItem('profileId', activeProfile)
+    for (const [id, route] of Object.entries(savedRoutes)) {
+      localStorage.setItem(`stimma_ai.stimma.stimma.test_default_${id}_last_route`, route)
+    }
+    if (mobile) {
+      window.webkit = { messageHandlers: { stimma: { postMessage: async () => null } } }
+    }
+    window.__initialDocument = true
+  }, { activeProfile, savedRoutes, mobile })
+  await page.addScriptTag({ content: settingsScript })
+  return { page, settingsLoads }
+}
+
+test('Settings switch from an unlocked protected profile with a saved fragment forces a full reload', async t => {
+  const { page } = await settingsFixture(t, {
+    profiles: [
+      { id: 'protected', name: 'Protected', has_pin: true, pin_idle_timeout_minutes: 1 },
+      { id: 'kids', name: 'Kids', has_pin: false },
+    ],
+    activeProfile: 'protected',
+    savedRoutes: { kids: '/browse#saved' },
+    mobile: true,
+  })
+  await page.evaluate(() => {
+    window.pin.syncPinTimeouts([
+      { id: 'protected', has_pin: true, pin_idle_timeout_minutes: 1 },
+      { id: 'kids', has_pin: false },
+    ])
+    window.pin.cachePin('protected', '1234')
+    window.mountSettings('profiles')
+  })
+  await page.locator('[data-switch="kids"]').waitFor()
+  const reloaded = page.waitForEvent('load')
+  await page.locator('[data-switch="kids"]').click()
+  await reloaded
+  assert.equal(page.url(), 'http://pin-privacy.test/browse#saved')
+  assert.equal(await page.evaluate(() => window.__initialDocument), undefined)
+  assert.equal(await page.evaluate(() => localStorage.getItem('profileId')), 'kids')
+  assert.equal(await page.evaluate(() => document.documentElement.hasAttribute('data-pin-privacy')), false)
 })

@@ -91,3 +91,73 @@ func dictationErrorMessage(domain: String, code: Int) -> String? {
     default: return DictationMessage.stopped
     }
 }
+
+/// Tracks whether the native app-switcher privacy cover should shield a
+/// PIN-protected profile from OS snapshots and stale-frame flashes on resume.
+struct PrivacyCoverState: Equatable {
+    private(set) var isProtected = false
+    private(set) var isPresenting = false
+    private(set) var isActive: Bool
+    private(set) var awaitingResumeConfirmation = false
+    private(set) var activationGeneration: UInt64 = 0
+
+    init(initialActive: Bool = true) {
+        self.isActive = initialActive
+    }
+
+    var coverVisible: Bool {
+        isProtected && isPresenting && (!isActive || awaitingResumeConfirmation)
+    }
+
+    mutating func setProtected(_ enabled: Bool) {
+        if isProtected != enabled {
+            activationGeneration &+= 1
+        }
+        isProtected = enabled
+        if !enabled {
+            awaitingResumeConfirmation = false
+        } else if !isActive && isPresenting {
+            awaitingResumeConfirmation = true
+        }
+    }
+
+    mutating func setPresenting(_ presenting: Bool) {
+        if isPresenting != presenting {
+            activationGeneration &+= 1
+        }
+        if isPresenting && !presenting && isProtected {
+            awaitingResumeConfirmation = true
+        }
+        isPresenting = presenting
+    }
+
+    mutating func setActive(_ active: Bool) {
+        if isActive != active {
+            activationGeneration &+= 1
+        }
+        isActive = active
+        if !active && isProtected && isPresenting {
+            awaitingResumeConfirmation = true
+        }
+    }
+
+    /// The page has rechecked its PIN deadline and painted a fresh frame.
+    /// When `generation` is provided, stale deferred confirmations from an
+    /// earlier activation cycle are discarded.
+    mutating func confirmResume(generation: UInt64? = nil) {
+        if let generation, generation != activationGeneration {
+            return
+        }
+        if isActive {
+            awaitingResumeConfirmation = false
+        }
+    }
+
+    /// Clear page-scoped protection when switching or disconnecting servers.
+    mutating func reset() {
+        activationGeneration &+= 1
+        isProtected = false
+        isPresenting = false
+        awaitingResumeConfirmation = false
+    }
+}

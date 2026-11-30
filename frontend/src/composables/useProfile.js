@@ -8,7 +8,7 @@ import { ref, readonly, computed } from 'vue'
 import axios from 'axios'
 import { rewriteUrl, isDesktop } from '../apiConfig'
 import { desktop } from '../desktop'
-import { getCachedPin, syncPinTimeouts } from './usePinLock'
+import { getCachedPin, syncPinTimeouts, syncNativePrivacyProtection } from './usePinLock'
 import { configureSettingsAccess, readProfiles } from './useBootstrapSnapshot'
 import { getSavedRouteForProfile } from './useRouteRestore'
 
@@ -252,6 +252,7 @@ export async function loadProfiles({ reuse = false, throwOnError = false, reload
         await reportWindowProfile(fallback)
         navigateToProfileRoute(getSavedRouteForProfile(fallback))
       } else {
+        syncNativePrivacyProtection()
         void reportWindowProfile(fallback)
       }
     }

@@ -11,6 +11,11 @@ import { getApiBase } from '../apiConfig'
 import { makeGlobalKey } from '../utils/storageKeys'
 import { connectionFailure, pinVerificationError } from '../utils/proxyFailure.ts'
 import { invalidateSettingsSnapshots, readProfiles } from './useBootstrapSnapshot'
+import {
+  isMobileShell,
+  setMobilePrivacyProtection,
+  confirmMobilePrivacyReady,
+} from '../desktop/mobileBridge.ts'
 
 // PIN cache storage key (global, not per-profile — PIN cache spans profiles)
 function getPinCacheStorageKey() {
@@ -81,9 +86,72 @@ let idleDeadlineTimer = null
 let tracking = false
 let nativeActive = true
 let privacyEpoch = 0
+let documentProtectedProfile = null
+let outgoingProtectedProfile = null
+let privacyProtectionEpoch = 0
+let lastNativePrivacyProtection = null
+let lastNativePrivacyLocked = null
+let pendingNativeResumeConfirm = false
+let pendingNativeResumeToken = null
 const IDLE_CHECK_INTERVAL_MS = 10000
 const ACTIVITY_PERSIST_INTERVAL_MS = 5000
 let lastActivityPersistAt = 0
+
+function isProfilePinProtected(id) {
+  return Boolean(id && (pinTimeouts.has(id) || pinCache.has(id)))
+}
+
+function isCurrentProfilePinProtected() {
+  return isProfilePinProtected(getCurrentProfileId())
+}
+
+function hasProtectedDocumentContent() {
+  const id = getCurrentProfileId()
+  if (isProfilePinProtected(id)) {
+    documentProtectedProfile = id
+    return true
+  }
+  return isProfilePinProtected(documentProtectedProfile) || isProfilePinProtected(outgoingProtectedProfile)
+}
+
+function hasUnlockedDocumentContent() {
+  const id = getCurrentProfileId()
+  return Boolean(
+    (id && pinCache.has(id))
+    || (documentProtectedProfile && pinCache.has(documentProtectedProfile))
+    || (outgoingProtectedProfile && pinCache.has(outgoingProtectedProfile))
+  )
+}
+
+function syncNativePrivacyProtection() {
+  const enabled = hasProtectedDocumentContent()
+  const locked = enabled && !hasUnlockedDocumentContent()
+  if (!isMobileShell()) return
+  const epoch = ++privacyProtectionEpoch
+  if (enabled) {
+    if (lastNativePrivacyProtection === true && lastNativePrivacyLocked === locked) return
+    lastNativePrivacyProtection = true
+    lastNativePrivacyLocked = locked
+    void setMobilePrivacyProtection(true, locked)
+    return
+  }
+  if (lastNativePrivacyProtection === false && lastNativePrivacyLocked === false) return
+  // Disarm only after Vue and the browser have painted a safe frame so a
+  // replacement document (or PIN removal) never drops protection early.
+  void (async () => {
+    await nextTick()
+    await waitForRenderedFrame()
+    if (epoch !== privacyProtectionEpoch || !contentVisible() || hasProtectedDocumentContent()) return
+    lastNativePrivacyProtection = false
+    lastNativePrivacyLocked = false
+    void setMobilePrivacyProtection(false, false)
+  })()
+}
+
+function waitForRenderedFrame() {
+  if (typeof requestAnimationFrame !== 'function') return Promise.resolve()
+  return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+}
 
 function coverPrivateContent() {
   privacyEpoch++
@@ -99,12 +167,20 @@ function interfaceActive() {
 }
 
 async function revealPrivateContent() {
+  if (outgoingProtectedProfile) return
   const epoch = ++privacyEpoch
+  const resumeToken = pendingNativeResumeToken
   // Auto-lock listeners change Vue state synchronously; wait for their DOM
   // patch before removing the cover, including teleported media and dialogs.
   await nextTick()
-  if (epoch === privacyEpoch && contentVisible()) {
-    document.documentElement.removeAttribute('data-pin-privacy')
+  if (epoch !== privacyEpoch || !contentVisible() || outgoingProtectedProfile) return
+  document.documentElement.removeAttribute('data-pin-privacy')
+  if (!pendingNativeResumeConfirm || !isMobileShell()) return
+  await waitForRenderedFrame()
+  if (epoch === privacyEpoch && contentVisible() && !outgoingProtectedProfile) {
+    pendingNativeResumeConfirm = false
+    pendingNativeResumeToken = null
+    void confirmMobilePrivacyReady(resumeToken)
   }
 }
 
@@ -113,10 +189,13 @@ function expirePin(profileId, cached, now = Date.now()) {
   pinCache.delete(profileId)
   persistPinCache()
   invalidateSettingsSnapshots()
+  syncNativePrivacyProtection()
   if (profileId === getCurrentProfileId()) {
     coverPrivateContent()
     window.dispatchEvent(new CustomEvent('pin-auto-locked', { detail: { profileId } }))
     void revealPrivateContent()
+  } else if (profileId === outgoingProtectedProfile) {
+    coverPrivateContent()
   }
   return true
 }
@@ -142,6 +221,8 @@ function syncPinTimeouts(profiles) {
     if (!profile.has_pin) {
       pinTimeouts.delete(profile.id)
       pinCache.delete(profile.id)
+      if (documentProtectedProfile === profile.id) documentProtectedProfile = null
+      if (outgoingProtectedProfile === profile.id) outgoingProtectedProfile = null
       continue
     }
     const timeout = profile.pin_idle_timeout_minutes || DEFAULT_TIMEOUT_MINUTES
@@ -151,6 +232,7 @@ function syncPinTimeouts(profiles) {
   }
   checkLocalTimeouts()
   persistPinCache()
+  syncNativePrivacyProtection()
 }
 
 function updateActivity(profileId = null) {
@@ -184,7 +266,8 @@ function handleActivity(event) {
 }
 
 function handleInactive() {
-  if (pinCache.has(getCurrentProfileId())) coverPrivateContent()
+  privacyEpoch++
+  if (hasUnlockedDocumentContent()) coverPrivateContent()
   checkLocalTimeouts()
 }
 
@@ -196,6 +279,9 @@ function handleBlur() {
 
 function handleResume() {
   checkLocalTimeouts()
+  if (lastNativePrivacyProtection !== false && !hasProtectedDocumentContent()) {
+    syncNativePrivacyProtection()
+  }
   // Focus and visibility are lifecycle signals, not user activity.
   void revealPrivateContent()
 }
@@ -207,8 +293,29 @@ function handleVisibility() {
 
 function handleNativeActivity(event) {
   nativeActive = event.detail === true
+  pendingNativeResumeConfirm = nativeActive
+  pendingNativeResumeToken = nativeActive && typeof window.__stimmaPrivacyToken === 'number'
+    ? window.__stimmaPrivacyToken
+    : null
   if (nativeActive) handleResume()
   else handleInactive()
+}
+
+function handleProfileChanged() {
+  const id = getCurrentProfileId()
+  if (documentProtectedProfile && documentProtectedProfile !== id && pinCache.has(documentProtectedProfile)) {
+    outgoingProtectedProfile = documentProtectedProfile
+    coverPrivateContent()
+  }
+  syncNativePrivacyProtection()
+}
+
+// Fail safe right after module evaluation on reload if a PIN-protected session
+// is already cached (microtask avoids circular-import TDZ with useProfile).
+if (typeof window !== 'undefined' && pinCache.size > 0) {
+  queueMicrotask(() => {
+    if (isCurrentProfilePinProtected()) syncNativePrivacyProtection()
+  })
 }
 
 const activityEvents = ['mousemove', 'scroll', 'mousedown', 'keydown', 'touchstart']
@@ -221,7 +328,9 @@ function startIdleTracking() {
   window.addEventListener('pagehide', handleInactive)
   window.addEventListener('pageshow', handleResume)
   window.addEventListener('stimma:app-active', handleNativeActivity)
+  window.addEventListener('profile-changed', handleProfileChanged)
   document.addEventListener('visibilitychange', handleVisibility)
+  if (isCurrentProfilePinProtected()) syncNativePrivacyProtection()
   checkLocalTimeouts()
   if (!contentVisible()) handleInactive()
   idleCheckInterval = setInterval(checkIdleTimeouts, IDLE_CHECK_INTERVAL_MS)
@@ -231,12 +340,20 @@ function startIdleTracking() {
 function stopIdleTracking() {
   if (typeof window === 'undefined') return
   tracking = false
+  documentProtectedProfile = null
+  outgoingProtectedProfile = null
+  privacyProtectionEpoch++
+  lastNativePrivacyProtection = null
+  lastNativePrivacyLocked = null
+  pendingNativeResumeConfirm = false
+  pendingNativeResumeToken = null
   for (const type of activityEvents) window.removeEventListener(type, handleActivity, true)
   window.removeEventListener('blur', handleBlur)
   window.removeEventListener('focus', handleResume)
   window.removeEventListener('pagehide', handleInactive)
   window.removeEventListener('pageshow', handleResume)
   window.removeEventListener('stimma:app-active', handleNativeActivity)
+  window.removeEventListener('profile-changed', handleProfileChanged)
   document.removeEventListener('visibilitychange', handleVisibility)
   clearInterval(idleCheckInterval)
   clearTimeout(idleDeadlineTimer)
@@ -335,6 +452,7 @@ function cachePin(profileId, pin, { reauthorize = false } = {}) {
   })
   persistPinCache()
   scheduleIdleDeadline()
+  syncNativePrivacyProtection()
   if (profileId === getCurrentProfileId() && !contentVisible()) coverPrivateContent()
   // The live-update socket proves the PIN too; it reconnects with this one.
   if (typeof window !== 'undefined') {
@@ -350,6 +468,7 @@ function clearCachedPin(profileId) {
   persistPinCache()
   invalidateSettingsSnapshots()
   scheduleIdleDeadline()
+  syncNativePrivacyProtection()
   // The live-update socket stops presenting it too.
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('pin-cleared', { detail: { profileId } }))
@@ -367,6 +486,7 @@ function rejectCachedPin(profileId, pin) {
   persistPinCache()
   invalidateSettingsSnapshots()
   scheduleIdleDeadline()
+  syncNativePrivacyProtection()
   if (profileId === getCurrentProfileId()) {
     coverPrivateContent()
     window.dispatchEvent(new CustomEvent('pin-auto-locked', { detail: { profileId } }))
@@ -382,6 +502,7 @@ function clearAllCachedPins() {
   persistPinCache()
   invalidateSettingsSnapshots()
   scheduleIdleDeadline()
+  syncNativePrivacyProtection()
 }
 
 /**
@@ -521,6 +642,7 @@ export function usePinLock() {
 // Export individual functions for use outside composable
 export {
   syncPinTimeouts,
+  syncNativePrivacyProtection,
   hasCachedPin,
   getCachedPin,
   cachePin,

@@ -248,6 +248,33 @@ test('slideshow entry and exit update iOS rotation policy, with older-shell comp
   await assert.doesNotReject(setMobileSlideshowActive(true))
 })
 
+test('mobile privacy cover bridge sends protection state and resume confirmation, with older-shell compatibility', async t => {
+  const { setMobilePrivacyProtection, confirmMobilePrivacyReady } = await import('./mobileBridge.ts')
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  t.after(() => {
+    if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow)
+    else Reflect.deleteProperty(globalThis, 'window')
+  })
+  const calls: unknown[] = []
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {
+    webkit: { messageHandlers: { stimma: { async postMessage(message: unknown) { calls.push(message) } } } },
+  } })
+  await setMobilePrivacyProtection(true, false)
+  await setMobilePrivacyProtection(true, true)
+  await confirmMobilePrivacyReady(7)
+  await setMobilePrivacyProtection(false, false)
+  assert.deepEqual(calls, [
+    { method: 'setPrivacyProtection', args: { enabled: true, locked: false } },
+    { method: 'setPrivacyProtection', args: { enabled: true, locked: true } },
+    { method: 'privacyReady', args: { token: 7 } },
+    { method: 'setPrivacyProtection', args: { enabled: false, locked: false } },
+  ])
+  const handler = (window as any).webkit.messageHandlers.stimma
+  handler.postMessage = async () => { throw new Error('Unsupported native operation') }
+  await assert.doesNotReject(setMobilePrivacyProtection(true, true))
+  await assert.doesNotReject(confirmMobilePrivacyReady(7))
+})
+
 test('mobile loading cover waits for a rendered frame before revealing the app', async (t) => {
   const calls: string[] = []
   const frames: FrameRequestCallback[] = []

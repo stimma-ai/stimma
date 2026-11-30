@@ -76,6 +76,7 @@ struct StimmaWebView: UIViewRepresentable {
     func updateUIView(_ uiView: WKWebView, context: Context) {
         context.coordinator.restoreTerminatedPageIfReady()
         context.coordinator.publishConnectionInfo()
+        context.coordinator.publishAppActive(model.appActive)
         // Current UI packages follow this one event; the two after it remain for older packages.
         if !connectionScreen, context.coordinator.lastRecovery != model.recoveryState {
             context.coordinator.lastRecovery = model.recoveryState
@@ -106,6 +107,7 @@ struct StimmaWebView: UIViewRepresentable {
         var lastState = "ready"
         var lastTransportRevision: Int
         var lastRecovery: RecoveryState?
+        private var lastAppActive: Bool
         private var lastConnectionInfo: Data?
         /**
          * Older UI packages answer a return to the foreground by asking
@@ -149,6 +151,7 @@ struct StimmaWebView: UIViewRepresentable {
             self.connectionScreen = connectionScreen
             // A new page starts from the current revision; only later recoveries are news to it.
             self.lastTransportRevision = model.transportRevision
+            self.lastAppActive = model.appActive
             if !connectionScreen, let server = model.selected {
                 let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                     .appendingPathComponent("local-preferences")
@@ -173,18 +176,36 @@ struct StimmaWebView: UIViewRepresentable {
         /// Never keep listening once the app is out of sight, or after its page is gone.
         @objc func stopListening() { dictationInstance?.invalidate() }
 
+        func dispatchAppActive(_ active: Bool) {
+            let token = model.privacyActivationGeneration
+            webView?.evaluateJavaScript(
+                "window.__stimmaPrivacyToken=\(token);window.dispatchEvent(new CustomEvent('stimma:app-active',{detail:\(active ? "true" : "false")}))"
+            )
+        }
+
+        func publishAppActive(_ active: Bool) {
+            guard lastAppActive != active else { return }
+            lastAppActive = active
+            if !active {
+                // Native pausing covers subframes and does not depend on the JS
+                // event being delivered before the WebContent process suspends.
+                webView?.pauseAllMediaPlayback(completionHandler: nil)
+            } else {
+                resumeAnswerPending = true
+                revisionAtResume = model.transportRevision
+                restoreTerminatedPageIfReady()
+            }
+            dispatchAppActive(active)
+        }
+
         @objc private func pauseForInterruption() {
-            // Native pausing covers subframes and does not depend on the JS
-            // event being delivered before the WebContent process suspends.
-            webView?.pauseAllMediaPlayback(completionHandler: nil)
-            webView?.evaluateJavaScript("window.dispatchEvent(new CustomEvent('stimma:app-active', {detail:false}))")
+            if !connectionScreen { model.setAppActive(false) }
+            publishAppActive(false)
         }
 
         @objc private func resumeInterface() {
-            resumeAnswerPending = true
-            revisionAtResume = model.transportRevision
-            restoreTerminatedPageIfReady()
-            webView?.evaluateJavaScript("window.dispatchEvent(new CustomEvent('stimma:app-active', {detail:true}))")
+            if !connectionScreen { model.setAppActive(true) }
+            publishAppActive(true)
         }
 
         deinit { NotificationCenter.default.removeObserver(self) }
@@ -244,10 +265,30 @@ struct StimmaWebView: UIViewRepresentable {
                         }
                         model.setKeepAwake(active)
                         result = NSNull()
+                    case "setPrivacyProtection":
+                        guard !connectionScreen, let enabled = args["enabled"] as? Bool else {
+                            throw ShellError.message("Invalid privacy protection state")
+                        }
+                        let locked = (args["locked"] as? Bool) ?? false
+                        model.setPrivacyProtection(enabled, locked: locked)
+                        result = NSNull()
+                    case "privacyReady":
+                        guard !connectionScreen else {
+                            throw ShellError.message("Invalid privacy state")
+                        }
+                        let token = (args["token"] as? NSNumber)?.uint64Value
+                        model.confirmPrivacyReady(generation: token)
+                        result = NSNull()
                     case "interfaceReady":
                         // A setup sheet must not reveal a still-loading app.
                         if (documentURL.path == "/mobile.html") == (model.selected == nil) {
                             model.interfaceReady = true
+                            // Keep interfaceReady separate from resume confirmation:
+                            // if a reloaded page finished booting while still covered,
+                            // prompt it with the current activation token to confirm.
+                            if !connectionScreen && model.privacyCoverVisible && model.appActive {
+                                dispatchAppActive(true)
+                            }
                         }
                         result = NSNull()
                     case "cancelRestore": model.cancelRestore(); result = try connectionInfo()
@@ -345,22 +386,25 @@ struct StimmaWebView: UIViewRepresentable {
                         }
                     case "print":
                         guard !connectionScreen, let webView else { throw ShellError.message("Open your library to print.") }
+                        guard !model.privacyLocked && !model.privacyCoverVisible else { throw ShellError.message("Unlock your profile first.") }
                         let title = ((args["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                         // Answers when the dialog closes, so the page keeps its print layout until then.
-                        await PhoneExports.print(webView, title: title.isEmpty ? "Stimma" : String(title.prefix(80)))
+                        try await PhoneExports.print(webView, title: title.isEmpty ? "Stimma" : String(title.prefix(80)))
                         result = NSNull()
                     case "openFile":
                         guard !connectionScreen else { throw ShellError.message("Open your library to open files.") }
+                        guard !model.privacyLocked && !model.privacyCoverVisible else { throw ShellError.message("Unlock your profile first.") }
                         let file = try writeExport(args, tooLarge: "This file is too large to open on the phone")
                         defer { removeExport(file) }
-                        await PhoneExports.preview(file, from: try PhoneExports.presenter(for: webView))
+                        try await PhoneExports.preview(file, from: try PhoneExports.presenter(for: webView))
                         result = true
                     case "printFile":
                         guard !connectionScreen else { throw ShellError.message("Open your library to print.") }
+                        guard !model.privacyLocked && !model.privacyCoverVisible else { throw ShellError.message("Unlock your profile first.") }
                         let file = try writeExport(args, tooLarge: "This file is too large to print from the phone")
                         defer { removeExport(file) }
                         guard file.pathExtension.lowercased() == "pdf" else { throw ShellError.message("Only PDFs print directly.") }
-                        await PhoneExports.printDocument(file)
+                        try await PhoneExports.printDocument(file)
                         result = NSNull()
                     case "voiceStatus":
                         result = ["available": dictation.available, "permission": dictation.permissionGranted ? "granted" : "prompt"]
