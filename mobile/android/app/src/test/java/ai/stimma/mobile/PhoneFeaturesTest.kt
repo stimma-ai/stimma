@@ -57,4 +57,71 @@ class PhoneFeaturesTest {
     @Test fun featureListNamesEveryNewCommand() {
         assertEquals(listOf("print", "saveFile", "shareBase64", "voice", "openFile", "printFile"), NATIVE_FEATURES)
     }
+
+    @Test fun privacyCoverProtectsPinProfilesAcrossPauseAndResumeWithoutFlashing() {
+        val state = PrivacyCoverState(initialActive = false)
+        assertFalse(state.secureWindow)
+        assertFalse(state.coverVisible)
+
+        // Unprotected profiles never set FLAG_SECURE or show the cover.
+        state.setActive(true)
+        state.setPresenting(true)
+        state.setProtected(false)
+        assertFalse(state.secureWindow)
+        assertFalse(state.coverVisible)
+        state.setActive(false)
+        assertFalse(state.secureWindow)
+        assertFalse(state.coverVisible)
+        state.setActive(true)
+        assertFalse(state.coverVisible)
+
+        // Enabling protection sets FLAG_SECURE immediately and covers synchronously on pause.
+        state.setProtected(true)
+        assertTrue(state.secureWindow)
+        assertFalse(state.coverVisible)
+        state.setActive(false)
+        assertTrue(state.secureWindow)
+        assertTrue(state.coverVisible)
+
+        // Confirming while still paused is ignored; cover stays up across resume until JS confirms.
+        state.confirmResume(state.activationGeneration)
+        assertTrue(state.coverVisible)
+        state.setActive(true)
+        assertTrue(state.coverVisible)
+        val firstResumeToken = state.activationGeneration
+        state.setActive(false)
+        state.setActive(true)
+        // A stale privacyReady from an earlier resume cannot uncover a newer activation.
+        state.confirmResume(firstResumeToken)
+        assertTrue(state.coverVisible)
+        state.confirmResume(state.activationGeneration)
+        assertFalse(state.coverVisible)
+        assertTrue(state.secureWindow)
+
+        // Hiding mainView behind Connections clears secureWindow/cover while setup is visible,
+        // then re-covers when returning until the page confirms its lock state.
+        state.setPresenting(false)
+        assertFalse(state.secureWindow)
+        assertFalse(state.coverVisible)
+        state.setPresenting(true)
+        assertTrue(state.secureWindow)
+        assertTrue(state.coverVisible)
+        state.confirmResume(state.activationGeneration)
+        assertFalse(state.coverVisible)
+
+        // Switching to an unprotected profile or disconnecting clears both immediately.
+        state.setActive(false)
+        assertTrue(state.coverVisible)
+        state.setProtected(false)
+        assertFalse(state.secureWindow)
+        assertFalse(state.coverVisible)
+
+        // Fail safe if protection turns on while inactive.
+        state.setProtected(true)
+        assertTrue(state.secureWindow)
+        assertTrue(state.coverVisible)
+        state.reset()
+        assertFalse(state.secureWindow)
+        assertFalse(state.coverVisible)
+    }
 }

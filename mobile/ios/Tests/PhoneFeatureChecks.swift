@@ -40,6 +40,50 @@ struct PhoneFeatureChecks {
         precondition(dictationErrorMessage(domain: "kAFAssistantErrorDomain", code: 1110) == nil)
         precondition(dictationErrorMessage(domain: NSURLErrorDomain, code: -1009) == DictationMessage.connection)
         precondition(dictationErrorMessage(domain: "kAFAssistantErrorDomain", code: 1101) == DictationMessage.stopped)
+
+        var privacy = PrivacyCoverState()
+        precondition(!privacy.coverVisible)
+        privacy.setPresenting(true)
+        // Unprotected profiles stay uncovered across background/foreground transitions.
+        privacy.setProtected(false)
+        privacy.setActive(false)
+        precondition(!privacy.coverVisible)
+        privacy.setActive(true)
+        precondition(!privacy.coverVisible)
+
+        // PIN-protected profiles cover synchronously on resign-active and wait for resume confirmation.
+        privacy.setProtected(true)
+        precondition(!privacy.coverVisible)
+        privacy.setActive(false)
+        precondition(privacy.coverVisible)
+        privacy.confirmResume()
+        precondition(privacy.coverVisible)
+        privacy.setActive(true)
+        precondition(privacy.coverVisible)
+        privacy.confirmResume()
+        precondition(!privacy.coverVisible)
+
+        // A deferred confirmation from an earlier activation cycle cannot drop
+        // the cover after another background/foreground cycle begins.
+        privacy.setActive(false)
+        privacy.setActive(true)
+        let staleGeneration = privacy.activationGeneration
+        privacy.setActive(false)
+        privacy.setActive(true)
+        privacy.confirmResume(generation: staleGeneration)
+        precondition(privacy.coverVisible)
+        privacy.confirmResume(generation: privacy.activationGeneration)
+        precondition(!privacy.coverVisible)
+
+        // Turning protection off or resetting clears the cover; enabling while inactive fails safe.
+        privacy.setActive(false)
+        precondition(privacy.coverVisible)
+        privacy.setProtected(false)
+        precondition(!privacy.coverVisible)
+        privacy.setProtected(true)
+        precondition(privacy.coverVisible)
+        privacy.reset()
+        precondition(!privacy.coverVisible)
         print("Phone feature checks passed")
     }
 }

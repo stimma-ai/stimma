@@ -83,6 +83,21 @@ export async function setMobileKeepAwake(active: boolean): Promise<void> {
   await native('setKeepAwake', { active }).catch(() => {})
 }
 
+/** Inform the native phone shell whether the active profile needs an app-switcher privacy cover. */
+export async function setMobilePrivacyProtection(enabled: boolean, locked?: boolean): Promise<void> {
+  if (!isMobileShell()) return
+  const args = typeof locked === 'boolean' ? { enabled, locked } : { enabled }
+  // Older native shells can still use this UI package.
+  await native('setPrivacyProtection', args).catch(() => {})
+}
+
+/** Tell the native phone shell that post-resume PIN checks and DOM paint have settled. */
+export async function confirmMobilePrivacyReady(token?: number | null): Promise<void> {
+  if (!isMobileShell()) return
+  const args = typeof token === 'number' ? { token } : undefined
+  await native('privacyReady', args).catch(() => {})
+}
+
 const wakeRequests = new Set<symbol>()
 /** One owner's vote to keep the phone's screen on; the screen stays on while any owner votes yes. */
 export function createMobileKeepAwakeLease(): (active: boolean) => Promise<void> {

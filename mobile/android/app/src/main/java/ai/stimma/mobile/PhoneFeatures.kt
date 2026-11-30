@@ -72,3 +72,82 @@ fun saveToMediaStore(resolver: ContentResolver, filename: String, mimeType: Stri
     }
     throw failure ?: IllegalStateException("The file could not be saved.")
 }
+
+/**
+ * Tracks whether FLAG_SECURE and the native privacy cover view should shield a
+ * PIN-protected profile from Recents thumbnails and stale-frame flashes on resume.
+ */
+class PrivacyCoverState(initialActive: Boolean = true) {
+    var isProtected: Boolean = false
+        private set
+    var isPresenting: Boolean = false
+        private set
+    var isActive: Boolean = initialActive
+        private set
+    var awaitingResumeConfirmation: Boolean = false
+        private set
+    var activationGeneration: Long = 0L
+        private set
+
+    /** Whether FLAG_SECURE should block screenshots and Recents snapshots. */
+    val secureWindow: Boolean
+        get() = isProtected && isPresenting
+
+    /** Whether the native cover view must currently obscure the WebView. */
+    val coverVisible: Boolean
+        get() = isProtected && isPresenting && (!isActive || awaitingResumeConfirmation)
+
+    fun setProtected(enabled: Boolean) {
+        if (isProtected != enabled) {
+            activationGeneration += 1L
+        }
+        isProtected = enabled
+        if (!enabled) {
+            awaitingResumeConfirmation = false
+        } else if (!isActive && isPresenting) {
+            awaitingResumeConfirmation = true
+        }
+    }
+
+    fun setPresenting(presenting: Boolean) {
+        if (isPresenting != presenting) {
+            activationGeneration += 1L
+        }
+        if (isPresenting && !presenting && isProtected) {
+            awaitingResumeConfirmation = true
+        }
+        isPresenting = presenting
+    }
+
+    fun setActive(active: Boolean) {
+        if (isActive != active) {
+            activationGeneration += 1L
+        }
+        isActive = active
+        if (!active && isProtected && isPresenting) {
+            awaitingResumeConfirmation = true
+        }
+    }
+
+    /**
+     * The page has rechecked its PIN deadline and painted a fresh frame.
+     * When [generation] is provided, stale bridge messages from an earlier
+     * activation cycle are discarded.
+     */
+    fun confirmResume(generation: Long? = null) {
+        if (generation != null && generation != activationGeneration) {
+            return
+        }
+        if (isActive) {
+            awaitingResumeConfirmation = false
+        }
+    }
+
+    /** Clear page-scoped protection when switching or disconnecting servers. */
+    fun reset() {
+        activationGeneration += 1L
+        isProtected = false
+        isPresenting = false
+        awaitingResumeConfirmation = false
+    }
+}

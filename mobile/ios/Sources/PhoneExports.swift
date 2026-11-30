@@ -25,7 +25,10 @@ enum PhoneExports {
     }
 
     /// Opens the system print dialog for the page's print layout and returns when the dialog closes.
-    static func print(_ webView: WKWebView, title: String) async {
+    static func print(_ webView: WKWebView, title: String) async throws {
+        guard !presentingPrint else {
+            throw ExportError("A print dialog is already open.")
+        }
         let info = UIPrintInfo.printInfo()
         info.jobName = title
         info.outputType = .general
@@ -45,14 +48,14 @@ enum PhoneExports {
             webView.scrollView.backgroundColor = background
             webView.underPageBackgroundColor = underPage
         }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            let once = ResumeOnce(continuation)
-            if !printer.present(animated: true, completionHandler: { _, _, _ in once.resume(()) }) { once.resume(()) }
-        }
+        await presentPrint(printer)
     }
 
     /// Prints a PDF as it is, its own pages and sizes, and returns when the dialog closes.
-    static func printDocument(_ file: URL) async {
+    static func printDocument(_ file: URL) async throws {
+        guard !presentingPrint else {
+            throw ExportError("A print dialog is already open.")
+        }
         let info = UIPrintInfo.printInfo()
         info.jobName = file.deletingPathExtension().lastPathComponent
         info.outputType = .general
@@ -60,18 +63,143 @@ enum PhoneExports {
         printer.printInfo = info
         printer.printPageRenderer = nil
         printer.printingItem = file
+        defer { printer.printingItem = nil }
+        await presentPrint(printer)
+    }
+
+    private static func presentPrint(_ printer: UIPrintInteractionController) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             let once = ResumeOnce(continuation)
-            if !printer.present(animated: true, completionHandler: { _, _, _ in once.resume(()) }) { once.resume(()) }
+            presentingPrint = true
+            let presented = printer.present(animated: true) { _, _, _ in
+                MainActor.assumeIsolated {
+                    presentingPrint = false
+                    dismissingPrint = false
+                    flushDismissWaitersIfClear()
+                }
+                once.resume(())
+            }
+            if !presented {
+                presentingPrint = false
+                dismissingPrint = false
+                flushDismissWaitersIfClear()
+                once.resume(())
+            }
         }
-        printer.printingItem = nil
+    }
+
+    private static weak var activePreview: QLPreviewController?
+    private static weak var activePreviewSource: PreviewSource?
+    private static var dismissingPreview = false
+    private static var presentingPrint = false
+    private static var dismissingPrint = false
+    private static var previewDismissWaiters: [@MainActor () -> Void] = []
+
+    private static func hasActivePreview() -> Bool {
+        if let controller = activePreview {
+            if controller.presentingViewController != nil || controller.viewIfLoaded?.window != nil {
+                return true
+            }
+            finishPreviewDismiss(controller: controller, source: activePreviewSource)
+        }
+        return activePreview != nil || dismissingPreview
+    }
+
+    private static func flushDismissWaitersIfClear() {
+        guard activePreview == nil, !dismissingPreview, !presentingPrint else { return }
+        let waiters = previewDismissWaiters
+        previewDismissWaiters.removeAll()
+        for waiter in waiters { waiter() }
+    }
+
+    /// Dismisses any open Quick Look or print preview (and any sheet it presented)
+    /// behind the privacy cover, invoking `completion` only after all are detached.
+    static func dismissActivePreview(completion: @escaping @MainActor () -> Void = {}) {
+        let needsPrintDismiss = presentingPrint
+        let needsQuickLookDismiss = activePreview != nil || dismissingPreview
+        if !needsPrintDismiss && !needsQuickLookDismiss {
+            completion()
+            return
+        }
+        previewDismissWaiters.append(completion)
+
+        if presentingPrint && !dismissingPrint {
+            dismissingPrint = true
+            UIPrintInteractionController.shared.dismiss(animated: false)
+        }
+
+        if !dismissingPreview, let controller = activePreview {
+            guard let presenter = controller.presentingViewController else {
+                if controller.viewIfLoaded?.window == nil {
+                    finishPreviewDismiss(controller: controller, source: activePreviewSource)
+                }
+                return
+            }
+            dismissingPreview = true
+            let source = activePreviewSource
+            // Dismiss from the presenting controller so Quick Look and any sheet
+            // Quick Look presented (Share, Print, Markup) all close together.
+            presenter.dismiss(animated: false) {
+                MainActor.assumeIsolated {
+                    guard activePreview === controller else { return }
+                    dismissingPreview = false
+                    if controller.presentingViewController != nil || controller.viewIfLoaded?.window != nil {
+                        if let nextPresenter = controller.presentingViewController {
+                            dismissingPreview = true
+                            nextPresenter.dismiss(animated: false) {
+                                MainActor.assumeIsolated {
+                                    guard activePreview === controller else { return }
+                                    dismissingPreview = false
+                                    finishPreviewDismiss(controller: controller, source: source)
+                                }
+                            }
+                        }
+                        return
+                    }
+                    finishPreviewDismiss(controller: controller, source: source)
+                }
+            }
+        }
+    }
+
+    static func previewDidDismiss(_ controller: QLPreviewController) {
+        let source = activePreview === controller ? activePreviewSource : nil
+        finishPreviewDismiss(controller: controller, source: source)
+    }
+
+    private static func finishPreviewDismiss(
+        controller: QLPreviewController,
+        source: PreviewSource?
+    ) {
+        guard controller.presentingViewController == nil, controller.viewIfLoaded?.window == nil else {
+            return
+        }
+        guard activePreview === controller else {
+            source?.closed?.resume(())
+            return
+        }
+        activePreview = nil
+        activePreviewSource = nil
+        dismissingPreview = false
+        source?.closed?.resume(())
+        flushDismissWaitersIfClear()
     }
 
     /// Shows a file in Quick Look, which offers sharing, printing and Files of its own; returns when it closes.
-    static func preview(_ file: URL, from presenter: UIViewController) async {
+    static func preview(_ file: URL, from presenter: UIViewController) async throws {
+        guard !hasActivePreview() else {
+            throw ExportError("A preview is already open.")
+        }
         let source = PreviewSource(file)
         let controller = QLPreviewController()
         controller.dataSource = source
+        activePreview = controller
+        activePreviewSource = source
+        defer {
+            if activePreview === controller && controller.presentingViewController == nil && controller.viewIfLoaded?.window == nil {
+                finishPreviewDismiss(controller: controller, source: source)
+            }
+        }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             source.closed = ResumeOnce(continuation)
             controller.delegate = source
@@ -136,5 +264,8 @@ final class PreviewSource: NSObject, QLPreviewControllerDataSource, QLPreviewCon
     init(_ file: URL) { self.file = file }
     func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
     func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem { file as NSURL }
-    func previewControllerDidDismiss(_ controller: QLPreviewController) { closed?.resume(()) }
+    func previewControllerDidDismiss(_ controller: QLPreviewController) {
+        closed?.resume(())
+        MainActor.assumeIsolated { PhoneExports.previewDidDismiss(controller) }
+    }
 }

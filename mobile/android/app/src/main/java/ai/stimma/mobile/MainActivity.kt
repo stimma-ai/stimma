@@ -36,6 +36,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
@@ -67,6 +68,7 @@ class MainActivity : ComponentActivity() {
     private val model: ShellModel by viewModels()
     private lateinit var root: FrameLayout
     private lateinit var cover: LinearLayout
+    private lateinit var privacyCover: FrameLayout
     private lateinit var waiting: LinearLayout
     private lateinit var setupView: WebView
     private var mainView: WebView? = null
@@ -91,6 +93,7 @@ class MainActivity : ComponentActivity() {
     private var foreground = false
     private var slideshowActive = false
     private var keepAwake = false
+    private val privacyCoverState = PrivacyCoverState(initialActive = false)
     private var shareResult: CompletableDeferred<Boolean>? = null
     private val shareAction by lazy { "$packageName.SHARE_SELECTED.${UUID.randomUUID()}" }
     private val events = object : BroadcastReceiver() {
@@ -192,8 +195,21 @@ class MainActivity : ComponentActivity() {
         cover.addView(waiting, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             topMargin = dp(24)
         })
+        privacyCover = FrameLayout(this).apply {
+            setBackgroundColor(BACKGROUND)
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_stimma)
+                alpha = 0.28f
+                contentDescription = null
+            }, FrameLayout.LayoutParams(dp(72), dp(72), Gravity.CENTER))
+        }
         setupView = createWebView(model.setup, "/mobile.html")
         root.addView(setupView, fullSize())
+        root.addView(privacyCover, fullSize())
         root.addView(cover, fullSize())
         showCover()
         val debugPort = if (BuildConfig.DEBUG && android.os.Build.HARDWARE in setOf("ranchu", "goldfish")) intent.getIntExtra("localBackendPort", 0).takeIf { it != 0 } else null
@@ -237,6 +253,7 @@ class MainActivity : ComponentActivity() {
         if (!::setupView.isInitialized) return
         if (model.main !== mainTransport || model.devServerURL != mainDevOrigin) {
             slideshowActive = false; keepAwake = false
+            privacyCoverState.reset()
             mainTransport?.let { CookieManager.getInstance().setCookie(it.origin, "${it.cookieName}=; Max-Age=0; Path=/", null) }
             mainView?.let { ready.remove(it); root.removeView(it); it.destroy() }
             mainTransport = model.main
@@ -246,10 +263,11 @@ class MainActivity : ComponentActivity() {
             mainView?.let { root.addView(it, 0, fullSize()) }
             publishedRecovery = null
         }
+        privacyCoverState.setPresenting(mainView != null && !model.showConnections)
         if (showingConnections != model.showConnections) {
             showingConnections = model.showConnections
             if (showingConnections) pauseMedia()
-            else mainView?.evaluateJavascript("window.dispatchEvent(new CustomEvent('stimma:app-active',{detail:$foreground}))", null)
+            else dispatchAppActive(mainView, foreground)
         }
         applyPresentationPolicy()
         setupView.visibility = if (model.showConnections) View.VISIBLE else View.GONE
@@ -366,7 +384,17 @@ class MainActivity : ComponentActivity() {
     }
 
     private suspend fun command(view: WebView, method: String, args: JSONObject): Any? = when (method) {
-        "interfaceReady" -> { ready.add(view); render(); null }
+        "interfaceReady" -> {
+            ready.add(view)
+            render()
+            // Keep interfaceReady separate from resume confirmation: if a
+            // reloaded page finished booting while still covered, prompt it
+            // with the current activation token to confirm.
+            if (view === mainView && privacyCoverState.coverVisible && foreground && !model.showConnections) {
+                dispatchAppActive(view, true)
+            }
+            null
+        }
         "setSlideshowActive" -> {
             require(view === mainView && !model.showConnections)
             slideshowActive = args.getBoolean("active")
@@ -376,6 +404,20 @@ class MainActivity : ComponentActivity() {
             require(view === mainView && !model.showConnections)
             keepAwake = args.getBoolean("active")
             applyPresentationPolicy(); null
+        }
+        "setPrivacyProtection" -> {
+            require(view === mainView)
+            privacyCoverState.setProtected(args.getBoolean("enabled"))
+            applyPresentationPolicy(); null
+        }
+        "privacyReady" -> {
+            require(view === mainView)
+            val token = if (args.has("token") && !args.isNull("token")) args.getLong("token") else null
+            if (token != null) {
+                privacyCoverState.confirmResume(token)
+                applyPresentationPolicy()
+            }
+            null
         }
         "connectionInfo" -> model.info()
         "cancelRestore" -> { model.cancelRestore(); model.info() }
@@ -570,16 +612,31 @@ class MainActivity : ComponentActivity() {
 
     private fun applyPresentationPolicy() {
         val presenting = mainView != null && !model.showConnections
+        privacyCoverState.setPresenting(presenting)
         val orientation = if (presenting && slideshowActive) ActivityInfo.SCREEN_ORIENTATION_SENSOR
             else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         if (requestedOrientation != orientation) requestedOrientation = orientation
         if (foreground && presenting && keepAwake) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (privacyCoverState.secureWindow) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        if (::privacyCover.isInitialized) {
+            privacyCover.visibility = if (privacyCoverState.coverVisible) View.VISIBLE else View.GONE
+        }
+    }
+
+    private fun dispatchAppActive(view: WebView?, active: Boolean) {
+        val token = privacyCoverState.activationGeneration
+        view?.evaluateJavascript(
+            "window.__stimmaPrivacyToken=$token;window.dispatchEvent(new CustomEvent('stimma:app-active',{detail:$active}))",
+            null
+        )
     }
 
     private fun pauseMedia(interruption: Boolean = false) {
         val event = if (interruption) "stimma:media-interruption" else "stimma:app-active"
-        val script = "document.querySelectorAll('audio,video').forEach(media=>media.pause());window.dispatchEvent(new CustomEvent('$event',{detail:false}))"
+        val tokenPrefix = if (interruption) "" else "window.__stimmaPrivacyToken=${privacyCoverState.activationGeneration};"
+        val script = "document.querySelectorAll('audio,video').forEach(media=>media.pause());${tokenPrefix}window.dispatchEvent(new CustomEvent('$event',{detail:false}))"
         if (::setupView.isInitialized) setupView.evaluateJavascript(script, null)
         mainView?.evaluateJavascript(script, null)
     }
@@ -597,12 +654,13 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         foreground = true
+        privacyCoverState.setActive(true)
+        applyPresentationPolicy()
         resumeAnswerPending = true
         revisionAtResume = model.transportRevision
         if (::setupView.isInitialized) setupView.onResume()
         mainView?.onResume()
-        mainView?.evaluateJavascript("window.dispatchEvent(new CustomEvent('stimma:app-active',{detail:${!model.showConnections}}))", null)
-        applyPresentationPolicy()
+        dispatchAppActive(mainView, !model.showConnections)
         handingOff = false
         heldConnectionTimeout?.cancel(); heldConnectionTimeout = null
         // Back from Stimma's own sheet with the connection never suspended: nothing to recover.
@@ -610,10 +668,13 @@ class MainActivity : ComponentActivity() {
     }
     override fun onPause() {
         foreground = false
+        privacyCoverState.setActive(false)
+        // Show the native cover synchronously before pausing the WebView or
+        // returning to the OS so Recents/resume never expose stale private frames.
+        applyPresentationPolicy()
         pauseMedia()
         if (::setupView.isInitialized) setupView.onPause()
         mainView?.onPause()
-        applyPresentationPolicy()
         if (handingOff && !isFinishing) {
             connectionHeld = true
             heldConnectionTimeout = lifecycleScope.launch {

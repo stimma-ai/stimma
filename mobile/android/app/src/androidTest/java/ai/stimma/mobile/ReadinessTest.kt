@@ -163,6 +163,44 @@ class ReadinessTest {
         assertEquals("\"kept\"", evaluate(scenario, "draft"))
     }
 
+    @Test fun privacyProtectionSetsFlagSecureAndHoldsNativeCoverUntilResumeConfirms() = fixture { scenario ->
+        fun coverVisibility(activity: MainActivity): Int {
+            val field = MainActivity::class.java.getDeclaredField("privacyCover").apply { isAccessible = true }
+            return (field.get(activity) as View).visibility
+        }
+        scenario.onActivity {
+            assertEquals(0, it.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE)
+            assertEquals(View.GONE, coverVisibility(it))
+        }
+        command(scenario, "setPrivacyProtection", "{enabled:true}")
+        scenario.onActivity {
+            assertTrue(it.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
+            assertEquals(View.GONE, coverVisibility(it))
+        }
+        scenario.moveToState(Lifecycle.State.CREATED)
+        scenario.onActivity {
+            assertTrue(it.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
+            assertEquals(View.VISIBLE, coverVisibility(it))
+        }
+        // Returning to foreground keeps the native cover up until JS confirms with the active token.
+        scenario.moveToState(Lifecycle.State.RESUMED)
+        scenario.onActivity { assertEquals(View.VISIBLE, coverVisibility(it)) }
+        eventually { evaluate(scenario, "typeof window.__stimmaPrivacyToken === 'number'") == "true" }
+        val token = evaluate(scenario, "window.__stimmaPrivacyToken")
+        command(scenario, "privacyReady", "{token:${token.toLong() - 1}}")
+        scenario.onActivity { assertEquals(View.VISIBLE, coverVisibility(it)) }
+        command(scenario, "privacyReady", "{token:$token}")
+        scenario.onActivity {
+            assertEquals(View.GONE, coverVisibility(it))
+            assertTrue(it.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
+        }
+        command(scenario, "setPrivacyProtection", "{enabled:false}")
+        scenario.onActivity {
+            assertEquals(0, it.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE)
+            assertEquals(View.GONE, coverVisibility(it))
+        }
+    }
+
     @Test fun cancellingShareDoesNotReportAnExportAndHeadphoneRemovalPausesMedia() = fixture { scenario ->
         evaluate(scenario, "window.pauses=0;document.querySelector('audio').pause=()=>pauses++")
         scenario.onActivity {
