@@ -1487,6 +1487,7 @@ import {
   shouldQueueLiveArrival
 } from '../utils/slideshowLiveQueue'
 import { nearbyPreloadIndices, shouldPreloadVideoBytes } from '../utils/slideshowPreload'
+import { evictSlideshowCaches } from '../utils/slideshowEviction'
 import { announceProjectAssetsChanged } from '../utils/projectScope'
 
 useSlideshowPresence()
@@ -5013,18 +5014,25 @@ function applyRemovalToCount(removedCount) {
   }
 }
 
-function removeMediaIdsFromCache(removedIds) {
-  let cacheChanged = false
-  const newCache = new Map(itemsCache.value)
-  for (const [index, item] of itemsCache.value.entries()) {
-    if (item && removedIds.has(itemIdentity(item))) {
-      newCache.delete(index)
-      cacheChanged = true
-    }
-  }
-  if (cacheChanged) {
-    itemsCache.value = newCache
-  }
+function removeMediaIdsFromCache(removedIds, removedPayloadIds = new Set()) {
+  evictSlideshowCaches(
+    {
+      itemsCache,
+      metadataCache,
+      decodedImageCache,
+      evictDecodedImage,
+      warmedVideoCache,
+      assetHeadOverrides,
+      reconciledAssetHeads,
+      directItemUpdates,
+      sourceViewStack,
+      displayItem,
+      itemIdentity,
+      itemPayloadId,
+    },
+    removedIds,
+    removedPayloadIds,
+  )
 }
 
 function pruneLiveQueueForRemovedMediaIds(removedIds) {
@@ -5083,9 +5091,9 @@ async function replaceDisplayedItemAfterRemoval(removedIds) {
   scheduleAdvance()
 }
 
-function handleRemovedMediaIdsLocally(removedIds) {
+function handleRemovedMediaIdsLocally(removedIds, removedPayloadIds = new Set()) {
   pruneLiveQueueForRemovedMediaIds(removedIds)
-  removeMediaIdsFromCache(removedIds)
+  removeMediaIdsFromCache(removedIds, removedPayloadIds)
   void replaceDisplayedItemAfterRemoval(removedIds)
 }
 
@@ -6287,12 +6295,17 @@ function browserIdentitiesForPayloadIds(mediaIds) {
 
 // WebSocket handler: media_deleted (external deletion)
 function handleMediaDeletedWs(data) {
-  const { media_id } = data
-  if (!media_id) return
+  const mediaIds = data?.media_ids || (data?.media_id ? [data.media_id] : [])
+  if (!mediaIds.length) return
+  const payloadIds = new Set(mediaIds)
 
-  const externalIds = browserIdentitiesForPayloadIds([media_id])
+  const externalIds = browserIdentitiesForPayloadIds(mediaIds)
     .filter(id => !deletingItemIds.value.has(id))
-  if (externalIds.length === 0) return
+  if (externalIds.length === 0) {
+    // Still purge any metadata/decoded/source-stack caches for deleted payloads
+    removeMediaIdsFromCache(new Set(), payloadIds)
+    return
+  }
   const removedIds = new Set(externalIds)
 
   // External deletion - mark as removed and advance
@@ -6304,17 +6317,21 @@ function handleMediaDeletedWs(data) {
   }
 
   applyRemovalToCount(externalIds.length)
-  handleRemovedMediaIdsLocally(removedIds)
+  handleRemovedMediaIdsLocally(removedIds, payloadIds)
 }
 
 // WebSocket handler: media_bulk_deleted
 function handleMediaBulkDeletedWs(data) {
-  const { media_ids } = data
+  const { media_ids } = data || {}
   if (!media_ids?.length) return
+  const payloadIds = new Set(media_ids)
 
   const externalIds = browserIdentitiesForPayloadIds(media_ids)
     .filter(id => !deletingItemIds.value.has(id))
-  if (externalIds.length === 0) return
+  if (externalIds.length === 0) {
+    removeMediaIdsFromCache(new Set(), payloadIds)
+    return
+  }
 
   localRemovedIds.value = new Set([...localRemovedIds.value, ...externalIds])
 
@@ -6325,12 +6342,13 @@ function handleMediaBulkDeletedWs(data) {
   const idsToRemove = new Set(externalIds)
 
   applyRemovalToCount(externalIds.length)
-  handleRemovedMediaIdsLocally(idsToRemove)
+  handleRemovedMediaIdsLocally(idsToRemove, payloadIds)
 }
 
 function handleAssetsRemovedWs(data) {
   if (data.profile_id && data.profile_id !== getCurrentProfileId()) return
   const ids = data.asset_ids || [data.asset_id || data.asset?.id].filter(Boolean)
+  const payloadIds = new Set(data.media_ids || (data.media_id ? [data.media_id] : []))
   // Trashed or deleted elsewhere: a set member leaves, a grid cell empties.
   const members = props.isTrashView ? new Set() : pruneContainerViewsForAssets(ids)
   let externalIds = ids.filter((id) => !deletingItemIds.value.has(id))
@@ -6341,11 +6359,14 @@ function handleAssetsRemovedWs(data) {
       !(members.has(id) || containerMemberRemovals.has(id)) || props.mediaList.findIndex?.(id) >= 0
     ))
   }
-  if (externalIds.length === 0) return
+  if (externalIds.length === 0) {
+    removeMediaIdsFromCache(new Set(ids), payloadIds)
+    return
+  }
   localRemovedIds.value = new Set([...localRemovedIds.value, ...externalIds])
   if (props.mediaList) props.mediaList.removeItems(externalIds)
   applyRemovalToCount(externalIds.length)
-  handleRemovedMediaIdsLocally(new Set(externalIds))
+  handleRemovedMediaIdsLocally(new Set(externalIds), payloadIds)
 }
 
 function handleAssetsRestoredWs(data) {
@@ -6395,11 +6416,15 @@ onMounted(async () => {
   // (Generate-forever arrivals are driven by the liveItemIds watcher, not a WS
   // event — the provider list is the source of truth for insert positions.)
   wsUnsubscribers.push(onWebSocketEvent('media_deleted', handleMediaDeletedWs))
+  wsUnsubscribers.push(onWebSocketEvent('media_permanently_deleted', handleMediaDeletedWs))
   wsUnsubscribers.push(onWebSocketEvent('media_bulk_deleted', handleMediaBulkDeletedWs))
   wsUnsubscribers.push(onWebSocketEvent('asset_deleted', handleAssetsRemovedWs))
   wsUnsubscribers.push(onWebSocketEvent('asset_trashed', handleAssetsRemovedWs))
   wsUnsubscribers.push(onWebSocketEvent('assets_trashed', handleAssetsRemovedWs))
   wsUnsubscribers.push(onWebSocketEvent('asset_identity_deleted', handleAssetsRemovedWs))
+  wsUnsubscribers.push(onWebSocketEvent('asset_identities_deleted', handleAssetsRemovedWs))
+  wsUnsubscribers.push(onWebSocketEvent('asset_permanently_deleted', handleAssetsRemovedWs))
+  wsUnsubscribers.push(onWebSocketEvent('assets_permanently_deleted', handleAssetsRemovedWs))
   wsUnsubscribers.push(onWebSocketEvent('asset_current_revision_changed', handleAssetCurrentRevisionChanged))
   if (props.isTrashView) {
     wsUnsubscribers.push(onWebSocketEvent('asset_restored', handleAssetsRemovedWs))

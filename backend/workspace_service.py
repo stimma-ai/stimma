@@ -380,9 +380,12 @@ async def _import_docs(session: AsyncSession, docs: list[dict]) -> tuple[list[di
 async def migrate(session: AsyncSession, client_id: str, docs: list[dict], meta: Optional[dict] = None) -> dict:
     """Take one client's locally kept workspace.
 
-    Every upload is archived. The first one for this profile becomes the claim
-    and is imported, in one transaction, so a crash leaves nothing partial and
-    two clients at once can't both win. Retrying a claim returns its result.
+    The first upload for this profile becomes the claim and is imported in one
+    transaction so a crash leaves nothing partial and two clients at once can't
+    both win. Only a lightweight migration marker (client metadata and doc count,
+    never raw workspace document payloads) is kept in `workspace_migrations` so
+    deleted prompts, tabs, and media references are not retained in an archive.
+    Retrying a claim returns its recorded result.
     """
     previous = await session.execute(
         select(WorkspaceMigration)
@@ -399,14 +402,14 @@ async def migrate(session: AsyncSession, client_id: str, docs: list[dict], meta:
             "changes": [],
         }
 
-    payload = _dumps({"docs": docs, "meta": meta or {}})
-    claim = WorkspaceMigration(client_id=client_id, applied=True, payload=payload)
+    marker_payload = _dumps({"meta": meta or {}, "doc_count": len(docs)})
+    claim = WorkspaceMigration(client_id=client_id, applied=True, payload=marker_payload)
     session.add(claim)
     try:
         await session.flush()
     except IntegrityError:
         await session.rollback()
-        session.add(WorkspaceMigration(client_id=client_id, applied=False, payload=payload))
+        session.add(WorkspaceMigration(client_id=client_id, applied=False, payload=marker_payload))
         await session.commit()
         return {"applied": False, "repeat": False, "stats": None, "changes": []}
 

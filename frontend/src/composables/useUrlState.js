@@ -302,8 +302,6 @@ export function useUrlState() {
     const queryString = encodeFiltersToUrl(filters, slideshowState)
     const newUrl = queryString ? `/?${queryString}` : '/'
 
-    console.log('updateUrl called, slideshowState:', slideshowState, 'newUrl:', newUrl)
-
     // Use replaceState to avoid adding to history
     if (window.location.pathname + window.location.search !== newUrl) {
       router.replace(newUrl)

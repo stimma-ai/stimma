@@ -8,14 +8,20 @@
  *   - Phones never claim. Their state is whatever they happened to visit, and
  *     keeping them out means launch order can't matter.
  *   - Only what stateRegistry marks as migrated leaves this client, and only for
- *     this server's profile. Local copies are left alone, so downgrading works.
+ *     this server's profile. Once server migration is verified, migrated local
+ *     copies in localStorage and IndexedDB are cleared so deleted data cannot
+ *     linger in unpurged backups.
  */
 import axios from 'axios'
 import { getApiBase } from '../apiConfig'
 import { desktop } from '../desktop'
 import { getCurrentProfileId, setProfileSwitchHook } from '../composables/useProfile'
 import { useWebSocket } from '../composables/useWebSocket'
-import { getBlob as getLocalBlob, listBlobKeys as listLocalBlobs } from './blobStorage'
+import {
+  deleteBlob as deleteLocalBlob,
+  getBlob as getLocalBlob,
+  listBlobKeys as listLocalBlobs,
+} from './blobStorage'
 import { makeInstallKey, makeProfileKey } from './storageKeys'
 import { instanceOfKey, isMigratedBlobKey, isMigratedKey } from './stateRegistry'
 import {
@@ -116,10 +122,53 @@ export function collectLocalWorkspace(): Upload | null {
   return { docs, instances }
 }
 
+/** Remove migrated localStorage keys for the current profile once server sync is verified. */
+export function clearMigratedLocalStorageKeys(): number {
+  const keysToRemove: string[] = []
+  const tabsKey = makeProfileKey('workspace_tabs')
+  if (localStorage.getItem(tabsKey) !== null) {
+    keysToRemove.push(tabsKey)
+  }
+  for (let i = 0; i < localStorage.length; i++) {
+    const fullKey = localStorage.key(i)
+    if (!fullKey || fullKey === tabsKey) continue
+    const key = docKeyFor(fullKey)
+    if (key !== null && isMigratedKey(key)) {
+      keysToRemove.push(fullKey)
+    }
+  }
+  for (const fullKey of keysToRemove) {
+    localStorage.removeItem(fullKey)
+  }
+  return keysToRemove.length
+}
+
+/** Remove migrated IndexedDB stimma-blobs entries for the current profile once server sync is verified. */
+export async function clearMigratedLocalBlobs(): Promise<number> {
+  try {
+    const blobKeys = await listLocalBlobs()
+    let removed = 0
+    for (const fullKey of blobKeys) {
+      const key = docKeyFor(fullKey)
+      if (key !== null && isMigratedBlobKey(key)) {
+        await deleteLocalBlob(fullKey)
+        removed++
+      }
+    }
+    return removed
+  } catch {
+    return 0
+  }
+}
+
 /** Masks and paint layers go separately, after the claim that decides them. */
 async function uploadLocalBlobs(instances: Set<string> | null): Promise<void> {
   const marker = makeProfileKey('workspace_blobs_migrated')
-  if (localStorage.getItem(marker) !== null) return
+  if (localStorage.getItem(marker) !== null) {
+    clearMigratedLocalStorageKeys()
+    await clearMigratedLocalBlobs()
+    return
+  }
   try {
     let live = instances
     if (!live) live = collectLocalWorkspace()?.instances ?? new Set()
@@ -134,6 +183,8 @@ async function uploadLocalBlobs(instances: Set<string> | null): Promise<void> {
       uploaded.add(key)
     }
     localStorage.setItem(marker, '1')
+    await clearMigratedLocalBlobs()
+    clearMigratedLocalStorageKeys()
   } catch (error) {
     // Retried on the next launch; the claim doesn't depend on this.
     console.warn('[workspace] mask and paint upload incomplete:', error)
@@ -152,7 +203,6 @@ async function migrateIfNeeded(): Promise<{ instances: Set<string> | null }> {
     meta: { kind: desktop.kind ?? 'browser' },
   })
   localStorage.setItem(marker, data.applied ? CLAIMED : 'archived')
-  console.log('[workspace] local workspace', data.applied ? 'migrated' : 'archived', data.stats ?? '')
   return { instances: upload.instances }
 }
 
@@ -203,7 +253,13 @@ async function activate(): Promise<void> {
     const snapshot = await readWithRetry()
     if (token !== activation) return
     installSnapshot(snapshot, profile, true)
-    if (localStorage.getItem(makeProfileKey('workspace_migrated')) === CLAIMED) void uploadLocalBlobs(instances)
+    const migrationState = localStorage.getItem(makeProfileKey('workspace_migrated'))
+    if (migrationState === CLAIMED) {
+      await uploadLocalBlobs(instances)
+    } else if (migrationState !== null) {
+      clearMigratedLocalStorageKeys()
+      await clearMigratedLocalBlobs()
+    }
   } catch (error) {
     // The next connection, or unlocking the profile, tries again.
     console.warn('[workspace] not available yet:', error)

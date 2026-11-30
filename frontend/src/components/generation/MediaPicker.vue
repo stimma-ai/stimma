@@ -1453,7 +1453,7 @@ function onVideoLeave(event: Event) {
 }
 
 function onVideoError(event: Event, item: MediaItem) {
-  console.error('Video load error:', item.path, getMediaUrl(item))
+  console.error('Video load error:', item.id ?? 'unknown')
   videoErrors.value[item.path] = true
 }
 

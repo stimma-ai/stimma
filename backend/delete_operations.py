@@ -19,6 +19,7 @@ from database import (
     DeleteOperationItem,
     Face,
     GenerationJob,
+    MediaAction,
     MediaItem,
     MediaSidecar,
     MediaLineage,
@@ -28,9 +29,11 @@ from database import (
     MediaTag,
     MediaThumbnailCache,
     MediaToolLineage,
+    PostProcessingChainRun,
     ProjectMedia,
     StorageObject,
     Tool,
+    ToolState,
 )
 from database_registry import get_database_registry
 from trash_service import TrashService
@@ -637,6 +640,9 @@ def _unlink_staged_manifests(
                 return root
         return None
 
+    from controlnet import purge_cache_for_file as purge_controlnet_cache
+    from packages.cache import purge_caches_for_media as purge_package_caches
+
     for item in staged_items:
         if item.file_hash and len(item.file_hash) == 64:
             from utils.video_playback import stop as stop_video_preparation
@@ -656,20 +662,47 @@ def _unlink_staged_manifests(
                 and _under_offline_source_root(item.file_path) is not None
             ):
                 raise SourceOfflineError()
+            purge_controlnet_cache(item.file_path)
+            purge_package_caches(
+                profile_id,
+                file_hash=item.file_hash,
+                file_path=item.file_path,
+            )
             trash_service.permanently_delete(item.file_path)
+        else:
+            purge_package_caches(profile_id, file_hash=item.file_hash)
         if (
             item.storage_kind == "managed"
             and item.storage_object_key
             and item.storage_object_id not in retained_storage_ids
         ):
-            trash_service.permanently_delete(
-                str(object_path(profile_id, item.storage_object_key))
+            managed_path = str(object_path(profile_id, item.storage_object_key))
+            purge_controlnet_cache(managed_path)
+            purge_package_caches(
+                profile_id,
+                file_hash=item.file_hash,
+                file_path=managed_path,
             )
+            trash_service.permanently_delete(managed_path)
         for entry in json.loads(item.sidecar_objects or "[]"):
             if entry.get("key") and entry["id"] not in retained_storage_ids:
                 trash_service.permanently_delete(str(object_path(profile_id, entry["key"])))
     for artifact in artifacts:
-        trash_service.permanently_delete(artifact.locator)
+        if artifact.artifact_kind == "generation_receipt_file":
+            from providers.result_receipt import purge_receipt_file
+            purge_receipt_file(artifact.locator)
+        elif artifact.artifact_kind == "generation_receipt":
+            from providers.result_receipt import purge_receipt_path
+            purge_receipt_path(artifact.locator)
+        else:
+            trash_service.permanently_delete(artifact.locator)
+
+    deleted_media_ids = {
+        item.media_id for item in staged_items if item.media_id is not None
+    }
+    if deleted_media_ids:
+        from flow_runtime.graph_db import scrub_deleted_media_across_flows
+        scrub_deleted_media_across_flows(deleted_media_ids, profile_id=profile_id)
 
 
 async def _finalize_staged_deletion(
@@ -2088,10 +2121,374 @@ async def _process_profile(profile_id: str) -> bool:
 
 
 
+def _scrub_job_params(
+    obj: Any,
+    deleted_ids: set[int],
+    deleted_paths: set[str],
+) -> bool:
+    """Scrub references to deleted media IDs or file paths inside GenerationJob.parameters."""
+    changed = False
+    if isinstance(obj, dict):
+        for key in list(obj.keys()):
+            val = obj[key]
+            if (
+                key in ("source_media_id", "media_id", "input_media_id", "reference_media_id")
+                and isinstance(val, int)
+                and val in deleted_ids
+            ):
+                obj[key] = None
+                changed = True
+            elif (
+                key in ("media_ids", "input_media_ids", "source_media_ids")
+                and isinstance(val, list)
+            ):
+                filtered = [v for v in val if not (isinstance(v, int) and v in deleted_ids)]
+                if filtered != val:
+                    obj[key] = filtered
+                    changed = True
+            elif isinstance(val, str) and deleted_paths and val in deleted_paths:
+                obj[key] = None
+                changed = True
+            elif isinstance(val, list):
+                new_list = []
+                list_changed = False
+                for entry in val:
+                    if isinstance(entry, str) and deleted_paths and entry in deleted_paths:
+                        list_changed = True
+                        continue
+                    if isinstance(entry, int) and key in ("_original_input_paths",) and entry in deleted_ids:
+                        list_changed = True
+                        continue
+                    if isinstance(entry, dict):
+                        entry_mid = entry.get("media_id")
+                        if entry_mid is None:
+                            entry_mid = entry.get("mediaId")
+                        if entry_mid is None:
+                            entry_mid = entry.get("id")
+                        entry_path = entry.get("path") or entry.get("file_path") or entry.get("source_path")
+                        if (isinstance(entry_mid, int) and entry_mid in deleted_ids) or (
+                            isinstance(entry_path, str) and entry_path in deleted_paths
+                        ):
+                            list_changed = True
+                            continue
+                        if _scrub_job_params(entry, deleted_ids, deleted_paths):
+                            list_changed = True
+                    new_list.append(entry)
+                if list_changed:
+                    obj[key] = new_list
+                    changed = True
+            elif isinstance(val, dict):
+                entry_mid = val.get("media_id")
+                if entry_mid is None:
+                    entry_mid = val.get("mediaId")
+                entry_path = val.get("path") or val.get("file_path") or val.get("source_path")
+                if (isinstance(entry_mid, int) and entry_mid in deleted_ids) or (
+                    isinstance(entry_path, str) and entry_path in deleted_paths
+                ):
+                    obj[key] = None
+                    changed = True
+                elif _scrub_job_params(val, deleted_ids, deleted_paths):
+                    changed = True
+    elif isinstance(obj, list):
+        for entry in obj:
+            if _scrub_job_params(entry, deleted_ids, deleted_paths):
+                changed = True
+    return changed
+
+
+async def _scrub_generation_jobs(
+    session,
+    deleted_ids: set[int],
+    deleted_paths: set[str],
+) -> None:
+    """Delete jobs whose outputs are all gone and scrub deleted inputs on surviving jobs."""
+    if not deleted_ids:
+        return
+    media_id_list = list(deleted_ids)
+
+    # Null sibling batch references so remaining batch items remain coherent.
+    await session.execute(
+        update(GenerationJob)
+        .where(GenerationJob.batch_output_set_id.in_(media_id_list))
+        .values(batch_output_set_id=None)
+    )
+
+    # Handle multi-output jobs (result_media_ids JSON) first so deleting one
+    # output of a multi-output job keeps the job until all its outputs are gone.
+    multi_jobs = list(
+        await session.scalars(
+            select(GenerationJob).where(GenerationJob.result_media_ids.is_not(None))
+        )
+    )
+    multi_job_ids: set[int] = set()
+    deleted_job_ids: set[int] = set()
+    for job in multi_jobs:
+        multi_job_ids.add(job.id)
+        try:
+            ids = json.loads(job.result_media_ids) if job.result_media_ids else []
+        except (json.JSONDecodeError, TypeError):
+            ids = []
+        if not isinstance(ids, list):
+            ids = []
+        remaining = [mid for mid in ids if not (isinstance(mid, int) and mid in deleted_ids)]
+        if len(remaining) != len(ids) or (job.result_media_id in deleted_ids):
+            if not remaining and (job.result_media_id is None or job.result_media_id in deleted_ids):
+                deleted_job_ids.add(job.id)
+                await session.delete(job)
+            else:
+                job.result_media_ids = json.dumps(remaining)
+                if job.result_media_id in deleted_ids:
+                    job.result_media_id = remaining[0] if remaining else None
+
+    # Single-output jobs whose primary result is being permanently deleted.
+    single_delete_stmt = delete(GenerationJob).where(
+        GenerationJob.result_media_id.in_(media_id_list),
+        GenerationJob.result_media_ids.is_(None),
+    )
+    await session.execute(single_delete_stmt)
+    await session.flush()
+
+    # Scrub references to deleted media from `parameters` on surviving jobs.
+    surviving_jobs = list(
+        await session.scalars(
+            select(GenerationJob).where(GenerationJob.parameters.is_not(None))
+        )
+    )
+    for job in surviving_jobs:
+        if job.id in deleted_job_ids:
+            continue
+        raw = job.parameters
+        if not raw:
+            continue
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if _scrub_job_params(parsed, deleted_ids, deleted_paths):
+            job.parameters = json.dumps(parsed)
+
+
+async def _scrub_postprocessing_chain_runs(session, deleted_ids: set[int]) -> None:
+    """Delete or scrub PostProcessingChainRun rows referencing deleted media IDs."""
+    if not deleted_ids:
+        return
+    media_id_list = list(deleted_ids)
+    runs = list(
+        await session.scalars(
+            select(PostProcessingChainRun).where(
+                or_(
+                    PostProcessingChainRun.base_media_id.in_(media_id_list),
+                    PostProcessingChainRun.last_good_media_id.in_(media_id_list),
+                    PostProcessingChainRun.final_media_id.in_(media_id_list),
+                    PostProcessingChainRun.step_results.is_not(None),
+                )
+            )
+        )
+    )
+    for run in runs:
+        if run.base_media_id in deleted_ids:
+            await session.delete(run)
+            continue
+
+        changed = False
+        if run.last_good_media_id in deleted_ids:
+            run.last_good_media_id = None
+            changed = True
+        if run.final_media_id in deleted_ids:
+            run.final_media_id = None
+            changed = True
+
+        if run.step_results:
+            try:
+                steps = json.loads(run.step_results)
+            except (json.JSONDecodeError, TypeError):
+                steps = None
+            if isinstance(steps, list):
+                steps_changed = False
+                new_steps = []
+                for step in steps:
+                    if isinstance(step, dict) and step.get("media_id") in deleted_ids:
+                        new_steps.append({
+                            "status": step.get("status"),
+                            "deleted": True,
+                        })
+                        steps_changed = True
+                    else:
+                        new_steps.append(step)
+                if steps_changed:
+                    run.step_results = json.dumps(new_steps)
+                    changed = True
+        if changed and run.final_media_id is None and run.last_good_media_id is None:
+            # If the chain has no surviving outputs at all, check if all steps are deleted
+            try:
+                steps = json.loads(run.step_results) if run.step_results else []
+            except (json.JSONDecodeError, TypeError):
+                steps = []
+            if steps and all(isinstance(s, dict) and s.get("deleted") for s in steps):
+                await session.delete(run)
+
+
+async def _scrub_media_actions(session, deleted_ids: set[int]) -> None:
+    """Delete MediaAction rows referencing deleted media IDs directly or in detail JSON."""
+    if not deleted_ids:
+        return
+    media_id_list = list(deleted_ids)
+    await session.execute(
+        delete(MediaAction).where(MediaAction.media_id.in_(media_id_list))
+    )
+
+    rows = list(
+        await session.scalars(
+            select(MediaAction).where(MediaAction.detail.is_not(None))
+        )
+    )
+    for action in rows:
+        try:
+            detail = json.loads(action.detail) if action.detail else None
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if not isinstance(detail, dict):
+            continue
+        ref_ids = (
+            detail.get("result_media_id"),
+            detail.get("media_id"),
+            detail.get("source_media_id"),
+        )
+        if any(isinstance(v, int) and v in deleted_ids for v in ref_ids):
+            await session.delete(action)
+
+
+def _tool_state_item_matches(
+    entry: Any,
+    deleted_ids: set[int],
+    deleted_paths: set[str],
+) -> bool:
+    if isinstance(entry, int):
+        return entry in deleted_ids
+    if isinstance(entry, str):
+        return bool(deleted_paths) and entry in deleted_paths
+    if isinstance(entry, dict):
+        for id_key in ("media_id", "mediaId", "id"):
+            val = entry.get(id_key)
+            if isinstance(val, int) and val in deleted_ids:
+                return True
+        for path_key in ("path", "file_path", "source_path", "originalPath"):
+            val = entry.get(path_key)
+            if isinstance(val, str) and deleted_paths and val in deleted_paths:
+                return True
+    return False
+
+
+def _scrub_tool_state_dict(
+    state: dict[str, Any],
+    deleted_ids: set[int],
+    deleted_paths: set[str],
+) -> bool:
+    """Remove deleted media references from one ToolState JSON dict."""
+    changed = False
+    list_keys = (
+        "inputImages",
+        "inpaintRefImages",
+        "inputVideos",
+        "inputAudios",
+        "videoImages",
+        "keyframes",
+        "referenceImages",
+        "input_images",
+        "input_videos",
+        "input_audios",
+    )
+    single_keys = (
+        "remixSource",
+        "dismissedRemix",
+        "sourceImage",
+        "sourceMedia",
+        "inputImage",
+        "source_media",
+        "startImage",
+        "endImage",
+    )
+
+    primary_removed = False
+    for key in list_keys:
+        val = state.get(key)
+        if isinstance(val, list):
+            filtered = [
+                item for item in val
+                if not _tool_state_item_matches(item, deleted_ids, deleted_paths)
+            ]
+            if len(filtered) != len(val):
+                state[key] = filtered
+                changed = True
+                if key == "inputImages":
+                    primary_removed = True
+
+    for key in single_keys:
+        val = state.get(key)
+        if val is not None and _tool_state_item_matches(val, deleted_ids, deleted_paths):
+            state[key] = None
+            changed = True
+            primary_removed = True
+
+    for id_key in ("source_media_id", "sourceMediaId", "media_id", "mediaId"):
+        val = state.get(id_key)
+        if isinstance(val, int) and val in deleted_ids:
+            state[id_key] = None
+            changed = True
+            primary_removed = True
+
+    if primary_removed:
+        for mask_key in ("maskDataUrl", "maskBlobId", "maskPath", "mask"):
+            if state.get(mask_key):
+                state[mask_key] = None
+                changed = True
+
+    # Also walk nested param containers (e.g. `params`, `globalPrefs`, `videoImages`).
+    for nested_key in ("params", "globalPrefs", "parameters", "videoImages"):
+        nested = state.get(nested_key)
+        if isinstance(nested, dict):
+            if _scrub_tool_state_dict(nested, deleted_ids, deleted_paths):
+                changed = True
+
+    return changed
+
+
+async def _scrub_tool_states(
+    session,
+    deleted_ids: set[int],
+    deleted_paths: set[str],
+) -> None:
+    """Scrub references to deleted media from persisted ToolState rows."""
+    if not deleted_ids:
+        return
+    rows = list(
+        await session.scalars(
+            select(ToolState).where(ToolState.state.is_not(None))
+        )
+    )
+    for row in rows:
+        try:
+            parsed = json.loads(row.state) if row.state else None
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(parsed, dict) and _scrub_tool_state_dict(parsed, deleted_ids, deleted_paths):
+            row.state = json.dumps(parsed)
+            row.updated_at = _utcnow()
+
+
 async def _batch_scrub_references(session, media_ids: list[int]) -> None:
     """Scrub references for multiple media IDs using batch IN clauses."""
     await _assert_no_live_media_owners(session, media_ids)
     await _assert_no_surviving_legacy_editor_snapshots(session, media_ids)
+
+    deleted_set = set(media_ids)
+    deleted_paths = {
+        path
+        for path in await session.scalars(
+            select(MediaItem.file_path).where(MediaItem.id.in_(media_ids))
+        )
+        if path
+    }
 
     # Tombstone lineage data FIRST — before we sever the MediaLineage links
     await _tombstone_descendant_lineage(session, media_ids)
@@ -2100,15 +2497,13 @@ async def _batch_scrub_references(session, media_ids: list[int]) -> None:
     await session.execute(
         update(Tool).where(Tool.source_media_id.in_(media_ids)).values(source_media_id=None)
     )
-    # Permanent delete must leave no trace of the generation: drop the job row
-    # entirely (which carries the prompt and other params), and null any sibling
-    # batch jobs pointing at a deleted aggregator set so batch UI stays coherent.
-    await session.execute(
-        update(GenerationJob).where(GenerationJob.batch_output_set_id.in_(media_ids)).values(batch_output_set_id=None)
-    )
-    await session.execute(
-        delete(GenerationJob).where(GenerationJob.result_media_id.in_(media_ids))
-    )
+    # Permanent delete must leave no trace of the generation: drop single-output
+    # jobs, update/drop multi-output jobs, and scrub deleted inputs on surviving jobs.
+    await _scrub_generation_jobs(session, deleted_set, deleted_paths)
+    await _scrub_postprocessing_chain_runs(session, deleted_set)
+    await _scrub_media_actions(session, deleted_set)
+    await _scrub_tool_states(session, deleted_set, deleted_paths)
+
     await session.execute(
         update(MediaLineage).where(MediaLineage.source_media_id.in_(media_ids)).values(source_media_id=None, source_file_path=None)
     )
@@ -2312,35 +2707,7 @@ async def prestage_delete_operation_items(
 
 
 async def _scrub_references(session, media_id: int) -> None:
-    await _assert_no_live_media_owners(session, [media_id])
-    await _assert_no_surviving_legacy_editor_snapshots(session, [media_id])
-
-    # Tombstone lineage data FIRST — before we sever the MediaLineage links
-    await _tombstone_descendant_lineage(session, [media_id])
-
-    await session.execute(
-        update(Tool).where(Tool.source_media_id == media_id).values(source_media_id=None)
-    )
-    # Mirror _batch_scrub_references: delete the job row so prompt/params leave
-    # no trace, but null sibling batch references so the rest of the batch is sane.
-    await session.execute(
-        update(GenerationJob).where(GenerationJob.batch_output_set_id == media_id).values(batch_output_set_id=None)
-    )
-    await session.execute(
-        delete(GenerationJob).where(GenerationJob.result_media_id == media_id)
-    )
-    await session.execute(
-        update(MediaLineage).where(MediaLineage.source_media_id == media_id).values(source_media_id=None, source_file_path=None)
-    )
-    for model in (Face, MediaMarker, MediaTag, MediaToolLineage, ProjectMedia, CollectionItem):
-        await session.execute(delete(model).where(model.media_id == media_id))
-
-    await session.execute(
-        update(ChatItem).where(ChatItem.media_id == media_id).values(media_id=None)
-    )
-
-    # See _batch_scrub_references — strip ChatItem JSON blobs in place too.
-    await _scrub_chat_item_references(session, [media_id])
+    await _batch_scrub_references(session, [media_id])
 
 
 async def _assert_no_live_media_owners(session, media_ids: list[int]) -> None:

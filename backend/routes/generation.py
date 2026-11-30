@@ -1828,6 +1828,10 @@ async def extract_video_frame(
         out_path = cache_dir / filename
         img.convert("RGB").save(out_path, "PNG")
 
+        if source_path:
+            from cache_tracking import track_derived_cache_paths
+            await track_derived_cache_paths([out_path], source_path=video_path)
+
         log.info(f"Extracted video frame ({position}@{time_used:.2f}s): {out_path} ({img.width}x{img.height})")
         return {
             "path": str(out_path),
@@ -1911,6 +1915,9 @@ async def frame_strip(source_path: str, count: int = 12, w: int = 96):
         except (RuntimeError, ValueError) as e:
             raise HTTPException(status_code=422, detail=str(e))
         strip.save(out_path, "JPEG", quality=78)
+
+    from cache_tracking import track_derived_cache_paths
+    await track_derived_cache_paths([out_path], source_path=video_path)
 
     return FileResponse(out_path, media_type="image/jpeg")
 
@@ -2005,8 +2012,26 @@ async def preprocess_reference_pipeline(request: ReferencePreprocessRequest) -> 
 
     has_paint = bool(request.paint_layer_path and Path(request.paint_layer_path).exists())
 
+    def _collect_tracked_paths(controlnet_out: str | None = None) -> list[Path]:
+        paths: list[Path] = [cache_path]
+        if has_paint and base_cache_path.exists():
+            paths.append(base_cache_path)
+        if controlnet_out:
+            paths.append(Path(controlnet_out))
+        if has_paint and request.paint_layer_path:
+            try:
+                paint_p = Path(request.paint_layer_path).resolve(strict=False)
+                upload_root = Path(get_settings().get_upload_directory()).resolve(strict=False)
+                paint_p.relative_to(upload_root)
+                paths.append(Path(request.paint_layer_path))
+            except (ValueError, OSError):
+                pass
+        return paths
+
     # Check if fully cached
     if cache_path.exists() and (not has_paint or base_cache_path.exists()):
+        from cache_tracking import track_derived_cache_paths
+        await track_derived_cache_paths(_collect_tracked_paths(), source_path=source)
         img = Image.open(cache_path)
         result = {"path": str(cache_path), "width": img.width, "height": img.height}
         if has_paint and base_cache_path.exists():
@@ -2016,6 +2041,7 @@ async def preprocess_reference_pipeline(request: ReferencePreprocessRequest) -> 
             result["base_height"] = base_img.height
         return result
 
+    controlnet_output_path: str | None = None
     try:
         # Step 1: Load source image (EXIF-oriented to match how the UI displays it)
         from utils.image_ops import open_oriented
@@ -2096,6 +2122,7 @@ async def preprocess_reference_pipeline(request: ReferencePreprocessRequest) -> 
                 str(intermediate_path), request.preprocessor, request.preprocessor_params
             )
             intermediate_path.unlink(missing_ok=True)
+            controlnet_output_path = output_path
             img = Image.open(output_path).convert("RGBA")
 
         # Step 6: Extend canvas
@@ -2142,6 +2169,11 @@ async def preprocess_reference_pipeline(request: ReferencePreprocessRequest) -> 
 
         # Save final result
         img.convert("RGB").save(cache_path, "PNG")
+        from cache_tracking import track_derived_cache_paths
+        await track_derived_cache_paths(
+            _collect_tracked_paths(controlnet_output_path),
+            source_path=source,
+        )
         result = {"path": str(cache_path), "width": img.width, "height": img.height}
         result.update(base_result)
         return result
@@ -2313,6 +2345,8 @@ async def preprocess_controlnet(request: ControlnetPreprocessRequest):
 
     try:
         output_path, width, height = await preprocess(str(source), request.preprocessor, request.preprocessor_params)
+        from cache_tracking import track_derived_cache_paths
+        await track_derived_cache_paths([output_path], source_path=source)
 
         from telemetry import get_telemetry_client
         get_telemetry_client().track("controlnet_preview_used", category="generation")
@@ -3646,7 +3680,7 @@ async def generate_config_from_media(
                 max_tokens=1000,
                 temperature=0.1,
             )
-            log.info(f"Raw LLM output for metadata parsing:\n{llm_output}")
+            log.debug(f"Received LLM metadata parse output for media {media_id} ({len(llm_output)} chars)")
 
             # Try to parse the JSON output from LLM
             try:
@@ -3657,7 +3691,10 @@ async def generate_config_from_media(
                     llm_output = llm_output.split("```")[1].split("```")[0].strip()
 
                 parsed_config = json.loads(llm_output)
-                log.info(f"Parsed config from LLM: {json.dumps(parsed_config, indent=2)}")
+                log.debug(
+                    f"Parsed metadata config from LLM for media {media_id}: "
+                    f"keys={sorted(parsed_config.keys()) if isinstance(parsed_config, dict) else type(parsed_config).__name__}"
+                )
 
                 extracted_model = parsed_config.get("model_name")
 
@@ -3685,9 +3722,9 @@ async def generate_config_from_media(
                 # Fuzzy match extracted loras against target model's available loras
                 # Use target model's loras if available, otherwise fall back to default
                 extracted_loras = parsed_config.get("loras") or []
-                log.info(f"LLM extracted {len(extracted_loras)} LoRAs from metadata: {extracted_loras}")
+                log.info(f"LLM extracted {len(extracted_loras)} LoRAs from metadata")
                 matched_loras = exact_match_loras(extracted_loras, available_loras)
-                log.info(f"Exact matching resulted in {len(matched_loras)} matched LoRAs: {matched_loras}")
+                log.info(f"Exact matching resulted in {len(matched_loras)} matched LoRAs")
 
                 _ext_prompt = parsed_config.get("prompt") or ""
                 return {
@@ -3707,8 +3744,7 @@ async def generate_config_from_media(
                     "preserve_seed": False,
                 }
             except json.JSONDecodeError as e:
-                log.error(f"Failed to parse LLM output as JSON: {llm_output[:200]}")
-                log.error(f"Error: {e}")
+                log.error(f"Failed to parse LLM output as JSON for media {media_id}: {e.msg} (pos {e.pos})")
         except Exception as e:
             log.error(f"Error calling LLM for metadata parsing: {e}", exc_info=True)
 

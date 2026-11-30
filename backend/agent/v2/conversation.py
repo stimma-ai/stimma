@@ -852,6 +852,8 @@ async def _compress_stale_items(
                     and (i < cutoff_idx or i not in retained_image_indices)
                 ):
                     if item.tool_result:
+                        from .vision_payload import purge_ephemeral_vision_path
+                        purge_ephemeral_vision_path(parsed.get("path"))
                         item.tool_result = "[Image shown earlier in this conversation — call view_image again if you need to see it]"
                         dirty = True
                     continue

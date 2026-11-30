@@ -15,6 +15,7 @@ from database import (
     Asset,
     AssetRevision,
     AssetSnapshot,
+    ManagedArtifact,
     MediaItem,
     MediaOwner,
     WorkingDocument,
@@ -502,6 +503,37 @@ async def restore_revision_as_latest(
     return revision
 
 
+async def ensure_working_document_artifact(
+    session: AsyncSession,
+    *,
+    document: WorkingDocument,
+    locator: str,
+    artifact_kind: str = "working_document_dir",
+) -> ManagedArtifact:
+    """Idempotently register a working document's on-disk directory as a ManagedArtifact."""
+    existing = await session.scalar(
+        select(ManagedArtifact).where(
+            ManagedArtifact.owner_kind == "working_document",
+            ManagedArtifact.owner_id == str(document.id),
+            ManagedArtifact.artifact_kind == artifact_kind,
+            ManagedArtifact.locator == locator,
+            ManagedArtifact.deleted_at.is_(None),
+        )
+    )
+    if existing is not None:
+        return existing
+    artifact = ManagedArtifact(
+        owner_kind="working_document",
+        owner_id=str(document.id),
+        artifact_kind=artifact_kind,
+        locator=locator,
+        state="available",
+    )
+    session.add(artifact)
+    await session.flush()
+    return artifact
+
+
 async def create_working_document(
     session: AsyncSession,
     *,
@@ -529,6 +561,14 @@ async def create_working_document(
         )
     )
     if existing is not None:
+        if state_locator and not existing.state_locator:
+            existing.state_locator = state_locator
+            await ensure_working_document_artifact(
+                session,
+                document=existing,
+                locator=state_locator,
+                artifact_kind="image_stack_dir" if editor_type == "image_stack" else "working_document_dir",
+            )
         return existing
 
     document = WorkingDocument(
@@ -540,6 +580,22 @@ async def create_working_document(
     )
     session.add(document)
     await session.flush()
+    resolved_locator = state_locator
+    if not resolved_locator and editor_type == "image_stack":
+        import app_dirs
+        from core.profile_context import get_current_profile
+
+        resolved_locator = str(
+            app_dirs.get_profile_dir(get_current_profile()) / "image_stacks" / str(document.id)
+        )
+        document.state_locator = resolved_locator
+    if resolved_locator:
+        await ensure_working_document_artifact(
+            session,
+            document=document,
+            locator=resolved_locator,
+            artifact_kind="image_stack_dir" if editor_type == "image_stack" else "working_document_dir",
+        )
     return document
 
 

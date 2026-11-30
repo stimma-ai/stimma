@@ -9,6 +9,7 @@ import { AUDIO_TASK_TYPES } from '../utils/taskTypeIcons'
 import { syncedStorage } from '../utils/workspaceStore'
 import { normalizeElementsPrefs, withoutElements } from './useToolElements'
 import { elementOwnedLoraPaths, keepOwnedLoraRows } from '../utils/elementSlots'
+import { evictDeletedMediaFromToolState, type MediaEvictionIds, type ToolEvictionResult } from '../utils/toolMediaEviction'
 
 // Tool state type (parameters, loras, etc.)
 export type ToolState = Record<string, any>
@@ -114,6 +115,7 @@ export interface UseToolStateReturn {
   flushPendingSaves: () => void
   releaseHeldStateKeys: () => void
   isSettlingRemoteChange: () => boolean
+  evictDeletedMedia: (ids: MediaEvictionIds) => ToolEvictionResult
 }
 
 export function useToolState(options: UseToolStateOptions): UseToolStateReturn {
@@ -781,6 +783,18 @@ export function useToolState(options: UseToolStateOptions): UseToolStateReturn {
     }
   }
 
+  function evictDeletedMedia(ids: MediaEvictionIds): ToolEvictionResult {
+    const result = evictDeletedMediaFromToolState({ globalPrefs: globalPrefs.value }, ids)
+    if (result.globalPrefsChanged) {
+      if (stateSaveTimeout) {
+        clearTimeout(stateSaveTimeout)
+        stateSaveTimeout = null
+      }
+      saveStateToLocalStorage()
+    }
+    return result
+  }
+
   return {
     // State
     activePreset,
@@ -826,5 +840,6 @@ export function useToolState(options: UseToolStateOptions): UseToolStateReturn {
     flushPendingSaves,
     releaseHeldStateKeys,
     isSettlingRemoteChange: () => settlingRemoteChange,
+    evictDeletedMedia,
   }
 }

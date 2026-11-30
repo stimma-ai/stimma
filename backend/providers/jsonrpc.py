@@ -1681,6 +1681,7 @@ class JsonRpcProvider(ToolProvider):
         result_queue: asyncio.Queue = asyncio.Queue()
         self._pending_executions[request_id] = result_queue
 
+        uploaded_asset_ids: list[str] = []
         try:
             # Upload any input files as assets to the provider
             tool = next((t for t in self._tools if t.id == tool_id), None)
@@ -1706,7 +1707,12 @@ class JsonRpcProvider(ToolProvider):
                     return
             prepared_sidecars = {}
             processed_params = await self._upload_input_assets(
-                outbound_parameters, schema, parameters.get("_media_sidecars") or {}, prepared_sidecars)
+                outbound_parameters,
+                schema,
+                parameters.get("_media_sidecars") or {},
+                prepared_sidecars,
+                uploaded_asset_ids=uploaded_asset_ids,
+            )
 
 
             # Send execute request. preview_frames is per-request so toggling
@@ -1775,6 +1781,25 @@ class JsonRpcProvider(ToolProvider):
 
         finally:
             self._pending_executions.pop(request_id, None)
+            if uploaded_asset_ids:
+                try:
+                    await self._cleanup_uploaded_assets(uploaded_asset_ids)
+                except asyncio.CancelledError:
+                    try:
+                        asyncio.get_running_loop().create_task(
+                            self._cleanup_uploaded_assets(list(uploaded_asset_ids))
+                        )
+                    except RuntimeError:
+                        pass
+                    raise
+
+    async def _cleanup_uploaded_assets(self, asset_ids: list[str]) -> None:
+        """Best-effort deletion of uploaded temporary input assets from the provider."""
+        for asset_id in asset_ids:
+            try:
+                await self.delete_asset(asset_id)
+            except Exception:
+                pass
 
     async def _upload_input_assets(
         self,
@@ -1782,6 +1807,7 @@ class JsonRpcProvider(ToolProvider):
         parameter_schema: Optional[Dict[str, Any]] = None,
         source_sidecars: Optional[dict] = None,
         prepared_sidecars: Optional[dict] = None,
+        uploaded_asset_ids: Optional[list[str]] = None,
     ) -> Dict[str, Any]:
         """
         Process any file paths in parameters for the provider.
@@ -1799,6 +1825,12 @@ class JsonRpcProvider(ToolProvider):
 
         processed = dict(parameters)
 
+        async def _upload_tracked(data: bytes, mime_type: str) -> str:
+            asset_id = await self.upload_asset(data, mime_type)
+            if uploaded_asset_ids is not None:
+                uploaded_asset_ids.append(asset_id)
+            return asset_id
+
         async def attach_companions(file_path, primary_id, accepted):
             if prepared_sidecars is None or not self._capabilities.get("media_sidecars") or not accepted:
                 return
@@ -1815,7 +1847,7 @@ class JsonRpcProvider(ToolProvider):
                             raise ValueError("integrity_failed")
                         if record.get("byte_size") is not None and len(raw) != record["byte_size"]:
                             raise ValueError("integrity_failed")
-                        record["asset_id"] = str(raw_path) if isinstance(self._transport, StdioTransport) else await self.upload_asset(raw, "application/octet-stream")
+                        record["asset_id"] = str(raw_path) if isinstance(self._transport, StdioTransport) else await _upload_tracked(raw, "application/octet-stream")
                     except (OSError, ValueError, RuntimeError, KeyError, aiohttp.ClientError) as exc:
                         record.update(status="unavailable", unavailable_reason="integrity_failed" if isinstance(exc, ValueError) else "upload_failed")
                 records.append(record)
@@ -1854,7 +1886,7 @@ class JsonRpcProvider(ToolProvider):
                     raise RuntimeError(
                         f"Couldn't take the sound from {path.name}. ffmpeg is required to use a video as audio."
                     )
-                asset_id = await self.upload_asset(extracted, target)
+                asset_id = await _upload_tracked(extracted, target)
                 log.info(f"Extracted soundtrack {path.name} -> {target} ({len(extracted)} bytes) -> {asset_id}")
                 return asset_id
 
@@ -1865,14 +1897,14 @@ class JsonRpcProvider(ToolProvider):
                 prepared = await _prepare_media_for_accept(path, data, mime_type, accept)
                 if prepared is not None:
                     out_bytes, out_mime = prepared
-                    asset_id = await self.upload_asset(out_bytes, out_mime)
+                    asset_id = await _upload_tracked(out_bytes, out_mime)
                     log.info(f"Converted media input {path.name} -> {out_mime} ({len(out_bytes)} bytes) -> {asset_id}")
                     return asset_id
-                asset_id = await self.upload_asset(data, mime_type)
+                asset_id = await _upload_tracked(data, mime_type)
                 log.debug(f"Uploaded input asset (accepted as-is): {path.name} ({len(data)} bytes) -> {asset_id}")
                 return asset_id
 
-            asset_id = await self.upload_asset(data, mime_type)
+            asset_id = await _upload_tracked(data, mime_type)
             log.debug(f"Uploaded input asset: {path.name} ({len(data)} bytes) -> {asset_id}")
             return asset_id
 

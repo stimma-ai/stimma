@@ -232,16 +232,19 @@ test('a grid refresh that empties the open cell returns to the grid', async () =
 test('trashing the last member of an open set does not count against a list that only holds the set', () => {
   const h = containerHarness({ items: [member(1)], index: 0 })
   const counted = []
+  const evicted = []
   const props = { isTrashView: false, mediaList: { findIndex: id => (id === 50 ? 0 : -1), removeItems: ids => counted.push(...ids) } }
   const deps = {
     props, getCurrentProfileId: () => 'default', deletingItemIds: ref(new Set()), localRemovedIds: ref(new Set()),
     containerMemberRemovals: new Set(), pruneContainerViewsForAssets: h.prune,
     applyRemovalToCount: n => counted.push(`count:${n}`), handleRemovedMediaIdsLocally: () => {},
+    removeMediaIdsFromCache: ids => evicted.push(...ids),
   }
   const handle = new Function(...Object.keys(deps), `${componentFunction('handleAssetsRemovedWs')}; return handleAssetsRemovedWs`)(...Object.values(deps))
   handle({ asset_id: 1 })
   assert.equal(h.exits.set, 1)
   assert.deepEqual(counted, [])
+  assert.deepEqual(evicted, [1])
   handle({ asset_id: 50 })
   assert.deepEqual(counted, [50, 'count:1'])
 })

@@ -37,6 +37,7 @@ export async function deleteBlob(fullKey: string): Promise<void> {
   const key = serverKey(fullKey)
   if (key === null) return local.deleteBlob(fullKey)
   removeBlobDoc(key)
+  await local.deleteBlob(fullKey).catch(() => { /* ignore if IndexedDB unavailable */ })
 }
 
 export async function listBlobKeys(fullPrefix: string): Promise<string[]> {

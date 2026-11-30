@@ -1094,7 +1094,7 @@ class PoolWriter:
         try:
             return await self.run(job)
         except Exception as e:   # one pool failing never stops the others
-            log.warning(f"[variants] writing {job.slot.words!r} failed: {e}")
+            log.warning(f"[variants] writing pool {job.key} failed: {type(e).__name__}")
             if job.role == "first":
                 self._failed[job.key] = (str(e)[:200] or type(e).__name__, time.time())
             return []
@@ -1278,15 +1278,15 @@ class PoolWriter:
             if turn_written:
                 self._schedule_prescore(job, turn_written)
             if turn.error == CUT:
-                log.info(f"[variants] a top-up of {job.slot.words!r} gave way to More like these, "
+                log.info(f"[variants] a top-up of pool {job.key} gave way to More like these, "
                          f"keeping {len(turn.variants)}")
                 break   # More writes now; a later draw tops up again when one is due
             if not logged:
                 if restarted or job.role == "early":   # an unseeded opening is asked once; the first write follows
                     if job.role == "early":
-                        log.info(f"[variants] an early turn for {job.slot.words!r} kept {len(turn.variants)}")
+                        log.info(f"[variants] an early turn for pool {job.key} kept {len(turn.variants)}")
                         break
-                    log.info(f"[variants] {job.slot.words!r}: a second turn kept under half; it stands as it is")
+                    log.info(f"[variants] pool {job.key}: a second turn kept under half; it stands as it is")
                     break
                 # Not appended. Once more from a fresh first turn with fresh seeds for what is left,
                 # told what went wrong when it is something the writer can mend.
@@ -1296,7 +1296,7 @@ class PoolWriter:
                 again = draw_seeds(random.Random(f"{job.key}|{base}|again"), seeds, left, job.slot.words, cores,
                                    variety=v_write)
                 parts = parts[:i] + split(again, TURN)
-                log.info(f"[variants] {job.slot.words!r}: a turn kept {len(turn.variants)} of {turn.asked} "
+                log.info(f"[variants] pool {job.key}: a turn kept {len(turn.variants)} of {turn.asked} "
                          f"({turn.error or dict(turn.dropped)}); starting its session again")
                 continue
             i += 1
@@ -1308,10 +1308,10 @@ class PoolWriter:
                                               for b in last))
             if not self.store.variants(job.key):
                 self._failed[job.key] = (why[:200], time.time())
-                log.info(f"[variants] {job.slot.words!r} stands as written: {why[:200]}")
+                log.info(f"[variants] pool {job.key} stands as written: {why[:200]}")
             else:   # short: it draws from what it has and is asked again after RETRY_AFTER (submit)
                 self._failed[job.key] = (f"thin: {why}"[:200], time.time())
-                log.info(f"[variants] {job.slot.words!r} kept only {len(self.store.variants(job.key))}; "
+                log.info(f"[variants] pool {job.key} kept only {len(self.store.variants(job.key))}; "
                          f"asked again later: {why[:200]}")
         return out
 

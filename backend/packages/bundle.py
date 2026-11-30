@@ -542,7 +542,14 @@ class PackageBuilder:
                 raise RecipeError(f"recipe {spec.id!r} exceeded {RUN_TIMEOUT_S:.0f}s; recipes must be quick") from exc
             run.files = result.files
             run.tile_png = result.tile_png
-            run_cache.store(self.profile_id, key, out_dir, result.files, tile_png=result.tile_png)
+            run_cache.store(
+                self.profile_id,
+                key,
+                out_dir,
+                result.files,
+                tile_png=result.tile_png,
+                input_hashes=[item.hash for item in resolved.values() if item.hash],
+            )
         self.runs.append(run)
         return rid
 

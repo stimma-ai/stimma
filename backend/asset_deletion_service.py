@@ -224,6 +224,7 @@ async def _scrub_chat_asset_references(
             if root_asset_ids
             else or_(
                 tree.c.key == "asset_id",
+                tree.c.key.like("%\\_asset\\_id", escape="\\"),
                 tree.c.path.like("%asset_ids"),
             )
         )
@@ -341,6 +342,11 @@ async def prepare_asset_reference_deletion(
         .where(GenerationJob.result_asset_id.in_(deleted_asset_ids))
         .values(result_asset_id=None)
     )
+    from database import MediaAction
+
+    await session.execute(
+        delete(MediaAction).where(MediaAction.asset_id.in_(deleted_asset_ids))
+    )
     await session.flush()
 
 
@@ -399,6 +405,26 @@ async def permanently_delete_asset(
             ),
         )
     ))
+    existing_locators = {artifact.locator for artifact in artifacts}
+    for document in documents:
+        locator = document.state_locator
+        if not locator and document.editor_type == "image_stack":
+            import image_stack_service as stack
+            candidate = stack.document_dir(document, profile_id)
+            if candidate.exists():
+                locator = str(candidate)
+        if locator and locator not in existing_locators:
+            fallback_artifact = ManagedArtifact(
+                owner_kind="working_document",
+                owner_id=str(document.id),
+                artifact_kind="image_stack_dir" if document.editor_type == "image_stack" else "working_document_dir",
+                locator=locator,
+                state="available",
+            )
+            session.add(fallback_artifact)
+            await session.flush()
+            artifacts.append(fallback_artifact)
+            existing_locators.add(locator)
     snapshots = list(
         await session.scalars(
             select(AssetSnapshot).where(

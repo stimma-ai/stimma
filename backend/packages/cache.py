@@ -72,7 +72,7 @@ def lookup(profile_id: str, key: str) -> Optional[tuple[list[WrittenFile], Optio
 
 def store(
     profile_id: str, key: str, tree_dir: Path, files: list[WrittenFile],
-    *, tile_png: Optional[bytes] = None,
+    *, tile_png: Optional[bytes] = None, input_hashes: tuple[str, ...] | list[str] | set[str] = (),
 ) -> None:
     """Copy a finished run subtree into the cache (idempotent)."""
     entry = _entry_dir(profile_id, key)
@@ -84,8 +84,13 @@ def store(
     shutil.copytree(tree_dir, tmp / "tree", dirs_exist_ok=True)
     if tile_png:
         (tmp / "tile.png").write_bytes(tile_png)
+    normalized_inputs = sorted({str(h) for h in input_hashes if h})
     (tmp / "run.json").write_text(
-        json.dumps({"files": [f.__dict__ for f in files], "stored_at": time.time()}),
+        json.dumps({
+            "files": [f.__dict__ for f in files],
+            "input_hashes": normalized_inputs,
+            "stored_at": time.time(),
+        }),
         encoding="utf-8",
     )
     shutil.rmtree(entry, ignore_errors=True)
@@ -247,3 +252,99 @@ def enforce_render_budget(profile_id: str, *, max_bytes: int = DEFAULT_MAX_RENDE
         total -= size
         evicted += 1
     return evicted
+
+
+def purge_renders_for_hash(profile_id: str, source_hash: str) -> int:
+    """Remove all cached vector renders for ``source_hash``."""
+    if not source_hash or len(source_hash) < 2:
+        return 0
+    target = render_root(profile_id) / source_hash[:2] / source_hash
+    if not target.exists():
+        return 0
+    shutil.rmtree(target, ignore_errors=True)
+    # Prune empty two-char bucket directory if nothing remains.
+    try:
+        target.parent.rmdir()
+    except OSError:
+        pass
+    return 1
+
+
+def purge_runs_for_keys(profile_id: str, keys: tuple[str, ...] | list[str] | set[str]) -> int:
+    """Remove memoized package run directories matching any key in ``keys``."""
+    removed = 0
+    for key in {str(k) for k in keys if k}:
+        entry = _entry_dir(profile_id, key)
+        if entry.exists():
+            shutil.rmtree(entry, ignore_errors=True)
+            removed += 1
+    return removed
+
+
+def purge_runs_for_hashes(profile_id: str, hashes: set[str]) -> int:
+    """Remove memoized package runs referencing any input or output hash in ``hashes``."""
+    if not hashes:
+        return 0
+    root = cache_root(profile_id)
+    if not root.is_dir():
+        return 0
+    removed = 0
+    for entry in list(root.iterdir()):
+        if not entry.is_dir():
+            continue
+        meta = entry / "run.json"
+        if not meta.is_file():
+            continue
+        try:
+            payload = json.loads(meta.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        input_hashes = set(payload.get("input_hashes") or ())
+        file_hashes = {
+            f.get("hash") for f in (payload.get("files") or ()) if isinstance(f, dict) and f.get("hash")
+        }
+        if (input_hashes & hashes) or (file_hashes & hashes):
+            shutil.rmtree(entry, ignore_errors=True)
+            removed += 1
+    return removed
+
+
+def purge_caches_for_media(
+    profile_id: str,
+    *,
+    file_hash: str | None = None,
+    file_path: str | None = None,
+) -> int:
+    """Purge package-renders and package-runs derived from a deleted Media or package bundle.
+
+    Should be invoked BEFORE ``file_path`` is unlinked so a ``.stimmapackage``
+    bundle's ``manifest.json`` can be inspected for its run cache keys.
+    """
+    removed = 0
+    hashes: set[str] = set()
+    run_keys: set[str] = set()
+    if file_hash:
+        hashes.add(file_hash)
+        removed += purge_renders_for_hash(profile_id, file_hash)
+
+    if file_path:
+        bundle_dir = Path(file_path)
+        manifest_path = bundle_dir / "manifest.json"
+        if bundle_dir.is_dir() and manifest_path.is_file():
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                manifest = {}
+            for run in manifest.get("runs") or ():
+                if isinstance(run, dict) and run.get("cache_key"):
+                    run_keys.add(str(run["cache_key"]))
+            for member in manifest.get("members") or ():
+                if isinstance(member, dict) and member.get("hash"):
+                    hashes.add(str(member["hash"]))
+
+    if run_keys:
+        removed += purge_runs_for_keys(profile_id, run_keys)
+    if hashes:
+        removed += purge_runs_for_hashes(profile_id, hashes)
+    return removed
+

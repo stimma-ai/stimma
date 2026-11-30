@@ -27,6 +27,7 @@ from .state_db import ensure_equations_schema_compat
 def _connect(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(str(db_path))
     conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA secure_delete=ON")
     conn.execute("PRAGMA busy_timeout=30000")
     try:
         ensure_equations_schema_compat(conn)
@@ -683,5 +684,204 @@ def clear_flow_state(db_path: Path) -> None:
         conn.execute("DELETE FROM equations")
         conn.execute("DELETE FROM hitl_results")
         conn.commit()
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.OperationalError:
+            pass
     finally:
         conn.close()
+
+
+def _scrub_flow_json_media_refs(obj: Any, deleted_set: set[int]) -> bool:
+    """Recursively tombstone deleted media IDs inside flow JSON payloads."""
+    changed = False
+    if isinstance(obj, dict):
+        if (
+            isinstance(obj.get("media_id"), int)
+            and obj["media_id"] in deleted_set
+        ):
+            obj.clear()
+            obj["deleted"] = True
+            return True
+        for key in list(obj.keys()):
+            val = obj[key]
+            if key in ("media_id", "source_media_id", "result_media_id") and isinstance(val, int) and val in deleted_set:
+                obj[key] = None
+                changed = True
+            elif key in ("media_ids", "result_media_ids") and isinstance(val, list):
+                filtered = [v for v in val if not (isinstance(v, int) and v in deleted_set)]
+                if filtered != val:
+                    obj[key] = filtered
+                    changed = True
+            elif _scrub_flow_json_media_refs(val, deleted_set):
+                changed = True
+    elif isinstance(obj, list):
+        for i in range(len(obj)):
+            if _scrub_flow_json_media_refs(obj[i], deleted_set):
+                changed = True
+    return changed
+
+
+def scrub_deleted_media_in_state_db(db_path: Path, media_ids: set[int]) -> int:
+    """Scrub references to permanently deleted media IDs inside one flow state.db.
+
+    Runs with PRAGMA secure_delete=ON and truncates the WAL afterwards so no
+    deleted media references remain in live pages or WAL frames.
+    """
+    if not media_ids or not db_path.is_file():
+        return 0
+    conn = _connect(db_path)
+    modified = 0
+    try:
+        conn.row_factory = sqlite3.Row
+
+        # 1. equations table
+        eq_rows = conn.execute(
+            "SELECT id, result, result_media_ids, definition FROM equations "
+            "WHERE result_media_ids IS NOT NULL OR result IS NOT NULL OR definition IS NOT NULL"
+        ).fetchall()
+        for row in eq_rows:
+            row_changed = False
+            new_media_ids_raw = row["result_media_ids"]
+            new_result_raw = row["result"]
+            new_def_raw = row["definition"]
+
+            if new_media_ids_raw:
+                try:
+                    ids = json.loads(new_media_ids_raw)
+                    if isinstance(ids, list):
+                        filtered = [v for v in ids if not (isinstance(v, int) and v in media_ids)]
+                        if filtered != ids:
+                            new_media_ids_raw = json.dumps(filtered)
+                            row_changed = True
+                            if not filtered:
+                                new_result_raw = None
+                except (json.JSONDecodeError, TypeError):
+                    pass
+
+            if new_result_raw:
+                try:
+                    parsed = json.loads(new_result_raw)
+                    if _scrub_flow_json_media_refs(parsed, media_ids):
+                        new_result_raw = json.dumps(parsed)
+                        row_changed = True
+                except (json.JSONDecodeError, TypeError):
+                    pass
+
+            if new_def_raw:
+                try:
+                    parsed = json.loads(new_def_raw)
+                    if _scrub_flow_json_media_refs(parsed, media_ids):
+                        new_def_raw = json.dumps(parsed)
+                        row_changed = True
+                except (json.JSONDecodeError, TypeError):
+                    pass
+
+            if row_changed:
+                conn.execute(
+                    "UPDATE equations SET result = ?, result_media_ids = ?, definition = ? WHERE id = ?",
+                    (new_result_raw, new_media_ids_raw, new_def_raw, row["id"]),
+                )
+                modified += 1
+
+        # 2. tasks table
+        task_rows = conn.execute(
+            "SELECT id, payload, resolution FROM tasks WHERE payload IS NOT NULL OR resolution IS NOT NULL"
+        ).fetchall()
+        for row in task_rows:
+            row_changed = False
+            new_payload = row["payload"]
+            new_resolution = row["resolution"]
+            if new_payload:
+                try:
+                    parsed = json.loads(new_payload)
+                    if _scrub_flow_json_media_refs(parsed, media_ids):
+                        new_payload = json.dumps(parsed)
+                        row_changed = True
+                except (json.JSONDecodeError, TypeError):
+                    pass
+            if new_resolution:
+                try:
+                    parsed = json.loads(new_resolution)
+                    if _scrub_flow_json_media_refs(parsed, media_ids):
+                        new_resolution = json.dumps(parsed)
+                        row_changed = True
+                except (json.JSONDecodeError, TypeError):
+                    pass
+            if row_changed:
+                conn.execute(
+                    "UPDATE tasks SET payload = ?, resolution = ? WHERE id = ?",
+                    (new_payload, new_resolution, row["id"]),
+                )
+                modified += 1
+
+        # 3. hitl_results table
+        hitl_rows = conn.execute(
+            "SELECT id, resolution FROM hitl_results WHERE resolution IS NOT NULL"
+        ).fetchall()
+        for row in hitl_rows:
+            try:
+                parsed = json.loads(row["resolution"])
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if _scrub_flow_json_media_refs(parsed, media_ids):
+                conn.execute(
+                    "UPDATE hitl_results SET resolution = ? WHERE id = ?",
+                    (json.dumps(parsed), row["id"]),
+                )
+                modified += 1
+
+        if modified:
+            conn.commit()
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.OperationalError:
+                pass
+    finally:
+        conn.close()
+    return modified
+
+
+def scrub_deleted_media_across_flows(
+    media_ids: set[int],
+    *,
+    profile_id: str | None = None,
+) -> int:
+    """Scrub deleted media IDs across every flow state.db for a profile and the equation store."""
+    if not media_ids:
+        return 0
+    from .equation_store import get_equation_store
+    from .paths import get_flows_root
+
+    total = 0
+    flows_root = get_flows_root(profile_id)
+    if flows_root.is_dir():
+        for flow_dir in flows_root.iterdir():
+            if not flow_dir.is_dir():
+                continue
+            state_db = flow_dir / "state.db"
+            if state_db.is_file():
+                try:
+                    total += scrub_deleted_media_in_state_db(state_db, media_ids)
+                except sqlite3.Error:
+                    pass
+    try:
+        store = get_equation_store()
+        if store.db_path.is_file():
+            total += store.scrub_deleted_media(media_ids)
+    except sqlite3.Error:
+        pass
+    return total
+
+
+def purge_flow_storage(flow_id: int, *, profile_id: str | None = None) -> bool:
+    """Permanently delete a flow's on-disk directory (state.db, WAL/SHM, program, resources)."""
+    import shutil
+    from .paths import get_flows_root
+
+    flow_dir = get_flows_root(profile_id) / str(flow_id)
+    if not flow_dir.exists():
+        return False
+    shutil.rmtree(flow_dir, ignore_errors=False)
+    return True
+
