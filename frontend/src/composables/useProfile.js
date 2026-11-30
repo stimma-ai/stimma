@@ -118,10 +118,40 @@ export function setProfileSwitchHook(hook) {
 }
 
 /**
+ * Synchronous fail-closed check: true when the current profile requires a PIN
+ * that is not cached, or when its PIN requirement is not yet verified from a
+ * valid roster.
+ */
+export function isCurrentProfileLocked() {
+  const profileId = currentProfileId.value
+  if (!profileId) return true
+  const profile = profiles.value.find(p => p.id === profileId)
+  if (!profile || typeof profile.has_pin !== 'boolean') return true
+  return profile.has_pin && getCachedPin(profileId) === null
+}
+
+function navigateToProfileRoute(targetRoute) {
+  const currentUrl = new URL(window.location.href)
+  const targetUrl = new URL(targetRoute, currentUrl)
+  const sameDocument =
+    targetUrl.origin === currentUrl.origin &&
+    targetUrl.pathname === currentUrl.pathname &&
+    targetUrl.search === currentUrl.search
+  if (sameDocument) {
+    if (targetUrl.href !== currentUrl.href) {
+      window.history.replaceState(window.history.state, '', targetUrl.href)
+    }
+    window.location.reload()
+  } else {
+    window.location.href = targetRoute
+  }
+}
+
+/**
  * Set the current profile ID.
  * Updates localStorage and triggers data refresh.
  */
-export function setCurrentProfileId(profileId) {
+export function setCurrentProfileId(profileId, { report = true } = {}) {
   const oldProfileId = currentProfileId.value
   if (oldProfileId === profileId) return // No change
 
@@ -134,12 +164,25 @@ export function setCurrentProfileId(profileId) {
   // Now update the profile ID
   currentProfileId.value = profileId
   localStorage.setItem('profileId', profileId)
-  void reportWindowProfile(profileId)
+  if (report) void reportWindowProfile(profileId)
   profileSwitchHook?.()
 
   // Dispatch 'profile-changed' AFTER changing the profile ID
   // This triggers composables to reload from the NEW profile's storage
   window.dispatchEvent(new CustomEvent('profile-changed', { detail: { profileId } }))
+}
+
+/**
+ * Switch this window to `profileId` and reload onto its saved route so no
+ * profile-scoped views, `<KeepAlive>` caches, or module singletons survive.
+ * Startup shows the lock screen if the target profile requires a PIN and none
+ * is cached.
+ */
+export async function reloadToProfile(profileId) {
+  const targetRoute = getSavedRouteForProfile(profileId)
+  setCurrentProfileId(profileId, { report: false })
+  await reportWindowProfile(profileId)
+  navigateToProfileRoute(targetRoute)
 }
 
 /**
@@ -180,14 +223,14 @@ const PROFILES_REUSE_MAX_AGE_MS = 30_000
  * it is recent; the default asks the server, as callers reacting to a change
  * need. Either way the result goes through the same validation below.
  */
-export async function loadProfiles({ reuse = false } = {}) {
+export async function loadProfiles({ reuse = false, throwOnError = false, reloadOnFallback = false } = {}) {
   isLoadingProfiles.value = true
   try {
     const data = await readProfiles(reuse ? { maxAgeMs: PROFILES_REUSE_MAX_AGE_MS } : { fresh: true })
     const currentId = currentProfileId.value
     // Whether this window was showing the current profile, rather than starting up.
     const wasListed = !!currentId && profiles.value.some(p => p.id === currentId)
-    profiles.value = data.profiles || []
+    profiles.value = data.profiles
     syncPinTimeouts(profiles.value)
 
     // If current profile ID is null or doesn't match any loaded profile,
@@ -203,17 +246,18 @@ export async function loadProfiles({ reuse = false } = {}) {
       const fallback = profiles.value[0].id
       currentProfileId.value = fallback
       localStorage.setItem('profileId', fallback)
-      if (wasListed) {
+      if (wasListed || (reloadOnFallback && currentId)) {
         // Everything on screen, and the workspace it reads, belongs to the
         // deleted profile: start over on the fallback's own last route.
         await reportWindowProfile(fallback)
-        window.location.href = getSavedRouteForProfile(fallback)
+        navigateToProfileRoute(getSavedRouteForProfile(fallback))
       } else {
         void reportWindowProfile(fallback)
       }
     }
   } catch (error) {
     console.error('Failed to load profiles:', error)
+    if (throwOnError) throw error
   } finally {
     isLoadingProfiles.value = false
   }
@@ -231,15 +275,7 @@ export async function initializeCurrentProfile() {
 // The fresh read below replaces the shared roster for everyone.
 window.addEventListener('profiles-changed', async () => {
   console.log('[Profile] Received profiles-changed, reloading profiles')
-  await loadProfiles()
-
-  // Check if current profile still exists after reload
-  const currentId = currentProfileId.value
-  const exists = profiles.value.some(p => p.id === currentId)
-  if (!exists && profiles.value.length > 0) {
-    console.log('[Profile] Current profile removed, switching to', profiles.value[0].id)
-    setCurrentProfileId(profiles.value[0].id)
-  }
+  await loadProfiles({ reloadOnFallback: true })
 })
 
 /**

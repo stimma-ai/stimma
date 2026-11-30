@@ -238,7 +238,7 @@ import { useTelemetry } from '../../composables/useTelemetry'
 import { useSettingsApi } from '../../composables/useSettingsApi'
 import { useWebSocket } from '../../composables/useWebSocket'
 import { setDevMode, devModeRef } from '../../appConfig'
-import { useProfile, openProfileWindow } from '../../composables/useProfile'
+import { useProfile, openProfileWindow, reloadToProfile } from '../../composables/useProfile'
 import { usePinLock } from '../../composables/usePinLock'
 import { useAuth } from '../../composables/useAuth'
 import { useCloudAccount } from '../../composables/useCloudAccount'
@@ -290,8 +290,8 @@ const emit = defineEmits(['close'])
 
 const { fetchSettings, updateFolders, updateMarkers, updateWildcards, updatePromptSegments, updateToolProvider, createToolProvider, deleteToolProvider, updateBackgroundWork, updateLlmSettings, createProfile, deleteProfile, renameProfile, rescanFolders, updateDeveloperMode, updateDebugForceFfmpegMissing, recheckFfmpeg } = useSettingsApi()
 const { on, off } = useWebSocket()
-const { currentProfileId, setCurrentProfileId, loadProfiles } = useProfile()
-const { showPinModal, pinModalProfileId, pinModalError, submitPin, cancelPinEntry, ensurePinForProfile } = usePinLock()
+const { currentProfileId, loadProfiles } = useProfile()
+const { showPinModal, pinModalProfileId, pinModalError, submitPin, cancelPinEntry } = usePinLock()
 const { models: availableModels, hasFetched: hasFetchedModels, fetchModels } = useAvailableModels()
 const { isAuthenticated } = useAuth()
 const { cloudUser, fetchCloudAccount } = useCloudAccount()
@@ -808,24 +808,17 @@ async function handleProfileDelete(profileId, pin = null) {
 const { track: trackTelemetry } = useTelemetry()
 
 async function handleProfileSwitch(profileId) {
+  if (profileId === currentProfileId.value) return
+
   // Desktop app: browser-style switching — the target profile opens (or
   // focuses) its own window and handles its own PIN there.
   trackTelemetry('profile_switched', {}, 'settings')
   if (await openProfileWindow(profileId)) return
 
-  try {
-    // Ensure PIN is available for the target profile before switching
-    await ensurePinForProfile(profileId)
-    // Update the profile ID (this dispatches profile-changed event)
-    setCurrentProfileId(profileId)
-    // Wait for Vue to process the change
-    await nextTick()
-    // Reload settings for the new profile
-    await loadSettings()
-  } catch (err) {
-    // User cancelled PIN entry - stay on current profile
-    console.log('Profile switch cancelled:', err.message)
-  }
+  // Non-window switches (mobile, web, desktop fallback): switch and reload onto
+  // the target profile's saved route so no profile-scoped views or singletons
+  // survive. Startup shows the lock screen if the target profile requires a PIN.
+  await reloadToProfile(profileId)
 }
 
 async function handleProfileReorder(newOrder) {

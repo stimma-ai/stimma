@@ -25,7 +25,7 @@ async function fixture(t) {
   t.after(() => browser.close())
   const page = await browser.newPage()
   const server = {
-    profiles: [{ id: A, name: 'A' }, { id: B, name: 'B' }],
+    profiles: [{ id: A, name: 'A', has_pin: false }, { id: B, name: 'B', has_pin: false }],
     docs: {
       [A]: [{ namespace: 'kv', key: 'tool_auto_delete_duration', value: '1h', rev: 1 }],
       [B]: [{ namespace: 'kv', key: 'tool_auto_delete_duration', value: '7d', rev: 1 }],
@@ -194,9 +194,60 @@ test('a window whose profile is deleted elsewhere reloads into the fallback\'s o
   await page.evaluate(({ BUNDLE, B }) => {
     localStorage.setItem(`stimma_${BUNDLE}_default_${B}_last_route`, '/browse')
   }, { BUNDLE, B })
-  server.profiles = [{ id: B, name: 'B' }]
+  server.profiles = [{ id: B, name: 'B', has_pin: false }]
   const navigated = page.waitForURL('**/browse')
   await page.evaluate(() => window.t.loadProfiles())
   await navigated
+  assert.equal(await page.evaluate(() => localStorage.getItem('profileId')), B)
+})
+
+test('profiles-changed reloads into the fallback route even if the deleted profile was not previously listed', async t => {
+  const { page, server } = await fixture(t)
+  await page.evaluate(({ BUNDLE, B }) => {
+    localStorage.setItem(`stimma_${BUNDLE}_default_${B}_last_route`, '/collections')
+  }, { BUNDLE, B })
+  server.profiles = [{ id: B, name: 'B', has_pin: false }]
+  const navigated = page.waitForURL('**/collections')
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('profiles-changed')))
+  await navigated
+  assert.equal(await page.evaluate(() => localStorage.getItem('profileId')), B)
+})
+
+test('reloadToProfile navigates to the target profile saved route without clearing cached PINs', async t => {
+  const { page } = await fixture(t)
+  await page.evaluate(({ BUNDLE, A, B }) => {
+    window.t.syncPinTimeouts([{ id: A, has_pin: true, pin_idle_timeout_minutes: 30 }])
+    window.t.cachePin(A, '1234')
+    localStorage.setItem(`stimma_${BUNDLE}_default_${B}_last_route`, '/browse')
+    window.__priorProfileSingleton = 'from-profile-a'
+  }, { BUNDLE, A, B })
+  const navigated = page.waitForURL('**/browse')
+  await page.evaluate(B => window.t.reloadToProfile(B), B)
+  await navigated
+  assert.equal(await page.evaluate(() => localStorage.getItem('profileId')), B)
+  assert.equal(await page.evaluate(() => window.__priorProfileSingleton), undefined)
+  // Cached PINs persist in sessionStorage across profile switches (explicit Lock semantics).
+  const cachedPins = await page.evaluate(() => {
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const key = sessionStorage.key(i)
+      if (key?.endsWith('pin_cache')) return JSON.parse(sessionStorage.getItem(key))
+    }
+    return null
+  })
+  assert.equal(cachedPins?.[A]?.pin, '1234')
+})
+
+test('reloadToProfile forces a document reload for hash-only and bare-# same-document routes while preserving history state', async t => {
+  const { page } = await fixture(t)
+  await page.evaluate(({ BUNDLE, B }) => {
+    window.history.replaceState({ back: '/home' }, '', '/#section-a')
+    localStorage.setItem(`stimma_${BUNDLE}_default_${B}_last_route`, '/#')
+    window.__priorProfileSingleton = 'from-profile-a'
+  }, { BUNDLE, B })
+  const reloaded = page.waitForEvent('load')
+  await page.evaluate(B => window.t.reloadToProfile(B), B)
+  await reloaded
+  assert.equal(await page.evaluate(() => window.__priorProfileSingleton), undefined)
+  assert.deepEqual(await page.evaluate(() => window.history.state), { back: '/home' })
   assert.equal(await page.evaluate(() => localStorage.getItem('profileId')), B)
 })

@@ -74,37 +74,48 @@ test.after(async () => {
  * id -> PIN the fixture enforces on profile-scoped routes like the server's
  * middleware does.
  */
-async function boot(t, { profiles = [profile('main')], pins = {}, storedProfile = 'main', cachedPin = null, desktop = false, path = 'home', savedRoute = null, stallFlows = false } = {}) {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } })
+async function boot(t, { profiles = [profile('main')], pins = {}, storedProfile = 'main', cachedPin = null, desktop = false, desktopConnectionState = 'ready', profilesStatus = 200, path = 'home', savedRoute = null, savedRoutes = null, stallFlows = false, holdSettings = false, installClock = false, viewport = { width: 1280, height: 860 }, collection7ProjectId = null } = {}) {
+  const context = await browser.newContext({ viewport })
   t.after(() => context.close())
   const page = await context.newPage()
+  if (installClock) await page.clock.setFixedTime(new Date('2026-01-01T00:00:00Z'))
   const errors = []
   page.on('pageerror', error => errors.push(error.message))
-  const backend = { profiles, pins, log: [] }
-  await page.addInitScript(({ bundle, storedProfile, cachedPin, savedRoute }) => {
+  let markProjectsArrived
+  const projectsArrived = new Promise(resolve => { markProjectsArrived = resolve })
+  const backend = { profiles, pins, profilesStatus, log: [], arrived: [], projectsArrived }
+  await page.addInitScript(({ bundle, storedProfile, cachedPin, savedRoute, savedRoutes }) => {
     if (sessionStorage.getItem('startup-test-seeded')) return
     sessionStorage.setItem('startup-test-seeded', '1')
     localStorage.setItem(`stimma_${bundle}_default_global_onboarding_completed`, '1')
     localStorage.setItem('stimma_install_terms_accepted', JSON.stringify({ version: 999, at: Date.now() }))
     if (storedProfile) localStorage.setItem('profileId', storedProfile)
     if (savedRoute) localStorage.setItem(`stimma_${bundle}_default_${storedProfile}_last_route`, savedRoute)
+    if (savedRoutes) {
+      localStorage.setItem('stimma_bundle_id', bundle)
+      localStorage.setItem('stimma_sandbox', 'default')
+      for (const [id, route] of Object.entries(savedRoutes)) {
+        localStorage.setItem(`stimma_${bundle}_default_${id}_last_route`, route)
+      }
+    }
     if (cachedPin) {
-      sessionStorage.setItem('stimma_global_pin_cache', JSON.stringify({
+      const pinKey = savedRoutes ? `stimma_${bundle}_default_global_pin_cache` : 'stimma_global_pin_cache'
+      sessionStorage.setItem(pinKey, JSON.stringify({
         [cachedPin.profileId]: { pin: cachedPin.pin, lastActivity: Date.now() - (cachedPin.idleMs ?? 0), timeoutMinutes: 30 },
       }))
     }
-  }, { bundle: BUNDLE, storedProfile, cachedPin, savedRoute })
+  }, { bundle: BUNDLE, storedProfile, cachedPin, savedRoute, savedRoutes })
   if (desktop) {
     // A minimal Electron bridge: same-origin backend, one ready local device,
     // and an app update check that takes a while (recorded on the page clock).
     const port = Number(new URL(server.resolvedUrls.local[0]).port)
-    await page.addInitScript(({ port, checkMs }) => {
+    await page.addInitScript(({ port, checkMs, connectionState }) => {
       window.updateChecks = []
       const calls = {
         kind: 'electron',
         getBackendPort: async () => port,
         getWindowProfile: async () => null,
-        mdGetState: async () => ({ activeDeviceId: 'local', devices: [], connectionState: 'ready' }),
+        mdGetState: async () => ({ activeDeviceId: 'local', devices: [], connectionState }),
         mdOnConnectionState: () => () => {},
         mdRefreshDevices: async () => [],
         mdLocalStatus: async () => ({}),
@@ -119,7 +130,7 @@ async function boot(t, { profiles = [profile('main')], pins = {}, storedProfile 
         },
       }
       window.stimmaDesktop = new Proxy(calls, { get: (target, key) => (key in target ? target[key] : async () => null) })
-    }, { port, checkMs: DESKTOP_CHECK_MS })
+    }, { port, checkMs: DESKTOP_CHECK_MS, connectionState: desktopConnectionState })
   }
   // Page-clock timeline: when the shell first renders, and every API request's
   // start and response end (Resource Timing), so ordering is exact.
@@ -137,9 +148,16 @@ async function boot(t, { profiles = [profile('main')], pins = {}, storedProfile 
     const url = new URL(request.url())
     const path = url.pathname
     const profileId = request.headers()['x-profile-id'] || null
+    backend.arrived.push({ method: request.method(), path, profileId })
+    if (path === '/api/projects' && request.method() === 'GET' && (!backend.pins[profileId] || request.headers()['x-profile-pin'] === backend.pins[profileId])) {
+      markProjectsArrived()
+    }
     if (stallFlows && path === '/api/preferences/experimental_flows' && request.method() === 'GET') {
       backend.resolveFlows = () => route.fulfill({ json: { value: { enabled: false } } })
       return
+    }
+    if (holdSettings && path === '/api/settings' && request.method() === 'GET') {
+      await new Promise(resolve => { backend.resolveSettings = resolve })
     }
     if (SLOW[path] === Infinity) return // a read that never answers
     await new Promise(resolve => setTimeout(resolve, SLOW[path] ?? LATENCY_MS))
@@ -151,16 +169,23 @@ async function boot(t, { profiles = [profile('main')], pins = {}, storedProfile 
       status = 403
       body = { detail: 'PIN required', requires_pin: true, profile_id: profileId }
     } else if (path === '/api/profiles') {
-      body = { profiles: backend.profiles }
+      if (backend.profilesStatus !== 200) {
+        status = backend.profilesStatus
+        body = { detail: 'Unavailable' }
+      } else {
+        body = { profiles: backend.profiles }
+      }
     } else if (path.endsWith('/verify-pin')) {
       const id = path.split('/')[3]
       const ok = JSON.parse(request.postData() || '{}').pin === backend.pins[id]
       status = ok ? 200 : 401
       body = ok ? { valid: true } : { detail: 'Invalid PIN' }
     } else if (path === '/api/settings') {
-      body = { ...settingsBody, profile_id: profileId }
+      body = { ...settingsBody, profile_id: profileId, profiles: backend.profiles }
     } else if (path === '/api/collections/7') {
-      body = { id: 7, name: 'Deep-linked collection', project_id: null, items: [], sections: [] }
+      body = { id: 7, name: 'Deep-linked collection', project_id: collection7ProjectId, items: [], sections: [] }
+    } else if (path === '/api/projects' && collection7ProjectId != null) {
+      body = [{ id: collection7ProjectId, name: 'Secret Project' }]
     } else if (path === '/api/headless/status') {
       status = 404
       body = {}
@@ -442,6 +467,162 @@ test('experimental Flows discovery cannot delay startup or overwrite a saved cho
   await backend.resolveFlows()
   await page.waitForTimeout(150)
   assert.equal(await toggle.getAttribute('aria-checked'), 'true', 'a delayed startup read cannot overwrite the saved opt-in')
+})
+
+test('transient /profiles failure at startup fails closed until retry succeeds for a PIN-protected profile', async t => {
+  const { page, backend } = await boot(t, {
+    profiles: [profile('main', { has_pin: true })],
+    pins: { main: '2468' },
+    profilesStatus: 503,
+  })
+  await page.locator('[data-pin-status-unknown]').waitFor({ state: 'visible', timeout: 30_000 })
+  assert.equal(await page.locator('.top-bar').count(), 0, 'must not fail open into unlocked shell')
+  assert.equal(count(backend, '/api/settings', { status: 200 }), 0)
+  assert.equal(count(backend, '/api/projects'), 0)
+
+  backend.profilesStatus = 200
+  await page.getByRole('button', { name: 'Retry', exact: true }).click()
+  await page.locator('.lock-screen-profile-dropdown').waitFor({ state: 'visible', timeout: 30_000 })
+  assert.equal(await page.locator('[data-pin-status-unknown]').count(), 0)
+  assert.equal(await page.locator('.top-bar').count(), 0)
+
+  await page.keyboard.type('2468')
+  await page.keyboard.press('Enter')
+  await page.locator('.top-bar').first().waitFor({ state: 'visible', timeout: 30_000 })
+})
+
+test('transient /profiles failure at startup fails closed and retry opens an unprotected profile', async t => {
+  const { page, backend } = await boot(t, {
+    profiles: [profile('main', { has_pin: false })],
+    profilesStatus: 503,
+  })
+  await page.locator('[data-pin-status-unknown]').waitFor({ state: 'visible', timeout: 30_000 })
+  assert.equal(await page.locator('.top-bar').count(), 0)
+
+  backend.profilesStatus = 200
+  await page.getByRole('button', { name: 'Retry', exact: true }).click()
+  await page.locator('.top-bar').first().waitFor({ state: 'visible', timeout: 30_000 })
+  assert.equal(await page.locator('[data-pin-status-unknown]').count(), 0)
+})
+
+test('unreachable desktop server still presents ConnectionScreen when /profiles fails', async t => {
+  const { page } = await boot(t, {
+    profiles: [profile('main', { has_pin: true })],
+    pins: { main: '2468' },
+    desktop: true,
+    desktopConnectionState: 'unreachable',
+    profilesStatus: 503,
+  })
+  await page.getByRole('button', { name: 'Choose another server', exact: true }).waitFor({ state: 'visible', timeout: 30_000 })
+  assert.equal(await page.locator('[data-pin-status-unknown]').count(), 0)
+  assert.equal(await page.locator('.top-bar').count(), 0)
+})
+
+test('non-window profile switch from the lock screen reloads cleanly and preserves a protected detail route', async t => {
+  const { page, backend } = await boot(t, {
+    profiles: [
+      profile('alpha', { name: 'Alpha', has_pin: true }),
+      profile('beta', { name: 'Beta', has_pin: true }),
+    ],
+    pins: { alpha: '1111', beta: '2222' },
+    storedProfile: 'alpha',
+    savedRoutes: { alpha: '/home', beta: '/collections/7' },
+    collection7ProjectId: 42,
+  })
+  await page.locator('.lock-screen-profile-dropdown').waitFor({ state: 'visible', timeout: 30_000 })
+  await page.evaluate(() => { window.__leakedFromAlpha = true })
+
+  await page.locator('.lock-screen-profile-dropdown button').click()
+  const reloaded = page.waitForURL('**/collections/7')
+  await page.locator('.lock-screen-profile-dropdown').getByText('Beta', { exact: true }).click()
+  await reloaded
+
+  await page.locator('.lock-screen-profile-dropdown').waitFor({ state: 'visible', timeout: 30_000 })
+  assert.equal(await page.evaluate(() => window.__leakedFromAlpha), undefined, 'page must reload to clear prior profile singletons')
+  assert.equal(await page.evaluate(() => localStorage.getItem('profileId')), 'beta')
+  assert.equal(await page.locator('.top-bar').count(), 0)
+  assert.equal(count(backend, '/api/collections/7', { status: 403 }), 0, 'must not probe protected detail route while locked')
+
+  await page.keyboard.type('2222')
+  await page.keyboard.press('Enter')
+  await page.locator('.top-bar').first().waitFor({ state: 'visible', timeout: 30_000 })
+  assert.equal(new URL(page.url()).pathname, '/collections/7')
+  assert.equal(count(backend, '/api/collections/7', { status: 200 }) >= 1, true)
+  const routeMeta = await page.evaluate(async () => {
+    const router = (await import('/src/router/index.js')).default
+    return {
+      workingProjectId: router.currentRoute.value.meta.workingProjectId,
+      deferredWhileLocked: router.currentRoute.value.meta.deferredWhileLocked,
+    }
+  })
+  assert.deepEqual(routeMeta, { workingProjectId: 42, deferredWhileLocked: undefined })
+})
+
+test('compact layout does not fetch protected detail routes while locked', async t => {
+  const { page, backend } = await boot(t, {
+    profiles: [profile('main', { has_pin: true })],
+    pins: { main: '2468' },
+    path: 'collections/7',
+    viewport: { width: 390, height: 844 },
+  })
+  await page.locator('.lock-screen-profile-dropdown').waitFor({ state: 'visible', timeout: 30_000 })
+  await page.waitForTimeout(200)
+  assert.equal(backend.arrived.filter(r => r.path === '/api/collections/7').length, 0, 'compact tab watcher must wait for unlock')
+})
+
+test('non-window profile switch from SettingsModal reloads onto target route and preserves cached PINs', async t => {
+  const { page } = await boot(t, {
+    profiles: [
+      profile('alpha', { name: 'Alpha', has_pin: true }),
+      profile('beta', { name: 'Beta', has_pin: true }),
+    ],
+    pins: { alpha: '1111', beta: '2222' },
+    storedProfile: 'alpha',
+    cachedPin: { profileId: 'alpha', pin: '1111' },
+    savedRoutes: { alpha: '/home', beta: '/browse' },
+  })
+  await shellVisibleAt(page)
+  await page.evaluate(() => { window.__leakedFromSettings = true })
+
+  const sidebar = page.locator('.navigation-sidebar')
+  await sidebar.getByRole('button', { name: 'Settings', exact: true }).click()
+  await page.getByRole('button', { name: 'Profiles', exact: true }).click()
+  const reloaded = page.waitForURL('**/browse')
+  await page.locator('[data-settings-content]').getByText('Beta', { exact: true }).click()
+  await reloaded
+
+  await page.locator('.lock-screen-profile-dropdown').waitFor({ state: 'visible', timeout: 30_000 })
+  assert.equal(await page.evaluate(() => window.__leakedFromSettings), undefined, 'SettingsModal switch must reload cleanly')
+  assert.equal(await page.evaluate(() => localStorage.getItem('profileId')), 'beta')
+  const cachedPins = await page.evaluate(bundle => JSON.parse(sessionStorage.getItem(`stimma_${bundle}_default_global_pin_cache`) || '{}'), BUNDLE)
+  assert.equal(cachedPins.alpha?.pin, '1111', 'cached PINs must not be cleared on profile switch')
+})
+
+test('a cached PIN that expires while startup awaits settings stays locked instead of revealing the shell', async t => {
+  const { page, backend } = await boot(t, {
+    profiles: [profile('main', { has_pin: true })],
+    pins: { main: '2468' },
+    cachedPin: { profileId: 'main', pin: '2468', idleMs: 0 },
+    holdSettings: true,
+    installClock: true,
+  })
+  t.after(() => backend.resolveSettings?.())
+  // /api/projects is prefetched only after checkStartupPin() enters the
+  // unlocked branch (`!startLocked`), proving the PIN was valid there.
+  let projectsTimer
+  await Promise.race([
+    backend.projectsArrived.finally(() => clearTimeout(projectsTimer)),
+    new Promise((_, reject) => {
+      projectsTimer = setTimeout(() => reject(new Error('Timed out waiting for authenticated /api/projects prefetch')), 30_000)
+    }),
+  ])
+  // Advance past the 30-minute idle deadline while loadAppSettings() is awaited.
+  await page.clock.setFixedTime(new Date('2026-01-01T00:31:00Z'))
+  backend.resolveSettings()
+  await page.locator('.lock-screen-profile-dropdown').waitFor({ state: 'visible', timeout: 30_000 })
+  await page.waitForTimeout(200)
+  assert.equal(await page.evaluate(() => window.__shellAt), undefined, 'shell must never have rendered')
+  assert.equal(await page.locator('.top-bar').count(), 0, 'expired PIN during startup must not reveal the shell')
 })
 
 })
