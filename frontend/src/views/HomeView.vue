@@ -25,7 +25,20 @@
           <div class="relative mb-[var(--hub-hero-gap)] text-center">
             <h1 class="font-brand text-[length:var(--hub-hero-size)] compact:leading-tight font-medium tracking-tight text-content">{{ projectId ? 'What shall we make?' : (greetingParts.pre + greetingParts.word + greetingParts.post) }}</h1>
             <!-- Scope feedback stays with the Home content. -->
-            <p v-if="projectId" class="mt-1.5 text-sm text-content-muted compact:hidden">{{ `In ${project.name || 'Untitled project'}` }}</p>
+            <!-- The project's name renames in place (phones rename from the header). -->
+            <p v-if="projectId" class="mt-1.5 flex items-center justify-center text-sm text-content-muted compact:hidden">
+              In&nbsp;<input
+                v-model="projectNameDraft"
+                v-no-autocorrect
+                aria-label="Project name"
+                title="Rename project"
+                placeholder="Name this project…"
+                class="-mx-1 min-w-[4ch] max-w-80 [field-sizing:content] rounded border border-transparent bg-transparent px-1 py-0.5 text-sm text-content-secondary outline-none transition-colors placeholder:text-content-muted hover:bg-overlay-subtle focus:border-accent focus:bg-overlay-subtle"
+                @keydown.enter.prevent="$event.target.blur()"
+                @keydown.esc.prevent="projectNameDraft = project.name || ''; $event.target.blur()"
+                @blur="saveProjectName"
+              />
+            </p>
           </div>
 
           <div class="relative w-full max-w-[var(--hub-column)]">
@@ -342,6 +355,7 @@ import EntityIcon from '../components/EntityIcon.vue'
 import EntityContextMenu from '../components/EntityContextMenu.vue'
 import ChatInputBox from '../components/chat/ChatInputBox.vue'
 import SetStackPreview from '../components/chat/SetStackPreview.vue'
+import { useWorkingContext } from '../composables/useWorkingContext'
 import { useMediaState } from '../composables/useMediaState'
 import ChatModelPicker from '../components/chat/ChatModelPicker.vue'
 import { replacementFor } from '../utils/servedChange'
@@ -382,6 +396,23 @@ const { allowsAutofocus } = useViewport()
 
 const props = defineProps({ project: { type: Object, default: null } })
 const projectId = computed(() => props.project?.id ?? null)
+const { updateProject } = useMediaApi()
+const { rememberProject } = useWorkingContext()
+const projectNameDraft = ref('')
+watch(() => props.project?.name, name => { projectNameDraft.value = name || '' }, { immediate: true })
+async function saveProjectName() {
+  const name = projectNameDraft.value.trim()
+  if (!props.project || !name || name === (props.project.name || '')) {
+    projectNameDraft.value = props.project?.name || ''
+    return
+  }
+  try {
+    rememberProject(await updateProject(props.project.id, { name }))
+  } catch {
+    projectNameDraft.value = props.project.name || ''
+    addToast('Could not rename the project.', 'warning')
+  }
+}
 const router = useRouter()
 const { getCollections, getCollection, addMediaToCollection, deleteCollection, restoreCollection, updateCollection } = useMediaApi()
 // Face-aware framing for "Jump back in" cover art (see useFaceFocalPoints).
