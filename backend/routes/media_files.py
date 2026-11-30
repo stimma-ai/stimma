@@ -46,21 +46,19 @@ class TemporaryFileResponse(FileResponse):
             shutil.rmtree(self.cleanup_dir, ignore_errors=True)
 
 
-# Cache headers for immutable content (db_guid in URL makes it globally unique)
-# Note: CORS headers are added here because FileResponse doesn't always get
-# processed by the CORS middleware correctly in all contexts (e.g., image loading
-# from cross-origin in Tauri dev mode)
+# Serve media and thumbnail responses with Cache-Control: no-store so Chromium's
+# uninspectable HTTP disk cache never retains permanently deleted media bytes.
+# Clients cache media surgically by file_hash in Electron's local proxy cache or
+# Cache Storage and evict entries immediately on delete or offline reconnect.
 CACHE_HEADERS = {
-    'Cache-Control': 'public, max-age=31536000, immutable',
+    'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
     'Access-Control-Allow-Origin': '*',
+    'X-Stimma-Media-Cacheable': '1',
 }
 
-# Revalidate ID-based files and thumbnails. Historical migrations allowed ID
-# reuse, so existing browser entries can refer to an earlier payload. Only
-# content-addressed URLs may promise immutability.
 ID_KEYED_CACHE_HEADERS = {
-    'Cache-Control': 'no-cache',
+    'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
     'Access-Control-Allow-Origin': '*',
 }
@@ -2035,7 +2033,7 @@ async def _video_playback_part(file_hash: str, rendition: str, part_name: str, r
             from urllib.parse import urlencode
             manifest = await asyncio.to_thread(video_playback.describe, source, file_hash)
             if rendition == "auto":
-                query = urlencode({key: request.query_params[key] for key in ("profile", "pin") if key in request.query_params})
+                query = urlencode({key: request.query_params[key] for key in ("profile", "pin", "cv") if key in request.query_params})
                 suffix = f"?{query}" if query else ""
                 lines = ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-INDEPENDENT-SEGMENTS"]
                 init = await video_playback.part(source, file_hash, manifest["renditions"][0]["id"], "init.mp4")
@@ -2044,11 +2042,11 @@ async def _video_playback_part(file_hash: str, rendition: str, part_name: str, r
                 for variant in manifest["renditions"]:
                     average = variant["video_bitrate"] + (128_000 if manifest["has_audio"] else 0)
                     lines += [f'#EXT-X-STREAM-INF:BANDWIDTH={variant["bandwidth"]},AVERAGE-BANDWIDTH={average},RESOLUTION={variant["width"]}x{variant["height"]},FRAME-RATE={fps:.3f},CODECS="{codecs}"', f'../{variant["id"]}/index.m3u8{suffix}']
-                return PlainTextResponse("\n".join(lines) + "\n", media_type="application/vnd.apple.mpegurl")
+                return PlainTextResponse("\n".join(lines) + "\n", media_type="application/vnd.apple.mpegurl", headers={"Cache-Control": "no-store"})
             if rendition not in {r["id"] for r in manifest["renditions"]}:
                 raise ValueError("Unknown rendition")
-            query = urlencode({key: request.query_params[key] for key in ("profile", "pin") if key in request.query_params})
-            return PlainTextResponse(video_playback.playlist(manifest, f"?{query}" if query else ""), media_type="application/vnd.apple.mpegurl")
+            query = urlencode({key: request.query_params[key] for key in ("profile", "pin", "cv") if key in request.query_params})
+            return PlainTextResponse(video_playback.playlist(manifest, f"?{query}" if query else ""), media_type="application/vnd.apple.mpegurl", headers={"Cache-Control": "no-store"})
         await session.commit()
         path = await video_playback.part(source, file_hash, rendition, part_name)
     except ValueError as exc:
@@ -3370,6 +3368,7 @@ async def _serve_image_variant(
         if transient:
             # A fallback after a failure must not be cached as the variant.
             response_headers['Cache-Control'] = 'no-store'
+            response_headers.pop('X-Stimma-Media-Cacheable', None)
         return FileResponse(
             source,
             media_type=_IMAGE_MEDIA_TYPES.get(fmt, 'application/octet-stream'),
@@ -4289,3 +4288,64 @@ async def export_media(
             except Exception:
                 pass
         raise
+
+
+CACHE_CHECK_LIVE_MAX_HASHES = 5000
+
+
+class CacheCheckLiveRequest(BaseModel):
+    hashes: List[str] = []
+
+
+@router.post("/db/{db_guid}/cache/check-live")
+async def check_live_media_hashes(
+    db_guid: str,
+    body: CacheCheckLiveRequest,
+    session: AsyncSession = Depends(get_db_session_by_guid),
+):
+    """Return which locally cached file_hashes are still live in this profile DB.
+
+    Active and in-Trash items remain live; only permanently deleted (or
+    deletion-pending) items are absent. Paired with ``deletion_epoch`` so
+    clients reconcile offline permanent deletions without any server tombstone
+    log of deleted IDs or hashes.
+    """
+    from fastapi.responses import JSONResponse
+    from deletion_epoch import get_deletion_epoch
+    from utils.sql_chunks import sql_in_chunks
+
+    if len(body.hashes) > CACHE_CHECK_LIVE_MAX_HASHES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"At most {CACHE_CHECK_LIVE_MAX_HASHES} hashes per request",
+        )
+
+    unique_hashes = list(dict.fromkeys(h for h in body.hashes if isinstance(h, str) and h))
+    live_set: set[str] = set()
+    # pysqlite does not issue BEGIN before SELECT, so explicitly open a deferred
+    # read transaction to pin one SQLite WAL snapshot across all hash chunks
+    # and the deletion_epoch read.
+    conn = await session.connection()
+    await conn.exec_driver_sql("BEGIN")
+    try:
+        for chunk in sql_in_chunks(unique_hashes):
+            live_set.update(
+                await session.scalars(
+                    select(MediaItem.file_hash)
+                    .where(
+                        MediaItem.file_hash.in_(chunk),
+                        MediaItem.deletion_pending_at.is_(None),
+                    )
+                    .distinct()
+                )
+            )
+        epoch = await get_deletion_epoch(session)
+    finally:
+        await session.rollback()
+
+    live_ordered = [h for h in unique_hashes if h in live_set]
+    return JSONResponse(
+        content={"live": live_ordered, "deletion_epoch": epoch},
+        headers={"Cache-Control": "no-store"},
+    )
+

@@ -6,7 +6,18 @@ import net from 'node:net'
 import path from 'node:path'
 import zlib from 'node:zlib'
 
-import { DEVICE_SESSION_HEADER, forwardHeaders, getProxyPort, loggableUrl, setProxyTarget, startProxy, stopProxy } from '../src/proxy.ts'
+import {
+  DEVICE_SESSION_HEADER,
+  evictProxyMediaCacheHashes,
+  forwardHeaders,
+  getProxyPort,
+  invalidateProxyMediaCacheWrites,
+  listProxyMediaCacheHashes,
+  loggableUrl,
+  setProxyTarget,
+  startProxy,
+  stopProxy,
+} from '../src/proxy.ts'
 import { makeScratchDir } from './scratch.mjs'
 
 const scratchCleanups = new Set<() => void>()
@@ -476,3 +487,313 @@ test('retries a bodiless request once when a pooled socket was closed upstream',
   stopProxy()
   await new Promise<void>((resolve) => upstream.close(() => resolve()))
 })
+
+test('caches hash-keyed media with Cache-Control: no-store, evicts by hash, and bypasses PIN requests', async () => {
+  const dir = tmpDir()
+  let upstreamHits = 0
+  const up = await upstream((_req, res) => {
+    upstreamHits += 1
+    res.writeHead(200, {
+      'content-type': 'image/webp',
+      'cache-control': 'no-store',
+      'x-stimma-profile-open': '1',
+      'x-stimma-media-cacheable': '1',
+    })
+    res.end(`thumb-v${upstreamHits}`)
+  })
+
+  const port = await startProxy(dir)
+  setProxyTarget({ host: '127.0.0.1', port: up.port })
+
+  // 1. First request misses cache and hits upstream.
+  const first = await get(port, '/api/db/guid_a/thumbnail/hash_001?size=256')
+  assert.equal(first.status, 200)
+  assert.equal(first.body, 'thumb-v1')
+  assert.equal(first.headers['cache-control'], 'no-store')
+  assert.equal(upstreamHits, 1)
+  assert.deepEqual(listProxyMediaCacheHashes('guid_a'), ['hash_001'])
+
+  // 2. Second request is served from the proxy's surgical cache with no-store.
+  const second = await get(port, '/api/db/guid_a/thumbnail/hash_001?size=256')
+  assert.equal(second.status, 200)
+  assert.equal(second.body, 'thumb-v1')
+  assert.equal(second.headers['cache-control'], 'no-store')
+  assert.equal(second.headers['x-stimma-media-cache'], 'HIT')
+  assert.equal(upstreamHits, 1)
+
+  // 3. Surgical eviction forces the next request to hit upstream again.
+  assert.equal(evictProxyMediaCacheHashes('guid_a', ['hash_001']), 1)
+  assert.deepEqual(listProxyMediaCacheHashes('guid_a'), [])
+  const afterEvict = await get(port, '/api/db/guid_a/thumbnail/hash_001?size=256')
+  assert.equal(afterEvict.body, 'thumb-v2')
+  assert.equal(upstreamHits, 2)
+
+  // 4. Requests carrying a profile PIN always bypass the disk cache.
+  const pin1 = await get(port, '/api/db/guid_a/thumbnail/hash_pin?size=256&pin=9999')
+  const pin2 = await get(port, '/api/db/guid_a/thumbnail/hash_pin?size=256&pin=9999')
+  assert.equal(pin1.body, 'thumb-v3')
+  assert.equal(pin2.body, 'thumb-v4')
+  assert.equal(upstreamHits, 4)
+  assert.ok(!listProxyMediaCacheHashes('guid_a').includes('hash_pin'))
+
+  stopProxy()
+  await closeUpstream(up)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('S1: enforces PIN authorization on cache hits, evicts on PIN enable, and fails closed across restart', async () => {
+  const dir = tmpDir()
+  let pinProtected = false
+  let mediaHits = 0
+  const up = await upstream((req, res) => {
+    if (req.method === 'PATCH' && req.url === '/api/profiles/p1/pin') {
+      pinProtected = true
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ success: true, has_pin: true, db_guid: 'guid_pin_test' }))
+      return
+    }
+    if (req.url?.startsWith('/api/db/guid_pin_test/thumbnail/')) {
+      mediaHits += 1
+      if (pinProtected) {
+        res.writeHead(403, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+        res.end(JSON.stringify({ detail: 'PIN required' }))
+        return
+      }
+      res.writeHead(200, {
+        'content-type': 'image/webp',
+        'cache-control': 'no-store',
+        'x-stimma-profile-open': '1',
+        'x-stimma-media-cacheable': '1',
+      })
+      res.end(`secret-v${mediaHits}`)
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+
+  try {
+    const port1 = await startProxy(dir)
+    setProxyTarget({ host: '127.0.0.1', port: up.port })
+
+    // Warm cache while profile is open.
+    const warm = await get(port1, '/api/db/guid_pin_test/thumbnail/hash_secret?size=128', { connection: 'close' })
+    assert.equal(warm.status, 200)
+    assert.equal(mediaHits, 1)
+    const hit = await get(port1, '/api/db/guid_pin_test/thumbnail/hash_secret?size=128', { connection: 'close' })
+    assert.equal(hit.headers['x-stimma-media-cache'], 'HIT')
+    assert.equal(mediaHits, 1)
+
+    // Restart proxy while disk cache still holds bytes on disk; cold start must NOT serve HIT
+    // if backend now requires a PIN.
+    stopProxy()
+    pinProtected = true
+    const port2 = await startProxy(dir)
+    setProxyTarget({ host: '127.0.0.1', port: up.port })
+
+    const afterRestartLocked = await get(port2, '/api/db/guid_pin_test/thumbnail/hash_secret?size=128', { connection: 'close' })
+    assert.equal(afterRestartLocked.status, 403)
+    assert.equal(afterRestartLocked.headers['x-stimma-media-cache'], undefined)
+    assert.deepEqual(listProxyMediaCacheHashes('guid_pin_test'), [])
+
+    // Re-open, warm again, then enable PIN via PATCH /api/profiles/p1/pin while proxy is running.
+    pinProtected = false
+    const rewarm = await get(port2, '/api/db/guid_pin_test/thumbnail/hash_secret?size=128', { connection: 'close' })
+    assert.equal(rewarm.status, 200)
+    assert.deepEqual(listProxyMediaCacheHashes('guid_pin_test'), ['hash_secret'])
+
+    const patchRes = await get(port2, '/api/profiles/p1/pin', { connection: 'close' }, 'PATCH')
+    assert.equal(patchRes.status, 200)
+    assert.deepEqual(listProxyMediaCacheHashes('guid_pin_test'), [])
+
+    const blocked = await get(port2, '/api/db/guid_pin_test/thumbnail/hash_secret?size=128', { connection: 'close' })
+    assert.equal(blocked.status, 403)
+    assert.equal(blocked.headers['x-stimma-media-cache'], undefined)
+  } finally {
+    stopProxy()
+    await closeUpstream(up)
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('S3: in-flight upstream response evicted mid-stream never resurrects deleted hash on disk', async () => {
+  const dir = tmpDir()
+  let upstreamHits = 0
+  let releaseSecondChunk: (() => void) | null = null
+  let firstChunkSent: (() => void) | null = null
+  const firstChunkPromise = new Promise<void>((resolve) => {
+    firstChunkSent = resolve
+  })
+
+  const up = await upstream((_req, res) => {
+    upstreamHits += 1
+    if (upstreamHits === 1) {
+      res.writeHead(200, {
+        'content-type': 'image/webp',
+        'cache-control': 'no-store',
+        'x-stimma-profile-open': '1',
+        'x-stimma-media-cacheable': '1',
+      })
+      res.write('deleted-bytes-')
+      firstChunkSent?.()
+      releaseSecondChunk = () => res.end('tail')
+      return
+    }
+    res.writeHead(404, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+    res.end(JSON.stringify({ detail: 'Not found' }))
+  })
+
+  const port = await startProxy(dir)
+  setProxyTarget({ host: '127.0.0.1', port: up.port })
+
+  const inflight = get(port, '/api/db/guid_race/thumbnail/hash_victim?size=256')
+  await firstChunkPromise
+
+  // Evict while upstream response is still streaming.
+  evictProxyMediaCacheHashes('guid_race', ['hash_victim'])
+  releaseSecondChunk!()
+
+  const firstRes = await inflight
+  assert.equal(firstRes.status, 200)
+  assert.equal(firstRes.body, 'deleted-bytes-tail')
+
+  // The stale in-flight write must have been discarded.
+  assert.deepEqual(listProxyMediaCacheHashes('guid_race'), [])
+  const followUp = await get(port, '/api/db/guid_race/thumbnail/hash_victim?size=256')
+  assert.equal(followUp.status, 404)
+  assert.equal(followUp.headers['x-stimma-media-cache'], undefined)
+
+  stopProxy()
+  await closeUpstream(up)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('S14: invalidateProxyMediaCacheWrites discards in-flight fills even when cache index was empty', async () => {
+  const dir = tmpDir()
+  let releaseBody: (() => void) | null = null
+  let startedResolve: (() => void) | null = null
+  const started = new Promise<void>((resolve) => {
+    startedResolve = resolve
+  })
+  let hits = 0
+
+  const up = await upstream((_req, res) => {
+    hits += 1
+    if (hits === 1) {
+      res.writeHead(200, {
+        'content-type': 'image/webp',
+        'cache-control': 'no-store',
+        'x-stimma-profile-open': '1',
+        'x-stimma-media-cacheable': '1',
+      })
+      res.write('stale-')
+      startedResolve?.()
+      releaseBody = () => res.end('payload')
+      return
+    }
+    res.writeHead(404, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+    res.end(JSON.stringify({ detail: 'Deleted' }))
+  })
+
+  try {
+    const port = await startProxy(dir)
+    setProxyTarget({ host: '127.0.0.1', port: up.port })
+
+    const inflight = get(port, '/api/db/guid_s14/thumbnail/hash_inflight?size=128')
+    await started
+
+    // Cache index is still empty when epoch advances and invalidates pending writes.
+    assert.deepEqual(listProxyMediaCacheHashes('guid_s14'), [])
+    invalidateProxyMediaCacheWrites('guid_s14')
+    releaseBody!()
+
+    const first = await inflight
+    assert.equal(first.status, 200)
+    assert.equal(first.body, 'stale-payload')
+    assert.deepEqual(listProxyMediaCacheHashes('guid_s14'), [])
+
+    const second = await get(port, '/api/db/guid_s14/thumbnail/hash_inflight?size=128')
+    assert.equal(second.status, 404)
+    assert.equal(second.headers['x-stimma-media-cache'], undefined)
+  } finally {
+    stopProxy()
+    await closeUpstream(up)
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('S23: open-profile response without x-stimma-media-cacheable is not cached and keeps profile open', async () => {
+  const dir = tmpDir()
+  let variantHits = 0
+  let thumbHits = 0
+  const up = await upstream((req, res) => {
+    if (req.url?.includes('/variant/screen')) {
+      variantHits += 1
+      if (variantHits === 1) {
+        // Transient fallback: open profile, 200 OK, but NOT cache-eligible.
+        res.writeHead(200, {
+          'content-type': 'image/png',
+          'cache-control': 'no-store',
+          'x-stimma-profile-open': '1',
+        })
+        res.end('full-original-fallback')
+        return
+      }
+      res.writeHead(200, {
+        'content-type': 'image/webp',
+        'cache-control': 'no-store',
+        'x-stimma-profile-open': '1',
+        'x-stimma-media-cacheable': '1',
+      })
+      res.end('generated-screen-variant')
+      return
+    }
+    thumbHits += 1
+    res.writeHead(200, {
+      'content-type': 'image/webp',
+      'cache-control': 'no-store',
+      'x-stimma-profile-open': '1',
+      'x-stimma-media-cacheable': '1',
+    })
+    res.end(`durable-thumb-${thumbHits}`)
+  })
+
+  try {
+    const port = await startProxy(dir)
+    setProxyTarget({ host: '127.0.0.1', port: up.port })
+
+    // Warm durable thumbnail first.
+    const t1 = await get(port, '/api/db/guid_s23/thumbnail/hash_t1?size=128')
+    assert.equal(t1.status, 200)
+    assert.equal(thumbHits, 1)
+
+    // Transient variant fallback returns 200 but is NOT cached.
+    const v1 = await get(port, '/api/db/guid_s23/media/by-hash/hash_v1/variant/screen?v=1')
+    assert.equal(v1.status, 200)
+    assert.equal(v1.body, 'full-original-fallback')
+    assert.ok(!listProxyMediaCacheHashes('guid_s23').includes('hash_v1'))
+
+    // Existing durable cache entry for the open profile was NOT evicted by the transient fallback.
+    const t2 = await get(port, '/api/db/guid_s23/thumbnail/hash_t1?size=128')
+    assert.equal(t2.headers['x-stimma-media-cache'], 'HIT')
+    assert.equal(thumbHits, 1)
+
+    // Retry of the variant reaches upstream, succeeds with cacheable header, and caches cleanly.
+    const v2 = await get(port, '/api/db/guid_s23/media/by-hash/hash_v1/variant/screen?v=1')
+    assert.equal(v2.status, 200)
+    assert.equal(v2.body, 'generated-screen-variant')
+    assert.equal(variantHits, 2)
+
+    const v3 = await get(port, '/api/db/guid_s23/media/by-hash/hash_v1/variant/screen?v=1')
+    assert.equal(v3.headers['x-stimma-media-cache'], 'HIT')
+    assert.equal(v3.body, 'generated-screen-variant')
+    assert.equal(variantHits, 2)
+  } finally {
+    stopProxy()
+    await closeUpstream(up)
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+
+

@@ -858,6 +858,13 @@ class GenerationJob(Base):
 
     def to_dict(self):
         """Convert to dictionary for API responses."""
+        inputs_scrubbed = False
+        if self.parameters:
+            try:
+                parsed_params = json.loads(self.parameters)
+                inputs_scrubbed = isinstance(parsed_params, dict) and parsed_params.get("_scrubbed") is True
+            except (json.JSONDecodeError, TypeError):
+                inputs_scrubbed = False
         return {
             "id": self.id,
             "status": self.status,
@@ -866,6 +873,7 @@ class GenerationJob(Base):
             "generator_name": self.generator_name,
             "model_name": self.model_name,
             "parameters": self.parameters,
+            "inputs_scrubbed": inputs_scrubbed,
             "folder_path": self.folder_path,
             "generator_instance_id": self.generator_instance_id,
             "backend_name": self.backend_name,

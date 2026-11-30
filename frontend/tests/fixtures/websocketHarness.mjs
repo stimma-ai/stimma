@@ -69,20 +69,25 @@ export function websocketHarness({ mobile = false, remoteDevice = false, profile
   const recovery = createTransportRecovery({ schedule: clock.setTimeout, cancel: clock.clearTimeout })
   const scope = createRealtimeScope({ schedule: fn => fn(), setTimer: clock.setTimeout, clearTimer: clock.clearTimeout, warn: () => {} })
   before(scope)
-  const names = ['ref', 'shallowRef', 'getCurrentProfileId', 'getWsBase', 'isApiInitialized', 'addToast', 'removeToast',
+  const noopMediaCacheCoordinator = {
+    reconcileDeletionEpoch: async () => {},
+    handleProfileUpdatedEvent: async () => {},
+    handlePermanentDeletionEvent: async () => {},
+  }
+  const names = ['ref', 'shallowRef', 'getCurrentProfileId', 'isCurrentProfileLocked', 'getWsBase', 'isApiInitialized', 'addToast', 'removeToast',
     'window', 'document', 'WebSocket', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date', 'console',
     'mobileRecoveryEnabled', 'mobileTransportAdmitsSocket', 'mobileTransportEpoch', 'onMobileTransportAdmit',
     'onMobileTransportReady', 'setMobileSocketReady', 'createReconnectBackoff', 'LOCAL_RECONNECT', 'REMOTE_RECONNECT',
-    'realtimeScope', 'installRealtimeScope', 'getCachedPin', 'rejectCachedPin', 'PIN_REJECTED_CLOSE_CODE']
+    'realtimeScope', 'installRealtimeScope', 'getCachedPin', 'rejectCachedPin', 'PIN_REJECTED_CLOSE_CODE', 'mediaCacheCoordinator']
   const create = new Function(...names, `${source}; return { useWebSocket, setRemoteServerConnection }`)
-  const module = create(value => ({ value }), value => ({ value }), () => profile, () => url, () => true, () => {}, () => {},
+  const module = create(value => ({ value }), value => ({ value }), () => profile, () => false, () => url, () => true, () => {}, () => {},
     window, document, Socket, clock.setTimeout, clock.clearTimeout, clock.setInterval, clock.clearInterval,
     { now: clock.now }, quiet,
     mobile, () => !mobile || recovery.admitsSocket, () => (mobile ? recovery.epoch : 0),
     listener => (mobile ? recovery.onAdmit(listener) : () => {}), listener => (mobile ? recovery.onReady(listener) : () => {}),
     ready => { if (mobile) recovery.socket(ready) },
     () => createReconnectBackoff({ random: () => 1, now: clock.now }), LOCAL_RECONNECT, REMOTE_RECONNECT,
-    scope, () => {}, getCachedPin, rejectCachedPin, PIN_REJECTED_CLOSE_CODE)
+    scope, () => {}, getCachedPin, rejectCachedPin, PIN_REJECTED_CLOSE_CODE, noopMediaCacheCoordinator)
   module.setRemoteServerConnection(remoteDevice)
   const api = module.useWebSocket()
   const native = (generation, phase, budgetMs = 0) => recovery.nativeState({ generation, phase, budgetMs })

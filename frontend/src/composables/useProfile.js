@@ -11,6 +11,7 @@ import { desktop } from '../desktop'
 import { getCachedPin, syncPinTimeouts, syncNativePrivacyProtection } from './usePinLock'
 import { configureSettingsAccess, readProfiles } from './useBootstrapSnapshot'
 import { getSavedRouteForProfile } from './useRouteRestore'
+import { syncBrowserMediaCacheProfileStates } from '../utils/mediaCache'
 
 // Global reactive state (shared across all components)
 const currentProfileId = ref(localStorage.getItem('profileId') || null)
@@ -109,6 +110,14 @@ export function getCurrentDbGuid() {
   return currentDbGuid.value
 }
 
+/**
+ * Get the current profile's persisted deletion_epoch from profile bootstrap.
+ */
+export function getCurrentDeletionEpoch() {
+  const profile = profiles.value.find(p => p.id === currentProfileId.value)
+  return typeof profile?.deletion_epoch === 'number' ? profile.deletion_epoch : null
+}
+
 // Runs between the ID changing and 'profile-changed', ahead of every listener:
 // the workspace detaches here, so no listener reads the old profile's documents.
 // (Listener order on window is registration order, whatever the phase.)
@@ -172,6 +181,15 @@ export function setCurrentProfileId(profileId, { report = true } = {}) {
   window.dispatchEvent(new CustomEvent('profile-changed', { detail: { profileId } }))
 }
 
+async function clearDesktopDragCache() {
+  if (!isDesktop() || typeof desktop?.clearDragCache !== 'function') return
+  try {
+    await desktop.clearDragCache()
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
 /**
  * Switch this window to `profileId` and reload onto its saved route so no
  * profile-scoped views, `<KeepAlive>` caches, or module singletons survive.
@@ -182,6 +200,7 @@ export async function reloadToProfile(profileId) {
   const targetRoute = getSavedRouteForProfile(profileId)
   setCurrentProfileId(profileId, { report: false })
   await reportWindowProfile(profileId)
+  await clearDesktopDragCache()
   navigateToProfileRoute(targetRoute)
 }
 
@@ -229,9 +248,30 @@ export async function loadProfiles({ reuse = false, throwOnError = false, reload
     const data = await readProfiles(reuse ? { maxAgeMs: PROFILES_REUSE_MAX_AGE_MS } : { fresh: true })
     const currentId = currentProfileId.value
     // Whether this window was showing the current profile, rather than starting up.
+    const previousPinById = new Map(
+      profiles.value.map(p => [p.id, Boolean(p?.has_pin)]),
+    )
     const wasListed = !!currentId && profiles.value.some(p => p.id === currentId)
     profiles.value = data.profiles
     syncPinTimeouts(profiles.value)
+    const pinStates = profiles.value
+      .filter(p => p && typeof p.db_guid === 'string' && p.db_guid && typeof p.has_pin === 'boolean')
+      .map(p => ({ dbGuid: p.db_guid, hasPin: p.has_pin }))
+    const newlyProtected = profiles.value.some(
+      p => p && p.has_pin === true && previousPinById.get(p.id) === false,
+    )
+    if (pinStates.length > 0) {
+      if (isDesktop()) {
+        if (typeof desktop?.syncMediaCacheProfileStates === 'function') {
+          void Promise.resolve(desktop.syncMediaCacheProfileStates(pinStates)).catch(() => {})
+        }
+        if (newlyProtected) {
+          void clearDesktopDragCache()
+        }
+      } else {
+        void syncBrowserMediaCacheProfileStates(pinStates).catch(() => {})
+      }
+    }
 
     // If current profile ID is null or doesn't match any loaded profile,
     // set it to the first profile's ID
@@ -250,6 +290,7 @@ export async function loadProfiles({ reuse = false, throwOnError = false, reload
         // Everything on screen, and the workspace it reads, belongs to the
         // deleted profile: start over on the fallback's own last route.
         await reportWindowProfile(fallback)
+        await clearDesktopDragCache()
         navigateToProfileRoute(getSavedRouteForProfile(fallback))
       } else {
         syncNativePrivacyProtection()

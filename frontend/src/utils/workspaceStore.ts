@@ -244,7 +244,7 @@ function coalesce(older: PendingOp, newer: PendingOp): PendingOp {
   return { ...newer, set, unset }
 }
 
-const REFUSED = new Set([409, 413, 422])
+const REFUSED = new Set([409, 410, 413, 422])
 
 async function postBatch(profile: string | null, batch: Batch) {
   const { data } = await axios.post(
@@ -868,13 +868,18 @@ export async function fetchBlobDoc(key: string): Promise<string | null> {
 }
 
 export async function storeBlobDoc(key: string, body: string, options?: { ifAbsent?: boolean }): Promise<void> {
-  const { data } = await axios.put(`${getApiBase()}/workspace/blobs/${encodeURI(key)}`, body, {
-    params: { origin: clientId, if_absent: options?.ifAbsent ?? false },
-    headers: { 'Content-Type': 'application/octet-stream' },
-  })
-  // Keep the listing current without waiting for the event we'll ignore.
-  for (const change of data?.changes ?? []) {
-    docs.set(docId(change.namespace, change.key), { value: {}, rev: change.rev })
+  try {
+    const { data } = await axios.put(`${getApiBase()}/workspace/blobs/${encodeURI(key)}`, body, {
+      params: { origin: clientId, if_absent: options?.ifAbsent ?? false },
+      headers: { 'Content-Type': 'application/octet-stream' },
+    })
+    // Keep the listing current without waiting for the event we'll ignore.
+    for (const change of data?.changes ?? []) {
+      docs.set(docId(change.namespace, change.key), { value: {}, rev: change.rev })
+    }
+  } catch (error: any) {
+    if (error?.response?.status === 410) return
+    throw error
   }
 }
 

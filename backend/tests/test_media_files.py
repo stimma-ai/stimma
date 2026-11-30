@@ -378,9 +378,9 @@ class TestFileCacheHeaders:
             response = await client.get(url)
             assert response.status_code == 200, url
             assert "immutable" not in response.headers.get("cache-control", ""), url
-            assert response.headers["cache-control"] == "no-cache", url
+            assert response.headers["cache-control"] == "no-store", url
 
-    async def test_hash_keyed_file_stays_immutable(self, client: AsyncClient, db_session, tmp_path):
+    async def test_hash_keyed_file_uses_no_store(self, client: AsyncClient, db_session, tmp_path):
         file_path = tmp_path / "hash-keyed.png"
         file_hash = generate_test_image(file_path, color=(30, 20, 10))
 
@@ -391,7 +391,7 @@ class TestFileCacheHeaders:
 
         response = await client.get(f"/api/db/{db_guid}/media/by-hash/{file_hash}/file")
         assert response.status_code == 200
-        assert "immutable" in response.headers["cache-control"]
+        assert response.headers["cache-control"] == "no-store"
 
     @pytest.mark.parametrize("mode", ["crop", "fit"])
     @pytest.mark.parametrize("size", [64, 128])
@@ -412,7 +412,7 @@ class TestFileCacheHeaders:
                 response = await client.get(url, params={"size": size, "mode": mode, "theme": "light"}, follow_redirects=False)
                 assert response.status_code == 200, url
                 assert "location" not in response.headers
-                assert response.headers.get("cache-control") == "no-cache"
+                assert response.headers.get("cache-control") == "no-store"
                 assert response.headers["content-type"] == "image/png"
                 with Image.open(io.BytesIO(response.content)) as image:
                     assert image.size == ((size, size) if mode == "crop" else (int(size * 146 / 200), size))

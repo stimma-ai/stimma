@@ -590,7 +590,7 @@ async def test_batch_completion_broadcasts_scoped_to_job_profile(db_session):
         await mgr._handle_batch_job_completion(job, None, "profile_b")
 
     events = [ev for ev, _, _, _ in broadcasts]
-    assert events == ["batch_job_completed", "batch_completed"]
+    assert events == ["batch_job_completed", "generation_jobs_scrubbed", "batch_completed"]
     for ev, data, include_profile, scope_pid in broadcasts:
         assert include_profile is True
         assert data["profile_id"] == "profile_b", f"{ev} missing explicit profile_id"

@@ -81,7 +81,7 @@ export const STATE_REGISTRY = {
     'theme', 'stimma_install_theme', 'stimma_hide_prices', 'stimma_hide_account', 'stimma:flags', 'stimma-viewport-override',
     'mask_editor:editor_height', 'workspace_outbox',
     'workspace_migrated', 'workspace_blobs_migrated', 'workspace_client_id', 'tool:pending_input',
-    'tool:pending_generation', 'tool:pending_generation_mask',
+    'tool:pending_generation', 'tool:pending_generation_mask', 'stimma:deletion_epoch',
   ],
   /** Names in the server's user_preferences, which was never client storage. */
   serverPreference: [

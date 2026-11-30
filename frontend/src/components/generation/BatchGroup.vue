@@ -76,6 +76,7 @@
           <span class="text-red-400 text-lg leading-none">✕</span>
           <div class="flex items-center gap-1.5">
             <button
+              v-if="canRetry(cell.job)"
               @click.stop="$emit('retry-job', cell.job.id)"
               class="text-[11px] px-2 py-0.5 rounded bg-overlay-medium hover:bg-overlay-strong text-content"
             >Retry</button>
@@ -101,7 +102,7 @@ import StatusDot from '../ui/StatusDot.vue'
 import Spinner from '../ui/Spinner.vue'
 import { isVideo as isVideoMedia } from '../../utils/mediaTypes'
 
-interface Job { id: number; status: string; result_media_id?: number; result_asset_id?: number; expires_at?: string; parameters?: string }
+interface Job { id: number; status: string; result_media_id?: number; result_asset_id?: number; expires_at?: string; parameters?: string; inputs_scrubbed?: boolean }
 interface Marker { id: number; name: string; color: string; icon_svg: string }
 interface BatchCell { key: string; state: 'pending' | 'postprocessing' | 'done' | 'failed'; job: Job; mediaId?: number }
 
@@ -131,6 +132,19 @@ const props = withDefaults(defineProps<{
   compactOverlays: false,
   thumbnailSize: 256,
 })
+
+function canRetry(job: Job): boolean {
+  if (job.inputs_scrubbed) return false
+  if (typeof job.parameters === 'string' && job.parameters) {
+    try {
+      const parsed = JSON.parse(job.parameters)
+      if (parsed && parsed._scrubbed === true) return false
+    } catch {
+      // ignore malformed JSON
+    }
+  }
+  return true
+}
 
 // Same rule as JobsGrid.jobIsVideo: actual media type when loaded, else the
 // tool's output type. A video rendered through the image path fires

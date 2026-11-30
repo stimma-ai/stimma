@@ -1121,9 +1121,14 @@ async def lifespan(app: FastAPI):
         # Clean up stale generation jobs BEFORE accepting connections
         # This must run before yield so clients don't see phantom jobs from a previous session
         log.info("cleaning up stale generation jobs")
+        from datetime import timedelta
         from generation_queue import get_generation_queue
         generation_queue = get_generation_queue()
         await generation_queue.cleanup_stale_jobs()
+        await generation_queue.purge_failed_and_cancelled_jobs(
+            failed_ttl=timedelta(0),
+            cancelled_ttl=timedelta(0),
+        )
 
         # Post-processing chain runs are in-memory tasks with no resume; mark any
         # left 'running' by a previous process as paused so they aren't stuck
@@ -1356,6 +1361,11 @@ async def lifespan(app: FastAPI):
 
         from drag_snapshots import cleanup_loop as cleanup_drag_snapshots
         background_tasks.append(asyncio.create_task(cleanup_drag_snapshots()))
+
+        # Periodically purge expired closed workspace tabs/blobs (5m retention)
+        # and expired failed/cancelled generation jobs (1h/5m TTL).
+        background_tasks.append(asyncio.create_task(workspace_service.purge_loop()))
+        background_tasks.append(asyncio.create_task(generation_queue.cleanup_terminal_jobs_loop()))
 
         # Marketplace stimpacks stay current without a client (headless installs).
         from stimpack_sync import sync_loop as stimpack_sync_loop

@@ -254,13 +254,33 @@ export interface DesktopBridge {
    * re-encode). Resolves the path of the embedded snapshot, or null.
    */
   /** Store a remote file in a local temporary directory for reveal/drag. */
-  cacheRemoteFile(filename: string, data: Uint8Array): Promise<string | null>
+  cacheRemoteFile(filename: string, data: Uint8Array, expectedGeneration?: number): Promise<string | null>
+  /** Read the main-process drag-cache generation counter. */
+  getDragCacheGeneration(): Promise<number>
+  /** Wipe all cached remote drag files in `<temp>/stimma-drag/`. */
+  clearDragCache(): Promise<void>
+  /** Remove specific cached drag files inside `<temp>/stimma-drag/`. */
+  evictDragCachePaths(paths: string[]): Promise<number>
+  /** Subscribe to notifications that the shared drag cache directory was wiped. */
+  onDragCacheCleared(callback: () => void): () => void
   embedMetadata(req: unknown): Promise<string | null>
   /**
    * Current physical shift-key state, readable mid-drag (WKWebView does not
    * populate modifiers on DOM drag events). Non-macOS shells return false.
    */
   isShiftKeyDown(): Promise<boolean>
+
+  // ---- surgical media cache ------------------------------------------------
+  /** Surgically evict cached media entries for `hashes` under `dbGuid`. */
+  evictMediaCacheHashes(dbGuid: string, hashes: string[]): Promise<number>
+  /** Invalidate pending upstream media cache writes for `dbGuid` without clearing cached entries. */
+  invalidateMediaCacheWrites(dbGuid: string): Promise<void>
+  /** List all locally cached `file_hash` values for `dbGuid`. */
+  listMediaCacheHashes(dbGuid: string): Promise<string[]>
+  /** Clear cached media for one `dbGuid`, or all profiles when omitted. */
+  clearMediaCache(dbGuid?: string): Promise<void>
+  /** Sync profile PIN protection states with the proxy media cache. */
+  syncMediaCacheProfileStates(states: Array<{ dbGuid: string; hasPin: boolean }>): Promise<void>
 
   // ---- voice ---------------------------------------------------------------
   /** Whether the dictation model is downloaded and ready. */

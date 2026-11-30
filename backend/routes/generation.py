@@ -1450,7 +1450,7 @@ async def get_reference_file(path: str):
     }
     media_type = media_types.get(suffix, "application/octet-stream")
 
-    return FileResponse(file_path, media_type=media_type)
+    return FileResponse(file_path, media_type=media_type, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/reference-video-file")
@@ -1501,7 +1501,7 @@ async def get_reference_video_file(path: str):
     }
     media_type = media_types.get(suffix, "video/mp4")
 
-    return FileResponse(file_path, media_type=media_type)
+    return FileResponse(file_path, media_type=media_type, headers={"Cache-Control": "no-store"})
 
 
 @router.post("/upload-reference-video")
@@ -1595,7 +1595,7 @@ async def get_reference_audio_file(path: str):
     }
     media_type = media_types.get(suffix, "application/octet-stream")
 
-    return FileResponse(file_path, media_type=media_type)
+    return FileResponse(file_path, media_type=media_type, headers={"Cache-Control": "no-store"})
 
 
 @router.post("/upload-reference-audio")
@@ -1882,7 +1882,7 @@ async def frame_preview(source_path: str, t: float = 0.0, w: int = 512):
     buf = BytesIO()
     img.convert("RGB").save(buf, "JPEG", quality=80)
     buf.seek(0)
-    return StreamingResponse(buf, media_type="image/jpeg")
+    return StreamingResponse(buf, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 @router.get("/frame-strip")
@@ -1919,7 +1919,7 @@ async def frame_strip(source_path: str, count: int = 12, w: int = 96):
     from cache_tracking import track_derived_cache_paths
     await track_derived_cache_paths([out_path], source_path=video_path)
 
-    return FileResponse(out_path, media_type="image/jpeg")
+    return FileResponse(out_path, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 @router.get("/video-info")
@@ -2381,7 +2381,7 @@ async def get_controlnet_preview(path: str):
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="Preview not found")
 
-    return FileResponse(file_path, media_type="image/png")
+    return FileResponse(file_path, media_type="image/png", headers={"Cache-Control": "no-store"})
 
 
 # Output roots a client may name on the public submit route. The queue and
@@ -3232,7 +3232,34 @@ async def retry_generation_job(job_id: int, session: AsyncSession = Depends(get_
 
     # Update the job with a new seed and reset status
     import random
-    params = json.loads(job.parameters)
+    from sqlalchemy import update
+
+    original_status = job.status
+    original_parameters = job.parameters
+    try:
+        params = json.loads(original_parameters or "{}")
+    except (json.JSONDecodeError, TypeError):
+        params = {}
+    if not isinstance(params, dict) or params.get("_scrubbed") is True:
+        raise HTTPException(
+            status_code=409,
+            detail="Job inputs were cleared and can no longer be retried",
+        )
+    if job.batch_id:
+        from database import Asset
+        finalized = (
+            await session.execute(
+                select(Asset.id).where(
+                    Asset.origin_type == "generation_batch",
+                    Asset.origin_id == job.batch_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if finalized is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="Batch has already finalized and can no longer be retried",
+            )
     params['seed'] = random.randint(0, 2**32 - 1)  # New random seed
 
     # Telemetry run correlation: a retry is a new pipeline run launched from
@@ -3240,18 +3267,62 @@ async def retry_generation_job(job_id: int, session: AsyncSession = Depends(get_
     from pipeline_telemetry import new_run_id, reset_for_retry
     params['_run_id'] = new_run_id()
     params['_is_retry'] = True
-    reset_for_retry(job.id)
 
-    job.status = 'queued'
-    job.parameters = json.dumps(params)
-    job.error = None
-    job.created_at = datetime.utcnow()
-    job.started_at = None
-    job.completed_at = None
-    job.result_media_id = None
+    params_match = (
+        GenerationJob.parameters.is_(None)
+        if original_parameters is None
+        else GenerationJob.parameters == original_parameters
+    )
+    update_result = await session.execute(
+        update(GenerationJob)
+        .where(
+            GenerationJob.id == job_id,
+            GenerationJob.status == original_status,
+            params_match,
+        )
+        .values(
+            status='queued',
+            parameters=json.dumps(params),
+            error=None,
+            created_at=datetime.utcnow(),
+            started_at=None,
+            completed_at=None,
+            result_media_id=None,
+        )
+    )
+    if (update_result.rowcount or 0) == 0:
+        await session.rollback()
+        session.expire_all()
+        current = (
+            await session.execute(select(GenerationJob).where(GenerationJob.id == job_id))
+        ).scalar_one_or_none()
+        if not current:
+            raise HTTPException(status_code=404, detail="Job not found")
+        try:
+            current_params = json.loads(current.parameters or "{}")
+        except (json.JSONDecodeError, TypeError):
+            current_params = {}
+        if not isinstance(current_params, dict) or current_params.get("_scrubbed") is True:
+            raise HTTPException(
+                status_code=409,
+                detail="Job inputs were cleared and can no longer be retried",
+            )
+        if current.status not in ('failed', 'cancelled'):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Can only retry failed or cancelled jobs. Current status: {current.status}",
+            )
+        raise HTTPException(
+            status_code=409,
+            detail="Job changed concurrently and could not be retried",
+        )
 
+    reset_for_retry(job_id)
     await session.commit()
-    await session.refresh(job)
+    session.expire_all()
+    job = (
+        await session.execute(select(GenerationJob).where(GenerationJob.id == job_id))
+    ).scalar_one()
     from generation_queue import get_generation_queue
     get_generation_queue().wake_workers()
 

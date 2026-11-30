@@ -64,8 +64,15 @@ export function useMediaApi() {
   // Thumbnail URL version - bump this when thumbnail generation algorithm changes
   // to force browser cache invalidation (v14 = content-aware disk cache keys).
   const THUMBNAIL_URL_VERSION = 14
+  // Cache-policy URL version: distinguishes Phase 2 no-store / surgical-cache URLs
+  // from legacy 1-year `immutable` browser HTTP disk cache entries on upgrade.
+  const MEDIA_CACHE_POLICY_VERSION = 2
 
   const { resolvedTheme } = useTheme()
+
+  function withCacheVersion(url) {
+    return `${url}${url.includes('?') ? '&' : '?'}cv=${MEDIA_CACHE_POLICY_VERSION}`
+  }
 
   // <img> and <video> cannot send the PIN header, so a PIN-protected
   // profile's media URLs carry its PIN in the query. Others are unchanged.
@@ -82,7 +89,10 @@ export function useMediaApi() {
 
     if (dbGuid) {
       // New db_guid URL format (globally unique, cache-safe)
-      const urlParams = new URLSearchParams({ v: THUMBNAIL_URL_VERSION })
+      const urlParams = new URLSearchParams({
+        v: THUMBNAIL_URL_VERSION,
+        cv: MEDIA_CACHE_POLICY_VERSION,
+      })
       if (size) urlParams.append('size', size)
       if (mode !== 'crop') urlParams.append('mode', mode)
       urlParams.append('theme', resolvedTheme.value)
@@ -94,7 +104,11 @@ export function useMediaApi() {
     }
     // Fallback to old format if db_guid not yet loaded
     const profileId = getCurrentProfileId()
-    const urlParams = new URLSearchParams({ profile: profileId, v: THUMBNAIL_URL_VERSION })
+    const urlParams = new URLSearchParams({
+      profile: profileId,
+      v: THUMBNAIL_URL_VERSION,
+      cv: MEDIA_CACHE_POLICY_VERSION,
+    })
     if (size) urlParams.append('size', size)
     if (mode !== 'crop') urlParams.append('mode', mode)
     urlParams.append('theme', resolvedTheme.value)
@@ -111,16 +125,16 @@ export function useMediaApi() {
     if (dbGuid) {
       // New db_guid URL format (globally unique, cache-safe)
       if (isMediaId) {
-        return withPin(`${getAPIBase()}/db/${dbGuid}/media/${fileHashOrMediaId}/file`)
+        return withPin(withCacheVersion(`${getAPIBase()}/db/${dbGuid}/media/${fileHashOrMediaId}/file`))
       }
-      return withPin(`${getAPIBase()}/db/${dbGuid}/media/by-hash/${fileHashOrMediaId}/file`)
+      return withPin(withCacheVersion(`${getAPIBase()}/db/${dbGuid}/media/by-hash/${fileHashOrMediaId}/file`))
     }
     // Fallback to old format if db_guid not yet loaded
     const profileId = getCurrentProfileId()
     if (isMediaId) {
-      return withPin(`${getAPIBase()}/media/${fileHashOrMediaId}/file?profile=${profileId}`)
+      return withPin(withCacheVersion(`${getAPIBase()}/media/${fileHashOrMediaId}/file?profile=${profileId}`))
     }
-    return withPin(`${getAPIBase()}/media/by-hash/${fileHashOrMediaId}/file?profile=${profileId}`)
+    return withPin(withCacheVersion(`${getAPIBase()}/media/by-hash/${fileHashOrMediaId}/file?profile=${profileId}`))
   }
 
   // A named delivery variant ('screen' | 'full') of an image, by hash. The
@@ -129,7 +143,7 @@ export function useMediaApi() {
   // one URL per distinct set of pixels.
   function getImageVariantUrl(fileHash, tier) {
     const dbGuid = getCurrentDbGuid()
-    const version = `v=${IMAGE_VARIANT_URL_VERSION}`
+    const version = `v=${IMAGE_VARIANT_URL_VERSION}&cv=${MEDIA_CACHE_POLICY_VERSION}`
     if (dbGuid) return withPin(`${getAPIBase()}/db/${dbGuid}/media/by-hash/${fileHash}/variant/${tier}?${version}`)
     return withPin(`${getAPIBase()}/media/by-hash/${fileHash}/variant/${tier}?profile=${getCurrentProfileId()}&${version}`)
   }
@@ -157,9 +171,9 @@ export function useMediaApi() {
   function getSvgDocumentUrl(mediaId) {
     const dbGuid = getCurrentDbGuid()
     if (dbGuid) {
-      return withPin(`${getAPIBase()}/db/${dbGuid}/media/${mediaId}/svg`)
+      return withPin(withCacheVersion(`${getAPIBase()}/db/${dbGuid}/media/${mediaId}/svg`))
     }
-    return withPin(`${getAPIBase()}/media/${mediaId}/svg?profile=${getCurrentProfileId()}`)
+    return withPin(withCacheVersion(`${getAPIBase()}/media/${mediaId}/svg?profile=${getCurrentProfileId()}`))
   }
 
   function getMseLoopUrls(fileHash) {
@@ -168,15 +182,15 @@ export function useMediaApi() {
       const base = `${getAPIBase()}/db/${dbGuid}/media/by-hash/${fileHash}/mse-loop`
       // The playback URL's query rides into its HLS playlists and parts.
       return {
-        manifest: withPin(base),
-        playback: withPin(`${getAPIBase()}/db/${dbGuid}/media/by-hash/${fileHash}/playback`),
-        init: withPin(`${base}/init`),
-        segment: withPin(`${base}/segment`),
+        manifest: withPin(withCacheVersion(base)),
+        playback: withPin(withCacheVersion(`${getAPIBase()}/db/${dbGuid}/media/by-hash/${fileHash}/playback`)),
+        init: withPin(withCacheVersion(`${base}/init`)),
+        segment: withPin(withCacheVersion(`${base}/segment`)),
       }
     }
     const profileId = getCurrentProfileId()
     const base = `${getAPIBase()}/media/by-hash/${fileHash}/mse-loop`
-    const query = withPin(`?profile=${encodeURIComponent(profileId)}`)
+    const query = withPin(withCacheVersion(`?profile=${encodeURIComponent(profileId)}`))
     return {
       manifest: `${base}${query}`,
       playback: `${getAPIBase()}/media/by-hash/${fileHash}/playback${query}`,

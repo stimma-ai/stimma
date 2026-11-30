@@ -38,7 +38,7 @@ from utils.query_builder import not_due_for_autodelete
 log = get_logger(__name__)
 router = APIRouter(prefix="/api", tags=["packages"])
 
-ID_KEYED_CACHE_HEADERS = {"Cache-Control": "no-cache"}
+ID_KEYED_CACHE_HEADERS = {"Cache-Control": "no-store"}
 
 # Installed only in the in-app response. Let cover layers handle keys first;
 # unhandled keyboard events inside a frame cannot bubble to its host viewer, so

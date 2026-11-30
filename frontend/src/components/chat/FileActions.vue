@@ -70,15 +70,25 @@ function open() {
 }
 
 const busy = ref(false)
-async function run(action: (blob: Blob, filename: string) => Promise<unknown>, failure: string) {
+async function run(
+  action: (blob: Blob, filename: string, dragGeneration?: number) => Promise<unknown>,
+  failure: string,
+) {
   if (busy.value) return
   busy.value = true
   // The file clicked, even if the stage moves on to another while it loads.
   const url = props.url
   const name = props.file.name
   try {
-    const response = await axios.get(url, { responseType: 'blob' })
-    await action(response.data, name)
+    const dragGeneration =
+      !inBrowser && !isMobileShell() && typeof desktop.getDragCacheGeneration === 'function'
+        ? await desktop.getDragCacheGeneration()
+        : undefined
+    const response = await axios.get(url, {
+      responseType: 'blob',
+      headers: { 'Cache-Control': 'no-store' },
+    })
+    await action(response.data, name, dragGeneration)
   } catch (error: any) {
     reportActionError(error?.message?.includes('phone export limit') ? error.message : failure, error)
   } finally {

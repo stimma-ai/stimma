@@ -49,7 +49,8 @@ KV = "kv"
 BLOB = "blob"
 
 # Closed tabs can be reopened, and keep their tool state, for this long.
-RETENTION = timedelta(days=30)
+RETENTION = timedelta(minutes=5)
+PURGE_INTERVAL_SECONDS = 5 * 60
 RECENTLY_CLOSED_LIMIT = 20
 MAX_DOC_BYTES = 4 * 1024 * 1024
 MAX_BLOB_BYTES = 64 * 1024 * 1024
@@ -64,15 +65,33 @@ _INSTANCE_IN_KEY_RE = re.compile(r"__i_([0-9A-Za-z]+)(?![0-9A-Za-z-])")
 _EDITOR_OVERLAY_RE = re.compile(r"__i_image-stack-(\d+)$")
 
 
+_CHAT_DRAFT_KEY_RE = re.compile(r"^chat_(\d+)_draft(?:_.*)?$")
+
 _write_locks: dict[tuple, asyncio.Lock] = {}
 
 
-def write_lock() -> asyncio.Lock:
+def write_lock(profile_id: Optional[str] = None) -> asyncio.Lock:
     """Held across a write's read, merge, commit and broadcast. Merging reads the
     whole document, so two writes at once would lose one's fields, and events must
     go out in revision order because clients drop older ones."""
-    key = (get_current_profile(), asyncio.get_running_loop())
+    key = (profile_id or get_current_profile(), asyncio.get_running_loop())
     return _write_locks.setdefault(key, asyncio.Lock())
+
+
+_SQLITE_INT64_MAX = (1 << 63) - 1
+
+
+async def _chat_exists_for_draft(session: AsyncSession, key: str) -> bool:
+    """Return False when `key` is a chat draft whose chat is missing or deleted,
+    so delayed or offline workspace writes cannot resurrect a deleted chat's draft."""
+    match = _CHAT_DRAFT_KEY_RE.match(key)
+    if not match:
+        return True
+    chat_id = int(match.group(1))
+    if chat_id <= 0 or chat_id > _SQLITE_INT64_MAX:
+        return False
+    chat = await session.get(Chat, chat_id)
+    return chat is not None and chat.deleted_at is None
 
 
 class WorkspaceError(ValueError):
@@ -131,6 +150,8 @@ async def apply_ops(session: AsyncSession, ops: Iterable[dict], *, blob_writes: 
         _validate_name(namespace, key)
         if namespace == BLOB and not blob_writes and not op.get("deleted"):
             raise WorkspaceError("Blob documents are written through the blob endpoint")
+        if not op.get("deleted") and not await _chat_exists_for_draft(session, key):
+            continue
         row = await _get(session, namespace, key)
         now = datetime.utcnow()
 
@@ -362,6 +383,9 @@ async def _import_docs(session: AsyncSession, docs: list[dict]) -> tuple[list[di
         if editor_overlay and await session.get(WorkingDocument, int(editor_overlay.group(1))) is None:
             stats["dropped"].append({"key": key, "reason": "missing_entity"})
             continue
+        if not await _chat_exists_for_draft(session, key):
+            stats["dropped"].append({"key": key, "reason": "missing_entity"})
+            continue
         if await _get(session, namespace, key) is not None:
             stats["already_present"] += 1
             continue
@@ -439,6 +463,8 @@ async def put_blob(session: AsyncSession, key: str, data: bytes, if_absent: bool
     if len(data) > MAX_BLOB_BYTES:
         raise WorkspaceError("Blob too large", status=413)
     _validate_name(BLOB, key)
+    if not await _chat_exists_for_draft(session, key):
+        raise WorkspaceError("Chat has been deleted", status=410)
     if if_absent and await _get(session, BLOB, key) is not None:
         return []
     digest = hashlib.sha256(data).hexdigest()
@@ -476,47 +502,77 @@ async def purge_expired(session: AsyncSession, profile_id: str, now: Optional[da
     """Empty the trash: tabs closed long ago, the tool state only they used, and
     stored files nothing points at any more."""
     cutoff = (now or datetime.utcnow()) - RETENTION
-    rows = (await session.execute(select(WorkspaceDoc))).scalars().all()
-    live_instances = set()
-    expired_instances = set()
-    for row in rows:
-        if row.namespace != TAB or not row.value:
-            continue
-        instance = json.loads(row.value).get("instanceId")
-        if not instance:
-            continue
-        if row.deleted_at is None or row.deleted_at >= cutoff:
-            live_instances.add(str(instance))
-        else:
-            expired_instances.add(str(instance))
-    expired_instances -= live_instances
+    async with write_lock(profile_id):
+        rows = (await session.execute(select(WorkspaceDoc))).scalars().all()
+        live_instances = set()
+        expired_instances = set()
+        for row in rows:
+            if row.namespace != TAB or not row.value:
+                continue
+            instance = json.loads(row.value).get("instanceId")
+            if not instance:
+                continue
+            if row.deleted_at is None or row.deleted_at >= cutoff:
+                live_instances.add(str(instance))
+            else:
+                expired_instances.add(str(instance))
+        expired_instances -= live_instances
 
-    purged = 0
-    for row in rows:
-        gone = row.deleted_at is not None and row.deleted_at < cutoff
-        if not gone and row.namespace != TAB:
-            match = _INSTANCE_IN_KEY_RE.search(row.key)
-            gone = match is not None and match.group(1) in expired_instances
-        if gone:
-            await session.execute(
-                delete(WorkspaceDoc).where(WorkspaceDoc.namespace == row.namespace, WorkspaceDoc.key == row.key)
-            )
-            purged += 1
-    await session.commit()
+        purged = 0
+        for row in rows:
+            gone = row.deleted_at is not None and row.deleted_at < cutoff
+            if not gone and row.namespace != TAB:
+                match = _INSTANCE_IN_KEY_RE.search(row.key)
+                gone = match is not None and match.group(1) in expired_instances
+            if gone:
+                await session.execute(
+                    delete(WorkspaceDoc).where(WorkspaceDoc.namespace == row.namespace, WorkspaceDoc.key == row.key)
+                )
+                purged += 1
+        await session.commit()
 
-    referenced = set()
-    for (value,) in (await session.execute(select(WorkspaceDoc.value).where(WorkspaceDoc.namespace == BLOB))).all():
-        try:
-            digest = _blob_digest(json.loads(value)) if value else None
-        except ValueError:
-            digest = None
-        if digest:
-            referenced.add(digest)
-    files = 0
-    directory = blob_dir(profile_id)
-    if directory.exists():
-        for path in directory.iterdir():
-            if path.name not in referenced and not path.name.startswith("."):
-                path.unlink(missing_ok=True)
-                files += 1
-    return {"docs": purged, "files": files}
+        referenced = set()
+        for (value,) in (await session.execute(select(WorkspaceDoc.value).where(WorkspaceDoc.namespace == BLOB))).all():
+            try:
+                digest = _blob_digest(json.loads(value)) if value else None
+            except ValueError:
+                digest = None
+            if digest:
+                referenced.add(digest)
+        files = 0
+        directory = blob_dir(profile_id)
+        if directory.exists():
+            for path in directory.iterdir():
+                if path.name not in referenced and not path.name.startswith("."):
+                    path.unlink(missing_ok=True)
+                    files += 1
+        return {"docs": purged, "files": files}
+
+
+async def purge_loop(interval_seconds: float = PURGE_INTERVAL_SECONDS) -> None:
+    """Periodically purge expired closed workspace tabs and orphaned blobs across all profiles."""
+    from database_registry import get_database_registry
+
+    while True:
+        await asyncio.sleep(interval_seconds)
+        registry = get_database_registry()
+        for profile in registry.list_profiles():
+            profile_id = profile["id"]
+            if not registry.has_profile(profile_id):
+                continue
+            try:
+                db = registry.get_database(profile_id)
+                async with db.async_session_maker() as session:
+                    result = await purge_expired(session, profile_id)
+                if result["docs"] or result["files"]:
+                    log.info(
+                        "workspace periodic purge completed",
+                        profile=profile_id,
+                        docs=result["docs"],
+                        files=result["files"],
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("workspace periodic purge failed", profile=profile_id, error=str(exc))
+

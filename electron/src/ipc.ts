@@ -15,8 +15,21 @@ import {
 import fs from 'node:fs'
 import path from 'node:path'
 import { waitForBackendPort } from './backend'
-import { cacheDragFile, pruneDragCache } from './dragCache'
-import { waitForProxyPort } from './proxy'
+import {
+  cacheDragFile,
+  clearDragCache,
+  evictDragCachePaths,
+  getDragCacheGeneration,
+  pruneDragCache,
+} from './dragCache'
+import {
+  clearProxyMediaCache,
+  evictProxyMediaCacheHashes,
+  invalidateProxyMediaCacheWrites,
+  listProxyMediaCacheHashes,
+  syncProxyMediaCacheProfileStates,
+  waitForProxyPort,
+} from './proxy'
 import { createHyprlandIdleInhibitor, onHyprland } from './hyprlandIdle'
 import {
   LOCAL_DEVICE,
@@ -240,25 +253,41 @@ export function registerIpcHandlers(): void {
     else log.info('web', msg)
   })
 
+  const wipeDragCacheAndNotify = async (): Promise<void> => {
+    await clearDragCache(app.getPath('temp'))
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) {
+        win.webContents.send('stimma:drag-cache-cleared')
+      }
+    }
+  }
+
   // ---- windows / profiles --------------------------------------------------
   handle('stimma:get-window-profile', (event) =>
     getWindowRegistry().profileFor(labelOf(senderWindow(event))),
   )
 
-  handle('stimma:report-window-profile', (event, profileId: unknown) => {
-    getWindowRegistry().setProfile(
-      labelOf(senderWindow(event)),
-      requireString(profileId, 'profile id'),
-    )
+  handle('stimma:report-window-profile', async (event, profileId: unknown) => {
+    const label = labelOf(senderWindow(event))
+    const nextProfile = requireString(profileId, 'profile id')
+    const reg = getWindowRegistry()
+    const prevProfile = reg.profileFor(label)
+    reg.setProfile(label, nextProfile)
+    if (prevProfile && prevProfile !== nextProfile) {
+      await wipeDragCacheAndNotify()
+    }
   })
 
-  handle('stimma:open-profile-window', (_event, profileId: unknown) => {
-    openProfileWindow(requireString(profileId, 'profile id'))
+  handle('stimma:open-profile-window', async (_event, profileId: unknown) => {
+    const nextProfile = requireString(profileId, 'profile id')
+    await wipeDragCacheAndNotify()
+    openProfileWindow(nextProfile)
   })
 
-  handle('stimma:close-deleted-profile-window', (event) =>
-    closeDeletedProfileWindow(senderWindow(event)),
-  )
+  handle('stimma:close-deleted-profile-window', async (event) => {
+    await wipeDragCacheAndNotify()
+    return closeDeletedProfileWindow(senderWindow(event))
+  })
 
   handle('stimma:close-current-window', (event) => {
     senderWindow(event).close()
@@ -415,11 +444,69 @@ export function registerIpcHandlers(): void {
     void pruneDragCache(app.getPath('temp')).catch(() => {})
   }
   pruneDrags()
-  handle('stimma:cache-remote-file', async (_event, filename: unknown, data: unknown) => {
-    const name = requireString(filename, 'filename')
-    if (!(data instanceof Uint8Array)) throw new Error('Invalid file data')
-    if (Date.now() - lastDragPrune > 10 * 60 * 1000) pruneDrags()
-    return cacheDragFile(app.getPath('temp'), name, data)
+  handle(
+    'stimma:cache-remote-file',
+    async (_event, filename: unknown, data: unknown, expectedGeneration?: unknown) => {
+      const name = requireString(filename, 'filename')
+      if (!(data instanceof Uint8Array)) throw new Error('Invalid file data')
+      if (typeof expectedGeneration !== 'number' || !Number.isSafeInteger(expectedGeneration)) {
+        throw new Error('Missing drag cache generation')
+      }
+      if (Date.now() - lastDragPrune > 10 * 60 * 1000) pruneDrags()
+      return cacheDragFile(app.getPath('temp'), name, data, expectedGeneration)
+    },
+  )
+
+  handle('stimma:get-drag-cache-generation', () => getDragCacheGeneration())
+
+  handle('stimma:clear-drag-cache', async () => {
+    await wipeDragCacheAndNotify()
+  })
+
+  handle('stimma:evict-drag-cache-paths', async (_event, paths: unknown) => {
+    if (!Array.isArray(paths)) throw new Error('Invalid paths')
+    const valid = paths.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0)
+    return evictDragCachePaths(app.getPath('temp'), valid)
+  })
+
+  // ---- surgical media cache ------------------------------------------------
+  handle('stimma:evict-media-cache-hashes', (_event, dbGuid: unknown, hashes: unknown) => {
+    const guid = requireString(dbGuid, 'dbGuid')
+    if (!Array.isArray(hashes)) throw new Error('Invalid hashes')
+    const valid = hashes.filter((h): h is string => typeof h === 'string' && h.length > 0)
+    return evictProxyMediaCacheHashes(guid, valid)
+  })
+
+  handle('stimma:invalidate-media-cache-writes', (_event, dbGuid: unknown) => {
+    const guid = requireString(dbGuid, 'dbGuid')
+    invalidateProxyMediaCacheWrites(guid)
+  })
+
+  handle('stimma:list-media-cache-hashes', (_event, dbGuid: unknown) => {
+    const guid = requireString(dbGuid, 'dbGuid')
+    return listProxyMediaCacheHashes(guid)
+  })
+
+  handle('stimma:clear-media-cache', (_event, dbGuid: unknown) => {
+    if (dbGuid === null || dbGuid === undefined) {
+      clearProxyMediaCache()
+      return
+    }
+    clearProxyMediaCache(requireString(dbGuid, 'dbGuid'))
+  })
+
+  handle('stimma:sync-media-cache-profile-states', (_event, states: unknown) => {
+    if (!Array.isArray(states)) throw new Error('Invalid profile states')
+    const valid: Array<{ dbGuid: string; hasPin: boolean }> = []
+    for (const entry of states) {
+      if (!entry || typeof entry !== 'object') continue
+      const dbGuid = (entry as { dbGuid?: unknown }).dbGuid
+      const hasPin = (entry as { hasPin?: unknown }).hasPin
+      if (typeof dbGuid === 'string' && dbGuid.length > 0 && typeof hasPin === 'boolean') {
+        valid.push({ dbGuid, hasPin })
+      }
+    }
+    syncProxyMediaCacheProfileStates(valid)
   })
 
   handle('stimma:start-native-drag', (event, items: unknown, previewImage: unknown) => {

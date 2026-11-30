@@ -60,7 +60,17 @@ const CONTRACT_METHODS = [
   'startNativeDrag',
   'embedMetadata',
   'cacheRemoteFile',
+  'getDragCacheGeneration',
+  'clearDragCache',
+  'evictDragCachePaths',
+  'onDragCacheCleared',
   'isShiftKeyDown',
+  // surgical media cache
+  'evictMediaCacheHashes',
+  'invalidateMediaCacheWrites',
+  'listMediaCacheHashes',
+  'clearMediaCache',
+  'syncMediaCacheProfileStates',
   // voice
   'voiceModelStatus',
   'voiceDownloadModel',

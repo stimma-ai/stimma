@@ -406,7 +406,7 @@ async def get_stack_payload(
     # strokes land. Force clients to revalidate that URL; otherwise WebKit can
     # keep returning the first PNG and the compositor appears to lose every
     # later stroke until a browser refresh.
-    return FileResponse(path, headers={"Cache-Control": "no-cache"})
+    return FileResponse(path, headers={"Cache-Control": "no-store"})
 
 
 @router.delete("/{document_id}/cache")

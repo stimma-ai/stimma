@@ -202,6 +202,20 @@ export const browserBridge: DesktopBridge = {
     return null
   },
 
+  async getDragCacheGeneration() {
+    return 0
+  },
+
+  async clearDragCache() {},
+
+  async evictDragCachePaths() {
+    return 0
+  },
+
+  onDragCacheCleared() {
+    return () => {}
+  },
+
   async embedMetadata() {
     return null
   },
@@ -209,6 +223,21 @@ export const browserBridge: DesktopBridge = {
   async isShiftKeyDown() {
     return false
   },
+
+  // ---- surgical media cache ------------------------------------------------
+  async evictMediaCacheHashes() {
+    return 0
+  },
+
+  async invalidateMediaCacheWrites() {},
+
+  async listMediaCacheHashes() {
+    return []
+  },
+
+  async clearMediaCache() {},
+
+  async syncMediaCacheProfileStates() {},
 
   // ---- voice ---------------------------------------------------------------
   async voiceModelStatus() {

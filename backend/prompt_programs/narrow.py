@@ -22,18 +22,37 @@ seeds go without that list.
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
-import os
 import re
-import tempfile
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
 from core.logging import get_logger
+from prompt_programs.store import MAX_ROOT_CACHES, MemoryLRU
 from prompt_programs.vocab import AGE_LIST, Leaf
 
 log = get_logger(__name__)
+
+NARROW_CACHE_MAX = 2048
+_NARROW_CACHES_LOCK = threading.Lock()
+_NARROW_CACHES: "OrderedDict[str, MemoryLRU[Any]]" = OrderedDict()
+
+
+def _narrow_cache_for_root(root: Path, max_entries: int) -> MemoryLRU[Any]:
+    key = str(root)
+    with _NARROW_CACHES_LOCK:
+        cache = _NARROW_CACHES.get(key)
+        if cache is None or cache.max_entries != max_entries:
+            cache = MemoryLRU[Any](max_entries)
+            _NARROW_CACHES[key] = cache
+        _NARROW_CACHES.move_to_end(key)
+        while len(_NARROW_CACHES) > MAX_ROOT_CACHES:
+            _NARROW_CACHES.popitem(last=False)
+        return cache
 
 NARROW_VERSION = "narrow-19"   # narrow-19: explicit ages win over vague adjectives; decade subdivisions; roles do not impose hard adult age limits. narrow-18: a list of things or places of the sort the words name keeps only the items that are one of what they name, every word true of them (no garden or harbor for a beach, no bread for a cake); a list of details (colors, patterns, weather) is not narrowed by what kind of thing the words name. narrow-17: words for a woman fit woman only; trans and non-binary genders are opt-in, kept only when the words say so. narrow-16: (asked afresh with the minors rules rebuilt; the question is unchanged). narrow-15: words naming a kind of being (an elf) leave gender open. narrow-14: a list may be read in its scene (what a person wears, the light). narrow-13: the gender list, whose description says words for a woman fit a trans woman too. narrow-12: "elderly" is 70 and over. narrow-11: an age is read in its own line and the notes; "young" is 18 to 29. narrow-10: a grouped list is answered as {"groups", "items"}; an empty answer stands. narrow-9: a list with declared groups (descent) is shown by group. narrow-8: ["ALL"] when every item fits; room to copy long items. narrow-7: the rule is stated without the cases it was tested on. narrow-6: a girl or a boy is a child or an adult, never a span of both. narrow-5: an age is read with the whole prompt, and "a girl" or "a boy" alone is what the prompt makes them. narrow-4: words narrow by what they imply ("a grandmother", "an old man"); narrow-3: "a girl" alone is 18 to 29, said as ages (narrow-2: under 18 only when asked)
 NARROW_SECONDS = 180.0   # all of a prompt's narrowing calls together; past it what hasn't answered seeds nothing
@@ -216,10 +235,11 @@ def parse_subset(reply: str, values: Sequence[str]) -> Optional[List[str]]:
 
 
 class NarrowCache:
-    """(list, words) → subset, one small JSON file each, keyed by the list's values too."""
+    """(list, words) → subset, cached in a bounded in-memory LRU (zero disk writes)."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, max_entries: int = NARROW_CACHE_MAX):
         self.root = Path(root)
+        self._cache = _narrow_cache_for_root(self.root, max_entries)
 
     @staticmethod
     def key(leaf: Leaf, phrase: str, values: Sequence[str], about: str = "", prompt: str = "") -> str:
@@ -231,32 +251,20 @@ class NarrowCache:
                            *([["opt_in", held]] if held else [])], ensure_ascii=False)
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
 
-    def _path(self, key: str) -> Path:
-        return self.root / key[:2] / f"{key}.json"
-
     def get(self, key: str) -> Optional[List[str]]:
-        try:
-            got = json.loads(self._path(key).read_text("utf-8"))
-        except (OSError, ValueError):
-            return None
+        got = self.get_raw(key)
         return [str(x) for x in got] if isinstance(got, list) else None
 
     def put(self, key: str, subset: Sequence[str]) -> None:
         self.put_raw(key, list(subset))
 
     def get_raw(self, key: str) -> Any:
-        try:
-            return json.loads(self._path(key).read_text("utf-8"))
-        except (OSError, ValueError):
-            return None
+        val = self._cache.get(key)
+        return copy.deepcopy(val) if val is not None else None
 
     def put_raw(self, key: str, value: Any) -> None:
-        p = self._path(key)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=p.parent, suffix=".tmp")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(value, f, ensure_ascii=False)
-        os.replace(tmp, p)
+        self._cache.put(key, copy.deepcopy(value))
+
 
 
 def reply_tokens(shown: Sequence[str]) -> int:

@@ -29,7 +29,14 @@ import net from 'node:net'
 import path from 'node:path'
 import type stream from 'node:stream'
 import tls from 'node:tls'
+import zlib from 'node:zlib'
 import { log } from './log.ts'
+import {
+  SurgicalMediaCache,
+  parseCacheableMediaRequest,
+  type CacheWriteToken,
+  type ParsedMediaCacheKey,
+} from './mediaCache.ts'
 
 /** Where the proxy currently forwards. Null = nothing to talk to yet. */
 export interface ProxyTarget {
@@ -238,10 +245,49 @@ const upgrades = new Set<net.Socket>()
 let listenPort: number | null = null
 let ready: Promise<number> | null = null
 let target: ProxyTarget | null = null
+let mediaCache: SurgicalMediaCache | null = null
+// Only serve/store disk-cached media for dbGuids confirmed open (no PIN) in the
+// current proxy session. Starts empty on startup and clears on target switch.
+const authorizedOpenDbGuids = new Set<string>()
 let portFilePath = ''
 let onUpstreamFailure: ((failedTarget: ProxyTarget) => void) | null = null
 let onSessionInvalid: ((failedTarget: ProxyTarget) => void) | null = null
 let recentFailures: number[] = []
+
+export function evictProxyMediaCacheHashes(dbGuid: string, hashes: Iterable<string>): number {
+  return mediaCache?.evictHashes(dbGuid, hashes) ?? 0
+}
+
+export function invalidateProxyMediaCacheWrites(dbGuid: string): void {
+  mediaCache?.invalidatePendingWrites(dbGuid)
+}
+
+export function listProxyMediaCacheHashes(dbGuid: string): string[] {
+  return mediaCache?.listCachedHashes(dbGuid) ?? []
+}
+
+export function clearProxyMediaCache(dbGuid?: string): void {
+  if (dbGuid !== undefined) {
+    authorizedOpenDbGuids.delete(dbGuid)
+  } else {
+    authorizedOpenDbGuids.clear()
+  }
+  mediaCache?.clear(dbGuid)
+}
+
+export function syncProxyMediaCacheProfileStates(
+  states: ReadonlyArray<{ dbGuid: string; hasPin: boolean }>,
+): void {
+  for (const state of states) {
+    if (!state || typeof state.dbGuid !== 'string' || !state.dbGuid) continue
+    if (state.hasPin) {
+      authorizedOpenDbGuids.delete(state.dbGuid)
+      mediaCache?.clear(state.dbGuid)
+    } else {
+      authorizedOpenDbGuids.add(state.dbGuid)
+    }
+  }
+}
 
 const CONNECT_TIMEOUT_MESSAGE = 'upstream connect timeout'
 function connectTimeoutError(): Error {
@@ -329,6 +375,7 @@ export function setProxyTarget(next: ProxyTarget | null): void {
   target = next
   if (changed) {
     recentFailures = []
+    authorizedOpenDbGuids.clear()
     dropUpgrades()
     tlsAgent?.destroy()
     tlsAgent = null
@@ -466,6 +513,74 @@ export function isProxyHost(host: string | undefined): boolean {
   return value === `127.0.0.1:${listenPort}` || value === `localhost:${listenPort}`
 }
 
+const DB_GUID_PATH_RE = /^\/api\/db\/([a-zA-Z0-9_-]{1,128})\//
+const PROFILE_PIN_PATCH_PATH_RE = /^\/api\/profiles\/[^/]+\/pin$/
+const MAX_PROFILE_INSPECT_BYTES = 1024 * 1024
+
+function extractPathname(rawUrl: string | undefined): string {
+  if (!rawUrl) return ''
+  try {
+    return new URL(rawUrl, 'http://127.0.0.1').pathname
+  } catch {
+    return ''
+  }
+}
+
+function extractDbGuidFromPath(pathname: string): string | null {
+  const match = DB_GUID_PATH_RE.exec(pathname)
+  return match ? match[1] : null
+}
+
+function decodeJsonResponse(rawBody: Buffer, contentEncoding: string | string[] | undefined): unknown {
+  const encoding = (Array.isArray(contentEncoding) ? contentEncoding[0] : contentEncoding)
+    ?.trim()
+    .toLowerCase()
+  let decoded = rawBody
+  if (encoding === 'gzip') {
+    decoded = zlib.gunzipSync(rawBody)
+  } else if (encoding === 'br') {
+    decoded = zlib.brotliDecompressSync(rawBody)
+  } else if (encoding === 'deflate') {
+    decoded = zlib.inflateSync(rawBody)
+  } else if (encoding && encoding !== 'identity') {
+    throw new Error(`Unsupported content-encoding: ${encoding}`)
+  }
+  return JSON.parse(decoded.toString('utf8'))
+}
+
+function applyObservedProfilesPayload(payload: unknown): void {
+  if (!payload || typeof payload !== 'object') return
+  const profiles = (payload as { profiles?: unknown }).profiles
+  if (!Array.isArray(profiles)) return
+  const states: Array<{ dbGuid: string; hasPin: boolean }> = []
+  for (const item of profiles) {
+    if (!item || typeof item !== 'object') continue
+    const dbGuid = (item as { db_guid?: unknown }).db_guid
+    const hasPin = (item as { has_pin?: unknown }).has_pin
+    if (typeof dbGuid === 'string' && dbGuid.length > 0 && typeof hasPin === 'boolean') {
+      states.push({ dbGuid, hasPin })
+    }
+  }
+  syncProxyMediaCacheProfileStates(states)
+}
+
+function applyObservedPinPatchPayload(payload: unknown): void {
+  if (payload && typeof payload === 'object') {
+    const dbGuid = (payload as { db_guid?: unknown }).db_guid
+    const hasPin = (payload as { has_pin?: unknown }).has_pin
+    if (typeof dbGuid === 'string' && dbGuid.length > 0 && typeof hasPin === 'boolean') {
+      if (hasPin) {
+        clearProxyMediaCache(dbGuid)
+      } else {
+        authorizedOpenDbGuids.add(dbGuid)
+      }
+      return
+    }
+  }
+  // Fail closed if the response did not identify the target profile's db_guid/has_pin.
+  clearProxyMediaCache()
+}
+
 function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
   if (!isProxyHost(req.headers.host)) {
     res.writeHead(421, { 'content-type': 'application/json' })
@@ -477,7 +592,24 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
     unavailable(req, res)
     return
   }
-  forwardRequest(req, res, upstream, isBodiless(req.method))
+
+  const cacheKey = mediaCache ? parseCacheableMediaRequest(req.url, req.method, req.headers) : null
+  if (cacheKey && mediaCache && authorizedOpenDbGuids.has(cacheKey.dbGuid)) {
+    const cached = mediaCache.get(cacheKey)
+    if (cached) {
+      res.writeHead(cached.statusCode, {
+        ...cached.headers,
+        ...corsHeadersFor(req),
+        'cache-control': 'no-store',
+        'x-stimma-media-cache': 'HIT',
+      })
+      res.end(cached.body)
+      return
+    }
+  }
+
+  const writeToken = cacheKey && mediaCache ? mediaCache.beginWrite(cacheKey) : null
+  forwardRequest(req, res, upstream, isBodiless(req.method), cacheKey, writeToken)
 }
 
 function forwardRequest(
@@ -485,7 +617,13 @@ function forwardRequest(
   res: http.ServerResponse,
   upstream: ProxyTarget,
   retryable: boolean,
+  cacheKey: ParsedMediaCacheKey | null = null,
+  writeToken: CacheWriteToken | null = null,
 ): void {
+  const pathname = extractPathname(req.url)
+  const requestDbGuid = extractDbGuidFromPath(pathname)
+  const isProfilesList = req.method === 'GET' && pathname === '/api/profiles'
+  const isProfilePinPatch = req.method === 'PATCH' && PROFILE_PIN_PATCH_PATH_RE.test(pathname)
   const transport = transportFor(upstream)
   const proxied = transport.mod.request(
     {
@@ -501,10 +639,148 @@ function forwardRequest(
         onSessionInvalid?.(upstream)
       }
       reportUpstreamSuccess()
+      const statusCode = upstreamRes.statusCode ?? 502
+
+      // Any PIN/auth denial on a profile-scoped route immediately revokes open
+      // cache authorization and wipes cached bytes for that database.
+      if (requestDbGuid && (statusCode === 401 || statusCode === 403)) {
+        clearProxyMediaCache(requestDbGuid)
+      }
+
       // Status verbatim: 206/416 for ranged media and 304 for conditional
       // thumbnail requests have to survive the hop intact. Headers too, minus
       // the per-connection ones — Node frames this hop itself.
-      res.writeHead(upstreamRes.statusCode ?? 502, stripHopByHop(upstreamRes.headers))
+      const outHeaders = stripHopByHop(upstreamRes.headers)
+
+      // Observe PIN mutations and profile listings BEFORE finishing the
+      // response to the caller so subsequent media requests immediately see the
+      // updated authorization state and evicted cache.
+      if (statusCode === 200 && (isProfilePinPatch || isProfilesList)) {
+        const chunks: Buffer[] = []
+        let total = 0
+        let overflowed = false
+        let sent = false
+
+        const flushStreamed = () => {
+          if (sent) return
+          sent = true
+          if (isProfilePinPatch) clearProxyMediaCache()
+          res.writeHead(statusCode, outHeaders)
+          for (const buf of chunks) res.write(buf)
+          chunks.length = 0
+        }
+
+        upstreamRes.on('data', (chunk: Buffer | string) => {
+          const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
+          if (overflowed) {
+            res.write(buf)
+            return
+          }
+          total += buf.length
+          if (total > MAX_PROFILE_INSPECT_BYTES) {
+            overflowed = true
+            flushStreamed()
+            res.write(buf)
+            return
+          }
+          chunks.push(buf)
+        })
+        upstreamRes.on('error', () => {
+          if (!res.headersSent) {
+            res.writeHead(502, { 'content-type': 'application/json', ...corsHeadersFor(req) })
+            res.end(JSON.stringify({ detail: 'Upstream read error' }))
+          } else {
+            res.destroy()
+          }
+        })
+        upstreamRes.on('end', () => {
+          if (overflowed) {
+            res.end()
+            return
+          }
+          const rawBody = Buffer.concat(chunks, total)
+          if (target === upstream) {
+            try {
+              const payload = decodeJsonResponse(rawBody, upstreamRes.headers['content-encoding'])
+              if (isProfilePinPatch) {
+                applyObservedPinPatchPayload(payload)
+              } else {
+                applyObservedProfilesPayload(payload)
+              }
+            } catch {
+              if (isProfilePinPatch) clearProxyMediaCache()
+            }
+          }
+          if (!res.headersSent) {
+            res.writeHead(statusCode, outHeaders)
+          }
+          res.end(rawBody)
+        })
+        return
+      }
+
+      const activeCache = mediaCache
+      const profileConfirmedOpen = upstreamRes.headers['x-stimma-profile-open'] === '1'
+      const mediaCacheable = upstreamRes.headers['x-stimma-media-cacheable'] === '1'
+      const shouldCache =
+        cacheKey !== null &&
+        activeCache !== null &&
+        writeToken !== null &&
+        statusCode === 200 &&
+        profileConfirmedOpen &&
+        mediaCacheable
+      if (shouldCache) {
+        // Ensure Chromium never duplicates media bytes into its opaque HTTP disk cache.
+        outHeaders['cache-control'] = 'no-store'
+        const rawLength = upstreamRes.headers['content-length']
+        const declaredLength = typeof rawLength === 'string' ? Number(rawLength) : NaN
+        const canBuffer = !Number.isFinite(declaredLength) || declaredLength <= activeCache.maxEntryBytes
+        if (canBuffer) {
+          const chunks: Buffer[] = []
+          let total = 0
+          let aborted = false
+          const abortCapture = () => {
+            aborted = true
+            chunks.length = 0
+          }
+          upstreamRes.on('data', (chunk: Buffer | string) => {
+            if (aborted) return
+            const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
+            total += buf.length
+            if (total > activeCache.maxEntryBytes) {
+              abortCapture()
+              return
+            }
+            chunks.push(buf)
+          })
+          upstreamRes.on('aborted', abortCapture)
+          upstreamRes.on('error', abortCapture)
+          res.on('close', () => {
+            if (!res.writableFinished) abortCapture()
+          })
+          upstreamRes.on('end', () => {
+            if (aborted || !upstreamRes.complete || total === 0) return
+            if (mediaCache !== activeCache || target !== upstream) return
+            if (!activeCache.isWriteTokenCurrent(writeToken)) return
+            const stored = activeCache.put(
+              cacheKey,
+              upstreamRes.headers,
+              Buffer.concat(chunks, total),
+              writeToken,
+            )
+            if (stored) {
+              authorizedOpenDbGuids.add(cacheKey.dbGuid)
+            }
+          })
+        } else if (
+          mediaCache === activeCache &&
+          target === upstream &&
+          activeCache.isWriteTokenCurrent(writeToken)
+        ) {
+          authorizedOpenDbGuids.add(cacheKey.dbGuid)
+        }
+      }
+      res.writeHead(statusCode, outHeaders)
       upstreamRes.pipe(res)
     },
   )
@@ -513,7 +789,7 @@ function forwardRequest(
   proxied.on('error', (err) => {
     if (retryable && !res.headersSent && target === upstream && isStalePooledSocket(proxied, err)) {
       log.info('proxy', `Retrying ${req.method} ${loggableUrl(req.url)} on a fresh connection (pooled socket was closed)`)
-      forwardRequest(req, res, upstream, false)
+      forwardRequest(req, res, upstream, false, cacheKey, writeToken)
       return
     }
     reportUpstreamFailure(upstream, err)
@@ -688,6 +964,8 @@ export function startProxy(dataDir: string): Promise<number> {
 async function bind(dataDir: string): Promise<number> {
   fs.mkdirSync(dataDir, { recursive: true })
   portFilePath = path.join(dataDir, 'proxy-port.json')
+  authorizedOpenDbGuids.clear()
+  mediaCache = new SurgicalMediaCache(path.join(dataDir, 'media-cache'))
 
   server = http.createServer(handleRequest)
   server.on('upgrade', handleUpgrade)
@@ -722,6 +1000,8 @@ export function stopProxy(): void {
   listenPort = null
   ready = null
   target = null
+  authorizedOpenDbGuids.clear()
+  mediaCache = null
   recentFailures = []
   onUpstreamFailure = null
   onSessionInvalid = null

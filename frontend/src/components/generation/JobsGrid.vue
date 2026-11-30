@@ -124,6 +124,7 @@
           :error="job.error"
           :aspect="jobAspect(job)"
           :compact="compactOverlays"
+          :show-retry="canRetryJob(job)"
           @click="handleJobClick(job)"
           @retry="$emit('retry-job', job.id)"
           @dismiss="$emit('dismiss-job', job.id)"
@@ -313,6 +314,7 @@ interface Job {
   result_asset_id?: number
   expires_at?: string
   parameters?: string
+  inputs_scrubbed?: boolean
   error?: string
   created_at?: string
   completed_at?: string
@@ -459,6 +461,19 @@ function jobIsVideo(job: Job): boolean {
   const media = job.result_media_id ? props.mediaData[job.result_media_id] : null
   if (media?.file_format) return isVideoMedia(media)
   return props.isVideo
+}
+
+function canRetryJob(job: Job): boolean {
+  if (job.inputs_scrubbed) return false
+  if (typeof job.parameters === 'string' && job.parameters) {
+    try {
+      const parsed = JSON.parse(job.parameters)
+      if (parsed && parsed._scrubbed === true) return false
+    } catch {
+      // ignore malformed JSON
+    }
+  }
+  return true
 }
 
 // Get all batch job IDs for filtering

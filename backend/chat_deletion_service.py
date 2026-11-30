@@ -230,6 +230,34 @@ async def _finalize_one_chat(
             .values(original_chatitem_id=None)
         )
 
+    # Delete any synced chat draft workspace documents (kv and blob) for this chat
+    # and collect any blob digests that become orphaned so the delete operation
+    # unlinks their files from workspace_blobs/.
+    from sqlalchemy import func, or_
+    from database import WorkspaceDoc
+    import workspace_service
+
+    draft_key = f"chat_{chat_id}_draft"
+    draft_prefix = f"{draft_key}_"
+    draft_filter = or_(
+        WorkspaceDoc.key == draft_key,
+        func.substr(WorkspaceDoc.key, 1, len(draft_prefix)) == draft_prefix,
+    )
+    draft_docs = list(
+        await session.scalars(select(WorkspaceDoc).where(draft_filter))
+    )
+    candidate_blob_digests: set[str] = set()
+    for doc in draft_docs:
+        if doc.namespace == workspace_service.BLOB and doc.value:
+            try:
+                digest = workspace_service._blob_digest(json.loads(doc.value))
+            except ValueError:
+                digest = None
+            if digest:
+                candidate_blob_digests.add(digest)
+    if draft_docs:
+        await session.execute(delete(WorkspaceDoc).where(draft_filter))
+
     # LLM traces do not have ON DELETE CASCADE. Delete them explicitly, then
     # remove transcript rows and the chat identity under SQLite secure_delete.
     await session.execute(delete(LLMTrace).where(LLMTrace.chat_id == chat_id))
@@ -247,6 +275,36 @@ async def _finalize_one_chat(
     await session.execute(delete(ChatItem).where(ChatItem.chat_id == chat_id))
     await session.execute(delete(Chat).where(Chat.id == chat_id))
     await session.flush()
+
+    if candidate_blob_digests:
+        still_referenced: set[str] = set()
+        for (value,) in (
+            await session.execute(
+                select(WorkspaceDoc.value).where(WorkspaceDoc.namespace == workspace_service.BLOB)
+            )
+        ).all():
+            try:
+                digest = workspace_service._blob_digest(json.loads(value)) if value else None
+            except ValueError:
+                digest = None
+            if digest:
+                still_referenced.add(digest)
+        blob_root = workspace_service.blob_dir(profile_id)
+        for digest in candidate_blob_digests - still_referenced:
+            blob_path = blob_root / digest
+            locator = str(blob_path)
+            if locator not in existing_locators and blob_path.exists():
+                artifact = ManagedArtifact(
+                    owner_kind="chat",
+                    owner_id=str(chat_id),
+                    artifact_kind="workspace_blob",
+                    locator=locator,
+                    state="available",
+                )
+                session.add(artifact)
+                chat_artifacts.append(artifact)
+                existing_locators.add(locator)
+        await session.flush()
 
     collectible = []
     if candidate_media_ids:

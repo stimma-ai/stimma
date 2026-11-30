@@ -97,3 +97,49 @@ test('remote open uses a local copy, local open uses the original', async () => 
     assert.deepEqual(calls.at(-1), ['open', '/local/p.png'])
   } finally { globalThis.fetch = previousFetch; delete globalThis.dragFixture }
 })
+
+test('remote prewarmDragSnapshot does not eagerly download media and clearRemoteDragCache wipes drag cache', async () => {
+  const requests = []
+  let clearedCount = 0
+  let cacheRemoteCount = 0
+  const seenGenerations = []
+  let mainGen = 7
+  globalThis.dragFixture = {
+    profile: 'profile-hygiene', isRemote: { value: true }, activeDeviceId: { value: 'server-hygiene' },
+    desktop: {
+      getDragCacheGeneration: async () => mainGen,
+      cacheRemoteFile: async (_name, _bytes, expectedGeneration) => {
+        cacheRemoteCount += 1
+        seenGenerations.push(expectedGeneration)
+        return `/tmp/drag-${cacheRemoteCount}.png`
+      },
+      startNativeDrag: async () => {},
+      clearDragCache: async () => { mainGen += 1; clearedCount += 1 },
+    },
+  }
+  const previousFetch = globalThis.fetch
+  globalThis.fetch = async url => {
+    requests.push(url)
+    return new Response(new Uint8Array([9, 8, 7]), { headers: { 'content-disposition': 'inline; filename="slide.png"' } })
+  }
+  try {
+    const { useDesktopDrag, clearRemoteDragCache } = await import(`data:text/javascript;base64,${Buffer.from(code + '\n//hygiene').toString('base64')}`)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const drag = useDesktopDrag()
+    // Viewing a slide in remote mode calls prewarmDragSnapshot; must NOT download original media into dragCache
+    drag.prewarmDragSnapshot(42)
+    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal(requests.length, 0, 'remote slide view must not eagerly fetch full media into dragCache')
+    assert.equal(cacheRemoteCount, 0)
+    // Actual dragstart fetches on-demand (kicks off async copy without blocking gesture)
+    await drag.handleDragStart({ preventDefault() {} }, 42, '/server/slide.png')
+    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal(requests.length, 1)
+    assert.equal(cacheRemoteCount, 1)
+    assert.deepEqual(seenGenerations, [7])
+    // Permanent deletion clears both in-memory snapshot cache and OS temp dragCache
+    await clearRemoteDragCache([42])
+    assert.equal(clearedCount, 1)
+  } finally { globalThis.fetch = previousFetch; delete globalThis.dragFixture }
+})
+
