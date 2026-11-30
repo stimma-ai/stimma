@@ -66,3 +66,43 @@ test('saved views show inside Assets, and pinned ones everywhere', async ({ page
   await sidebar(page).getByRole('button', { name: 'Home', exact: true }).click();
   await expect(row).toHaveCount(0);
 });
+
+test('hovering Assets or any pinned saved view unfolds every saved view', async ({ page }) => {
+  await page.goto('/');
+  await waitForShell(page);
+  const pinnedView = await apiJSON<any>(page, '/api/saved-views', { method: 'POST', data: { name: 'Pinned picks', filters: {}, sort_by: 'created_desc' } } as any);
+  await apiJSON<any>(page, `/api/saved-views/${pinnedView.id}`, { method: 'PUT', data: { pinned: true } } as any);
+  await apiJSON<any>(page, '/api/saved-views', { method: 'POST', data: { name: 'Unpinned archive', filters: {}, sort_by: 'created_desc' } } as any);
+  await page.reload();
+  await waitForShell(page);
+  await sidebar(page).getByRole('button', { name: 'Home', exact: true }).click();
+
+  const pinnedRow = sidebar(page).getByRole('button', { name: 'Pinned picks', exact: true });
+  const unpinnedRow = sidebar(page).getByRole('button', { name: 'Unpinned archive', exact: true });
+  await expect(pinnedRow).toBeVisible();
+  await expect(unpinnedRow).toHaveCount(0);
+
+  // Hovering a pinned view unfolds the rest of the Assets section.
+  await pinnedRow.hover();
+  await expect(unpinnedRow).toBeVisible();
+
+  // Moving elsewhere inside the sidebar keeps the fold open so rows don't shift.
+  await sidebar(page).getByRole('button', { name: 'Collections', exact: true }).hover();
+  await page.waitForTimeout(400);
+  await expect(unpinnedRow).toBeVisible();
+
+  // Leaving the sidebar folds back to pinned views only.
+  await page.mouse.move(700, 300);
+  await expect(unpinnedRow).toHaveCount(0);
+  await expect(pinnedRow).toBeVisible();
+
+  // Hovering the Assets row itself also unfolds every view; clicking one enters
+  // Assets so navigating back to Home later folds unpinned views away.
+  await sidebar(page).getByRole('button', { name: 'Assets', exact: true }).hover();
+  await expect(unpinnedRow).toBeVisible();
+  await unpinnedRow.click();
+  await expect(page).toHaveURL(/\/saved-view\/\d+/);
+  await sidebar(page).getByRole('button', { name: 'Home', exact: true }).click();
+  await expect(unpinnedRow).toHaveCount(0);
+});
+
