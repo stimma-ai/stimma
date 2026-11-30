@@ -699,8 +699,8 @@ export function createShareSession(deps: ShareDeps = {}) {
 
   async function deleteLink(shortcode: string) {
     const response = await doFetch(`/api/share/links/${encodeURIComponent(shortcode)}`, { method: 'DELETE' })
-    if (!response.ok) {
-      const data = await readJson(response)
+    const data = await readJson(response)
+    if (!response.ok || data?.success === false) {
       throw new Error(data?.error || "Couldn't delete that link")
     }
     links.value = links.value.filter(l => l.shortcode !== shortcode)

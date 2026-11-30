@@ -121,6 +121,22 @@ test('deleting the last existing link drops to the form', async () => {
   s.dispose()
 })
 
+test('deleting a link with HTTP 200 success:false keeps the link and surfaces backend error', async () => {
+  const { fetchImpl } = mockFetch({
+    'GET /api/share/status': OK_STATUS,
+    'GET /api/share/links': [{ shortcode: 'abc', url: 'u', title: null, status: 'approved', view_count: 0, created_at: null }],
+    'DELETE /api/share/links/abc': { success: false, error: 'Cloud unavailable' },
+    'POST /api/share/suggest-title': {},
+    'POST /api/share/pre-check': { blocked: false },
+  })
+  const s = createShareSession({ fetch: fetchImpl })
+  await s.start(MEDIA)
+  await assert.rejects(() => s.deleteLink('abc'), /Cloud unavailable/)
+  assert.equal(s.links.value.length, 1)
+  assert.equal(s.phase.value, 'links')
+  s.dispose()
+})
+
 test('identity required → username step: validation, availability, then on to the form', async () => {
   let identityDone = false
   const { fetchImpl, calls } = mockFetch({
