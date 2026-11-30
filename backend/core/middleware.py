@@ -203,6 +203,7 @@ class ProfileMiddleware(BaseHTTPMiddleware):
 
         registry = get_database_registry()
         no_store = False
+        validated_profile_id: str | None = None
 
         # For non-exempt routes, validate profile is provided and exists
         if not is_exempt:
@@ -222,6 +223,7 @@ class ProfileMiddleware(BaseHTTPMiddleware):
                 denial = pin_denial(profile_id, request_pin(request))
                 if denial is not None:
                     return JSONResponse(status_code=403, content=denial)
+            validated_profile_id = profile_id
         elif path.startswith("/api/db/"):
             # The URL names its database, so the PIN that matters is that
             # database's profile's, whatever profile the caller is on.
@@ -232,6 +234,7 @@ class ProfileMiddleware(BaseHTTPMiddleware):
                 if denial is not None:
                     return JSONResponse(status_code=403, content=denial)
                 profile_id = target
+                validated_profile_id = target
                 target_config = get_settings().get_profile(target)
                 no_store = bool(target_config and target_config.pin_hash)
             elif not profile_id or not registry.has_profile(profile_id):
@@ -240,6 +243,11 @@ class ProfileMiddleware(BaseHTTPMiddleware):
             # For exempt routes, fall back to first available profile if missing/invalid
             if not profile_id or not registry.has_profile(profile_id):
                 profile_id = self._resolve_fallback_profile_id(registry)
+
+        # Preserve the validated profile on request.state so Starlette's outer
+        # exception handler can still attribute unhandled crashes after our
+        # finally block resets profile_context.
+        request.state.profile_id = validated_profile_id
 
         # Set profile context for this request
         token = profile_context.set(profile_id)

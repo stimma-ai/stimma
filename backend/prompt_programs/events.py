@@ -24,11 +24,22 @@ EVENT = "fluent_prompt_changed"
 WATCHED = 2000      # pools remembered (the oldest go first)
 GATHER = 0.25       # seconds events for one prompt are gathered into one
 
-_pools: "OrderedDict[str, Tuple[Optional[str], Set[str]]]" = OrderedDict()   # pool -> (profile, prompt keys)
+_pools: "OrderedDict[Tuple[Optional[str], str], Set[str]]" = OrderedDict()   # (profile, pool) -> prompt keys
 _loop: Optional[asyncio.AbstractEventLoop] = None
 _pending: Dict[Tuple[str, Optional[str]], None] = {}
 _flush: Optional[asyncio.TimerHandle] = None
 _last = float("-inf")   # loop time of the last send
+
+
+def _active_profile_id() -> Optional[str]:
+    try:
+        from core.profile_context import profile_context, _thread_local
+        pid = profile_context.get()
+        if pid is not None:
+            return pid
+        return getattr(_thread_local, "profile_id", None)
+    except Exception:
+        return None
 
 
 def watch(entry: Dict[str, Any], profile_id: Optional[str]) -> None:
@@ -45,18 +56,20 @@ def watch(entry: Dict[str, Any], profile_id: Optional[str]) -> None:
         for pool in (s.get("pool"), s.get("stand_in")):
             if not pool:
                 continue
-            prof, keys = _pools.pop(str(pool), (profile_id, set()))
+            pool_key = (profile_id, str(pool))
+            keys = _pools.pop(pool_key, set())
             keys.add(str(key))
-            _pools[str(pool)] = (profile_id or prof, set(list(keys)[-8:]))
+            _pools[pool_key] = set(list(keys)[-8:])
     while len(_pools) > WATCHED:
         _pools.popitem(last=False)
 
 
-def pool_changed(pool: str) -> None:
-    """A pool's variants changed, or its write ended: tell the prompts it serves."""
-    prof, keys = _pools.get(str(pool), (None, set()))
+def pool_changed(pool: str, profile_id: Optional[str] = None) -> None:
+    """A pool's variants changed, or its write ended: tell the prompts it serves in that profile."""
+    resolved = profile_id if profile_id is not None else _active_profile_id()
+    keys = _pools.get((resolved, str(pool)), set())
     for key in list(keys):
-        prompt_changed(key, prof)
+        prompt_changed(key, resolved)
 
 
 def prompt_changed(key: Optional[str], profile_id: Optional[str]) -> None:
@@ -101,7 +114,11 @@ async def _broadcast(key: str, profile_id: Optional[str]) -> None:
         data: Dict[str, Any] = {"key": key}
         if profile_id:
             data["profile_id"] = profile_id
-        await websocket.ws_manager.broadcast(EVENT, data)
+        await websocket.ws_manager.broadcast(
+            EVENT,
+            data,
+            include_profile=bool(profile_id),
+        )
     except Exception as e:
         log.debug(f"[fluent] couldn't send {EVENT} for {key}: {e}")
 

@@ -1181,22 +1181,27 @@ def realize_and_fix_many(entry: Dict[str, Any], *, seeds: Sequence[int], pins: O
     mode = fix_mode(cfg.fix_model)
     if judge is None and mode == "off":
         return [shipped(r) for r in out]
-    if judge is None and mode == "default":  # the pinned judge, or the Tool View model standing in (await_judge)
-        judge = default_judge(cfg, project_id)
-        if judge is None:
-            from prompt_programs import pick_judge
-            unjudged = {"judge": pick_judge.label(), "skipped": "unavailable"}
-    # A draw with fewer than MIN_JUDGED judged parts has nothing to judge: it ships unjudged,
-    # with no model call, and its record says why.
-    alone = [i for i in drawn if len(judged_picks(out[i], list(fixed or {}))) < MIN_JUDGED]
-    if alone:
-        name = (getattr(judge, "version", "") if judge is not None
-                else unjudged["judge"] if mode == "default" else judge_identity(cfg, project_id))
-        for i in alone:
-            out[i] = (out[i], {"judge": name, "skipped": SKIPPED_ALONE})
-        drawn = [i for i in drawn if i not in set(alone)]
-        if not drawn:
-            return [shipped(r) for r in out]
+    from contextlib import nullcontext
+    from core.profile_context import ProfileScope
+
+    scope = ProfileScope(profile_id) if profile_id is not None else nullcontext()
+    with scope:
+        if judge is None and mode == "default":  # the pinned judge, or the Tool View model standing in (await_judge)
+            judge = default_judge(cfg, project_id)
+            if judge is None:
+                from prompt_programs import pick_judge
+                unjudged = {"judge": pick_judge.label(), "skipped": "unavailable"}
+        # A draw with fewer than MIN_JUDGED judged parts has nothing to judge: it ships unjudged,
+        # with no model call, and its record says why.
+        alone = [i for i in drawn if len(judged_picks(out[i], list(fixed or {}))) < MIN_JUDGED]
+        if alone:
+            name = (getattr(judge, "version", "") if judge is not None
+                    else unjudged["judge"] if mode == "default" else judge_identity(cfg, project_id))
+            for i in alone:
+                out[i] = (out[i], {"judge": name, "skipped": SKIPPED_ALONE})
+            drawn = [i for i in drawn if i not in set(alone)]
+            if not drawn:
+                return [shipped(r) for r in out]
     if judge is None:
         if mode == "default":
             return [shipped((r, dict(unjudged)) if i in drawn else r) for i, r in enumerate(out)]

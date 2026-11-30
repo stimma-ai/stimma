@@ -146,31 +146,56 @@ class LlmJudge:
         return {"version": self.version, "calls": self.calls, "answers": len(self._answers)}
 
 
-_judges: Dict[Optional[int], LlmJudge] = {}   # by project: a project may set its own Tool View model
+_judges: Dict[Tuple[Optional[str], Optional[int]], LlmJudge] = {}   # by (profile, project)
 
 
-async def ready(project_id: Optional[int] = None) -> Optional[LlmJudge]:
-    """The judge for the Tool View model as configured now for this project, made on the running
-    loop. None when no model can be resolved: the draw then ships unjudged."""
+def _judge_key(
+    project_id: Optional[int] = None,
+    profile_id: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[int]]:
+    if profile_id is None:
+        try:
+            from core.profile_context import get_current_profile
+            profile_id = get_current_profile()
+        except Exception:
+            profile_id = None
+    return (profile_id, project_id)
+
+
+async def ready(
+    project_id: Optional[int] = None,
+    profile_id: Optional[str] = None,
+) -> Optional[LlmJudge]:
+    """The judge for the Tool View model as configured now for this profile/project, made on the
+    running loop. None when no model can be resolved: the draw then ships unjudged."""
     from llm_resolver import get_effective_llm_config
+    cache_key = _judge_key(project_id, profile_id)
     try:
-        cfg = await get_effective_llm_config("tool_assistant", project_id)
+        if profile_id is not None:
+            from core.profile_context import ProfileScope
+            with ProfileScope(profile_id):
+                cfg = await get_effective_llm_config("tool_assistant", project_id)
+        else:
+            cfg = await get_effective_llm_config("tool_assistant", project_id)
     except Exception as e:
         log.debug(f"[fluent-judge] no Tool View model for the judge: {e}")
-        _judges.pop(project_id, None)
+        _judges.pop(cache_key, None)
         return None
     loop = asyncio.get_running_loop()
     key = json.dumps([getattr(cfg, "model", ""), getattr(cfg, "url", ""), getattr(cfg, "provider_kind", "")], default=str)
-    judge = _judges.get(project_id)
+    judge = _judges.get(cache_key)
     if judge is None or judge.loop is not loop or judge.key != key:
-        judge = _judges[project_id] = LlmJudge(loop, cfg, key)
+        judge = _judges[cache_key] = LlmJudge(loop, cfg, key)
     else:
         judge.cfg = cfg   # fresh credentials, the same judge and its answers
     return judge
 
 
-def current(project_id: Optional[int] = None) -> Optional[LlmJudge]:
-    return _judges.get(project_id)
+def current(
+    project_id: Optional[int] = None,
+    profile_id: Optional[str] = None,
+) -> Optional[LlmJudge]:
+    return _judges.get(_judge_key(project_id, profile_id))
 
 
 def reset() -> None:

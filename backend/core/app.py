@@ -1612,7 +1612,10 @@ def create_app() -> FastAPI:
             # Consented crash-report path (content-bearing, official builds
             # only, gated in crash_reports) — additive next to app_error.
             import crash_reports
-            crash_reports.record_crash(exc)
+            crash_reports.record_crash(
+                exc,
+                profile_id=getattr(request.state, "profile_id", None),
+            )
         except Exception:
             pass
         return JSONResponse(

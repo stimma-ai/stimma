@@ -6,6 +6,7 @@ from datetime import datetime
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from sse_starlette.sse import EventSourceResponse
 
+from core.profile_context import get_current_profile
 from ingestion import get_ingestion
 from utils.websocket import (
     PIN_REJECTED_CLOSE_CODE,
@@ -24,12 +25,14 @@ log = get_logger(__name__)
 @router.get("/api/progress")
 async def get_progress_stream():
     """
-    Server-sent events endpoint for ingestion progress.
+    Server-sent events endpoint for ingestion progress, scoped to the active profile.
     """
+    profile_id = get_current_profile()
+
     async def event_generator():
         ingestion = get_ingestion()
         while True:
-            progress_data = ingestion.progress.to_dict()
+            progress_data = ingestion.get_progress_dict(profile_id)
             yield {
                 "event": "progress",
                 "data": json.dumps(progress_data)

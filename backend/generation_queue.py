@@ -841,7 +841,12 @@ class GenerationQueue:
         direct = spec.get('direct') is not None
         if not direct:
             # Its draws wait for the judge like a submit's (this task is cancelled with the pool).
-            await await_judge(spec['entry'], project_id=spec.get('project_id'))
+            spec_profile_id = spec.get('profile_id')
+            if spec_profile_id:
+                with ProfileScope(spec_profile_id):
+                    await await_judge(spec['entry'], project_id=spec.get('project_id'))
+            else:
+                await await_judge(spec['entry'], project_id=spec.get('project_id'))
         while self._prompt_warm_intent.get(generator_instance_id) is intent:
             missing = intent['concurrency'] - len(self._prompt_warm_ready.get(generator_instance_id, []))
             if missing <= 0:
@@ -3132,7 +3137,8 @@ class GenerationQueue:
         if lock is None:
             lock = self._batch_locks[key] = asyncio.Lock()
         async with lock:
-            await self._handle_batch_job_completion_locked(job, media_item, profile_id)
+            with ProfileScope(profile_id):
+                await self._handle_batch_job_completion_locked(job, media_item, profile_id)
 
     async def _handle_batch_job_completion_locked(
         self,
@@ -3193,6 +3199,7 @@ class GenerationQueue:
             if presentation_only:
                 if self._websocket_manager:
                     await self._websocket_manager.broadcast('batch_job_completed', {
+                        'profile_id': profile_id,
                         'batch_id': batch_id,
                         'job_id': job.id,
                         'result_media_id': media_item.id if media_item else None,
@@ -3214,6 +3221,7 @@ class GenerationQueue:
                     )
                     if self._websocket_manager:
                         await self._websocket_manager.broadcast('batch_completed', {
+                            'profile_id': profile_id,
                             'batch_id': batch_id,
                             'output_set_id': None,
                             'completed': completed_count,
@@ -3274,6 +3282,7 @@ class GenerationQueue:
             # Broadcast batch progress
             if self._websocket_manager:
                 await self._websocket_manager.broadcast('batch_job_completed', {
+                    'profile_id': profile_id,
                     'batch_id': batch_id,
                     'job_id': job.id,
                     'result_media_id': media_item.id if media_item else None,
@@ -3351,6 +3360,7 @@ class GenerationQueue:
 
                 if self._websocket_manager:
                     await self._websocket_manager.broadcast('batch_completed', {
+                        'profile_id': profile_id,
                         'batch_id': batch_id,
                         'output_set_id': output_set_id,
                         'completed': completed_count,

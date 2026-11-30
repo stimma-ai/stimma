@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy import case, delete, exists, func, or_, select, text, update
 
 from core.logging import get_logger
+from core.profile_context import ProfileScope
 from database import (
     Asset,
     AssetRevision,
@@ -294,11 +295,12 @@ async def _broadcast_operation_update(
         if now - previous < PROGRESS_BROADCAST_INTERVAL_SECONDS:
             return
         _last_progress_broadcast_at[operation.profile_id] = now
-    await ws_manager.broadcast(
-        event_name,
-        await _operation_event_payload(session, operation),
-        include_profile=False,
-    )
+    with ProfileScope(operation.profile_id):
+        await ws_manager.broadcast(
+            event_name,
+            await _operation_event_payload(session, operation),
+            include_profile=True,
+        )
 
 
 async def prepare_asset_delete_queue(session, profile_id: str) -> None:
@@ -557,7 +559,8 @@ async def _delete_worker_loop() -> None:
                 if not registry.has_profile(profile_id):
                     continue
                 try:
-                    worked = await _process_profile(profile_id)
+                    with ProfileScope(profile_id):
+                        worked = await _process_profile(profile_id)
                     did_work = did_work or worked
                 except Exception as exc:
                     log.error("DELETE OPS: profile processing failed", profile_id=profile_id, error=str(exc), exc_info=True)
@@ -886,11 +889,12 @@ async def _finalize_staged_deletion(
             error_type=type(exc).__name__,
         )
         if failure_payload is not None:
-            await ws_manager.broadcast(
-                "delete_operation_failed",
-                failure_payload,
-                include_profile=False,
-            )
+            with ProfileScope(profile_id):
+                await ws_manager.broadcast(
+                    "delete_operation_failed",
+                    failure_payload,
+                    include_profile=True,
+                )
         return True, []
 
     completed_ids = [item.media_id for item in staged_items]
@@ -969,12 +973,16 @@ async def _finalize_staged_deletion(
         if media_id not in set(retry_claimed_ids)
     ]
     if broadcast_ids:
-        payload: dict[str, Any] = {"count": len(broadcast_ids)}
+        payload: dict[str, Any] = {
+            "count": len(broadcast_ids),
+            "profile_id": profile_id,
+        }
         if len(broadcast_ids) <= 500:
             payload["media_ids"] = broadcast_ids
-        await ws_manager.broadcast(
-            "media_permanently_deleted", payload, include_profile=False
-        )
+        with ProfileScope(profile_id):
+            await ws_manager.broadcast(
+                "media_permanently_deleted", payload, include_profile=True
+            )
     return True, completed_ids
 
 
@@ -1214,19 +1222,24 @@ async def _finalize_staged_asset_batch(
                 operation_id=operation.id,
                 error_type=type(failures[operation.id]).__name__,
             )
-            await ws_manager.broadcast(
-                "delete_operation_failed",
-                await _operation_event_payload(session, operation),
-                include_profile=False,
-            )
+            with ProfileScope(profile_id):
+                await ws_manager.broadcast(
+                    "delete_operation_failed",
+                    await _operation_event_payload(session, operation),
+                    include_profile=True,
+                )
 
     if completed_ids:
-        payload: dict[str, Any] = {"count": len(completed_ids)}
+        payload: dict[str, Any] = {
+            "count": len(completed_ids),
+            "profile_id": profile_id,
+        }
         if len(completed_ids) <= 500:
             payload["media_ids"] = completed_ids
-        await ws_manager.broadcast(
-            "media_permanently_deleted", payload, include_profile=False
-        )
+        with ProfileScope(profile_id):
+            await ws_manager.broadcast(
+                "media_permanently_deleted", payload, include_profile=True
+            )
     return True, completed_ids
 
 
@@ -1575,24 +1588,36 @@ async def _stage_queued_asset_identities(
         event_payload = {
             "asset_ids": valid_asset_ids,
             "media_ids": revision_media_ids,
+            "profile_id": profile_id,
         }
-        await ws_manager.broadcast("asset_identities_deleted", event_payload)
-        await ws_manager.broadcast("assets_permanently_deleted", event_payload)
-        if len(valid_asset_ids) == 1:
-            singular_payload = {
-                "asset_id": valid_asset_ids[0],
-                "media_ids": revision_media_ids,
-            }
+        with ProfileScope(profile_id):
             await ws_manager.broadcast(
-                "asset_identity_deleted", singular_payload
+                "asset_identities_deleted", event_payload, include_profile=True
             )
             await ws_manager.broadcast(
-                "asset_permanently_deleted", singular_payload
+                "assets_permanently_deleted", event_payload, include_profile=True
             )
+            if len(valid_asset_ids) == 1:
+                singular_payload = {
+                    "asset_id": valid_asset_ids[0],
+                    "media_ids": revision_media_ids,
+                    "profile_id": profile_id,
+                }
+                await ws_manager.broadcast(
+                    "asset_identity_deleted", singular_payload, include_profile=True
+                )
+                await ws_manager.broadcast(
+                    "asset_permanently_deleted", singular_payload, include_profile=True
+                )
     return True
 
 
 async def _process_profile(profile_id: str) -> bool:
+    with ProfileScope(profile_id):
+        return await _process_profile_scoped(profile_id)
+
+
+async def _process_profile_scoped(profile_id: str) -> bool:
     registry = get_database_registry()
     db = registry.get_database(profile_id)
     now = _utcnow()
@@ -1852,9 +1877,17 @@ async def _process_profile(profile_id: str) -> bool:
             operation.updated_at = operation.completed_at
             await session.commit()
             event_name = "delete_operation_failed" if operation.failed_items else "delete_operation_completed"
-            await ws_manager.broadcast(event_name, await _operation_event_payload(session, operation), include_profile=False)
+            await ws_manager.broadcast(
+                event_name,
+                await _operation_event_payload(session, operation),
+                include_profile=True,
+            )
             if operation_kind == "empty_trash" and operation.deleted_items:
-                await ws_manager.broadcast("trash_emptied", {"count": operation.deleted_items}, include_profile=False)
+                await ws_manager.broadcast(
+                    "trash_emptied",
+                    {"count": operation.deleted_items, "profile_id": profile_id},
+                    include_profile=True,
+                )
             return True
 
         lease_expires_at = now + timedelta(seconds=LEASE_SECONDS)
@@ -2112,10 +2145,12 @@ async def _process_profile(profile_id: str) -> bool:
             )
 
     if completed_ids:
-        payload = {"count": len(completed_ids)}
+        payload = {"count": len(completed_ids), "profile_id": profile_id}
         if len(completed_ids) <= 500:
             payload["media_ids"] = completed_ids
-        await ws_manager.broadcast("media_permanently_deleted", payload, include_profile=False)
+        await ws_manager.broadcast(
+            "media_permanently_deleted", payload, include_profile=True
+        )
 
     return True
 

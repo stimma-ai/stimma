@@ -84,10 +84,13 @@ IDLE_RECONCILIATION_SECONDS = 60
 
 async def monitor_media_changes(ws_manager):
     """
-    Background task to monitor for new media additions and broadcast via WebSocket.
-    Checks database periodically and emits 'media_added' events when new items are detected.
+    Background task to monitor for new media additions per profile and broadcast via WebSocket.
+    Checks each profile database periodically and emits profile-scoped 'media_added' events
+    when new items are detected.
     """
-    last_total_count = 0
+    from core.profile_context import ProfileScope
+
+    last_counts_by_profile: dict[str, int] = {}
 
     while True:
         try:
@@ -95,33 +98,43 @@ async def monitor_media_changes(ws_manager):
             # a crash-recovery reconciliation, not a UI refresh clock.
             await asyncio.sleep(IDLE_RECONCILIATION_SECONDS)
 
-            # Get current total count across ALL profile databases
             settings = get_settings()
             registry = get_database_registry()
-            current_total = 0
+            active_profile_ids: set[str] = set()
 
             for profile in settings.profiles:
                 # Skip profiles not in registry (may have been removed)
                 if not registry.has_profile(profile.id):
                     continue
+                active_profile_ids.add(profile.id)
                 db = registry.get_database(profile.id)
                 async with db.async_session_maker() as session:
                     result = await session.execute(select(func.count()).select_from(MediaItem))
-                    current_total += result.scalar() or 0
+                    current_total = result.scalar() or 0
 
-            # Check if new items were added
-            if current_total > last_total_count and last_total_count > 0:
-                new_count = current_total - last_total_count
-                log.info(f"MEDIA MONITOR: Detected {new_count} new items (total: {current_total})")
+                previous_total = last_counts_by_profile.get(profile.id)
+                if previous_total is not None and current_total > previous_total:
+                    new_count = current_total - previous_total
+                    log.info(
+                        f"MEDIA MONITOR: Detected {new_count} new items in profile {profile.id} (total: {current_total})"
+                    )
+                    with ProfileScope(profile.id):
+                        await ws_manager.broadcast(
+                            'media_added',
+                            {
+                                'profile_id': profile.id,
+                                'count': new_count,
+                                'total': current_total,
+                                'timestamp': datetime.now().isoformat(),
+                            },
+                            include_profile=True,
+                        )
 
-                # Broadcast to all connected WebSocket clients (global event)
-                await ws_manager.broadcast('media_added', {
-                    'count': new_count,
-                    'total': current_total,
-                    'timestamp': datetime.now().isoformat()
-                }, include_profile=False)
+                last_counts_by_profile[profile.id] = current_total
 
-            last_total_count = current_total
+            for stale_profile_id in list(last_counts_by_profile):
+                if stale_profile_id not in active_profile_ids:
+                    last_counts_by_profile.pop(stale_profile_id, None)
 
         except asyncio.CancelledError:
             log.info("MEDIA MONITOR: Shutting down")
@@ -361,75 +374,74 @@ async def cleanup_empty_unnamed_entities(ws_manager):
             await asyncio.sleep(3600)
 
 
-async def _broadcast_processing_stats(ws_manager, settings, registry, phase_stats):
+async def _broadcast_profile_processing_stats(ws_manager, registry, profile_id: str, phase_stats: dict):
     """
-    One global `processing_stats` event, as before. A client that declared a
-    realtime scope for a profile also gets that profile's full snapshot (what
-    GET /processing/stats returns) as `profile_phase_stats`, so it updates
-    from the event instead of re-reading the endpoint on every change.
-    Legacy clients and scoped clients without a profile get exactly the
-    aggregate-only event: no profile's detail ever reaches another profile.
+    Broadcast a profile-scoped `processing_stats` event for ``profile_id``.
+
+    Includes ``profile_phase_stats`` (the full snapshot returned by
+    ``GET /processing/stats``) so scoped clients update directly without
+    re-reading, and never aggregates or leaks stats from other profiles.
     """
     from core.profile_context import ProfileScope
     from routes.processing import compute_processing_stats
 
-    data = {'phase_stats': phase_stats}
-    details = {}
-    for profile in settings.profiles:
-        if not registry.has_profile(profile.id):
-            continue
+    payload: dict[str, Any] = {
+        'phase_stats': phase_stats,
+        'profile_id': profile_id,
+    }
+    with ProfileScope(profile_id):
         try:
-            with ProfileScope(profile.id):
-                db = registry.get_database(profile.id)
-                async with db.async_session_maker() as session:
-                    details[profile.id] = {'profile_phase_stats': await compute_processing_stats(session)}
+            db = registry.get_database(profile_id)
+            async with db.async_session_maker() as session:
+                payload['profile_phase_stats'] = await compute_processing_stats(session)
         except Exception as e:
-            # That profile's clients get the aggregate, which tells them to re-read.
-            log.warning(f"PROCESSING STATS MONITOR: per-profile stats failed: {e}")
-    await ws_manager.broadcast_profile_details('processing_stats', data, details)
+            # Clients for this profile will fall back to re-reading /api/processing/stats.
+            log.warning(f"PROCESSING STATS MONITOR: per-profile stats failed for {profile_id}: {e}")
+        await ws_manager.broadcast('processing_stats', payload, include_profile=True)
 
 
 async def monitor_processing_stats(ws_manager):
     """
-    Background task to monitor processing stats and broadcast via WebSocket.
+    Background task to monitor processing stats per profile and broadcast via WebSocket.
     This bridges the multiprocessing gap - the ingestion worker runs in a separate
-    process and can't access WebSocket connections, so this task queries the DB
-    and broadcasts stats from the main web server process.
+    process and can't access WebSocket connections, so this task queries each profile's DB
+    and broadcasts profile-scoped stats from the main web server process.
 
-    Uses a single aggregated query and 1-second interval. The query returns
+    Uses a single aggregated query per profile and 1-second interval. The query returns
     only counters (never media rows), while changed snapshots let first-run
     imports visibly advance without coupling UI cadence to SQLite batch size.
-    Aggregates stats across ALL profile databases.
 
     This monitor deliberately keeps the same interval while idle. Source-folder
     changes happen in another process and can begin and finish between polls;
     backing off to the general 60-second reconciliation interval leaves OOBE
     imports with no progress or live Asset refresh for up to a minute.
     """
+    from core.profile_context import ProfileScope
     from sqlalchemy import case
 
-    last_phase_stats = None
+    last_phase_stats_by_profile: dict[str, dict] = {}
     sleep_seconds = 1
     while True:
         try:
             await asyncio.sleep(sleep_seconds)
 
-            # Query stats from ALL profile databases
             settings = get_settings()
             registry = get_database_registry()
-
-            # Initialize aggregated phase_stats
-            phase_stats = {}
-            for phase in BROADCAST_PHASES:
-                phase_stats[phase] = {status: 0 for status in ['pending', 'processing', 'completed', 'failed']}
-                # Include enabled state so toggling a phase refreshes clients
-                # even when none of the database counters changed.
-                phase_stats[phase]['enabled'] = background_phase_enabled(settings, phase)
+            active_profile_ids: set[str] = set()
 
             for profile in settings.profiles:
                 # Skip profiles not in registry (may have been removed)
                 if not registry.has_profile(profile.id):
                     continue
+                active_profile_ids.add(profile.id)
+
+                phase_stats = {}
+                for phase in BROADCAST_PHASES:
+                    phase_stats[phase] = {status: 0 for status in ['pending', 'processing', 'completed', 'failed']}
+                    # Include enabled state so toggling a phase refreshes clients
+                    # even when none of the database counters changed.
+                    phase_stats[phase]['enabled'] = background_phase_enabled(settings, phase)
+
                 db = registry.get_database(profile.id)
                 async with db.async_session_maker() as session:
                     # Build a single query that counts all phase/status combinations
@@ -448,32 +460,41 @@ async def monitor_processing_stats(ws_manager):
                     )
                     row = result.one()
 
-                    # Aggregate results from this profile
                     for phase in BROADCAST_PHASES:
                         for status in ['pending', 'processing', 'completed', 'failed']:
-                            phase_stats[phase][status] += getattr(row, f"{phase}_{status}") or 0
+                            phase_stats[phase][status] = getattr(row, f"{phase}_{status}") or 0
 
-            # An unchanged snapshot cannot update the UI. Avoid generating a
-            # websocket event and its downstream render/reconciliation work.
-            if phase_stats != last_phase_stats:
-                previous_metadata_completed = (
-                    last_phase_stats.get('metadata', {}).get('completed', 0)
-                    if last_phase_stats is not None
-                    else 0
-                )
-                metadata_completed = phase_stats['metadata']['completed']
-                await _broadcast_processing_stats(ws_manager, settings, registry, phase_stats)
-                # Metadata completion materializes Source files as Assets in
-                # the ingestion subprocess. Bridge that cross-process change
-                # back to Asset views, which otherwise remain empty/stale
-                # until an unrelated navigation or manual refresh.
-                if metadata_completed != previous_metadata_completed:
-                    await ws_manager.broadcast(
-                        'assets_updated',
-                        {'fields': ['source_ingestion']},
-                        include_profile=False,
+                previous_phase_stats = last_phase_stats_by_profile.get(profile.id)
+                # An unchanged snapshot cannot update the UI. Avoid generating a
+                # websocket event and its downstream render/reconciliation work.
+                if phase_stats != previous_phase_stats:
+                    previous_metadata_completed = (
+                        previous_phase_stats.get('metadata', {}).get('completed', 0)
+                        if previous_phase_stats is not None
+                        else 0
                     )
-                last_phase_stats = phase_stats
+                    metadata_completed = phase_stats['metadata']['completed']
+                    await _broadcast_profile_processing_stats(
+                        ws_manager, registry, profile.id, phase_stats
+                    )
+                    # Metadata completion materializes Source files as Assets in
+                    # the ingestion subprocess. Bridge that cross-process change
+                    # back to Asset views for this profile only.
+                    if metadata_completed != previous_metadata_completed:
+                        with ProfileScope(profile.id):
+                            await ws_manager.broadcast(
+                                'assets_updated',
+                                {
+                                    'fields': ['source_ingestion'],
+                                    'profile_id': profile.id,
+                                },
+                                include_profile=True,
+                            )
+                    last_phase_stats_by_profile[profile.id] = phase_stats
+
+            for stale_profile_id in list(last_phase_stats_by_profile):
+                if stale_profile_id not in active_profile_ids:
+                    last_phase_stats_by_profile.pop(stale_profile_id, None)
 
         except asyncio.CancelledError:
             log.info("PROCESSING STATS MONITOR: Shutting down")
