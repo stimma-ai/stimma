@@ -74,6 +74,7 @@ def run_migrations_for_profile(profile_id: str, db_path: str, *, exclusive_acces
                     ).fetchone()
                     current = {row[0] for row in source.execute("SELECT version_num FROM alembic_version")} if has_version else set()
                     if current == set(ScriptDirectory.from_config(config).get_heads()):
+                        path.with_name(path.name + ".pre-migration").unlink(missing_ok=True)
                         return
                     # Page count includes committed pages still resident in WAL.
                     size = source.execute("PRAGMA page_count").fetchone()[0] * source.execute("PRAGMA page_size").fetchone()[0]
@@ -113,6 +114,8 @@ def run_migrations_for_profile(profile_id: str, db_path: str, *, exclusive_acces
                     Path(f"{db_path}-wal").unlink(missing_ok=True)
                     Path(f"{db_path}-shm").unlink(missing_ok=True)
                 raise
+            if snapshot is not None:
+                snapshot.unlink(missing_ok=True)
             log.info(f"MIGRATIONS [{profile_id}]: Up to date")
         except Exception as e:
             log.error(f"MIGRATIONS [{profile_id}]: Failed: {e}", exc_info=True)

@@ -222,8 +222,23 @@ test('a desktop uploads its workspace by the allow-list, once', async t => {
   assert.deepEqual(uploaded.tool_t__i_7_state, { prompt: 'keep' })
   assert.ok(!JSON.stringify(server.migrations[0]).includes('1234'), 'a PIN left the client')
 
-  // Local copies stay for a downgrade; a marker stops a second upload.
-  assert.ok(await page.evaluate(P => localStorage.getItem(`${P}workspace_tabs`), P))
+  // Migrated local copies for this profile are cleared after verified migration;
+  // device-only keys, other profiles' keys, and the migration marker stay put.
+  const remaining = await page.evaluate(({ P, BUNDLE }) => ({
+    tabs: localStorage.getItem(`${P}workspace_tabs`),
+    toolState: localStorage.getItem(`${P}tool_t__i_7_state`),
+    lorapool: localStorage.getItem(`${P}lorapool_t`),
+    marker: localStorage.getItem(`${P}workspace_migrated`),
+    sidebar: localStorage.getItem(`${P}sidebar_width`),
+    otherProfileTabs: localStorage.getItem(`stimma_${BUNDLE}_default_profile-other_workspace_tabs`),
+  }), { P, BUNDLE })
+  assert.equal(remaining.tabs, null)
+  assert.equal(remaining.toolState, null)
+  assert.equal(remaining.lorapool, null)
+  assert.equal(remaining.marker, 'claimed')
+  assert.equal(remaining.sidebar, '400')
+  assert.equal(remaining.otherProfileTabs, '[{"id":"chat:9"}]')
+
   await page.reload()
   await page.addScriptTag({ content: code })
   await activate(page)

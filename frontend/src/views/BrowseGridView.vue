@@ -1274,11 +1274,9 @@ function handleCompareFromContextMenu(event) {
 
 // Handle compare from slideshow (source image compare)
 async function handleCompareFromSlideshow({ leftMediaId, rightMediaId }) {
-  console.log('[BrowseGridView] handleCompareFromSlideshow called with:', { leftMediaId, rightMediaId })
   // Don't exit slideshow - keep it active so we return to it when compare closes
   // Compare mode will overlay on top (higher z-index)
   await enterCompare({ leftMediaId, rightMediaId, returnTo: 'slideshow' })
-  console.log('[BrowseGridView] enterCompare finished, compareState:', compareState)
 }
 
 // Handle action from compare mode - execute the action on the specified item

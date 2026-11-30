@@ -453,3 +453,32 @@ async def preprocess(image_path: str, preprocessor: str, params: dict | None = N
     return await loop.run_in_executor(
         _executor, partial(_preprocess_sync, image_path, preprocessor, params)
     )
+
+
+def purge_cache_for_file(path: str | Path) -> int:
+    """Remove any controlnet-cache entries derived from ``path``.
+
+    Must be called before ``path`` is unlinked so its blake2b prefix hash can
+    be computed. Best-effort and safe when the file or cache dir does not exist.
+    """
+    src = Path(path)
+    if not src.is_file():
+        return 0
+    cache_dir = app_dirs.get_cache_dir() / "controlnet-cache"
+    if not cache_dir.is_dir():
+        return 0
+    try:
+        fhash = _file_hash(str(src))
+    except OSError:
+        return 0
+    removed = 0
+    prefix = f"{fhash}_"
+    for entry in cache_dir.iterdir():
+        if entry.is_file() and entry.name.startswith(prefix):
+            try:
+                entry.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return removed
+

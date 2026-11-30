@@ -699,38 +699,152 @@ export function useGenerationJobs(options = {}) {
     ))
   }
 
-  function handleMediaDeleted(data) {
-    const { media_id } = data
-    if (!media_id) return
+  function parseJobMediaIds(job) {
+    if (Array.isArray(job?.result_media_ids)) {
+      return job.result_media_ids.map(Number).filter(id => !Number.isNaN(id) && id > 0)
+    }
+    if (typeof job?.result_media_ids === 'string' && job.result_media_ids.trim()) {
+      try {
+        const parsed = JSON.parse(job.result_media_ids)
+        if (Array.isArray(parsed)) {
+          return parsed.map(Number).filter(id => !Number.isNaN(id) && id > 0)
+        }
+      } catch {
+        // Ignore malformed JSON
+      }
+    }
+    return []
+  }
 
-    failedMediaLoads.value.add(media_id)
-    delete mediaHashes.value[media_id]
-    delete mediaData.value[media_id]
-    delete mediaMarkers.value[media_id]
-    delete mediaGenerationTimes.value[media_id]
+  function evictMediaAndJobs({ mediaIds = [], assetIds = [] } = {}) {
+    const mediaIdSet = new Set()
+    for (const rawId of mediaIds || []) {
+      const id = Number(rawId)
+      if (!Number.isNaN(id) && id > 0) mediaIdSet.add(id)
+    }
+    const assetIdSet = new Set()
+    for (const rawId of assetIds || []) {
+      const id = Number(rawId)
+      if (!Number.isNaN(id) && id > 0) assetIdSet.add(id)
+    }
+
+    if (!mediaIdSet.size && !assetIdSet.size) return
+
+    // Discover media IDs tied to removed asset IDs from cached jobs and mediaData
+    if (assetIdSet.size) {
+      for (const job of jobs.value) {
+        const jobAssetIds = [
+          job.result_asset_id,
+          ...(Array.isArray(job.result_asset_ids) ? job.result_asset_ids : []),
+        ].map(Number).filter(id => !Number.isNaN(id) && id > 0)
+        if (jobAssetIds.some(id => assetIdSet.has(id))) {
+          if (job.result_media_id) mediaIdSet.add(Number(job.result_media_id))
+          for (const mid of parseJobMediaIds(job)) mediaIdSet.add(mid)
+        }
+      }
+      for (const [key, item] of Object.entries(mediaData.value)) {
+        const aid = Number(item?.asset_id)
+        if (!Number.isNaN(aid) && assetIdSet.has(aid)) {
+          const mid = Number(key)
+          if (!Number.isNaN(mid) && mid > 0) mediaIdSet.add(mid)
+        }
+      }
+    }
+
+    // Evict all matching media entries from every in-memory map
+    if (mediaIdSet.size) {
+      const nextHashes = { ...mediaHashes.value }
+      const nextData = { ...mediaData.value }
+      const nextMarkers = { ...mediaMarkers.value }
+      const nextTimes = { ...mediaGenerationTimes.value }
+      const nextHasAlpha = { ...mediaHasAlpha.value }
+      let mapsChanged = false
+
+      for (const mediaId of mediaIdSet) {
+        failedMediaLoads.value.add(mediaId)
+        if (mediaId in nextHashes) { delete nextHashes[mediaId]; mapsChanged = true }
+        if (mediaId in nextData) { delete nextData[mediaId]; mapsChanged = true }
+        if (mediaId in nextMarkers) { delete nextMarkers[mediaId]; mapsChanged = true }
+        if (mediaId in nextTimes) { delete nextTimes[mediaId]; mapsChanged = true }
+        if (mediaId in nextHasAlpha) { delete nextHasAlpha[mediaId]; mapsChanged = true }
+      }
+
+      if (mapsChanged) {
+        mediaHashes.value = nextHashes
+        mediaData.value = nextData
+        mediaMarkers.value = nextMarkers
+        mediaGenerationTimes.value = nextTimes
+        mediaHasAlpha.value = nextHasAlpha
+      }
+    }
+
+    // Evict or prune matching jobs (handling both single-output and multi-output jobs)
+    let jobsChanged = false
+    const nextJobs = []
+    for (const job of jobs.value) {
+      const jobAssetId = job.result_asset_id != null ? Number(job.result_asset_id) : null
+      if (jobAssetId != null && assetIdSet.has(jobAssetId)) {
+        jobsChanged = true
+        continue
+      }
+
+      const outputMediaIds = parseJobMediaIds(job)
+      if (outputMediaIds.length > 0) {
+        const remaining = outputMediaIds.filter(id => !mediaIdSet.has(id))
+        if (remaining.length !== outputMediaIds.length) {
+          jobsChanged = true
+          if (remaining.length === 0) {
+            continue
+          }
+          const updatedJob = {
+            ...job,
+            result_media_ids: Array.isArray(job.result_media_ids) ? remaining : JSON.stringify(remaining),
+            result_media_id: mediaIdSet.has(Number(job.result_media_id)) ? remaining[0] : job.result_media_id,
+          }
+          nextJobs.push(updatedJob)
+          continue
+        }
+      }
+
+      const primaryMediaId = job.result_media_id != null ? Number(job.result_media_id) : null
+      if (primaryMediaId != null && mediaIdSet.has(primaryMediaId)) {
+        jobsChanged = true
+        continue
+      }
+
+      nextJobs.push(job)
+    }
+
+    if (jobsChanged) {
+      jobs.value = nextJobs
+    }
+  }
+
+  function handleMediaDeleted(data) {
+    if (!data) return
+    const currentProfile = getCurrentProfileId()
+    if (data.profile_id && data.profile_id !== currentProfile) return
+    const mediaIds = data.media_ids || (data.media_id ? [data.media_id] : [])
+    const assetIds = data.asset_ids || (data.asset_id ? [data.asset_id] : [])
+    evictMediaAndJobs({ mediaIds, assetIds })
   }
 
   function handleAssetsRemoved(data) {
+    if (!data) return
     const currentProfile = getCurrentProfileId()
     if (data.profile_id && data.profile_id !== currentProfile) return
-    const assetIds = new Set(
-      data.asset_ids || (data.asset_id ? [data.asset_id] : [])
-    )
-    if (!assetIds.size) return
-    jobs.value = jobs.value.filter(job => !assetIds.has(job.result_asset_id))
+    const assetIds = data.asset_ids || (data.asset_id ? [data.asset_id] : [])
+    const mediaIds = data.media_ids || (data.media_id ? [data.media_id] : [])
+    evictMediaAndJobs({ mediaIds, assetIds })
   }
 
   function handleBulkMediaDeleted(data) {
-    const { media_ids } = data
-    if (!media_ids?.length) return
-
-    for (const media_id of media_ids) {
-      failedMediaLoads.value.add(media_id)
-      delete mediaHashes.value[media_id]
-      delete mediaData.value[media_id]
-      delete mediaMarkers.value[media_id]
-      delete mediaGenerationTimes.value[media_id]
-    }
+    if (!data) return
+    const currentProfile = getCurrentProfileId()
+    if (data.profile_id && data.profile_id !== currentProfile) return
+    const mediaIds = data.media_ids || (data.media_id ? [data.media_id] : [])
+    const assetIds = data.asset_ids || (data.asset_id ? [data.asset_id] : [])
+    evictMediaAndJobs({ mediaIds, assetIds })
   }
 
   // Batch event handlers
@@ -1296,7 +1410,11 @@ export function useGenerationJobs(options = {}) {
     unsubscribers.push(onWebSocketEvent('asset_restored', refreshRestoredAssets))
     unsubscribers.push(onWebSocketEvent('assets_restored', refreshRestoredAssets))
     unsubscribers.push(onWebSocketEvent('asset_identity_deleted', handleAssetsRemoved))
+    unsubscribers.push(onWebSocketEvent('asset_identities_deleted', handleAssetsRemoved))
+    unsubscribers.push(onWebSocketEvent('asset_permanently_deleted', handleAssetsRemoved))
+    unsubscribers.push(onWebSocketEvent('assets_permanently_deleted', handleAssetsRemoved))
     unsubscribers.push(onWebSocketEvent('media_deleted', handleMediaDeleted))
+    unsubscribers.push(onWebSocketEvent('media_permanently_deleted', handleMediaDeleted))
     unsubscribers.push(onWebSocketEvent('media_bulk_deleted', handleBulkMediaDeleted))
     unsubscribers.push(onWebSocketEvent('batch_job_completed', handleBatchJobCompleted))
     unsubscribers.push(onWebSocketEvent('batch_completed', handleBatchCompleted))
@@ -1443,6 +1561,9 @@ export function useGenerationJobs(options = {}) {
     handleJobStarted,
     handleJobCompleted,
     handleJobFailed,
-    handleJobCancelled
+    handleJobCancelled,
+    handleMediaDeleted,
+    handleBulkMediaDeleted,
+    handleAssetsRemoved
   }
 }

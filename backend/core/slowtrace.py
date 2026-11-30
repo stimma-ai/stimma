@@ -45,6 +45,31 @@ def _skip_detailed_logging(path: str) -> bool:
     )
 
 
+_SAFE_SLOWTRACE_QUERY_KEYS = frozenset({
+    "page", "limit", "offset", "size", "count", "w", "h", "t",
+    "sort", "sort_by", "order", "direction", "type", "media_type",
+    "include_deleted", "project_id", "asset_id", "media_id",
+    "collection_id", "marker_id", "profile_id", "status", "mode",
+    "format", "revision_id", "chat_id", "flow_id", "permanent",
+})
+
+
+def _sanitize_query_string(raw_query: str | None) -> str | None:
+    """Redact user-entered query values (prompts, searches, paths, PINs) in logs."""
+    if not raw_query:
+        return None
+    from urllib.parse import parse_qsl
+
+    pairs = parse_qsl(raw_query, keep_blank_values=True)
+    if not pairs:
+        return None
+    sanitized = [
+        (k, v if k.lower() in _SAFE_SLOWTRACE_QUERY_KEYS else "[redacted]")
+        for k, v in pairs
+    ]
+    return "&".join(f"{k}={v}" for k, v in sanitized)
+
+
 class SlowtraceMiddleware(BaseHTTPMiddleware):
     """Middleware that logs detailed diagnostics for slow requests."""
 
@@ -68,7 +93,7 @@ class SlowtraceMiddleware(BaseHTTPMiddleware):
         if not skip_logging:
             # Capture pre-request state for detailed slow traces.
             profile_id = _safe_get_profile()
-            query_string = redact_pin_query("?" + str(request.url.query))[1:] if request.url.query else None
+            query_string = _sanitize_query_string(str(request.url.query)) if request.url.query else None
             content_length = request.headers.get("content-length")
             content_type = request.headers.get("content-type")
 

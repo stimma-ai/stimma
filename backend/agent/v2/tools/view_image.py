@@ -203,6 +203,20 @@ async def view_image(path: str = None, media_id: int = None, detail: str = None,
                 pass
     max_side = MAX_HIGH if detail == "high" else MAX_LOW
 
+    ephemeral_dir = (Path(workspace_dir) / ".agent-vision") if workspace_dir else None
+
+    async def _record_media_vision_cache(snapshot: Path) -> None:
+        if media_item is None or session is None:
+            return
+        from database import MediaThumbnailCache
+        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+        await session.execute(
+            sqlite_insert(MediaThumbnailCache)
+            .values(media_id=media_item.id, cache_path=str(snapshot))
+            .on_conflict_do_nothing(index_elements=["media_id", "cache_path"])
+        )
+
     # Packages live in content-addressed directories after save, and workspace
     # draft snapshots have no extension. Identify them by the manifest.
     from packages.manifest import COVER_NAME, MANIFEST_NAME, read_manifest
@@ -218,7 +232,8 @@ async def view_image(path: str = None, media_id: int = None, detail: str = None,
                 assets=gather_bundle_assets(package_dir),
             )
             img = _downscale(Image.open(io.BytesIO(png)).convert("RGB"), max_side)
-            snapshot = write_agent_jpeg(img)
+            snapshot = write_agent_jpeg(img, ephemeral_dir=ephemeral_dir)
+            await _record_media_vision_cache(snapshot)
             return json.dumps({
                 "__view_image__": True, "path": str(snapshot),
                 "size": list(img.size), "detail": detail, "media_type": "image/jpeg",
@@ -246,7 +261,8 @@ async def view_image(path: str = None, media_id: int = None, detail: str = None,
             workspace_bundle = _copy_layout_to_workspace(resolved, workspace_dir)
 
         # Layouts are mutable, so keep an immutable per-view JPEG snapshot.
-        snapshot_path = write_agent_jpeg(img)
+        snapshot_path = write_agent_jpeg(img, ephemeral_dir=ephemeral_dir)
+        await _record_media_vision_cache(snapshot_path)
         w, h = img.size
 
         result_data = {
@@ -279,7 +295,8 @@ async def view_image(path: str = None, media_id: int = None, detail: str = None,
             workspace_svg = _copy_svg_to_workspace(resolved, workspace_dir)
 
         w, h = img.size
-        snapshot_path = write_agent_jpeg(_flatten_on_checkerboard(img))
+        snapshot_path = write_agent_jpeg(_flatten_on_checkerboard(img), ephemeral_dir=ephemeral_dir)
+        await _record_media_vision_cache(snapshot_path)
         result_data = {
             "__view_image__": True,
             "path": str(snapshot_path),
@@ -316,21 +333,13 @@ async def view_image(path: str = None, media_id: int = None, detail: str = None,
             w, h = img.size
             # Workspace paths can change in place, so they receive an immutable
             # per-view snapshot. Library Media uses a persistent content cache.
-            snapshot_path = write_agent_jpeg(img, cache_path)
+            snapshot_path = write_agent_jpeg(img, cache_path, ephemeral_dir=ephemeral_dir)
     except Exception as e:
         return f"Error opening image: {e}"
 
-    if media_item is not None and session is not None:
-        # Reuse the existing cache locator table so permanent Media deletion
-        # also removes this derived vision payload from disk.
-        from database import MediaThumbnailCache
-        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-
-        await session.execute(
-            sqlite_insert(MediaThumbnailCache)
-            .values(media_id=media_item.id, cache_path=str(snapshot_path))
-            .on_conflict_do_nothing(index_elements=["media_id", "cache_path"])
-        )
+    # Reuse the existing cache locator table so permanent Media deletion
+    # also removes this derived vision payload from disk.
+    await _record_media_vision_cache(snapshot_path)
 
     # Return a JSON marker — the conversation builder will read the file
     # and inject it as multimodal content at message-build time.

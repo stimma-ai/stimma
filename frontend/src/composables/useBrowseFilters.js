@@ -81,16 +81,13 @@ export function useBrowseFilters(scope = 'browse') {
 
   // Set tag filter (clears other filters)
   function setTagFilter(tagId) {
-    console.log('[useBrowseFilters] setTagFilter:', tagId)
     setFilters({
       selectedTags: [tagId]
     })
-    console.log('[useBrowseFilters] filters after set:', JSON.stringify(filters))
   }
 
   // Set similar filter (clears other filters)
   async function setSimilarFilter(mediaId, mediaItem = null) {
-    console.log('[useBrowseFilters] setSimilarFilter:', mediaId, mediaItem)
     clearFilters()
     setSimilarSearch(mediaId)
 
@@ -112,16 +109,10 @@ export function useBrowseFilters(scope = 'browse') {
 
     // Trigger reload in BrowseGridView
     filterChangeCounter.value++
-
-    console.log('[useBrowseFilters] filters after set:', JSON.stringify(filters))
-    console.log('[useBrowseFilters] similarSearchActive:', similarSearchActive.value)
-    console.log('[useBrowseFilters] similarSearchSourceItem:', similarSearchSourceItem.value)
-    console.log('[useBrowseFilters] similarSearchSourceItems:', similarSearchSourceItems.value)
   }
 
   // Set face-similar filter (clears other filters)
   async function setSimilarFaceFilter(mediaId, mediaItem = null) {
-    console.log('[useBrowseFilters] setSimilarFaceFilter:', mediaId, mediaItem)
     clearFilters()
     setSimilarFaceSearch(mediaId)
 
@@ -143,11 +134,6 @@ export function useBrowseFilters(scope = 'browse') {
 
     // Trigger reload in BrowseGridView
     filterChangeCounter.value++
-
-    console.log('[useBrowseFilters] filters after face set:', JSON.stringify(filters))
-    console.log('[useBrowseFilters] similarSearchActive:', similarSearchActive.value)
-    console.log('[useBrowseFilters] similarSearchSourceItem:', similarSearchSourceItem.value)
-    console.log('[useBrowseFilters] similarSearchSourceItems:', similarSearchSourceItems.value)
   }
 
   return {

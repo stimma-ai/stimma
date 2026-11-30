@@ -197,14 +197,18 @@ class TestMigrate:
         assert snapshot["migration"]["claimed"] is True
         assert {d["key"] for d in snapshot["docs"]} >= {"tool:t:i:1", "tool_t__i_1_state"}
 
-    async def test_second_client_is_archived_not_merged(self, client: AsyncClient, db):
-        await self._migrate(client, "desktop-one", {"namespace": "kv", "key": "a", "value": 1})
-        result = await self._migrate(client, "desktop-two", {"namespace": "kv", "key": "b", "value": 2})
+    async def test_second_client_is_rejected_without_retaining_payloads(self, client: AsyncClient, db):
+        await self._migrate(client, "desktop-one", {"namespace": "kv", "key": "a", "value": {"prompt": "secret-one"}})
+        result = await self._migrate(client, "desktop-two", {"namespace": "kv", "key": "b", "value": {"prompt": "secret-two"}})
         assert result["applied"] is False
         assert ("kv", "b") not in await docs(client)
         rows = (await db.execute(select(WorkspaceMigration).order_by(WorkspaceMigration.id))).scalars().all()
         assert [(r.client_id, r.applied) for r in rows] == [("desktop-one", True), ("desktop-two", False)]
-        assert '"b"' in rows[1].payload
+        for row in rows:
+            assert "secret-one" not in row.payload
+            assert "secret-two" not in row.payload
+            assert '"docs"' not in row.payload
+            assert '"doc_count":1' in row.payload
 
     async def test_same_moment_exactly_one_claim(self, client: AsyncClient, db):
         results = await asyncio.gather(*[

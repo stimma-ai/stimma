@@ -159,13 +159,15 @@ async def purge_ephemeral_sidecars(session, media_ids, profile_id):
             await asyncio.to_thread(object_path(profile_id, storage.object_key).unlink, missing_ok=True)
             await session.delete(storage)
     artifacts = list(await session.scalars(select(ManagedArtifact).where(
-        ManagedArtifact.media_id.in_(media_ids), ManagedArtifact.artifact_kind == "generation_receipt")))
+        ManagedArtifact.media_id.in_(media_ids),
+        ManagedArtifact.artifact_kind.in_(("generation_receipt", "generation_receipt_file")),
+    )))
+    from providers.result_receipt import purge_receipt_file, purge_receipt_path
     for artifact in artifacts:
-        path = Path(artifact.locator)
-        if path.is_dir():
-            await asyncio.to_thread(shutil.rmtree, path)
+        if artifact.artifact_kind == "generation_receipt_file":
+            await asyncio.to_thread(purge_receipt_file, artifact.locator)
         else:
-            await asyncio.to_thread(path.unlink, missing_ok=True)
+            await asyncio.to_thread(purge_receipt_path, artifact.locator)
         await session.delete(artifact)
 
 

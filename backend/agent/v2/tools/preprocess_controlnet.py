@@ -58,6 +58,8 @@ async def execute_preprocess_controlnet(
     # Run preprocessing (reuses existing cache system)
     from controlnet import preprocess
     output_path, width, height = await preprocess(source_path, preprocessor, params)
+    from cache_tracking import track_derived_cache_paths
+    await track_derived_cache_paths([output_path], media_id=media_id, session=session)
 
     # Copy to workspace so the agent can reference it
     workspace_path = output_path

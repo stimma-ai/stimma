@@ -387,13 +387,13 @@ def _provider_error_details(resp: httpx.Response) -> tuple[str | None, dict]:
 
 
 def _provider_http_error(resp: httpx.Response, *, provider: str) -> LLMProviderHTTPError:
-    """Keep the full supplier diagnostic in logs and sanitized fields on errors."""
-    try:
-        detail = resp.text
-    except Exception:
-        detail = "(could not read response body)"
-    log.error(f"{provider} API error {resp.status_code}: {detail[:2000]}")
-    return LLMProviderHTTPError(resp)
+    """Build an LLMProviderHTTPError and log only status + sanitized error type/code."""
+    err = LLMProviderHTTPError(resp)
+    meta = err.upstream_metadata or {}
+    meta_parts = [f"{k}={v}" for k, v in meta.items() if k in ("type", "code", "param")]
+    suffix = f" ({', '.join(meta_parts)})" if meta_parts else ""
+    log.error(f"{provider} API error {resp.status_code}{suffix}")
+    return err
 
 
 def _message_text(content) -> str:

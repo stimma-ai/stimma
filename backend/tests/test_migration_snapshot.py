@@ -65,10 +65,10 @@ def downgrade():
         with closing(sqlite3.connect(path)) as connection:
             assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("snapshot_next",)
             assert connection.execute("SELECT value FROM retained").fetchall() == [("original",)]
-        snapshot_stat = snapshot.stat()
+        assert not snapshot.exists()  # Successful migration removes the safety snapshot.
         run_migrations_for_profile("test", str(path))
-        assert snapshot.stat() == snapshot_stat  # Head startup does not rewrite the snapshot.
-        assert len(list(tmp_path.glob("*.pre-migration"))) == 1
+        assert not snapshot.exists()
+        assert list(tmp_path.glob("*.pre-migration")) == []
 
         fresh = tmp_path / "fresh.db"
         fresh_config = original_config(str(fresh))
@@ -167,6 +167,38 @@ def test_migration_waits_for_transient_wal_connection(tmp_path, monkeypatch):
     with closing(sqlite3.connect(path)) as connection:
         assert connection.execute("SELECT value FROM retained").fetchall() == [("original",)]
         assert connection.execute("SELECT name FROM sqlite_master WHERE name='migrated'").fetchone() == ("migrated",)
-    with closing(sqlite3.connect(path.with_name(path.name + ".pre-migration"))) as connection:
-        assert connection.execute("SELECT value FROM retained").fetchall() == [("original",)]
-        assert not connection.execute("SELECT name FROM sqlite_master WHERE name='migrated'").fetchall()
+    assert not path.with_name(path.name + ".pre-migration").exists()
+
+
+def test_stale_pre_migration_snapshot_removed_when_already_at_head(tmp_path):
+    import utils.migrations as migrations
+
+    scripts = tmp_path / "alembic"
+    scripts.mkdir()
+    (scripts / "versions").mkdir()
+    source_env = Path(__file__).parents[1] / "alembic" / "env.py"
+    (scripts / "env.py").write_text(source_env.read_text())
+    path = tmp_path / "profile.db"
+    config = get_alembic_config(str(path))
+    config.set_main_option("script_location", str(scripts))
+    (scripts / "versions" / "base.py").write_text('''
+from alembic import op
+revision = "stale_head"
+down_revision = None
+def upgrade():
+    op.execute("CREATE TABLE retained (value TEXT)")
+def downgrade():
+    pass
+''')
+    command.upgrade(config, "head")
+    stale = path.with_name(path.name + ".pre-migration")
+    stale.write_bytes(b"stale-snapshot")
+
+    original_config = migrations.get_alembic_config
+    try:
+        migrations.get_alembic_config = lambda db_path: config
+        run_migrations_for_profile("test", str(path), exclusive_access=True)
+        assert not stale.exists()
+    finally:
+        migrations.get_alembic_config = original_config
+

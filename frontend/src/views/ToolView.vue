@@ -1338,6 +1338,7 @@ import { makeGlobalKey, makeToolDbKey, makeToolProfileKey } from '../utils/stora
 import { mergeSlotItems } from '../utils/toolInputSlots'
 import { snapDimsToGrid as snapDimsToSchemaGrid } from '../utils/resolutionControls'
 import { getBlob, putBlob, deleteBlob } from '../utils/syncedBlobs'
+import { evictDeletedMediaFromToolState, extractDeletionIds } from '../utils/toolMediaEviction'
 import { docKeyFor, isServerMode, onNamespaceChange, syncedStorage } from '../utils/workspaceStore'
 import { whenWorkspaceReady } from '../utils/workspaceBoot'
 import { convertMaskDataUrl } from '../utils/maskFormat'
@@ -4295,6 +4296,7 @@ const {
   flushPendingSaves,
   releaseHeldStateKeys,
   isSettlingRemoteChange,
+  evictDeletedMedia,
 } = useToolState({
   fullToolId: fullToolIdFromProps,
   scopedToolId: (projectSuffix || instanceSuffix) ? scopedToolId(fullToolIdFromProps) : undefined,
@@ -8042,6 +8044,72 @@ onMounted(async () => {
   window.addEventListener('stimma:flush-tool-instance-state', handleFlushToolInstanceState)
   window.addEventListener('pagehide', handlePageHide)
 
+  function handleToolMediaRemovedWs(data: any) {
+    if (!data) return
+    const currentProfile = getCurrentProfileId()
+    if (data.profile_id && data.profile_id !== currentProfile) return
+    const ids = extractDeletionIds(data)
+    if (!ids.mediaIds.length && !ids.assetIds.length) return
+
+    // Evict from globalPrefs (inputImages, inpaintRefImages, inputVideos, inputAudios) and persist
+    const prefsResult = evictDeletedMedia(ids)
+    // Evict from ToolView-local refs (videoImages, remixSource, dismissedRemix)
+    const localResult = evictDeletedMediaFromToolState(
+      {
+        globalPrefs: {},
+        videoImages,
+        remixSource,
+        dismissedRemix,
+      },
+      ids,
+    )
+
+    // Purge associated mask blob if the inpaint source image (slot 0) was removed
+    if (prefsResult.inpaintSourceRemoved) {
+      if (maskPersistTimeout) {
+        clearTimeout(maskPersistTimeout)
+        maskPersistTimeout = null
+      }
+      maskDataUrl.value = null
+      hadMaskInSession.value = false
+      const maskKey = maskStorageKey.value
+      if (maskKey) {
+        deleteBlob(maskKey).catch(() => { /* ignore */ })
+      }
+    }
+
+    // Purge associated paint layer blobs for removed or shifted slots
+    if (prefsResult.removedInputImageIndices.length > 0) {
+      for (const idx of Object.keys(paintPersistTimeouts)) {
+        clearTimeout(paintPersistTimeouts[Number(idx)])
+        delete paintPersistTimeouts[Number(idx)]
+      }
+      for (let i = prefsResult.survivingInputImageCount; i < prefsResult.previousInputImageCount; i++) {
+        const key = getPaintStorageKey(i)
+        if (key) deleteBlob(key).catch(() => { /* ignore */ })
+      }
+      const surviving = globalPrefs.value.inputImages || []
+      for (let i = 0; i < surviving.length; i++) {
+        const key = getPaintStorageKey(i)
+        if (!key) continue
+        const img = surviving[i]
+        const imagePath = img?._originalPath || img?.path
+        if (img?._paintLayerDataUrl && imagePath) {
+          putBlob(key, { paint: img._paintLayerDataUrl, imagePath }).catch(() => { /* ignore */ })
+        } else {
+          deleteBlob(key).catch(() => { /* ignore */ })
+        }
+      }
+    }
+
+    if (localResult.changed && tool.value) {
+      syncedStorage.setItem(getVideoImagesKey(tool.value.full_tool_id), JSON.stringify(videoImages))
+      if (!remixSource.value) {
+        syncedStorage.removeItem(getRemixKey(tool.value.full_tool_id))
+      }
+    }
+  }
+
   // Register WebSocket event handlers. The handler registry is a module-level
   // singleton that survives HMR, so we must hold the unsubscribers and tear
   // them down on unmount or stale handlers accumulate across reloads.
@@ -8051,6 +8119,16 @@ onMounted(async () => {
     onWebSocketEvent('generation_job_failed', handleForeverModeJobFailed),
     onWebSocketEvent('batch_completed', handleForeverModeBatchCompleted),
     onWebSocketEvent('generation_prompt_stage', handlePromptStage),
+    onWebSocketEvent('media_deleted', handleToolMediaRemovedWs),
+    onWebSocketEvent('media_bulk_deleted', handleToolMediaRemovedWs),
+    onWebSocketEvent('media_permanently_deleted', handleToolMediaRemovedWs),
+    onWebSocketEvent('asset_deleted', handleToolMediaRemovedWs),
+    onWebSocketEvent('asset_trashed', handleToolMediaRemovedWs),
+    onWebSocketEvent('assets_trashed', handleToolMediaRemovedWs),
+    onWebSocketEvent('asset_identity_deleted', handleToolMediaRemovedWs),
+    onWebSocketEvent('asset_identities_deleted', handleToolMediaRemovedWs),
+    onWebSocketEvent('asset_permanently_deleted', handleToolMediaRemovedWs),
+    onWebSocketEvent('assets_permanently_deleted', handleToolMediaRemovedWs),
   ]
 
   // Subscribe to provider status changes for reactive availability updates

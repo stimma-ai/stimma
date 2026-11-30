@@ -1462,7 +1462,28 @@ async def clear_chat(
     if not chat:
         raise HTTPException(status_code=404, detail="Chat not found")
 
-    # Delete all chat items for this chat
+    # Purge any ephemeral agent-vision snapshots tied to cleared items
+    from agent.v2.vision_payload import purge_ephemeral_vision_path
+    existing_results = list(
+        await session.scalars(
+            select(ChatItem.tool_result).where(
+                ChatItem.chat_id == chat_id,
+                ChatItem.tool_result.is_not(None),
+            )
+        )
+    )
+    for raw in existing_results:
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(parsed, dict) and parsed.get("__view_image__"):
+            purge_ephemeral_vision_path(parsed.get("path"))
+
+    # Delete all LLM traces and chat items for this chat
+    await session.execute(
+        delete(LLMTrace).where(LLMTrace.chat_id == chat_id)
+    )
     await session.execute(
         delete(ChatItem).where(ChatItem.chat_id == chat_id)
     )
@@ -1470,7 +1491,6 @@ async def clear_chat(
     # CRITICAL: Also clear the working_context from generation_settings
     # Otherwise old context (prompts, selections) persists and pollutes new conversations
     if chat.generation_settings:
-        import json
         try:
             settings = json.loads(chat.generation_settings)
             if "working_context" in settings:
@@ -2275,6 +2295,23 @@ async def delete_chat_item(
             except json.JSONDecodeError:
                 pass
 
+    from agent.v2.vision_payload import purge_ephemeral_vision_path
+    if item.tool_result:
+        try:
+            parsed = json.loads(item.tool_result)
+        except (json.JSONDecodeError, TypeError):
+            parsed = None
+        if isinstance(parsed, dict) and parsed.get("__view_image__"):
+            purge_ephemeral_vision_path(parsed.get("path"))
+
+    if item.tool_call_id:
+        await session.execute(
+            delete(LLMTrace).where(
+                LLMTrace.chat_id == item.chat_id,
+                LLMTrace.tool_call_id == item.tool_call_id,
+            )
+        )
+
     await session.delete(item)
     await session.commit()
 
@@ -2316,11 +2353,25 @@ async def delete_items_from_here(
             settings = {}
     settings_changed = False
 
+    from agent.v2.vision_payload import purge_ephemeral_vision_path
+
     deleted_ids = []
     deleted_call_ids = set()
+    earliest_created_at = None
     for item in doomed:
         if item.tool_call_id:
             deleted_call_ids.add(item.tool_call_id)
+        if item.created_at is not None and (
+            earliest_created_at is None or item.created_at < earliest_created_at
+        ):
+            earliest_created_at = item.created_at
+        if item.tool_result:
+            try:
+                parsed = json.loads(item.tool_result)
+            except (json.JSONDecodeError, TypeError):
+                parsed = None
+            if isinstance(parsed, dict) and parsed.get("__view_image__"):
+                purge_ephemeral_vision_path(parsed.get("path"))
         # Deleting a plan item invalidates the stored active plan (same rule
         # as single-item deletion above).
         if item.item_type == "system" and item.message_text == "Plan" and "active_plan" in settings:
@@ -2328,6 +2379,20 @@ async def delete_items_from_here(
             settings_changed = True
         deleted_ids.append(item.id)
         await session.delete(item)
+
+    trace_conditions = []
+    if deleted_call_ids:
+        trace_conditions.append(LLMTrace.tool_call_id.in_(deleted_call_ids))
+    if earliest_created_at is not None:
+        trace_conditions.append(LLMTrace.created_at >= earliest_created_at)
+    if trace_conditions:
+        from sqlalchemy import or_ as sa_or
+        await session.execute(
+            delete(LLMTrace).where(
+                LLMTrace.chat_id == chat_id,
+                sa_or(*trace_conditions),
+            )
+        )
 
     # Pending HITL state pointing at a deleted tool_call must go too, or the
     # next turn tries to resume a question that no longer exists.

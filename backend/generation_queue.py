@@ -3708,6 +3708,12 @@ class GenerationQueue:
                             log.debug(f"Job {job.id}: Removed cancelled job output file")
                         except Exception as e:
                             log.warning(f"Job {job.id}: Failed to remove output file: {e}")
+                    if getattr(exec_result, "receipt_path", None):
+                        from providers.result_receipt import purge_receipt_path
+                        try:
+                            await asyncio.to_thread(purge_receipt_path, exec_result.receipt_path)
+                        except Exception as e:
+                            log.warning(f"Job {job.id}: Failed to remove cancelled job receipt: {e}")
                     return  # Don't import or process results
 
             # Handle output - JSON-RPC providers return output_data, others write to output_path
@@ -3852,10 +3858,62 @@ class GenerationQueue:
                         await self._fill_available_slots(job.backend_name)
 
         finally:
+            try:
+                await self._cleanup_consumed_upload_files(profile_id, job.id, params if "params" in locals() else None)
+            except Exception as cleanup_exc:
+                log.debug(f"Job {job.id}: Consumed upload cleanup skipped: {cleanup_exc}")
             self._job_progress_at.pop((profile_id, job.id), None)
             self._executing_jobs.discard((profile_id, job.id))
             # Clear thread profile context
             set_thread_profile(None)
+
+    async def _cleanup_consumed_upload_files(
+        self,
+        profile_id: str,
+        job_id: int,
+        params: dict | None,
+    ) -> None:
+        """Delete ephemeral per-job mask files in upload_directory once no active job needs them."""
+        if not isinstance(params, dict):
+            return
+        mask_val = params.get("mask")
+        if not isinstance(mask_val, str) or not mask_val:
+            return
+        from config import get_settings
+
+        upload_root = Path(get_settings().get_upload_directory()).resolve(strict=False)
+        mask_path = Path(mask_val)
+        try:
+            resolved = mask_path.resolve(strict=False)
+            resolved.relative_to(upload_root)
+        except (ValueError, OSError):
+            return
+        if not resolved.name.startswith("mask_") or not resolved.is_file():
+            return
+
+        # Keep the file if this job was re-queued (e.g., transient disconnect) or
+        # another pending/running job references the exact same upload path.
+        async with self._get_db(profile_id).async_session_maker() as session:
+            active_params = list(
+                await session.scalars(
+                    select(GenerationJob.parameters).where(
+                        GenerationJob.status.in_(["pending", "queued", "running"]),
+                        GenerationJob.id != job_id,
+                    )
+                )
+            )
+            own_status = await session.scalar(
+                select(GenerationJob.status).where(GenerationJob.id == job_id)
+            )
+        if own_status in ("pending", "queued"):
+            return
+        for raw in active_params:
+            if raw and (mask_val in raw or str(resolved) in raw):
+                return
+        try:
+            resolved.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def _spawn_finalize(self, job, profile_id, result, output_path, params,
                         task_type, lineage_data, exec_result, provider, completed_at):
@@ -4020,182 +4078,297 @@ class GenerationQueue:
         # ALL post-generation database operations in ONE session to avoid lock contention
         # This is critical for SQLite - multiple sessions competing for write locks cause deadlocks
         _t0 = _time.time()
-        async with self._get_db(profile_id).async_session_maker() as session:
-            # Insert file directly into the profile's database
-            persistent_job = await session.get(GenerationJob, job.id)
-            media_item = await session.get(MediaItem, persistent_job.result_media_id) if persistent_job and persistent_job.result_media_id else None
-            if media_item is None:
-                media_item = await self._insert_generated_file(
-                    output_path,
-                    session=session,
-                    chat_item_id=chat_item_id,
-                    generation_metadata=generation_metadata_json,
-                    ephemeral_run_id=ephemeral_run_id,
-                )
-            log.debug(f"Job {job.id}: TIMING - _insert_generated_file: {(_time.time() - _t0)*1000:.0f}ms")
-            log.debug(f"Job {job.id}: Inserted media item {media_item.id} directly (chat_item_id={chat_item_id}, profile_id={profile_id})")
+        staged_sources: list[str] = [output_path]
+        staged_compat_paths: list[str] = []
+        staged_cas_keys: list[str] = []
+        receipt_path = getattr(exec_result, "receipt_path", None)
 
-            if not ephemeral_run_id:
-                from storage_service import stage_managed_media
-                await stage_managed_media(
-                    session,
-                    media=media_item,
-                    profile_id=profile_id,
-                    remove_source=True,
-                )
+        async def _cleanup_uncommitted() -> None:
+            from providers.result_receipt import purge_receipt_path
+            from storage_service import object_path
+            from database import StorageObject
 
-            from media_sidecars import attach_sidecars
-            output_records = getattr(exec_result, "outputs", [])
-            if output_records:
-                await attach_sidecars(session, media=media_item, sidecars=output_records[0].sidecars, profile_id=profile_id)
-            if getattr(exec_result, "receipt_path", None):
-                from database import ManagedArtifact
-                exists_receipt = await session.scalar(select(ManagedArtifact.id).where(
-                    ManagedArtifact.media_id == media_item.id, ManagedArtifact.artifact_kind == "generation_receipt",
-                    ManagedArtifact.locator == exec_result.receipt_path))
-                if exists_receipt is None:
-                    session.add(ManagedArtifact(owner_kind="media", owner_id=str(media_item.id), media_id=media_item.id,
-                                                artifact_kind="generation_receipt", locator=exec_result.receipt_path))
-
-            # Record lineage relationships to media_lineage table
-            _t1 = _time.time()
-            if not ephemeral_run_id:
-                await self._record_lineage(media_item.id, lineage_data.get('source_inputs', []), task_type, session)
-            log.debug(f"Job {job.id}: TIMING - _record_lineage: {(_time.time() - _t1)*1000:.0f}ms")
-
-            # The elements the job ran with (ToolView sends them as _elements).
-            if not ephemeral_run_id and params.get('_elements'):
+            if receipt_path:
                 try:
-                    from elements.lineage import record_job_elements
-                    await record_job_elements(session, media_item.id, params)
-                except Exception as e:
-                    log.warning(f"Job {job.id}: could not record element lineage: {e}")
+                    await asyncio.to_thread(purge_receipt_path, receipt_path)
+                except Exception as exc:
+                    log.warning(f"Job {job.id}: failed to remove receipt on rollback: {exc}")
+            for src in staged_sources:
+                try:
+                    Path(src).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            for compat in staged_compat_paths:
+                try:
+                    p = Path(compat)
+                    if p.is_dir():
+                        import shutil as _shutil
+                        await asyncio.to_thread(_shutil.rmtree, p, True)
+                    else:
+                        p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if staged_cas_keys:
+                try:
+                    async with self._get_db(profile_id).async_session_maker() as check_session:
+                        for key in dict.fromkeys(staged_cas_keys):
+                            ref = await check_session.scalar(
+                                select(StorageObject.id).where(
+                                    StorageObject.object_key == key,
+                                ).limit(1)
+                            )
+                            if ref is None:
+                                target = object_path(profile_id, key)
+                                try:
+                                    if target.is_dir():
+                                        import shutil as _shutil
+                                        await asyncio.to_thread(_shutil.rmtree, target, True)
+                                    else:
+                                        target.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                except Exception as exc:
+                    log.warning(f"Job {job.id}: failed to clean rolled-back CAS files: {exc}")
 
-            # Record inspiration lineage if inspired_by_media_id is present
-            # This adds an additional row (not replacing derived lineage) to track inspiration source
-            inspired_by_media_id = params.get('inspired_by_media_id')
-            if inspired_by_media_id and not ephemeral_run_id:
-                from utils.lineage import existing_media_ids
-                if int(inspired_by_media_id) not in await existing_media_ids(session, [int(inspired_by_media_id)]):
-                    inspired_by_media_id = None
-            if inspired_by_media_id and not ephemeral_run_id:
-                session.add(MediaLineage(
-                    media_id=media_item.id,
-                    source_media_id=int(inspired_by_media_id),
-                    source_order=99,  # High order to not conflict with derived lineage entries
-                    task_type=task_type,
-                    relationship_type='inspired',
-                ))
-                log.info(f"Job {job.id}: Recorded inspiration lineage from media {inspired_by_media_id}")
+        async def _register_receipt_artifacts(session, media_id: int, record, fallback_receipt_dir: str | None = None) -> None:
+            from database import ManagedArtifact
 
-            # Propagate tool lineage (denormalized tool chain for filtering)
-            _t1 = _time.time()
-            source_ids = [s.get('media_id') for s in lineage_data.get('source_inputs', []) if s.get('media_id')]
-            if not ephemeral_run_id:
-                await propagate_tool_lineage(session, media_item.id, source_ids, job.tool_id)
-            log.debug(f"Job {job.id}: TIMING - propagate_tool_lineage: {(_time.time() - _t1)*1000:.0f}ms")
+            locators: list[tuple[str, str]] = []
+            if record is not None:
+                if getattr(record, "file_path", None):
+                    locators.append(("generation_receipt_file", record.file_path))
+                for sc in getattr(record, "sidecars", None) or []:
+                    if getattr(sc, "file_path", None):
+                        locators.append(("generation_receipt_file", sc.file_path))
+            if not locators and fallback_receipt_dir:
+                locators.append(("generation_receipt", fallback_receipt_dir))
 
-            # NOTE: generation_metadata is now built in full (lineage + tool_id +
-            # generator/model) via build_generation_metadata BEFORE insertion for
-            # every task type, so the old image-only post-insertion overlay that
-            # re-stamped lineage here has been removed — it was redundant and was
-            # itself a source of image/video drift.
-
-            # Calculate the Asset expiration if configured. Media has no
-            # independent auto-delete lifecycle; it is retained by roots and
-            # collected only after the final owner is permanently removed.
-            _t1 = _time.time()
-            auto_delete_at = None
-            log.debug(f"Job {job.id}: auto_delete_duration = {repr(job.auto_delete_duration)}, media_item.id = {media_item.id}")
-            if job.auto_delete_duration:
-                duration = parse_duration(job.auto_delete_duration)
-                log.debug(f"Job {job.id}: parsed duration = {repr(duration)}")
-                if duration:
-                    auto_delete_at = completed_at + duration
-                    log.debug(f"Job {job.id}: Setting Asset expiration = {auto_delete_at.isoformat()} (completed_at={completed_at.isoformat()}, duration={job.auto_delete_duration})")
-            else:
-                log.debug(f"Job {job.id}: NO auto_delete_duration set, skipping auto_delete_at")
-            log.debug(f"Job {job.id}: TIMING - auto_delete handling: {(_time.time() - _t1)*1000:.0f}ms")
-
-            # Set tool_id and preset_id for provenance tracking
-            if job.tool_id:
-                media_item.tool_id = job.tool_id
-            if job.preset_id:
-                media_item.preset_id = job.preset_id
-
-            # Associate generated media with project if job is project-scoped
-            if job.project_id and not ephemeral_run_id:
-                from project_service import attach_media_to_project
-                await attach_media_to_project(session, job.project_id, media_item.id)
-                log.info(f"Job {job.id}: Attached media {media_item.id} to project {job.project_id}")
-
-            # The invocation, not the tool, decides whether this output is a
-            # durable Asset or provisional/context/container-owned Media.
-            persistent_job = await session.get(GenerationJob, job.id)
-            if persistent_job is None:
-                raise RuntimeError(f"Generation job {job.id} disappeared before finalization")
-            from result_disposition_service import finalize_generation_output
-            await finalize_generation_output(
-                session,
-                job=persistent_job,
-                media=media_item,
-                expires_at=auto_delete_at,
-            )
-
-            output_media_ids = [media_item.id]
-            additional_media = []
-            previous_ids = json.loads(persistent_job.result_media_ids or "[]")
-            for output_index, record in enumerate(output_records[1:], 1):
-                other = await session.get(MediaItem, previous_ids[output_index]) if output_index < len(previous_ids) else None
-                if other is None:
-                    other_path = preserve_remote_output_suffix(
-                        str(Path(output_path).with_name(Path(output_path).stem + f"_output_{output_index}" + Path(output_path).suffix)),
-                        {"_output_asset_id": record.asset_id})
-                    await asyncio.to_thread(Path(other_path).write_bytes, record.data)
-                    other = await self._insert_generated_file(other_path, session=session, chat_item_id=chat_item_id,
-                                                             generation_metadata=generation_metadata_json, ephemeral_run_id=ephemeral_run_id)
-                other.tool_id, other.preset_id = job.tool_id, job.preset_id
-                if not ephemeral_run_id:
-                    await stage_managed_media(session, media=other, profile_id=profile_id, remove_source=True)
-                    await self._record_lineage(other.id, lineage_data.get('source_inputs', []), task_type, session)
-                    await propagate_tool_lineage(session, other.id, source_ids, job.tool_id)
-                    if job.project_id:
-                        from project_service import attach_media_to_project
-                        await attach_media_to_project(session, job.project_id, other.id)
-                await attach_sidecars(session, media=other, sidecars=record.sidecars, profile_id=profile_id)
-                asset_id = await finalize_generation_output(session, job=persistent_job, media=other,
-                                                             expires_at=auto_delete_at, output_index=output_index)
-                output_media_ids.append(other.id)
-                additional_media.append((other, asset_id))
-            if not media_item.file_hash:
-                raise RuntimeError(f"media item {media_item.id} has no file hash")
-
-            # Outputs and completion commit together, and only while the row is
-            # still this execution attempt (a cancel may have won meanwhile).
-            claimed = await session.execute(
-                update(GenerationJob)
-                .where(*_same_attempt(job))
-                .values(
-                    status='completed',
-                    completed_at=completed_at,
-                    auto_delete_at=None,  # Legacy inert; Asset.expires_at is canonical
-                    result_media_id=media_item.id,
-                    result_media_ids=json.dumps(output_media_ids),
+            for kind, locator in locators:
+                exists_receipt = await session.scalar(
+                    select(ManagedArtifact.id).where(
+                        ManagedArtifact.media_id == media_id,
+                        ManagedArtifact.artifact_kind == kind,
+                        ManagedArtifact.locator == locator,
+                    )
                 )
-                .execution_options(synchronize_session=False)
-            )
-            if not claimed.rowcount:
-                await session.rollback()
-                log.info(f"Job {job.id}: no longer processing; discarding its outputs")
-                return
+                if exists_receipt is None:
+                    session.add(
+                        ManagedArtifact(
+                            owner_kind="media",
+                            owner_id=str(media_id),
+                            media_id=media_id,
+                            artifact_kind=kind,
+                            locator=locator,
+                        )
+                    )
 
-            # ONE commit for all database operations
-            await session.commit()
-            if auto_delete_at is not None:
-                from utils.background_tasks import notify_asset_expiration_changed
+        committed = False
+        try:
+            async with self._get_db(profile_id).async_session_maker() as session:
+                # Insert file directly into the profile's database
+                persistent_job = await session.get(GenerationJob, job.id)
+                media_item = await session.get(MediaItem, persistent_job.result_media_id) if persistent_job and persistent_job.result_media_id else None
+                primary_created = media_item is None
+                if media_item is None:
+                    media_item = await self._insert_generated_file(
+                        output_path,
+                        session=session,
+                        chat_item_id=chat_item_id,
+                        generation_metadata=generation_metadata_json,
+                        ephemeral_run_id=ephemeral_run_id,
+                    )
+                log.debug(f"Job {job.id}: TIMING - _insert_generated_file: {(_time.time() - _t0)*1000:.0f}ms")
+                log.debug(f"Job {job.id}: Inserted media item {media_item.id} directly (chat_item_id={chat_item_id}, profile_id={profile_id})")
 
-                notify_asset_expiration_changed()
-            log.info(f"Job {job.id}: Committed all post-generation DB operations for media {media_item.id}")
+                if not ephemeral_run_id:
+                    from storage_service import stage_managed_media
+                    staged_storage = await stage_managed_media(
+                        session,
+                        media=media_item,
+                        profile_id=profile_id,
+                        remove_source=True,
+                    )
+                    if primary_created:
+                        staged_compat_paths.append(media_item.file_path)
+                        if staged_storage and staged_storage.object_key:
+                            staged_cas_keys.append(staged_storage.object_key)
+
+                from media_sidecars import attach_sidecars
+                output_records = getattr(exec_result, "outputs", [])
+                if output_records:
+                    attached = await attach_sidecars(session, media=media_item, sidecars=output_records[0].sidecars, profile_id=profile_id)
+                    for sc_row in attached or []:
+                        if getattr(sc_row, "storage_object_id", None):
+                            from database import StorageObject
+                            sc_storage = await session.get(StorageObject, sc_row.storage_object_id)
+                            if sc_storage and sc_storage.object_key:
+                                staged_cas_keys.append(sc_storage.object_key)
+                if receipt_path or output_records:
+                    await _register_receipt_artifacts(
+                        session,
+                        media_item.id,
+                        output_records[0] if output_records else None,
+                        fallback_receipt_dir=receipt_path,
+                    )
+
+                # Record lineage relationships to media_lineage table
+                _t1 = _time.time()
+                if not ephemeral_run_id:
+                    await self._record_lineage(media_item.id, lineage_data.get('source_inputs', []), task_type, session)
+                log.debug(f"Job {job.id}: TIMING - _record_lineage: {(_time.time() - _t1)*1000:.0f}ms")
+
+                # The elements the job ran with (ToolView sends them as _elements).
+                if not ephemeral_run_id and params.get('_elements'):
+                    try:
+                        from elements.lineage import record_job_elements
+                        await record_job_elements(session, media_item.id, params)
+                    except Exception as e:
+                        log.warning(f"Job {job.id}: could not record element lineage: {e}")
+
+                # Record inspiration lineage if inspired_by_media_id is present
+                # This adds an additional row (not replacing derived lineage) to track inspiration source
+                inspired_by_media_id = params.get('inspired_by_media_id')
+                if inspired_by_media_id and not ephemeral_run_id:
+                    from utils.lineage import existing_media_ids
+                    if int(inspired_by_media_id) not in await existing_media_ids(session, [int(inspired_by_media_id)]):
+                        inspired_by_media_id = None
+                if inspired_by_media_id and not ephemeral_run_id:
+                    session.add(MediaLineage(
+                        media_id=media_item.id,
+                        source_media_id=int(inspired_by_media_id),
+                        source_order=99,  # High order to not conflict with derived lineage entries
+                        task_type=task_type,
+                        relationship_type='inspired',
+                    ))
+                    log.info(f"Job {job.id}: Recorded inspiration lineage from media {inspired_by_media_id}")
+
+                # Propagate tool lineage (denormalized tool chain for filtering)
+                _t1 = _time.time()
+                source_ids = [s.get('media_id') for s in lineage_data.get('source_inputs', []) if s.get('media_id')]
+                if not ephemeral_run_id:
+                    await propagate_tool_lineage(session, media_item.id, source_ids, job.tool_id)
+                log.debug(f"Job {job.id}: TIMING - propagate_tool_lineage: {(_time.time() - _t1)*1000:.0f}ms")
+
+                # NOTE: generation_metadata is now built in full (lineage + tool_id +
+                # generator/model) via build_generation_metadata BEFORE insertion for
+                # every task type, so the old image-only post-insertion overlay that
+                # re-stamped lineage here has been removed — it was redundant and was
+                # itself a source of image/video drift.
+
+                # Calculate the Asset expiration if configured. Media has no
+                # independent auto-delete lifecycle; it is retained by roots and
+                # collected only after the final owner is permanently removed.
+                _t1 = _time.time()
+                auto_delete_at = None
+                log.debug(f"Job {job.id}: auto_delete_duration = {repr(job.auto_delete_duration)}, media_item.id = {media_item.id}")
+                if job.auto_delete_duration:
+                    duration = parse_duration(job.auto_delete_duration)
+                    log.debug(f"Job {job.id}: parsed duration = {repr(duration)}")
+                    if duration:
+                        auto_delete_at = completed_at + duration
+                        log.debug(f"Job {job.id}: Setting Asset expiration = {auto_delete_at.isoformat()} (completed_at={completed_at.isoformat()}, duration={job.auto_delete_duration})")
+                else:
+                    log.debug(f"Job {job.id}: NO auto_delete_duration set, skipping auto_delete_at")
+                log.debug(f"Job {job.id}: TIMING - auto_delete handling: {(_time.time() - _t1)*1000:.0f}ms")
+
+                # Set tool_id and preset_id for provenance tracking
+                if job.tool_id:
+                    media_item.tool_id = job.tool_id
+                if job.preset_id:
+                    media_item.preset_id = job.preset_id
+
+                # Associate generated media with project if job is project-scoped
+                if job.project_id and not ephemeral_run_id:
+                    from project_service import attach_media_to_project
+                    await attach_media_to_project(session, job.project_id, media_item.id)
+                    log.info(f"Job {job.id}: Attached media {media_item.id} to project {job.project_id}")
+
+                # The invocation, not the tool, decides whether this output is a
+                # durable Asset or provisional/context/container-owned Media.
+                persistent_job = await session.get(GenerationJob, job.id)
+                if persistent_job is None:
+                    raise RuntimeError(f"Generation job {job.id} disappeared before finalization")
+                from result_disposition_service import finalize_generation_output
+                await finalize_generation_output(
+                    session,
+                    job=persistent_job,
+                    media=media_item,
+                    expires_at=auto_delete_at,
+                )
+
+                output_media_ids = [media_item.id]
+                additional_media = []
+                previous_ids = json.loads(persistent_job.result_media_ids or "[]")
+                for output_index, record in enumerate(output_records[1:], 1):
+                    other = await session.get(MediaItem, previous_ids[output_index]) if output_index < len(previous_ids) else None
+                    other_created = other is None
+                    if other is None:
+                        other_path = preserve_remote_output_suffix(
+                            str(Path(output_path).with_name(Path(output_path).stem + f"_output_{output_index}" + Path(output_path).suffix)),
+                            {"_output_asset_id": record.asset_id})
+                        staged_sources.append(other_path)
+                        await asyncio.to_thread(Path(other_path).write_bytes, record.data)
+                        other = await self._insert_generated_file(other_path, session=session, chat_item_id=chat_item_id,
+                                                                 generation_metadata=generation_metadata_json, ephemeral_run_id=ephemeral_run_id)
+                    other.tool_id, other.preset_id = job.tool_id, job.preset_id
+                    if not ephemeral_run_id:
+                        other_storage = await stage_managed_media(session, media=other, profile_id=profile_id, remove_source=True)
+                        if other_created:
+                            staged_compat_paths.append(other.file_path)
+                            if other_storage and other_storage.object_key:
+                                staged_cas_keys.append(other_storage.object_key)
+                        await self._record_lineage(other.id, lineage_data.get('source_inputs', []), task_type, session)
+                        await propagate_tool_lineage(session, other.id, source_ids, job.tool_id)
+                        if job.project_id:
+                            from project_service import attach_media_to_project
+                            await attach_media_to_project(session, job.project_id, other.id)
+                    other_attached = await attach_sidecars(session, media=other, sidecars=record.sidecars, profile_id=profile_id)
+                    for sc_row in other_attached or []:
+                        if getattr(sc_row, "storage_object_id", None):
+                            from database import StorageObject
+                            sc_storage = await session.get(StorageObject, sc_row.storage_object_id)
+                            if sc_storage and sc_storage.object_key:
+                                staged_cas_keys.append(sc_storage.object_key)
+                    await _register_receipt_artifacts(session, other.id, record)
+                    asset_id = await finalize_generation_output(session, job=persistent_job, media=other,
+                                                                 expires_at=auto_delete_at, output_index=output_index)
+                    output_media_ids.append(other.id)
+                    additional_media.append((other, asset_id))
+                if not media_item.file_hash:
+                    raise RuntimeError(f"media item {media_item.id} has no file hash")
+
+                # Outputs and completion commit together, and only while the row is
+                # still this execution attempt (a cancel may have won meanwhile).
+                claimed = await session.execute(
+                    update(GenerationJob)
+                    .where(*_same_attempt(job))
+                    .values(
+                        status='completed',
+                        completed_at=completed_at,
+                        auto_delete_at=None,  # Legacy inert; Asset.expires_at is canonical
+                        result_media_id=media_item.id,
+                        result_media_ids=json.dumps(output_media_ids),
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                if not claimed.rowcount:
+                    await session.rollback()
+                    log.info(f"Job {job.id}: no longer processing; discarding its outputs")
+                    await _cleanup_uncommitted()
+                    return
+
+                # ONE commit for all database operations
+                await session.commit()
+                committed = True
+                if auto_delete_at is not None:
+                    from utils.background_tasks import notify_asset_expiration_changed
+
+                    notify_asset_expiration_changed()
+                log.info(f"Job {job.id}: Committed all post-generation DB operations for media {media_item.id}")
+        except BaseException:
+            if not committed:
+                await _cleanup_uncommitted()
+            raise
 
         if not ephemeral_run_id and media_item.storage_object_id is not None:
             try:

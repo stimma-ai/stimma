@@ -109,7 +109,7 @@ async def open_stack(
     stack rather than starting a second one, which is what makes the editor's
     one-instance-per-asset rule hold across restarts.
     """
-    from asset_service import create_working_document
+    from asset_service import create_working_document, ensure_working_document_artifact
 
     asset = await session.get(Asset, request.asset_id)
     if asset is None or asset.deleted_at is not None or asset.state != "active":
@@ -142,6 +142,12 @@ async def open_stack(
     stack.ensure_layout(directory)
     if document.state_locator != str(directory):
         document.state_locator = str(directory)
+    await ensure_working_document_artifact(
+        session,
+        document=document,
+        locator=str(directory),
+        artifact_kind="image_stack_dir",
+    )
     await session.commit()
 
     stored = await stack.read_document(directory)

@@ -6382,11 +6382,6 @@ function setupWebSocketSubscriptions() {
       return
     }
 
-    // Debug log for generation items
-    if (newItem.item_type === 'generated_media') {
-      console.log('Generated media item received:', newItem)
-    }
-
     // Check if item already exists (avoid duplicates)
     const existingIndex = items.value.findIndex(item => item.id === newItem.id)
     if (existingIndex === -1) {

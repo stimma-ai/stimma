@@ -351,7 +351,7 @@ async def suggest(prompt: str, ask: Optional[Ask] = None, cache: Optional[Narrow
             if cache is not None:
                 cache.put_raw(key, checked)
             return checked
-        log.info(f"[suggest] unreadable reply (try {attempt + 1}): {str(reply)[:160]!r}")
+        log.info(f"[suggest] unreadable reply (try {attempt + 1}, length={len(str(reply or ''))})")
         messages = messages + [{"role": "assistant", "content": str(reply or "")},
                                {"role": "user", "content": "That reply wasn't a JSON object, so none of it could be used. "
                                                            "Reply with only the JSON, in the shape shown."}]

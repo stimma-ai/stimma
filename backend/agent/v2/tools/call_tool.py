@@ -796,6 +796,8 @@ async def execute_call_tool(
                 source_path = await _resolve_media_path(cn_session, media_id_val)
             from controlnet import preprocess
             output_path, w, h = await preprocess(source_path, cn_preprocessor, cn_params)
+            from cache_tracking import track_derived_cache_paths
+            await track_derived_cache_paths([output_path], media_id=media_id_val)
 
             # Copy to workspace
             if workspace_dir:

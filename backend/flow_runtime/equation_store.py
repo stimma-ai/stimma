@@ -88,6 +88,12 @@ class EquationStore:
     def blobs_dir(self) -> Path:
         return self._blobs_dir
 
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self._db_path))
+        conn.execute("PRAGMA secure_delete=ON")
+        conn.execute("PRAGMA busy_timeout=30000")
+        return conn
+
     def initialize(self) -> None:
         """Create the store directory + DB schema + WAL mode. Idempotent."""
         with self._lock:
@@ -95,7 +101,7 @@ class EquationStore:
                 return
             self._store_dir.mkdir(parents=True, exist_ok=True)
             self._blobs_dir.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(str(self._db_path))
+            conn = self._connect()
             try:
                 cur = conn.execute("PRAGMA journal_mode=WAL")
                 mode = cur.fetchone()[0]
@@ -103,7 +109,6 @@ class EquationStore:
                     raise RuntimeError(
                         f"Failed to enable WAL on equation store: {mode!r}"
                     )
-                conn.execute("PRAGMA busy_timeout=30000")
                 conn.execute(_ENTRIES_DDL)
                 cols = {
                     row[1]
@@ -174,9 +179,8 @@ class EquationStore:
         self.initialize()
         now = datetime.utcnow().isoformat()
         small_json = json.dumps(result_small) if result_small is not None else None
-        conn = sqlite3.connect(str(self._db_path))
+        conn = self._connect()
         try:
-            conn.execute("PRAGMA busy_timeout=30000")
             conn.execute(
                 "INSERT OR IGNORE INTO equation_store_entries "
                 "(store_key, equation_type, result_small, result_media_ids, execution_duration_ms, "
@@ -208,10 +212,9 @@ class EquationStore:
         last_accessed_at; the runtime does this in two steps.
         """
         self.initialize()
-        conn = sqlite3.connect(str(self._db_path))
+        conn = self._connect()
         try:
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout=30000")
             row = conn.execute(
                 "SELECT store_key, equation_type, result_small, result_media_ids, execution_duration_ms, "
                 "compute_duration_ms, result_blob_hash, "
@@ -234,9 +237,8 @@ class EquationStore:
         """Mark `store_key` as accessed. Returns True if a row was updated."""
         self.initialize()
         now = datetime.utcnow().isoformat()
-        conn = sqlite3.connect(str(self._db_path))
+        conn = self._connect()
         try:
-            conn.execute("PRAGMA busy_timeout=30000")
             cur = conn.execute(
                 "UPDATE equation_store_entries "
                 "SET last_accessed_at = ?, access_count = access_count + 1 "
@@ -247,6 +249,92 @@ class EquationStore:
             return cur.rowcount > 0
         finally:
             conn.close()
+
+    def scrub_deleted_media(self, media_ids: set[int]) -> int:
+        """Delete equation-store entries referencing any permanently deleted media ID.
+
+        Also deletes any unreferenced content-addressed blobs on disk and
+        truncates the WAL so deleted rows leave no residual bytes.
+        """
+        if not media_ids or not self._db_path.is_file():
+            return 0
+        self.initialize()
+
+        def _references_deleted(obj: Any) -> bool:
+            if isinstance(obj, dict):
+                for key, val in obj.items():
+                    if key in ("media_id", "source_media_id", "result_media_id") and isinstance(val, int) and val in media_ids:
+                        return True
+                    if key in ("media_ids", "result_media_ids") and isinstance(val, list):
+                        if any(isinstance(v, int) and v in media_ids for v in val):
+                            return True
+                    if _references_deleted(val):
+                        return True
+            elif isinstance(obj, list):
+                return any(_references_deleted(v) for v in obj)
+            return False
+
+        conn = self._connect()
+        try:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT store_key, result_media_ids, result_small, result_blob_hash "
+                "FROM equation_store_entries "
+                "WHERE result_media_ids IS NOT NULL OR result_small IS NOT NULL"
+            ).fetchall()
+            keys_to_delete: list[str] = []
+            candidate_blobs: set[str] = set()
+            for row in rows:
+                matched = False
+                if row["result_media_ids"]:
+                    try:
+                        ids = json.loads(row["result_media_ids"])
+                        if isinstance(ids, list) and any(isinstance(v, int) and v in media_ids for v in ids):
+                            matched = True
+                    except (json.JSONDecodeError, TypeError):
+                        pass
+                if not matched and row["result_small"]:
+                    try:
+                        small = json.loads(row["result_small"])
+                        if _references_deleted(small):
+                            matched = True
+                    except (json.JSONDecodeError, TypeError):
+                        pass
+                if matched:
+                    keys_to_delete.append(row["store_key"])
+                    if row["result_blob_hash"]:
+                        candidate_blobs.add(row["result_blob_hash"])
+
+            if not keys_to_delete:
+                return 0
+
+            placeholders = ",".join("?" for _ in keys_to_delete)
+            conn.execute(
+                f"DELETE FROM equation_store_entries WHERE store_key IN ({placeholders})",
+                keys_to_delete,
+            )
+            orphaned_blobs: list[str] = []
+            for blob_hash in candidate_blobs:
+                still_used = conn.execute(
+                    "SELECT 1 FROM equation_store_entries WHERE result_blob_hash = ? LIMIT 1",
+                    (blob_hash,),
+                ).fetchone()
+                if still_used is None:
+                    orphaned_blobs.append(blob_hash)
+            conn.commit()
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.OperationalError:
+                pass
+        finally:
+            conn.close()
+
+        for blob_hash in orphaned_blobs:
+            try:
+                self._blob_path(blob_hash).unlink(missing_ok=True)
+            except OSError:
+                pass
+        return len(keys_to_delete)
 
 
 _store_singleton: Optional[EquationStore] = None

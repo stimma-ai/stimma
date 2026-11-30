@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,6 +17,7 @@ from database import (
     ChatItem,
     GenerationJob,
     LLMTrace,
+    ManagedArtifact,
     MediaItem,
     MediaOwner,
 )
@@ -29,6 +32,63 @@ FINALIZE_BATCH_SIZE = 50
 class ChatFinalizationResult:
     finalized_chats: int = 0
     queued_media: int = 0
+
+
+def _collect_chat_workspace_paths(
+    chat_id: int,
+    project_id: int | None,
+    project_root_path: str | None = None,
+) -> list[Path]:
+    """Return existing on-disk workspace directories belonging to ``chat_id``."""
+    import app_dirs
+    from agent.v2.workspace import get_chat_workspace_dir, get_legacy_chat_workspace_dir
+
+    candidates: list[Path] = [
+        # Non-project durable chat dir (<data_dir>/chats/<chat_id>, containing workspace/)
+        get_chat_workspace_dir(chat_id).parent,
+        get_legacy_chat_workspace_dir(chat_id),
+    ]
+    if project_id is not None:
+        # Compute without calling get_project_chat_workspace_dir(), which mkdir()s.
+        candidates.append(app_dirs.get_data_dir() / "projects" / str(project_id) / "chats" / str(chat_id))
+    if project_root_path:
+        candidates.append(Path(project_root_path) / "chats" / str(chat_id))
+
+    existing: list[Path] = []
+    seen: set[str] = set()
+    for path in candidates:
+        key = str(path)
+        if key not in seen and (path.exists() or path.is_symlink()):
+            seen.add(key)
+            existing.append(path)
+    return existing
+
+
+def _extract_ephemeral_vision_paths(tool_results: list[str | None]) -> list[str]:
+    """Return existing ephemeral agent-vision paths referenced by chat tool results."""
+    from agent.v2.vision_payload import is_ephemeral_vision_path
+
+    paths: list[str] = []
+    seen: set[str] = set()
+    for raw in tool_results:
+        if not raw:
+            continue
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if not isinstance(parsed, dict) or not parsed.get("__view_image__"):
+            continue
+        path_str = parsed.get("path")
+        if (
+            isinstance(path_str, str)
+            and path_str not in seen
+            and is_ephemeral_vision_path(path_str)
+            and Path(path_str).exists()
+        ):
+            seen.add(path_str)
+            paths.append(path_str)
+    return paths
 
 
 async def _finalize_one_chat(
@@ -48,6 +108,15 @@ async def _finalize_one_chat(
     )
     if chat is None:
         return 0
+
+    chat_project_id = chat.project_id
+    project_root_path: str | None = None
+    if chat_project_id is not None:
+        from database import Project
+
+        project_root_path = await session.scalar(
+            select(Project.root_path).where(Project.id == chat_project_id)
+        )
 
     candidate_media_ids = set(
         await session.scalars(
@@ -69,11 +138,55 @@ async def _finalize_one_chat(
     candidate_media_ids.update(
         job.result_media_id for job in chat_jobs if job.result_media_id is not None
     )
-    chat_item_ids = list(
+    chat_item_rows = list(
+        (
+            await session.execute(
+                select(ChatItem.id, ChatItem.tool_result).where(ChatItem.chat_id == chat_id)
+            )
+        ).all()
+    )
+    chat_item_ids = [row[0] for row in chat_item_rows]
+    ephemeral_vision_paths = _extract_ephemeral_vision_paths(
+        [row[1] for row in chat_item_rows]
+    )
+
+    chat_artifacts = list(
         await session.scalars(
-            select(ChatItem.id).where(ChatItem.chat_id == chat_id)
+            select(ManagedArtifact).where(
+                ManagedArtifact.owner_kind == "chat",
+                ManagedArtifact.owner_id == str(chat_id),
+                ManagedArtifact.deleted_at.is_(None),
+            )
         )
     )
+    existing_locators = {artifact.locator for artifact in chat_artifacts}
+    for workspace_dir in _collect_chat_workspace_paths(
+        chat_id, chat_project_id, project_root_path=project_root_path
+    ):
+        locator = str(workspace_dir)
+        if locator not in existing_locators:
+            artifact = ManagedArtifact(
+                owner_kind="chat",
+                owner_id=str(chat_id),
+                artifact_kind="chat_workspace",
+                locator=locator,
+                state="available",
+            )
+            session.add(artifact)
+            chat_artifacts.append(artifact)
+            existing_locators.add(locator)
+    for vision_path in ephemeral_vision_paths:
+        if vision_path not in existing_locators:
+            artifact = ManagedArtifact(
+                owner_kind="chat",
+                owner_id=str(chat_id),
+                artifact_kind="agent_vision_ephemeral",
+                locator=vision_path,
+                state="available",
+            )
+            session.add(artifact)
+            chat_artifacts.append(artifact)
+            existing_locators.add(vision_path)
 
     # Remove every strong edge held by the chat before deciding which Media is
     # collectible. Other roots (Assets, containers, other chats, editors) win.
@@ -132,8 +245,8 @@ async def _finalize_one_chat(
                 collectible.append(media)
 
     # Even a chat with no collectible Media gets a zero-item operation. The
-    # deletion worker uses it to truncate historical WAL frames before privacy
-    # deletion is considered complete.
+    # deletion worker uses it to unlink chat workspaces and truncate historical
+    # WAL frames before privacy deletion is considered complete.
     from delete_operations import create_delete_operation
 
     await create_delete_operation(
@@ -141,6 +254,7 @@ async def _finalize_one_chat(
         profile_id=profile_id,
         kind="chat",
         media_items=collectible,
+        managed_artifacts=chat_artifacts,
     )
     return len(collectible)
 

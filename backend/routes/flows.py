@@ -14,7 +14,7 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy import and_, desc, select, update
+from sqlalchemy import and_, delete, desc, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import flow_lifecycle
@@ -383,8 +383,25 @@ async def update_flow(
 
 
 @router.delete("/{flow_id}")
-async def delete_flow(flow_id: int, session: AsyncSession = Depends(get_db_session)):
-    """Soft delete. Media is associated, not owned — not touched."""
+async def delete_flow(
+    flow_id: int,
+    permanent: bool = Query(False),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Soft delete by default; with permanent=true, remove the Flow row and purge state.db on disk."""
+    if permanent:
+        result = await session.execute(select(Flow).where(Flow.id == flow_id))
+        flow = result.scalar_one_or_none()
+        if flow is None:
+            raise HTTPException(status_code=404, detail="Flow not found")
+        await flow_lifecycle.stop_and_unregister(flow_id)
+        await session.execute(delete(Flow).where(Flow.id == flow_id))
+        await session.commit()
+        graph_db.purge_flow_storage(flow_id)
+        await ws_manager.broadcast("flow_deleted", {"flow_id": flow_id, "permanent": True})
+        _track_flow_event("flow_deleted", flow_id)
+        return {"status": "success", "permanent": True}
+
     flow = await get_flow_or_404(session, flow_id)
     deleted_at = datetime.utcnow()
     flow.deleted_at = deleted_at
