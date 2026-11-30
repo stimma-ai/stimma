@@ -5178,9 +5178,11 @@ function pruneContainerViewsForAssets(assetIds) {
   return members
 }
 
-// Members trashed from inside a set or grid, briefly, so their asset_trashed
-// event is not taken for a slide leaving the list behind the container.
-const containerMemberRemovals = new Set()
+// Members trashed from inside a set or grid, until their removal events land,
+// so those events are not taken for a slide leaving the list behind the
+// container. Keyed asset id → the action that excluded it; a timer clears
+// only its own entry.
+const containerMemberRemovals = new Map()
 
 // Re-read the open set or grid (a restore can bring a member back into its slot).
 // Stack entries are replaced whenever an Asset head changes, so a reply is
@@ -5318,10 +5320,15 @@ async function deleteContainerMember(context, { permanent = false } = {}) {
   const assetId = itemIdentity(context.member)
   if (trashInFlightIds.has(assetId)) return
   trashInFlightIds.add(assetId)
-  containerMemberRemovals.add(assetId)
+  const removal = {}
+  containerMemberRemovals.set(assetId, removal)
   // A permanent delete sends a second removal event when the queue purges the
   // asset, which can be long after Trash; keep the member exclusion until then.
-  if (!permanent) setTimeout(() => containerMemberRemovals.delete(assetId), 10000)
+  if (!permanent) {
+    setTimeout(() => {
+      if (containerMemberRemovals.get(assetId) === removal) containerMemberRemovals.delete(assetId)
+    }, 10000)
+  }
   pruneContainerViewsForAssets([assetId])
   try {
     await trashAsset(assetId, permanent)

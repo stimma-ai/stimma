@@ -1,4 +1,4 @@
-import axios from 'axios'
+import axios, { type AxiosRequestConfig } from 'axios'
 import { getApiBase } from '../apiConfig'
 
 export interface AssetBrowserItem {
@@ -168,7 +168,7 @@ export function useAssetApi() {
 
   // `profileId` pins the request to one profile even if the window switches
   // while it is being prepared.
-  async function trashMany(assetIds: number[], options: { profileId?: string } = {}) {
+  async function trashMany(assetIds: number[], options: AxiosRequestConfig & { profileId?: string } = {}) {
     return (await axios.post(`${api()}/assets/batch/trash`, { asset_ids: assetIds }, options)).data
   }
 
@@ -184,7 +184,7 @@ export function useAssetApi() {
     return (await axios.delete(`${api()}/assets/${assetId}/permanent`)).data
   }
 
-  async function permanentlyDeleteMany(assetIds: number[], options: { profileId?: string } = {}) {
+  async function permanentlyDeleteMany(assetIds: number[], options: AxiosRequestConfig & { profileId?: string } = {}) {
     const uniqueAssetIds = [...new Set(assetIds)]
 
     // Submit the selection in one request; the global deletion queue reports
