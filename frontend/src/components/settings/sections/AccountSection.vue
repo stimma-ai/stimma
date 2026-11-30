@@ -251,7 +251,6 @@ async function openDashboard() {
 }
 
 async function openSharedLinks() {
-  await ensureCloudBaseUrl()
   const sharesUrl = cloudBaseUrl.value + '/link/shares'
   if (isDesktop()) {
     const { desktop } = await import('../../../desktop')

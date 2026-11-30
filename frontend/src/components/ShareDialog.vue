@@ -577,7 +577,10 @@ async function loadSpriteFacts(id: number, token: number) {
 
 watch(() => dialog.state.value.openCount, () => {
   const s = dialog.state.value
-  if (s.visible && s.mediaId) void loadMedia(s.mediaId, (s.media as ShareMedia | null) ?? { id: s.mediaId })
+  if (s.visible && s.mediaId) {
+    void ensureCloudBaseUrl()
+    void loadMedia(s.mediaId, (s.media as ShareMedia | null) ?? { id: s.mediaId })
+  }
 })
 
 watch(visible, (open) => {
@@ -621,7 +624,6 @@ async function openUrl(url: string) {
 }
 
 async function openAccountShares() {
-  await ensureCloudBaseUrl()
   await openUrl(`${cloudBaseUrl.value}/link/shares`)
 }
 
