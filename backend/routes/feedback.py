@@ -79,7 +79,7 @@ async def update_consent(req: UpdateConsentRequest):
 
     if req.subject == "crash" and req.value == "never":
         import crash_reports
-        crash_reports.discard_pending()
+        crash_reports.discard_pending(include_all=True)
 
     from telemetry import get_telemetry_client
     get_telemetry_client().track(

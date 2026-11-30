@@ -49,13 +49,30 @@ async def test_processing_stats_preserve_backlog_and_report_live_enabled_flags(d
 
 async def test_processing_monitor_broadcasts_enabled_changes_without_counter_changes():
     import asyncio
+    from contextlib import asynccontextmanager
     from utils.background_tasks import monitor_processing_stats
 
     settings = SimpleNamespace(
-        profiles=[],
+        profiles=[SimpleNamespace(id="alpha")],
         clip=SimpleNamespace(enabled=False),
         face_detection=SimpleNamespace(enabled=False),
     )
+
+    class Row:
+        def __getattr__(self, _name):
+            return 0
+
+    class Result:
+        def one(self):
+            return Row()
+
+    @asynccontextmanager
+    async def session_maker():
+        yield SimpleNamespace(execute=AsyncMock(return_value=Result()))
+
+    registry = MagicMock()
+    registry.has_profile.return_value = True
+    registry.get_database.return_value = SimpleNamespace(async_session_maker=session_maker)
     ticks = 0
 
     async def tick(_seconds):
@@ -68,21 +85,23 @@ async def test_processing_monitor_broadcasts_enabled_changes_without_counter_cha
 
     ws = SimpleNamespace(broadcast=AsyncMock(), broadcast_profile_details=AsyncMock())
     with patch("utils.background_tasks.get_settings", return_value=settings), patch(
-        "utils.background_tasks.get_database_registry"
+        "utils.background_tasks.get_database_registry", return_value=registry
     ), patch("utils.background_tasks.asyncio.sleep", side_effect=tick):
         await monitor_processing_stats(ws)
 
-    snapshots = [call.args[1]["phase_stats"] for call in ws.broadcast_profile_details.call_args_list]
-    assert len(snapshots) == 2  # The unchanged second poll stays quiet.
-    assert snapshots[0]["clip"]["enabled"] is False
-    assert snapshots[1]["clip"]["enabled"] is True
+    stats_calls = [
+        call for call in ws.broadcast.call_args_list if call.args[0] == "processing_stats"
+    ]
+    assert len(stats_calls) == 2  # The unchanged second poll stays quiet.
+    assert stats_calls[0].args[1]["profile_id"] == "alpha"
+    assert stats_calls[0].kwargs.get("include_profile") is True
+    assert stats_calls[0].args[1]["phase_stats"]["clip"]["enabled"] is False
+    assert stats_calls[1].args[1]["phase_stats"]["clip"]["enabled"] is True
 
 
 async def test_processing_monitor_sends_each_profile_its_own_snapshot():
-    """Connected clients update from the event instead of re-reading
-    /processing/stats on every change. One global event goes out; each
-    profile's snapshot is handed over as detail for that profile's scoped
-    clients only (delivery is covered in test_websocket_scopes)."""
+    """Each profile broadcasts its own profile-scoped processing_stats event
+    with explicit profile_id and include_profile=True."""
     import asyncio
     from contextlib import asynccontextmanager
     from utils.background_tasks import monitor_processing_stats
@@ -131,15 +150,17 @@ async def test_processing_monitor_sends_each_profile_its_own_snapshot():
     ):
         await monitor_processing_stats(ws)
 
-    assert [call.args[0] for call in ws.broadcast.call_args_list if call.args[0] == "processing_stats"] == []
-    (call,) = ws.broadcast_profile_details.call_args_list
-    event, data, details = call.args
-    assert event == "processing_stats"
-    assert set(data) == {"phase_stats"}, "the shared event carries only the aggregate"
-    assert details == {
-        "alpha": {"profile_phase_stats": {"clip": {"pending": 1}}},
-        "beta": {"profile_phase_stats": {"clip": {"pending": 2}}},
-    }
+    assert ws.broadcast_profile_details.call_args_list == []
+    stats_calls = [
+        call for call in ws.broadcast.call_args_list if call.args[0] == "processing_stats"
+    ]
+    assert len(stats_calls) == 2
+    by_profile = {call.args[1]["profile_id"]: call for call in stats_calls}
+    assert set(by_profile) == {"alpha", "beta"}
+    assert by_profile["alpha"].kwargs.get("include_profile") is True
+    assert by_profile["beta"].kwargs.get("include_profile") is True
+    assert by_profile["alpha"].args[1]["profile_phase_stats"] == {"clip": {"pending": 1}}
+    assert by_profile["beta"].args[1]["profile_phase_stats"] == {"clip": {"pending": 2}}
     assert seen_profiles == ["alpha", "beta"], "each snapshot is read in its own profile"
 
 

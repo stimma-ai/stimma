@@ -512,27 +512,25 @@ async def trash_failed_items(
 
 
 
+def _get_current_profile_media_paths() -> list[str]:
+    """Return configured folder paths strictly for the active profile."""
+    profile_id = get_current_profile()
+    registry = get_database_registry()
+    profile_config = registry.get_profile_config(profile_id)
+    if profile_config is not None:
+        return [folder.path for folder in profile_config.folders]
+    settings = get_settings()
+    return [folder.path for folder in settings.get_folders_for_profile(profile_id)]
+
+
 @router.get("/config")
 async def get_config():
     """
     Get configuration information for the frontend.
-    Returns media paths (folders) for filtering.
-    Uses profile-specific folders when available.
+    Returns media paths (folders) strictly for the active profile.
     """
-    profile_id = get_current_profile()
-    registry = get_database_registry()
-    profile_config = registry.get_profile_config(profile_id)
-
-    if profile_config and profile_config.folders:
-        # Return profile-specific folders
-        media_paths = [folder.path for folder in profile_config.folders]
-    else:
-        # Fall back to global settings for backward compatibility
-        settings = get_settings()
-        media_paths = settings.media_paths
-
     return {
-        "media_paths": media_paths
+        "media_paths": _get_current_profile_media_paths()
     }
 
 
@@ -964,7 +962,7 @@ async def get_filter_counts(
 
     # Folder preview counts (exclude folders category from filters)
     folder_counts = {}
-    for folder in settings.media_paths:
+    for folder in _get_current_profile_media_paths():
         folder_query = get_base_query()
         folder_query = build_filtered_query(
             folder_query,

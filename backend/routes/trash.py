@@ -507,8 +507,16 @@ async def get_trash_filter_counts(
     large_count = large_result.scalar()
 
     # Folder preview counts (exclude folders category from filters)
+    from database_registry import get_database_registry
+    profile_id = get_current_profile()
+    profile_config = get_database_registry().get_profile_config(profile_id)
+    if profile_config is not None:
+        profile_media_paths = [folder.path for folder in profile_config.folders]
+    else:
+        profile_media_paths = [folder.path for folder in settings.get_folders_for_profile(profile_id)]
+
     folder_counts = {}
-    for folder in settings.media_paths:
+    for folder in profile_media_paths:
         folder_query = get_base_query()
         folder_query = build_filtered_query(
             folder_query,

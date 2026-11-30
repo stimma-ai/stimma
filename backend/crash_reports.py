@@ -77,6 +77,30 @@ def get_pending_dir() -> Path:
     return get_data_dir() / "crashes" / "pending"
 
 
+def _active_profile_id() -> Optional[str]:
+    """Return the explicitly bound profile ID from request/task/thread context, or None."""
+    try:
+        from core.profile_context import profile_context, _thread_local
+        pid = profile_context.get()
+        if pid is not None:
+            return pid
+        return getattr(_thread_local, "profile_id", None)
+    except Exception:
+        return None
+
+
+def _matches_profile(data: Dict[str, Any], profile_id: Optional[str]) -> bool:
+    """Return True if a crash report is visible/actionable for profile_id.
+
+    Profile-tagged reports are isolated to their own profile; legacy untagged
+    reports (profile_id is None) remain visible so they are not silently orphaned.
+    """
+    if profile_id is None:
+        return True
+    report_profile = data.get("profile_id")
+    return report_profile is None or report_profile == profile_id
+
+
 def _stack_hash(exc: BaseException) -> str:
     """Same categorical fingerprint scheme as telemetry.app_error."""
     frames: List[str] = []
@@ -93,13 +117,13 @@ def _stack_hash(exc: BaseException) -> str:
     ).hexdigest()[:16]
 
 
-def record_crash(exc: BaseException) -> Optional[Path]:
+def record_crash(exc: BaseException, profile_id: Optional[str] = None) -> Optional[Path]:
     """Write or update a pending crash report. Returns the path, or None.
 
     Official builds only; ``crash_reports: never`` suppresses + discards.
     Safe to call from any thread / exception hook (pure file IO). A repeat
-    crash (same stack hash) only bumps counters on the existing pending
-    file — cheap under a crash loop, and never re-prompts the user.
+    crash (same stack hash in the same profile) only bumps counters on the
+    existing pending file — cheap under a crash loop, and never re-prompts the user.
     """
     from distribution import is_official
     from privacy_lockdown import is_privacy_lockdown_enabled
@@ -111,12 +135,13 @@ def record_crash(exc: BaseException) -> Optional[Path]:
         return None
 
     try:
+        resolved_profile = profile_id if profile_id is not None else _active_profile_id()
         stack_hash = _stack_hash(exc)
         pending = get_pending_dir()
         now_iso = datetime.now(timezone.utc).isoformat()
 
-        # Dedupe: same stack hash already pending → bump counters only.
-        existing = _find_pending(pending, stack_hash)
+        # Dedupe: same stack hash already pending for this profile → bump counters only.
+        existing = _find_pending(pending, stack_hash, resolved_profile)
         if existing is not None:
             try:
                 data = json.loads(existing.read_text(encoding="utf-8"))
@@ -164,24 +189,42 @@ def record_crash(exc: BaseException) -> Optional[Path]:
             "lastSeenAt": now_iso,
             "logTail": tail_log_lines(LOG_TAIL_LINES),
         }
+        if resolved_profile is not None:
+            report["profile_id"] = resolved_profile
 
         pending.mkdir(parents=True, exist_ok=True)
         ts = int(time.time() * 1000)
         path = pending / f"{ts}-{stack_hash}.json"
+        while path.exists():
+            ts += 1
+            path = pending / f"{ts}-{stack_hash}.json"
         path.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
-        _after_record()
+        _after_record(profile_id=resolved_profile)
         return path
     except Exception:
         # The crash reporter must never make a crash worse.
         return None
 
 
-def _find_pending(pending: Path, stack_hash: str) -> Optional[Path]:
-    """The pending file for a stack hash, if any (bounded by the cap)."""
+def _find_pending(
+    pending: Path,
+    stack_hash: str,
+    profile_id: Optional[str] = None,
+) -> Optional[Path]:
+    """The pending file for a stack hash within the same profile, if any."""
     if not pending.exists():
         return None
-    return next(iter(sorted(pending.glob(f"*-{stack_hash}.json"))), None)
+    for path in sorted(pending.glob(f"*-{stack_hash}.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                continue
+            if data.get("profile_id") == profile_id:
+                return path
+        except Exception:
+            continue
+    return None
 
 
 def _warn_dropped() -> None:
@@ -196,7 +239,7 @@ def _warn_dropped() -> None:
     )
 
 
-def _after_record() -> None:
+def _after_record(profile_id: Optional[str] = None) -> None:
     """If the app is alive: auto-send (consent 'always') or notify the UI.
 
     Only called for NEW unique reports — deduped repeats just bump
@@ -207,9 +250,9 @@ def _after_record() -> None:
     except RuntimeError:
         return  # crash killed the session — next-launch path handles it
     if _crash_consent() == "always":
-        loop.create_task(send_pending_silently())
+        loop.create_task(send_pending_silently(profile_id=profile_id))
     else:
-        loop.create_task(_broadcast_pending())
+        loop.create_task(_broadcast_pending(profile_id=profile_id))
 
 
 # ── Send throttle state (persisted in <data_dir>/crashes/throttle.json) ──
@@ -270,47 +313,104 @@ def _record_server_backoff() -> None:
     _save_throttle(state)
 
 
-async def _broadcast_pending() -> None:
+def _count_untagged_pending() -> int:
+    pending = get_pending_dir()
+    if not pending.exists():
+        return 0
+    count = 0
+    for path in pending.glob("*.json"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                continue
+            if data.get("profile_id") is None:
+                count += 1
+        except Exception:
+            continue
+    return count
+
+
+async def _broadcast_pending(profile_id: Optional[str] = None) -> None:
     try:
         from utils.websocket import ws_manager
-        await ws_manager.broadcast(
-            "crash_reports_pending",
-            {"count": len(list_pending())},
-            include_profile=False,
-        )
+        if profile_id is not None:
+            await ws_manager.broadcast(
+                "crash_reports_pending",
+                {
+                    "count": len(list_pending(profile_id=profile_id)),
+                    "profile_id": profile_id,
+                },
+                include_profile=True,
+            )
+        else:
+            await ws_manager.broadcast(
+                "crash_reports_pending",
+                {"count": _count_untagged_pending()},
+                include_profile=False,
+            )
     except Exception:
         pass
 
 
-def list_pending() -> List[Dict[str, Any]]:
-    """Summaries of pending reports (newest last)."""
+def list_pending(
+    profile_id: Optional[str] = None,
+    *,
+    include_all: bool = False,
+) -> List[Dict[str, Any]]:
+    """Summaries of pending reports (newest last), scoped to the active profile when bound."""
     pending = get_pending_dir()
     if not pending.exists():
         return []
+    target_profile = None if include_all else (
+        profile_id if profile_id is not None else _active_profile_id()
+    )
     out: List[Dict[str, Any]] = []
     for path in sorted(pending.glob("*.json")):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            out.append({
+            if not isinstance(data, dict):
+                raise ValueError("pending crash report must be a JSON object")
+            if not _matches_profile(data, target_profile):
+                continue
+            summary = {
                 "file": path.name,
                 "ts": data.get("ts"),
                 "errorType": data.get("exceptionType"),
                 "message": data.get("message"),
                 "stackHash": data.get("stackHash"),
                 "occurrences": int(data.get("occurrences") or 1),
-            })
+            }
         except Exception:
             path.unlink(missing_ok=True)
+            continue
+        out.append(summary)
     return out
 
 
-def discard_pending() -> int:
-    """Delete all pending reports ([Don't send])."""
+def discard_pending(
+    profile_id: Optional[str] = None,
+    *,
+    include_all: bool = False,
+) -> int:
+    """Delete pending reports ([Don't send]) scoped to the active profile when bound."""
     pending = get_pending_dir()
     if not pending.exists():
         return 0
+    target_profile = None if include_all else (
+        profile_id if profile_id is not None else _active_profile_id()
+    )
     count = 0
     for path in pending.glob("*.json"):
+        if target_profile is not None:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("pending crash report must be a JSON object")
+                if not _matches_profile(data, target_profile):
+                    continue
+            except Exception:
+                path.unlink(missing_ok=True)
+                continue
         path.unlink(missing_ok=True)
         count += 1
     return count
@@ -329,7 +429,13 @@ class SendResult(NamedTuple):
     failed: bool
 
 
-async def send_pending(track: bool = True, auto: bool = False) -> SendResult:
+async def send_pending(
+    track: bool = True,
+    auto: bool = False,
+    profile_id: Optional[str] = None,
+    *,
+    include_all: bool = False,
+) -> SendResult:
     """Send pending reports as kind='crash' feedback rows, throttled.
 
     Best-effort: each successfully sent report's file is deleted; on any
@@ -353,6 +459,10 @@ async def send_pending(track: bool = True, auto: bool = False) -> SendResult:
     if not pending.exists():
         return SendResult(0, False)
 
+    target_profile = None if include_all else (
+        profile_id if profile_id is not None else _active_profile_id()
+    )
+
     sent = 0
     failed = False
     for path in sorted(pending.glob("*.json")):
@@ -360,6 +470,10 @@ async def send_pending(track: bool = True, auto: bool = False) -> SendResult:
             break  # rolling-24h budget spent — the rest stays pending
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("pending crash report must be a JSON object")
+            if not _matches_profile(data, target_profile):
+                continue
         except Exception:
             path.unlink(missing_ok=True)
             continue
@@ -369,6 +483,7 @@ async def send_pending(track: bool = True, auto: bool = False) -> SendResult:
         crash_body = dict(data)
         crash_body.pop("logTail", None)  # rides separately as logs.txt
         crash_body.pop("file", None)
+        crash_body.pop("profile_id", None)  # local scoping metadata only
 
         try:
             await submit_feedback(
@@ -408,7 +523,11 @@ async def send_pending(track: bool = True, auto: bool = False) -> SendResult:
     return SendResult(sent, failed)
 
 
-async def send_pending_silently() -> None:
+async def send_pending_silently(
+    profile_id: Optional[str] = None,
+    *,
+    include_all: bool = False,
+) -> None:
     """Auto-send path for consent 'always' — fully silent (D12, no toast).
 
     Throttled auto-sends (budget spent, <10 min since the last auto-send,
@@ -418,7 +537,7 @@ async def send_pending_silently() -> None:
     this path stays silent by design (D12), the retry is the recovery.
     """
     try:
-        await send_pending(auto=True)
+        await send_pending(auto=True, profile_id=profile_id, include_all=include_all)
     except Exception:
         pass
 
@@ -477,7 +596,7 @@ async def startup_check() -> None:
         return
     consent = _crash_consent()
     if consent == "never":
-        discard_pending()
+        discard_pending(include_all=True)
         return
-    if consent == "always" and list_pending():
+    if consent == "always" and list_pending(include_all=True):
         await send_pending_silently()

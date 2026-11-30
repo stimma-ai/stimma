@@ -250,7 +250,7 @@ class IngestionProgress:
             eta_seconds = None
 
         return {
-            "phase_stats": self.phase_stats,
+            "phase_stats": {phase: dict(stats) for phase, stats in self.phase_stats.items()},
             "current_operation": self.current_operation,
             "current_file": self.current_file,
             "errors_count": len(self.errors),
@@ -297,6 +297,7 @@ class MediaIngestion:
         )
 
         self.progress = IngestionProgress()
+        self.progress_by_profile: dict[str, IngestionProgress] = {}
         self.is_running = False
         self.is_paused = False  # Pause flag for background processing
         self.last_scan_time = None
@@ -315,6 +316,7 @@ class MediaIngestion:
             'clip': set(),
             'face_detection': set(),
         }
+        self._worker_profiles: dict[asyncio.Task, str] = {}
 
         # Slot limits per phase
         self.slots = {
@@ -335,6 +337,34 @@ class MediaIngestion:
         self._pause_event = None
 
         log.info("INGESTION INIT: MediaIngestion coordinator ready")
+
+    def get_progress(self, profile_id: str) -> IngestionProgress:
+        """Return the isolated IngestionProgress tracker for a single profile."""
+        progress_by_profile = getattr(self, "progress_by_profile", None)
+        if progress_by_profile is None:
+            progress_by_profile = self.progress_by_profile = {}
+        progress = progress_by_profile.get(profile_id)
+        if progress is None:
+            progress = IngestionProgress()
+            progress_by_profile[profile_id] = progress
+        return progress
+
+    def get_progress_dict(self, profile_id: str) -> dict:
+        """Return a profile-scoped progress snapshot for SSE/API consumers."""
+        data = self.get_progress(profile_id).to_dict()
+        data["profile_id"] = profile_id
+        return data
+
+    def _active_worker_count(self, phase: str, profile_id: Optional[str] = None) -> int:
+        active_workers = getattr(self, "active_workers", None) or {}
+        workers = active_workers.get(phase, ())
+        if profile_id is None:
+            return len(workers)
+        worker_profiles = getattr(self, "_worker_profiles", {})
+        return sum(1 for task in workers if worker_profiles.get(task) == profile_id)
+
+    def _has_active_workers(self, profile_id: str) -> bool:
+        return any(self._active_worker_count(phase, profile_id) > 0 for phase in PHASES)
 
     async def init_async(self):
         """Repair inconsistent statuses from older versions."""
@@ -424,6 +454,13 @@ class MediaIngestion:
         """
         def callback(task):
             self.active_workers[phase].discard(task)
+            worker_profiles = getattr(self, "_worker_profiles", None)
+            profile_id = worker_profiles.pop(task, None) if worker_profiles is not None else None
+            if profile_id is not None and not self._has_active_workers(profile_id):
+                profile_progress = self.get_progress(profile_id)
+                if profile_progress.current_operation != "Scanning":
+                    profile_progress.current_operation = "Idle"
+                    profile_progress.current_file = ""
             self._work_available.set()
         return callback
 
@@ -641,6 +678,8 @@ class MediaIngestion:
         for profile_id in removed_ids:
             log.info(f"INGESTION: Unregistering removed profile: {profile_id}")
             await self.registry.unregister_profile(profile_id)
+            if hasattr(self, "progress_by_profile"):
+                self.progress_by_profile.pop(profile_id, None)
 
         # Register new profiles (run migrations first)
         from utils.migrations import run_migrations_for_profile
@@ -720,19 +759,24 @@ class MediaIngestion:
             log.error(f"Failed to clear rescan flag: {e}")
 
     async def _update_progress_stats(self):
-        """Update progress statistics for all phases across all profiles.
+        """Update progress statistics for all phases per profile.
 
         Uses a single query per profile to count all phase/status combinations efficiently.
         """
-        from sqlalchemy import func, case, literal_column
+        from sqlalchemy import func, case
 
-        # Reset counters before aggregating
+        # Reset aggregate counters before updating per-profile trackers
         for phase in PHASES:
             for status in ['pending', 'processing', 'completed', 'failed']:
                 self.progress.phase_stats[phase][status] = 0
 
-        # Aggregate stats from all profile databases with a single query per profile
+        # Populate isolated stats per profile database with a single query per profile
         for profile in self.settings.profiles:
+            profile_progress = self.get_progress(profile.id)
+            for phase in PHASES:
+                for status in ['pending', 'processing', 'completed', 'failed']:
+                    profile_progress.phase_stats[phase][status] = 0
+
             db = await self._get_profile_db(profile.id)
             async with db.async_session_maker() as session:
                 # Build a single query that counts all phase/status combinations
@@ -752,13 +796,33 @@ class MediaIngestion:
                 )
                 row = result.one()
 
-                # Parse results back into phase_stats
+                # Parse results into this profile's phase_stats (and aggregate)
                 for phase in PHASES:
                     for status in ['pending', 'processing', 'completed', 'failed']:
                         count = getattr(row, f"{phase}_{status}") or 0
+                        profile_progress.phase_stats[phase][status] = count
                         self.progress.phase_stats[phase][status] += count
 
-        # Add the count of in-memory active workers to 'processing' counts
+            # Add ONLY this profile's in-memory active workers to its 'processing' counts
+            has_work = False
+            for phase in PHASES:
+                active_for_profile = self._active_worker_count(phase, profile.id)
+                profile_progress.phase_stats[phase]['processing'] += active_for_profile
+                if (
+                    active_for_profile > 0
+                    or profile_progress.phase_stats[phase]['pending'] > 0
+                    or profile_progress.phase_stats[phase]['processing'] > 0
+                ):
+                    has_work = True
+
+            if profile_progress.current_operation != "Scanning":
+                if has_work:
+                    profile_progress.current_operation = "Processing"
+                else:
+                    profile_progress.current_operation = "Idle"
+                    profile_progress.current_file = ""
+
+        # Add the count of in-memory active workers to aggregate 'processing' counts
         for phase in PHASES:
             self.progress.phase_stats[phase]['processing'] += len(self.active_workers[phase])
 
@@ -786,6 +850,18 @@ class MediaIngestion:
         Only removes files that are in folders we scanned - safe if folder is
         temporarily unavailable, removed from config, or empty.
         """
+        profile_progress = self.get_progress(profile_id)
+        profile_progress.current_operation = "Scanning"
+        try:
+            return await self._scan_and_sync_profile_inner(profile_id)
+        finally:
+            profile_progress.current_operation = (
+                "Processing" if self._has_active_workers(profile_id) else "Idle"
+            )
+            if profile_progress.current_operation == "Idle":
+                profile_progress.current_file = ""
+
+    async def _scan_and_sync_profile_inner(self, profile_id: str) -> int:
         profile_folders = self.settings.get_folders_for_profile(profile_id)
         if not profile_folders:
             log.debug(f"FAST DISCOVERY [{profile_id}]: No folders configured, skipping")
@@ -1283,6 +1359,10 @@ class MediaIngestion:
                 # SQLite transaction. SQLite has one writer; one transaction
                 # per file made the workers contend and forced thousands of
                 # unnecessary commits during first-run import.
+                profile_progress = self.get_progress(profile.id)
+                profile_progress.current_operation = "Processing"
+                profile_progress.current_file = Path(items[0].file_path).name
+
                 task = asyncio.create_task(
                     self._extract_metadata_batch(
                         profile.id,
@@ -1290,18 +1370,28 @@ class MediaIngestion:
                     )
                 )
                 self.active_workers['metadata'].add(task)
-                tasks.append(task)
+                if hasattr(self, "_worker_profiles"):
+                    self._worker_profiles[task] = profile.id
+                tasks.append((profile.id, task))
 
                 available_slots -= len(items)
                 total_processed += len(items)
 
         if tasks:
             # Wait for completion
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(*(task for _pid, task in tasks), return_exceptions=True)
 
             # Remove from active workers
-            for task in tasks:
+            worker_profiles = getattr(self, "_worker_profiles", None)
+            for pid, task in tasks:
                 self.active_workers['metadata'].discard(task)
+                if worker_profiles is not None:
+                    worker_profiles.pop(task, None)
+                if not self._has_active_workers(pid):
+                    profile_progress = self.get_progress(pid)
+                    if profile_progress.current_operation != "Scanning":
+                        profile_progress.current_operation = "Idle"
+                        profile_progress.current_file = ""
 
             # Signal work available for dependent phases (CLIP and face detection)
             # These phases depend on metadata being complete, so they may now have work
@@ -1555,9 +1645,14 @@ class MediaIngestion:
                     log.debug(f"CLIP: Processing {item.file_path} (status: {item.clip_status})")
 
             # Spawn workers for each item
+            profile_progress = self.get_progress(profile.id)
+            profile_progress.current_operation = "Processing"
             for item in items:
+                profile_progress.current_file = Path(item.file_path).name
                 task = asyncio.create_task(self._process_one_clip(profile.id, item.id))
                 self.active_workers['clip'].add(task)
+                if hasattr(self, "_worker_profiles"):
+                    self._worker_profiles[task] = profile.id
                 # Signal work available when task completes (for dependent phases)
                 task.add_done_callback(self._on_task_complete('clip'))
 
@@ -1717,9 +1812,14 @@ class MediaIngestion:
                     log.debug(f"FACE DETECTION: Processing {item.file_path} (status: {item.face_detection_status})")
 
             # Spawn workers for each item
+            profile_progress = self.get_progress(profile.id)
+            profile_progress.current_operation = "Processing"
             for item in items:
+                profile_progress.current_file = Path(item.file_path).name
                 task = asyncio.create_task(self._process_one_face_detection(profile.id, item.id))
                 self.active_workers['face_detection'].add(task)
+                if hasattr(self, "_worker_profiles"):
+                    self._worker_profiles[task] = profile.id
                 # Signal work available when task completes (for dependent phases)
                 task.add_done_callback(self._on_task_complete('face_detection'))
 

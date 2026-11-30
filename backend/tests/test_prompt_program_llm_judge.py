@@ -114,7 +114,7 @@ def test_without_the_pinned_judge_or_the_tool_view_model_a_draw_ships_unjudged(t
 
 def test_a_draw_with_zero_judged_parts_asks_no_judge_and_one_part_is_judged(monkeypatch, loop):
     lp = loop(lambda k: "no" if k[4] == "a stormy sky" else "yes")
-    monkeypatch.setitem(llm_judge._judges, None, lp.judge)
+    monkeypatch.setitem(llm_judge._judges, (PROFILE, None), lp.judge)
     entry = entry_for("A field under <sky>.", (SKY,), {"sky": ["a clear sky", "a stormy sky"]}, key="k1")
     # zero judged parts (the only slot is fixed/pinned): ships unjudged with no judge call
     r, rec = realize_and_fix(entry, seed=3, fixed={"sky": "a clear sky"}, cfg=FluentSettings(), profile_id=PROFILE)
@@ -134,7 +134,7 @@ def test_everything_refused_in_a_round_is_rerolled_together(monkeypatch, loop):
     from prompt_programs import fix
     monkeypatch.setattr(fix, "AUTO_QUARANTINE_REJECTIONS", 100)  # keep bad picks drawable across the 40-seed sweep
     lp = loop(lambda k: "no" if k[4] in ("a stormy sky", "wheat") else "yes")
-    monkeypatch.setitem(llm_judge._judges, None, lp.judge)
+    monkeypatch.setitem(llm_judge._judges, (PROFILE, None), lp.judge)
     entry = entry_for("A field of <crop> under <sky>.", (CROP, {**SKY, "n": 2}),
                       {"sky": ["a stormy sky", "a clear sky", "a pale sky"], "crop": ["wheat", "barley", "rye"]}, key="k2")
     cfg = FluentSettings()

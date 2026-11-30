@@ -113,11 +113,19 @@ class VariantStore:
     tally, `<key>.uses.json`, the variants the user removed, `<key>.removed.json`, and the pool's
     session log, `<key>.session.json`."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, profile_id: Optional[str] = None):
         self.root = Path(root)
+        self.profile_id = profile_id
         self._lock = threading.Lock()
         self._mem: Dict[str, Tuple[int, List[Dict[str, Any]]]] = {}
         self._judge_mem: Dict[str, Tuple[int, int, Dict[str, Any]]] = {}
+
+    def _notify_pool_changed(self, key: str) -> None:
+        from prompt_programs.events import pool_changed
+        if self.profile_id is not None:
+            pool_changed(key, self.profile_id)
+        else:
+            pool_changed(key)
 
     def _path(self, key: str, suffix: str = ".jsonl") -> Path:
         from prompt_programs.store import valid_key
@@ -195,8 +203,7 @@ class VariantStore:
                 f.flush()
                 os.fsync(f.fileno())
             self._mem.pop(key, None)
-        from prompt_programs.events import pool_changed
-        pool_changed(key)
+        self._notify_pool_changed(key)
 
     def session(self, key: str) -> Dict[str, Any]:
         """The pool's session log as stored (variants.Session.to_dict), {} when there is none."""
@@ -446,8 +453,7 @@ class VariantStore:
                     newly.append(n)
             self._write_judge_meta_unlocked(key, {"scores": jscores, "quarantined": qmap, "rejections": rejs})
         if newly:
-            from prompt_programs.events import pool_changed
-            pool_changed(key)
+            self._notify_pool_changed(key)
         return newly
 
     def record_rejections(
@@ -496,8 +502,7 @@ class VariantStore:
                 newly.append(n)
             self._write_judge_meta_unlocked(key, {"scores": jscores, "quarantined": qmap, "rejections": rejs})
         if newly:
-            from prompt_programs.events import pool_changed
-            pool_changed(key)
+            self._notify_pool_changed(key)
         return newly
 
     def unquarantine(self, key: str, texts: Optional[Sequence[str]] = None) -> List[str]:
@@ -522,8 +527,7 @@ class VariantStore:
             if changed:
                 self._write_judge_meta_unlocked(key, {"scores": jscores, "quarantined": qmap, "rejections": rejs})
         if restored:
-            from prompt_programs.events import pool_changed
-            pool_changed(key)
+            self._notify_pool_changed(key)
         return restored
 
 
@@ -1085,8 +1089,7 @@ class PoolWriter:
         with self._lock:
             if self._inflight.get(key) is fut:
                 del self._inflight[key]
-        from prompt_programs.events import pool_changed
-        pool_changed(key.split("|")[0])
+        self.store._notify_pool_changed(key.split("|")[0])
 
     async def _guarded(self, job: Job) -> List[str]:
         while not job.high and self._paused():
@@ -1471,10 +1474,13 @@ _ask = _Ask()
 def store_for(profile_id: Optional[str]) -> VariantStore:
     import app_dirs
     from core.profile_context import get_current_profile
-    root = app_dirs.get_profile_dir(profile_id or get_current_profile()) / "prompt_programs" / "variants"
+    pid = profile_id or get_current_profile()
+    root = app_dirs.get_profile_dir(pid) / "prompt_programs" / "variants"
     s = _stores.get(str(root))
     if s is None:
-        s = _stores[str(root)] = VariantStore(root)
+        s = _stores[str(root)] = VariantStore(root, profile_id=pid)
+    elif s.profile_id is None:
+        s.profile_id = pid
     return s
 
 

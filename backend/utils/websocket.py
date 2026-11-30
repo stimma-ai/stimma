@@ -1253,12 +1253,6 @@ class WebSocketManager:
             log.debug(f"No active WebSocket connections to broadcast '{event}' to")
             return
 
-        # Work starting or finishing anywhere changes project activity. One
-        # hook here covers jobs, agent runs and flows, whoever broadcasts them.
-        from project_activity import ACTIVITY_TRIGGER_EVENTS, schedule_project_activity_broadcast
-        if event in ACTIVITY_TRIGGER_EVENTS:
-            schedule_project_activity_broadcast()
-
         # Automatically include profile_id for profile-specific events
         if include_profile:
             if profile_id is not None:
@@ -1269,6 +1263,12 @@ class WebSocketManager:
                 except Exception:
                     # If we can't get profile, send without it (worker threads, etc.)
                     pass
+
+        # Work starting or finishing anywhere changes project activity. One
+        # hook here covers jobs, agent runs and flows, whoever broadcasts them.
+        from project_activity import ACTIVITY_TRIGGER_EVENTS, schedule_project_activity_broadcast
+        if event in ACTIVITY_TRIGGER_EVENTS:
+            schedule_project_activity_broadcast(data.get("profile_id"))
 
         # Serialize once; every client's queue shares the same frame (or the
         # same shared variant of it).
@@ -1290,7 +1290,15 @@ class WebSocketManager:
                 )
 
         required = self.required_pin_hash(frame.profile_id)
+        require_matching_scope = (
+            event in ("processing_stats", "crash_reports_pending")
+            and frame.profile_id is not None
+        )
         for client in list(self._clients.values()):
+            if require_matching_scope and (
+                client.scope is None or client.scope.profile_id != frame.profile_id
+            ):
+                continue
             selected = client.frame_for(frame, required)
             if selected is not None:
                 self._deliver(client, selected)

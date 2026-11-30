@@ -74,7 +74,7 @@ class StandIn:
 @pytest.fixture
 def stand_in(monkeypatch):
     j = StandIn()
-    monkeypatch.setitem(llm_judge._judges, None, j)
+    monkeypatch.setitem(llm_judge._judges, (PROFILE, None), j)
     return j
 
 
