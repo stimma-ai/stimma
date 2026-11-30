@@ -1412,6 +1412,7 @@ import { useRouter } from 'vue-router'
 import { useMediaApi } from '../composables/useMediaApi'
 import { useAssetApi } from '../composables/useAssetApi'
 import { useAssetTrash } from '../composables/useAssetTrash'
+import { isPermanentDeleteEvent } from '../composables/usePermanentDeleteModifier'
 import { useTelemetry } from '../composables/useTelemetry'
 import { addToast } from '../composables/useToasts'
 import { useProvidersApi } from '../composables/useProvidersApi'
@@ -1729,8 +1730,8 @@ const { videoMuted: isMuted, videoVolume: volume, toggleVideoMute } = useMediaPl
 const showVolumeSlider = ref(false)
 const volumeSliderRef = ref(null)
 const volumeButtonRef = ref(null)
-const { trashAssetsWithUndo } = useAssetTrash()
-const trashAsset = assetId => trashAssetsWithUndo([assetId])
+const { removeAssets } = useAssetTrash()
+const trashAsset = (assetId, permanent = false) => removeAssets([assetId], permanent)
 const { isCompact: slideshowCompact, allowsAutofocus } = useViewport()
 // Phones always take the whole screen: inline embedding (chat, tool, flow) is a desktop layout.
 const fullscreen = computed(() => !props.inline || slideshowCompact.value)
@@ -4461,11 +4462,15 @@ function handleKeydown(event) {
   }
 
   // Delete and Backspace (with or without Cmd, the Mac convention) trash the
-  // current item, as in the browser grid.
-  if ((event.key === 'Delete' || event.key === 'Backspace') && !event.ctrlKey && !event.altKey) {
-    event.preventDefault()
-    handleDeleteCurrentItem()
-    return
+  // current item, as in the browser grid. Ctrl+Delete (Option+Delete on
+  // macOS) skips Trash and deletes it permanently.
+  if (event.key === 'Delete' || event.key === 'Backspace') {
+    const permanent = isPermanentDeleteEvent(event)
+    if (permanent || (!event.ctrlKey && !event.altKey)) {
+      event.preventDefault()
+      handleDeleteCurrentItem({ permanent })
+      return
+    }
   }
 
   // Chorded keys (Cmd+A, Cmd+F, Ctrl+…) belong to the browser and the app.
@@ -5301,7 +5306,7 @@ function removeFromCurrentSet(item) {
   void removeMemberFromContainer(context, { label: 'Removed from set' })
 }
 
-async function deleteContainerMember(context) {
+async function deleteContainerMember(context, { permanent = false } = {}) {
   if (context.type !== 'set' && context.type !== 'grid') return // parts of a built document
   if (context.embedded) {
     await removeMemberFromContainer(context, { label: context.type === 'set' ? 'Removed from set' : 'Cleared cell' })
@@ -5317,7 +5322,7 @@ async function deleteContainerMember(context) {
   setTimeout(() => containerMemberRemovals.delete(assetId), 10000)
   pruneContainerViewsForAssets([assetId])
   try {
-    await trashAsset(assetId)
+    await trashAsset(assetId, permanent)
   } catch (error) {
     console.error('Failed to delete media:', error)
     addToast('Failed to move item to trash', 'error')
@@ -5327,12 +5332,12 @@ async function deleteContainerMember(context) {
   }
 }
 
-async function handleDeleteCurrentItem() {
+async function handleDeleteCurrentItem({ permanent = false } = {}) {
   if (!currentItem.value) return
   if (props.containerType) return
   const memberContext = containerMemberContext(currentItem.value)
   if (memberContext) {
-    await deleteContainerMember(memberContext)
+    await deleteContainerMember(memberContext, { permanent })
     return
   }
 
@@ -5346,7 +5351,7 @@ async function handleDeleteCurrentItem() {
     deletingItemIds.value.add(deletedId)
 
     // Delete the item via API
-    if (currentAssetId.value) await trashAsset(currentAssetId.value)
+    if (currentAssetId.value) await trashAsset(currentAssetId.value, permanent)
     else await deleteMedia(currentPayloadId.value)
 
     // Mark as locally removed so strip skips it
@@ -6756,7 +6761,7 @@ function containerMemberMenu(item) {
   return {
     type: context.type,
     embedded: context.embedded,
-    onDelete: () => { void deleteContainerMember(containerMemberContext(item) || context) },
+    onDelete: (options) => { void deleteContainerMember(containerMemberContext(item) || context, options) },
     onRemove: context.type === 'set' && !context.embedded ? () => removeFromCurrentSet(item) : undefined,
   }
 }

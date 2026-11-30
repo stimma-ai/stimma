@@ -269,6 +269,7 @@ import EmptyState from '../components/EmptyState.vue'
 import { useMediaApi } from '../composables/useMediaApi'
 import { useAssetApi } from '../composables/useAssetApi'
 import { useAssetTrash } from '../composables/useAssetTrash'
+import { isPermanentDeleteEvent } from '../composables/usePermanentDeleteModifier'
 import { useCompare } from '../composables/useCompare'
 import { useWebSocket } from '../composables/useWebSocket'
 import { useGlobalKeyboardShortcuts } from '../composables/useGlobalKeyboardShortcuts'
@@ -374,7 +375,7 @@ const {
   getDeletionPreview,
   getAvailableImplicitMarkers,
 } = useAssetApi()
-const { trashAssetsWithUndo: bulkDeleteMedia } = useAssetTrash()
+const { removeAssets } = useAssetTrash()
 
 const getMediaItem = (assetId, options = {}) => (
   getAssetBrowserItem(assetId, options.includeTrashed === true)
@@ -800,7 +801,8 @@ useGlobalKeyboardShortcuts({
       if (props.isTrashMode) {
         handleBulkPermanentDelete()
       } else {
-        handleMoveToTrash()
+        // Ctrl+Delete (Option+Delete on macOS) skips Trash.
+        handleMoveToTrash({ permanent: isPermanentDeleteEvent(event) })
       }
       return
     }
@@ -1389,12 +1391,12 @@ function handleTagsChanged() {
   filterBarRef.value?.refreshTags()
 }
 
-async function handleMoveToTrash() {
+async function handleMoveToTrash({ permanent = false } = {}) {
   if (selectedItemIds.value.length === 0) return
 
   try {
     const idsToDelete = [...selectedItemIds.value]
-    await bulkDeleteMedia(idsToDelete)
+    await removeAssets(idsToDelete, permanent)
     selectedItemIds.value = []
     multiSelectMode.value = false
     await reconcileRemoval(idsToDelete)
@@ -1407,7 +1409,7 @@ async function handleMoveToTrash() {
 // Handle single item deletion from context menu (legacy, kept for reference)
 async function handleDeleteSingle(item) {
   try {
-    await bulkDeleteMedia([item.id])
+    await removeAssets([item.id])
     await reconcileRemoval([item.id])
   } catch (error) {
     console.error('Failed to move item to trash:', error)
@@ -1420,7 +1422,7 @@ async function handleDeleteMultiple(targetIds) {
   if (!targetIds || targetIds.length === 0) return
 
   try {
-    await bulkDeleteMedia(targetIds)
+    await removeAssets(targetIds)
     // Clear selection if we deleted selected items
     if (targetIds.length > 1 || selectedItemIds.value.includes(targetIds[0])) {
       selectedItemIds.value = []

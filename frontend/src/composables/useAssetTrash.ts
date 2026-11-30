@@ -6,7 +6,7 @@ import { addToast } from './useToasts'
 
 /** One Undo contract for asset trash actions, independent of the current view. */
 export function useAssetTrash() {
-  const { trashMany, restoreMany } = useAssetApi()
+  const { trashMany, restoreMany, permanentlyDeleteMany } = useAssetApi()
   const { activeDeviceId } = useMultiDevice()
   const { currentDbGuid } = useProfile()
 
@@ -48,5 +48,34 @@ export function useAssetTrash() {
     return result
   }
 
-  return { trashAssetsWithUndo }
+  /**
+   * Skip Trash: queue the assets for permanent deletion. The server only
+   * deletes assets that are in Trash, so trash them first, then queue every
+   * asset that is now there (including ones already in Trash).
+   */
+  async function deleteAssetsPermanently(assetIds: number[]) {
+    const ids = [...new Set(assetIds)]
+    if (!ids.length) return null
+    const trashed = await trashMany(ids)
+    let response
+    try {
+      response = await permanentlyDeleteMany(ids)
+    } catch (error) {
+      // An id that could not be trashed (gone, or not deletable) rejects the
+      // whole batch; fall back to the ones this call moved to Trash.
+      const changed: number[] = trashed.asset_ids || []
+      if (!changed.length || changed.length === ids.length) throw error
+      response = await permanentlyDeleteMany(changed)
+    }
+    const accepted = response?.accepted ?? ids.length
+    addToast(`Permanently deleting ${accepted} ${accepted === 1 ? 'asset' : 'assets'}`, 'info')
+    return response
+  }
+
+  /** Trash with Undo, or skip Trash when `permanent` is set. */
+  function removeAssets(assetIds: number[], permanent = false) {
+    return permanent ? deleteAssetsPermanently(assetIds) : trashAssetsWithUndo(assetIds)
+  }
+
+  return { trashAssetsWithUndo, deleteAssetsPermanently, removeAssets }
 }

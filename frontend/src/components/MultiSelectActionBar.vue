@@ -241,15 +241,19 @@
               </button>
             </Tooltip>
 
-            <!-- Move to Trash -->
-            <Tooltip text="Move to trash">
+            <!-- Move to Trash; with the skip-Trash modifier held over it,
+                 Delete permanently. -->
+            <Tooltip :text="trashArmed ? 'Delete permanently, skipping Trash' : 'Move to trash'">
               <button
-                class="icon-button flex items-center justify-center p-2 rounded-md bg-overlay-subtle text-red-400 hover:bg-red-500/15 transition-colors"
-                @click="$emit('delete')"
+                class="icon-button flex items-center justify-center gap-1.5 p-2 rounded-md transition-colors"
+                :class="trashArmed ? 'bg-red-600 text-white hover:bg-red-600' : 'bg-overlay-subtle text-red-400 hover:bg-red-500/15'"
+                v-bind="trashHoverHandlers"
+                @click="$emit('delete', { permanent: isPermanentDeleteEvent($event) })"
               >
                 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="w-[18px] h-[18px]">
                   <path d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
                 </svg>
+                <span v-if="trashArmed" class="text-xs font-medium whitespace-nowrap pr-0.5">Delete permanently</span>
               </button>
             </Tooltip>
           </template>
@@ -270,8 +274,10 @@ import QuickAskComposer from './QuickAskComposer.vue'
 import { useGlobalKeyboardShortcuts } from '../composables/useGlobalKeyboardShortcuts'
 import { selectionBarUp } from '../composables/useChatDock'
 import { getMediaType } from '../utils/mediaTypes'
+import { isPermanentDeleteEvent, usePermanentDeleteHover } from '../composables/usePermanentDeleteModifier'
 
 const contextMenu = useMediaContextMenu()
+const { armed: trashArmed, hoverHandlers: trashHoverHandlers } = usePermanentDeleteHover()
 
 // Ref for the more actions button to position the context menu
 const moreActionsButton = ref(null)
