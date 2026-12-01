@@ -237,9 +237,10 @@ async function localMediaPath(mediaId: number, filePath: string): Promise<string
  * cancelled dragstart hands the pointer back to ordinary mouse events, so
  * mouseup (or a move with no buttons, or losing focus) marks the release.
  */
-function watchButtonHeld(): { held: () => boolean; dispose: () => void } {
-  if (typeof window === 'undefined') return { held: () => true, dispose: () => {} }
+function watchButtonHeld(): { held: () => boolean; dispose: () => void; disposeAfterRelease: () => void } {
+  if (typeof window === 'undefined') return { held: () => true, dispose: () => {}, disposeAfterRelease: () => {} }
   let held = true
+  let disposeOnRelease = false
   // The gesture was a drag, not a click: swallow the click Chromium still
   // fires when a cancelled drag is released over the same control.
   const swallowClick = (e: Event) => { e.stopPropagation(); e.preventDefault() }
@@ -248,19 +249,26 @@ function watchButtonHeld(): { held: () => boolean; dispose: () => void } {
     held = false
     window.addEventListener('click', swallowClick, true)
     setTimeout(() => window.removeEventListener('click', swallowClick, true), 0)
+    if (disposeOnRelease) dispose()
   }
   const move = (e: MouseEvent) => { if (e.buttons === 0) release() }
+  function dispose() {
+    window.removeEventListener('mouseup', release, true)
+    window.removeEventListener('pointerup', release, true)
+    window.removeEventListener('blur', release)
+    window.removeEventListener('mousemove', move, true)
+  }
   window.addEventListener('mouseup', release, true)
   window.addEventListener('pointerup', release, true)
   window.addEventListener('blur', release)
   window.addEventListener('mousemove', move, true)
   return {
     held: () => held,
-    dispose() {
-      window.removeEventListener('mouseup', release, true)
-      window.removeEventListener('pointerup', release, true)
-      window.removeEventListener('blur', release)
-      window.removeEventListener('mousemove', move, true)
+    dispose,
+    /** Keep guarding until the button comes up, so its click is swallowed. */
+    disposeAfterRelease() {
+      if (held) disposeOnRelease = true
+      else dispose()
     },
   }
 }
@@ -284,11 +292,13 @@ async function dragWhenReady(mediaIds: number[]): Promise<void> {
     }
     if (!button.held()) return
     await startNativeDrag(paths as string[])
+    // The OS drag now owns the pointer and its release.
+    button.dispose()
   } catch (e) {
     console.error('[useDesktopDrag] Remote drag failed:', e)
     addToast('Could not start the drag.', 'error')
   } finally {
-    button.dispose()
+    button.disposeAfterRelease()
   }
 }
 

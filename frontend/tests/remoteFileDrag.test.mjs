@@ -184,3 +184,28 @@ test('releasing the button before a remote copy lands skips the drag and keeps t
     assert.deepEqual(calls, [['drag', '/tmp/release-copy.png']], 'the cached copy drags immediately next time')
   } finally { globalThis.fetch = previousFetch; delete globalThis.dragFixture; delete globalThis.window }
 })
+
+test('a remote copy that fails before release still keeps the release from clicking', async () => {
+  const listeners = {}
+  globalThis.window = {
+    addEventListener: (type, fn) => { (listeners[type] ||= new Set()).add(fn) },
+    removeEventListener: (type, fn) => { listeners[type]?.delete(fn) },
+  }
+  globalThis.dragFixture = {
+    profile: 'profile-fail', isRemote: { value: true }, activeDeviceId: { value: 'server-fail' },
+    desktop: { getDragCacheGeneration: async () => 1, startNativeDrag: async () => { throw new Error('no drag') }, onDragCacheCleared: () => {} },
+  }
+  const previousFetch = globalThis.fetch
+  globalThis.fetch = async () => new Response('', { status: 503 })
+  try {
+    const { useDesktopDrag } = await import(`data:text/javascript;base64,${Buffer.from(code + '\n//fail').toString('base64')}`)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await useDesktopDrag().handleDragStart({ preventDefault() {} }, 6, '/server/f.png')
+    for (const fn of [...(listeners.mouseup ?? [])]) fn({})
+    let clickStopped = false
+    for (const fn of [...(listeners.click ?? [])]) fn({ stopPropagation() { clickStopped = true }, preventDefault() {} })
+    assert.equal(clickStopped, true, 'release after a failed copy is still not a click')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.equal(['mouseup', 'pointerup', 'blur', 'mousemove', 'click'].reduce((n, t) => n + (listeners[t]?.size ?? 0), 0), 0, 'listeners removed after release')
+  } finally { globalThis.fetch = previousFetch; delete globalThis.dragFixture; delete globalThis.window }
+})
