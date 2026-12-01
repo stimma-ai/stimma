@@ -1,0 +1,142 @@
+import asyncio
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+import app_dirs
+import start_frame_crops as crops
+from config import get_settings
+from database import GenerationJob, MediaItem
+from database_registry import get_database_registry
+from providers.base import ExecutionResult
+from tests.helpers.generation import create_generation_job
+from tests.helpers.media import create_media_item
+
+
+@pytest.mark.asyncio
+async def test_attempts_own_their_crops_through_retry_cancel_and_ingest(
+    tmp_path, generation_queue, generation_db_session, generation_client, test_provider, monkeypatch,
+):
+    queue = generation_queue
+    source = tmp_path / "source.png"
+    im = Image.new("RGB", (100, 100), "red")
+    im.paste("blue", (0, 0, 100, 10))
+    im.save(source)
+    async with generation_db_session() as session:
+        media = await create_media_item(session, file_path=source, materialize_asset=True)
+    params = {"input_images": [media.id], "input_media_ids": [media.id], "_start_frame_crop_shape": [16, 9]}
+    submitted = dict(generator_name="test", model_name="test-model", folder_path="",
+                     task_type="image-to-video", tool_id="test:text-to-image:test-model", parameters=params)
+    first, second, unstarted = [await queue.submit_job(**submitted) for _ in range(3)]
+    root = crops.cache_dir("default")
+    assert not root.exists()
+    assert await queue.cancel_job(unstarted, "default")
+    started = asyncio.Queue()
+    gates = {}
+
+    async def execute(*, parameters, request_id, output_path, **kwargs):
+        path = Path(parameters["input_images"][0])
+        assert path.parent == root
+        assert "_start_frame_crop_shape" not in parameters
+        with Image.open(path) as cropped:
+            assert cropped.size == (100, 56)
+            assert cropped.getpixel((50, 0)) == (255, 0, 0)
+        gate = asyncio.Future()
+        gates[path] = gate
+        await started.put(path)
+        error = await gate
+        if error:
+            yield ExecutionResult(success=False, error=error)
+        else:
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-i", str(path),
+                            "-frames:v", "1", "-c:v", "mpeg4", output_path], check=True)
+            yield ExecutionResult(success=True, metadata={})
+
+    monkeypatch.setattr(test_provider, "execute", execute)
+
+    async def run(job_id):
+        async with generation_db_session() as session:
+            job = await session.get(GenerationJob, job_id)
+            assert json.loads(job.parameters)["input_images"] == [media.id]
+        await queue._process_job(job, "default")
+
+    async def begin(job_id):
+        worker = asyncio.create_task(run(job_id))
+        return worker, await asyncio.wait_for(started.get(), 5)
+
+    worker1, path1 = await begin(first)
+    worker2, path2 = await begin(second)
+    assert path1 != path2
+    gates[path1].set_result("provider disconnected")
+    await worker1
+    assert (await queue.get_job(first))["status"] == "queued"
+    assert not path1.exists() and path2.exists()
+    assert await queue.cancel_job(second, "default")
+    assert path2.exists()  # The provider still owns this attempt.
+    gates[path2].set_result("cancelled")
+    await worker2
+    assert not path2.exists()
+    worker, path3 = await begin(first)
+    gates[path3].set_result("render failed")
+    await worker
+    assert (await queue.get_job(first))["status"] == "failed"
+    assert not path3.exists()
+    retry = await generation_client.post(f"/api/generate/jobs/{first}/retry")
+    assert retry.status_code == 200
+    worker, path4 = await begin(first)
+    gates[path4].set_result(None)
+    await worker
+    await queue._await_finalizers()
+    finished = await queue.get_job(first)
+    assert finished["status"] == "completed"
+    assert len({path1, path2, path3, path4}) == 4
+    assert not list(root.iterdir())
+    async with generation_db_session() as session:
+        item = await session.get(MediaItem, finished["result_media_id"])
+        assert finished["result_asset_id"] and Path(item.file_path).is_file()
+        assert json.loads(item.generation_metadata)["source_inputs"][0]["media_id"] == media.id
+    assert source.exists()
+
+
+@pytest.mark.asyncio
+async def test_startup_recovers_interrupted_and_legacy_files(generation_db_session, tmp_path):
+    registry = get_database_registry()
+    profiles = get_settings().profiles
+    crashed = crops.new_crop_path("default")
+    crashed.write_bytes(b"partial")
+    other = crops.new_crop_path("other")
+    other.write_bytes(b"unrelated profile")
+    staging = app_dirs.get_managed_staging_dir("default", "generated")
+    staging.mkdir(parents=True, exist_ok=True)
+    files = [staging / f"frame_{i}_16x9_1770000000000.png" for i in range(1, 6)]
+    orphan, active, retryable, tracked, link = files
+    unrelated = staging / "frame_preview.png"
+    for path in [orphan, active, retryable, tracked, unrelated]:
+        Image.new("RGB", (16, 9)).save(path)
+    mismatched = staging / "frame_6_8x8_1770000000000.png"
+    Image.new("RGB", (16, 9)).save(mismatched)
+    link.symlink_to(unrelated)
+    async with generation_db_session() as session:
+        await create_media_item(session, file_path=tracked)
+        for path, status in [(active, "queued"), (retryable, "failed")]:
+            job = await create_generation_job(session, status=status)
+            job.parameters = json.dumps({"input_images": [str(path)]})
+        await session.commit()
+    await crops.recover_start_frame_crops(profiles, registry)
+    assert not crashed.exists() and not orphan.exists()
+    assert all(p.exists() for p in (other, active, retryable, tracked, unrelated, mismatched, link))
+    external = tmp_path / "external"
+    external.mkdir()
+    same_name = external / orphan.name
+    same_name.touch()
+    staging.rename(staging.with_name("original"))
+    staging.symlink_to(external, target_is_directory=True)
+    try:
+        await crops.recover_start_frame_crops(profiles, registry)
+        assert same_name.exists()
+    finally:
+        staging.unlink()
+        staging.with_name("original").rename(staging)

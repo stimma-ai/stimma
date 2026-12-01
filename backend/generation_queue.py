@@ -23,6 +23,7 @@ from core.profile_context import get_current_profile, set_current_profile, set_t
 from core.logging import get_logger
 from providers import ProviderRegistry
 from generation_scheduler import get_scheduler
+import start_frame_crops
 import app_dirs
 from config_version import get_config_version_manager
 from pathlib import Path
@@ -3830,6 +3831,7 @@ class GenerationQueue:
         set_current_profile(profile_id)
         self._executing_jobs.add((profile_id, job.id))
 
+        crop_path = None
         try:
             # Update status to processing
             # started_at identifies this execution attempt; finalization only
@@ -3922,6 +3924,7 @@ class GenerationQueue:
             # stored flat job params. Filter out Stimma-internal parameters that
             # should never be sent to providers.
             internal_params = {'inspired_by_media_id', '_disconnect_retries'}
+            crop_shape = params.pop('_start_frame_crop_shape', None)
             exec_params = {k: v for k, v in params.items() if k not in internal_params}
 
             # Add tool_id for metadata embedding
@@ -3934,6 +3937,20 @@ class GenerationQueue:
                 exec_params = await self._resolve_media_ids_in_params(resolve_session, exec_params)
                 tool_schema = getattr(tool, "parameter_schema", None) if tool else None
                 exec_params = await self._resolve_nested_media_ids(resolve_session, exec_params, tool_schema)
+
+            if crop_shape:
+                source, *other_images = exec_params['input_images']
+                crop_path = start_frame_crops.new_crop_path(profile_id)
+                # A cancelled asyncio worker must let the image writer close its file
+                # before the finally block removes it (including on Windows).
+                writer = asyncio.create_task(asyncio.to_thread(
+                    start_frame_crops.write_crop, source, crop_shape, crop_path))
+                try:
+                    await asyncio.shield(writer)
+                except asyncio.CancelledError:
+                    await writer
+                    raise
+                exec_params['input_images'] = [str(crop_path), *other_images]
 
             # Structured media params (keyframes, …) join the direct-input lineage.
             nested = await self._nested_lineage(params, tool_schema, profile_id)
@@ -4191,6 +4208,8 @@ class GenerationQueue:
                         await self._fill_available_slots(job.backend_name)
 
         finally:
+            if crop_path is not None:
+                start_frame_crops.discard(crop_path)
             try:
                 await self._cleanup_consumed_upload_files(profile_id, job.id, params if "params" in locals() else None)
             except Exception as cleanup_exc:

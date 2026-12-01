@@ -509,11 +509,7 @@ def _video_reg(extra_props=None, task_types=("image-to-video",)):
     return _Reg2
 
 
-async def _no_crop(*a, **k):
-    return "/tmp/cropped.png"
-
-
-async def _submit(reg, parameters, dims_by_id, task_type="image-to-video", crop=None):
+async def _submit(reg, parameters, dims_by_id, task_type="image-to-video"):
     captured = {}
 
     class _Queue:
@@ -530,8 +526,7 @@ async def _submit(reg, parameters, dims_by_id, task_type="image-to-video", crop=
     with patch.object(ct, "ProviderRegistry", reg), \
          patch.object(ct, "get_generation_queue", lambda: _Queue()), \
          patch.object(ct, "_get_default_folder", lambda *a, **k: "/tmp"), \
-         patch.object(ct, "_media_dims", _dims), \
-         patch.object(ct, "_crop_to_shape", crop or _no_crop):
+         patch.object(ct, "_media_dims", _dims):
         with pytest.raises(RuntimeError, match="__stop__"):
             await ct.execute_call_tool(
                 tool_id="comfyui:mock-i2v",
@@ -623,17 +618,11 @@ async def test_explicit_aspect_ratio_takes_the_start_frame_shape():
 
 @pytest.mark.asyncio
 async def test_start_frame_no_fixed_shape_fits_is_cropped_not_stretched():
-    calls = []
-
-    async def _crop(media_id, w, h, workspace_dir):
-        calls.append((media_id, w, h))
-        return "/tmp/cropped.png"
-
     reg = _video_reg({"aspect_ratio": {"type": "string", "enum": ["16:9", "9:16"], "default": "16:9"}})
     p = await _submit(
-        reg, {"prompt": "walks", "input_images": [11]}, {11: (1000, 1000)}, crop=_crop)
-    assert calls and calls[0][0] == 11
-    assert p["input_images"][0] == "/tmp/cropped.png"
+        reg, {"prompt": "walks", "input_images": [11]}, {11: (1000, 1000)})
+    assert p["_start_frame_crop_shape"] == tuple(map(float, p["aspect_ratio"].split(":")))
+    assert p["input_images"] == [11]
     assert p["input_media_ids"][0] == 11
 
 
@@ -712,16 +701,3 @@ async def test_a_prompt_its_caller_already_processed_goes_out_as_given():
                 prompt_processed=True,
             )
     assert captured["params"]["prompt"] == raw
-
-
-def test_center_crop_file_keeps_the_middle_at_the_output_shape(tmp_path):
-    from PIL import Image
-
-    src = tmp_path / "square.png"
-    im = Image.new("RGB", (1000, 1000), "red")
-    im.paste((0, 0, 255), (0, 0, 1000, 100))  # a band the crop should remove
-    im.save(src)
-    out = ct._center_crop_file(str(src), 16, 9, str(tmp_path), "frame_1")
-    with Image.open(out) as c:
-        assert c.size == (1000, 562)
-        assert c.getpixel((500, 0)) == (255, 0, 0)
