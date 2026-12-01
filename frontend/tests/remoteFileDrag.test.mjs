@@ -171,11 +171,15 @@ test('releasing the button before a remote copy lands skips the drag and keeps t
     const drag = useDesktopDrag()
     const pending = drag.handleDragStart({ preventDefault() {} }, 5, '/server/r.png')
     await new Promise(resolve => setTimeout(resolve, 0))
-    for (const fn of listeners.mouseup ?? []) fn({})
+    for (const fn of [...(listeners.mouseup ?? [])]) fn({})
+    let clickStopped = false
+    for (const fn of [...(listeners.click ?? [])]) fn({ stopPropagation() { clickStopped = true }, preventDefault() {} })
+    assert.equal(clickStopped, true, 'releasing a drag gesture does not also click the control')
     finishFetch()
     await pending
+    await new Promise(resolve => setTimeout(resolve, 0))
     assert.deepEqual(calls, [], 'no drag starts after the button is released')
-    assert.equal(['mouseup', 'pointerup', 'blur', 'mousemove'].reduce((n, t) => n + (listeners[t]?.size ?? 0), 0), 0, 'button listeners are removed')
+    assert.equal(['mouseup', 'pointerup', 'blur', 'mousemove', 'click'].reduce((n, t) => n + (listeners[t]?.size ?? 0), 0), 0, 'button listeners are removed')
     await drag.handleDragStart({ preventDefault() {} }, 5, '/server/r.png')
     assert.deepEqual(calls, [['drag', '/tmp/release-copy.png']], 'the cached copy drags immediately next time')
   } finally { globalThis.fetch = previousFetch; delete globalThis.dragFixture; delete globalThis.window }

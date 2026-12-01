@@ -240,8 +240,16 @@ async function localMediaPath(mediaId: number, filePath: string): Promise<string
 function watchButtonHeld(): { held: () => boolean; dispose: () => void } {
   if (typeof window === 'undefined') return { held: () => true, dispose: () => {} }
   let held = true
-  const release = () => { held = false }
-  const move = (e: MouseEvent) => { if (e.buttons === 0) held = false }
+  // The gesture was a drag, not a click: swallow the click Chromium still
+  // fires when a cancelled drag is released over the same control.
+  const swallowClick = (e: Event) => { e.stopPropagation(); e.preventDefault() }
+  const release = () => {
+    if (!held) return
+    held = false
+    window.addEventListener('click', swallowClick, true)
+    setTimeout(() => window.removeEventListener('click', swallowClick, true), 0)
+  }
+  const move = (e: MouseEvent) => { if (e.buttons === 0) release() }
   window.addEventListener('mouseup', release, true)
   window.addEventListener('pointerup', release, true)
   window.addEventListener('blur', release)
@@ -278,6 +286,7 @@ async function dragWhenReady(mediaIds: number[]): Promise<void> {
     await startNativeDrag(paths as string[])
   } catch (e) {
     console.error('[useDesktopDrag] Remote drag failed:', e)
+    addToast('Could not start the drag.', 'error')
   } finally {
     button.dispose()
   }
