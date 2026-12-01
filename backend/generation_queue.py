@@ -3939,7 +3939,7 @@ class GenerationQueue:
             async with self._get_db(profile_id).async_session_maker() as resolve_session:
                 if crop_shape:
                     first, *others = exec_params['input_images']
-                    source = await self._resolve_media_id_to_path(resolve_session, self._coerce_media_ref(first))
+                    source = await self._resolve_media_id_to_path(resolve_session, coerce_media_ref(first))
                     if not source or not os.path.isfile(source):
                         raise ValueError(f"Start frame {first} is no longer available")
                     exec_params['input_images'] = [source, *others]
