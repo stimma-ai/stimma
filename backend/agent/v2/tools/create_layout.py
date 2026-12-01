@@ -124,7 +124,7 @@ async def create_layout(
 
     # Auto-save to library
     session = kwargs.get("session")
-    if session:
+    if session and kwargs.get("chat_id") is not None:
         try:
             media_id = await _save_to_library(
                 session=session,
@@ -132,9 +132,11 @@ async def create_layout(
                 index_path=index_path,
                 workspace_dir=kwargs.get("workspace_dir"),
                 project_id=kwargs.get("project_id"),
+                chat_id=kwargs.get("chat_id"),
             )
             return json.dumps({"media_id": media_id, "bundle": bundle_name})
         except Exception as e:
+            await session.rollback()
             log.error(f"Failed to save layout to library: {e}")
             # Fall back to returning the path if library save fails
             return str(bundle_path)
@@ -148,6 +150,7 @@ async def _save_to_library(
     index_path: Path,
     workspace_dir: Path | str | None = None,
     project_id: int | None = None,
+    chat_id: int | None = None,
 ) -> int:
     """Save the layout bundle to the library and return the media_id."""
     import hashlib
@@ -210,6 +213,8 @@ async def _save_to_library(
     )
     session.add(media_item)
     await session.flush()
+    from agent_media_retention import retain_chat_draft
+    await retain_chat_draft(session, media_item.id, chat_id)
     from storage_service import stage_managed_media
 
     await stage_managed_media(

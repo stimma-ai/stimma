@@ -2190,6 +2190,10 @@ class GenerationQueue:
                         session, input_media_ids, self._websocket_manager
                     )
                 session.add(job)
+                if input_media_ids:
+                    from agent_media_retention import retain_job_inputs
+                    await session.flush()
+                    await retain_job_inputs(session, job.id, input_media_ids)
                 await session.commit()
                 await session.refresh(job)
                 job_id = job.id
@@ -2769,6 +2773,9 @@ class GenerationQueue:
                             if all(r.status in terminal_statuses for r in rows):
                                 affected_batches.setdefault(batch_id, rows[0])
 
+                    from agent_media_retention import collect_settled_inputs
+                    with ProfileScope(profile_id):
+                        await collect_settled_inputs(session, startup=True)
                     await session.commit()
                 for job in affected_batches.values():
                     await self._handle_batch_job_completion(job, None, profile_id)
@@ -2865,6 +2872,9 @@ class GenerationQueue:
                                 scrubbed_batch += 1
                                 profile_scrubbed_ids.append(r.id)
 
+                    from agent_media_retention import collect_settled_inputs
+                    with ProfileScope(profile_id):
+                        await collect_settled_inputs(session)
                     await session.commit()
                 if profile_scrubbed_ids and self._websocket_manager:
                     await self._websocket_manager.broadcast(
@@ -4679,6 +4689,9 @@ class GenerationQueue:
                     log.info(f"Job {job.id}: no longer processing; discarding its outputs")
                     await _cleanup_uncommitted()
                     return
+
+                from agent_media_retention import transfer_job_inputs
+                await transfer_job_inputs(session, job.id, output_media_ids)
 
                 # ONE commit for all database operations
                 await session.commit()

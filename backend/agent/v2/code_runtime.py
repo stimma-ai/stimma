@@ -1224,6 +1224,8 @@ class StimmaLibraryAPI:
                 if not await sources_for_file(self._sdk.session, self._sdk.workspace_dir, full):
                     self._sdk._note_unsourced(full)
 
+        if not materialize_asset and self._sdk.chat_id is None:
+            raise ValueError("Agent draft requires a chat")
         raw = await save_workspace_file(
             session=self._sdk.session,
             path=str(path),
@@ -1232,6 +1234,7 @@ class StimmaLibraryAPI:
             provenance=provenance,
             inspired_by=inspired_by,
             project_id=self._sdk.project_id,
+            chat_id=self._sdk.chat_id,
             materialize_asset=materialize_asset,
             sources=None if provenance is not None else (
                 [sources] if isinstance(sources, int) else list(sources or [])),
@@ -3460,11 +3463,14 @@ class StimmaSDK:
                 continue
             if digest and not await sources_for_file(session, self.workspace_dir, full):
                 self._note_unsourced(full)
+            if self.chat_id is None:
+                raise ValueError("Agent draft requires a chat")
             raw = await save_workspace_file(
                 session=session,
                 path=path,
                 workspace_dir=self.workspace_dir,
                 save_tags=None,
+                chat_id=self.chat_id,
                 project_id=self.project_id,
             )
             if isinstance(raw, str) and not raw.startswith("Error:"):

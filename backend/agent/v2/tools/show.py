@@ -609,6 +609,7 @@ async def _auto_save_path(
             path=path,
             workspace_dir=Path(workspace_dir) if workspace_dir else None,
             save_tags=None,
+            chat_id=chat_id,
             project_id=project_id,
         )
         if isinstance(raw, str) and not raw.startswith("Error:"):

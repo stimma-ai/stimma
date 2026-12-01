@@ -129,7 +129,7 @@ async def create_svg(
     svg_path.write_text(clean, encoding="utf-8")
 
     session = kwargs.get("session")
-    if not session:
+    if not session or kwargs.get("chat_id") is None:
         return str(svg_path)
 
     try:
@@ -139,8 +139,10 @@ async def create_svg(
             width=doc.width,
             height=doc.height,
             project_id=kwargs.get("project_id"),
+            chat_id=kwargs.get("chat_id"),
         )
     except Exception as e:
+        await session.rollback()
         log.error(f"Failed to save SVG to library: {e}")
         return str(svg_path)
 
@@ -283,6 +285,7 @@ async def _save_to_library(
     width: int,
     height: int,
     project_id: int | None = None,
+    chat_id: int | None = None,
 ) -> int:
     """Save the SVG document to the library and return the media_id."""
     import hashlib
@@ -336,6 +339,8 @@ async def _save_to_library(
     )
     session.add(media_item)
     await session.flush()
+    from agent_media_retention import retain_chat_draft
+    await retain_chat_draft(session, media_item.id, chat_id)
 
     from storage_service import stage_managed_media
 

@@ -1471,6 +1471,7 @@ async def save_workspace_file(
     materialize_asset: bool = False,
     sources: Optional[List[int]] = None,
     based_on: Optional[int] = None,
+    chat_id: Optional[int] = None,
 ) -> str:
     """Save a workspace file as library media.
 
@@ -1680,6 +1681,13 @@ async def save_workspace_file(
     )
     session.add(media_item)
     await session.flush()  # Get the ID
+    if metadata_source == "agent_v2_tool_input":
+        from agent_media_retention import retain_call_input
+        await retain_call_input(session, media_item.id)
+    elif chat_id is not None and not materialize_asset:
+        from agent_media_retention import retain_chat_draft
+        await retain_chat_draft(session, media_item.id, chat_id)
+
     effective_project_id = project_id or infer_project_id_from_workspace_path(workspace_dir)
 
     derived_source_ids = list(provenance.get("source_media_ids") or []) if provenance else []
@@ -1849,25 +1857,24 @@ async def resolve_or_import_input_file(
 
     Returns the media id, or None if the import failed.
     """
-    row = (await session.execute(
-        select(MediaItem.id).where(
-            MediaItem.file_path == abs_path,
-            MediaItem.deleted_at.is_(None),
-            (MediaItem.file_unavailable == False) | (MediaItem.file_unavailable.is_(None)),
-        ).order_by(MediaItem.id.desc()).limit(1)
-    )).first()
-    if row:
-        return row[0]
+    from agent_media_retention import retain_call_input
 
-    file_hash = _compute_file_hash(Path(abs_path))
-    row = (await session.execute(
-        select(MediaItem.id).where(
-            MediaItem.file_hash == file_hash,
-            MediaItem.deleted_at.is_(None),
-        ).order_by(MediaItem.id.desc()).limit(1)
-    )).first()
-    if row:
-        return row[0]
+    # Serialize lookup/creation with other callers and final-owner release.
+    await session.execute(update(MediaItem).where(MediaItem.id == -1).values(id=MediaItem.id))
+    available = select(MediaItem).where(
+        MediaItem.deleted_at.is_(None), MediaItem.deletion_pending_at.is_(None),
+    ).order_by(MediaItem.id.desc()).limit(1)
+    existing = await session.scalar(available.where(
+        MediaItem.file_path == abs_path,
+        (MediaItem.file_unavailable == False) | MediaItem.file_unavailable.is_(None),
+    ))
+    if existing is None:
+        existing = await session.scalar(available.where(MediaItem.file_hash == _compute_file_hash(Path(abs_path))))
+    if existing is not None:
+        if (_parse_generation_metadata(existing) or {}).get("source") == "agent_v2_tool_input":
+            await retain_call_input(session, existing.id)
+            await session.commit()
+        return existing.id
 
     from ..file_sources import sources_for_file
     result = await save_workspace_file(

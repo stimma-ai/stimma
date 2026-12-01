@@ -5,10 +5,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import case, delete, exists, func, or_, select, text, update
+from sqlalchemy import case, delete, event, exists, func, or_, select, text, update
 
 from core.logging import get_logger
-from core.profile_context import ProfileScope
+from core.profile_context import ProfileScope, get_current_profile
 from database import (
     Asset,
     AssetRevision,
@@ -142,6 +142,35 @@ def _media_has_live_root():
             )
         ),
     )
+
+
+async def collectible_released_media(session, media_ids):
+    """Select only available payloads without a ledger or structural root."""
+    if not media_ids:
+        return []
+    await session.flush()
+    return list(await session.scalars(
+        select(MediaItem).where(
+            MediaItem.id.in_(media_ids),
+            MediaItem.deletion_pending_at.is_(None),
+            ~_media_has_live_root(),
+        ).execution_options(populate_existing=True)
+    ))
+
+
+async def queue_released_media(session, media_ids):
+    """Called inside the transaction that displaced the last strong owner."""
+    items = await collectible_released_media(session, media_ids)
+    if items:
+        await create_delete_operation(
+            session, profile_id=get_current_profile(), kind="released_media",
+            media_items=items, commit=False,
+        )
+        event.listen(session.sync_session, "after_commit", _wake_after_release, once=True)
+
+
+def _wake_after_release(session):
+    _worker_wake_event.set()
 
 
 async def _retained_file_paths(session, paths: list[str]) -> set[str]:

@@ -20,6 +20,7 @@ from core.profile_context import get_current_profile
 from database import MediaItem
 from providers.registry import ProviderRegistry
 from utils.schema_media import lineage_id_key, map_media_leaves
+from agent_media_retention import input_call
 from generation_queue import get_generation_queue
 from agent.jobs import wait_for_jobs
 from agent.tools.stp_utils import (
@@ -520,6 +521,7 @@ def _parse_ratio(value: Any) -> Optional[tuple]:
     return (w, h) if w > 0 and h > 0 else None
 
 
+@input_call()
 async def execute_call_tool(
     tool_id: str,
     parameters: Optional[Dict[str, Any]] = None,
