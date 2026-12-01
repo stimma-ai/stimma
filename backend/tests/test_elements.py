@@ -546,3 +546,31 @@ async def test_attached_element_is_named_and_checked_out(db_session, tmp_path, m
         assert not any(p.suffix == ".stimmaelement" for p in chat_ws.iterdir())
         note = _workspace_file_note(by_media[element_media])
         assert note.startswith("element elements/mira/") and f"asset_id={asset_id}" in note
+
+
+@pytest.mark.skipif(not hasattr(os, "chflags"), reason="requires BSD file flags")
+@pytest.mark.asyncio
+async def test_refresh_locked_media_twice(tmp_path, monkeypatch):
+    import stat
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from elements import workspace
+
+    source = tmp_path / "source.png"
+    source.write_bytes(b"library")
+    item = SimpleNamespace(file_path=source, file_format="png")
+    monkeypatch.setattr(workspace, "slot_media", AsyncMock(return_value=item))
+    checkout = tmp_path / "checkout"
+    manifest = {"media_menu": [{"key": "cover"}]}
+    os.chflags(source, stat.UF_IMMUTABLE)
+    try:
+        for _ in range(2):
+            assert await workspace.refresh_media(None, checkout, manifest) == []
+            target = checkout / "media" / "cover.png"
+            assert target.read_bytes() == b"library"
+            assert stat.S_IMODE(target.stat().st_mode) == 0o444
+            assert not target.stat().st_flags & stat.UF_IMMUTABLE
+        assert source.stat().st_flags & stat.UF_IMMUTABLE
+    finally:
+        os.chflags(source, 0)

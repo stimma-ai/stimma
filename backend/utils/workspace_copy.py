@@ -49,7 +49,9 @@ def _try_native_copy(source: Path, destination: Path) -> bool:
     return False
 
 
-def copy_workspace_file(src: str | os.PathLike, dst: str | os.PathLike) -> str:
+def copy_workspace_file(
+    src: str | os.PathLike, dst: str | os.PathLike, *, preserve_lock_flags: bool = True
+) -> str:
     """Copy a regular file with copy2 metadata, also usable by shutil.copytree."""
     source = Path(src)
     destination = Path(dst)
@@ -77,6 +79,6 @@ def copy_workspace_file(src: str | os.PathLike, dst: str | os.PathLike) -> str:
         if flags & blocking_flags:
             os.chflags(staged, flags & ~blocking_flags)
         os.replace(staged, destination)
-        if flags & blocking_flags:
+        if preserve_lock_flags and flags & blocking_flags:
             os.chflags(destination, flags)
     return str(destination)

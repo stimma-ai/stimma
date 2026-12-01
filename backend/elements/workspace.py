@@ -173,7 +173,7 @@ async def refresh_media(session: AsyncSession, directory: Path, manifest: dict[s
             continue
         ext = (item.file_format or source.suffix.lstrip(".") or "bin").lower()
         target = media_dir / f"{key}.{ext}"
-        copy_workspace_file(source, target)
+        copy_workspace_file(source, target, preserve_lock_flags=False)
         os.chmod(target, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
     # The folder itself stays writable: agent tools are kept out by the path guard, and a
     # locked folder would stop a chat, profile or test cleanup from removing the checkout.
