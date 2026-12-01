@@ -369,11 +369,11 @@ async def name_edit(request: NameEditRequest):
         return NameEditResponse()
 
 
-def _payload_root(directory: Path, document_id: int, subdir: str) -> Path:
+def _payload_path(directory: Path, document_id: int, subdir: str, name: str) -> Path:
     if subdir == "payloads":
-        return directory / "payloads"
+        return stack.resolve_payload(directory / "payloads", name)
     if subdir == "cache":
-        return stack.checked_cache_path(stack.render_cache_dir(get_current_profile(), document_id))
+        return stack.resolve_payload(stack.render_cache_dir(get_current_profile(), document_id), name, cache=True)
     raise stack.ImageStackError("Unknown payload subdirectory")
 
 
@@ -392,11 +392,10 @@ async def upload_stack_payload(
         await session.execute(text("BEGIN IMMEDIATE"))
     _, directory = await _load_document(session, document_id)
     try:
-        root = _payload_root(directory, document_id, subdir)
-        path = stack.resolve_payload(root, name)
+        path = _payload_path(directory, document_id, subdir, name)
         if subdir == "cache":
             await asyncio.to_thread(stack.write_render_cache, get_current_profile(), path, data)
-            await stack.prune_head_caches(root, keep=name)
+            await stack.prune_head_caches(path.parent, keep=name)
         else:
             await asyncio.to_thread(stack.write_payload, path, data)
     except stack.ImageStackError as exc:
@@ -413,7 +412,7 @@ async def get_stack_payload(
 ):
     _, directory = await _load_document(session, document_id)
     try:
-        path = stack.resolve_payload(_payload_root(directory, document_id, subdir), name)
+        path = _payload_path(directory, document_id, subdir, name)
     except stack.ImageStackError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     if not path.exists():

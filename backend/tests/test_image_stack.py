@@ -157,6 +157,24 @@ class TestOpen:
             assert (await client.delete(f"{api}/cache")).status_code == 400
         assert target.read_bytes() == b"keep"
 
+    async def test_relocated_cache_root_and_looping_cache_file(self, client, db_session, tmp_path, monkeypatch):
+        doc_id, _ = await _open(client, db_session, tmp_path, "relocated-cache")
+        real = tmp_path / "relocated"
+        real.mkdir()
+        root = tmp_path / "cache-link"
+        root.symlink_to(real, target_is_directory=True)
+        monkeypatch.setattr(stack.app_dirs, "get_cache_dir", lambda: root)
+        api = f"/api/image-stack/{doc_id}/payloads"
+        name = "head-12345678.png"
+        upload = {"files": {"file": (name, b"render")}, "data": {"name": name, "subdir": "cache"}}
+        assert (await client.post(api, **upload)).is_success
+        assert (await client.get(f"{api}/{name}?subdir=cache")).content == b"render"
+        path = stack.render_cache_dir("default", doc_id) / name
+        path.unlink()
+        path.symlink_to(name)
+        assert (await client.get(f"{api}/{name}?subdir=cache")).status_code == 400
+        assert (await client.post(api, **upload)).status_code == 400
+
     async def test_upload_resuming_after_profile_removal_cannot_recreate_cache(
         self, client, db_session, tmp_path, monkeypatch
     ):

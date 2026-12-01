@@ -100,7 +100,7 @@ def checked_cache_path(path: Path) -> Path:
         resolved = path.resolve()
     except (RuntimeError, ValueError) as exc:
         raise ImageStackError("Invalid image stack cache") from exc
-    if ".." in path.parts or resolved != expected:
+    if ".." in path.parts or path.is_symlink() or resolved != expected:
         raise ImageStackError("Redirected image stack cache")
     return path
 
@@ -330,9 +330,11 @@ async def read_journal(directory: Path) -> list[dict]:
 # payloads/ and cache/
 # ---------------------------------------------------------------------------
 
-def resolve_payload(root: Path, name: str) -> Path:
+def resolve_payload(root: Path, name: str, *, cache: bool = False) -> Path:
     if not _SAFE_NAME.fullmatch(name or ""):
         raise ImageStackError("Invalid payload name")
+    if cache:
+        return checked_cache_path(root / name)
     path = (root / name).resolve()
     root = root.resolve()
     if root != path.parent:
