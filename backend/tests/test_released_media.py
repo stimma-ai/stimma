@@ -104,6 +104,12 @@ async def test_flow_trash_preserves_results_and_permanent_delete_protects_fork(
             (json.dumps([media.id]),),
         )
     child = (await client.post(f"/api/flows/{fid}/fork", json={})).json()["id"]
+    async with db_session() as session:
+        assert await session.scalar(
+            select(MediaOwner.id).where(
+                MediaOwner.root_id == f"{child}:r/test", MediaOwner.deleted_at.is_(None)
+            )
+        )
     assert (await client.delete(f"/api/flows/{fid}")).status_code == 200
     async with db_session() as session:
         assert (await session.get(MediaItem, media.id)).deletion_pending_at is None
@@ -156,7 +162,12 @@ async def test_repair_requires_positive_evidence_and_is_repeatable(
         )
         job.output_context_kind = "working_document"
         job.output_context_id = "98765"
-        job.result_media_ids = json.dumps([old_doc.id, current.id])
+        legacy = await create_media_item(session, file_path=tmp_path / "legacy.png")
+        legacy.has_editor_sidecar = True
+        (tmp_path / "legacy.png.stimmaedit.json").write_text(
+            json.dumps({"source_media_id": unrelated.id})
+        )
+        job.result_media_ids = json.dumps([old_doc.id, current.id, unrelated.id])
         asset = await create_asset_from_media(session, media_id=current.id)
         revision = await session.get(AssetRevision, asset.current_revision_id)
         old_rev.tool_id = IMAGE_EDITOR_TOOL_ID

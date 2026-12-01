@@ -127,7 +127,7 @@ class FlowRunConfig:
     # no-op so tests that don't need WS events can skip wiring.
     broadcast: Optional[Callable[[str, dict[str, Any]], Awaitable[None]]] = None
     finalize_media_results: Optional[
-        Callable[[str, list[int], str], Awaitable[None]]
+        Callable[[str, list[int], str, Callable[[], None]], Awaitable[None]]
     ] = None
     release_media_results: Optional[
         Callable[[list[str], bool], Awaitable[None]]
@@ -192,6 +192,7 @@ class FlowRun:
         self._sem = asyncio.Semaphore(config.concurrency)
         self._wakeup = asyncio.Event()
         self._in_flight: dict[str, asyncio.Task[None]] = {}
+        self._media_publication_lock = asyncio.Lock()
         self._media_release_tasks: set[asyncio.Task] = set()
         self._pending_hitl: dict[int, PendingHitl] = {}  # task_id -> record
         self._paused_event = asyncio.Event()
@@ -899,26 +900,29 @@ class FlowRun:
 
         # Swap the stored result + broadcast the update.
         mids = _extract_media_ids(new_resolution)
+
+        def publish():
+            eq.result = new_resolution
+            eq.result_media_ids = mids
+            self._persist_status(
+                eq.key,
+                EquationStatus.COMPLETED,
+                result=new_resolution,
+                result_media_ids=mids,
+                mark_completed=True,
+            )
+
+            # Replace the hitl_results cache so a future invalidate→re-eval still
+            # re-asks rather than restoring the old pick.
+            if eq.inputs_hash:
+                graph_db.insert_hitl_result(
+                    self.config.state_db_path, eq.key, eq.inputs_hash, new_resolution,
+                )
+
         try:
-            await self._finalize_flow_media_result(eq, mids)
+            await self._finalize_flow_media_result(eq, mids, publish)
         except Exception as exc:  # noqa: BLE001
             raise ValueError(f"Unable to retain selected media: {exc}") from exc
-        eq.result = new_resolution
-        eq.result_media_ids = mids
-        self._persist_status(
-            eq.key,
-            EquationStatus.COMPLETED,
-            result=new_resolution,
-            result_media_ids=mids,
-            mark_completed=True,
-        )
-
-        # Replace the hitl_results cache so a future invalidate→re-eval still
-        # re-asks rather than restoring the old pick.
-        if eq.inputs_hash:
-            graph_db.insert_hitl_result(
-                self.config.state_db_path, eq.key, eq.inputs_hash, new_resolution,
-            )
 
         self._wakeup.set()
         return count
@@ -1328,7 +1332,8 @@ class FlowRun:
 
         async def release() -> None:
             try:
-                await callback(equation_keys, ephemeral_only)
+                async with self._media_publication_lock:
+                    await callback(equation_keys, ephemeral_only)
             except Exception:  # noqa: BLE001
                 log.exception(
                     "flow %s: failed to release media owners for %s",
@@ -1456,9 +1461,8 @@ class FlowRun:
         self,
         eq: Equation,
         media_ids: list[int],
+        publish: Callable[[], None],
     ) -> None:
-        if not media_ids:
-            return
         output_name = self.graph.output_name_by_key.get(eq.key)
         if output_name is None:
             disposition = "internal"
@@ -1468,9 +1472,10 @@ class FlowRun:
 
         if self.config.finalize_media_results is not None:
             await self._drain_media_releases()
-            await self.config.finalize_media_results(
-                eq.key, media_ids, disposition
-            )
+            async with self._media_publication_lock:
+                await self.config.finalize_media_results(eq.key, media_ids, disposition, publish)
+        else:
+            publish()
 
     async def _complete_success(
         self,
@@ -1483,22 +1488,32 @@ class FlowRun:
         """Finalize Media ownership before exposing an equation as completed."""
         if eq.status == EquationStatus.INVALIDATED:
             return False
+
+        published = False
+
+        def publish():
+            nonlocal published
+            eq.result = result
+            eq.result_media_ids = list(media_ids)
+            eq.transition_to(EquationStatus.COMPLETED)
+            self._persist_status(
+                eq.key,
+                EquationStatus.COMPLETED,
+                result=result,
+                result_media_ids=list(media_ids),
+                mark_completed=True,
+                **persist_kwargs,
+            )
+            published = True
+
         try:
-            await self._finalize_flow_media_result(eq, media_ids)
+            await self._finalize_flow_media_result(eq, media_ids, publish)
         except Exception as exc:  # noqa: BLE001
+            if published:
+                log.exception("Flow result published; release will reconcile at startup")
+                return True
             self._finalize_failure(eq, str(exc), category=TOOL_ERROR)
             return False
-        eq.result = result
-        eq.result_media_ids = list(media_ids)
-        eq.transition_to(EquationStatus.COMPLETED)
-        self._persist_status(
-            eq.key,
-            EquationStatus.COMPLETED,
-            result=result,
-            result_media_ids=list(media_ids),
-            mark_completed=True,
-            **persist_kwargs,
-        )
         return True
 
     async def _evaluate_equation(self, eq: Equation) -> None:

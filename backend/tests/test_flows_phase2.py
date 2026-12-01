@@ -255,7 +255,8 @@ async def test_media_finalization_covers_foreach_wrapper(isolated_store_and_db):
     graph = runtime.build_initial_graph()
     finalized: list[tuple[str, list[int], str]] = []
 
-    async def finalize(key: str, media_ids: list[int], disposition: str) -> None:
+    async def finalize(key: str, media_ids: list[int], disposition: str, publish) -> None:
+        publish()
         finalized.append((key, media_ids, disposition))
 
     release_started = asyncio.Event()
@@ -297,7 +298,7 @@ async def test_media_finalization_covers_foreach_wrapper(isolated_store_and_db):
     assert (output_key, [101, 102], "independent") in finalized
     # Each tool result and its per-iteration control wrapper are retained;
     # the surfaced foreach wrapper then promotes the combined result.
-    assert len([row for row in first_results if row[2] == "internal"]) == 4
+    assert len([row for row in first_results if row[2] == "internal" and row[1]]) == 4
 
 
 @pytest.mark.asyncio
@@ -329,7 +330,8 @@ async def test_media_finalization_covers_hitl_completion(isolated_store_and_db):
     graph = runtime.build_initial_graph()
     finalized: list[tuple[str, list[int], str]] = []
 
-    async def finalize(key: str, media_ids: list[int], disposition: str) -> None:
+    async def finalize(key: str, media_ids: list[int], disposition: str, publish) -> None:
+        publish()
         finalized.append((key, media_ids, disposition))
 
     run = FlowRun(
@@ -366,7 +368,7 @@ async def test_media_finalizer_failure_becomes_equation_failure(isolated_store_a
     async def tool_eval(_request: EvaluationRequest) -> EvaluationResult:
         return EvaluationResult(value=301, media_ids=[301])
 
-    async def fail_finalize(_key: str, _ids: list[int], _disposition: str) -> None:
+    async def fail_finalize(_key: str, _ids: list[int], _disposition: str, publish) -> None:
         raise RuntimeError("retention failed")
 
     registry.register("tool_call", tool_eval)

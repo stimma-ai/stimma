@@ -6,6 +6,7 @@ import json
 import sqlite3
 from contextlib import closing
 from datetime import datetime
+from typing import Callable
 
 from delete_operations import queue_released_media
 
@@ -16,9 +17,16 @@ from asset_association_service import (
     attach_asset_to_project,
     mirror_media_associations_to_asset,
 )
-from asset_service import AssetServiceError, acquire_media_owner, create_asset_from_media
+from asset_service import (
+    AssetServiceError,
+    acquire_media_owner,
+    create_asset_from_media,
+)
 from sprite_document import container_type_for_format
-from container_service import create_container_asset_from_media, infer_structured_member_specs
+from container_service import (
+    create_container_asset_from_media,
+    infer_structured_member_specs,
+)
 from database import Flow, MediaItem, MediaOwner
 from flow_runtime.paths import get_flow_state_db_path
 
@@ -36,6 +44,7 @@ async def finalize_flow_media_result(
     media_ids: list[int],
     disposition: str,
     project_id: int | None = None,
+    publish: Callable[[], None] | None = None,
 ) -> list[int]:
     """Retain equation Media and promote only declared durable outputs.
 
@@ -68,14 +77,13 @@ async def finalize_flow_media_result(
         (MediaOwner.root_kind == "flow_equation"),
         (MediaOwner.root_id == root_id),
     )
-    if disposition in {"internal", "ephemeral"}:
-        await _release(session, *equation_owners, MediaOwner.media_id.not_in(ordered_ids))
-        return []
-    if disposition == "container" and len(media_items) != 1:
+    contextual = disposition in {"internal", "ephemeral"}
+    if disposition == "container" and ordered_ids and len(ordered_ids) != 1:
         raise AssetServiceError("Container Flow output requires exactly one Media item")
 
     asset_ids: list[int] = []
-    for media in media_items:
+    surfaced = media_items if not contextual else []
+    for media in surfaced:
         container_type = container_type_for_format(media.file_format)
         if container_type is not None:
             members = await infer_structured_member_specs(
@@ -107,17 +115,36 @@ async def finalize_flow_media_result(
             await attach_asset_to_project(session, project_id, asset.id)
         asset_ids.append(asset.id)
 
-    await _release(session, *equation_owners)
+    if surfaced:
+        # Promotion transfers the new payload to an Asset in this transaction.
+        # A crash before publication must not leave an extra equation owner.
+        await _release(session, *equation_owners, MediaOwner.media_id.in_(ordered_ids))
+    if not ordered_ids and not await session.scalar(
+        select(MediaOwner.id)
+        .where(*equation_owners, MediaOwner.deleted_at.is_(None))
+        .limit(1)
+    ):
+        if publish is not None:
+            publish()
+        return []
+    if publish is not None:
+        # state.db is a separate SQLite database. Commit the new retention
+        # first. Either side of a crash leaves every published result owned.
+        await session.commit()
+        publish()
+    await _release(session, *equation_owners, MediaOwner.media_id.not_in(ordered_ids))
     return asset_ids
 
 
 async def _release(session, *conditions):
-    rows = (await session.execute(
-        update(MediaOwner)
-        .where(MediaOwner.deleted_at.is_(None), *conditions)
-        .values(deleted_at=datetime.utcnow())
-        .returning(MediaOwner.media_id, MediaOwner.root_id, MediaOwner.role)
-    )).all()
+    rows = (
+        await session.execute(
+            update(MediaOwner)
+            .where(MediaOwner.deleted_at.is_(None), *conditions)
+            .values(deleted_at=datetime.utcnow())
+            .returning(MediaOwner.media_id, MediaOwner.root_id, MediaOwner.role)
+        )
+    ).all()
     ids = [row.media_id for row in rows]
     if rows:
         await _retain_copied_results(session, rows)
@@ -130,24 +157,35 @@ async def _retain_copied_results(session, released):
     # inherited results. Materialize their edges while the releasing writer
     # still holds the profile lock, including forks that can be restored.
     flow_id = int(released[0].root_id.partition(":")[0])
-    children = list(await session.scalars(select(Flow.id).where(Flow.parent_id == flow_id)))
+    children = list(
+        await session.scalars(select(Flow.id).where(Flow.parent_id == flow_id))
+    )
     while children:
         for child_id in children:
-            path = get_flow_state_db_path(child_id)
-            if not path.is_file():
-                continue
-            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-                for media_id, root, role in released:
-                    key = root.partition(":")[2]
-                    row = db.execute(
-                        "SELECT result_media_ids FROM equations WHERE equation_key = ?", (key,)
-                    ).fetchone()
-                    if row and row[0] and media_id in json.loads(row[0]):
-                        await acquire_media_owner(
-                            session, media_id=media_id, root_kind="flow_equation",
-                            root_id=f"{child_id}:{key}", role=role,
-                        )
-        children = list(await session.scalars(select(Flow.id).where(Flow.parent_id.in_(children))))
+            await _retain_matching_results(session, child_id, released)
+        children = list(
+            await session.scalars(select(Flow.id).where(Flow.parent_id.in_(children)))
+        )
+
+
+async def _retain_matching_results(session, child_id, released):
+    path = get_flow_state_db_path(child_id)
+    if not path.is_file():
+        return
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        for media_id, root, role in released:
+            key = root.partition(":")[2]
+            row = db.execute(
+                "SELECT result_media_ids FROM equations WHERE equation_key = ?", (key,)
+            ).fetchone()
+            if row and row[0] and media_id in json.loads(row[0]):
+                await acquire_media_owner(
+                    session,
+                    media_id=media_id,
+                    root_kind="flow_equation",
+                    root_id=f"{child_id}:{key}",
+                    role=role,
+                )
 
 
 async def release_flow_media_results(
@@ -165,22 +203,51 @@ async def release_flow_media_results(
     if equation_keys is not None:
         if not equation_keys:
             return []
-        conditions.append(MediaOwner.root_id.in_([f"{flow_id}:{key}" for key in equation_keys]))
+        conditions.append(
+            MediaOwner.root_id.in_([f"{flow_id}:{key}" for key in equation_keys])
+        )
     if ephemeral_only:
         conditions.append(MediaOwner.role == "ephemeral")
     return await _release(session, *conditions)
 
 
 async def reconcile_flow_media_results(
-    session: AsyncSession,
-    *,
-    flow_id: int,
-    live_equation_keys: set[str],
-) -> list[int]:
-    """Release owners left by equations removed while a runtime was offline."""
+    session, *, flow_id, published_results, equation_keys=None
+):
+    """Replay interrupted publications and invalidations on a cold start.
+
+    Candidates come only from the flow's ledger. A surviving equation key
+    may now publish a different result or no result at all.
+    """
     prefix = f"{flow_id}:"
-    return await _release(
-        session, MediaOwner.root_kind == "flow_equation",
+    query = select(MediaOwner.id, MediaOwner.root_id, MediaOwner.media_id).where(
+        MediaOwner.root_kind == "flow_equation",
         MediaOwner.root_id.like(f"{prefix}%"),
-        MediaOwner.root_id.not_in([f"{prefix}{key}" for key in live_equation_keys]),
+        MediaOwner.deleted_at.is_(None),
     )
+    if equation_keys is not None:
+        query = query.where(
+            MediaOwner.root_id.in_([prefix + key for key in equation_keys])
+        )
+    rows = await session.execute(query)
+    stale = [
+        owner_id
+        for owner_id, root, media_id in rows
+        if media_id not in published_results.get(root[len(prefix) :], ())
+    ]
+    return await _release(session, MediaOwner.id.in_(stale)) if stale else []
+
+
+async def retain_fork_results(session, *, parent_id, fork_id):
+    """Transfer contextual retention to the fork before exposing its copied state."""
+    owners = (
+        await session.execute(
+            select(MediaOwner.media_id, MediaOwner.root_id, MediaOwner.role).where(
+                MediaOwner.root_kind == "flow_equation",
+                MediaOwner.root_id.like(f"{parent_id}:%"),
+                MediaOwner.deleted_at.is_(None),
+            )
+        )
+    ).all()
+    if owners:
+        await _retain_matching_results(session, fork_id, owners)

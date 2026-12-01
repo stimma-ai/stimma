@@ -181,7 +181,7 @@ async def test_release_and_reconcile_remove_stale_flow_roots(db_session):
         released = await reconcile_flow_media_results(
             session,
             flow_id=45,
-            live_equation_keys={"r/keep$0"},
+            published_results={"r/keep$0": {keep.id}},
         )
         assert released == [remove.id]
         explicitly_released = await release_flow_media_results(
@@ -192,3 +192,32 @@ async def test_release_and_reconcile_remove_stale_flow_roots(db_session):
         assert explicitly_released == [keep.id]
         assert remove.deletion_pending_at is not None
         assert keep.deletion_pending_at is not None
+
+
+@pytest.mark.asyncio
+async def test_interrupted_replacement_keeps_published_result_until_recovery(db_session):
+    async with db_session() as session:
+        flow = Flow(name="restart")
+        session.add(flow)
+        old = await create_media_item(session)
+        new = await create_media_item(session)
+        args = dict(flow_id=flow.id, equation_key="r/result", disposition="internal")
+        await finalize_flow_media_result(session, media_ids=[old.id], **args)
+        await session.commit()
+
+        def interrupt():
+            raise InterruptedError("simulated crash before state.db commit")
+
+        with pytest.raises(InterruptedError):
+            await finalize_flow_media_result(session, media_ids=[new.id], publish=interrupt, **args)
+        assert old.deletion_pending_at is None
+        assert new.deletion_pending_at is None
+        assert await reconcile_flow_media_results(session, flow_id=flow.id,
+            published_results={"r/result": {old.id}}) == [new.id]
+        assert old.deletion_pending_at is None
+        assert new.deletion_pending_at is not None
+
+        published = []
+        await finalize_flow_media_result(session, media_ids=[], publish=lambda: published.append([]), **args)
+        assert published == [[]]
+        assert old.deletion_pending_at is not None

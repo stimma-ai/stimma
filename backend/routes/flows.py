@@ -35,7 +35,7 @@ from models.api_models import (
     FlowUpdateRequest,
 )
 from project_service import PROJECT_NONE, get_project_or_404, parse_project_filter
-from flow_result_service import release_flow_media_results
+from flow_result_service import release_flow_media_results, retain_fork_results
 from flow_runtime import (
     DryRunConfig,
     EquationStatus,
@@ -488,6 +488,7 @@ async def fork_flow(
         )
 
     fork_flow_directory(parent.id, fork.id, metadata=_build_metadata(fork))
+    await retain_fork_results(session, parent_id=parent.id, fork_id=fork.id)
 
     await session.commit()
     await session.refresh(fork)

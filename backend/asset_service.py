@@ -119,7 +119,7 @@ async def acquire_media_owner(
         existing_by_key = await session.scalar(
             select(MediaOwner).where(
                 MediaOwner.idempotency_key == idempotency_key,
-            ).order_by(MediaOwner.id.desc())
+            ).order_by(MediaOwner.id.desc()).execution_options(populate_existing=True)
         )
         if existing_by_key is not None:
             expected = (media_id, root_kind, root_id_string, role)

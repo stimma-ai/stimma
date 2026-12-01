@@ -31,7 +31,7 @@ from database import (
     WorkingDocument,
 )
 from delete_operations import (
-    collectible_released_media,
+    unowned_media,
     create_delete_operation,
     populate_delete_operation,
     prepare_asset_delete_queue,
@@ -533,7 +533,7 @@ async def permanently_delete_asset(
     await session.execute(delete(Asset).where(Asset.id == asset_id))
     await session.flush()
 
-    collectible = await collectible_released_media(session, candidate_media_ids)
+    collectible = await unowned_media(session, candidate_media_ids)
     collectible_ids = {media.id for media in collectible}
     retained_media_ids = sorted(candidate_media_ids - collectible_ids)
     if existing_operation is None:
