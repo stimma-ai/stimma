@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import get_settings
 from core.logging import get_logger
+from utils.workspace_copy import copy_workspace_file
 from database import Chat, ChatItem, MediaItem
 from utils.websocket import WebSocketManager
 
@@ -1284,9 +1285,9 @@ async def _copy_media_to_workspace(
                 if source_path.is_dir():
                     if os.path.exists(dest):
                         shutil.rmtree(dest)
-                    shutil.copytree(file_path, dest)
+                    shutil.copytree(file_path, dest, copy_function=copy_workspace_file)
                 else:
-                    shutil.copy2(file_path, dest)
+                    copy_workspace_file(file_path, dest)
                 entry: Dict[str, Any] = {"media_id": item.id, "filename": filename}
                 gen = {}
                 if item.generation_metadata:

@@ -17,6 +17,7 @@ from ..library_query import TEXT_FIELDS, METADATA_FACETS, normalize_match, field
 from collection_service import serialize_collection
 import app_dirs
 from core.logging import get_logger
+from utils.workspace_copy import copy_workspace_file
 from core.profile_context import get_current_profile
 from project_service import infer_project_id_from_workspace_path
 from providers.registry import ProviderRegistry
@@ -1367,9 +1368,9 @@ async def get_media_for_workspace(
                 # Directory-based media (e.g., .stimmalayout bundles)
                 if os.path.exists(dest):
                     shutil.rmtree(dest)
-                shutil.copytree(item.file_path, dest)
+                shutil.copytree(item.file_path, dest, copy_function=copy_workspace_file)
             else:
-                shutil.copy2(item.file_path, dest)
+                copy_workspace_file(item.file_path, dest)
         except FileNotFoundError:
             return f"Error: Source file not found at {item.file_path}"
         except Exception as e:
