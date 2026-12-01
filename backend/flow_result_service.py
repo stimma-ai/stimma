@@ -157,15 +157,19 @@ async def _retain_copied_results(session, released):
     # inherited results. Materialize their edges while the releasing writer
     # still holds the profile lock, including forks that can be restored.
     flow_id = int(released[0].root_id.partition(":")[0])
-    children = list(
-        await session.scalars(select(Flow.id).where(Flow.parent_id == flow_id))
-    )
-    while children:
-        for child_id in children:
-            await _retain_matching_results(session, child_id, released)
-        children = list(
-            await session.scalars(select(Flow.id).where(Flow.parent_id.in_(children)))
-        )
+    async for child_id in _descendants(session, flow_id):
+        await _retain_matching_results(session, child_id, released)
+
+
+async def _descendants(session, flow_id):
+    parents = {flow_id}
+    visited = set(parents)
+    while parents:
+        children = set(await session.scalars(select(Flow.id).where(Flow.parent_id.in_(parents))))
+        parents = children - visited
+        visited.update(parents)
+        for child_id in parents:
+            yield child_id
 
 
 async def _retain_matching_results(session, child_id, released):
@@ -262,7 +266,6 @@ async def retain_fork_results(session, *, parent_id, fork_id):
 async def release_permanent_flow_results(session, flow_id):
     # Deleting the middle of a legacy fork chain severs the ancestry used to
     # find its inherited edges. Materialize those edges before detaching it.
-    children = list(await session.scalars(select(Flow.id).where(Flow.parent_id == flow_id)))
-    for child_id in children:
+    async for child_id in _descendants(session, flow_id):
         await retain_fork_results(session, parent_id=flow_id, fork_id=child_id)
     await release_flow_media_results(session, flow_id=flow_id)

@@ -118,6 +118,16 @@ async def test_flow_trash_preserves_results_and_permanent_delete_protects_fork(
         assert await session.scalar(select(MediaOwner.id).where(
             MediaOwner.root_id == f"{grandchild}:r/test", MediaOwner.deleted_at.is_(None)
         ))
+    leaf = (await client.post(f"/api/flows/{grandchild}/fork", json={})).json()["id"]
+    # The intermediate fork no longer publishes the result, but its older
+    # copy still does. Neither has a contextual edge in a pre-upgrade chain.
+    with sqlite3.connect(get_flow_state_db_path(grandchild)) as db:
+        db.execute("UPDATE equations SET result_media_ids='[]' WHERE equation_key='r/test'")
+    async with db_session() as session:
+        await session.execute(delete(MediaOwner).where(
+            MediaOwner.root_id.in_([f"{grandchild}:r/test", f"{leaf}:r/test"])
+        ))
+        await session.commit()
     assert (await client.delete(f"/api/flows/{child}?permanent=true")).status_code == 200
     assert (await client.delete(f"/api/flows/{fid}")).status_code == 200
     async with db_session() as session:
@@ -125,9 +135,9 @@ async def test_flow_trash_preserves_results_and_permanent_delete_protects_fork(
     assert (await client.delete(f"/api/flows/{fid}?permanent=true")).status_code == 200
     async with db_session() as session:
         assert (await session.get(MediaItem, media.id)).deletion_pending_at is None
-        assert await release_flow_media_results(session, flow_id=grandchild) == [media.id]
+        assert await release_flow_media_results(session, flow_id=leaf) == [media.id]
         assert (await session.get(MediaItem, media.id)).deletion_pending_at is not None
-        assert await release_flow_media_results(session, flow_id=grandchild) == []
+        assert await release_flow_media_results(session, flow_id=leaf) == []
 
 
 @pytest.mark.asyncio

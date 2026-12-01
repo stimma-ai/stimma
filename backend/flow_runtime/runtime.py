@@ -306,6 +306,14 @@ class FlowRuntime:
             cascade_invalidate.add(changed_key)
             cascade_invalidate.update(new_graph.descendants(changed_key))
 
+        # Reload installs new equation objects. An evaluator still holding the
+        # previous object cannot publish, even if its definition is unchanged.
+        # Let the scheduler pick its replacement once the old task exits.
+        cascade_invalidate.update(
+            key for key in diff.unchanged
+            if old_graph.get(key).status == EquationStatus.COMPUTING
+        )
+
         for key in cascade_invalidate:
             new_eq = new_graph.try_get(key)
             if new_eq is None:

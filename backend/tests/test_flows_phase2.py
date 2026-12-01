@@ -383,7 +383,8 @@ async def test_inflight_result_cannot_publish_through_a_reloaded_equation(isolat
     eq.transition_to(EquationStatus.COMPUTING)
     assert not await runtime.run._complete_success(eq, result=123, media_ids=[123])
     await runtime.run._drain_media_releases()
-    assert reconciled == [eq.key]
+    assert set(reconciled) == {eq.key}
+    assert runtime.run.graph.get(eq.key) in runtime.run.graph.ready_equations()
     assert not graph_db.published_media_results(db_path).get(eq.key)
 
 
