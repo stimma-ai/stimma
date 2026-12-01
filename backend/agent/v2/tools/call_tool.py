@@ -520,44 +520,6 @@ def _parse_ratio(value: Any) -> Optional[tuple]:
     return (w, h) if w > 0 and h > 0 else None
 
 
-def _center_crop_file(path: str, out_w: float, out_h: float, dest_dir: str, stem: str) -> str:
-    """Center-crop the image at path to the out_w:out_h shape; path of the copy."""
-    from PIL import Image, ImageOps
-
-    with Image.open(path) as im:
-        im = ImageOps.exif_transpose(im)
-        w, h = im.size
-        target = out_w / out_h
-        if w / h > target:
-            cw, ch = max(1, round(h * target)), h
-        else:
-            cw, ch = w, max(1, round(w / target))
-        left, top = (w - cw) // 2, (h - ch) // 2
-        dest = os.path.join(dest_dir, f"{stem}_{cw}x{ch}_{int(time.time() * 1000)}.png")
-        im.crop((left, top, left + cw, top + ch)).save(dest)
-        return dest
-
-
-async def _crop_to_shape(media_id: int, out_w: float, out_h: float,
-                         workspace_dir: Optional[str]) -> Optional[str]:
-    """Center-crop a library image to the out_w:out_h shape; path of the copy."""
-    from database_registry import get_database_registry
-
-    db = get_database_registry().get_database(get_current_profile())
-    async with db.async_session_maker() as crop_session:
-        path = (await crop_session.execute(
-            select(MediaItem.file_path).where(MediaItem.id == int(media_id))
-        )).scalar_one_or_none()
-    if not path or not os.path.isfile(path):
-        return None
-    try:
-        return await asyncio.to_thread(
-            _center_crop_file, path, out_w, out_h,
-            _get_default_folder(workspace_dir), f"frame_{media_id}")
-    except Exception as e:
-        log.warning(f"[call_tool_v2] Could not crop start frame {media_id}: {e}")
-        return None
-
 async def execute_call_tool(
     tool_id: str,
     parameters: Optional[Dict[str, Any]] = None,
@@ -699,6 +661,7 @@ async def execute_call_tool(
     #     different shape would stretch it. The caller's size still sets the
     #     pixel count. Other inputs (references, edit sources) only fill in an
     #     omitted size.
+    crop_shape = None
     shape_note: Optional[str] = None
     if not metadata_only:
         pinned_id = _pinned_frame_media_id(final_params, nested_ids)
@@ -741,13 +704,11 @@ async def execute_call_tool(
             elif has_dims:
                 out_shape = (width, height)
             if out_shape and aspect_mismatch(*out_shape, *src) > 0.02:
-                cropped = await _crop_to_shape(start_id, *out_shape, kwargs.get("workspace_dir"))
-                if cropped:
-                    final_params["input_images"] = [cropped, *final_params["input_images"][1:]]
-                    final_params["input_media_ids"] = [start_id, *(final_params.get("input_media_ids") or [])[1:]]
-                    note = (f"This tool has no {src[0]}x{src[1]} shape; the start frame was "
-                            "center-cropped to fit instead of stretched.")
-                    shape_note = f"{shape_note} {note}" if shape_note else note
+                crop_shape = out_shape
+                final_params["input_images"] = [start_id, *final_params["input_images"][1:]]
+                note = (f"This tool has no {src[0]}x{src[1]} shape; requested a center crop "
+                        "of the start frame to fit.")
+                shape_note = f"{shape_note} {note}" if shape_note else note
 
     # 5a. Metadata-only builtin tools (e.g. detect-objects) don't produce media —
     #     the generation queue is image-shaped end to end (output file, ingest,
@@ -790,10 +751,10 @@ async def execute_call_tool(
         preprocessor_params_list = []
         workspace_dir = kwargs.get("workspace_dir")
 
-        for img in raw_images:
+        for index, img in enumerate(raw_images):
             media_id_val = int(img) if isinstance(img, (int, str)) and str(img).isdigit() else None
-            if media_id_val is None:
-                # Not a media_id (already a path) — pass through
+            if media_id_val is None or (index == 0 and crop_shape):
+                # Prepared paths and the worker-owned crop bypass ControlNet.
                 preprocessed_images.append(img)
                 original_paths.append(None)
                 preprocessors_list.append(None)
@@ -905,6 +866,8 @@ async def execute_call_tool(
     # the prompt through its own pipeline (a chain step, Raw included) sends it as given.
     from ..prompt_handling import PreparedPrompt, prepare_prompt
     prompt_request = kwargs.get("prompt_request") or prompt_request_for
+    if crop_shape:
+        job_params["_start_frame_crop_shape"] = crop_shape
     prepared = PreparedPrompt(job_params) if kwargs.get("prompt_processed") else await prepare_prompt(
         job_params,
         tool_id=tool_id,

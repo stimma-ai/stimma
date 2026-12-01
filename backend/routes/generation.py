@@ -683,6 +683,7 @@ def prompt_enhance_context(
             "h3_reference_manifest": h3[4],
             "input_media_ids": input_media_ids,
             "input_image_paths": _prompt_input_image_paths(parameters),
+            "start_frame_crop_shape": parameters.get("_start_frame_crop_shape"),
             "width": _optional_int(parameters, "width"),
             "height": _optional_int(parameters, "height"),
         },
