@@ -1316,14 +1316,12 @@ class TestPhase3SolReviewRegressions:
             await run_privacy_upgrade_sweep_for_profile(profile_id)
             assert p2_receipt.exists()
 
-            # Install-level sweep collects references across BOTH profiles, preserving
-            # profile 2's receipt while removing the genuinely orphaned receipt.
-            install_stats = await run_install_privacy_upgrade_sweep(
+            # External folders belong to the layout-aware retirement migration.
+            await run_install_privacy_upgrade_sweep(
                 profile_ids=[profile_id, second_profile_id]
             )
-            assert install_stats.orphan_receipts_removed >= 1
             assert p2_receipt.exists()
-            assert not orphan_receipt.exists()
+            assert orphan_receipt.exists()
         finally:
             profile_cfg.folders = orig_folders
             settings.profiles = [p for p in settings.profiles if p.id != second_profile_id]

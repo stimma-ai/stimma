@@ -326,24 +326,39 @@ async def test_companion_upload_failure_keeps_primary_and_mapping(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_execute_download_retry_does_not_resubmit_generation(tmp_path, monkeypatch):
-    from unittest.mock import AsyncMock
-    provider = JsonRpcProvider(StdioProviderConfig(id="fixture", command="noop"))
+async def test_execute_download_retry_does_not_resubmit_generation(tmp_path):
+    from unittest.mock import call
+    from providers.base import ExecutionResult
+    from providers.jsonrpc import WebSocketProviderConfig, WebSocketTransport
+
+    config = WebSocketProviderConfig(id="fixture", url="ws://fixture.invalid")
+    provider = JsonRpcProvider(config)
     provider._status = ProviderStatus.CONNECTED
+    transport = WebSocketTransport(config)
+    provider._transport = transport
+    provider._asset_base_url = transport.origin + "/assets"
+    transport.http_get = AsyncMock(side_effect=[b"one", OSError("disconnected"), b"two"])
+    provider.delete_asset = AsyncMock()
+
     async def send(method, params):
-        await provider._pending_executions[params["request_id"]].put(("result", {"success": True, "output": {"assets": [
-            {"asset_id": "one.mp4", "type": "video"}, {"asset_id": "two.mp4", "type": "video"}]}}))
+        assets = [{"asset_id": name, "type": "video"} for name in ("render01.mp4", "render02.mp4")]
+        await provider._pending_executions[params["request_id"]].put(
+            ("result", {"success": True, "output": {"assets": assets}})
+        )
         return {"accepted": True}
+
     provider._send_request = AsyncMock(side_effect=send)
-    provider.download_asset = AsyncMock(side_effect=[b"one", OSError("disconnected")])
-    kwargs = dict(tool_id="fixture", parameters={}, request_id="same-job", output_path=str(tmp_path / "out.mp4"))
-    with pytest.raises(OSError):
-        _ = [item async for item in provider.execute(**kwargs)]
-    provider.download_asset = AsyncMock(return_value=b"two")
-    [result] = [item async for item in provider.execute(**kwargs)]
+    results = [
+        item async for item in provider.execute(
+            tool_id="fixture", parameters={}, request_id="same-job", output_path=str(tmp_path / "out.mp4")
+        ) if isinstance(item, ExecutionResult)
+    ]
     provider._send_request.assert_awaited_once()
-    provider.download_asset.assert_awaited_once_with("two.mp4")
-    assert [o.data for o in result.outputs] == [b"one", b"two"]
+    assert transport.http_get.await_args_list == [
+        call("/assets/render01.mp4"), call("/assets/render02.mp4"), call("/assets/render02.mp4"),
+    ]
+    assert [output.data for output in results[0].outputs] == [b"one", b"two"]
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.asyncio

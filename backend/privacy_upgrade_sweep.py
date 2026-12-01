@@ -43,6 +43,7 @@ from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import app_dirs
+from providers.transfer_cache import private_receipt_parent
 from core.logging import get_logger
 from core.profile_context import ProfileScope
 from database import (
@@ -2651,7 +2652,7 @@ async def run_privacy_upgrade_sweep_for_profile(profile_id: str) -> ProfileSweep
         seen_receipt_roots: set[Path] = set()
         for parent_dir in receipt_parent_dirs:
             parent_resolved = _resolve_safe(parent_dir)
-            if parent_resolved in active_job_dirs:
+            if not private_receipt_parent(parent_dir) or parent_resolved in active_job_dirs:
                 continue
             receipts_dir = parent_dir / ".stp-receipts"
             receipts_resolved = _resolve_safe(receipts_dir)
@@ -2940,7 +2941,6 @@ async def run_install_privacy_upgrade_sweep(
     all_referenced_upload_paths: set[str] = set()
     all_referenced_text_blobs: list[str] = []
     all_source_folders: list[Path] = []
-    all_legacy_managed_roots: list[Path] = []
     all_live_thumbnail_cache_paths: set[Path] = set()
 
     all_profiles_readable = True
@@ -2950,9 +2950,6 @@ async def run_install_privacy_upgrade_sweep(
             for folder in cfg.folders or []:
                 if getattr(folder, "path", None):
                     all_source_folders.append(Path(folder.path))
-            for legacy_root in getattr(cfg, "legacy_managed_roots", None) or []:
-                if legacy_root:
-                    all_legacy_managed_roots.append(Path(legacy_root))
 
         if not registry.has_profile(pid):
             all_profiles_readable = False
@@ -3176,20 +3173,14 @@ async def run_install_privacy_upgrade_sweep(
         all_live_media_ids=all_live_media_ids,
     )
 
-    # 7. Shared .stp-receipts across <data_dir>, <cache_dir>, upload_directory,
-    #    configured source folders, and legacy managed roots using the combined
-    #    cross-profile allowlist so one profile never deletes another's receipts.
+    # External generation folders are handled by the layout-aware STP migration.
     upload_dir = Path(settings.get_upload_directory())
-    shared_receipt_parents = [
-        data_dir,
-        cache_dir,
-        upload_dir,
-        *all_source_folders,
-        *all_legacy_managed_roots,
-    ]
+    shared_receipt_parents = [data_dir, cache_dir, app_dirs.get_uploads_dir()]
+    if private_receipt_parent(upload_dir):
+        shared_receipt_parents.append(upload_dir)
     seen_receipt_roots: set[Path] = set()
     for parent in shared_receipt_parents:
-        if _resolve_safe(parent) in all_active_job_dirs:
+        if not private_receipt_parent(parent) or _resolve_safe(parent) in all_active_job_dirs:
             continue
         rdir = parent / ".stp-receipts"
         rresolved = _resolve_safe(rdir)

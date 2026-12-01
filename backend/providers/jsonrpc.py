@@ -190,7 +190,8 @@ async def _transcode_av_to(src_path, target_mime: str) -> Optional[bytes]:
     suffix, args = spec
     out_path = None
     try:
-        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+        from .transfer_cache import transfer_cache_dir
+        with tempfile.NamedTemporaryFile(dir=transfer_cache_dir(), suffix=suffix, delete=False) as tmp:
             out_path = tmp.name
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg", "-y", "-i", str(src_path), *args, out_path,
@@ -1694,17 +1695,6 @@ class JsonRpcProvider(ToolProvider):
                     tool_id=tool_id,
                     keys=dropped_keys,
                 )
-            from .result_receipt import atomic_json, materialize_result, receipt_location
-            input_hash = hashlib.sha256(json.dumps([tool_id, outbound_parameters], sort_keys=True).encode()).hexdigest()
-            receipt_root = receipt_location(output_path, self.provider_id, request_id)
-            if receipt_root:
-                receipt_root = receipt_root / input_hash
-            receipt = receipt_root / "result.json" if receipt_root else None
-            if receipt and receipt.is_file():
-                cached = json.loads(receipt.read_text())
-                if cached.get("input_hash") == input_hash:
-                    yield await materialize_result(self, cached["result"], receipt_root)
-                    return
             prepared_sidecars = {}
             processed_params = await self._upload_input_assets(
                 outbound_parameters,
@@ -1770,11 +1760,8 @@ class JsonRpcProvider(ToolProvider):
                     if data.get("success"):
                         # Renew job activity before downloading the completed output.
                         yield ExecutionProgress(progress=1.0, stage="downloading")
-                        # Save the envelope before the first download. A failed transfer
-                        # resumes this result on the same job, never resubmits compute.
-                        if receipt:
-                            atomic_json(receipt, {"input_hash": input_hash, "result": data})
-                        yield await materialize_result(self, data, receipt_root)
+                        from .result_receipt import materialize_result
+                        yield await materialize_result(self, data)
                     else:
                         yield ExecutionResult(success=False, error=_format_jsonrpc_error(data.get("error", {})))
                     break

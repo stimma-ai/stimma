@@ -87,6 +87,10 @@ class ExecutionProgress:
     message: Optional[str] = None  # Optional progress message
 
 
+class ResultDownloadError(RuntimeError):
+    """A terminal result arrived, but its required output could not be downloaded."""
+
+
 @dataclass
 class OutputSidecar:
     info: Dict[str, Any]
@@ -125,7 +129,6 @@ class ExecutionResult:
     # Optional workflow/flow for reproduction (e.g., ComfyUI workflow JSON)
     workflow: Optional[Dict[str, Any]] = None
     outputs: List[OutputAsset] = field(default_factory=list)
-    receipt_path: Optional[str] = None
 
 
 class ToolProvider(ABC):

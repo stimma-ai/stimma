@@ -911,6 +911,8 @@ async def lifespan(app: FastAPI):
         # Initialize database registry with profiles
         log.info("initializing database registry")
         settings = get_settings()
+        from providers.transfer_cache import cleanup_at_startup, retire_legacy_receipts
+        await asyncio.to_thread(cleanup_at_startup)
         registry = get_database_registry()
 
         # Register all profiles
@@ -920,6 +922,7 @@ async def lifespan(app: FastAPI):
 
         # Initialize all profile databases
         await registry.init_all_databases()
+        await retire_legacy_receipts(settings, registry)
         log.info("databases initialized", count=len(settings.profiles))
 
         # Structured manifests must be readable before automatic Asset

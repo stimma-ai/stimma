@@ -56,7 +56,6 @@ class TestA1ProviderAssetDeletion:
     async def test_result_receipt_fetch_deletes_provider_assets_after_download(self, tmp_path):
         from providers.result_receipt import materialize_result
 
-        receipt_dir = tmp_path / ".stp-receipts" / "abc123"
         deleted_ids: list[str] = []
 
         class FakeProvider:
@@ -84,7 +83,7 @@ class TestA1ProviderAssetDeletion:
             }
         }
 
-        res = await materialize_result(FakeProvider(), result_data, receipt_root=receipt_dir)
+        res = await materialize_result(FakeProvider(), result_data)
         assert res.success is True
         assert len(res.outputs) == 2
         assert set(deleted_ids) == {"asset-out-0.png", "asset-sidecar-0.png", "asset-out-1.png"}
@@ -93,7 +92,6 @@ class TestA1ProviderAssetDeletion:
     async def test_result_receipt_fetch_tolerates_delete_asset_errors(self, tmp_path):
         from providers.result_receipt import materialize_result
 
-        receipt_dir = tmp_path / ".stp-receipts" / "def456"
 
         class UnsupportedDeleteProvider:
             async def download_asset(self, asset_id: str) -> bytes:
@@ -108,7 +106,7 @@ class TestA1ProviderAssetDeletion:
             }
         }
 
-        res = await materialize_result(UnsupportedDeleteProvider(), result_data, receipt_root=receipt_dir)
+        res = await materialize_result(UnsupportedDeleteProvider(), result_data)
         assert res.success is True
         assert res.output_data == b"ok"
 
