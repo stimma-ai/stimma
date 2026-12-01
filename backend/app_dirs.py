@@ -20,6 +20,9 @@ from typing import Optional
 from app_context import get_bundle_id, get_sandbox
 
 
+PROFILE_DELETED_MARKER = ".stimma-deleted"
+
+
 def _os_data_root() -> Path:
     """Return the OS-specific root for application data."""
     system = platform.system()

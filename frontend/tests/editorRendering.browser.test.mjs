@@ -26,11 +26,12 @@ const built = await build({
 })
 const output = (Array.isArray(built) ? built : [built]).flatMap(result => result.output)
 
-async function fixture(t, { blockBase = false } = {}) {
+async function fixture(t, { blockBase = false, journal = [] } = {}) {
   const browser = await chromium.launch()
   t.after(() => browser.close())
   const page = await browser.newPage({ viewport: { width: 1200, height: 900 } })
   const errors = []
+  const headUploads = []
   page.on('pageerror', error => errors.push(error.message))
   let releaseBase, baseStarted
   const held = new Promise(resolve => { releaseBase = resolve })
@@ -58,8 +59,14 @@ async function fixture(t, { blockBase = false } = {}) {
       }), 'base64') })
     }
     // A fresh fixture has no persisted materialized head: exercise real replay.
+    if (path.endsWith('/payloads') && route.request().method() === 'POST') {
+      const request = route.request()
+      const form = await new Response(request.postDataBuffer(), { headers: request.headers() }).formData()
+      headUploads.push({ name: form.get('name'), subdir: form.get('subdir') })
+      return route.fulfill({ json: { ref: `cache/${form.get('name')}` } })
+    }
     if (path.includes('/payloads/')) return route.fulfill({ status: 404 })
-    if (path.endsWith('/journal')) return route.fulfill({ json: { entries: [] } })
+    if (path.endsWith('/journal')) return route.fulfill({ json: { entries: journal } })
     if (path.includes('tools') || path.includes('markers') || path.includes('fonts')) return route.fulfill({ json: [] })
     return route.fulfill({ json: {} })
   })
@@ -67,7 +74,7 @@ async function fixture(t, { blockBase = false } = {}) {
   for (const asset of output.filter(item => item.type === 'asset' && item.fileName.endsWith('.css'))) await page.addStyleTag({ content: String(asset.source) })
   await page.addScriptTag({ content: output.find(item => item.type === 'chunk').code })
   await started
-  return { page, errors, releaseBase }
+  return { page, errors, releaseBase, headUploads }
 }
 
 async function pixels(page) {
@@ -125,5 +132,20 @@ test('a finished crop drag is one undo step, with nothing empty after it', async
   const journal = await page.evaluate(() => window.editorTest.stack.journal.value.map(entry => entry.forward.params))
   assert.equal(journal.length, 1, JSON.stringify(journal))
   assert.ok(journal[0].rect)
+  assert.deepEqual(errors, [])
+})
+
+test('a reopened stack regenerates missing head pixels and can undo its persisted crop', async t => {
+  const journal = [{ seq: 1, action: 'add_op', inverse: { op_id: 'crop' } }]
+  const { page, errors, headUploads } = await fixture(t, { journal })
+  await expect.poll(() => page.evaluate(() => window.editorTest.stack.canUndo.value)).toBe(true)
+  await expect.poll(() => pixels(page).then(p => p.composite)).toEqual({
+    size: [120, 120], pixel: [255, 0, 0, 255],
+  })
+  await expect.poll(() => headUploads.length).toBe(1)
+  assert.match(headUploads[0].name, /^head-[0-9a-f]{8}\.png$/)
+  assert.equal(headUploads[0].subdir, 'cache')
+  await page.evaluate(() => { window.editorTest.stack.undo(); return window.editorTest.render() })
+  assert.deepEqual((await pixels(page)).composite, { size: [240, 120], pixel: [255, 0, 0, 255] })
   assert.deepEqual(errors, [])
 })

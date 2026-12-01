@@ -923,6 +923,9 @@ async def lifespan(app: FastAPI):
         # Initialize all profile databases
         await registry.init_all_databases()
         await retire_legacy_receipts(settings, registry)
+        from image_stack_service import retire_legacy_caches
+        for profile in settings.profiles:
+            await asyncio.to_thread(retire_legacy_caches, profile.id)
         log.info("databases initialized", count=len(settings.profiles))
 
         # Structured manifests must be readable before automatic Asset

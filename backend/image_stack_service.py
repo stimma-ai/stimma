@@ -6,12 +6,12 @@ The document is a *directory* at the WorkingDocument's ``state_locator``:
       document.json      the current stack — small, atomically rewritten
       journal.jsonl      recent undo history, append-mostly and bounded
       payloads/          masks, patches, stroke json, raster layers
-      cache/             composite intermediates; reconstructible, deletable
 
 Payload storage is deliberately pack-ratty, but undo history is not. Deleting
 a step removes it from ``document.json`` only; its payloads stay, while the
 journal retains a bounded window of recent actions and their inverses.
-``cache/`` is reconstructible from document + payloads + base.
+Composite intermediates live under the sandbox cache, scoped by profile and
+document. They are reconstructible from document + payloads + base.
 
 There is exactly one writer (the editor screen for that asset), no concurrent
 access and no indexed queries, which is why this is JSON and an append-mostly
@@ -23,17 +23,22 @@ stacks ever outgrow this.
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import re
 import shutil
+import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
 
 import app_dirs
+from core.logging import get_logger
 from database import WorkingDocument
+
+log = get_logger(__name__)
 
 
 EDITOR_TYPE = "image-stack"
@@ -71,7 +76,70 @@ def document_dir(document: WorkingDocument, profile_id: str) -> Path:
 
 def ensure_layout(directory: Path) -> None:
     (directory / "payloads").mkdir(parents=True, exist_ok=True)
-    (directory / "cache").mkdir(parents=True, exist_ok=True)
+
+
+# The profile remover runs in a worker thread and can unlink an open SQLite DB.
+profile_render_lock = threading.Lock()
+
+
+def profile_render_cache(profile_id: str) -> Path:
+    if Path(profile_id).name != profile_id or profile_id in {"", ".", ".."}:
+        raise ImageStackError("Invalid cache profile")
+    return app_dirs.get_cache_dir() / "profiles" / profile_id / "image_stacks"
+
+
+def render_cache_dir(profile_id: str, document_id: int) -> Path:
+    return profile_render_cache(profile_id) / str(document_id)
+
+
+def checked_cache_path(path: Path) -> Path:
+    # Allow a relocated sandbox root, but never follow redirected descendants.
+    root = app_dirs.get_cache_dir()
+    try:
+        expected = root.resolve() / path.relative_to(root)
+        resolved = path.resolve()
+    except (RuntimeError, ValueError) as exc:
+        raise ImageStackError("Invalid image stack cache") from exc
+    if ".." in path.parts or path.is_symlink() or resolved != expected:
+        raise ImageStackError("Redirected image stack cache")
+    return path
+
+
+def discard_render_cache(path: Path) -> None:
+    try:
+        shutil.rmtree(checked_cache_path(path))
+    except FileNotFoundError:
+        pass
+
+
+def retire_legacy_caches(profile_id: str) -> None:
+    """Discard only files minted by the old render writer in a private stack tree."""
+    profile = app_dirs.get_profile_dir(profile_id)
+    data = app_dirs.get_data_dir()
+    for root in (profile / "image_stacks", profile / "state" / "image_stacks"):
+        try:
+            if root.resolve() != data.resolve() / root.relative_to(data) or not root.is_dir():
+                continue
+            documents = list(root.iterdir())
+        except (OSError, RuntimeError) as exc:
+            log.warning("image stack cache discovery deferred", error_type=type(exc).__name__)
+            continue
+        for doc in documents:
+            if not re.fullmatch(r"[1-9][0-9]*", doc.name):
+                continue
+            cache = doc / "cache"
+            try:
+                if cache.resolve() != root.resolve() / doc.name / "cache" or not cache.is_dir():
+                    continue
+                for path in cache.glob("head-*.png"):
+                    if _HEAD_CACHE_NAME.fullmatch(path.name) and not path.is_symlink() and path.is_file():
+                        path.unlink(missing_ok=True)
+                cache.rmdir()
+            except OSError as exc:
+                if exc.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+                    log.warning("image stack cache retirement deferred", error_type=type(exc).__name__)
+            except RuntimeError:  # A symlink loop on older Python versions.
+                continue
 
 
 def _write_json_atomic(path: Path, payload: Any) -> None:
@@ -262,37 +330,37 @@ async def read_journal(directory: Path) -> list[dict]:
 # payloads/ and cache/
 # ---------------------------------------------------------------------------
 
-def resolve_payload(directory: Path, name: str, *, subdir: str = "payloads") -> Path:
-    if subdir not in {"payloads", "cache"}:
-        raise ImageStackError(f"Unknown payload subdirectory: {subdir}")
-    if not _SAFE_NAME.match(name or ""):
+def resolve_payload(root: Path, name: str, *, cache: bool = False) -> Path:
+    if not _SAFE_NAME.fullmatch(name or ""):
         raise ImageStackError("Invalid payload name")
-    path = (directory / subdir / name).resolve()
-    root = (directory / subdir).resolve()
+    if cache:
+        return checked_cache_path(root / name)
+    path = (root / name).resolve()
+    root = root.resolve()
     if root != path.parent:
         raise ImageStackError("Invalid payload name")
     return path
 
 
-async def write_payload(
-    directory: Path, name: str, data: bytes, *, subdir: str = "payloads"
-) -> Path:
-    path = resolve_payload(directory, name, subdir=subdir)
-    ensure_layout(directory)
-
-    def _write() -> None:
-        temp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
-        try:
-            temp.write_bytes(data)
-            os.replace(temp, path)
-        finally:
-            temp.unlink(missing_ok=True)
-
-    await asyncio.to_thread(_write)
-    return path
+def write_payload(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        temp.write_bytes(data)
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
-async def prune_head_caches(directory: Path, keep: str) -> None:
+def write_render_cache(profile_id: str, path: Path, data: bytes) -> None:
+    with profile_render_lock:
+        profile = app_dirs.get_profile_dir(profile_id)
+        if not profile.is_dir() or (profile / app_dirs.PROFILE_DELETED_MARKER).exists():
+            raise ImageStackError("Profile was deleted")
+        write_payload(checked_cache_path(path), data)
+
+
+async def prune_head_caches(cache: Path, keep: str) -> None:
     """Keep only the newest hash-addressed materialized stack head.
 
     Other cache residents (selection derivatives and future intermediates) are
@@ -302,7 +370,6 @@ async def prune_head_caches(directory: Path, keep: str) -> None:
         return
 
     def _prune() -> None:
-        cache = directory / "cache"
         if not cache.exists():
             return
         for path in cache.glob("head-*.png"):
@@ -310,14 +377,6 @@ async def prune_head_caches(directory: Path, keep: str) -> None:
                 path.unlink(missing_ok=True)
 
     await asyncio.to_thread(_prune)
-
-
-async def clear_cache(directory: Path) -> None:
-    """Drop the only subtree that is safe to drop."""
-    cache = directory / "cache"
-    if cache.exists():
-        await asyncio.to_thread(shutil.rmtree, cache, True)
-    ensure_layout(directory)
 
 
 async def directory_size(directory: Path) -> int:

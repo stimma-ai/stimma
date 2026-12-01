@@ -19,6 +19,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import image_stack_service as stack
@@ -368,6 +369,14 @@ async def name_edit(request: NameEditRequest):
         return NameEditResponse()
 
 
+def _payload_path(directory: Path, document_id: int, subdir: str, name: str) -> Path:
+    if subdir == "payloads":
+        return stack.resolve_payload(directory / "payloads", name)
+    if subdir == "cache":
+        return stack.resolve_payload(stack.render_cache_dir(get_current_profile(), document_id), name, cache=True)
+    raise stack.ImageStackError("Unknown payload subdirectory")
+
+
 @router.post("/{document_id}/payloads")
 async def upload_stack_payload(
     document_id: int,
@@ -377,12 +386,18 @@ async def upload_stack_payload(
     session: AsyncSession = Depends(get_db_session),
 ):
     """Store a mask, patch, stroke set or rendered layer under its op's name."""
-    _, directory = await _load_document(session, document_id)
     data = await file.read()
+    if subdir == "cache":
+        # Serialize the live-document check and cache publication with identity deletion.
+        await session.execute(text("BEGIN IMMEDIATE"))
+    _, directory = await _load_document(session, document_id)
     try:
-        await stack.write_payload(directory, name, data, subdir=subdir)
+        path = _payload_path(directory, document_id, subdir, name)
         if subdir == "cache":
-            await stack.prune_head_caches(directory, keep=name)
+            await asyncio.to_thread(stack.write_render_cache, get_current_profile(), path, data)
+            await stack.prune_head_caches(path.parent, keep=name)
+        else:
+            await asyncio.to_thread(stack.write_payload, path, data)
     except stack.ImageStackError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return {"ref": f"{subdir}/{name}", "bytes": len(data)}
@@ -397,7 +412,7 @@ async def get_stack_payload(
 ):
     _, directory = await _load_document(session, document_id)
     try:
-        path = stack.resolve_payload(directory, name, subdir=subdir)
+        path = _payload_path(directory, document_id, subdir, name)
     except stack.ImageStackError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     if not path.exists():
@@ -416,6 +431,9 @@ async def clear_stack_cache(
 ):
     """Discard composite intermediates. Safe by construction: pure function of
     document + payloads + base."""
-    _, directory = await _load_document(session, document_id)
-    await stack.clear_cache(directory)
+    await _load_document(session, document_id)
+    try:
+        await asyncio.to_thread(stack.discard_render_cache, stack.render_cache_dir(get_current_profile(), document_id))
+    except stack.ImageStackError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     return {"ok": True}

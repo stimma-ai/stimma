@@ -425,6 +425,11 @@ def test_profile_folder_in_use_is_removed_later(tmp_path, monkeypatch):
     unmarked = tmp_path / "profile-unmarked"  # not ours to remove
     unmarked.mkdir()
 
+    import image_stack_service as stack
+    monkeypatch.setattr(stack.app_dirs, "get_cache_dir", lambda: tmp_path / "cache")
+    renders = stack.render_cache_dir(gone.name, 1)
+    renders.mkdir(parents=True)
+    (renders / "head-12345678.png").write_bytes(b"cached")
     real_unlink = type(gone).unlink
 
     def busy_unlink(self, *args, **kwargs):
@@ -441,6 +446,7 @@ def test_profile_folder_in_use_is_removed_later(tmp_path, monkeypatch):
     monkeypatch.setattr(settings_routes, "get_settings", lambda: SimpleNamespace(profiles=[SimpleNamespace(id="profile-kept")]))
     settings_routes.remove_deleted_profile_dirs()
     assert not gone.exists()
+    assert not renders.exists()
     assert kept.is_dir() and unmarked.is_dir()
     shutil.rmtree(kept)
 

@@ -236,6 +236,8 @@ class TestA3ImageStackManagedArtifact:
         (expected_stack_dir / "journal.jsonl").write_text('{"op":"stroke"}\n', encoding="utf-8")
         (expected_stack_dir / "payloads" / "p1.bin").write_bytes(b"payload")
         (expected_stack_dir / "cache" / "c1.png").write_bytes(b"cached")
+        from image_stack_service import render_cache_dir
+        render_cache = render_cache_dir("default", doc_id)
         assert expected_stack_dir.is_dir()
 
         async with db_session() as session:
@@ -245,9 +247,13 @@ class TestA3ImageStackManagedArtifact:
             await permanently_delete_asset(session, asset_id=asset_id, profile_id="default")
             await session.commit()
 
+        # The unlink manifest covers even a cache absent when deletion was queued.
+        render_cache.mkdir(parents=True, exist_ok=True)
+        (render_cache / "head-12345678.png").write_bytes(b"render")
         while await _process_profile("default"):
             pass
         assert not expected_stack_dir.exists()
+        assert not render_cache.exists()
 
 
 # ---------------------------------------------------------------------------
