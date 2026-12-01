@@ -866,6 +866,8 @@ class TestAutosave:
                 )
             )
             assert head_owner is not None
+            displaced = await session.get(MediaItem, first.json()["media_id"])
+            assert displaced.deletion_pending_at is not None
 
             live = (await session.execute(
                 select(AssetRevision).where(
@@ -955,6 +957,8 @@ class TestAutosave:
             )
             assert asset.current_revision_id == base_revision_id
             assert autosave_revision.deleted_at is not None
+            displaced = await session.get(MediaItem, autosave_revision.primary_media_id)
+            assert displaced.deletion_pending_at is not None
 
     async def test_empty_stack_keeps_autosave_when_a_saved_version_exists(
         self, client: httpx.AsyncClient, db_session, tmp_path

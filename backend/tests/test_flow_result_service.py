@@ -5,7 +5,7 @@ import json
 import pytest
 from sqlalchemy import select
 
-from database import Asset, AssetRevision, ContainerMember, MediaOwner
+from database import Asset, AssetRevision, ContainerMember, Flow, MediaOwner
 from flow_dsl import output
 from flow_dsl.errors import DSLMisuseError
 from flow_result_service import (
@@ -29,6 +29,7 @@ def test_output_disposition_vocabulary_is_explicit():
 @pytest.mark.asyncio
 async def test_internal_flow_media_is_contextual_not_an_asset(db_session):
     async with db_session() as session:
+        session.add(Flow(id=41, name="flow"))
         media = await create_media_item(session)
         media_id = media.id
         asset_ids = await finalize_flow_media_result(
@@ -58,6 +59,7 @@ async def test_internal_flow_media_is_contextual_not_an_asset(db_session):
 @pytest.mark.asyncio
 async def test_independent_flow_output_promotes_and_releases_context_owner(db_session):
     async with db_session() as session:
+        session.add(Flow(id=42, name="flow"))
         media = await create_media_item(session)
         media_id = media.id
         asset_ids = await finalize_flow_media_result(
@@ -87,6 +89,7 @@ async def test_independent_flow_output_promotes_and_releases_context_owner(db_se
 @pytest.mark.asyncio
 async def test_container_flow_output_keeps_bare_cells_embedded(db_session):
     async with db_session() as session:
+        session.add(Flow(id=43, name="flow"))
         first = await create_media_item(session, file_path="/tmp/flow-cell-a.png")
         second = await create_media_item(session, file_path="/tmp/flow-cell-b.png")
         grid = await create_media_item(
@@ -125,6 +128,7 @@ async def test_container_flow_output_keeps_bare_cells_embedded(db_session):
 @pytest.mark.asyncio
 async def test_rerun_replaces_equation_media_ownership(db_session):
     async with db_session() as session:
+        session.add(Flow(id=44, name="flow"))
         first = await create_media_item(session, file_path="/tmp/flow-old.png")
         second = await create_media_item(session, file_path="/tmp/flow-new.png")
         await finalize_flow_media_result(
@@ -150,11 +154,14 @@ async def test_rerun_replaces_equation_media_ownership(db_session):
             )
         ))
         assert [owner.media_id for owner in live] == [second.id]
+        assert first.deletion_pending_at is not None
+        assert second.deletion_pending_at is None
 
 
 @pytest.mark.asyncio
 async def test_release_and_reconcile_remove_stale_flow_roots(db_session):
     async with db_session() as session:
+        session.add(Flow(id=45, name="flow"))
         keep = await create_media_item(session, file_path="/tmp/flow-keep.png")
         remove = await create_media_item(session, file_path="/tmp/flow-remove.png")
         await finalize_flow_media_result(
@@ -183,3 +190,5 @@ async def test_release_and_reconcile_remove_stale_flow_roots(db_session):
             equation_keys=["r/keep$0"],
         )
         assert explicitly_released == [keep.id]
+        assert remove.deletion_pending_at is not None
+        assert keep.deletion_pending_at is not None

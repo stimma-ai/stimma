@@ -8,13 +8,14 @@ browse behavior during the migration.
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import (
     Asset,
     AssetRevision,
     AssetSnapshot,
+    Flow,
     ManagedArtifact,
     MediaItem,
     MediaOwner,
@@ -91,7 +92,27 @@ async def acquire_media_owner(
     allow_deleted: bool = False,
 ) -> MediaOwner:
     """Create an idempotent strong-retention edge to Media."""
-    await _live_media(session, media_id, allow_deleted=allow_deleted)
+    # Reserve the SQLite writer before inspecting any cached owner. A session
+    # may have read this Media before another writer installed the barrier.
+    conditions = [MediaItem.id == media_id, MediaItem.deletion_pending_at.is_(None)]
+    if not allow_deleted:
+        conditions.append(MediaItem.deleted_at.is_(None))
+    reserved = await session.scalar(
+        update(MediaItem).where(*conditions)
+        .values(indexed_date=MediaItem.indexed_date).returning(MediaItem.id)
+    )
+    if reserved is None:
+        raise AssetServiceError("Media is unavailable")
+    if root_kind == "working_document" and not await session.scalar(
+        select(WorkingDocument.id).where(
+            WorkingDocument.id == root_id, WorkingDocument.deleted_at.is_(None)
+        )
+    ):
+        raise AssetServiceError("Working document is unavailable")
+    if root_kind == "flow_equation" and not await session.scalar(
+        select(Flow.id).where(Flow.id == str(root_id).partition(":")[0])
+    ):
+        raise AssetServiceError("Flow is unavailable")
     root_id_string = str(root_id)
 
     if idempotency_key:
@@ -312,6 +333,7 @@ async def retire_autosave_revision(
     keep it alive if they exist.
     """
     now = datetime.utcnow()
+    displaced = {revision.primary_media_id}
     revision.deleted_at = now
     owners = await session.scalars(
         select(MediaOwner).where(
@@ -321,6 +343,7 @@ async def retire_autosave_revision(
         )
     )
     for owner in owners:
+        displaced.add(owner.media_id)
         owner.deleted_at = now
     snapshots = list(await session.scalars(
         select(AssetSnapshot).where(
@@ -338,10 +361,13 @@ async def retire_autosave_revision(
             )
         )
         for owner in snapshot_owners:
+            displaced.add(owner.media_id)
             owner.deleted_at = now
         for snapshot in snapshots:
+            displaced.add(snapshot.media_id)
             snapshot.deleted_at = now
-    await session.flush()
+    from delete_operations import queue_released_media
+    await queue_released_media(session, displaced)
 
 
 async def update_autosave_revision(

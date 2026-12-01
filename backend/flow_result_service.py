@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import json
+import sqlite3
+from contextlib import closing
 from datetime import datetime
 
-from sqlalchemy import select
+from delete_operations import queue_released_media
+
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from asset_association_service import (
@@ -14,7 +19,8 @@ from asset_association_service import (
 from asset_service import AssetServiceError, acquire_media_owner, create_asset_from_media
 from sprite_document import container_type_for_format
 from container_service import create_container_asset_from_media, infer_structured_member_specs
-from database import MediaItem, MediaOwner
+from database import Flow, MediaItem, MediaOwner
+from flow_runtime.paths import get_flow_state_db_path
 
 
 VALID_FLOW_OUTPUT_DISPOSITIONS = frozenset(
@@ -43,20 +49,6 @@ async def finalize_flow_media_result(
 
     root_id = f"{flow_id}:{equation_key}"
     ordered_ids = list(dict.fromkeys(int(media_id) for media_id in media_ids))
-    prior_owners = list(
-        await session.scalars(
-            select(MediaOwner).where(
-                MediaOwner.root_kind == "flow_equation",
-                MediaOwner.root_id == root_id,
-                MediaOwner.deleted_at.is_(None),
-            )
-        )
-    )
-    released_at = datetime.utcnow()
-    for owner in prior_owners:
-        if owner.media_id not in ordered_ids:
-            owner.deleted_at = released_at
-
     media_items: list[MediaItem] = []
     for media_id in ordered_ids:
         media = await session.get(MediaItem, media_id)
@@ -72,8 +64,12 @@ async def finalize_flow_media_result(
             idempotency_key=f"flow:{root_id}:media:{media_id}",
         )
 
+    equation_owners = (
+        (MediaOwner.root_kind == "flow_equation"),
+        (MediaOwner.root_id == root_id),
+    )
     if disposition in {"internal", "ephemeral"}:
-        await session.flush()
+        await _release(session, *equation_owners, MediaOwner.media_id.not_in(ordered_ids))
         return []
     if disposition == "container" and len(media_items) != 1:
         raise AssetServiceError("Container Flow output requires exactly one Media item")
@@ -111,20 +107,47 @@ async def finalize_flow_media_result(
             await attach_asset_to_project(session, project_id, asset.id)
         asset_ids.append(asset.id)
 
-    owners = list(
-        await session.scalars(
-            select(MediaOwner).where(
-                MediaOwner.media_id.in_(ordered_ids),
-                MediaOwner.root_kind == "flow_equation",
-                MediaOwner.root_id == root_id,
-                MediaOwner.deleted_at.is_(None),
-            )
-        )
-    )
-    for owner in owners:
-        owner.deleted_at = released_at
-    await session.flush()
+    await _release(session, *equation_owners)
     return asset_ids
+
+
+async def _release(session, *conditions):
+    rows = (await session.execute(
+        update(MediaOwner)
+        .where(MediaOwner.deleted_at.is_(None), *conditions)
+        .values(deleted_at=datetime.utcnow())
+        .returning(MediaOwner.media_id, MediaOwner.root_id, MediaOwner.role)
+    )).all()
+    ids = [row.media_id for row in rows]
+    if rows:
+        await _retain_copied_results(session, rows)
+    await queue_released_media(session, ids)
+    return ids
+
+
+async def _retain_copied_results(session, released):
+    # Forks copy the parent's state.db. Older forks have no ledger entry for
+    # inherited results. Materialize their edges while the releasing writer
+    # still holds the profile lock, including forks that can be restored.
+    flow_id = int(released[0].root_id.partition(":")[0])
+    children = list(await session.scalars(select(Flow.id).where(Flow.parent_id == flow_id)))
+    while children:
+        for child_id in children:
+            path = get_flow_state_db_path(child_id)
+            if not path.is_file():
+                continue
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+                for media_id, root, role in released:
+                    key = root.partition(":")[2]
+                    row = db.execute(
+                        "SELECT result_media_ids FROM equations WHERE equation_key = ?", (key,)
+                    ).fetchone()
+                    if row and row[0] and media_id in json.loads(row[0]):
+                        await acquire_media_owner(
+                            session, media_id=media_id, root_kind="flow_equation",
+                            root_id=f"{child_id}:{key}", role=role,
+                        )
+        children = list(await session.scalars(select(Flow.id).where(Flow.parent_id.in_(children))))
 
 
 async def release_flow_media_results(
@@ -135,24 +158,17 @@ async def release_flow_media_results(
     ephemeral_only: bool = False,
 ) -> list[int]:
     """Release strong FlowEquation roots after invalidation or run cleanup."""
-    query = select(MediaOwner).where(
+    conditions = [
         MediaOwner.root_kind == "flow_equation",
         MediaOwner.root_id.like(f"{flow_id}:%"),
-        MediaOwner.deleted_at.is_(None),
-    )
+    ]
     if equation_keys is not None:
-        root_ids = [f"{flow_id}:{key}" for key in equation_keys]
-        if not root_ids:
+        if not equation_keys:
             return []
-        query = query.where(MediaOwner.root_id.in_(root_ids))
+        conditions.append(MediaOwner.root_id.in_([f"{flow_id}:{key}" for key in equation_keys]))
     if ephemeral_only:
-        query = query.where(MediaOwner.role == "ephemeral")
-    owners = list(await session.scalars(query))
-    released_at = datetime.utcnow()
-    for owner in owners:
-        owner.deleted_at = released_at
-    await session.flush()
-    return [owner.media_id for owner in owners]
+        conditions.append(MediaOwner.role == "ephemeral")
+    return await _release(session, *conditions)
 
 
 async def reconcile_flow_media_results(
@@ -163,22 +179,8 @@ async def reconcile_flow_media_results(
 ) -> list[int]:
     """Release owners left by equations removed while a runtime was offline."""
     prefix = f"{flow_id}:"
-    owners = list(
-        await session.scalars(
-            select(MediaOwner).where(
-                MediaOwner.root_kind == "flow_equation",
-                MediaOwner.root_id.like(f"{prefix}%"),
-                MediaOwner.deleted_at.is_(None),
-            )
-        )
+    return await _release(
+        session, MediaOwner.root_kind == "flow_equation",
+        MediaOwner.root_id.like(f"{prefix}%"),
+        MediaOwner.root_id.not_in([f"{prefix}{key}" for key in live_equation_keys]),
     )
-    stale = [
-        owner
-        for owner in owners
-        if owner.root_id[len(prefix):] not in live_equation_keys
-    ]
-    released_at = datetime.utcnow()
-    for owner in stale:
-        owner.deleted_at = released_at
-    await session.flush()
-    return [owner.media_id for owner in stale]

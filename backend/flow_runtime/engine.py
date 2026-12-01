@@ -192,6 +192,7 @@ class FlowRun:
         self._sem = asyncio.Semaphore(config.concurrency)
         self._wakeup = asyncio.Event()
         self._in_flight: dict[str, asyncio.Task[None]] = {}
+        self._media_release_tasks: set[asyncio.Task] = set()
         self._pending_hitl: dict[int, PendingHitl] = {}  # task_id -> record
         self._paused_event = asyncio.Event()
         self._paused_event.set()  # not paused by default
@@ -443,6 +444,7 @@ class FlowRun:
             self._invalidate_equation(key, direct=True)
         if self.config.release_media_results is not None:
             await self.config.release_media_results([], True)
+        await self._drain_media_releases()
         self._stopped_event.set()
 
     async def wait_quiescent(self, timeout: Optional[float] = None) -> None:
@@ -1334,7 +1336,15 @@ class FlowRun:
                     equation_keys,
                 )
 
-        asyncio.create_task(release())
+        task = asyncio.create_task(release())
+        self._media_release_tasks.add(task)
+        task.add_done_callback(self._media_release_tasks.discard)
+
+    async def _drain_media_releases(self) -> None:
+        # Invalidations are synchronous. Finish their queued writes before
+        # a new evaluator can publish under a reused equation key.
+        while self._media_release_tasks:
+            await asyncio.shield(asyncio.gather(*self._media_release_tasks))
 
     # ------------------------------------------------------------------
     # Scheduler loop
@@ -1389,6 +1399,7 @@ class FlowRun:
             raise
 
     async def _schedule_ready(self) -> int:
+        await self._drain_media_releases()
         ready = self.graph.ready_equations()
         # Keep cap: only schedule up to (concurrency - in_flight) this tick.
         available = self.config.concurrency - len(self._in_flight)
@@ -1456,6 +1467,7 @@ class FlowRun:
             disposition = spec.get("disposition") or "independent"
 
         if self.config.finalize_media_results is not None:
+            await self._drain_media_releases()
             await self.config.finalize_media_results(
                 eq.key, media_ids, disposition
             )

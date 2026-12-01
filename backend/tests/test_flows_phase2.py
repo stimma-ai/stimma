@@ -258,12 +258,21 @@ async def test_media_finalization_covers_foreach_wrapper(isolated_store_and_db):
     async def finalize(key: str, media_ids: list[int], disposition: str) -> None:
         finalized.append((key, media_ids, disposition))
 
+    release_started = asyncio.Event()
+    allow_release = asyncio.Event()
+
+    async def release(keys, ephemeral_only):
+        if keys:
+            release_started.set()
+            await allow_release.wait()
+
     run = FlowRun(
         graph,
         FlowRunConfig(
             flow_id=8801,
             state_db_path=db_path,
             finalize_media_results=finalize,
+            release_media_results=release,
         ),
         evaluators=registry,
         store=store,
@@ -271,14 +280,24 @@ async def test_media_finalization_covers_foreach_wrapper(isolated_store_and_db):
     await run.start()
     try:
         await run.wait_quiescent(timeout=3)
+        first_results = list(finalized)
+        key = next(key for key, _, _ in first_results if graph.get(key).equation_type.value == "tool_call")
+        run.invalidate(key)
+        await asyncio.wait_for(release_started.wait(), timeout=1)
+        await asyncio.sleep(0.02)
+        assert finalized == first_results
+        allow_release.set()
+        await run.wait_quiescent(timeout=3)
+        assert len(finalized) > len(first_results)
     finally:
+        allow_release.set()
         await run.stop()
 
     output_key = graph.output_keys[0]
     assert (output_key, [101, 102], "independent") in finalized
     # Each tool result and its per-iteration control wrapper are retained;
     # the surfaced foreach wrapper then promotes the combined result.
-    assert len([row for row in finalized if row[2] == "internal"]) == 4
+    assert len([row for row in first_results if row[2] == "internal"]) == 4
 
 
 @pytest.mark.asyncio
