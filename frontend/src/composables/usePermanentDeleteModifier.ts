@@ -1,9 +1,7 @@
 import { computed, onBeforeUnmount, ref } from 'vue'
 
 // Holding the "skip Trash" modifier turns a Trash action into a permanent
-// delete. Ctrl on Windows and Linux. On macOS a Ctrl-click is a right-click,
-// so Option takes its place there, as in Finder's menus.
-export const IS_MAC = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent || '')
+// delete: Alt, which is Option on macOS, as in Finder's menus.
 
 type ModifierEvent = Pick<KeyboardEvent, 'ctrlKey' | 'altKey' | 'metaKey' | 'shiftKey'>
 
@@ -11,7 +9,7 @@ type ModifierEvent = Pick<KeyboardEvent, 'ctrlKey' | 'altKey' | 'metaKey' | 'shi
 export function isPermanentDeleteEvent(event?: ModifierEvent | null): boolean {
   if (!event) return false
   if (event.metaKey || event.shiftKey) return false
-  return IS_MAC ? event.altKey && !event.ctrlKey : event.ctrlKey && !event.altKey
+  return event.altKey && !event.ctrlKey
 }
 
 // One listener set for the whole app. Touch-only devices never send these

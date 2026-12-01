@@ -2213,7 +2213,7 @@ let foreverModeUnsubscribers: Array<() => void> = []
 const { getMediaItem, getMediaFileUrl, getThumbnailUrl, getMseLoopUrls, getProject } = useMediaApi()
 const { removeAssets } = useAssetTrash()
 const trashAsset = (assetId: number, permanent = false) => removeAssets([assetId], permanent)
-// Ctrl (Option on macOS) over the stage trash button: Delete permanently.
+// Alt (Option on macOS) over the stage trash button: Delete permanently.
 const { armed: stageTrashArmed, hoverHandlers: stageTrashHoverHandlers } = usePermanentDeleteHover()
 const { formatRemainingTime } = useExpirationClock()
 const { compareState, enterCompare, exitCompare, swapImages: swapCompareImages } = useCompare()

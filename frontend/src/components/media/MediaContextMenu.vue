@@ -1100,7 +1100,7 @@ const { activeProjectId: workingProjectId } = useWorkingContext()
 const { tabs: workspaceTabs, resolveToolInstance } = useWorkspaceTabs()
 const contextMenu = useMediaContextMenu()
 const { removeAssets } = useAssetTrash()
-// Holding Ctrl (Option on macOS) over Move to trash turns it into Delete
+// Holding Alt (Option on macOS) over Move to trash turns it into Delete
 // permanently. Embedded container members and bare Media have no Trash to skip.
 const { armed: trashArmed, hoverHandlers: trashHoverHandlers } = usePermanentDeleteHover()
 const canSkipTrash = computed(() => !memberOf.value?.embedded && targetAssetIds.value.length > 0)

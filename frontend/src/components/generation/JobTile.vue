@@ -281,7 +281,7 @@ const emit = defineEmits<{
   (e: 'remix-media', mediaId: number): void
 }>()
 
-// Ctrl (Option on macOS) over the trash button: Delete permanently.
+// Alt (Option on macOS) over the trash button: Delete permanently.
 const { armed: trashArmed, hoverHandlers: trashHoverHandlers } = usePermanentDeleteHover()
 
 const { getMediaFileUrl, getThumbnailUrl, getMseLoopUrls } = useMediaApi()

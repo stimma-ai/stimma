@@ -801,7 +801,7 @@ useGlobalKeyboardShortcuts({
       if (props.isTrashMode) {
         handleBulkPermanentDelete()
       } else {
-        // Ctrl+Delete (Option+Delete on macOS) skips Trash.
+        // Alt+Delete (Option+Delete on macOS) skips Trash.
         handleMoveToTrash({ permanent: isPermanentDeleteEvent(event) })
       }
       return
