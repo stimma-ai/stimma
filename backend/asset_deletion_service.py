@@ -408,11 +408,21 @@ async def permanently_delete_asset(
     existing_locators = {artifact.locator for artifact in artifacts}
     for document in documents:
         locator = document.state_locator
-        if not locator and document.editor_type == "image_stack":
+        if document.editor_type in {"image-stack", "image_stack"}:
             import image_stack_service as stack
-            candidate = stack.document_dir(document, profile_id)
-            if candidate.exists():
-                locator = str(candidate)
+
+            cache_artifact = ManagedArtifact(
+                owner_kind="working_document", owner_id=str(document.id),
+                artifact_kind="image_stack_render_cache",
+                locator=str(stack.render_cache_dir(profile_id, document.id)),
+            )
+            session.add(cache_artifact)
+            await session.flush()
+            artifacts.append(cache_artifact)
+            if not locator:
+                candidate = stack.document_dir(document, profile_id)
+                if candidate.exists():
+                    locator = str(candidate)
         if locator and locator not in existing_locators:
             fallback_artifact = ManagedArtifact(
                 owner_kind="working_document",

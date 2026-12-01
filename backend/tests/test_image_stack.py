@@ -78,7 +78,84 @@ class TestOpen:
             directory = Path(document.state_locator)
 
         assert (directory / "payloads").is_dir()
-        assert (directory / "cache").is_dir()
+        assert not (directory / "cache").exists()
+
+    async def test_upgrade_preserves_stack_and_undo_payloads(self, client, db_session, tmp_path):
+        doc_id, base = await _open(client, db_session, tmp_path, "legacy-cache")
+        api = f"/api/image-stack/{doc_id}"
+        document = _document(base)
+        journal = [{"seq": 1, "action": "remove_op", "inverse": {
+            "index": 0, "op": {"id": "paint", "raster_ref": "payloads/layer.png"},
+        }}]
+        assert (await client.put(f"{api}/document", json={"document": document})).is_success
+        assert (await client.post(f"{api}/journal", json={"entries": journal})).is_success
+        async with db_session() as session:
+            directory = Path((await session.get(WorkingDocument, doc_id)).state_locator)
+        layer = directory / "payloads" / "layer.png"
+        layer.write_bytes(_png_bytes())
+        durable = {p: p.read_bytes() for p in (directory / "document.json", directory / "journal.jsonl", layer)}
+        legacy = directory / "cache"
+        legacy.mkdir()
+        head = "head-12345678.png"
+        (legacy / head).write_bytes(b"old render")
+        (legacy / "unknown.png").write_bytes(b"keep")
+        (legacy / "head-abcdabcd.png").symlink_to(layer)
+        external = tmp_path / "external"
+        external.mkdir()
+        (external / head).write_bytes(b"outside")
+        sibling = directory.parent / "99999999"
+        sibling.mkdir()
+        (sibling / "cache").symlink_to(external, target_is_directory=True)
+
+        stack.retire_legacy_caches("default")
+        stack.retire_legacy_caches("default")
+        assert not (legacy / head).exists()
+        assert (legacy / "unknown.png").read_bytes() == b"keep"
+        assert (legacy / "head-abcdabcd.png").is_symlink()
+        assert (external / head).read_bytes() == b"outside"
+        assert {p: p.read_bytes() for p in durable} == durable
+
+        opened = (await client.post("/api/image-stack/open", json={"asset_id": base["asset_id"]})).json()
+        assert opened["document_id"] == doc_id and opened["document"] == document
+        inverse = (await client.get(f"{api}/journal")).json()["entries"][0]["inverse"]
+        assert (await client.get(f"{api}/{inverse['op']['raster_ref']}")).content == durable[layer]
+        assert (await client.get(f"{api}/payloads/{head}?subdir=cache")).status_code == 404
+
+        fresh = _png_bytes(color=(0, 0, 255))
+        response = await client.post(f"{api}/payloads", files={"file": (head, fresh)},
+                                     data={"name": head, "subdir": "cache"})
+        assert response.json()["ref"] == f"cache/{head}"
+        target = stack.render_cache_dir("default", doc_id) / head
+        assert target.read_bytes() == fresh
+        assert not (legacy / head).exists()
+        assert (await client.get(f"{api}/payloads/{head}?subdir=cache")).content == fresh
+        others = [stack.render_cache_dir("second", doc_id), stack.render_cache_dir("default", doc_id + 1)]
+        for other in others:
+            other.mkdir(parents=True, exist_ok=True)
+            (other / head).write_bytes(b"other")
+        assert (await client.delete(f"{api}/cache")).is_success
+        assert not target.parent.exists()
+        assert all((other / head).read_bytes() == b"other" for other in others)
+        assert {p: p.read_bytes() for p in durable} == durable
+
+    async def test_cache_operations_reject_a_redirected_ancestor(self, client, db_session, tmp_path):
+        doc_id, _ = await _open(client, db_session, tmp_path, "redirected")
+        api = f"/api/image-stack/{doc_id}"
+        outside = tmp_path / "durable"
+        target = outside / str(doc_id) / "head-12345678.png"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"keep")
+        # Isolate this fixture's cache root from other tests sharing the profile.
+        from unittest.mock import patch
+        with patch("app_dirs.get_cache_dir", return_value=tmp_path / "cache"):
+            root = stack.profile_render_cache("default")
+            root.parent.mkdir(parents=True)
+            root.symlink_to(outside, target_is_directory=True)
+            assert (await client.get(f"{api}/payloads/{target.name}?subdir=cache")).status_code == 400
+            assert (await client.post(f"{api}/payloads", files={"file": (target.name, b"overwrite")},
+                                      data={"name": target.name, "subdir": "cache"})).status_code == 400
+            assert (await client.delete(f"{api}/cache")).status_code == 400
+        assert target.read_bytes() == b"keep"
 
     async def test_reopening_resumes_the_same_document(
         self, client: httpx.AsyncClient, db_session, tmp_path

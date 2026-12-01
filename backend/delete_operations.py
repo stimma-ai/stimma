@@ -734,6 +734,9 @@ def _unlink_staged_manifests(
         elif artifact.artifact_kind == "generation_receipt":
             from providers.result_receipt import purge_receipt_path
             purge_receipt_path(artifact.locator)
+        elif artifact.artifact_kind == "image_stack_render_cache":
+            from image_stack_service import discard_render_cache
+            discard_render_cache(Path(artifact.locator))
         elif artifact.artifact_kind == "workspace_blob":
             # Handled asynchronously under workspace_service.write_lock(profile_id)
             # after rechecking live WorkspaceDoc blob references.

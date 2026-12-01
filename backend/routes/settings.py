@@ -2424,7 +2424,10 @@ _profile_removals: set = set()
 def _remove_profile_dir(profile_dir) -> bool:
     """Remove a deleted profile's folder, its marker last so that a removal
     stopped partway is still finished later."""
+    from image_stack_service import discard_render_cache, profile_render_cache, ImageStackError
+
     try:
+        discard_render_cache(profile_render_cache(profile_dir.name))
         for child in list(profile_dir.iterdir()):
             if child.name == PROFILE_DELETED_MARKER:
                 continue
@@ -2438,7 +2441,7 @@ def _remove_profile_dir(profile_dir) -> bool:
         shutil.rmtree(profile_dir)
     except FileNotFoundError:
         pass
-    except OSError as e:
+    except (OSError, ImageStackError) as e:
         log.info("profile folder not removed yet", error_type=type(e).__name__)
         return False
     return not profile_dir.exists()
