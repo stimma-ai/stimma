@@ -201,7 +201,8 @@ async def test_interrupted_replacement_keeps_published_result_until_recovery(db_
         session.add(flow)
         old = await create_media_item(session)
         new = await create_media_item(session)
-        args = dict(flow_id=flow.id, equation_key="r/result", disposition="internal")
+        flow_id = flow.id
+        args = dict(flow_id=flow_id, equation_key="r/result", disposition="internal")
         await finalize_flow_media_result(session, media_ids=[old.id], **args)
         await session.commit()
 
@@ -210,9 +211,11 @@ async def test_interrupted_replacement_keeps_published_result_until_recovery(db_
 
         with pytest.raises(InterruptedError):
             await finalize_flow_media_result(session, media_ids=[new.id], publish=interrupt, **args)
+        await session.refresh(old)
+        await session.refresh(new)
         assert old.deletion_pending_at is None
         assert new.deletion_pending_at is None
-        assert await reconcile_flow_media_results(session, flow_id=flow.id,
+        assert await reconcile_flow_media_results(session, flow_id=flow_id,
             published_results={"r/result": {old.id}}) == [new.id]
         assert old.deletion_pending_at is None
         assert new.deletion_pending_at is not None
@@ -221,3 +224,34 @@ async def test_interrupted_replacement_keeps_published_result_until_recovery(db_
         await finalize_flow_media_result(session, media_ids=[], publish=lambda: published.append([]), **args)
         assert published == [[]]
         assert old.deletion_pending_at is not None
+
+
+@pytest.mark.asyncio
+async def test_rejected_surfaced_result_rolls_back_promotion_and_replays_only_if_published(db_session):
+    async with db_session() as session:
+        flow = Flow(name="publish")
+        session.add(flow)
+        media = await create_media_item(session)
+        fid, mid = flow.id, media.id
+        args = dict(flow_id=fid, equation_key="out", disposition="independent", media_ids=[mid])
+
+        def interrupt():
+            raise InterruptedError("publication interrupted")
+
+        with pytest.raises(InterruptedError):
+            await finalize_flow_media_result(session, **args, publish=interrupt)
+        assert await session.scalar(select(AssetRevision.id).where(AssetRevision.primary_media_id == mid)) is None
+        assert await session.scalar(select(MediaOwner.id).where(
+            MediaOwner.root_id == f"{fid}:out", MediaOwner.deleted_at.is_(None)
+        ))
+        # The profile is in the same durable state if state.db committed and
+        # the process died before the staged promotion transaction committed.
+        for _ in range(2):
+            await reconcile_flow_media_results(session, flow_id=fid,
+                published_results={"out": {mid}}, output_dispositions={"out": "independent"})
+            await session.commit()
+        revisions = list(await session.scalars(select(AssetRevision.id).where(AssetRevision.primary_media_id == mid)))
+        assert len(revisions) == 1
+        assert await session.scalar(select(MediaOwner.id).where(
+            MediaOwner.root_id == f"{fid}:out", MediaOwner.deleted_at.is_(None)
+        )) is None

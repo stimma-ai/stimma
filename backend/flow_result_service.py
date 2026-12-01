@@ -81,44 +81,6 @@ async def finalize_flow_media_result(
     if disposition == "container" and ordered_ids and len(ordered_ids) != 1:
         raise AssetServiceError("Container Flow output requires exactly one Media item")
 
-    asset_ids: list[int] = []
-    surfaced = media_items if not contextual else []
-    for media in surfaced:
-        container_type = container_type_for_format(media.file_format)
-        if container_type is not None:
-            members = await infer_structured_member_specs(
-                session, container_media=media
-            )
-            asset = await create_container_asset_from_media(
-                session,
-                media_id=media.id,
-                container_type=container_type,
-                members=members,
-                origin_type="flow_output",
-                origin_id=root_id,
-                idempotency_key=f"flow:{root_id}:media:{media.id}:asset",
-            )
-        elif disposition == "container":
-            raise AssetServiceError("Container Flow output must be a set or grid")
-        else:
-            asset = await create_asset_from_media(
-                session,
-                media_id=media.id,
-                origin_type="flow_output",
-                origin_id=root_id,
-                idempotency_key=f"flow:{root_id}:media:{media.id}:asset",
-            )
-        await mirror_media_associations_to_asset(
-            session, media_id=media.id, asset_id=asset.id
-        )
-        if project_id is not None:
-            await attach_asset_to_project(session, project_id, asset.id)
-        asset_ids.append(asset.id)
-
-    if surfaced:
-        # Promotion transfers the new payload to an Asset in this transaction.
-        # A crash before publication must not leave an extra equation owner.
-        await _release(session, *equation_owners, MediaOwner.media_id.in_(ordered_ids))
     if not ordered_ids and not await session.scalar(
         select(MediaOwner.id)
         .where(*equation_owners, MediaOwner.deleted_at.is_(None))
@@ -127,12 +89,63 @@ async def finalize_flow_media_result(
         if publish is not None:
             publish()
         return []
-    if publish is not None:
-        # state.db is a separate SQLite database. Commit the new retention
-        # first. Either side of a crash leaves every published result owned.
-        await session.commit()
+
+    async def finish():
+        asset_ids: list[int] = []
+        surfaced = media_items if not contextual else []
+        for media in surfaced:
+            container_type = container_type_for_format(media.file_format)
+            if container_type is not None:
+                members = await infer_structured_member_specs(
+                    session, container_media=media
+                )
+                asset = await create_container_asset_from_media(
+                    session,
+                    media_id=media.id,
+                    container_type=container_type,
+                    members=members,
+                    origin_type="flow_output",
+                    origin_id=root_id,
+                    idempotency_key=f"flow:{root_id}:media:{media.id}:asset",
+                )
+            elif disposition == "container":
+                raise AssetServiceError("Container Flow output must be a set or grid")
+            else:
+                asset = await create_asset_from_media(
+                    session,
+                    media_id=media.id,
+                    origin_type="flow_output",
+                    origin_id=root_id,
+                    idempotency_key=f"flow:{root_id}:media:{media.id}:asset",
+                )
+            await mirror_media_associations_to_asset(
+                session, media_id=media.id, asset_id=asset.id
+            )
+            if project_id is not None:
+                await attach_asset_to_project(session, project_id, asset.id)
+            asset_ids.append(asset.id)
+
+        if surfaced:
+            # Promotion transfers the new payload to an Asset in this transaction.
+            # A crash before publication must not leave an extra equation owner.
+            await _release(
+                session, *equation_owners, MediaOwner.media_id.in_(ordered_ids)
+            )
+        await _release(
+            session, *equation_owners, MediaOwner.media_id.not_in(ordered_ids)
+        )
+        return asset_ids
+
+    if publish is None:
+        return await finish()
+
+    # Commit only contextual protection first. Stage promotion and releases
+    # together, then publish synchronously while this transaction holds the
+    # profile writer. Rejecting a superseded attempt rolls back both changes.
+    await session.commit()
+    async with session.begin():
+        asset_ids = await finish()
         publish()
-    await _release(session, *equation_owners, MediaOwner.media_id.not_in(ordered_ids))
     return asset_ids
 
 
@@ -165,7 +178,9 @@ async def _descendants(session, flow_id):
     parents = {flow_id}
     visited = set(parents)
     while parents:
-        children = set(await session.scalars(select(Flow.id).where(Flow.parent_id.in_(parents))))
+        children = set(
+            await session.scalars(select(Flow.id).where(Flow.parent_id.in_(parents)))
+        )
         parents = children - visited
         visited.update(parents)
         for child_id in parents:
@@ -216,7 +231,13 @@ async def release_flow_media_results(
 
 
 async def reconcile_flow_media_results(
-    session, *, flow_id, published_results, equation_keys=None
+    session,
+    *,
+    flow_id,
+    published_results,
+    equation_keys=None,
+    output_dispositions=None,
+    project_id=None,
 ):
     """Replay interrupted publications and invalidations on a cold start.
 
@@ -224,7 +245,12 @@ async def reconcile_flow_media_results(
     may now publish a different result or no result at all.
     """
     prefix = f"{flow_id}:"
-    query = select(MediaOwner.id, MediaOwner.root_id, MediaOwner.media_id).where(
+    query = select(
+        MediaOwner.id,
+        MediaOwner.root_id,
+        MediaOwner.media_id,
+        MediaOwner.idempotency_key,
+    ).where(
         MediaOwner.root_kind == "flow_equation",
         MediaOwner.root_id.like(f"{prefix}%"),
         MediaOwner.deleted_at.is_(None),
@@ -233,13 +259,33 @@ async def reconcile_flow_media_results(
         query = query.where(
             MediaOwner.root_id.in_([prefix + key for key in equation_keys])
         )
-    rows = await session.execute(query)
+    rows = (await session.execute(query)).all()
     stale = [
         owner_id
-        for owner_id, root, media_id in rows
+        for owner_id, root, media_id, _ in rows
         if media_id not in published_results.get(root[len(prefix) :], ())
     ]
-    return await _release(session, MediaOwner.id.in_(stale)) if stale else []
+    released = await _release(session, MediaOwner.id.in_(stale)) if stale else []
+    # A process exit after state.db publication but before the profile commit
+    # leaves the new result under its equation owner. Finish surfaced outputs
+    # idempotently from the published IDs, including container membership.
+    if output_dispositions:
+        pending = {
+            root[len(prefix) :]
+            for _, root, mid, token in rows
+            if token == f"flow:{root}:media:{mid}"
+            and mid in published_results.get(root[len(prefix) :], ())
+        }
+        for key in pending & output_dispositions.keys():
+            await finalize_flow_media_result(
+                session,
+                flow_id=flow_id,
+                equation_key=key,
+                media_ids=list(published_results[key]),
+                disposition=output_dispositions[key],
+                project_id=project_id,
+            )
+    return released
 
 
 async def retain_fork_results(session, *, parent_id, fork_id):
@@ -260,7 +306,9 @@ async def retain_fork_results(session, *, parent_id, fork_id):
         ).all()
         if owners:
             await _retain_matching_results(session, fork_id, owners)
-        parent_id = await session.scalar(select(Flow.parent_id).where(Flow.id == parent_id))
+        parent_id = await session.scalar(
+            select(Flow.parent_id).where(Flow.id == parent_id)
+        )
 
 
 async def release_permanent_flow_results(session, flow_id):

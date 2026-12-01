@@ -389,6 +389,38 @@ async def test_inflight_result_cannot_publish_through_a_reloaded_equation(isolat
 
 
 @pytest.mark.asyncio
+async def test_reloaded_resource_failure_cannot_pause_replacement(isolated_store_and_db):
+    db_path, store = isolated_store_and_db
+
+    @flow()
+    def program():
+        with phase("Generate"):
+            return tool("mock", task_type="text-to-image", prompt="synthetic")
+
+    registry = EvaluatorRegistry()
+    runtime = FlowRuntime(8805, db_path, flow_callable=program, evaluators=registry, store=store)
+    attempts = []
+
+    async def evaluate(request):
+        attempts.append(request.equation_key)
+        if len(attempts) == 1:
+            runtime.reload_program()
+            raise EvaluatorError("obsolete resource failure", category="resource")
+        return EvaluationResult(value=321, media_ids=[321])
+
+    registry.register("tool_call", evaluate)
+    await runtime.start()
+    try:
+        await runtime.wait_quiescent(timeout=3)
+        key = attempts[0]
+        assert attempts == [key, key]
+        assert graph_db.published_media_results(db_path)[key] == {321}
+        assert graph_db.list_pending_tasks_for_equation(db_path, key) == []
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
 async def test_media_finalizer_failure_becomes_equation_failure(isolated_store_and_db):
     db_path, store = isolated_store_and_db
 

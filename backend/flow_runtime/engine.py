@@ -1528,6 +1528,7 @@ class FlowRun:
             if published:
                 log.exception("Flow result published; release will reconcile at startup")
                 return True
+            self._schedule_media_release([eq.key])
             self._finalize_failure(eq, str(exc), category=TOOL_ERROR)
             return False
         return True
@@ -1654,9 +1655,13 @@ class FlowRun:
         result: Optional[EvaluationResult] = None
         last_exc: Optional[BaseException] = None
         category = TOOL_ERROR
+        def current_attempt():
+            return (self.graph.try_get(eq.key) is eq
+                    and eq.attempt == request.attempt and eq.status == EquationStatus.COMPUTING)
+
         attempts_made = 0
         while True:
-            if eq.status == EquationStatus.INVALIDATED:
+            if not current_attempt():
                 return
             try:
                 evaluator = self.evaluators.resolve(
@@ -1672,6 +1677,8 @@ class FlowRun:
                 # failed equation.
                 return
             except BaseException as exc:  # noqa: BLE001 — classify + retry
+                if not current_attempt():
+                    return
                 last_exc = exc
                 category = classify_exception(exc)
                 budget = retry_budget(category)
@@ -1695,8 +1702,9 @@ class FlowRun:
 
         assert result is not None
         # Success.
-        if eq.status == EquationStatus.INVALIDATED:
-            # Discard: user invalidated before we saved.
+        if not current_attempt():
+            if result.media_ids:
+                self._schedule_media_release([eq.key])
             return
 
         # Persist to store and per-flow DB.
@@ -1731,7 +1739,7 @@ class FlowRun:
         )
 
     def _finalize_failure(self, eq: Equation, message: str, *, category: str) -> None:
-        if eq.status == EquationStatus.INVALIDATED:
+        if self.graph.try_get(eq.key) is not eq or eq.status == EquationStatus.INVALIDATED:
             return
         if category == TOOL_UNAVAILABLE:
             self._park_waiting_for_tool(eq, message=message)
