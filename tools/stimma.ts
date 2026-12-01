@@ -652,8 +652,8 @@ Commands:
                   Dry-run normalization of retained Stimma-created payloads;
                   add --apply --yes after backing up and stopping Stimma
   rewrite prompts --replace OLD NEW [--replace OLD NEW ...]
-                  Dry-run a literal prompt/history rewrite across every profile DB
-                  and associated PNG/JPEG metadata; add --apply --yes to write
+                  Dry-run a prompt/history rewrite across SQLite and managed media metadata;
+                  add --apply --yes to write
   tag beta [X.Y.Z]    Tag HEAD as the next beta (train = next production version)
                       (canary builds are automatic on push to main — not tag-driven)
                       --dry-run prints the next tag without creating or pushing it
@@ -2256,10 +2256,12 @@ async function main(): Promise<void> {
   let channel = "debug";
   let sandbox = "default";
   let official = false;
+  let explicitSandbox = false;
 
   while (args.length > 0) {
     if (args[0] === "--prod") {
       channel = "production";
+      explicitSandbox = true;
       args = args.slice(1);
       continue;
     }
@@ -2270,6 +2272,7 @@ async function main(): Promise<void> {
         Deno.exit(1);
       }
       channel = value;
+      explicitSandbox = true;
       if (!(channel in CHANNEL_BUNDLE_IDS)) {
         console.error(`Unknown channel: ${channel}. Valid: ${Object.keys(CHANNEL_BUNDLE_IDS).join(", ")}`);
         Deno.exit(1);
@@ -2284,6 +2287,7 @@ async function main(): Promise<void> {
         Deno.exit(1);
       }
       sandbox = value;
+      explicitSandbox = true;
       args = args.slice(args[0] === "--sandbox" ? 2 : 1);
       continue;
     }
@@ -2642,32 +2646,52 @@ async function main(): Promise<void> {
       if (sub !== "prompts") {
         printUsage();
       }
-      const applying = rest.includes("--apply");
-      if (applying) {
-        const ports = await getSandboxPorts(bundleId, sandbox);
-        for (const hostname of LOCALHOSTS) {
-          if (await isTcpPortOpen(hostname, ports.server, 200)) {
-            console.error(
-              `Refusing to rewrite while the backend is listening on ${hostname}:${ports.server}. ` +
-                "Stop Stimma for this sandbox first.",
-            );
-            Deno.exit(1);
+      const sandboxData = getDataDir(bundleId, sandbox);
+      const sandboxCache = getCacheDir(bundleId, sandbox);
+      const envData = (!explicitSandbox && Deno.env.get("STIMMA_DATA_DIR")) || undefined;
+      let dataDir = envData || sandboxData;
+      let explicitData = false;
+      let cacheDir: string | undefined;
+      const pathForBackend = (path: string) => path.startsWith("~") ? path : resolve(path);
+      const rewriteFlags: string[] = [];
+      for (let i = 0; i < rest.length; i++) {
+        const arg = rest[i];
+        if (arg === "--") {
+          rewriteFlags.push(...rest.slice(i));
+          break;
+        }
+        if (arg === "--replace") {
+          rewriteFlags.push(...rest.slice(i, i + 3));
+          i += 2;
+        } else if (arg === "--data-dir" || arg === "--cache-dir" ||
+                   arg.startsWith("--data-dir=") || arg.startsWith("--cache-dir=")) {
+          const equals = arg.indexOf("=");
+          const value = equals >= 0 ? arg.slice(equals + 1) : rest[++i];
+          if (!value || (equals < 0 && value.startsWith("--"))) {
+            console.error("Rewrite path option requires a directory.");
+            Deno.exit(2);
           }
+          if (arg.startsWith("--data-dir")) {
+            dataDir = value;
+            explicitData = true;
+          } else {
+            cacheDir = value;
+          }
+        } else {
+          rewriteFlags.push(arg);
         }
       }
-      await run(
-        "uv",
-        [
-          "run",
-          "python",
-          "-m",
-          "prompt_history_rewrite",
-          "--data-dir",
-          getDataDir(bundleId, sandbox),
-          ...rest,
-        ],
-        { cwd: join(repoRoot, "backend") },
-      );
+      if (!cacheDir && !explicitData && envData) cacheDir = Deno.env.get("STIMMA_CACHE_DIR");
+      if (!cacheDir && pathForBackend(dataDir) === resolve(sandboxData)) cacheDir = sandboxCache;
+      const code = await run("uv", [
+        "run", "python", "-m", "prompt_history_rewrite",
+        "--sandbox-data-dir", resolve(sandboxData),
+        ...(sandbox === "default" ? ["--sandbox-port", String(DEFAULT_BACKEND_PORT)] : []),
+        "--data-dir", pathForBackend(dataDir),
+        ...(cacheDir ? ["--cache-dir", pathForBackend(cacheDir)] : []),
+        ...rewriteFlags,
+      ], { cwd: join(repoRoot, "backend"), check: false });
+      if (code !== 0) Deno.exit(code);
       break;
     }
 

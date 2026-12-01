@@ -5,7 +5,8 @@ import os
 import sqlite3
 import threading
 import time
-from collections import Counter
+import shutil
+import subprocess
 from contextlib import closing
 from pathlib import Path
 
@@ -23,7 +24,6 @@ from prompt_history_rewrite import (
     Rule,
     rewrite_database,
     rewrite_jpeg_bytes,
-    rewrite_payload_report,
     rewrite_png_bytes,
     run_rewrite,
     scan_database,
@@ -231,28 +231,6 @@ def test_png_trailing_bytes_are_preserved(tmp_path):
         assert image.info["parameters"].startswith("clean subject")
 
 
-def test_rewrite_payload_preserves_file_times_and_inode(tmp_path):
-    source = tmp_path / "source.png"
-    _make_png(source, "private subject")
-    expected_times_ns = (1_700_000_000_123_456_789, 1_700_000_100_987_654_321)
-    os.utime(source, ns=expected_times_ns)
-    before = source.stat()
-
-    report = rewrite_payload_report(
-        source, ReplacementPlan([Rule("private", "clean")])
-    )
-
-    after = source.stat()
-    assert report.occurrences == 5
-    assert after.st_ino == before.st_ino
-    assert after.st_atime_ns == before.st_atime_ns
-    assert after.st_mtime_ns == before.st_mtime_ns
-    if hasattr(before, "st_birthtime"):
-        assert after.st_birthtime == before.st_birthtime
-    with Image.open(source) as image:
-        assert image.info["parameters"].startswith("clean subject")
-
-
 def test_jpeg_exif_is_rewritten_without_reencoding_scan_data(tmp_path):
     source = tmp_path / "source.jpg"
     sidecar = {
@@ -278,7 +256,7 @@ def test_jpeg_exif_is_rewritten_without_reencoding_scan_data(tmp_path):
     assert b"private" not in user_comment + maker_note
 
 
-def test_apply_rewrites_profile_db_flow_text_and_managed_png_identity(tmp_path):
+def test_apply_rewrites_database_and_managed_png_only(tmp_path):
     data_dir = tmp_path / "sandbox"
     profile_dir = data_dir / "profile-one"
     profile_dir.mkdir(parents=True)
@@ -338,7 +316,7 @@ def test_apply_rewrites_profile_db_flow_text_and_managed_png_identity(tmp_path):
         connection.execute(
             "INSERT INTO media_items VALUES (1, ?, ?, ?, ?, ?, 1)",
             (
-                str(compatibility_path),
+                "@data/" + compatibility_path.relative_to(data_dir).as_posix(),
                 original_hash,
                 len(original_bytes),
                 "private raw prompt",
@@ -366,7 +344,7 @@ def test_apply_rewrites_profile_db_flow_text_and_managed_png_identity(tmp_path):
     plan = ReplacementPlan([Rule("private", "clean")])
     dry_run = run_rewrite(data_dir, plan, apply=False, console=_quiet_console())
 
-    assert dry_run.occurrences == 9
+    assert dry_run.occurrences == 8
     assert object_path.exists()
     assert "private" in flow_program.read_text()
     expected_image_times_ns = (
@@ -378,7 +356,7 @@ def test_apply_rewrites_profile_db_flow_text_and_managed_png_identity(tmp_path):
 
     result = run_rewrite(data_dir, plan, apply=True, console=_quiet_console())
 
-    assert result.occurrences == 9
+    assert result.occurrences == 8
     with closing(sqlite3.connect(database)) as connection, connection:
         media = connection.execute(
             "SELECT file_hash, file_size, raw_metadata, generation_metadata "
@@ -402,74 +380,19 @@ def test_apply_rewrites_profile_db_flow_text_and_managed_png_identity(tmp_path):
     assert not object_path.exists()
     assert compatibility_path.samefile(rewritten_object)
     rewritten_object_stat = rewritten_object.stat()
-    assert rewritten_object_stat.st_ino == original_object_stat.st_ino
     assert rewritten_object_stat.st_atime_ns == original_object_stat.st_atime_ns
     assert rewritten_object_stat.st_mtime_ns == original_object_stat.st_mtime_ns
-    if hasattr(original_object_stat, "st_birthtime"):
-        assert rewritten_object_stat.st_birthtime == original_object_stat.st_birthtime
     assert hashlib.sha256(rewritten_object.read_bytes()).hexdigest() == media[0]
     with Image.open(rewritten_object) as image:
         assert "private" not in image.info["parameters"]
         assert "clean" in image.info["parameters"]
-    assert descendant_media[0] != descendant_hash
+    assert descendant_media[0] == descendant_hash
     assert descendant_media[0] == descendant_storage[1]
-    assert original_hash not in descendant_media[1]
-    assert media[0] in descendant_media[1]
-    rewritten_descendant = profile_dir / "objects" / descendant_storage[0]
-    assert rewritten_descendant.exists()
-    assert not descendant_object.exists()
-    assert descendant_compatibility.samefile(rewritten_descendant)
-    with Image.open(rewritten_descendant) as image:
-        assert original_hash not in image.info["stimma"]
-        assert media[0] in image.info["stimma"]
-    assert flow_program.read_text() == 'prompt = "clean flow prompt"\n'
+    assert original_hash in descendant_media[1]
+    assert descendant_object.read_bytes() == descendant_bytes
+    assert descendant_compatibility.samefile(descendant_object)
+    assert flow_program.read_text() == 'prompt = "private flow prompt"\n'
     assert run_rewrite(data_dir, plan, apply=False, console=_quiet_console()).occurrences == 0
-
-
-def test_corrupt_png_is_reported_and_does_not_abort_other_media(tmp_path):
-    data_dir = tmp_path / "sandbox"
-    profile_dir = data_dir / "profile"
-    payload_dir = profile_dir / "payloads"
-    payload_dir.mkdir(parents=True)
-    database = profile_dir / "stimma_v1.db"
-
-    valid = payload_dir / "valid.png"
-    valid_bytes = _make_png(valid, "private subject")
-    corrupt = payload_dir / "corrupt.png"
-    corrupt_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x20tEXtbroken"
-    corrupt.write_bytes(corrupt_bytes)
-
-    with closing(sqlite3.connect(database)) as connection, connection:
-        connection.execute(
-            "CREATE TABLE media_items ("
-            "id INTEGER PRIMARY KEY, file_path TEXT, file_hash TEXT, file_size INTEGER)"
-        )
-        connection.executemany(
-            "INSERT INTO media_items VALUES (?, ?, ?, ?)",
-            [
-                (1, str(valid), hashlib.sha256(valid_bytes).hexdigest(), len(valid_bytes)),
-                (2, str(corrupt), hashlib.sha256(corrupt_bytes).hexdigest(), len(corrupt_bytes)),
-            ],
-        )
-
-    plan = ReplacementPlan([Rule("private", "clean")])
-    dry_run = run_rewrite(
-        data_dir, plan, apply=False, workers=4, console=_quiet_console()
-    )
-
-    assert dry_run.occurrences == 5
-    assert len(dry_run.file_report.errors) == 1
-    assert "corrupt.png" in dry_run.file_report.errors[0]
-
-    applied = run_rewrite(
-        data_dir, plan, apply=True, workers=4, console=_quiet_console()
-    )
-
-    assert applied.occurrences == 5
-    assert len(applied.file_report.errors) == 1
-    assert corrupt.read_bytes() == corrupt_bytes
-    with Image.open(valid) as image:
-        assert image.info["parameters"].startswith("clean subject")
 
 
 def test_read_only_scan_uses_multiple_workers(tmp_path, monkeypatch):
@@ -478,30 +401,32 @@ def test_read_only_scan_uses_multiple_workers(tmp_path, monkeypatch):
     profile_dir.mkdir(parents=True)
     with closing(sqlite3.connect(profile_dir / "stimma_v1.db")) as connection, connection:
         connection.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+    original = prompt_history_rewrite.scan_database
     for index in range(16):
-        (profile_dir / f"note-{index}.txt").write_text(
-            "private prompt", encoding="utf-8"
-        )
+        directory = data_dir / f"profile-{index}"
+        directory.mkdir()
+        with closing(sqlite3.connect(directory / "stimma_v1.db")) as connection, connection:
+            connection.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+            connection.execute("INSERT INTO notes (body) VALUES ('private prompt')")
 
-    original = prompt_history_rewrite.rewrite_payload_bytes
     lock = threading.Lock()
     active = 0
     max_active = 0
 
-    def tracked_rewrite(data, path, plan):
+    def tracked_scan(path, plan):
         nonlocal active, max_active
         with lock:
             active += 1
             max_active = max(max_active, active)
         try:
             time.sleep(0.02)
-            return original(data, path, plan)
+            return original(path, plan)
         finally:
             with lock:
                 active -= 1
 
     monkeypatch.setattr(
-        prompt_history_rewrite, "rewrite_payload_bytes", tracked_rewrite
+        prompt_history_rewrite, "scan_database", tracked_scan
     )
 
     result = run_rewrite(
@@ -516,115 +441,195 @@ def test_read_only_scan_uses_multiple_workers(tmp_path, monkeypatch):
     assert max_active > 1
 
 
-def test_lineage_graph_propagates_deep_chain_without_repeated_global_scans(
-    tmp_path, monkeypatch
-):
-    data_dir = tmp_path / "sandbox"
-    profile_dir = data_dir / "profile"
-    payload_dir = profile_dir / "payloads"
-    payload_dir.mkdir(parents=True)
-    database = profile_dir / "stimma_v1.db"
+@pytest.fixture
+def managed_install(tmp_path):
+    data = tmp_path / "install"
+    profile = data / "profile"
+    profile.mkdir(parents=True)
+    db = profile / "stimma_v1.db"
+    from alembic import command
+    from utils.migrations import get_alembic_config
 
-    parent = payload_dir / "parent.png"
-    parent_bytes = _make_png(parent, "private subject")
-    parent_hash = hashlib.sha256(parent_bytes).hexdigest()
-    child = payload_dir / "child.png"
-    child_bytes = _make_lineage_png(child, parent_hash)
-    child_hash = hashlib.sha256(child_bytes).hexdigest()
-    grandchild = payload_dir / "grandchild.png"
-    grandchild_bytes = _make_lineage_png(grandchild, child_hash)
-    grandchild_hash = hashlib.sha256(grandchild_bytes).hexdigest()
+    command.upgrade(get_alembic_config(str(db)), "head")
+    return data, db
 
-    unrelated: list[Path] = []
-    for index in range(12):
-        path = payload_dir / f"unrelated-{index}.png"
-        Image.new("RGB", (2, 2), (index, index, index)).save(path)
-        unrelated.append(path)
 
-    with closing(sqlite3.connect(database)) as connection, connection:
-        connection.execute(
-            "CREATE TABLE media_items ("
-            "id INTEGER PRIMARY KEY, file_path TEXT, file_hash TEXT, "
-            "file_size INTEGER, generation_metadata TEXT)"
+def add_library_item(db, raw, suffix, original):
+    digest = hashlib.sha256(raw).hexdigest()
+    key = prompt_history_rewrite.object_key(digest)
+    obj = db.parent / "objects" / key
+    obj.parent.mkdir(parents=True, exist_ok=True)
+    obj.write_bytes(raw)
+    timestamp = "2026-01-01 00:00:00"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        storage_id = conn.execute(
+            "INSERT INTO storage_objects(kind, object_key, expected_hash, file_size, state, created_at) "
+            "VALUES ('managed', ?, ?, ?, 'available', ?) RETURNING id",
+            (key, digest, len(raw), timestamp),
+        ).fetchone()[0]
+        compat = db.parent / "objects" / "media" / str(storage_id) / f"image.{suffix}"
+        compat.parent.mkdir(parents=True)
+        os.link(obj, compat)
+        media_id = conn.execute(
+            "INSERT INTO media_items(file_path, file_hash, file_size, file_format, width, height, megapixels, indexed_date, "
+            "extracted_prompt, generation_metadata, storage_object_id) "
+            "VALUES (?, ?, ?, ?, 2, 2, 0.000004, ?, ?, ?, ?) RETURNING id",
+            ("@data/" + compat.relative_to(db.parent.parent).as_posix(), digest, len(raw),
+             suffix, timestamp, original, json.dumps({"source": "stimma", "tool_id": "test:tool", "prompt": original}), storage_id),
+        ).fetchone()[0]
+        asset_id = conn.execute(
+            "INSERT INTO assets(title, asset_type, created_at, updated_at) "
+            "VALUES ('test item', ?, ?, ?) RETURNING id",
+            ("image" if suffix == "png" else "video", timestamp, timestamp),
+        ).fetchone()[0]
+        revision_id = conn.execute(
+            "INSERT INTO asset_revisions(asset_id, revision_number, primary_media_id, created_at) "
+            "VALUES (?, 1, ?, ?) RETURNING id", (asset_id, media_id, timestamp),
+        ).fetchone()[0]
+        conn.execute("UPDATE assets SET current_revision_id=? WHERE id=?", (revision_id, asset_id))
+        conn.execute(
+            "INSERT INTO media_owners(media_id, root_kind, root_id, role, created_at) "
+            "VALUES (?, 'asset_revision', ?, 'primary', ?)",
+            (media_id, str(revision_id), timestamp),
         )
-        connection.executemany(
-            "INSERT INTO media_items VALUES (?, ?, ?, ?, ?)",
-            [
-                (
-                    1,
-                    str(parent),
-                    parent_hash,
-                    len(parent_bytes),
-                    '{"prompt":"private subject"}',
-                ),
-                (
-                    2,
-                    str(child),
-                    child_hash,
-                    len(child_bytes),
-                    json.dumps({"source_fingerprint": f"sha256:{parent_hash}"}),
-                ),
-                (
-                    3,
-                    str(grandchild),
-                    grandchild_hash,
-                    len(grandchild_bytes),
-                    json.dumps({"source_fingerprint": f"sha256:{child_hash}"}),
-                ),
-                *[
-                    (
-                        index + 10,
-                        str(path),
-                        hashlib.sha256(path.read_bytes()).hexdigest(),
-                        path.stat().st_size,
-                        None,
-                    )
-                    for index, path in enumerate(unrelated)
-                ],
-            ],
+    return obj, compat, media_id
+
+
+def test_legacy_and_fresh_install_search_media_and_export(managed_install, tmp_path):
+    from routes.media_files import ExportOptions, _convert_image
+
+    data, db = managed_install
+    old_prompt = "Joséquietphrase"
+    png = tmp_path / "legacy.png"
+    embedded = PngInfo()
+    embedded.add_text("prompt", json.dumps({"node": {"text": old_prompt}}))
+    Image.new("RGB", (2, 2), "red").save(png, pnginfo=embedded)
+    source_bytes = png.read_bytes()
+    obj, compat, media_id = add_library_item(db, source_bytes, "png", old_prompt)
+    fresh_png = tmp_path / "fresh.png"
+    Image.new("RGB", (2, 2), "blue").save(fresh_png)
+    untouched, fresh, fresh_id = add_library_item(db, fresh_png.read_bytes(), "png", old_prompt)
+    workspace = db.parent / "chats" / "1" / "workspace"
+    workspace.mkdir(parents=True)
+    user_db = workspace / "notes.db"
+    with closing(sqlite3.connect(user_db)) as conn, conn:
+        conn.execute("CREATE TABLE notes (body TEXT)")
+        conn.execute("INSERT INTO notes VALUES (?)", (old_prompt,))
+    workspace_bytes = user_db.read_bytes()
+    cache = tmp_path / "cache"
+    cached = cache / "drag_snapshots" / "cached.png"
+    cached.parent.mkdir(parents=True)
+    cached.write_bytes(source_bytes)
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(
+            "INSERT INTO media_lineage(media_id, source_media_id, source_order, task_type, relationship_type) "
+            "VALUES (?, ?, 0, 'image-to-image', 'derived')",
+            (media_id, fresh_id),
+        )
+        assert prompt_history_rewrite.library_search_hit(conn, old_prompt)
+
+    plan = ReplacementPlan([Rule(old_prompt, "neutralphrase")])
+    run_rewrite(data, plan, apply=True, cache_dir=cache, console=_quiet_console())
+    assert not cached.exists()
+    assert user_db.read_bytes() == workspace_bytes
+    assert not obj.exists()
+    assert png.read_bytes() == source_bytes
+    assert fresh.samefile(untouched)
+    assert fresh.read_bytes() == fresh_png.read_bytes()
+    with closing(sqlite3.connect(db)) as conn:
+        assert not prompt_history_rewrite.library_search_hit(conn, old_prompt)
+        assert prompt_history_rewrite.library_search_hit(conn, "neutralphrase")
+        metadata, digest = conn.execute(
+            "SELECT generation_metadata, file_hash FROM media_items WHERE id=?", (media_id,)
+        ).fetchone()
+        assert conn.execute("SELECT media_id, source_media_id FROM media_lineage").fetchone() == (media_id, fresh_id)
+    assert hashlib.sha256(compat.read_bytes()).hexdigest() == digest
+    with Image.open(compat) as image:
+        assert json.loads(image.text["prompt"])["node"]["text"] == "neutralphrase"
+        assert image.getpixel((0, 0)) == (255, 0, 0)
+    exported, _, _ = _convert_image(compat, ExportOptions(format="png"), metadata)
+    with Image.open(exported) as image:
+        assert "neutralphrase" in image.text["parameters"]
+        assert all(old_prompt not in value for value in image.text.values())
+    assert old_prompt.encode() not in db.read_bytes()
+    assert run_rewrite(data, plan, apply=False, console=_quiet_console()).occurrences == 0
+
+
+@pytest.mark.parametrize("after_commit", [False, True])
+def test_managed_rewrite_recovers_either_side_of_commit(managed_install, tmp_path, monkeypatch, after_commit):
+    data, db = managed_install
+    png = tmp_path / "legacy.png"
+    original = _make_png(png, "private subject")
+    obj, compat, media_id = add_library_item(db, original, "png", "private subject")
+    plan = ReplacementPlan([Rule("private", "clean")])
+    if after_commit:
+        normal_relink = prompt_history_rewrite.relink
+
+        def interrupt(*args):
+            raise OSError("interrupted relink")
+
+        monkeypatch.setattr(prompt_history_rewrite, "relink", interrupt)
+    else:
+        # Abort the SQLite update after the new bytes were staged.
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute(
+                "CREATE TRIGGER interrupt_rekey BEFORE UPDATE OF object_key ON storage_objects "
+                "BEGIN SELECT raise(ABORT, 'interrupted storage update'); END"
+            )
+    with pytest.raises((OSError, sqlite3.IntegrityError), match="interrupted"):
+        run_rewrite(data, plan, apply=True, console=_quiet_console())
+    assert obj.read_bytes() == original
+    with closing(sqlite3.connect(db)) as conn, conn:
+        current_key = conn.execute(
+            "SELECT s.object_key FROM storage_objects s JOIN media_items m ON m.storage_object_id=s.id WHERE m.id=?",
+            (media_id,),
+        ).fetchone()[0]
+        current = db.parent / "objects" / current_key
+        assert current.is_file()
+        assert hashlib.sha256(current.read_bytes()).hexdigest() == current.name
+        conn.execute("DROP TRIGGER IF EXISTS interrupt_rekey")
+    if after_commit:
+        monkeypatch.setattr(prompt_history_rewrite, "relink", normal_relink)
+    run_rewrite(data, plan, apply=True, console=_quiet_console())
+    assert not obj.exists()
+    with Image.open(compat) as image:
+        assert image.info["parameters"].startswith("clean subject")
+    assert not prompt_history_rewrite.recovery_path(db).exists()
+
+
+def test_mp4_rewrites_container_prompt_without_reencoding(managed_install, tmp_path):
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg and FFprobe are required")
+    data, db = managed_install
+    mp4 = tmp_path / "input.mp4"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=32x32:d=0.2",
+         "-c:v", "libx264", "-movflags", "use_metadata_tags",
+         "-metadata", 'prompt={"text":"redactphrase"}', str(mp4)],
+        check=True, capture_output=True,
+    )
+    obj, compat, _ = add_library_item(db, mp4.read_bytes(), "mp4", "redactphrase")
+
+    def packets(path):
+        return subprocess.check_output(
+            ["ffprobe", "-v", "error", "-show_packets", "-show_data_hash", "SHA256",
+             "-show_entries", "packet=data_hash", "-of", "csv=p=0", str(path)]
         )
 
-    scan_counts: Counter[Path] = Counter()
-    original_scan = prompt_history_rewrite.scan_payload_report
+    before = packets(compat)
+    plan = ReplacementPlan([Rule("redactphrase", "neutralphrase")])
+    run_rewrite(data, plan, apply=True, console=_quiet_console())
+    assert not obj.exists()
+    assert packets(compat) == before
+    assert b"redactphrase" not in compat.read_bytes()
+    assert b"neutralphrase" in compat.read_bytes()
 
-    def tracked_scan(path, plan):
-        scan_counts[path] += 1
-        return original_scan(path, plan)
 
-    monkeypatch.setattr(prompt_history_rewrite, "scan_payload_report", tracked_scan)
-    output = io.StringIO()
-    result = run_rewrite(
-        data_dir,
-        ReplacementPlan([Rule("private", "clean")]),
-        apply=True,
-        workers=4,
-        console=Console(file=output, force_terminal=False),
-    )
 
-    with closing(sqlite3.connect(database)) as connection, connection:
-        rows = connection.execute(
-            "SELECT file_hash, generation_metadata FROM media_items "
-            "WHERE id IN (1, 2, 3) ORDER BY id"
-        ).fetchall()
-    final_parent_hash, final_child_hash, final_grandchild_hash = (
-        row[0] for row in rows
-    )
-    assert final_parent_hash != parent_hash
-    assert final_child_hash != child_hash
-    assert final_grandchild_hash != grandchild_hash
-    assert parent_hash not in rows[1][1]
-    assert final_parent_hash in rows[1][1]
-    assert child_hash not in rows[2][1]
-    assert final_child_hash in rows[2][1]
-    assert result.hash_changes[parent_hash] == final_parent_hash
-    assert result.hash_changes[child_hash] == final_child_hash
-    assert result.hash_changes[grandchild_hash] == final_grandchild_hash
-    assert all(scan_counts[path] == 2 for path in unrelated)
-    transcript = output.getvalue()
-    assert "Inventorying databases, media, sidecars, and text surfaces" in transcript
-    assert "Preflight: scanning every readable surface once" in transcript
-    assert "Applying requested replacements" in transcript
-    assert "Lineage graph ready: 2 affected media" in transcript
-    assert "Vacuuming 1 databases" in transcript
-    assert "Final verification: one exhaustive parallel scan" in transcript
-    assert "Final verification complete: zero readable matches remain" in transcript
+def test_pixel_bytes_do_not_count_as_prompt_metadata(tmp_path):
+    path = tmp_path / "pixels.png"
+    Image.new("RGB", (1, 1), (99, 97, 116)).save(path, compress_level=0)
+    assert b"cat" in path.read_bytes()
+    assert not prompt_history_rewrite.scan_managed_payload(
+        path, ReplacementPlan([Rule("cat", "dog")])
+    ).occurrences

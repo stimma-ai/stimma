@@ -18,6 +18,9 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import mmap
+import socket
+import subprocess
 import re
 import shutil
 import sqlite3
@@ -25,7 +28,7 @@ import struct
 import sys
 import tempfile
 import zlib
-from collections import Counter, defaultdict, deque
+from collections import Counter, defaultdict
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -33,6 +36,7 @@ from pathlib import Path
 from typing import Iterable, Iterator, Sequence
 
 import piexif
+from filelock import FileLock, Timeout
 from rich.console import Console
 from rich.progress import (
     BarColumn,
@@ -50,28 +54,89 @@ from rich.table import Table
 SQLITE_HEADER = b"SQLite format 3\x00"
 PNG_HEADER = b"\x89PNG\r\n\x1a\n"
 JPEG_HEADER = b"\xff\xd8"
-HASH_FINGERPRINT_BYTES = re.compile(
-    rb"(?i)(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])"
-)
-IMAGE_SUFFIXES = {".jpeg", ".jpg", ".png"}
 SQLITE_SUFFIXES = {".db", ".sqlite", ".sqlite3"}
 TEXT_SUFFIXES = {
     ".css", ".csv", ".html", ".ini", ".json", ".jsonl", ".log", ".md",
     ".py", ".toml", ".tsv", ".txt", ".xml", ".yaml", ".yml",
 }
-EXCLUDED_TEXT_DIRS = {"objects", "staging"}
 STRUCTURAL_COLUMN_NAMES = {
-    "id", "cache_path", "external_path", "file_format", "file_hash", "file_path",
-    "folder_path", "locator", "mime_type", "object_key", "original_filename",
-    "source_file_path", "storage_object_key", "thumbnail_paths",
+    "id", "original_filename", "cache_path", "external_path", "file_format", "file_hash", "file_path",
+    "fingerprint", "folder_path", "locator", "locked_output_folder", "mime_type",
+    "namespace", "object_key", "output_folder", "slug", "source_file_path",
+    "state_locator", "storage_object_key", "thumbnail_paths", "version_num",
 }
-STRUCTURAL_COLUMN_SUFFIXES = ("_hash", "_id", "_ids", "_key", "_path", "_slug")
+STRUCTURAL_COLUMN_SUFFIXES = (
+    "_hash", "_id", "_ids", "_key", "_locator", "_path", "_slug",
+)
+STRUCTURAL_TABLE_COLUMNS = {
+    ("agent_timers", "end_reason"),
+    ("asset_markers", "source"),
+    ("asset_migration_map", "status"),
+    ("asset_migration_state", "phase"),
+    ("asset_snapshots", "owner_kind"),
+    ("asset_snapshots", "role"),
+    ("assets", "asset_type"),
+    ("assets", "origin_type"),
+    ("assets", "state"),
+    ("cached_provider_tools", "task_type"),
+    ("cached_provider_tools", "task_types"),
+    ("cached_provider_tools", "task_types"),
+    ("chat_items", "item_type"),
+    ("chat_items", "show_role"),
+    ("contact_sheet_reviews", "author_kind"),
+    ("contact_sheet_reviews", "kind"),
+    ("delete_operation_items", "state"),
+    ("delete_operation_items", "storage_kind"),
+    ("delete_operations", "current_phase"),
+    ("delete_operations", "kind"),
+    ("delete_operations", "status"),
+    ("flows", "execution_state"),
+    ("generation_jobs", "generator_type"),
+    ("generation_jobs", "output_context_kind"),
+    ("generation_jobs", "output_disposition"),
+    ("generation_jobs", "status"),
+    ("generation_jobs", "task_type"),
+    ("llm_traces", "trace_type"),
+    ("managed_artifacts", "artifact_kind"),
+    ("managed_artifacts", "owner_kind"),
+    ("managed_artifacts", "state"),
+    ("mcp_operations", "operation"),
+    ("mcp_operations", "state"),
+    ("media_actions", "action"),
+    ("media_items", "clip_status"),
+    ("media_items", "face_detection_status"),
+    ("media_items", "metadata_status"),
+    ("media_lineage", "relationship_type"),
+    ("media_lineage", "task_type"),
+    ("media_markers", "source"),
+    ("media_owners", "role"),
+    ("media_owners", "root_kind"),
+    ("media_sidecars", "format"),
+    ("pinned_tools", "task_type"),
+    ("pinned_tools", "task_types"),
+    ("pinned_tools", "task_types"),
+    ("postprocessing_chain_runs", "status"),
+    ("storage_objects", "kind"),
+    ("storage_objects", "state"),
+    ("task_defaults", "scope"),
+    ("task_defaults", "task_type"),
+    ("tools", "task_type"),
+    ("user_tools", "task_types"),
+    ("working_documents", "editor_type"),
+}
+NON_TEXT_COLUMN_TYPE_TOKENS = (
+    "DATE", "TIME", "INT", "REAL", "FLOA", "DOUB", "NUM", "DEC", "BOOL",
+)
 PNG_TRAILING_DATA = b"__stimma_png_trailing_data__"
 DEFAULT_SCAN_WORKERS = min(32, max(4, (os.cpu_count() or 4) + 4))
 
 
 class RewriteError(RuntimeError):
     """A safety or verification failure."""
+
+
+class JsonKeyCollisionError(RewriteError):
+    pass
 
 
 @dataclass(frozen=True)
@@ -110,17 +175,15 @@ class ReplacementPlan:
         ordered = sorted(rules, key=lambda rule: len(rule.old), reverse=True)
         self.rules = tuple(rules)
         self.ignore_case = ignore_case
-        self._lookup = {normalize(rule.old): rule.new for rule in rules}
-        self._pattern = re.compile("|".join(re.escape(rule.old) for rule in ordered), flags)
+        self._ordered = ordered
+        self._pattern = re.compile("|".join(f"({re.escape(rule.old)})" for rule in ordered), flags)
 
     def replace(self, value: str) -> tuple[str, Counter[str]]:
         counts: Counter[str] = Counter()
-        normalize = str.casefold if self.ignore_case else (lambda text: text)
-
         def substitute(match: re.Match[str]) -> str:
-            key = normalize(match.group(0))
-            counts[key] += 1
-            return self._lookup[key]
+            rule = self._ordered[match.lastindex - 1]
+            counts[rule.old] += 1
+            return rule.new
 
         return self._pattern.sub(substitute, value), counts
 
@@ -131,60 +194,140 @@ class ReplacementPlan:
         return self._pattern.search(value) is not None
 
 
-class FingerprintReplacementPlan(ReplacementPlan):
-    """O(text length) replacement for a potentially large set of SHA-256s."""
-
-    _fingerprint_pattern = re.compile(
-        r"(?i)(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])"
-    )
-
-    def __init__(self, changes: dict[str, str]):
-        rules = [Rule(old.lower(), new.lower()) for old, new in changes.items() if old != new]
-        if not rules:
-            raise RewriteError("At least one fingerprint change is required")
-        self.rules = tuple(rules)
-        self.ignore_case = True
-        self._lookup = {rule.old: rule.new for rule in rules}
-        self._pattern = self._fingerprint_pattern
-
-    def replace(self, value: str) -> tuple[str, Counter[str]]:
-        counts: Counter[str] = Counter()
-
-        def substitute(match: re.Match[str]) -> str:
-            key = match.group(0).lower()
-            replacement = self._lookup.get(key)
-            if replacement is None:
-                return match.group(0)
-            counts[key] += 1
-            return replacement
-
-        return self._pattern.sub(substitute, value), counts
-
-    def has_match(self, value: str) -> bool:
-        return any(
-            match.group(0).lower() in self._lookup
-            for match in self._pattern.finditer(value)
+def _rewrite_json_node(
+    value: object,
+    plan: ReplacementPlan,
+    *,
+    depth: int,
+    preserved_strings: set[str] | None = None,
+) -> tuple[object, Counter[str]]:
+    if isinstance(value, str):
+        if preserved_strings and value in preserved_strings:
+            return value, Counter()
+        return rewrite_structured_text(
+            value, plan, _depth=depth + 1, preserved_strings=preserved_strings
         )
+    if isinstance(value, list):
+        total: Counter[str] = Counter()
+        changed = False
+        rewritten_items: list[object] = []
+        for item in value:
+            rewritten_item, counts = _rewrite_json_node(
+                item, plan, depth=depth, preserved_strings=preserved_strings
+            )
+            if counts:
+                total.update(counts)
+                changed = True
+            rewritten_items.append(rewritten_item)
+        return (rewritten_items, total) if changed else (value, total)
+    if isinstance(value, dict):
+        total = Counter()
+        changed = False
+        rewritten_dict: dict[object, object] = {}
+        for key, item in value.items():
+            new_key = key
+            if isinstance(key, str):
+                new_key, key_counts = rewrite_structured_text(
+                    key, plan, _depth=depth + 1, preserved_strings=preserved_strings
+                )
+                if key_counts:
+                    total.update(key_counts)
+                    changed = True
+            new_item, item_counts = _rewrite_json_node(
+                item, plan, depth=depth, preserved_strings=preserved_strings
+            )
+            if item_counts:
+                total.update(item_counts)
+                changed = True
+            if new_key in rewritten_dict:
+                raise JsonKeyCollisionError(
+                    "Replacement would merge two JSON keys"
+                )
+            rewritten_dict[new_key] = new_item
+        return (rewritten_dict, total) if changed else (value, total)
+    return value, Counter()
 
 
-class CompositeReplacementPlan(ReplacementPlan):
-    """Combine plans for a single final read/parse verification pass."""
+def rewrite_structured_text(
+    text: str,
+    plan: ReplacementPlan,
+    *,
+    _depth: int = 0,
+    preserved_strings: set[str] | None = None,
+) -> tuple[str, Counter[str]]:
+    """Rewrite plain text or JSON (including \\uXXXX-escaped and nested JSON).
 
-    def __init__(self, plans: Sequence[ReplacementPlan]):
-        self.plans = tuple(plans)
-        self.rules = tuple(rule for plan in plans for rule in plan.rules)
-        self.ignore_case = any(plan.ignore_case for plan in plans)
+    When ``text`` is valid JSON, string values (and keys) are rewritten after
+    JSON decoding and re-serialized cleanly with ``ensure_ascii=False`` so
+    Unicode escapes like ``Jos\\u00e9`` are caught and replacements containing
+    quotes, backslashes, or newlines never corrupt valid JSON.
+    """
+    if preserved_strings and text in preserved_strings:
+        return text, Counter()
 
-    def replace(self, value: str) -> tuple[str, Counter[str]]:
-        rewritten = value
-        combined: Counter[str] = Counter()
-        for plan in self.plans:
-            rewritten, counts = plan.replace(rewritten)
-            combined.update(counts)
-        return rewritten, combined
+    literal_match = plan.has_match(text)
+    if not literal_match and "\\" not in text:
+        return text, Counter()
 
-    def has_match(self, value: str) -> bool:
-        return any(plan.has_match(value) for plan in self.plans)
+    if _depth <= 4:
+        stripped = text.strip()
+        if len(stripped) >= 2 and (
+            (stripped[0] == "{" and stripped[-1] == "}")
+            or (stripped[0] == "[" and stripped[-1] == "]")
+            or (stripped[0] == '"' and stripped[-1] == '"')
+        ):
+            try:
+                parsed = json.loads(stripped)
+            except (ValueError, RecursionError):
+                parsed = None
+            if isinstance(parsed, (dict, list, str)):
+                rewritten_node, counts = _rewrite_json_node(
+                    parsed,
+                    plan,
+                    depth=_depth,
+                    preserved_strings=preserved_strings,
+                )
+                if counts:
+                    start = len(text) - len(text.lstrip())
+                    end = len(text.rstrip())
+                    leading = text[:start]
+                    trailing = text[end:]
+                    serialized = json.dumps(
+                        rewritten_node,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                    return f"{leading}{serialized}{trailing}", counts
+                # Valid JSON had no matching strings or keys; never fall back to
+                # raw text replacement, which would corrupt JSON numbers/booleans
+                # or fail re-verification on numeric tokens like {"seed": 2026}.
+                return text, Counter()
+    return plan.replace(text)
+
+
+def structured_text_has_match(
+    text: str,
+    plan: ReplacementPlan,
+    *,
+    preserved_strings: set[str] | None = None,
+) -> bool:
+    if preserved_strings and text in preserved_strings:
+        return False
+    literal_match = plan.has_match(text)
+    if not literal_match and "\\" not in text:
+        return False
+    stripped = text.strip()
+    if len(stripped) >= 2 and (
+        (stripped[0] == "{" and stripped[-1] == "}")
+        or (stripped[0] == "[" and stripped[-1] == "]")
+        or (stripped[0] == '"' and stripped[-1] == '"')
+    ):
+        return bool(
+            rewrite_structured_text(
+                text, plan, preserved_strings=preserved_strings
+            )[1]
+        )
+    return literal_match
 
 
 @dataclass
@@ -198,7 +341,6 @@ class LocationResult:
 class ScanReport:
     locations: list[LocationResult] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
-    hash_references: dict[str, set[str]] = field(default_factory=dict)
 
     @property
     def occurrences(self) -> int:
@@ -214,25 +356,14 @@ class ScanReport:
 
 
 @dataclass(frozen=True)
-class MediaReference:
+class ManagedObject:
     database: Path
-    profile_dir: Path
-    media_id: int
-    file_path: Path
-    file_hash: str
-    storage_object_id: int | None
-    storage_kind: str | None
-    object_key: str | None
-    external_path: Path | None
-    lineage_hashes: frozenset[str] = frozenset()
+    storage_id: int
+    key: str
 
     @property
-    def payload_path(self) -> Path:
-        if self.storage_kind == "managed" and self.object_key:
-            return self.profile_dir / "objects" / self.object_key
-        if self.storage_kind == "external" and self.external_path:
-            return self.external_path
-        return self.file_path
+    def path(self) -> Path:
+        return self.database.parent / "objects" / self.key
 
 
 def _quote(identifier: str) -> str:
@@ -248,16 +379,103 @@ def _is_sqlite(path: Path) -> bool:
 
 
 def discover_databases(data_dir: Path) -> list[Path]:
-    # Stimma databases consistently use a SQLite filename suffix. Restricting
-    # signature reads to those candidates avoids touching every managed media
-    # object's access/change timestamps during database discovery.
+    candidates = {
+        path
+        for pattern in (
+            "stimma_v1.db", "*/stimma_v1.db",
+            "stimma_v1.db.pre-migration", "*/stimma_v1.db.pre-migration",
+            "*/flows/*/state.db", "*/equation_store/equations.db", "equation_store/equations.db",
+        )
+        for path in data_dir.glob(pattern)
+    }
     return sorted(
-        path for path in data_dir.rglob("*")
-        if path.is_file() and path.suffix.lower() in SQLITE_SUFFIXES and _is_sqlite(path)
+        path for path in candidates
+        if path.resolve() == path and path.is_file() and _is_sqlite(path)
     )
 
 
-def _database_text_columns(connection: sqlite3.Connection) -> Iterator[tuple[str, str]]:
+def _check_constrained_columns(
+    table_sql: str | None, column_names: Sequence[str]
+) -> set[str]:
+    """Return column names referenced inside SQL CHECK (...) constraints."""
+    if not table_sql or "check" not in table_sql.lower():
+        return set()
+    by_lower = {name.lower(): name for name in column_names}
+    constrained: set[str] = set()
+    sql = table_sql
+    n = len(sql)
+    i = 0
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            i += 1
+            while i < n:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            nl = sql.find("\n", i)
+            i = n if nl == -1 else nl + 1
+            continue
+        if (
+            sql[i:i + 5].lower() == "check"
+            and (i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] == "_"))
+            and (i + 5 < n and not (sql[i + 5].isalnum() or sql[i + 5] == "_"))
+        ):
+            j = i + 5
+            while j < n and sql[j].isspace():
+                j += 1
+            if j < n and sql[j] == "(":
+                depth = 0
+                expr_chars: list[str] = []
+                k = j
+                while k < n:
+                    c = sql[k]
+                    if c == "'":
+                        k += 1
+                        while k < n:
+                            if sql[k] == "'":
+                                if k + 1 < n and sql[k + 1] == "'":
+                                    k += 2
+                                    continue
+                                k += 1
+                                break
+                            k += 1
+                        expr_chars.append(" ")
+                        continue
+                    if c == "(":
+                        depth += 1
+                    elif c == ")":
+                        depth -= 1
+                        if depth == 0:
+                            k += 1
+                            break
+                    expr_chars.append(c)
+                    k += 1
+                expr = "".join(expr_chars)
+                for token in re.findall(
+                    r'"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*)',
+                    expr,
+                ):
+                    ident = next(part for part in token if part)
+                    matched = by_lower.get(ident.lower())
+                    if matched is not None:
+                        constrained.add(matched)
+                i = k
+                continue
+        i += 1
+    return constrained
+
+
+def _iter_classified_columns(
+    connection: sqlite3.Connection,
+) -> Iterator[tuple[str, str, bool]]:
+    """Yield (table_name, column_name, is_structural) for non-virtual visible columns."""
     tables = connection.execute(
         "SELECT name, sql FROM sqlite_schema "
         "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
@@ -267,18 +485,50 @@ def _database_text_columns(connection: sqlite3.Connection) -> Iterator[tuple[str
         if sql and sql.lstrip().upper().startswith("CREATE VIRTUAL TABLE")
     }
     shadow_prefixes = tuple(f"{name}_" for name in virtual_names)
-    for table_name, _sql in tables:
+    for table_name, table_sql in tables:
         if table_name in virtual_names or (shadow_prefixes and table_name.startswith(shadow_prefixes)):
             continue
-        for column in connection.execute(f"PRAGMA table_xinfo({_quote(table_name)})"):
+        columns = list(connection.execute(f"PRAGMA table_xinfo({_quote(table_name)})"))
+        check_cols = _check_constrained_columns(
+            table_sql, [col[1] for col in columns]
+        )
+        for column in columns:
             column_name = column[1]
+            column_type = column[2] or ""
+            is_pk = column[5] != 0 if len(column) > 5 else False
             hidden = column[6] if len(column) > 6 else 0
-            if hidden == 0 and not _is_structural_column(column_name):
-                yield table_name, column_name
+            if hidden != 0:
+                continue
+            structural = is_pk or _is_structural_column(
+                column_name,
+                table_name=table_name,
+                column_type=column_type,
+                check_constrained=(column_name in check_cols),
+            )
+            yield table_name, column_name, structural
 
 
-def _is_structural_column(column_name: str) -> bool:
+def _database_text_columns(connection: sqlite3.Connection) -> Iterator[tuple[str, str]]:
+    for table_name, column_name, is_structural in _iter_classified_columns(connection):
+        if not is_structural:
+            yield table_name, column_name
+
+
+def _is_structural_column(
+    column_name: str,
+    *,
+    table_name: str = "",
+    column_type: str = "",
+    check_constrained: bool = False,
+) -> bool:
+    if check_constrained:
+        return True
+    upper_type = column_type.upper()
+    if any(token in upper_type for token in NON_TEXT_COLUMN_TYPE_TOKENS):
+        return True
     lowered = column_name.lower()
+    if table_name and (table_name.lower(), lowered) in STRUCTURAL_TABLE_COLUMNS:
+        return True
     return (
         lowered in STRUCTURAL_COLUMN_NAMES
         or lowered.endswith(STRUCTURAL_COLUMN_SUFFIXES)
@@ -445,7 +695,7 @@ def _rewrite_normalized_vocabularies(
 
 def scan_database(path: Path, plan: ReplacementPlan) -> ScanReport:
     report = ScanReport()
-    uri = f"file:{path.as_posix()}?mode=ro"
+    uri = f"{path.as_uri()}?mode=ro"
     # closing() as well as the connection context manager: sqlite3's own
     # __exit__ only commits, it never closes, and a leaked reader keeps the
     # WAL sidecars alive for the rest of the process.
@@ -462,7 +712,7 @@ def scan_database(path: Path, plan: ReplacementPlan) -> ScanReport:
                 decoded = _database_value_text(value)
                 if decoded is None:
                     continue
-                count = sum(plan.count(decoded[0]).values())
+                count = sum(rewrite_structured_text(decoded[0], plan)[1].values())
                 if count:
                     occurrences += count
                     values += 1
@@ -485,12 +735,12 @@ def rewrite_database(
             decoded = _database_value_text(value)
             if decoded is None:
                 return value
-            rewritten = plan.replace(decoded[0])[0]
+            rewritten = rewrite_structured_text(decoded[0], plan)[0]
             return rewritten.encode("utf-8") if decoded[1] else rewritten
 
         def has_match(value: object) -> int:
             decoded = _database_value_text(value)
-            return int(decoded is not None and plan.has_match(decoded[0]))
+            return int(decoded is not None and structured_text_has_match(decoded[0], plan))
 
         connection.create_function("stimma_rewrite", 1, replace_value)
         connection.create_function("stimma_has_rewrite", 1, has_match)
@@ -513,7 +763,7 @@ def rewrite_database(
             if not values:
                 continue
             occurrences = sum(
-                sum(plan.count(_database_value_text(value)[0]).values())
+                sum(rewrite_structured_text(_database_value_text(value)[0], plan)[1].values())
                 for (value,) in values
             )
             connection.execute(
@@ -556,6 +806,11 @@ def vacuum_database(path: Path) -> None:
         original_journal_mode = str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower()
         if original_journal_mode == "wal":
             connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        connection.execute("PRAGMA secure_delete = ON")
+        for table in fts_tables(connection):
+            qtable = _quote(table)
+            connection.execute(f"INSERT INTO {qtable}({qtable}) VALUES ('optimize')")
+        connection.commit()
         connection.execute("VACUUM")
         integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
         if integrity != "ok":
@@ -580,6 +835,8 @@ def vacuum_database(path: Path) -> None:
     for suffix in ("-journal", "-wal", "-shm"):
         companion = Path(f"{path}{suffix}")
         if companion.exists():
+            if suffix != "-shm" and companion.stat().st_size:
+                raise RewriteError(f"SQLite left a nonempty {suffix} after vacuum: {path.name}")
             companion.unlink()
 
 
@@ -597,70 +854,12 @@ def scan_database_connection(connection: sqlite3.Connection, plan: ReplacementPl
             decoded = _database_value_text(value)
             if decoded is None:
                 continue
-            count = sum(plan.count(decoded[0]).values())
+            count = sum(rewrite_structured_text(decoded[0], plan)[1].values())
             if count:
                 occurrences += count
                 values += 1
         report.add(f"{table_name}.{column_name}", occurrences, values)
     return report
-
-
-def discover_media_references(databases: Iterable[Path]) -> list[MediaReference]:
-    references: list[MediaReference] = []
-    for database in databases:
-        with closing(sqlite3.connect(database)) as connection:
-            tables = {
-                row[0] for row in connection.execute(
-                    "SELECT name FROM sqlite_schema WHERE type='table'"
-                )
-            }
-            if "media_items" not in tables:
-                continue
-            media_columns = {
-                row[1] for row in connection.execute("PRAGMA table_info(media_items)")
-            }
-            metadata_columns = sorted(
-                column for column in media_columns
-                if column != "id" and not _is_structural_column(column)
-            )
-            lineage_hashes_by_id: dict[int, frozenset[str]] = {}
-            if metadata_columns:
-                selected = ", ".join(_quote(column) for column in metadata_columns)
-                for row in connection.execute(f"SELECT id, {selected} FROM media_items"):
-                    hashes: set[str] = set()
-                    for value in row[1:]:
-                        decoded = _database_value_text(value)
-                        if decoded is None:
-                            continue
-                        hashes.update(_text_hash_references(decoded[0]))
-                    if hashes:
-                        lineage_hashes_by_id[row[0]] = frozenset(hashes)
-            has_storage = "storage_objects" in tables and "storage_object_id" in media_columns
-            if has_storage:
-                rows = connection.execute(
-                    "SELECT m.id, m.file_path, m.file_hash, m.storage_object_id, "
-                    "s.kind, s.object_key, s.external_path "
-                    "FROM media_items m LEFT JOIN storage_objects s ON s.id=m.storage_object_id"
-                )
-            else:
-                rows = (
-                    (*row, None, None, None, None)
-                    for row in connection.execute("SELECT id, file_path, file_hash FROM media_items")
-                )
-            for media_id, file_path, file_hash, storage_id, kind, object_key, external_path in rows:
-                references.append(MediaReference(
-                    database=database,
-                    profile_dir=database.parent,
-                    media_id=media_id,
-                    file_path=Path(file_path).expanduser(),
-                    file_hash=file_hash,
-                    storage_object_id=storage_id,
-                    storage_kind=kind,
-                    object_key=object_key,
-                    external_path=Path(external_path).expanduser() if external_path else None,
-                    lineage_hashes=lineage_hashes_by_id.get(media_id, frozenset()),
-                ))
-    return references
 
 
 def assert_databases_writable(databases: Iterable[Path]) -> None:
@@ -720,7 +919,7 @@ def _replace_encoded_text(raw: bytes, plan: ReplacementPlan, encoding: str) -> t
         text = raw.decode(encoding)
     except UnicodeDecodeError:
         return raw, 0
-    rewritten, counts = plan.replace(text)
+    rewritten, counts = rewrite_structured_text(text, plan)
     occurrences = sum(counts.values())
     if not occurrences:
         return raw, 0
@@ -732,7 +931,7 @@ def _replace_encoded_text(raw: bytes, plan: ReplacementPlan, encoding: str) -> t
 
 def _rewrite_exif_value(value: object, plan: ReplacementPlan) -> tuple[object, int]:
     if isinstance(value, str):
-        rewritten, counts = plan.replace(value)
+        rewritten, counts = rewrite_structured_text(value, plan)
         return rewritten, sum(counts.values())
     if isinstance(value, bytes):
         if value.startswith(b"UNICODE\x00"):
@@ -793,6 +992,47 @@ def _rewrite_exif_payload(payload: bytes, plan: ReplacementPlan, *, png: bool) -
         return payload, 0
 
 
+def _replace_png_text_field(
+    raw: bytes, plan: ReplacementPlan
+) -> tuple[bytes, int, bool]:
+    """Rewrite a PNG tEXt/zTXt value, decoding UTF-8 first with Latin-1 fallback.
+
+    Returns ``(encoded_bytes, count, promote_to_itxt)``. If the rewritten value
+    cannot be represented in Latin-1 (or matched non-ASCII UTF-8 bytes), callers
+    promote the chunk to UTF-8 ``iTXt`` instead of failing or corrupting text.
+    """
+    decoded_utf8: str | None = None
+    try:
+        decoded_utf8 = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        decoded_utf8 = None
+
+    if decoded_utf8 is not None:
+        rewritten, counts = rewrite_structured_text(decoded_utf8, plan)
+        count = sum(counts.values())
+        if count:
+            raw_is_ascii = raw.isascii()
+            try:
+                encoded_latin1 = rewritten.encode("latin-1")
+            except UnicodeEncodeError:
+                return rewritten.encode("utf-8"), count, True
+            if raw_is_ascii:
+                return encoded_latin1, count, False
+            return rewritten.encode("utf-8"), count, True
+        if raw.isascii():
+            return raw, 0, False
+
+    decoded_latin1 = raw.decode("latin-1")
+    rewritten, counts = rewrite_structured_text(decoded_latin1, plan)
+    count = sum(counts.values())
+    if not count:
+        return raw, 0, False
+    try:
+        return rewritten.encode("latin-1"), count, False
+    except UnicodeEncodeError:
+        return rewritten.encode("utf-8"), count, True
+
+
 def rewrite_png_bytes(data: bytes, plan: ReplacementPlan) -> tuple[bytes, int]:
     output = bytearray(PNG_HEADER)
     total = 0
@@ -800,6 +1040,7 @@ def rewrite_png_bytes(data: bytes, plan: ReplacementPlan) -> tuple[bytes, int]:
         if chunk_type == PNG_TRAILING_DATA:
             output.extend(payload)
             continue
+        out_type = chunk_type
         rewritten = payload
         count = 0
         if chunk_type == b"tEXt":
@@ -807,8 +1048,13 @@ def rewrite_png_bytes(data: bytes, plan: ReplacementPlan) -> tuple[bytes, int]:
                 raise RewriteError("Malformed PNG tEXt chunk")
             keyword, text = payload.split(b"\x00", 1)
             new_keyword, count1 = _replace_encoded_text(keyword, plan, "latin-1")
-            new_text, count2 = _replace_encoded_text(text, plan, "latin-1")
-            rewritten, count = new_keyword + b"\x00" + new_text, count1 + count2
+            new_text, count2, promote = _replace_png_text_field(text, plan)
+            count = count1 + count2
+            if promote:
+                out_type = b"iTXt"
+                rewritten = new_keyword + b"\x00\x00\x00\x00\x00" + new_text
+            else:
+                rewritten = new_keyword + b"\x00" + new_text
         elif chunk_type == b"zTXt":
             if b"\x00" not in payload:
                 raise RewriteError("Malformed PNG zTXt chunk")
@@ -817,9 +1063,13 @@ def rewrite_png_bytes(data: bytes, plan: ReplacementPlan) -> tuple[bytes, int]:
                 raise RewriteError("Unsupported PNG zTXt compression")
             text = zlib.decompress(compressed[1:])
             new_keyword, count1 = _replace_encoded_text(keyword, plan, "latin-1")
-            new_text, count2 = _replace_encoded_text(text, plan, "latin-1")
-            rewritten = new_keyword + b"\x00\x00" + zlib.compress(new_text)
+            new_text, count2, promote = _replace_png_text_field(text, plan)
             count = count1 + count2
+            if promote:
+                out_type = b"iTXt"
+                rewritten = new_keyword + b"\x00\x01\x00\x00\x00" + zlib.compress(new_text)
+            else:
+                rewritten = new_keyword + b"\x00\x00" + zlib.compress(new_text)
         elif chunk_type == b"iTXt":
             if b"\x00" not in payload:
                 raise RewriteError("Malformed PNG iTXt chunk")
@@ -848,7 +1098,7 @@ def rewrite_png_bytes(data: bytes, plan: ReplacementPlan) -> tuple[bytes, int]:
         elif chunk_type == b"eXIf":
             rewritten, count = _rewrite_exif_payload(payload, plan, png=True)
         total += count
-        output.extend(_pack_png_chunk(chunk_type, rewritten))
+        output.extend(_pack_png_chunk(out_type, rewritten))
     return bytes(output), total
 
 
@@ -917,73 +1167,6 @@ def rewrite_payload_bytes(data: bytes, path: Path, plan: ReplacementPlan) -> tup
     return rewritten, count
 
 
-def _byte_hash_references(data: bytes) -> set[str]:
-    return {match.group(0).decode("ascii").lower() for match in HASH_FINGERPRINT_BYTES.finditer(data)}
-
-
-def _text_hash_references(text: str) -> set[str]:
-    return _byte_hash_references(text.encode("utf-8", errors="ignore"))
-
-
-def payload_hash_references(data: bytes, path: Path) -> set[str]:
-    """Extract SHA-256 lineage tokens only from payload surfaces we can rewrite."""
-    hashes: set[str] = set()
-    if data.startswith(PNG_HEADER):
-        for chunk_type, payload in _png_chunks(data):
-            if chunk_type == b"tEXt":
-                hashes.update(_byte_hash_references(payload))
-            elif chunk_type == b"zTXt" and b"\x00" in payload:
-                _keyword, compressed = payload.split(b"\x00", 1)
-                hashes.update(_byte_hash_references(_keyword))
-                if compressed and compressed[0] == 0:
-                    hashes.update(_byte_hash_references(zlib.decompress(compressed[1:])))
-            elif chunk_type == b"iTXt" and b"\x00" in payload:
-                keyword, remainder = payload.split(b"\x00", 1)
-                hashes.update(_byte_hash_references(keyword))
-                if len(remainder) < 2:
-                    continue
-                flag, remainder = remainder[:1], remainder[2:]
-                parts = remainder.split(b"\x00", 2)
-                if len(parts) != 3:
-                    continue
-                _language, translated, text = parts
-                hashes.update(_byte_hash_references(translated))
-                if flag == b"\x01":
-                    text = zlib.decompress(text)
-                hashes.update(_byte_hash_references(text))
-            elif chunk_type == b"eXIf":
-                hashes.update(_byte_hash_references(payload))
-        return hashes
-    if data.startswith(JPEG_HEADER):
-        offset = 2
-        while offset < len(data):
-            if data[offset] != 0xFF:
-                raise RewriteError("Malformed JPEG marker stream")
-            while offset < len(data) and data[offset] == 0xFF:
-                offset += 1
-            if offset >= len(data):
-                raise RewriteError("Truncated JPEG marker")
-            marker = data[offset]
-            offset += 1
-            if marker == 0xDA:
-                break
-            if marker in {0x01, *range(0xD0, 0xDA)}:
-                continue
-            if offset + 2 > len(data):
-                raise RewriteError("Truncated JPEG segment length")
-            length = struct.unpack(">H", data[offset:offset + 2])[0]
-            if length < 2 or offset + length > len(data):
-                raise RewriteError("Invalid JPEG segment length")
-            payload = data[offset + 2:offset + length]
-            if marker in {0xE1, 0xFE}:
-                hashes.update(_byte_hash_references(payload))
-            offset += length
-        return hashes
-    if b"\x00" not in data:
-        hashes.update(_byte_hash_references(data))
-    return hashes
-
-
 def _file_times_ns(path: Path) -> tuple[int, int]:
     stat = path.stat()
     return stat.st_atime_ns, stat.st_mtime_ns
@@ -1037,234 +1220,8 @@ def _payload_size(path: Path) -> int:
     return sum(item.stat().st_size for item in path.rglob("*") if item.is_file())
 
 
-def _payload_files(path: Path) -> Iterator[Path]:
-    if path.is_file():
-        yield path
-        return
-    if path.is_dir():
-        yield from sorted(item for item in path.rglob("*") if item.is_file())
-
-
-def scan_payload(path: Path, plan: ReplacementPlan) -> int:
-    total = 0
-    for candidate in _payload_files(path):
-        try:
-            data, _times_ns = _read_bytes_preserving_times(candidate)
-            _rewritten, count = rewrite_payload_bytes(data, candidate, plan)
-            total += count
-        except (OSError, RewriteError, zlib.error):
-            raise
-    return total
-
-
-def scan_payload_report(path: Path, plan: ReplacementPlan) -> ScanReport:
-    """Best-effort payload scan which records unreadable members and continues."""
-    report = ScanReport()
-    total = 0
-    hash_references: set[str] = set()
-    for candidate in _payload_files(path):
-        try:
-            data, _times_ns = _read_bytes_preserving_times(candidate)
-            _rewritten, count = rewrite_payload_bytes(data, candidate, plan)
-            hash_references.update(payload_hash_references(data, candidate))
-            total += count
-        except Exception as exc:
-            report.errors.append(
-                f"{candidate}: {type(exc).__name__}: {exc}"
-            )
-    report.add(str(path), total)
-    if hash_references:
-        report.hash_references[str(path)] = hash_references
-    return report
-
-
-def rewrite_payload(path: Path, plan: ReplacementPlan) -> int:
-    total = 0
-    for candidate in _payload_files(path):
-        data, times_ns = _read_bytes_preserving_times(candidate)
-        rewritten, count = rewrite_payload_bytes(data, candidate, plan)
-        if count:
-            _write_in_place(candidate, rewritten, times_ns=times_ns)
-            total += count
-    remaining = scan_payload(path, plan)
-    if remaining:
-        raise RewriteError(f"Verification found {remaining} matches in media payload {path}")
-    return total
-
-
-def rewrite_payload_report(path: Path, plan: ReplacementPlan) -> ScanReport:
-    """Rewrite readable payload members while skipping and recording corrupt ones."""
-    report = ScanReport()
-    total = 0
-    for candidate in _payload_files(path):
-        try:
-            data, times_ns = _read_bytes_preserving_times(candidate)
-            rewritten, count = rewrite_payload_bytes(data, candidate, plan)
-            if not count:
-                continue
-            _verified, remaining = rewrite_payload_bytes(rewritten, candidate, plan)
-            if remaining:
-                raise RewriteError(
-                    f"Verification found {remaining} matches after rewriting"
-                )
-            _write_in_place(candidate, rewritten, times_ns=times_ns)
-            total += count
-        except Exception as exc:
-            report.errors.append(
-                f"{candidate}: {type(exc).__name__}: {exc}"
-            )
-    report.add(str(path), total)
-    return report
-
-
-def _write_in_place(path: Path, data: bytes, *, times_ns: tuple[int, int]) -> None:
-    # In-place replacement deliberately preserves hard links used by managed
-    # compatibility paths.  A temporary sibling still ensures all bytes are
-    # prepared and fsynced before the short truncate/write window.
-    fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.rewrite-", dir=path.parent)
-    temporary = Path(temporary_name)
-    destination_touched = False
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        with path.open("r+b") as destination, temporary.open("rb") as source:
-            destination_touched = True
-            destination.seek(0)
-            shutil.copyfileobj(source, destination, 1024 * 1024)
-            destination.truncate()
-            destination.flush()
-            os.fsync(destination.fileno())
-    finally:
-        temporary.unlink(missing_ok=True)
-        if destination_touched:
-            _restore_file_times(path, times_ns)
-
-
-def _media_groups(references: Sequence[MediaReference]) -> list[tuple[Path, list[MediaReference]]]:
-    groups: dict[tuple[object, ...], tuple[Path, list[MediaReference]]] = {}
-    for reference in references:
-        path = reference.payload_path
-        if not path.exists():
-            continue
-        try:
-            stat = path.stat()
-            key = ("inode", stat.st_dev, stat.st_ino)
-        except OSError:
-            key = ("path", str(path.resolve(strict=False)))
-        if key not in groups:
-            groups[key] = (path, [])
-        groups[key][1].append(reference)
-    return sorted(groups.values(), key=lambda item: str(item[0]))
-
-
-def _update_media_identity(
-    references: Sequence[MediaReference], old_path: Path, new_hash: str, new_size: int
-) -> Path:
-    final_path = old_path
-    by_database: dict[Path, list[MediaReference]] = defaultdict(list)
-    for reference in references:
-        by_database[reference.database].append(reference)
-
-    for database, db_references in by_database.items():
-        with closing(sqlite3.connect(database, timeout=1)) as connection, connection:
-            connection.execute("BEGIN EXCLUSIVE")
-            for reference in db_references:
-                connection.execute(
-                    "UPDATE media_items SET file_hash=?, file_size=? WHERE id=?",
-                    (new_hash, new_size, reference.media_id),
-                )
-                if reference.storage_object_id is None:
-                    continue
-                if reference.storage_kind == "external":
-                    connection.execute(
-                        "UPDATE storage_objects SET expected_hash=?, file_size=?, verified_at=? WHERE id=?",
-                        (new_hash, new_size, datetime.now(timezone.utc).replace(tzinfo=None), reference.storage_object_id),
-                    )
-                elif reference.storage_kind == "managed":
-                    new_key = f"sha256/{new_hash[:2]}/{new_hash[2:4]}/{new_hash}"
-                    existing = connection.execute(
-                        "SELECT id FROM storage_objects WHERE kind='managed' AND object_key=?",
-                        (new_key,),
-                    ).fetchone()
-                    if existing and existing[0] != reference.storage_object_id:
-                        connection.execute(
-                            "UPDATE media_items SET storage_object_id=? WHERE storage_object_id=?",
-                            (existing[0], reference.storage_object_id),
-                        )
-                        connection.execute(
-                            "DELETE FROM storage_objects WHERE id=? AND NOT EXISTS "
-                            "(SELECT 1 FROM media_items WHERE storage_object_id=?)",
-                            (reference.storage_object_id, reference.storage_object_id),
-                        )
-                    else:
-                        connection.execute(
-                            "UPDATE storage_objects SET object_key=?, expected_hash=?, file_size=?, verified_at=? "
-                            "WHERE id=?",
-                            (
-                                new_key, new_hash, new_size,
-                                datetime.now(timezone.utc).replace(tzinfo=None),
-                                reference.storage_object_id,
-                            ),
-                        )
-                    destination = reference.profile_dir / "objects" / new_key
-                    if final_path != destination:
-                        destination.parent.mkdir(parents=True, exist_ok=True)
-                        if destination.exists():
-                            if _payload_hash(destination) != new_hash:
-                                raise RewriteError(f"Managed destination hash mismatch: {destination}")
-                            if final_path.is_dir():
-                                shutil.rmtree(final_path)
-                            else:
-                                final_path.unlink()
-                        else:
-                            final_path.rename(destination)
-                        final_path = destination
-            connection.commit()
-
-    # A managed collision may have removed the old inode.  Rebuild every
-    # compatibility locator against the canonical rewritten object.
-    for reference in references:
-        if reference.storage_kind != "managed" or reference.file_path == final_path:
-            continue
-        link = reference.file_path
-        link.parent.mkdir(parents=True, exist_ok=True)
-        if link.exists() or link.is_symlink():
-            if link.is_dir() and not link.is_symlink():
-                shutil.rmtree(link)
-            else:
-                link.unlink()
-        if final_path.is_dir():
-            link.symlink_to(final_path, target_is_directory=True)
-        else:
-            try:
-                os.link(final_path, link)
-            except OSError:
-                link.symlink_to(final_path)
-    return final_path
-
-
-def discover_sandbox_text_files(data_dir: Path, databases: set[Path]) -> list[Path]:
-    files: list[Path] = []
-    for path in data_dir.rglob("*"):
-        if not path.is_file() or path in databases:
-            continue
-        relative = path.relative_to(data_dir)
-        if any(part in EXCLUDED_TEXT_DIRS for part in relative.parts[:-1]):
-            continue
-        if path.suffix.lower() in TEXT_SUFFIXES or path.name.endswith(".stimmaedit.json"):
-            files.append(path)
-    return sorted(files)
-
-
 def _backup_path(source: Path, *, data_dir: Path, backup_dir: Path) -> Path:
-    try:
-        relative = source.resolve(strict=False).relative_to(data_dir.resolve())
-        return backup_dir / "sandbox" / relative
-    except ValueError:
-        digest = hashlib.sha256(str(source.resolve(strict=False)).encode()).hexdigest()[:16]
-        return backup_dir / "external" / digest / source.name
+    return backup_dir / "sandbox" / source.relative_to(data_dir)
 
 
 def backup_files(paths: Iterable[Path], *, data_dir: Path, backup_dir: Path) -> None:
@@ -1292,7 +1249,6 @@ def backup_databases(paths: Iterable[Path], *, data_dir: Path, backup_dir: Path)
 class RewriteSummary:
     database_report: ScanReport = field(default_factory=ScanReport)
     file_report: ScanReport = field(default_factory=ScanReport)
-    hash_changes: dict[str, str] = field(default_factory=dict)
 
     @property
     def occurrences(self) -> int:
@@ -1304,16 +1260,6 @@ class ScanJob:
     surface: str
     path: Path
     description: str
-
-
-@dataclass
-class MediaGroupState:
-    key: str
-    path: Path
-    references: list[MediaReference]
-    original_hashes: set[str]
-    lineage_hashes: set[str]
-    current_hash: str | None
 
 
 def _new_progress(console: Console) -> Progress:
@@ -1332,183 +1278,18 @@ def _new_progress(console: Console) -> Progress:
 
 
 def _phase(console: Console, message: str) -> None:
-    timestamp = datetime.now().astimezone().strftime("%H:%M:%S")
-    console.print(f"[cyan]{timestamp}[/cyan] {message}")
-
-
-def _build_media_group_states(
-    media_groups: Sequence[tuple[Path, list[MediaReference]]],
-    scan_report: ScanReport,
-) -> list[MediaGroupState]:
-    states: list[MediaGroupState] = []
-    for path, references in media_groups:
-        original_hashes = {
-            reference.file_hash.lower()
-            for reference in references
-            if reference.file_hash
-        }
-        lineage_hashes = set(scan_report.hash_references.get(str(path), set()))
-        for reference in references:
-            lineage_hashes.update(reference.lineage_hashes)
-        states.append(MediaGroupState(
-            key=str(path),
-            path=path,
-            references=list(references),
-            original_hashes=original_hashes,
-            lineage_hashes={value.lower() for value in lineage_hashes},
-            current_hash=min(original_hashes) if original_hashes else None,
-        ))
-    return states
-
-
-def _refresh_media_group_states(
-    states: Sequence[MediaGroupState], references: Sequence[MediaReference]
-) -> None:
-    state_by_media = {
-        (reference.database, reference.media_id): state
-        for state in states
-        for reference in state.references
-    }
-    refreshed: dict[str, list[MediaReference]] = defaultdict(list)
-    for reference in references:
-        state = state_by_media.get((reference.database, reference.media_id))
-        if state is not None:
-            refreshed[state.key].append(reference)
-    for state in states:
-        latest = refreshed.get(state.key)
-        if not latest:
-            continue
-        state.references = latest
-        state.path = latest[0].payload_path
-        current_hashes = {reference.file_hash.lower() for reference in latest if reference.file_hash}
-        state.current_hash = min(current_hashes) if current_hashes else state.current_hash
-
-
-def _flatten_hash_changes(changes: dict[str, str]) -> dict[str, str]:
-    flattened: dict[str, str] = {}
-    for original in changes:
-        current = original
-        seen: set[str] = set()
-        while current in changes and changes[current] != current:
-            if current in seen:
-                raise RewriteError("Cycle detected while resolving rewritten media hashes")
-            seen.add(current)
-            current = changes[current]
-        if original != current:
-            flattened[original] = current
-    return flattened
-
-
-def _affected_media_order(
-    states: Sequence[MediaGroupState], initial_hashes: set[str]
-) -> list[MediaGroupState]:
-    states_by_original_hash: dict[str, list[MediaGroupState]] = defaultdict(list)
-    states_by_dependency: dict[str, list[MediaGroupState]] = defaultdict(list)
-    for state in states:
-        for value in state.original_hashes:
-            states_by_original_hash[value].append(state)
-        for value in state.lineage_hashes:
-            states_by_dependency[value].append(state)
-
-    affected: dict[str, MediaGroupState] = {}
-    pending = deque(sorted(initial_hashes))
-    seen_hashes: set[str] = set()
-    while pending:
-        changed_hash = pending.popleft()
-        if changed_hash in seen_hashes:
-            continue
-        seen_hashes.add(changed_hash)
-        for state in states_by_dependency.get(changed_hash, ()):
-            if state.key in affected:
-                continue
-            affected[state.key] = state
-            pending.extend(sorted(state.original_hashes))
-
-    parents: dict[str, set[str]] = {key: set() for key in affected}
-    children: dict[str, set[str]] = defaultdict(set)
-    for state in affected.values():
-        for dependency in state.lineage_hashes:
-            for parent in states_by_original_hash.get(dependency, ()):
-                if parent.key not in affected or parent.key == state.key:
-                    continue
-                parents[state.key].add(parent.key)
-                children[parent.key].add(state.key)
-
-    ready = deque(sorted(key for key, values in parents.items() if not values))
-    ordered: list[MediaGroupState] = []
-    while ready:
-        key = ready.popleft()
-        ordered.append(affected[key])
-        for child in sorted(children.get(key, ())):
-            parents[child].discard(key)
-            if not parents[child]:
-                ready.append(child)
-    if len(ordered) != len(affected):
-        raise RewriteError("Cycle detected in persisted media lineage")
-    return ordered
-
-
-def _propagate_media_lineage(
-    states: Sequence[MediaGroupState],
-    initial_changes: dict[str, str],
-    *,
-    console: Console,
-    summary: RewriteSummary,
-) -> dict[str, str]:
-    changes = {old.lower(): new.lower() for old, new in initial_changes.items()}
-    ordered = _affected_media_order(states, set(changes))
-    _phase(
-        console,
-        f"Lineage graph ready: {len(ordered)} affected media; each will be rewritten at most once.",
-    )
-    if not ordered:
-        return _flatten_hash_changes(changes)
-
-    with _new_progress(console) as progress:
-        task = progress.add_task("Propagating lineage", total=len(ordered))
-        for index, state in enumerate(ordered, start=1):
-            progress.update(
-                task,
-                description=f"Propagating lineage {state.path.name}",
-            )
-            flattened = _flatten_hash_changes(changes)
-            relevant = {
-                dependency: flattened[dependency]
-                for dependency in state.lineage_hashes
-                if dependency in flattened and dependency != flattened[dependency]
-            }
-            if relevant:
-                report = rewrite_payload_report(
-                    state.path, FingerprintReplacementPlan(relevant)
-                )
-                summary.file_report.errors.extend(report.errors)
-                if report.occurrences:
-                    previous_hash = state.current_hash
-                    new_hash = _payload_hash(state.path)
-                    new_size = _payload_size(state.path)
-                    state.path = _update_media_identity(
-                        state.references, state.path, new_hash, new_size
-                    )
-                    state.current_hash = new_hash
-                    if previous_hash:
-                        changes[previous_hash] = new_hash
-                    for original_hash in state.original_hashes:
-                        changes[original_hash] = new_hash
-            progress.update(task, completed=index)
-    return _flatten_hash_changes(changes)
+    console.print(message)
 
 
 def _merge_report(target: ScanReport, source: ScanReport) -> None:
     target.locations.extend(source.locations)
     target.errors.extend(source.errors)
-    for location, hashes in source.hash_references.items():
-        target.hash_references.setdefault(location, set()).update(hashes)
 
 
 def _scan_job(job: ScanJob, plan: ReplacementPlan) -> tuple[str, ScanReport]:
     if job.surface == "database":
         return job.surface, scan_database(job.path, plan)
-    return job.surface, scan_payload_report(job.path, plan)
+    return job.surface, scan_managed_payload(job.path, plan)
 
 
 def _parallel_scan_jobs(
@@ -1565,295 +1346,518 @@ def _parallel_scan_jobs(
                 pending[executor.submit(_scan_job, next_job, plan)] = next_job
 
 
+def fts_tables(connection: sqlite3.Connection) -> list[str]:
+    return [
+        name for name, sql in connection.execute(
+            "SELECT name, sql FROM sqlite_schema WHERE type='table' AND sql IS NOT NULL"
+        )
+        if re.search(r"\bUSING\s+fts5\s*\(", sql, re.IGNORECASE)
+    ]
+
+
+def verify_database(path: Path, plan: ReplacementPlan) -> None:
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)) as connection:
+        remaining = scan_database_connection(connection, plan)
+        if remaining.occurrences:
+            raise RewriteError(f"{path.name}: {remaining.occurrences} remaining SQLite matches")
+        for table in fts_tables(connection):
+            quoted = _quote(table)
+            for rule in plan.rules:
+                if table == "media_text_search":
+                    found = library_search_hit(connection, rule.old)
+                else:
+                    phrase = '"' + rule.old.replace('"', '""') + '"'
+                    found = connection.execute(
+                        f"SELECT 1 FROM {quoted} WHERE {quoted} MATCH ? LIMIT 1", (phrase,)
+                    ).fetchone()
+                if found:
+                    raise RewriteError(f"{path.name}: {table} still returns a target search hit")
+    if raw_match(path, plan):
+        raise RewriteError(f"{path.name}: target bytes remain after vacuum (possibly a structural value)")
+
+
+def library_search_hit(connection: sqlite3.Connection, term: str) -> bool:
+    from sqlalchemy import select
+    from sqlalchemy.dialects import sqlite
+    from database import Asset, AssetRevision, MediaItem
+    from utils.query_builder import asset_text_predicate
+
+    if not any(character.isalnum() for character in term):
+        return False
+    query = (
+        select(Asset.id)
+        .join(AssetRevision, AssetRevision.id == Asset.current_revision_id)
+        .join(MediaItem, MediaItem.id == AssetRevision.primary_media_id)
+        .where(Asset.deleted_at.is_(None), asset_text_predicate(term, asset_join=True))
+        .limit(1)
+        .compile(dialect=sqlite.dialect(), compile_kwargs={"render_postcompile": True})
+    )
+    return connection.execute(str(query), tuple(query.params[key] for key in query.positiontup)).fetchone() is not None
+
+
+def raw_match(path: Path, plan: ReplacementPlan) -> bool:
+    """Look for literal text in opaque payloads without reading them into memory."""
+    flags = re.IGNORECASE if plan.ignore_case else 0
+    if not path.stat().st_size:
+        return False
+    times = _file_times_ns(path)
+    try:
+        with path.open("rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            for rule in plan.rules:
+                encoded = {
+                    rule.old.encode("utf-8"),
+                    rule.old.encode("utf-16-le"),
+                    rule.old.encode("utf-16-be"),
+                    json.dumps(rule.old, ensure_ascii=True)[1:-1].encode("ascii"),
+                }
+                if any(raw_contains(data, needle, flags) for needle in encoded):
+                    return True
+        return False
+    finally:
+        if _file_times_ns(path)[0] != times[0]:
+            _restore_file_times(path, times)
+
+
+def raw_contains(data: mmap.mmap, needle: bytes, flags: int) -> bool:
+    return bool(re.search(re.escape(needle), data, flags)) if flags else data.find(needle) >= 0
+
+
+def object_key(digest: str) -> str:
+    return f"sha256/{digest[:2]}/{digest[2:4]}/{digest}"
+
+
+def managed_path(database: Path, key: str) -> Path:
+    if not re.fullmatch(r"[0-9a-f]{64}", Path(key).name) or key != object_key(Path(key).name):
+        raise RewriteError("Invalid managed object key")
+    path = database.parent / "objects" / key
+    if path.resolve() != path:
+        raise RewriteError(f"Managed object traverses a symlink: {Path(key).name}")
+    return path
+
+
+def managed_objects(databases: Sequence[Path]) -> list[ManagedObject]:
+    objects = []
+    for database in databases:
+        with closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)) as connection:
+            cols = {row[1] for row in connection.execute("PRAGMA table_info(storage_objects)")}
+            if not {"id", "kind", "object_key"}.issubset(cols):
+                continue
+            active = " AND deleted_at IS NULL" if "deleted_at" in cols else ""
+            for storage_id, key in connection.execute(
+                f"SELECT id, object_key FROM storage_objects WHERE kind='managed'{active}"
+            ):
+                if not key:
+                    raise RewriteError(f"{database.name}: managed storage row has no object key")
+                path = managed_path(database, key)
+                if not path.exists():
+                    raise RewriteError(f"{database.name}: missing managed object {Path(key).name}")
+                objects.append(ManagedObject(database, storage_id, key))
+    return objects
+
+
+def payload_members(path: Path) -> Iterator[Path]:
+    for member in sorted(path.rglob("*")) if path.is_dir() else (path,):
+        if member.is_symlink() or member.resolve() != member:
+            raise RewriteError(f"Symlink inside managed payload {path.name}")
+        if member.is_file():
+            yield member
+        elif not member.is_dir():
+            raise RewriteError(f"Unsupported non-regular file inside managed payload {path.name}")
+
+
+def read_prefix(path: Path) -> bytes:
+    times = _file_times_ns(path)
+    with path.open("rb") as handle:
+        prefix = handle.read(16)
+    if _file_times_ns(path)[0] != times[0]:
+        _restore_file_times(path, times)
+    return prefix
+
+
+def mp4_metadata(path: Path, plan: ReplacementPlan) -> tuple[list[str], int]:
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe is None:
+        raise RewriteError("ffprobe is required to inspect managed MP4 metadata")
+    probe = subprocess.run(
+        [ffprobe, "-v", "error", "-show_format", "-show_streams", "-show_chapters",
+         "-of", "json", str(path)],
+        capture_output=True, check=False,
+    )
+    if probe.returncode:
+        raise RewriteError(f"Could not inspect MP4 metadata: {path.name}")
+    data = json.loads(probe.stdout)
+    sections = [
+        ("-metadata", data.get("format", {})),
+        *((f"-metadata:s:{stream['index']}", stream) for stream in data.get("streams", [])),
+        *((f"-metadata:c:{idx}", chapter) for idx, chapter in enumerate(data.get("chapters", []))),
+    ]
+    options = []
+    total = 0
+    for opt, section in sections:
+        tags = section.get("tags", {})
+        replacements = {}
+        names = set()
+        for name, value in tags.items():
+            new_name, name_hits = plan.replace(name)
+            new_value, value_hits = rewrite_structured_text(value, plan)
+            folded = new_name.casefold()
+            if folded in names:
+                raise RewriteError(f"MP4 metadata keys collide after rewrite: {path.name}")
+            names.add(folded)
+            if name_hits or value_hits:
+                if not new_name or "=" in new_name or "\0" in new_name + new_value:
+                    raise RewriteError(f"Unsupported replacement in MP4 metadata: {path.name}")
+                replacements[name] = (new_name, new_value)
+                total += sum(name_hits.values()) + sum(value_hits.values())
+        for name, (new_name, _) in replacements.items():
+            if name.casefold() != new_name.casefold():
+                options.extend((opt, f"{name}="))
+        for name, value in replacements.values():
+            options.extend((opt, f"{name}={value}"))
+    return options, total
+
+
+def inspect_or_stage_file(path: Path, plan: ReplacementPlan, destination: Path | None = None) -> int:
+    header = read_prefix(path)
+    if header[4:8] == b"ftyp":
+        options, count = mp4_metadata(path, plan)
+        if destination is not None and count:
+            ffmpeg = shutil.which("ffmpeg")
+            if ffmpeg is None:
+                raise RewriteError("ffmpeg is required to rewrite managed MP4 metadata")
+            args = [ffmpeg, "-v", "error", "-y", "-i", str(path), "-map", "0", "-c", "copy",
+                    "-movflags", "use_metadata_tags", *options, "-f", "mp4", str(destination)]
+            if subprocess.run(args, capture_output=True, check=False).returncode:
+                raise RewriteError(f"Could not rewrite MP4 metadata: {path.name}")
+        return count
+
+    if header.startswith((PNG_HEADER, JPEG_HEADER)) or path.suffix.lower() in TEXT_SUFFIXES:
+        data, times = _read_bytes_preserving_times(path)
+        rewritten, count = rewrite_payload_bytes(data, path, plan)
+        if destination is not None and count:
+            destination.write_bytes(rewritten)
+            _restore_file_times(destination, times)
+        return count
+    # A managed JSON/text object can have only a hash for its filename.
+    if header and all(byte in b"\t\n\r" or 32 <= byte < 127 or byte >= 128 for byte in header):
+        with path.open("rb") as handle:
+            prefix = handle.read(4096)
+        if _database_value_text(prefix) is not None and raw_match(path, plan):
+            data, times = _read_bytes_preserving_times(path)
+            decoded = _database_value_text(data)
+            if decoded is not None:
+                rewritten, counts = rewrite_structured_text(decoded[0], plan)
+                if counts and destination is not None:
+                    destination.write_bytes(rewritten.encode("utf-8"))
+                    _restore_file_times(destination, times)
+                return sum(counts.values())
+    return 0
+
+
+def scan_managed_payload(path: Path, plan: ReplacementPlan) -> ScanReport:
+    report = ScanReport()
+    for member in payload_members(path):
+        report.add(str(path), inspect_or_stage_file(member, plan))
+    return report
+
+
+def compat_paths(connection: sqlite3.Connection, database: Path, storage_id: int, data_dir: Path) -> list[Path]:
+    root = database.parent / "objects" / "media"
+    paths = set()
+    for (raw,) in connection.execute(
+        "SELECT file_path FROM media_items WHERE storage_object_id=?", (storage_id,)
+    ):
+        path = Path(raw).expanduser()
+        if path.parts and path.parts[0] == "@data":
+            path = data_dir.joinpath(*path.parts[1:])
+        elif not path.is_absolute():
+            path = database.parent / path
+        if not path.is_relative_to(root) or path.parent.resolve() != path.parent:
+            raise RewriteError("Managed media has a compatibility path outside its library")
+        paths.add(path)
+    return sorted(paths)
+
+
+def relink(path: Path, destination: Path) -> None:
+    if path.exists() and path.samefile(destination):
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".rewrite-link-", dir=path.parent) as directory:
+        link = Path(directory) / "link"
+        if destination.is_dir():
+            link.symlink_to(destination, target_is_directory=True)
+        else:
+            try:
+                os.link(destination, link)
+            except OSError:
+                link.symlink_to(destination)
+        os.replace(link, path)
+        sync_directory(path.parent)
+
+
+def remove_payload(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def recovery_path(database: Path) -> Path:
+    return database.with_name(f".{database.name}.prompt-rewrite.json")
+
+
+def recover_managed_update(database: Path, data_dir: Path) -> None:
+    receipt = recovery_path(database)
+    if not receipt.exists():
+        return
+    if receipt.is_symlink():
+        raise RewriteError("Managed rewrite receipt is a symlink")
+    old_key, new_key, created = json.loads(receipt.read_text())
+    old = managed_path(database, old_key)
+    new = managed_path(database, new_key)
+    with closing(sqlite3.connect(database)) as connection:
+        old_row = connection.execute(
+            "SELECT id FROM storage_objects WHERE object_key=?", (old_key,)
+        ).fetchone()
+        new_row = connection.execute(
+            "SELECT id FROM storage_objects WHERE object_key=?", (new_key,)
+        ).fetchone()
+        if old_row is not None:
+            if created and new_row is None:
+                remove_payload(new)
+        else:
+            if new_row is None or not new.exists():
+                raise RewriteError("Managed rewrite receipt has no valid destination")
+            for path in compat_paths(connection, database, new_row[0], data_dir):
+                relink(path, new)
+            remove_payload(old)
+            sync_directory(old.parent)
+    receipt.unlink()
+    sync_directory(receipt.parent)
+
+
+def sync_directory(path: Path) -> None:
+    if os.name == "nt":
+        return
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def rekey_managed_object(
+    obj: ManagedObject, staged: Path, data_dir: Path
+) -> None:
+    digest = _payload_hash(staged)
+    new_key = object_key(digest)
+    destination = managed_path(obj.database, new_key)
+    if destination == obj.path:
+        raise RewriteError("Managed rewrite produced the original hash")
+    if destination.exists() and _payload_hash(destination) != digest:
+        raise RewriteError(f"Managed destination hash mismatch: {digest}")
+    created = not destination.exists()
+    size = _payload_size(staged)
+    receipt = recovery_path(obj.database)
+    with closing(sqlite3.connect(obj.database, timeout=1)) as connection, connection:
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("BEGIN IMMEDIATE")
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        if "media_sidecars" in tables and connection.execute(
+            "SELECT 1 FROM media_sidecars WHERE storage_object_id=? LIMIT 1", (obj.storage_id,)
+        ).fetchone():
+            raise RewriteError("Matched object is used as an opaque companion; it cannot be rewritten safely")
+        compat_paths(connection, obj.database, obj.storage_id, data_dir)
+        target = connection.execute(
+            "SELECT id FROM storage_objects WHERE object_key=?", (new_key,)
+        ).fetchone()
+        if target:
+            compat_paths(connection, obj.database, target[0], data_dir)
+        with tempfile.NamedTemporaryFile(mode="w", dir=receipt.parent, delete=False) as handle:
+            receipt_temp = Path(handle.name)
+            json.dump([obj.key, new_key, created], handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(receipt_temp, receipt)
+        sync_directory(receipt.parent)
+        if created:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            # The receipt lets the next apply finish cleanup after either side of the commit.
+            for member in payload_members(staged):
+                with member.open("rb") as handle:
+                    os.fsync(handle.fileno())
+            os.replace(staged, destination)
+            for directory in (destination.parent, destination.parent.parent, destination.parent.parent.parent):
+                sync_directory(directory)
+        if target:
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(storage_objects)")}
+            if {"state", "deleted_at"}.issubset(columns):
+                connection.execute(
+                    "UPDATE storage_objects SET state='available', deleted_at=NULL WHERE id=?",
+                    (target[0],),
+                )
+            connection.execute(
+                "UPDATE media_items SET storage_object_id=?, file_hash=?, file_size=? WHERE storage_object_id=?",
+                (target[0], digest, size, obj.storage_id),
+            )
+            connection.execute("DELETE FROM storage_objects WHERE id=?", (obj.storage_id,))
+        else:
+            connection.execute(
+                "UPDATE storage_objects SET object_key=?, expected_hash=?, file_size=?, verified_at=? WHERE id=?",
+                (new_key, digest, size, datetime.now(timezone.utc).replace(tzinfo=None), obj.storage_id),
+            )
+            connection.execute(
+                "UPDATE media_items SET file_hash=?, file_size=? WHERE storage_object_id=?",
+                (digest, size, obj.storage_id),
+            )
+    recover_managed_update(obj.database, data_dir)
+
+
+def rewrite_managed_object(obj: ManagedObject, data_dir: Path, plan: ReplacementPlan) -> None:
+    if _payload_hash(obj.path) != Path(obj.key).name:
+        raise RewriteError(f"Managed source hash mismatch: {obj.path.name}")
+    with tempfile.TemporaryDirectory(prefix=".prompt-rewrite-", dir=obj.path.parent) as directory:
+        staged = Path(directory) / "staged"
+        if obj.path.is_dir():
+            staged.mkdir()
+            for member in obj.path.rglob("*"):
+                if member.is_dir():
+                    (staged / member.relative_to(obj.path)).mkdir(parents=True, exist_ok=True)
+        for member in payload_members(obj.path):
+            output = staged / member.relative_to(obj.path) if obj.path.is_dir() else staged
+            count = inspect_or_stage_file(member, plan, output)
+            if not count:
+                shutil.copy2(member, output)
+        if scan_managed_payload(staged, plan).occurrences:
+            raise RewriteError(f"Remaining metadata match in staged object: {obj.path.name}")
+        rekey_managed_object(obj, staged, data_dir)
+
+
+def require_stopped(data_dir: Path, sandbox_dir: Path | None, sandbox_port: int | None) -> None:
+    ports = set()
+    if sandbox_dir is not None and sandbox_dir.expanduser().resolve() == data_dir and sandbox_port:
+        ports.add(sandbox_port)
+    fork = data_dir / ".fork.json"
+    if fork.is_file():
+        ports.add(int(json.loads(fork.read_text())["server_port"]))
+    env_port = os.environ.get("STIMMA_BACKEND_PORT")
+    if env_port:
+        ports.add(int(env_port))
+    for port in ports:
+        for host in ("127.0.0.1", "::1"):
+            try:
+                connection = socket.create_connection((host, port), timeout=0.2)
+            except OSError:
+                continue
+            connection.close()
+            raise RewriteError("Stop Stimma before applying the rewrite (backend port is open)")
+    if sys.platform.startswith("linux"):
+        for process in Path("/proc").iterdir():
+            if not process.name.isdigit() or int(process.name) == os.getpid():
+                continue
+            try:
+                for descriptor in (process / "fd").iterdir():
+                    try:
+                        name = Path(os.readlink(descriptor).removesuffix(" (deleted)"))
+                    except OSError:
+                        continue
+                    if name.is_relative_to(data_dir) and (
+                        name.name.endswith((".db-wal", ".db-shm", ".sqlite-wal", ".sqlite-shm"))
+                        or name.suffix in SQLITE_SUFFIXES
+                        or name.name in {"LOCK", "app.log", "backend.log"}
+                    ):
+                        raise RewriteError("Stop Stimma before applying the rewrite (install file is open)")
+            except OSError:
+                pass
+    elif sys.platform == "darwin" and shutil.which("lsof"):
+        opened = subprocess.run(["lsof", "-Fn", "+D", str(data_dir)], capture_output=True, check=False)
+        if any(
+            line.startswith(b"n") and line.endswith((b".db", b".db-wal", b".db-shm", b".sqlite", b"app.log", b"backend.log"))
+            for line in opened.stdout.splitlines()
+        ):
+            raise RewriteError("Stop Stimma before applying the rewrite (install file is open)")
+    for lock in (data_dir / "electron-userdata" / "SingletonLock", data_dir / "SingletonLock"):
+        if lock.is_symlink():
+            try:
+                pid = int(os.readlink(lock).rsplit("-", 1)[1])
+                if pid > 0:
+                    os.kill(pid, 0)
+            except (ProcessLookupError, IndexError, ValueError):
+                continue
+            except PermissionError:
+                pass
+            else:
+                if pid <= 0:
+                    continue
+            raise RewriteError("Stop Stimma before applying the rewrite (Electron is running)")
+
+
 def run_rewrite(
     data_dir: Path,
     plan: ReplacementPlan,
     *,
     apply: bool,
-    include_external_media: bool = True,
+    cache_dir: Path | None = None,
     backup_dir: Path | None = None,
     console: Console | None = None,
     workers: int = DEFAULT_SCAN_WORKERS,
-    _preflight: bool = True,
-    _propagate_hashes: bool = True,
-    _vacuum_after: bool = True,
 ) -> RewriteSummary:
     console = console or Console()
     data_dir = data_dir.expanduser().resolve()
-    if not data_dir.is_dir():
-        raise RewriteError(f"Stimma data directory not found: {data_dir}")
+    cache_dir = cache_dir.expanduser().resolve() if cache_dir else None
+    databases = discover_databases(data_dir)
+    if not databases:
+        raise RewriteError("No profile databases found")
     if workers < 1:
         raise RewriteError("--workers must be at least 1")
-
-    _phase(console, "Inventorying databases, media, sidecars, and text surfaces.")
-    with _new_progress(console) as inventory_progress:
-        inventory_task = inventory_progress.add_task("Building in-memory inventory", total=None)
-        databases = discover_databases(data_dir)
-        if not databases:
-            raise RewriteError(f"No SQLite databases found below {data_dir}")
-        references = discover_media_references(databases)
-        media_groups = _media_groups(references)
-        if not include_external_media:
-            media_groups = [
-                (path, refs) for path, refs in media_groups
-                if any(ref.storage_kind == "managed" for ref in refs)
-                or data_dir in path.resolve(strict=False).parents
-            ]
-        text_files = discover_sandbox_text_files(data_dir, set(databases))
-        inventory_progress.update(
-            inventory_task,
-            description=(
-                f"Inventory ready: {len(databases)} DBs, {len(media_groups)} media, "
-                f"{len(text_files)} text files"
-            ),
-        )
-
-    associated_sidecars = sorted({
-        Path(f"{reference.file_path}.stimmaedit.json")
-        for _path, group_references in media_groups
-        for reference in group_references
-        if Path(f"{reference.file_path}.stimmaedit.json").exists()
-    })
-    media_paths = {
-        candidate.resolve(strict=False)
-        for path, _refs in media_groups for candidate in _payload_files(path)
-    }
-    sidecar_paths = {path.resolve(strict=False) for path in associated_sidecars}
-    standalone_text_files = [
-        path for path in text_files
-        if path.resolve(strict=False) not in media_paths | sidecar_paths
-    ]
-
-    preflight_summary: RewriteSummary | None = None
-    if apply and _preflight:
-        # Do a complete parse/read pass and prove all database locks before the
-        # first mutation. Corrupt media is recorded and skipped; database and
-        # lock failures remain fatal.
-        _phase(console, "Preflight: scanning every readable surface once and indexing lineage in RAM.")
-        preflight_summary = run_rewrite(
-            data_dir,
-            plan,
-            apply=False,
-            include_external_media=include_external_media,
-            console=console,
-            workers=workers,
-        )
-        assert_databases_writable(databases)
-        _phase(
-            console,
-            f"Preflight complete: {preflight_summary.occurrences} occurrences; "
-            f"{len(preflight_summary.file_report.hash_references)} lineage-bearing files indexed.",
-        )
-
-    summary = RewriteSummary()
-    if preflight_summary is not None:
-        summary.file_report.errors.extend(preflight_summary.file_report.errors)
-    progress = _new_progress(console)
-
-    if apply and backup_dir:
-        _phase(console, f"Creating rollback backup at {backup_dir}.")
-        resolved_backup_dir = backup_dir.expanduser().resolve()
-        if resolved_backup_dir == data_dir or data_dir in resolved_backup_dir.parents:
-            raise RewriteError("--backup-dir must be outside the Stimma sandbox being rewritten")
-        if resolved_backup_dir.exists() and any(resolved_backup_dir.iterdir()):
+    if backup_dir is not None:
+        backup_dir = backup_dir.expanduser().resolve()
+        if any(backup_dir.is_relative_to(root) for root in (data_dir, cache_dir) if root is not None):
+            raise RewriteError("--backup-dir must be outside the install and cache")
+        if backup_dir.exists() and any(backup_dir.iterdir()):
             raise RewriteError("--backup-dir must be new or empty")
-        resolved_backup_dir.mkdir(parents=True, exist_ok=True)
-        backup_sources = [
-            *text_files,
-            *associated_sidecars,
-            *(path for path, _refs in media_groups),
-        ]
-        with _new_progress(console) as backup_progress:
-            backup_task = backup_progress.add_task("Backing up databases", total=None)
-            backup_databases(databases, data_dir=data_dir, backup_dir=resolved_backup_dir)
-            backup_progress.update(backup_task, description="Backing up media and text files")
-            backup_files(backup_sources, data_dir=data_dir, backup_dir=resolved_backup_dir)
-            backup_progress.update(backup_task, description="Rollback backup complete")
+    if apply:
+        assert_databases_writable(databases)
+        for database in databases:
+            recover_managed_update(database, data_dir)
+    elif any(recovery_path(db).exists() for db in databases):
+        raise RewriteError("A managed update was interrupted. Apply again to recover it")
 
+    objects = managed_objects([db for db in databases if db.name == "stimma_v1.db"])
+    jobs = [
+        *(ScanJob("database", db, f"Scanning {db.name}") for db in databases),
+        *(ScanJob("file", obj.path, f"Scanning {obj.path.name}") for obj in objects),
+    ]
+    summary = RewriteSummary()
+    with _new_progress(console) as progress:
+        task = progress.add_task("Scanning SQLite and managed objects", total=len(jobs))
+        _parallel_scan_jobs(jobs, plan, workers=workers, progress=progress, task_id=task, summary=summary)
     if not apply:
-        scan_jobs = [
-            *(ScanJob("database", path, f"Scanning database {path.name}") for path in databases),
-            *(ScanJob("file", path, f"Scanning media {path.name}") for path, _refs in media_groups),
-            *(ScanJob("file", path, f"Scanning sidecar {path.name}") for path in associated_sidecars),
-            *(ScanJob("file", path, f"Scanning file {path.name}") for path in standalone_text_files),
-        ]
-        _phase(console, f"Scanning {len(scan_jobs)} surfaces with {workers} workers.")
-        with progress:
-            task = progress.add_task(
-                f"Scanning with {workers} workers",
-                total=len(scan_jobs),
-            )
-            _parallel_scan_jobs(
-                scan_jobs,
-                plan,
-                workers=workers,
-                progress=progress,
-                task_id=task,
-                summary=summary,
-            )
-        summary.database_report.locations.sort(key=lambda item: item.location)
-        summary.file_report.locations.sort(key=lambda item: item.location)
-        summary.file_report.errors = sorted(set(summary.file_report.errors))
-        _phase(console, f"Scan complete: {summary.occurrences} occurrences found.")
         return summary
 
-    matching_locations = (
-        {item.location for item in preflight_summary.file_report.locations}
-        if preflight_summary is not None
-        else None
-    )
-    rewrite_media_groups = [
-        (path, refs) for path, refs in media_groups
-        if matching_locations is None or str(path) in matching_locations
-    ]
-    rewrite_sidecars = [
-        path for path in associated_sidecars
-        if matching_locations is None or str(path) in matching_locations
-    ]
-    rewrite_text_files = [
-        path for path in standalone_text_files
-        if matching_locations is None or str(path) in matching_locations
-    ]
-    total_steps = (
-        len(databases) + len(rewrite_media_groups)
-        + len(rewrite_sidecars) + len(rewrite_text_files)
-    )
-    media_states = _build_media_group_states(
-        media_groups,
-        preflight_summary.file_report if preflight_summary is not None else ScanReport(),
-    )
-    state_by_key = {state.key: state for state in media_states}
-
-    _phase(
-        console,
-        f"Applying requested replacements to {total_steps} matching database/file surfaces.",
-    )
-    with progress:
-        task = progress.add_task("Rewriting", total=total_steps)
+    matching_paths = {Path(item.location) for item in summary.file_report.locations}
+    matches = [obj for obj in objects if obj.path in matching_paths]
+    if backup_dir is not None:
+        backup_databases(databases, data_dir=data_dir, backup_dir=backup_dir)
+        backup_files(matching_paths, data_dir=data_dir, backup_dir=backup_dir)
+    advance = _new_progress(console)
+    with advance:
+        task = advance.add_task("Rewriting SQLite and matching objects", total=len(databases) + len(matches))
         for database in databases:
-            progress.update(task, description=f"Rewriting database {database.name}")
-            report = rewrite_database(database, plan, vacuum=False)
-            _merge_report(summary.database_report, report)
-            progress.advance(task)
+            rewrite_database(database, plan, vacuum=False)
+            advance.advance(task)
+        for obj in matches:
+            rewrite_managed_object(obj, data_dir, plan)
+            advance.advance(task)
+    if cache_dir is not None:
+        for name in ("generation-transfers", "provider-assets", "drag_snapshots"):
+            remove_payload(cache_dir / name)
 
-        for path, refs in rewrite_media_groups:
-            progress.update(task, description=f"Rewriting media {path.name}")
-            report = rewrite_payload_report(path, plan)
-            _merge_report(summary.file_report, report)
-            if report.occurrences:
-                new_hash = _payload_hash(path)
-                new_size = _payload_size(path)
-                for reference in refs:
-                    if reference.file_hash and reference.file_hash != new_hash:
-                        summary.hash_changes[reference.file_hash] = new_hash
-                final_path = _update_media_identity(refs, path, new_hash, new_size)
-                state = state_by_key.get(str(path))
-                if state is not None:
-                    state.path = final_path
-                    state.current_hash = new_hash
-            progress.advance(task)
-
-        for path in rewrite_sidecars:
-            progress.update(task, description=f"Rewriting sidecar {path.name}")
-            _merge_report(summary.file_report, rewrite_payload_report(path, plan))
-            progress.advance(task)
-
-        for path in rewrite_text_files:
-            progress.update(task, description=f"Rewriting file {path.name}")
-            _merge_report(summary.file_report, rewrite_payload_report(path, plan))
-            progress.advance(task)
-
-    if apply and _propagate_hashes:
-        if summary.hash_changes:
-            _phase(
-                console,
-                f"Refreshing {len(media_states)} media identities before targeted lineage propagation.",
-            )
-            with _new_progress(console) as refresh_progress:
-                refresh_task = refresh_progress.add_task(
-                    "Loading current media identities into RAM", total=None
-                )
-                latest_references = discover_media_references(databases)
-                _refresh_media_group_states(media_states, latest_references)
-                refresh_progress.update(
-                    refresh_task,
-                    description=f"Loaded {len(latest_references)} current media identities",
-                )
-            summary.hash_changes = _propagate_media_lineage(
-                media_states,
-                summary.hash_changes,
-                console=console,
-                summary=summary,
-            )
-
-            hash_plan = FingerprintReplacementPlan(summary.hash_changes)
-            hash_keys = set(summary.hash_changes)
-            hash_file_candidates = [
-                path for path in [*associated_sidecars, *standalone_text_files]
-                if preflight_summary is not None
-                and preflight_summary.file_report.hash_references.get(str(path), set())
-                & hash_keys
-            ]
-            _phase(
-                console,
-                f"Applying {len(summary.hash_changes)} finalized fingerprint remaps to "
-                f"{len(databases)} DBs and {len(hash_file_candidates)} text/sidecar files.",
-            )
-            with _new_progress(console) as hash_progress:
-                hash_total = len(databases) + len(hash_file_candidates)
-                hash_task = hash_progress.add_task(
-                    "Updating persisted lineage fingerprints", total=hash_total
-                )
-                for database in databases:
-                    hash_progress.update(
-                        hash_task,
-                        description=f"Updating lineage in database {database.name}",
-                    )
-                    rewrite_database(database, hash_plan, vacuum=False)
-                    hash_progress.advance(hash_task)
-                for path in hash_file_candidates:
-                    hash_progress.update(
-                        hash_task,
-                        description=f"Updating lineage in {path.name}",
-                    )
-                    report = rewrite_payload_report(path, hash_plan)
-                    summary.file_report.errors.extend(report.errors)
-                    hash_progress.advance(hash_task)
-        else:
-            _phase(console, "No media payload hashes changed; lineage propagation is unnecessary.")
-
-    if apply and _vacuum_after:
-        _phase(console, f"Vacuuming {len(databases)} databases to remove obsolete pages.")
-        with _new_progress(console) as vacuum_progress:
-            vacuum_task = vacuum_progress.add_task("Vacuuming databases", total=len(databases))
-            for database in databases:
-                vacuum_progress.update(vacuum_task, description=f"Vacuuming {database.name}")
-                vacuum_database(database)
-                vacuum_progress.advance(vacuum_task)
-
-    if apply:
-        verification_plan: ReplacementPlan = plan
-        if summary.hash_changes:
-            verification_plan = CompositeReplacementPlan([
-                plan,
-                FingerprintReplacementPlan(summary.hash_changes),
-            ])
-        _phase(console, "Final verification: one exhaustive parallel scan, with visible progress.")
-        verification = run_rewrite(
-            data_dir,
-            verification_plan,
-            apply=False,
-            include_external_media=include_external_media,
-            console=console,
-            workers=workers,
-        )
-        summary.file_report.errors.extend(verification.file_report.errors)
-        summary.file_report.errors = sorted(set(summary.file_report.errors))
-        if verification.occurrences:
-            raise RewriteError(
-                f"Final verification found {verification.occurrences} remaining matches"
-            )
-        _phase(console, "Final verification complete: zero readable matches remain.")
+    _phase(console, "Verifying SQLite search, database bytes, and managed metadata.")
+    for database in databases:
+        vacuum_database(database)
+        verify_database(database, plan)
+    # Unchanged objects have already been checked by the read-only pass.
     return summary
 
 
@@ -1900,9 +1904,13 @@ def _print_summary(console: Console, summary: RewriteSummary, *, apply: bool) ->
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Rewrite prompt/history text in every sandbox database and associated media metadata."
+        description="Rewrite sandbox SQLite and prompt metadata in managed media.",
+        allow_abbrev=False
     )
     parser.add_argument("--data-dir", type=Path, required=True, help=argparse.SUPPRESS)
+    parser.add_argument("--cache-dir", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--sandbox-port", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--sandbox-data-dir", type=Path, help=argparse.SUPPRESS)
     parser.add_argument(
         "--replace", nargs=2, action="append", metavar=("OLD", "NEW"), required=True,
         help="Literal replacement pair; repeat for multiple terms",
@@ -1916,7 +1924,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--no-external-media", action="store_true",
-        help="Do not modify media or editor sidecars outside the Stimma sandbox",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--backup-dir", type=Path,
@@ -1938,19 +1946,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             [Rule(old, new) for old, new in args.replace],
             ignore_case=args.ignore_case,
         )
-        summary = run_rewrite(
-            args.data_dir,
-            plan,
-            apply=args.apply,
-            include_external_media=not args.no_external_media,
-            backup_dir=args.backup_dir,
-            console=console,
-            workers=args.workers,
-        )
+        data_dir = args.data_dir.expanduser().resolve()
+        rewrite_options = {
+            "apply": args.apply, "cache_dir": args.cache_dir, "backup_dir": args.backup_dir,
+            "console": console, "workers": args.workers,
+        }
+        if args.apply:
+            lock = data_dir / ".prompt-rewrite.lock"
+            if not data_dir.is_dir() or lock.is_symlink():
+                raise RewriteError("Invalid Stimma data directory or lock")
+            with FileLock(lock, timeout=0):
+                require_stopped(data_dir, args.sandbox_data_dir, args.sandbox_port)
+                summary = run_rewrite(data_dir, plan, **rewrite_options)
+        else:
+            summary = run_rewrite(data_dir, plan, **rewrite_options)
         _print_summary(console, summary, apply=args.apply)
         return 0
-    except (OSError, RewriteError, sqlite3.Error, zlib.error) as exc:
-        console.print(f"[red]Rewrite failed:[/red] {exc}")
+    except Timeout:
+        console.print("A prompt rewrite is already running for this install")
+        return 1
+    except (OSError, RewriteError, sqlite3.Error, ValueError, zlib.error) as exc:
+        console.print("Rewrite failed:", str(exc), markup=False, highlight=False)
         return 1
 
 
