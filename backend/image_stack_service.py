@@ -28,6 +28,7 @@ import json
 import os
 import re
 import shutil
+import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -77,6 +78,10 @@ def ensure_layout(directory: Path) -> None:
     (directory / "payloads").mkdir(parents=True, exist_ok=True)
 
 
+# The profile remover runs in a worker thread and can unlink an open SQLite DB.
+profile_render_lock = threading.Lock()
+
+
 def profile_render_cache(profile_id: str) -> Path:
     if Path(profile_id).name != profile_id or profile_id in {"", ".", ".."}:
         raise ImageStackError("Invalid cache profile")
@@ -90,7 +95,12 @@ def render_cache_dir(profile_id: str, document_id: int) -> Path:
 def checked_cache_path(path: Path) -> Path:
     # Allow a relocated sandbox root, but never follow redirected descendants.
     root = app_dirs.get_cache_dir()
-    if not path.is_relative_to(root) or ".." in path.parts or path.resolve() != root.resolve() / path.relative_to(root):
+    try:
+        expected = root.resolve() / path.relative_to(root)
+        resolved = path.resolve()
+    except (RuntimeError, ValueError) as exc:
+        raise ImageStackError("Invalid image stack cache") from exc
+    if ".." in path.parts or resolved != expected:
         raise ImageStackError("Redirected image stack cache")
     return path
 
@@ -330,18 +340,22 @@ def resolve_payload(root: Path, name: str) -> Path:
     return path
 
 
-async def write_payload(path: Path, data: bytes) -> None:
+def write_payload(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        temp.write_bytes(data)
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
-    def _write() -> None:
-        temp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
-        try:
-            temp.write_bytes(data)
-            os.replace(temp, path)
-        finally:
-            temp.unlink(missing_ok=True)
 
-    await asyncio.to_thread(_write)
+def write_render_cache(profile_id: str, path: Path, data: bytes) -> None:
+    with profile_render_lock:
+        profile = app_dirs.get_profile_dir(profile_id)
+        if not profile.is_dir() or (profile / app_dirs.PROFILE_DELETED_MARKER).exists():
+            raise ImageStackError("Profile was deleted")
+        write_payload(checked_cache_path(path), data)
 
 
 async def prune_head_caches(cache: Path, keep: str) -> None:

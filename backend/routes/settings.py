@@ -2415,7 +2415,7 @@ async def create_profile_endpoint(request: CreateProfileRequest):
 
 
 # Left in a deleted profile's folder until the folder is gone.
-PROFILE_DELETED_MARKER = ".stimma-deleted"
+PROFILE_DELETED_MARKER = app_dirs.PROFILE_DELETED_MARKER
 PROFILE_REMOVAL_ATTEMPTS = 30
 PROFILE_REMOVAL_DELAY_SECONDS = 1.0
 _profile_removals: set = set()
@@ -2424,6 +2424,13 @@ _profile_removals: set = set()
 def _remove_profile_dir(profile_dir) -> bool:
     """Remove a deleted profile's folder, its marker last so that a removal
     stopped partway is still finished later."""
+    from image_stack_service import profile_render_lock
+
+    with profile_render_lock:
+        return _remove_profile_files(profile_dir)
+
+
+def _remove_profile_files(profile_dir) -> bool:
     from image_stack_service import discard_render_cache, profile_render_cache, ImageStackError
 
     try:

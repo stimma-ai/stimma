@@ -393,9 +393,12 @@ async def upload_stack_payload(
     _, directory = await _load_document(session, document_id)
     try:
         root = _payload_root(directory, document_id, subdir)
-        await stack.write_payload(stack.resolve_payload(root, name), data)
+        path = stack.resolve_payload(root, name)
         if subdir == "cache":
+            await asyncio.to_thread(stack.write_render_cache, get_current_profile(), path, data)
             await stack.prune_head_caches(root, keep=name)
+        else:
+            await asyncio.to_thread(stack.write_payload, path, data)
     except stack.ImageStackError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return {"ref": f"{subdir}/{name}", "bytes": len(data)}

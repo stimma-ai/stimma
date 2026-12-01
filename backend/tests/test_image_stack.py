@@ -157,6 +157,39 @@ class TestOpen:
             assert (await client.delete(f"{api}/cache")).status_code == 400
         assert target.read_bytes() == b"keep"
 
+    async def test_upload_resuming_after_profile_removal_cannot_recreate_cache(
+        self, client, db_session, tmp_path, monkeypatch
+    ):
+        import asyncio
+        from routes import image_stack, settings
+        doc_id, _ = await _open(client, db_session, tmp_path, "late-profile-upload")
+        profile = tmp_path / "default"
+        profile.mkdir()
+        monkeypatch.setattr(stack.app_dirs, "get_profile_dir", lambda _: profile)
+        monkeypatch.setattr(stack.app_dirs, "get_cache_dir", lambda: tmp_path / "cache")
+        loaded, resume = asyncio.Event(), asyncio.Event()
+        load_document = image_stack._load_document
+
+        async def pause_after_load(*args):
+            result = await load_document(*args)
+            loaded.set()
+            await resume.wait()
+            return result
+
+        monkeypatch.setattr(image_stack, "_load_document", pause_after_load)
+        upload = asyncio.create_task(client.post(
+            f"/api/image-stack/{doc_id}/payloads", files={"file": ("head.png", b"render")},
+            data={"name": "head-12345678.png", "subdir": "cache"},
+        ))
+        try:
+            await asyncio.wait_for(loaded.wait(), timeout=5)
+            (profile / settings.PROFILE_DELETED_MARKER).touch()
+            assert await asyncio.to_thread(settings._remove_profile_dir, profile)
+        finally:
+            resume.set()
+        assert (await upload).status_code == 400
+        assert not stack.profile_render_cache("default").exists()
+
     async def test_reopening_resumes_the_same_document(
         self, client: httpx.AsyncClient, db_session, tmp_path
     ):
