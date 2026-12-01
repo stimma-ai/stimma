@@ -232,6 +232,76 @@ async function localMediaPath(mediaId: number, filePath: string): Promise<string
   return path
 }
 
+/**
+ * Track whether the mouse button that began a gesture is still down. A
+ * cancelled dragstart hands the pointer back to ordinary mouse events, so
+ * mouseup (or a move with no buttons, or losing focus) marks the release.
+ */
+function watchButtonHeld(): { held: () => boolean; dispose: () => void; disposeAfterRelease: () => void } {
+  if (typeof window === 'undefined') return { held: () => true, dispose: () => {}, disposeAfterRelease: () => {} }
+  let held = true
+  let disposeOnRelease = false
+  // The gesture was a drag, not a click: swallow the click Chromium still
+  // fires when a cancelled drag is released over the same control.
+  const swallowClick = (e: Event) => { e.stopPropagation(); e.preventDefault() }
+  const release = () => {
+    if (!held) return
+    held = false
+    window.addEventListener('click', swallowClick, true)
+    setTimeout(() => window.removeEventListener('click', swallowClick, true), 0)
+    if (disposeOnRelease) dispose()
+  }
+  const move = (e: MouseEvent) => { if (e.buttons === 0) release() }
+  function dispose() {
+    window.removeEventListener('mouseup', release, true)
+    window.removeEventListener('pointerup', release, true)
+    window.removeEventListener('blur', release)
+    window.removeEventListener('mousemove', move, true)
+  }
+  window.addEventListener('mouseup', release, true)
+  window.addEventListener('pointerup', release, true)
+  window.addEventListener('blur', release)
+  window.addEventListener('mousemove', move, true)
+  return {
+    held: () => held,
+    dispose,
+    /** Keep guarding until the button comes up, so its click is swallowed. */
+    disposeAfterRelease() {
+      if (held) disposeOnRelease = true
+      else dispose()
+    },
+  }
+}
+
+/**
+ * Remote drag-out: make local copies, then start the native drag if the user
+ * is still holding the button. Electron builds its own drag event from the
+ * current pointer, so starting after the copy lands is safe; starting after
+ * release would leave a stuck drag, so a release just keeps the copy cached
+ * for the next drag. Copies come from the server we started with only.
+ */
+async function dragWhenReady(mediaIds: number[]): Promise<void> {
+  const button = watchButtonHeld()
+  const keys = mediaIds.map(snapshotKey)
+  try {
+    const paths = await Promise.all(mediaIds.map(getExportableSnapshotPath))
+    if (mediaIds.some((id, i) => snapshotKey(id) !== keys[i])) return
+    if (!paths.every(Boolean)) {
+      addToast(mediaIds.length > 1 ? 'Could not copy these files from the server.' : 'Could not copy this file from the server.', 'error')
+      return
+    }
+    if (!button.held()) return
+    await startNativeDrag(paths as string[])
+    // The OS drag now owns the pointer and its release.
+    button.dispose()
+  } catch (e) {
+    console.error('[useDesktopDrag] Remote drag failed:', e)
+    addToast('Could not start the drag.', 'error')
+  } finally {
+    button.disposeAfterRelease()
+  }
+}
+
 export function useDesktopDrag() {
   const { getMediaItem } = useMediaApi()
 
@@ -284,27 +354,18 @@ export function useDesktopDrag() {
       // Prevent browser drag immediately (must be sync)
       event.preventDefault()
 
-      // Start the native drag synchronously within this gesture. The macOS
-      // drag plugin ends up in -beginDraggingSessionWithItems:event:source:,
-      // which AppKit only permits from inside the originating mouse event. If
-      // we first await a network/IPC round-trip (the snapshot embed), the
-      // mouse gesture is over by the time we call it and AppKit aborts with an
-      // uncaught NSInternalInconsistencyException — a hard native crash (the
-      // macOS "app quit unexpectedly" reporter). So we drag whatever path is
-      // ready *right now* and never await before start_drag.
-      //
-      // To still ship the metadata-embedded snapshot (A1111 + Stimma chunks),
-      // it's resolved ahead of time: prewarmDragSnapshot() populates the cache
-      // when the item is displayed, so by drag time the cached snapshot is
-      // usually already here. Cold misses fall back to the raw file (drag still
-      // works; it just lacks embedded metadata until the warm completes).
+      // A local drag starts at once with whatever path is ready: the
+      // metadata-embedded snapshot (A1111 + Stimma chunks) when
+      // prewarmDragSnapshot() has cached it, else the raw file, so a cold
+      // miss never delays the drag. Remote media has no usable local path, so
+      // it waits for its copy inside the gesture (see dragWhenReady).
       const cachedPreview = isRemote.value ? undefined : thumbnailPathCache.get(mediaId)
       const cachedSnapshot = cachedSnapshotPath(mediaId)
       if (isRemote.value && !cachedSnapshot) {
-        addToast('Preparing a local copy. Drag again when it is ready.')
-        void getExportableSnapshotPath(mediaId).then((path) => {
-          addToast(path ? 'Local copy ready to drag.' : 'Could not prepare a local copy.', path ? 'info' : 'error')
-        })
+        // A remote file_path names a file on the server, so the drag needs a
+        // local copy first. Fetch it inside the gesture and start the drag the
+        // moment it lands, as long as the button is still down.
+        await dragWhenReady([mediaId])
         return
       }
       const dragPath = cachedSnapshot || filePath
@@ -376,16 +437,10 @@ export function useDesktopDrag() {
       // Prevent browser drag immediately (must be sync)
       event.preventDefault()
 
-      // Same constraint as handleDragStart: the native drag must begin
-      // synchronously within this gesture, so we never await snapshot embedding
-      // or thumbnail fetches before start_drag (doing so ends the mouse gesture
-      // and crashes the macOS drag plugin). Use whatever snapshots are already
-      // cached, falling back to the raw file path per item.
+      // As in handleDragStart: local items drag at once from cached
+      // snapshots or raw paths; remote items wait for their copies.
       if (isRemote.value && mediaIds.some((id) => !cachedSnapshotPath(id))) {
-        addToast('Preparing local copies. Drag again when they are ready.')
-        void Promise.all(mediaIds.map(getExportableSnapshotPath)).then((paths) => {
-          addToast(paths.every(Boolean) ? 'Local copies ready to drag.' : 'Could not prepare local copies.', paths.every(Boolean) ? 'info' : 'error')
-        })
+        await dragWhenReady(mediaIds)
         return
       }
       const resolvedPaths = mediaIds.map((id, i) => cachedSnapshotPath(id) || filePaths[i])
@@ -437,9 +492,8 @@ export function useDesktopDrag() {
 
   /**
    * Resolve the metadata-embedded snapshot (and compact drag preview) for an
-   * item ahead of any drag, so the actual dragstart can start the native drag
-   * synchronously from cache without awaiting a round-trip (which crashes the
-   * macOS drag plugin — see handleDragStart). Call this when an item becomes
+   * item ahead of any drag, so a local drag carries embedded metadata from
+   * the start (see handleDragStart). Call this when an item becomes
    * the likely drag target, e.g. when shown in the slideshow. No-op outside
    * the desktop shell, and skipped in remote desktop mode so merely viewing a
    * slide never downloads full-size media into `<temp>/stimma-drag/`.

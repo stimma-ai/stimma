@@ -26,7 +26,7 @@ const result = await build({
 })
 const code = (Array.isArray(result) ? result[0] : result).output.find(x => x.type === 'chunk').code
 
-test('remote reveal and drag use local copies, isolate devices, and never wait inside a drag', async () => {
+test('remote reveal and drag use local copies, isolate devices, and cold drags start once the copy lands', async () => {
   const calls = [], requests = []
   globalThis.dragFixture = {
     profile: 'profile-a', isRemote: { value: true }, activeDeviceId: { value: 'server-a' },
@@ -56,7 +56,9 @@ test('remote reveal and drag use local copies, isolate devices, and never wait i
     globalThis.dragFixture.activeDeviceId.value = 'server-b'
     calls.length = 0
     await drag.handleDragStart({ preventDefault() {} }, 7, '/server/picture.png')
-    assert.equal(calls.length, 0, 'cold remote drag must not start after awaiting transfer')
+    assert.equal(requests.length, 2)
+    assert.deepEqual(calls, [['drag', '/tmp/copy-2.png']], 'cold remote drag starts with the fresh local copy, no second drag needed')
+    calls.length = 0
     await drag.revealMediaFile(7, '/server/picture.png')
     assert.equal(requests.length, 2)
     assert.deepEqual(calls, [['reveal', '/tmp/copy-2.png']])
@@ -143,3 +145,67 @@ test('remote prewarmDragSnapshot does not eagerly download media and clearRemote
   } finally { globalThis.fetch = previousFetch; delete globalThis.dragFixture }
 })
 
+
+test('releasing the button before a remote copy lands skips the drag and keeps the copy', async () => {
+  const calls = []
+  let finishFetch
+  const listeners = {}
+  globalThis.window = {
+    addEventListener: (type, fn) => { (listeners[type] ||= new Set()).add(fn) },
+    removeEventListener: (type, fn) => { listeners[type]?.delete(fn) },
+  }
+  globalThis.dragFixture = {
+    profile: 'profile-release', isRemote: { value: true }, activeDeviceId: { value: 'server-release' },
+    desktop: {
+      getDragCacheGeneration: async () => 1,
+      cacheRemoteFile: async () => '/tmp/release-copy.png',
+      startNativeDrag: async paths => calls.push(['drag', ...paths]),
+      onDragCacheCleared: () => {},
+    },
+  }
+  const previousFetch = globalThis.fetch
+  globalThis.fetch = () => new Promise(resolve => { finishFetch = () => resolve(new Response(new Uint8Array([1]), { headers: { 'content-disposition': 'inline; filename="r.png"' } })) })
+  try {
+    const { useDesktopDrag } = await import(`data:text/javascript;base64,${Buffer.from(code + '\n//release').toString('base64')}`)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const drag = useDesktopDrag()
+    const pending = drag.handleDragStart({ preventDefault() {} }, 5, '/server/r.png')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    for (const fn of [...(listeners.mouseup ?? [])]) fn({})
+    let clickStopped = false
+    for (const fn of [...(listeners.click ?? [])]) fn({ stopPropagation() { clickStopped = true }, preventDefault() {} })
+    assert.equal(clickStopped, true, 'releasing a drag gesture does not also click the control')
+    finishFetch()
+    await pending
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.deepEqual(calls, [], 'no drag starts after the button is released')
+    assert.equal(['mouseup', 'pointerup', 'blur', 'mousemove', 'click'].reduce((n, t) => n + (listeners[t]?.size ?? 0), 0), 0, 'button listeners are removed')
+    await drag.handleDragStart({ preventDefault() {} }, 5, '/server/r.png')
+    assert.deepEqual(calls, [['drag', '/tmp/release-copy.png']], 'the cached copy drags immediately next time')
+  } finally { globalThis.fetch = previousFetch; delete globalThis.dragFixture; delete globalThis.window }
+})
+
+test('a remote copy that fails before release still keeps the release from clicking', async () => {
+  const listeners = {}
+  globalThis.window = {
+    addEventListener: (type, fn) => { (listeners[type] ||= new Set()).add(fn) },
+    removeEventListener: (type, fn) => { listeners[type]?.delete(fn) },
+  }
+  globalThis.dragFixture = {
+    profile: 'profile-fail', isRemote: { value: true }, activeDeviceId: { value: 'server-fail' },
+    desktop: { getDragCacheGeneration: async () => 1, startNativeDrag: async () => { throw new Error('no drag') }, onDragCacheCleared: () => {} },
+  }
+  const previousFetch = globalThis.fetch
+  globalThis.fetch = async () => new Response('', { status: 503 })
+  try {
+    const { useDesktopDrag } = await import(`data:text/javascript;base64,${Buffer.from(code + '\n//fail').toString('base64')}`)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await useDesktopDrag().handleDragStart({ preventDefault() {} }, 6, '/server/f.png')
+    for (const fn of [...(listeners.mouseup ?? [])]) fn({})
+    let clickStopped = false
+    for (const fn of [...(listeners.click ?? [])]) fn({ stopPropagation() { clickStopped = true }, preventDefault() {} })
+    assert.equal(clickStopped, true, 'release after a failed copy is still not a click')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.equal(['mouseup', 'pointerup', 'blur', 'mousemove', 'click'].reduce((n, t) => n + (listeners[t]?.size ?? 0), 0), 0, 'listeners removed after release')
+  } finally { globalThis.fetch = previousFetch; delete globalThis.dragFixture; delete globalThis.window }
+})
