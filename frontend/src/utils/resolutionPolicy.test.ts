@@ -9,6 +9,7 @@ import {
   tierGroups,
   megapixelBounds,
   megapixelSliderBounds,
+  snapMpDetent,
   RATIO_CHOICES,
   matchingRatio,
   customRatio,
@@ -210,4 +211,17 @@ test('Runware retains variable limits and caps area without clipping shape', () 
   assert.equal(r.height, 880)
   assert.equal(p.mp, 4)
   assert.equal(resolveResolution({ ...p, ratio: '1:1' }, null, props).mp, 4)
+})
+
+test('size slider snaps to megapixel detents', () => {
+  const lo = Math.log2(0.25), hi = Math.log2(32)
+  for (const mp of [1, 2, 4, 8, 16, 32]) {
+    assert.equal(snapMpDetent(Math.log2(mp) - 0.1, lo, hi), mp)
+    if (mp < 32) assert.equal(snapMpDetent(Math.log2(mp) + 0.1, lo, hi), mp)
+  }
+  // Between detents the slider stays continuous.
+  assert.ok(Math.abs(snapMpDetent(Math.log2(3), lo, hi) - 3) < 1e-9)
+  assert.ok(Math.abs(snapMpDetent(Math.log2(0.5), lo, hi) - 0.5) < 1e-9)
+  // A detent past a fractional maximum never snaps out of range.
+  assert.ok(Math.abs(snapMpDetent(Math.log2(1.877), lo, Math.log2(1.905)) - 1.877) < 1e-9)
 })
