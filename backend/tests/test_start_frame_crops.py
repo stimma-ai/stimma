@@ -222,3 +222,51 @@ async def test_pre_dispatch_crop_outcomes(case, generation_db_session, generatio
     if case == "missing":
         assert "Start frame 999999 is no longer available" in (await generation_queue.get_job(job.id))["error"]
     assert not list(crops.cache_dir("default").glob("*.png"))
+
+
+@pytest.mark.asyncio
+async def test_shutdown_with_writer_outliving_worker_timeout(
+    tmp_path, generation_queue, generation_db_session, test_provider, monkeypatch,
+):
+    loop = asyncio.get_running_loop()
+    writing, finished = asyncio.Event(), asyncio.Event()
+    resume = threading.Event()
+
+    def blocked_write(source, shape, path):
+        loop.call_soon_threadsafe(writing.set)
+        assert resume.wait(10)
+        path.write_bytes(b"written after workers stopped")
+
+    # Observe completion of the actual thread function, even if its asyncio
+    # future was cancelled during shutdown.
+    to_thread = asyncio.to_thread
+
+    async def observed_thread(func, *args):
+        def observe():
+            try:
+                return func(*args)
+            finally:
+                if resume.is_set():
+                    loop.call_soon_threadsafe(finished.set)
+        return await to_thread(observe)
+
+    monkeypatch.setattr(crops, "write_crop", blocked_write)
+    source = tmp_path / "frame.png"
+    Image.new("RGB", (32, 32)).save(source)
+    async with generation_db_session() as session:
+        media = await create_media_item(session, file_path=source)
+        job = await create_generation_job(session, folder_path=str(tmp_path))
+        job.parameters = json.dumps({"input_images": [media.id], "_start_frame_crop_shape": [16, 9]})
+        await session.commit()
+
+    monkeypatch.setattr(asyncio, "to_thread", observed_thread)
+    worker = asyncio.create_task(generation_queue._process_job(job, "default"))
+    generation_queue._worker_tasks.append(worker)
+    try:
+        await asyncio.wait_for(writing.wait(), 5)
+        await asyncio.wait_for(generation_queue.stop_workers(), 5)
+        assert worker.cancelled()
+    finally:
+        resume.set()
+    await asyncio.wait_for(finished.wait(), 5)
+    assert not list(crops.cache_dir("default").glob("*.png"))

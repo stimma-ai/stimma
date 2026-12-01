@@ -3953,14 +3953,7 @@ class GenerationQueue:
                 source, *other_images = exec_params['input_images']
                 try:
                     crop_path = start_frame_crops.new_crop_path(profile_id)
-                    # Close the writer before removing the attempt file on cancellation.
-                    writer = asyncio.create_task(asyncio.to_thread(
-                        start_frame_crops.write_crop, source, crop_shape, crop_path))
-                    try:
-                        await asyncio.shield(writer)
-                    except asyncio.CancelledError:
-                        await asyncio.gather(writer, return_exceptions=True)
-                        raise
+                    await start_frame_crops.prepare_crop(source, crop_shape, crop_path)
                 except (OSError, ValueError, RuntimeError) as exc:
                     log.warning("start-frame preparation failed; using original", job_id=job.id, error=str(exc))
                 else:

@@ -1,7 +1,9 @@
 """Attempt-owned image-to-video inputs. Only the source id and shape are queued."""
+import asyncio
 import json
 import re
 import struct
+import threading
 import uuid
 
 from PIL import Image, ImageOps
@@ -49,6 +51,25 @@ def write_crop(source, shape, path):
         cropped = center_crop(ImageOps.exif_transpose(original), shape)
         with path.open("xb") as output:
             cropped.save(output, format="PNG")
+
+
+async def prepare_crop(source, shape, path):
+    abandoned = threading.Event()
+
+    def write():
+        try:
+            write_crop(source, shape, path)
+        finally:
+            # The executor thread can outlive worker shutdown and open the
+            # file after the queue has already run its own cleanup.
+            if abandoned.is_set():
+                discard(path)
+
+    try:
+        await asyncio.to_thread(write)
+    except asyncio.CancelledError:
+        abandoned.set()
+        raise
 
 
 def discard(path):
