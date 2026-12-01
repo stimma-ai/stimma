@@ -622,8 +622,7 @@ class FlowRuntime:
                     await reconcile_flow_media_results(
                         session,
                         flow_id=self.flow_id,
-                        published_results={eq.key: set(eq.result_media_ids or [])
-                                           for eq in self.graph.all_equations()},
+                        published_results=graph_db.published_media_results(self.state_db_path),
                     )
                     await session.commit()
         if self.run is None:
@@ -667,11 +666,7 @@ class FlowRuntime:
                         if equation_keys:
                             # A delayed invalidation must spare a result already
                             # republished under the same equation key.
-                            published = {}
-                            for key in equation_keys:
-                                eq = self.graph.try_get(key)
-                                if eq is not None:
-                                    published[key] = set(eq.result_media_ids or [])
+                            published = graph_db.published_media_results(self.state_db_path, equation_keys)
                             await reconcile_flow_media_results(
                                 session, flow_id=self.flow_id, published_results=published,
                                 equation_keys=equation_keys,

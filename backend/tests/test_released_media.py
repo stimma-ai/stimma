@@ -5,7 +5,7 @@ import sqlite3
 from datetime import datetime
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from asset_deletion_service import permanently_delete_asset, preview_asset_deletion
 from asset_service import (
@@ -110,15 +110,24 @@ async def test_flow_trash_preserves_results_and_permanent_delete_protects_fork(
                 MediaOwner.root_id == f"{child}:r/test", MediaOwner.deleted_at.is_(None)
             )
         )
+        # Simulate a fork created before inherited contextual ownership was recorded.
+        await session.execute(delete(MediaOwner).where(MediaOwner.root_id == f"{child}:r/test"))
+        await session.commit()
+    grandchild = (await client.post(f"/api/flows/{child}/fork", json={})).json()["id"]
+    async with db_session() as session:
+        assert await session.scalar(select(MediaOwner.id).where(
+            MediaOwner.root_id == f"{grandchild}:r/test", MediaOwner.deleted_at.is_(None)
+        ))
+    assert (await client.delete(f"/api/flows/{child}?permanent=true")).status_code == 200
     assert (await client.delete(f"/api/flows/{fid}")).status_code == 200
     async with db_session() as session:
         assert (await session.get(MediaItem, media.id)).deletion_pending_at is None
     assert (await client.delete(f"/api/flows/{fid}?permanent=true")).status_code == 200
     async with db_session() as session:
         assert (await session.get(MediaItem, media.id)).deletion_pending_at is None
-        assert await release_flow_media_results(session, flow_id=child) == [media.id]
+        assert await release_flow_media_results(session, flow_id=grandchild) == [media.id]
         assert (await session.get(MediaItem, media.id)).deletion_pending_at is not None
-        assert await release_flow_media_results(session, flow_id=child) == []
+        assert await release_flow_media_results(session, flow_id=grandchild) == []
 
 
 @pytest.mark.asyncio
@@ -187,6 +196,12 @@ async def test_repair_requires_positive_evidence_and_is_repeatable(
             "former_editor_revision": [old_rev.id],
             "replaced_flow_result": [old_flow.id],
         }
+        unrelated_id = unrelated.id
+        sidecar = tmp_path / "legacy.png.stimmaedit.json"
+        sidecar.write_text(json.dumps({"source_media_id": [unrelated.id]}))
+        assert not any((await repair(session, tmp_path, apply=False)).values())
+        assert not any((await repair(session, tmp_path, apply=True)).values())
+        sidecar.write_text(json.dumps({"source_media_id": unrelated_id}))
         assert await repair(session, tmp_path, apply=False) == expected
         assert await repair(session, tmp_path, apply=True) == expected
         assert not any((await repair(session, tmp_path, apply=True)).values())

@@ -35,7 +35,7 @@ from models.api_models import (
     FlowUpdateRequest,
 )
 from project_service import PROJECT_NONE, get_project_or_404, parse_project_filter
-from flow_result_service import release_flow_media_results, retain_fork_results
+from flow_result_service import release_flow_media_results, release_permanent_flow_results, retain_fork_results
 from flow_runtime import (
     DryRunConfig,
     EquationStatus,
@@ -396,7 +396,7 @@ async def delete_flow(
         if flow is None:
             raise HTTPException(status_code=404, detail="Flow not found")
         await flow_lifecycle.stop_and_unregister(flow_id)
-        await release_flow_media_results(session, flow_id=flow_id)
+        await release_permanent_flow_results(session, flow_id)
         await session.execute(delete(Flow).where(Flow.id == flow_id))
         await session.commit()
         graph_db.purge_flow_storage(flow_id)

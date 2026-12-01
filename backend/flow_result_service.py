@@ -240,14 +240,29 @@ async def reconcile_flow_media_results(
 
 async def retain_fork_results(session, *, parent_id, fork_id):
     """Transfer contextual retention to the fork before exposing its copied state."""
-    owners = (
-        await session.execute(
-            select(MediaOwner.media_id, MediaOwner.root_id, MediaOwner.role).where(
-                MediaOwner.root_kind == "flow_equation",
-                MediaOwner.root_id.like(f"{parent_id}:%"),
-                MediaOwner.deleted_at.is_(None),
+    # A pre-upgrade fork can contain inherited results but no ledger edges.
+    # Match the copied state against contextual edges throughout its ancestry.
+    visited = set()
+    while parent_id is not None and parent_id not in visited:
+        visited.add(parent_id)
+        owners = (
+            await session.execute(
+                select(MediaOwner.media_id, MediaOwner.root_id, MediaOwner.role).where(
+                    MediaOwner.root_kind == "flow_equation",
+                    MediaOwner.root_id.like(f"{parent_id}:%"),
+                    MediaOwner.deleted_at.is_(None),
+                )
             )
-        )
-    ).all()
-    if owners:
-        await _retain_matching_results(session, fork_id, owners)
+        ).all()
+        if owners:
+            await _retain_matching_results(session, fork_id, owners)
+        parent_id = await session.scalar(select(Flow.parent_id).where(Flow.id == parent_id))
+
+
+async def release_permanent_flow_results(session, flow_id):
+    # Deleting the middle of a legacy fork chain severs the ancestry used to
+    # find its inherited edges. Materialize those edges before detaching it.
+    children = list(await session.scalars(select(Flow.id).where(Flow.parent_id == flow_id)))
+    for child_id in children:
+        await retain_fork_results(session, parent_id=flow_id, fork_id=child_id)
+    await release_flow_media_results(session, flow_id=flow_id)

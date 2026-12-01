@@ -355,6 +355,39 @@ async def test_media_finalization_covers_hitl_completion(isolated_store_and_db):
 
 
 @pytest.mark.asyncio
+async def test_inflight_result_cannot_publish_through_a_reloaded_equation(isolated_store_and_db):
+    db_path, store = isolated_store_and_db
+
+    @flow()
+    def program():
+        with phase("Generate"):
+            return tool("mock", task_type="text-to-image", prompt="synthetic")
+
+    registry = EvaluatorRegistry()
+    runtime = FlowRuntime(8804, db_path, flow_callable=program, evaluators=registry, store=store)
+    graph = runtime.build_initial_graph()
+    eq = next(eq for eq in graph.all_equations() if eq.equation_type == EquationType.TOOL_CALL)
+    reconciled = []
+
+    async def finalize(key, media_ids, disposition, publish):
+        runtime.reload_program()
+        publish()
+
+    async def release(keys, ephemeral_only):
+        reconciled.extend(keys)
+
+    runtime.run = FlowRun(graph, FlowRunConfig(
+        flow_id=8804, state_db_path=db_path, finalize_media_results=finalize,
+        release_media_results=release,
+    ), evaluators=registry, store=store)
+    eq.transition_to(EquationStatus.COMPUTING)
+    assert not await runtime.run._complete_success(eq, result=123, media_ids=[123])
+    await runtime.run._drain_media_releases()
+    assert reconciled == [eq.key]
+    assert not graph_db.published_media_results(db_path).get(eq.key)
+
+
+@pytest.mark.asyncio
 async def test_media_finalizer_failure_becomes_equation_failure(isolated_store_and_db):
     db_path, store = isolated_store_and_db
 

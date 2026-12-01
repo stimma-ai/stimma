@@ -286,6 +286,21 @@ def load_equation_keys(db_path: Path) -> set[str]:
     return {row[0] for row in rows}
 
 
+def published_media_results(db_path: Path, keys=None) -> dict[str, set[int]]:
+    """Read the result IDs a restart or fork would actually see."""
+    query = "SELECT equation_key, result_media_ids FROM equations WHERE result_media_ids IS NOT NULL"
+    params = tuple(keys or ())
+    if keys is not None:
+        if not params:
+            return {}
+        query += " AND equation_key IN (" + ",".join("?" for _ in params) + ")"
+    conn = _connect(db_path)
+    try:
+        return {key: set(json.loads(raw) or []) for key, raw in conn.execute(query, params)}
+    finally:
+        conn.close()
+
+
 def load_equation_rows(db_path: Path) -> list[dict[str, Any]]:
     conn = _connect(db_path)
     conn.row_factory = sqlite3.Row

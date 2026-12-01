@@ -111,6 +111,10 @@ class RunState:
     FINISHED = "finished"
 
 
+class _ObsoleteResult(Exception):
+    """The equation was replaced while its result was being retained."""
+
+
 @dataclass
 class FlowRunConfig:
     """Fixed configuration for a single FlowRun (never mutated)."""
@@ -1463,6 +1467,16 @@ class FlowRun:
         media_ids: list[int],
         publish: Callable[[], None],
     ) -> None:
+        attempt, status = eq.attempt, eq.status
+
+        def publish_current():
+            if self.graph.try_get(eq.key) is not eq or (eq.attempt, eq.status) != (attempt, status):
+                # Retention may have committed while the program reloaded.
+                # Reconcile the old attempt without writing through its key.
+                self._schedule_media_release([eq.key])
+                raise _ObsoleteResult(eq.key)
+            publish()
+
         output_name = self.graph.output_name_by_key.get(eq.key)
         if output_name is None:
             disposition = "internal"
@@ -1473,9 +1487,9 @@ class FlowRun:
         if self.config.finalize_media_results is not None:
             await self._drain_media_releases()
             async with self._media_publication_lock:
-                await self.config.finalize_media_results(eq.key, media_ids, disposition, publish)
+                await self.config.finalize_media_results(eq.key, media_ids, disposition, publish_current)
         else:
-            publish()
+            publish_current()
 
     async def _complete_success(
         self,
@@ -1508,6 +1522,8 @@ class FlowRun:
 
         try:
             await self._finalize_flow_media_result(eq, media_ids, publish)
+        except _ObsoleteResult:
+            return False
         except Exception as exc:  # noqa: BLE001
             if published:
                 log.exception("Flow result published; release will reconcile at startup")
