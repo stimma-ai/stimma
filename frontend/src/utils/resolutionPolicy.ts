@@ -316,6 +316,23 @@ export function defaultResolutionPolicy(props: SchemaProps, hasImageInput: boole
   }
 }
 
+/** Megapixel values the size slider snaps to. */
+const MP_DETENTS = [1, 2, 4, 8, 16, 32] as const
+
+/**
+ * Snap a log2 slider position to a nearby detent inside [lo, hi] so round
+ * sizes are easy to hit by drag. The catch zone is a fixed share of the
+ * track so it feels the same on short and long ranges.
+ */
+export function snapMpDetent(log2Mp: number, lo: number, hi: number): number {
+  const zone = Math.max(0.03, (hi - lo) * 0.03)
+  for (const mp of MP_DETENTS) {
+    const d = Math.log2(mp)
+    if (d >= lo && d <= hi && Math.abs(log2Mp - d) <= zone) return mp
+  }
+  return Math.pow(2, log2Mp)
+}
+
 export function roundMp(mp: number): number {
   return Number(mp.toFixed(3))
 }

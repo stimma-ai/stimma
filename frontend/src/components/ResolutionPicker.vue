@@ -106,6 +106,8 @@
                 :aria-valuetext="`${customSize ? 'Custom size, ' : ''}${formatMegapixels(resolved.mp)}`"
                 :disabled="resolved.sizeFromImage"
                 class="flex-1 h-1 bg-overlay-subtle rounded-full appearance-none cursor-pointer disabled:cursor-default [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-3.5 [&::-webkit-slider-thumb]:h-3.5 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-accent [&::-moz-range-thumb]:appearance-none [&::-moz-range-thumb]:w-3.5 [&::-moz-range-thumb]:h-3.5 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-accent [&::-moz-range-thumb]:border-0"
+                @pointerdown="sliderByKey = false"
+                @keydown="sliderByKey = true"
                 @input="onSlider(($event.target as HTMLInputElement).value)"
               >
               <span class="font-mono tabular-nums text-xs text-content-secondary min-w-[3.25rem] text-right">{{ formatMegapixels(resolved.mp) }}</span>
@@ -162,6 +164,7 @@ import {
   formatTier,
   tierGroups,
   megapixelSliderBounds,
+  snapMpDetent,
   MP_UNIT,
   policyWithDims,
   roundMp,
@@ -330,11 +333,13 @@ function toggleFollowSize() { update({ followSize: !props.policy.followSize }) }
 function pickTier(t: number) {
   update({ tier: t, followSize: hasImage.value ? false : props.policy.followSize })
 }
+let sliderByKey = false
 function onSlider(v: string) {
   const { lo, hi } = sliderLog.value
   const x = Number(v)
-  // Land exactly on the normal slider endpoints, including fractional limits.
-  const mp = roundMp(x >= hi - 0.011 ? sliderBounds.value.max : x <= lo + 0.011 ? sliderBounds.value.min : Math.pow(2, x))
+  // Land exactly on the normal slider endpoints, including fractional limits,
+  // and snap drags to whole-megapixel detents (arrow keys step freely).
+  const mp = roundMp(x >= hi - 0.011 ? sliderBounds.value.max : x <= lo + 0.011 ? sliderBounds.value.min : sliderByKey ? Math.pow(2, x) : snapMpDetent(x, lo, hi))
   update({ mp, followSize: hasImage.value ? false : props.policy.followSize })
 }
 function onTypedDims(w: number, hgt: number) {
