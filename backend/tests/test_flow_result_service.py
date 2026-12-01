@@ -248,10 +248,55 @@ async def test_rejected_surfaced_result_rolls_back_promotion_and_replays_only_if
         # the process died before the staged promotion transaction committed.
         for _ in range(2):
             await reconcile_flow_media_results(session, flow_id=fid,
-                published_results={"out": {mid}}, output_dispositions={"out": "independent"})
+                published_results={"out": {mid}}, published_promotions={"out": "independent"})
             await session.commit()
         revisions = list(await session.scalars(select(AssetRevision.id).where(AssetRevision.primary_media_id == mid)))
         assert len(revisions) == 1
         assert await session.scalar(select(MediaOwner.id).where(
             MediaOwner.root_id == f"{fid}:out", MediaOwner.deleted_at.is_(None)
         )) is None
+
+
+@pytest.mark.asyncio
+async def test_cold_start_after_internal_png_output_is_redeclared_container(db_session, tmp_path):
+    from flow_runtime import FlowRuntime, EvaluationResult, EvaluatorRegistry, create_flow_state_db
+    from flow_runtime.dsl import flow, phase, tool, output as declare_output
+
+    async with db_session() as session:
+        record = Flow(name="changed-disposition")
+        session.add(record)
+        media = await create_media_item(session)
+        fid, mid = record.id, media.id
+        await session.commit()
+
+    def program(disposition):
+        @flow(name="changed", outputs={"out": declare_output(type="media", disposition=disposition)})
+        def changed():
+            with phase("Generate"):
+                return tool("mock", task_type="text-to-image", prompt="synthetic")
+        return changed
+
+    registry = EvaluatorRegistry()
+    calls = []
+
+    async def evaluate(request):
+        calls.append(request.equation_key)
+        return EvaluationResult(value=mid, media_ids=[mid])
+
+    registry.register("tool_call", evaluate)
+    path = tmp_path / "state.db"
+    create_flow_state_db(path)
+    for disposition in ("internal", "container", "container"):
+        runtime = FlowRuntime(fid, path, flow_callable=program(disposition), evaluators=registry,
+                              profile_id="default", persist_media_results=True)
+        await runtime.start()
+        try:
+            await runtime.wait_quiescent(timeout=3)
+        finally:
+            await runtime.stop()
+    assert len(calls) == 1
+    async with db_session() as session:
+        assert await session.scalar(select(AssetRevision.id).where(AssetRevision.primary_media_id == mid)) is None
+        assert await session.scalar(select(MediaOwner.id).where(
+            MediaOwner.media_id == mid, MediaOwner.root_kind == "flow_equation", MediaOwner.deleted_at.is_(None)
+        ))

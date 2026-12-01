@@ -627,16 +627,12 @@ class FlowRuntime:
             db = get_database_registry().get_database(resolved_profile)
             with ProfileScope(resolved_profile):
                 async with db.async_session_maker() as session:
-                    surfaced = {}
-                    for key, name in self.graph.output_name_by_key.items():
-                        disposition = (self.graph.output_specs.get(name) or {}).get("disposition") or "independent"
-                        if disposition in {"independent", "container"}:
-                            surfaced[key] = disposition
                     await reconcile_flow_media_results(
                         session,
                         flow_id=self.flow_id,
                         published_results=graph_db.published_media_results(self.state_db_path),
-                        output_dispositions=surfaced, project_id=self.project_id,
+                        published_promotions=graph_db.published_promotions(self.state_db_path),
+                        project_id=self.project_id,
                     )
                     await session.commit()
         if self.run is None:

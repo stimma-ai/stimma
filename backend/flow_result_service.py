@@ -58,6 +58,12 @@ async def finalize_flow_media_result(
 
     root_id = f"{flow_id}:{equation_key}"
     ordered_ids = list(dict.fromkeys(int(media_id) for media_id in media_ids))
+    promotion = publish is not None and disposition in {"independent", "container"}
+    role = (
+        f"pending_{disposition}"
+        if promotion
+        else ("ephemeral" if disposition == "ephemeral" else "result")
+    )
     media_items: list[MediaItem] = []
     for media_id in ordered_ids:
         media = await session.get(MediaItem, media_id)
@@ -69,8 +75,9 @@ async def finalize_flow_media_result(
             media_id=media_id,
             root_kind="flow_equation",
             root_id=root_id,
-            role="ephemeral" if disposition == "ephemeral" else "result",
-            idempotency_key=f"flow:{root_id}:media:{media_id}",
+            role=role,
+            idempotency_key=f"flow:{root_id}:media:{media_id}"
+            + (f":{role}" if promotion else ""),
         )
 
     equation_owners = (
@@ -203,7 +210,7 @@ async def _retain_matching_results(session, child_id, released):
                     media_id=media_id,
                     root_kind="flow_equation",
                     root_id=f"{child_id}:{key}",
-                    role=role,
+                    role="result" if role.startswith("pending_") else role,
                 )
 
 
@@ -236,7 +243,7 @@ async def reconcile_flow_media_results(
     flow_id,
     published_results,
     equation_keys=None,
-    output_dispositions=None,
+    published_promotions=None,
     project_id=None,
 ):
     """Replay interrupted publications and invalidations on a cold start.
@@ -249,7 +256,7 @@ async def reconcile_flow_media_results(
         MediaOwner.id,
         MediaOwner.root_id,
         MediaOwner.media_id,
-        MediaOwner.idempotency_key,
+        MediaOwner.role,
     ).where(
         MediaOwner.root_kind == "flow_equation",
         MediaOwner.root_id.like(f"{prefix}%"),
@@ -260,31 +267,31 @@ async def reconcile_flow_media_results(
             MediaOwner.root_id.in_([prefix + key for key in equation_keys])
         )
     rows = (await session.execute(query)).all()
-    stale = [
-        owner_id
-        for owner_id, root, media_id, _ in rows
-        if media_id not in published_results.get(root[len(prefix) :], ())
-    ]
+    stale = []
+    interrupted = {}
+    for owner_id, root, media_id, role in rows:
+        key = root[len(prefix) :]
+        if media_id not in published_results.get(key, ()):
+            stale.append(owner_id)
+        elif published_promotions is not None and role in {
+            "pending_container",
+            "pending_independent",
+        }:
+            disposition = role.removeprefix("pending_")
+            if published_promotions.get(key) == disposition:
+                interrupted[key] = disposition
+            else:
+                stale.append(owner_id)
     released = await _release(session, MediaOwner.id.in_(stale)) if stale else []
-    # A process exit after state.db publication but before the profile commit
-    # leaves the new result under its equation owner. Finish surfaced outputs
-    # idempotently from the published IDs, including container membership.
-    if output_dispositions:
-        pending = {
-            root[len(prefix) :]
-            for _, root, mid, token in rows
-            if token == f"flow:{root}:media:{mid}"
-            and mid in published_results.get(root[len(prefix) :], ())
-        }
-        for key in pending & output_dispositions.keys():
-            await finalize_flow_media_result(
-                session,
-                flow_id=flow_id,
-                equation_key=key,
-                media_ids=list(published_results[key]),
-                disposition=output_dispositions[key],
-                project_id=project_id,
-            )
+    for key, disposition in interrupted.items():
+        await finalize_flow_media_result(
+            session,
+            flow_id=flow_id,
+            equation_key=key,
+            media_ids=list(published_results[key]),
+            disposition=disposition,
+            project_id=project_id,
+        )
     return released
 
 

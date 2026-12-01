@@ -1461,6 +1461,12 @@ class FlowRun:
                     self._in_flight.pop(eq.key, None)
                 self._wakeup.set()
 
+    def _output_disposition(self, key: str) -> str:
+        name = self.graph.output_name_by_key.get(key)
+        if name is None:
+            return "internal"
+        return (self.graph.output_specs.get(name) or {}).get("disposition") or "independent"
+
     async def _finalize_flow_media_result(
         self,
         eq: Equation,
@@ -1477,12 +1483,7 @@ class FlowRun:
                 raise _ObsoleteResult(eq.key)
             publish()
 
-        output_name = self.graph.output_name_by_key.get(eq.key)
-        if output_name is None:
-            disposition = "internal"
-        else:
-            spec = self.graph.output_specs.get(output_name) or {}
-            disposition = spec.get("disposition") or "independent"
+        disposition = self._output_disposition(eq.key)
 
         if self.config.finalize_media_results is not None:
             await self._drain_media_releases()
@@ -2027,6 +2028,8 @@ class FlowRun:
         remember both. Every equation-status transition in the engine flows
         through here.
         """
+        if status == EquationStatus.COMPLETED and kwargs.get("result_media_ids"):
+            kwargs["published_disposition"] = self._output_disposition(equation_key)
         graph_db.update_equation_status(
             self.config.state_db_path, equation_key, status, **kwargs
         )
