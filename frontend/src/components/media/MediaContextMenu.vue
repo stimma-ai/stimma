@@ -956,10 +956,13 @@
         <button
           v-if="!memberIsPart"
           @click="handleMoveToTrash"
-          class="w-full px-3 py-2 text-left text-xs text-red-400 hover:bg-overlay-subtle flex items-center gap-2"
+          v-bind="trashHoverHandlers"
+          class="w-full px-3 py-2 text-left text-xs flex items-center gap-2"
+          :class="trashSkipsTrash ? 'bg-red-600 text-white font-medium' : 'text-red-400 hover:bg-overlay-subtle'"
         >
           <TrashIcon class="w-4 h-4 flex-shrink-0" :stroke-width="1.75" />
-          <span>{{ isMultiple ? `Move ${targetCount} to trash` : memberOf?.embedded ? 'Delete' : 'Move to trash' }}</span>
+          <span v-if="trashSkipsTrash">{{ isMultiple ? `Delete ${targetCount} permanently` : 'Delete permanently' }}</span>
+          <span v-else>{{ isMultiple ? `Move ${targetCount} to trash` : memberOf?.embedded ? 'Delete' : 'Move to trash' }}</span>
         </button>
         </template>
       </template>
@@ -1019,6 +1022,7 @@ import { ChatBubbleLeftEllipsisIcon } from '@heroicons/vue/24/outline'
 import { cachedElement, elementActions, loadElement } from '../elements/useElements'
 import { flowsEnabled } from '../../composables/useExperimentalFlows'
 import { useAssetTrash } from '../../composables/useAssetTrash'
+import { isPermanentDeleteEvent, usePermanentDeleteHover } from '../../composables/usePermanentDeleteModifier'
 import { consumeEscape, isTopmostEscapeLayer } from '../../utils/escapeLayers'
 import { ref, computed, onMounted, onUnmounted, onUpdated, watch, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
@@ -1095,7 +1099,12 @@ const router = useRouter()
 const { activeProjectId: workingProjectId } = useWorkingContext()
 const { tabs: workspaceTabs, resolveToolInstance } = useWorkspaceTabs()
 const contextMenu = useMediaContextMenu()
-const { trashAssetsWithUndo } = useAssetTrash()
+const { removeAssets } = useAssetTrash()
+// Holding Alt (Option on macOS) over Move to trash turns it into Delete
+// permanently. Embedded container members and bare Media have no Trash to skip.
+const { armed: trashArmed, hoverHandlers: trashHoverHandlers } = usePermanentDeleteHover()
+const canSkipTrash = computed(() => !memberOf.value?.embedded && targetAssetIds.value.length > 0)
+const trashSkipsTrash = computed(() => trashArmed.value && canSkipTrash.value)
 const { isCoarsePointer, allowsAutofocus } = useViewport()
 const { printAssetDetail, printContactSheet } = usePrint()
 const { deleteMedia, restoreFromTrash, permanentlyDeleteMedia, getMediaFileUrl, getMediaItem, getMediaFaces, getMarkers, addMarkerToMedia, removeMarkerFromMedia, downloadMedia, bulkDeleteMedia, bulkRestoreFromTrash, bulkPermanentlyDelete, bulkMarkerOperation, createSetFromMedia, getThumbnailUrl, getCollections, createCollection, addMediaToCollection, removeMediaFromProject, getMediaProjects } = useMediaApi()
@@ -2589,20 +2598,21 @@ async function handleKeepInAllAssets() {
   }
 }
 
-async function handleMoveToTrash() {
+async function handleMoveToTrash(event) {
   const ids = [...targetIds.value]
   const assetIds = [...targetAssetIds.value]
   const member = memberOf.value
+  const permanent = canSkipTrash.value && isPermanentDeleteEvent(event)
   contextMenu.hide()
   if (ids.length === 0) return
   if (member?.onDelete && ids.length === 1) {
-    member.onDelete()
+    member.onDelete({ permanent })
     return
   }
 
   try {
     if (assetIds.length > 0) {
-      await trashAssetsWithUndo(assetIds)
+      await removeAssets(assetIds, permanent)
     } else if (ids.length > 1) {
       await bulkDeleteMedia(ids)
     } else {

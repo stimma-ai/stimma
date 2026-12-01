@@ -445,7 +445,7 @@ const {
   moveCollectionItem,
   removeFromCollectionSection: removeMediaFromCollectionSection,
 } = useAssetApi()
-const { trashAssetsWithUndo: bulkDeleteMedia } = useAssetTrash()
+const { removeAssets } = useAssetTrash()
 const { addToast } = useToasts()
 const { slideshowState, enterSlideshow, exitSlideshow, updateCurrentMediaId } = useSlideshow()
 
@@ -1044,11 +1044,11 @@ function handleCollectionsAdded() {
   showCollectionPicker.value = false
 }
 
-async function handleBulkMoveToTrash() {
+async function handleBulkMoveToTrash({ permanent = false } = {}) {
   if (selectedItemIds.value.length === 0) return
   const ids = [...selectedItemIds.value]
   try {
-    await bulkDeleteMedia(ids)
+    await removeAssets(ids, permanent)
     selectNone()
     await loadCollection()
   } catch {

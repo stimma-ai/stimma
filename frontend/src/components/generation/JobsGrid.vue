@@ -446,7 +446,7 @@ const emit = defineEmits<{
   (e: 'media-load-error', mediaId: number): void
   (e: 'retry-chain', chainRunId: number): void
   (e: 'dismiss-chain', chainRunId: number): void
-  (e: 'trash-media', data: { mediaId: number, assetId?: number }): void
+  (e: 'trash-media', data: { mediaId: number, assetId?: number, permanent?: boolean }): void
   (e: 'remix-media', mediaId: number): void
   (e: 'live-click', job: Job): void
 }>()
