@@ -228,7 +228,7 @@ async def test_terminal_failure_releases_input_when_retry_window_closes(
             mid = await resolve_or_import_input_file(s, str(path), tmp_path)
         job_id = await generation_queue.submit_job(
             generator_name="test", model_name="test-model", folder_path=str(tmp_path),
-            tool_id="test:text-to-image:test-model", parameters={"input_media_ids": [mid]},
+            tool_id="test:text-to-image:test-model", parameters={"mask": f"media:{mid}"},
         )
     async with generation_db_session() as s:
         job = await s.get(GenerationJob, job_id)
@@ -279,7 +279,7 @@ async def test_explicit_implicit_id_is_retained_and_copied_result_keeps_canonica
             async with input_call():
                 await retain_resolved_inputs(s, {"inspired_by_media_id": source})
                 assert len(await owners(s, source)) == 1
-                await retain_resolved_inputs(s, {"input_media_ids": [source]})
+                await retain_resolved_inputs(s, {"mask": f"media:{source}"})
                 assert len(await owners(s, source)) == 2
                 saved = await save_workspace_file(
                     s, str(output), tmp_path, None, materialize_asset=True,
@@ -318,3 +318,21 @@ async def test_purge_collects_owner_committed_after_candidate_reads(db_session, 
         await finalize_due_chat_deletions(purge, profile_id="default", now=datetime.utcnow(), grace_seconds=0)
         assert len(late) == 1
         assert (await purge.get(MediaItem, late[0])).deletion_pending_at
+
+
+async def test_chat_purge_preserves_legacy_editor_source(db_session, tmp_path):
+    from agent_media_retention import retain_chat_draft
+    async with db_session() as s:
+        chat = Chat(name="Old edit", deleted_at=datetime.utcnow() - timedelta(minutes=1))
+        s.add(chat)
+        await s.flush()
+        draft = await create_media_item(s)
+        await retain_chat_draft(s, draft.id, chat.id)
+        edited = await create_media_item(s, file_path=tmp_path / "edited.png")
+        edited.has_editor_sidecar = True
+        Path(f"{edited.file_path}.stimmaedit.json").write_text(json.dumps({"source_media_id": draft.id}))
+        await s.commit()
+        result = await finalize_due_chat_deletions(s, profile_id="default", now=datetime.utcnow(), grace_seconds=0)
+        assert result.finalized_chats == 1
+        assert not await owners(s, draft.id)
+        assert (await s.get(MediaItem, draft.id, populate_existing=True)).deletion_pending_at is None

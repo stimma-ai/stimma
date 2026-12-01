@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import Asset, GenerationJob, MediaItem, ChatItem, ControlFlag, MediaLineage
 from database_registry import get_database_registry
+from utils.schema_media import coerce_media_ref
 from utils.background_tasks import clear_auto_delete_for_media, generation_input_media_ids
 from utils.lineage import record_lineage_from_inputs, propagate_tool_lineage
 from generation_metadata import build_generation_metadata, build_parameters
@@ -1705,9 +1706,6 @@ class GenerationQueue:
         # Keys that contain arrays
         array_keys = {'input_images', 'input_videos', 'input_audios'}
 
-        def _coerce_media_id(value):
-            return self._coerce_media_ref(value)
-
         processed = dict(parameters)
         bindings = dict(parameters.get("_media_sidecars") or {})
         from media_sidecars import companions_for_media
@@ -1722,7 +1720,7 @@ class GenerationQueue:
         for key in single_keys:
             if key in parameters:
                 value = parameters[key]
-                media_id = _coerce_media_id(value)
+                media_id = coerce_media_ref(value)
                 if media_id is not None:
                     path = await self._resolve_media_id_to_path(session, media_id)
                     if path:
@@ -1737,7 +1735,7 @@ class GenerationQueue:
             if key in parameters and isinstance(parameters[key], list):
                 resolved = []
                 for item in parameters[key]:
-                    media_id = _coerce_media_id(item)
+                    media_id = coerce_media_ref(item)
                     if media_id is not None:
                         path = await self._resolve_media_id_to_path(session, media_id)
                         if path:
@@ -1754,19 +1752,6 @@ class GenerationQueue:
             processed["_media_sidecars"] = bindings
         return processed
 
-    @staticmethod
-    def _coerce_media_ref(value: Any) -> Optional[int]:
-        """A library media id given as int, digit string, or ``media:<id>``."""
-        if isinstance(value, bool):
-            return None
-        if isinstance(value, int):
-            return value
-        if isinstance(value, str):
-            text = value[6:] if value.startswith("media:") else value
-            if text.isdigit():
-                return int(text)
-        return None
-
     async def _resolve_nested_media_ids(
         self, session: AsyncSession, parameters: Dict[str, Any], schema: Optional[Dict[str, Any]],
     ) -> Dict[str, Any]:
@@ -1776,7 +1761,7 @@ class GenerationQueue:
 
         bindings = dict(parameters.get("_media_sidecars") or {})
         async def resolve(value, _leaf, path):
-            media_id = self._coerce_media_ref(value)
+            media_id = coerce_media_ref(value)
             if media_id is None:
                 return value
             resolved = await self._resolve_media_id_to_path(session, media_id)
@@ -1824,10 +1809,10 @@ class GenerationQueue:
                 seen[name] = position + 1
                 ids = params.get(lineage_id_key(name))
                 media_id = ids[position] if isinstance(ids, list) and position < len(ids) else None
-                media_id = self._coerce_media_ref(media_id)
-                file_path = value if isinstance(value, str) and self._coerce_media_ref(value) is None else None
+                media_id = coerce_media_ref(media_id)
+                file_path = value if isinstance(value, str) and coerce_media_ref(value) is None else None
                 if media_id is None:
-                    media_id = self._coerce_media_ref(value)
+                    media_id = coerce_media_ref(value)
                 if media_id is None and file_path:
                     media_id = await self._resolve_path_to_media_id(session, file_path)
                 if file_path is None and media_id is not None:

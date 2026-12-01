@@ -23,6 +23,18 @@ PICKER_KINDS: Dict[str, Tuple[str, ...]] = {
 }
 
 
+def coerce_media_ref(value: Any) -> Optional[int]:
+    """A library media id given as int, digit string, or ``media:<id>``."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value[6:] if value.startswith("media:") else value
+        if text.isdigit():
+            return int(text)
+    return None
+
 def media_kinds(prop: Any) -> Tuple[str, ...]:
     """Media kinds a property carries: from `x-media`, else from a picker `x-control`."""
     if not isinstance(prop, dict):

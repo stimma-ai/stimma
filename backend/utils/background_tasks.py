@@ -6,6 +6,7 @@ from datetime import datetime
 from sqlalchemy import select, func, and_
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from utils.schema_media import coerce_media_ref
 from database import Asset, AssetRevision, MediaItem
 from database_registry import get_database_registry
 from config import get_settings
@@ -20,6 +21,7 @@ _cleanup_schedule_changed = asyncio.Event()
 
 _DIRECT_MEDIA_INPUT_KEYS = {
     "input_images",
+    "mask",
     "input_videos",
     "input_audios",
     "media_id",
@@ -38,13 +40,9 @@ def generation_input_media_ids(parameters: dict[str, Any], *, include_inspiratio
     found: set[int] = set()
 
     def collect(value: Any) -> None:
-        if isinstance(value, bool) or value is None:
-            return
-        if isinstance(value, int):
-            found.add(value)
-            return
-        if isinstance(value, str) and value.isdigit():
-            found.add(int(value))
+        media_id = coerce_media_ref(value)
+        if media_id is not None:
+            found.add(media_id)
             return
         if isinstance(value, list):
             for item in value:

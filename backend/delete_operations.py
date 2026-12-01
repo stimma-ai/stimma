@@ -3028,7 +3028,9 @@ async def _legacy_snapshot_sources(session, candidates, ignored_sidecars):
         except (OSError, ValueError):
             return candidates
         source = data.get("source_media_id") if isinstance(data, dict) else None
-        if isinstance(source, int) and source in candidates:
+        if type(source) is not int or source <= 0:
+            return candidates
+        if source in candidates:
             protected.add(source)
     return protected
 
