@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import shutil
 import uuid
 from hashlib import sha1
 from pathlib import Path
@@ -16,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..tools_registry import tool, ToolParameter
 
 from core.logging import get_logger
+from utils.workspace_copy import copy_workspace_file
 
 log = get_logger(__name__)
 
@@ -564,7 +564,7 @@ def _stage_for_workspace_url(resolved: Path, workspace_dir: Path) -> Path | str:
         target = workspace_root / f"{source.stem}_{digest}{source.suffix}"
 
     try:
-        shutil.copy2(source, target)
+        copy_workspace_file(source, target)
     except Exception as e:
         log.warning(f"Failed to stage file for show(): {e}")
         return f"Error: Could not prepare file for display: {e}"

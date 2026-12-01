@@ -1,7 +1,6 @@
 """Preprocess a reference image for controlnet workflows."""
 
 import os
-import shutil
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -11,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..tools_registry import tool, ToolParameter
 
 from core.logging import get_logger
+from utils.workspace_copy import copy_workspace_file
 from core.profile_context import get_current_profile
 from database import MediaItem
 
@@ -66,7 +66,7 @@ async def execute_preprocess_controlnet(
     if workspace_dir:
         filename = f"controlnet_{preprocessor}_{media_id}_{os.path.basename(output_path)}"
         workspace_path = os.path.join(str(workspace_dir), filename)
-        shutil.copy2(output_path, workspace_path)
+        copy_workspace_file(output_path, workspace_path)
 
     return {
         "preprocessed_path": workspace_path,

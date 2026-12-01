@@ -18,6 +18,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, Optional
 
@@ -45,6 +46,7 @@ from elements.manifest import (
     validate_manifest,
     write_manifest,
 )
+from utils.workspace_copy import copy_workspace_file
 
 log = get_logger(__name__)
 
@@ -678,7 +680,10 @@ async def copy_bundle_to(media: MediaItem, destination: Path) -> None:
         if files_dst.exists():
             shutil.rmtree(files_dst)
         if (src / FILES_DIR).is_dir():
-            shutil.copytree(src / FILES_DIR, files_dst)
+            shutil.copytree(
+                src / FILES_DIR, files_dst,
+                copy_function=partial(copy_workspace_file, preserve_lock_flags=False),
+            )
         else:
             files_dst.mkdir()
         for path in files_dst.rglob("*"):

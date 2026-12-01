@@ -12,15 +12,14 @@ On-disk layout:
 
 from __future__ import annotations
 
-import ctypes
 import json
-import platform
 import shutil
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
 from core.logging import get_logger
+from utils.workspace_copy import try_apfs_clone
 
 from .paths import (
     get_flow_dir,
@@ -151,32 +150,6 @@ def delete_flow_directory(flow_id: int) -> bool:
     return True
 
 
-def _apfs_clonefile(src: Path, dst: Path) -> bool:
-    """Attempt a macOS APFS clonefile copy of `src` to `dst`. Returns True on success.
-
-    This is purely an optimization — falls back to normal recursive copy on any
-    failure (unsupported OS, cross-volume copy, missing libc symbol, etc.).
-    The dst path must not exist yet.
-    """
-    if platform.system() != "Darwin":
-        return False
-    try:
-        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
-        clonefile = libc.clonefile
-        clonefile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
-        clonefile.restype = ctypes.c_int
-    except (OSError, AttributeError) as exc:
-        log.debug(f"APFS clonefile unavailable: {exc}")
-        return False
-
-    rc = clonefile(str(src).encode(), str(dst).encode(), 0)
-    if rc != 0:
-        err = ctypes.get_errno()
-        log.debug(f"APFS clonefile {src} -> {dst} failed errno={err}")
-        return False
-    return True
-
-
 def _copy_directory(src: Path, dst: Path) -> None:
     """Copy `src` directory tree to `dst`, preferring APFS clonefile on macOS."""
     if dst.exists():
@@ -185,7 +158,7 @@ def _copy_directory(src: Path, dst: Path) -> None:
     # Try clonefile first — it's an atomic copy-on-write snapshot of the whole
     # tree. If it fails (different volume, unsupported FS, macOS < 10.12), fall
     # back to shutil.copytree.
-    if _apfs_clonefile(src, dst):
+    if try_apfs_clone(src, dst):
         return
     shutil.copytree(src, dst, symlinks=False)
 

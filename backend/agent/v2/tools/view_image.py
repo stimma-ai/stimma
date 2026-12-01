@@ -9,6 +9,7 @@ from PIL import Image
 from ..tools_registry import tool, ToolParameter
 
 from core.logging import get_logger
+from utils.workspace_copy import copy_workspace_file
 from ..vision_payload import media_agent_jpeg_cache_path, write_agent_jpeg
 
 log = get_logger(__name__)
@@ -109,7 +110,7 @@ def _copy_svg_to_workspace(svg_path: Path, workspace_dir: str) -> str | None:
     try:
         if dest.exists() and dest.resolve() == svg_path.resolve():
             return svg_path.name
-        shutil.copy2(str(svg_path), str(dest))
+        copy_workspace_file(svg_path, dest)
         return dest.name
     except OSError as e:
         log.warning(f"Failed to copy SVG into workspace: {e}")
@@ -127,7 +128,7 @@ def _copy_layout_to_workspace(bundle_path: Path, workspace_dir: str) -> str | No
         # Different bundle with same name — skip copy, it's already there
         return bundle_path.name
     try:
-        shutil.copytree(str(bundle_path), str(dest))
+        shutil.copytree(bundle_path, dest, copy_function=copy_workspace_file)
         return bundle_path.name
     except Exception as e:
         log.warning(f"Failed to copy layout to workspace: {e}")

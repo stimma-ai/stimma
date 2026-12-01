@@ -5,7 +5,6 @@ import json
 import os
 import random
 import re
-import shutil
 import time
 from typing import Any, Dict, List, Optional
 
@@ -16,6 +15,7 @@ from ..tools_registry import tool, ToolParameter
 
 import app_dirs
 from core.logging import get_logger
+from utils.workspace_copy import copy_workspace_file
 from core.profile_context import get_current_profile
 from database import MediaItem
 from providers.registry import ProviderRegistry
@@ -782,7 +782,7 @@ async def execute_call_tool(
             if workspace_dir:
                 filename = f"controlnet_{cn_preprocessor}_{media_id_val}_{os.path.basename(output_path)}"
                 ws_path = os.path.join(str(workspace_dir), filename)
-                shutil.copy2(output_path, ws_path)
+                copy_workspace_file(output_path, ws_path)
                 output_path = ws_path
 
             preprocessed_images.append(output_path)
@@ -1016,7 +1016,7 @@ async def execute_call_tool(
         try:
             filename = os.path.basename(media_file_path)
             workspace_path = os.path.join(str(workspace_dir), filename)
-            shutil.copy2(media_file_path, workspace_path)
+            copy_workspace_file(media_file_path, workspace_path)
         except Exception as e:
             log.warning(f"[call_tool_v2] Failed to copy to workspace: {e}")
     elif not media_file_path:
