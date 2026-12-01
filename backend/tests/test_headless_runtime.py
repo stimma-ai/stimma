@@ -86,12 +86,14 @@ async def test_flow_drain_waits_for_evaluations_not_running_labels(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_read_side_flow_recovery_cannot_restart_during_maintenance(monkeypatch):
+async def test_read_side_flow_recovery_cannot_restart_during_maintenance(monkeypatch, tmp_path):
     from flow_runtime.runtime import FlowRuntime
     monkeypatch.setattr(runtime, 'ENABLED', True)
     monkeypatch.setattr(runtime, '_maintenance', True)
-    flow = Mock()
-    await FlowRuntime.start(flow)
+    flow = FlowRuntime(1, tmp_path / "state.db", flow_callable=lambda: None,
+                       store=Mock(), profile_id="default")
+    monkeypatch.setattr(flow, "build_initial_graph", Mock())
+    await flow.start()
     flow.build_initial_graph.assert_not_called()
 
 

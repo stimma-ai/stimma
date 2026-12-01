@@ -124,6 +124,7 @@ class FlowRuntime:
 
         self.graph: Optional[EquationGraph] = None
         self.run: Optional[FlowRun] = None
+        self._start_lock = asyncio.Lock()
         # Last program-load error, or None if the current graph is good.
         self.last_load_error: Optional[ProgramLoadError] = None
 
@@ -304,6 +305,14 @@ class FlowRuntime:
         for changed_key in diff.changed:
             cascade_invalidate.add(changed_key)
             cascade_invalidate.update(new_graph.descendants(changed_key))
+
+        # Reload installs new equation objects. An evaluator still holding the
+        # previous object cannot publish, even if its definition is unchanged.
+        # Let the scheduler pick its replacement once the old task exits.
+        cascade_invalidate.update(
+            key for key in diff.unchanged
+            if old_graph.get(key).status == EquationStatus.COMPUTING
+        )
 
         for key in cascade_invalidate:
             new_eq = new_graph.try_get(key)
@@ -597,6 +606,10 @@ class FlowRuntime:
     # Run control
 
     async def start(self) -> None:
+        async with self._start_lock:
+            await self._start()
+
+    async def _start(self) -> None:
         # Read-side recovery can call start even while writes are gated. Keep
         # it from resuming a scheduler that the headless updater has drained.
         from headless_runtime import is_in_maintenance
@@ -605,7 +618,7 @@ class FlowRuntime:
         if self.graph is None:
             self.build_initial_graph()
         bound_profile_id = self.profile_id
-        if self.persist_media_results:
+        if self.persist_media_results and self.run is None:
             from core.profile_context import ProfileScope, get_current_profile
             from database_registry import get_database_registry
             from flow_result_service import reconcile_flow_media_results
@@ -617,7 +630,9 @@ class FlowRuntime:
                     await reconcile_flow_media_results(
                         session,
                         flow_id=self.flow_id,
-                        live_equation_keys=set(self.graph.keys()),
+                        published_results=graph_db.published_media_results(self.state_db_path),
+                        published_promotions=graph_db.published_promotions(self.state_db_path),
+                        project_id=self.project_id,
                     )
                     await session.commit()
         if self.run is None:
@@ -625,6 +640,7 @@ class FlowRuntime:
                 equation_key: str,
                 media_ids: list[int],
                 disposition: str,
+                publish: Callable[[], None],
             ) -> None:
                 from core.profile_context import ProfileScope, get_current_profile
                 from database_registry import get_database_registry
@@ -641,6 +657,7 @@ class FlowRuntime:
                             media_ids=media_ids,
                             disposition=disposition,
                             project_id=self.project_id,
+                            publish=publish,
                         )
                         await session.commit()
 
@@ -650,18 +667,24 @@ class FlowRuntime:
             ) -> None:
                 from core.profile_context import ProfileScope, get_current_profile
                 from database_registry import get_database_registry
-                from flow_result_service import release_flow_media_results
+                from flow_result_service import reconcile_flow_media_results, release_flow_media_results
 
                 resolved_profile = bound_profile_id or get_current_profile()
                 db = get_database_registry().get_database(resolved_profile)
                 with ProfileScope(resolved_profile):
                     async with db.async_session_maker() as session:
-                        await release_flow_media_results(
-                            session,
-                            flow_id=self.flow_id,
-                            equation_keys=equation_keys or None,
-                            ephemeral_only=ephemeral_only,
-                        )
+                        if equation_keys:
+                            # A delayed invalidation must spare a result already
+                            # republished under the same equation key.
+                            published = graph_db.published_media_results(self.state_db_path, equation_keys)
+                            await reconcile_flow_media_results(
+                                session, flow_id=self.flow_id, published_results=published,
+                                equation_keys=equation_keys,
+                            )
+                        else:
+                            await release_flow_media_results(
+                                session, flow_id=self.flow_id, ephemeral_only=ephemeral_only
+                            )
                         await session.commit()
 
             self.run = FlowRun(

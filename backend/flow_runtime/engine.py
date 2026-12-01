@@ -111,6 +111,10 @@ class RunState:
     FINISHED = "finished"
 
 
+class _ObsoleteResult(Exception):
+    """The equation was replaced while its result was being retained."""
+
+
 @dataclass
 class FlowRunConfig:
     """Fixed configuration for a single FlowRun (never mutated)."""
@@ -127,7 +131,7 @@ class FlowRunConfig:
     # no-op so tests that don't need WS events can skip wiring.
     broadcast: Optional[Callable[[str, dict[str, Any]], Awaitable[None]]] = None
     finalize_media_results: Optional[
-        Callable[[str, list[int], str], Awaitable[None]]
+        Callable[[str, list[int], str, Callable[[], None]], Awaitable[None]]
     ] = None
     release_media_results: Optional[
         Callable[[list[str], bool], Awaitable[None]]
@@ -192,6 +196,8 @@ class FlowRun:
         self._sem = asyncio.Semaphore(config.concurrency)
         self._wakeup = asyncio.Event()
         self._in_flight: dict[str, asyncio.Task[None]] = {}
+        self._media_publication_lock = asyncio.Lock()
+        self._media_release_tasks: set[asyncio.Task] = set()
         self._pending_hitl: dict[int, PendingHitl] = {}  # task_id -> record
         self._paused_event = asyncio.Event()
         self._paused_event.set()  # not paused by default
@@ -443,6 +449,7 @@ class FlowRun:
             self._invalidate_equation(key, direct=True)
         if self.config.release_media_results is not None:
             await self.config.release_media_results([], True)
+        await self._drain_media_releases()
         self._stopped_event.set()
 
     async def wait_quiescent(self, timeout: Optional[float] = None) -> None:
@@ -897,26 +904,29 @@ class FlowRun:
 
         # Swap the stored result + broadcast the update.
         mids = _extract_media_ids(new_resolution)
+
+        def publish():
+            eq.result = new_resolution
+            eq.result_media_ids = mids
+            self._persist_status(
+                eq.key,
+                EquationStatus.COMPLETED,
+                result=new_resolution,
+                result_media_ids=mids,
+                mark_completed=True,
+            )
+
+            # Replace the hitl_results cache so a future invalidate→re-eval still
+            # re-asks rather than restoring the old pick.
+            if eq.inputs_hash:
+                graph_db.insert_hitl_result(
+                    self.config.state_db_path, eq.key, eq.inputs_hash, new_resolution,
+                )
+
         try:
-            await self._finalize_flow_media_result(eq, mids)
+            await self._finalize_flow_media_result(eq, mids, publish)
         except Exception as exc:  # noqa: BLE001
             raise ValueError(f"Unable to retain selected media: {exc}") from exc
-        eq.result = new_resolution
-        eq.result_media_ids = mids
-        self._persist_status(
-            eq.key,
-            EquationStatus.COMPLETED,
-            result=new_resolution,
-            result_media_ids=mids,
-            mark_completed=True,
-        )
-
-        # Replace the hitl_results cache so a future invalidate→re-eval still
-        # re-asks rather than restoring the old pick.
-        if eq.inputs_hash:
-            graph_db.insert_hitl_result(
-                self.config.state_db_path, eq.key, eq.inputs_hash, new_resolution,
-            )
 
         self._wakeup.set()
         return count
@@ -1326,7 +1336,8 @@ class FlowRun:
 
         async def release() -> None:
             try:
-                await callback(equation_keys, ephemeral_only)
+                async with self._media_publication_lock:
+                    await callback(equation_keys, ephemeral_only)
             except Exception:  # noqa: BLE001
                 log.exception(
                     "flow %s: failed to release media owners for %s",
@@ -1334,7 +1345,15 @@ class FlowRun:
                     equation_keys,
                 )
 
-        asyncio.create_task(release())
+        task = asyncio.create_task(release())
+        self._media_release_tasks.add(task)
+        task.add_done_callback(self._media_release_tasks.discard)
+
+    async def _drain_media_releases(self) -> None:
+        # Invalidations are synchronous. Finish their queued writes before
+        # a new evaluator can publish under a reused equation key.
+        while self._media_release_tasks:
+            await asyncio.shield(asyncio.gather(*self._media_release_tasks))
 
     # ------------------------------------------------------------------
     # Scheduler loop
@@ -1389,6 +1408,7 @@ class FlowRun:
             raise
 
     async def _schedule_ready(self) -> int:
+        await self._drain_media_releases()
         ready = self.graph.ready_equations()
         # Keep cap: only schedule up to (concurrency - in_flight) this tick.
         available = self.config.concurrency - len(self._in_flight)
@@ -1441,24 +1461,36 @@ class FlowRun:
                     self._in_flight.pop(eq.key, None)
                 self._wakeup.set()
 
+    def _output_disposition(self, key: str) -> str:
+        name = self.graph.output_name_by_key.get(key)
+        if name is None:
+            return "internal"
+        return (self.graph.output_specs.get(name) or {}).get("disposition") or "independent"
+
     async def _finalize_flow_media_result(
         self,
         eq: Equation,
         media_ids: list[int],
+        publish: Callable[[], None],
     ) -> None:
-        if not media_ids:
-            return
-        output_name = self.graph.output_name_by_key.get(eq.key)
-        if output_name is None:
-            disposition = "internal"
-        else:
-            spec = self.graph.output_specs.get(output_name) or {}
-            disposition = spec.get("disposition") or "independent"
+        attempt, status = eq.attempt, eq.status
+
+        def publish_current():
+            if self.graph.try_get(eq.key) is not eq or (eq.attempt, eq.status) != (attempt, status):
+                # Retention may have committed while the program reloaded.
+                # Reconcile the old attempt without writing through its key.
+                self._schedule_media_release([eq.key])
+                raise _ObsoleteResult(eq.key)
+            publish()
+
+        disposition = self._output_disposition(eq.key)
 
         if self.config.finalize_media_results is not None:
-            await self.config.finalize_media_results(
-                eq.key, media_ids, disposition
-            )
+            await self._drain_media_releases()
+            async with self._media_publication_lock:
+                await self.config.finalize_media_results(eq.key, media_ids, disposition, publish_current)
+        else:
+            publish_current()
 
     async def _complete_success(
         self,
@@ -1471,22 +1503,35 @@ class FlowRun:
         """Finalize Media ownership before exposing an equation as completed."""
         if eq.status == EquationStatus.INVALIDATED:
             return False
+
+        published = False
+
+        def publish():
+            nonlocal published
+            eq.result = result
+            eq.result_media_ids = list(media_ids)
+            eq.transition_to(EquationStatus.COMPLETED)
+            self._persist_status(
+                eq.key,
+                EquationStatus.COMPLETED,
+                result=result,
+                result_media_ids=list(media_ids),
+                mark_completed=True,
+                **persist_kwargs,
+            )
+            published = True
+
         try:
-            await self._finalize_flow_media_result(eq, media_ids)
+            await self._finalize_flow_media_result(eq, media_ids, publish)
+        except _ObsoleteResult:
+            return False
         except Exception as exc:  # noqa: BLE001
+            if published:
+                log.exception("Flow result published; release will reconcile at startup")
+                return True
+            self._schedule_media_release([eq.key])
             self._finalize_failure(eq, str(exc), category=TOOL_ERROR)
             return False
-        eq.result = result
-        eq.result_media_ids = list(media_ids)
-        eq.transition_to(EquationStatus.COMPLETED)
-        self._persist_status(
-            eq.key,
-            EquationStatus.COMPLETED,
-            result=result,
-            result_media_ids=list(media_ids),
-            mark_completed=True,
-            **persist_kwargs,
-        )
         return True
 
     async def _evaluate_equation(self, eq: Equation) -> None:
@@ -1611,9 +1656,13 @@ class FlowRun:
         result: Optional[EvaluationResult] = None
         last_exc: Optional[BaseException] = None
         category = TOOL_ERROR
+        def current_attempt():
+            return (self.graph.try_get(eq.key) is eq
+                    and eq.attempt == request.attempt and eq.status == EquationStatus.COMPUTING)
+
         attempts_made = 0
         while True:
-            if eq.status == EquationStatus.INVALIDATED:
+            if not current_attempt():
                 return
             try:
                 evaluator = self.evaluators.resolve(
@@ -1629,6 +1678,8 @@ class FlowRun:
                 # failed equation.
                 return
             except BaseException as exc:  # noqa: BLE001 — classify + retry
+                if not current_attempt():
+                    return
                 last_exc = exc
                 category = classify_exception(exc)
                 budget = retry_budget(category)
@@ -1652,8 +1703,9 @@ class FlowRun:
 
         assert result is not None
         # Success.
-        if eq.status == EquationStatus.INVALIDATED:
-            # Discard: user invalidated before we saved.
+        if not current_attempt():
+            if result.media_ids:
+                self._schedule_media_release([eq.key])
             return
 
         # Persist to store and per-flow DB.
@@ -1688,7 +1740,7 @@ class FlowRun:
         )
 
     def _finalize_failure(self, eq: Equation, message: str, *, category: str) -> None:
-        if eq.status == EquationStatus.INVALIDATED:
+        if self.graph.try_get(eq.key) is not eq or eq.status == EquationStatus.INVALIDATED:
             return
         if category == TOOL_UNAVAILABLE:
             self._park_waiting_for_tool(eq, message=message)
@@ -1976,6 +2028,8 @@ class FlowRun:
         remember both. Every equation-status transition in the engine flows
         through here.
         """
+        if status == EquationStatus.COMPLETED and kwargs.get("result_media_ids"):
+            kwargs["published_disposition"] = self._output_disposition(equation_key)
         graph_db.update_equation_status(
             self.config.state_db_path, equation_key, status, **kwargs
         )

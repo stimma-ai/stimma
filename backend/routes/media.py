@@ -1796,6 +1796,16 @@ class DiscardEditAutosaveResponse(BaseModel):
     media_id: int
 
 
+async def _lock_editor_asset(session, asset_id):
+    # Serialize the head check with saves and discard. Upload uses a separate
+    # transaction, so save takes this lock only after upload returns.
+    await session.execute(
+        update(Asset).where(Asset.id == asset_id)
+        .values(updated_at=Asset.updated_at)
+    )
+    return await session.get(Asset, asset_id, populate_existing=True)
+
+
 @router.post(
     "/api/media/discard-edit-autosave",
     response_model=DiscardEditAutosaveResponse,
@@ -1816,7 +1826,7 @@ async def discard_empty_edit_autosave(
     from asset_service import retire_autosave_revision
     from database import WorkingDocument
 
-    asset = await session.get(Asset, request.asset_id)
+    asset = await _lock_editor_asset(session, request.asset_id)
     if (
         asset is None
         or asset.deleted_at is not None
@@ -2026,6 +2036,12 @@ async def save_edited_image(
     # non-destructive WorkingDocument. Any failure leaves the upload under its
     # provisional owner for reconciliation rather than ownerless.
     try:
+        source_asset = await _lock_editor_asset(session, asset_id)
+        if source_asset is None or source_asset.state != "active":
+            raise HTTPException(status_code=409, detail="Source Asset is unavailable")
+        source_revision = await session.get(
+            AssetRevision, source_asset.current_revision_id, populate_existing=True
+        )
         db_media_item = await session.get(MediaItem, media_item.id)
         if not db_media_item:
             raise RuntimeError(f"Media item {media_item.id} not found after upload")
@@ -2107,6 +2123,7 @@ async def save_edited_image(
             create_working_document,
             update_autosave_revision,
         )
+        displaced_media = []
         if save_as_new:
             target_asset = await create_asset_from_media(
                 session,
@@ -2134,6 +2151,7 @@ async def save_edited_image(
                     )
         else:
             if mutable_autosave is not None:
+                displaced_media.append(mutable_autosave.primary_media_id)
                 committed_revision = await update_autosave_revision(
                     session,
                     revision=mutable_autosave,
@@ -2227,6 +2245,9 @@ async def save_edited_image(
         ))
         for owner in provisional_owners:
             await session.delete(owner)
+        if displaced_media:
+            from delete_operations import queue_released_media
+            await queue_released_media(session, displaced_media)
         if not autosave:
             from media_actions import EDITED, record_media_action
             await record_media_action(

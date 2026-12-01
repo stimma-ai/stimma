@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 from PIL import Image, ImageDraw
 
-from database import MediaItem
+from database import Flow, MediaItem
 from flow_dsl import (
     ProgramLoadError,
     build_graph_from_callable,
@@ -171,7 +171,15 @@ def test_create_package_rejects_non_media_members():
 # ----- Evaluation -----------------------------------------------------------
 
 
-def _request(*, members, definition, inputs=None) -> EvaluationRequest:
+async def _package_flow_id(db_session):
+    async with db_session() as session:
+        owner = Flow(name="Package test")
+        session.add(owner)
+        await session.commit()
+        return owner.id
+
+
+def _request(*, members, definition, inputs=None, flow_id=None) -> EvaluationRequest:
     resolved = {"members": list(members)}
     resolved.update(inputs or {})
     return EvaluationRequest(
@@ -180,7 +188,7 @@ def _request(*, members, definition, inputs=None) -> EvaluationRequest:
         attempt=1,
         definition=definition,
         resolved_inputs=resolved,
-        flow_id=None,  # skips the flow-tagging DB path
+        flow_id=flow_id,
         project_id=None,
     )
 
@@ -196,6 +204,7 @@ async def test_evaluator_builds_bundle_with_members_and_run(db_session, tmp_path
         master_hash, shot_hash = master.file_hash, shot.file_hash
 
     result = await CreatePackageEvaluator()(_request(
+        flow_id=await _package_flow_id(db_session),
         members=[shot_id],
         inputs={"input:master": master_id},
         definition={
@@ -233,6 +242,7 @@ async def test_evaluator_role_input_is_not_duplicated_as_member(db_session, tmp_
         solo_id = solo.id
 
     result = await CreatePackageEvaluator()(_request(
+        flow_id=await _package_flow_id(db_session),
         members=[solo_id],
         inputs={"input:master": solo_id},
         definition={

@@ -240,6 +240,8 @@ class CleanupService:
                     .where(UserTool.flow_id == flow.id)
                     .values(flow_id=None)
                 )
+                from flow_result_service import release_permanent_flow_results
+                await release_permanent_flow_results(session, flow.id)
                 await session.execute(
                     update(Flow)
                     .where(Flow.parent_id == flow.id)

@@ -189,6 +189,7 @@ def update_equation_status(
     *,
     result: Any = _SENTINEL,
     result_media_ids: Any = _SENTINEL,
+    published_disposition: str | None = None,
     execution_duration_ms: Any = _SENTINEL,
     compute_duration_ms: Any = _SENTINEL,
     error: Any = _SENTINEL,
@@ -210,6 +211,8 @@ def update_equation_status(
     if result_media_ids is not _SENTINEL:
         fields.append("result_media_ids = ?")
         params.append(_json_or_none(result_media_ids))
+        fields.append("published_disposition = ?")
+        params.append(published_disposition)
     if execution_duration_ms is not _SENTINEL:
         fields.append("execution_duration_ms = ?")
         params.append(execution_duration_ms)
@@ -284,6 +287,33 @@ def load_equation_keys(db_path: Path) -> set[str]:
     finally:
         conn.close()
     return {row[0] for row in rows}
+
+
+def published_media_results(db_path: Path, keys=None) -> dict[str, set[int]]:
+    """Read the result IDs a restart or fork would actually see."""
+    query = "SELECT equation_key, result_media_ids FROM equations WHERE result_media_ids IS NOT NULL"
+    params = tuple(keys or ())
+    if keys is not None:
+        if not params:
+            return {}
+        query += " AND equation_key IN (" + ",".join("?" for _ in params) + ")"
+    conn = _connect(db_path)
+    try:
+        return {key: set(json.loads(raw) or []) for key, raw in conn.execute(query, params)}
+    finally:
+        conn.close()
+
+
+def published_promotions(db_path: Path) -> dict[str, str]:
+    """Read the dispositions committed with the current published result IDs."""
+    conn = _connect(db_path)
+    try:
+        return dict(conn.execute(
+            "SELECT equation_key, published_disposition FROM equations "
+            "WHERE published_disposition IN ('independent', 'container')"
+        ))
+    finally:
+        conn.close()
 
 
 def load_equation_rows(db_path: Path) -> list[dict[str, Any]]:

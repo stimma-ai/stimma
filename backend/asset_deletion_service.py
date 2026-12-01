@@ -31,6 +31,7 @@ from database import (
     WorkingDocument,
 )
 from delete_operations import (
+    unowned_media,
     create_delete_operation,
     populate_delete_operation,
     prepare_asset_delete_queue,
@@ -51,6 +52,16 @@ class AssetDeletionPreview:
     retained_media_ids: list[int]
     retained_by_kind: dict[str, int]
     source_file_count: int
+
+
+async def _document_media_ids(session, document_ids):
+    return await session.scalars(
+        select(MediaOwner.media_id).where(
+            MediaOwner.root_kind == "working_document",
+            MediaOwner.root_id.in_([str(value) for value in document_ids]),
+            MediaOwner.deleted_at.is_(None),
+        )
+    )
 
 
 async def preview_asset_deletion(
@@ -87,6 +98,7 @@ async def preview_asset_deletion(
     snapshot_ids = [snapshot.id for snapshot in snapshots]
     candidate_ids = {revision.primary_media_id for revision in revisions}
     candidate_ids.update(snapshot.media_id for snapshot in snapshots)
+    candidate_ids.update(await _document_media_ids(session, document_ids))
     if revision_ids:
         candidate_ids.update(
             value
@@ -108,6 +120,20 @@ async def preview_asset_deletion(
     collectible: list[int] = []
     retained: list[int] = []
     retained_by_kind: dict[str, int] = {}
+    structural = {}
+    for kind, model, payload, parent, removed in (
+        ("asset_revision", AssetRevision, AssetRevision.primary_media_id, AssetRevision.id, revision_ids),
+        ("asset_snapshot", AssetSnapshot, AssetSnapshot.media_id, AssetSnapshot.id, snapshot_ids),
+        ("container_revision", ContainerMember, ContainerMember.embedded_media_id,
+         ContainerMember.container_revision_id, revision_ids),
+    ):
+        for media_id in await session.scalars(select(payload).where(
+            payload.in_(candidate_ids), model.deleted_at.is_(None), parent.not_in(removed)
+        )):
+            structural.setdefault(media_id, set()).add(kind)
+    pending = set(await session.scalars(select(MediaItem.id).where(
+        MediaItem.id.in_(candidate_ids), MediaItem.deletion_pending_at.is_not(None)
+    )))
     for media_id in sorted(candidate_ids):
         owners = list(
             await session.scalars(
@@ -121,9 +147,10 @@ async def preview_asset_deletion(
             owner for owner in owners
             if (owner.root_kind, owner.root_id) not in removed_roots
         ]
-        if surviving:
+        kinds = {owner.root_kind for owner in surviving} | structural.get(media_id, set())
+        if kinds or media_id in pending:
             retained.append(media_id)
-            for kind in {owner.root_kind for owner in surviving}:
+            for kind in kinds:
                 retained_by_kind[kind] = retained_by_kind.get(kind, 0) + 1
         else:
             collectible.append(media_id)
@@ -452,6 +479,7 @@ async def permanently_delete_asset(
     snapshot_ids = [snapshot.id for snapshot in snapshots]
     candidate_media_ids = {revision.primary_media_id for revision in revisions}
     candidate_media_ids.update(snapshot.media_id for snapshot in snapshots)
+    candidate_media_ids.update(await _document_media_ids(session, document_ids))
     candidate_media_ids.update(
         await session.scalars(
             select(ContainerMember.embedded_media_id).where(
@@ -505,19 +533,7 @@ async def permanently_delete_asset(
     await session.execute(delete(Asset).where(Asset.id == asset_id))
     await session.flush()
 
-    collectible: list[MediaItem] = []
-    for media_id in sorted(candidate_media_ids):
-        has_owner = await session.scalar(
-            select(MediaOwner.id).where(
-                MediaOwner.media_id == media_id,
-                MediaOwner.deleted_at.is_(None),
-            ).limit(1)
-        )
-        if has_owner is None:
-            media = await session.get(MediaItem, media_id)
-            if media is not None:
-                collectible.append(media)
-
+    collectible = await unowned_media(session, candidate_media_ids)
     collectible_ids = {media.id for media in collectible}
     retained_media_ids = sorted(candidate_media_ids - collectible_ids)
     if existing_operation is None:

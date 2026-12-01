@@ -255,8 +255,17 @@ async def test_media_finalization_covers_foreach_wrapper(isolated_store_and_db):
     graph = runtime.build_initial_graph()
     finalized: list[tuple[str, list[int], str]] = []
 
-    async def finalize(key: str, media_ids: list[int], disposition: str) -> None:
+    async def finalize(key: str, media_ids: list[int], disposition: str, publish) -> None:
+        publish()
         finalized.append((key, media_ids, disposition))
+
+    release_started = asyncio.Event()
+    allow_release = asyncio.Event()
+
+    async def release(keys, ephemeral_only):
+        if keys:
+            release_started.set()
+            await allow_release.wait()
 
     run = FlowRun(
         graph,
@@ -264,6 +273,7 @@ async def test_media_finalization_covers_foreach_wrapper(isolated_store_and_db):
             flow_id=8801,
             state_db_path=db_path,
             finalize_media_results=finalize,
+            release_media_results=release,
         ),
         evaluators=registry,
         store=store,
@@ -271,14 +281,24 @@ async def test_media_finalization_covers_foreach_wrapper(isolated_store_and_db):
     await run.start()
     try:
         await run.wait_quiescent(timeout=3)
+        first_results = list(finalized)
+        key = next(key for key, _, _ in first_results if graph.get(key).equation_type.value == "tool_call")
+        run.invalidate(key)
+        await asyncio.wait_for(release_started.wait(), timeout=1)
+        await asyncio.sleep(0.02)
+        assert finalized == first_results
+        allow_release.set()
+        await run.wait_quiescent(timeout=3)
+        assert len(finalized) > len(first_results)
     finally:
+        allow_release.set()
         await run.stop()
 
     output_key = graph.output_keys[0]
     assert (output_key, [101, 102], "independent") in finalized
     # Each tool result and its per-iteration control wrapper are retained;
     # the surfaced foreach wrapper then promotes the combined result.
-    assert len([row for row in finalized if row[2] == "internal"]) == 4
+    assert len([row for row in first_results if row[2] == "internal" and row[1]]) == 4
 
 
 @pytest.mark.asyncio
@@ -310,7 +330,8 @@ async def test_media_finalization_covers_hitl_completion(isolated_store_and_db):
     graph = runtime.build_initial_graph()
     finalized: list[tuple[str, list[int], str]] = []
 
-    async def finalize(key: str, media_ids: list[int], disposition: str) -> None:
+    async def finalize(key: str, media_ids: list[int], disposition: str, publish) -> None:
+        publish()
         finalized.append((key, media_ids, disposition))
 
     run = FlowRun(
@@ -334,6 +355,72 @@ async def test_media_finalization_covers_hitl_completion(isolated_store_and_db):
 
 
 @pytest.mark.asyncio
+async def test_inflight_result_cannot_publish_through_a_reloaded_equation(isolated_store_and_db):
+    db_path, store = isolated_store_and_db
+
+    @flow()
+    def program():
+        with phase("Generate"):
+            return tool("mock", task_type="text-to-image", prompt="synthetic")
+
+    registry = EvaluatorRegistry()
+    runtime = FlowRuntime(8804, db_path, flow_callable=program, evaluators=registry, store=store)
+    graph = runtime.build_initial_graph()
+    eq = next(eq for eq in graph.all_equations() if eq.equation_type == EquationType.TOOL_CALL)
+    reconciled = []
+
+    async def finalize(key, media_ids, disposition, publish):
+        runtime.reload_program()
+        publish()
+
+    async def release(keys, ephemeral_only):
+        reconciled.extend(keys)
+
+    runtime.run = FlowRun(graph, FlowRunConfig(
+        flow_id=8804, state_db_path=db_path, finalize_media_results=finalize,
+        release_media_results=release,
+    ), evaluators=registry, store=store)
+    eq.transition_to(EquationStatus.COMPUTING)
+    assert not await runtime.run._complete_success(eq, result=123, media_ids=[123])
+    await runtime.run._drain_media_releases()
+    assert set(reconciled) == {eq.key}
+    assert runtime.run.graph.get(eq.key) in runtime.run.graph.ready_equations()
+    assert not graph_db.published_media_results(db_path).get(eq.key)
+
+
+@pytest.mark.asyncio
+async def test_reloaded_resource_failure_cannot_pause_replacement(isolated_store_and_db):
+    db_path, store = isolated_store_and_db
+
+    @flow()
+    def program():
+        with phase("Generate"):
+            return tool("mock", task_type="text-to-image", prompt="synthetic")
+
+    registry = EvaluatorRegistry()
+    runtime = FlowRuntime(8805, db_path, flow_callable=program, evaluators=registry, store=store)
+    attempts = []
+
+    async def evaluate(request):
+        attempts.append(request.equation_key)
+        if len(attempts) == 1:
+            runtime.reload_program()
+            raise EvaluatorError("obsolete resource failure", category="resource")
+        return EvaluationResult(value=321, media_ids=[321])
+
+    registry.register("tool_call", evaluate)
+    await runtime.start()
+    try:
+        await runtime.wait_quiescent(timeout=3)
+        key = attempts[0]
+        assert attempts == [key, key]
+        assert graph_db.published_media_results(db_path)[key] == {321}
+        assert graph_db.list_pending_tasks_for_equation(db_path, key) == []
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
 async def test_media_finalizer_failure_becomes_equation_failure(isolated_store_and_db):
     db_path, store = isolated_store_and_db
 
@@ -347,7 +434,7 @@ async def test_media_finalizer_failure_becomes_equation_failure(isolated_store_a
     async def tool_eval(_request: EvaluationRequest) -> EvaluationResult:
         return EvaluationResult(value=301, media_ids=[301])
 
-    async def fail_finalize(_key: str, _ids: list[int], _disposition: str) -> None:
+    async def fail_finalize(_key: str, _ids: list[int], _disposition: str, publish) -> None:
         raise RuntimeError("retention failed")
 
     registry.register("tool_call", tool_eval)

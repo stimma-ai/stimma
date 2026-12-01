@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS equations (
     inputs_hash TEXT,
     result TEXT,
     result_media_ids TEXT,
+    published_disposition TEXT,
     execution_duration_ms INTEGER,
     compute_duration_ms INTEGER,
     error TEXT,
@@ -97,6 +98,8 @@ def ensure_equations_schema_compat(conn: sqlite3.Connection) -> None:
         row[1]
         for row in conn.execute("PRAGMA table_info(equations)").fetchall()
     }
+    if columns and "published_disposition" not in columns:
+        conn.execute("ALTER TABLE equations ADD COLUMN published_disposition TEXT")
     if columns and "definition" not in columns:
         conn.execute("ALTER TABLE equations ADD COLUMN definition TEXT")
     if columns and "execution_duration_ms" not in columns:

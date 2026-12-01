@@ -285,3 +285,22 @@ async def test_unsupported_payload_cannot_be_asset_or_revision(db_session, fmt):
         assert asset.current_revision_id == before
         assert await session.scalar(select(AssetRevision).where(
             AssetRevision.primary_media_id == loose.id)) is None
+
+
+@pytest.mark.asyncio
+async def test_keyed_acquisition_refreshes_a_cached_owner_after_release(db_session):
+    async with db_session() as stale:
+        media = await create_media_item(stale)
+        args = dict(media_id=media.id, root_kind="upload", root_id="shared", role="result",
+                    idempotency_key="cached-owner")
+        cached = await acquire_media_owner(stale, **args)
+        await stale.commit()
+        async with db_session() as writer:
+            owner = await writer.get(MediaOwner, cached.id)
+            owner.deleted_at = datetime.utcnow()
+            await writer.commit()
+        assert cached.deleted_at is None
+        await acquire_media_owner(stale, **args)
+        await stale.commit()
+        async with db_session() as check:
+            assert (await check.get(MediaOwner, cached.id)).deleted_at is None

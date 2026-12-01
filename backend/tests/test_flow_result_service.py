@@ -5,7 +5,7 @@ import json
 import pytest
 from sqlalchemy import select
 
-from database import Asset, AssetRevision, ContainerMember, MediaOwner
+from database import Asset, AssetRevision, ContainerMember, Flow, MediaOwner
 from flow_dsl import output
 from flow_dsl.errors import DSLMisuseError
 from flow_result_service import (
@@ -29,6 +29,7 @@ def test_output_disposition_vocabulary_is_explicit():
 @pytest.mark.asyncio
 async def test_internal_flow_media_is_contextual_not_an_asset(db_session):
     async with db_session() as session:
+        session.add(Flow(id=41, name="flow"))
         media = await create_media_item(session)
         media_id = media.id
         asset_ids = await finalize_flow_media_result(
@@ -58,6 +59,7 @@ async def test_internal_flow_media_is_contextual_not_an_asset(db_session):
 @pytest.mark.asyncio
 async def test_independent_flow_output_promotes_and_releases_context_owner(db_session):
     async with db_session() as session:
+        session.add(Flow(id=42, name="flow"))
         media = await create_media_item(session)
         media_id = media.id
         asset_ids = await finalize_flow_media_result(
@@ -87,6 +89,7 @@ async def test_independent_flow_output_promotes_and_releases_context_owner(db_se
 @pytest.mark.asyncio
 async def test_container_flow_output_keeps_bare_cells_embedded(db_session):
     async with db_session() as session:
+        session.add(Flow(id=43, name="flow"))
         first = await create_media_item(session, file_path="/tmp/flow-cell-a.png")
         second = await create_media_item(session, file_path="/tmp/flow-cell-b.png")
         grid = await create_media_item(
@@ -125,6 +128,7 @@ async def test_container_flow_output_keeps_bare_cells_embedded(db_session):
 @pytest.mark.asyncio
 async def test_rerun_replaces_equation_media_ownership(db_session):
     async with db_session() as session:
+        session.add(Flow(id=44, name="flow"))
         first = await create_media_item(session, file_path="/tmp/flow-old.png")
         second = await create_media_item(session, file_path="/tmp/flow-new.png")
         await finalize_flow_media_result(
@@ -150,11 +154,14 @@ async def test_rerun_replaces_equation_media_ownership(db_session):
             )
         ))
         assert [owner.media_id for owner in live] == [second.id]
+        assert first.deletion_pending_at is not None
+        assert second.deletion_pending_at is None
 
 
 @pytest.mark.asyncio
 async def test_release_and_reconcile_remove_stale_flow_roots(db_session):
     async with db_session() as session:
+        session.add(Flow(id=45, name="flow"))
         keep = await create_media_item(session, file_path="/tmp/flow-keep.png")
         remove = await create_media_item(session, file_path="/tmp/flow-remove.png")
         await finalize_flow_media_result(
@@ -174,7 +181,7 @@ async def test_release_and_reconcile_remove_stale_flow_roots(db_session):
         released = await reconcile_flow_media_results(
             session,
             flow_id=45,
-            live_equation_keys={"r/keep$0"},
+            published_results={"r/keep$0": {keep.id}},
         )
         assert released == [remove.id]
         explicitly_released = await release_flow_media_results(
@@ -183,3 +190,113 @@ async def test_release_and_reconcile_remove_stale_flow_roots(db_session):
             equation_keys=["r/keep$0"],
         )
         assert explicitly_released == [keep.id]
+        assert remove.deletion_pending_at is not None
+        assert keep.deletion_pending_at is not None
+
+
+@pytest.mark.asyncio
+async def test_interrupted_replacement_keeps_published_result_until_recovery(db_session):
+    async with db_session() as session:
+        flow = Flow(name="restart")
+        session.add(flow)
+        old = await create_media_item(session)
+        new = await create_media_item(session)
+        flow_id = flow.id
+        args = dict(flow_id=flow_id, equation_key="r/result", disposition="internal")
+        await finalize_flow_media_result(session, media_ids=[old.id], **args)
+        await session.commit()
+
+        def interrupt():
+            raise InterruptedError("simulated crash before state.db commit")
+
+        with pytest.raises(InterruptedError):
+            await finalize_flow_media_result(session, media_ids=[new.id], publish=interrupt, **args)
+        await session.refresh(old)
+        await session.refresh(new)
+        assert old.deletion_pending_at is None
+        assert new.deletion_pending_at is None
+        assert await reconcile_flow_media_results(session, flow_id=flow_id,
+            published_results={"r/result": {old.id}}) == [new.id]
+        assert old.deletion_pending_at is None
+        assert new.deletion_pending_at is not None
+
+        published = []
+        await finalize_flow_media_result(session, media_ids=[], publish=lambda: published.append([]), **args)
+        assert published == [[]]
+        assert old.deletion_pending_at is not None
+
+
+@pytest.mark.asyncio
+async def test_rejected_surfaced_result_rolls_back_promotion_and_replays_only_if_published(db_session):
+    async with db_session() as session:
+        flow = Flow(name="publish")
+        session.add(flow)
+        media = await create_media_item(session)
+        fid, mid = flow.id, media.id
+        args = dict(flow_id=fid, equation_key="out", disposition="independent", media_ids=[mid])
+
+        def interrupt():
+            raise InterruptedError("publication interrupted")
+
+        with pytest.raises(InterruptedError):
+            await finalize_flow_media_result(session, **args, publish=interrupt)
+        assert await session.scalar(select(AssetRevision.id).where(AssetRevision.primary_media_id == mid)) is None
+        assert await session.scalar(select(MediaOwner.id).where(
+            MediaOwner.root_id == f"{fid}:out", MediaOwner.deleted_at.is_(None)
+        ))
+        # The profile is in the same durable state if state.db committed and
+        # the process died before the staged promotion transaction committed.
+        for _ in range(2):
+            await reconcile_flow_media_results(session, flow_id=fid,
+                published_results={"out": {mid}}, published_promotions={"out": "independent"})
+            await session.commit()
+        revisions = list(await session.scalars(select(AssetRevision.id).where(AssetRevision.primary_media_id == mid)))
+        assert len(revisions) == 1
+        assert await session.scalar(select(MediaOwner.id).where(
+            MediaOwner.root_id == f"{fid}:out", MediaOwner.deleted_at.is_(None)
+        )) is None
+
+
+@pytest.mark.asyncio
+async def test_cold_start_after_internal_png_output_is_redeclared_container(db_session, tmp_path):
+    from flow_runtime import FlowRuntime, EvaluationResult, EvaluatorRegistry, create_flow_state_db
+    from flow_runtime.dsl import flow, phase, tool, output as declare_output
+
+    async with db_session() as session:
+        record = Flow(name="changed-disposition")
+        session.add(record)
+        media = await create_media_item(session)
+        fid, mid = record.id, media.id
+        await session.commit()
+
+    def program(disposition):
+        @flow(name="changed", outputs={"out": declare_output(type="media", disposition=disposition)})
+        def changed():
+            with phase("Generate"):
+                return tool("mock", task_type="text-to-image", prompt="synthetic")
+        return changed
+
+    registry = EvaluatorRegistry()
+    calls = []
+
+    async def evaluate(request):
+        calls.append(request.equation_key)
+        return EvaluationResult(value=mid, media_ids=[mid])
+
+    registry.register("tool_call", evaluate)
+    path = tmp_path / "state.db"
+    create_flow_state_db(path)
+    for disposition in ("internal", "container", "container"):
+        runtime = FlowRuntime(fid, path, flow_callable=program(disposition), evaluators=registry,
+                              profile_id="default", persist_media_results=True)
+        await runtime.start()
+        try:
+            await runtime.wait_quiescent(timeout=3)
+        finally:
+            await runtime.stop()
+    assert len(calls) == 1
+    async with db_session() as session:
+        assert await session.scalar(select(AssetRevision.id).where(AssetRevision.primary_media_id == mid)) is None
+        assert await session.scalar(select(MediaOwner.id).where(
+            MediaOwner.media_id == mid, MediaOwner.root_kind == "flow_equation", MediaOwner.deleted_at.is_(None)
+        ))
