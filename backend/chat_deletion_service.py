@@ -138,11 +138,11 @@ async def _finalize_one_chat(
 
     candidate_media_ids = set(
         await session.scalars(
-            select(MediaOwner.media_id).where(
+            delete(MediaOwner).where(
                 MediaOwner.root_kind == "chat",
                 MediaOwner.root_id == str(chat_id),
                 MediaOwner.deleted_at.is_(None),
-            )
+            ).returning(MediaOwner.media_id)
         )
     )
     chat_jobs = list(
@@ -209,8 +209,7 @@ async def _finalize_one_chat(
             chat_artifacts.append(artifact)
             existing_locators.add(vision_path)
 
-    # Remove every strong edge held by the chat before deciding which Media is
-    # collectible. Other roots (Assets, containers, other chats, editors) win.
+    # Remove historical edges too. Only the live edges released above are candidates.
     await session.execute(
         delete(MediaOwner).where(
             MediaOwner.root_kind == "chat",
@@ -306,28 +305,13 @@ async def _finalize_one_chat(
                 existing_locators.add(locator)
         await session.flush()
 
-    collectible = []
-    if candidate_media_ids:
-        for media in await session.scalars(
-            select(MediaItem).where(
-                MediaItem.id.in_(candidate_media_ids),
-                MediaItem.deletion_pending_at.is_(None),
-            )
-        ):
-            surviving_owner = await session.scalar(
-                select(MediaOwner.id).where(
-                    MediaOwner.media_id == media.id,
-                    MediaOwner.deleted_at.is_(None),
-                ).limit(1)
-            )
-            if surviving_owner is None:
-                collectible.append(media)
+    from delete_operations import collectible_released_media, create_delete_operation, retain_co_released_editor_sources
+    await retain_co_released_editor_sources(session, candidate_media_ids)
+    collectible = await collectible_released_media(session, candidate_media_ids)
 
     # Even a chat with no collectible Media gets a zero-item operation. The
     # deletion worker uses it to unlink chat workspaces and truncate historical
     # WAL frames before privacy deletion is considered complete.
-    from delete_operations import create_delete_operation
-
     await create_delete_operation(
         session,
         profile_id=profile_id,

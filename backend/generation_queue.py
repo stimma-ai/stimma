@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import Asset, GenerationJob, MediaItem, ChatItem, ControlFlag, MediaLineage
 from database_registry import get_database_registry
+from utils.schema_media import coerce_media_ref
 from utils.background_tasks import clear_auto_delete_for_media, generation_input_media_ids
 from utils.lineage import record_lineage_from_inputs, propagate_tool_lineage
 from generation_metadata import build_generation_metadata, build_parameters
@@ -1705,9 +1706,6 @@ class GenerationQueue:
         # Keys that contain arrays
         array_keys = {'input_images', 'input_videos', 'input_audios'}
 
-        def _coerce_media_id(value):
-            return self._coerce_media_ref(value)
-
         processed = dict(parameters)
         bindings = dict(parameters.get("_media_sidecars") or {})
         from media_sidecars import companions_for_media
@@ -1722,7 +1720,7 @@ class GenerationQueue:
         for key in single_keys:
             if key in parameters:
                 value = parameters[key]
-                media_id = _coerce_media_id(value)
+                media_id = coerce_media_ref(value)
                 if media_id is not None:
                     path = await self._resolve_media_id_to_path(session, media_id)
                     if path:
@@ -1737,7 +1735,7 @@ class GenerationQueue:
             if key in parameters and isinstance(parameters[key], list):
                 resolved = []
                 for item in parameters[key]:
-                    media_id = _coerce_media_id(item)
+                    media_id = coerce_media_ref(item)
                     if media_id is not None:
                         path = await self._resolve_media_id_to_path(session, media_id)
                         if path:
@@ -1754,19 +1752,6 @@ class GenerationQueue:
             processed["_media_sidecars"] = bindings
         return processed
 
-    @staticmethod
-    def _coerce_media_ref(value: Any) -> Optional[int]:
-        """A library media id given as int, digit string, or ``media:<id>``."""
-        if isinstance(value, bool):
-            return None
-        if isinstance(value, int):
-            return value
-        if isinstance(value, str):
-            text = value[6:] if value.startswith("media:") else value
-            if text.isdigit():
-                return int(text)
-        return None
-
     async def _resolve_nested_media_ids(
         self, session: AsyncSession, parameters: Dict[str, Any], schema: Optional[Dict[str, Any]],
     ) -> Dict[str, Any]:
@@ -1776,7 +1761,7 @@ class GenerationQueue:
 
         bindings = dict(parameters.get("_media_sidecars") or {})
         async def resolve(value, _leaf, path):
-            media_id = self._coerce_media_ref(value)
+            media_id = coerce_media_ref(value)
             if media_id is None:
                 return value
             resolved = await self._resolve_media_id_to_path(session, media_id)
@@ -1824,10 +1809,10 @@ class GenerationQueue:
                 seen[name] = position + 1
                 ids = params.get(lineage_id_key(name))
                 media_id = ids[position] if isinstance(ids, list) and position < len(ids) else None
-                media_id = self._coerce_media_ref(media_id)
-                file_path = value if isinstance(value, str) and self._coerce_media_ref(value) is None else None
+                media_id = coerce_media_ref(media_id)
+                file_path = value if isinstance(value, str) and coerce_media_ref(value) is None else None
                 if media_id is None:
-                    media_id = self._coerce_media_ref(value)
+                    media_id = coerce_media_ref(value)
                 if media_id is None and file_path:
                     media_id = await self._resolve_path_to_media_id(session, file_path)
                 if file_path is None and media_id is not None:
@@ -2184,12 +2169,19 @@ class GenerationQueue:
             async with self._get_db(profile_id).async_session_maker() as session:
                 # Queue submission is the authoritative first-use boundary. Both
                 # the REST Tool View and agent/internal callers come through here.
-                input_media_ids = generation_input_media_ids(parameters)
+                tool = ProviderRegistry.get_instance().get_tool(tool_id) if tool_id else None
+                schema = tool[1].parameter_schema if tool else None
+                input_media_ids = generation_input_media_ids(parameters, schema=schema)
                 if input_media_ids and failed_error is None:
                     await clear_auto_delete_for_media(
                         session, input_media_ids, self._websocket_manager
                     )
                 session.add(job)
+                if input_media_ids:
+                    from agent_media_retention import retain_job_inputs
+                    await session.flush()
+                    await retain_job_inputs(session, job.id, generation_input_media_ids(
+                        parameters, schema=schema, include_inspiration=False))
                 await session.commit()
                 await session.refresh(job)
                 job_id = job.id
@@ -2769,6 +2761,9 @@ class GenerationQueue:
                             if all(r.status in terminal_statuses for r in rows):
                                 affected_batches.setdefault(batch_id, rows[0])
 
+                    from agent_media_retention import collect_settled_inputs
+                    with ProfileScope(profile_id):
+                        await collect_settled_inputs(session, startup=True)
                     await session.commit()
                 for job in affected_batches.values():
                     await self._handle_batch_job_completion(job, None, profile_id)
@@ -2865,6 +2860,9 @@ class GenerationQueue:
                                 scrubbed_batch += 1
                                 profile_scrubbed_ids.append(r.id)
 
+                    from agent_media_retention import collect_settled_inputs
+                    with ProfileScope(profile_id):
+                        await collect_settled_inputs(session)
                     await session.commit()
                 if profile_scrubbed_ids and self._websocket_manager:
                     await self._websocket_manager.broadcast(
@@ -3941,7 +3939,7 @@ class GenerationQueue:
             async with self._get_db(profile_id).async_session_maker() as resolve_session:
                 if crop_shape:
                     first, *others = exec_params['input_images']
-                    source = await self._resolve_media_id_to_path(resolve_session, self._coerce_media_ref(first))
+                    source = await self._resolve_media_id_to_path(resolve_session, coerce_media_ref(first))
                     if not source or not os.path.isfile(source):
                         raise ValueError(f"Start frame {first} is no longer available")
                     exec_params['input_images'] = [source, *others]
@@ -4679,6 +4677,9 @@ class GenerationQueue:
                     log.info(f"Job {job.id}: no longer processing; discarding its outputs")
                     await _cleanup_uncommitted()
                     return
+
+                from agent_media_retention import transfer_job_inputs
+                await transfer_job_inputs(session, job.id, output_media_ids)
 
                 # ONE commit for all database operations
                 await session.commit()

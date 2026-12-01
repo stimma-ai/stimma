@@ -5,10 +5,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import case, delete, exists, func, or_, select, text, update
+from sqlalchemy import case, delete, event, exists, func, or_, select, text, update
 
 from core.logging import get_logger
-from core.profile_context import ProfileScope
+from core.profile_context import ProfileScope, get_current_profile
 from database import (
     Asset,
     AssetRevision,
@@ -142,6 +142,41 @@ def _media_has_live_root():
             )
         ),
     )
+
+
+async def unowned_media(session, media_ids):
+    """Select only available payloads without a ledger or structural root."""
+    if not media_ids:
+        return []
+    await session.flush()
+    return list(await session.scalars(
+        select(MediaItem).where(
+            MediaItem.id.in_(media_ids),
+            MediaItem.deletion_pending_at.is_(None),
+            ~_media_has_live_root(),
+        ).execution_options(populate_existing=True)
+    ))
+
+
+async def collectible_released_media(session, media_ids):
+    items = await unowned_media(session, media_ids)
+    protected = await _legacy_snapshot_sources(session, {item.id for item in items}, set())
+    return [item for item in items if item.id not in protected]
+
+
+async def queue_released_media(session, media_ids):
+    """Called inside the transaction that displaced the last strong owner."""
+    items = await collectible_released_media(session, media_ids)
+    if items:
+        await create_delete_operation(
+            session, profile_id=get_current_profile(), kind="released_media",
+            media_items=items, commit=False,
+        )
+        event.listen(session.sync_session, "after_commit", _wake_after_release, once=True)
+
+
+def _wake_after_release(session):
+    _worker_wake_event.set()
 
 
 async def _retained_file_paths(session, paths: list[str]) -> set[str]:
@@ -2971,48 +3006,55 @@ async def _assert_no_surviving_legacy_editor_snapshots(
     snapshots make that dependency explicit, fail safely instead of reporting a
     privacy-complete deletion.
     """
-    if not media_ids:
-        return
+    deleted = set(media_ids)
+    if await _legacy_snapshot_sources(session, deleted, deleted):
+        raise DependentEditorSnapshotError("A surviving editor snapshot depends on selected Media")
 
-    deleted_set = set(media_ids)
-    result = await session.execute(
-        select(MediaItem.id, MediaItem.file_path).where(
-            MediaItem.has_editor_sidecar.is_(True),
-            MediaItem.id.not_in(deleted_set),
-        )
-    )
 
-    dependent_count = 0
-    for _media_id, file_path in result.all():
-        sidecar_path = Path(f"{file_path}.stimmaedit.json")
-        if not sidecar_path.exists():
+async def _legacy_snapshot_sources(session, candidates, ignored_sidecars):
+    """Return protected IDs. An unreadable legacy sidecar could name any candidate."""
+    if not candidates:
+        return set()
+    paths = await session.scalars(select(MediaItem.file_path).where(
+        MediaItem.has_editor_sidecar.is_(True),
+        MediaItem.id.not_in(ignored_sidecars),
+    ))
+    protected = set()
+    for path in paths:
+        source = _legacy_sidecar_source(path)
+        if source is None:
             continue
-        try:
-            raw_sidecar = sidecar_path.read_text(encoding="utf-8")
-        except OSError:
-            dependent_count += 1
-            continue
-        try:
-            sidecar_data = json.loads(raw_sidecar)
-        except (json.JSONDecodeError, TypeError):
-            # A corrupt legacy project can still embed complete source pixels
-            # even when its source ID is truncated. Fail closed rather than
-            # certifying deletion around an opaque surviving copy.
-            dependent_count += 1
-            continue
-        if (
-            isinstance(sidecar_data, dict)
-            and sidecar_data.get("source_media_id") in deleted_set
-        ):
-            dependent_count += 1
-
-    if dependent_count:
-        raise DependentEditorSnapshotError(
-            f"{dependent_count} surviving editor snapshot(s) depend on selected Media"
-        )
+        if source == 0:
+            return candidates
+        if source in candidates:
+            protected.add(source)
+    return protected
 
 
+def _legacy_sidecar_source(path):
+    """A positive source ID, None for an absent sidecar, or zero for unreadable evidence."""
+    try:
+        data = json.loads(Path(f"{path}.stimmaedit.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return 0
+    source = data.get("source_media_id") if isinstance(data, dict) else None
+    return source if type(source) is int and source > 0 else 0
 
+
+async def retain_co_released_editor_sources(session, media_ids):
+    # Edits and sources may be deleted in different worker batches. Record
+    # the exact dependency so recovery revisits the source once the edit is gone.
+    from asset_service import acquire_media_owner
+    rows = await session.execute(select(MediaItem.id, MediaItem.file_path).where(
+        MediaItem.id.in_(media_ids), MediaItem.has_editor_sidecar.is_(True),
+    ))
+    for editor_id, path in rows:
+        source = _legacy_sidecar_source(path)
+        if source in media_ids and source != editor_id:
+            await acquire_media_owner(session, media_id=source, root_kind="legacy_editor_source",
+                                      root_id=editor_id, role="source", allow_deleted=True)
 
 
 def _tombstone_media_refs(obj: Any, deleted_set: set[int]) -> bool:

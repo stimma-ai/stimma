@@ -6,6 +6,7 @@ from datetime import datetime
 from sqlalchemy import select, func, and_
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from utils.schema_media import PICKER_KINDS, coerce_media_ref, iter_media_leaves
 from database import Asset, AssetRevision, MediaItem
 from database_registry import get_database_registry
 from config import get_settings
@@ -20,6 +21,7 @@ _cleanup_schedule_changed = asyncio.Event()
 
 _DIRECT_MEDIA_INPUT_KEYS = {
     "input_images",
+    "mask",
     "input_videos",
     "input_audios",
     "media_id",
@@ -33,18 +35,14 @@ def notify_asset_expiration_changed() -> None:
     _cleanup_schedule_changed.set()
 
 
-def generation_input_media_ids(parameters: dict[str, Any]) -> list[int]:
+def generation_input_media_ids(parameters: dict[str, Any], *, schema=None, include_inspiration: bool = True) -> list[int]:
     """Collect explicit Media identities from an accepted tool invocation."""
     found: set[int] = set()
 
     def collect(value: Any) -> None:
-        if isinstance(value, bool) or value is None:
-            return
-        if isinstance(value, int):
-            found.add(value)
-            return
-        if isinstance(value, str) and value.isdigit():
-            found.add(int(value))
+        media_id = coerce_media_ref(value)
+        if media_id is not None:
+            found.add(media_id)
             return
         if isinstance(value, list):
             for item in value:
@@ -52,6 +50,8 @@ def generation_input_media_ids(parameters: dict[str, Any]) -> list[int]:
             return
         if isinstance(value, dict):
             for key, item in value.items():
+                if key == "inspired_by_media_id" and not include_inspiration:
+                    continue
                 if (
                     key in _DIRECT_MEDIA_INPUT_KEYS
                     or key.endswith("_media_id")
@@ -60,12 +60,22 @@ def generation_input_media_ids(parameters: dict[str, Any]) -> list[int]:
                     collect(item)
 
     for key, value in parameters.items():
+        if key == "inspired_by_media_id" and not include_inspiration:
+            continue
         if isinstance(value, dict) or (
             key in _DIRECT_MEDIA_INPUT_KEYS
             or key.endswith("_media_id")
             or key.endswith("_media_ids")
         ):
             collect(value)
+    for path, value, _ in iter_media_leaves(parameters, schema):
+        if include_inspiration or path[0] != "inspired_by_media_id":
+            collect(value)
+    for name, prop in ((schema or {}).get("properties") or {}).items():
+        if not include_inspiration and name == "inspired_by_media_id":
+            continue
+        if isinstance(prop, dict) and prop.get("x-control") in PICKER_KINDS:
+            collect(parameters.get(name))
     return sorted(found)
 
 

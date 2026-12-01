@@ -169,7 +169,7 @@ async def save_file(
         except AssetServiceError as exc:
             raise HTTPException(400, str(exc)) from exc
         raw = await save_workspace_file(
-            session, str(file), directory, None, project_id=chat.project_id,
+            session, str(file), directory, None, chat_id=chat_id, project_id=chat.project_id,
         )
     if raw.startswith("Error:"):
         raise HTTPException(400, raw.removeprefix("Error:").strip())

@@ -64,6 +64,12 @@ class _AsyncSessionContext:
         return False
 
 
+@pytest.fixture(autouse=True)
+def isolate_input_retention(monkeypatch):
+    # These parameter-construction tests use a sentinel in place of a DB session.
+    monkeypatch.setattr(ct, "retain_resolved_inputs", AsyncMock())
+
+
 @pytest.mark.asyncio
 async def test_input_values_not_clobbered_by_schema_defaults():
     captured = {}
