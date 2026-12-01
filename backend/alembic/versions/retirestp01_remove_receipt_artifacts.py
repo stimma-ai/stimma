@@ -38,17 +38,18 @@ def upgrade():
             parent = get_cache_dir().joinpath(*parent.parts[1:])
         else:
             parent = profile_dir / parent
-        for pos, char in enumerate(tool_id):
-            if char != ":":
-                continue
-            key = hashlib.sha256(f"{tool_id[:pos]}:job-{guid}-{job_id}".encode()).hexdigest()[:32]
-            keys[folder].add(key)
-            if status == "queued" and any((parent / _RECEIPTS / key).glob("*/result.json")):
-                bind.execute(sa.text(
-                    "UPDATE generation_jobs SET status='failed', completed_at=CURRENT_TIMESTAMP, "
-                    "error='Interrupted generation download' WHERE id=:id"
-                ), {"id": job_id})
-                break
+        candidates = {
+            hashlib.sha256(f"{tool_id[:pos]}:job-{guid}-{job_id}".encode()).hexdigest()[:32]
+            for pos, char in enumerate(tool_id) if char == ":"
+        }
+        keys[folder].update(candidates)
+        if status == "queued" and any(
+            result for key in candidates for result in (parent / _RECEIPTS / key).glob("*/result.json")
+        ):
+            bind.execute(sa.text(
+                "UPDATE generation_jobs SET status='failed', completed_at=CURRENT_TIMESTAMP, "
+                "error='Interrupted generation download' WHERE id=:id"
+            ), {"id": job_id})
 
     # Startup removes the trees after all profile migrations commit. Leave a
     # retry marker until the filesystem work finishes, including after a crash.

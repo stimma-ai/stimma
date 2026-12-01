@@ -1,5 +1,6 @@
 """Regression proof for upgrading a populated pre-retirement profile."""
 import hashlib
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -30,6 +31,10 @@ async def test_retire_receipts_and_clear_only_transfer_scratch(tmp_path, monkeyp
     receipt = staging / ".stp-receipts" / key / ("a" * 64)
     receipt.mkdir(parents=True)
     (receipt / "result.json").write_text("{}")
+    short_key = hashlib.sha256(b"cloud:job-guid-1").hexdigest()[:32]
+    other_prefix = staging / ".stp-receipts" / short_key / ("c" * 64)
+    other_prefix.mkdir(parents=True)
+    (other_prefix / "result.json").write_text("{}")
     (receipt / "render_0.png").write_bytes(b"interrupted")
     (receipt / "state_0_0.bin").symlink_to(obj)
     external = tmp_path / "source"
@@ -65,6 +70,8 @@ async def test_retire_receipts_and_clear_only_transfer_scratch(tmp_path, monkeyp
                 owner_kind="media", owner_id="1", artifact_kind=kind, locator=str(receipt)))
     command.upgrade(config, "head")
     with engine.connect() as conn:
+        pending = json.loads(conn.scalar(text("SELECT value FROM _meta WHERE key='remove_stp_receipts_v1'")))
+        assert {key, short_key} <= set(pending["@data/default/staging/generated"])
         assert conn.execute(text("SELECT status FROM generation_jobs ORDER BY id")).scalars().all() == ["failed", "queued"]
         assert conn.execute(text("SELECT artifact_kind FROM managed_artifacts")).scalars().all() == ["ingest_source"]
     engine.dispose()
@@ -127,3 +134,11 @@ def test_locked_scratch_does_not_block_other_cleanup(tmp_path, monkeypatch):
     assert not other.exists()
     cleanup_at_startup()
     assert not locked.exists()
+
+def test_symlink_loop_is_ineligible_for_private_cleanup(tmp_path, monkeypatch):
+    from providers.transfer_cache import private_receipt_parent
+
+    monkeypatch.setenv("STIMMA_CACHE_DIR", str(tmp_path))
+    uploads = tmp_path / "uploads"
+    uploads.symlink_to(uploads)
+    assert not private_receipt_parent(uploads)

@@ -3176,7 +3176,7 @@ async def run_install_privacy_upgrade_sweep(
     # External generation folders are handled by the layout-aware STP migration.
     upload_dir = Path(settings.get_upload_directory())
     shared_receipt_parents = [data_dir, cache_dir, app_dirs.get_uploads_dir()]
-    if any(upload_dir.resolve().is_relative_to(root.resolve()) for root in (data_dir, cache_dir)):
+    if private_receipt_parent(upload_dir):
         shared_receipt_parents.append(upload_dir)
     seen_receipt_roots: set[Path] = set()
     for parent in shared_receipt_parents:

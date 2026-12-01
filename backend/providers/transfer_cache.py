@@ -71,9 +71,12 @@ def _discard_external_receipts(root: Path, keys: set[str]) -> None:
 def private_receipt_parent(parent: Path) -> bool:
     # A configured app root may itself be relocated. A symlink *below*
     # that root must never turn an external folder into private storage.
-    for root in (app_dirs.get_data_dir(), app_dirs.get_cache_dir()):
-        if parent.is_relative_to(root) and parent.resolve() == root.resolve() / parent.relative_to(root):
-            return True
+    try:
+        for root in (app_dirs.get_data_dir(), app_dirs.get_cache_dir()):
+            if parent.is_relative_to(root) and parent.resolve() == root.resolve() / parent.relative_to(root):
+                return True
+    except (RuntimeError, OSError):  # Path.resolve on a symlink loop
+        return False
     return False
 
 
