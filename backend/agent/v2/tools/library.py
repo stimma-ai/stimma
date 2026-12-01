@@ -1690,15 +1690,11 @@ async def save_workspace_file(
 
     effective_project_id = project_id or infer_project_id_from_workspace_path(workspace_dir)
 
-    derived_source_ids = list(provenance.get("source_media_ids") or []) if provenance else []
-    for idx, source_media_id in enumerate(derived_source_ids):
-        session.add(MediaLineage(
-            media_id=media_item.id,
-            source_media_id=source_media_id,
-            source_order=idx,
-            task_type=provenance.get("task_type") or "code",
-            relationship_type="derived",
-        ))
+    from utils.lineage import record_lineage_from_inputs, propagate_tool_lineage
+
+    source_inputs = json.loads(generation_metadata).get("source_inputs") or []
+    await record_lineage_from_inputs(session, media_item.id, source_inputs,
+                                     (provenance or {}).get("task_type") or "code")
 
     inspired_ids: List[int] = []
     if isinstance(inspired_by, int):
@@ -1706,7 +1702,7 @@ async def save_workspace_file(
     elif isinstance(inspired_by, list):
         inspired_ids = [value for value in inspired_by if isinstance(value, int)]
 
-    start_idx = len(derived_source_ids)
+    start_idx = len(source_inputs)
     for offset, source_media_id in enumerate(inspired_ids):
         session.add(MediaLineage(
             media_id=media_item.id,
@@ -1716,19 +1712,8 @@ async def save_workspace_file(
             relationship_type="inspired",
         ))
 
-    # Propagate tool lineage chain (mirrors generation_queue.py behavior)
-    from utils.lineage import propagate_tool_lineage
-    source_ids_for_tool = []
-    if generation_metadata and provenance:
-        si = (json.loads(generation_metadata) if isinstance(generation_metadata, str) else {}).get("source_inputs", [])
-        source_ids_for_tool = [
-            s.get("media_id") for s in si
-            if isinstance(s, dict) and s.get("media_id")
-        ]
-    if not source_ids_for_tool:
-        source_ids_for_tool = derived_source_ids
     await propagate_tool_lineage(
-        session, media_item.id, source_ids_for_tool,
+        session, media_item.id, [s["media_id"] for s in source_inputs if s.get("media_id")],
         own_tool_id=provenance.get("tool_id") if provenance else None,
     )
 

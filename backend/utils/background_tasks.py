@@ -33,7 +33,7 @@ def notify_asset_expiration_changed() -> None:
     _cleanup_schedule_changed.set()
 
 
-def generation_input_media_ids(parameters: dict[str, Any]) -> list[int]:
+def generation_input_media_ids(parameters: dict[str, Any], *, include_inspiration: bool = True) -> list[int]:
     """Collect explicit Media identities from an accepted tool invocation."""
     found: set[int] = set()
 
@@ -52,6 +52,8 @@ def generation_input_media_ids(parameters: dict[str, Any]) -> list[int]:
             return
         if isinstance(value, dict):
             for key, item in value.items():
+                if key == "inspired_by_media_id" and not include_inspiration:
+                    continue
                 if (
                     key in _DIRECT_MEDIA_INPUT_KEYS
                     or key.endswith("_media_id")
@@ -60,6 +62,8 @@ def generation_input_media_ids(parameters: dict[str, Any]) -> list[int]:
                     collect(item)
 
     for key, value in parameters.items():
+        if key == "inspired_by_media_id" and not include_inspiration:
+            continue
         if isinstance(value, dict) or (
             key in _DIRECT_MEDIA_INPUT_KEYS
             or key.endswith("_media_id")

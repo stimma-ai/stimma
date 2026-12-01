@@ -2193,7 +2193,8 @@ class GenerationQueue:
                 if input_media_ids:
                     from agent_media_retention import retain_job_inputs
                     await session.flush()
-                    await retain_job_inputs(session, job.id, input_media_ids)
+                    await retain_job_inputs(session, job.id, generation_input_media_ids(
+                        parameters, include_inspiration=False))
                 await session.commit()
                 await session.refresh(job)
                 job_id = job.id

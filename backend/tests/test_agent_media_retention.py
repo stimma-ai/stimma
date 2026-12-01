@@ -200,12 +200,17 @@ def test_upgrade_reconciles_only_evidenced_owners(tmp_path):
                    ChatItem(chat_id=chat.id, item_type="tool_result", tool_call_id="one",
                             tool_result=json.dumps({"media_id": draft}))])
         s.flush()
+        other = Chat(name="Also shown here")
+        s.add(other)
+        s.flush()
+        other_id = other.id
+        s.add(MediaOwner(media_id=draft, root_kind="chat", root_id=str(other_id), role="intermediate"))
         chat_id, job_id = chat.id, job.id
         s.commit()
     command.upgrade(config, "head")
     with Session(engine) as s:
         edges = set(s.execute(select(MediaOwner.media_id, MediaOwner.root_kind, MediaOwner.root_id)).all())
-        assert edges == {(draft, "chat", str(chat_id)), (source, "agent_input_job", str(job_id)),
+        assert edges == {(draft, "chat", str(other_id)), (draft, "chat", str(chat_id)), (source, "agent_input_job", str(job_id)),
                          (source, "agent_input_result", str(result))}
         for mid in (implicit, ambiguous):
             assert s.get(MediaItem, mid).deletion_pending_at is None
@@ -259,3 +264,57 @@ async def test_queue_transfers_input_to_actual_generated_output(
         job = await s.get(GenerationJob, job_id)
         assert job.status == "completed", job.error
         assert await owners(s, mid) == {("agent_input_result", str(job.result_media_id))}
+
+
+async def test_explicit_implicit_id_is_retained_and_copied_result_keeps_canonical_dependency(db_session, tmp_path):
+    from agent_media_retention import retain_resolved_inputs
+    from agent.v2.tools.library import save_workspace_file
+    path = tmp_path / "explicit.png"
+    generate_test_image(path, color=(19, 44, 71))
+    output = tmp_path / "copy.png"
+    generate_test_image(output, color=(44, 33, 11))
+    async with db_session() as s:
+        async with input_call():
+            source = await resolve_or_import_input_file(s, str(path), tmp_path)
+            async with input_call():
+                await retain_resolved_inputs(s, {"inspired_by_media_id": source})
+                assert len(await owners(s, source)) == 1
+                await retain_resolved_inputs(s, {"input_media_ids": [source]})
+                assert len(await owners(s, source)) == 2
+                saved = await save_workspace_file(
+                    s, str(output), tmp_path, None, materialize_asset=True,
+                    provenance={"source_inputs": [{"media_id": source, "role": "keyframe"}]},
+                )
+                result = json.loads(saved)["media_id"]
+                inspired = await create_media_item(s)
+                s.add(MediaLineage(media_id=inspired.id, source_media_id=source, source_order=0,
+                                   relationship_type="inspired", task_type="edit"))
+                await s.commit()
+        assert await owners(s, source) == {("agent_input_result", str(result))}
+
+
+async def test_purge_collects_owner_committed_after_candidate_reads(db_session, tmp_path, monkeypatch):
+    from sqlalchemy.sql.dml import Delete
+    from agent_media_retention import retain_chat_draft
+
+    async with db_session() as purge:
+        chat = Chat(name="Racing draft", deleted_at=datetime.utcnow() - timedelta(minutes=1))
+        purge.add(chat)
+        await purge.commit()
+        chat_id = chat.id
+        late = []
+        scalars = purge.scalars
+
+        async def insert_before_release(statement, *args, **kwargs):
+            if isinstance(statement, Delete) and statement.table.name == "media_owners" and not late:
+                async with db_session() as writer:
+                    item = await create_media_item(writer, file_path=tmp_path / "late.png")
+                    await retain_chat_draft(writer, item.id, chat_id)
+                    await writer.commit()
+                    late.append(item.id)
+            return await scalars(statement, *args, **kwargs)
+
+        monkeypatch.setattr(purge, "scalars", insert_before_release)
+        await finalize_due_chat_deletions(purge, profile_id="default", now=datetime.utcnow(), grace_seconds=0)
+        assert len(late) == 1
+        assert (await purge.get(MediaItem, late[0])).deletion_pending_at

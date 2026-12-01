@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from uuid import uuid4
 
-from sqlalchemy import case, delete, func, select, text
+from sqlalchemy import case, delete, func, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from asset_service import acquire_media_owner
@@ -48,15 +48,33 @@ async def retain_call_input(session, media_id):
                               root_id=call["id"] if call else uuid4().hex, role="input")
 
 
-async def retain_job_inputs(session, job_id, ids):
+def _implicit_ids(ids):
+    meta = case((func.json_valid(MediaItem.generation_metadata), MediaItem.generation_metadata))
+    return select(MediaItem.id).where(
+        MediaItem.id.in_(ids), func.json_extract(meta, "$.source") == "agent_v2_tool_input"
+    )
+
+
+async def retain_resolved_inputs(session, parameters):
+    """Protect explicit IDs just like imported paths while the prompt is prepared."""
+    from utils.background_tasks import generation_input_media_ids
+    ids = generation_input_media_ids(parameters, include_inspiration=False)
     if not ids:
         return
-    # The job insert holds the writer lock. Only this creation provenance
-    # converts otherwise weak generation inputs into retention dependencies.
-    meta = case((func.json_valid(MediaItem.generation_metadata), MediaItem.generation_metadata))
-    for media_id in await session.scalars(select(MediaItem.id).where(
-        MediaItem.id.in_(ids), func.json_extract(meta, "$.source") == "agent_v2_tool_input"
-    )):
+    async with async_sessionmaker(session.bind)() as own:
+        implicit = list(await own.scalars(_implicit_ids(ids)))
+        if implicit:
+            # A last-owner release can win between lookup and reservation.
+            # Read availability under the writer lock before acquiring the lease.
+            await own.execute(update(MediaItem).where(MediaItem.id == -1).values(id=MediaItem.id))
+            for mid in implicit:
+                await retain_call_input(own, mid)
+            await own.commit()
+
+
+async def retain_job_inputs(session, job_id, ids):
+    # The job insert holds the writer lock.
+    for media_id in await session.scalars(_implicit_ids(ids)):
         await acquire_media_owner(session, media_id=media_id, root_kind="agent_input_job",
                                   root_id=job_id, role="input")
 

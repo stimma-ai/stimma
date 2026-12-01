@@ -20,7 +20,7 @@ from core.profile_context import get_current_profile
 from database import MediaItem
 from providers.registry import ProviderRegistry
 from utils.schema_media import lineage_id_key, map_media_leaves
-from agent_media_retention import input_call
+from agent_media_retention import input_call, retain_resolved_inputs
 from generation_queue import get_generation_queue
 from agent.jobs import wait_for_jobs
 from agent.tools.stp_utils import (
@@ -656,6 +656,9 @@ async def execute_call_tool(
     for name, ids in nested_ids.items():
         if any(i is not None for i in ids):
             final_params.setdefault(lineage_id_key(name), ids)
+
+    if not metadata_only:
+        await retain_resolved_inputs(session, final_params)
 
     # 4b. Output shape follows the media that sets the frame, as in ToolView.
     #     A pinned frame (keyframe, or a video's start image) is part of the

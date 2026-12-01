@@ -144,7 +144,7 @@ def _media_has_live_root():
     )
 
 
-async def collectible_released_media(session, media_ids):
+async def unowned_media(session, media_ids):
     """Select only available payloads without a ledger or structural root."""
     if not media_ids:
         return []
@@ -156,6 +156,12 @@ async def collectible_released_media(session, media_ids):
             ~_media_has_live_root(),
         ).execution_options(populate_existing=True)
     ))
+
+
+async def collectible_released_media(session, media_ids):
+    items = await unowned_media(session, media_ids)
+    protected = await _legacy_snapshot_sources(session, {item.id for item in items}, set())
+    return [item for item in items if item.id not in protected]
 
 
 async def queue_released_media(session, media_ids):
@@ -3000,48 +3006,31 @@ async def _assert_no_surviving_legacy_editor_snapshots(
     snapshots make that dependency explicit, fail safely instead of reporting a
     privacy-complete deletion.
     """
-    if not media_ids:
-        return
+    deleted = set(media_ids)
+    if await _legacy_snapshot_sources(session, deleted, deleted):
+        raise DependentEditorSnapshotError("A surviving editor snapshot depends on selected Media")
 
-    deleted_set = set(media_ids)
-    result = await session.execute(
-        select(MediaItem.id, MediaItem.file_path).where(
-            MediaItem.has_editor_sidecar.is_(True),
-            MediaItem.id.not_in(deleted_set),
-        )
-    )
 
-    dependent_count = 0
-    for _media_id, file_path in result.all():
-        sidecar_path = Path(f"{file_path}.stimmaedit.json")
-        if not sidecar_path.exists():
-            continue
+async def _legacy_snapshot_sources(session, candidates, ignored_sidecars):
+    """Return protected IDs. An unreadable legacy sidecar could name any candidate."""
+    if not candidates:
+        return set()
+    paths = await session.scalars(select(MediaItem.file_path).where(
+        MediaItem.has_editor_sidecar.is_(True),
+        MediaItem.id.not_in(ignored_sidecars),
+    ))
+    protected = set()
+    for path in paths:
         try:
-            raw_sidecar = sidecar_path.read_text(encoding="utf-8")
-        except OSError:
-            dependent_count += 1
+            data = json.loads(Path(f"{path}.stimmaedit.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
             continue
-        try:
-            sidecar_data = json.loads(raw_sidecar)
-        except (json.JSONDecodeError, TypeError):
-            # A corrupt legacy project can still embed complete source pixels
-            # even when its source ID is truncated. Fail closed rather than
-            # certifying deletion around an opaque surviving copy.
-            dependent_count += 1
-            continue
-        if (
-            isinstance(sidecar_data, dict)
-            and sidecar_data.get("source_media_id") in deleted_set
-        ):
-            dependent_count += 1
-
-    if dependent_count:
-        raise DependentEditorSnapshotError(
-            f"{dependent_count} surviving editor snapshot(s) depend on selected Media"
-        )
-
-
-
+        except (OSError, ValueError):
+            return candidates
+        source = data.get("source_media_id") if isinstance(data, dict) else None
+        if isinstance(source, int) and source in candidates:
+            protected.add(source)
+    return protected
 
 
 def _tombstone_media_refs(obj: Any, deleted_set: set[int]) -> bool:

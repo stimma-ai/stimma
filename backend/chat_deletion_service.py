@@ -138,11 +138,11 @@ async def _finalize_one_chat(
 
     candidate_media_ids = set(
         await session.scalars(
-            select(MediaOwner.media_id).where(
+            delete(MediaOwner).where(
                 MediaOwner.root_kind == "chat",
                 MediaOwner.root_id == str(chat_id),
                 MediaOwner.deleted_at.is_(None),
-            )
+            ).returning(MediaOwner.media_id)
         )
     )
     chat_jobs = list(
@@ -209,8 +209,7 @@ async def _finalize_one_chat(
             chat_artifacts.append(artifact)
             existing_locators.add(vision_path)
 
-    # Remove every strong edge held by the chat before deciding which Media is
-    # collectible. Other roots (Assets, containers, other chats, editors) win.
+    # Remove historical edges too. Only the live edges released above are candidates.
     await session.execute(
         delete(MediaOwner).where(
             MediaOwner.root_kind == "chat",
