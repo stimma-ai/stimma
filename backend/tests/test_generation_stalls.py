@@ -378,8 +378,9 @@ async def test_disconnect_retries_stop_after_three_attempts(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [RuntimeError("Provider disconnected"), KeyError("disconnected.png")])
 async def test_disconnect_after_terminal_result_does_not_requeue_paid_job(
-    generation_queue, generation_db_session, test_provider, output_folder, monkeypatch,
+    generation_queue, generation_db_session, test_provider, output_folder, monkeypatch, failure,
 ):
     from unittest.mock import AsyncMock
     from providers.result_receipt import materialize_result
@@ -390,7 +391,7 @@ async def test_disconnect_after_terminal_result_does_not_requeue_paid_job(
             "output": {"assets": [{"asset_id": "done.png"}]}
         })
 
-    download = AsyncMock(side_effect=RuntimeError("Provider disconnected"))
+    download = AsyncMock(side_effect=failure)
     monkeypatch.setattr(test_provider, "execute", execute)
     monkeypatch.setattr(test_provider, "download_asset", download, raising=False)
     async with generation_db_session() as session:
@@ -398,7 +399,7 @@ async def test_disconnect_after_terminal_result_does_not_requeue_paid_job(
     await generation_queue._process_job(job, 'default')
     stored = await generation_queue.get_job(job.id)
     assert stored['status'] == 'failed'
-    assert 'Provider disconnected' in stored['error']
+    assert str(failure) in stored['error']
     download.assert_awaited_once_with("done.png")
 
 

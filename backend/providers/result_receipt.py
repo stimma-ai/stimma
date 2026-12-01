@@ -135,7 +135,7 @@ async def materialize_result(provider, data):
     for asset in assets:
         try:
             raw = await fetch(asset["asset_id"])
-        except (OSError, RuntimeError, ValueError, aiohttp.ClientError) as exc:
+        except (OSError, RuntimeError, ValueError, KeyError, aiohttp.ClientError) as exc:
             # A terminal result was already delivered. Re-submitting execution
             # on a transfer disconnect can repeat a paid generation.
             raise ResultDownloadError(f"Could not download completed generation output: {exc}") from exc

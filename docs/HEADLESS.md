@@ -119,15 +119,23 @@ export RESTIC_REPOSITORY=/mnt/backup/stimma-restic
 restic init
 ```
 
-For each snapshot, set the same repository, stop Stimma, and wait for the backup
-to succeed before starting it again. With the default security profile these
-commands include the Compose file and both seccomp files. Include any custom
+Set the same repository for each snapshot. Stimma stays stopped during the copy. The command restarts
+the service even if the backup fails and returns the backup error. It includes
+the Compose file, seccomp profile and optional license when present. Include any custom
 environment files or external media mounts separately.
 
 ```sh
-docker compose stop stimma &&
-  restic backup --exclude "$PWD/data/cache" ./data compose.yaml render-seccomp.json render-seccomp.LICENSE &&
-  docker compose start stimma
+(
+  set -- ./data compose.yaml render-seccomp.json
+  if [ -f render-seccomp.LICENSE ]; then set -- "$@" render-seccomp.LICENSE; fi
+  docker compose stop stimma || exit $?
+  status=0
+  restic backup --exclude "$PWD/data/cache" "$@" || status=$?
+  restarted=0
+  docker compose start stimma || restarted=$?
+  if [ "$status" -ne 0 ]; then exit "$status"; fi
+  exit "$restarted"
+)
 ```
 
 Check the repository and restore a snapshot into an empty directory to verify it:

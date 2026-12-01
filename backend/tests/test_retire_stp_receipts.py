@@ -35,6 +35,11 @@ async def test_retire_receipts_and_clear_only_transfer_scratch(tmp_path, monkeyp
     external = tmp_path / "source"
     external.mkdir()
     (external / ".stp-receipts").symlink_to(obj.parent, target_is_directory=True)
+    historical = tmp_path / "removed-source" / ".stp-receipts" / key / ("b" * 64)
+    historical.mkdir(parents=True)
+    (historical / "hashes.json").write_text("{}")
+    (historical / "render_0.png").write_bytes(b"render")
+    (historical / "user-notes.txt").write_text("mine")
     for name in ("provider-assets", "generation-transfers", "models"):
         (cache / name).mkdir(parents=True)
         (cache / name / "data").touch()
@@ -47,6 +52,9 @@ async def test_retire_receipts_and_clear_only_transfer_scratch(tmp_path, monkeyp
                 id=job_id, status="queued", generator_type="cloud", generator_name="cloud",
                 model_name="m", parameters="{}", tool_id="cloud:provider:t", folder_path=str(staging),
             ))
+        conn.execute(ManagedArtifact.__table__.insert().values(
+            owner_kind="media", owner_id="1", artifact_kind="generation_receipt_file",
+            locator=str(historical / "render_0.png")))
         for kind in ("generation_receipt", "generation_receipt_file", "ingest_source"):
             conn.execute(ManagedArtifact.__table__.insert().values(
                 owner_kind="media", owner_id="1", artifact_kind=kind, locator=str(receipt)))
@@ -66,7 +74,7 @@ async def test_retire_receipts_and_clear_only_transfer_scratch(tmp_path, monkeyp
     try:
         cleanup_at_startup()
         from providers import transfer_cache
-        discard = transfer_cache._discard
+        discard = transfer_cache._discard_external_receipts
 
         def simulate_read_only_source(path):
             if path == external / ".stp-receipts":
@@ -74,12 +82,15 @@ async def test_retire_receipts_and_clear_only_transfer_scratch(tmp_path, monkeyp
             discard(path)
 
         with monkeypatch.context() as patch:
-            patch.setattr(transfer_cache, "_discard", simulate_read_only_source)
+            patch.setattr(transfer_cache, "_discard_external_receipts", simulate_read_only_source)
             await retire_legacy_receipts(settings, registry)
         assert (external / ".stp-receipts").is_symlink()
         await retire_legacy_receipts(settings, registry)
         assert not (staging / ".stp-receipts").exists()
-        assert not (external / ".stp-receipts").is_symlink()
+        assert (external / ".stp-receipts").is_symlink()
+        assert not (historical / "render_0.png").exists()
+        assert not (historical / "hashes.json").exists()
+        assert (historical / "user-notes.txt").read_text() == "mine"
         assert obj.read_bytes() == b"durable sidecar"
         assert set(cache.iterdir()) == {cache / "models"}
         async with async_engine.connect() as conn:
@@ -87,3 +98,26 @@ async def test_retire_receipts_and_clear_only_transfer_scratch(tmp_path, monkeyp
         await retire_legacy_receipts(settings, registry)
     finally:
         await async_engine.dispose()
+
+def test_locked_scratch_does_not_block_other_cleanup(tmp_path, monkeypatch):
+    from providers import transfer_cache
+
+    monkeypatch.setenv("STIMMA_CACHE_DIR", str(tmp_path))
+    locked = tmp_path / "generation-transfers"
+    locked.mkdir()
+    other = tmp_path / "provider-assets"
+    other.mkdir()
+    discard = transfer_cache._discard
+
+    def simulate_lock(path):
+        if path == locked:
+            raise PermissionError("locked")
+        discard(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(transfer_cache, "_discard", simulate_lock)
+        cleanup_at_startup()
+    assert locked.exists()
+    assert not other.exists()
+    cleanup_at_startup()
+    assert not locked.exists()
