@@ -95,7 +95,8 @@
             </div>
           </template>
           <template v-else>
-            <div class="flex items-center gap-3">
+            <div class="flex items-start gap-3">
+              <div class="flex-1 min-w-0">
               <input v-no-autocorrect
                 type="range"
                 :min="sliderLog.lo"
@@ -105,20 +106,22 @@
                 aria-label="Output size"
                 :aria-valuetext="`${customSize ? 'Custom size, ' : ''}${formatMegapixels(resolved.mp)}`"
                 :disabled="resolved.sizeFromImage"
-                class="flex-1 h-1 bg-overlay-subtle rounded-full appearance-none cursor-pointer disabled:cursor-default [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-3.5 [&::-webkit-slider-thumb]:h-3.5 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-accent [&::-moz-range-thumb]:appearance-none [&::-moz-range-thumb]:w-3.5 [&::-moz-range-thumb]:h-3.5 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-accent [&::-moz-range-thumb]:border-0"
+                class="block w-full h-1 my-1.5 bg-overlay-subtle rounded-full appearance-none cursor-pointer disabled:cursor-default [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-3.5 [&::-webkit-slider-thumb]:h-3.5 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-accent [&::-moz-range-thumb]:appearance-none [&::-moz-range-thumb]:w-3.5 [&::-moz-range-thumb]:h-3.5 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-accent [&::-moz-range-thumb]:border-0"
                 @pointerdown="sliderByKey = false"
                 @keydown="sliderByKey = true"
                 @input="onSlider(($event.target as HTMLInputElement).value)"
               >
-              <span class="font-mono tabular-nums text-xs text-content-secondary min-w-[3.25rem] text-right">{{ formatMegapixels(resolved.mp) }}</span>
-            </div>
-            <div class="relative h-4 mt-0.5 mr-[3.75rem] text-[10px] text-content-muted">
-              <span
-                v-for="t in sliderTicks"
-                :key="t.label"
-                :class="['absolute top-0 whitespace-nowrap', t.pct <= 0 ? '' : t.pct >= 100 ? '-translate-x-full' : '-translate-x-1/2']"
-                :style="{ left: `${t.pct}%` }"
-              >{{ t.label }}</span>
+              <!-- The thumb's center travels from 7px to 100% - 7px (w-3.5 thumb), so ticks use that span to sit under it. -->
+              <div class="relative h-4 mt-0.5 text-[10px] text-content-muted">
+                <span
+                  v-for="t in sliderTicks"
+                  :key="t.label"
+                  :class="['absolute top-0 whitespace-nowrap', t.pct <= 0 ? '' : t.pct >= 100 ? '-translate-x-full' : '-translate-x-1/2']"
+                  :style="{ left: t.pct <= 0 ? '0' : t.pct >= 100 ? '100%' : `calc(7px + (100% - 14px) * ${t.pct / 100})` }"
+                >{{ t.label }}</span>
+              </div>
+              </div>
+              <span class="font-mono tabular-nums text-xs text-content-secondary min-w-[3.25rem] text-right leading-4">{{ formatMegapixels(resolved.mp) }}</span>
             </div>
             <p v-if="customSize" class="mt-2 text-[11px] text-content-muted">Custom size · {{ formatMegapixels(resolved.mp) }}. The slider selects up to {{ formatMegapixels(sliderBounds.max) }}.</p>
             <p v-if="sizeReduced" class="mt-2 text-[11px] text-content-muted">Size reduced to {{ formatMegapixels(resolved.mp) }} to fit this tool’s dimension limits.</p>
