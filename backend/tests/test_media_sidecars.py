@@ -78,23 +78,29 @@ def test_mapping_tracks_per_stream_changes_and_rejects_fractional_cuts():
 
 
 @pytest.mark.asyncio
-async def test_download_receipt_retains_render_and_opaque_metadata_when_sidecar_fails(tmp_path):
+async def test_download_retains_render_and_opaque_metadata_when_sidecar_fails():
     provider = type("Provider", (), {})()
     provider.download_asset = AsyncMock(side_effect=[b"render", OSError("missing companion")])
     data = {"success": True, "output": {"assets": [{"asset_id": "render.mp4", "type": "video",
              "sidecars": [{"asset_id": "state.bin", "format": "other_format", "format_version": 99,
                            "descriptor": {"freeform": True}, "media_mapping": mapping()}]}],
              "input_usage": [{"source": "native_latent"}]}}
-    result = await materialize_result(provider, data, tmp_path)
+    result = await materialize_result(provider, data)
     assert result.output_data == b"render"
     assert result.outputs[0].sidecars[0].info["unavailable_reason"] == "download_failed"
     assert result.metadata["input_usage"] == [{"source": "native_latent"}]
-    # The saved primary is reused. Only the failed optional download is retried.
-    provider.download_asset = AsyncMock(return_value=b"opaque state")
-    again = await materialize_result(provider, data, tmp_path)
-    provider.download_asset.assert_awaited_once_with("state.bin")
-    assert again.outputs[0].sidecars[0].data == b"opaque state"
-    assert json.loads(Path(tmp_path, "hashes.json").read_text())
+
+
+@pytest.mark.asyncio
+async def test_shared_remote_asset_downloaded_once_per_execution():
+    provider = type("Provider", (), {})()
+    provider.download_asset = AsyncMock(return_value=b"shared")
+    provider.delete_asset = AsyncMock()
+    data = {"output": {"assets": [{"asset_id": "same.png"}, {"asset_id": "same.png"}]}}
+    result = await materialize_result(provider, data)
+    assert result.additional_outputs == [b"shared"]
+    provider.download_asset.assert_awaited_once_with("same.png")
+    provider.delete_asset.assert_awaited_once_with("same.png")
 
 
 @pytest.mark.asyncio

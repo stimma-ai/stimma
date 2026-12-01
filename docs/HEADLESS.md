@@ -104,6 +104,40 @@ and `/data/app/activation.json` for the candidate, previous package and recovery
 backup. Restore from a complete backup before clearing a failed activation;
 do not point an old executable at migrated databases.
 
+### Incremental backups of a bind-mounted installation
+
+For a Compose install with a local `./data` bind mount, restic can store
+independent snapshots on ext4. It deduplicates file chunks across paths and
+snapshots. Each snapshot restores a complete tree without linking backup files
+to the live installation. Install restic on the host, choose a repository
+outside the install (preferably on another disk), and keep its password.
+
+From the Compose directory, initialize the repository once:
+
+```sh
+export RESTIC_REPOSITORY=/mnt/backup/stimma-restic
+restic init
+```
+
+For each snapshot, set the same repository, stop Stimma, and wait for the backup
+to succeed before starting it again. With the default security profile these
+commands include the Compose file and both seccomp files. Include any custom
+environment files or external media mounts separately.
+
+```sh
+docker compose stop stimma &&
+  restic backup --exclude "$PWD/data/cache" ./data compose.yaml render-seccomp.json render-seccomp.LICENSE &&
+  docker compose start stimma
+```
+
+Check the repository and restore a snapshot into an empty directory to verify it:
+
+```sh
+restic check
+restic snapshots
+restic restore SNAPSHOT_ID --target /mnt/restore-test
+```
+
 ## Building
 
 Use `tools/stimma headless package --version VERSION --branch production` on

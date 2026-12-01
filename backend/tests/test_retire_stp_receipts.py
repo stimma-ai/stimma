@@ -1,0 +1,89 @@
+"""Regression proof for upgrading a populated pre-retirement profile."""
+import hashlib
+from types import SimpleNamespace
+
+import pytest
+from alembic import command
+from sqlalchemy import create_engine, text
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from database import GenerationJob, ManagedArtifact
+from providers.transfer_cache import cleanup_at_startup, retire_legacy_receipts
+from utils.migrations import get_alembic_config
+
+
+@pytest.mark.asyncio
+async def test_retire_receipts_and_clear_only_transfer_scratch(tmp_path, monkeypatch):
+    data, cache = tmp_path / "data", tmp_path / "cache"
+    monkeypatch.setenv("STIMMA_DATA_DIR", str(data))
+    monkeypatch.setenv("STIMMA_CACHE_DIR", str(cache))
+    profile_dir = data / "default"
+    profile_dir.mkdir(parents=True)
+    staging = profile_dir / "staging/generated"
+    database = profile_dir / "stimma_v1.db"
+    config = get_alembic_config(str(database))
+    command.upgrade(config, "elements01")
+    obj = profile_dir / "objects" / "kept"
+    obj.parent.mkdir()
+    obj.write_bytes(b"durable sidecar")
+    key = hashlib.sha256(b"cloud:provider:job-guid-1").hexdigest()[:32]
+    receipt = staging / ".stp-receipts" / key / ("a" * 64)
+    receipt.mkdir(parents=True)
+    (receipt / "result.json").write_text("{}")
+    (receipt / "render_0.png").write_bytes(b"interrupted")
+    (receipt / "state_0_0.bin").symlink_to(obj)
+    external = tmp_path / "source"
+    external.mkdir()
+    (external / ".stp-receipts").symlink_to(obj.parent, target_is_directory=True)
+    for name in ("provider-assets", "generation-transfers", "models"):
+        (cache / name).mkdir(parents=True)
+        (cache / name / "data").touch()
+
+    engine = create_engine(f"sqlite:///{database}")
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO _meta(key,value) VALUES ('db_guid','guid')"))
+        for job_id in (1, 2):
+            conn.execute(GenerationJob.__table__.insert().values(
+                id=job_id, status="queued", generator_type="cloud", generator_name="cloud",
+                model_name="m", parameters="{}", tool_id="cloud:provider:t", folder_path=str(staging),
+            ))
+        for kind in ("generation_receipt", "generation_receipt_file", "ingest_source"):
+            conn.execute(ManagedArtifact.__table__.insert().values(
+                owner_kind="media", owner_id="1", artifact_kind=kind, locator=str(receipt)))
+    command.upgrade(config, "head")
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT status FROM generation_jobs ORDER BY id")).scalars().all() == ["failed", "queued"]
+        assert conn.execute(text("SELECT artifact_kind FROM managed_artifacts")).scalars().all() == ["ingest_source"]
+    engine.dispose()
+
+    async_engine = create_async_engine(f"sqlite+aiosqlite:///{database}")
+    db = SimpleNamespace(async_session_maker=async_sessionmaker(async_engine))
+    registry = SimpleNamespace(get_database=lambda _: db)
+    settings = SimpleNamespace(
+        profiles=[SimpleNamespace(id="default", folders=[SimpleNamespace(path=external)], legacy_managed_roots=[])],
+        get_upload_directory=lambda: str(data / "uploads"),
+    )
+    try:
+        cleanup_at_startup()
+        from providers import transfer_cache
+        discard = transfer_cache._discard
+
+        def simulate_read_only_source(path):
+            if path == external / ".stp-receipts":
+                raise PermissionError("read-only source")
+            discard(path)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(transfer_cache, "_discard", simulate_read_only_source)
+            await retire_legacy_receipts(settings, registry)
+        assert (external / ".stp-receipts").is_symlink()
+        await retire_legacy_receipts(settings, registry)
+        assert not (staging / ".stp-receipts").exists()
+        assert not (external / ".stp-receipts").is_symlink()
+        assert obj.read_bytes() == b"durable sidecar"
+        assert set(cache.iterdir()) == {cache / "models"}
+        async with async_engine.connect() as conn:
+            assert not (await conn.execute(text("SELECT 1 FROM _meta WHERE key='remove_stp_receipts_v1'"))).first()
+        await retire_legacy_receipts(settings, registry)
+    finally:
+        await async_engine.dispose()

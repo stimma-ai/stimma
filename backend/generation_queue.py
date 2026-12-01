@@ -3825,7 +3825,7 @@ class GenerationQueue:
         LightweightProvider for in-process tools, etc.).
         """
         from providers import ProviderRegistry, ExecutionResult
-        from providers.base import ExecutionProgress
+        from providers.base import ExecutionProgress, ResultDownloadError
 
         set_current_profile(profile_id)
         self._executing_jobs.add((profile_id, job.id))
@@ -4047,12 +4047,6 @@ class GenerationQueue:
                             log.debug(f"Job {job.id}: Removed cancelled job output file")
                         except Exception as e:
                             log.warning(f"Job {job.id}: Failed to remove output file: {e}")
-                    if getattr(exec_result, "receipt_path", None):
-                        from providers.result_receipt import purge_receipt_path
-                        try:
-                            await asyncio.to_thread(purge_receipt_path, exec_result.receipt_path)
-                        except Exception as e:
-                            log.warning(f"Job {job.id}: Failed to remove cancelled job receipt: {e}")
                     return  # Don't import or process results
 
             # Handle output - JSON-RPC providers return output_data, others write to output_path
@@ -4120,7 +4114,7 @@ class GenerationQueue:
         except Exception as e:
             error_msg = str(e)
 
-            is_disconnect_error = any(
+            is_disconnect_error = not isinstance(e, ResultDownloadError) and any(
                 phrase in error_msg.lower()
                 for phrase in ('not connected', 'disconnected', 'connection lost')
             )
@@ -4420,18 +4414,11 @@ class GenerationQueue:
         staged_sources: list[str] = [output_path]
         staged_compat_paths: list[str] = []
         staged_cas_keys: list[str] = []
-        receipt_path = getattr(exec_result, "receipt_path", None)
 
         async def _cleanup_uncommitted() -> None:
-            from providers.result_receipt import purge_receipt_path
             from storage_service import object_path
             from database import StorageObject
 
-            if receipt_path:
-                try:
-                    await asyncio.to_thread(purge_receipt_path, receipt_path)
-                except Exception as exc:
-                    log.warning(f"Job {job.id}: failed to remove receipt on rollback: {exc}")
             for src in staged_sources:
                 try:
                     Path(src).unlink(missing_ok=True)
@@ -4468,38 +4455,6 @@ class GenerationQueue:
                                     pass
                 except Exception as exc:
                     log.warning(f"Job {job.id}: failed to clean rolled-back CAS files: {exc}")
-
-        async def _register_receipt_artifacts(session, media_id: int, record, fallback_receipt_dir: str | None = None) -> None:
-            from database import ManagedArtifact
-
-            locators: list[tuple[str, str]] = []
-            if record is not None:
-                if getattr(record, "file_path", None):
-                    locators.append(("generation_receipt_file", record.file_path))
-                for sc in getattr(record, "sidecars", None) or []:
-                    if getattr(sc, "file_path", None):
-                        locators.append(("generation_receipt_file", sc.file_path))
-            if not locators and fallback_receipt_dir:
-                locators.append(("generation_receipt", fallback_receipt_dir))
-
-            for kind, locator in locators:
-                exists_receipt = await session.scalar(
-                    select(ManagedArtifact.id).where(
-                        ManagedArtifact.media_id == media_id,
-                        ManagedArtifact.artifact_kind == kind,
-                        ManagedArtifact.locator == locator,
-                    )
-                )
-                if exists_receipt is None:
-                    session.add(
-                        ManagedArtifact(
-                            owner_kind="media",
-                            owner_id=str(media_id),
-                            media_id=media_id,
-                            artifact_kind=kind,
-                            locator=locator,
-                        )
-                    )
 
         committed = False
         try:
@@ -4542,14 +4497,6 @@ class GenerationQueue:
                             sc_storage = await session.get(StorageObject, sc_row.storage_object_id)
                             if sc_storage and sc_storage.object_key:
                                 staged_cas_keys.append(sc_storage.object_key)
-                if receipt_path or output_records:
-                    await _register_receipt_artifacts(
-                        session,
-                        media_item.id,
-                        output_records[0] if output_records else None,
-                        fallback_receipt_dir=receipt_path,
-                    )
-
                 # Record lineage relationships to media_lineage table
                 _t1 = _time.time()
                 if not ephemeral_run_id:
@@ -4668,7 +4615,6 @@ class GenerationQueue:
                             sc_storage = await session.get(StorageObject, sc_row.storage_object_id)
                             if sc_storage and sc_storage.object_key:
                                 staged_cas_keys.append(sc_storage.object_key)
-                    await _register_receipt_artifacts(session, other.id, record)
                     asset_id = await finalize_generation_output(session, job=persistent_job, media=other,
                                                                  expires_at=auto_delete_at, output_index=output_index)
                     output_media_ids.append(other.id)
