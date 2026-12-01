@@ -111,13 +111,13 @@
                 @keydown="sliderByKey = true"
                 @input="onSlider(($event.target as HTMLInputElement).value)"
               >
-              <!-- The thumb's center travels from 7px to 100% - 7px (w-3.5 thumb), so ticks use that span to sit under it. -->
+              <!-- The thumb's center travels half a thumb (w-3.5) in from each end, so ticks use that span to sit under it. -->
               <div class="relative h-4 mt-0.5 text-[10px] text-content-muted">
                 <span
                   v-for="t in sliderTicks"
                   :key="t.label"
                   :class="['absolute top-0 whitespace-nowrap', t.pct <= 0 ? '' : t.pct >= 100 ? '-translate-x-full' : '-translate-x-1/2']"
-                  :style="{ left: t.pct <= 0 ? '0' : t.pct >= 100 ? '100%' : `calc(7px + (100% - 14px) * ${t.pct / 100})` }"
+                  :style="{ left: t.pct <= 0 ? '0' : t.pct >= 100 ? '100%' : `calc(0.4375rem + (100% - 0.875rem) * ${t.pct / 100})` }"
                 >{{ t.label }}</span>
               </div>
               </div>
