@@ -116,15 +116,17 @@ async def test_startup_recovers_interrupted_and_legacy_files(generation_db_sessi
     orphan, active, retryable, tracked, link = files
     lineage = staging / "frame_7_16x9_1770000000000.png"
     metadata = staging / "frame_8_16x9_1770000000000.png"
+    inherited = staging / "frame_9_16x9_1770000000000.png"
     unrelated = staging / "frame_preview.png"
-    for path in [orphan, active, retryable, tracked, unrelated, lineage, metadata]:
+    for path in [orphan, active, retryable, tracked, unrelated, lineage, metadata, inherited]:
         Image.new("RGB", (16, 9)).save(path)
     mismatched = staging / "frame_6_8x8_1770000000000.png"
     Image.new("RGB", (16, 9)).save(mismatched)
     link.symlink_to(unrelated)
     async with generation_db_session() as session:
         child = await create_media_item(session, file_path=tracked, generation_metadata=json.dumps({
-            "source_inputs": [{"file_path": str(metadata)}]}))
+            "source_inputs": [{"file_path": str(metadata)}],
+            "lineage_trace": [{"source_inputs": [{"file_path": str(inherited)}]}]}))
         session.add(MediaLineage(media_id=child.id, source_file_path=str(lineage), task_type="image-to-video"))
         for path, status in [(active, "queued"), (retryable, "failed")]:
             job = await create_generation_job(session, status=status)
@@ -132,7 +134,7 @@ async def test_startup_recovers_interrupted_and_legacy_files(generation_db_sessi
         await session.commit()
     await crops.recover_start_frame_crops(profiles, registry)
     assert not crashed.exists() and not orphan.exists()
-    assert all(p.exists() for p in (other, active, retryable, tracked, unrelated, mismatched, link, lineage, metadata))
+    assert all(p.exists() for p in (other, active, retryable, tracked, unrelated, mismatched, link, lineage, metadata, inherited))
     external = tmp_path / "external"
     external.mkdir()
     same_name = external / orphan.name
@@ -147,7 +149,7 @@ async def test_startup_recovers_interrupted_and_legacy_files(generation_db_sessi
         staging.with_name("original").rename(staging)
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["missing", "cancel", "encoding"])
+@pytest.mark.parametrize("case", ["missing", "cancel", "cancel_after_read", "encoding", "readonly"])
 async def test_pre_dispatch_crop_outcomes(case, generation_db_session, generation_queue, test_provider,
                                           tmp_path, monkeypatch):
     source = tmp_path / "source.jpg"
@@ -165,6 +167,23 @@ async def test_pre_dispatch_crop_outcomes(case, generation_db_session, generatio
         yield ExecutionResult(success=False, error="fixture complete")
 
     monkeypatch.setattr(test_provider, "execute", execute)
+    if case == "readonly":
+        def deny_cache(profile_id):
+            raise PermissionError("cache is read-only")
+        monkeypatch.setattr(crops, "new_crop_path", deny_cache)
+    if case == "cancel_after_read":
+        from sqlalchemy.ext.asyncio import AsyncSession
+        close = AsyncSession.__aexit__
+        cancelled_after_read = False
+
+        async def cancel_on_close(session, *args):
+            nonlocal cancelled_after_read
+            await close(session, *args)
+            if not cancelled_after_read and ("default", job.id) in generation_queue._dispatch_guards:
+                cancelled_after_read = True
+                assert await generation_queue.cancel_job(job.id, "default")
+
+        monkeypatch.setattr(AsyncSession, "__aexit__", cancel_on_close)
     if case == "cancel":
         loop = asyncio.get_running_loop()
         writing = asyncio.Event()
@@ -183,7 +202,9 @@ async def test_pre_dispatch_crop_outcomes(case, generation_db_session, generatio
     else:
         await generation_queue._process_job(job, "default")
 
-    assert calls == ([[str(source), str(source)]] if case == "encoding" else [])
+    assert calls == ([[str(source), str(source)]] if case in ("encoding", "readonly") else [])
+    if case == "cancel_after_read":
+        assert cancelled_after_read
     if case == "missing":
         assert "Start frame 999999 is no longer available" in (await generation_queue.get_job(job.id))["error"]
     assert not list(crops.cache_dir("default").glob("*.png"))

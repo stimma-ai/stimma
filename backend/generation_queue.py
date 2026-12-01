@@ -462,6 +462,7 @@ class GenerationQueue:
         # Transient provider activity for agent stall detection, scoped by profile.
         self._job_progress_at: Dict[tuple[str, int], float] = {}
         self._executing_jobs: set[tuple[str, int]] = set()
+        self._dispatch_guards = weakref.WeakValueDictionary()
         self._disconnect_retry_lock = asyncio.Lock()
         # Track last served client per backend for round-robin fairness
         self._last_served_client: Dict[str, str] = {}
@@ -2629,6 +2630,10 @@ class GenerationQueue:
                     log.debug("cancel telemetry failed", exc_info=True)
                 job.parameters = scrubbed_params
 
+                guard = self._dispatch_guards.get((profile_id, job_id))
+                if guard is not None:
+                    guard.set()
+
                 # If job was processing, send cancel signal to the provider
                 if was_processing and tool_id:
                     try:
@@ -3946,18 +3951,18 @@ class GenerationQueue:
 
             if crop_shape:
                 source, *other_images = exec_params['input_images']
-                crop_path = start_frame_crops.new_crop_path(profile_id)
-                # A cancelled asyncio worker must let the image writer close its file
-                # before the finally block removes it (including on Windows).
-                writer = asyncio.create_task(asyncio.to_thread(
-                    start_frame_crops.write_crop, source, crop_shape, crop_path))
                 try:
-                    await asyncio.shield(writer)
-                except asyncio.CancelledError:
-                    await writer
-                    raise
+                    crop_path = start_frame_crops.new_crop_path(profile_id)
+                    # Close the writer before removing the attempt file on cancellation.
+                    writer = asyncio.create_task(asyncio.to_thread(
+                        start_frame_crops.write_crop, source, crop_shape, crop_path))
+                    try:
+                        await asyncio.shield(writer)
+                    except asyncio.CancelledError:
+                        await writer
+                        raise
                 except (OSError, ValueError) as exc:
-                    log.warning("start-frame encoding failed; using original", job_id=job.id, error=str(exc))
+                    log.warning("start-frame preparation failed; using original", job_id=job.id, error=str(exc))
                 else:
                     exec_params['input_images'] = [str(crop_path), *other_images]
 
@@ -4028,11 +4033,15 @@ class GenerationQueue:
                 await self._websocket_manager.broadcast('generation_job_progress', payload)
 
             if crop_shape:
+                # Bridge the DB status read and provider registration. Cancellation
+                # can finish while the status-check session is closing.
+                guard = asyncio.Event()
+                self._dispatch_guards[(profile_id, job.id)] = guard
                 async with self._get_db(profile_id).async_session_maker() as session:
                     active = await session.scalar(select(GenerationJob.id).where(
                         GenerationJob.id == job.id, GenerationJob.status == 'processing',
                         GenerationJob.started_at == started_at))
-                if not active:
+                if not active or guard.is_set():
                     return
 
             if is_builtin:

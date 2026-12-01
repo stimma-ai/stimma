@@ -110,9 +110,11 @@ async def recover_start_frame_crops(profiles, registry):
             rows = await session.stream_scalars(select(metadata).where(metadata.contains("frame_")))
             async for value in rows:
                 try:
-                    for source in json.loads(value).get("source_inputs", []):
-                        if not source.get("media_id"):
-                            protected.update(_LEGACY.findall(source.get("file_path") or ""))
+                    record = json.loads(value)
+                    for step in [record, *record.get("lineage_trace", [])]:
+                        for source in step.get("source_inputs", []):
+                            if not source.get("media_id"):
+                                protected.update(_LEGACY.findall(source.get("file_path") or ""))
                 except (ValueError, AttributeError, TypeError):
                     protected.update(_LEGACY.findall(value))
     for path in candidates:
