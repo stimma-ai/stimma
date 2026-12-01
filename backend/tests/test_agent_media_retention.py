@@ -364,7 +364,7 @@ async def test_picker_input_leases_follow_tool_schema(generation_queue, generati
         assert await owners(s, source) == {("agent_input_job", str(job))}
 
 
-async def test_chat_releasing_editor_and_source_collects_in_dependency_order(generation_db_session, tmp_path):
+async def test_chat_releasing_editor_and_source_collects_in_dependency_order(generation_db_session, tmp_path, monkeypatch):
     from agent_media_retention import retain_chat_draft
     async with generation_db_session() as s:
         chat = Chat(name="Both released", deleted_at=datetime.utcnow() - timedelta(minutes=1))
@@ -379,6 +379,26 @@ async def test_chat_releasing_editor_and_source_collects_in_dependency_order(gen
         await s.commit()
         await finalize_due_chat_deletions(s, profile_id="default", now=datetime.utcnow(), grace_seconds=0)
         assert await owners(s, source.id) == {("legacy_editor_source", str(edit.id))}
+    import delete_operations
+    unlink = delete_operations._unlink_staged_manifests
+
+    def fail_edit(**kwargs):
+        if any(item.media_id == edit.id for item in kwargs["staged_items"]):
+            raise PermissionError("injected unlink failure")
+        return unlink(**kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(delete_operations, "_unlink_staged_manifests", fail_edit)
+        await drain_deletions()
+    async with generation_db_session() as s:
+        assert await s.get(MediaItem, edit.id) is None
+        item = await s.scalar(select(DeleteOperationItem).where(DeleteOperationItem.media_id == edit.id))
+        assert item.state == "unlink_failed"
+        assert Path(f"{edit.file_path}.stimmaedit.json").exists()
+        await collect_settled_inputs(s, startup=True)
+        assert await owners(s, source.id) == {("legacy_editor_source", str(edit.id))}
+        assert (await s.get(MediaItem, source.id)).deletion_pending_at is None
+        await delete_operations.retry_delete_operation(s, item.operation_id)
     await drain_deletions()
     async with generation_db_session() as s:
         assert await s.get(MediaItem, edit.id) is None

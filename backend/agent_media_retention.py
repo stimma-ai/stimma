@@ -107,6 +107,11 @@ async def collect_settled_inputs(session, *, startup=False):
             AND j.status != 'completed' AND CASE WHEN json_valid(j.parameters)
                 THEN COALESCE(json_extract(j.parameters, '$._scrubbed'), 0) = 0 ELSE 1 END)
     """))
+    # The worker removes a delete item only after successful unlink. Its
+    # retained manifest covers the gap after logical deletion, including retries.
     await release_inputs(session, MediaOwner.root_kind.in_(("agent_input_result", "legacy_editor_source")), text("""
         NOT EXISTS (SELECT 1 FROM media_items m WHERE m.id = media_owners.root_id)
+        AND (media_owners.root_kind != 'legacy_editor_source' OR NOT EXISTS (
+            SELECT 1 FROM delete_operation_items item WHERE item.media_id = media_owners.root_id
+        ))
     """))
