@@ -658,7 +658,7 @@ async def execute_call_tool(
             final_params.setdefault(lineage_id_key(name), ids)
 
     if not metadata_only:
-        await retain_resolved_inputs(session, final_params)
+        await retain_resolved_inputs(session, final_params, param_schema)
 
     # 4b. Output shape follows the media that sets the frame, as in ToolView.
     #     A pinned frame (keyframe, or a video's start image) is part of the

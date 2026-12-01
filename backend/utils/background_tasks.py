@@ -6,7 +6,7 @@ from datetime import datetime
 from sqlalchemy import select, func, and_
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from utils.schema_media import coerce_media_ref
+from utils.schema_media import PICKER_KINDS, coerce_media_ref, iter_media_leaves
 from database import Asset, AssetRevision, MediaItem
 from database_registry import get_database_registry
 from config import get_settings
@@ -35,7 +35,7 @@ def notify_asset_expiration_changed() -> None:
     _cleanup_schedule_changed.set()
 
 
-def generation_input_media_ids(parameters: dict[str, Any], *, include_inspiration: bool = True) -> list[int]:
+def generation_input_media_ids(parameters: dict[str, Any], *, schema=None, include_inspiration: bool = True) -> list[int]:
     """Collect explicit Media identities from an accepted tool invocation."""
     found: set[int] = set()
 
@@ -68,6 +68,14 @@ def generation_input_media_ids(parameters: dict[str, Any], *, include_inspiratio
             or key.endswith("_media_ids")
         ):
             collect(value)
+    for path, value, _ in iter_media_leaves(parameters, schema):
+        if include_inspiration or path[0] != "inspired_by_media_id":
+            collect(value)
+    for name, prop in ((schema or {}).get("properties") or {}).items():
+        if not include_inspiration and name == "inspired_by_media_id":
+            continue
+        if isinstance(prop, dict) and prop.get("x-control") in PICKER_KINDS:
+            collect(parameters.get(name))
     return sorted(found)
 
 

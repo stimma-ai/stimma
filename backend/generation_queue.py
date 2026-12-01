@@ -2169,7 +2169,9 @@ class GenerationQueue:
             async with self._get_db(profile_id).async_session_maker() as session:
                 # Queue submission is the authoritative first-use boundary. Both
                 # the REST Tool View and agent/internal callers come through here.
-                input_media_ids = generation_input_media_ids(parameters)
+                tool = ProviderRegistry.get_instance().get_tool(tool_id) if tool_id else None
+                schema = tool[1].parameter_schema if tool else None
+                input_media_ids = generation_input_media_ids(parameters, schema=schema)
                 if input_media_ids and failed_error is None:
                     await clear_auto_delete_for_media(
                         session, input_media_ids, self._websocket_manager
@@ -2179,7 +2181,7 @@ class GenerationQueue:
                     from agent_media_retention import retain_job_inputs
                     await session.flush()
                     await retain_job_inputs(session, job.id, generation_input_media_ids(
-                        parameters, include_inspiration=False))
+                        parameters, schema=schema, include_inspiration=False))
                 await session.commit()
                 await session.refresh(job)
                 job_id = job.id

@@ -55,10 +55,10 @@ def _implicit_ids(ids):
     )
 
 
-async def retain_resolved_inputs(session, parameters):
+async def retain_resolved_inputs(session, parameters, schema=None):
     """Protect explicit IDs just like imported paths while the prompt is prepared."""
     from utils.background_tasks import generation_input_media_ids
-    ids = generation_input_media_ids(parameters, include_inspiration=False)
+    ids = generation_input_media_ids(parameters, schema=schema, include_inspiration=False)
     if not ids:
         return
     async with async_sessionmaker(session.bind)() as own:
@@ -107,6 +107,6 @@ async def collect_settled_inputs(session, *, startup=False):
             AND j.status != 'completed' AND CASE WHEN json_valid(j.parameters)
                 THEN COALESCE(json_extract(j.parameters, '$._scrubbed'), 0) = 0 ELSE 1 END)
     """))
-    await release_inputs(session, MediaOwner.root_kind == "agent_input_result", text("""
+    await release_inputs(session, MediaOwner.root_kind.in_(("agent_input_result", "legacy_editor_source")), text("""
         NOT EXISTS (SELECT 1 FROM media_items m WHERE m.id = media_owners.root_id)
     """))

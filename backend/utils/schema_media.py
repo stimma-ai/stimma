@@ -28,12 +28,14 @@ def coerce_media_ref(value: Any) -> Optional[int]:
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
-        return value
+        return value if 0 < value <= 2**63 - 1 else None
     if isinstance(value, str):
-        text = value[6:] if value.startswith("media:") else value
-        if text.isdigit():
-            return int(text)
+        digits = value.removeprefix("media:").lstrip("0")
+        if digits.isascii() and digits.isdecimal() and len(digits) <= 19:
+            media_id = int(digits)
+            return media_id if media_id <= 2**63 - 1 else None
     return None
+
 
 def media_kinds(prop: Any) -> Tuple[str, ...]:
     """Media kinds a property carries: from `x-media`, else from a picker `x-control`."""

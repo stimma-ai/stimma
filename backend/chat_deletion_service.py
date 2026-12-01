@@ -305,7 +305,8 @@ async def _finalize_one_chat(
                 existing_locators.add(locator)
         await session.flush()
 
-    from delete_operations import collectible_released_media, create_delete_operation
+    from delete_operations import collectible_released_media, create_delete_operation, retain_co_released_editor_sources
+    await retain_co_released_editor_sources(session, candidate_media_ids)
     collectible = await collectible_released_media(session, candidate_media_ids)
 
     # Even a chat with no collectible Media gets a zero-item operation. The

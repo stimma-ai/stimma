@@ -3021,18 +3021,40 @@ async def _legacy_snapshot_sources(session, candidates, ignored_sidecars):
     ))
     protected = set()
     for path in paths:
-        try:
-            data = json.loads(Path(f"{path}.stimmaedit.json").read_text(encoding="utf-8"))
-        except FileNotFoundError:
+        source = _legacy_sidecar_source(path)
+        if source is None:
             continue
-        except (OSError, ValueError):
-            return candidates
-        source = data.get("source_media_id") if isinstance(data, dict) else None
-        if type(source) is not int or source <= 0:
+        if source == 0:
             return candidates
         if source in candidates:
             protected.add(source)
     return protected
+
+
+def _legacy_sidecar_source(path):
+    """A positive source ID, None for an absent sidecar, or zero for unreadable evidence."""
+    try:
+        data = json.loads(Path(f"{path}.stimmaedit.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return 0
+    source = data.get("source_media_id") if isinstance(data, dict) else None
+    return source if type(source) is int and source > 0 else 0
+
+
+async def retain_co_released_editor_sources(session, media_ids):
+    # Edits and sources may be deleted in different worker batches. Record
+    # the exact dependency so recovery revisits the source once the edit is gone.
+    from asset_service import acquire_media_owner
+    rows = await session.execute(select(MediaItem.id, MediaItem.file_path).where(
+        MediaItem.id.in_(media_ids), MediaItem.has_editor_sidecar.is_(True),
+    ))
+    for editor_id, path in rows:
+        source = _legacy_sidecar_source(path)
+        if source in media_ids and source != editor_id:
+            await acquire_media_owner(session, media_id=source, root_kind="legacy_editor_source",
+                                      root_id=editor_id, role="source", allow_deleted=True)
 
 
 def _tombstone_media_refs(obj: Any, deleted_set: set[int]) -> bool:
