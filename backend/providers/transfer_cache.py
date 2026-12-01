@@ -45,13 +45,16 @@ def _prune_empty(path: Path) -> None:
             raise
 
 
-def _discard_external_receipts(root: Path) -> None:
+def _discard_external_receipts(root: Path, keys: set[str]) -> None:
     # A Source is user-owned. Match the writer's exact two hash directories
     # and payload names; leave unrelated files and symlink targets untouched.
-    if root.is_symlink() or not root.is_dir():
+    if not keys or root.is_symlink() or not root.is_dir():
         return
-    for key in root.iterdir():
-        if not re.fullmatch("[0-9a-f]{32}", key.name) or key.is_symlink() or not key.is_dir():
+    for name in keys:
+        if not re.fullmatch("[0-9a-f]{32}", name):
+            continue
+        key = root / name
+        if key.is_symlink() or not key.is_dir():
             continue
         for envelope in key.iterdir():
             if not re.fullmatch("[0-9a-f]{64}", envelope.name) or envelope.is_symlink() or not envelope.is_dir():
@@ -63,6 +66,15 @@ def _discard_external_receipts(root: Path) -> None:
             _prune_empty(envelope)
         _prune_empty(key)
     _prune_empty(root)
+
+
+def private_receipt_parent(parent: Path) -> bool:
+    # A configured app root may itself be relocated. A symlink *below*
+    # that root must never turn an external folder into private storage.
+    for root in (app_dirs.get_data_dir(), app_dirs.get_cache_dir()):
+        if parent.is_relative_to(root) and parent.resolve() == root.resolve() / parent.relative_to(root):
+            return True
+    return False
 
 
 async def retire_legacy_receipts(settings, registry) -> None:
@@ -82,10 +94,8 @@ async def retire_legacy_receipts(settings, registry) -> None:
                 app_dirs.get_managed_staging_dir(profile.id, "generated"),
                 app_dirs.get_managed_staging_dir(profile.id, "uploads"),
             }
-            parents = private | {Path(settings.get_upload_directory())}
-            parents.update(Path(folder.path) for folder in profile.folders if folder.path)
-            parents.update(Path(root) for root in profile.legacy_managed_roots if root)
-            for locator in json.loads(marker.value):
+            parents = {path: set() for path in private}
+            for locator, keys in json.loads(marker.value).items():
                 path = Path(locator)
                 if ".." in path.parts:
                     continue
@@ -93,13 +103,16 @@ async def retire_legacy_receipts(settings, registry) -> None:
                     path = Path(expand_profile_path(locator))
                 elif not path.is_absolute():
                     path = app_dirs.get_profile_dir(profile.id) / path
-                parents.add(path)
+                parents.setdefault(path, set()).update(keys)
 
             complete = True
-            for parent in parents:
+            for parent, keys in parents.items():
                 try:
-                    clean = _discard if parent in private else _discard_external_receipts
-                    await asyncio.to_thread(clean, parent / ".stp-receipts")
+                    tree = parent / ".stp-receipts"
+                    if parent in private and private_receipt_parent(parent):
+                        await asyncio.to_thread(_discard, tree)
+                    else:
+                        await asyncio.to_thread(_discard_external_receipts, tree, keys)
                 except OSError as exc:
                     # A source can be mounted read-only. Retry next startup
                     # without preventing the rest of the profile from loading.

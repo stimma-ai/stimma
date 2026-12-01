@@ -1,4 +1,5 @@
 """Discard legacy STP transport receipts, including interrupted downloads."""
+from collections import defaultdict
 import hashlib
 import json
 from pathlib import Path
@@ -22,10 +23,11 @@ def upgrade():
     # A queued job with an existing result envelope already ran remotely.
     # Keep it out of automatic dispatch when discarding its transfer state.
     guid = bind.scalar(sa.text("SELECT value FROM _meta WHERE key='db_guid'"))
+    keys = defaultdict(set)
     jobs = list(bind.execute(sa.text(
-        "SELECT id, folder_path, tool_id FROM generation_jobs WHERE status='queued'"
+        "SELECT id, folder_path, tool_id, status FROM generation_jobs"
     )))
-    for job_id, folder, tool_id in jobs:
+    for job_id, folder, tool_id, status in jobs:
         if not tool_id or not guid:
             continue
         parent = Path(folder)
@@ -40,7 +42,8 @@ def upgrade():
             if char != ":":
                 continue
             key = hashlib.sha256(f"{tool_id[:pos]}:job-{guid}-{job_id}".encode()).hexdigest()[:32]
-            if any((parent / _RECEIPTS / key).glob("*/result.json")):
+            keys[folder].add(key)
+            if status == "queued" and any((parent / _RECEIPTS / key).glob("*/result.json")):
                 bind.execute(sa.text(
                     "UPDATE generation_jobs SET status='failed', completed_at=CURRENT_TIMESTAMP, "
                     "error='Interrupted generation download' WHERE id=:id"
@@ -51,17 +54,16 @@ def upgrade():
     # retry marker until the filesystem work finishes, including after a crash.
     # Retain exact historical parents just long enough for startup to clean
     # them. A former generation folder may no longer be a configured Source.
-    parents = set(bind.scalars(sa.text("SELECT DISTINCT folder_path FROM generation_jobs")))
     for locator in bind.scalars(sa.text(
         f"SELECT DISTINCT locator FROM managed_artifacts WHERE artifact_kind IN {_KINDS}"
     )):
         for ancestor in Path(locator).parents:
-            if ancestor.name == _RECEIPTS:
-                parents.add(str(ancestor.parent))
+            if ancestor.parent.name == _RECEIPTS:
+                keys[str(ancestor.parent.parent)].add(ancestor.name)
                 break
     bind.execute(sa.text("INSERT OR REPLACE INTO _meta (key, value) "
                          "VALUES ('remove_stp_receipts_v1', :parents)"),
-                 {"parents": json.dumps(sorted(parents))})
+                 {"parents": json.dumps({folder: sorted(values) for folder, values in keys.items()})})
     bind.execute(sa.text(f"DELETE FROM managed_artifacts WHERE artifact_kind IN {_KINDS}"))
 
 

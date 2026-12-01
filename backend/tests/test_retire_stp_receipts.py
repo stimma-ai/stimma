@@ -40,9 +40,14 @@ async def test_retire_receipts_and_clear_only_transfer_scratch(tmp_path, monkeyp
     (historical / "hashes.json").write_text("{}")
     (historical / "render_0.png").write_bytes(b"render")
     (historical / "user-notes.txt").write_text("mine")
+    foreign = historical.parent.parent / ("f" * 32) / ("e" * 64)
+    foreign.mkdir(parents=True)
+    (foreign / "render_0.png").write_bytes(b"other install")
     for name in ("provider-assets", "generation-transfers", "models"):
         (cache / name).mkdir(parents=True)
         (cache / name / "data").touch()
+
+    (cache / "uploads").symlink_to(historical.parents[2], target_is_directory=True)
 
     engine = create_engine(f"sqlite:///{database}")
     with engine.begin() as conn:
@@ -76,10 +81,10 @@ async def test_retire_receipts_and_clear_only_transfer_scratch(tmp_path, monkeyp
         from providers import transfer_cache
         discard = transfer_cache._discard_external_receipts
 
-        def simulate_read_only_source(path):
-            if path == external / ".stp-receipts":
+        def simulate_read_only_source(path, keys):
+            if path == historical.parent.parent:
                 raise PermissionError("read-only source")
-            discard(path)
+            discard(path, keys)
 
         with monkeypatch.context() as patch:
             patch.setattr(transfer_cache, "_discard_external_receipts", simulate_read_only_source)
@@ -92,7 +97,8 @@ async def test_retire_receipts_and_clear_only_transfer_scratch(tmp_path, monkeyp
         assert not (historical / "hashes.json").exists()
         assert (historical / "user-notes.txt").read_text() == "mine"
         assert obj.read_bytes() == b"durable sidecar"
-        assert set(cache.iterdir()) == {cache / "models"}
+        assert (foreign / "render_0.png").read_bytes() == b"other install"
+        assert set(cache.iterdir()) == {cache / "models", cache / "uploads"}
         async with async_engine.connect() as conn:
             assert not (await conn.execute(text("SELECT 1 FROM _meta WHERE key='remove_stp_receipts_v1'"))).first()
         await retire_legacy_receipts(settings, registry)

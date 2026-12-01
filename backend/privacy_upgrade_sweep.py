@@ -43,6 +43,7 @@ from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import app_dirs
+from providers.transfer_cache import private_receipt_parent
 from core.logging import get_logger
 from core.profile_context import ProfileScope
 from database import (
@@ -2651,7 +2652,7 @@ async def run_privacy_upgrade_sweep_for_profile(profile_id: str) -> ProfileSweep
         seen_receipt_roots: set[Path] = set()
         for parent_dir in receipt_parent_dirs:
             parent_resolved = _resolve_safe(parent_dir)
-            if parent_resolved in active_job_dirs:
+            if not private_receipt_parent(parent_dir) or parent_resolved in active_job_dirs:
                 continue
             receipts_dir = parent_dir / ".stp-receipts"
             receipts_resolved = _resolve_safe(receipts_dir)
@@ -3179,7 +3180,7 @@ async def run_install_privacy_upgrade_sweep(
         shared_receipt_parents.append(upload_dir)
     seen_receipt_roots: set[Path] = set()
     for parent in shared_receipt_parents:
-        if _resolve_safe(parent) in all_active_job_dirs:
+        if not private_receipt_parent(parent) or _resolve_safe(parent) in all_active_job_dirs:
             continue
         rdir = parent / ".stp-receipts"
         rresolved = _resolve_safe(rdir)
