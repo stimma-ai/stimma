@@ -3934,6 +3934,12 @@ class GenerationQueue:
             # Resolve any media IDs to file paths
             # This is needed for external providers that receive media IDs from agent plans
             async with self._get_db(profile_id).async_session_maker() as resolve_session:
+                if crop_shape:
+                    first, *others = exec_params['input_images']
+                    source = await self._resolve_media_id_to_path(resolve_session, self._coerce_media_ref(first))
+                    if not source or not os.path.isfile(source):
+                        raise ValueError(f"Start frame {first} is no longer available")
+                    exec_params['input_images'] = [source, *others]
                 exec_params = await self._resolve_media_ids_in_params(resolve_session, exec_params)
                 tool_schema = getattr(tool, "parameter_schema", None) if tool else None
                 exec_params = await self._resolve_nested_media_ids(resolve_session, exec_params, tool_schema)
@@ -3950,7 +3956,10 @@ class GenerationQueue:
                 except asyncio.CancelledError:
                     await writer
                     raise
-                exec_params['input_images'] = [str(crop_path), *other_images]
+                except (OSError, ValueError) as exc:
+                    log.warning("start-frame encoding failed; using original", job_id=job.id, error=str(exc))
+                else:
+                    exec_params['input_images'] = [str(crop_path), *other_images]
 
             # Structured media params (keyframes, …) join the direct-input lineage.
             nested = await self._nested_lineage(params, tool_schema, profile_id)
@@ -4017,6 +4026,14 @@ class GenerationQueue:
                     payload['preview_b64'] = _b64.b64encode(p.preview_data).decode('ascii')
                     payload['preview_mime'] = p.preview_mime or 'image/jpeg'
                 await self._websocket_manager.broadcast('generation_job_progress', payload)
+
+            if crop_shape:
+                async with self._get_db(profile_id).async_session_maker() as session:
+                    active = await session.scalar(select(GenerationJob.id).where(
+                        GenerationJob.id == job.id, GenerationJob.status == 'processing',
+                        GenerationJob.started_at == started_at))
+                if not active:
+                    return
 
             if is_builtin:
                 # Builtin providers write directly to output_path

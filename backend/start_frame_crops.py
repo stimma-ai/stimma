@@ -1,14 +1,15 @@
 """Attempt-owned image-to-video inputs. Only the source id and shape are queued."""
+import json
 import re
-import uuid
 import struct
+import uuid
 
 from PIL import Image, ImageOps
 from sqlalchemy import String, cast, select
 
 import app_dirs
 from core.logging import get_logger
-from database import GenerationJob, MediaItem
+from database import GenerationJob, MediaItem, MediaLineage
 
 log = get_logger(__name__)
 
@@ -32,18 +33,22 @@ def new_crop_path(profile_id):
     return root / f"{uuid.uuid4().hex}.png"
 
 
+def center_crop(image, shape):
+    w, h = image.size
+    target = shape[0] / shape[1]
+    if w / h > target:
+        cw, ch = max(1, round(h * target)), h
+    else:
+        cw, ch = w, max(1, round(w / target))
+    left, top = (w - cw) // 2, (h - ch) // 2
+    return image.crop((left, top, left + cw, top + ch))
+
+
 def write_crop(source, shape, path):
     with Image.open(source) as original:
-        im = ImageOps.exif_transpose(original)
-        w, h = im.size
-        target = shape[0] / shape[1]
-        if w / h > target:
-            cw, ch = max(1, round(h * target)), h
-        else:
-            cw, ch = w, max(1, round(w / target))
-        left, top = (w - cw) // 2, (h - ch) // 2
+        cropped = center_crop(ImageOps.exif_transpose(original), shape)
         with path.open("xb") as output:
-            im.crop((left, top, left + cw, top + ch)).save(output, format="PNG")
+            cropped.save(output, format="PNG")
 
 
 def discard(path):
@@ -96,9 +101,19 @@ async def recover_start_frame_crops(profiles, registry):
             for column, predicate in (
                 (GenerationJob.parameters, GenerationJob.status != "completed"),
                 (cast(MediaItem.file_path, String), True),
+                (cast(MediaLineage.source_file_path, String), MediaLineage.source_media_id.is_(None)),
             ):
                 rows = await session.stream_scalars(select(column).where(predicate, column.contains("frame_")))
                 async for value in rows:
+                    protected.update(_LEGACY.findall(value))
+            metadata = MediaItem.generation_metadata
+            rows = await session.stream_scalars(select(metadata).where(metadata.contains("frame_")))
+            async for value in rows:
+                try:
+                    for source in json.loads(value).get("source_inputs", []):
+                        if not source.get("media_id"):
+                            protected.update(_LEGACY.findall(source.get("file_path") or ""))
+                except (ValueError, AttributeError, TypeError):
                     protected.update(_LEGACY.findall(value))
     for path in candidates:
         if path.name not in protected and _matches_legacy_png(path):

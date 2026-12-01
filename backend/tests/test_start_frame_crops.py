@@ -1,6 +1,7 @@
 import asyncio
 import json
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,7 @@ from PIL import Image
 import app_dirs
 import start_frame_crops as crops
 from config import get_settings
-from database import GenerationJob, MediaItem
+from database import GenerationJob, MediaItem, MediaLineage
 from database_registry import get_database_registry
 from providers.base import ExecutionResult
 from tests.helpers.generation import create_generation_job
@@ -113,21 +114,25 @@ async def test_startup_recovers_interrupted_and_legacy_files(generation_db_sessi
     staging.mkdir(parents=True, exist_ok=True)
     files = [staging / f"frame_{i}_16x9_1770000000000.png" for i in range(1, 6)]
     orphan, active, retryable, tracked, link = files
+    lineage = staging / "frame_7_16x9_1770000000000.png"
+    metadata = staging / "frame_8_16x9_1770000000000.png"
     unrelated = staging / "frame_preview.png"
-    for path in [orphan, active, retryable, tracked, unrelated]:
+    for path in [orphan, active, retryable, tracked, unrelated, lineage, metadata]:
         Image.new("RGB", (16, 9)).save(path)
     mismatched = staging / "frame_6_8x8_1770000000000.png"
     Image.new("RGB", (16, 9)).save(mismatched)
     link.symlink_to(unrelated)
     async with generation_db_session() as session:
-        await create_media_item(session, file_path=tracked)
+        child = await create_media_item(session, file_path=tracked, generation_metadata=json.dumps({
+            "source_inputs": [{"file_path": str(metadata)}]}))
+        session.add(MediaLineage(media_id=child.id, source_file_path=str(lineage), task_type="image-to-video"))
         for path, status in [(active, "queued"), (retryable, "failed")]:
             job = await create_generation_job(session, status=status)
             job.parameters = json.dumps({"input_images": [str(path)]})
         await session.commit()
     await crops.recover_start_frame_crops(profiles, registry)
     assert not crashed.exists() and not orphan.exists()
-    assert all(p.exists() for p in (other, active, retryable, tracked, unrelated, mismatched, link))
+    assert all(p.exists() for p in (other, active, retryable, tracked, unrelated, mismatched, link, lineage, metadata))
     external = tmp_path / "external"
     external.mkdir()
     same_name = external / orphan.name
@@ -140,3 +145,45 @@ async def test_startup_recovers_interrupted_and_legacy_files(generation_db_sessi
     finally:
         staging.unlink()
         staging.with_name("original").rename(staging)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["missing", "cancel", "encoding"])
+async def test_pre_dispatch_crop_outcomes(case, generation_db_session, generation_queue, test_provider,
+                                          tmp_path, monkeypatch):
+    source = tmp_path / "source.jpg"
+    Image.new("CMYK", (100, 100)).save(source)
+    async with generation_db_session() as session:
+        media = await create_media_item(session, file_path=source)
+        job = await create_generation_job(session, folder_path=str(tmp_path))
+        start_id = 999999 if case == "missing" else media.id
+        job.parameters = json.dumps({"input_images": [start_id, media.id], "_start_frame_crop_shape": [16, 9]})
+        await session.commit()
+    calls = []
+
+    async def execute(*, parameters, **kwargs):
+        calls.append(parameters["input_images"])
+        yield ExecutionResult(success=False, error="fixture complete")
+
+    monkeypatch.setattr(test_provider, "execute", execute)
+    if case == "cancel":
+        loop = asyncio.get_running_loop()
+        writing = asyncio.Event()
+        resume = threading.Event()
+        def blocked_write(*args):
+            loop.call_soon_threadsafe(writing.set)
+            assert resume.wait(5)
+        monkeypatch.setattr(crops, "write_crop", blocked_write)
+        worker = asyncio.create_task(generation_queue._process_job(job, "default"))
+        try:
+            await asyncio.wait_for(writing.wait(), 5)
+            assert await generation_queue.cancel_job(job.id, "default")
+        finally:
+            resume.set()
+        await worker
+    else:
+        await generation_queue._process_job(job, "default")
+
+    assert calls == ([[str(source), str(source)]] if case == "encoding" else [])
+    if case == "missing":
+        assert "Start frame 999999 is no longer available" in (await generation_queue.get_job(job.id))["error"]
+    assert not list(crops.cache_dir("default").glob("*.png"))

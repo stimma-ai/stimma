@@ -706,8 +706,8 @@ async def execute_call_tool(
             if out_shape and aspect_mismatch(*out_shape, *src) > 0.02:
                 crop_shape = out_shape
                 final_params["input_images"] = [start_id, *final_params["input_images"][1:]]
-                note = (f"This tool has no {src[0]}x{src[1]} shape; the start frame was "
-                        "center-cropped to fit instead of stretched.")
+                note = (f"This tool has no {src[0]}x{src[1]} shape; requested a center crop "
+                        "of the start frame to fit.")
                 shape_note = f"{shape_note} {note}" if shape_note else note
 
     # 5a. Metadata-only builtin tools (e.g. detect-objects) don't produce media —
@@ -754,7 +754,7 @@ async def execute_call_tool(
         for index, img in enumerate(raw_images):
             media_id_val = int(img) if isinstance(img, (int, str)) and str(img).isdigit() else None
             if media_id_val is None or (index == 0 and crop_shape):
-                # Not a media_id (already a path) — pass through
+                # Prepared paths and the worker-owned crop bypass ControlNet.
                 preprocessed_images.append(img)
                 original_paths.append(None)
                 preprocessors_list.append(None)
@@ -866,6 +866,8 @@ async def execute_call_tool(
     # the prompt through its own pipeline (a chain step, Raw included) sends it as given.
     from ..prompt_handling import PreparedPrompt, prepare_prompt
     prompt_request = kwargs.get("prompt_request") or prompt_request_for
+    if crop_shape:
+        job_params["_start_frame_crop_shape"] = crop_shape
     prepared = PreparedPrompt(job_params) if kwargs.get("prompt_processed") else await prepare_prompt(
         job_params,
         tool_id=tool_id,
@@ -874,9 +876,6 @@ async def execute_call_tool(
         project_id=kwargs.get("project_id"),
     )
     job_params, prompt_note = prepared.params, prepared.note
-
-    if crop_shape:
-        job_params["_start_frame_crop_shape"] = crop_shape
 
     queue = get_generation_queue()
     chat_id = kwargs.get("chat_id")

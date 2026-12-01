@@ -827,6 +827,7 @@ def _strip_hallucinated_placeholders(output: str, source: str) -> str:
 async def _load_source_image_b64(
     session: AsyncSession, media_id: int, max_size: int = 1024,
     prepared_path: Optional[str] = None,
+    crop_shape: Optional[tuple[float, float]] = None,
 ) -> Optional[str]:
     """Load a library image by id and return EXIF-corrected base64 JPEG, or None.
 
@@ -860,6 +861,9 @@ async def _load_source_image_b64(
 
         img = open_oriented(path)
         try:
+            if crop_shape:
+                from start_frame_crops import center_crop
+                img = center_crop(img, crop_shape)
             if img.mode != "RGB":
                 img = img.convert("RGB")
             if max(img.size) > max_size:
@@ -941,6 +945,7 @@ class ImprovePromptRequest(BaseModel):
     # scaled...) the tool receives for a slot, None where the input is used
     # as-is. The enhancer is shown the prepared file in place of the original.
     input_image_paths: List[Optional[str]] = Field(default_factory=list)
+    start_frame_crop_shape: Optional[tuple[float, float]] = None
     # Target canvas, when known. Qwen-Image-2.1's rewriter composes the frame
     # for its orientation rather than guessing one.
     width: Optional[int] = None
@@ -1200,6 +1205,8 @@ async def style_guide(request: "ImprovePromptRequest", session,
 
     async def load_slot(slot: int, media_id: Optional[int]) -> Optional[str]:
         path = prepared[slot] if slot < len(prepared) else None
+        if slot == 0 and request.start_frame_crop_shape:
+            return await _load_source_image_b64(session, media_id, crop_shape=request.start_frame_crop_shape)
         if path:
             return await _load_source_image_b64(session, media_id, prepared_path=path)
         return await _load_source_image_b64(session, media_id)

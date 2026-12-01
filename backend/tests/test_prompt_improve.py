@@ -808,3 +808,28 @@ def test_h3_continuation_from_a_pinned_clip_describes_only_what_changes():
     assert "pinned" not in _h3_task_guidance("t2va", 15, [])
     for task in ("i2va", "fl2va", "l2va"):
         assert "Do not describe what the pictures show" in _h3_task_guidance(task, 15, [])
+
+
+async def test_improver_sees_agent_start_frame_crop(prompt_variant_probe, tmp_path):
+    import base64
+    import io
+    from types import SimpleNamespace
+    from PIL import Image
+    import routes.prompt_enhancement as pe
+
+    source = tmp_path / "frame.png"
+    Image.new("RGB", (100, 100)).save(source)
+
+    class Session:
+        async def get(self, model, media_id):
+            return SimpleNamespace(file_path=str(source), file_format="png")
+
+    await pe.improve_prompt(
+        ImprovePromptRequest(prompt="pan right", is_video=True, media_id=11,
+                             input_image_count=1, start_frame_crop_shape=(16, 9)),
+        session=Session(),
+    )
+    parts = prompt_variant_probe["messages"][1]["content"]
+    image = next(part["image_url"]["url"] for part in parts if part["type"] == "image_url")
+    with Image.open(io.BytesIO(base64.b64decode(image.split(",", 1)[1]))) as shown:
+        assert shown.size == (100, 56)
