@@ -149,7 +149,7 @@ async def test_startup_recovers_interrupted_and_legacy_files(generation_db_sessi
         staging.with_name("original").rename(staging)
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["missing", "cancel", "cancel_after_read", "encoding", "readonly"])
+@pytest.mark.parametrize("case", ["missing", "cancel", "cancel_after_read", "encoding", "readonly", "symlink_loop", "shutdown"])
 async def test_pre_dispatch_crop_outcomes(case, generation_db_session, generation_queue, test_provider,
                                           tmp_path, monkeypatch):
     source = tmp_path / "source.jpg"
@@ -167,6 +167,11 @@ async def test_pre_dispatch_crop_outcomes(case, generation_db_session, generatio
         yield ExecutionResult(success=False, error="fixture complete")
 
     monkeypatch.setattr(test_provider, "execute", execute)
+    if case == "symlink_loop":
+        root = tmp_path / "loop"
+        root.symlink_to(root, target_is_directory=True)
+        monkeypatch.setattr(crops, "cache_dir", lambda profile_id: root)
+        monkeypatch.setattr(app_dirs, "get_cache_dir", lambda: tmp_path)
     if case == "readonly":
         def deny_cache(profile_id):
             raise PermissionError("cache is read-only")
@@ -184,25 +189,34 @@ async def test_pre_dispatch_crop_outcomes(case, generation_db_session, generatio
                 assert await generation_queue.cancel_job(job.id, "default")
 
         monkeypatch.setattr(AsyncSession, "__aexit__", cancel_on_close)
-    if case == "cancel":
+    if case in ("cancel", "shutdown"):
         loop = asyncio.get_running_loop()
         writing = asyncio.Event()
         resume = threading.Event()
         def blocked_write(*args):
             loop.call_soon_threadsafe(writing.set)
             assert resume.wait(5)
+            if case == "shutdown":
+                raise OSError("encoding failed during shutdown")
         monkeypatch.setattr(crops, "write_crop", blocked_write)
         worker = asyncio.create_task(generation_queue._process_job(job, "default"))
         try:
             await asyncio.wait_for(writing.wait(), 5)
-            assert await generation_queue.cancel_job(job.id, "default")
+            if case == "shutdown":
+                worker.cancel()
+            else:
+                assert await generation_queue.cancel_job(job.id, "default")
         finally:
             resume.set()
-        await worker
+        if case == "shutdown":
+            with pytest.raises(asyncio.CancelledError):
+                await worker
+        else:
+            await worker
     else:
         await generation_queue._process_job(job, "default")
 
-    assert calls == ([[str(source), str(source)]] if case in ("encoding", "readonly") else [])
+    assert calls == ([[str(source), str(source)]] if case in ("encoding", "readonly", "symlink_loop") else [])
     if case == "cancel_after_read":
         assert cancelled_after_read
     if case == "missing":

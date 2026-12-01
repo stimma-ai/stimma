@@ -3959,9 +3959,9 @@ class GenerationQueue:
                     try:
                         await asyncio.shield(writer)
                     except asyncio.CancelledError:
-                        await writer
+                        await asyncio.gather(writer, return_exceptions=True)
                         raise
-                except (OSError, ValueError) as exc:
+                except (OSError, ValueError, RuntimeError) as exc:
                     log.warning("start-frame preparation failed; using original", job_id=job.id, error=str(exc))
                 else:
                     exec_params['input_images'] = [str(crop_path), *other_images]
