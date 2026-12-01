@@ -6,6 +6,7 @@ import ctypes
 import os
 from pathlib import Path
 import shutil
+import stat
 import sys
 import tempfile
 
@@ -63,9 +64,19 @@ def copy_workspace_file(src: str | os.PathLike, dst: str | os.PathLike) -> str:
     # when refreshing an existing attachment or falling back after a clone error.
     with tempfile.TemporaryDirectory(dir=destination.parent) as scratch:
         staged = Path(scratch) / "file"
+        # BSD immutable and append-only flags prevent rename, even by the owner.
+        blocking_flags = stat.UF_IMMUTABLE | stat.UF_APPEND | stat.SF_IMMUTABLE | stat.SF_APPEND
         if _try_native_copy(source.resolve(strict=True), staged):
+            flags = staged.stat().st_flags if hasattr(os, "chflags") else 0
+            if flags & blocking_flags:
+                os.chflags(staged, flags & ~blocking_flags)
             shutil.copystat(source, staged)
         else:
             shutil.copy2(source, staged)
+        flags = staged.stat().st_flags if hasattr(os, "chflags") else 0
+        if flags & blocking_flags:
+            os.chflags(staged, flags & ~blocking_flags)
         os.replace(staged, destination)
+        if flags & blocking_flags:
+            os.chflags(destination, flags)
     return str(destination)

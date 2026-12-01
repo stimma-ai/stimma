@@ -43,3 +43,37 @@ def test_failed_fallback_preserves_existing_workspace_file(tmp_path, monkeypatch
         workspace_copy.copy_workspace_file(src, dst)
     assert dst.read_bytes() == b"previous"
     assert set(tmp_path.iterdir()) == {src, dst}
+
+
+def test_successful_native_copy_skips_fallback(tmp_path, monkeypatch):
+    source, destination = tmp_path / "source", tmp_path / "workspace"
+    source.write_bytes(b"original")
+
+    def native_copy(src, staged):
+        shutil.copyfile(src, staged)
+        return True
+
+    monkeypatch.setattr(workspace_copy, "_try_native_copy", native_copy)
+    monkeypatch.setattr(shutil, "copy2", lambda *_: pytest.fail("unexpected fallback"))
+    workspace_copy.copy_workspace_file(source, destination)
+    assert destination.read_bytes() == source.read_bytes()
+
+
+@pytest.mark.skipif(not hasattr(os, "chflags"), reason="requires BSD file flags")
+@pytest.mark.parametrize("force_fallback", [False, True])
+def test_publish_finder_locked_source(tmp_path, monkeypatch, force_fallback):
+    import stat
+
+    if force_fallback:
+        monkeypatch.setattr(workspace_copy, "_try_native_copy", lambda *_: False)
+    source, destination = tmp_path / "locked", tmp_path / "workspace"
+    source.write_bytes(b"locked")
+    os.chflags(source, stat.UF_IMMUTABLE)
+    try:
+        workspace_copy.copy_workspace_file(source, destination)
+        assert destination.read_bytes() == b"locked"
+        assert destination.stat().st_flags & stat.UF_IMMUTABLE
+    finally:
+        os.chflags(source, 0)
+        if destination.exists():
+            os.chflags(destination, 0)

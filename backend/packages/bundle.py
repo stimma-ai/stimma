@@ -63,6 +63,7 @@ from packages.recipes import (
     validate_inputs,
     validate_params,
 )
+from utils.workspace_copy import copy_workspace_file
 from utils.lineage import propagate_tool_lineage, record_lineage
 
 log = get_logger(__name__)
@@ -628,10 +629,11 @@ class PackageBuilder:
             bundle = destination
         bundle.mkdir(parents=True)
         try:
+            copy_file = copy_workspace_file if destination is not None else shutil.copy2
             for m in self.members:
                 dst = bundle / m.rel_path
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(m.media.file_path, dst)
+                copy_file(m.media.file_path, dst)
             for r in self.runs:
                 run_root = bundle / r.root.rstrip("/")
                 run_root.mkdir(parents=True, exist_ok=True)
@@ -642,11 +644,11 @@ class PackageBuilder:
                     for f in r.files:
                         dst = run_root / f.path
                         dst.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(src_root / f.path, dst)
+                        copy_file(src_root / f.path, dst)
             for e in self.extras:
                 dst = bundle / e.rel_path
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(e.source, dst)
+                copy_file(e.source, dst)
             tile = self.tile_png or next((r.tile_png for r in self.runs if r.tile_png), None)
             if tile:
                 tile_path = bundle / TILE_NAME

@@ -22,6 +22,7 @@ from typing import Optional
 import app_dirs
 from core.logging import get_logger
 from packages.recipes import WrittenFile
+from utils.workspace_copy import copy_workspace_file
 
 log = get_logger(__name__)
 
@@ -105,7 +106,7 @@ def materialize(profile_id: str, key: str, files: list[WrittenFile], dest_dir: P
         dst = Path(dest_dir) / f.path
         dst.parent.mkdir(parents=True, exist_ok=True)
         if copy:
-            shutil.copy2(src, dst)
+            copy_workspace_file(src, dst)
         else:
             try:
                 os.link(src, dst)
