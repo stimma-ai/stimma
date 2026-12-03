@@ -35,10 +35,6 @@ test.describe('tool agent after a remix', () => {
     };
 
     await openPromptToolById(page, TEST_T2I_TOOL_ID);
-    const enhance = page.getByRole('button', { name: /^Enhance(?: Prompt)?$/ }).first();
-    if (!await enhance.evaluate((el) => el.getAttribute('aria-pressed') === 'true')) {
-      await enhance.click();
-    }
 
     // The agent writes the short prompt, so its conversation spells it out.
     await promptInput(page).fill('a fox');
@@ -46,6 +42,8 @@ test.describe('tool agent after a remix', () => {
     callOnce('set_prompt', () => ({ text: ORIGINAL }));
     await ask('write the prompt', 2);
     await expect(promptInput(page)).toHaveText(ORIGINAL);
+    // Fluent writes the prompt by default, so the run renders something other than what was typed.
+    expect(requests[0].state_context.prompt_options.mode).toBe('vary');
 
     await toolRunButton(page).click();
     await waitForGeneratedMedia(page, {});
@@ -63,7 +61,7 @@ test.describe('tool agent after a remix', () => {
     const sent = JSON.stringify(requests.slice(firstRequest));
     expect(sent).not.toContain(ORIGINAL);
     expect(requests[firstRequest].state_context.prompt).toBe(rendered);
-    expect(requests[firstRequest].state_context.prompt_options.auto_improve).toBe(false);
+    expect(requests[firstRequest].state_context.prompt_options.mode).toBe('direct');
     await expect(promptInput(page)).toHaveText(`EDITED${rendered.slice(10)}`);
   });
 
@@ -79,10 +77,6 @@ test.describe('tool agent after a remix', () => {
     });
 
     await openPromptToolById(page, TEST_T2I_TOOL_ID);
-    const enhance = page.getByRole('button', { name: /^Enhance(?: Prompt)?$/ }).first();
-    if (!await enhance.evaluate((el) => el.getAttribute('aria-pressed') === 'true')) {
-      await enhance.click();
-    }
     await promptInput(page).fill(ORIGINAL);
     await expect(promptInput(page)).toHaveText(ORIGINAL);
     await toolRunButton(page).click();

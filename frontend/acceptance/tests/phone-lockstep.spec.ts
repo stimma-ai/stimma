@@ -59,8 +59,10 @@ test.describe('two clients share one workspace', () => {
     const tabOf = async () => (await workspaceTabs(phone)).find(t => t.instanceId === instance)!;
 
     const row = desktop.locator('.navigation-sidebar').getByRole('button', { name: /Test Text-to-Image/ }).first();
+    // The tab's own menu: a saved view in the sidebar can carry a Pin button too.
+    const menu = desktop.locator('[data-escape-layer]');
     await row.click({ button: 'right' });
-    await desktop.getByRole('button', { name: 'Pin', exact: true }).click();
+    await menu.getByRole('button', { name: 'Pin', exact: true }).click();
     await expect.poll(async () => (await tabOf()).pinned).toBe(true);
 
     await phone.reload();
@@ -71,7 +73,7 @@ test.describe('two clients share one workspace', () => {
     await expect(phone.locator('.navigation-sidebar').getByText('Pinned', { exact: true })).toBeVisible();
 
     await row.click({ button: 'right' });
-    await desktop.getByRole('button', { name: 'Unpin', exact: true }).click();
+    await menu.getByRole('button', { name: 'Unpin', exact: true }).click();
     await expect.poll(async () => (await tabOf()).pinned).toBe(false);
     await desktop.context().close();
   });
