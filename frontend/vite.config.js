@@ -80,6 +80,8 @@ export default defineConfig(() => ({
     proxy: {
       '/api': {
         target: `http://127.0.0.1:${backendPort}`,
+        // Sign-in terminals stream over a socket under /api.
+        ws: true,
         changeOrigin: true
       },
       '/ws': {

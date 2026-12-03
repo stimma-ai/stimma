@@ -181,14 +181,14 @@
                 <AgentSection />
               </template>
 
-              <!-- Chat Models Section -->
+              <!-- AI connections -->
               <template v-else-if="activeSection === 'ai-services'">
-                <AIServicesSection
+                <AIConnectionsSection
                   v-if="settings"
                   ref="aiServicesSection"
                   :llm-settings="settings.llm_settings"
                   :setup-required="llmSetupRequired"
-                  @update="handleLlmSettingsUpdate"
+                  :cloud-chat-enabled="settings.cloud_chat_models_enabled === true"
                   @navigate="activeSection = $event"
                 />
               </template>
@@ -255,7 +255,7 @@ import UpdatesSection from './sections/UpdatesSection.vue'
 import AccountSection from './sections/AccountSection.vue'
 import ServerSection from './sections/ServerSection.vue'
 import PrivacySection from './sections/PrivacySection.vue'
-import AIServicesSection from './sections/AIServicesSection.vue'
+import AIConnectionsSection from './connections/AIConnectionsSection.vue'
 import ModelPreferencesSection from './sections/ModelPreferencesSection.vue'
 import DeveloperSection from './sections/DeveloperSection.vue'
 import StimpacksSection from './sections/StimpacksSection.vue'
@@ -364,7 +364,7 @@ const compactList = ref(true)
 watch(() => props.show, (open) => { if (open) compactList.value = props.startAtList })
 const SECTION_LABELS = {
   folders: 'Folders', markers: 'Markers', wildcards: 'Prompt variables', agent: 'Agent', account: 'Stimma account',
-  server: 'Stimma server', tools: 'Generation tools', 'ai-services': 'Chat models', 'model-preferences': 'Preferences',
+  server: 'Stimma server', tools: 'Generation tools', 'ai-services': 'AI connections', 'model-preferences': 'Preferences',
   mcp: 'MCP', profiles: 'Profiles', background: 'Background work', privacy: 'Privacy', updates: 'About', developer: 'Developer', stimpacks: 'Stimpacks',
 }
 const activeSectionLabel = computed(() => SECTION_LABELS[activeSection.value] || 'Settings')

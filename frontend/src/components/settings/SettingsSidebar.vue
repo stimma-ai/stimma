@@ -72,7 +72,7 @@
           <span
             v-if="sectionNeedsSetup(section.id)"
             class="ml-auto h-2 w-2 shrink-0 rounded-full bg-amber-400"
-            :title="section.id === 'ai-services' ? 'Chat model setup required' : 'Generation provider setup required'"
+            :title="section.id === 'ai-services' ? 'AI setup required' : 'Generation provider setup required'"
           ></span>
         </button>
       </template>
@@ -275,7 +275,7 @@ const globalSectionGroups = [
       { id: 'account', label: 'Stimma account', icon: AccountIcon },
       { id: 'server', label: 'Stimma server', icon: ServerIcon },
       { id: 'tools', label: 'Generation tools', icon: WrenchScrewdriverIcon },
-      { id: 'ai-services', label: 'Chat models', icon: ChatBubbleBottomCenterTextIcon },
+      { id: 'ai-services', label: 'AI connections', icon: ChatBubbleBottomCenterTextIcon },
       { id: 'model-preferences', label: 'Preferences', icon: AdjustmentsIcon },
       { id: 'profiles', label: 'Profiles', icon: UserIcon },
       { id: 'background', label: 'Background work', icon: CpuIcon },

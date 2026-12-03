@@ -62,7 +62,7 @@
                 <button
                   @click="openChatModelSettings"
                   class="font-medium text-accent-hi hover:text-accent transition-colors"
-                >set up a chat model</button>.
+                >connect AI</button>.
               </p>
             </template>
 

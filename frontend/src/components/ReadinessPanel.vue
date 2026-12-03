@@ -9,9 +9,9 @@
       <div
         v-if="panelVisible"
         data-testid="readiness-panel"
-        class="fixed inset-0 z-top flex items-center justify-center bg-overlay-backdrop p-6 backdrop-blur-sm"
+        class="fixed inset-0 z-top flex items-center justify-center bg-overlay-backdrop p-6 backdrop-blur-sm compact:p-0"
       >
-        <section class="relative flex h-[820px] max-h-[94vh] w-[1180px] max-w-[96vw] flex-col overflow-hidden rounded-lg border border-edge bg-surface shadow-2xl">
+        <section class="relative flex h-[820px] max-h-[94vh] w-[1180px] max-w-[96vw] flex-col overflow-hidden rounded-lg border border-edge bg-surface shadow-2xl compact:h-full compact:max-h-none compact:w-full compact:max-w-none compact:rounded-none compact:border-0">
           <button
             type="button"
             data-testid="readiness-dismiss"
@@ -39,36 +39,36 @@
 
           <template v-else>
             <!-- WELCOME -->
-            <div v-if="step === 'welcome'" class="relative flex min-h-0 flex-1 flex-col justify-center overflow-y-auto px-11 py-9">
+            <div v-if="step === 'welcome'" class="relative flex min-h-0 flex-1 flex-col justify-center overflow-y-auto px-11 py-9 compact:px-5">
               <GlowCanvas class="absolute inset-0" :blobs="WELCOME_GLOW" />
               <div class="relative mx-auto max-w-2xl text-center">
                 <h1 class="text-[28px] font-semibold tracking-tight text-content">Stimma needs AI to work</h1>
                 <p class="mt-2.5 text-sm leading-relaxed text-content-secondary">
-                  Connect Stimma to your favorite services, use local models, or add credits to your Stimma account to power AI features.
+                  Use your ChatGPT, Claude, or Antigravity plan, or local models. Add generation tools for images, video, and audio.
                 </p>
               </div>
 
-              <div class="relative mt-9 grid grid-cols-[1fr_auto_1fr] items-start gap-8">
-                <!-- Chat models -->
-                <div class="min-w-0 w-full max-w-[350px] justify-self-end text-right">
-                  <h3 class="text-xs font-semibold text-content-secondary">Chat models</h3>
+              <div class="relative mt-9 grid grid-cols-[1fr_auto_1fr] items-start gap-8 compact:grid-cols-1 compact:gap-6">
+                <!-- AI -->
+                <div class="min-w-0 w-full max-w-[350px] justify-self-end text-right compact:justify-self-center compact:text-center">
+                  <h3 class="text-xs font-semibold text-content-secondary">AI</h3>
                   <p class="mt-1.5 text-xs leading-relaxed text-content-secondary">Run chat, the agent, and prompt enhancement.</p>
-                  <div class="mt-3 flex flex-wrap justify-end gap-1.5">
+                  <div class="mt-3 flex flex-wrap justify-end gap-1.5 compact:justify-center">
                     <WizardBrandChip v-for="chip in chatChips" :key="chip.label" :chip="chip" side="chat" />
                   </div>
                 </div>
 
                 <!-- Stimma hub -->
-                <div class="relative w-[196px] self-center px-3 pb-3 pt-6 text-center">
+                <div class="relative w-[196px] self-center px-3 pb-3 pt-6 text-center compact:hidden">
                   <img src="/logo.svg" class="relative mx-auto h-16 w-16" alt="" />
                   <div class="relative mt-3 font-brand text-[17px] font-medium lowercase tracking-[0.12em] text-content">stimma</div>
                 </div>
 
                 <!-- Generation tools -->
-                <div class="min-w-0 w-full max-w-[350px] justify-self-start">
+                <div class="min-w-0 w-full max-w-[350px] justify-self-start compact:justify-self-center compact:text-center">
                   <h3 class="text-xs font-semibold text-content-secondary">Generation tools</h3>
                   <p class="mt-1.5 text-xs leading-relaxed text-content-secondary">Create and edit images, video, and audio.</p>
-                  <div class="mt-3 flex flex-wrap gap-1.5">
+                  <div class="mt-3 flex flex-wrap gap-1.5 compact:justify-center">
                     <WizardBrandChip v-for="chip in genChips" :key="chip.label" :chip="chip" side="gen" />
                   </div>
                 </div>
@@ -78,18 +78,20 @@
 
             </div>
 
-            <!-- STEP 1 · chat models -->
-            <div v-else-if="step === 'llm'" class="min-h-0 flex-1 overflow-y-auto px-10 py-9">
+            <!-- STEP 1 · AI -->
+            <div v-else-if="step === 'llm'" class="min-h-0 flex-1 overflow-y-auto px-10 py-9 compact:px-5">
               <div class="max-w-3xl">
-                <div class="text-xs font-semibold text-content-secondary">Step 1 of 3 · Chat models</div>
-                <h1 class="mt-2 text-2xl font-semibold tracking-tight text-content">Connect a chat model</h1>
-                <p class="mt-2 text-sm text-content-secondary">Chat models power chat, the agent, and AI-assisted features.</p>
-                <div v-if="llmReady" class="mt-5 flex items-center gap-3 rounded-lg border border-green-500/30 bg-green-500/10 px-4 py-3">
-                  <svg class="h-4 w-4 shrink-0 text-green-400" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75 11.25 15 15 9.75M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z" /></svg>
-                  <p class="text-sm text-content-secondary">You're all set. Continue, or add more providers below.</p>
-                </div>
-                <div class="mt-6">
-                  <AIServicesSection
+                <template v-if="!inConnectionPage">
+                  <div class="text-xs font-semibold text-content-secondary">Step 1 of 3 · AI</div>
+                  <h1 class="mt-2 text-2xl font-semibold tracking-tight text-content">Connect your AI</h1>
+                  <p class="mt-2 text-sm text-content-secondary">Runs chat, the agent, and prompt enhancement.</p>
+                  <div v-if="llmReady" class="mt-5 flex items-center gap-3 rounded-lg border border-green-500/30 bg-green-500/10 px-4 py-3">
+                    <svg class="h-4 w-4 shrink-0 text-green-400" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75 11.25 15 15 9.75M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z" /></svg>
+                    <p class="text-sm text-content-secondary">You're all set. Continue, or add more below.</p>
+                  </div>
+                </template>
+                <div :class="inConnectionPage ? '' : 'mt-6'">
+                  <AIConnectionsSection
                     ref="aiServicesSection"
                     :llm-settings="settings?.llm_settings || []"
                     :setup-required="!llmReady"
@@ -100,7 +102,7 @@
             </div>
 
             <!-- STEP 2 · generation tools -->
-            <div v-else-if="step === 'generation'" class="min-h-0 flex-1 overflow-y-auto px-10 py-9">
+            <div v-else-if="step === 'generation'" class="min-h-0 flex-1 overflow-y-auto px-10 py-9 compact:px-5">
               <div class="max-w-3xl">
                 <div class="text-xs font-semibold text-content-secondary">Step 2 of 3 · Generation tools</div>
                 <h1 class="mt-2 text-2xl font-semibold tracking-tight text-content">Connect generation tools</h1>
@@ -126,7 +128,7 @@
             </div>
 
             <!-- STEP 3 · folders -->
-            <div v-else-if="step === 'folders'" class="min-h-0 flex-1 overflow-y-auto px-10 py-9">
+            <div v-else-if="step === 'folders'" class="min-h-0 flex-1 overflow-y-auto px-10 py-9 compact:px-5">
               <div class="max-w-3xl">
                 <div class="text-xs font-semibold text-content-secondary">Step 3 of 3 · Your library</div>
                 <h1 class="mt-2 text-2xl font-semibold tracking-tight text-content">Add your image folders</h1>
@@ -147,11 +149,11 @@
             </div>
 
             <!-- END · state-dependent -->
-            <div v-else class="relative flex min-h-0 flex-1 flex-col justify-center overflow-y-auto px-10 py-9">
+            <div v-else class="relative flex min-h-0 flex-1 flex-col justify-center overflow-y-auto px-10 py-9 compact:px-5">
               <GlowCanvas class="absolute inset-0" :blobs="END_GLOW" />
 
-              <!-- Anything connected: welcome -->
-              <div v-if="anyReady" class="relative flex flex-col items-center text-center">
+              <!-- AI connected: welcome -->
+              <div v-if="llmReady" class="relative flex flex-col items-center text-center">
                 <div class="relative">
                   <div
                     class="relative mx-auto flex h-[76px] w-[76px] items-center justify-center rounded-[19px] border border-transparent p-2 shadow-[0_0_42px_rgba(6,182,212,.18),0_14px_34px_rgba(0,0,0,.5)]"
@@ -163,20 +165,18 @@
                 <h1 class="relative mt-6 text-3xl font-semibold tracking-tight text-content">Welcome to Stimma</h1>
                 <p v-if="allReady" class="relative mt-2 text-sm text-content-secondary">Stimma is ready.</p>
               </div>
-              <p v-if="anyReady && !allReady" class="absolute inset-x-0 bottom-6 text-center text-xs text-content-tertiary">{{ llmReady ? 'You can add generation tools any time in Settings.' : 'You can add a chat model any time in Settings.' }}</p>
+              <p v-if="llmReady && !allReady" class="absolute inset-x-0 bottom-6 text-center text-xs text-content-tertiary">You can add generation tools any time in Settings.</p>
 
-              <!-- Nothing connected -->
-              <div v-else class="relative flex flex-col items-center text-center">
-                <h1 class="text-3xl font-semibold tracking-tight text-content">Nothing connected yet</h1>
-                <p class="mt-2 max-w-xl text-sm text-content-secondary">
-                  Stimma needs a chat model or a generation tool to create. Add one now, or later in Settings.
-                </p>
+              <!-- No AI -->
+              <div v-else-if="!llmReady" class="relative flex flex-col items-center text-center">
+                <h1 class="text-3xl font-semibold tracking-tight text-content">No AI connected</h1>
+                <p class="mt-2 max-w-xl text-sm text-content-secondary">Chat and the agent need it. You can connect it later in Settings.</p>
                 <button
                   type="button"
                   class="mt-7 rounded-md bg-accent hover:bg-accent/90 px-5 py-2.5 text-sm font-semibold text-accent-on shadow-lg shadow-accent/15"
-                  @click="goToStep(llmReady ? 'generation' : 'llm')"
+                  @click="goToStep('llm')"
                 >
-                  Go back
+                  Connect AI
                 </button>
               </div>
 
@@ -192,10 +192,12 @@
                 Back
               </button>
               <button
+                v-if="!inConnectionPage"
                 type="button"
+                data-testid="readiness-primary"
                 :disabled="primaryBusy"
                 class="rounded-lg px-5 py-2.5 text-sm font-semibold disabled:cursor-wait disabled:opacity-70"
-                :class="step === 'complete' && anyReady
+                :class="step === 'complete' && llmReady
                   ? 'text-white bg-gradient-to-r from-teal-600 via-cyan-500 to-indigo-500 shadow-lg shadow-cyan-500/15 hover:from-teal-500 hover:via-cyan-400 hover:to-indigo-400'
                   : 'bg-accent text-accent-on hover:bg-accent/90 shadow-lg shadow-accent/15'"
                 @click="handlePrimaryAction"
@@ -218,7 +220,7 @@ import { useSettingsApi } from '../composables/useSettingsApi'
 import { useWebSocket } from '../composables/useWebSocket'
 import { addToast, reportActionError } from '../composables/useToasts'
 import Spinner from './ui/Spinner.vue'
-import AIServicesSection from './settings/sections/AIServicesSection.vue'
+import AIConnectionsSection from './settings/connections/AIConnectionsSection.vue'
 import ToolProvidersSection from './settings/sections/ToolProvidersSection.vue'
 import FoldersSection from './settings/sections/FoldersSection.vue'
 import { preserveConnectingToolProviderStatuses, toolProviderUpdateStartsConnection } from '../utils/toolProviderBrands'
@@ -226,20 +228,17 @@ import { sanitizeSvg } from '../utils/sanitizeHtml'
 import { MODEL_MARK_SVGS } from './tools/modelMarks'
 import { MODEL_VENDORS } from '../utils/modelVendors'
 import { useTelemetry } from '../composables/useTelemetry'
-import {
-  DEEPSEEK_SVG,
-  FIREWORKS_SVG,
-  GOOGLE_GEMINI_SVG,
-  META_SVG,
-  MISTRAL_SVG,
-  OPENROUTER_SVG,
-  TOGETHER_AI_SVG,
-} from '../utils/modelVendorSvgs'
+import { useAIConnections } from '../composables/useAIConnections'
+import { useAvailableModels } from '../composables/useAvailableModels'
+import { hasUsableLlmModel } from '../utils/settingsReadiness'
+import { GOOGLE_GEMINI_SVG } from '../utils/modelVendorSvgs'
 
 const { readiness, shouldShowPanel, dismissPanel, markWizardSeen, refreshReadiness } = useReadiness()
 const { track } = useTelemetry()
 const { fetchSettings, updateToolProvider, createToolProvider, deleteToolProvider, updateFolders, rescanFolders } = useSettingsApi()
 const { on, off } = useWebSocket()
+const { anyConnected: anyPlanConnected } = useAIConnections()
+const { models: availableModels, fetchModels } = useAvailableModels()
 
 const TEAL = [13, 148, 136]
 const INDIGO = [99, 102, 241]
@@ -256,20 +255,13 @@ const END_GLOW = [
 // Brand marks come from the same registries the rest of the app renders
 // (modelMarks / modelVendors / modelVendorSvgs); labels are display-only.
 const chatChips = [
-  { label: 'OpenAI', svg: MODEL_MARK_SVGS.openai },
-  { label: 'Anthropic', svg: MODEL_VENDORS.anthropic.svg, color: '#D97757' },
-  { label: 'Google', svg: GOOGLE_GEMINI_SVG, color: '#8ab4f8' },
-  { label: 'Grok', svg: MODEL_MARK_SVGS.grok },
-  { label: 'Llama', svg: META_SVG },
-  { label: 'Mistral', svg: MISTRAL_SVG, color: '#fa500f' },
-  { label: 'DeepSeek', svg: DEEPSEEK_SVG, color: '#4d6bfe' },
-  { label: 'OpenRouter', svg: OPENROUTER_SVG },
-  { label: 'Together AI', svg: TOGETHER_AI_SVG, color: '#0f6fff' },
-  { label: 'Fireworks', svg: FIREWORKS_SVG, color: '#c084fc' },
+  { label: 'ChatGPT', svg: MODEL_MARK_SVGS.openai },
+  { label: 'Claude', svg: MODEL_VENDORS.anthropic.svg, color: '#D97757' },
+  { label: 'Antigravity', svg: GOOGLE_GEMINI_SVG, color: '#8ab4f8' },
   { label: 'Ollama', text: '🦙', tileClass: 'bg-white text-xs' },
   { label: 'LM Studio', text: 'LM', tileClass: 'bg-[#6C4EE6] text-[9px] font-extrabold text-white' },
-  { label: 'vLLM', text: 'vLLM', tileClass: 'bg-[#2a3140] text-[7px] font-extrabold text-[#fcbf49]' },
-  { label: '+ more', more: true },
+  { label: 'vLLM', text: 'v', tileClass: 'bg-[#fdb515] text-[10px] font-extrabold text-black' },
+  { label: '+ API keys', more: true },
 ]
 const genChips = [
   { label: 'FLUX', svg: MODEL_MARK_SVGS.bfl },
@@ -326,16 +318,20 @@ const primaryBusy = ref(false)
 const aiServicesSection = ref(null)
 const toolProvidersSection = ref(null)
 const pendingToolProviderWrites = new Set()
-const llmReady = computed(() => Boolean(readiness.value?.has_agent_llm))
+// A plan or a local model that's on counts as soon as it's connected; the
+// server's readiness flag only knows Stimma Cloud and the older endpoint.
+const llmReady = computed(() => Boolean(readiness.value?.has_agent_llm)
+  || anyPlanConnected()
+  || hasUsableLlmModel(availableModels.value, { stimmaCloudUsable: false }))
+const inConnectionPage = computed(() => step.value === 'llm' && Boolean(aiServicesSection.value?.page))
 const generationReady = computed(() => Boolean(readiness.value?.has_generation))
 const allReady = computed(() => llmReady.value && generationReady.value)
-const anyReady = computed(() => llmReady.value || generationReady.value)
 const primaryActionLabel = computed(() => {
   if (primaryBusy.value) return 'Saving…'
   if (step.value === 'welcome') return 'Get started'
-  if (step.value === 'llm' || step.value === 'generation') return 'Continue'
-  if (step.value === 'folders') return 'Continue'
-  return anyReady.value ? 'Start creating' : 'Start anyway'
+  if (step.value === 'llm') return llmReady.value ? 'Continue' : 'Skip for now'
+  if (step.value === 'generation' || step.value === 'folders') return 'Continue'
+  return 'Start creating'
 })
 
 async function loadWizardSettings() {
@@ -355,6 +351,7 @@ async function refreshWizardState() {
   const [freshSettings] = await Promise.all([
     fetchSettings().catch(() => null),
     refreshReadiness(),
+    fetchModels(null, true).catch(() => null),
   ])
   if (freshSettings) {
     if (settings.value) {
@@ -387,6 +384,10 @@ async function goToStep(nextStep) {
 }
 
 function goBack() {
+  if (inConnectionPage.value) {
+    aiServicesSection.value?.back?.()
+    return
+  }
   const index = STEPS.indexOf(step.value)
   if (index > 0) goToStep(STEPS[index - 1])
 }

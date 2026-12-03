@@ -17,7 +17,7 @@ const entries: Array<[string, string, Array<[string, string, string?]>]> = [
   ['account', 'Stimma account', [['Stimma account', 'sign in login credits balance subscription billing cloud shared links shares revoke', 'stimma-account']]],
   ['server', 'Stimma server', [['Stimma server', 'devices pairing remote headless connection'], ['Enable server', 'enable server network access']]],
   ['tools', 'Generation tools', [['Generation tools', 'providers comfyui draw things local tools connection']]],
-  ['ai-services', 'Chat models', [['Chat models', 'llm api key openai anthropic chatgpt ollama provider endpoints']]],
+  ['ai-services', 'AI connections', [['AI connections', 'chat models llm claude chatgpt antigravity local models ollama lm studio vllm api key openai anthropic openrouter provider endpoints']]],
   ['model-preferences', 'Preferences', [['Theme', 'appearance dark light system theme'], ['Image generation previews', 'live image preview'], ['Video generation previews', 'live video preview']]],
   ['profiles', 'Profiles', [['Profiles', 'profile create rename delete pin lock password']]],
   ['background', 'Background work', [['Face detection', 'face recognition faces analysis'], ['Visual indexing', 'clip semantic visual search indexing']]],

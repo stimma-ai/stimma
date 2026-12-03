@@ -1,81 +1,20 @@
 <template>
   <div class="space-y-6">
-    <template v-if="!addOpen && !managerOpen && !legacyOpen && !chatgptOpen">
-    <section>
-      <div v-if="!wizard" class="mb-1">
-        <div class="flex items-center gap-3">
-          <h3 class="font-brand text-xl font-semibold leading-tight text-content compact:hidden">Chat models</h3>
-        </div>
-        <p class="mt-1 text-xs text-content-tertiary">Choose models from your Stimma account, API providers, or your own endpoints.</p>
-      </div>
-
-      <div
-        v-if="setupRequired && !wizard"
-        class="mb-5 flex w-full items-center gap-3 border-b border-edge-subtle px-1 py-2"
-      >
-        <span class="h-2 w-2 shrink-0 rounded-full bg-amber-400"></span>
-        <p class="text-[13px] text-content-secondary">Connect a chat model to use chat, the agent, and AI-assisted features.</p>
-      </div>
-
+    <template v-if="!addOpen && !managerOpen && !legacyOpen">
+    <section class="max-w-[680px]">
+      <ConnectionHeader title="Use an API key" @back="$emit('back')" />
       <div class="divide-y divide-edge-subtle">
         <ProviderRow
-          name="Stimma"
-          :error="cloudStatus === 'available' || cloudStatus === 'not_logged_in' ? '' : (cloudMessage || cloudConnectError)"
-          @click="cloudStatus === 'not_logged_in' ? handleCloudConnect() : cloudNeedsCredits ? openAddCredits() : openStimmaAccount()"
-        >
-          <template #icon>
-            <div class="h-7 w-7 bg-current [mask-image:url('/logo.svg')] [mask-position:center] [mask-repeat:no-repeat] [mask-size:contain] [-webkit-mask-image:url('/logo.svg')] [-webkit-mask-position:center] [-webkit-mask-repeat:no-repeat] [-webkit-mask-size:contain]" aria-hidden="true"></div>
-          </template>
-          <template v-if="cloudStatus === 'available' || cloudStatus === 'not_logged_in'" #description>Use a variety of models with one pool of credits.</template>
-          <template v-if="cloudStatus === 'not_logged_in'" #cta>
-            <span class="whitespace-nowrap rounded-md bg-gradient-to-r from-teal-600 via-cyan-500 to-indigo-500 px-3.5 py-1.5 text-xs font-medium text-white transition-colors group-hover:from-teal-500 group-hover:via-cyan-400 group-hover:to-indigo-400" :class="{ 'opacity-60': cloudConnecting }">
-              {{ cloudConnecting ? 'Connecting…' : 'Sign in' }}
-            </span>
-          </template>
-          <template v-else #status>
-            <span class="h-2 w-2 shrink-0 rounded-full" :class="cloudStatus !== 'available' ? 'bg-red-500' : cloudNeedsCredits ? 'bg-amber-400' : 'bg-green-500'"></span>
-            <template v-if="cloudStatus !== 'available'">Unavailable</template><template v-else-if="cloudNeedsCredits">Add credits</template><template v-else>Ready · <span class="font-mono tabular-nums">{{ cloudModels.length }} model{{ cloudModels.length === 1 ? '' : 's' }}</span></template>
-          </template>
-        </ProviderRow>
-
-        <ProviderRow
-          v-for="provider in visibleRemoteProviderRows"
+          v-for="provider in remoteProviderRows"
           :key="provider.id || provider.kind"
-          :name="provider.name"
-          :description="chatgptRow(provider)?.sub || kindDescription(provider.kind)"
-          :description-class="chatgptRow(provider)?.subtone || 'text-content-tertiary'"
-          :error="provider.last_error && !chatgptRow(provider) ? provider.last_error : ''"
-          :verb="(chatgptRow(provider) ? (chatgptRow(provider).dot ? '' : chatgptRow(provider).label) : provider._unconfigured ? 'Configure' : '')"
-          @click="openProviderRow(provider)"
+          :name="provider._unconfigured ? kindLabel(provider.kind) : provider.name"
+          :description="kindDescription(provider.kind)"
+          :error="provider.last_error || ''"
+          :verb="provider._unconfigured ? 'Configure' : ''"
+          @click="openProvider(provider)"
         >
           <template #icon><ProviderBrandIcon :provider="provider.kind" size="md" /></template>
           <template #status>
-            <template v-if="chatgptRow(provider)">
-              <span v-if="chatgptRow(provider).dot" class="h-2 w-2 shrink-0 rounded-full" :class="chatgptRow(provider).dot"></span>
-              {{ chatgptRow(provider).label }}<template v-if="chatgptRow(provider).count"> · <span class="font-mono tabular-nums">{{ chatgptRow(provider).count }}</span></template>
-            </template>
-            <template v-else>
-              <span v-if="provider.last_test_passed !== undefined && provider.last_test_passed !== null" class="h-2 w-2 shrink-0 rounded-full" :class="provider.last_test_passed === false ? 'bg-red-500' : 'bg-green-500'"></span>
-              <template v-if="provider.last_test_passed === false">Check failed</template><span v-else-if="provider.last_test_passed" class="font-mono tabular-nums">{{ provider.models.length }} model{{ provider.models.length === 1 ? '' : 's' }}</span><template v-else>Not checked</template>
-            </template>
-          </template>
-        </ProviderRow>
-
-        <ProviderRow
-          v-for="provider in localProviders"
-          :key="provider.id"
-          :name="provider.name"
-          :description="servedChange(provider)?.description || modelSummary(provider.models)"
-          :error="servedChange(provider) ? '' : provider.last_error"
-          :verb="servedChange(provider)?.verb || ''"
-          @click="openLocalProvider(provider)"
-        >
-          <template #icon><ProviderBrandIcon provider="local" size="md" /></template>
-          <template v-if="servedChange(provider)" #status>
-            <span class="h-2 w-2 shrink-0 rounded-full bg-amber-500"></span>
-            <span class="font-mono tabular-nums">{{ provider.models.length }} model{{ provider.models.length === 1 ? '' : 's' }}</span>
-          </template>
-          <template v-else #status>
             <span v-if="provider.last_test_passed !== undefined && provider.last_test_passed !== null" class="h-2 w-2 shrink-0 rounded-full" :class="provider.last_test_passed === false ? 'bg-red-500' : 'bg-green-500'"></span>
             <template v-if="provider.last_test_passed === false">Check failed</template><span v-else-if="provider.last_test_passed" class="font-mono tabular-nums">{{ provider.models.length }} model{{ provider.models.length === 1 ? '' : 's' }}</span><template v-else>Not checked</template>
           </template>
@@ -95,19 +34,13 @@
         </ProviderRow>
 
         <ProviderRow
-          name="Add OpenAI compatible endpoint"
-          description="Connect LM Studio, vLLM, llama.cpp, Ollama, or another compatible server."
-          accent-icon
+          name="Custom server"
+          description="Any OpenAI-compatible server."
+          verb="Configure"
           @click="openAddLocalProvider"
         >
-          <template #icon>
-            <svg class="h-icon-nav w-icon-nav" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path stroke-linecap="round" d="M12 5v14M5 12h14" /></svg>
-          </template>
+          <template #icon><ProviderBrandIcon provider="local" size="md" /></template>
         </ProviderRow>
-      </div>
-
-      <div v-if="wizard && hiddenRemoteProviderCount > 0" class="mt-3 px-1">
-        <button type="button" class="text-xs text-content-tertiary hover:text-content-secondary hover:underline" @click="showAllProviders = true">See all</button>
       </div>
     </section>
 
@@ -120,8 +53,8 @@
               <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path stroke-linecap="round" stroke-linejoin="round" d="m15 18-6-6 6-6" /></svg>
             </button>
             <div>
-              <h4 class="text-xs font-semibold text-content-secondary">Add OpenAI-compatible endpoint</h4>
-              <p class="mt-0.5 text-xs text-content-tertiary">{{ kindDescription('local') }}</p>
+              <h4 class="text-xs font-semibold text-content-secondary">Custom server</h4>
+              <p class="mt-0.5 text-xs text-content-tertiary">Any OpenAI-compatible server.</p>
             </div>
           </div>
 
@@ -133,7 +66,7 @@
               </label>
               <label class="block">
                 <span class="mb-1 block text-xs text-content-tertiary">Endpoint URL</span>
-                <input v-model="addDraft.base_url" class="w-full rounded-md border border-edge bg-surface-raised px-3 py-2 text-sm text-content focus:border-accent focus:outline-none" placeholder="http://localhost:1234/v1" />
+                <input v-model="addDraft.base_url" class="w-full rounded-md border border-edge bg-surface-raised px-3 py-2 text-sm text-content focus:border-accent focus:outline-none" placeholder="http://192.168.1.20:1234/v1" />
               </label>
               <label class="block">
                 <span class="mb-1 block text-xs text-content-tertiary">API key <span class="text-content-muted">(optional)</span></span>
@@ -169,9 +102,8 @@
               </div>
             </div>
             <div v-else class="flex min-w-0 flex-1 items-center gap-3">
-              <div v-if="activeProvider || activeManager === 'stimma'" class="flex h-9 w-9 shrink-0 items-center justify-center text-content-secondary" :aria-hidden="activeManager === 'stimma' ? true : undefined">
-                <ProviderBrandIcon v-if="activeProvider" :provider="activeProvider.kind" size="md" />
-                <div v-else class="h-7 w-7 bg-current [mask-image:url('/logo.svg')] [mask-position:center] [mask-repeat:no-repeat] [mask-size:contain] [-webkit-mask-image:url('/logo.svg')] [-webkit-mask-position:center] [-webkit-mask-repeat:no-repeat] [-webkit-mask-size:contain]"></div>
+              <div v-if="activeProvider" class="flex h-9 w-9 shrink-0 items-center justify-center text-content-secondary">
+                <ProviderBrandIcon :provider="activeProvider.kind" size="md" />
               </div>
               <div class="min-w-0">
                 <h4 class="truncate text-[16px] font-semibold text-content">{{ modelAddStep === 'choose' ? (replacingModel ? `Replace ${replacingModel.name || replacingModel.model_id}` : 'Add a model') : managerTitle }}</h4>
@@ -195,7 +127,7 @@
             </div>
 
             <template v-else>
-            <template v-if="!selectedManagerModel && activeManager !== 'stimma' && activeProvider">
+            <template v-if="!selectedManagerModel && activeProvider">
               <section v-if="isRemoteProvider(activeProvider)" class="max-w-2xl">
                 <h5 class="text-[13px] text-content">API key</h5>
                 <p class="mt-1 text-xs leading-relaxed text-content-tertiary">
@@ -237,7 +169,7 @@
 
             </template>
 
-            <div v-if="selectedManagerModel || activeManager === 'stimma' || managerModels.length || (isFlexibleProvider(activeProvider) && !activeProvider?._unconfigured)" :class="!selectedManagerModel && activeManager !== 'stimma' ? 'mt-8' : ''">
+            <div v-if="selectedManagerModel || managerModels.length || (isFlexibleProvider(activeProvider) && !activeProvider?._unconfigured)" :class="!selectedManagerModel ? 'mt-8' : ''">
               <template v-if="!selectedManagerModel">
                 <h5 class="text-[13px] text-content">Models</h5>
               </template>
@@ -247,24 +179,22 @@
                   <span class="min-w-0 flex-1"><span class="block truncate text-[13px] font-medium text-accent-hi">Switch to {{ servedChange(activeProvider).target.name || servedChange(activeProvider).target.id }}</span></span>
                 </button>
                 <div v-for="model in managerPageModels" :key="model.slug || model.id">
-                  <component
-                    :is="activeManager === 'stimma' ? 'div' : 'button'"
+                  <button
                     v-if="!selectedManagerModel"
-                    :type="activeManager === 'stimma' ? undefined : 'button'"
-                    @click="activeManager !== 'stimma' && openModelSettings(model)"
-                    class="flex w-full items-center gap-3 px-1 py-3 text-left"
-                    :class="activeManager === 'stimma' ? '' : 'hover:bg-overlay-subtle'"
+                    type="button"
+                    @click="openModelSettings(model)"
+                    class="flex w-full items-center gap-3 px-1 py-3 text-left hover:bg-overlay-subtle"
                   >
                     <ModelVendorIcon :model="model" size="md" />
                     <div class="min-w-0 flex-1">
                       <div class="truncate text-sm text-content">{{ model.name }}</div>
                       <div class="mt-0.5 text-[11px] text-content-muted">{{ modelVendor(model) }}<span v-if="model.cost_tier"> · {{ model.cost_tier }}</span></div>
                     </div>
-                    <span v-if="activeManager !== 'stimma' && isNotServed(model)" class="shrink-0 whitespace-nowrap text-[11px] text-content-tertiary"><span class="mr-1 inline-block h-2 w-2 rounded-full bg-amber-500"></span>Not served</span>
+                    <span v-if="isNotServed(model)" class="shrink-0 whitespace-nowrap text-[11px] text-content-tertiary"><span class="mr-1 inline-block h-2 w-2 rounded-full bg-amber-500"></span>Not served</span>
                     <span v-else-if="isFlexibleProvider(activeProvider) && model.last_test_passed === false" class="text-[11px] text-content-tertiary"><span class="mr-1 inline-block h-2 w-2 rounded-full bg-red-500"></span>Failed</span>
                     <span v-else-if="isFlexibleProvider(activeProvider) && model.last_test_passed" class="text-[11px] text-content-tertiary"><span class="mr-1 inline-block h-2 w-2 rounded-full bg-green-500"></span>Ready</span>
-                    <ChevronIcon v-if="activeManager !== 'stimma'" />
-                  </component>
+                    <ChevronIcon />
+                  </button>
 
                   <div v-if="selectedManagerModel" class="space-y-4">
                     <ProviderModelSetup
@@ -379,7 +309,7 @@
                 </button>
               </div>
             </div>
-            <div v-if="!selectedManagerModel && activeManager !== 'stimma' && activeProvider && !activeProvider._unconfigured" class="mt-8 flex justify-end">
+            <div v-if="!selectedManagerModel && activeProvider && !activeProvider._unconfigured" class="mt-8 flex justify-end">
               <button type="button" @click="removeProvider(activeProvider)" class="text-xs text-red-400 hover:text-red-300">
                 Disconnect
               </button>
@@ -388,123 +318,6 @@
           </div>
     </div>
 
-
-    <!-- ChatGPT plan: OAuth sign-in instead of an API key. -->
-    <div v-else-if="chatgptOpen" class="-m-6 min-h-full" @keydown.escape.stop="closeChatGPT">
-      <div class="flex items-center gap-3 px-6 pb-2 pt-4">
-        <button type="button" @click="closeChatGPT" class="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-content-secondary transition-colors duration-150 hover:bg-overlay-subtle hover:text-content">
-          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path stroke-linecap="round" stroke-linejoin="round" d="m15 18-6-6 6-6" /></svg>
-        </button>
-        <div class="flex h-9 w-9 shrink-0 items-center justify-center text-content-secondary">
-          <ProviderBrandIcon provider="chatgpt" size="md" />
-        </div>
-        <div class="min-w-0 flex-1">
-          <h4 class="truncate text-[16px] font-semibold text-content">ChatGPT</h4>
-        </div>
-      </div>
-
-      <div class="p-6">
-        <!-- Signing in: the code and URL stay on screen, so this also works
-             when no browser can be launched (SSH, headless, locked-down box). -->
-        <template v-if="chatgptLogin">
-          <section class="max-w-2xl">
-            <h5 class="text-[13px] text-content">Sign in with your ChatGPT account</h5>
-          </section>
-
-          <ol class="mt-5 max-w-2xl space-y-5">
-            <li class="flex gap-3">
-              <span class="mt-px flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-overlay-light text-[11px] font-medium text-content-secondary">1</span>
-              <div class="min-w-0 flex-1">
-                <div class="text-[13px] text-content">Open this page in your browser</div>
-                <div class="mt-1 break-all font-mono text-xs text-content-secondary">{{ chatgptLogin.verification_url }}</div>
-                <div class="mt-2.5 flex items-center gap-2">
-                  <Button variant="secondary" size="sm" @click="openChatGPTVerification">Open browser ↗</Button>
-                  <Button variant="ghost" size="sm" @click="copyChatGPTUrl">{{ chatgptUrlCopied ? 'Copied' : 'Copy link' }}</Button>
-                </div>
-              </div>
-            </li>
-            <li class="flex gap-3">
-              <span class="mt-px flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-overlay-light text-[11px] font-medium text-content-secondary">2</span>
-              <div class="min-w-0 flex-1">
-                <div class="text-[13px] text-content">Enter this code</div>
-                <div class="mt-2 flex items-center gap-2">
-                  <span class="rounded-md bg-surface-raised px-3.5 py-2 font-mono text-[19px] font-medium tracking-[0.16em] tabular-nums text-accent-hi">{{ chatgptLogin.user_code }}</span>
-                  <Button variant="ghost" size="sm" @click="copyChatGPTCode">{{ chatgptCodeCopied ? 'Copied' : 'Copy' }}</Button>
-                </div>
-                <div v-if="chatgptExpiresIn > 0" class="mt-2 text-[11px] text-content-tertiary">Code expires in <span class="font-mono tabular-nums">{{ formatCountdown(chatgptExpiresIn) }}</span></div>
-              </div>
-            </li>
-          </ol>
-
-          <div class="mt-6 flex items-center gap-2.5 text-xs text-content-tertiary">
-            <Spinner size="sm" />
-            Waiting for approval…
-          </div>
-          <div class="mt-4">
-            <Button variant="ghost" size="sm" @click="cancelChatGPTLogin">Cancel</Button>
-          </div>
-        </template>
-
-        <!-- Connected -->
-        <template v-else-if="chatgptStatus.signed_in">
-          <section class="max-w-2xl">
-            <h5 class="text-[13px] text-content">Account</h5>
-            <KeyValueList class="mt-2" :rows="chatgptAccountRows" />
-          </section>
-
-          <section v-if="chatgptUsageWindows.length" class="mt-8 max-w-2xl">
-            <h5 class="text-[13px] text-content">Plan usage</h5>
-            <div class="mt-3 space-y-3">
-              <div v-for="window in chatgptUsageWindows" :key="window.window">
-                <div class="mb-1.5 flex items-baseline justify-between gap-4 text-[11px]">
-                  <span class="text-content-secondary">{{ window.title }}</span>
-                  <span class="font-mono tabular-nums text-content-muted">{{ window.detail }}</span>
-                </div>
-                <ProgressBar :value="window.percent" :hue="window.hue" />
-              </div>
-            </div>
-          </section>
-
-          <section class="mt-8 max-w-2xl">
-            <h5 class="text-[13px] text-content">Models</h5>
-            <div v-if="chatgptStatus.models.length" class="mt-3 space-y-0.5">
-              <div v-for="model in chatgptStatus.models" :key="model.id" class="flex items-center gap-3 px-1 py-3">
-                <ProviderBrandIcon provider="chatgpt" size="md" />
-                <div class="min-w-0 flex-1">
-                  <div class="truncate text-sm text-content">{{ model.name }}</div>
-                  <div class="mt-0.5 truncate font-mono text-[11px] text-content-muted">{{ model.model_id }}<span v-if="model.reasoning_levels?.length"> · {{ model.reasoning_levels.join(' / ') }}</span></div>
-                </div>
-              </div>
-            </div>
-            <p v-else class="py-8 text-center text-sm text-content-muted">No models available on this plan.</p>
-            <div class="mt-2">
-              <Button variant="ghost" size="sm" :loading="chatgptBusy" @click="refreshChatGPTModels">Refresh model list</Button>
-            </div>
-          </section>
-
-          <p v-if="chatgptError" class="mt-3 max-w-2xl text-xs text-red-400">{{ chatgptError }}</p>
-
-          <div class="mt-6">
-            <Button variant="danger-ghost" size="sm" :disabled="chatgptBusy" @click="chatgptSignOut">Sign out of ChatGPT</Button>
-          </div>
-        </template>
-
-        <!-- Signed out -->
-        <template v-else>
-          <section class="max-w-2xl">
-            <h5 class="text-[13px] text-content">Sign in with your ChatGPT account</h5>
-            <p class="mt-1 text-xs leading-relaxed text-content-tertiary">
-              Use the models included with your ChatGPT subscription instead of paying per token with an API key.
-            </p>
-            <div class="mt-4">
-              <Button size="sm" :loading="chatgptBusy" @click="startChatGPTLogin">Sign in</Button>
-            </div>
-            <p v-if="chatgptError" class="mt-3 text-xs text-red-400">{{ chatgptError }}</p>
-            <p class="mt-6 text-xs text-content-tertiary">Usage counts toward your ChatGPT plan limits.</p>
-          </section>
-        </template>
-      </div>
-    </div>
 
     <!-- Existing local endpoint: preserve the proven endpoint workflow. -->
     <div v-else-if="legacyOpen" class="-m-6 min-h-full" @keydown.escape.stop="closeLegacyProvider">
@@ -611,17 +424,12 @@ import axios from 'axios'
 import { getApiBase } from '../../../apiConfig'
 import { useAvailableModels } from '../../../composables/useAvailableModels'
 import { useWebSocket } from '../../../composables/useWebSocket'
-import { useAuth } from '../../../composables/useAuth'
-import { useCloudAccount } from '../../../composables/useCloudAccount'
 import SettingsDropdown from '../../ui/SettingsDropdown.vue'
 import ModelVendorIcon from '../../models/ModelVendorIcon.vue'
 import ProviderBrandIcon from '../../models/ProviderBrandIcon.vue'
 import ProviderModelSetup from '../ProviderModelSetup.vue'
 import ProviderRow from '../ProviderRow.vue'
-import Button from '../../ui/Button.vue'
-import KeyValueList from '../../ui/KeyValueList.vue'
-import ProgressBar from '../../ui/ProgressBar.vue'
-import Spinner from '../../ui/Spinner.vue'
+import ConnectionHeader from './ConnectionHeader.vue'
 import { isNotServed, servedChange } from '../../../utils/servedChange'
 import { getModelVendorInfo, MODEL_VENDOR_OPTIONS, resolveModelVendorId, sortModelsByBrand } from '../../../utils/modelVendors'
 
@@ -638,28 +446,22 @@ const TrashIcon = defineComponent({
     return () => h('svg', { class: 'h-3.5 w-3.5', fill: 'none', viewBox: '0 0 24 24', stroke: 'currentColor', 'stroke-width': '1.5' }, [h('path', { 'stroke-linecap': 'round', 'stroke-linejoin': 'round', d: 'm14.74 9-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166M4.772 5.79l1.068 13.133A2.25 2.25 0 0 0 8.084 21h7.832a2.25 2.25 0 0 0 2.244-2.077L19.228 5.79M9.75 5.393V4.477c0-1.18.91-2.164 2.09-2.201a51.964 51.964 0 0 1 3.32 0c1.18.037 2.09 1.022 2.09 2.201v.916' })])
   },
 })
+// Per-use services behind "Use an API key": hosted APIs with a key, and a
+// custom OpenAI-compatible server (which then opens as a local server).
 const props = defineProps({
   llmSettings: { type: Array, default: () => [] },
-  setupRequired: { type: Boolean, default: false },
-  // Setup-wizard variant: no section header/banner, primary providers only
-  // (with a "See all" expander); connect flows are unchanged.
   wizard: { type: Boolean, default: false },
 })
-defineEmits(['navigate'])
+const emit = defineEmits(['back', 'open-local'])
 
 const providerKinds = [
-  { id: 'openai', name: 'OpenAI', description: 'Adds GPT models using your OpenAI API key.', apiKeyHelp: 'Create or manage keys in the OpenAI Platform.', apiKeyUrl: 'https://platform.openai.com/api-keys' },
-  // Signs in with a ChatGPT subscription instead of an API key. Kept beside
-  // the API-key row rather than merged into it: different billing, different
-  // model availability, and both can be connected at once.
-  { id: 'chatgpt', name: 'ChatGPT', description: 'Use models included with your ChatGPT subscription.' },
-  { id: 'anthropic', name: 'Anthropic', description: 'Adds Claude models using your Anthropic API key.', apiKeyHelp: 'Create or manage keys in the Claude Console.', apiKeyUrl: 'https://platform.claude.com/settings/keys' },
-  { id: 'google', name: 'Google', description: 'Adds Gemini models using your Google API key.', apiKeyHelp: 'Create or manage keys in Google AI Studio.', apiKeyUrl: 'https://aistudio.google.com/app/apikey' },
-  { id: 'xai', name: 'xAI', description: 'Adds Grok models using your xAI API key.', apiKeyHelp: 'Create or manage keys in the xAI Console.', apiKeyUrl: 'https://console.x.ai/' },
-  { id: 'together', name: 'Together AI', description: 'Adds the models your Together AI key can list.', apiKeyHelp: 'Create or manage keys in your Together AI account.', apiKeyUrl: 'https://api.together.ai/settings/api-keys' },
-  { id: 'fireworks', name: 'Fireworks AI', description: 'Adds the models your Fireworks AI key can list.', apiKeyHelp: 'Create or manage keys in your Fireworks AI account.', apiKeyUrl: 'https://app.fireworks.ai/settings/users/api-keys' },
-  { id: 'openrouter', name: 'OpenRouter', description: 'Adds the models your OpenRouter key can list.', apiKeyHelp: 'Create or manage keys in your OpenRouter account.', apiKeyUrl: 'https://openrouter.ai/settings/keys' },
-  { id: 'local', name: 'Local endpoint', description: 'Connect to LM Studio, vLLM, llama.cpp, Ollama, or another compatible server.' },
+  { id: 'openrouter', name: 'OpenRouter', description: 'Hundreds of models with one key.', apiKeyHelp: 'Create or manage keys in your OpenRouter account.', apiKeyUrl: 'https://openrouter.ai/settings/keys' },
+  { id: 'together', name: 'Together AI', description: '', apiKeyHelp: 'Create or manage keys in your Together AI account.', apiKeyUrl: 'https://api.together.ai/settings/api-keys' },
+  { id: 'fireworks', name: 'Fireworks AI', description: '', apiKeyHelp: 'Create or manage keys in your Fireworks AI account.', apiKeyUrl: 'https://app.fireworks.ai/settings/users/api-keys' },
+  { id: 'openai', name: 'OpenAI API key', description: '', apiKeyHelp: 'Create or manage keys in the OpenAI Platform.', apiKeyUrl: 'https://platform.openai.com/api-keys' },
+  { id: 'anthropic', name: 'Anthropic API key', description: '', apiKeyHelp: 'Create or manage keys in the Claude Console.', apiKeyUrl: 'https://platform.claude.com/settings/keys' },
+  { id: 'google', name: 'Gemini API key', description: '', apiKeyHelp: 'Create or manage keys in Google AI Studio.', apiKeyUrl: 'https://aistudio.google.com/app/apikey' },
+  { id: 'xai', name: 'xAI API key', description: '', apiKeyHelp: 'Create or manage keys in the xAI Console.', apiKeyUrl: 'https://console.x.ai/' },
 ]
 const modelVendorOptions = MODEL_VENDOR_OPTIONS
 const reasoningModeOptions = [
@@ -685,283 +487,11 @@ const legacyReasoningOptions = [
   { value: 'none', label: 'Always on / no control' },
 ]
 
-const { selectableModels, cloudStatus, cloudMessage, fetchModels, invalidateCache } = useAvailableModels()
-const { signInWithBrowser, isAuthenticated } = useAuth()
-const { cloudUser, fetchCloudAccount, cloudBaseUrl, ensureCloudBaseUrl } = useCloudAccount()
-
-// Signed in but no balance: the catalog still lists models, but none of them
-// will actually run — surface that instead of a reassuring model count.
-const cloudNeedsCredits = computed(() => (
-  cloudUser.value != null && Number(cloudUser.value.credits ?? 0) <= 0
-))
-
-const cloudConnecting = ref(false)
-const cloudConnectError = ref('')
-
-async function handleCloudConnect() {
-  if (cloudConnecting.value) return
-  cloudConnecting.value = true
-  cloudConnectError.value = ''
-  try {
-    await signInWithBrowser(props.wizard ? 'create' : 'sign-in')
-    await refreshAll()
-  } catch (error) {
-    cloudConnectError.value = error?.message || 'Could not sign in to Stimma.'
-  } finally {
-    cloudConnecting.value = false
-  }
-}
-// --- ChatGPT plan (OAuth) ---
-const chatgptOpen = ref(false)
-const chatgptStatus = ref({ signed_in: false, account: null, models: [], usage: null, error: null })
-const chatgptLogin = ref(null)
-const chatgptBusy = ref(false)
-const chatgptError = ref('')
-const chatgptExpiresIn = ref(0)
-const chatgptCodeCopied = ref(false)
-const chatgptUrlCopied = ref(false)
-let chatgptPollTimer = null
-let chatgptCountdownTimer = null
-
-const CHATGPT_PLAN_LABELS = { free: 'ChatGPT Free', plus: 'ChatGPT Plus', pro: 'ChatGPT Pro', prolite: 'ChatGPT Pro Lite', team: 'ChatGPT Team', business: 'ChatGPT Business', enterprise: 'ChatGPT Enterprise', edu: 'ChatGPT Edu' }
-const chatgptPlanLabel = computed(() => {
-  const plan = chatgptStatus.value.account?.plan
-  if (!plan) return ''
-  const key = String(plan).toLowerCase()
-  // Unknown plan ids arrive lowercase; title-case rather than printing
-  // "ChatGPT prolite" verbatim when OpenAI adds a tier we don't know yet.
-  return CHATGPT_PLAN_LABELS[key] || `ChatGPT ${key.charAt(0).toUpperCase()}${key.slice(1)}`
-})
-
-const chatgptUsageWindows = computed(() => (chatgptStatus.value.usage?.windows || []).map(window => {
-  const used = typeof window.used_percent === 'number' ? Math.max(0, Math.min(100, window.used_percent)) : 0
-  return {
-    window: window.window,
-    title: window.label || (window.window === 'primary' ? 'Current window' : 'Weekly window'),
-    detail: [
-      `${Math.round(used)}% used`,
-      window.resets_in_seconds ? `resets in ${formatCountdown(window.resets_in_seconds)}` : null,
-    ].filter(Boolean).join(' · '),
-    percent: used,
-    // Warning/exhausted read as trouble, not as a running job.
-    hue: used >= 95 ? 'bg-red-500' : used >= 70 ? 'bg-amber-500' : 'bg-accent',
-  }
-}))
-
-const chatgptAccountRows = computed(() => {
-  const rows = [{ key: 'email', label: 'Signed in as', value: chatgptStatus.value.account?.email || 'ChatGPT account', mono: false }]
-  if (chatgptPlanLabel.value) {
-    rows.push({ key: 'plan', label: 'Plan', value: chatgptPlanLabel.value, mono: false })
-  }
-  const error = chatgptStatus.value.error
-  rows.push({
-    key: 'status',
-    label: 'Status',
-    value: error ? error.message : 'Ready',
-    mono: false,
-    valueClass: error ? (error.relogin_required ? 'text-red-400' : 'text-amber-500') : 'text-green-500',
-  })
-  return rows
-})
-
-function formatCountdown(seconds) {
-  const total = Math.max(0, Math.round(seconds))
-  if (total >= 3600) return `${Math.floor(total / 3600)}h ${Math.floor((total % 3600) / 60)}m`
-  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`
-}
-
-/**
- * Row summary for the ChatGPT connection, or null for every other provider.
- *
- * Its states are plan-shaped rather than key-shaped: a reached plan limit is
- * not a broken connection, and must not read as one.
- */
-function chatgptRow(provider) {
-  if (provider?.kind !== 'chatgpt') return null
-  if (!chatgptStatus.value.signed_in) {
-    return { label: 'Sign in', dot: '', sub: null, subtone: null }
-  }
-  const error = chatgptStatus.value.error
-  if (error?.relogin_required) {
-    return { label: 'Sign in', dot: '', sub: 'Session expired — sign in again', subtone: 'text-red-400' }
-  }
-  if (error?.code === 'chatgpt_rate_limited') {
-    return {
-      label: 'Limited', dot: 'bg-amber-500',
-      sub: error.retry_after ? `Plan limit reached · retry in ${formatCountdown(error.retry_after)}` : 'Plan limit reached',
-      subtone: 'text-amber-500',
-    }
-  }
-  if (error) {
-    return { label: 'Unavailable', dot: 'bg-red-500', sub: error.message, subtone: 'text-red-400' }
-  }
-  const count = chatgptStatus.value.models.length
-  return {
-    label: 'Ready',
-    count: `${count} model${count === 1 ? '' : 's'}`,
-    dot: 'bg-green-500',
-    sub: [chatgptPlanLabel.value, chatgptStatus.value.account?.email].filter(Boolean).join(' · ') || null,
-    subtone: 'text-content-tertiary',
-  }
-}
-
-async function loadChatGPTStatus() {
-  try {
-    const response = await axios.get(`${getApiBase()}/models/chatgpt/status`)
-    chatgptStatus.value = {
-      signed_in: false, account: null, models: [], usage: null, error: null,
-      ...response.data,
-      models: response.data.models || [],
-    }
-  } catch {
-    // Status is advisory; a failure here must not break the settings list.
-  }
-}
-
-function openChatGPT() {
-  chatgptError.value = ''
-  chatgptOpen.value = true
-  void loadChatGPTStatus()
-}
-
-function closeChatGPT() {
-  stopChatGPTPolling()
-  if (chatgptLogin.value) void cancelChatGPTLogin()
-  chatgptOpen.value = false
-}
-
-/** Route a provider row to the panel that matches how it authenticates. */
-function openProviderRow(provider) {
-  if (provider?.kind === 'chatgpt') {
-    openChatGPT()
-    return
-  }
-  openProvider(provider)
-}
-
-function stopChatGPTPolling() {
-  if (chatgptPollTimer) { clearInterval(chatgptPollTimer); chatgptPollTimer = null }
-  if (chatgptCountdownTimer) { clearInterval(chatgptCountdownTimer); chatgptCountdownTimer = null }
-}
-
-async function startChatGPTLogin() {
-  if (chatgptBusy.value) return
-  chatgptBusy.value = true
-  chatgptError.value = ''
-  chatgptCodeCopied.value = false
-  chatgptUrlCopied.value = false
-  try {
-    const response = await axios.post(`${getApiBase()}/models/chatgpt/login`)
-    chatgptLogin.value = response.data
-    chatgptExpiresIn.value = response.data.expires_in || 0
-    chatgptCountdownTimer = setInterval(() => {
-      chatgptExpiresIn.value = Math.max(0, chatgptExpiresIn.value - 1)
-    }, 1000)
-    chatgptPollTimer = setInterval(pollChatGPTLogin, 2000)
-    // Opening the browser is a convenience; the code and URL are on screen
-    // either way, which is what makes this work over SSH or on a headless box.
-    void openChatGPTVerification()
-  } catch (error) {
-    chatgptError.value = error.response?.data?.detail || 'Could not start sign-in.'
-  } finally {
-    chatgptBusy.value = false
-  }
-}
-
-async function pollChatGPTLogin() {
-  const login = chatgptLogin.value
-  if (!login) return
-  let data
-  try {
-    const response = await axios.get(`${getApiBase()}/models/chatgpt/login/${login.login_id}`)
-    data = response.data
-  } catch {
-    return  // transient; the device code is valid until it expires
-  }
-  if (typeof data.expires_in === 'number') chatgptExpiresIn.value = data.expires_in
-  if (!data.completed) return
-
-  stopChatGPTPolling()
-  chatgptLogin.value = null
-  if (data.error) {
-    chatgptError.value = data.error.message || 'Sign-in failed.'
-    return
-  }
-  if (data.cancelled) return
-  await refreshAll()
-}
-
-async function cancelChatGPTLogin() {
-  const login = chatgptLogin.value
-  stopChatGPTPolling()
-  chatgptLogin.value = null
-  if (!login) return
-  try {
-    await axios.post(`${getApiBase()}/models/chatgpt/login/${login.login_id}/cancel`)
-  } catch {
-    // The session times out on its own; nothing to recover here.
-  }
-}
-
-async function openChatGPTVerification() {
-  const url = chatgptLogin.value?.verification_url
-  if (!url) return
-  try {
-    const { desktop } = await import('../../../desktop')
-    await desktop.openAuthUrl(url)
-  } catch {
-    window.open(url, '_blank', 'noopener,noreferrer')
-  }
-}
-
-async function copyChatGPTCode() {
-  try {
-    await navigator.clipboard.writeText(chatgptLogin.value?.user_code || '')
-    chatgptCodeCopied.value = true
-    setTimeout(() => { chatgptCodeCopied.value = false }, 2000)
-  } catch { /* clipboard unavailable; the code is on screen */ }
-}
-
-async function copyChatGPTUrl() {
-  try {
-    await navigator.clipboard.writeText(chatgptLogin.value?.verification_url || '')
-    chatgptUrlCopied.value = true
-    setTimeout(() => { chatgptUrlCopied.value = false }, 2000)
-  } catch { /* clipboard unavailable; the URL is on screen */ }
-}
-
-async function refreshChatGPTModels() {
-  chatgptBusy.value = true
-  chatgptError.value = ''
-  try {
-    await axios.post(`${getApiBase()}/models/chatgpt/refresh-models`)
-    await refreshAll()
-  } catch (error) {
-    chatgptError.value = error.response?.data?.detail || 'Could not refresh the model list.'
-  } finally {
-    chatgptBusy.value = false
-  }
-}
-
-async function chatgptSignOut() {
-  chatgptBusy.value = true
-  chatgptError.value = ''
-  try {
-    await axios.post(`${getApiBase()}/models/chatgpt/logout`)
-    await refreshAll()
-  } catch (error) {
-    chatgptError.value = error.response?.data?.detail || 'Could not sign out.'
-  } finally {
-    chatgptBusy.value = false
-  }
-}
+const { fetchModels, invalidateCache } = useAvailableModels()
 
 const providers = ref([])
-const modelPrompts = ref({})
 
-const cloudModels = computed(() => selectableModels.value.filter(model => model.source === 'stimma_cloud'))
 const remoteProviderRows = computed(() => providerKinds
-  .filter(kind => kind.id !== 'local')
   .map(kind => providers.value.find(provider => provider.kind === kind.id) || {
     id: null,
     kind: kind.id,
@@ -972,17 +502,6 @@ const remoteProviderRows = computed(() => providerKinds
     last_error: null,
     _unconfigured: true,
   }))
-// Wizard variant: lead with the primary providers; the rest sit behind
-// "See all". Configured providers always show regardless of tier.
-const WIZARD_PRIMARY_KINDS = new Set(['openai', 'chatgpt', 'anthropic', 'openrouter'])
-const showAllProviders = ref(false)
-const visibleRemoteProviderRows = computed(() => {
-  if (!props.wizard || showAllProviders.value) return remoteProviderRows.value
-  return remoteProviderRows.value.filter(provider => WIZARD_PRIMARY_KINDS.has(provider.kind) || !provider._unconfigured)
-})
-const hiddenRemoteProviderCount = computed(() => remoteProviderRows.value.length - visibleRemoteProviderRows.value.length)
-const localProviders = computed(() => providers.value.filter(provider => provider.kind === 'local'))
-
 const legacyOverride = ref(undefined)
 const legacyEndpoint = computed(() => {
   if (legacyOverride.value !== undefined) return legacyOverride.value
@@ -1020,45 +539,37 @@ async function loadProviders() {
   const response = await axios.get(`${getApiBase()}/models/providers`)
   providers.value = response.data.providers || []
 }
-async function loadPromptSettings() {
-  const response = await axios.get(`${getApiBase()}/settings`)
-  modelPrompts.value = response.data.llm_model_prompts || {}
-}
 async function refreshAll() {
   invalidateCache()
-  if (isAuthenticated.value) fetchCloudAccount().catch(() => {})
-  await Promise.all([fetchModels(null, true), loadProviders(), loadPromptSettings(), loadChatGPTStatus()])
+  await Promise.all([fetchModels(null, true), loadProviders()])
 }
-// Local model flow
+// Custom server: an address and an optional key. Once it's added, it opens
+// as a local server, where its models are turned on one at a time.
 const addOpen = ref(false)
-const addDraft = ref({ kind: 'local', name: '', base_url: 'http://localhost:1234/v1', api_key: '' })
-const addDiscoveredModels = ref([])
+const addDraft = ref({ kind: 'local', name: '', base_url: '', api_key: '' })
 const addSaving = ref(false)
 const addError = ref('')
 
 function openAddLocalProvider() {
-  addDraft.value = { kind: 'local', name: '', base_url: 'http://localhost:1234/v1', api_key: '' }
-  addDiscoveredModels.value = []
+  addDraft.value = { kind: 'local', name: '', base_url: '', api_key: '' }
   addError.value = ''
   addOpen.value = true
 }
 function closeAddProvider() { addOpen.value = false }
 async function advanceAddProvider() {
+  if (!addDraft.value.base_url.trim()) return
   addSaving.value = true
   addError.value = ''
   try {
-    const preview = await axios.post(`${getApiBase()}/models/providers/discover`, addDraft.value)
-    addDiscoveredModels.value = preview.data.models || []
     const response = await axios.post(`${getApiBase()}/models/providers`, {
       ...addDraft.value,
+      base_url: addDraft.value.base_url.trim(),
       model_ids: [],
     })
-    await refreshAll()
     closeAddProvider()
-    openProvider(response.data)
-    if (addDiscoveredModels.value.length) await startAddProviderModel()
+    emit('open-local', response.data.id)
   } catch (error) {
-    addError.value = error.response?.data?.detail || 'Could not add this local model.'
+    addError.value = error.response?.data?.detail || 'Could not reach that server.'
   } finally {
     addSaving.value = false
   }
@@ -1088,9 +599,9 @@ const customizingModelId = ref(null)
 const extraBodyDrafts = ref({})
 const extraBodyErrors = ref({})
 
-const managerTitle = computed(() => activeManager.value === 'stimma' ? 'Stimma' : activeProvider.value?.name || '')
+const managerTitle = computed(() => activeProvider.value?.name || '')
 const activeProviderKind = computed(() => providerKinds.find(item => item.id === activeProvider.value?.kind) || null)
-const managerModels = computed(() => sortModelsByBrand(activeManager.value === 'stimma' ? cloudModels.value : (activeProvider.value?.models || [])))
+const managerModels = computed(() => sortModelsByBrand(activeProvider.value?.models || []))
 const selectedManagerModel = computed(() => modelSetupDraft.value || managerModels.value.find(model => modelKey(model) === customizingModelId.value) || null)
 const managerPageModels = computed(() => selectedManagerModel.value ? [selectedManagerModel.value] : managerModels.value)
 const unselectedProviderModels = computed(() => {
@@ -1102,33 +613,6 @@ const availableProviderModels = computed(() => {
   return unselectedProviderModels.value.filter(model => !query || `${model.name} ${model.id}`.toLowerCase().includes(query))
 })
 const canAddProviderModel = computed(() => providerModelsLoaded.value && unselectedProviderModels.value.length > 0)
-// The zero-balance row reads "Add credits" — clicking it must go to the web
-// dashboard, not the model catalog (which lists models the user can't run).
-async function openAddCredits() {
-  await ensureCloudBaseUrl()
-  const url = `${cloudBaseUrl.value}/link/addcredits`
-  try {
-    const { desktop } = await import('../../../desktop')
-    await desktop.openExternal(url)
-  } catch {
-    window.open(url, '_blank', 'noopener,noreferrer')
-  }
-}
-function openStimmaAccount() {
-  activeManager.value = 'stimma'
-  activeProvider.value = null
-  customizingModelId.value = null
-  modelAddStep.value = null
-  modelSetupDraft.value = null
-  modelSetupReturnToCatalog.value = false
-  managerOpen.value = true
-}
-function openLocalProvider(provider) {
-  const change = servedChange(provider)
-  openProvider(provider)
-  if (change?.target) startReplaceModel(change.missing[0], change.target)
-  else if (change?.unadded.length) void startAddProviderModel(change.missing[0])
-}
 function startReplaceModel(previous, served) {
   replacingModel.value = activeProvider.value.models.find(model => model.id === previous.id) || previous
   chooseProviderModel(served, false)
@@ -1233,10 +717,6 @@ function closeModelSettings(toProvider = false) {
   resetManagerScroll()
 }
 function modelPrompt(model) {
-  if (activeManager.value === 'stimma') {
-    if (!modelPrompts.value[model.slug]) modelPrompts.value[model.slug] = { content_policy_enabled: true, extra_system_prompt: '' }
-    return modelPrompts.value[model.slug]
-  }
   if (model.content_policy_enabled == null) model.content_policy_enabled = true
   if (model.extra_system_prompt == null) model.extra_system_prompt = ''
   return model
@@ -1249,14 +729,9 @@ async function saveModelSettings(model) {
   managerSaving.value = true
   managerError.value = ''
   try {
-    if (activeManager.value === 'stimma') {
-      const prompt = modelPrompt(model)
-      await axios.patch(`${getApiBase()}/settings/model-prompt`, { model: model.slug, ...prompt })
-    } else {
-      const response = await axios.patch(`${getApiBase()}/models/providers/${activeProvider.value.id}`, { models: activeProvider.value.models })
-      activeProvider.value = clone(response.data)
-      await refreshAll()
-    }
+    const response = await axios.patch(`${getApiBase()}/models/providers/${activeProvider.value.id}`, { models: activeProvider.value.models })
+    activeProvider.value = clone(response.data)
+    await refreshAll()
   } catch (error) {
     managerError.value = error.response?.data?.detail || 'Could not save model settings.'
   } finally {
@@ -1667,22 +1142,11 @@ const { on: onSocket, off: offSocket } = useWebSocket()
 function handleProvidersUpdated() {
   loadProviders().catch(() => {})
 }
-// Ask local servers what they serve now, after the first paint. Only the list
-// takes the answer, as with a broadcast; an open manager keeps its drafts.
-async function probeLocalProviders() {
-  if (!providers.value.some(provider => provider.kind === 'local')) return
-  try {
-    const response = await axios.post(`${getApiBase()}/models/providers/probe`)
-    if (response.data?.providers) providers.value = response.data.providers
-  } catch { /* the list already shows the last known state */ }
-}
 onMounted(() => {
   onSocket('llm_providers_updated', handleProvidersUpdated)
-  refreshAll().then(probeLocalProviders, () => {})
+  refreshAll().catch(() => {})
 })
-// A login poll must not outlive the panel.
 onBeforeUnmount(() => {
   offSocket('llm_providers_updated', handleProvidersUpdated)
-  stopChatGPTPolling()
 })
 </script>
