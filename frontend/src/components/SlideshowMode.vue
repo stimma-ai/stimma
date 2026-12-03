@@ -411,7 +411,7 @@
       @touchcancel.capture="cancelSlideshowTouch"
       @click.capture="suppressSlideshowSwipeClick"
       @contextmenu="handleStageContextMenu"
-      :style="{ marginBottom: slideshowCompact ? '0px' : `${(visibleImageStrip ? STRIP_HEIGHT : 0) + (barDocked ? DOCK_BAR_HEIGHT : 0)}px`, marginTop: (!slideshowCompact && !focusMode) ? `${TOP_BAND_HEIGHT}px` : '0px', paddingTop: '0px' }"
+      :style="mediaMargins"
     >
       <div v-if="!displayItem" class="text-content">Loading...</div>
       <!-- Placeholder for deleted/trashed items (rare edge case) -->
@@ -1001,12 +1001,12 @@
         slideshowCompact
           ? 'slideshow-control-bar relative order-4 w-full shrink-0 min-h-16 flex items-center gap-1 bg-slideshow-matt z-chrome select-none'
           : (barDocked
-              ? 'slideshow-control-bar absolute flex h-12 items-center gap-3 px-2 z-chrome select-none'
+              ? ('slideshow-control-bar absolute grid gap-3 z-chrome select-none ' + (controlBarOrientation === 'vertical' ? 'grid-rows-[1fr_auto_1fr] justify-items-center py-3' : 'grid-cols-[1fr_auto_1fr] items-center px-3') + (focusMode ? ' dock-glass backdrop-blur-xl' : ''))
               : 'slideshow-control-bar absolute bottom-8 left-1/2 -translate-x-1/2 flex items-center gap-3 bg-black/40 backdrop-blur-xl px-4 py-2 rounded-full border border-white/10 z-chrome shadow-[0_4px_20px_rgba(0,0,0,0.3)] transition-all duration-200 select-none'),
         { 'cursor-grabbing !transition-none': isDragging && !slideshowCompact },
         { '!bg-black/60': isHovered && !slideshowCompact && !barDocked },
-        { 'cursor-grab': !isDragging && !slideshowCompact && !barDocked },
-        { 'flex-col px-2 py-4': controlBarOrientation === 'vertical' && !slideshowCompact }
+        { 'cursor-grab': !isDragging && !slideshowCompact },
+        { 'flex-col px-2 py-4': controlBarOrientation === 'vertical' && !slideshowCompact && !barDocked }
       ]"
       :style="slideshowCompact ? {
         paddingLeft: 'calc(var(--safe-left, 0px) + 12px)',
@@ -1015,6 +1015,7 @@
         minHeight: 'calc(64px + var(--safe-bottom, 0px))',
       } : [controlBarStyle, barColorVars]"
       @mousedown="!slideshowCompact && startDrag($event)"
+      :data-dock="barDocked ? shownDock : 'none'"
       @mouseenter="isHovered = true"
       @mouseleave="isHovered = false"
       :title="slideshowCompact ? undefined : 'Drag to reposition'"
@@ -1034,6 +1035,29 @@
         <button @click="compactMoreOpen = true" class="compact-bar-btn" aria-label="More"><EllipsisHorizontalIcon class="h-icon-canvas w-icon-canvas" /></button>
       </template>
       <template v-else>
+      <!-- Start group: this item's markers. Docked, the transport sits centered
+           between the start and end groups. -->
+      <div v-if="barDocked || (currentItem && !isViewingGrid && !isViewingSet)" class="flex items-center gap-0.5"
+        :class="controlBarOrientation === 'vertical' ? 'flex-col self-start' : 'justify-self-start'">
+        <template v-if="currentItem && !isViewingGrid && !isViewingSet">
+          <button
+            v-for="marker in availableMarkers"
+            :key="marker.id"
+            @mousedown.stop
+            @click.stop="toggleMarker(marker.id)"
+            :class="[
+              'bg-transparent border-none cursor-pointer p-1.5 flex items-center justify-center rounded-md transition-all hover:bg-[color:var(--bar-hover-bg)]',
+              isMarkerActive(marker.id) ? '' : 'text-[color:var(--bar-fg)] hover:text-[color:var(--bar-hover-fg)]'
+            ]"
+            :style="isMarkerActive(marker.id) ? { color: marker.color } : {}"
+            :title="isMarkerActive(marker.id) ? `Remove ${marker.name}` : `Add ${marker.name}`"
+          >
+            <span class="w-icon-canvas h-icon-canvas flex items-center justify-center icon-container" :class="isMarkerActive(marker.id) ? '' : 'marker-glyph-off'" v-html="sanitizeSvg(marker.icon_svg)" />
+          </button>
+        </template>
+      </div>
+      <div v-if="!barDocked && availableMarkers.length > 0 && currentItem && !isViewingGrid && !isViewingSet" :class="['bg-white/20 self-center', controlBarOrientation === 'vertical' ? 'w-5 h-px' : 'w-px h-5']"></div>
+      <div :class="['flex items-center gap-3', { 'flex-col': controlBarOrientation === 'vertical' }]">
       <!-- Cluster 1 — Playback: shuffle · play/pause · loop · interval · volume -->
       <div :class="['flex gap-2', { 'flex-col': controlBarOrientation === 'vertical' }]">
         <!-- Shuffle button -->
@@ -1258,23 +1282,7 @@
           <DocumentIcon class="w-icon-canvas h-icon-canvas pointer-events-none" />
         </button>
 
-        <!-- Marker toggles (own sub-group, divided from the view actions) -->
-        <template v-if="availableMarkers.length > 0 && currentItem">
-          <div :class="[barDocked ? 'bg-edge self-center' : 'bg-white/20 self-center', controlBarOrientation === 'vertical' ? 'w-5 h-px' : 'w-px h-5']"></div>
-          <button
-            v-for="marker in availableMarkers"
-            :key="marker.id"
-            @click.stop="toggleMarker(marker.id)"
-            :class="[
-              'bg-transparent border-none cursor-pointer p-1.5 flex items-center justify-center rounded-md transition-all hover:bg-[color:var(--bar-hover-bg)]',
-              isMarkerActive(marker.id) ? '' : 'text-[color:var(--bar-fg)] hover:text-[color:var(--bar-hover-fg)]'
-            ]"
-            :style="isMarkerActive(marker.id) ? { color: marker.color } : {}"
-            :title="isMarkerActive(marker.id) ? `Remove ${marker.name}` : `Add ${marker.name}`"
-          >
-            <span class="w-icon-canvas h-icon-canvas flex items-center justify-center icon-container" :class="isMarkerActive(marker.id) ? '' : 'marker-glyph-off'" v-html="sanitizeSvg(marker.icon_svg)" />
-          </button>
-        </template>
+      </div>
       </div>
       </template>
     </div>
@@ -1398,6 +1406,7 @@ import { ref, computed, onMounted, onUnmounted, onActivated, onDeactivated, watc
 import { createSlideshowSwipe } from '../utils/slideshowSwipe'
 import { isDrawerEdgeTouch } from '../utils/drawerGesture'
 import { STRIP_TILE, STRIP_GAP, STRIP_GUTTER } from '../utils/filmstrip'
+import { dockZoneFor, initialDockEdge } from '../utils/slideshowDock'
 import { useSlideshowPresence } from '../composables/useTabNavigation'
 
 import { createSlideshowDwell } from '../utils/slideshowDwell'
@@ -2224,13 +2233,30 @@ const controlBarEdgeAnchors = ref({
   horizontalDistance: savedSettings.controlBarHorizontalDistance ?? 0,
   verticalDistance: savedSettings.controlBarVerticalDistance ?? 0
 })
-// Until the bar is dragged it is docked: a horizontal band on the matte
-// between the picture and the filmstrip, never over the art. Dragging it
-// frees it as a floating pill that honours the saved orientation.
-const barDocked = computed(() => !slideshowCompact.value && (controlBarEdgeAnchors.value.horizontal === null || controlBarEdgeAnchors.value.vertical === null))
-const controlBarOrientation = computed(() => barDocked.value ? 'horizontal' : controlBarOrientationPref.value)
+// The bar is either docked, a full-length band on one edge of the viewing
+// area, or floating at its saved anchors in the saved orientation. Dragging
+// it into an edge zone docks it there; pulling a docked band off floats it.
+const dockEdge = ref(initialDockEdge(savedSettings)) // null while floating
+const dockPreview = ref(null) // the edge zone the pointer is in mid-drag
+let pendingUndock = false // a docked band was pressed but hasn't lifted off yet
+let floatSize = { w: 560, h: 46 } // the pill's size, kept while it shows docked mid-drag
+// While dragging inside an edge zone the bar already is that edge's band (and
+// the picture makes room), so you see the result before letting go.
+const shownDock = computed(() => (isDragging.value && dockPreview.value) ? dockPreview.value : dockEdge.value)
+const barDocked = computed(() => !slideshowCompact.value && shownDock.value !== null)
+const controlBarOrientation = computed(() => barDocked.value
+  ? ((shownDock.value === 'left' || shownDock.value === 'right') ? 'vertical' : 'horizontal')
+  : controlBarOrientationPref.value)
 const DOCK_BAR_HEIGHT = 48
 const TOP_BAND_HEIGHT = 48
+function setDock(edge) {
+  dockEdge.value = edge
+  const settings = loadSettings()
+  settings.controlBarDock = edge ?? 'none'
+  saveSettings(settings)
+}
+// A docked band always takes the matte's colors; in full screen it lies over
+// the picture as the matte made translucent (.dock-glass), in either theme.
 const barColorVars = computed(() => barDocked.value
   ? { '--bar-fg': 'rgb(var(--color-text-tertiary-rgb))', '--bar-hover-fg': 'rgb(var(--color-text-primary-rgb))', '--bar-hover-bg': 'var(--color-overlay-light)', '--bar-strong': 'rgb(var(--color-text-primary-rgb))' }
   : { '--bar-fg': 'rgb(255 255 255 / 0.6)', '--bar-hover-fg': '#fff', '--bar-hover-bg': 'rgb(255 255 255 / 0.1)', '--bar-strong': '#fff' })
@@ -2929,16 +2955,7 @@ const controlBarStyle = computed(() => {
       maxWidth: 'calc(100% - 16px)',
     }
   }
-  if (barDocked.value) {
-    const dockSidebar = ((showSidebar.value && !focusMode.value) ? SIDEBAR_WIDTH : 0)
-    return {
-      left: `calc((100% - ${dockSidebar}px) / 2)`,
-      right: 'auto',
-      top: 'auto',
-      bottom: `${visibleImageStrip.value ? STRIP_HEIGHT : 0}px`,
-      transform: 'translateX(-50%)',
-    }
-  }
+  if (barDocked.value) return dockBandStyle(shownDock.value)
   const anchors = controlBarEdgeAnchors.value
   // In focus mode, treat sidebar as if it's not there
   const sidebarWidth = ((showSidebar.value && !focusMode.value) ? SIDEBAR_WIDTH : 0)
@@ -2992,6 +3009,35 @@ const controlBarStyle = computed(() => {
   }
 })
 
+// A docked band runs the full length of its edge of the viewing area. Top sits
+// under the top band; in full screen it takes the top edge itself, stopping
+// short of the close button, and the right band starts below that button.
+function dockBandStyle(edge) {
+  const side = (showSidebar.value && !focusMode.value) ? SIDEBAR_WIDTH : 0
+  const strip = visibleImageStrip.value ? STRIP_HEIGHT : 0
+  const top = focusMode.value ? 0 : TOP_BAND_HEIGHT
+  const band = `${DOCK_BAR_HEIGHT}px`
+  if (edge === 'top') return { left: '0px', right: `${side + (focusMode.value ? 56 : 0)}px`, top: `${top}px`, bottom: 'auto', height: band, transform: 'none' }
+  if (edge === 'left') return { left: '0px', right: 'auto', top: `${top}px`, bottom: `${strip}px`, width: band, transform: 'none' }
+  if (edge === 'right') return { left: 'auto', right: `${side}px`, top: `${focusMode.value ? 56 : top}px`, bottom: `${strip}px`, width: band, transform: 'none' }
+  return { left: '0px', right: `${side}px`, top: 'auto', bottom: `${strip}px`, height: band, transform: 'none' }
+}
+
+// The picture makes room for a docked band in normal view. Full screen is
+// edge to edge: nothing reserves space and a docked band overlays the picture.
+const mediaMargins = computed(() => {
+  if (slideshowCompact.value) return { marginBottom: '0px', marginTop: '0px', paddingTop: '0px' }
+  if (focusMode.value) return { marginTop: '0px', marginBottom: '0px', marginLeft: '0px', marginRight: '0px', paddingTop: '0px' }
+  const edge = barDocked.value ? shownDock.value : null
+  return {
+    marginTop: `${TOP_BAND_HEIGHT + (edge === 'top' ? DOCK_BAR_HEIGHT : 0)}px`,
+    marginBottom: `${(visibleImageStrip.value ? STRIP_HEIGHT : 0) + (edge === 'bottom' ? DOCK_BAR_HEIGHT : 0)}px`,
+    marginLeft: edge === 'left' ? `${DOCK_BAR_HEIGHT}px` : '0px',
+    marginRight: edge === 'right' ? `${DOCK_BAR_HEIGHT}px` : '0px',
+    paddingTop: '0px',
+  }
+})
+
 // Video transport bar: centered over the media area (sidebar-aware) and lifted
 // above the image strip. Sits low (near the viewer bottom) — the control bar is
 // user-draggable, so we don't reserve space for its default spot.
@@ -3001,7 +3047,7 @@ const transportBarStyle = computed(() => {
   return {
     left: `calc((100% - ${sidebarWidth}px) / 2)`,
     transform: 'translateX(-50%)',
-    bottom: `${relatedStripOffset + (barDocked.value ? DOCK_BAR_HEIGHT : 0) + 24}px`,
+    bottom: `${relatedStripOffset + (barDocked.value && shownDock.value === 'bottom' && !focusMode.value ? DOCK_BAR_HEIGHT : 0) + 24}px`,
     maxWidth: `calc((100% - ${sidebarWidth}px) * 0.75)`
   }
 })
@@ -4314,6 +4360,17 @@ function toggleOrientation() {
 
 // Control bar dragging
 function startDrag(event) {
+  if (barDocked.value) {
+    // A docked band only lifts off after a real drag, so its buttons still click.
+    pendingUndock = true
+    isDragging.value = true
+    dragDistance.value = 0
+    preventClick.value = false
+    dragStart.value = { x: 0, y: 0, initialX: event.clientX, initialY: event.clientY }
+    document.addEventListener('mousemove', onDrag)
+    document.addEventListener('mouseup', stopDrag)
+    return
+  }
   isDragging.value = true
   dragDistance.value = 0
   preventClick.value = false
@@ -4363,6 +4420,23 @@ function startDrag(event) {
 }
 
 function onDrag(event) {
+  if (isDragging.value && pendingUndock) {
+    const ddx = event.clientX - dragStart.value.initialX
+    const ddy = event.clientY - dragStart.value.initialY
+    if (Math.hypot(ddx, ddy) < 10) return
+    // Lift off: float the bar under the pointer and carry on dragging.
+    pendingUndock = false
+    preventClick.value = true
+    const containerRect = overlay.value.getBoundingClientRect()
+    dockEdge.value = null
+    controlBarEdgeAnchors.value = {
+      horizontal: 'left',
+      vertical: 'top',
+      horizontalDistance: Math.max(0, event.clientX - containerRect.left - 60),
+      verticalDistance: Math.max(0, event.clientY - containerRect.top - 22)
+    }
+    dragStart.value = { x: 60, y: 22, initialX: dragStart.value.initialX, initialY: dragStart.value.initialY }
+  }
   if (isDragging.value) {
     // Calculate drag distance
     const dx = event.clientX - dragStart.value.initialX
@@ -4382,8 +4456,11 @@ function onDrag(event) {
       const relatedStripOffset = (showImageStrip.value && !focusMode.value) ? STRIP_HEIGHT : 0
       const containerWidth = containerRect.width
       const containerHeight = containerRect.height
-      const controlBarWidth = controlBar.value.offsetWidth
-      const controlBarHeight = controlBar.value.offsetHeight
+      // Measure the pill, not the docked band it may be showing as mid-drag,
+      // so leaving an edge zone puts it back under the pointer without a jump.
+      if (!barDocked.value) floatSize = { w: controlBar.value.offsetWidth, h: controlBar.value.offsetHeight }
+      const controlBarWidth = floatSize.w
+      const controlBarHeight = floatSize.h
 
       // Keep within container bounds, excluding the sidebar/strip so the bar
       // can never be dragged underneath them (which produced negative saved
@@ -4413,6 +4490,14 @@ function onDrag(event) {
         horizontalDistance: distanceFromLeft < distanceFromRight ? distanceFromLeft : distanceFromRight,
         verticalDistance: distanceFromTop < distanceFromBottom ? distanceFromTop : distanceFromBottom
       }
+
+      // Near an edge of the viewing area: show the bar docked there.
+      dockPreview.value = dockZoneFor(
+        event.clientX - containerRect.left,
+        event.clientY - containerRect.top,
+        containerWidth - sidebarWidth,
+        containerHeight - relatedStripOffset
+      )
     }
   }
 }
@@ -4422,9 +4507,23 @@ function stopDrag() {
     isDragging.value = false
     document.removeEventListener('mousemove', onDrag)
     document.removeEventListener('mouseup', stopDrag)
+    // A press on a docked band that never lifted off is just a click.
+    if (pendingUndock) {
+      pendingUndock = false
+      return
+    }
+    if (dockPreview.value) {
+      setDock(dockPreview.value)
+      dockPreview.value = null
+      setTimeout(() => {
+        preventClick.value = false
+      }, 100)
+      return
+    }
 
-    // Save edge anchors to localStorage
+    // Floating: save edge anchors to localStorage
     const settings = loadSettings()
+    settings.controlBarDock = 'none'
     settings.controlBarHorizontalEdge = controlBarEdgeAnchors.value.horizontal
     settings.controlBarVerticalEdge = controlBarEdgeAnchors.value.vertical
     settings.controlBarHorizontalDistance = controlBarEdgeAnchors.value.horizontalDistance
@@ -4432,6 +4531,7 @@ function stopDrag() {
     // Clear old x/y settings
     delete settings.controlBarX
     delete settings.controlBarY
+    dockEdge.value = null
     saveSettings(settings)
 
     // Reset preventClick after a brief delay (after click events fire)
@@ -7210,6 +7310,10 @@ async function toggleMarker(markerId) {
   visibility: hidden;
   pointer-events: none;
   transition: opacity 600ms ease, visibility 0s 600ms;
+}
+/* A docked band over the full-screen picture: the matte, translucent. */
+.dock-glass {
+  background: color-mix(in srgb, var(--color-slideshow-matt) 78%, transparent);
 }
 .compact-bar-btn {
   @apply bg-transparent border-none text-content-tertiary cursor-pointer w-11 h-11 shrink-0 p-0 flex items-center justify-center rounded-md transition-colors hover:text-content focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent;
