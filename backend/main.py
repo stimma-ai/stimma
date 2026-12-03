@@ -131,6 +131,7 @@ log.info(f"TIMING: core.app imported at {time.time() - _startup_time:.2f}s")
 # Import all route modules
 from routes import (
     admin,
+    ai_connections as ai_connection_routes,
     auth,
     assets,
     collections,
@@ -205,6 +206,7 @@ app.include_router(home.router)
 app.include_router(cloud.router)
 app.include_router(media.router)
 app.include_router(models.router)
+app.include_router(ai_connection_routes.router)
 app.include_router(markers.router)
 app.include_router(multi_device_routes.router)
 app.include_router(mobile_ui.router)

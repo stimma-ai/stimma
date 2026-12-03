@@ -1417,6 +1417,10 @@ async def lifespan(app: FastAPI):
         from stimpack_sync import sync_loop as stimpack_sync_loop
         background_tasks.append(asyncio.create_task(stimpack_sync_loop()))
 
+        # Stimma's own copies of vendor programs (Claude Code, Antigravity CLI) stay current.
+        from ai_connections.programs import update_loop as program_update_loop
+        background_tasks.append(asyncio.create_task(program_update_loop()))
+
         # Multi-device: resume serving if the user left it on, and make this
         # install discoverable to its account. Deliberately fire-and-forget —
         # discovery must never delay or fail app startup.

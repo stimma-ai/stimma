@@ -1,0 +1,320 @@
+"""The shared connect flow for plan connections that run a vendor program.
+
+A connection finds the program (the user's own copy, then Stimma's managed
+copy), installs the managed copy when there is none, signs in with the
+program's own sign-in, and reads status and models from the program.
+Subclasses supply the program-specific parts.
+"""
+from __future__ import annotations
+
+import asyncio
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional
+
+from core.logging import get_logger
+
+from . import programs, sessions
+from .base import Kind, Limit, Model, Program, ProgramSource, Session, SessionError, Status
+from .programs import ConnectionError_, ManagedProgram, Release
+
+log = get_logger(__name__)
+
+SIGN_IN_TIMEOUT = 15 * 60
+STATUS_TTL = 2.0
+POLL_SECONDS = 2.0
+
+
+@dataclass
+class Located:
+    path: Path
+    source: ProgramSource
+    version: Optional[str] = None
+
+
+@dataclass
+class Account:
+    signed_in: bool
+    account: Optional[str] = None
+    plan: Optional[str] = None
+    limit: Optional[Limit] = None
+    error: Optional[str] = None  # user-facing
+
+
+@dataclass
+class _ModelsCacheEntry:
+    models: list[Model]
+    at: float = field(default_factory=time.monotonic)
+
+
+class ProgramConnection:
+    kind: Kind
+    program_name: str  # "Claude Code"
+    service_name: str  # "Claude", for user-facing lines
+    managed: ManagedProgram
+    status_ttl: float = STATUS_TTL  # seconds before a sign-in answer is refreshed
+
+    def __init__(self) -> None:
+        self._latest_known: Optional[str] = None
+        self._status_cache: Optional[tuple[float, tuple, Account]] = None
+        self._refreshing: Optional[asyncio.Task] = None
+        self._models_cache: dict[tuple, _ModelsCacheEntry] = {}
+        self._models_lock = asyncio.Lock()
+        programs.register_updater(self.update_managed)
+
+    # -- program-specific parts ------------------------------------------
+
+    def own_candidates(self) -> list[tuple[Path, ProgramSource]]:
+        """The user's own copies, in preference order."""
+        raise NotImplementedError
+
+    async def latest_release(self) -> Release:
+        raise NotImplementedError
+
+    async def read_account(self, located: Located) -> Account:
+        raise NotImplementedError
+
+    async def sign_in(self, entry: sessions.Entry, located: Located, headless: bool) -> None:
+        """Run the program's sign-in until it finishes. Raise ConnectionError_ on failure."""
+        raise NotImplementedError
+
+    async def fetch_models(self, located: Located) -> list[Model]:
+        raise NotImplementedError
+
+    async def program_sign_out(self, located: Located) -> None:
+        raise NotImplementedError
+
+    def models_cache_key(self, located: Located, account: Account) -> tuple:
+        return (str(located.path), located.version, account.account)
+
+    # -- shared flow --------------------------------------------------------
+
+    async def locate(self) -> Optional[Located]:
+        if not programs.isolated():
+            for path, source in self.own_candidates():
+                return Located(path, source, await programs.program_version(path))
+        version = self.managed.current_version()
+        if version:
+            return Located(self.managed.path_for(version), "managed", version)
+        return None
+
+    async def account(self, located: Located, *, fresh: bool = False) -> Account:
+        """The program's sign-in state. A stale answer is returned while a fresh one loads."""
+        key = (str(located.path), located.version, programs.isolated())
+        cached = self._status_cache
+        if not fresh and cached and cached[1] == key:
+            if time.monotonic() - cached[0] >= self.status_ttl and not self._refreshing:
+                self._refreshing = asyncio.create_task(self._refresh_account(located, key))
+            return cached[2]
+        return await self._read_and_cache(located, key)
+
+    async def _read_and_cache(self, located: Located, key: tuple) -> Account:
+        acct = await self.read_account(located)
+        self._status_cache = (time.monotonic(), key, acct)
+        return acct
+
+    async def _refresh_account(self, located: Located, key: tuple) -> None:
+        try:
+            await self._read_and_cache(located, key)
+        except Exception:
+            log.warning("refreshing sign-in status failed", kind=self.kind, exc_info=True)
+            self._status_cache = None
+        finally:
+            self._refreshing = None
+
+    def forget_account(self) -> None:
+        self._status_cache = None
+
+    async def status(self) -> Status:
+        located = await self.locate()
+        if located is None:
+            return Status(kind=self.kind, state="not_installed", program=Program(name=self.program_name))
+        program = Program(
+            name=self.program_name,
+            source=located.source,
+            version=located.version,
+            update_available=located.source == "managed" and programs.is_newer(self._latest_known, located.version),
+        )
+        if not programs.is_enabled(self.kind):
+            # Not connected in Stimma; connect checks the program's own sign-in.
+            return Status(kind=self.kind, state="signed_out", program=program)
+        try:
+            acct = await self.account(located)
+        except Exception:
+            log.warning("reading sign-in status failed", kind=self.kind, exc_info=True)
+            return Status(kind=self.kind, state="error", program=program,
+                          error=f"Couldn't check your {self.service_name} sign-in.")
+        if acct.error:
+            return Status(kind=self.kind, state="error", program=program, error=acct.error)
+        if acct.signed_in:
+            return Status(kind=self.kind, state="connected", program=program,
+                          account=acct.account, plan=acct.plan, limit=acct.limit)
+        return Status(kind=self.kind, state="signed_out", program=program)
+
+    async def list_models(self) -> list[Model]:
+        located = await self.locate()
+        if located is None:
+            return []
+        acct = await self.account(located)
+        key = self.models_cache_key(located, acct)
+        async with self._models_lock:
+            hit = self._models_cache.get(key)
+            if hit:
+                return hit.models
+            models = await self.fetch_models(located)
+            if models:
+                self._models_cache[key] = _ModelsCacheEntry(models)
+            return models
+
+    async def connect(self, *, headless: bool) -> Session:
+        existing = sessions.active(self.kind)
+        if existing:
+            return existing.session
+        session = Session(kind=self.kind, phase="signing_in", message=f"Connecting to {self.service_name}…")
+        entry = sessions.register(session)
+        entry.task = asyncio.create_task(self._run(entry, headless))
+        return session
+
+    async def _run(self, entry: sessions.Entry, headless: bool) -> None:
+        session = entry.session
+        try:
+            located = await self.locate()
+            if located is None:
+                located = await self._install(session)
+            session.phase = "signing_in"
+            session.progress = None
+            session.message = f"Checking your {self.service_name} sign-in…"
+            acct = await self.account(located, fresh=True)
+            if not acct.signed_in:
+                await asyncio.wait_for(self.sign_in(entry, located, headless), SIGN_IN_TIMEOUT)
+                acct = await self.account(located, fresh=True)
+                if not acct.signed_in:
+                    raise ConnectionError_("sign_in_failed", "Sign-in didn't finish. Try again.")
+            programs.set_enabled(self.kind, True)
+            self._models_cache.clear()
+            session.phase = "done"
+            session.message = f"Connected to {self.service_name}."
+        except asyncio.CancelledError:
+            if session.phase != "cancelled":
+                session.phase = "cancelled"
+                session.message = None
+        except asyncio.TimeoutError:
+            self._fail(session, "timeout", "Sign-in took too long. Try again.")
+        except ConnectionError_ as exc:
+            self._fail(session, exc.code, exc.message)
+        except Exception:
+            log.exception("plan connection failed", kind=self.kind)
+            self._fail(session, "failed", f"Couldn't connect to {self.service_name}. Try again.")
+        finally:
+            session.input = None
+            if entry.terminal is not None:
+                entry.terminal.close()
+            proc = entry.state.pop("process", None)
+            programs.kill_tree(proc)
+            self.forget_account()
+            sessions.finish(session)
+
+    @staticmethod
+    def _fail(session: Session, code: str, message: str) -> None:
+        session.phase = "error"
+        session.message = None
+        session.error = SessionError(code=code, message=message)
+
+    async def _install(self, session: Session) -> Located:
+        session.phase = "installing"
+        session.progress = 0
+        session.message = f"Installing {self.program_name}…"
+
+        def progress(pct: int) -> None:
+            session.progress = pct
+
+        try:
+            release = await self.latest_release()
+        except ConnectionError_:
+            raise
+        except Exception:
+            log.warning("release lookup failed", kind=self.kind, exc_info=True)
+            raise ConnectionError_("download_failed", f"Couldn't reach the {self.program_name} download. Check your connection and try again.")
+        self._latest_known = release.version
+        path = await self.managed.install(release, progress)
+        session.progress = 100
+        return Located(path, "managed", release.version)
+
+    async def submit_input(self, session: Session, text: str) -> Session:
+        entry = sessions.get(session.id)
+        if entry is None or session.phase not in sessions.ACTIVE_PHASES:
+            return session
+        await self.deliver_input(entry, text)
+        return session
+
+    async def deliver_input(self, entry: sessions.Entry, text: str) -> None:
+        """Hand pasted text to the running sign-in."""
+        writer = entry.state.get("stdin")
+        if writer is not None:
+            writer.write(text.strip().encode() + b"\n")
+            await writer.drain()
+        elif entry.terminal is not None:
+            entry.terminal.write(text.strip().encode() + b"\r")
+
+    async def cancel(self, session: Session) -> Session:
+        entry = sessions.get(session.id)
+        if entry is None or session.phase not in sessions.ACTIVE_PHASES:
+            return session
+        session.phase = "cancelled"
+        session.message = None
+        session.input = None
+        if entry.terminal is not None:
+            entry.terminal.close()
+        programs.kill_tree(entry.state.get("process"))
+        if entry.task and not entry.task.done():
+            entry.task.cancel()
+        return session
+
+    async def sign_out(self) -> Status:
+        located = await self.locate()
+        if located is not None and programs.isolated():
+            try:
+                await self.program_sign_out(located)
+            except Exception:
+                log.warning("program sign-out failed", kind=self.kind, exc_info=True)
+        programs.set_enabled(self.kind, False)
+        self.forget_account()
+        self._models_cache.clear()
+        return await self.status()
+
+    async def update_managed(self) -> None:
+        """Move Stimma's managed copy to the newest official version, between sessions."""
+        current = self.managed.current_version()
+        if not current:
+            return
+        release = await self.latest_release()
+        self._latest_known = release.version
+        if not programs.is_newer(release.version, current):
+            return
+        if sessions.any_active(self.kind):
+            log.info("managed program update deferred: sign-in in progress", kind=self.kind)
+            return
+        log.info("updating managed program", kind=self.kind, current=current, latest=release.version)
+        await self.managed.install(release)
+        self._models_cache.clear()
+        self.forget_account()
+
+
+async def wait_for_sign_in(connection: ProgramConnection, located: Located, proc, *,
+                           poll: Optional[float] = None, on_tick=None) -> None:
+    """Wait until the program reports a sign-in or its sign-in process ends."""
+    poll = POLL_SECONDS if poll is None else poll
+    while True:
+        if on_tick:
+            on_tick()
+        exited = proc.returncode is not None
+        acct = await connection.account(located, fresh=True)
+        if acct.signed_in:
+            return
+        if exited:
+            raise ConnectionError_("sign_in_failed", "Sign-in didn't finish. Try again.")
+        try:
+            await asyncio.wait_for(asyncio.shield(proc.wait()), poll)
+        except asyncio.TimeoutError:
+            pass
