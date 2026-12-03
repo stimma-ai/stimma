@@ -231,31 +231,60 @@ def which(name: str) -> Optional[Path]:
     return Path(found) if found else None
 
 
-def browser_shim(*, open_browser: bool) -> Optional[str]:
-    """A ``BROWSER`` command that records the sign-in address and, on desktop, opens it.
+# Commands a program may run to open a web page. Each gets a stand-in that
+# records the address instead.
+BROWSER_OPENERS = ("xdg-open", "x-www-browser", "www-browser", "sensible-browser",
+                   "gnome-open", "kde-open", "wslview", "open")
 
-    The program opens the browser itself through the standard ``BROWSER``
-    variable; recording the address (to ``$STIMMA_AUTH_URL_FILE``) lets Stimma
-    offer "Open again". Returns
-    None where no shim is needed (Windows: the address comes from output).
+
+def browser_shim() -> Optional[Path]:
+    """A folder of stand-ins for the commands a program opens a browser with.
+
+    Stimma never opens a browser for a sign-in: the program hands the address
+    to a stand-in, which appends it to ``$STIMMA_AUTH_URL_FILE`` and opens
+    nothing, and the app opens it once, in the browser the person is using
+    (which may be on another device). Returns None on Windows, where the
+    address comes from the program's output.
     """
     if sys.platform == "win32":
         return None
     shim_dir = data_root() / "ai-connections-bin"
     shim_dir.mkdir(parents=True, exist_ok=True)
-    opener = "exit 0"
-    if open_browser:
-        opener = 'exec open "$1"' if sys.platform == "darwin" else 'exec xdg-open "$1" >/dev/null 2>&1'
-    shim = shim_dir / ("open-browser" if open_browser else "record-browser")
     body = (
         "#!/bin/sh\n"
         '[ -n "$STIMMA_AUTH_URL_FILE" ] && printf \'%s\\n\' "$1" >> "$STIMMA_AUTH_URL_FILE"\n'
-        f"{opener}\n"
+        "exit 0\n"
     )
-    if not shim.exists() or shim.read_text() != body:
-        _atomic_write(shim, body)
-    shim.chmod(0o755)
-    return str(shim)
+    for name in ("record-browser", *BROWSER_OPENERS):
+        shim = shim_dir / name
+        if not shim.exists() or shim.read_text() != body:
+            _atomic_write(shim, body)
+        shim.chmod(0o755)
+    return shim_dir
+
+
+def without_browser(env: dict, url_file: Path) -> dict:
+    """``env`` changed so the program records the sign-in address instead of opening a browser."""
+    env = dict(env)
+    shim_dir = browser_shim()
+    env["STIMMA_AUTH_URL_FILE"] = str(url_file)
+    if shim_dir is not None:
+        env["BROWSER"] = str(shim_dir / "record-browser")
+        env["PATH"] = os.pathsep.join([str(shim_dir), env.get("PATH") or os.defpath])
+    return env
+
+
+def recorded_url(url_file: Path, must_contain: tuple[str, ...] = ()) -> Optional[str]:
+    """The newest address a program handed the browser stand-ins, if any."""
+    try:
+        text = url_file.read_text(errors="replace")
+    except OSError:
+        return None
+    for line in reversed(text.splitlines()):
+        url = find_url(line, must_contain)
+        if url:
+            return url
+    return None
 
 
 # ---------------------------------------------------------------------------

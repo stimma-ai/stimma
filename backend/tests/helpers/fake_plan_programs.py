@@ -13,7 +13,7 @@ from pathlib import Path
 LOGGED_ENV = (
     "CLAUDE_CONFIG_DIR", "DISABLE_UPDATES", "DISABLE_AUTOUPDATER", "CLAUDE_AGENT_SDK_CLIENT_APP",
     "ANTHROPIC_API_KEY", "BROWSER", "HOME", "DBUS_SESSION_BUS_ADDRESS", "AGY_CLI_DISABLE_AUTO_UPDATE",
-    "GEMINI_API_KEY",
+    "GEMINI_API_KEY", "PATH",
 )
 
 _COMMON = '''
@@ -118,6 +118,11 @@ elif args[:2] == ["usage", "--json"]:
               "reset_time": "2026-12-08T06:04:40Z"}}]}}]}}}}}}))
 elif args == ["acp", "--login"]:
     record()
+    try:
+        # Like agy, open the page with whatever xdg-open is first on PATH.
+        subprocess.call(["xdg-open", "https://accounts.google.com/o/oauth2/auth?client_id=fake&state=fake"])
+    except OSError:
+        pass
     print("Open this link in a browser to log in with Google:")
     print()
     print("  https://accounts.google.com/o/oauth2/auth?client_id=fake&state=fake")

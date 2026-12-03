@@ -15,6 +15,7 @@ import asyncio
 import json
 import os
 import re
+import secrets
 import sys
 from pathlib import Path
 from typing import Optional
@@ -239,10 +240,16 @@ class AntigravityConnection(ProgramConnection):
 
     async def sign_in(self, entry: sessions.Entry, located: Located, headless: bool) -> None:
         session = entry.session
+        url_file = self.managed.dir / f".sign-in-{secrets.token_hex(6)}.url"
+        url_file.parent.mkdir(parents=True, exist_ok=True)
+        url_file.unlink(missing_ok=True)
+        # agy opens Google's page with xdg-open (open on macOS); the stand-ins on
+        # its PATH only record it, and the app opens it where the person is.
+        env = programs.without_browser(self.env(located), url_file)
         proc = await asyncio.create_subprocess_exec(
             str(located.path), "acp", "--login",
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-            env=self.env(located), cwd=str(self.workdir()), **programs.new_group_kwargs(),
+            env=env, cwd=str(self.workdir()), **programs.new_group_kwargs(),
         )
         entry.state["process"] = proc
         entry.state["stdin"] = proc.stdin
@@ -255,7 +262,8 @@ class AntigravityConnection(ProgramConnection):
             since = entry.state["since_input"]
             since.extend(chunk)
             if not session.auth_url:
-                session.auth_url = programs.find_url(output.decode("utf-8", "replace"), SIGN_IN_URL_HINTS)
+                session.auth_url = (programs.find_url(output.decode("utf-8", "replace"), SIGN_IN_URL_HINTS)
+                                    or programs.recorded_url(url_file, SIGN_IN_URL_HINTS))
             if session.auth_url and re.search(rb"paste", bytes(since), re.I):
                 since.clear()
                 session.phase = "waiting_for_input"
@@ -270,6 +278,7 @@ class AntigravityConnection(ProgramConnection):
             await wait_for_sign_in(self, located, proc)
         finally:
             reader.cancel()
+            url_file.unlink(missing_ok=True)
 
     async def deliver_input(self, entry: sessions.Entry, text: str) -> None:
         code = text.strip()

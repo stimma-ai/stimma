@@ -116,7 +116,9 @@ function stopPolling(kind: PlanKind) {
 
 function applySession(session: SignInSession) {
   store.sessions[session.kind] = session
-  if (session.auth_url && !store.headless && !session.terminal && !openedAuthUrls.has(session.id)) {
+  // The server never opens a browser; the page opens the sign-in page here,
+  // once per attempt, on whichever device the person is using.
+  if (session.auth_url && !openedAuthUrls.has(session.id)) {
     openedAuthUrls.add(session.id)
     void openSignInPage(session.auth_url)
   }

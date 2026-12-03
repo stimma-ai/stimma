@@ -18,6 +18,7 @@ import os
 import re
 import secrets
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -45,6 +46,10 @@ PLAN_NAMES = {
 }
 DEFAULT_SERIES = {"agent": "opus", "fast": "haiku"}
 AUTH_URL_HINTS = ("oauth", "authorize")
+# How long to wait for Claude Code to hand the browser its address before
+# using the one it printed.
+PRINTED_URL_GRACE = 5.0
+URL_WATCH_SECONDS = 0.25
 
 
 def client_app() -> str:
@@ -197,7 +202,7 @@ class ClaudeConnection(ProgramConnection):
 
     # -- running it ------------------------------------------------------------
 
-    def env(self, located: Located, *, browser: Optional[str] = None) -> dict:
+    def env(self, located: Located) -> dict:
         isolated = programs.isolated()
         env = {k: v for k, v in os.environ.items() if not _scrubbed(k, isolated)}
         if isolated:
@@ -207,8 +212,6 @@ class ClaudeConnection(ProgramConnection):
             env["DISABLE_AUTOUPDATER"] = "1"
             env["DISABLE_UPDATES"] = "1"
         env["CLAUDE_AGENT_SDK_CLIENT_APP"] = client_app()
-        if browser:
-            env["BROWSER"] = browser
         return env
 
     def workdir(self) -> Path:
@@ -234,23 +237,33 @@ class ClaudeConnection(ProgramConnection):
         url_file = self.managed.dir / f".sign-in-{secrets.token_hex(6)}.url"
         url_file.parent.mkdir(parents=True, exist_ok=True)
         url_file.unlink(missing_ok=True)
-        shim = programs.browser_shim(open_browser=not headless)
-        env = self.env(located, browser=shim)
-        env["STIMMA_AUTH_URL_FILE"] = str(url_file)
+        # Claude Code opens the sign-in page through $BROWSER; the stand-in only
+        # records it, and the app opens it where the person is.
+        env = programs.without_browser(self.env(located), url_file)
         argv = [str(located.path), "auth", "login", "--claudeai"]
         output = bytearray()
+        started = time.monotonic()
+
+        def printed_url() -> Optional[str]:
+            return programs.find_url(output.decode("utf-8", "replace"), AUTH_URL_HINTS)
 
         def take_output(chunk: bytes) -> None:
             output.extend(chunk)
-            if not session.auth_url:
-                session.auth_url = programs.find_url(output.decode("utf-8", "replace"), AUTH_URL_HINTS)
+            if headless and not session.auth_url:
+                # The printed address ends on a page with a code to paste into
+                # the terminal, which works from any device.
+                session.auth_url = printed_url()
 
-        def take_shim_url() -> None:
-            # The address Claude Code handed the browser returns to it directly; prefer it.
-            if not headless and url_file.exists():
-                url = programs.find_url(url_file.read_text(errors="replace"), AUTH_URL_HINTS)
+        async def watch_shim_url() -> None:
+            # The address handed to the browser returns to Claude Code directly; prefer it.
+            while not session.auth_url:
+                url = programs.recorded_url(url_file, AUTH_URL_HINTS)
+                if url is None and time.monotonic() - started > PRINTED_URL_GRACE:
+                    url = printed_url()
                 if url:
                     session.auth_url = url
+                    return
+                await asyncio.sleep(URL_WATCH_SECONDS)
 
         try:
             if headless:
@@ -272,11 +285,13 @@ class ClaudeConnection(ProgramConnection):
                 entry.state["stdin"] = proc.stdin
                 session.message = "Complete sign-in in your browser."
                 entry.state["reader"] = asyncio.create_task(_pump(proc.stdout, take_output))
-            await wait_for_sign_in(self, located, proc, on_tick=take_shim_url)
+                entry.state["url_watch"] = asyncio.create_task(watch_shim_url())
+            await wait_for_sign_in(self, located, proc)
         finally:
-            reader = entry.state.pop("reader", None)
-            if reader:
-                reader.cancel()
+            for key in ("reader", "url_watch"):
+                task = entry.state.pop(key, None)
+                if task:
+                    task.cancel()
             url_file.unlink(missing_ok=True)
 
     async def program_sign_out(self, located: Located) -> None:
