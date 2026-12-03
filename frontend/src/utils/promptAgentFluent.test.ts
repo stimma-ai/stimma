@@ -173,7 +173,7 @@ test('serializePromptOptions exposes mode, detail, and variety dial defaults/cla
     rawMode: false, directMode: false, promptBrand: 'Fluent', llmUnconfigured: true, detailName: 'high', variety: 1.4,
   })
   assert.equal(varyWithStored.variety, 1)
-  assert.match(varyWithStored.note || '', /No chat model/)
+  assert.match(varyWithStored.note || '', /No AI is connected/)
 
   const directPlain = serializePromptOptions({
     rawMode: false, directMode: true, promptBrand: 'Fluent', llmUnconfigured: false, detailName: 'off',

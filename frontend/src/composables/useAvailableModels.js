@@ -108,7 +108,7 @@ const visibleModels = computed(() => {
     : {
         ...cachedAuto,
         name: 'Set up a local model',
-        description: 'Add a model endpoint in Settings > Chat Models.',
+        description: 'Connect AI in Settings > AI connections.',
         available: false,
         status: 'llm_not_configured',
         resolved_slug: null,

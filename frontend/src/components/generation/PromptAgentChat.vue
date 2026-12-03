@@ -200,14 +200,14 @@
             :disabled="cloudConnecting"
             class="flex-shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium stimma-cloud-text border border-current/20 hover:border-current/40 transition-colors"
           >
-            {{ cloudConnecting ? 'Opening…' : isAuthenticated ? 'Add credits' : 'Configure Chat Models' }}
+            {{ cloudConnecting ? 'Opening…' : isAuthenticated ? 'Add credits' : 'Connect AI' }}
           </button>
           <button
             v-else-if="isLlmSetupCode(f.code)"
             @click.stop="openChatModelSettings"
             class="flex-shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium border border-current/20 hover:border-current/40 transition-colors"
           >
-            Configure Chat Models
+            Connect AI
           </button>
           <!-- Dev mode: copy the failed step's full LLM trace for a bug report -->
           <button
@@ -348,14 +348,14 @@
         :disabled="cloudConnecting"
         class="flex-shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium stimma-cloud-text border border-current/20 hover:border-current/40 transition-colors"
       >
-        {{ cloudConnecting ? 'Opening…' : isAuthenticated ? 'Add credits' : 'Configure Chat Models' }}
+        {{ cloudConnecting ? 'Opening…' : isAuthenticated ? 'Add credits' : 'Connect AI' }}
       </button>
       <button
         v-else-if="isLlmSetupCode(errorCode)"
         @click="openChatModelSettings"
         class="flex-shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium border border-current/20 hover:border-current/40 transition-colors"
       >
-        Configure Chat Models
+        Connect AI
       </button>
     </div>
 

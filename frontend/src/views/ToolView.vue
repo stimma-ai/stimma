@@ -770,7 +770,7 @@
             @click="openChatModelSettings"
             class="flex-shrink-0 rounded-full px-2.5 py-1 text-xs font-medium border border-current/20 hover:border-current/40 transition-colors"
           >
-            Configure Chat Models
+            Connect AI
           </button>
         </div>
         </Teleport>

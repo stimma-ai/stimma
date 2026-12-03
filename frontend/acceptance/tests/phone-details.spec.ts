@@ -170,7 +170,7 @@ test.describe('phone lane: detail screens', () => {
 
   // Every settings section, one by one: no horizontal overflow, ever. Hit
   // targets are reported, not enforced, until the settings kit pass.
-  const SECTIONS = ['Folders', 'Markers', 'Prompt Variables', 'Agent', 'Stimma Account', 'Stimma Server', 'Generation Tools', 'Chat Models', 'Preferences', 'Profiles', 'Background Work', 'Privacy', 'About'];
+  const SECTIONS = ['Folders', 'Markers', 'Prompt Variables', 'Agent', 'Stimma Account', 'Stimma Server', 'Generation Tools', 'AI connections', 'Preferences', 'Profiles', 'Background Work', 'Privacy', 'About'];
   for (const section of SECTIONS) {
     test(`settings › ${section} fits a phone`, async ({ page }) => {
       await page.goto('/home');

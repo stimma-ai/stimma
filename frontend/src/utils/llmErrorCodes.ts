@@ -10,7 +10,7 @@ export function isInsufficientBalanceCode(code: string | null | undefined): bool
 }
 
 // "No usable chat model" — the remedy is configuring one in
-// Settings > Chat Models.
+// Settings > AI connections.
 export function isLlmSetupCode(code: string | null | undefined): boolean {
   return code === 'llm_not_configured' || code === 'llm_not_logged_in'
     || code === 'llm_local_missing' || code === 'llm_model_missing'

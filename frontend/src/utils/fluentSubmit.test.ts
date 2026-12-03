@@ -93,10 +93,10 @@ test('a prompt that couldn’t be read says so quietly, by cause, with one actio
   for (const code of [undefined, 'prepare_timeout', 'program_failed']) {
     assert.deepEqual(fallbackNotice(code, 'Brand'), { head: WORDS_AS_WRITTEN, action: 'retry' })
   }
-  assert.deepEqual(fallbackNotice('llm_unavailable', 'Brand'), { head: 'Can’t reach your chat model', body: 'Using your words as written for now.', action: 'retry' })
+  assert.deepEqual(fallbackNotice('llm_unavailable', 'Brand'), { head: 'Can’t reach your AI', body: 'Using your words as written for now.', action: 'retry' })
   assert.deepEqual(fallbackNotice('llm_insufficient_balance', 'Brand'), { head: 'Your chat model has no balance left', body: 'Using your words as written for now.', action: 'settings' })
   assert.deepEqual(fallbackNotice('prompt_too_long', 'Brand'), { head: 'This prompt is too long to read', body: 'Using your words as written. Shorten it for variety.', action: 'none' })
-  assert.equal(fallbackNotice('llm_not_configured', 'Brand').head, 'Brand needs a chat model')
+  assert.equal(fallbackNotice('llm_not_configured', 'Brand').head, 'Brand needs AI')
   for (const code of ['prepare_timeout', 'llm_unavailable', 'llm_insufficient_balance', 'prompt_too_long', 'llm_not_configured']) {
     const n = fallbackNotice(code, 'Brand')
     assert.ok(!/nothing ran|turn it off|Direct/.test(`${n.head} ${n.body ?? ''}`), code)

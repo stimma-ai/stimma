@@ -57,7 +57,7 @@ export function serializePromptOptions(input: SerializePromptOptionsInput): Agen
   return {
     mode,
     mode_names: { vary: input.promptBrand, direct: 'Direct', raw: 'Raw' },
-    ...(input.llmUnconfigured && !input.rawMode ? { note: 'No chat model is set up, so every run is direct.' } : {}),
+    ...(input.llmUnconfigured && !input.rawMode ? { note: 'No AI is connected, so every run is direct.' } : {}),
     detail: input.detailName,
     ...(mode === 'vary'
       ? { variety: parsedVariety ?? DEFAULT_VARIETY }

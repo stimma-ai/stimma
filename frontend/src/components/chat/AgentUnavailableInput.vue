@@ -3,7 +3,7 @@
     <div class="text-sm font-semibold text-content">Stimma needs AI to work</div>
     <p class="mt-1.5 text-sm leading-5 text-content-tertiary">
       <template v-if="privacyLockdownActive">
-        You need a local chat model to use the agent.
+        Connect a local model to use the agent.
       </template>
       <template v-else>
         Connect AI to use the agent.

@@ -63,7 +63,7 @@
                   : 'text-content-muted hover:text-content-secondary'
             ]"
             :title="llmUnconfigured
-              ? 'Requires a chat model. Add one in Settings > Chat Models.'
+              ? 'Connect AI to use this.'
               : 'Enhance the prompt with AI when generating'"
           >
             <WandSparklesIcon class="w-3.5 h-3.5" />
@@ -88,7 +88,7 @@
                     : 'text-content-muted hover:text-content-secondary'
               ]"
               :title="llmUnconfigured
-                ? 'Requires a chat model. Add one in Settings > Chat Models.'
+                ? 'Connect AI to use this.'
                 : translateActive
                   ? `Translating the prompt to ${activeLanguageLabel} before generating`
                   : 'Translate the prompt into another language before generating'"

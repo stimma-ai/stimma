@@ -672,7 +672,7 @@
                   </div>
                   <div class="px-3.5 py-3 space-y-3">
                     <p v-if="hasNoStimmaBalance" class="text-sm text-content-secondary text-center">You're out of Stimma credits.</p>
-                    <p v-else class="text-sm text-content-secondary text-center">You need a chat model to use the agent.</p>
+                    <p v-else class="text-sm text-content-secondary text-center">Connect AI to use the agent.</p>
                     <a
                       v-if="hasNoStimmaBalance"
                       href="#"
@@ -686,13 +686,13 @@
                       @click="openAISettings"
                       class="flex items-center justify-center gap-2 px-3 py-2 rounded-lg border border-edge bg-transparent hover:bg-overlay-subtle transition-colors text-content-secondary hover:text-content text-sm font-medium w-full"
                     >
-                      Configure Chat Models
+                      Connect AI
                     </button>
                     <button
                       v-if="hasNoStimmaBalance"
                       @click="openAISettings"
                       class="block w-full text-center text-xs text-content-muted hover:text-content-secondary transition-colors"
-                    >Configure chat models</button>
+                    >AI connections</button>
                     <div v-if="hasNoStimmaBalance" class="text-center"><RedeemCodeLink /></div>
                   </div>
                 </div>
@@ -735,7 +735,7 @@
                     <button
                       @click="openAISettings"
                       class="block w-full text-center text-xs text-content-muted hover:text-content-secondary transition-colors"
-                    >Configure chat models</button>
+                    >AI connections</button>
                     <div class="text-center"><RedeemCodeLink /></div>
                     <ChatErrorDisclosure :raw="getRawErrorDetails(item)" />
                   </div>
@@ -837,7 +837,7 @@
                       type="button"
                       @click="openAISettings"
                       class="ml-2 inline-flex items-center px-2.5 py-1 rounded-md bg-overlay-light text-content-secondary hover:text-content text-xs font-medium transition-colors"
-                    >Chat Models</button>
+                    >AI connections</button>
                   </div>
                   <ChatErrorDisclosure :raw="getRawErrorDetails(item)" />
                 </div>

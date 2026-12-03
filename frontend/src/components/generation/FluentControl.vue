@@ -446,7 +446,7 @@ const chipTitle = computed(() => {
 const chipTitleBase = computed(() => {
   if (running.value === 'raw') return 'Raw: sent exactly as typed'
   if (running.value === 'direct') return props.llmUnconfigured && way.value === 'fluent'
-    ? `Direct: ${BRAND} needs a chat model`
+    ? `Direct: ${BRAND} needs AI`
     : 'Direct'
   if (busy.value) return 'Preparing your prompt…'
   if (failed.value) return [fallback.value.head, fallback.value.body].filter(Boolean).join('. ')
@@ -458,7 +458,7 @@ type Notice = { head: string; body?: string; detail?: string; tone?: 'bad'; acti
 const notice = computed<Notice | null>(() => {
   if (tab.value !== 'fluent') return null
   if (props.llmUnconfigured) return {
-    head: 'Needs a chat model',
+    head: 'Needs AI',
     actions: [{ label: 'Set one up', run: () => { menuOpen.value = false; window.dispatchEvent(new CustomEvent('open-settings', { detail: 'ai-services' })) } }],
   }
   if (busy.value) return { head: 'Preparing your prompt…' }

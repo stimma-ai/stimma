@@ -108,7 +108,7 @@
         </template>
         <template v-else>
           <template v-if="failed && !query.trim()">
-            <div class="px-2 py-1.5 text-xs text-content-muted" data-failed>{{ program.unreachable.value ? 'Can’t reach your chat model' : 'Couldn’t vary this part' }}</div>
+            <div class="px-2 py-1.5 text-xs text-content-muted" data-failed>{{ program.unreachable.value ? 'Can’t reach your AI' : 'Couldn’t vary this part' }}</div>
             <button type="button" :disabled="program.retrying.value" :class="[rowClass, 'disabled:opacity-50 disabled:pointer-events-none']" data-retry @click="program.retrySlots()">
               <span :class="tickClass"><Spinner v-if="program.retrying.value" size="sm" /><ArrowPathIcon v-else class="w-3.5 h-3.5 text-content-muted" /></span>
               <span class="flex-1 text-content-secondary">Try again</span>

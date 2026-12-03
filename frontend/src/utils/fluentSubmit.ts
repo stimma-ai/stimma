@@ -221,10 +221,10 @@ export interface FallbackNotice { head: string; body?: string; action: 'retry' |
 export const WORDS_AS_WRITTEN = 'Using your words as written for now'
 
 export function fallbackNotice(code: string | null | undefined, brand: string): FallbackNotice {
-  if (code === 'llm_not_configured' || isLlmSetupCode(code)) return { head: `${brand} needs a chat model`, body: 'Using your words as written.', action: 'settings' }
+  if (code === 'llm_not_configured' || isLlmSetupCode(code)) return { head: `${brand} needs AI`, body: 'Using your words as written.', action: 'settings' }
   if (isInsufficientBalanceCode(code)) return { head: 'Your chat model has no balance left', body: 'Using your words as written for now.', action: 'settings' }
   if (code === 'prompt_too_long') return { head: 'This prompt is too long to read', body: 'Using your words as written. Shorten it for variety.', action: 'none' }
-  if (code === 'llm_unavailable') return { head: 'Can’t reach your chat model', body: 'Using your words as written for now.', action: 'retry' }
+  if (code === 'llm_unavailable') return { head: 'Can’t reach your AI', body: 'Using your words as written for now.', action: 'retry' }
   return { head: WORDS_AS_WRITTEN, action: 'retry' }
 }
 

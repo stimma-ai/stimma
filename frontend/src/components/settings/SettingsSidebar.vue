@@ -103,7 +103,7 @@ import { ref, computed, h, onMounted, onUnmounted } from 'vue'
 import { devModeRef } from '../../appConfig'
 import { ChatBubbleBottomCenterTextIcon, WrenchScrewdriverIcon } from '@heroicons/vue/24/outline'
 // Monochrome Stimma pinwheel (logo.svg as a currentColor mask), matching the
-// treatment on the Generation Tools and Chat Models screens.
+// treatment on the Generation Tools and AI connections screens.
 const AccountIcon = () => h('span', {
   'aria-hidden': 'true',
   class: "block bg-current [mask-image:url('/logo.svg')] [mask-position:center] [mask-repeat:no-repeat] [mask-size:contain] [-webkit-mask-image:url('/logo.svg')] [-webkit-mask-position:center] [-webkit-mask-repeat:no-repeat] [-webkit-mask-size:contain]",
