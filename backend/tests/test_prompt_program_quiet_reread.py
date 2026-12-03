@@ -368,7 +368,7 @@ def test_parts_are_matched_by_where_they_stand_and_a_match_the_text_cant_settle_
 
 
 def test_a_slot_whose_words_were_edited_in_place_is_matched_as_edited():
-    from prompt_programs.slots import edited_marks, parse
+    from prompt_programs.slots import edited_marks, match_marks, parse
     # <man> to <fit man>: the same slot, its words edited
     assert edited_marks(parse("a <man> on a beach"), parse("a <fit man> on a beach")) == {0: 0}
     # a slot kept as it was is match_marks', not an edit
@@ -377,6 +377,11 @@ def test_a_slot_whose_words_were_edited_in_place_is_matched_as_edited():
     # two slots edited apart are each their own edit
     assert edited_marks(parse("a <man> and a <woman> dancing"), parse("a <tall man> and an <old woman> dancing")) == \
         {0: 0, 1: 1}
+    # one of identical slots edited: it alone is the edit, the others stay where they stood
+    four = parse("a <man>, a <man>, a <man>, a <man>")
+    fit = parse("a <man>, a <fit man>, a <man>, a <man>")
+    assert match_marks(four, fit) == {0: 0, 2: 2, 3: 3}
+    assert edited_marks(four, fit) == {1: 1}
     # one slot become two (or a slot become a list) is no single edit: nothing follows
     assert edited_marks(parse("a <man> on a beach"), parse("a <man> and <woman> on a beach")) == {}
     assert edited_marks(parse("a <man> on a beach"), parse("a {man|woman} on a beach")) == {}

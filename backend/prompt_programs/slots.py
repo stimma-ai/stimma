@@ -478,6 +478,10 @@ def match_marks(old: Parsed, new: Parsed) -> Dict[int, int]:
     part the same part."""
     from difflib import SequenceMatcher
     ta, tb = _tokens(old), _tokens(new)
+    one = _one_changed(ta, tb)
+    if one is not None:   # only one token changed (a slot's words): every other part stands where it stood
+        marks = [i for i, t in enumerate(ta) if isinstance(t, tuple)]
+        return {m: m for m, i in enumerate(marks) if i != one or ta[i] == tb[i]}
 
     def pairs(a: List[Any], b: List[Any]) -> Dict[int, int]:
         out: Dict[int, int] = {}
@@ -497,6 +501,15 @@ def match_marks(old: Parsed, new: Parsed) -> Dict[int, int]:
     return out
 
 
+def _one_changed(ta: List[Any], tb: List[Any]) -> Optional[int]:
+    """The one place two token lists of the same length differ, if they differ in exactly one.
+    (difflib lines repeated parts up unreliably: one of four identical slots edited.)"""
+    if len(ta) != len(tb):
+        return None
+    diff = [i for i, (a, b) in enumerate(zip(ta, tb)) if a != b]
+    return diff[0] if len(diff) == 1 else None
+
+
 def edited_marks(old: Parsed, new: Parsed, matched: Optional[Dict[int, int]] = None) -> Dict[int, int]:
     """Which slot of `new` each slot of `old` became when only its words were edited (<man> to
     <fit man>), by place in _marked's order: the one slot in a stretch of the text the edit
@@ -511,6 +524,12 @@ def edited_marks(old: Parsed, new: Parsed, matched: Optional[Dict[int, int]] = N
     mark_b = {j: m for m, j in enumerate(j for j, t in enumerate(tb) if isinstance(t, tuple))}
     taken = set(matched.values())
     out: Dict[int, int] = {}
+    one = _one_changed(ta, tb)
+    if one is not None:
+        if one in mark_a and ta[one][1] == "slot" and tb[one][1:2] == ("slot",) and isinstance(tb[one], tuple) \
+                and mark_a[one] not in matched and mark_b[one] not in taken:
+            out[mark_a[one]] = mark_b[one]
+        return out
     for tag, i1, i2, j1, j2 in SequenceMatcher(None, ta, tb, autojunk=False).get_opcodes():
         if tag != "replace":
             continue

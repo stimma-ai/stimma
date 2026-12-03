@@ -568,16 +568,11 @@ export function editedIds(prev: Shown | null | undefined, next: Landed): Record<
   return out
 }
 
-/** What a slot's choice keeps when its words are edited: what isn't words (a person's age,
-    gender and descent, the way it varies, left as written). Pinned variants and the user's own
-    were for the old words, and go. */
+/** What a slot's choice keeps when its words are edited: a person's age, gender and descent.
+    Pinned variants and the user's own were for the old words, and go; so does the way it
+    varies, which the new words are read for afresh. */
 export function keptThroughEdit(s: ChoiceState | null | undefined): ChoiceState | null {
-  if (!s) return null
-  return cleanState({
-    ...(s.seeds ? { seeds: s.seeds } : {}),
-    ...(s.mode ? { mode: s.mode } : {}),
-    ...(s.off ? { off: true } : {}),
-  })
+  return s?.seeds && !s.off ? cleanState({ seeds: s.seeds }) : null
 }
 
 /** Where an answer for slot `id` of the program `start` belongs now: the same id while the

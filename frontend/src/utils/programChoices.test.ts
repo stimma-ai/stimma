@@ -220,8 +220,8 @@ test('a slot whose words were edited keeps the picks that aren’t words, not it
   assert.deepEqual(editedIds(prev, next), { man: 'fit_man' })
   assert.deepEqual(editedIds(prev, { ...next, from: 'other' }), {})
   const seeds = { descent: { values: ['Korean'] }, age: { years: [30] }, gender: { values: ['man'] } }
-  assert.deepEqual(keptThroughEdit({ values: ['a tall man'], add: ['my man'], seeds, mode: 'kind', from: 2 }), { seeds, mode: 'kind' })
-  assert.deepEqual(keptThroughEdit({ off: true, add: ['my man'] }), { off: true })
+  assert.deepEqual(keptThroughEdit({ values: ['a tall man'], add: ['my man'], seeds, mode: 'kind', from: 2 }), { seeds })
+  assert.equal(keptThroughEdit({ off: true, add: ['my man'] }), null)
   assert.equal(keptThroughEdit({ values: ['a tall man'] }), null)
   assert.equal(keptThroughEdit(null), null)
 })
