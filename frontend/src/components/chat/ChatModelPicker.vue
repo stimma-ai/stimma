@@ -53,7 +53,7 @@
         aria-label="Choose a model"
         @keydown="handleKeydown"
       >
-        <div class="flex-shrink-0 border-b border-edge p-2">
+        <div v-if="showSearch" class="flex-shrink-0 border-b border-edge p-2">
           <div class="relative">
             <svg class="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-content-muted" fill="none" viewBox="0 0 24 24" stroke-width="1.75" stroke="currentColor" aria-hidden="true">
               <path stroke-linecap="round" stroke-linejoin="round" d="m21 21-4.35-4.35m1.35-5.4a6.75 6.75 0 1 1-13.5 0 6.75 6.75 0 0 1 13.5 0Z" />
@@ -65,19 +65,8 @@
               autocomplete="off"
               aria-label="Search models"
               placeholder="Search models…"
-              class="w-full rounded-md border border-transparent bg-overlay-subtle py-2 pl-9 pr-8 text-sm text-content placeholder:text-content-muted focus:border-accent focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+              class="w-full rounded-md border border-transparent bg-overlay-subtle py-2 pl-9 pr-3 text-sm text-content placeholder:text-content-muted focus:border-accent focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
             />
-            <button
-              v-if="searchQuery"
-              type="button"
-              class="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-1 text-content-muted hover:bg-overlay-subtle hover:text-content"
-              aria-label="Clear model search"
-              @click="searchQuery = ''"
-            >
-              <svg class="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
-                <path d="M4.47 4.47a.75.75 0 0 1 1.06 0L10 8.94l4.47-4.47a.75.75 0 1 1 1.06 1.06L11.06 10l4.47 4.47a.75.75 0 1 1-1.06 1.06L10 11.06l-4.47 4.47a.75.75 0 0 1-1.06-1.06L8.94 10 4.47 5.53a.75.75 0 0 1 0-1.06Z" />
-              </svg>
-            </button>
           </div>
         </div>
 
@@ -95,126 +84,75 @@
                 :key="model.slug"
                 @click="selectModel(model)"
                 class="w-full px-3 py-1.5 text-left flex items-center gap-2 transition-colors"
-                :class="modelButtonClass(model, 'bg-blue-500/10')"
+                :class="modelButtonClass(model)"
               >
                 <div class="flex-1 min-w-0">
                   <div class="text-sm text-content">{{ model.name }}</div>
                   <div v-if="model.description" class="text-[11px] leading-snug text-content-muted whitespace-normal break-words">{{ model.description }}</div>
                 </div>
-                <svg v-if="isSelectedModel(model)" class="w-4 h-4 text-blue-400 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor">
+                <svg v-if="isSelectedModel(model)" class="w-4 h-4 text-selection flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor">
                   <path stroke-linecap="round" stroke-linejoin="round" d="m4.5 12.75 6 6 9-13.5" />
                 </svg>
               </button>
-              <div v-if="recentModels.length > 0 || displayPickerModels.length > 0 || filteredCollapsedModels.length > 0" class="my-1 border-t border-edge" />
             </template>
 
-          <template v-if="recentModels.length">
-            <div class="flex items-center gap-1.5 px-3 pb-1 pt-1.5 text-xs font-semibold text-content-secondary">
-              <svg class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke-width="1.75" stroke="currentColor" aria-hidden="true">
-                <path stroke-linecap="round" stroke-linejoin="round" d="M12 6v6h4.5m4.5 0a9 9 0 1 1-9-9 9 9 0 0 1 9 9Z" />
-              </svg>
-              Recent
-            </div>
-            <button
-              v-for="model in recentModels"
-              :key="`recent-${model.slug}`"
-              @click="selectModel(model)"
-              class="flex w-full items-center gap-2 px-3 py-2 text-left transition-colors"
-              :class="modelButtonClass(model, model.source === 'stimma_cloud' ? 'bg-cyan-500/10' : 'bg-blue-500/10')"
+            <!-- One group per connection: local servers first, Stimma Cloud last. -->
+            <div
+              v-for="(group, index) in filteredGroups"
+              :key="group.id"
+              :data-model-group="group.id"
+              :class="index || filteredAutoModels.length ? 'mt-1 border-t border-edge-subtle pt-1' : ''"
             >
-              <ModelVendorIcon :model="model" size="sm" />
-              <div class="min-w-0 flex-1">
-                <div class="truncate text-sm text-content">{{ model.name }}</div>
-                <div class="truncate text-[11px] text-content-muted">{{ modelSubtitle(model) }}</div>
+              <div class="flex items-center gap-2 px-3 pb-1 pt-2">
+                <span v-if="group.icon === 'stimma'" class="block h-4 w-4 shrink-0 bg-current text-cyan-500 [mask-image:url('/logo.svg')] [mask-position:center] [mask-repeat:no-repeat] [mask-size:contain] [-webkit-mask-image:url('/logo.svg')] [-webkit-mask-position:center] [-webkit-mask-repeat:no-repeat] [-webkit-mask-size:contain]" aria-hidden="true" />
+                <ProviderBrandIcon v-else :provider="group.icon" size="sm" />
+                <span class="text-xs font-semibold text-content-secondary">{{ group.name }}</span>
+                <Tag v-if="group.tag">{{ group.tag }}</Tag>
+                <span v-if="group.sub" class="ml-auto truncate text-[11px]" :class="group.warn ? 'text-amber-400' : 'text-content-muted'">{{ group.sub }}</span>
               </div>
-              <svg v-if="isSelectedModel(model)" class="h-4 w-4 flex-shrink-0" :class="model.source === 'stimma_cloud' ? 'text-cyan-400' : 'text-blue-400'" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor">
-                <path stroke-linecap="round" stroke-linejoin="round" d="m4.5 12.75 6 6 9-13.5" />
-              </svg>
-            </button>
-            <div v-if="displayPickerModels.length > 0 || filteredCollapsedModels.length > 0" class="my-1 border-t border-edge" />
-          </template>
-
-          <!-- Models (cloud + local, one flat list; provenance lives in the subtitle) -->
-          <div v-if="displayPickerModels.length > 0" class="px-3 pb-1 pt-1.5 text-xs font-semibold text-content-secondary">
-            {{ hasSearch ? 'Matching models' : 'Models' }}
-          </div>
-          <button
-            v-for="model in displayPickerModels"
-            :key="model.slug"
-            @click="selectModel(model)"
-            class="w-full px-3 py-2 text-left flex items-center gap-2 transition-colors"
-            :class="modelButtonClass(model, model.source === 'stimma_cloud' ? 'bg-cyan-500/10' : 'bg-blue-500/10')"
-          >
-            <ModelVendorIcon :model="model" size="sm" />
-            <div class="flex-1 min-w-0">
-              <div class="text-sm text-content">{{ model.name }}</div>
-              <div v-if="model.source === 'stimma_cloud'" class="truncate text-[11px] leading-snug">
-                <span class="text-content-muted"><span v-if="modelVendorLabel(model)">{{ modelVendorLabel(model) }} · </span>{{ modelSourceLine(model) }}<span v-if="model.cost_tier"> · {{ model.cost_tier }}</span></span>
-              </div>
-              <div
-                v-else-if="model.endpoint_model"
-                class="text-[11px] leading-snug font-mono text-content-muted truncate"
-                :title="model.endpoint_url ? `${model.endpoint_url} (${model.endpoint_model})` : model.endpoint_model"
-              >{{ model.endpoint_model }}</div>
-              <div v-else-if="model.description" class="text-[11px] leading-snug text-content-muted whitespace-normal break-words"><template v-if="modelVendorLabel(model)">{{ modelVendorLabel(model) }} · </template>{{ model.description }}</div>
-            </div>
-            <svg v-if="isSelectedModel(model)" class="w-4 h-4 flex-shrink-0" :class="model.source === 'stimma_cloud' ? 'text-cyan-400' : 'text-blue-400'" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor">
-              <path stroke-linecap="round" stroke-linejoin="round" d="m4.5 12.75 6 6 9-13.5" />
-            </svg>
-          </button>
-
-          <!-- The same models through other accounts: reachable, never in the way -->
-          <template v-if="filteredCollapsedModels.length">
-            <button
-              v-if="!hasSearch"
-              type="button"
-              @click="showCollapsedRoutes = !showCollapsedRoutes"
-              class="flex w-full items-center justify-between border-t border-edge px-3 py-2 text-left text-[11px] text-content-muted hover:text-content-secondary"
-            >
-              <span>Same models on other accounts ({{ filteredCollapsedModels.length }})</span>
-              <svg class="h-3 w-3 transition-transform" :class="showCollapsedRoutes ? 'rotate-180' : ''" viewBox="0 0 12 12" fill="currentColor">
-                <path d="M3 4.5L6 8l3-3.5H3z" />
-              </svg>
-            </button>
-            <div v-else class="border-t border-edge px-3 pb-1 pt-2 text-xs font-semibold text-content-secondary">
-              Same models on other accounts
-            </div>
-            <button
-              v-if="showCollapsedRoutes || hasSearch"
-              v-for="model in filteredCollapsedModels"
-              :key="model.slug"
-              @click="selectModel(model)"
-              class="w-full px-3 py-2 text-left flex items-center gap-2 transition-colors"
-              :class="modelButtonClass(model, model.source === 'stimma_cloud' ? 'bg-cyan-500/10' : 'bg-blue-500/10')"
-            >
-              <ModelVendorIcon :model="model" size="sm" />
-              <div class="min-w-0 flex-1">
-                <div class="text-sm text-content">{{ model.name }}</div>
-                <div class="text-[11px] text-content-muted">{{ modelVendorLabel(model) }} · {{ modelSourceLine(model) }}<span v-if="model.cost_tier"> · {{ model.cost_tier }}</span></div>
-              </div>
-              <svg v-if="isSelectedModel(model)" class="h-4 w-4 flex-shrink-0" :class="model.source === 'stimma_cloud' ? 'text-cyan-400' : 'text-blue-400'" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor">
-                <path stroke-linecap="round" stroke-linejoin="round" d="m4.5 12.75 6 6 9-13.5" />
-              </svg>
-            </button>
-          </template>
-
-          <!-- Empty state -->
-          <div v-if="!hasModelResults" class="px-3 py-8 text-center text-xs text-content-muted">
-            {{ hasSearch ? `No models match “${searchQuery.trim()}”` : 'No models available' }}
-          </div>
-          </div>
-
-          <div v-if="reasoningOptions.length" class="flex-shrink-0 border-t border-edge px-3 py-2">
-            <div class="mb-1.5 text-[11px] font-medium text-content-muted">Reasoning</div>
-            <div class="flex flex-wrap gap-1">
               <button
-                v-for="level in reasoningOptions"
-                :key="level"
-                @click="selectReasoning(level)"
-                class="rounded-md border px-2 py-1 text-[11px] capitalize"
-                :class="level === currentReasoningLevel ? 'border-blue-500/50 bg-blue-500/15 text-blue-400' : 'border-edge-subtle bg-overlay-light text-content-secondary hover:text-content'"
-              >{{ reasoningLabel(level) }}</button>
+                v-for="model in group.models"
+                :key="model.slug"
+                type="button"
+                @click="selectModel(model)"
+                class="flex w-full items-center gap-2 py-2 pl-9 pr-3 text-left transition-colors"
+                :class="modelButtonClass(model)"
+              >
+                <span class="min-w-0 flex-1 truncate text-sm" :class="group.warn ? 'text-content-tertiary' : 'text-content'">{{ model.name }}</span>
+                <svg v-if="isSelectedModel(model)" class="h-4 w-4 shrink-0 text-selection" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="m4.5 12.75 6 6 9-13.5" />
+                </svg>
+              </button>
             </div>
+
+            <!-- Empty state -->
+            <div v-if="!hasModelResults" class="px-3 py-8 text-center text-xs text-content-muted">
+              {{ hasSearch ? `No models match “${searchQuery.trim()}”` : 'No models available' }}
+            </div>
+          </div>
+
+          <div class="flex flex-shrink-0 items-end gap-2 border-t border-edge px-3 py-2">
+            <div v-if="reasoningOptions.length" class="min-w-0">
+              <div class="mb-1.5 text-[11px] font-medium text-content-muted">Reasoning</div>
+              <div class="flex flex-wrap gap-1">
+                <button
+                  v-for="level in reasoningOptions"
+                  :key="level"
+                  @click="selectReasoning(level)"
+                  class="rounded-md border px-2 py-1 text-[11px] capitalize"
+                  :class="level === currentReasoningLevel ? 'border-blue-500/50 bg-blue-500/15 text-blue-400' : 'border-edge-subtle bg-overlay-light text-content-secondary hover:text-content'"
+                >{{ reasoningLabel(level) }}</button>
+              </div>
+            </div>
+            <button
+              type="button"
+              class="ml-auto flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-content-tertiary transition-colors duration-150 hover:bg-overlay-subtle hover:text-content focus-visible:outline-none focus-visible:ring-2 ring-accent/60 coarse:min-h-11 coarse:min-w-11"
+              title="AI connections"
+              aria-label="AI connections"
+              @click="openConnections"
+            >
+              <svg class="h-icon-nav w-icon-nav" fill="none" viewBox="0 0 24 24" stroke-width="1.75" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M10.5 6h9.75M10.5 6a1.5 1.5 0 1 1-3 0m3 0a1.5 1.5 0 1 0-3 0M3.75 6H7.5m3 12h9.75m-9.75 0a1.5 1.5 0 0 1-3 0m3 0a1.5 1.5 0 0 0-3 0m-3.75 0H7.5m9-6h3.75m-3.75 0a1.5 1.5 0 0 1-3 0m3 0a1.5 1.5 0 0 0-3 0m-9.75 0h9.75" /></svg>
+            </button>
           </div>
         </template>
       </div>
@@ -230,15 +168,20 @@ import { ref, computed, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import axios from 'axios'
 import { getApiBase } from '../../apiConfig'
 import { normalizeModelSlug, useAvailableModels } from '../../composables/useAvailableModels'
-import { makeProfileKey } from '../../utils/storageKeys'
 import ModelVendorIcon from '../models/ModelVendorIcon.vue'
+import ProviderBrandIcon from '../models/ProviderBrandIcon.vue'
+import Tag from '../ui/Tag.vue'
 import { getModelVendorInfo, sortModelsByBrand } from '../../utils/modelVendors'
 import { modelSourceLine } from '../../utils/modelFunding'
-import { syncedStorage } from '../../utils/workspaceStore'
+import { useAIConnections } from '../../composables/useAIConnections'
+import { PLAN_VENDORS, formatResetTime } from '../settings/connections/planVendors'
 
 const { allowsAutofocus } = useViewport()
 
-const MAX_RECENT_MODELS = 4
+// The menu lists what you connected; a search field appears only once
+// there's enough of it to need one.
+const SEARCH_THRESHOLD = 14
+const PLAN_ORDER = ['claude', 'chatgpt', 'antigravity']
 
 const props = defineProps({
   modelSlug: { type: String, default: null },
@@ -258,10 +201,9 @@ const container = ref(null)
 const dropdown = ref(null)
 const searchInput = ref(null)
 const isOpen = ref(false)
-const showCollapsedRoutes = ref(false)
 const searchQuery = ref('')
-const recentModelSlugs = ref(loadRecentModelSlugs())
 const dropdownStyle = ref({})
+const { store: plans } = useAIConnections()
 
 // The effective slug (what's actually being used)
 const effectiveSlug = computed(() => normalizeModelSlug(props.modelSlug || (props.projectId ? roleDefaults.value?.chat?.project : null) || globalDefault.value))
@@ -330,44 +272,53 @@ const currentTitle = computed(() => {
 
 const autoModels = computed(() => selectableModels.value.filter(m => m.source === 'auto'))
 const visibleAutoModels = computed(() => autoModels.value.filter(m => !m.resolved_slug))
-const cloudModels = computed(() => selectableModels.value.filter(m => m.source === 'stimma_cloud' && !m.collapsed))
-// Yours before Stimma's, the same order the routes rank in.
-const collapsedModels = computed(() => sortModelsByBrand([
-  ...selectableModels.value.filter(m => m.source === 'provider' && m.collapsed),
-  ...selectableModels.value.filter(m => m.source === 'stimma_cloud' && m.collapsed),
-]))
-const providerModels = computed(() => selectableModels.value.filter(m => m.source === 'provider' && !m.collapsed))
-const localModels = computed(() => selectableModels.value.filter(m => m.source === 'endpoint'))
-const pickerModels = computed(() => sortModelsByBrand([...providerModels.value, ...cloudModels.value, ...localModels.value]))
+const connectedModels = computed(() => selectableModels.value.filter(m => m.source !== 'auto'))
+
+/** One group per connection: local servers, plans, API keys, then Stimma Cloud. */
+const groups = computed(() => {
+  const byId = new Map()
+  const add = (id, rank, make, model) => {
+    if (!byId.has(id)) byId.set(id, { id, rank, models: [], ...make() })
+    byId.get(id).models.push(model)
+  }
+  for (const model of connectedModels.value) {
+    if (model.source === 'stimma_cloud') {
+      add('stimma_cloud', 4, () => ({ name: 'Stimma Cloud', icon: 'stimma', tag: 'Legacy' }), model)
+    } else if (model.source === 'endpoint' || model.provider_kind === 'local') {
+      const id = model.provider_id || 'endpoint'
+      add(`local:${id}`, 0, () => ({ name: model.provider_name || 'Local models', icon: 'local' }), model)
+    } else if (PLAN_ORDER.includes(model.provider_kind)) {
+      const kind = model.provider_kind
+      const status = plans.connections[kind]
+      const limit = status?.limit
+      add(kind, 1 + PLAN_ORDER.indexOf(kind) / 10, () => ({
+        name: PLAN_VENDORS[kind].name,
+        icon: PLAN_VENDORS[kind].icon,
+        sub: limit ? `Limit reached${limit.resets_at ? ` · resets at ${formatResetTime(limit.resets_at)}` : ''}` : status?.plan ? `${status.plan} plan` : '',
+        warn: Boolean(limit),
+      }), model)
+    } else {
+      add(`provider:${model.provider_id || model.provider_kind}`, 2, () => ({ name: model.provider_name || 'Models', icon: model.provider_kind }), model)
+    }
+  }
+  return [...byId.values()]
+    .sort((a, b) => a.rank - b.rank)
+    .map(group => ({ ...group, models: group.rank === 1 ? group.models : sortModelsByBrand(group.models) }))
+})
+const modelCount = computed(() => connectedModels.value.length)
+const showSearch = computed(() => modelCount.value > SEARCH_THRESHOLD)
 const searchTokens = computed(() => searchQuery.value.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean))
 const hasSearch = computed(() => searchTokens.value.length > 0)
 const filteredAutoModels = computed(() => visibleAutoModels.value.filter(modelMatchesSearch))
-const filteredPickerModels = computed(() => pickerModels.value.filter(modelMatchesSearch))
-const filteredCollapsedModels = computed(() => collapsedModels.value.filter(modelMatchesSearch))
-const recentModels = computed(() => {
-  if (hasSearch.value) return []
-  // A recent that a better route has since overtaken comes back on that route,
-  // so a model used before connecting an account doesn't keep spending the old one.
-  const seen = new Set()
-  return recentModelSlugs.value
-    .map(slug => {
-      const model = selectableModels.value.find(candidate => candidate.slug === slug)
-      return model?.collapsed ? selectableModels.value.find(candidate => candidate.slug === model.preferred_slug) : model
-    })
-    .filter(model => {
-      if (!model || model.source === 'auto' || seen.has(model.slug)) return false
-      seen.add(model.slug)
-      return true
-    })
-})
-const recentSlugSet = computed(() => new Set(recentModels.value.map(model => model.slug)))
-const displayPickerModels = computed(() => filteredPickerModels.value.filter(model => !recentSlugSet.value.has(model.slug)))
-const hasModelResults = computed(() => (
-  filteredAutoModels.value.length > 0
-  || recentModels.value.length > 0
-  || displayPickerModels.value.length > 0
-  || filteredCollapsedModels.value.length > 0
-))
+const filteredGroups = computed(() => groups.value
+  .map(group => ({ ...group, models: group.models.filter(modelMatchesSearch) }))
+  .filter(group => group.models.length))
+const hasModelResults = computed(() => filteredAutoModels.value.length > 0 || filteredGroups.value.length > 0)
+
+function openConnections() {
+  close()
+  window.dispatchEvent(new CustomEvent('open-settings', { detail: 'ai-services' }))
+}
 
 onMounted(() => {
   // Use the in-memory cache if it's fresh; only the first open of a run hits
@@ -392,9 +343,6 @@ function toggle() {
 function open() {
   if (triggerDisabled.value) return
   fetchModels(props.projectId)
-  recentModelSlugs.value = loadRecentModelSlugs()
-  // A chat on one of the tucked-away routes has to be able to see its own check.
-  showCollapsedRoutes.value = Boolean(selectedModel.value?.collapsed)
   isOpen.value = true
   document.addEventListener('keydown', handleKeydown)
   nextTick(() => {
@@ -407,12 +355,10 @@ function close() {
   document.removeEventListener('keydown', handleKeydown)
   isOpen.value = false
   searchQuery.value = ''
-  showCollapsedRoutes.value = false
 }
 
 async function selectModel(model) {
   if (!getSelectableModel(model.slug)) return
-  if (model.source !== 'auto') recordRecentModel(model.slug)
   close()
   const slug = model.slug
   const newSlug = slug
@@ -458,21 +404,13 @@ function isSelectedModel(model) {
   )
 }
 
-function modelButtonClass(model, selectedClass) {
-  if (isSelectedModel(model)) return selectedClass
-  return 'hover:bg-surface-raised'
+function modelButtonClass(model) {
+  if (isSelectedModel(model)) return 'bg-selection/10'
+  return 'hover:bg-overlay-subtle'
 }
 
 function modelVendorLabel(model) {
   return getModelVendorInfo(model)?.label || ''
-}
-
-function modelSubtitle(model) {
-  if (model.source === 'stimma_cloud') {
-    return [modelVendorLabel(model), modelSourceLine(model), model.cost_tier].filter(Boolean).join(' · ')
-  }
-  if (model.endpoint_model) return model.endpoint_model
-  return [modelVendorLabel(model), model.description].filter(Boolean).join(' · ')
 }
 
 function modelMatchesSearch(model) {
@@ -495,31 +433,6 @@ function modelMatchesSearch(model) {
     modelSourceLine(model),
   ].filter(Boolean).join(' ').toLocaleLowerCase()
   return searchTokens.value.every(token => text.includes(token))
-}
-
-function recentModelsStorageKey() {
-  return makeProfileKey('model_picker', 'recent')
-}
-
-function loadRecentModelSlugs() {
-  try {
-    const stored = JSON.parse(syncedStorage.getItem(recentModelsStorageKey()) || '[]')
-    return Array.isArray(stored)
-      ? stored.filter(slug => typeof slug === 'string' && slug !== 'auto').slice(0, MAX_RECENT_MODELS)
-      : []
-  } catch {
-    return []
-  }
-}
-
-function recordRecentModel(slug) {
-  const next = [slug, ...recentModelSlugs.value.filter(recentSlug => recentSlug !== slug)].slice(0, MAX_RECENT_MODELS)
-  recentModelSlugs.value = next
-  try {
-    syncedStorage.setItem(recentModelsStorageKey(), JSON.stringify(next))
-  } catch {
-    // Recents are a convenience; model selection should still work if storage is unavailable.
-  }
 }
 
 function handleKeydown(e) {

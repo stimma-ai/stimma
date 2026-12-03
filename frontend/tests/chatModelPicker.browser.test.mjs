@@ -13,12 +13,14 @@ const built = await build({ ...base, configFile: false, logLevel: 'error',
 const output = (Array.isArray(built) ? built : [built]).flatMap(result => result.output)
 
 const route = (slug, source, extra) => ({ slug, source, name: 'GPT-6.1 Sol', model_vendor: 'openai', available: true, status: 'available', ...extra })
-const chatgpt = route('chatgpt-1:gpt-6.1-sol', 'provider', { provider_kind: 'chatgpt', provider_name: 'ChatGPT', description: 'via ChatGPT' })
-const key = route('openai-1:gpt-6.1-sol', 'provider', { provider_kind: 'openai', provider_name: 'OpenAI', description: 'via OpenAI', collapsed: true, preferred_slug: chatgpt.slug })
+const chatgpt = route('chatgpt-1:gpt-6.1-sol', 'provider', { provider_id: 'chatgpt-1', provider_kind: 'chatgpt', provider_name: 'ChatGPT', description: 'via ChatGPT' })
+const key = route('openai-1:gpt-6.1-sol', 'provider', { provider_id: 'openai-1', provider_kind: 'openai', provider_name: 'OpenAI', description: 'via OpenAI', collapsed: true, preferred_slug: chatgpt.slug })
 const cloud = route('stimma:gpt-6.1-sol', 'stimma_cloud', { cost_tier: '$$$', collapsed: true, preferred_slug: chatgpt.slug })
+const local = route('local-1:qwen38', 'provider', { name: 'qwen38', model_vendor: null, provider_id: 'local-1', provider_kind: 'local', provider_name: 'gpu-box:8000' })
 const auto = { slug: 'auto', source: 'auto', name: 'Auto: GPT-6.1 Sol', available: true, status: 'available', resolved_slug: chatgpt.slug }
+const many = Array.from({ length: 14 }, (_, i) => route(`openrouter-1:model-${i}`, 'provider', { name: `Model ${i}`, provider_id: 'openrouter-1', provider_kind: 'openrouter', provider_name: 'OpenRouter' }))
 
-async function boot(t, { modelSlug = null, roles = {}, catalogFailures = 0 } = {}) {
+async function boot(t, { modelSlug = null, roles = {}, catalogFailures = 0, extra = [] } = {}) {
   let failuresLeft = catalogFailures
   const browser = await chromium.launch()
   t.after(() => browser.close())
@@ -27,7 +29,7 @@ async function boot(t, { modelSlug = null, roles = {}, catalogFailures = 0 } = {
     const path = new URL(route.request().url()).pathname
     if (path === '/') return route.fulfill({ contentType: 'text/html', body: '<div id="app"></div><div id="settings"></div>' })
     if (path.endsWith('/models/available') && failuresLeft > 0) { failuresLeft--; return route.fulfill({ status: 502, json: { detail: 'unavailable' } }) }
-    if (path.endsWith('/models/available')) return route.fulfill({ json: { models: [auto, cloud, key, chatgpt], global_default: 'auto', cloud_status: 'available', llm_configured: true } })
+    if (path.endsWith('/models/available')) return route.fulfill({ json: { models: [auto, cloud, key, chatgpt, local, ...extra], global_default: 'auto', cloud_status: 'available', llm_configured: true } })
     return route.fulfill({ json: {} })
   })
   await page.goto('http://chat-model-picker.test/')
@@ -44,42 +46,33 @@ async function openPicker(t, options) {
 }
 
 const rows = dialog => dialog.getByRole('button', { name: /GPT-6\.1 Sol/ })
-const disclosure = dialog => dialog.getByRole('button', { name: /Same models on other accounts/ })
+const groupNames = dialog => dialog.locator('[data-model-group] > div:first-child')
 
-test('one row per model until the other accounts are asked for', async t => {
+test('lists what is connected, one group per connection, local first and Stimma Cloud last', async t => {
   const { dialog } = await openPicker(t)
-  await expect(rows(dialog)).toHaveCount(1)
-  await expect(rows(dialog)).toContainText('via ChatGPT')
-  await expect(disclosure(dialog)).toContainText('(2)')
-
-  await disclosure(dialog).click()
+  await expect(groupNames(dialog)).toHaveText([/gpu-box:8000/, /ChatGPT/, /OpenAI/, /Stimma Cloud\s*Legacy/])
   await expect(rows(dialog)).toHaveCount(3)
-  await expect(rows(dialog).nth(1)).toContainText('Uses your OpenAI balance')
-  await expect(rows(dialog).nth(2)).toContainText('Uses Stimma Account credits')
+  await expect(dialog.getByRole('searchbox')).toHaveCount(0)
 })
 
-test('a chat pinned to a tucked-away route opens showing its check', async t => {
+test('a chat pinned to Stimma Cloud opens showing its check there', async t => {
   const { dialog } = await openPicker(t, { modelSlug: cloud.slug })
-  await expect(rows(dialog)).toHaveCount(3)
-  await expect(rows(dialog).nth(2).locator('svg path[d^="m4.5 12.75"]')).toHaveCount(1)
+  const group = dialog.locator('[data-model-group="stimma_cloud"]')
+  await expect(group.locator('svg path[d^="m4.5 12.75"]')).toHaveCount(1)
 })
 
-test('search reaches every route', async t => {
-  const { dialog } = await openPicker(t)
+test('search appears once there are many models, and reaches every connection', async t => {
+  const { dialog } = await openPicker(t, { extra: many })
   await dialog.getByRole('searchbox').fill('stimma')
   await expect(rows(dialog)).toHaveCount(1)
-  await expect(rows(dialog)).toContainText('Uses Stimma Account credits')
+  await expect(groupNames(dialog)).toHaveText([/Stimma Cloud/])
 })
 
-test('a recent on a tucked-away route comes back on the route the list leads with', async t => {
+test('the gear opens AI connections', async t => {
   const { page, dialog } = await openPicker(t)
-  await disclosure(dialog).click()
-  await rows(dialog).nth(2).click()
-  await page.evaluate(() => { window.pickerTest.modelSlug = null })
-  await page.locator('#app button').click()
-  await expect(rows(dialog)).toHaveCount(1)
-  await expect(rows(dialog)).toContainText('via ChatGPT')
-  await expect(dialog.getByText('Recent')).toBeVisible()
+  await page.evaluate(() => window.addEventListener('open-settings', event => { window.openedSettings = event.detail }))
+  await dialog.getByRole('button', { name: 'AI connections' }).click()
+  await expect.poll(() => page.evaluate(() => window.openedSettings)).toBe('ai-services')
 })
 
 test('settings offer one route, plus the one a row is already pinned to', async t => {
