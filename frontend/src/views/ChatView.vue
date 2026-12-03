@@ -1417,12 +1417,24 @@
       :inline="!docked"
       @update:index="onSlideshowIndex"
       @close="closeSlideshow"
-      :review="sheetReviewing"
       :container-type="sheetSlideshow ? 'sheet' : null"
+      :context-key="slideshowContextKey"
       @compare-with-source="handleCompareFromSlideshow"
     >
-      <template v-if="sheetReviewing" #review="{ index, part, open, toggle }">
-        <SheetSlideshowReviewBar :sheet="sheetSlideshow.sheet" :entry="sheetSlideshow.list[index] ?? null" :part="part" :open="open" @toggle="toggle" />
+      <template v-if="sheetReviewing || artifactVersions" #context="{ part, item, compact, matte, goTo }">
+        <template v-if="part === 'end'">
+          <SheetSlideshowContext v-if="sheetReviewing" :sheet="sheetSlideshow.sheet" :entry="sheetSlideshowEntry(item)" :compact="compact" :matte="matte" />
+          <ArtifactSlideshowVersion
+            v-else
+            :entries="artifactSlideshow"
+            :revisions="artifactStage.revisions.value"
+            :latest-revision-id="artifactStage.latestRevisionId.value"
+            :item="item"
+            :go-to="goTo"
+            :compact="compact"
+            :matte="matte"
+          />
+        </template>
       </template>
     </SlideshowMode>
 
@@ -1502,7 +1514,10 @@ import ArtifactStage from '../components/chat/ArtifactStage.vue'
 import ArtifactVersionChip from '../components/chat/ArtifactVersionChip.vue'
 import SheetChatChip from '../components/sheets/SheetChatChip.vue'
 import SheetReviewMessage from '../components/sheets/SheetReviewMessage.vue'
-import SheetSlideshowReviewBar from '../components/sheets/SheetSlideshowReviewBar.vue'
+import SheetSlideshowContext from '../components/sheets/SheetSlideshowContext.vue'
+import ArtifactSlideshowVersion from '../components/chat/ArtifactSlideshowVersion.vue'
+import { pictureAnchor } from '../components/sheets/sheetHtml'
+import { starsForKey, versionIndexForKey } from '../utils/slideshowHostKeys'
 import { SHEET_SLIDESHOW } from '../components/sheets/useContactSheet'
 import { useArtifactStage, parseArtifactMeta, pinnedRevisionFor, CHAT_MIN_WIDTH, PANEL_MIN_WIDTH } from '../composables/useArtifactStage'
 import GridGenerationDisplay from '../components/chat/GridGenerationDisplay.vue'
@@ -3119,9 +3134,38 @@ function onSlideshowIndex(index) {
 }
 
 // A contact sheet's slideshow: the app's slideshow over the sheet's media in
-// sheet order, with the sheet's review bar where flow approval sits.
+// sheet order, with the sheet's rating and comments in the control bar.
 const sheetSlideshow = shallowRef(null)
 const sheetReviewing = computed(() => !!sheetSlideshow.value && !sheetSlideshow.value.sheet.readonly.value)
+// The sheet entry a slideshow item shows.
+function sheetSlideshowEntry(item) {
+  return sheetSlideshow.value?.list.find(entry => `sheet:${entry.mediaId}` === item?._slideshowItemKey) ?? null
+}
+// The artifact's versions (not a set's members): the bar shows which one.
+const artifactVersions = computed(() => !!artifactSlideshow.value?.some(entry => entry.revisionId != null))
+// The hosts' keys: a stars sheet's 1–5 (the same number clears), the
+// artifact's [ older and ] newer version.
+function slideshowContextKey(key, { item, goTo }) {
+  if (sheetReviewing.value) {
+    const sheet = sheetSlideshow.value.sheet
+    const anchor = pictureAnchor(sheet.root.value, sheetSlideshowEntry(item))
+    if (!anchor || sheet.ratingStyle(anchor) !== 'stars') return null
+    const stars = starsForKey(key, sheet.reviewOf(anchor).stars)
+    if (stars === undefined) return null
+    sheet.setReview(anchor, { stars })
+    return stars ? { text: `${stars}★`, tone: 'text-amber-400' } : 'Rating cleared'
+  }
+  if (artifactVersions.value) {
+    const entries = artifactSlideshow.value
+    const index = entries.findIndex(entry => entry.key === item?._slideshowItemKey)
+    const target = index === -1 ? undefined : versionIndexForKey(key, index, entries.length)
+    if (target === undefined) return null
+    if (target !== index) goTo(target)
+    const revision = artifactStage.revisions.value.find(rev => rev.id === entries[target].revisionId)
+    return revision ? `v${revision.revision_number}` : true
+  }
+  return null
+}
 const sheetSlideshowKeys = computed(() => (sheetSlideshow.value?.list || []).map(entry => `sheet:${entry.mediaId}`))
 const sheetSlideshowLabels = computed(() => Object.fromEntries((sheetSlideshow.value?.list || [])
   .map(entry => [`sheet:${entry.mediaId}`, entry.caption || entry.section || ''])))

@@ -200,6 +200,17 @@ export function sheetMediaList(root: HTMLElement, include?: string | null, all =
   return out
 }
 
+/**
+ * Where a picture's review lives when the slideshow shows it: the first tile
+ * (a media or a comparison's after side) showing that media, else its entry.
+ */
+export function pictureAnchor(root: Element | null, entry: SheetMediaEntry | null): string {
+  if (!entry) return ''
+  const tile = root ? Array.from(root.querySelectorAll('stimma-media, stimma-compare'))
+    .find(el => el.id && mediaIdOfRef(el.getAttribute('ref') || el.getAttribute('b')) === entry.mediaId) : null
+  return tile?.id || entry.id || ''
+}
+
 function attrsOf(el: Element): Record<string, string | boolean> {
   const out: Record<string, string | boolean> = {}
   for (const attr of Array.from(el.attributes)) out[attr.name] = attr.value === '' ? true : attr.value

@@ -6,13 +6,17 @@ import { sanitizeSvg } from '../utils/sanitizeHtml'
 const props = defineProps({
   markers: { type: Array, default: () => [] },
   isActive: { type: Function, required: true },
+  // How many 44px buttons fit beside what else shares the bar.
+  room: { type: Number, default: 4 },
 })
 defineEmits(['toggle'])
 const open = ref(false)
 onDeactivated(() => { open.value = false })
-// Four fit at 320px without shrinking the touch targets. Reserve the fourth
-// slot for overflow only when the catalog actually needs it; preserve order.
-const inlineMarkers = computed(() => props.markers.length > 4 ? props.markers.slice(0, 3) : props.markers)
+// Four fit at 320px without shrinking the touch targets; fewer when the bar
+// carries more. Reserve the last slot for overflow only when the catalog
+// actually needs it; preserve order.
+const overflows = computed(() => props.markers.length > Math.max(1, props.room))
+const inlineMarkers = computed(() => overflows.value ? props.markers.slice(0, Math.max(1, props.room) - 1) : props.markers)
 </script>
 
 <template>
@@ -25,9 +29,9 @@ const inlineMarkers = computed(() => props.markers.length > 4 ? props.markers.sl
       @click.stop="$emit('toggle', marker.id)">
       <span class="icon-container flex h-6 w-6 items-center justify-center" :class="isActive(marker.id) ? '' : 'marker-glyph-off'" v-html="sanitizeSvg(marker.icon_svg)" />
     </button>
-    <button v-if="markers.length > 4" type="button"
+    <button v-if="overflows" type="button"
       class="flex h-11 w-11 shrink-0 items-center justify-center rounded-md font-mono text-xs text-content-secondary hover:bg-overlay-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
-      :aria-label="`${markers.length - 3} more markers`" @click="open = true">+{{ markers.length - 3 }}</button>
+      :aria-label="`${markers.length - inlineMarkers.length} more markers`" @click="open = true">+{{ markers.length - inlineMarkers.length }}</button>
     <Sheet :show="open" @close="open = false">
       <div class="px-4 pb-2">
         <div class="flex items-center justify-between">

@@ -11,10 +11,67 @@
       :random-seed="slideshowState.randomSeed"
       :auto-advance-on-new="slideshowState.autoAdvanceOnNew"
       :inline="true"
+      :context-key="slideshowContextKey"
       @close="exitSlideshow"
       @compare-with-source="handleCompareFromSlideshow"
       @update:current-media-id="onSlideshowItem"
-    />
+    >
+      <!-- The result row, in the bar: auto-trash beside the markers; the
+           generation time, Fluent and Remix at the end. -->
+      <template #context="{ part, item, vertical, matte, compact, roomy, showInfo }">
+        <template v-if="part === 'start'">
+          <SlideshowBarButton
+            v-if="slideshowResult(item)?.expires"
+            :title="`Auto-trash in ${slideshowResult(item).expires} · click to keep`"
+            :tone="slideshowResult(item).soon ? 'text-red-400' : 'text-amber-400'"
+            :compact="compact"
+            :matte="matte"
+            data-keep-button
+            @click="keepSlideshowResult(slideshowResult(item).job)"
+          >
+            <ClockIcon class="w-icon-canvas h-icon-canvas" aria-hidden="true" />
+            <span v-if="slideshowResult(item).soon && !vertical" class="font-mono text-[11px] tabular-nums leading-none">{{ slideshowResult(item).expires }}</span>
+          </SlideshowBarButton>
+        </template>
+        <template v-else-if="part === 'end' && slideshowResult(item)">
+          <!-- A narrow phone has Info in its top row instead. -->
+          <SlideshowBarButton
+            v-if="!compact || (roomy && slideshowResult(item).time)"
+            :title="slideshowResult(item).time ? `Generated in ${slideshowResult(item).time}s · click for details` : 'Generation details'"
+            :compact="compact"
+            :matte="matte"
+            @click="showInfo()"
+          >
+            <template v-if="slideshowResult(item).time && !vertical">
+              <span class="font-mono text-[12px] tabular-nums">{{ slideshowResult(item).time }}s</span>
+              <Caret class="-ml-0.5 opacity-70" />
+            </template>
+            <InformationCircleIcon v-else class="w-icon-canvas h-icon-canvas" aria-hidden="true" />
+          </SlideshowBarButton>
+          <SlideshowBarButton
+            v-if="slideshowResult(item).run"
+            title="Use in your prompt"
+            aria-haspopup="menu"
+            :compact="compact"
+            :matte="matte"
+            data-use-button
+            @click="openUse(slideshowResult(item).run, $event.currentTarget)"
+          >
+            <FluentIcon class="w-icon-canvas h-icon-canvas" />
+          </SlideshowBarButton>
+          <SlideshowBarButton
+            title="Remix: load this image's settings"
+            :compact="compact"
+            :matte="matte"
+            @click="remixFromSlideshow(slideshowResult(item).job.result_media_id)"
+          >
+            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" class="w-icon-canvas h-icon-canvas">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M19.5 12c0-1.232-.046-2.453-.138-3.662a4.006 4.006 0 0 0-3.7-3.7 48.678 48.678 0 0 0-7.324 0 4.006 4.006 0 0 0-3.7 3.7c-.017.22-.032.441-.046.662M19.5 12l3-3m-3 3-3-3m-12 3c0 1.232.046 2.453.138 3.662a4.006 4.006 0 0 0 3.7 3.7 48.656 48.656 0 0 0 7.324 0 4.006 4.006 0 0 0 3.7-3.7c.017-.22.032-.441.046-.662M4.5 12l3 3m-3-3-3 3" />
+            </svg>
+          </SlideshowBarButton>
+        </template>
+      </template>
+    </SlideshowMode>
 
     <!-- Compare Mode (overlays slideshow when active) -->
     <CompareMode
@@ -1310,6 +1367,9 @@ import AgentIcon from '../components/icons/AgentIcon.vue'
 import { pageHeaderClass } from '../components/ui/pageHeader'
 import IconButton from '../components/ui/IconButton.vue'
 import Caret from '../components/ui/Caret.vue'
+import SlideshowBarButton from '../components/SlideshowBarButton.vue'
+import { assetIdOf } from '../utils/assetIdentity'
+import { expiresSoon } from '../utils/slideshowHostKeys'
 import OverflowButton from '../components/ui/OverflowButton.vue'
 import { useWebSocket } from '../composables/useWebSocket'
 import { useRealtimeTopic } from '../composables/useRealtimeTopic'
@@ -3628,6 +3688,43 @@ function jobForSlideshowItem(identity: number): any | null {
     || jobs.find((j: any) => j.result_asset_id == null && j.result_media_id === identity)
     || jobs.find((j: any) => jobsManager?.mediaData.value?.[j.result_media_id]?.asset_id === identity)
     || null
+}
+// The result on the slideshow's screen, for its part of the bar: the same
+// auto-trash, generation time, Fluent and Remix as the result row.
+function slideshowResult(item: any) {
+  const identity = item ? assetIdOf(item) : null
+  // Results the rail no longer holds (shifted out, or older history) come
+  // from the jobs the slideshow was handed.
+  const job = (identity != null ? jobForSlideshowItem(identity) : null)
+    ?? jobsManager?.slideshowJobs.get(item?._slideshowItemKey) ?? null
+  if (!job?.result_media_id) return null
+  const expires = job.expires_at ? formatRemainingTime(job.expires_at) : null
+  const time = jobsManager?.mediaGenerationTimes.value?.[job.result_media_id] ?? job.result_generation_time
+  return {
+    job,
+    expires,
+    soon: expiresSoon(expires),
+    time: time ? Math.round(time * 10) / 10 : null,
+    run: usableRun(job),
+  }
+}
+// Keep. The server's broadcast names a batch's output set, not each picture's
+// own job, so clear the clock here once the keep succeeds.
+async function keepSlideshowResult(job: any) {
+  if (await keepAsset(job.result_asset_id)) Object.assign(job, { expires_at: null, auto_delete_at: null })
+}
+// K keeps the result on screen, as its auto-trash clock does.
+function slideshowContextKey(key: string, { item }: { item: any }) {
+  if (key !== 'k') return null
+  const result = slideshowResult(item)
+  if (!result?.expires) return true
+  void keepSlideshowResult(result.job)
+  return 'Kept'
+}
+// Remix from the slideshow: back to the tool, with the image's settings.
+function remixFromSlideshow(mediaId: number) {
+  exitSlideshow()
+  handleRemixMedia(mediaId)
 }
 function onSlideshowItem(identity: number | null) {
   if (!slideshowState.autoAdvanceOnNew || identity == null) return

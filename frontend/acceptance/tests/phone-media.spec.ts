@@ -150,8 +150,8 @@ test.describe('phone lane: media touch paths', () => {
     // Hiding the strip must not put the remaining controls on the home indicator.
     await page.getByRole('button', { name: 'More', exact: true }).click();
     await page.getByRole('button', { name: /Filmstrip/ }).click();
-    const play = await page.getByRole('button', { name: 'Play slideshow', exact: true }).boundingBox();
-    expect(play!.y + play!.height).toBeLessThanOrEqual(390 - 21);
+    const more = await page.getByRole('button', { name: 'More', exact: true }).boundingBox();
+    expect(more!.y + more!.height).toBeLessThanOrEqual(390 - 21);
     await page.getByRole('button', { name: 'More', exact: true }).click();
     await page.getByRole('button', { name: /Filmstrip/ }).click();
     await page.setViewportSize({ width: 390, height: 844 });
