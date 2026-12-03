@@ -43,6 +43,10 @@ export interface ProgramSlot {
   /** Its id in the program the prepare named as shown (`from`), when it is the same slot there:
       what was chosen for it and its variants move over by this, not by the id. */
   was?: string
+  /** Its id in the program named as shown (`from`) when it is that slot with its words edited
+      (<man> to <fit man>): what was chosen for it that isn't words (a person's age, gender,
+      descent; the way it varies) moves over by this. Its variants don't: they were for the old words. */
+  edited?: string
 }
 
 export interface ProgramChoice {

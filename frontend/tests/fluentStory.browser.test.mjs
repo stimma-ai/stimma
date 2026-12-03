@@ -49,7 +49,7 @@ function readSlots(prompt, modes = {}) {
     const mode = modes[id]?.mode
     const named = words in NAMED
     const way = mode === 'one' || (!mode && named) ? { one: true } : mode === 'kind' && NAMED[words] ? { kind_of: NAMED[words] } : {}
-    slots.push({ id, n, kind: words === 'young man' ? 'person' : words === 'light' ? 'light' : 'free', label, words, span, line: 1, ...way, ...(mode ? { mode } : {}) })
+    slots.push({ id, n, kind: /\bman$/.test(words) ? 'person' : words === 'light' ? 'light' : 'free', label, words, span, line: 1, ...way, ...(mode ? { mode } : {}) })
     choices.push({ id, kind: 'variants', label, slot: id })
   }
   return { key: slots.length ? `k:${slots.map(s => s.words).join('|')}` : null, slots, choices }
@@ -102,6 +102,14 @@ async function open(t, { theme = 'dark', width = 900, height = 760, mobile = fal
       if (body.retry) failed.clear()
       const read = readSlots(body.prompt, body.choices)
       if (!read.key) return json({ key: null, slots: [], choices: [] })
+      // As public() says which part of the program shown (`key`) each one is: the same words in
+      // the same place `was` it, other words there are it `edited` (a stand-in for match_marks
+      // and edited_marks: slots by their order, the same number of them).
+      const shown = body.key && body.key !== read.key ? readSlots(body.key.slice(2).split('|').map(w => `<${w}>`).join(' ')).slots : null
+      if (shown?.length === read.slots.length) {
+        read.from = body.key
+        read.slots = read.slots.map((sl, i) => ({ ...sl, ...(shown[i].words === sl.words ? { was: shown[i].id } : { edited: shown[i].id }) }))
+      }
       // As slots.prepare answers: at once, every slot from the parse, each `reading` until it
       // is read (a slot read for an earlier prompt is read here too). Only a prepare that isn't
       // cache-only starts reading, in the background (`working`) for 700 ms.
@@ -112,9 +120,10 @@ async function open(t, { theme = 'dark', width = 900, height = 760, mobile = fal
       const done = new Set(read.slots.filter(sl => reads.get(sl.words) === 'read').map(sl => sl.id))
       if (done.size < read.slots.length) {
         const slots = read.slots.map(sl => done.has(sl.id) ? { ...sl, state: 'ready' }
-          : { id: sl.id, n: sl.n, kind: 'free', label: sl.words, words: sl.words, span: sl.span, line: sl.line, state: 'reading' })
-        const choices = read.choices.filter(c => done.has(c.slot))
-        return json({ key: read.key, slots, choices, reading: true, working: read.slots.some(sl => reads.get(sl.words) === 'working') })
+          : { id: sl.id, n: sl.n, kind: 'free', label: sl.words, words: sl.words, span: sl.span, line: sl.line, state: 'reading',
+              ...(sl.was ? { was: sl.was } : {}), ...(sl.edited ? { edited: sl.edited } : {}) })
+        const choices = read.choices
+        return json({ key: read.key, slots, choices, reading: true, working: read.slots.some(sl => reads.get(sl.words) === 'working'), ...(read.from ? { from: read.from } : {}) })
       }
       return json({ ...read, slots: read.slots.map(s => ({ ...s, state: failed.has(s.words) ? 'as_written' : 'ready' })), reading: false, working: false, example: 'A dorm room with a 24-year-old Korean man', seconds: 0.7,
         ...(body.include_program ? { seeds: { young_man: { banks: [{ role: 'descent', narrowed: ['Irish'] }] } }, example: 'Dorm room with a 21-year-old man', readings: { slots: [{ n: 1, kind: 'person', label: 'Young man' }] } } : {}) })
@@ -846,6 +855,30 @@ for (const width of [390, 900]) test(`numeric ages, custom ranges and presets at
   await expect(readout).toHaveText('Any age')
   const overflow = await card.evaluate(el => el.scrollWidth > el.clientWidth)
   assert.equal(overflow, false)
+})
+
+test('a person’s picks stay when the words of their slot are edited, and go once it isn’t a person', async t => {
+  const descent = { label: 'Descent', parts: [{ id: 'East Asia', values: ['Korean', 'Japanese', 'Chinese'] }, { id: 'Europe', values: ['Irish', 'Swedish'] }] }
+  const { page, mark, card, editor } = await open(t, { start: 'a <young man>', descent })
+  const choices = () => page.evaluate(() => window.options().programChoices || {})
+  await mark(1).click()
+  await card.locator('[data-filter="descent"]').click()
+  await card.locator('[data-region-box="East Asia"]').click()
+  await expect.poll(choices).toEqual({ young_man: { seeds: { descent: { groups: { region: ['East Asia'] } } } } })
+  // <young man> to <fit young man>: the same slot, its words edited. The descent stays (pinned
+  // variants, written for the old words, would go: programChoices.test.ts).
+  await editor.press('Home')
+  for (let i = 0; i < 3; i++) await editor.press('ArrowRight')
+  await page.keyboard.type('fit ')
+  await editor.press('End')
+  await expect.poll(() => text(page)).toBe('a <fit young man>')
+  await expect.poll(choices, { timeout: 5000 }).toEqual({ fit_young_man: { seeds: { descent: { groups: { region: ['East Asia'] } } } } })
+  // Its words edited to a thing that isn't a person: once read, the picks go.
+  await editor.press('End')
+  for (let i = 0; i < 4; i++) await editor.press('Backspace')
+  await page.keyboard.type('lamp>')
+  await expect.poll(() => text(page)).toBe('a <fit young lamp>')
+  await expect.poll(choices, { timeout: 6000 }).toEqual({})
 })
 
 for (const theme of ['dark', 'light']) test(`descent: a region’s box picks it whole or clears it, its name opens it; some picked shows a dash, ${theme}`, async t => {

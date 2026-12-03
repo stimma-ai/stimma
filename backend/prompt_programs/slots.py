@@ -497,6 +497,33 @@ def match_marks(old: Parsed, new: Parsed) -> Dict[int, int]:
     return out
 
 
+def edited_marks(old: Parsed, new: Parsed, matched: Optional[Dict[int, int]] = None) -> Dict[int, int]:
+    """Which slot of `new` each slot of `old` became when only its words were edited (<man> to
+    <fit man>), by place in _marked's order: the one slot in a stretch of the text the edit
+    replaced, standing for the one slot there before. Parts match_marks already matched are left
+    to it. Not the same part (its reading and variants were for the old words); what the user
+    chose for it that isn't words (a person's age, gender, descent) carries. Structure only."""
+    from difflib import SequenceMatcher
+    if matched is None:
+        matched = match_marks(old, new)
+    ta, tb = _tokens(old), _tokens(new)
+    mark_a = {i: m for m, i in enumerate(i for i, t in enumerate(ta) if isinstance(t, tuple))}
+    mark_b = {j: m for m, j in enumerate(j for j, t in enumerate(tb) if isinstance(t, tuple))}
+    taken = set(matched.values())
+    out: Dict[int, int] = {}
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, ta, tb, autojunk=False).get_opcodes():
+        if tag != "replace":
+            continue
+        a = [i for i in range(i1, i2) if i in mark_a]
+        b = [j for j in range(j1, j2) if j in mark_b]
+        if len(a) != 1 or len(b) != 1 or ta[a[0]][1] != "slot" or tb[b[0]][1] != "slot":
+            continue
+        m, n = mark_a[a[0]], mark_b[b[0]]
+        if m not in matched and n not in taken:
+            out[m] = n
+    return out
+
+
 def _was(p: _Prompt) -> Optional[Dict[str, Any]]:
     """For the prompt the editor shows (p.shown, when it is another prompt): which of its slots
     and lists each of this prompt's is, by id, so what the user chose and the options shown
@@ -513,7 +540,10 @@ def _was(p: _Prompt) -> Optional[Dict[str, Any]]:
         log.debug(f"[slots] the shown prompt {p.shown} can't be matched: {e}")
         return None
     ids_old, ids_new = _part_ids(old), _part_ids(p.parsed)
-    return {"from": p.shown, "ids": {ids_new[j]: ids_old[i] for i, j in match_marks(old, p.parsed).items()}}
+    matched = match_marks(old, p.parsed)
+    out: Dict[str, Any] = {"from": p.shown, "ids": {ids_new[j]: ids_old[i] for i, j in matched.items()}}
+    edited = {ids_new[j]: ids_old[i] for i, j in edited_marks(old, p.parsed, matched).items()}
+    return {**out, "edited": edited} if edited else out
 
 
 def _part_ids(parsed: Parsed) -> List[str]:
@@ -1041,5 +1071,5 @@ def raw_spans(prompt: str, entry: Dict[str, Any]) -> List[Optional[Tuple[Span, i
 
 
 __all__ = ["Parsed", "SLOT_RE", "SLOTS_VERSION", "Segment", "TECH_TAG_RE", "compose", "current", "find_slots", "idle",
-           "is_comment", "match_marks", "parse", "parse_slot_inner", "prepare", "preparing", "raw_spans", "slot_ids",
+           "edited_marks", "is_comment", "match_marks", "parse", "parse_slot_inner", "prepare", "preparing", "raw_spans", "slot_ids",
            "unwrap_slots"]

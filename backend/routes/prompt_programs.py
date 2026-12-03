@@ -110,9 +110,12 @@ def public(entry: Dict[str, Any], prompt: str) -> Dict[str, Any]:
     # editor moves what was chosen, and the options it shows, over to the part's id here.
     was = entry.get("was") or {}
     ids = was.get("ids") or {}
+    edited = was.get("edited") or {}
     for out in slots:
         if out["id"] in ids:
             out["was"] = ids[out["id"]]
+        elif out["id"] in edited:   # the same slot with its words edited: picks that aren't words follow
+            out["edited"] = edited[out["id"]]
     choices = []
     for c in entry.get("choices") or []:
         out = {k: c[k] for k in _CHOICE_KEYS if k in c}

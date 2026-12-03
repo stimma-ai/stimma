@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   slotWays, hasWayChoice, clearMode, setAgeRange, ageItems,
-  addOwn, addValue, dropVariant, inPlayCount, poolWithout, slotFailed, listChoiceAt, readChoices, setPicked, carriedIds, followId, carryChoices, cleanState, clearSeed, isChanged, keptPieces, lineOf, lookOf,
+  addOwn, addValue, dropVariant, inPlayCount, poolWithout, slotFailed, listChoiceAt, readChoices, setPicked, carriedIds, editedIds, keptThroughEdit, followId, carryChoices, cleanState, clearSeed, isChanged, keptPieces, lineOf, lookOf,
   numberRepeats, optionsOf, pickedYears, resetState, rowValue, shownVariants, toggleGender, toggleHeritage, toggleRegion, toggleStage,
   toggleValue, toggleYear, wireState, setMode, modeOf, chosenModes, slotIdsOf,
 } from './programChoices.ts'
@@ -210,6 +210,20 @@ test('choices follow their slots through an edit, by `was`', () => {
   assert.deepEqual(ids, { mug_2: 'mug' })
   assert.deepEqual(carryChoices({ mug_2: { values: ['blue mug'] } }, ids, prev, next), { mug: { values: ['blue mug'] } })
   assert.equal(carriedIds(prev, { ...next, from: 'other' }), null)
+})
+
+test('a slot whose words were edited keeps the picks that aren’t words, not its variants', () => {
+  const prev = { key: 'k1', slots: [{ id: 'man', n: 1, kind: 'person' as const, label: 'Man', words: 'man' }], choices: [{ id: 'man', kind: 'variants' as const, label: 'Man', slot: 'man' }] }
+  const next = { from: 'k1', slots: [{ id: 'fit_man', n: 1, kind: 'person' as const, label: 'Fit Man', words: 'fit man', edited: 'man' }], choices: [{ id: 'fit_man', kind: 'variants' as const, label: 'Fit Man', slot: 'fit_man' }] }
+  // not the same part: its variants and More like these don't follow it
+  assert.deepEqual(carriedIds(prev, next), {})
+  assert.deepEqual(editedIds(prev, next), { man: 'fit_man' })
+  assert.deepEqual(editedIds(prev, { ...next, from: 'other' }), {})
+  const seeds = { descent: { values: ['Korean'] }, age: { years: [30] }, gender: { values: ['man'] } }
+  assert.deepEqual(keptThroughEdit({ values: ['a tall man'], add: ['my man'], seeds, mode: 'kind', from: 2 }), { seeds, mode: 'kind' })
+  assert.deepEqual(keptThroughEdit({ off: true, add: ['my man'] }), { off: true })
+  assert.equal(keptThroughEdit({ values: ['a tall man'] }), null)
+  assert.equal(keptThroughEdit(null), null)
 })
 
 test('repeated labels are numbered in order', () => {

@@ -367,6 +367,21 @@ def test_parts_are_matched_by_where_they_stand_and_a_match_the_text_cant_settle_
         {0: 0, 1: 1, 2: 3}
 
 
+def test_a_slot_whose_words_were_edited_in_place_is_matched_as_edited():
+    from prompt_programs.slots import edited_marks, parse
+    # <man> to <fit man>: the same slot, its words edited
+    assert edited_marks(parse("a <man> on a beach"), parse("a <fit man> on a beach")) == {0: 0}
+    # a slot kept as it was is match_marks', not an edit
+    assert edited_marks(parse("a <man> with his <pet>"), parse("a <fit man> with his <pet>")) == {0: 0}
+    assert edited_marks(parse("a <man> with his <pet>"), parse("a <man> with his <dog>")) == {1: 1}
+    # two slots edited apart are each their own edit
+    assert edited_marks(parse("a <man> and a <woman> dancing"), parse("a <tall man> and an <old woman> dancing")) == \
+        {0: 0, 1: 1}
+    # one slot become two (or a slot become a list) is no single edit: nothing follows
+    assert edited_marks(parse("a <man> on a beach"), parse("a <man> and <woman> on a beach")) == {}
+    assert edited_marks(parse("a <man> on a beach"), parse("a {man|woman} on a beach")) == {}
+
+
 async def test_the_editor_is_told_which_part_each_was(model, monkeypatch):
     model.fresh = {"mug": MUG}
     first = await _ready("a <mug> on the shelf and a <mug> on the desk, {red|blue}")
@@ -384,6 +399,18 @@ async def test_the_editor_is_told_which_part_each_was(model, monkeypatch):
     twin = await _ready("a <mug> and a <mug>")
     left = await slots.prepare("a <mug>", profile_id="p", start=False, shown=twin["key"])
     assert left["was"] == {"from": twin["key"], "ids": {}} and left["slots"][0]["state"] == "reading"
+    # a slot's words edited: the editor is told which slot it was, apart from the ones kept
+    fit = await slots.prepare("a <fit mug> on the shelf and a <mug> on the desk, {red|blue}", profile_id="p",
+                              start=False, shown=first["key"])
+    assert fit["was"] == {"from": first["key"], "ids": {"mug": "mug_2", "list1": "list1"}, "edited": {"fit_mug": "mug"}}
+    assert fit["slots"][0]["state"] == "reading"   # its words are new: read again, nothing carried
+    out = _client(monkeypatch, "p").post("/api/prompt-programs/prepare", json={
+        "tool_id": "t", "prompt": "a <fit mug> on the shelf and a <mug> on the desk, {red|blue}",
+        "cache_only": True, "key": first["key"]}).json()
+    by_id = {s["id"]: s for s in out["slots"]}
+    assert by_id["fit_mug"].get("edited") == "mug" and "was" not in by_id["fit_mug"]
+    assert "fit_mug" in {c["id"] for c in out["choices"]}   # a choice while it's read, for the picks to land on
+    assert by_id["mug"]["was"] == "mug_2" and "edited" not in by_id["mug"]
 
 
 async def test_a_kept_lead_is_kept_as_it_stands_now_so_leaving_the_slot_out_takes_it_whole(model):

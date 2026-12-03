@@ -3,7 +3,7 @@ import axios from 'axios'
 import { getApiBase } from '../apiConfig'
 import { clampVariety, pollDelay, prepareBody, prepareErrorCode, prepareSettingsSig, readPending, shownKey, type PrepareInputs } from '../utils/fluentSubmit'
 import {
-  addOwn as addOwnTo, carriedIds, carryChoices, cleanState, dropVariant, followId, isChanged, keptPools, listChoiceAt, lookOf, numberRepeats, optionsOf as optionsIn, poolWithout,
+  addOwn as addOwnTo, carriedIds, carryChoices, editedIds, keptThroughEdit, cleanState, dropVariant, followId, isChanged, keptPools, listChoiceAt, lookOf, numberRepeats, optionsOf as optionsIn, poolWithout,
   chosenModes, clearMode as clearModeIn, modeOf as modeIn, readChoices, resetState, setMode as setModeIn, slotIdsOf, wireState, type SlotLookKind,
 } from '../utils/programChoices'
 import type { ChoicePool, ChoiceState, PoolsResponse, PreparedProgram, PrepareResponse, ProgramChoice, ProgramChoices, ProgramSlot, SlotMode } from '../utils/programWire'
@@ -134,10 +134,32 @@ export function usePromptProgram(o: Options) {
     for (const [id, s] of Object.entries(states.value)) if (byId.value[id] && s) out[id] = wireState(s)
     return out
   })
+  /** Slots that took a person's picks through an edit of their words: once read, one that
+      isn't a person any more (<man> to <car>) lets them go. */
+  const seedsThroughEdit = new Set<string>()
+  function settleEditedSeeds(got: Record<string, ChoicePool>) {
+    const drop: Record<string, ChoiceState | null> = {}
+    for (const id of [...seedsThroughEdit]) {
+      const pool = got[id]
+      if (!byId.value[id]) { seedsThroughEdit.delete(id); continue }
+      if (!pool || pool.state === 'reading' || pool.person_pending) continue
+      seedsThroughEdit.delete(id)
+      const s = states.value[id]
+      if (!pool.person && s?.seeds) drop[id] = { ...s, seeds: undefined }
+    }
+    if (Object.keys(drop).length) setStates(drop)
+  }
   /** A prepare for the prompt in the box landed: what was chosen follows each part to its id
       there (`ids`, from carriedIds), and choices for parts that went with an edit go. */
   function prune(p: PreparedProgram, ids: Record<string, string> | null, prev: PreparedProgram | null) {
     const next = carryChoices(states.value, ids, prev, p)
+    // A slot whose words were edited (<man> to <fit man>) keeps the picks that aren't words.
+    for (const [old, id] of Object.entries(editedIds(prev, p))) {
+      const kept = id in next ? null : keptThroughEdit(states.value[old])
+      if (!kept) continue
+      next[id] = kept
+      if (kept.seeds) seedsThroughEdit.add(id)
+    }
     const same = Object.keys(next).length === Object.keys(states.value).length
       && Object.entries(next).every(([id, s]) => states.value[id] === s)
     if (!same) writeStates(next)
@@ -375,6 +397,7 @@ export function usePromptProgram(o: Options) {
         request({ key: program.value?.key, choices: wireChoices.value }))
       if (id !== poolsId || sig !== signature.value) return
       pools.value = data?.choices || {}
+      settleEditedSeeds(pools.value)
       if (writingNow(data)) poolsTimer = setTimeout(() => { void fetchPools(rounds + 1) }, pollDelay('pools', rounds))
     } catch { /* the variants shown still show */ }
   }

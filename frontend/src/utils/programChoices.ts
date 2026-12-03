@@ -555,6 +555,31 @@ export function carriedIds(prev: Shown | null | undefined, next: Landed): Record
   return out
 }
 
+/** For a program prepared after an edit: each slot of the program shown before it whose words
+    were edited in place (<man> to <fit man>), mapped to its id now. Empty when the answer
+    wasn't matched against `prev`. Kept apart from carriedIds: what follows such a slot is only
+    what keptThroughEdit keeps. */
+export function editedIds(prev: Shown | null | undefined, next: Landed): Record<string, string> {
+  if (!prev?.key || !next.from || next.from !== prev.key) return {}
+  const before = new Set((prev.slots || []).map(s => s.id))
+  const have = new Set((next.choices || []).map(c => c.id))
+  const out: Record<string, string> = {}
+  for (const s of next.slots || []) if (s.edited && !s.was && before.has(s.edited) && have.has(s.id)) out[s.edited] = s.id
+  return out
+}
+
+/** What a slot's choice keeps when its words are edited: what isn't words (a person's age,
+    gender and descent, the way it varies, left as written). Pinned variants and the user's own
+    were for the old words, and go. */
+export function keptThroughEdit(s: ChoiceState | null | undefined): ChoiceState | null {
+  if (!s) return null
+  return cleanState({
+    ...(s.seeds ? { seeds: s.seeds } : {}),
+    ...(s.mode ? { mode: s.mode } : {}),
+    ...(s.off ? { off: true } : {}),
+  })
+}
+
 /** Where an answer for slot `id` of the program `start` belongs now: the same id while the
     program is still `start`, else the id that slot has in the program prepared after the edit
     (carriedIds), or null when that slot is gone or the program moved on further (the answer is
