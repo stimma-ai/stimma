@@ -9,6 +9,7 @@
 import { reactive } from 'vue'
 import axios from 'axios'
 import { getApiBase } from '../apiConfig'
+import { isDesktop } from '../desktop'
 
 export type PlanKind = 'claude' | 'chatgpt' | 'antigravity'
 export const PLAN_KINDS: PlanKind[] = ['claude', 'chatgpt', 'antigravity']
@@ -61,8 +62,11 @@ const store = reactive({
 })
 
 const pollTimers: Partial<Record<PlanKind, ReturnType<typeof setTimeout>>> = {}
-// Sign-in pages already opened for a session, so a poll never opens one twice.
+// Sessions whose sign-in page was opened automatically, so a poll never opens one twice.
 const openedAuthUrls = new Set<string>()
+// Sign-in pages the person has opened. In a browser tab, a page can only be
+// opened from a click (popup blockers), so the UI offers a button until then.
+const openedPages = reactive(new Set<string>())
 
 function base() {
   return `${getApiBase()}/ai/connections`
@@ -98,8 +102,14 @@ function anyConnected() {
   return PLAN_KINDS.some(isConnected)
 }
 
+/** True once the person has the sign-in page open (always true in the desktop app, which opens it itself). */
+export function signInPageOpened(url: string | null | undefined) {
+  return !url || openedPages.has(url)
+}
+
 /** Opens a sign-in page in the system browser (desktop) or a new tab. */
 export async function openSignInPage(url: string) {
+  openedPages.add(url)
   try {
     const { desktop } = await import('../desktop')
     await desktop.openAuthUrl(url)
@@ -118,7 +128,7 @@ function applySession(session: SignInSession) {
   store.sessions[session.kind] = session
   // The server never opens a browser; the page opens the sign-in page here,
   // once per attempt, on whichever device the person is using.
-  if (session.auth_url && !openedAuthUrls.has(session.id)) {
+  if (session.auth_url && !openedAuthUrls.has(session.id) && isDesktop()) {
     openedAuthUrls.add(session.id)
     void openSignInPage(session.auth_url)
   }

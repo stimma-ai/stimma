@@ -3,7 +3,8 @@
 // and Pro plans only; nothing to install. The button's wording and the
 // first-connection notice follow OpenAI's brand rules.
 import { computed, ref, watch } from 'vue'
-import { useAIConnections, openSignInPage, errorMessage } from '../../../composables/useAIConnections'
+import { useAIConnections, errorMessage } from '../../../composables/useAIConnections'
+import OpenSignInPage from './OpenSignInPage.vue'
 import { makeGlobalKey } from '../../../utils/storageKeys'
 import { syncedStorage } from '../../../utils/workspaceStore'
 import Button from '../../ui/Button.vue'
@@ -132,7 +133,7 @@ watch(() => session.value?.phase, (phase) => {
 
       <div v-else-if="!store.headless" class="mt-6 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-content-secondary" data-testid="sign-in-waiting">
         <Spinner size="sm" /> Complete sign-in in your browser.
-        <button v-if="session?.auth_url" type="button" class="text-content-tertiary underline underline-offset-2 hover:text-content" @click="openSignInPage(session.auth_url)">Open again</button>
+        <OpenSignInPage :url="session?.auth_url" />
         <button type="button" class="text-content-tertiary hover:text-content" @click="cancel('chatgpt')">Cancel</button>
       </div>
 

@@ -2,7 +2,7 @@
 // Paste back what the sign-in page shows: a code, or the address the browser
 // lands on. Without a browser here (headless), the link opens on another device.
 import { ref } from 'vue'
-import { openSignInPage } from '../../../composables/useAIConnections'
+import OpenSignInPage from './OpenSignInPage.vue'
 import Button from '../../ui/Button.vue'
 
 const props = defineProps<{
@@ -44,7 +44,7 @@ async function submit() {
     <div v-if="!headless">
       <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-content-secondary">
         Complete sign-in in your browser.
-        <button v-if="authUrl" type="button" class="text-content-tertiary underline underline-offset-2 hover:text-content" @click="openSignInPage(authUrl)">Open again</button>
+        <OpenSignInPage :url="authUrl" />
       </div>
       <div class="mt-4 text-[13px] font-medium text-content">{{ input.prompt }}</div>
       <div class="mt-2 flex max-w-md items-center gap-2">

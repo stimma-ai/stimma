@@ -3,7 +3,8 @@
 // program if it's missing and then signs in. Models come with the connection;
 // they're never chosen here.
 import { computed, ref, watch } from 'vue'
-import { useAIConnections, openSignInPage, errorMessage, type PlanKind } from '../../../composables/useAIConnections'
+import { useAIConnections, errorMessage, type PlanKind } from '../../../composables/useAIConnections'
+import OpenSignInPage from './OpenSignInPage.vue'
 import Button from '../../ui/Button.vue'
 import ProgressBar from '../../ui/ProgressBar.vue'
 import Spinner from '../../ui/Spinner.vue'
@@ -122,7 +123,7 @@ watch(() => session.value?.phase, (phase) => {
 
         <div v-else-if="!store.headless" class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-content-secondary" data-testid="sign-in-waiting">
           <Spinner size="sm" /> Complete sign-in in your browser.
-          <button v-if="session?.auth_url" type="button" class="text-content-tertiary underline underline-offset-2 hover:text-content" @click="openSignInPage(session.auth_url)">Open again</button>
+          <OpenSignInPage :url="session?.auth_url" />
           <button type="button" class="text-content-tertiary hover:text-content" @click="cancel(kind)">Cancel</button>
         </div>
 
