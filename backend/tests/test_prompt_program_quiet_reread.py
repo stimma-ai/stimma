@@ -382,6 +382,9 @@ def test_a_slot_whose_words_were_edited_in_place_is_matched_as_edited():
     fit = parse("a <man>, a <fit man>, a <man>, a <man>")
     assert match_marks(four, fit) == {0: 0, 2: 2, 3: 3}
     assert edited_marks(four, fit) == {1: 1}
+    # a slot's brackets taken away: the slot after it is matched where it stands now
+    assert match_marks(parse("a <dog> beside a <man>"), parse("a dog beside a <man>")) == {1: 0}
+    assert edited_marks(parse("a <dog> beside a <man>"), parse("a dog beside a <man>")) == {}
     # one slot become two (or a slot become a list) is no single edit: nothing follows
     assert edited_marks(parse("a <man> on a beach"), parse("a <man> and <woman> on a beach")) == {}
     assert edited_marks(parse("a <man> on a beach"), parse("a {man|woman} on a beach")) == {}
@@ -416,6 +419,7 @@ async def test_the_editor_is_told_which_part_each_was(model, monkeypatch):
     assert by_id["fit_mug"].get("edited") == "mug" and "was" not in by_id["fit_mug"]
     assert "fit_mug" in {c["id"] for c in out["choices"]}   # a choice while it's read, for the picks to land on
     assert by_id["mug"]["was"] == "mug_2" and "edited" not in by_id["mug"]
+    assert not any(s.get("people") for s in out["slots"])   # a mug is no person
 
 
 async def test_a_kept_lead_is_kept_as_it_stands_now_so_leaving_the_slot_out_takes_it_whole(model):

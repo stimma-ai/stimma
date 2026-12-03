@@ -135,19 +135,19 @@ export function usePromptProgram(o: Options) {
     return out
   })
   /** Slots that took a person's picks through an edit of their words: once read, one that
-      isn't a person any more (<man> to <car>) lets them go. One that couldn't be read keeps
-      them for its next try, and one read as a specific someone keeps them hidden. */
-  const seedsThroughEdit = new Set<string>()
-  function settleEditedSeeds(got: Record<string, ChoicePool>) {
+      isn't a person any more (<man> to <car>) lets them go. One not read yet, or whose reading
+      failed, keeps them for its next try. */
+  let seedsThroughEdit = new Set<string>()
+  function settleEditedSeeds(p: PreparedProgram) {
     const drop: Record<string, ChoiceState | null> = {}
+    const slot = Object.fromEntries((p.slots || []).map(s => [s.id, s]))
     for (const id of [...seedsThroughEdit]) {
-      const pool = got[id]
-      if (!byId.value[id]) { seedsThroughEdit.delete(id); continue }
-      if (pool?.person) { seedsThroughEdit.delete(id); continue }
-      if (!pool || pool.person_pending || (pool.state !== 'ready' && pool.state !== 'writing')) continue
+      const sl = slot[id]
+      if (!sl) { seedsThroughEdit.delete(id); continue }
+      if (sl.state === 'reading' || sl.degraded) continue
       seedsThroughEdit.delete(id)
       const s = states.value[id]
-      if (!slotById.value[id]?.one && s?.seeds) drop[id] = { ...s, seeds: undefined }
+      if (!sl.people && s?.seeds) drop[id] = { ...s, seeds: undefined }
     }
     if (Object.keys(drop).length) setStates(drop)
   }
@@ -155,6 +155,7 @@ export function usePromptProgram(o: Options) {
       there (`ids`, from carriedIds), and choices for parts that went with an edit go. */
   function prune(p: PreparedProgram, ids: Record<string, string> | null, prev: PreparedProgram | null) {
     const next = carryChoices(states.value, ids, prev, p)
+    if (ids) seedsThroughEdit = new Set([...seedsThroughEdit].flatMap(id => id in ids ? [ids[id]] : []))
     // A slot whose words were edited (<man> to <fit man>) keeps a person's picks.
     for (const [old, id] of Object.entries(editedIds(prev, p))) {
       const kept = id in next ? null : keptThroughEdit(states.value[old])
@@ -182,6 +183,7 @@ export function usePromptProgram(o: Options) {
     program.value = got
     preparedSig.value = sig
     prune(got, ids, prev)
+    settleEditedSeeds(got)
   }
   /** A /prepare answer that holds a program: one with slots, or the empty one of a prompt
       with nothing that varies. A cache-only miss is `{key: null}` alone. */
@@ -399,7 +401,6 @@ export function usePromptProgram(o: Options) {
         request({ key: program.value?.key, choices: wireChoices.value }))
       if (id !== poolsId || sig !== signature.value) return
       pools.value = data?.choices || {}
-      settleEditedSeeds(pools.value)
       if (writingNow(data)) poolsTimer = setTimeout(() => { void fetchPools(rounds + 1) }, pollDelay('pools', rounds))
     } catch { /* the variants shown still show */ }
   }

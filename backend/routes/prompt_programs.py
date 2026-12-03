@@ -98,6 +98,7 @@ def public(entry: Dict[str, Any], prompt: str) -> Dict[str, Any]:
     with its state: reading, writing, ready or as_written), one choice per slot and per user
     list (stimma-plans VARIANTS_IMPL.md section 4)."""
     from prompt_programs.fluent import _writer, slot_state
+    from prompt_programs.seeding import _people_like
     from prompt_programs.slots import raw_spans
     writer = _writer(get_current_profile())
     slots = []
@@ -105,6 +106,8 @@ def public(entry: Dict[str, Any], prompt: str) -> Dict[str, Any]:
         out = {k: s[k] for k in _SLOT_KEYS if k in s}
         out["span"], out["line"] = (list(raw[0]), raw[1]) if raw else (None, None)
         out["state"] = slot_state(entry, s, writer)
+        if _people_like(s.get("kind")):   # a person's age, gender and descent can be picked
+            out["people"] = True
         slots.append(out)
     # Which part of the program the editor showed each one is (slots.prepare's `was`): the
     # editor moves what was chosen, and the options it shows, over to the part's id here.

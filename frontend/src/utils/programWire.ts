@@ -47,6 +47,10 @@ export interface ProgramSlot {
       (<man> to <fit man>): a person's age, gender and descent picks move over by this. Its
       variants don't: they were for the old words. */
   edited?: string
+  /** Read as a person (or people): its age, gender and descent can be picked. */
+  people?: boolean
+  /** Its reading failed: it stands as its words until the next prepare tries again. */
+  degraded?: boolean
 }
 
 export interface ProgramChoice {

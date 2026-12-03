@@ -49,7 +49,8 @@ function readSlots(prompt, modes = {}) {
     const mode = modes[id]?.mode
     const named = words in NAMED
     const way = mode === 'one' || (!mode && named) ? { one: true } : mode === 'kind' && NAMED[words] ? { kind_of: NAMED[words] } : {}
-    slots.push({ id, n, kind: /\bman$/.test(words) ? 'person' : words === 'light' ? 'light' : 'free', label, words, span, line: 1, ...way, ...(mode ? { mode } : {}) })
+    const person = /\bman$/.test(words)
+    slots.push({ id, n, kind: person ? 'person' : words === 'light' ? 'light' : 'free', ...(person ? { people: true } : {}), label, words, span, line: 1, ...way, ...(mode ? { mode } : {}) })
     choices.push({ id, kind: 'variants', label, slot: id })
   }
   return { key: slots.length ? `k:${slots.map(s => s.words).join('|')}` : null, slots, choices }

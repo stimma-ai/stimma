@@ -507,7 +507,8 @@ def _one_changed(ta: List[Any], tb: List[Any]) -> Optional[int]:
     if len(ta) != len(tb):
         return None
     diff = [i for i, (a, b) in enumerate(zip(ta, tb)) if a != b]
-    return diff[0] if len(diff) == 1 else None
+    # a part's brackets added or taken away moves the parts after it: not this one
+    return diff[0] if len(diff) == 1 and isinstance(ta[diff[0]], tuple) == isinstance(tb[diff[0]], tuple) else None
 
 
 def edited_marks(old: Parsed, new: Parsed, matched: Optional[Dict[int, int]] = None) -> Dict[int, int]:
@@ -526,7 +527,7 @@ def edited_marks(old: Parsed, new: Parsed, matched: Optional[Dict[int, int]] = N
     out: Dict[int, int] = {}
     one = _one_changed(ta, tb)
     if one is not None:
-        if one in mark_a and ta[one][1] == "slot" and tb[one][1:2] == ("slot",) and isinstance(tb[one], tuple) \
+        if one in mark_a and ta[one][1] == "slot" and tb[one][1] == "slot" \
                 and mark_a[one] not in matched and mark_b[one] not in taken:
             out[mark_a[one]] = mark_b[one]
         return out
