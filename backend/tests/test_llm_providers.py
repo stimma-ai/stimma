@@ -1319,23 +1319,42 @@ def test_saved_openai_provider_gains_astra_and_migrates_retired_models():
 
 
 @pytest.mark.asyncio
-async def test_stale_chatgpt_catalog_refreshes_from_account(monkeypatch):
-    provider = LLMProviderConfig(id="plan", kind="chatgpt", name="ChatGPT",
-        base_url="https://chatgpt.com/backend-api/codex",
-        models=[LLMProviderModelConfig(id="plan:gpt-6.1-sol", model_id="gpt-6.1-sol", name="Old Sol")])
+@pytest.mark.parametrize("saved,base,expect_sync", [
+    (["gpt-6.1-sol"], "https://chatgpt.com/backend-api/codex", True),
+    (["gpt-6.2-sol", "gpt-6-luna"], "https://chatgpt.com/backend-api/codex", True),
+    (["gpt-6.1-sol"], "https://api.openai.com/v1", True),
+    (["gpt-6.2-sol", "gpt-6-luna"], "https://api.openai.com/v1", False),
+])
+async def test_saved_chatgpt_catalog_follows_the_account(monkeypatch, saved, base, expect_sync):
+    provider = LLMProviderConfig(id="plan", kind="chatgpt", name="ChatGPT", base_url=base,
+        models=[LLMProviderModelConfig(id=f"plan:{m}", model_id=m, name=m) for m in saved])
     monkeypatch.setattr(models_route, "get_settings", lambda: SimpleNamespace(llm_providers=[provider]))
     import chatgpt_auth
+    import ai_connections.chatgpt as chatgpt_connection
     monkeypatch.setattr(chatgpt_auth, "is_signed_in", lambda: True)
+
     async def token():
         return "test-token"
+
+    async def models(access_token):
+        assert access_token == "test-token"
+        return [{"id": "gpt-6.2-sol", "name": "Sol"}, {"id": "gpt-6.1-sol", "name": "Old Sol"},
+                {"id": "gpt-6-luna", "name": "Luna"}]
+
     calls = []
-    async def sync(access_token):
-        calls.append(access_token)
+
+    async def sync(entries):
+        calls.append([entry["id"] for entry in entries])
+
     monkeypatch.setattr(chatgpt_auth, "get_access_token", token)
-    monkeypatch.setattr(models_route, "_sync_chatgpt_provider", sync)
+    monkeypatch.setattr(chatgpt_auth, "fetch_models", models)
+    monkeypatch.setattr(chatgpt_connection, "sync_model_settings", sync)
     monkeypatch.setattr(models_route, "_chatgpt_catalog_refreshed", set())
     await models_route._refresh_stale_chatgpt_catalog()
-    assert calls == ["test-token"]
+    assert bool(calls) is expect_sync
+    # Once per run either way.
+    await models_route._refresh_stale_chatgpt_catalog()
+    assert len(calls) == (1 if expect_sync else 0)
 
 
 def test_llm_complete_text_supports_enable_thinking():

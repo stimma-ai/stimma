@@ -16,7 +16,7 @@ PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
     # Signed in with a ChatGPT subscription instead of an API key. Kept a
     # separate kind from "openai" on purpose: different billing, different
     # model availability, and only this one can be rate-limited by plan.
-    "chatgpt": {"name": "ChatGPT", "base_url": "https://chatgpt.com/backend-api/codex"},
+    "chatgpt": {"name": "ChatGPT", "base_url": "https://api.openai.com/v1"},
     "anthropic": {"name": "Anthropic", "base_url": "https://api.anthropic.com/v1"},
     "google": {"name": "Google", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai"},
     "xai": {"name": "xAI", "base_url": "https://api.x.ai/v1"},
@@ -233,12 +233,11 @@ BRANDED_MODELS: dict[str, list[dict[str, Any]]] = {
 }
 
 
-# Only Astra, Sol, and Luna are offered on the ChatGPT-plan route. A plan may also
-# list older families (5.5, 5.4, 5.4-mini) and the Codex-only 5.3 Spark, but
-# each additional family is another effort ladder to keep verified against an
-# undocumented surface, and they are superseded for every role Stimma uses.
-# Restricting the route keeps one ladder true instead of four drifting ones.
-CHATGPT_SUPPORTED_PREFIXES = ("gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna")
+# Only the Astra, Sol, Terra and Luna families are offered on the ChatGPT-plan
+# route, newest version of each. A plan may also list older or Codex-only
+# families, but each is another effort ladder to keep verified, and they are
+# superseded for every role Stimma uses.
+CHATGPT_SERIES = ("astra", "sol", "terra", "luna")
 
 # Supported effort ladders from the official model contracts. The plan catalog
 # may narrow these per account. Astra and Sol require thinking; Terra and Luna permit off.
@@ -253,35 +252,39 @@ CHATGPT_REASONING_WIRE = {
     "max": "max",
 }
 CHATGPT_ASTRA_REASONING_LEVELS = ["low", "medium", "high", "xhigh", "max"]
-CHATGPT_MODEL_DEFAULTS: tuple[tuple[str, list[str], int], ...] = (
-    ("gpt-6.2-astra", CHATGPT_ASTRA_REASONING_LEVELS, 1_050_000),
-    ("gpt-6.2-sol", CHATGPT_ASTRA_REASONING_LEVELS, 1_050_000),
-    ("gpt-6.1-terra", CHATGPT_REASONING_LEVELS, 1_050_000),
-    ("gpt-6-luna", CHATGPT_REASONING_LEVELS, 1_050_000),
-)
+CHATGPT_SERIES_DEFAULTS: dict[str, tuple[list[str], int]] = {
+    "astra": (CHATGPT_ASTRA_REASONING_LEVELS, 1_050_000),
+    "sol": (CHATGPT_ASTRA_REASONING_LEVELS, 1_050_000),
+    "terra": (CHATGPT_REASONING_LEVELS, 1_050_000),
+    "luna": (CHATGPT_REASONING_LEVELS, 1_050_000),
+}
 # Wire value -> Stimma level, for reading a reported default back.
 _CHATGPT_WIRE_TO_LEVEL = {wire: level for level, wire in CHATGPT_REASONING_WIRE.items()}
 
 
+def chatgpt_series(model_id: str) -> Optional[str]:
+    """The family of a ``gpt-<version>-<series>`` slug Stimma supports, else None."""
+    parts = str(model_id).lower().split("-")
+    if len(parts) != 3 or parts[0] != "gpt" or parts[2] not in CHATGPT_SERIES:
+        return None
+    if not all(piece.isdigit() for piece in parts[1].split(".")):
+        return None
+    return parts[2]
+
+
 def is_supported_chatgpt_model(model_id: str) -> bool:
     """Whether a slug from the plan's catalog is one Stimma exposes."""
-    return str(model_id).lower().startswith(CHATGPT_SUPPORTED_PREFIXES)
+    return chatgpt_series(model_id) is not None
 
 
 def chatgpt_model(
     provider_id: str,
     entry: dict[str, Any],
 ) -> LLMProviderModelConfig:
-    """Build a model config from one ``codex/models`` catalog entry."""
+    """Build a model config from one entry of the plan's model list."""
     model_id = str(entry["id"])
-    normalized_id = model_id.lower()
-    default_levels, default_context = next(
-        (
-            (levels, context)
-            for prefix, levels, context in CHATGPT_MODEL_DEFAULTS
-            if normalized_id.startswith(prefix)
-        ),
-        (CHATGPT_REASONING_LEVELS, 272_000),
+    default_levels, default_context = CHATGPT_SERIES_DEFAULTS.get(
+        chatgpt_series(model_id) or "", (CHATGPT_REASONING_LEVELS, 272_000)
     )
     reported = [
         _CHATGPT_WIRE_TO_LEVEL.get(str(effort).strip().lower())

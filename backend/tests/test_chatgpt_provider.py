@@ -37,6 +37,17 @@ def _access_token(account_id="acct_1", ttl=3600):
 RESOLVED_TOKEN = None
 
 
+@pytest.fixture(autouse=True)
+def _isolated_chatgpt_state(monkeypatch, tmp_path):
+    """Keep usage-limit bookkeeping away from the real data dir and keychain."""
+    from tests.helpers.chatgpt_fake import MemoryStore
+
+    chatgpt_auth._token_store.set_override(MemoryStore())
+    monkeypatch.setattr(chatgpt_auth.app_dirs, "get_data_dir", lambda: tmp_path)
+    yield
+    chatgpt_auth._token_store.set_override(None)
+
+
 @pytest.fixture
 def chatgpt_provider(monkeypatch):
     """A configured ChatGPT provider with one model, and a live token."""
@@ -46,7 +57,7 @@ def chatgpt_provider(monkeypatch):
         id="chatgpt-test",
         kind="chatgpt",
         name="ChatGPT",
-        base_url=chatgpt_auth.BACKEND_BASE_URL,
+        base_url=chatgpt_auth.API_BASE_URL,
         api_key=None,  # deliberately keyless
         models=[chatgpt_model("chatgpt-test", {
             "id": "gpt-6-luna",
@@ -88,11 +99,11 @@ class TestModelConfig:
         assert model.reasoning.levels == CHATGPT_REASONING_LEVELS
         assert model.reasoning.default == "medium"
 
-    def test_only_astra_and_sol_and_luna_are_exposed(self):
-        """Older families are on the plan but deliberately not offered."""
-        for slug in ("gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"):
+    def test_only_the_four_families_are_exposed(self):
+        """Other families are on the plan but deliberately not offered."""
+        for slug in ("gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-7-sol"):
             assert is_supported_chatgpt_model(slug), slug
-        for slug in ("gpt-6-astra", "gpt-6.1-sol", "gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex-spark"):
+        for slug in ("gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex-spark", "gpt-6.2-sol-mini", "sol"):
             assert not is_supported_chatgpt_model(slug), slug
 
     def test_ladder_includes_the_max_rung(self):
@@ -156,7 +167,7 @@ class TestResolution:
         config = await llm_resolver.get_chat_llm_config("chatgpt-test:gpt-6-luna")
 
         assert config.provider_kind == "chatgpt"
-        assert config.get_api_base() == chatgpt_auth.BACKEND_BASE_URL
+        assert config.get_api_base() == chatgpt_auth.API_BASE_URL
         # The token is minted at resolution, never read from stored config.
         assert config.api_key == RESOLVED_TOKEN
         assert chatgpt_provider.api_key is None
@@ -224,8 +235,9 @@ def _text_reply(text="hi"):
 class _FakeStream:
     """Stand-in for httpx's streamed response context manager."""
 
-    def __init__(self, status, body: bytes, url):
+    def __init__(self, status, body: bytes, url, headers=None):
         self.status_code = status
+        self.headers = httpx.Headers(headers or {})
         self._body = body
         self.request = httpx.Request("POST", url)
         self.text = body.decode()
@@ -238,6 +250,9 @@ class _FakeStream:
 
     async def aread(self):
         return self._body
+
+    def json(self):
+        return json.loads(self._body)
 
     async def aiter_lines(self):
         for line in self._body.decode().splitlines():
@@ -259,27 +274,34 @@ def _stream_patch(monkeypatch, *, status=200, events=None, body=None, capture=No
 
 class TestRequestShape:
     @pytest.mark.asyncio
-    async def test_request_targets_the_codex_responses_endpoint(self, monkeypatch):
+    @pytest.mark.parametrize("saved_base", [
+        "https://api.openai.com/v1",
+        # A connection saved by an earlier build still points here.
+        "https://chatgpt.com/backend-api/codex",
+    ])
+    async def test_request_targets_the_public_responses_endpoint(self, monkeypatch, saved_base):
         seen = {}
         _stream_patch(monkeypatch, capture=seen)
-        token = _access_token(account_id="acct_42")
 
         result = await llm_http.acompletion(
             model="gpt-6-luna",
-            messages=[{"role": "user", "content": "hello"}],
-            api_key=token,
-            api_base=chatgpt_auth.BACKEND_BASE_URL,
+            messages=[{"role": "system", "content": "Be brief."},
+                      {"role": "user", "content": "hello"}],
+            api_key="access-token",
+            api_base=saved_base,
             provider_kind="chatgpt",
         )
 
-        assert seen["url"] == "https://chatgpt.com/backend-api/codex/responses"
-        # This backend rejects non-streaming requests outright.
+        assert seen["url"] == "https://api.openai.com/v1/responses"
         assert seen["body"]["stream"] is True
-        # …and does not store responses, so there is nothing to continue from.
         assert seen["body"]["store"] is False
         assert "previous_response_id" not in seen["body"]
-        assert seen["headers"]["ChatGPT-Account-Id"] == "acct_42"
-        assert seen["headers"]["originator"] == "stimma"
+        # System text travels as instructions, never as a system-role item.
+        assert seen["body"]["instructions"] == "Be brief."
+        assert all(item.get("role") != "system" for item in seen["body"]["input"])
+        assert seen["headers"]["Authorization"] == "Bearer access-token"
+        assert "ChatGPT-Account-Id" not in seen["headers"]
+        assert "originator" not in seen["headers"]
         assert seen["headers"]["Accept"] == "text/event-stream"
         assert result.choices[0].message.content == "hi"
 
@@ -296,7 +318,7 @@ class TestRequestShape:
         result = await llm_http.acompletion(
             model="gpt-6-luna",
             messages=[{"role": "user", "content": "go"}],
-            api_key=_access_token(), api_base=chatgpt_auth.BACKEND_BASE_URL,
+            api_key=_access_token(), api_base=chatgpt_auth.API_BASE_URL,
             provider_kind="chatgpt",
         )
 
@@ -316,7 +338,7 @@ class TestRequestShape:
         result = await llm_http.acompletion(
             model="gpt-6-luna",
             messages=[{"role": "user", "content": "hi"}],
-            api_key=_access_token(), api_base=chatgpt_auth.BACKEND_BASE_URL,
+            api_key=_access_token(), api_base=chatgpt_auth.API_BASE_URL,
             provider_kind="chatgpt",
         )
         assert result.usage.prompt_tokens == 11
@@ -334,7 +356,7 @@ class TestRequestShape:
             await llm_http.acompletion(
                 model="gpt-6-luna",
                 messages=[{"role": "user", "content": "hi"}],
-                api_key=_access_token(), api_base=chatgpt_auth.BACKEND_BASE_URL,
+                api_key=_access_token(), api_base=chatgpt_auth.API_BASE_URL,
                 provider_kind="chatgpt",
             )
 
@@ -348,7 +370,7 @@ class TestRequestShape:
             await llm_http.acompletion(
                 model="gpt-6-luna",
                 messages=[{"role": "user", "content": "hi"}],
-                api_key=_access_token(), api_base=chatgpt_auth.BACKEND_BASE_URL,
+                api_key=_access_token(), api_base=chatgpt_auth.API_BASE_URL,
                 provider_kind="chatgpt",
             )
 
@@ -363,7 +385,7 @@ class TestRequestShape:
             await llm_http.acompletion(
                 model="gpt-6-luna",
                 messages=[{"role": "user", "content": "hi"}],
-                api_key=_access_token(), api_base=chatgpt_auth.BACKEND_BASE_URL,
+                api_key=_access_token(), api_base=chatgpt_auth.API_BASE_URL,
                 provider_kind="chatgpt",
             )
 
@@ -380,7 +402,7 @@ class TestRequestShape:
         result = await llm_http.acompletion(
             model="gpt-6-luna",
             messages=[{"role": "user", "content": "hi"}],
-            api_key=_access_token(), api_base=chatgpt_auth.BACKEND_BASE_URL,
+            api_key=_access_token(), api_base=chatgpt_auth.API_BASE_URL,
             provider_kind="chatgpt",
         )
         assert result.choices[0].message.content == "ok"
@@ -405,7 +427,7 @@ class TestRequestShape:
         ]
         await llm_http.acompletion(
             model="gpt-6-luna", messages=messages,
-            api_key=_access_token(), api_base=chatgpt_auth.BACKEND_BASE_URL,
+            api_key=_access_token(), api_base=chatgpt_auth.API_BASE_URL,
             provider_kind="chatgpt",
         )
 
@@ -433,7 +455,7 @@ class TestRequestShape:
             model="gpt-6-luna",
             messages=[{"role": "user", "content": "hi"}],
             api_key=_access_token(account_id="acct_stale"),
-            api_base=chatgpt_auth.BACKEND_BASE_URL,
+            api_base=chatgpt_auth.API_BASE_URL,
             provider_kind="chatgpt",
         )
 
@@ -455,7 +477,7 @@ class TestRequestShape:
             await llm_http.acompletion(
                 model="gpt-6-luna",
                 messages=[{"role": "user", "content": "hi"}],
-                api_key=_access_token(), api_base=chatgpt_auth.BACKEND_BASE_URL,
+                api_key=_access_token(), api_base=chatgpt_auth.API_BASE_URL,
                 provider_kind="chatgpt",
             )
         assert len(calls) == 2
@@ -467,7 +489,7 @@ class TestRequestShape:
         await llm_http.acompletion(
             model="gpt-6-luna",
             messages=[{"role": "user", "content": "hi"}],
-            api_key=_access_token(), api_base=chatgpt_auth.BACKEND_BASE_URL,
+            api_key=_access_token(), api_base=chatgpt_auth.API_BASE_URL,
             provider_kind="chatgpt",
             extra_body={"reasoning_effort": "high"},
         )
@@ -518,46 +540,122 @@ class TestToolCallIdEncoding:
 class TestErrorCopy:
     """A keyless, plan-funded route must not be described in key/billing terms."""
 
-    def _error(self, status, url):
-        response = httpx.Response(status, text="{}", request=httpx.Request("POST", url))
-        return httpx.HTTPStatusError("boom", request=response.request, response=response)
+    async def _fail(self, monkeypatch, status, body, headers=None):
+        _stream_patch(monkeypatch, status=status, body=json.dumps(body).encode())
+        with pytest.raises(httpx.HTTPStatusError) as exc:
+            await llm_http.acompletion(
+                model="gpt-6-luna", messages=[{"role": "user", "content": "hi"}],
+                api_key="access-token", api_base=chatgpt_auth.API_BASE_URL,
+                provider_kind="chatgpt",
+            )
+        return exc.value
 
-    CHATGPT_URL = "https://chatgpt.com/backend-api/codex/responses"
-    OPENAI_URL = "https://api.openai.com/v1/responses"
+    async def test_usage_limit(self, monkeypatch):
+        noted = []
+        monkeypatch.setattr(chatgpt_auth, "note_usage_limit", lambda **kw: noted.append(kw))
+        error = await self._fail(monkeypatch, 429, {"error": {
+            "code": "subscription_sharing_usage_limit_exceeded", "message": "limit"}})
+        code, message = llm_http.classify_provider_http_error(error)
+        assert code == "chatgpt_rate_limited"
+        assert "plan" in message.lower()
+        assert noted == [{"resets_at": None}]
 
-    def test_401_asks_for_sign_in_not_an_api_key(self):
-        code, message = llm_http.classify_provider_http_error(
-            self._error(401, self.CHATGPT_URL)
+    async def test_ineligible_account(self, monkeypatch):
+        error = await self._fail(monkeypatch, 403, {"error": {
+            "code": "subscription_sharing_user_not_eligible", "message": "no"}})
+        code, message = llm_http.classify_provider_http_error(error)
+        assert code == "chatgpt_plan_denied"
+        assert "Plus or Pro" in message
+
+    async def test_invalid_user_asks_for_sign_in(self, monkeypatch):
+        monkeypatch.setattr(
+            chatgpt_auth, "get_access_token",
+            _async_raise(chatgpt_auth.ChatGPTAuthError("x", code="chatgpt_not_signed_in")),
         )
+        error = await self._fail(monkeypatch, 401, {"error": {"code": "subscription_sharing_invalid_user"}})
+        code, message = llm_http.classify_provider_http_error(error)
         assert code == "chatgpt_not_signed_in"
         assert "API key" not in message
 
-    def test_429_names_the_plan_limit(self):
-        code, message = llm_http.classify_provider_http_error(
-            self._error(429, self.CHATGPT_URL)
-        )
+    async def test_admission_rejection_without_an_error_object(self, monkeypatch):
+        error = await self._fail(monkeypatch, 403, {"detail": "region not permitted"})
+        code, _ = llm_http.classify_provider_http_error(error)
+        assert code == "chatgpt_plan_denied"
+
+    async def test_usage_unavailable_is_retried_then_reported(self, monkeypatch):
+        sleeps = []
+
+        async def no_sleep(seconds):
+            sleeps.append(seconds)
+
+        monkeypatch.setattr(llm_http.asyncio, "sleep", no_sleep)
+        error = await self._fail(monkeypatch, 503, {"error": {"code": "subscription_sharing_usage_unavailable"}})
+        code, _ = llm_http.classify_provider_http_error(error)
+        assert code == "chatgpt_unavailable"
+        assert len(sleeps) == 2
+
+    async def test_usage_limit_is_not_retried(self, monkeypatch):
+        calls = []
+
+        def fake_stream(self, method, url, json=None, headers=None, **kwargs):
+            calls.append(1)
+            body = b'{"error": {"code": "subscription_sharing_usage_limit_exceeded"}}'
+            return _FakeStream(429, body, url)
+
+        monkeypatch.setattr(httpx.AsyncClient, "stream", fake_stream)
+        monkeypatch.setattr(chatgpt_auth, "note_usage_limit", lambda **kw: None)
+        with pytest.raises(httpx.HTTPStatusError):
+            await llm_http.acompletion(
+                model="gpt-6-luna", messages=[{"role": "user", "content": "hi"}],
+                api_key="access-token", api_base=chatgpt_auth.API_BASE_URL,
+                provider_kind="chatgpt",
+            )
+        assert len(calls) == 1
+
+    async def test_limit_after_the_stream_opened(self, monkeypatch):
+        noted = []
+        monkeypatch.setattr(chatgpt_auth, "note_usage_limit", lambda **kw: noted.append(kw))
+        _stream_patch(monkeypatch, events=[
+            {"type": "response.output_text.delta", "delta": "par"},
+            {"type": "response.failed", "response": {"error": {
+                "code": "subscription_sharing_usage_limit_exceeded", "message": "Usage limit reached."}}},
+        ])
+        with pytest.raises(llm_http.LLMStreamError) as exc:
+            await llm_http.acompletion(
+                model="gpt-6-luna", messages=[{"role": "user", "content": "hi"}],
+                api_key="access-token", api_base=chatgpt_auth.API_BASE_URL,
+                provider_kind="chatgpt",
+            )
+        code, _ = llm_http.classify_provider_http_error(exc.value)
         assert code == "chatgpt_rate_limited"
-        assert "plan" in message.lower()
+        assert noted
+
+    async def test_success_clears_a_remembered_limit(self, monkeypatch):
+        cleared = []
+        monkeypatch.setattr(chatgpt_auth, "clear_usage_limit", lambda: cleared.append(1))
+        _stream_patch(monkeypatch)
+        await llm_http.acompletion(
+            model="gpt-6-luna", messages=[{"role": "user", "content": "hi"}],
+            api_key="access-token", api_base=chatgpt_auth.API_BASE_URL,
+            provider_kind="chatgpt",
+        )
+        assert cleared == [1]
 
     def test_api_key_route_keeps_its_existing_copy(self):
-        code, message = llm_http.classify_provider_http_error(
-            self._error(401, self.OPENAI_URL)
-        )
+        """api.openai.com with an API key is not the plan route."""
+        url = "https://api.openai.com/v1/responses"
+        response = httpx.Response(401, text="{}", request=httpx.Request("POST", url))
+        error = httpx.HTTPStatusError("boom", request=response.request, response=response)
+        code, message = llm_http.classify_provider_http_error(error)
         assert code == "provider_invalid_key"
         assert "API key" in message
 
-    def test_only_the_chatgpt_host_matches(self):
-        """api.openai.com is the API-key route and must not be reclassified."""
-        assert llm_http._is_chatgpt_backend_url(self.CHATGPT_URL)
-        assert not llm_http._is_chatgpt_backend_url(self.OPENAI_URL)
-        assert not llm_http._is_chatgpt_backend_url("https://evil.test/chatgpt.com")
-
 
 class TestUnsupportedParams:
-    """The Codex backend 400s on Responses fields api.openai.com accepts."""
+    """The plan route rejects several Responses fields outright."""
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("field", ["max_output_tokens", "temperature", "top_p"])
+    @pytest.mark.parametrize("field", llm_http.CHATGPT_REJECTED_FIELDS)
     async def test_rejected_fields_are_stripped(self, monkeypatch, field):
         seen = {}
         _stream_patch(monkeypatch, capture=seen)
@@ -565,12 +663,21 @@ class TestUnsupportedParams:
         await llm_http.acompletion(
             model="gpt-6-luna",
             messages=[{"role": "user", "content": "hi"}],
-            api_key=_access_token(), api_base=chatgpt_auth.BACKEND_BASE_URL,
+            api_key="access-token", api_base=chatgpt_auth.API_BASE_URL,
             provider_kind="chatgpt",
             max_tokens=512,
-            extra_body={"temperature": 0.4, "top_p": 0.9},
+            extra_body={field: 1, "temperature": 0.4, "top_p": 0.9},
         )
         assert field not in seen["body"]
+        assert seen["body"]["store"] is False and seen["body"]["stream"] is True
+
+    def test_hosted_tools_are_dropped(self):
+        body = llm_http.chatgpt_request_body(
+            "gpt-6-luna", [{"role": "user", "content": "hi"}],
+            {"tools": [{"type": "function", "function": {"name": "f"}}],
+             "extra_body": {"tools": [{"type": "image_generation"}, {"type": "file_search"}]}},
+        )
+        assert [tool["type"] for tool in body["tools"]] == ["function"]
 
     @pytest.mark.asyncio
     async def test_api_key_route_still_sends_max_output_tokens(self, monkeypatch):
@@ -618,7 +725,7 @@ class TestStreamReassembly:
         result = await llm_http.acompletion(
             model="gpt-6-luna",
             messages=[{"role": "user", "content": "hi"}],
-            api_key=_access_token(), api_base=chatgpt_auth.BACKEND_BASE_URL,
+            api_key=_access_token(), api_base=chatgpt_auth.API_BASE_URL,
             provider_kind="chatgpt",
         )
         assert result.choices[0].message.content == "Hello there"
@@ -637,7 +744,7 @@ class TestStreamReassembly:
         result = await llm_http.acompletion(
             model="gpt-6-luna",
             messages=[{"role": "user", "content": "go"}],
-            api_key=_access_token(), api_base=chatgpt_auth.BACKEND_BASE_URL,
+            api_key=_access_token(), api_base=chatgpt_auth.API_BASE_URL,
             provider_kind="chatgpt",
         )
         calls = result.choices[0].message.tool_calls
@@ -660,7 +767,7 @@ class TestStreamReassembly:
         result = await llm_http.acompletion(
             model="gpt-6-luna",
             messages=[{"role": "user", "content": "hi"}],
-            api_key=_access_token(), api_base=chatgpt_auth.BACKEND_BASE_URL,
+            api_key=_access_token(), api_base=chatgpt_auth.API_BASE_URL,
             provider_kind="chatgpt",
         )
         assert result.choices[0].message.content == "final"
@@ -677,7 +784,7 @@ class TestStreamReassembly:
         result = await llm_http.acompletion(
             model="gpt-6-luna",
             messages=[{"role": "user", "content": "hi"}],
-            api_key=_access_token(), api_base=chatgpt_auth.BACKEND_BASE_URL,
+            api_key=_access_token(), api_base=chatgpt_auth.API_BASE_URL,
             provider_kind="chatgpt",
         )
         assert result.choices[0].message.content == "partial"
@@ -698,7 +805,7 @@ class TestStreamReassembly:
         result = await llm_http.acompletion(
             model="gpt-6-luna",
             messages=[{"role": "user", "content": "hi"}],
-            api_key=_access_token(), api_base=chatgpt_auth.BACKEND_BASE_URL,
+            api_key=_access_token(), api_base=chatgpt_auth.API_BASE_URL,
             provider_kind="chatgpt",
         )
         message = result.choices[0].message
@@ -710,7 +817,7 @@ class TestCatalogFiltering:
     """The plan lists more models than Stimma exposes."""
 
     @pytest.mark.asyncio
-    async def test_sync_keeps_only_supported_models(self, monkeypatch, tmp_path):
+    async def test_sync_keeps_the_newest_of_each_family(self, monkeypatch):
         import routes.models as models_route
 
         live_catalog = [
@@ -734,7 +841,7 @@ class TestCatalogFiltering:
             lambda providers: saved.update(providers=providers),
         )
 
-        provider = await models_route._sync_chatgpt_provider(_access_token())
+        provider = await models_route._sync_chatgpt_provider("access-token")
 
         assert [m.model_id for m in provider.models] == ["gpt-6.2-astra", "gpt-6-luna", "gpt-6.2-sol"]
         assert saved["providers"] == [provider]
@@ -754,5 +861,5 @@ class TestCatalogFiltering:
         )
 
         with pytest.raises(HTTPException) as exc:
-            await models_route._sync_chatgpt_provider(_access_token())
+            await models_route._sync_chatgpt_provider("access-token")
         assert exc.value.status_code == 400

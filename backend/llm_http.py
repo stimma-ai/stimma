@@ -181,16 +181,13 @@ class LLMStreamError(Exception):
     """
 
 
-def _is_chatgpt_backend_url(url: str) -> bool:
-    """True for OpenAI's ChatGPT-plan backend, not for api.openai.com."""
-    try:
-        return (urlparse(url).hostname or "").lower() == "chatgpt.com"
-    except ValueError:
-        return False
-
-
 def classify_provider_http_error(exc: Exception) -> tuple[str, str] | None:
     """Turn common BYO-provider failures into short, actionable UI copy."""
+    # The ChatGPT-plan route has no API key and no per-token billing, so the
+    # generic key/quota copy below would name things the user cannot act on.
+    plan_error = getattr(exc, "chatgpt_plan_error", None)
+    if plan_error:
+        return plan_error
     if isinstance(exc, LLMConnectionError):
         if exc.is_cloud:
             return None
@@ -211,16 +208,6 @@ def classify_provider_http_error(exc: Exception) -> tuple[str, str] | None:
         detail = (response.text or "").lower()
     except Exception:
         detail = str(exc).lower()
-
-    # The ChatGPT-plan route has no API key and no per-token billing, so the
-    # generic key/quota copy below would name things the user cannot act on.
-    if _is_chatgpt_backend_url(str(getattr(response.request, "url", ""))):
-        if status == 401:
-            return "chatgpt_not_signed_in", "ChatGPT sign-in expired. Sign in again in Settings."
-        if status in {402, 403}:
-            return "chatgpt_plan_denied", "ChatGPT plan does not allow this request."
-        if status == 429:
-            return "chatgpt_rate_limited", "ChatGPT plan limit reached."
 
     if status == 401:
         return "provider_invalid_key", "The provider rejected this API key."
@@ -281,7 +268,7 @@ _RESPONSES_TOOL_CALL_PREFIX = "sr_"
 def _encode_responses_tool_call_id(response_id: str, call_id: str) -> str:
     """Carry the Responses continuation id through Stimma's persisted tool id.
 
-    With no response id to carry (the ChatGPT-plan backend does not store
+    With no response id to carry (the ChatGPT-plan route does not store
     responses) the plain call id is kept: encoding a zero-length id produces a
     value ``_decode_responses_tool_call_id`` rejects, which would send the
     encoded string back as the call id and break tool pairing.
@@ -473,7 +460,7 @@ def _to_responses_request(
     store: bool = True,
 ) -> dict:
     # ``previous_response_id`` continuation only exists for stored responses.
-    # The ChatGPT-plan backend does not store them, so that route replays the
+    # The ChatGPT-plan route does not store them, so that route replays the
     # full conversation each turn instead.
     # Compaction also replays: the stored chain still holds what was removed.
     replay_history = any(message.get("_stimma_replay_history") for message in messages)
@@ -637,37 +624,147 @@ def _responses_stream_error(payload: dict) -> str:
     return "The provider ended the response with an error."
 
 
-async def _acompletion_chatgpt(*, model, messages, api_key, api_base, **kwargs) -> _Obj:
-    """Responses call against the ChatGPT-plan Codex backend.
+# Responses fields the ChatGPT-plan route rejects outright. Output length and
+# sampling are governed by the plan; there is no stored conversation to
+# continue from, so history is replayed each turn.
+CHATGPT_REJECTED_FIELDS = (
+    "background", "conversation", "max_output_tokens", "max_tool_calls",
+    "metadata", "moderation", "multi_agent", "prompt", "prompt_cache_retention",
+    "previous_response_id", "safety_identifier", "temperature", "top_logprobs",
+    "top_p", "truncation", "user",
+)
+# Hosted tools (image generation, file search, code interpreter, MCP,
+# tool search...) are unavailable on this route; only the app's own tools run.
+_CHATGPT_TOOL_TYPES = {"function", "custom", "namespace"}
+
+_CHATGPT_DENIED_CODES = {
+    "subscription_sharing_route_not_supported",
+    "chatpass_v2_scope_not_authorized",
+    "chatpass_v2_invalid_authorization_context",
+}
+_CHATGPT_UNAVAILABLE_CODES = {
+    "subscription_sharing_usage_unavailable",
+    "subscription_sharing_user_unavailable",
+}
+
+
+def chatgpt_plan_error(status: int | None, code: str | None) -> tuple[str, str] | None:
+    """Map a ChatGPT-plan failure to a typed error code and short copy."""
+    if code == "subscription_sharing_usage_limit_exceeded" or (code is None and status == 429):
+        return "chatgpt_rate_limited", "ChatGPT plan limit reached."
+    if code == "subscription_sharing_user_not_eligible":
+        return (
+            "chatgpt_plan_denied",
+            "This ChatGPT plan isn't supported. Sign in with a Plus or Pro account.",
+        )
+    if code == "subscription_sharing_invalid_user" or (code is None and status == 401):
+        return "chatgpt_not_signed_in", "ChatGPT sign-in expired. Sign in again in Settings."
+    if code in _CHATGPT_DENIED_CODES or (code is None and status in {402, 403}):
+        return "chatgpt_plan_denied", "ChatGPT plan does not allow this request."
+    if code in _CHATGPT_UNAVAILABLE_CODES or (code is None and status == 503):
+        return "chatgpt_unavailable", "ChatGPT is busy. Try again in a moment."
+    if code == "subscription_sharing_unsupported_capability":
+        return "chatgpt_unsupported", "Your ChatGPT plan can't run this request."
+    if status == 401:
+        return "chatgpt_not_signed_in", "ChatGPT sign-in expired. Sign in again in Settings."
+    if status == 429:
+        return "chatgpt_rate_limited", "ChatGPT plan limit reached."
+    return None
+
+
+class ChatGPTPlanHTTPError(LLMProviderHTTPError):
+    """An HTTP rejection on the ChatGPT-plan route, with its typed plan error."""
+
+    def __init__(self, resp: httpx.Response):
+        super().__init__(resp)
+        code = (self.upstream_metadata or {}).get("code")
+        self.plan_code = code if isinstance(code, str) else None
+        self.chatgpt_plan_error = chatgpt_plan_error(resp.status_code, self.plan_code)
+
+
+class ChatGPTPlanStreamError(LLMStreamError):
+    """A ChatGPT-plan turn that failed after the stream opened."""
+
+    def __init__(self, message: str, code: str | None):
+        super().__init__(message)
+        self.plan_code = code
+        self.chatgpt_plan_error = chatgpt_plan_error(None, code) if code else None
+
+
+def _stream_error_code(payload: dict) -> str | None:
+    error = payload.get("error") or (payload.get("response") or {}).get("error")
+    code = error.get("code") if isinstance(error, dict) else None
+    if code is None:
+        code = payload.get("code")
+    return code if isinstance(code, str) and code else None
+
+
+def _limit_resets_at(seconds: object) -> str | None:
+    try:
+        value = float(seconds)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if value <= 0:
+        return None
+    from datetime import datetime, timedelta, timezone
+    return (datetime.now(timezone.utc) + timedelta(seconds=value)).isoformat()
+
+
+def _note_chatgpt_limit(resets_at: str | None) -> None:
+    try:
+        import chatgpt_auth
+        chatgpt_auth.note_usage_limit(resets_at=resets_at)
+    except Exception as e:  # never let bookkeeping mask the real error
+        log.warning("Could not record the ChatGPT usage limit", reason=str(e))
+
+
+def chatgpt_request_body(model: str, messages: list[dict], kwargs: dict) -> dict:
+    """A Responses body the ChatGPT-plan route accepts."""
+    body = _to_responses_request(model, messages, kwargs, store=False)
+    body["store"] = False
+    body["stream"] = True
+    for field in CHATGPT_REJECTED_FIELDS:
+        body.pop(field, None)
+    if "tools" in body:
+        body["tools"] = [tool for tool in body["tools"] if tool.get("type") in _CHATGPT_TOOL_TYPES]
+        if not body["tools"]:
+            body.pop("tools")
+            body.pop("tool_choice", None)
+    return body
+
+
+async def _acompletion_chatgpt(*, model, messages, api_key, api_base=None, **kwargs) -> _Obj:
+    """Responses call on the user's ChatGPT plan (Sign in with ChatGPT).
 
     Differs from the API-key Responses path in three ways:
 
-    * the backend does not store responses, so there is no
-      ``previous_response_id`` continuation and history is replayed each turn;
-    * it rejects non-streaming requests outright ("Stream must be set to
-      true"), so the reply arrives as SSE and is reassembled here;
-    * it wants the caller identified and the ChatGPT account named.
+    * requests are ``store: false``, so there is no ``previous_response_id``
+      continuation and history is replayed each turn;
+    * requests must stream, so the reply arrives as SSE and is reassembled;
+    * the route rejects several Responses fields outright, so they are removed.
 
-    The terminal stream event carries the whole Response object, so the
-    reassembly hands off to the same ``_responses_to_chat`` normalizer the
-    non-streaming path uses rather than rebuilding tool calls from deltas.
+    A connection saved by an earlier build still names the ChatGPT backend
+    as its base; that is mapped to ``api.openai.com/v1``. Success means
+    ``response.completed``; a usage limit can arrive as ``response.failed``
+    after streaming began.
     """
     import chatgpt_auth
 
-    url = f"{(api_base or chatgpt_auth.BACKEND_BASE_URL).rstrip('/')}/responses"
-    body = _to_responses_request(model, messages, kwargs, store=False)
-    body["stream"] = True
-    # This backend exposes a narrower Responses surface than api.openai.com and
-    # rejects the request outright — not silently — for anything extra. Output
-    # length is governed by the plan, not by the caller.
-    for unsupported in ("max_output_tokens", "temperature", "top_p"):
-        body.pop(unsupported, None)
+    base = api_base or chatgpt_auth.API_BASE_URL
+    try:
+        if (urlparse(base).hostname or "").lower() == "chatgpt.com":
+            base = chatgpt_auth.API_BASE_URL
+    except ValueError:
+        base = chatgpt_auth.API_BASE_URL
+    url = f"{base.rstrip('/')}/responses"
+    body = chatgpt_request_body(model, messages, kwargs)
 
     async def _call(token: str) -> _Obj:
         headers = {
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
-            **chatgpt_auth.request_headers(token),
+            "Authorization": f"Bearer {token}",
+            "User-Agent": chatgpt_auth.USER_AGENT,
         }
         timeout = httpx.Timeout(300.0, read=600.0, connect=10.0)
         async with httpx.AsyncClient(timeout=timeout) as client:
@@ -675,7 +772,14 @@ async def _acompletion_chatgpt(*, model, messages, api_key, api_base, **kwargs) 
                 if resp.status_code >= 400:
                     # The body has not been read yet on a streamed response.
                     await resp.aread()
-                    raise _provider_http_error(resp, provider="ChatGPT")
+                    error = ChatGPTPlanHTTPError(resp)
+                    log.error(
+                        f"ChatGPT API error {resp.status_code}"
+                        + (f" (code={error.plan_code})" if error.plan_code else "")
+                    )
+                    if error.chatgpt_plan_error and error.chatgpt_plan_error[0] == "chatgpt_rate_limited":
+                        _note_chatgpt_limit(_limit_resets_at(resp.headers.get("Retry-After")))
+                    raise error
 
                 final: dict | None = None
                 # Output items are collected as they complete. The terminal
@@ -704,10 +808,14 @@ async def _acompletion_chatgpt(*, model, messages, api_key, api_base, **kwargs) 
                     if isinstance(event_type, str) and event_type not in seen_types:
                         seen_types.append(event_type)
 
-                    if event_type == "error":
-                        raise LLMStreamError(_responses_stream_error(payload))
-                    if event_type == "response.failed":
-                        raise LLMStreamError(_responses_stream_error(payload))
+                    if event_type in ("error", "response.failed"):
+                        code = _stream_error_code(payload)
+                        if code == "subscription_sharing_usage_limit_exceeded":
+                            error = payload.get("error") or (payload.get("response") or {}).get("error") or {}
+                            _note_chatgpt_limit(_limit_resets_at(
+                                error.get("resets_in_seconds") if isinstance(error, dict) else None
+                            ))
+                        raise ChatGPTPlanStreamError(_responses_stream_error(payload), code)
                     if event_type == "response.output_item.done":
                         item = payload.get("item")
                         if isinstance(item, dict):
@@ -743,6 +851,10 @@ async def _acompletion_chatgpt(*, model, messages, api_key, api_base, **kwargs) 
                 "ChatGPT stream produced no output items",
                 event_types=seen_types,
             )
+        try:
+            chatgpt_auth.clear_usage_limit()
+        except Exception:
+            pass
         return _responses_to_chat(final, model)
 
     try:
@@ -750,8 +862,8 @@ async def _acompletion_chatgpt(*, model, messages, api_key, api_base, **kwargs) 
     except httpx.HTTPStatusError as e:
         if e.response is None or e.response.status_code != 401:
             raise
-        # The token was resolved moments ago but the backend rejected it —
-        # mint a fresh one and retry once before telling the user to sign in.
+        # The token was resolved moments ago but was rejected — mint a fresh
+        # one and retry once before telling the user to sign in.
         try:
             refreshed = await chatgpt_auth.get_access_token(force_refresh=True)
         except chatgpt_auth.ChatGPTAuthError:
@@ -1005,7 +1117,9 @@ async def acompletion(**kwargs) -> _Obj:
             return await _acompletion_once(**kwargs)
         except httpx.HTTPStatusError as error:
             response = error.response
-            if not _retryable_response(response) or attempt == 2:
+            # The ChatGPT plan's "usage unavailable" is temporary by contract.
+            temporary = getattr(error, "plan_code", None) in _CHATGPT_UNAVAILABLE_CODES
+            if not (temporary or _retryable_response(response)) or attempt == 2:
                 raise
             delay = _retry_delay(attempt, response)
             if delay is None:
