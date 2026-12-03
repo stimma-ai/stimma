@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional
 
 from llm import FinishReason, llm_completion, QuotaExceededError, ContentFilteredError, Usage, classify_provider_http_error, is_auto_tool_choice_unsupported_error, strip_thinking_tags
 from llm_correlation import llm_correlation_context
-from llm_resolver import get_effective_llm_config, get_chat_llm_config, resolve_chat_effort, resolve_chat_model_slug, LLMNotConfiguredError, LLMInsufficientBalanceError
+from llm_resolver import get_effective_llm_config, get_chat_llm_config, resolve_chat_effort, resolve_chat_model_slug, LLMNotConfiguredError, LLMInsufficientBalanceError, LLMUnavailableError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -1591,6 +1591,34 @@ async def run_agent(
         _track_agent_error("llm_not_configured")
         _track_agent_turn("failed", error_type="llm_not_configured")
         _track_gate_encountered("signin_required")
+
+    except LLMUnavailableError as e:
+        # The chosen model can't run (a plan this version can't chat through,
+        # a provider that's down): its message is one plain sentence.
+        log.warning(f"Chat {chat_id}: Model unavailable: {e}")
+        metadata = {
+            "error_type": e.code,
+            "error_summary": str(e),
+            "raw_error": _format_raw_error(e),
+        }
+        error_item = ChatItem(
+            chat_id=chat_id,
+            item_type="error",
+            message_text=str(e),
+            item_metadata=json.dumps(metadata),
+        )
+        session.add(error_item)
+        await session.commit()
+        await ws_manager.broadcast("chat_item_created", {
+            "chat_id": chat_id,
+            "item": error_item.to_dict(),
+        })
+        await ws_manager.broadcast("agent_stopped", {"chat_id": chat_id, "reason": "error", "error": str(e)})
+
+        from telemetry_props import classify_agent_error
+        _error_type = classify_agent_error(e)
+        _track_agent_error(_error_type)
+        _track_agent_turn("failed", error_type=_error_type)
 
     except Exception as e:
         log.error(f"V2 agent error for chat {chat_id}: {type(e).__name__}: {str(e)[:500]}")

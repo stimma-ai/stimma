@@ -5,9 +5,6 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { TrashIcon } from '@heroicons/vue/24/outline'
 import { useLocalModels, errorDetail, type ProviderModel, type ServedModel } from '../../../composables/useLocalModels'
-import { useAIConnections } from '../../../composables/useAIConnections'
-import { useAvailableModels } from '../../../composables/useAvailableModels'
-import { hasUsableLlmModel } from '../../../utils/settingsReadiness'
 import Button from '../../ui/Button.vue'
 import Spinner from '../../ui/Spinner.vue'
 import Toggle from '../../ui/Toggle.vue'
@@ -21,8 +18,6 @@ const emit = defineEmits<{ back: [] }>()
 
 const local = useLocalModels()
 const { store, providerById, servedModels, check, setEnabled, failureFor, isTesting, saveModel, removeModel, removeServer, loadProviders } = local
-const { anyConnected } = useAIConnections()
-const { models: catalog, fetchModels } = useAvailableModels()
 
 const provider = computed(() => providerById(props.providerId))
 const served = ref<ServedModel[]>([])
@@ -72,16 +67,12 @@ function statusOf(row: Row) {
   return { dot: 'bg-content-muted', text: 'Not tested' }
 }
 
-function othersAvailable() {
-  return anyConnected() || hasUsableLlmModel(catalog.value as any[], { stimmaCloudUsable: false })
-}
-
 async function toggle(row: Row, on: boolean) {
   actionError.value = ''
   try {
     if (!on) return await setEnabled(props.providerId, row.id, false)
-    if (row.saved?.last_test_passed && !failed(row)) return await setEnabled(props.providerId, row.id, true, othersAvailable())
-    await check(props.providerId, row, { turnOn: true, othersAvailable: othersAvailable() })
+    if (row.saved?.last_test_passed && !failed(row)) return await setEnabled(props.providerId, row.id, true)
+    await check(props.providerId, row, { turnOn: true })
   } catch (error) {
     actionError.value = errorDetail(error, 'Could not save this model.')
   }
@@ -164,7 +155,6 @@ defineExpose({ back })
 
 onMounted(() => {
   if (!provider.value) void loadProviders().catch(() => {})
-  void fetchModels(null)
   void loadServed()
   clock = setInterval(() => { now.value = Date.now() }, 1000)
 })

@@ -1,0 +1,212 @@
+"""Plan models in the model pickers, model roles a new connection fills, and AI readiness."""
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from ai_connections import picker, programs
+from ai_connections.base import Model
+from config import LLMProviderConfig, LLMProviderModelConfig, LLMRoleConfig
+
+ROLES = ("quick_task", "tool_assistant", "chat", "flow")
+
+
+def claude_models() -> list[Model]:
+    return [
+        Model(id="claude-opus-9-1", name="Opus 9.1", series="opus", efforts=["low", "medium", "high", "max"],
+              default_for=["agent"]),
+        Model(id="claude-sonnet-9-0", name="Sonnet 9", series="sonnet", efforts=["low", "medium", "high"]),
+        Model(id="claude-haiku-9-0", name="Haiku 9", series="haiku", default_for=["fast"]),
+    ]
+
+
+def local_provider(**overrides) -> LLMProviderConfig:
+    provider = LLMProviderConfig(
+        id="local-box", kind="local", name="box", base_url="http://llmbox.local:8080/v1",
+        models=[LLMProviderModelConfig(id="local-box:qwen", model_id="qwen", name="Qwen",
+                                       max_context_tokens=32_000, last_test_passed=True)],
+    )
+    for key, value in overrides.items():
+        setattr(provider, key, value)
+    return provider
+
+
+class World:
+    """One settings object shared by the resolver, the routes and the role writer."""
+
+    def __init__(self, providers=None, roles=None):
+        self.roles = {role: "auto" for role in ROLES}
+        self.roles.update(roles or {})
+        self.saves = 0
+        self.settings = SimpleNamespace(
+            llm_providers=list(providers or []),
+            llm_reasoning_levels={},
+            llm_model_prompts={},
+            llms={"agent": LLMRoleConfig(source="auto"), "agent-fast": LLMRoleConfig(source="auto")},
+            cloud=SimpleNamespace(base_url="https://cloud.example"),
+            get_role_model_slug=lambda role, profile_id=None: self.roles.get(role, "auto"),
+            get_role_effort=lambda role, profile_id=None: None,
+            get_llm_role_config=lambda role: LLMRoleConfig(source="auto"),
+        )
+
+    def save_providers(self, providers, replaces=None):
+        self.saves += 1
+        self.settings.llm_providers = providers
+
+
+@pytest.fixture
+def world(monkeypatch, tmp_path):
+    import firebase_auth
+    import llm_resolver
+    import routes.models as models_route
+
+    w = World()
+    monkeypatch.setenv("STIMMA_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(llm_resolver, "get_settings", lambda: w.settings)
+    monkeypatch.setattr(models_route, "get_settings", lambda: w.settings)
+    monkeypatch.setattr(models_route, "_save_providers", w.save_providers)
+    monkeypatch.setattr(picker, "set_roles", lambda assignments: w.roles.update(assignments))
+    monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: False)
+    monkeypatch.setattr("auth_storage.load_auth_state", lambda: None)
+
+    async def no_token():
+        return None
+
+    monkeypatch.setattr(firebase_auth, "get_valid_id_token", no_token)
+    return w
+
+
+class TestPlanModelsInPickers:
+    async def test_connected_plan_models_show_under_their_plan(self, world):
+        import routes.models as models_route
+
+        provider = picker.sync_models("claude", claude_models())
+        assert provider.kind == "claude" and provider.name == "Claude"
+        assert [m.id for m in provider.models] == [
+            "claude-plan:claude-opus-9-1", "claude-plan:claude-sonnet-9-0", "claude-plan:claude-haiku-9-0"]
+        opus = provider.models[0]
+        assert opus.model_vendor == "anthropic" and opus.reasoning.levels == ["low", "medium", "high", "max"]
+        assert opus.reasoning.default == "medium"
+
+        payload = await models_route.get_available_models()
+        plan = [m for m in payload["models"] if m.get("provider_kind") == "claude"]
+        assert [(m["name"], m["available"]) for m in plan] == [
+            ("Opus 9.1", True), ("Sonnet 9", True), ("Haiku 9", True)]
+        auto = payload["models"][0]
+        assert auto["available"] is False, "automatic selection never picks a plan Stimma can't run yet"
+        assert payload["llm_configured"] is True
+
+    async def test_sync_is_quiet_when_nothing_changed_and_sign_out_removes(self, world):
+        picker.sync_models("antigravity", [Model(id="gemini-5-neon", name="Gemini 5 Neon", series="neon")])
+        saves = world.saves
+        picker.sync_models("antigravity", [Model(id="gemini-5-neon", name="Gemini 5 Neon", series="neon")])
+        assert world.saves == saves
+        picker.remove_models("antigravity")
+        assert world.settings.llm_providers[0].deleted_at
+
+    async def test_choosing_a_plan_model_fails_with_one_plain_sentence(self, world):
+        import llm_resolver
+
+        picker.sync_models("claude", claude_models())
+        with pytest.raises(llm_resolver.LLMUnavailableError) as raised:
+            await llm_resolver.get_chat_llm_config("claude-plan:claude-opus-9-1")
+        assert raised.value.code == "llm_plan_not_ready"
+        assert str(raised.value) == (
+            "Chatting through your Claude plan isn't available in this version yet; choose another model.")
+
+    async def test_background_roles_fall_back_to_a_model_that_runs(self, world):
+        import llm_resolver
+
+        world.settings.llm_providers.append(local_provider())
+        picker.sync_models("claude", claude_models())
+        world.roles["quick_task"] = "claude-plan:claude-haiku-9-0"
+        config = await llm_resolver.get_effective_llm_config("quick_task")
+        assert config.model == "qwen"
+
+    async def test_program_plans_have_no_public_model_list(self, world):
+        from fastapi import HTTPException
+
+        import routes.models as models_route
+
+        provider = picker.sync_models("claude", claude_models())
+        with pytest.raises(HTTPException) as raised:
+            await models_route._discover_provider_models(provider)
+        assert raised.value.status_code == 400
+
+
+class TestRolesOnConnect:
+    async def test_new_plan_fills_every_unset_role(self, world):
+        await picker.plan_connected("claude", claude_models())
+        assert world.roles == {
+            "chat": "claude-plan:claude-opus-9-1", "flow": "claude-plan:claude-opus-9-1",
+            "quick_task": "claude-plan:claude-haiku-9-0", "tool_assistant": "claude-plan:claude-haiku-9-0",
+        }
+
+    async def test_roles_that_still_work_are_kept(self, world):
+        world.settings.llm_providers.append(local_provider())
+        world.roles.update({"chat": "local-box:qwen", "quick_task": "gone-box:old-model"})
+        await picker.plan_connected("claude", claude_models())
+        assert world.roles["chat"] == "local-box:qwen", "a working choice is never replaced"
+        assert world.roles["quick_task"] == "claude-plan:claude-haiku-9-0", "a dead choice is"
+        # Automatic already finds the local model for the rest.
+        assert world.roles["flow"] == "auto" and world.roles["tool_assistant"] == "auto"
+
+    async def test_plan_without_marked_defaults_uses_its_first_model(self, world):
+        await picker.plan_connected("antigravity", [Model(id="gemini-5-neon", name="Neon", series="neon")])
+        assert set(world.roles.values()) == {"antigravity-plan:gemini-5-neon"}
+
+    async def test_chatgpt_fills_roles_from_its_saved_provider(self, world):
+        missing = await picker.roles_without_model()
+        world.settings.llm_providers.append(LLMProviderConfig(
+            id="chatgpt-abc", kind="chatgpt", name="ChatGPT", base_url="https://api.openai.com/v1",
+            models=[LLMProviderModelConfig(id="chatgpt-abc:gpt-9-sol", model_id="gpt-9-sol", name="Sol")]))
+        await picker.plan_connected("chatgpt", [
+            Model(id="gpt-9-sol", name="Sol", series="sol", default_for=["agent"]),
+            Model(id="gpt-9-luna", name="Luna", series="luna", default_for=["fast"]),
+        ], missing=missing)
+        assert world.roles["chat"] == "chatgpt-abc:gpt-9-sol"
+        assert world.roles["quick_task"] == "chatgpt-abc:gpt-9-luna"
+
+    async def test_turning_on_the_first_local_model_fills_roles(self, world, monkeypatch):
+        import routes.models as models_route
+
+        provider = local_provider()
+        provider.models[0].enabled = False
+        world.settings.llm_providers.append(provider)
+        monkeypatch.setattr(models_route, "_validated_models",
+                            lambda p, rows: [LLMProviderModelConfig(**row) for row in rows])
+        on = provider.models[0].model_dump()
+        on["enabled"] = True
+        await models_route.update_llm_provider("local-box", models_route.ProviderUpdateRequest(models=[on]))
+        assert set(world.roles.values()) == {"local-box:qwen"}
+
+        # A second model turned on later leaves the roles alone.
+        second = dict(on, id="local-box:other", model_id="other", name="Other", enabled=True)
+        await models_route.update_llm_provider("local-box", models_route.ProviderUpdateRequest(models=[on, second]))
+        assert set(world.roles.values()) == {"local-box:qwen"}
+
+
+class TestReadiness:
+    def test_connected_models_and_plans_count_as_ai(self, world, monkeypatch):
+        from routes import settings as settings_route
+
+        settings = SimpleNamespace(llm_providers=[])
+        assert settings_route._has_connected_ai(settings) is False
+        settings.llm_providers = [local_provider()]
+        assert settings_route._has_connected_ai(settings) is True
+        settings.llm_providers = [local_provider(enabled=False)]
+        assert settings_route._has_connected_ai(settings) is False
+        programs.set_enabled("antigravity", True)
+        assert settings_route._has_connected_ai(SimpleNamespace(llm_providers=[])) is True
+
+    def test_readiness_reports_agent_llm_for_a_local_model(self, world, monkeypatch):
+        from routes import settings as settings_route
+
+        monkeypatch.setattr(settings_route, "_has_cloud_balance", lambda: False)
+        settings = SimpleNamespace(
+            llm_providers=[local_provider()], llms={}, tool_providers=[],
+            setup_wizard_seen_version=0, tour_seen_version=0,
+        )
+        readiness = settings_route._compute_readiness(settings)
+        assert readiness.has_agent_llm is True and "agent_llm" not in readiness.missing

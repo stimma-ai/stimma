@@ -215,10 +215,16 @@ class ChatGPTProvider:
                 ))
                 return
             if sign_in.account.models:
+                from .picker import plan_connected, roles_without_model
+
                 try:
+                    # Judged before the plan's models count, since automatic may pick them.
+                    missing = await roles_without_model()
                     await sync_model_settings(sign_in.account.models)
                 except Exception as e:
                     log.warning("Could not add ChatGPT models to the pickers", reason=str(e))
+                else:
+                    await plan_connected("chatgpt", to_models(sign_in.account.models), missing=missing)
             session.phase = "done"
             session.message = None
         finally:

@@ -161,7 +161,7 @@ async def _resolve_role_llm_config(
 
     provider_config = _get_provider_model_config(selected_slug, role=role, effort=effort)
     if provider_config:
-        return provider_config
+        return _require_runnable(provider_config)
     provider = _provider_for_model_slug(selected_slug)
     if provider:
         raise _provider_unavailable_error(provider, selected_slug)
@@ -172,7 +172,7 @@ async def _resolve_role_llm_config(
         if role_config and role_config.endpoint and role_config.endpoint.url:
             return role_config.endpoint
         raise LLMNotConfiguredError(
-            "No local model endpoint is configured. Add one in Settings > Chat Models.",
+            "No local model is set up. Add one in Settings > AI connections.",
             code="llm_local_missing",
         )
 
@@ -509,6 +509,9 @@ def auto_candidates(*, cloud_available: bool) -> list[ModelCandidate]:
             continue
         if lockdown and provider.kind != "local":
             continue
+        if _plan_not_ready(provider.kind):
+            # Shown in the pickers, but `auto` must only choose what can answer.
+            continue
         for model in provider.models:
             if not provider.model_available(model):
                 continue
@@ -808,11 +811,11 @@ def _provider_unavailable_error(provider, model_slug: str) -> "LLMUnavailableErr
     if model is not None and not model.served and provider.last_test_passed is not False:
         return LLMUnavailableError(
             f"{provider.name} no longer serves {model.name or model.model_id}. "
-            "Choose another model or update it in Settings > Chat Models.",
+            "Choose another model or update it in Settings > AI connections.",
             code="llm_provider_unavailable",
         )
     return LLMUnavailableError(
-        f"{provider.name} is unavailable. Check it in Settings > Chat Models or choose another model.",
+        f"{provider.name} is unavailable. Check it in Settings > AI connections or choose another model.",
         code="llm_provider_unavailable",
     )
 
@@ -841,10 +844,28 @@ def _fallback_provider_model_config(
             continue
         if lockdown and provider.kind != "local":
             continue
+        if _plan_not_ready(provider.kind):
+            continue
         for model in provider.models:
             if provider.model_available(model):
                 return _get_provider_model_config(model.id, role=role, effort=effort)
     return None
+
+
+def _plan_not_ready(kind: Optional[str]) -> bool:
+    """Plans that chat through their own program, which this version can't run yet."""
+    from ai_connections.picker import is_program_kind
+
+    return is_program_kind(kind)
+
+
+def _require_runnable(config: LLMEndpointConfig) -> LLMEndpointConfig:
+    kind = getattr(config, "provider_kind", None)
+    if _plan_not_ready(kind):
+        from ai_connections.picker import not_ready_message
+
+        raise LLMUnavailableError(not_ready_message(kind), code="llm_plan_not_ready")
+    return config
 
 
 async def _get_chat_llm_config_inner(
@@ -875,7 +896,7 @@ async def _get_chat_llm_config_inner(
 
     provider_config = _get_provider_model_config(model_slug, role=role, effort=effort)
     if provider_config:
-        return provider_config
+        return _require_runnable(provider_config)
     provider = _provider_for_model_slug(model_slug)
     if provider:
         raise _provider_unavailable_error(provider, model_slug)
@@ -899,7 +920,7 @@ async def _get_chat_llm_config_inner(
         if role_config and role_config.endpoint and role_config.endpoint.url:
             return role_config.endpoint
         raise LLMNotConfiguredError(
-            "No local model endpoint is configured. Add one in Settings > Chat Models.",
+            "No local model is set up. Add one in Settings > AI connections.",
             code="llm_local_missing",
         )
 
@@ -996,7 +1017,7 @@ def _raise_no_llm_error() -> None:
             "Your Stimma account has no credits."
         )
     raise LLMNotConfiguredError(
-        "No chat model is configured. Set one up in Settings > Chat Models."
+        "No AI is connected. Connect AI in Settings > AI connections."
     )
 
 
@@ -1018,7 +1039,7 @@ async def _raise_cloud_llm_error(model_slug: str | None = None) -> None:
 
     if not id_token:
         raise LLMNotConfiguredError(
-            "No chat model is available. Set one up in Settings > Chat Models.",
+            "No AI is available. Connect AI in Settings > AI connections.",
             code="llm_not_logged_in",
         )
 

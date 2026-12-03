@@ -3,7 +3,8 @@
  * models start off; turning one on runs the model check first (text, tools,
  * vision, thinking, context), one model at a time across the app, because
  * servers like LM Studio swap models in and out. Only models that pass can be
- * on. The first one to pass fills the profile's empty Agent and Fast models.
+ * on. The server fills the profile's model roles that have no working model
+ * with the first one turned on.
  *
  * Saved through the existing /models/providers endpoints. A failed check
  * can't be saved (the server only keeps models that passed), so failures
@@ -53,8 +54,6 @@ const store = reactive({
   /** The one check running anywhere in the app. */
   testing: null as null | { providerId: string; modelId: string; startedAt: number },
 })
-
-const AGENT_ROLES = ['chat', 'tool_assistant', 'quick_task', 'flow']
 
 function api() { return getApiBase() }
 function key(providerId: string, modelId: string) { return `${providerId}\n${modelId}` }
@@ -153,32 +152,13 @@ function isTesting(providerId: string, modelId: string) {
 }
 
 /**
- * Fill the profile's unset model roles with this model, but only when nothing
- * else can run them: a plan or another model that's already on keeps them.
- */
-async function fillEmptyRoles(slug: string, othersAvailable: boolean) {
-  if (othersAvailable) return
-  try {
-    const { data } = await axios.get(`${api()}/settings/agent`)
-    const current = data?.models || {}
-    const empty = AGENT_ROLES.filter(role => !current[role]?.model || current[role].model === 'auto')
-    if (!empty.length) return
-    const models = Object.fromEntries(empty.map(role => [role, { model: slug, effort: null }]))
-    await axios.patch(`${api()}/settings/agent`, { models })
-    void refreshAvailableModels()
-  } catch {
-    // The model is on either way; the roles can be set in Agent settings.
-  }
-}
-
-/**
  * Run the model check for one model. `turnOn` saves it switched on when it
  * passes; otherwise a passing model is kept, switched off, with its results.
  */
 async function check(
   providerId: string,
   served: { id: string; name: string; context_length?: number | null },
-  { turnOn = false, othersAvailable = true }: { turnOn?: boolean; othersAvailable?: boolean } = {},
+  { turnOn = false }: { turnOn?: boolean } = {},
 ): Promise<ProviderModel | null> {
   if (store.testing) return null
   store.testing = { providerId, modelId: served.id, startedAt: Date.now() }
@@ -219,7 +199,6 @@ async function check(
       ? { ...profiled, ...handSet(saved), enabled: turnOn || saved.enabled }
       : { ...profiled, enabled: turnOn }
     await saveModel(providerId, next)
-    if (next.enabled) await fillEmptyRoles(next.id, othersAvailable)
     return next
   } finally {
     store.testing = null
@@ -244,11 +223,10 @@ function handSet(model: ProviderModel) {
   }
 }
 
-async function setEnabled(providerId: string, modelId: string, enabled: boolean, othersAvailable = true) {
+async function setEnabled(providerId: string, modelId: string, enabled: boolean) {
   const saved = providerById(providerId)?.models.find(model => model.model_id === modelId)
   if (!saved) return
   await saveModel(providerId, { ...saved, enabled })
-  if (enabled) await fillEmptyRoles(saved.id, othersAvailable)
 }
 
 export function useLocalModels() {

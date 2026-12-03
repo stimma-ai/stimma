@@ -24,6 +24,7 @@ log = get_logger(__name__)
 SIGN_IN_TIMEOUT = 15 * 60
 STATUS_TTL = 2.0
 POLL_SECONDS = 2.0
+MODELS_TIMEOUT = 60.0
 
 
 @dataclass
@@ -193,6 +194,8 @@ class ProgramConnection:
                     raise ConnectionError_("sign_in_failed", "Sign-in didn't finish. Try again.")
             programs.set_enabled(self.kind, True)
             self._models_cache.clear()
+            session.message = f"Loading your {self.service_name} models…"
+            await self._show_models(located, fill_roles=True)
             session.phase = "done"
             session.message = f"Connected to {self.service_name}."
         except asyncio.CancelledError:
@@ -214,6 +217,32 @@ class ProgramConnection:
             programs.kill_tree(proc)
             self.forget_account()
             sessions.finish(session)
+
+    async def _show_models(self, located: Located, *, fill_roles: bool) -> None:
+        """Put the plan's models in the pickers; after a new connection, fill unset model roles."""
+        from . import picker
+
+        try:
+            models = await asyncio.wait_for(self.list_models(), MODELS_TIMEOUT)
+        except Exception:
+            log.warning("loading plan models failed", kind=self.kind, exc_info=True)
+            return
+        if fill_roles:
+            await picker.plan_connected(self.kind, models)
+        else:
+            try:
+                picker.sync_models(self.kind, models)
+            except Exception:
+                log.warning("could not refresh plan models", kind=self.kind, exc_info=True)
+
+    async def refresh_picker(self) -> None:
+        """Bring the pickers' copy of a connected plan's models up to date."""
+        located = await self.locate()
+        if located is None or not programs.is_enabled(self.kind):
+            return
+        status = await self.status()
+        if status.state == "connected":
+            await self._show_models(located, fill_roles=False)
 
     @staticmethod
     def _fail(session: Session, code: str, message: str) -> None:
@@ -281,6 +310,12 @@ class ProgramConnection:
         programs.set_enabled(self.kind, False)
         self.forget_account()
         self._models_cache.clear()
+        try:
+            from . import picker
+
+            picker.remove_models(self.kind)
+        except Exception:
+            log.warning("could not remove plan models", kind=self.kind, exc_info=True)
         return await self.status()
 
     async def update_managed(self) -> None:

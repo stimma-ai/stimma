@@ -228,17 +228,14 @@ import { sanitizeSvg } from '../utils/sanitizeHtml'
 import { MODEL_MARK_SVGS } from './tools/modelMarks'
 import { MODEL_VENDORS } from '../utils/modelVendors'
 import { useTelemetry } from '../composables/useTelemetry'
-import { useAIConnections } from '../composables/useAIConnections'
-import { useAvailableModels } from '../composables/useAvailableModels'
-import { hasUsableLlmModel } from '../utils/settingsReadiness'
+import { PLAN_KINDS, useAIConnections } from '../composables/useAIConnections'
 import { GOOGLE_GEMINI_SVG } from '../utils/modelVendorSvgs'
 
 const { readiness, shouldShowPanel, dismissPanel, markWizardSeen, refreshReadiness } = useReadiness()
 const { track } = useTelemetry()
 const { fetchSettings, updateToolProvider, createToolProvider, deleteToolProvider, updateFolders, rescanFolders } = useSettingsApi()
 const { on, off } = useWebSocket()
-const { anyConnected: anyPlanConnected } = useAIConnections()
-const { models: availableModels, fetchModels } = useAvailableModels()
+const { store: plans } = useAIConnections()
 
 const TEAL = [13, 148, 136]
 const INDIGO = [99, 102, 241]
@@ -318,11 +315,7 @@ const primaryBusy = ref(false)
 const aiServicesSection = ref(null)
 const toolProvidersSection = ref(null)
 const pendingToolProviderWrites = new Set()
-// A plan or a local model that's on counts as soon as it's connected; the
-// server's readiness flag only knows Stimma Cloud and the older endpoint.
-const llmReady = computed(() => Boolean(readiness.value?.has_agent_llm)
-  || anyPlanConnected()
-  || hasUsableLlmModel(availableModels.value, { stimmaCloudUsable: false }))
+const llmReady = computed(() => Boolean(readiness.value?.has_agent_llm))
 const inConnectionPage = computed(() => step.value === 'llm' && Boolean(aiServicesSection.value?.page))
 const generationReady = computed(() => Boolean(readiness.value?.has_generation))
 const allReady = computed(() => llmReady.value && generationReady.value)
@@ -351,7 +344,6 @@ async function refreshWizardState() {
   const [freshSettings] = await Promise.all([
     fetchSettings().catch(() => null),
     refreshReadiness(),
-    fetchModels(null, true).catch(() => null),
   ])
   if (freshSettings) {
     if (settings.value) {
@@ -561,6 +553,12 @@ async function handleToolsUpdated() {
   await refreshWizardState()
 }
 
+// A plan connecting or a model being turned on changes whether AI is ready.
+function handleLlmProvidersUpdated() {
+  if (panelVisible.value) void refreshReadiness()
+}
+watch(() => PLAN_KINDS.map(kind => plans.connections[kind]?.state).join(), handleLlmProvidersUpdated)
+
 watch(shouldShowPanel, async visible => {
   if (!visible || panelVisible.value) return
   panelVisible.value = true
@@ -572,10 +570,12 @@ watch(shouldShowPanel, async visible => {
 onMounted(() => {
   on('provider_status_changed', handleProviderStatusChanged)
   on('tools_updated', handleToolsUpdated)
+  on('llm_providers_updated', handleLlmProvidersUpdated)
 })
 
 onUnmounted(() => {
   off('provider_status_changed', handleProviderStatusChanged)
   off('tools_updated', handleToolsUpdated)
+  off('llm_providers_updated', handleLlmProvidersUpdated)
 })
 </script>

@@ -40,6 +40,7 @@ from llm_resolver import (
 from privacy_lockdown import is_privacy_lockdown_enabled
 from llm_model_repoint import repoint_config_selections, repoint_profile_databases
 from utils.websocket import ws_manager
+from ai_connections.picker import fill_roles, is_program_kind, roles_without_model
 from llm_provider_catalog import (
     FIXED_MODEL_PROVIDERS,
     OAUTH_MODEL_PROVIDERS,
@@ -550,6 +551,9 @@ async def _fetch_fireworks_catalog(
 async def _discover_provider_models(
     provider: LLMProviderConfig, *, timeout: float = 10.0,
 ) -> list[dict]:
+    if is_program_kind(provider.kind):
+        # The plan's own program lists its models; see ai_connections.
+        raise HTTPException(status_code=400, detail="This plan's models come from its own sign-in.")
     if provider.kind in OAUTH_MODEL_PROVIDERS:
         # Account-scoped catalog behind an OAuth session, not a bearer key on
         # a public /models route.
@@ -722,6 +726,28 @@ async def _refresh_stale_chatgpt_catalog():
             _chatgpt_catalog_refreshed.add(provider.id)
         except Exception as exc:
             log.warning("Could not refresh saved ChatGPT model catalog", error=str(exc))
+
+
+_program_plans_refreshed: set[str] = set()
+_program_plan_refreshes: set[asyncio.Task] = set()
+
+
+def _refresh_program_plans() -> None:
+    """Once per run, bring each connected program plan's models up to date, in the background."""
+    from ai_connections import get_provider, programs
+    from ai_connections.picker import PROGRAM_KINDS
+
+    for kind in PROGRAM_KINDS:
+        if kind in _program_plans_refreshed or not programs.is_enabled(kind):
+            continue
+        _program_plans_refreshed.add(kind)
+        try:
+            task = asyncio.get_running_loop().create_task(get_provider(kind).refresh_picker())
+        except Exception as exc:
+            log.warning("Could not refresh plan models", kind=kind, error=str(exc))
+            continue
+        _program_plan_refreshes.add(task)
+        task.add_done_callback(_program_plan_refreshes.discard)
 
 
 @router.get("/providers")
@@ -992,6 +1018,7 @@ async def update_llm_provider(provider_id: str, request: ProviderUpdateRequest):
         if provider.kind != "local":
             provider.credentials_validated_at = provider.last_tested_at
     if request.models is not None:
+        was_on = {model.id for model in saved.models if saved.model_available(model)}
         provider.models = _validated_models(provider, request.models)
     elif request.model_ids is not None:
         rows = await _discover_provider_models(provider)
@@ -1026,7 +1053,21 @@ async def update_llm_provider(provider_id: str, request: ProviderUpdateRequest):
             raise HTTPException(
                 status_code=503, detail="Could not update saved model choices. Try again.",
             ) from exc
+    turned_on = None
+    # A replacement carries the old model's role choices over instead.
+    if provider.kind == "local" and request.models is not None and not replaces:
+        turned_on = next((
+            model for model in provider.models
+            if model.id not in was_on and provider.model_available(model) and model.last_test_passed
+        ), None)
+    # Roles with no working model, judged before this model counts.
+    missing = await roles_without_model() if turned_on is not None else []
     _save_providers(providers, replaces)
+    if missing:
+        try:
+            await fill_roles(agent=turned_on.id, fast=turned_on.id, missing=missing)
+        except Exception as exc:
+            log.warning("Could not fill model roles", error=str(exc))
     return _provider_response(provider)
 
 
@@ -1106,6 +1147,7 @@ def _fallback_provider_model_entry(models: list[dict], lockdown: bool) -> Option
             m for m in models
             if m.get("source") == "provider" and m.get("available")
             and (not lockdown or m.get("provider_kind") == "local")
+            and not is_program_kind(m.get("provider_kind"))
         ),
         None,
     )
@@ -1119,6 +1161,7 @@ async def get_available_models(project_id: Optional[int] = Query(None)):
     Optionally includes project-level default when project_id is provided.
     """
     await _refresh_stale_chatgpt_catalog()
+    _refresh_program_plans()
     models = []
     settings = get_settings()
     lockdown = is_privacy_lockdown_enabled()
@@ -1272,7 +1315,7 @@ async def get_available_models(project_id: Optional[int] = Query(None)):
             "slug": "local",
             "source": "endpoint",
             "name": "Local model endpoint",
-            "description": "Add a model endpoint in Settings > Chat Models.",
+            "description": "Connect AI in Settings > AI connections.",
             "available": False,
             "status": "local_missing",
             "max_context_tokens": local_max_context_tokens,
@@ -1283,7 +1326,7 @@ async def get_available_models(project_id: Optional[int] = Query(None)):
         "source": "auto",
         "name": "Set up a local model" if lockdown else "Set up AI models",
         "description": (
-            "Add a model endpoint in Settings > Chat Models."
+            "Connect AI in Settings > AI connections."
             if lockdown
             else "Add a model provider or sign in to your Stimma account."
         ),

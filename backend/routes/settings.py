@@ -793,6 +793,22 @@ def _has_local_agent_llm_configured(settings) -> bool:
     return bool(role_config.endpoint.url and role_config.endpoint.model)
 
 
+def _has_connected_ai(settings) -> bool:
+    """A model that is on (a local server, an API key, a plan's models) or a connected plan."""
+    for provider in getattr(settings, "llm_providers", None) or []:
+        if provider.deleted_at or not provider.enabled:
+            continue
+        if any(provider.model_available(model) for model in provider.models):
+            return True
+    try:
+        from ai_connections import programs
+        from ai_connections.picker import PROGRAM_KINDS
+
+        return any(programs.is_enabled(kind) for kind in PROGRAM_KINDS)
+    except Exception:
+        return False
+
+
 def _has_local_generation_provider_configured(settings) -> bool:
     """Any enabled external STP provider (stdio/websocket transport).
     Excludes Stimma Cloud, the always-registered 'builtin' (in-process filter
@@ -811,13 +827,18 @@ def _has_local_generation_provider_configured(settings) -> bool:
 def _compute_readiness(settings) -> ReadinessResponse:
     """App-entry readiness gate.
 
-    Agent LLM = cloud balance > 0 OR local LLM endpoint configured.
+    Agent LLM = cloud balance > 0 OR a connected AI (plan, local model, API
+    key) OR the older local endpoint configured.
     Way to generate = cloud balance > 0 OR any non-cloud STP/ComfyUI
     provider configured.
     """
     has_cloud_balance = _has_cloud_balance()
 
-    has_agent_llm = has_cloud_balance or _has_local_agent_llm_configured(settings)
+    has_agent_llm = (
+        has_cloud_balance
+        or _has_connected_ai(settings)
+        or _has_local_agent_llm_configured(settings)
+    )
     has_generation = (
         has_cloud_balance
         or _has_local_generation_provider_configured(settings)

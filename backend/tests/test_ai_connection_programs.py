@@ -22,7 +22,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from ai_connections import connection, programs, sessions
+from ai_connections import connection, picker, programs, sessions
 from ai_connections import antigravity as agy_mod
 from ai_connections import claude as claude_mod
 from tests.helpers import fake_plan_programs as fakes
@@ -136,11 +136,21 @@ def world(monkeypatch, tmp_path, downloads):
     for provider in (CLAUDE, AGY):
         _reset(provider)
     sessions.clear()
+    # The model pickers and profile roles are covered in test_ai_connection_picker.
+    picker_calls = []
+
+    async def plan_connected(kind, models):
+        picker_calls.append(("connected", kind, [m.id for m in models]))
+
+    monkeypatch.setattr(picker, "plan_connected", plan_connected)
+    monkeypatch.setattr(picker, "sync_models", lambda kind, models: picker_calls.append(("sync", kind)))
+    monkeypatch.setattr(picker, "remove_models", lambda kind: picker_calls.append(("removed", kind)))
 
     class World:
         pass
 
     w = World()
+    w.picker_calls = picker_calls
     w.data, w.home, w.bin, w.tmp = data, home, fakebin, tmp_path
     w.downloads = downloads
     w.runs = lambda: [json.loads(line) for line in (tmp_path / "runs.jsonl").read_text().splitlines()] \
@@ -378,8 +388,9 @@ class TestClaudeRoutes:
         assert env["CLAUDE_CONFIG_DIR"] == str(CLAUDE.managed.home)
         assert env["DISABLE_UPDATES"] == "1" and env["ANTHROPIC_API_KEY"] is None
         assert env["CLAUDE_AGENT_SDK_CLIENT_APP"].startswith("stimma")
-        assert env["BROWSER"].endswith("open-browser")
-        assert "redirect_uri=local" in (world.tmp / "opened.txt").read_text(), "the browser opens through the shim"
+        assert env["BROWSER"].endswith("record-browser")
+        assert env["PATH"].split(os.pathsep)[0].endswith("ai-connections-bin")
+        assert not (world.tmp / "opened.txt").exists(), "Stimma never opens a browser; the app does"
 
     async def test_wrong_code_ends_in_a_plain_error(self, client, world):
         install_managed(CLAUDE, "claude")
@@ -410,8 +421,11 @@ class TestClaudeRoutes:
         assert [(m["id"], m["default_for"]) for m in models] == [
             ("claude-opus-9-1", ["agent"]), ("claude-sonnet-9-0", []), ("claude-haiku-9-0", ["fast"])]
         assert models[0]["name"] == "Opus 9.1" and models[0]["efforts"] == ["low", "medium", "high", "max"]
+        assert world.picker_calls[0] == (
+            "connected", "claude", ["claude-opus-9-1", "claude-sonnet-9-0", "claude-haiku-9-0"])
         status = (await client.post("/api/ai/connections/claude/sign-out")).json()
         assert status["state"] == "signed_out"
+        assert ("removed", "claude") in world.picker_calls
         assert any(r["argv"] == ["auth", "logout"] for r in world.runs())
         assert not (CLAUDE.managed.home / "fake-login.json").exists()
 
@@ -496,6 +510,8 @@ class TestAntigravityRoutes:
             ("gemini-5-neon", ["low", "high"], ["agent"]), ("gemini-5-hydrogen", ["medium"], ["fast"])]
 
         login = next(r for r in world.runs() if r["argv"] == ["acp", "--login"])
+        assert login["env"]["PATH"].split(os.pathsep)[0].endswith("ai-connections-bin")
+        assert not (world.tmp / "opened.txt").exists(), "agy's xdg-open only records the address"
         assert login["env"]["HOME"] == str(AGY.managed.home)
         assert login["env"]["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true" and login["env"]["GEMINI_API_KEY"] is None
         if sys.platform.startswith("linux"):
