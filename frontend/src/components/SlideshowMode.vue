@@ -1126,7 +1126,7 @@
             :class="[
               'absolute bg-black/70 backdrop-blur-xl rounded-lg border border-white/10 shadow-[0_4px_20px_rgba(0,0,0,0.4)] z-menu',
               controlBarOrientation === 'vertical'
-                ? 'left-full ml-2 top-1/2 -translate-y-1/2 px-2 py-2 flex items-center gap-2'
+                ? [barDocked && shownDock === 'right' ? 'right-full mr-2' : 'left-full ml-2', 'top-1/2 -translate-y-1/2 px-2 py-2 flex items-center gap-2']
                 : volumePopupOpensDown
                   ? 'top-full mt-2 left-1/2 -translate-x-1/2 px-2 py-2 flex flex-col items-center gap-2'
                   : 'bottom-full mb-2 left-1/2 -translate-x-1/2 px-2 py-2 flex flex-col items-center gap-2'
@@ -3039,15 +3039,15 @@ const mediaMargins = computed(() => {
 })
 
 // Video transport bar: centered over the media area (sidebar-aware) and lifted
-// above the image strip. Sits low (near the viewer bottom) — the control bar is
-// user-draggable, so we don't reserve space for its default spot.
+// above the image strip and a bottom band (also in full screen, where the band
+// overlays the picture). A floating bar gets no reserved space.
 const transportBarStyle = computed(() => {
   const sidebarWidth = ((showSidebar.value && !focusMode.value) ? SIDEBAR_WIDTH : 0)
   const relatedStripOffset = (showImageStrip.value && !focusMode.value) ? STRIP_HEIGHT : 0
   return {
     left: `calc((100% - ${sidebarWidth}px) / 2)`,
     transform: 'translateX(-50%)',
-    bottom: `${relatedStripOffset + (barDocked.value && shownDock.value === 'bottom' && !focusMode.value ? DOCK_BAR_HEIGHT : 0) + 24}px`,
+    bottom: `${relatedStripOffset + (barDocked.value && shownDock.value === 'bottom' ? DOCK_BAR_HEIGHT : 0) + 24}px`,
     maxWidth: `calc((100% - ${sidebarWidth}px) * 0.75)`
   }
 })
@@ -4458,7 +4458,8 @@ function onDrag(event) {
       const containerHeight = containerRect.height
       // Measure the pill, not the docked band it may be showing as mid-drag,
       // so leaving an edge zone puts it back under the pointer without a jump.
-      if (!barDocked.value) floatSize = { w: controlBar.value.offsetWidth, h: controlBar.value.offsetHeight }
+      // Right after a pull-off the DOM still shows the band until Vue re-renders.
+      if (!barDocked.value && controlBar.value.dataset.dock === 'none') floatSize = { w: controlBar.value.offsetWidth, h: controlBar.value.offsetHeight }
       const controlBarWidth = floatSize.w
       const controlBarHeight = floatSize.h
 
