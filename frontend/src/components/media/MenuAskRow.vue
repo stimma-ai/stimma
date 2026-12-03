@@ -5,7 +5,7 @@
 // and ideas that match; with no match, one quiet line says what Enter does.
 // The rest of a matching past prompt shows greyed inline; Tab or → takes it.
 // The clock (or ↓ in an empty prompt) lists past prompts.
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ClockIcon } from '@heroicons/vue/24/outline'
 import AgentIcon from '../icons/AgentIcon.vue'
 import { completionFor, ideasFor, matchesPrompt, recentPrompts, startQuickAsk, type AskKind } from '../../composables/useQuickAsk'
@@ -81,9 +81,16 @@ function onKey(e: KeyboardEvent) {
   e.stopPropagation()
 }
 
+// Borrow focus while the menu is open and hand it back when it closes, so the
+// surface underneath (a slideshow, say) still owns the next keypress.
+let returnFocus: HTMLElement | null = null
 onMounted(async () => {
+  returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
   await nextTick()
   input.value?.focus()
+})
+onBeforeUnmount(() => {
+  if (document.activeElement === input.value && returnFocus?.isConnected) returnFocus.focus({ preventScroll: true })
 })
 </script>
 

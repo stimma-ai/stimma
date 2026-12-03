@@ -145,17 +145,18 @@ test('chat slideshow stays live and preserves the selected image across batches'
   await expect(favorites.locator('[data-tile="0"] img'))
     .toHaveAttribute('src', new RegExp(`/${images[1].id}/`));
   expect(keyWarnings).toEqual([]);
-  const strip = page.locator('.horizontal-virtual-scroller');
-  await expect(strip.locator('.scroll-item')).toHaveCount(15);
-  await expect(strip.locator('[title="Image 15"] .ring-selection')).toHaveCount(1);
+  // Address appearances by position: tile titles are filenames when the media has one.
+  const tiles = page.locator('.horizontal-virtual-scroller .scroll-item');
+  await expect(tiles).toHaveCount(15);
+  await expect(tiles.nth(14).locator('.ring-selection')).toHaveCount(1);
   // Each appearance must retain its own thumbnail node when duplicate images reconcile.
-  await strip.getByTitle('Image 13', { exact: true }).click();
+  await tiles.nth(12).click();
   await expect(hero).toHaveAttribute('src', new RegExp(images[2].file_hash!));
   await page.keyboard.press('ArrowRight');
   await expect(hero).toHaveAttribute('src', new RegExp(images[0].file_hash!));
   await page.keyboard.press('ArrowRight');
   await expect(hero).toHaveAttribute('src', new RegExp(images[1].file_hash!));
-  await expect(strip.locator('[title="Image 15"] .ring-selection')).toHaveCount(1);
+  await expect(tiles.nth(14).locator('.ring-selection')).toHaveCount(1);
   await page.screenshot({ path: testInfo.outputPath('live-chat-slideshow.png') });
 });
 
