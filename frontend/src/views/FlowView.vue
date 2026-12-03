@@ -7,13 +7,30 @@
       :media-list="slideshowState.mediaList"
       :page-provider="slideshowState.pageProvider"
       :inline="true"
-      :approval-context="slideshowApprovalContext"
+      :context-key="slideshowApprovalKey"
       @close="exitSlideshow"
       @update:current-media-id="updateCurrentMediaId"
-      @approve="onSlideshowApprove"
-      @reject="onSlideshowReject"
-      @unapprove="onSlideshowUnapprove"
-    />
+    >
+      <!-- A candidate's approval, at the end of the bar. -->
+      <template #context="{ part, matte, compact }">
+        <template v-if="part === 'end' && slideshowApprovalContext">
+          <template v-if="slideshowApprovalContext.state === 'awaiting'">
+            <SlideshowBarButton title="Approve (↑ or W)" on :matte="matte" :compact="compact" @click="onSlideshowApprove">
+              <CheckIcon class="w-icon-canvas h-icon-canvas" />
+            </SlideshowBarButton>
+            <SlideshowBarButton title="Replace: regenerate this candidate (↓ or S)" :matte="matte" :compact="compact" @click="onSlideshowReject">
+              <ArrowPathIcon class="w-icon-canvas h-icon-canvas" />
+            </SlideshowBarButton>
+          </template>
+          <SlideshowBarButton v-else-if="slideshowApprovalContext.state === 'approved'" title="Approved · click to unapprove (↓ or S)" tone="text-blue-400" :compact="compact" @click="onSlideshowUnapprove">
+            <CheckCircleIcon class="w-icon-canvas h-icon-canvas" />
+          </SlideshowBarButton>
+          <span v-else-if="slideshowApprovalContext.state === 'failed'" class="flex items-center justify-center p-1.5 text-red-400" :class="compact ? 'h-11 min-w-11' : ''" title="Approval failed">
+            <ExclamationCircleIcon class="w-icon-canvas h-icon-canvas" />
+          </span>
+        </template>
+      </template>
+    </SlideshowMode>
     <Sheet :show="moveProjectOpen" title="Move to project" @close="moveProjectOpen = false">
       <ProjectPickerSubmenu v-if="moveProjectOpen" mode="move" :current-project-id="flow?.project_id" @select="moveToProject" />
     </Sheet>
@@ -804,6 +821,8 @@ import ChatView from './ChatView.vue'
 import FlowContextTray from '../components/flow/FlowContextTray.vue'
 import { FLOW_CHAT_ID_KEY } from '../composables/useFlowReferences'
 import SlideshowMode from '../components/SlideshowMode.vue'
+import SlideshowBarButton from '../components/SlideshowBarButton.vue'
+import { flowActionForKey } from '../utils/slideshowHostKeys'
 import { useFlowState } from '../composables/useFlowState'
 import { useFlowCodeErrors } from '../composables/useFlowCodeErrors'
 import { useFlowsApi, type Flow, type FlowTask, type FlowEquation, type PhaseNode as PhaseNodeType } from '../composables/useFlowsApi'
@@ -816,7 +835,8 @@ import { flowMediaSlideshowKey } from '../components/flow/flowMediaSlideshow'
 import { makeStorageKey } from '../utils/storageKeys'
 import { parseFlowError } from '../utils/flowErrors'
 import { bgClass, textClass } from '../utils/statusColors'
-import { BoltIcon } from '@heroicons/vue/24/solid'
+import { BoltIcon, CheckCircleIcon } from '@heroicons/vue/24/solid'
+import { ArrowPathIcon, CheckIcon, ExclamationCircleIcon } from '@heroicons/vue/24/outline'
 import { BoltIcon as FlowGlyph } from '@heroicons/vue/24/outline'
 import Modal from '../components/ui/Modal.vue'
 import Button from '../components/ui/Button.vue'
@@ -1637,6 +1657,16 @@ const slideshowApprovalContext = computed<SlideshowApprovalCtx | null>(() => {
   return null
 })
 
+// ↑/W approves and moves on, ↓/S replaces; on an approved one ↑ moves on and
+// ↓ unapproves. Without an approval the slideshow keeps its own keys.
+function slideshowApprovalKey(key: string, { next }: { next: () => void }) {
+  const action = flowActionForKey(key, slideshowApprovalContext.value?.state)
+  if (action === 'approve') { void onSlideshowApprove(); next(); return { text: 'Approved', tone: 'text-blue-400' } }
+  if (action === 'next') { next(); return true }
+  if (action === 'replace') { void onSlideshowReject(); return 'Replacing' }
+  if (action === 'unapprove') { void onSlideshowUnapprove(); return 'Unapproved' }
+  return null
+}
 async function onSlideshowApprove() {
   const ctx = slideshowApprovalContext.value
   if (!ctx) return

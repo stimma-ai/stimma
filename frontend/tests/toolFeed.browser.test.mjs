@@ -106,6 +106,21 @@ test('a generated asset returns to the tool feed when trash is undone', async t 
   assert.deepEqual(errors, [])
 })
 
+test('a result the slideshow was handed keeps its job after leaving the window, and its auto-trash updates', async t => {
+  const completed = { ...job(1), status: 'completed', completed_at: '2026-01-01T00:01:00', result_asset_id: 42, result_media_id: 7, expires_at: '2099-01-01T00:00:00' }
+  const { page, server, errors } = await openFeed(t, { jobs: [completed] })
+  await expect(page.locator('li.job')).toHaveCount(1)
+  const items = await page.evaluate(() => window.feed.fetchGeneratedImages(0, 10))
+  assert.equal(items[0]._slideshowItemKey, 1)
+  // Newer results push it out of the in-memory window.
+  await page.evaluate(() => { window.feed.jobs.value = [] })
+  assert.equal(await page.evaluate(() => window.feed.slideshowJobs.get(1)?.result_media_id), 7)
+  // Kept elsewhere (the Info panel): the server clears its auto-trash.
+  server.broadcast('auto_delete_removed', { media_id: 7 })
+  await expect.poll(() => page.evaluate(() => window.feed.slideshowJobs.get(1)?.expires_at)).toBe(null)
+  assert.deepEqual(errors, [])
+})
+
 test('initializing a feed again reloads it without stacking another set of listeners', async t => {
   const { page, server, errors } = await openFeed(t)
   await expect.poll(() => page.evaluate(() => window.feedInitialized === true)).toBe(true)

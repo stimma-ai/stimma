@@ -1,6 +1,6 @@
 import { mobileRecoveryEnabled } from './useMobileRecovery.js'
 import { sharedRead } from '../utils/sharedRead.js'
-import { ref, computed, unref, watch, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, computed, unref, watch, onMounted, onUnmounted } from 'vue'
 import axios from 'axios'
 import { useWebSocket } from './useWebSocket'
 import { acquireRealtimeTopic, markRealtimeTopicProvisional, onRealtimeTopicConfirmed } from './useRealtimeTopic'
@@ -745,6 +745,9 @@ export function useGenerationJobs(options = {}) {
         ? { ...job, expires_at: null, auto_delete_at: null }
         : job
     ))
+    for (const job of slideshowJobs.values()) {
+      if (job.result_media_id === media_id) Object.assign(job, { expires_at: null, auto_delete_at: null })
+    }
   }
 
   function parseJobMediaIds(job) {
@@ -1021,6 +1024,11 @@ export function useGenerationJobs(options = {}) {
       })
     }
 
+    if (result_asset_id) {
+      for (const job of slideshowJobs.values()) {
+        if (job.batch_id === batch_id) Object.assign(job, { result_asset_id, expires_at: expires_at ?? null })
+      }
+    }
     jobs.value = jobs.value.map(job => {
       if (job.batch_id !== batch_id) return job
       const updated = result_asset_id
@@ -1424,6 +1432,10 @@ export function useGenerationJobs(options = {}) {
   // window (sortedCompletedJobs, capped) followed by backend history older than
   // its tail. Indices below the window length are served from memory so they
   // always match liveItemIds coordinates; deeper indices page the backend.
+  // Every job the slideshow was handed, by job id (its items' _slideshowItemKey),
+  // so an item keeps its result controls after it shifts out of the in-memory
+  // window or was paged in from older history.
+  const slideshowJobs = reactive(new Map())
   async function fetchGeneratedImages(page, pageSize) {
     const completedJobsList = sortedCompletedJobs.value
     const windowLength = completedJobsList.length
@@ -1443,7 +1455,9 @@ export function useGenerationJobs(options = {}) {
       historyJobs = await fetchCompletedHistoryJobs(tailJob, historyOffset, historyLimit)
     }
 
-    return Promise.all([...memoryJobs, ...historyJobs].map(slideshowItemForJob))
+    const served = [...memoryJobs, ...historyJobs]
+    for (const job of served) slideshowJobs.set(job.id, job)
+    return Promise.all(served.map(slideshowItemForJob))
   }
 
   // Count of visible completed jobs strictly older than the in-memory window's
@@ -1668,6 +1682,7 @@ export function useGenerationJobs(options = {}) {
     getJobPrompt,
     getGenerationTime,
     fetchGeneratedImages,
+    slideshowJobs,
     refreshCompletedHistoryCount,
     addPendingJob,
     setPendingJobLabel,

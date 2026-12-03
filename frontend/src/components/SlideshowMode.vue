@@ -113,7 +113,7 @@
     <div
       v-if="!slideshowCompact && !focusMode && currentLabel"
       class="app-no-drag absolute top-1.5 z-chrome flex h-9 max-w-[50%] -translate-x-1/2 items-center truncate text-[13px] text-content-secondary"
-      :style="{ left: showSidebar ? 'calc(50% - 192px)' : '50%', maxWidth: reviewInTopBand ? `min(50%, calc(100% - ${showSidebar ? SIDEBAR_WIDTH : 0}px - ${2 * (reviewBandWidth + 64)}px))` : undefined }"
+      :style="{ left: showSidebar ? 'calc(50% - 192px)' : '50%' }"
     ><span class="truncate">{{ currentLabel }}</span></div>
 
     <!-- Grid view title indicator (centered over image area, accounting for sidebar) -->
@@ -343,7 +343,7 @@
       <button class="compact-bar-btn" :aria-label="isViewingSource || isViewingSet || isViewingGrid ? 'Back' : 'Close slideshow'" @click="isViewingSource ? goBackFromSource() : isViewingGrid ? exitGridView() : isViewingSet ? exitSetView() : handleCloseClick()">
         <ArrowLeftIcon v-if="isViewingSource || isViewingSet || isViewingGrid" class="h-icon-canvas w-icon-canvas" /><XMarkIcon v-else class="h-icon-canvas w-icon-canvas" />
       </button>
-      <div class="pointer-events-none absolute left-1/2 flex max-w-[calc(100%-200px)] -translate-x-1/2 flex-col items-center leading-tight">
+      <div class="pointer-events-none absolute left-1/2 flex max-w-[calc(100%-296px)] -translate-x-1/2 flex-col items-center leading-tight">
         <span v-if="currentLabel" class="max-w-full truncate text-[12.5px] text-content">{{ currentLabel }}</span>
         <span class="whitespace-nowrap font-mono text-xs tabular-nums text-content-tertiary">
           <template v-if="isViewingGrid && currentGridView"><span class="text-content-secondary">{{ gridLinearPosition }}</span> / {{ gridTotalCells }}</template>
@@ -351,6 +351,9 @@
         </span>
       </div>
       <div class="flex items-center">
+        <button @click="toggleSlideshow" :class="['compact-bar-btn', { '!text-live': isPlaying }]" :aria-label="isPlaying ? 'Pause' : 'Play slideshow'">
+          <PauseIcon v-if="isPlaying" class="h-icon-canvas w-icon-canvas" /><PlayIcon v-else class="h-icon-canvas w-icon-canvas" />
+        </button>
         <button @click="showSidebar = true" class="compact-bar-btn" aria-label="Info"><InformationCircleIcon class="h-icon-canvas w-icon-canvas" /></button>
         <button @click="compactImmersive = true" class="compact-bar-btn" aria-label="Full screen"><ArrowsPointingOutIcon class="h-icon-canvas w-icon-canvas" /></button>
       </div>
@@ -739,29 +742,20 @@
           </svg>
         </div>
       </button>
-
-      <!-- Floating approval bar — visible when the parent provides an
-           approvalContext for the current media. Mirrors FlowView's
-           approve/replace/unapprove treatment so the slideshow feels
-           like the same widget. -->
-      <SlideshowApprovalBar
-        v-if="approvalContext"
-        :state="approvalContext.state"
-        @approve="emit('approve')"
-        @reject="emit('reject')"
-        @unapprove="emit('unapprove')"
-      />
     </div>
 
-    <!-- Review chrome a host adds in context (a contact sheet's review): on
-         desktop, small buttons in the top band beside Close, off the picture. -->
-    <div
-      v-if="reviewInTopBand"
-      ref="reviewBand"
-      class="absolute top-1.5 z-chrome flex h-9 items-center gap-0.5"
-      :style="{ right: (showSidebar && !focusMode) ? `${SIDEBAR_WIDTH + 56}px` : '52px', WebkitAppRegion: 'no-drag' }"
-    >
-      <slot name="review" :item="currentItem" :index="currentIndex" part="bar" :open="reviewOpen" :toggle="toggleReview" />
+    <!-- A host key pressed while the full-screen chrome is quiet: a word where
+         the bar is, without waking the chrome. -->
+    <div class="pointer-events-none absolute inset-0" aria-live="polite">
+      <Transition leave-active-class="transition-opacity duration-500" leave-to-class="opacity-0">
+        <span
+          v-if="hostFlash"
+          :key="hostFlash.at"
+          class="absolute z-chrome flex -translate-x-1/2 -translate-y-1/2 items-center whitespace-nowrap rounded-full bg-black/55 px-3 py-1.5 text-[13px] font-medium backdrop-blur-md"
+          :class="hostFlash.tone || 'text-white'"
+          :style="{ left: `${hostFlash.x}px`, top: `${hostFlash.y}px` }"
+        >{{ hostFlash.text }}</span>
+      </Transition>
     </div>
 
     <!-- Image Strip (shows thumbnails from current dataset, or single source image when viewing source) -->
@@ -987,14 +981,6 @@
          user-draggable). Phones: a fixed full-width strip at the bottom edge
          that takes its own space below the picture, not a bubble over it. -->
     <div
-      v-if="slideshowCompact && hasReview && reviewOpen && !compactImmersive"
-      class="relative order-3 max-h-[45dvh] w-full shrink-0 overflow-y-auto border-t border-edge-subtle bg-slideshow-matt z-chrome custom-scrollbar"
-      :style="{ paddingLeft: 'var(--safe-left, 0px)', paddingRight: 'var(--safe-right, 0px)' }"
-    >
-      <slot name="review" :item="currentItem" :index="currentIndex" part="panel" :open="reviewOpen" :toggle="toggleReview" />
-    </div>
-
-    <div
       v-if="!(slideshowCompact && compactImmersive)"
       ref="controlBar"
       :class="[
@@ -1020,18 +1006,13 @@
       @mouseleave="isHovered = false"
       :title="slideshowCompact ? undefined : 'Drag to reposition'"
     >
-      <!-- Gallery: markers are primary; transport and disclosure are quiet chrome. -->
-      <template v-if="slideshowCompact && hasReview">
-        <SlideshowMarkerControls class="flex-none" :markers="currentItem ? availableMarkers : []" :is-active="isMarkerActive" @toggle="toggleMarker" />
-        <span class="mx-1 h-6 w-px flex-none bg-edge-subtle" aria-hidden="true" />
-        <slot name="review" :item="currentItem" :index="currentIndex" part="pill" :open="reviewOpen" :toggle="toggleReview" />
-        <button @click="compactMoreOpen = true" class="compact-bar-btn" aria-label="More"><EllipsisHorizontalIcon class="h-icon-canvas w-icon-canvas" /></button>
-      </template>
-      <template v-else-if="slideshowCompact">
-        <button @click="toggleSlideshow" :class="['compact-bar-btn', { '!text-live': isPlaying }]" :aria-label="isPlaying ? 'Pause' : 'Play slideshow'">
-          <PauseIcon v-if="isPlaying" class="h-icon-canvas w-icon-canvas" /><PlayIcon v-else class="h-icon-canvas w-icon-canvas" />
-        </button>
-        <SlideshowMarkerControls class="min-w-0 flex-1" :markers="currentItem ? availableMarkers : []" :is-active="isMarkerActive" @toggle="toggleMarker" />
+      <!-- Phone: the picture's row. Its markers and the host's item state, then
+           the host's actions and More; playback sits in the top row. -->
+      <template v-if="slideshowCompact">
+        <SlideshowMarkerControls class="flex-none" :markers="currentItem ? availableMarkers : []" :is-active="isMarkerActive" :room="compactMarkerRoom" @toggle="toggleMarker" />
+        <span ref="compactStart" class="flex flex-none items-center"><slot v-if="contextShown" name="context" part="start" v-bind="contextProps" /></span>
+        <div class="min-w-0 flex-1" />
+        <span ref="compactEnd" class="flex flex-none items-center"><slot v-if="contextShown" name="context" part="end" v-bind="contextProps" /></span>
         <button @click="compactMoreOpen = true" class="compact-bar-btn" aria-label="More"><EllipsisHorizontalIcon class="h-icon-canvas w-icon-canvas" /></button>
       </template>
       <template v-else>
@@ -1055,8 +1036,9 @@
             <span class="w-icon-canvas h-icon-canvas flex items-center justify-center icon-container" :class="isMarkerActive(marker.id) ? '' : 'marker-glyph-off'" v-html="sanitizeSvg(marker.icon_svg)" />
           </button>
         </template>
+        <slot v-if="contextShown" name="context" part="start" v-bind="contextProps" />
       </div>
-      <div v-if="!barDocked && availableMarkers.length > 0 && currentItem && !isViewingGrid && !isViewingSet" :class="['bg-white/20 self-center', controlBarOrientation === 'vertical' ? 'w-5 h-px' : 'w-px h-5']"></div>
+      <div v-if="!barDocked && (availableMarkers.length > 0 || $slots.context) && currentItem && !isViewingGrid && !isViewingSet" :class="['bg-white/20 self-center', controlBarOrientation === 'vertical' ? 'w-5 h-px' : 'w-px h-5']"></div>
       <div :class="['flex items-center gap-3', { 'flex-col': controlBarOrientation === 'vertical' }]">
       <!-- Cluster 1 — Playback: shuffle · play/pause · loop · interval · volume -->
       <div :class="['flex gap-2', { 'flex-col': controlBarOrientation === 'vertical' }]">
@@ -1284,6 +1266,15 @@
 
       </div>
       </div>
+      <!-- End group: the host's actions for this item. Floating, they follow
+           the transport after a divider. -->
+      <div v-if="barDocked || ($slots.context && contextShown)" class="flex items-center gap-0.5"
+        :class="controlBarOrientation === 'vertical' ? 'flex-col self-end' : 'justify-self-end'">
+        <template v-if="$slots.context && contextShown">
+          <div v-if="!barDocked" :class="['bg-white/20 self-center', controlBarOrientation === 'vertical' ? 'w-5 h-px my-1' : 'w-px h-5 mx-1.5']"></div>
+          <slot name="context" part="end" v-bind="contextProps" />
+        </template>
+      </div>
       </template>
     </div>
 
@@ -1292,7 +1283,6 @@
       <div class="pb-2">
         <button v-if="currentPayloadId" type="button" class="sheet-row" @click="compactMoreOpen = false; openShareLink()"><LinkIcon class="sheet-row-icon" :stroke-width="1.75" /><span class="flex-1">Share link…</span></button>
         <button v-if="nativeShareSupported && currentPayloadId && !isSprite && !isPackage && !isSet && !isGrid && !isLayout" type="button" class="sheet-row" @click="nativeShareMediaId = currentPayloadId; compactMoreOpen = false"><ArrowUpTrayIcon class="sheet-row-icon" :stroke-width="1.75" /><span class="flex-1">Share file…</span></button>
-        <button v-if="hasReview" type="button" class="sheet-row" @click="compactMoreOpen = false; toggleSlideshow()"><PauseIcon v-if="isPlaying" class="sheet-row-icon" /><PlayIcon v-else class="sheet-row-icon" /><span class="flex-1">{{ isPlaying ? 'Pause slideshow' : 'Play slideshow' }}</span></button>
         <button type="button" class="sheet-row" @click="toggleRandomize"><ArrowsRightLeftIcon class="sheet-row-icon" /><span class="flex-1">Shuffle</span><span class="sheet-row-detail" :class="isRandomized ? '!text-live' : ''">{{ isRandomized ? 'on' : 'off' }}</span></button>
         <button type="button" class="sheet-row" @click="toggleLoop"><span class="sheet-row-icon flex items-center justify-center text-[16px] leading-none">↻</span><span class="flex-1">Loop</span><span class="sheet-row-detail" :class="loopEnabled ? '!text-live' : ''">{{ loopEnabled ? 'on' : 'off' }}</span></button>
         <button type="button" class="sheet-row" @click="cycleDuration"><span class="sheet-row-icon flex items-center justify-center text-[11px] font-semibold">{{ currentDuration }}s</span><span class="flex-1">Slideshow interval</span><span class="sheet-row-detail">tap to change</span></button>
@@ -1407,6 +1397,7 @@ import { createSlideshowSwipe } from '../utils/slideshowSwipe'
 import { isDrawerEdgeTouch } from '../utils/drawerGesture'
 import { STRIP_TILE, STRIP_GAP, STRIP_GUTTER } from '../utils/filmstrip'
 import { dockZoneFor, initialDockEdge } from '../utils/slideshowDock'
+import { isHostKey } from '../utils/slideshowHostKeys'
 import { useSlideshowPresence } from '../composables/useTabNavigation'
 
 import { createSlideshowDwell } from '../utils/slideshowDwell'
@@ -1460,7 +1451,6 @@ import SlideshowInfoPanel from './SlideshowInfoPanel.vue'
 import Sheet from './ui/Sheet.vue'
 import { XMarkIcon, ArrowLeftIcon, InformationCircleIcon, EllipsisHorizontalIcon, Squares2X2Icon, ShareIcon, ArchiveBoxIcon, DocumentArrowDownIcon } from '@heroicons/vue/24/outline'
 import { sanitizeSvg } from '../utils/sanitizeHtml'
-import SlideshowApprovalBar from './flow/SlideshowApprovalBar.vue'
 import { MediaContextMenu, MediaImage } from './media'
 import Spinner from './ui/Spinner.vue'
 import { useProgressiveImage, isRemoteBackend } from '../composables/useImageDelivery'
@@ -1541,10 +1531,14 @@ const props = defineProps({
     type: Object,
     default: () => ({})
   },
-  // The host fills the review slot (a contact sheet's review of the picture).
-  review: {
-    type: Boolean,
-    default: false
+  // The host's keys, for what it adds to the bar through the `context` slot.
+  // Called with each key before the slideshow's own and
+  // { item, index, next, goTo }; returns null to pass the key on, or what it
+  // did: true, or a word ('Kept', { text: '4★', tone }) to confirm it while
+  // the full-screen chrome is quiet.
+  contextKey: {
+    type: Function,
+    default: null
   },
   randomSeed: Number,
   randomized: Boolean,
@@ -1575,21 +1569,10 @@ const props = defineProps({
   showThumbnailStrip: {
     type: Boolean,
     default: true
-  },
-  // Optional approval context for the current item. When non-null, a
-  // floating Approve/Replace/Unapprove bar appears at the bottom of the
-  // image area (mirroring FlowView's approval treatment) and the
-  // up/w approves+advances while awaiting and advances while approved.
-  // down/s rejects while awaiting and unapproves while approved.
-  // Parent handles the actual mutation via the
-  // approve/reject/unapprove emits.
-  approvalContext: {
-    type: Object,
-    default: null
   }
 })
 
-const emit = defineEmits(['close', 'findSimilar', 'update:index', 'update:currentMediaId', 'update:randomized', 'update:randomSeed', 'navigate-to-media', 'compare-with-source', 'approve', 'reject', 'unapprove'])
+const emit = defineEmits(['close', 'findSimilar', 'update:index', 'update:currentMediaId', 'update:randomized', 'update:randomSeed', 'navigate-to-media', 'compare-with-source'])
 
 const { getThumbnailUrl, getMediaFileUrl, getImageTierUrl, getMseLoopUrls, getMediaItem, fetchMedia, deleteMedia, findMediaIndex, restoreFromTrash, permanentlyDeleteMedia, getMediaFaces, downloadMedia: downloadMediaApi, getProjects, addMediaToProject, removeMediaFromProject } = useMediaApi()
 const {
@@ -1741,7 +1724,7 @@ const volumeSliderRef = ref(null)
 const volumeButtonRef = ref(null)
 const { removeAssets } = useAssetTrash()
 const trashAsset = (assetId, permanent = false) => removeAssets([assetId], permanent)
-const { isCompact: slideshowCompact, allowsAutofocus } = useViewport()
+const { isCompact: slideshowCompact, isRoomy: slideshowRoomy, allowsAutofocus } = useViewport()
 // Phones always take the whole screen: inline embedding (chat, tool, flow) is a desktop layout.
 const fullscreen = computed(() => !props.inline || slideshowCompact.value)
 const compactMoreOpen = ref(false)
@@ -1834,32 +1817,14 @@ const STRIP_HEIGHT = slideshowCompact.value ? 74 : 136
 const STRIP_ROW = slideshowCompact.value ? STRIP_TILE.sm + 8 : STRIP_TILE.lg + 8
 const SIDEBAR_WIDTH = slideshowCompact.value ? 0 : 384
 const focusMode = ref(savedSettings.focusMode ?? false)
-// A host's review (a contact sheet) puts its chrome in the top band on desktop
-// and below the picture on compact screens, never on it. Reviewing on a compact screen starts without the
+// A contact sheet's slideshow on a compact screen starts without the
 // filmstrip: the sheet is the overview, and More brings the strip back for
 // this slideshow without changing the saved setting.
-const hasReview = computed(() => props.review)
-const reviewOpen = ref(false)
-function toggleReview() { reviewOpen.value = !reviewOpen.value }
-// The centered caption keeps clear of the review buttons on both sides.
-const reviewBand = ref(null)
-const reviewBandWidth = ref(0)
-let reviewBandObserver = null
-watch(reviewBand, el => {
-  reviewBandObserver?.disconnect()
-  reviewBandObserver = null
-  reviewBandWidth.value = 0
-  if (!el) return
-  reviewBandObserver = new ResizeObserver(([entry]) => { reviewBandWidth.value = Math.ceil(entry.contentRect.width) })
-  reviewBandObserver.observe(el)
-})
-onUnmounted(() => reviewBandObserver?.disconnect())
-// Grid and set overviews and packages have their own title and actions in the band.
-const reviewInTopBand = computed(() => hasReview.value && !slideshowCompact.value && !focusMode.value && !isGrid.value && !isSet.value && !isPackage.value && !isViewingGrid.value && !isViewingSet.value && !isViewingSource.value)
-const reviewStripOverride = ref(null)
-const stripWanted = computed(() => (slideshowCompact.value && hasReview.value) ? (reviewStripOverride.value ?? false) : showImageStrip.value)
+const sheetSlides = computed(() => props.containerType === 'sheet')
+const sheetStripOverride = ref(null)
+const stripWanted = computed(() => (slideshowCompact.value && sheetSlides.value) ? (sheetStripOverride.value ?? false) : showImageStrip.value)
 function toggleImageStrip() {
-  if (slideshowCompact.value && hasReview.value) reviewStripOverride.value = !stripWanted.value
+  if (slideshowCompact.value && sheetSlides.value) sheetStripOverride.value = !stripWanted.value
   else showImageStrip.value = !showImageStrip.value
 }
 const currentLabel = computed(() => (isViewingSet.value || isViewingGrid.value || isViewingSource.value)
@@ -2342,6 +2307,76 @@ const checkerOverlayStyle = computed(() => {
 // Source image viewing state - pushes onto a stack so we can go back
 const sourceViewStack = ref([]) // Stack of { item, returnToIndex }
 const isViewingSource = computed(() => sourceViewStack.value.length > 0)
+
+// What the host adds to the bar (the `context` slot): item state at the start
+// beside the markers (part 'start'), its actions at the end (part 'end'). It
+// belongs to the host's own items, not to a set, grid cell or source opened
+// from one.
+const contextShown = computed(() => !!currentItem.value && !isViewingGrid.value && !isViewingSet.value && !isViewingSource.value)
+const contextProps = computed(() => ({
+  item: currentItem.value,
+  index: getActualIndex(currentIndex.value),
+  vertical: !slideshowCompact.value && controlBarOrientation.value === 'vertical',
+  docked: barDocked.value,
+  // A docked band takes the matte's colors; the floating pill is dark glass.
+  matte: barDocked.value,
+  compact: slideshowCompact.value,
+  roomy: slideshowRoomy.value,
+  goTo: goToItem,
+  showInfo: () => { showSidebar.value = true },
+}))
+// Phone: the markers get what the host's items and More leave of the bar.
+const compactStart = ref(null)
+const compactEnd = ref(null)
+const compactMarkerRoom = ref(4)
+const COMPACT_BUTTON = 44
+function measureCompactBar() {
+  const bar = controlBar.value
+  if (!slideshowCompact.value || !bar) return
+  const style = getComputedStyle(bar)
+  const inner = bar.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)
+  const gap = parseFloat(style.columnGap) || 0
+  // More, the host's groups and the four gaps between the bar's five items.
+  const taken = COMPACT_BUTTON + (compactStart.value?.offsetWidth || 0) + (compactEnd.value?.offsetWidth || 0) + 4 * gap
+  // Markers are 44px with 2px between them.
+  compactMarkerRoom.value = Math.max(1, Math.floor((inner - taken + 2) / (COMPACT_BUTTON + 2)))
+}
+let compactBarObserver = null
+watch([controlBar, compactStart, compactEnd], els => {
+  compactBarObserver?.disconnect()
+  compactBarObserver = null
+  if (!slideshowCompact.value || typeof ResizeObserver === 'undefined') return
+  compactBarObserver = new ResizeObserver(measureCompactBar)
+  for (const el of els) if (el) compactBarObserver.observe(el)
+  measureCompactBar()
+}, { flush: 'post' })
+onUnmounted(() => compactBarObserver?.disconnect())
+// Go to the host's item at this index of its own order, shuffled or not.
+function goToItem(index) {
+  goToIndex(getDisplayIndex(index))
+}
+function handleContextKey(event) {
+  if (!props.contextKey || !contextShown.value || !isHostKey(event)) return false
+  const done = props.contextKey(event.key, { item: currentItem.value, index: getActualIndex(currentIndex.value), next, goTo: goToItem })
+  if (done == null || done === false) return false
+  event.preventDefault()
+  if (done !== true && chromeAutoHides.value && chromeIdle.value) flashHostWord(typeof done === 'string' ? { text: done } : done)
+  return true
+}
+// Full screen and quiet: the host's word shows where the (faded) bar is.
+const hostFlash = ref(null)
+let hostFlashTimer = null
+function flashHostWord({ text, tone }) {
+  const bar = controlBar.value?.getBoundingClientRect()
+  const root = overlay.value?.getBoundingClientRect()
+  if (!bar || !root) return
+  hostFlash.value = { text, tone, at: Date.now(), x: bar.left - root.left + bar.width / 2, y: bar.top - root.top + bar.height / 2 }
+  clearTimeout(hostFlashTimer)
+  hostFlashTimer = setTimeout(() => { hostFlash.value = null }, 1100)
+}
+onUnmounted(() => clearTimeout(hostFlashTimer))
+// The chrome coming back takes over from the word.
+watch(chromeIdle, idle => { if (!idle) hostFlash.value = null })
 
 // Computed
 const baseCurrentItem = computed(() => {
@@ -4604,6 +4639,9 @@ function handleKeydown(event) {
     // Fall through to other key handlers (zoom, focus mode, etc.)
   }
 
+  // The host's keys come first (a sheet's 1–5, Flow's ↑/W ↓/S).
+  if (handleContextKey(event)) return
+
   switch (event.key) {
     case ' ':
       event.preventDefault()
@@ -4622,28 +4660,12 @@ function handleKeydown(event) {
     case 'ArrowUp':
     case 'w':
       event.preventDefault()
-      // When the parent has wired up an approval context for the
-      // current item, ↑/W approves and advances; otherwise it adjusts
-      // the slideshow auto-advance interval (the existing behavior).
-      if (props.approvalContext?.state === 'awaiting') {
-        emit('approve')
-        next()
-      } else if (props.approvalContext?.state === 'approved') {
-        next()
-      } else {
-        increaseDuration()
-      }
+      increaseDuration()
       break
     case 'ArrowDown':
     case 's':
       event.preventDefault()
-      if (props.approvalContext?.state === 'awaiting') {
-        emit('reject')
-      } else if (props.approvalContext?.state === 'approved') {
-        emit('unapprove')
-      } else {
-        decreaseDuration()
-      }
+      decreaseDuration()
       break
     case 'Home':
       event.preventDefault()
