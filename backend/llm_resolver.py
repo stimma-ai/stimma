@@ -229,7 +229,44 @@ def refuse_under_lockdown(config) -> None:
     url = getattr(config, "url", None) or (config.get_api_base() if hasattr(config, "get_api_base") else None)
     if kind is None and not privacy_lockdown.is_stimma_service_url(url):
         return
-    raise LLMPrivacyLockdownError(privacy_lockdown.disabled_message("Hosted models"))
+    raise _lockdown_error()
+
+
+def _lockdown_error() -> "LLMPrivacyLockdownError":
+    import privacy_lockdown
+
+    return LLMPrivacyLockdownError(privacy_lockdown.disabled_message("Hosted models"))
+
+
+def _locked_out(slug: Optional[str]) -> bool:
+    """Under Privacy Lockdown, a saved choice of a hosted model (a connection, a plan, Stimma Cloud) can't run."""
+    import privacy_lockdown
+
+    if not slug or slug in ("auto", "local") or not privacy_lockdown.is_privacy_lockdown_enabled():
+        return False
+    if _is_cloud_choice(slug):
+        return True
+    provider = _provider_for_model_slug(slug)
+    return provider is not None and provider.kind != "local"
+
+
+async def _local_instead(role: str, excluded: str) -> Optional[str]:
+    """What a hosted choice runs on under Privacy Lockdown, the way any choice that can't run yields.
+
+    The role's slot model when it can run, else what Automatic picks (local
+    models only under lockdown), else the configured local endpoint
+    (``local``). None when nothing local exists.
+    """
+    slot = _slot_instead(role, excluded)
+    if slot not in ("auto", "local"):
+        return slot
+    automatic = await resolve_auto_slug(role)
+    if automatic and automatic != "auto":
+        return automatic
+    role_config = _wire_role_config(role)
+    if role_config and role_config.endpoint and role_config.endpoint.url:
+        return "local"
+    return None
 
 
 async def _get_effective_llm_config_inner(
@@ -283,6 +320,9 @@ async def _resolve_role_llm_config(
         return acceptance_config
 
     selected_slug = await resolve_role_model_slug(role, project_id)
+    if _locked_out(selected_slug):
+        # A hosted choice with nothing local to run instead.
+        raise _lockdown_error()
     effort = await resolve_role_effort(role, project_id)
 
     provider_config = _get_provider_model_config(selected_slug, role=role, effort=effort)
@@ -770,6 +810,10 @@ async def resolve_role_model_slug(
 
     slug = project_slug or get_settings().get_role_model_slug(role)
     slug = normalize_model_slug(slug) or "auto"
+    if _locked_out(slug):
+        # Under Privacy Lockdown a hosted choice yields to a local one; with
+        # nothing local it stays, and running it reports the lockdown.
+        slug = await _local_instead(role, slug) or slug
 
     if slug not in ("auto", "local"):
         # Fast path: a saved provider model is verifiable from memory. Checking
@@ -1090,6 +1134,14 @@ async def _get_chat_llm_config_inner(
         return acceptance_config
 
     model_slug = normalize_model_slug(model_slug) or 'auto'
+
+    if _locked_out(model_slug):
+        # A named hosted model (a flow's model, an llm() call) runs on a local
+        # one under Privacy Lockdown; with nothing local, the lockdown error.
+        instead = None if instead_of is not None else await _local_instead(role, model_slug)
+        if instead is None:
+            raise _lockdown_error()
+        return await _get_chat_llm_config_inner(instead, role=role, effort=effort, instead_of=model_slug)
 
     provider_config = _get_provider_model_config(model_slug, role=role, effort=effort)
     if provider_config:

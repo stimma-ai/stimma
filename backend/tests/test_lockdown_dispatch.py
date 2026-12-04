@@ -1,10 +1,11 @@
-"""Privacy Lockdown is checked where every model call is dispatched.
+"""Privacy Lockdown: hosted choices degrade to local models, and dispatch refuses the rest.
 
-Whatever chose the model (an explicit model in a chat, a saved Fast choice, a
-flow's model, a project override), a hosted connection or a subscription plan
-never runs under lockdown: the call is refused before any request goes out,
-before a plan's pacing turn is taken, and before a sign-in token is minted.
-Nothing here reaches a network: every transport is a recording stand-in.
+A saved Fast choice, a project override or a flow's model on a hosted
+connection, a plan or Stimma Cloud runs on a local model instead, the way any
+choice that can't run yields. With nothing local, it fails with the lockdown
+error. Whatever still reaches dispatch with a hosted model is refused there,
+before any request, pacing turn or sign-in token. Nothing here reaches a
+network: every transport is a recording stand-in.
 """
 from __future__ import annotations
 
@@ -107,62 +108,96 @@ def _messages():
     return [{"role": "user", "content": "hello"}]
 
 
-async def test_an_explicit_hosted_model_is_refused_before_any_request(world):
-    config = await llm_resolver.get_chat_llm_config(HOSTED, role="agent")
+def _no_local(world):
+    world.settings.llm_providers = [p for p in world.settings.llm_providers if p.kind != "local"]
+
+
+def _config(kind, url="https://example.com/v1"):
+    return LLMEndpointConfig(url=url, model="m", provider_kind=kind, api_key="captured")
+
+
+# -- saved choices degrade to a local model ------------------------------------
+
+@pytest.mark.parametrize("pin", [HOSTED, CHATGPT, CLAUDE, "stimma:claude-opus-5-5"])
+async def test_a_fast_pin_on_a_hosted_model_runs_on_the_local_model(world, pin):
+    world.settings.roles["quick_task"] = pin
+    config = await llm_resolver.get_effective_llm_config("quick_task")
+    assert (config.provider_kind, config.model) == ("local", "qwen")
+    with pytest.raises(AssertionError, match="a request went out"):
+        await llm.llm_complete_text(config, _messages())
+    assert world.seen == ["request"]   # to the local model: no token, no pacing turn
+
+
+async def test_a_hosted_project_override_runs_on_the_local_model(world):
+    world.settings.roles["quick_task"] = HOSTED
+    assert await llm_resolver.resolve_role_model_slug("quick_task", project_slug=CHATGPT) == LOCAL
+
+
+@pytest.mark.parametrize("named", [HOSTED, CLAUDE, "stimma:claude-opus-5-5"])
+async def test_a_hosted_flow_model_runs_on_the_local_model(world, named):
+    config = await llm_resolver.get_chat_llm_config(named, role="flow")
+    assert (config.provider_kind, config.model) == ("local", "qwen")
+    assert world.seen == []
+
+
+async def test_with_nothing_local_a_hosted_fast_pin_is_the_lockdown_error(world):
+    _no_local(world)
+    for pin in (HOSTED, CHATGPT, "stimma:claude-opus-5-5"):
+        world.settings.roles["quick_task"] = pin
+        with pytest.raises(LLMPrivacyLockdownError) as refused:
+            await llm_resolver.get_effective_llm_config("quick_task")
+        assert str(refused.value) == "Hosted models unavailable while Privacy Lockdown is enabled."
+    assert world.seen == []
+
+
+async def test_with_nothing_local_a_hosted_flow_model_is_the_lockdown_error(world):
+    _no_local(world)
+    for named in (HOSTED, CLAUDE, CHATGPT):
+        with pytest.raises(LLMPrivacyLockdownError):
+            await llm_resolver.get_chat_llm_config(named, role="flow")
+    assert world.seen == []
+
+
+async def test_a_chat_set_to_a_hosted_model_moves_to_automatic_as_before(world):
+    """Unchanged: a chat's own hosted choice yields down to Automatic, which runs locally."""
+    from agent_runtime.routing import IN_PROCESS, chat_route
+
+    assert llm_resolver.resolve_chat_model_slug(HOSTED, None) == "auto"
+    world.settings.roles["chat"] = CLAUDE
+    route = await chat_route(None, SimpleNamespace(model_slug=CLAUDE, project_id=None, reasoning_effort=None))
+    assert (route.kind, route.model_id) == (IN_PROCESS, LOCAL)
+
+
+# -- dispatch refuses whatever hosted model still reaches it -------------------
+
+async def test_a_hosted_config_is_refused_at_dispatch(world):
     with pytest.raises(LLMPrivacyLockdownError) as refused:
-        await llm.llm_completion(config, _messages(), small_call=False)
+        await llm.llm_completion(_config("openrouter"), _messages(), small_call=False)
     assert refused.value.code == "llm_privacy_lockdown"
-    assert str(refused.value) == "Hosted models unavailable while Privacy Lockdown is enabled."
     assert world.seen == []
 
 
 async def test_the_refusal_is_both_typed_errors_callers_already_catch(world):
-    config = await llm_resolver.get_chat_llm_config(HOSTED, role="agent")
     with pytest.raises(LLMUnavailableError):
-        await llm.llm_completion(config, _messages())
+        await llm.llm_completion(_config("openrouter"), _messages())
     with pytest.raises(PrivacyLockdownError):
-        await llm.llm_completion(config, _messages())
+        await llm.llm_completion(_config("openrouter"), _messages())
 
 
-async def test_a_fast_pin_on_a_hosted_model_is_refused_before_any_request(world):
-    world.settings.roles["quick_task"] = HOSTED
-    config = await llm_resolver.get_effective_llm_config("quick_task")
-    with pytest.raises(LLMPrivacyLockdownError):
-        await llm.llm_complete_text(config, _messages())
-    assert world.seen == []
-
-
-async def test_a_fast_pin_on_a_chatgpt_plan_mints_no_token(world):
-    world.settings.roles["quick_task"] = CHATGPT
-    with pytest.raises(LLMPrivacyLockdownError):
-        await llm_resolver.get_effective_llm_config("quick_task")
-    assert world.seen == []
-
-
-async def test_a_flow_model_on_a_claude_plan_never_starts_its_program(world):
-    config = await llm_resolver.get_chat_llm_config(CLAUDE, role="flow")
-    assert config.provider_kind == "claude"
-    with pytest.raises(LLMPrivacyLockdownError):
-        await llm.llm_completion(config, _messages(), small_call=True)
-    with pytest.raises(LLMPrivacyLockdownError):
-        async for _ in llm.llm_stream_text(config, _messages()):
-            pass
-    assert world.seen == []
-
-
-async def test_a_plan_config_resolved_before_lockdown_takes_no_pacing_turn(world):
-    """A config captured earlier (a running flow) still stops at dispatch, without a turn or a note."""
-    config = LLMEndpointConfig(url=chatgpt_auth.API_BASE_URL, model="gpt-6-luna", provider_kind="chatgpt",
-                               api_key="captured-token")
-    with pytest.raises(LLMPrivacyLockdownError):
-        await llm.llm_completion(config, _messages(), small_call=True)
+async def test_a_plan_config_takes_no_pacing_turn_and_starts_no_program(world):
+    """A config captured before lockdown (a running flow) stops at dispatch."""
+    for kind in ("chatgpt", "claude"):
+        with pytest.raises(LLMPrivacyLockdownError):
+            await llm.llm_completion(_config(kind), _messages(), small_call=True)
+        with pytest.raises(LLMPrivacyLockdownError):
+            async for _ in llm.llm_stream_text(_config(kind), _messages()):
+                pass
     assert world.seen == []
 
 
 async def test_stimma_cloud_is_refused_at_dispatch(world):
-    config = LLMEndpointConfig(url="https://api.stimma.ai/api/llm/v1", model="agent")
     with pytest.raises(LLMPrivacyLockdownError):
-        await llm.llm_completion(config, _messages())
+        await llm.llm_completion(LLMEndpointConfig(url="https://api.stimma.ai/api/llm/v1", model="agent"), _messages())
     assert world.seen == []
 
 
@@ -178,27 +213,14 @@ async def test_a_local_model_still_runs(world):
 def test_nothing_is_refused_without_lockdown(monkeypatch):
     monkeypatch.delenv("STIMMA_PRIVACY_LOCKDOWN", raising=False)
     for kind in ("openrouter", "chatgpt", "claude", "antigravity"):
-        llm_resolver.refuse_under_lockdown(LLMEndpointConfig(url="https://example.com/v1", provider_kind=kind))
+        llm_resolver.refuse_under_lockdown(_config(kind))
     llm_resolver.refuse_under_lockdown(LLMEndpointConfig(url="https://api.stimma.ai/api/llm/v1"))
 
 
-async def test_a_chat_on_a_plan_model_never_starts_the_plan_program(world):
-    """The runtime route never hands a chat to a plan's own program under lockdown."""
-    from agent_runtime.routing import IN_PROCESS, chat_route
-
-    world.settings.roles["chat"] = CLAUDE
-    chat = SimpleNamespace(model_slug=CLAUDE, project_id=None, reasoning_effort=None)
-    route = await chat_route(None, chat)
-    assert route.kind == IN_PROCESS
-
-
-async def test_a_chat_route_pinned_to_a_plan_is_refused_in_process(world):
-    """Even a route that still names a plan model ends its turn with the lockdown error."""
+async def test_a_chat_turn_refused_at_dispatch_ends_with_the_lockdown_card(world):
     from agent_runtime.drivers.pydantic_ai import turn_error
 
-    config = await llm_resolver.get_chat_llm_config(CLAUDE, role="agent")
     with pytest.raises(LLMPrivacyLockdownError) as refused:
-        await llm.llm_completion(config, _messages(), small_call=False)
-    error = turn_error(refused.value)
-    assert error.error_type == "llm_privacy_lockdown"
+        await llm.llm_completion(_config("claude"), _messages(), small_call=False)
+    assert turn_error(refused.value).error_type == "llm_privacy_lockdown"
     assert world.seen == []
