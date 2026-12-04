@@ -636,3 +636,26 @@ async def test_a_retried_call_returns_its_receipt_and_runs_once(db_session, chat
     results = await items(db_session, chat, "tool_result")
     assert len([r for r in results if r.tool_call_id == "toolu_retry_1"]) == 1
     grants.revoke_chat("default", chat)
+
+
+async def test_s15_deleting_the_last_turn_reseeds_without_it(client, db_session, chat, events, fake):
+    from agent_runtime.actor import actors
+
+    kept, dropped = new_canary("kept"), new_canary("dropped")
+    fake.script(Reply(text="first reply"))
+    await send(client, chat, f"one {kept}")
+    await turn_ends(events, chat)
+    fake.script(Reply(text="second reply"))
+    second = await send(client, chat, f"two {dropped}")
+    await turn_ends(events, chat, 2)
+    first_session = actors.existing("default", chat).session.session_id
+
+    response = await client.post(f"/api/chats/{chat}/items/{second['id']}/delete-from-here")
+    assert response.status_code == 200, response.text
+    fake.script(Reply(text="third reply"))
+    await send(client, chat, "three")
+    await turn_ends(events, chat, 3)
+    last = fake.main_requests()[-1]
+    assert last.contains(kept), "the kept history reached the new session"
+    assert not last.contains(dropped), "the deleted turn did not"
+    assert actors.existing("default", chat).session.session_id != first_session
