@@ -1,7 +1,8 @@
 """Capability tiers for LLM models, and the `auto` selection heuristic.
 
 Stimma's four LLM roles (quick tasks, tool assistant, chats, flows) run on a
-profile's two model slots, Agent and Fast, which default to ``auto``. No model is guaranteed to exist on any given install —
+profile's two model slots, Agent and Fast, which default to ``auto``. No model
+is guaranteed to exist on any given install —
 a profile might have Stimma Cloud, a bring-your-own Anthropic key, a rack of
 OpenRouter models, or one llama.cpp endpoint — so ``auto`` cannot resolve to a
 hardcoded slug. It resolves to whatever is actually available right now, sorted
@@ -25,8 +26,20 @@ DEEP = "deep"
 
 TIER_ORDER = (FAST, BALANCED, DEEP)
 
-# Role -> tier. The roles are the four user-facing settings.
+# Role -> tier. A role takes its slot's tier, so every role on a slot lands on
+# the same model: Agent (chats, flows) is deep, Fast (quick tasks, the tool
+# screen, Fluent, Improve) is fast. Settings show one model per slot, and that
+# is the model each of its roles runs.
 ROLE_TIERS: dict[str, str] = {
+    "quick_task": FAST,
+    "tool_assistant": FAST,
+    "flow": DEEP,
+    "chat": DEEP,
+}
+
+# The tiers before the two slots, when each role picked its own automatic
+# model. Kept only to tell what an install ran before upgrading.
+PRE_SLOT_ROLE_TIERS: dict[str, str] = {
     "quick_task": FAST,
     "tool_assistant": BALANCED,
     "flow": BALANCED,
@@ -236,7 +249,10 @@ def _nearest(candidates: list[ModelCandidate], want: str) -> Optional[ModelCandi
     return None
 
 
-def select_auto_models(candidates: Iterable[ModelCandidate]) -> dict[str, Optional[str]]:
+def select_auto_models(
+    candidates: Iterable[ModelCandidate],
+    tiers: Optional[dict[str, str]] = None,
+) -> dict[str, Optional[str]]:
     """Resolve every role to a model slug, given what is available.
 
     Returns role -> slug (or None when nothing is available at all).
@@ -247,13 +263,14 @@ def select_auto_models(candidates: Iterable[ModelCandidate]) -> dict[str, Option
     two tiers, so the roles read as a coherent lineup (Opus / Sonnet / Haiku)
     rather than a mix assembled per role.
     """
+    tiers = tiers or ROLE_TIERS
     usable = [c for c in candidates if c.slug and not is_specialty(c)]
     if not usable:
-        return {role: None for role in ROLE_TIERS}
+        return {role: None for role in tiers}
 
     if len(usable) == 1:
         only = usable[0].slug
-        return {role: only for role in ROLE_TIERS}
+        return {role: only for role in tiers}
 
     families: dict[Optional[str], list[ModelCandidate]] = {}
     for candidate in usable:
@@ -277,11 +294,15 @@ def select_auto_models(candidates: Iterable[ModelCandidate]) -> dict[str, Option
 
     return {
         role: (_nearest(pool, tier).slug if _nearest(pool, tier) else None)
-        for role, tier in ROLE_TIERS.items()
+        for role, tier in tiers.items()
     }
 
 
-def select_auto_model(candidates: Iterable[ModelCandidate], role: str) -> Optional[str]:
+def select_auto_model(
+    candidates: Iterable[ModelCandidate],
+    role: str,
+    tiers: Optional[dict[str, str]] = None,
+) -> Optional[str]:
     """Resolve a single role. Wraps select_auto_models so one call site can't
     drift from another — the family choice depends on the whole set."""
-    return select_auto_models(candidates).get(role)
+    return select_auto_models(candidates, tiers).get(role)

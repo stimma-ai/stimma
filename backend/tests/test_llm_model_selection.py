@@ -274,10 +274,8 @@ async def test_auto_draws_the_whole_lineup_from_one_family(monkeypatch):
     finally:
         llm_resolver.set_catalog_cache([])
 
-    assert chosen["chat"] == "stimma:claude-opus-5-5"
-    assert chosen["tool_assistant"] == "stimma:claude-sonnet-5-5"
-    assert chosen["flow"] == "stimma:claude-sonnet-5-5"
-    assert chosen["quick_task"] == "stimma:claude-haiku-5-5"
+    assert chosen["chat"] == chosen["flow"] == "stimma:claude-opus-5-5"
+    assert chosen["quick_task"] == chosen["tool_assistant"] == "stimma:claude-haiku-5-5"
 
 
 @pytest.mark.asyncio

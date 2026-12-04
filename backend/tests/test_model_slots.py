@@ -16,9 +16,21 @@ CLOUD = "stimma:minimax-m3"
 
 def _local_provider() -> dict:
     return LLMProviderConfig(
-        id="local-box", kind="local", name="box", base_url="http://llmbox.local:8080/v1",
+        id="local-box", kind="local", name="box", base_url="http://192.0.2.10:8080/v1",
         models=[LLMProviderModelConfig(id=LOCAL, model_id="qwen", name="Qwen",
                                        max_context_tokens=32_000, last_test_passed=True)],
+    ).model_dump(mode="json")
+
+
+CLAUDE = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5")
+
+
+def _claude_key_provider() -> dict:
+    return LLMProviderConfig(
+        id="claude-key", kind="anthropic", name="Anthropic", base_url="https://api.anthropic.com",
+        api_key="test-key",
+        models=[LLMProviderModelConfig(id=f"claude-key:{m}", model_id=m, name=m, model_vendor="anthropic",
+                                       last_test_passed=True) for m in CLAUDE],
     ).model_dump(mode="json")
 
 
@@ -115,6 +127,30 @@ class TestSlots:
         assert response.models.fast.model == "a:fast"
         saved = install.saved()["profiles"][0]["agent"]["models"]
         assert set(saved) == {"agent", "fast"}
+
+    async def test_settings_show_what_every_role_runs(self, install, monkeypatch):
+        """With Opus, Sonnet and Haiku connected, each role runs its slot's model."""
+        import llm_resolver
+        from routes import models as models_route
+
+        async def no_token(*args, **kwargs):
+            return None
+
+        monkeypatch.setattr("firebase_auth.get_valid_id_token", no_token)
+        install.write([_profile("default")], providers=[_claude_key_provider()])
+        with ProfileScope("default"):
+            shown = (await models_route.get_available_models())["role_defaults"]
+            agent, fast = shown["agent"]["resolved"]["model"], shown["fast"]["resolved"]["model"]
+            assert (agent, fast) == ("claude-key:claude-opus-5-5", "claude-key:claude-haiku-5-5")
+            for role in ("chat", "flow", "quick_task", "tool_assistant"):
+                expected = agent if slot_for_role(role) == "agent" else fast
+                assert shown[role]["resolved"]["model"] == expected, role
+                assert await llm_resolver.resolve_role_model_slug(role) == expected, role
+                config = await llm_resolver.get_effective_llm_config(role)
+                assert config.model == expected.split(":", 1)[1], role
+            chat = await llm_resolver.get_chat_llm_config(
+                llm_resolver.resolve_chat_model_slug(None, None), role="chat")
+            assert chat.model == agent.split(":", 1)[1]
 
     def test_projects_override_a_slot(self):
         from llm_resolver import PROJECT_ROLE_COLUMNS, project_slot_columns
