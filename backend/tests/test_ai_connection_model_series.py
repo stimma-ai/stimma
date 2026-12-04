@@ -7,6 +7,7 @@ Stimma Cloud. Nothing here reaches the network or a real account.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
@@ -205,6 +206,13 @@ class TestSeriesList:
         cloud.serve({"schema": 99, "plans": {}})
         assert await model_series.store.refresh(force=True) is False
         assert model_series.classify("chatgpt", "gpt-6-luna") is not None
+
+    async def test_callers_waiting_on_a_failed_fetch_dont_each_retry(self, cloud):
+        cloud.status = 503
+        await asyncio.gather(*(model_series.refresh() for _ in range(3)))
+        assert cloud.hits == 1, "one fetch per wait after a failure"
+        await model_series.refresh()
+        assert cloud.hits == 1
 
     async def test_privacy_lockdown_never_fetches(self, cloud, monkeypatch):
         monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: True)

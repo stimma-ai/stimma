@@ -185,6 +185,7 @@ class ManifestStore:
         self._data = None
         self._fetched_at = 0.0
         self._next_try = 0.0
+        self._lock = asyncio.Lock()
 
     def current(self) -> dict:
         if self._data is None:
@@ -216,7 +217,8 @@ class ManifestStore:
         if not url or _offline():
             return False
         async with self._lock:
-            if not force and not self.stale():
+            # Callers that queued behind a fetch see its result: a fresh copy or a backoff.
+            if not force and (not self.stale() or time.monotonic() < self._next_try):
                 return False
             try:
                 data = await asyncio.wait_for(_fetch_json(url), FETCH_TIMEOUT)
