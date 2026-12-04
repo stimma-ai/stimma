@@ -98,6 +98,12 @@ def parse_antigravity(model_id: str) -> Optional[Series]:
     return Series(words[-1], tuple(int(t) for t in tokens if t.isdigit()))
 
 
+# What each plan may ever show, whatever the series list says. Antigravity also
+# lists other vendors' models; Stimma shows only its Gemini ones.
+ONLY: dict[str, tuple[str, ...]] = {
+    "antigravity": ("gemini-*",),
+}
+
 PARSERS: dict[str, Callable[[str], Optional[Series]]] = {
     "claude": parse_claude,
     "chatgpt": parse_chatgpt,
@@ -374,13 +380,15 @@ def _entry(plan: dict, mid: str) -> Optional[dict]:
 def classify(kind: str, model_id: str) -> Optional[Series]:
     """The series and version of one id, or None when it isn't shown.
 
-    The plan's ``include`` list limits everything, explicit entries included;
-    then hidden entries, ``exclude`` and ``retired``; then an entry's series, or
-    the parsed id.
+    What the plan may ever show (``ONLY``) and the plan's ``include`` list
+    limit everything, explicit entries included; then hidden entries,
+    ``exclude`` and ``retired``; then an entry's series, or the parsed id.
     """
     plan = store.plan(kind)
     mid = _rule_id(kind, model_id)
     if not mid:
+        return None
+    if kind in ONLY and not _matches(mid, ONLY[kind]):
         return None
     include = _patterns(plan, "include")
     if include and not _matches(mid, include):

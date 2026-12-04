@@ -25,10 +25,22 @@ it has no use for. So Claude Code always starts from an allowlist.
     * The Agent SDK builds the child's environment as ``{**os.environ,
       **options.env}`` and ``options.env`` can't remove anything, so the
       session's transport runs the SDK's own start-up code against the
-      allowlisted environment instead of ``os.environ``. If an SDK release
-      changes that code so this no longer holds, ``connect()`` raises before
-      or right after the program starts rather than run it with Stimma's
-      environment.
+      allowlisted environment instead of ``os.environ``.
+    * Guards, for an SDK release that starts Claude Code differently (the SDK
+      is pinned below 0.3 for this reason):
+
+      - before running it, the start-up code must read ``os.environ`` and
+        start the program with ``anyio.open_process``, and name no other way
+        to start a process. This looks at that function's own code (and the
+        functions defined in it), not at the helpers it calls;
+      - right before the program starts, the names in its environment must
+        be the allowlisted ones, the declared ones, or ones in ``SDK_SETS``;
+      - right after, the program must have been started through that check.
+
+      Any failure raises ``EnvironmentNotReplaced`` without running Claude
+      Code with Stimma's environment. The real guard is the test suite's
+      environment-dumping stand-in for Claude Code, which runs in every
+      backend test run.
     * ``options.session_store`` isn't supported (the SDK skips it for a
       custom transport); passing one raises ``ValueError``.
 """
@@ -44,10 +56,10 @@ from typing import Any, Mapping, Optional
 NAMES = (
     "PATH", "HOME", "USER", "USERNAME", "LOGNAME", "SHELL", "TZ",
     "LANG", "LANGUAGE", "TMPDIR", "TEMP", "TMP",
-    # Networks that need a proxy or their own certificate authority.
-    "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "ALL_PROXY",
-    "https_proxy", "http_proxy", "no_proxy", "all_proxy",
-    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+    # Networks that need a proxy or their own certificate authority, as Claude
+    # Code documents them.
+    "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
+    "NODE_EXTRA_CA_CERTS",
 )
 PREFIXES = ("LC_",)
 # What a Windows process needs to start and find its folders.
@@ -137,6 +149,28 @@ class EnvironmentNotReplaced(RuntimeError):
     """The Agent SDK started (or would start) Claude Code with Stimma's own environment."""
 
 
+# Ways of starting a process the SDK's start-up code must not name.
+_OTHER_SPAWNS = frozenset({
+    "subprocess", "Popen", "create_subprocess_exec", "create_subprocess_shell", "run_process",
+    "system", "popen", "posix_spawn", "posix_spawnp", "fork", "forkpty",
+    "execv", "execve", "execvp", "execvpe", "spawnv", "spawnve", "spawnvp", "spawnvpe", "startfile",
+})
+
+
+def _check_start_up_code(code: types.CodeType) -> None:
+    """Raise unless ``code`` starts the program the one way the transport replaces."""
+    names = set()
+    pending = [code]
+    while pending:
+        current = pending.pop()
+        names |= set(current.co_names)
+        pending += [c for c in current.co_consts if isinstance(c, types.CodeType)]
+    if code.co_freevars or not {"os", "environ", "anyio", "open_process"} <= set(code.co_names):
+        raise EnvironmentNotReplaced("this Agent SDK starts Claude Code in a way Stimma can't check")
+    if names & _OTHER_SPAWNS:
+        raise EnvironmentNotReplaced(f"this Agent SDK may start Claude Code another way: {sorted(names & _OTHER_SPAWNS)}")
+
+
 def _make_transport_class() -> type:
     import anyio
     from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
@@ -150,37 +184,36 @@ def _make_transport_class() -> type:
         async def connect(self) -> None:
             if getattr(self, "_process", None):
                 return
-            if code.co_freevars or not {"os", "anyio"} <= set(code.co_names):
-                raise EnvironmentNotReplaced("this Agent SDK starts Claude Code in a way Stimma can't check")
-            declared = dict(self._options.env)
-            allowed_env = environment(declared)
-            parent = dict(os.environ)
+            _check_start_up_code(code)
+            allowed_env = environment(dict(self._options.env))
+            permitted = set(allowed_env) | SDK_SETS
             started: dict[str, dict] = {}
 
             async def open_process(*args, env=None, **kwargs):
                 if env is None:
                     raise EnvironmentNotReplaced("the Agent SDK didn't pass an environment")
-                leaked = sorted(k for k, v in env.items()
-                                if k in parent and parent[k] == v and k not in allowed_env and k not in SDK_SETS)
-                if leaked:
-                    raise EnvironmentNotReplaced(f"inherited variables would reach Claude Code: {leaked}")
+                unexpected = sorted(set(env) - permitted)
+                if unexpected:
+                    raise EnvironmentNotReplaced(f"variables outside the allowlist would reach Claude Code: {unexpected}")
                 started["env"] = env
                 return await anyio.open_process(*args, env=env, **kwargs)
 
             scope = dict(sdk_connect.__globals__)
-            scope["os"] = _Proxy(os, environ=_Environ(allowed_env))
+            scope["os"] = _Proxy(os, environ=dict(allowed_env))
             scope["anyio"] = _Proxy(anyio, open_process=open_process)
             connect = types.FunctionType(code, scope, sdk_connect.__name__, sdk_connect.__defaults__)
-            await connect(self)
+            try:
+                await connect(self)
+            except Exception as exc:
+                # The SDK reports a failed start as its own error; keep ours recognizable.
+                if isinstance(exc.__cause__, EnvironmentNotReplaced):
+                    raise exc.__cause__ from None
+                raise
             if getattr(self, "_process", None) is not None and "env" not in started:
                 await self.close()
                 raise EnvironmentNotReplaced("the Agent SDK started Claude Code without the checked environment")
 
     return AllowlistTransport
-
-
-class _Environ(dict):
-    """A plain mapping standing in for ``os.environ`` inside the SDK's start-up code."""
 
 
 class _Proxy:
