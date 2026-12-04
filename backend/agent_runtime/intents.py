@@ -6,6 +6,13 @@ row is committed; the queue job then carries the intent id in its
 parameters, written in the same commit as the job row, so the queue can't
 run a job the ledger doesn't know about.
 
+The queue creates the job only in a transaction that claims the intent
+(:func:`admit_job`), and links the job to it there. A hard Stop fences the
+stopped jobs' intents first (``cancelling``), so the queue refuses any job
+not yet created, then cancels at the queue every job already created, even
+one whose ``submit_job`` hasn't returned to the tool yet; an intent is
+``cancelled`` once the queue confirms (:func:`cancel_for_stop`).
+
 After a restart, :func:`reconcile` matches each open intent to what the
 queue did: a job that finished is ``done``, one that failed before it ran is
 ``failed``, one that was never created is ``not_submitted``, and one that was
@@ -21,7 +28,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from core.logging import get_logger
 
@@ -29,6 +36,12 @@ log = get_logger(__name__)
 
 PARAM = "_runtime_intent"
 RESTART_ERROR = "Interrupted by server restart"
+STOP_ERROR = "Stopped by the user"
+OPEN = ("submitting", "submitted")
+
+
+class IntentCancelled(RuntimeError):
+    """The queue refused a generation: a Stop canceled its intent before the job was created."""
 
 
 @dataclass(frozen=True)
@@ -60,7 +73,30 @@ async def before_submit(parameters: dict) -> Optional[str]:
     return intent_id
 
 
+async def admit_job(session, parameters: dict, job) -> None:
+    """In the queue's transaction that creates ``job``: claim its intent and link the two.
+
+    Raises :class:`IntentCancelled` when a Stop got to the intent first, so
+    the job is never created. A job without an intent is untouched.
+    """
+    intent_id = (parameters or {}).get(PARAM)
+    if not intent_id:
+        return
+    from database import RuntimeIntent
+
+    await session.flush()  # the job's id
+    claimed = await session.execute(
+        update(RuntimeIntent).where(RuntimeIntent.intent_id == intent_id, RuntimeIntent.state.in_(OPEN))
+        .values(state="submitted", generation_job_id=job.id).execution_options(synchronize_session=False))
+    if claimed.rowcount:
+        return
+    state = (await session.execute(select(RuntimeIntent.state).where(RuntimeIntent.intent_id == intent_id))).scalar()
+    if state in ("cancelling", "cancelled"):
+        raise IntentCancelled(intent_id)
+
+
 async def after_submit(intent_id: Optional[str], generation_job_id: int) -> None:
+    """The queue returned the job's id (it already linked it; this covers a queue that didn't)."""
     if not intent_id:
         return
     context = current_job.get()
@@ -71,10 +107,91 @@ async def after_submit(intent_id: Optional[str], generation_job_id: int) -> None
 
     db = get_database_registry().get_database(context.profile_id)
     async with db.async_session_maker() as session:
-        row = (await session.execute(select(RuntimeIntent).where(RuntimeIntent.intent_id == intent_id))).scalar_one()
-        row.generation_job_id = generation_job_id
-        row.state = "submitted"
+        await session.execute(
+            update(RuntimeIntent).where(RuntimeIntent.intent_id == intent_id, RuntimeIntent.state.in_(OPEN))
+            .values(state="submitted", generation_job_id=generation_job_id))
         await session.commit()
+
+
+async def fence_for_stop(session, job_ids: list[int]) -> list[str]:
+    """Hard Stop, first step: the stopped jobs' open intents become ``cancelling``. Returns their ids.
+
+    From this commit on, the queue refuses to create a job for any of them.
+    The caller commits.
+    """
+    from database import RuntimeIntent
+
+    if not job_ids:
+        return []
+    rows = (await session.execute(select(RuntimeIntent).where(
+        RuntimeIntent.job_id.in_(job_ids), RuntimeIntent.state.in_(OPEN),
+        RuntimeIntent.deleted_at.is_(None)))).scalars().all()
+    for row in rows:
+        row.state = "cancelling"
+    return [row.intent_id for row in rows]
+
+
+async def cancel_for_stop(profile_id: str, intent_ids: list[str], *, queue=None) -> dict[str, str]:
+    """Hard Stop, second step: cancel each fenced intent's job at the queue. Returns intent -> new state.
+
+    An intent is ``cancelled`` only once the queue confirms; a job that had
+    already finished keeps what it did (``done``/``failed``). An intent whose
+    job was never created is ``cancelled`` too: the fence keeps the queue from
+    creating it now.
+    """
+    if not intent_ids:
+        return {}
+    from database import GenerationJob, RuntimeIntent
+    from database_registry import get_database_registry
+
+    if queue is None:
+        from generation_queue import get_generation_queue
+        queue = get_generation_queue()
+    db = get_database_registry().get_database(profile_id)
+    settled: dict[str, str] = {}
+    for intent_id in intent_ids:
+        async with db.async_session_maker() as session:
+            intent = (await session.execute(
+                select(RuntimeIntent).where(RuntimeIntent.intent_id == intent_id))).scalar_one_or_none()
+            if intent is None or intent.state != "cancelling":
+                continue
+            job = await _job_for(session, intent)
+            job_id = job.id if job is not None else None
+        state = "cancelled"
+        if job_id is not None:
+            try:
+                confirmed = await queue.cancel_job(job_id, profile_id=profile_id, error=STOP_ERROR)
+            except Exception:  # noqa: BLE001 - left cancelling; reconcile settles it later
+                log.exception("couldn't cancel a stopped generation", job=job_id)
+                continue
+            if not confirmed:
+                # Already settled (finished, failed, or canceled by the tool itself).
+                async with db.async_session_maker() as session:
+                    finished = await session.get(GenerationJob, job_id)
+                    state = (_state_for(finished) if finished is not None else None) or "cancelling"
+                    if finished is not None and finished.status == "cancelled":
+                        state = "cancelled"
+        if state == "cancelling":
+            continue
+        async with db.async_session_maker() as session:
+            await session.execute(update(RuntimeIntent).where(RuntimeIntent.intent_id == intent_id).values(
+                state=state, generation_job_id=job_id, settled_at=datetime.utcnow()))
+            await session.commit()
+        settled[intent_id] = state
+    return settled
+
+
+async def _job_for(session, intent):
+    from database import GenerationJob
+
+    if intent.generation_job_id is not None:
+        job = await session.get(GenerationJob, intent.generation_job_id)
+        if job is not None:
+            return job
+    # The job row carries the intent in its parameters (same commit as the row).
+    return (await session.execute(
+        select(GenerationJob).where(func.json_extract(GenerationJob.parameters, f"$.{PARAM}") == intent.intent_id)
+    )).scalars().first()
 
 
 def _state_for(job) -> Optional[str]:
@@ -95,27 +212,20 @@ async def reconcile(session, chat_id: Optional[int] = None) -> list:
     """
     from database import GenerationJob, RuntimeIntent
 
-    query = select(RuntimeIntent).where(RuntimeIntent.state.in_(("submitting", "submitted")),
+    query = select(RuntimeIntent).where(RuntimeIntent.state.in_((*OPEN, "cancelling")),
                                         RuntimeIntent.deleted_at.is_(None))
     if chat_id is not None:
         query = query.where(RuntimeIntent.chat_id == chat_id)
     unknown = []
     for intent in (await session.execute(query)).scalars().all():
-        job = None
-        if intent.generation_job_id is not None:
-            job = await session.get(GenerationJob, intent.generation_job_id)
-        if job is None:
-            # The job row carries the intent in its parameters (same commit as the row).
-            job = (await session.execute(
-                select(GenerationJob).where(
-                    func.json_extract(GenerationJob.parameters, f"$.{PARAM}") == intent.intent_id)
-            )).scalars().first()
+        job = await _job_for(session, intent)
         if job is None:
             # Never created, or created and since purged: only the second costs anything.
-            intent.state = "outcome_unknown" if intent.generation_job_id is not None else "not_submitted"
+            intent.state = "outcome_unknown" if intent.generation_job_id is not None else (
+                "cancelled" if intent.state == "cancelling" else "not_submitted")
         else:
             intent.generation_job_id = job.id
-            state = _state_for(job)
+            state = "cancelled" if (intent.state == "cancelling" and job.status == "cancelled") else _state_for(job)
             if state is None:
                 continue
             intent.state = state

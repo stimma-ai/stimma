@@ -2182,6 +2182,10 @@ class GenerationQueue:
                     await session.flush()
                     await retain_job_inputs(session, job.id, generation_input_media_ids(
                         parameters, schema=schema, include_inspiration=False))
+                # A chat runtime's generation: its intent is claimed and linked in
+                # this same commit, or (after a Stop) the job is never created.
+                from agent_runtime.intents import admit_job
+                await admit_job(session, parameters, job)
                 await session.commit()
                 await session.refresh(job)
                 job_id = job.id

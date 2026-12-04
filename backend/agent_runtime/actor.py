@@ -165,8 +165,15 @@ class ChatActor:
                 admission.fence(self.key, "stop")
                 async with _db(self.profile_id).async_session_maker() as session:
                     self.held_through = await inputs.last_id(session, self.chat_id)
-                    await ledger.set_decision(session, self.chat_id, "detach" if keep_generating else "kill")
+                    stopped_jobs = await ledger.set_decision(session, self.chat_id,
+                                                             "detach" if keep_generating else "kill")
+                    # A hard Stop fences the stopped jobs' generations at the queue first.
+                    fenced = [] if keep_generating else await intents.fence_for_stop(session, stopped_jobs)
+                    await session.commit()
                 await ledger.cancel_chat(self.key, keep_generating=bool(keep_generating))
+            if fenced:
+                # Then cancels each one the queue already has, submit_job returned or not.
+                await intents.cancel_for_stop(self.profile_id, fenced)
             starting = self._starting
             if starting is not None and not starting.done():
                 starting.cancel()  # Claude is still starting: the prompt never goes out

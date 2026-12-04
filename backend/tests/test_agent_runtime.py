@@ -938,3 +938,156 @@ async def test_stop_goes_to_the_turn_that_is_running_whatever_the_chats_model_is
     finally:
         actor.turn = None
         await actors.forget("default", chat_id)
+
+
+# -- hard Stop and paid generations ------------------------------------------------------------
+
+
+class SlowQueue:
+    """A generation queue that commits the job (through the real intent claim) and then takes its time returning."""
+
+    def __init__(self, db_session) -> None:
+        self.db_session = db_session
+        self.committed = asyncio.Event()
+        self.hold_commit = asyncio.Event()
+        self.hold_cancel = asyncio.Event()
+        self.hold_cancel.set()
+        self.cancel_asked = asyncio.Event()
+        self.cancelled: list[int] = []
+        self.job_id = None
+
+    async def submit_job(self, *, parameters, **kwargs) -> int:
+        from agent_runtime.intents import admit_job
+
+        await self.hold_commit.wait()
+        async with self.db_session() as session:
+            job = _job("queued", parameters.get("_runtime_intent"))
+            job.parameters = json.dumps(parameters)
+            session.add(job)
+            await admit_job(session, parameters, job)
+            await session.commit()
+            self.job_id = job.id
+        self.committed.set()
+        await asyncio.sleep(3600)  # the job is queued; submit_job hasn't returned
+        return self.job_id
+
+    async def cancel_job(self, job_id, profile_id=None, error="Cancelled by user") -> bool:
+        self.cancel_asked.set()
+        await self.hold_cancel.wait()
+        async with self.db_session() as session:
+            job = await session.get(GenerationJob, job_id)
+            if job is None or job.status not in ("queued", "assigned", "processing"):
+                return False
+            job.status, job.error = "cancelled", error
+            await session.commit()
+        self.cancelled.append(job_id)
+        return True
+
+
+def _generating_tool(queue):
+    async def tool(name, args_json, tool_use_id, chat_id, workspace_dir, project_dir, session, ws, **kwargs):
+        from agent_runtime import intents
+
+        parameters = {"prompt": "a fox in the snow"}
+        intent_id = await intents.before_submit(parameters)
+        job_id = await queue.submit_job(parameters=parameters)
+        await intents.after_submit(intent_id, job_id)
+        return "generated"
+    return tool
+
+
+async def _intents_of(db_session, chat_id: int) -> list:
+    async with db_session() as session:
+        return list((await session.execute(select(RuntimeIntent).where(RuntimeIntent.chat_id == chat_id)
+                                           .order_by(RuntimeIntent.id))).scalars().all())
+
+
+async def test_hard_stop_cancels_a_generation_whose_submission_has_not_returned(db_session, monkeypatch):
+    from agent_runtime import dispatch, tool_calls
+    from agent_runtime.actor import ChatActor
+    from agent_runtime.mcp.grants import grants
+
+    chat_id = await _chat(db_session)
+    _, grant = await _workspace_grant(chat_id)
+    queue = SlowQueue(db_session)
+    queue.hold_commit.set()
+    queue.hold_cancel.clear()
+    monkeypatch.setattr("generation_queue.get_generation_queue", lambda: queue)
+    monkeypatch.setattr(tool_calls, "execute_tool", _generating_tool(queue))
+    call = asyncio.create_task(dispatch.call(grant, "toolu_generate", "glob", {"pattern": "*"}))
+    try:
+        await asyncio.wait_for(queue.committed.wait(), 5)
+        [intent] = await _intents_of(db_session, chat_id)
+        assert intent.state == "submitted" and intent.generation_job_id == queue.job_id, "linked in the queue's commit"
+        stopping = asyncio.create_task(ChatActor("default", chat_id).stop(keep_generating=False))
+        await asyncio.wait_for(queue.cancel_asked.wait(), 5)
+        [intent] = await _intents_of(db_session, chat_id)
+        assert intent.state == "cancelling", "not canceled until the queue confirms"
+        queue.hold_cancel.set()
+        await asyncio.wait_for(stopping, 10)
+        assert queue.cancelled == [queue.job_id]
+        [intent] = await _intents_of(db_session, chat_id)
+        assert intent.state == "cancelled"
+        async with db_session() as session:
+            assert (await session.get(GenerationJob, queue.job_id)).status == "cancelled"
+    finally:
+        queue.hold_cancel.set()
+        await asyncio.gather(call, return_exceptions=True)
+        grants.revoke_chat("default", chat_id)
+
+
+async def test_hard_stop_before_the_queue_commits_keeps_the_job_from_being_created(db_session, monkeypatch):
+    from agent_runtime import dispatch, intents, tool_calls
+    from agent_runtime.actor import ChatActor
+    from agent_runtime.mcp.grants import grants
+
+    chat_id = await _chat(db_session)
+    _, grant = await _workspace_grant(chat_id)
+    queue = SlowQueue(db_session)
+    monkeypatch.setattr("generation_queue.get_generation_queue", lambda: queue)
+    monkeypatch.setattr(tool_calls, "execute_tool", _generating_tool(queue))
+    call = asyncio.create_task(dispatch.call(grant, "toolu_generate_early", "glob", {"pattern": "*"}))
+    try:
+        async def intent_written():
+            while not await _intents_of(db_session, chat_id):
+                await asyncio.sleep(0.02)
+        await asyncio.wait_for(intent_written(), 5)
+        await asyncio.wait_for(ChatActor("default", chat_id).stop(keep_generating=False), 10)
+        [intent] = await _intents_of(db_session, chat_id)
+        assert intent.state == "cancelled" and intent.generation_job_id is None
+        # A queue that still got to its commit is refused: the job is never created.
+        async with db_session() as session:
+            job = _job("queued", intent.intent_id)
+            session.add(job)
+            with pytest.raises(intents.IntentCancelled):
+                await intents.admit_job(session, {"_runtime_intent": intent.intent_id}, job)
+            await session.rollback()
+        assert not queue.cancelled
+    finally:
+        queue.hold_commit.set()
+        await asyncio.gather(call, return_exceptions=True)
+        grants.revoke_chat("default", chat_id)
+
+
+async def test_stop_with_keep_generating_leaves_generations_alone(db_session, monkeypatch):
+    from agent_runtime import dispatch, tool_calls
+    from agent_runtime.actor import ChatActor
+    from agent_runtime.mcp.grants import grants
+
+    chat_id = await _chat(db_session)
+    _, grant = await _workspace_grant(chat_id)
+    queue = SlowQueue(db_session)
+    queue.hold_commit.set()
+    monkeypatch.setattr("generation_queue.get_generation_queue", lambda: queue)
+    monkeypatch.setattr(tool_calls, "execute_tool", _generating_tool(queue))
+    call = asyncio.create_task(dispatch.call(grant, "toolu_generate_keep", "glob", {"pattern": "*"}))
+    try:
+        await asyncio.wait_for(queue.committed.wait(), 5)
+        await asyncio.wait_for(ChatActor("default", chat_id).stop(keep_generating=True), 10)
+        assert not queue.cancelled
+        [intent] = await _intents_of(db_session, chat_id)
+        assert intent.state == "submitted"
+    finally:
+        call.cancel()
+        await asyncio.gather(call, return_exceptions=True)
+        grants.revoke_chat("default", chat_id)
