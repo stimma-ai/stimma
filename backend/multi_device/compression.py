@@ -58,6 +58,7 @@ SECRET_BEARING_PREFIXES = (
     "/api/share",
     "/multi-device",
     "/mcp",  # The mounted MCP gateway: capability URLs, profile and workspace details.
+    "/agent-mcp",  # The chat runtime's MCP server: bearer tokens.
 )
 
 

@@ -1,0 +1,312 @@
+"""The one tool-call path for runtime chats: admission → ledger → tool → items → receipt.
+
+Harness drivers reach it over MCP (the endpoint calls :func:`call`); an
+in-process driver calls :func:`call` directly with the same arguments. Every
+call:
+
+1. A call the harness retries with a tool_use_id already seen gets that
+   call's receipt back (or waits for the running one); it never runs twice.
+2. Passes the admission barrier (``admission``): a Stop or an open pause
+   refuses it; ``ask_user`` or a call that needs permission records the
+   pause and its card, fences the chat and returns at once.
+3. Gets a job row and a tool_call item, then runs under the ledger in a task
+   of its own (with the job set as the context for generation intents).
+4. Its tool_result item and receipt are committed before the result is
+   returned. Every result also lists the chat's work still running.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from pathlib import Path
+from typing import Awaitable, Callable, Optional
+
+from core.logging import get_logger
+
+from . import admission, intents
+from .ledger import Receipt, ledger
+from .mcp.grants import ChatGrant
+
+log = get_logger(__name__)
+
+Progress = Callable[[float, Optional[str]], Awaitable[None]]
+PROGRESS_EVERY_SECONDS = 15.0
+NO_CHAT_TEXT = "This chat is no longer available, so the call was not run."
+
+# Who hears about pauses (the chat's actor): (chat_key, tool_use_id) -> None.
+_pause_listeners: list[Callable[[tuple[str, int], str], None]] = []
+
+
+def on_pause(callback: Callable[[tuple[str, int], str], None]) -> None:
+    _pause_listeners.append(callback)
+
+
+def _notify_pause(chat_key: tuple[str, int], tool_use_id: str) -> None:
+    for callback in list(_pause_listeners):
+        try:
+            callback(chat_key, tool_use_id)
+        except Exception:  # noqa: BLE001 - a listener never breaks a call
+            log.exception("pause listener failed")
+
+
+def _ws():
+    from utils.websocket import ws_manager
+    return ws_manager
+
+
+def receipt_from_result(name: str, result: str) -> Receipt:
+    """Text and image blocks for a tool's result, the way Stimma's own loop shows them to the model."""
+    is_error = isinstance(result, str) and result.startswith("Error")
+    try:
+        parsed = json.loads(result) if isinstance(result, str) else None
+    except (TypeError, ValueError):
+        parsed = None
+    if isinstance(parsed, dict) and parsed.get("__view_image__"):
+        from agent.v2.conversation import _build_view_image_result
+
+        built = _build_view_image_result("", parsed)
+        content = built.get("content")
+        if isinstance(content, str):
+            return Receipt.text(content, is_error=True)
+        blocks = []
+        for part in content or []:
+            if part.get("type") == "text":
+                blocks.append({"type": "text", "text": part["text"]})
+            elif part.get("type") == "image_url":
+                url = part["image_url"]["url"]
+                header, _, data = url.partition(",")
+                mime = header.removeprefix("data:").split(";")[0] or "image/jpeg"
+                blocks.append({"type": "image", "mimeType": mime, "data": data})
+        return Receipt(content=blocks)
+    return Receipt.text(str(result), is_error=is_error)
+
+
+def _with_active_jobs(receipt: Receipt, chat_id: int) -> Receipt:
+    from agent.v2 import background as bg
+
+    running = bg.list_runs(chat_id, include_finished=False)
+    if not running:
+        return receipt
+    names = ", ".join(f'{r.id}{f" ({r.label})" if r.label else ""}' for r in running)
+    note = (f"Still running in the background in this chat: {names}. Each reports back with a notification "
+            "when it finishes; don't issue the same work again.")
+    return Receipt(content=[*receipt.content, {"type": "text", "text": note}], is_error=receipt.is_error)
+
+
+async def _enabled_skills(session, chat_id: int) -> list[str]:
+    from sqlalchemy import select
+
+    from database import ChatItem
+
+    names = set()
+    rows = await session.execute(select(ChatItem.item_metadata).where(
+        ChatItem.chat_id == chat_id, ChatItem.item_type == "stimpack_injection"))
+    for (meta,) in rows:
+        try:
+            data = json.loads(meta) if isinstance(meta, str) else (meta or {})
+        except (TypeError, ValueError):
+            continue
+        name = data.get("skill_name") or data.get("stimpack_name")
+        if name:
+            names.add(name)
+    return sorted(names)
+
+
+async def call(grant: ChatGrant, tool_use_id: str, name: str, args: dict, *,
+               progress: Optional[Progress] = None, model_slug: Optional[str] = None) -> Receipt:
+    """Run one call for a chat grant and return what the model is given."""
+    from core.profile_context import ProfileScope
+
+    with ProfileScope(grant.profile_id):
+        return await _call(grant, tool_use_id, name, args, progress, model_slug)
+
+
+async def _call(grant: ChatGrant, tool_use_id: str, name: str, args: dict,
+                progress: Optional[Progress], model_slug: Optional[str]) -> Receipt:
+    from database import Chat, ChatItem
+    from database_registry import get_database_registry
+
+    from .tool_calls import execution_workspace_dir, needs_permission, tool_scope
+
+    db = get_database_registry().get_database(grant.profile_id)
+    chat_key = grant.chat_key
+    g = admission.gate(chat_key)
+    if not isinstance(args, dict):
+        return Receipt.text(f"Error: The arguments for {name} must be a JSON object, so the call was not run.",
+                            is_error=True)
+    args_json = json.dumps(args)
+
+    async with db.async_session_maker() as session:
+        chat = await session.get(Chat, grant.chat_id)
+        if chat is None or chat.deleted_at is not None:
+            return Receipt.text(NO_CHAT_TEXT, is_error=True)
+
+        async with g.lock:
+            existing = await ledger.find(session, chat.id, tool_use_id)
+            if existing is not None:
+                receipt = Receipt.from_json(existing.receipt)
+                running = ledger.running(existing.id)
+                if receipt is None and running is not None:
+                    pass  # waited for below, outside the lock
+                elif receipt is not None:
+                    return receipt
+                else:
+                    return Receipt.text("Error: This call was interrupted before it finished; check its effects "
+                                        "before issuing it again.", is_error=True)
+            else:
+                running = None
+                if g.fenced:
+                    text = admission.STOPPED_TEXT if g.reason == "stop" else admission.PAUSED_TEXT
+                    await admission.record_refusal(session, chat.id, generation=grant.generation,
+                                                   tool_use_id=tool_use_id, name=name, args=args, text=text)
+                    return Receipt.text(text, is_error=True)
+                if await admission.open_pause(session, chat.id) is not None:
+                    await admission.record_refusal(session, chat.id, generation=grant.generation,
+                                                   tool_use_id=tool_use_id, name=name, args=args,
+                                                   text=admission.PAUSED_TEXT)
+                    return Receipt.text(admission.PAUSED_TEXT, is_error=True)
+
+                workspace_dir = str(execution_workspace_dir(chat))
+                pause_kind = None
+                if name == "ask_user":
+                    pause_kind = "ask_user"
+                elif await needs_permission(name, args_json, chat, session, workspace_dir):
+                    pause_kind = "permission"
+                if pause_kind is not None:
+                    await admission.record_pause(session, _ws(), chat, kind=pause_kind, tool_use_id=tool_use_id,
+                                                 name=name, args=args, workspace_dir=workspace_dir,
+                                                 generation=grant.generation)
+                    admission.fence(chat_key, "pause")
+                    g.paused.add(tool_use_id)
+                    # Siblings already running finish in the background and report back.
+                    await ledger.set_decision(session, chat.id, "detach")
+                    for sibling in ledger.running_for_chat(chat_key):
+                        await ledger.detach(sibling.job_id, reason="pause", wake=False)
+                    _notify_pause(chat_key, tool_use_id)
+                    return Receipt.text(admission.ASK_TEXT if pause_kind == "ask_user"
+                                        else admission.PERMISSION_TEXT)
+
+                job = ledger.new_row(chat.id, grant.generation, tool_use_id, name, args, state="running")
+                session.add(job)
+                await session.flush()
+                from agent.v2.service import _enrich_tool_args
+                call_item = ChatItem(chat_id=chat.id, item_type="tool_call", tool_name=name,
+                                     tool_call_id=tool_use_id, tool_args=_enrich_tool_args(name, args_json),
+                                     item_metadata=json.dumps({"runtime_job": job.id}))
+                session.add(call_item)
+                await session.commit()
+                await _ws().broadcast("chat_item_created", {"chat_id": chat.id, "item": call_item.to_dict()})
+                running = ledger.start(job.id, chat_key, name, _work(
+                    grant, job.id, tool_use_id, name, args_json, call_item.id, workspace_dir,
+                    tool_scope(chat), model_slug))
+
+    return await _await_job(running, progress)
+
+
+def _work(grant: ChatGrant, job_id: int, tool_use_id: str, name: str, args_json: str, call_item_id: int,
+          workspace_dir: str, scope: str, model_slug: Optional[str]):
+    async def work() -> Receipt:
+        from core.profile_context import ProfileScope
+        from database import Chat
+        from database_registry import get_database_registry
+
+        from agent.v2.service import _on_background_finished
+        from agent.v2.workspace import get_project_workspace
+
+        from .tool_calls import execute_tool
+
+        db = get_database_registry().get_database(grant.profile_id)
+        token = intents.current_job.set(intents.JobContext(grant.profile_id, grant.chat_id, job_id))
+        state = "done"
+        try:
+            with ProfileScope(grant.profile_id):
+                async with db.async_session_maker() as session:
+                    chat = await session.get(Chat, grant.chat_id)
+                    project_dir = get_project_workspace(chat.project_id) if chat else None
+                    enabled = await _enabled_skills(session, grant.chat_id)
+                    try:
+                        result = await execute_tool(
+                            name, args_json, tool_use_id, grant.chat_id, workspace_dir,
+                            str(project_dir) if project_dir else None, session, _ws(),
+                            chat=chat, call_item_id=call_item_id, shown_media_ids=set(),
+                            enabled_stimpacks=enabled or None, effective_model_slug=model_slug,
+                            has_pending_input=lambda: False,
+                            on_background_finished=_on_background_finished,
+                        )
+                    except asyncio.CancelledError:
+                        # Killed (Stop, or a harness cancel with no detach decision).
+                        receipt = Receipt.text("Error: Stopped before it finished.", is_error=True)
+                        async with db.async_session_maker() as fresh:
+                            await ledger.write_receipt(fresh, job_id, receipt, "cancelled")
+                            await fresh.commit()
+                        raise
+                    from agent.v2 import background as bg
+                    detached = bg.DETACHED_CLAIM_RE.search(result or "")
+                    if detached:
+                        state = "detached"
+                    elif isinstance(result, str) and result.startswith("Error"):
+                        state = "failed"
+                    receipt = _with_active_jobs(receipt_from_result(name, result), grant.chat_id)
+                    await ledger.write_receipt(session, job_id, receipt, state,
+                                               bg_id=detached.group(1) if detached else None)
+                    await session.commit()
+                    return receipt
+        finally:
+            intents.current_job.reset(token)
+
+    return work
+
+
+async def _await_job(running, progress: Optional[Progress]) -> Receipt:
+    """Wait for a job under the ledger; a cancel here carries out the job's decision, never kills blindly."""
+    started = time.monotonic()
+    try:
+        while True:
+            done, _ = await asyncio.wait({running.task}, timeout=PROGRESS_EVERY_SECONDS)
+            if done:
+                break
+            if progress is not None:
+                try:
+                    await progress(time.monotonic() - started, "working")
+                except Exception:  # noqa: BLE001 - progress is best effort
+                    pass
+    except asyncio.CancelledError:
+        await asyncio.shield(_carry_out_decision(running.job_id))
+        raise
+    try:
+        receipt = running.task.result()
+    except asyncio.CancelledError:
+        return Receipt.text("Error: Stopped before it finished.", is_error=True)
+    except Exception as exc:  # noqa: BLE001 - execute_tool turns tool errors into results already
+        log.error("runtime job failed", job=running.job_id, error=type(exc).__name__)
+        return Receipt.text(f"Error: {type(exc).__name__}: {exc}", is_error=True)
+    return receipt
+
+
+async def _carry_out_decision(job_id: int) -> None:
+    from core.profile_context import ProfileScope
+    from database_registry import get_database_registry
+
+    run = ledger.running(job_id)
+    if run is None:
+        return
+    with ProfileScope(run.chat_key[0]):
+        db = get_database_registry().get_database(run.chat_key[0])
+        async with db.async_session_maker() as session:
+            await ledger.cancelled_by_harness(session, job_id)
+
+
+async def mark_delivered(grant: ChatGrant, tool_use_id: str) -> None:
+    """The harness got this call's result (the MCP response went out)."""
+    from database_registry import get_database_registry
+
+    db = get_database_registry().get_database(grant.profile_id)
+    async with db.async_session_maker() as session:
+        job = await ledger.find(session, grant.chat_id, tool_use_id)
+        if job is not None:
+            await ledger.mark_delivered(session, job.id)
+
+
+def workspace_path(grant: ChatGrant) -> Path:
+    return Path(grant.workspace_dir)

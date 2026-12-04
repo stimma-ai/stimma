@@ -182,7 +182,7 @@ class ProfileMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
-        if path.startswith('/mcp/'):
+        if path.startswith('/mcp/') or path.startswith('/agent-mcp/'):
             # The MCP ASGI gateway authenticates and binds its own immutable
             # profile. Do not inject the REST fallback profile or PIN semantics.
             return await call_next(request)

@@ -36,6 +36,7 @@ def _skip_detailed_logging(path: str) -> bool:
     """
     return (
         path.startswith("/mcp/")
+        or path.startswith("/agent-mcp/")
         or path in SKIP_PATHS
         or any(path.startswith(prefix) for prefix in SKIP_PREFIXES)
         or "/thumbnail/" in path

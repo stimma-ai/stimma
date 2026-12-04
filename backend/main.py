@@ -198,6 +198,8 @@ from mcp_server.settings import router as mcp_settings_router
 from mcp_server.server import Gateway
 app.include_router(mcp_settings_router)
 app.mount('/mcp', Gateway())
+from agent_runtime.mcp.endpoint import endpoint as agent_mcp_endpoint
+app.mount('/agent-mcp', agent_mcp_endpoint)
 app.include_router(auth.router)
 app.include_router(provider_manage.router)
 app.include_router(assets.router)
