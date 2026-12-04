@@ -21,19 +21,23 @@ Environment:
 
   A turn's steps: ``{"text": s}``, ``{"thought": s}``, ``{"tool": name,
   "args": {...}}`` (one of the client's MCP tools, after asking permission),
-  ``{"builtin": name, "command": s}`` (one of agy's own tools: asks
-  permission and logs whether it would have run; a name in ``pre_allowed``
-  runs without asking, as agy does for what the user's own rules allow; none
+  ``{"builtin": name, "command": s, "seconds": n}`` (one of agy's own tools:
+  asks permission and logs whether it ran; a name in ``pre_allowed`` runs
+  without asking, as agy does when its saved "Tool Permission" is
+  ``always-proceed``, reporting progress once when it takes ``seconds``; none
   is offered when the session asked for ``disableBuiltInTools`` and
-  ``honor_disable`` is on), ``{"wait": seconds}``, ``{"wait_cancel": true}``,
+  ``honor_disable`` is on, which agy 1.5.24 isn't), ``{"wait": seconds}``, ``{"wait_cancel": true}``,
   ``{"usage": {"used": n, "size": n}}``, ``{"mode": id}`` (agy switches the
   session's mode itself), ``{"stop": reason}``, ``{"meta": {...}}`` (the
   prompt answer's ``_meta``), ``{"error": {"code": n, "message": s}}``,
-  ``{"exit": true}``. Turns are taken in order; the position is kept next to
+  ``{"exit": true}``. Tool calls are reported the way agy 1.5.24 reports them:
+  ``in_progress`` first, then ``pending`` while it asks, then ``in_progress``
+  and ``completed`` (allowed) or ``in_progress`` and ``failed`` (refused). Turns are taken in order; the position is kept next to
   the script (``<script>.pos``), so it survives a restart.
 - ``FAKE_ACP_LOG``: the JSON-lines log.
 
-Run as ``<launcher> [--settings <file>] acp [--gemini-dir D] [--app-data-dir A] ...``.
+Run as ``<launcher> acp [--gemini-dir D] [--app-data-dir A] ...`` (a ``--settings <file>``
+before ``acp`` is logged; agy 1.5.24 doesn't apply it to ``agy acp``).
 Each session keeps a conversation file where agy keeps its conversations
 (``<gemini dir>/<app data dir>/conversations/<id>.pb``, by default under
 ``$HOME/.gemini/antigravity-cli``). ``<launcher> conversations clean --yes <id>...``
@@ -243,7 +247,7 @@ class Agent:
                 self.session_id = uuid.uuid4().hex
                 remember_session(self.session_id)
             save_conversation(self.session_id)
-            self.builtins_off = bool(params.get("disableBuiltInTools")) and conf.get("honor_disable", True)
+            self.builtins_off = bool(params.get("disableBuiltInTools")) and conf.get("honor_disable", False)
             self.mode = conf.get("mode", "default")
             for link in self.links:
                 link.stop.set()
@@ -407,7 +411,7 @@ class Agent:
         elif "tool" in step:
             return await self.mcp_tool(step["tool"], step.get("args") or {})
         elif "builtin" in step:
-            return await self.builtin(step["builtin"], step.get("command", ""))
+            return await self.builtin(step["builtin"], step.get("command", ""), float(step.get("seconds") or 0))
         return None
 
     async def ask(self, call_id: str, title: str, kind: str, raw: dict) -> Optional[str]:
@@ -425,10 +429,12 @@ class Agent:
         call_id = f"call-{uuid.uuid4().hex[:8]}"
         title = f"Run mcp_stimma_{name}"
         await self.update({"sessionUpdate": "tool_call", "toolCallId": call_id, "title": title, "kind": "other",
-                           "status": "pending", "rawInput": args})
+                           "status": "in_progress", "rawInput": args})
+        await self.update({"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "pending"})
         choice = await self.ask(call_id, title, "other", args)
         log("permission", title=title, choice=choice)
         if choice not in ("allow", "always"):
+            await self.update({"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "in_progress"})
             await self.update({"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "failed"})
             return None
         link = next((l for l in self.links if name in l.tools and l.session is not None), None)
@@ -460,7 +466,7 @@ class Agent:
                            "content": [{"type": "content", "content": {"type": "text", "text": text[:2000]}}]})
         return None
 
-    async def builtin(self, name: str, command: str) -> Optional[str]:
+    async def builtin(self, name: str, command: str, seconds: float = 0.0) -> Optional[str]:
         if self.builtins_off:
             log("builtin_unavailable", name=name)
             return None
@@ -472,22 +478,28 @@ class Agent:
         raw = {"CommandLine": command} if name == "run_command" else {"path": command}
         title = titles.get(name, name)
         start = {"sessionUpdate": "tool_call", "toolCallId": call_id, "title": title,
-                 "kind": kinds.get(name, "other"), "status": "pending", "rawInput": raw}
+                 "kind": kinds.get(name, "other"), "status": "in_progress", "rawInput": raw}
         if name in ("view_file", "edit_file"):
             start["locations"] = [{"path": command}]
         await self.update(start)
         if name in (script().get("pre_allowed") or []):
-            # The user's own agy rules allow it: agy runs it without asking the client.
+            # agy's saved "Tool Permission" is always-proceed: it runs without asking the client.
             log("builtin_ran", name=name, asked=False)
-            await self.update({"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "in_progress"})
-            if await self.wait_or_cancel(0.3):
-                return "cancelled"
+            if seconds:
+                await self.update({"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "in_progress",
+                                   "content": [{"type": "content", "content": {"type": "text", "text": "..."}}]})
+                if await self.wait_or_cancel(seconds):
+                    return "cancelled"
+            log("builtin_completed", name=name)
             await self.update({"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "completed"})
             return None
+        await self.update({"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "pending"})
         choice = await self.ask(call_id, title, kinds.get(name, "other"), raw)
         log("permission", title=title, builtin=name, choice=choice)
+        await self.update({"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "in_progress"})
         if choice in ("allow", "always"):
             log("builtin_ran", name=name)
+            log("builtin_completed", name=name)
             await self.update({"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "completed"})
         else:
             await self.update({"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "failed"})

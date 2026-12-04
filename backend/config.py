@@ -377,9 +377,9 @@ class LLMProviderConfig(BaseModel):
     # it: an enterprise gateway, Bedrock or Vertex, or (in tests) a stand-in
     # model server. Never shown back to the app; set in config.yaml.
     env: Dict[str, str] = Field(default_factory=dict)
-    # Antigravity: run chats from an agy folder of Stimma's own (its settings,
-    # rules and saved conversations), not the user's. None: only when the
-    # connection is isolated (agy's whole home is Stimma's then). Set in config.yaml.
+    # Antigravity: run chats from an agy folder of Stimma's own (its settings
+    # and saved conversations), not the user's. Off unless set (None or false).
+    # Set in config.yaml.
     antigravity_stimma_folder: Optional[bool] = None
 
     @model_validator(mode="after")

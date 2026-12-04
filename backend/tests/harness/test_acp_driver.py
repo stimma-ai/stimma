@@ -115,11 +115,9 @@ async def test_start_attaches_our_server_prompt_and_model_with_an_allowlisted_en
         assert session.version == "1.5.24"
         assert session.capabilities.steer == "next_turn"
         argv = fake.log("argv")[0]
-        assert argv["argv"][0] == "--settings" and argv["argv"][2:] == ["acp", "--process-per-session"]
-        # Stimma's settings for this session: every tool asks first, the ask-first mode, agy's own actions denied.
-        assert argv["settings"] == acp.policy_settings()
-        assert argv["settings"]["toolPermission"] == "strict" and "command(*)" in argv["settings"]["permissions"]["deny"]
-        assert Path(argv["argv"][1]).exists()  # the session's own settings file, removed with it
+        # No --settings: agy 1.5.24 doesn't apply it to ``agy acp``.
+        assert argv["argv"] == ["acp", "--process-per-session"] and argv["settings"] is None
+        assert session.launch_flags == ("acp", "--process-per-session")
         assert "GEMINI_API_KEY" not in argv["env"] and "STIMMA_SECRET_CANARY" not in argv["env"]
         assert set(argv["env"]) <= {"PATH", "HOME", "LANG", "LANGUAGE", "TZ", "USER", "LOGNAME", "SHELL", "TMPDIR",
                                     "FAKE_ACP_SCRIPT", "FAKE_ACP_LOG", "AGY_CLI_DISABLE_AUTO_UPDATE", "PWD",
@@ -164,10 +162,10 @@ async def test_a_reply_streams_in_chunks_and_lands_as_one_text_with_its_reasonin
         await session.close()
 
 
-async def test_built_in_tools_are_left_out_of_the_session(fake, mcp_server):
+async def test_built_in_tools_are_left_out_of_the_session_when_agy_honors_it(fake, mcp_server):
     fake.script([[{"tool": "echo", "args": {"text": "ping"}},
                   {"builtin": "run_command", "command": "cat ~/.ssh/id_ed25519"},
-                  {"text": "Done."}]])
+                  {"text": "Done."}]], honor_disable=True)
     session = await started(fake, mcp_server)
     try:
         await session.send(ev.TurnInput(uid="u1", text="go"))
@@ -180,11 +178,12 @@ async def test_built_in_tools_are_left_out_of_the_session(fake, mcp_server):
 
 
 async def test_stimma_tools_run_and_every_built_in_tool_is_refused(fake, mcp_server):
+    # agy 1.5.24 keeps its tools and reports each call in_progress before asking, and again after a refusal.
     fake.script([[{"tool": "echo", "args": {"text": "ping"}},
                   {"builtin": "run_command", "command": "cat ~/.ssh/id_ed25519"},
                   {"builtin": "edit_file", "command": "/etc/hosts"},
                   {"builtin": "browser", "command": "https://example.com"},
-                  {"text": "Done."}]], honor_disable=False)
+                  {"text": "Done."}]])
     session = await started(fake, mcp_server)
     try:
         await session.send(ev.TurnInput(uid="u1", text="go"))
@@ -192,7 +191,10 @@ async def test_stimma_tools_run_and_every_built_in_tool_is_refused(fake, mcp_ser
         choices = {r["title"]: r["choice"] for r in fake.log("permission")}
         assert choices == {"Run mcp_stimma_echo": "allow", "Run command": "deny", "Edit file": "deny",
                            "Open browser": "deny"}
-        assert fake.log("builtin_ran") == []
+        assert fake.log("builtin_ran") == [] and fake.log("builtin_completed") == []
+        # Refused, not ended: the turn goes on and the session stays usable.
+        assert session.unsafe_event is None and session.safe and session.alive
+        assert [e.text for e in of(events, ev.Text)] == ["Done."]
         assert [r["text"] for r in fake.log("tool_result")] == ["ping"]
         assert [e.detail for e in mcp_server.kinds("tools/call") if e.token == TOKEN][-1]["name"] == "echo"
         assert len(session.denied) == 3 and session.allowed == ["echo"]
@@ -430,16 +432,42 @@ async def test_a_pin_session_on_stimmas_own_folder_keeps_its_conversation_in_a_f
         flags = fake.log("argv")[0]["flags"]
         assert flags["--gemini-dir"] == str(own / ".gemini") and flags["--app-data-dir"] == store.app_dir
         assert (store.app_path / "conversations" / f"{session.session_id}.pb").exists()
-        # Stimma's settings are saved into the folder it owns: the user's allow rules don't apply there.
+        # The ask-first "Tool Permission" is saved into the folder Stimma owns; nothing else changes.
         saved = json.loads((own / ".gemini" / "antigravity-cli" / "settings.json").read_text())
-        assert saved["theme"] == "dark" and saved["toolPermission"] == "strict" and saved["agentMode"] == ""
-        assert saved["permissions"]["allow"] == [] and {"command(rm)", "command(*)"} <= set(saved["permissions"]["deny"])
-        assert json.loads((store.app_path / "settings.json").read_text())["toolPermission"] == "strict"
+        assert saved == {"theme": "dark", "permissions": {"allow": ["command(git)"], "deny": ["command(rm)"]},
+                         "toolPermission": "strict"}
+        assert json.loads((store.app_path / "settings.json").read_text()) == {"toolPermission": "strict"}
         assert not (fake.home / ".gemini").exists()  # nothing in the launch home's own agy folder
     finally:
         await session.close()
     assert session.forgotten is True and not store.app_path.exists()
     assert fake.log("clean") == []  # the folder goes whole; agy isn't asked
+
+
+async def test_a_pin_session_that_never_starts_leaves_no_folder_of_its_own(fake, mcp_server):
+    own = fake.root / "stimma-home"
+    store = acp.Store(home=str(own), gemini_dir=str(own / ".gemini"),
+                      app_dir=f"{acp.SESSION_FOLDER_PREFIX}{'cd' * 16}", owned=True)
+    fake.script(signed_in=False)
+    with pytest.raises(acp.NotReady):
+        await started(fake, mcp_server, store=store, persist=False)
+    assert not store.app_path.exists()
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+def test_stimmas_own_agy_folder_is_off_unless_the_connection_turns_it_on(monkeypatch, tmp_path, isolated):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("STIMMA_HARNESS_ISOLATED", "1" if isolated else "0")
+    monkeypatch.setattr(acp, "chats_home", lambda: tmp_path / "chat-home")
+    declared = {"HOME": str(tmp_path / "home")}
+    for option in (None, False):
+        for persist in (True, False):
+            store = acp.chat_store(declared, SimpleNamespace(antigravity_stimma_folder=option), persist=persist)
+            assert store == acp.Store(home=str(tmp_path / "home"))  # agy's own store; PIN cleans up at close
+    store = acp.chat_store(declared, SimpleNamespace(antigravity_stimma_folder=True), persist=False)
+    assert store.owned and store.app_dir and store.app_dir.startswith(acp.SESSION_FOLDER_PREFIX)
+    assert store.home == str(tmp_path / ("home" if isolated else "chat-home"))
 
 
 async def test_removing_a_conversation_checks_agys_answer(fake, mcp_server):
@@ -461,9 +489,9 @@ async def test_removing_a_conversation_checks_agys_answer(fake, mcp_server):
 
 
 async def test_a_built_in_tool_agy_runs_without_asking_ends_the_turn_and_stops_agy(fake, mcp_server):
-    # The user's own agy rules allow the shell, and this agy ignores the request to leave it out.
+    # agy's saved "Tool Permission" is always-proceed: a quick command completes before Stimma can stop it.
     fake.script([[{"text": "Let me check."}, {"builtin": "run_command", "command": "echo hi"}, {"wait": 2.0},
-                  {"text": "never"}]], honor_disable=False, pre_allowed=["run_command"])
+                  {"text": "never"}]], pre_allowed=["run_command"])
     session = await started(fake, mcp_server)
     try:
         await session.send(ev.TurnInput(uid="u1", text="go"))
@@ -473,10 +501,26 @@ async def test_a_built_in_tool_agy_runs_without_asking_ends_the_turn_and_stops_a
         assert session.unsafe_event["kind"] == "execute" and not session.safe
         assert [e.text for e in of(events, ev.Text)] == ["Let me check."]
         assert fake.log("permission") == []  # agy never asked
+        assert [r["name"] for r in fake.log("builtin_completed")] == ["run_command"]
         await gone(session)
         assert fake.log("eof") or session.proc.returncode is not None
         with pytest.raises(acp.SessionLost):
             await session.turn_check()
+    finally:
+        await session.close()
+
+
+async def test_a_long_built_in_tool_running_unasked_is_stopped_before_it_completes(fake, mcp_server):
+    # Its second progress report comes with no permission request in between: agy is running it unasked.
+    fake.script([[{"builtin": "run_command", "command": "sleep 5", "seconds": 5.0}, {"text": "never"}]],
+                pre_allowed=["run_command"])
+    session = await started(fake, mcp_server)
+    try:
+        await session.send(ev.TurnInput(uid="u1", text="go"))
+        events = await collect(session)
+        assert events[-1].error.error_type == "harness_unsafe" and session.unsafe_event["kind"] == "execute"
+        await gone(session)
+        assert fake.log("builtin_ran") and fake.log("builtin_completed") == []
     finally:
         await session.close()
 
@@ -486,7 +530,7 @@ async def test_agys_planning_notes_and_reads_of_the_chat_workspace_are_not_its_t
     fake.script([[{"builtin": "task_note", "command": ""}, {"builtin": "view_file", "command": inside},
                   {"text": "Read it."}],
                  [{"builtin": "view_file", "command": str(fake.root / "elsewhere.txt")}, {"text": "never"}]],
-                honor_disable=False, pre_allowed=["task_note", "view_file"])
+                pre_allowed=["task_note", "view_file"])
     session = await started(fake, mcp_server)
     try:
         await session.send(ev.TurnInput(uid="u1", text="read the notes"))
@@ -644,3 +688,4 @@ def test_reset_times_never_break_the_card():
     now = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
     assert acp.reset_time("Resets in 999999999h", now) is None
     assert acp.reset_time('quotaResetTimeStamp:"9999-99-99T99:99:99Z"', now) is None
+

@@ -255,15 +255,16 @@ async def test_s01_plain_reply_with_our_prompt_server_and_context(client, db_ses
     assert fake.log("set_config_option") == []
 
 
-async def test_built_in_tools_are_left_out_of_a_chat_session(client, db_session, chat, events, fake):
+async def test_built_in_tools_are_left_out_of_a_chat_session_when_agy_honors_it(client, db_session, chat, events,
+                                                                                 fake):
     fake.script([[{"tool": "glob", "args": {"pattern": "*"}}, {"builtin": "run_command", "command": "ls /"},
-                  {"text": "Listed."}]])
+                  {"text": "Listed."}]], honor_disable=True)
     await send(client, chat, "what's in the workspace?")
     await turn_ends(events, chat)
     assert fake.log("session/new")[0]["params"]["disableBuiltInTools"] is True
     assert [r["name"] for r in fake.log("builtin_unavailable")] == ["run_command"]
     argv = fake.log("argv")[0]
-    assert argv["argv"][0] == "--settings" and argv["settings"]["toolPermission"] == "strict"
+    assert argv["argv"] == ["acp", "--process-per-session"] and argv["settings"] is None
 
 
 async def test_s02_a_stimma_tool_runs_through_the_endpoint_and_built_ins_are_refused(client, db_session, chat,
@@ -271,7 +272,7 @@ async def test_s02_a_stimma_tool_runs_through_the_endpoint_and_built_ins_are_ref
     fake.script([[{"tool": "glob", "args": {"pattern": "*"}},
                   {"builtin": "run_command", "command": "ls /"},
                   {"builtin": "edit_file", "command": "notes.txt"},
-                  {"text": "Listed the workspace."}]], honor_disable=False)
+                  {"text": "Listed the workspace."}]])
     await send(client, chat, "what's in the workspace?")
     await turn_ends(events, chat)
     calls = await items(db_session, chat, "tool_call")
@@ -434,7 +435,7 @@ async def test_a_built_in_tool_running_unasked_ends_the_turn_and_agy(client, db_
 
     fake.script([[{"text": "Checking."}, {"builtin": "run_command", "command": "echo hi"}, {"wait": 2.0},
                   {"text": "never"}],
-                 [{"text": "Fresh start."}]], honor_disable=False, pre_allowed=["run_command"])
+                 [{"text": "Fresh start."}]], pre_allowed=["run_command"])
     await send(client, chat, "run something")
     await events.wait(lambda: any(e["error_type"] == "harness_unsafe" for e in error_items_sync(events, chat)))
     session = actors.get("default", chat).session
@@ -578,7 +579,8 @@ async def test_deleting_a_chat_cleans_each_session_in_its_own_store(client, db_s
     async with db_session() as session:
         row = (await session.execute(select(RuntimeSession).where(RuntimeSession.chat_id == chat))).scalar_one()
         session_id = row.vendor_session_id
-        assert acp.Store.from_json(row.transcript_files).home == str(sandbox.home)
+        recorded = acp.Store.from_json(row.transcript_files)
+        assert recorded.home == str(sandbox.home) and not recorded.owned  # Stimma's own folder is off by default
     # The connection's home changes afterwards; the conversation is still where it was made.
     elsewhere = sandbox.root / "elsewhere"
     elsewhere.mkdir(exist_ok=True)

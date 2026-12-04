@@ -18,17 +18,22 @@ A session gets:
 Only Stimma's tools may ever run. agy's own tools (shell, file edits,
 browser...) are kept out in layers:
 
-- the session asks agy to leave its built-in tools out (``disableBuiltInTools``);
-- agy runs with Stimma's settings for the session only (``--settings``): every
-  tool asks first even where the user's own rules allow it, the session starts
-  in agy's ask-first mode, and agy's own file, command and web actions are
-  denied; a Stimma-owned agy folder gets the same settings saved in it;
+- the session asks agy to leave its built-in tools out (``disableBuiltInTools``;
+  agy 1.5.24 accepts the field but keeps the tools of its default agent);
 - the session is put in agy's ``default`` mode at start and refused when agy
-  won't stay there;
+  won't stay there; in it agy asks before each of its own tools, whatever allow
+  or deny rules are saved (it skips asking only when its saved "Tool
+  Permission" is ``always-proceed``, which a session can't override: agy's
+  ``--settings`` doesn't reach ``agy acp``);
 - every permission request that isn't for one of Stimma's tools is refused;
-- and when agy reports one of its own tools running anyway (allowed by a rule
-  Stimma couldn't override, or a mode switch), the turn ends with an error card
-  and the agy process is stopped at once.
+- an agy folder Stimma owns (an option, off by default) gets the ask-first
+  "Tool Permission" (``strict``) saved in it;
+- and when agy runs one of its own tools without asking anyway (that saved
+  setting, or a mode switch), the turn ends with an error card and the agy
+  process is stopped at once. agy reports every call ``in_progress`` before it
+  asks, and again while it closes a call Stimma refused, so that alone isn't a
+  tool running: a call of agy's own runs when it completes, or reports
+  progress again without Stimma having been asked about it.
 
 Events: message chunks are joined into one reply per stretch of text, thought
 chunks into reasoning, tool calls are reported, and the ``session/prompt``
@@ -40,10 +45,10 @@ A steer counts as taken in only when agy answers that steer's own prompt with
 
 Conversations live where agy keeps them (its store); each session records
 its store, and a chat's deletion removes them there. A PIN profile's sessions
-keep nothing: with a Stimma-owned agy folder each session gets a folder of its
-own that goes when the session ends; otherwise the session's conversation is
-removed from agy's store when it ends. A removal that fails stays pending and
-is tried again.
+keep nothing: the session's conversation is removed from agy's store when it
+ends (with a Stimma-owned agy folder each session gets a folder of its own that
+goes with it; agy 1.5.24 doesn't find its sign-in from such a folder). A
+removal that fails stays pending and is tried again.
 """
 from __future__ import annotations
 
@@ -95,14 +100,14 @@ STEER_TESTED_VERSIONS: tuple[str, ...] = ("1.5.24",)
 # agy's docs: required for HTTP MCP servers the client supplies.
 ACP_ARGS = ("acp", "--process-per-session")
 # agy 1.5's session/new (and resume, fork) field that leaves its own tools out of the session.
+# agy 1.5.24 accepts it but keeps the tools of its default agent; sent so a version that
+# honors it does.
 DISABLE_BUILT_IN_TOOLS = True
 # The only mode a Stimma session runs in: agy asks before every tool call.
 SAFE_MODE = "default"
-# Stimma's settings for every session (agy's ``--settings``: this session only, never saved),
-# also saved into a Stimma-owned agy folder: every tool asks first even where a rule allows
-# it, the ask-first mode, and agy's own file, command and web actions denied.
-DENIED_ACTIONS = ("command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)",
-                  "download_url(*)")
+# What Stimma saves into an agy folder it owns: agy's "Tool Permission" that asks before
+# every one of its own tools, in every mode. agy reads it from settings.json only.
+ASK_FIRST = {"toolPermission": "strict"}
 # A PIN profile's per-session agy app data folder, inside a Stimma-owned agy folder.
 SESSION_FOLDER_PREFIX = "stimma-session-"
 _SESSION_FOLDER = re.compile(re.escape(SESSION_FOLDER_PREFIX) + r"[0-9a-f]{32}")
@@ -375,9 +380,8 @@ class Store:
 
 
 def policy_settings() -> dict:
-    """Stimma's agy settings for a chat session."""
-    return {"toolPermission": "strict", "agentMode": "",
-            "permissions": {"allow": [], "ask": [], "deny": list(DENIED_ACTIONS)}}
+    """What Stimma saves into an agy folder it owns."""
+    return dict(ASK_FIRST)
 
 
 def save_policy(app_folder: Path) -> None:
@@ -391,12 +395,7 @@ def save_policy(app_folder: Path) -> None:
             current = {}
     if not isinstance(current, dict):
         current = {}
-    policy = policy_settings()
-    permissions = current.get("permissions") if isinstance(current.get("permissions"), dict) else {}
-    deny = [d for d in (permissions.get("deny") or []) if isinstance(d, str)]
-    merged = {**current, "toolPermission": policy["toolPermission"], "agentMode": policy["agentMode"],
-              "permissions": {**permissions, "allow": [], "ask": [],
-                              "deny": deny + [d for d in DENIED_ACTIONS if d not in deny]}}
+    merged = {**current, **policy_settings()}
     if merged == current:
         return
     app_folder.mkdir(parents=True, exist_ok=True)
@@ -623,10 +622,11 @@ class AcpSession:
         self.sign_in_guard = sign_in_guard
         self.auth_url_file: Optional[str] = None
         self.extra_args = extra_args
+        self.launch_flags: tuple[str, ...] = ()  # what agy was started with after its program path
         home = spec.declared_env.get("HOME") or spec.declared_env.get("USERPROFILE") or str(Path.home())
         self.store = store or Store(home=home)
         self.ours = set(spec.tool_names)
-        self.denied: list[dict] = []  # built-in tool requests refused (title, kind)
+        self.denied: list[dict] = []  # built-in tool requests refused (title, kind, call id)
         self.allowed: list[str] = []  # Stimma tools agy asked to run
         self.mode: Optional[str] = None  # agy's session mode, as agy last reported it
         self.unsafe_event: Optional[dict] = None  # agy ran one of its own tools (or left the ask-first mode)
@@ -653,6 +653,7 @@ class AcpSession:
         self._tool_calls: dict[str, str] = {}  # ACP tool call id -> Stimma tool name
         self._calls: dict[str, dict] = {}  # ACP tool call id -> what agy said about it
         self._approved: set[str] = set()  # tool call ids Stimma allowed (its own tools)
+        self._refused: set[str] = set()  # tool call ids of agy's own tools Stimma refused
         self._closed = False
         self._closing: Optional[asyncio.Task] = None
 
@@ -680,9 +681,6 @@ class AcpSession:
         if self.store.app_path is not None:
             _LIVE_FOLDERS.add(str(self.store.app_path))
         try:
-            settings = self._scratch / "settings.json"
-            settings.write_text(json.dumps(policy_settings()))
-            settings.chmod(0o600)
             if self.store.owned:
                 save_policy(self.store.gemini / "antigravity-cli")
                 if self.store.app_path is not None:
@@ -692,9 +690,9 @@ class AcpSession:
                 # agy never opens a browser from a chat: a sign-in prompt is a signed-out card.
                 self.auth_url_file = str(self._scratch / "sign-in.url")
                 env = programs.without_browser(env, Path(self.auth_url_file))
+            self.launch_flags = (*ACP_ARGS, *self.store.launch_args(), *self.extra_args)
             self.proc = await asyncio.create_subprocess_exec(
-                self.spec.program, "--settings", str(settings), *ACP_ARGS, *self.store.launch_args(),
-                *self.extra_args,
+                self.spec.program, *self.launch_flags,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 env=env, cwd=self.spec.cwd, limit=16 * 1024 * 1024, **programs.new_group_kwargs(),
             )
@@ -914,6 +912,9 @@ class AcpSession:
                                                   self.spec.declared_env, self.spec.cwd)
             if self.forgotten and self.row_key is not None:
                 await _mark_closed(*self.row_key)
+        elif self.store.app_path is not None:
+            # A session's own folder whose session never started: nothing to keep in it.
+            shutil.rmtree(self.store.app_path, ignore_errors=True)
         _LIVE_SESSIONS.discard(self.session_id or "")
         if self.store.app_path is not None:
             _LIVE_FOLDERS.discard(str(self.store.app_path))
@@ -1073,8 +1074,14 @@ class AcpSession:
     # -- agy's own tools never run --------------------------------------------------------
 
     def _ran_unasked(self, update: dict) -> bool:
-        """Note what agy says about a tool call; True when one of agy's own tools ran (the session is ended)."""
+        """Note what agy says about a tool call; True when one of agy's own tools ran (the session is ended).
+
+        agy reports every call ``in_progress`` first and only then asks for it, and reports a call Stimma
+        refused ``in_progress`` once more before it fails; neither is the tool running. One of agy's own
+        tools runs when it completes, or reports progress again without Stimma having been asked about it.
+        """
         call_id = str(update.get("toolCallId") or "")
+        first = call_id not in self._calls
         info = self._calls.setdefault(call_id, {"kind": None, "title": "", "rawInput": {}, "locations": []})
         for key in ("kind", "title"):
             if update.get(key):
@@ -1083,12 +1090,15 @@ class AcpSession:
             info["rawInput"] = update["rawInput"]
         if isinstance(update.get("locations"), list):
             info["locations"] = update["locations"]
-        if update.get("status") not in ("in_progress", "completed") or self.unsafe_event is not None:
+        status = update.get("status")
+        if status not in ("in_progress", "completed") or self.unsafe_event is not None:
             return self.unsafe_event is not None
         if (call_id and call_id in self._approved) or stimma_tool({"title": info["title"], "rawInput": info["rawInput"]},
                                                      self.ours) is not None:
             return False
         if self._harmless(info):
+            return False
+        if status == "in_progress" and (first or call_id in self._refused):
             return False
         self._end_unsafe({"what": "tool", "kind": str(info.get("kind") or "other"),
                           "title": str(info.get("title") or "")[:200]})
@@ -1148,7 +1158,10 @@ class AcpSession:
                 if tool_call.get("toolCallId"):
                     self._approved.add(str(tool_call["toolCallId"]))
                 return {"outcome": {"outcome": "selected", "optionId": option}}
-        self.denied.append({"title": str(tool_call.get("title") or "")[:200], "kind": tool_call.get("kind")})
+        self.denied.append({"title": str(tool_call.get("title") or "")[:200], "kind": tool_call.get("kind"),
+                            "toolCallId": str(tool_call.get("toolCallId") or "")})
+        if tool_call.get("toolCallId"):
+            self._refused.add(str(tool_call["toolCallId"]))
         log.info("refused one of agy's built-in tools", kind=str(tool_call.get("kind") or "other"))
         option = _option(options, ("reject_once", "reject_always"))
         if option:
@@ -1338,17 +1351,16 @@ def chats_home() -> Path:
 def chat_store(declared: dict, provider, *, persist: bool) -> Store:
     """Where a chat's new agy session keeps its conversation, and whether Stimma owns that folder.
 
-    The connection's ``antigravity_stimma_folder`` decides; by default it is on
-    only when the connection is isolated (agy's whole home is Stimma's then).
-    On the user's own sign-in it puts chats in Stimma's own agy folder while
-    agy still signs in from the user's home. A PIN profile's session on a
-    Stimma-owned folder gets an app data folder of its own.
+    The connection's ``antigravity_stimma_folder`` decides; it is off unless set.
+    On, an isolated connection's agy folder counts as Stimma's, and on the user's
+    own sign-in chats go to Stimma's own agy folder while agy still signs in from
+    the user's home. A PIN profile's session on a Stimma-owned folder gets an app
+    data folder of its own (agy 1.5.24 finds no sign-in there).
     """
     from ai_connections import programs
 
     home = declared.get("HOME") or declared.get("USERPROFILE") or str(Path.home())
-    option = getattr(provider, "antigravity_stimma_folder", None)
-    owned = programs.isolated() if option is None else bool(option)
+    owned = bool(getattr(provider, "antigravity_stimma_folder", None))
     gemini_dir = None
     if owned and not programs.isolated():
         home = str(chats_home())
