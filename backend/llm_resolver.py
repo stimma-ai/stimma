@@ -56,7 +56,8 @@ def cloud_chat_enabled(profile_id: Optional[str] = None) -> bool:
 
     Stimma Cloud sells generation; its chat models stay reachable only for the
     profiles that turned them on (or were using them when this setting arrived).
-    Off, they are absent from the pickers and from automatic selection.
+    Off, they are absent from the pickers and from automatic selection. A
+    profile not decided yet keeps them, so nothing it runs stops working.
     """
     settings = get_settings()
     if profile_id is None:
@@ -64,7 +65,9 @@ def cloud_chat_enabled(profile_id: Optional[str] = None) -> bool:
         profile_id = get_current_profile()
     get_profile = getattr(settings, "get_profile", None)
     profile = get_profile(profile_id) if get_profile else None
-    return bool(profile and getattr(profile, "cloud_chat_models", False))
+    if profile is None:
+        return False
+    return getattr(profile, "cloud_chat_models", False) is not False
 
 
 def _is_cloud_slug(slug: Optional[str]) -> bool:

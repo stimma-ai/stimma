@@ -261,6 +261,8 @@ def create_profile(profile_id: str, name: str) -> None:
         'id': profile_id,
         'name': name,
         'folders': [],
+        # A new profile starts without Stimma Cloud chat models.
+        'cloud_chat_models': False,
         'markers': [
             {'id': f"favorite-{str(uuid.uuid4())[:8]}", 'name': 'favorite', 'icon_svg': 'heroicons:heart', 'color': '#ef4444'},
             {'id': f"library-{str(uuid.uuid4())[:8]}", 'name': 'library', 'icon_svg': 'heroicons:bookmark', 'color': '#3b82f6'},

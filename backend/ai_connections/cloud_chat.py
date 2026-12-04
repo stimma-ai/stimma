@@ -4,18 +4,29 @@ Stimma Cloud sells generation. Its chat models stay in the product only for the
 profiles that use them: the ``cloud_chat_models`` profile setting (shown on the
 Stimma account page) puts them in the pickers and in automatic selection.
 
-The setting arrives off for everyone. So that nothing that works today breaks,
-the upgrade turns it on, once per install, for each profile where the Agent or
-the Fast slot runs on a Cloud model right now, whether chosen by hand or by
-automatic selection. Every other profile starts with it off.
+A profile with no saved value has not been decided yet and keeps Cloud chat
+models on. At startup each undecided profile is decided once, and the answer is
+saved on that profile: on wherever the profile ran, or could have run, a Cloud
+chat model before this setting existed; off only where that is certain not to
+be so. A profile the person turned off stays off; a profile restored from an
+older install arrives undecided and is decided the same way.
 """
 from __future__ import annotations
 
-from typing import Optional
+import asyncio
+import re
+from dataclasses import dataclass, field
+from typing import Any, Optional
 
 from core.logging import get_logger
 
 log = get_logger(__name__)
+
+# Roles as they were before the two slots, each with its own saved choice.
+_ROLES = ("chat", "flow", "quick_task", "tool_assistant")
+# A quoted Cloud model id in a flow program: llm(model="stimma:...").
+_QUOTED_CLOUD_SLUG = re.compile(r"""["']stimma:[\w.\-]+["']""")
+_CATALOG_TIMEOUT_SECONDS = 8.0
 
 
 def set_cloud_chat_models(profile_id: str, enabled: bool) -> None:
@@ -28,83 +39,204 @@ def set_cloud_chat_models(profile_id: str, enabled: bool) -> None:
     log.info("cloud chat models set", profile=profile_id, enabled=bool(enabled))
 
 
-def _cloud_would_answer() -> bool:
-    """Whether automatic selection could have chosen a Cloud model before this setting.
+def _cloud_could_answer() -> bool:
+    """Whether automatic selection could have reached a Cloud model before this setting.
 
-    Read from what is on disk, with no network: signed in, outside Privacy
-    Lockdown, and an account that has held credits (a zero balance today is
-    still someone using Cloud chat, just out of credits).
+    Signed in with an account that has held credits (a zero balance today is
+    still someone using Cloud chat, just out of credits). Privacy Lockdown is a
+    switch the person can turn off again, so it does not count here.
     """
     from auth_storage import load_auth_state
     from llm_resolver import account_ever_had_credits
-    from privacy_lockdown import is_privacy_lockdown_enabled
 
-    if is_privacy_lockdown_enabled():
-        return False
     try:
         return account_ever_had_credits(load_auth_state())
     except Exception:  # noqa: BLE001 — unreadable auth state means not signed in
         return False
 
 
-def _slot_uses_cloud(slot: str, slug: Optional[str], *, cloud: bool) -> bool:
-    """Whether a slot's saved choice runs on a Cloud model today."""
+async def _load_cloud_catalog() -> bool:
+    """Fetch the Cloud model list, once. False when it can't be had quickly."""
     import llm_resolver
-    from llm_resolver import PROJECT_SLOT_ROLES
+    from privacy_lockdown import is_privacy_lockdown_enabled
 
-    slug = llm_resolver.normalize_model_slug(slug) or "auto"
-    if slug.startswith("stimma:"):
-        return True
-    roles = PROJECT_SLOT_ROLES[slot]
-    if slug == "local":
-        endpoint = llm_resolver._wire_role_config(roles[0])
-        if endpoint and endpoint.endpoint and endpoint.endpoint.url:
-            return False
-    elif slug != "auto" and llm_resolver._get_provider_model_config(slug, role=roles[0]) is not None:
+    if is_privacy_lockdown_enabled():
         return False
-    # Automatic, or a saved model that no longer runs (which falls back to
-    # automatic): Cloud only if automatic selection would pick it.
-    if not cloud:
-        return False
+    try:
+        await asyncio.wait_for(llm_resolver.ensure_catalog_cache(), _CATALOG_TIMEOUT_SECONDS)
+    except Exception:  # noqa: BLE001 — offline or slow: undecidable, not fatal
+        log.info("cloud model list unavailable while deciding cloud chat models", exc_info=True)
+    return bool(llm_resolver._catalog_cache)
+
+
+@dataclass
+class _Usage:
+    """What a profile has saved that bears on Cloud chat."""
+
+    cloud_pin: bool = False
+    # Roles that ran on automatic selection: nothing saved, or a saved model
+    # that could not run and fell back to automatic.
+    automatic: set[str] = field(default_factory=set)
+
+    def see(self, slug: Optional[str], role: str) -> None:
+        import llm_resolver
+
+        slug = llm_resolver.normalize_model_slug(slug)
+        if not slug or slug == "auto":
+            self.automatic.add(role)
+        elif slug.startswith("stimma:") or ":" not in slug and slug != "local":
+            # Cloud ids, and the older bare Cloud aliases.
+            self.cloud_pin = True
+        elif slug != "local" and llm_resolver._get_provider_model_config(slug, role=role) is None:
+            self.automatic.add(role)
+
+
+def _raw_profiles() -> dict[str, dict]:
+    """Profiles as saved, before any reading folds or fills them in."""
+    import app_dirs
+    import yaml
+
+    data = yaml.safe_load(app_dirs.get_config_path().read_text()) or {}
+    return {p.get("id"): p for p in data.get("profiles") or [] if isinstance(p, dict)}
+
+
+def _selection_model(value: Any) -> Optional[str]:
+    if isinstance(value, dict):
+        return value.get("model")
+    return value if isinstance(value, str) else None
+
+
+def _profile_choices(raw_profile: dict, usage: _Usage) -> None:
+    """The profile's own model choices, under the role names they had, plus the slots."""
+    from config import slot_for_role
+
+    models = ((raw_profile.get("agent") or {}).get("models")) or {}
+    for role in _ROLES:
+        own = _selection_model(models.get(role))
+        slot = _selection_model(models.get(slot_for_role(role)))
+        usage.see(own if own and own != "auto" else slot, role)
+    # Any other saved choice counts as a pin when it names Cloud.
+    for value in models.values():
+        model = _selection_model(value)
+        if model and model.startswith("stimma:"):
+            usage.cloud_pin = True
+
+
+def _open_profile_session(profile_id: str):
+    from database_registry import get_database_registry
+
+    return get_database_registry().get_database(profile_id).async_session_maker()
+
+
+async def _database_choices(profile_id: str, usage: _Usage) -> None:
+    """Choices saved in the profile's library: projects, chats and frozen flows."""
+    from database import Chat, Project, UserTool
+    from llm_resolver import PROJECT_ROLE_COLUMNS
+    from sqlalchemy import select
+
+    async with _open_profile_session(profile_id) as session:
+        columns = [getattr(Project, PROJECT_ROLE_COLUMNS[role]) for role in _ROLES]
+        for row in (await session.execute(
+                select(*columns).where(Project.deleted_at.is_(None)))).all():
+            for role, slug in zip(_ROLES, row):
+                if slug:
+                    usage.see(slug, role)
+        for (slug,) in (await session.execute(
+                select(Chat.model_slug).distinct().where(
+                    Chat.deleted_at.is_(None), Chat.model_slug.is_not(None)))).all():
+            usage.see(slug, "chat")
+        tools = (await session.execute(
+            select(UserTool.model_slug, UserTool.program_text))).all()
+        for slug, program in tools:
+            if slug:
+                usage.see(slug, "flow")
+            if program and _QUOTED_CLOUD_SLUG.search(program):
+                usage.cloud_pin = True
+
+
+def _flow_program_choices(profile_id: str, usage: _Usage) -> None:
+    """Flow programs that name a Cloud model in an llm() call."""
+    from flow_runtime.paths import get_flows_root
+
+    root = get_flows_root(profile_id)
+    if not root.is_dir():
+        return
+    for program in root.glob("*/program.py"):
+        try:
+            if _QUOTED_CLOUD_SLUG.search(program.read_text(errors="ignore")):
+                usage.cloud_pin = True
+                return
+        except OSError:
+            continue
+
+
+async def profile_usage(profile_id: str, raw_profile: dict) -> _Usage:
+    usage = _Usage()
+    _profile_choices(raw_profile, usage)
+    if not usage.cloud_pin:
+        await _database_choices(profile_id, usage)
+    if not usage.cloud_pin:
+        _flow_program_choices(profile_id, usage)
+    return usage
+
+
+def automatic_ran_on_cloud(roles: set[str]) -> bool:
+    """With the Cloud catalog loaded: whether automatic chose Cloud for any of ``roles``.
+
+    Checked under the per-role rules from before the slots and under today's,
+    so either one choosing Cloud counts.
+    """
+    import llm_resolver
+    from model_tiers import PRE_SLOT_ROLE_TIERS, ROLE_TIERS, select_auto_model
+
     candidates = llm_resolver.auto_candidates(cloud_available=True)
     return any(
-        (llm_resolver.select_auto_model(candidates, role) or "").startswith("stimma:")
+        (select_auto_model(candidates, role, tiers) or "").startswith("stimma:")
         for role in roles
+        for tiers in (PRE_SLOT_ROLE_TIERS, ROLE_TIERS)
     )
 
 
-def profile_uses_cloud_chat(profile, *, cloud: bool) -> bool:
-    models = profile.agent.models
-    return any(
-        _slot_uses_cloud(slot, getattr(models, slot).model, cloud=cloud)
-        for slot in ("agent", "fast")
-    )
-
-
-def migrate_cloud_chat_models() -> list[str]:
-    """Decide each profile's setting once per install. Returns the profiles turned on."""
+async def migrate_cloud_chat_models() -> list[str]:
+    """Decide each undecided profile's setting. Returns the profiles turned on."""
     from config import get_settings, reload_settings
-    from config_writer import patch_global_section, patch_profile_section
+    from config_writer import patch_profile_section
 
     settings = get_settings()
-    if settings.cloud_chat_models_migrated:
+    raw = _raw_profiles()
+    undecided = [p.id for p in settings.profiles
+                 if (raw.get(p.id) or {}).get("cloud_chat_models") is None]
+    if not undecided:
         return []
-    cloud = _cloud_would_answer()
+
+    cloud = _cloud_could_answer()
+    catalog: Optional[bool] = None
     turned_on = []
-    for profile in settings.profiles:
-        if profile.cloud_chat_models:
-            continue
+    for profile_id in undecided:
         try:
-            uses = profile_uses_cloud_chat(profile, cloud=cloud)
+            usage = await profile_usage(profile_id, raw.get(profile_id) or {})
+            if usage.cloud_pin:
+                uses = True
+            elif not usage.automatic or not cloud:
+                uses = False
+            else:
+                if catalog is None:
+                    catalog = await _load_cloud_catalog()
+                # Without the Cloud model list there is no telling what
+                # automatic chose, so keep what may be working.
+                uses = (not catalog) or automatic_ran_on_cloud(usage.automatic)
         except Exception:  # noqa: BLE001 — when unsure, keep what works today
-            log.warning("could not tell whether a profile uses cloud chat", profile=profile.id,
+            log.warning("could not tell whether a profile uses cloud chat", profile=profile_id,
                         exc_info=True)
             uses = True
+        try:
+            patch_profile_section(profile_id, "cloud_chat_models", uses)
+        except Exception:  # noqa: BLE001 — undecided stays on; try again next start
+            log.warning("could not save the cloud chat models decision", profile=profile_id,
+                        exc_info=True)
+            continue
         if uses:
-            patch_profile_section(profile.id, "cloud_chat_models", True)
-            turned_on.append(profile.id)
-    patch_global_section("cloud_chat_models_migrated", True)
+            turned_on.append(profile_id)
     reload_settings()
-    log.info("cloud chat models decided", turned_on=turned_on,
-             profiles=len(settings.profiles))
+    log.info("cloud chat models decided", turned_on=turned_on, decided=len(undecided))
     return turned_on

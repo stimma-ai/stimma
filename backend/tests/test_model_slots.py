@@ -34,8 +34,20 @@ def _claude_key_provider() -> dict:
     ).model_dump(mode="json")
 
 
+def _older(profile_id: str, models: dict | None = None) -> dict:
+    """A profile saved before the Cloud chat setting existed."""
+    return {"id": profile_id, "name": profile_id.title(), "agent": {"models": models or {}}}
+
+
 def _profile(profile_id: str, models: dict | None = None, **extra) -> dict:
-    return {"id": profile_id, "name": profile_id.title(), "agent": {"models": models or {}}, **extra}
+    """A profile already decided (off unless given)."""
+    return {**_older(profile_id, models), "cloud_chat_models": False, **extra}
+
+
+CLOUD_CATALOG = [
+    {"slug": f"stimma:{m}", "name": m, "model_vendor": "anthropic", "canonical_model_id": f"anthropic:{m}"}
+    for m in CLAUDE
+] + [{"slug": CLOUD, "name": "MiniMax M3", "model_vendor": "minimax"}]
 
 
 @pytest.fixture
@@ -200,70 +212,138 @@ class TestSlots:
 
 
 class TestCloudChatUpgrade:
-    def _run(self):
+    @pytest.fixture(autouse=True)
+    def library(self, profile_db, monkeypatch):
+        """Every profile reads the same test library; the Cloud model list starts unknown."""
+        import llm_resolver
+        from ai_connections import cloud_chat
+
+        monkeypatch.setattr(cloud_chat, "_open_profile_session", lambda profile_id: profile_db())
+        catalog = {"entries": None, "fetched": 0}
+
+        async def load():
+            catalog["fetched"] += 1
+            llm_resolver.set_catalog_cache(catalog["entries"] or [])
+            return bool(catalog["entries"])
+
+        monkeypatch.setattr(cloud_chat, "_load_cloud_catalog", load)
+        yield catalog
+        llm_resolver.set_catalog_cache([])
+
+    async def _run(self):
         from ai_connections.cloud_chat import migrate_cloud_chat_models
 
-        return migrate_cloud_chat_models()
+        return await migrate_cloud_chat_models()
 
-    def test_turns_on_where_a_slot_names_a_cloud_model(self, install):
+    def _decided(self, install):
+        return {p["id"]: p.get("cloud_chat_models") for p in install.saved()["profiles"]}
+
+    async def test_turns_on_where_a_slot_names_a_cloud_model(self, install):
         install.write([
-            _profile("cloud-agent", {"agent": CLOUD}),
-            _profile("cloud-fast", {"agent": LOCAL, "fast": CLOUD}),
-            _profile("local", {"agent": LOCAL, "fast": LOCAL}),
+            _older("cloud-agent", {"agent": CLOUD}),
+            _older("cloud-fast", {"agent": LOCAL, "fast": CLOUD}),
+            _older("local", {"agent": LOCAL, "fast": LOCAL}),
         ], providers=[_local_provider()])
-        assert self._run() == ["cloud-agent", "cloud-fast"]
-        settings = config.get_settings()
-        assert [p.cloud_chat_models for p in settings.profiles] == [True, True, False]
-        assert settings.cloud_chat_models_migrated is True
+        assert await self._run() == ["cloud-agent", "cloud-fast"]
+        assert self._decided(install) == {"cloud-agent": True, "cloud-fast": True, "local": False}
 
-    def test_turns_on_where_automatic_picks_cloud_today(self, install):
+    async def test_older_role_choices_count(self, install):
+        install.write([_older("old", {"chat": LOCAL, "flow": LOCAL, "quick_task": LOCAL,
+                                      "tool_assistant": CLOUD})],
+                      providers=[_local_provider()])
+        assert await self._run() == ["old"]
+
+    async def test_cloud_pins_in_projects_chats_and_flows_count(self, install, profile_db, tmp_path):
+        from database import Chat, Project, UserTool
+
+        local = {"agent": LOCAL, "fast": LOCAL}
+        install.write([_older("default", local)], providers=[_local_provider()])
+        assert await self._run() == []
+
+        for row in (Project(name="p", tool_assistant_model_slug=CLOUD),
+                    Chat(name="Untitled", model_slug=CLOUD),
+                    UserTool(name="t", program_text="x = 1", model_slug=CLOUD),
+                    UserTool(name="t", program_text=f'r = llm("hi", model="{CLOUD}")')):
+            (row_id,) = await _add(profile_db, row)
+            install.write([_older("default", local)], providers=[_local_provider()])
+            assert await self._run() == ["default"], type(row).__name__
+            async with profile_db() as session:
+                await session.delete(await session.get(type(row), row_id))
+                await session.commit()
+
+        program = tmp_path / "default" / "flows" / "7" / "program.py"
+        program.parent.mkdir(parents=True)
+        program.write_text(f"out = llm('caption', model='{CLOUD}')\n")
+        install.write([_older("default", local)], providers=[_local_provider()])
+        assert await self._run() == ["default"]
+
+    async def test_automatic_with_a_funded_account_and_no_model_list_stays_on(self, install, library):
+        """Without the Cloud model list there is no telling what automatic chose."""
+        install.sign_in(credits=0)
+        install.write([_older("auto"), _older("local", {"agent": LOCAL, "fast": LOCAL})],
+                      providers=[_local_provider()])
+        assert await self._run() == ["auto"]
+        assert library["fetched"] == 1
+
+    async def test_funded_profile_with_local_qwen_where_automatic_chose_cloud(self, install, library):
+        """The local model is connected, yet automatic ran Claude on Stimma Cloud."""
+        library["entries"] = CLOUD_CATALOG
         install.sign_in()
-        install.write([_profile("auto")])
-        assert self._run() == ["auto"]
+        install.write([_older("qwen", {"quick_task": LOCAL})], providers=[_local_provider()])
+        assert await self._run() == ["qwen"]
 
-    def test_automatic_that_picks_a_connected_model_is_not_cloud(self, install):
+    async def test_automatic_that_ran_on_a_connected_model_is_not_cloud(self, install, library):
+        library["entries"] = CLOUD_CATALOG
+        install.sign_in()
+        install.write([_older("claude-key")], providers=[_claude_key_provider()])
+        assert await self._run() == []
+        assert self._decided(install) == {"claude-key": False}
+
+    async def test_a_saved_model_that_no_longer_runs_counts_as_automatic(self, install):
+        install.sign_in()
+        install.write([_older("gone", {"agent": "gone-box:old", "fast": "gone-box:old"})])
+        assert await self._run() == ["gone"]
+
+    async def test_stays_off_when_automatic_cannot_reach_cloud(self, install, library):
+        install.write([_older("auto"), _older("gone", {"agent": "gone-box:old"})])
+        assert await self._run() == []
+        assert self._decided(install) == {"auto": False, "gone": False}
+        assert library["fetched"] == 0
+
+    async def test_an_account_that_never_had_credits_is_not_using_cloud(self, install):
+        install.sign_in(credits=0, ever_had_credits=False)
+        install.write([_older("auto")])
+        assert await self._run() == []
+
+    async def test_decides_each_profile_once_and_keeps_the_persons_choice(self, install):
+        from ai_connections.cloud_chat import set_cloud_chat_models
+
+        install.write([_older("cloud", {"agent": CLOUD}), _older("later")])
+        assert await self._run() == ["cloud"]
+        # The person turns it off; a later start must not turn it back on.
+        set_cloud_chat_models("cloud", False)
+        assert await self._run() == []
+        assert self._decided(install) == {"cloud": False, "later": False}
+
+    async def test_a_profile_from_an_older_install_is_decided_when_it_arrives(self, install):
+        saved = [_profile("kept-off", {"agent": CLOUD}), _profile("on", cloud_chat_models=True)]
+        install.write(saved)
+        assert await self._run() == []
+        # A profile restored or added later, without the setting.
+        install.write(saved + [_older("restored", {"agent": CLOUD})])
+        assert config.get_settings().get_profile("restored").cloud_chat_models is None
+        assert await self._run() == ["restored"]
+        assert self._decided(install) == {"kept-off": False, "on": True, "restored": True}
+
+    def test_undecided_keeps_cloud_chat_and_new_profiles_start_without(self, install):
         import llm_resolver
 
-        install.sign_in()
-        install.write([_profile("auto")], providers=[_local_provider()])
-        candidates = llm_resolver.auto_candidates(cloud_available=True)
-        assert llm_resolver.select_auto_model(candidates, "chat") == LOCAL
-        assert self._run() == []
-
-    def test_a_saved_model_that_no_longer_runs_counts_as_automatic(self, install):
-        install.sign_in()
-        install.write([_profile("gone", {"agent": "gone-box:old", "fast": "gone-box:old"})])
-        assert self._run() == ["gone"]
-
-    def test_stays_off_when_automatic_cannot_reach_cloud(self, install):
-        install.write([_profile("auto"), _profile("gone", {"agent": "gone-box:old"})])
-        assert self._run() == []
-        assert [p.cloud_chat_models for p in config.get_settings().profiles] == [False, False]
-
-    def test_an_account_that_never_had_credits_is_not_using_cloud(self, install):
-        install.sign_in(credits=0, ever_had_credits=False)
-        install.write([_profile("auto")])
-        assert self._run() == []
-
-    def test_older_role_choices_count(self, install):
-        install.write([_profile("old", {"chat": LOCAL, "tool_assistant": CLOUD})],
-                      providers=[_local_provider()])
-        assert self._run() == ["old"]
-
-    def test_runs_once(self, install):
-        install.write([_profile("cloud", {"agent": CLOUD}), _profile("later")])
-        assert self._run() == ["cloud"]
-        # The person turns it off; a later start must not turn it back on.
-        from ai_connections.cloud_chat import set_cloud_chat_models
-        set_cloud_chat_models("cloud", False)
-        assert self._run() == []
-        assert config.get_settings().get_profile("cloud").cloud_chat_models is False
-        assert install.saved()["cloud_chat_models_migrated"] is True
-
-    def test_an_install_already_decided_is_left_alone(self, install):
-        install.write([_profile("cloud", {"agent": CLOUD})], cloud_chat_models_migrated=True)
-        assert self._run() == []
-        assert config.get_settings().get_profile("cloud").cloud_chat_models is False
+        install.write([_older("old")])
+        assert llm_resolver.cloud_chat_enabled("old") is True
+        config_writer.create_profile("new", "New")
+        config.reload_settings()
+        assert llm_resolver.cloud_chat_enabled("new") is False
+        assert self._decided(install)["new"] is False
 
 
 class TestCloudChatSetting:
@@ -355,7 +435,7 @@ class TestCloudChatSetting:
             assert (await settings_route.get_cloud_chat_models()).enabled is True
         with ProfileScope("two"):
             assert (await settings_route.get_cloud_chat_models()).enabled is False
-        assert [p.get("cloud_chat_models") for p in install.saved()["profiles"]] == [True, None]
+        assert [p.get("cloud_chat_models") for p in install.saved()["profiles"]] == [True, False]
 
     def test_readiness_counts_cloud_balance_only_where_cloud_chat_is_kept(self, install, monkeypatch):
         from routes import settings as settings_route

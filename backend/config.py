@@ -726,8 +726,9 @@ class ProfileConfig(BaseModel):
     pin_idle_timeout_minutes: int = 30  # Minutes of inactivity before PIN is required again
     agent: ProfileAgentConfig = ProfileAgentConfig()  # Per-profile agent settings
     # Stimma Cloud chat models in the pickers and in automatic selection. Off for
-    # new profiles; kept on at upgrade where a profile was using them.
-    cloud_chat_models: bool = False
+    # new profiles. None means not decided yet (a profile from before this
+    # setting): it stays on until startup decides it from what the profile uses.
+    cloud_chat_models: Optional[bool] = None
 
 
 class FrameCountConfig(BaseModel):
@@ -1040,7 +1041,8 @@ class Settings(BaseSettings):
     # (routes/settings.py) — bumping that constant re-runs the wizard for
     # everyone who hasn't seen the current one.
     setup_wizard_seen_version: int = 0
-    # Set once the upgrade that decides each profile's cloud_chat_models has run.
+    # No longer read: each profile now records its own cloud_chat_models
+    # decision. Kept so a config that has it still loads.
     cloud_chat_models_migrated: bool = False
     # Last first-run-tour version this install has completed/dismissed.
     # The three-coachmark sidebar tour auto-shows whenever this is behind
@@ -1549,7 +1551,7 @@ class Settings(BaseSettings):
                     pin_hash=profile.get('pin_hash'),
                     pin_idle_timeout_minutes=profile.get('pin_idle_timeout_minutes', 30),
                     agent=profile_agent,
-                    cloud_chat_models=bool(profile.get('cloud_chat_models', False)),
+                    cloud_chat_models=profile.get('cloud_chat_models'),
                 ))
             config_data['profiles'] = parsed_profiles
         else:
