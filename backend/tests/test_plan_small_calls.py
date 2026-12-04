@@ -562,14 +562,17 @@ def test_a_conversation_outside_a_thread_is_refused():
         small_calls.render([{"role": "user", "content": "go"}, {"role": "tool", "tool_call_id": "c1", "content": "ok"}])
 
 
-def test_delegate_keeps_its_transcript_until_it_moves_off_small_calls():
+def test_delegate_gets_no_exemption():
     from llm_correlation import llm_correlation_context
 
-    with llm_correlation_context("delegate"):
-        rendered = small_calls.render([{"role": "user", "content": "first"}, {"role": "assistant", "content": "draft"},
-                                       {"role": "user", "content": "shorter"}])
-    assert rendered.text.index("<user>\nfirst\n</user>") < rendered.text.index("<assistant>\ndraft\n</assistant>")
-    assert rendered.text.endswith("without <assistant> tags.")
+    with llm_correlation_context("delegate"), pytest.raises(small_calls.ReplayRefused):
+        small_calls.render([{"role": "user", "content": "first"}, {"role": "assistant", "content": "draft"},
+                            {"role": "user", "content": "shorter"}])
+
+
+def test_several_user_messages_are_one_request():
+    rendered = small_calls.render([{"role": "user", "content": "first"}, {"role": "user", "content": "second"}])
+    assert rendered.text == "first\n\nsecond"
 
 
 def test_a_threads_next_turn_is_only_what_follows_the_last_reply():

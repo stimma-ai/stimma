@@ -1,30 +1,36 @@
 """Model calls outside a chat turn ("small calls") on the Claude and Antigravity plans.
 
-Chat titles, quick tasks, the tool screen's assistant, Fluent, Improve, flow
-``llm()`` steps and the rest go through ``llm.llm_completion``. On a ChatGPT
-plan, an API key, a local server or Stimma Cloud that is one HTTP request. A
-Claude or Antigravity plan has no API Stimma may call: each small call is one
-short session of the plan's own program, started the way chats start it.
+Chat titles, quick tasks, the tool screen's assistant, Fluent, Improve and the
+rest go through ``llm.llm_completion``. On a ChatGPT plan, an API key, a local
+server or Stimma Cloud that is one HTTP request. A Claude or Antigravity plan
+has no API Stimma may call: each small call is a session of the plan's own
+program, started the way chats start it.
 
 Claude: one Agent SDK session through ``ai_connections.claude_launch`` (the
 allowlisted environment plus the connection's declared variables and the
 fixed chat-session ones), with Claude Code's own tools, settings, skills and
 MCP servers off (``setting_sources=[]``, ``tools=[]``, strict MCP config and
-no servers), ``--no-session-persistence``, one turn, the caller's system
-prompt in place of Claude Code's, and the slot's model and effort.
+no servers), one turn, the caller's system prompt in place of Claude Code's,
+and the slot's model and effort. A single call runs with
+``--no-session-persistence``; a thread's session is kept so it can be resumed.
 
 Antigravity: one ACP session through the chat driver's ``AcpSession`` (same
 launch, ask-first mode, every one of agy's own tools refused), with no MCP
-servers and the slot's Gemini model; its conversation is removed from agy's
-store when it ends.
+servers and the slot's Gemini model; a single call's conversation is removed
+from agy's store when it ends.
 
-What a caller sends becomes one prompt: system messages become the system
-prompt and the one user message is the prompt. Stimma never replays a
-conversation into a plan's session: a caller that talks to the model more than
-once does it in a thread (``llm_threads``), whose first call opens a session the
-program keeps and whose later calls resume it with only what is new. Outside a
-thread, a message list with an assistant or tool turn is refused
-(``ReplayRefused``). Images in the messages go along as images. A caller that offers tools (the tool screen's assistant)
+Each call is one of two things, and Stimma never replays a conversation into a
+plan's session:
+
+- One self-contained message: system messages become the system prompt and the
+  user message is the prompt, in a fresh session.
+- The next turn of a thread (``llm_threads``): the thread's first call opens a
+  session the program keeps; each later call resumes it and sends only what is
+  new (what follows the last assistant turn).
+
+Outside a thread, a message list with an assistant or tool turn is refused
+(``ReplayRefused``), whoever sends it. Images in the messages go along as
+images. A caller that offers tools (the tool screen's assistant)
 gets them described in the system prompt; the model writes each call as a
 ``<tool_call>`` block, read back into ordinary tool calls (one more try when a
 block can't be read). Structured output stays what it is for every model: the
@@ -161,17 +167,6 @@ def _text_and_images(content: Any, images: list[dict]) -> str:
     return "\n".join(p for p in parts if p)
 
 
-def _tool_call_text(call: dict) -> str:
-    function = call.get("function") or {}
-    raw = function.get("arguments")
-    try:
-        arguments = json.loads(raw) if isinstance(raw, str) and raw.strip() else (raw or {})
-    except ValueError:
-        arguments = raw
-    return "<tool_call>" + json.dumps({"name": function.get("name") or call.get("name"), "arguments": arguments},
-                                      ensure_ascii=False) + "</tool_call>"
-
-
 def _tool_specs(tools: list[dict]) -> str:
     specs = []
     for tool in tools:
@@ -196,19 +191,8 @@ class ReplayRefused(RuntimeError):
     """A caller sent a conversation to a plan outside a thread: a programming error, never sent."""
 
 
-# Callers still on the transcript until they move off small calls.
-# TODO: remove once delegate in plan chats runs as a child session of its own.
-TRANSCRIPT_CONTEXTS = frozenset({"delegate"})
-
-
 def _replays(turns: list[dict]) -> bool:
     return any(m.get("role") not in ("user", None) for m in turns)
-
-
-def _transcript_allowed() -> bool:
-    from llm_correlation import agent_context
-
-    return agent_context() in TRANSCRIPT_CONTEXTS
 
 
 def render(messages: list[dict], tools: Optional[list[dict]] = None, *, new_only: bool = False) -> Rendered:
@@ -241,46 +225,22 @@ def render(messages: list[dict], tools: Optional[list[dict]] = None, *, new_only
         turns = turns[last + 1:]
         if not turns:
             raise ReplayRefused("a thread's next turn has nothing new to send")
-    elif _replays(turns) and not _transcript_allowed():
+    elif _replays(turns):
         raise ReplayRefused("a plan takes one self-contained message, or the next turn of a thread "
                             "(llm_threads.using); never a conversation")
 
     if len(turns) == 1 and turns[0].get("role") in ("user", None):
         return Rendered(system=system, text=_text_and_images(turns[0].get("content"), images), images=images)
-    if new_only:
-        blocks = []
-        for message in turns:
-            text = _text_and_images(message.get("content"), images).strip()
-            if message.get("role") == "tool":
-                name = message.get("name") or names.get(str(message.get("tool_call_id") or ""), "")
-                blocks.append(f'<tool_result name="{name}">\n{text}\n</tool_result>')
-            elif text:
-                blocks.append(text)
-        return Rendered(system=system, text="\n\n".join(blocks), images=images)
-    return Rendered(system=system, text=_transcript(turns, images), images=images)
-
-
-def _transcript(turns: list[dict], images: list[dict]) -> str:
-    """Earlier turns written out ahead of the last message (only for TRANSCRIPT_CONTEXTS)."""
-    names: dict[str, str] = {}
+    # Several user messages, or a thread's tool results: in order, one after another.
     blocks = []
     for message in turns:
-        role = message.get("role")
         text = _text_and_images(message.get("content"), images).strip()
-        if role == "assistant":
-            calls = message.get("tool_calls") or []
-            for call in calls:
-                names[str(call.get("id") or "")] = str((call.get("function") or {}).get("name") or "")
-            body = "\n".join(([text] if text else []) + [_tool_call_text(c) for c in calls])
-            blocks.append(f"<assistant>\n{body}\n</assistant>")
-        elif role == "tool":
-            call_id = str(message.get("tool_call_id") or "")
-            name = message.get("name") or names.get(call_id, "")
+        if message.get("role") == "tool":
+            name = message.get("name") or names.get(str(message.get("tool_call_id") or ""), "")
             blocks.append(f'<tool_result name="{name}">\n{text}\n</tool_result>')
-        else:
-            blocks.append(f"<user>\n{text}\n</user>")
-    return ("The conversation so far:\n\n" + "\n\n".join(blocks)
-            + "\n\nWrite the assistant's next reply. Reply with the reply only, without <assistant> tags.")
+        elif text:
+            blocks.append(text)
+    return Rendered(system=system, text="\n\n".join(blocks), images=images)
 
 
 def read_reply(text: str, offered: set[str]) -> tuple[str, list[ToolCall], bool]:
