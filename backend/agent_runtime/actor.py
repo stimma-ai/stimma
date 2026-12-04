@@ -99,6 +99,11 @@ class ChatActor:
         self.tools_lost = False
         self.context_digest: Optional[str] = None
         self.context_version = 0
+        # What the warm process was started with (sessions.fingerprint), and the
+        # sign-in it ran under when Stimma knew it.
+        self.fingerprint: Optional[str] = None
+        self.account: Optional[str] = None
+        self.retire = False  # close the process once the running turn ends
         self._idle_close: Optional[asyncio.TimerHandle] = None
         self.turn_done = asyncio.Event()
 
@@ -203,6 +208,7 @@ class ChatActor:
             self.session = None
         grants.revoke_chat(*self.key)
         self.grant = None
+        self.fingerprint = None
 
     # -- the loop -----------------------------------------------------------------
 
@@ -242,6 +248,10 @@ class ChatActor:
                 finally:
                     self.turn = None
                     self.turn_done.set()
+                if self.retire:
+                    # The profile's persistence or identity changed during the turn.
+                    self.retire = False
+                    await self.close()
 
     def _schedule_idle_close(self) -> None:
         if self.session is None:
@@ -410,10 +420,14 @@ class ChatActor:
         revision = seeding.revision(prior)
         row = await sessions.current(session, self.chat_id)
         workspace = str(execution_workspace_dir(chat))
+        fingerprint = sessions.fingerprint(persist=persist, binding=bind, program=str(located.path),
+                                           declared=declared, model=route.model_id, effort=route.effort)
+        account = _known_account(claude, located)
 
         warm = (self.session is not None and self.session.client is not None and not self.tools_lost
                 and grants.is_live(self.grant) and row is not None and row.id == self.session_row_id and row.binding == bind
-                and row.transcript_revision == revision and self.route == route)
+                and row.transcript_revision == revision and self.route == route
+                and self.fingerprint == fingerprint and not (account and self.account and account != self.account))
         if warm:
             await self.session.turn_check()
             return False
@@ -441,6 +455,7 @@ class ChatActor:
             await harness.close()
             raise ToolsNotConnected("the session never listed Stimma's tools")
         self.session, self.grant, self.route, self.tools_lost = harness, grant, route, False
+        self.fingerprint, self.account = fingerprint, account
         self.context_digest = None
         if resume is None:
             if row is not None:
@@ -670,6 +685,17 @@ def _profile_has_pin(profile_id: str) -> bool:
         return False
 
 
+def _known_account(connection, located) -> Optional[str]:
+    """The sign-in the connection last reported for this program, if it has one cached (never asks)."""
+    cached = getattr(connection, "_status_cache", None)
+    try:
+        if cached and cached[1][0] == str(located.path):
+            return getattr(cached[2], "account", None) or None
+    except (IndexError, TypeError):
+        pass
+    return None
+
+
 async def _prepare_workspace(workspace: str, chat) -> None:
     try:
         from agent.v2.tool_fs import materialize_tool_fs_with_lora_notes
@@ -756,6 +782,20 @@ class ActorRegistry:
         actor = self._actors.get(grant.chat_key)
         if actor is not None:
             actor.tools_lost = True
+
+    async def profile_changed(self, profile_id: str) -> None:
+        """A profile's persistence or identity changed (a PIN set or removed): no warm process carries on.
+
+        Idle processes close now; one running a turn closes when the turn ends.
+        The next turn starts a process with the profile's new settings.
+        """
+        for (owner, _), actor in list(self._actors.items()):
+            if owner != profile_id:
+                continue
+            if actor.running:
+                actor.retire = True
+            else:
+                await actor.close()
 
     async def forget(self, profile_id: str, chat_id: int) -> None:
         actor = self._actors.pop((profile_id, chat_id), None)

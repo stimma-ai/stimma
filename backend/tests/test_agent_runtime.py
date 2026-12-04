@@ -1165,3 +1165,60 @@ async def test_a_turn_that_cannot_attach_its_tools_keeps_its_input_for_the_next_
     second = await _user_input(db_session, chat_id, "and this")
     async with db_session() as session:
         assert [r.id for r in await actor._next_batch()] == [first, second]
+
+
+async def test_a_warm_claude_process_is_reused_only_while_its_launch_is_unchanged(db_session, claude_connection,
+                                                                                  monkeypatch, tmp_path):
+    from ai_connections.claude import provider as claude
+    from ai_connections.connection import Located
+    from agent_runtime import actor as actor_module
+    from agent_runtime.actor import ChatActor
+    from agent_runtime.drivers.claude import ClaudeSession
+    from agent_runtime.mcp.endpoint import endpoint
+    from agent_runtime.routing import chat_route
+
+    async with db_session() as session:
+        chat = Chat(name="Warm process", model_slug=CLAUDE_SLUG)
+        session.add(chat)
+        await session.commit()
+    started = []
+
+    async def locate():
+        return Located(path=tmp_path / "claude", source="own")
+
+    async def start(self):
+        started.append(self.spec)
+        self.client = object()
+
+    async def turn_check(self):
+        pass
+
+    async def close(self):
+        self.client = None
+
+    async def nothing(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(claude, "locate", locate)
+    monkeypatch.setattr(ClaudeSession, "start", start)
+    monkeypatch.setattr(ClaudeSession, "turn_check", turn_check)
+    monkeypatch.setattr(ClaudeSession, "close", close)
+    monkeypatch.setattr(endpoint, "attached", lambda grant_id: {"initialize", "tools/list"})
+    monkeypatch.setattr(actor_module, "_prepare_workspace", nothing)
+    pin = {"set": False}
+    monkeypatch.setattr(actor_module, "_profile_has_pin", lambda profile_id: pin["set"])
+    actor = ChatActor("default", chat.id)
+    try:
+        async with db_session() as session:
+            route = await chat_route(session, chat)
+            for _ in range(2):
+                await actor._ensure_session(session, chat, route, [])
+            assert len(started) == 1, "the same launch reuses the warm process"
+            pin["set"] = True
+            await actor._ensure_session(session, chat, route, [])
+            assert len(started) == 2 and started[-1].persist is False, "a PIN needs a process that saves nothing"
+            claude_connection.env = {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9/gateway"}
+            await actor._ensure_session(session, chat, route, [])
+            assert len(started) == 3, "what the connection declares changed"
+    finally:
+        await actor.close()

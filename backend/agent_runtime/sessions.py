@@ -32,6 +32,19 @@ def binding(profile_id: str, provider_id: str, config_dir: str) -> str:
     return hashlib.sha256(f"{profile_id}|{provider_id}|{config_dir}".encode()).hexdigest()[:24]
 
 
+def fingerprint(*, persist: bool, binding: str, program: str, declared: dict[str, str],
+                model: Optional[str], effort: Optional[str]) -> str:
+    """What a harness process was started with. A warm process is reused only while this is unchanged.
+
+    Persistence (a PIN set or removed), the connection and sign-in home, the
+    variables the connection declares, the program, and the model and effort
+    all need a new process when they change. Kept in memory only.
+    """
+    body = json.dumps({"persist": persist, "binding": binding, "program": program,
+                       "env": sorted(declared.items()), "model": model, "effort": effort}, sort_keys=True)
+    return hashlib.sha256(body.encode()).hexdigest()
+
+
 def config_dir(env: dict[str, str]) -> str:
     """Where Claude Code keeps its sessions for this environment."""
     if env.get("CLAUDE_CONFIG_DIR"):
