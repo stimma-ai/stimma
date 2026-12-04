@@ -4326,12 +4326,16 @@ function cursorOverSlideshow() {
 
 // A key press brings the chrome back but leaves the pointer hidden: only the
 // mouse shows the pointer.
+let keyWokeChrome = false
 function resetCursorTimeout({ showPointer = true } = {}) {
   // Clear existing timeout
   if (cursorTimeout) {
     clearTimeout(cursorTimeout)
   }
 
+  // Chrome a key brought back under a resting pointer isn't being hovered,
+  // until the mouse moves.
+  keyWokeChrome = !showPointer && (keyWokeChrome || chromeIdle.value)
   if (showPointer) showCursor()
   chromeIdle.value = false
 
@@ -4342,7 +4346,7 @@ function resetCursorTimeout({ showPointer = true } = {}) {
       if (cursorOverSlideshow()) {
         hideCursor()
         // Keep the chrome up while the mouse rests on it or drags the bar.
-        if (chromeAutoHides.value && !mouseOverChrome() && !isDragging.value) chromeIdle.value = true
+        if (chromeAutoHides.value && (keyWokeChrome || !mouseOverChrome()) && !isDragging.value) chromeIdle.value = true
       }
     }, CURSOR_HIDE_DELAY)
   }
@@ -4378,11 +4382,11 @@ function handleMouseMove(event) {
 }
 
 // Keys whose setting lives on the bar (play, interval, shuffle, loop, sound)
-// or that open a panel that fades with it bring the quiet chrome back briefly.
-// Stepping, zoom and the like stay on the picture.
-const CHROME_WAKE_KEYS = new Set([' ', 'ArrowUp', 'w', 'ArrowDown', 's', 'r', 'l', 'm', 'v', 'h', 'i'])
+// or that show the scrubber bring the quiet chrome back briefly. Stepping,
+// zoom and the like stay on the picture.
+const CHROME_WAKE_KEYS = new Set([' ', 'ArrowUp', 'w', 'ArrowDown', 's', 'r', 'l', 'm', 'v'])
 function wakeChromeForKey(key) {
-  if (chromeAutoHides.value && slideshowViewActive && CHROME_WAKE_KEYS.has(key)) resetCursorTimeout({ showPointer: false })
+  if (chromeAutoHides.value && CHROME_WAKE_KEYS.has(key)) resetCursorTimeout({ showPointer: false })
 }
 
 function cleanupCursorTimeout() {

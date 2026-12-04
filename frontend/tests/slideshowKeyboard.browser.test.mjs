@@ -304,6 +304,24 @@ test('in quiet focus mode, bar keys bring the chrome back without the pointer; s
   }
 })
 
+test('chrome a key brings back under the resting, hidden pointer still goes quiet', async t => {
+  const page = await fixture(t)
+  const root = page.locator('.slideshow-chrome-autohide')
+  await page.keyboard.press('f')
+  await page.mouse.move(100, 100)
+  await expect(root).toHaveClass(/slideshow-chrome-idle/, { timeout: 5000 })
+  // Stands in for a panel (the V scrubber) that appears where the pointer rests.
+  await root.evaluate(el => {
+    const panel = Object.assign(document.createElement('div'), { className: 'z-chrome' })
+    panel.style.cssText = 'position:fixed;left:50px;top:50px;width:100px;height:100px;z-index:9999'
+    el.append(panel)
+  })
+  await page.keyboard.press('m')
+  await page.keyboard.press('ArrowUp')
+  await expect(root).not.toHaveClass(/slideshow-chrome-idle/)
+  await expect(root).toHaveClass(/slideshow-chrome-idle/, { timeout: 5000 })
+})
+
 test('a second Delete while the first is still trashing sends nothing more', async t => {
   const calls = []
   let release
