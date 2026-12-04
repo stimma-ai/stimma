@@ -7,6 +7,15 @@ isolated, the user's own otherwise) and agy's own updates off. The working
 directory is the chat's workspace. Stimma introduces itself as Stimma and
 never reads agy's sign-in.
 
+Every session runs on an agy folder of Stimma's own, never the user's: on the
+user's own sign-in it is ``--gemini-dir`` pointing into Stimma's programs
+folder, while HOME and the desktop session stay the user's so agy finds the
+sign-in it keeps in the system keyring; isolated, it is the managed home. The
+user's rules, skills, plugins, MCP servers and settings never reach a session.
+Where there is no keyring agy keeps the sign-in as a file in the folder, so a
+fresh folder is signed out: the chat shows a card that offers signing in to
+Antigravity for Stimma (the connection's own sign-in, on the same folder).
+
 A session gets:
 
 - our MCP server only, over HTTP with the session's bearer token (the token
@@ -18,22 +27,19 @@ A session gets:
 Only Stimma's tools may ever run. agy's own tools (shell, file edits,
 browser...) are kept out in layers:
 
-- agy doesn't start when its saved "Tool Permission" (the one key Stimma reads
-  from the settings.json of the agy folder in use) is ``always-proceed``: with
-  it agy runs its tools without asking, and no session option changes that;
+- before every launch the ask-first "Tool Permission" (``strict``) is saved
+  into the settings.json agy reads for the session, in Stimma's own folder (a
+  PIN session's own app data folder too); agy's ``--settings`` doesn't reach
+  ``agy acp``, so the saved setting is what counts;
 - the session asks agy to leave its built-in tools out (``disableBuiltInTools``;
   agy 1.5.24 accepts the field but keeps the tools of its default agent);
 - the session is put in agy's ``default`` mode at start and refused when agy
   won't stay there; in it agy asks before each of its own tools, whatever allow
-  or deny rules are saved (it skips asking only when its saved "Tool
-  Permission" is ``always-proceed``, which a session can't override: agy's
-  ``--settings`` doesn't reach ``agy acp``);
+  or deny rules are saved;
 - every permission request that isn't for one of Stimma's tools is refused;
-- an agy folder Stimma owns (an option, off by default) gets the ask-first
-  "Tool Permission" (``strict``) saved in it;
-- and when agy runs one of its own tools without asking anyway (that saved
-  setting, or a mode switch), the turn ends with an error card and the agy
-  process is stopped at once. agy reports every call ``in_progress`` before it
+- and when agy runs one of its own tools without asking anyway (a mode
+  switch, a setting changed under it), the turn ends with an error card and the
+  agy process is stopped at once. agy reports every call ``in_progress`` before it
   asks, and again while it closes a call Stimma refused, so that alone isn't a
   tool running: a call of agy's own runs when it completes, or reports
   progress again without Stimma having been asked about it.
@@ -46,12 +52,15 @@ confirmed; otherwise it waits for the turn to end and goes out as the next one.
 A steer counts as taken in only when agy answers that steer's own prompt with
 ``end_turn``.
 
-Conversations live where agy keeps them (its store); each session records
-its store, and a chat's deletion removes them there. A PIN profile's sessions
-keep nothing: the session's conversation is removed from agy's store when it
-ends (with a Stimma-owned agy folder each session gets a folder of its own that
-goes with it; agy 1.5.24 doesn't find its sign-in from such a folder). A
-removal that fails stays pending and is tried again.
+Conversations live where agy keeps them (its store, inside Stimma's folder);
+each session records its store, and a chat's deletion removes them there. A
+session saved in the user's own folder (from before) is never resumed: the
+chat starts a new session in Stimma's folder, seeded from its transcript. A
+PIN profile's sessions keep nothing: on the user's own sign-in each gets an app
+data folder of its own that goes with it (where that folder can't see the
+sign-in, no keyring, the session runs in the main folder instead); isolated,
+the conversation is removed from the store when the session ends. A removal
+that fails stays pending and is tried again.
 """
 from __future__ import annotations
 
@@ -108,13 +117,10 @@ ACP_ARGS = ("acp", "--process-per-session")
 DISABLE_BUILT_IN_TOOLS = True
 # The only mode a Stimma session runs in: agy asks before every tool call.
 SAFE_MODE = "default"
-# What Stimma saves into an agy folder it owns: agy's "Tool Permission" that asks before
+# What Stimma saves into its own agy folder: agy's "Tool Permission" that asks before
 # every one of its own tools, in every mode. agy reads it from settings.json only.
 ASK_FIRST = {"toolPermission": "strict"}
-# The saved "Tool Permission" with which agy runs its own tools (and Stimma's) without asking,
-# in every mode; no session option overrides it, so Stimma doesn't start agy with it.
-RUNS_UNASKED = "always-proceed"
-# A PIN profile's per-session agy app data folder, inside a Stimma-owned agy folder.
+# A PIN profile's per-session agy app data folder, inside Stimma's own agy folder.
 SESSION_FOLDER_PREFIX = "stimma-session-"
 _SESSION_FOLDER = re.compile(re.escape(SESSION_FOLDER_PREFIX) + r"[0-9a-f]{32}")
 _CONVERSATION_ID = re.compile(r"[A-Za-z0-9_-]{6,128}")
@@ -177,6 +183,12 @@ def signed_out(detail: str = "") -> errors.TurnError:
     return errors.TurnError("signed_out", f"Antigravity is signed out. Sign in again in {SETTINGS}.", raw=detail)
 
 
+def not_signed_in_for_stimma(detail: str = "") -> errors.TurnError:
+    """Stimma's own agy folder has no sign-in (no keyring to share the user's): sign in for Stimma."""
+    return errors.TurnError("signed_out", f"Antigravity isn't signed in for Stimma yet. Sign in to Antigravity for "
+                            f"Stimma in {SETTINGS}.", raw=detail)
+
+
 def tools_not_connected(detail: str = "") -> errors.TurnError:
     return errors.TurnError("tools_not_connected",
                             "Stimma's tools didn't connect to Antigravity, so this turn didn't run. Try again; if it "
@@ -223,12 +235,6 @@ def plan_limit(resets_at: Optional[datetime], detail: str = "") -> errors.TurnEr
         except (ValueError, OverflowError, OSError, TypeError):
             pass
     return errors.TurnError("plan_limit", "Antigravity plan limit reached.", raw=detail)
-
-
-def runs_tools_unasked() -> errors.TurnError:
-    return errors.TurnError("harness_unsafe",
-                            "Antigravity is set to run its own tools without asking. Change Tool Permission in "
-                            "Antigravity's settings to use it in Stimma.", raw=f"toolPermission {RUNS_UNASKED}")
 
 
 def harness_error(detail: str = "", message: str = "Antigravity stopped with an error. Try again.") -> errors.TurnError:
@@ -347,10 +353,12 @@ class Store:
 
     ``home`` is the HOME whose ``.gemini`` folder is the store, the way agy's
     ``conversations`` commands find it. ``gemini_dir`` goes to ``agy acp`` as
-    ``--gemini-dir`` when the store isn't the launch HOME's own (a Stimma-owned
-    folder while agy signs in from the user's home). ``app_dir`` is a PIN
-    session's own app data folder inside it, removed whole when the session
-    ends. ``owned``: the folder is Stimma's, so Stimma's settings are saved in it.
+    ``--gemini-dir`` when the store isn't the launch HOME's own (Stimma's
+    folder while agy signs in from the user's home and keyring). ``app_dir`` is
+    a PIN session's own app data folder inside it, removed whole when the
+    session ends. ``owned``: the folder is Stimma's, so Stimma's settings are
+    saved in it (sessions recorded before Stimma had a folder of its own ran in
+    the user's, which is never written to).
     """
 
     home: str
@@ -397,32 +405,21 @@ class Store:
 
 
 def settings_file(store: Store) -> Path:
-    """The settings.json agy reads its "Tool Permission" from for a session in ``store``."""
+    """The app data folder whose settings.json agy reads its "Tool Permission" from for a session in ``store``."""
     return store.app_path or (store.gemini / "antigravity-cli")
 
 
-def tool_permission(store: Store) -> Optional[str]:
-    """agy's saved "Tool Permission" for ``store``: the ``toolPermission`` key of its settings.json, nothing else.
-
-    None when there is no such file or key, or it can't be read. Only that one
-    file is opened; agy's sign-in, tokens and conversations are never read.
-    """
-    path = settings_file(store) / "settings.json"
-    try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return None
-    value = data.get("toolPermission") if isinstance(data, dict) else None
-    return value.strip().lower() if isinstance(value, str) else None
-
-
 def policy_settings() -> dict:
-    """What Stimma saves into an agy folder it owns."""
+    """What Stimma saves into its own agy folder."""
     return dict(ASK_FIRST)
 
 
 def save_policy(app_folder: Path) -> None:
-    """Merge Stimma's settings into ``settings.json`` of an agy app data folder Stimma owns."""
+    """Merge Stimma's settings into ``settings.json`` of an agy app data folder Stimma owns.
+
+    Only ever called on Stimma's own folder; what else the file holds (agy's
+    own keys) is kept as it is.
+    """
     path = app_folder / "settings.json"
     current: Any = {}
     if path.exists():
@@ -719,12 +716,10 @@ class AcpSession:
             _LIVE_FOLDERS.add(str(self.store.app_path))
         try:
             if self.store.owned:
+                # Saved before every launch, where agy reads it for this session.
                 save_policy(self.store.gemini / "antigravity-cli")
                 if self.store.app_path is not None:
                     save_policy(self.store.app_path)
-            if tool_permission(self.store) == RUNS_UNASKED:
-                # agy would run its own tools without asking, whatever this session says.
-                raise NotReady(runs_tools_unasked())
             env = claude_launch.environment(self.spec.declared_env)
             if self.sign_in_guard:
                 # agy never opens a browser from a chat: a sign-in prompt is a signed-out card.
@@ -775,7 +770,8 @@ class AcpSession:
                 try:
                     await self._open_session()
                 except AcpError as again:
-                    raise NotReady(signed_out(again.message) if again.code == -32000 else harness_error(again.message))
+                    raise NotReady(self._signed_out(again.message) if again.code == -32000
+                                   else harness_error(again.message))
             await self._ensure_mode()
             await self._choose_model()
         finally:
@@ -848,9 +844,13 @@ class AcpSession:
         try:
             await self.client.request("authenticate", {"methodId": "oauth-personal"}, timeout=AUTH_SECONDS)
         except (AcpError, asyncio.TimeoutError) as exc:
-            raise NotReady(signed_out(getattr(exc, "message", "") or first.message)) from exc
+            raise NotReady(self._signed_out(getattr(exc, "message", "") or first.message)) from exc
         if self._sign_in_prompted():
-            raise NotReady(signed_out("agy wanted a new sign-in"))
+            raise NotReady(self._signed_out("agy wanted a new sign-in"))
+
+    def _signed_out(self, detail: str) -> errors.TurnError:
+        """Signed out at start: in Stimma's own folder, the card offers signing in to Antigravity for Stimma."""
+        return not_signed_in_for_stimma(detail) if self.store.owned else signed_out(detail)
 
     def _sign_in_prompted(self) -> bool:
         if not self.auth_url_file:
@@ -1384,31 +1384,35 @@ _swept_folders = False
 
 
 def chats_home() -> Path:
-    """The HOME of Stimma's own agy folder for chats on the user's own sign-in."""
-    from ai_connections import programs
+    """The HOME of Stimma's own agy folder on the user's own sign-in (the connection's, too)."""
+    from ai_connections.antigravity import provider as agy
 
-    return programs.programs_root() / "antigravity-cli" / "chat-home"
+    return agy.stimma_home()
 
 
-def chat_store(declared: dict, provider, *, persist: bool) -> Store:
-    """Where a chat's new agy session keeps its conversation, and whether Stimma owns that folder.
+def chat_store(declared: dict, *, persist: bool) -> Store:
+    """Where a new agy session (a chat's or a small call's) keeps its conversation: always Stimma's own folder.
 
-    The connection's ``antigravity_stimma_folder`` decides; it is off unless set.
-    On, an isolated connection's agy folder counts as Stimma's, and on the user's
-    own sign-in chats go to Stimma's own agy folder while agy still signs in from
-    the user's home. A PIN profile's session on a Stimma-owned folder gets an app
-    data folder of its own (agy 1.5.24 finds no sign-in there).
+    Isolated, that is the connection's managed home (its sign-in is a file in
+    it). On the user's own sign-in it is :func:`chats_home`'s ``.gemini``,
+    passed as ``--gemini-dir`` while agy signs in from the user's home and
+    keyring; a PIN profile's session there gets an app data folder of its own
+    (removed when it ends). Isolated, a PIN session runs in the folder itself (a
+    folder of its own would have no sign-in) and its conversation is removed.
     """
     from ai_connections import programs
 
-    home = declared.get("HOME") or declared.get("USERPROFILE") or str(Path.home())
-    owned = bool(getattr(provider, "antigravity_stimma_folder", None))
-    gemini_dir = None
-    if owned and not programs.isolated():
-        home = str(chats_home())
-        gemini_dir = str(Path(home) / ".gemini")
-    app_dir = f"{SESSION_FOLDER_PREFIX}{uuid.uuid4().hex}" if owned and not persist else None
-    return Store(home=home, gemini_dir=gemini_dir, app_dir=app_dir, owned=owned)
+    if programs.isolated():
+        home = declared.get("HOME") or declared.get("USERPROFILE") or str(Path.home())
+        return Store(home=home, owned=True)
+    home = str(chats_home())
+    app_dir = None if persist else f"{SESSION_FOLDER_PREFIX}{uuid.uuid4().hex}"
+    return Store(home=home, gemini_dir=str(Path(home) / ".gemini"), app_dir=app_dir, owned=True)
+
+
+def _without_session_folder(store: Store) -> Store:
+    """The same folder without a session's own app data folder (agy finds the sign-in there when it's a file)."""
+    return Store(home=store.home, gemini_dir=store.gemini_dir, owned=store.owned)
 
 
 def known_account(connection, located) -> Optional[str]:
@@ -1444,7 +1448,7 @@ async def attach(actor, db_session, chat, route, prior: list) -> bool:
     provider = next((p for p in get_settings().llm_providers if p.id == route.provider_id), None)
     declared = agy.chat_env(located, dict(getattr(provider, "env", {}) or {}))
     persist = not actor_module._profile_has_pin(actor.profile_id)
-    store = chat_store(declared, provider, persist=persist)
+    store = chat_store(declared, persist=persist)
     # Resume only on the same profile, connection, agy folder and sign-in; an unknown sign-in never matches.
     account = known_account(agy, located)
     bind = sessions.binding(actor.profile_id, route.provider_id,
@@ -1485,7 +1489,18 @@ async def attach(actor, db_session, chat, route, prior: list) -> bool:
     harness = AcpSession(spec, sign_in_guard=True, store=store)
     harness.account = account
     try:
-        await harness.start()
+        try:
+            await harness.start()
+        except NotReady as exc:
+            if exc.error.error_type != "signed_out" or store.app_path is None:
+                raise
+            # No keyring: the sign-in is a file in Stimma's folder, which a session's own folder
+            # doesn't see. The PIN session runs in the folder itself; its conversation is removed.
+            log.info("agy has no sign-in in a session folder of its own; using Stimma's folder")
+            store = _without_session_folder(store)
+            harness = AcpSession(spec, sign_in_guard=True, store=store)
+            harness.account = account
+            await harness.start()
         attached = await _tools_attached(endpoint, grant.grant_id)
     except NotReady as exc:
         grants.revoke_chat(actor.profile_id, actor.chat_id)

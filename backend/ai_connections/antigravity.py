@@ -6,6 +6,13 @@ the user is signed in and whether a plan limit is hit, ``agy models`` for the
 live model list, and the ACP ``logout`` request to sign out of Stimma's own
 sign-in home. Stimma identifies itself as Stimma and never reads agy's tokens.
 
+Every one of them runs on Stimma's own agy folder, the one chats use: the
+managed home when isolated, otherwise a folder under Stimma's programs folder
+while the sign-in stays where agy keeps it for the user (the system keyring;
+where there is none, a file in the folder, so a fresh folder is signed out
+until the user signs in to Antigravity for Stimma). The user's own agy folder
+(their rules, skills, plugins, MCP servers, settings) is never used or read.
+
 Downloads follow Google's installer: a per-platform manifest with the version,
 the download address and a SHA-512.
 """
@@ -172,21 +179,37 @@ class AntigravityConnection(ProgramConnection):
 
     # -- running it ------------------------------------------------------------
 
+    def stimma_home(self) -> Path:
+        """The HOME of Stimma's own agy folder on the user's own sign-in (its ``.gemini`` is the folder)."""
+        path = self.managed.dir / "chat-home"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
     def home(self) -> Path:
-        """Where agy keeps its settings and sign-in: Stimma's own home when isolated."""
-        return self.managed.home if programs.isolated() else Path.home()
+        """The HOME whose ``.gemini`` is the agy folder Stimma uses: the managed home when isolated."""
+        return self.managed.home if programs.isolated() else self.stimma_home()
+
+    def gemini_dir(self) -> Path:
+        """Stimma's agy folder, as ``agy acp --gemini-dir`` takes it."""
+        return self.home() / ".gemini"
 
     def env(self, located: Located) -> dict:
+        """agy's environment for the connection's own commands, on Stimma's agy folder.
+
+        agy's ``usage``, ``models`` and ``conversations`` find the folder
+        through HOME, so HOME is that folder's. Isolated, the keyring is off
+        too, so the sign-in is a file in it; otherwise the desktop session (and
+        its keyring, where agy keeps the user's sign-in) is left as it is.
+        """
         env = {k: v for k, v in os.environ.items() if k not in SCRUBBED}
-        if programs.isolated():
-            home = str(self.managed.home)
-            env["HOME"] = home
-            if sys.platform == "win32":
-                env["USERPROFILE"] = home
-            elif sys.platform.startswith("linux"):
-                # Keep the sign-in in agy's file storage in Stimma's home rather than
-                # the desktop keyring, which every agy home on this computer shares.
-                env["DBUS_SESSION_BUS_ADDRESS"] = "disabled:"
+        home = str(self.home())
+        env["HOME"] = home
+        if sys.platform == "win32":
+            env["USERPROFILE"] = home
+        elif sys.platform.startswith("linux") and programs.isolated():
+            # Keep the sign-in in agy's file storage in Stimma's home rather than
+            # the desktop keyring, which every agy home on this computer shares.
+            env["DBUS_SESSION_BUS_ADDRESS"] = "disabled:"
         if located.source == "managed":
             env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
         return env
@@ -195,7 +218,8 @@ class AntigravityConnection(ProgramConnection):
         """What a chat session declares on top of the allowlisted environment.
 
         The sign-in home the connection uses (Stimma's own when isolated; the
-        user's own otherwise, with what the desktop keyring needs on Linux),
+        user's own otherwise, with what the desktop keyring needs on Linux,
+        while the session runs on Stimma's agy folder through ``--gemini-dir``),
         certificate settings when present, what the connection lists for an
         enterprise setup, and agy's own updates off: Stimma updates its copy,
         and a running chat must not change program under it.
@@ -262,7 +286,7 @@ class AntigravityConnection(ProgramConnection):
         # its PATH only record it, and the app opens it where the person is.
         env = programs.without_browser(self.env(located), url_file)
         proc = await asyncio.create_subprocess_exec(
-            str(located.path), "acp", "--login",
+            str(located.path), "acp", "--login", "--gemini-dir", str(self.gemini_dir()),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
             env=env, cwd=str(self.workdir()), **programs.new_group_kwargs(),
         )
@@ -309,8 +333,9 @@ class AntigravityConnection(ProgramConnection):
     async def program_sign_out(self, located: Located) -> None:
         """Sign out through agy's ACP server, which clears its own saved sign-in."""
         proc = await asyncio.create_subprocess_exec(
-            str(located.path), "acp", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, env=self.env(located), cwd=str(self.workdir()),
+            str(located.path), "acp", "--gemini-dir", str(self.gemini_dir()),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            env=self.env(located), cwd=str(self.workdir()),
             limit=16 * 1024 * 1024, **programs.new_group_kwargs(),
         )
         try:

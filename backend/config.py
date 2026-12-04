@@ -377,10 +377,6 @@ class LLMProviderConfig(BaseModel):
     # it: an enterprise gateway, Bedrock or Vertex, or (in tests) a stand-in
     # model server. Never shown back to the app; set in config.yaml.
     env: Dict[str, str] = Field(default_factory=dict)
-    # Antigravity: run chats from an agy folder of Stimma's own (its settings
-    # and saved conversations), not the user's. Off unless set (None or false).
-    # Set in config.yaml.
-    antigravity_stimma_folder: Optional[bool] = None
 
     @model_validator(mode="after")
     def move_missing_model_error_to_model(self):

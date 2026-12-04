@@ -528,8 +528,8 @@ async def _agy_call(config: Any, rendered: Rendered) -> Reply:
         raise PlanCallError(acp.not_installed())
     provider = _provider(config)
     declared = agy.chat_env(located, dict(getattr(provider, "env", {}) or {}))
-    # agy's own store (or Stimma's agy folder), never a per-session folder: agy finds no sign-in there.
-    store = acp.chat_store(declared, provider, persist=True)
+    # Stimma's own agy folder, the one chats use; never a per-session folder (the conversation is removed after).
+    store = acp.chat_store(declared, persist=True)
     work = Path(tempfile.mkdtemp(prefix="stimma-agy-call-"))
     spec = SessionSpec(program=str(located.path), declared_env=declared, cwd=str(work), system_prompt=rendered.system,
                        mcp_url="", mcp_token="", tool_names=[], model=str(getattr(config, "model", "") or ""),

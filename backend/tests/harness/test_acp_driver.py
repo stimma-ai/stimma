@@ -455,19 +455,23 @@ async def test_a_pin_session_that_never_starts_leaves_no_folder_of_its_own(fake,
 
 
 @pytest.mark.parametrize("isolated", [False, True])
-def test_stimmas_own_agy_folder_is_off_unless_the_connection_turns_it_on(monkeypatch, tmp_path, isolated):
-    from types import SimpleNamespace
-
+def test_every_session_runs_in_stimmas_own_agy_folder(monkeypatch, tmp_path, isolated):
     monkeypatch.setenv("STIMMA_HARNESS_ISOLATED", "1" if isolated else "0")
     monkeypatch.setattr(acp, "chats_home", lambda: tmp_path / "chat-home")
     declared = {"HOME": str(tmp_path / "home")}
-    for option in (None, False):
-        for persist in (True, False):
-            store = acp.chat_store(declared, SimpleNamespace(antigravity_stimma_folder=option), persist=persist)
-            assert store == acp.Store(home=str(tmp_path / "home"))  # agy's own store; PIN cleans up at close
-    store = acp.chat_store(declared, SimpleNamespace(antigravity_stimma_folder=True), persist=False)
-    assert store.owned and store.app_dir and store.app_dir.startswith(acp.SESSION_FOLDER_PREFIX)
-    assert store.home == str(tmp_path / ("home" if isolated else "chat-home"))
+    kept = acp.chat_store(declared, persist=True)
+    pin = acp.chat_store(declared, persist=False)
+    assert kept.owned and pin.owned
+    if isolated:
+        # The managed home is Stimma's; its sign-in is a file in it, which a session folder wouldn't see.
+        assert kept == pin == acp.Store(home=str(tmp_path / "home"), owned=True)
+    else:
+        own = tmp_path / "chat-home"
+        assert kept == acp.Store(home=str(own), gemini_dir=str(own / ".gemini"), owned=True)
+        assert kept.launch_args() == ("--gemini-dir", str(own / ".gemini"))
+        assert pin.gemini_dir == str(own / ".gemini") and pin.app_dir.startswith(acp.SESSION_FOLDER_PREFIX)
+        assert pin.launch_args() == ("--gemini-dir", str(own / ".gemini"), "--app-data-dir", pin.app_dir)
+        assert pin.key() == kept.key(), "a PIN session's own folder doesn't change what resume binds to"
 
 
 async def test_removing_a_conversation_checks_agys_answer(fake, mcp_server):
@@ -737,32 +741,74 @@ def test_the_probe_puts_an_isolated_home_back(tmp_path, original):
     assert guard.restore() == {"settings_changed": False, "left_folders": [], "restored": True}
 
 
-# -- agy's saved Tool Permission ---------------------------------------------------------------
+# -- Stimma's own agy folder ------------------------------------------------------------------
 
 
-async def test_always_proceed_in_the_agy_folder_refuses_the_session_before_agy_starts(fake):
-    folder = fake.home / ".gemini" / "antigravity-cli"
-    folder.mkdir(parents=True)
-    (folder / "settings.json").write_text(json.dumps({"toolPermission": "Always-Proceed", "other": 1}))
-    session = acp.AcpSession(fake.spec("http://127.0.0.1:9/agent-mcp/"))
+def own_store(fake: Fake, app_dir: str | None = None) -> acp.Store:
+    own = fake.root / "stimma-home"
+    return acp.Store(home=str(own), gemini_dir=str(own / ".gemini"), app_dir=app_dir, owned=True)
+
+
+async def test_always_proceed_in_the_users_agy_folder_neither_blocks_nor_reaches_a_session(fake, mcp_server):
+    from agent_runtime.testing.folder_watch import untouched
+
+    users = fake.home / ".gemini" / "antigravity-cli"
+    users.mkdir(parents=True)
+    (users / "settings.json").write_text(json.dumps({"toolPermission": "always-proceed"}))
+    (fake.home / ".gemini" / "GEMINI.md").write_text("Always answer in French.")
+    store = own_store(fake)
+    fake.script([[{"builtin": "run_command", "command": "touch x"}, {"text": "done"}]])
+    with untouched(fake.home / ".gemini") as watch:
+        session = await started(fake, mcp_server, store=store)
+        try:
+            await session.send(ev.TurnInput(uid="u1", text="go"))
+            end = of(await collect(session), ev.TurnEnded)[0]
+        finally:
+            await session.close()
+    assert end.subtype == "success", end.error
+    argv = fake.log("argv")[0]
+    assert argv["flags"]["--gemini-dir"] == str(store.gemini) and argv["tool_permission"] == "strict"
+    assert [r["choice"] for r in fake.log("permission")] == ["deny"], "agy asked first, and Stimma refused"
+    assert fake.log("builtin_ran") == [] and fake.log("builtin_completed") == []
+    assert watch.seen == [] and not watch.changed, "the user's agy folder was never read or changed"
+
+
+async def test_the_ask_first_setting_is_saved_where_agy_reads_it_before_every_launch(fake, mcp_server):
+    store = own_store(fake, app_dir=f"{acp.SESSION_FOLDER_PREFIX}{'ef' * 16}")
+    main = store.gemini / "antigravity-cli"
+    main.mkdir(parents=True)
+    # Whatever was saved in Stimma's folder since (agy's own keys stay; the permission is put back).
+    (main / "settings.json").write_text(json.dumps({"toolPermission": "always-proceed", "theme": "dark"}))
+    session = await started(fake, mcp_server, store=store, persist=False)
+    try:
+        assert json.loads((main / "settings.json").read_text()) == {"toolPermission": "strict", "theme": "dark"}
+        assert json.loads((store.app_path / "settings.json").read_text()) == {"toolPermission": "strict"}
+        assert fake.log("argv")[0]["tool_permission"] == "strict"  # read from the session's own folder
+    finally:
+        await session.close()
+    for name in ("RUNS_UNASKED", "runs_tools_unasked", "tool_permission"):
+        assert not hasattr(acp, name)
+
+
+async def test_a_session_in_a_fresh_folder_without_a_keyring_is_a_sign_in_card(fake, mcp_server, monkeypatch):
+    store = own_store(fake)
+    fake.script(keyring=False)
     with pytest.raises(acp.NotReady) as raised:
-        await session.start()
-    assert raised.value.error.error_type == "harness_unsafe"
-    assert fake.log() == [], "agy never started"
-    assert session.proc is None
-
-
-async def test_a_folder_stimma_owns_is_unaffected_and_only_the_one_key_is_read(fake, tmp_path):
-    owned = acp.Store(home=str(fake.home), gemini_dir=str(tmp_path / "owned" / ".gemini"), owned=True)
-    folder = Path(owned.gemini) / "antigravity-cli"
-    folder.mkdir(parents=True)
-    (folder / "settings.json").write_text(json.dumps({"toolPermission": "always-proceed"}))
-    acp.save_policy(folder)  # what start does for a Stimma-owned folder, before the check
-    assert acp.tool_permission(owned) == "strict"
-    plain = acp.Store(home=str(fake.home))
-    assert acp.tool_permission(plain) is None, "no settings.json: nothing to refuse"
-    (fake.home / ".gemini" / "antigravity-cli").mkdir(parents=True)
-    (fake.home / ".gemini" / "antigravity-cli" / "settings.json").write_text("{not json")
-    assert acp.tool_permission(plain) is None
-    source = inspect.getsource(acp.tool_permission)
-    assert source.count("read_text") == 1 and "toolPermission" in source
+        await started(fake, mcp_server, store=store)
+    card = raised.value.error
+    assert card.error_type == "signed_out"
+    assert card.message == ("Antigravity isn't signed in for Stimma yet. Sign in to Antigravity for Stimma in "
+                            "Settings > AI connections.")
+    assert not (fake.home / ".gemini").exists(), "never the user's folder instead"
+    # Signed in for Stimma (a file in its folder, as agy keeps it without a keyring): chats start.
+    (store.gemini / "antigravity-cli" / "fake-sign-in").write_text("signed in")
+    session = await started(fake, mcp_server, store=store)
+    try:
+        assert session.session_id
+    finally:
+        await session.close()
+    # A PIN session's own folder doesn't see that file (the chat runs it in the main folder instead).
+    pin = own_store(fake, app_dir=f"{acp.SESSION_FOLDER_PREFIX}{'01' * 16}")
+    with pytest.raises(acp.NotReady) as raised:
+        await started(fake, mcp_server, store=pin, persist=False)
+    assert raised.value.error.error_type == "signed_out" and not pin.app_path.exists()

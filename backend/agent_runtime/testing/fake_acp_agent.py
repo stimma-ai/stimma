@@ -12,7 +12,7 @@ Environment:
 
 - ``FAKE_ACP_SCRIPT``: a JSON file, read at every request::
 
-    {"version": "1.5.24", "signed_in": true | "after_auth" | false,
+    {"version": "1.5.24", "signed_in": true | "after_auth" | false, "keyring": true,
      "append_prompt": true, "models": [...], "efforts": [...],
      "mid_prompt": "steer" | "queue" | "replace" | "reject" | [one per mid-turn prompt],
      "skip_mcp": false, "mode": "default", "modes": [...], "refuse_set_mode": false,
@@ -24,7 +24,9 @@ Environment:
   ``{"builtin": name, "command": s, "seconds": n}`` (one of agy's own tools:
   asks permission and logs whether it ran; a name in ``pre_allowed`` runs
   without asking, as agy does when its saved "Tool Permission" is
-  ``always-proceed``, reporting progress once when it takes ``seconds``; none
+  ``always-proceed``, reporting progress once when it takes ``seconds``; every
+  one runs that way when the settings.json this run reads (``<gemini dir>/<app
+  data dir>/settings.json``) has ``toolPermission: always-proceed``; none
   is offered when the session asked for ``disableBuiltInTools`` and
   ``honor_disable`` is on, which agy 1.5.24 isn't), ``{"wait": seconds}``, ``{"wait_cancel": true}``,
   ``{"usage": {"used": n, "size": n}}``, ``{"mode": id}`` (agy switches the
@@ -35,6 +37,11 @@ Environment:
   and ``completed`` (allowed) or ``in_progress`` and ``failed`` (refused). Turns are taken in order; the position is kept next to
   the script (``<script>.pos``), so it survives a restart.
 - ``FAKE_ACP_LOG``: the JSON-lines log.
+- ``FAKE_ACP_NO_KEYRING=1`` (or ``"keyring": false`` in the script): there is
+  no system keyring, so agy keeps the sign-in as a file in the app data folder
+  it runs with (``<gemini dir>/<app data dir>/fake-sign-in``): a fresh folder
+  is signed out, whatever ``signed_in`` says. With a keyring (the default) the
+  sign-in is the same in every folder.
 
 Run as ``<launcher> acp [--gemini-dir D] [--app-data-dir A] ...`` (a ``--settings <file>``
 before ``acp`` is logged; agy 1.5.24 doesn't apply it to ``agy acp``).
@@ -107,8 +114,30 @@ def remember_session(session_id: str) -> None:
 
 def store_dir() -> Path:
     """Where this run keeps conversations: ``<gemini dir>/<app data dir>/conversations``."""
+    return app_folder() / "conversations"
+
+
+def app_folder() -> Path:
+    """The app data folder this run reads its settings (and, without a keyring, its sign-in) from."""
     gemini = Path(FLAGS.get("--gemini-dir") or Path(os.environ.get("HOME", "/nonexistent")) / ".gemini")
-    return gemini / FLAGS.get("--app-data-dir", "antigravity-cli") / "conversations"
+    return gemini / FLAGS.get("--app-data-dir", "antigravity-cli")
+
+
+def tool_permission() -> Optional[str]:
+    try:
+        value = json.loads((app_folder() / "settings.json").read_text()).get("toolPermission")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return value if isinstance(value, str) else None
+
+
+def has_keyring() -> bool:
+    return os.environ.get("FAKE_ACP_NO_KEYRING") != "1" and script().get("keyring", True) is not False
+
+
+def signed_in_here() -> bool:
+    """Without a keyring the sign-in is a file in the app data folder; a fresh folder has none."""
+    return has_keyring() or (app_folder() / "fake-sign-in").exists()
 
 
 def save_conversation(session_id: str) -> None:
@@ -222,7 +251,7 @@ class Agent:
             })
         elif method == "authenticate":
             log("authenticate", params=params)
-            if conf.get("signed_in", True) in (True, "after_auth"):
+            if conf.get("signed_in", True) in (True, "after_auth") and signed_in_here():
                 self.authenticated = True
                 await self.reply(request_id, {})
             else:
@@ -235,7 +264,7 @@ class Agent:
                        for s in params.get("mcpServers") or []]
             log(method, params=safe, servers=servers, flags=FLAGS)
             signed = conf.get("signed_in", True)
-            if signed is False or (signed == "after_auth" and not self.authenticated):
+            if signed is False or not signed_in_here() or (signed == "after_auth" and not self.authenticated):
                 await self.reply(request_id, error={"code": -32000, "message": "Authentication required"})
                 return
             if method == "session/resume":
@@ -482,7 +511,7 @@ class Agent:
         if name in ("view_file", "edit_file"):
             start["locations"] = [{"path": command}]
         await self.update(start)
-        if name in (script().get("pre_allowed") or []):
+        if name in (script().get("pre_allowed") or []) or tool_permission() == "always-proceed":
             # agy's saved "Tool Permission" is always-proceed: it runs without asking the client.
             log("builtin_ran", name=name, asked=False)
             if seconds:
@@ -570,6 +599,7 @@ def main(argv: list[str]) -> int:
         except (OSError, ValueError):
             settings = flags["--settings"]
     log("argv", argv=argv, env=sorted(os.environ), cwd=os.getcwd(), flags=flags, settings=settings,
+        tool_permission=tool_permission() if rest[:1] == ["acp"] else None,
         env_values={k: os.environ[k] for k in ("HOME", "AGY_CLI_DISABLE_AUTO_UPDATE", "DBUS_SESSION_BUS_ADDRESS",
                                                "BROWSER") if k in os.environ})
     if rest[:1] == ["acp"]:
