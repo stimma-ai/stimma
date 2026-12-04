@@ -564,6 +564,14 @@ async def _run_agent_background(
     # agent never answers.
     # Claiming before any database await also makes a HITL resume that
     # starts meanwhile wait for this run.
+    from agent_runtime import chats as runtime_chats
+    async with db.async_session_maker() as session:
+        chat = await session.get(Chat, chat_id)
+        if chat is not None and await runtime_chats.is_runtime_chat(session, chat):
+            # The chat's actor owns its turns; this only asks for one.
+            await runtime_chats.continue_chat(chat_id, profile_id=profile_id)
+            return
+
     from agent.v2.service import claim_chat_task
     await claim_chat_task(chat_id)
 
@@ -852,7 +860,7 @@ async def get_running_agent_chats():
     its spinner state on load/reconnect instead of relying solely on
     agent_started/agent_stopped WebSocket events. Must stay declared
     before the /{chat_id} routes."""
-    from agent.v2.service import get_active_chat_ids
+    from agent.v2.service import get_active_chat_ids  # includes runtime chats
     from agent.v2.background import running_task_ids_by_chat
     # chat_ids: a turn is running. background: chats whose turn may have
     # ended but whose background tasks (ids listed) are still running.
@@ -1062,7 +1070,9 @@ async def _cancel_chat_work(
         return
 
     from agent.v2.service import get_active_task
+    from agent_runtime import chats as runtime_chats
 
+    await runtime_chats.forget_chats(session, chat_ids)
     current_task = asyncio.current_task()
     for chat_id in chat_ids:
         task = get_active_task(chat_id)
@@ -2085,6 +2095,19 @@ async def steer_agent(
     if request.attachments:
         metadata = await _attachment_metadata(session, chat_id, request.attachments)
 
+    from agent_runtime import chats as runtime_chats
+    chat_row = await session.get(Chat, chat_id)
+    if await runtime_chats.is_runtime_chat(session, chat_row):
+        payload = {"message_text": request.message_text, "item_metadata": metadata}
+        if request.selected_media_ids:
+            from agent.v2.service import _copy_media_to_workspace
+            copied = await _copy_media_to_workspace(request.selected_media_ids, chat_id, session, chat_row.project_id)
+            if copied:
+                payload["workspace_files"] = copied
+        if not await runtime_chats.steer(chat_id, request.steer_id, payload):
+            raise HTTPException(status_code=409, detail="Agent is not running")
+        return {"accepted": True}
+
     from agent.v2.service import add_steer
     accepted = add_steer(chat_id, {
         "steer_id": request.steer_id,
@@ -2159,6 +2182,17 @@ async def create_chat_item(
     )
 
     session.add(item)
+
+    # A chat whose Agent model runs through the chat runtime gets its input
+    # written with the message itself, in this transaction.
+    runtime_chat = False
+    if request.item_type == "user_message":
+        from agent_runtime import chats as runtime_chats
+        runtime_chat = await runtime_chats.is_runtime_chat(session, chat)
+        if runtime_chat:
+            await session.flush()
+            await runtime_chats.attach_media(session, chat, item, request.selected_media_ids)
+            runtime_chats.enqueue_user(session, chat, item, artifact_context=request.artifact_context)
 
     # Update chat's updated_at timestamp
     chat.updated_at = datetime.utcnow()
@@ -2250,6 +2284,9 @@ async def create_chat_item(
         # Agent progress reaches the UI over WebSocket. The user message above is
         # already committed and broadcast, so the background task is safe.
         from core.profile_context import get_current_profile
+        if runtime_chat:
+            runtime_chats.signal(chat_id)
+            return ChatItemResponse(**item.to_dict())
         log.info(f"Spawning background agent run for chat {chat_id}")
         asyncio.create_task(
             _run_agent_background(
@@ -2736,6 +2773,16 @@ async def apply_human_response(
             # Saved on the response, so the right card resolves.
             response_data["request_item_id"] = hitl_item.id
 
+        # A runtime chat's pause: the answer, its card response and the input
+        # that starts the next turn are one transaction.
+        from agent_runtime import chats as runtime_chats
+        runtime_pause = await runtime_chats.open_pause_for(
+            session, chat_id, pending_action.get("tool_call_id") if isinstance(pending_action, dict) else None)
+        if runtime_pause is not None:
+            await runtime_chats.answer(session, ws_manager, chat, runtime_pause,
+                                       hitl_item.id if hitl_item is not None else None, response_data)
+            return {"success": True}
+
         # In-process permission gate (STP tool call made from inside run_code): the turn
         # is parked on a future, NOT unwound. Resolve the future in place instead of
         # replaying the turn (replay would re-run every tool call before the gated one).
@@ -2976,6 +3023,11 @@ async def stop_agent_execution(
     from agent.v2.timers import end_timers, note_stop
     note_stop(chat_id)
     await end_timers(session, chat_id, reason="stopped")
+
+    from agent_runtime import chats as runtime_chats
+    if await runtime_chats.is_runtime_chat(session, chat):
+        await runtime_chats.stop(chat_id, keep_generating=request.keep_generating if request else None)
+        return {"success": True}
 
     # Abort current execution. The hidden stop marker is written once the run
     # has unwound and before agent_stopped goes out, so the user's next message

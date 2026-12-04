@@ -1403,6 +1403,16 @@ async def lifespan(app: FastAPI):
         from agent.v2.timers import run_scheduler as run_agent_timers
         background_tasks.append(asyncio.create_task(run_agent_timers()))
 
+        # The chat runtime: settle jobs and generations a restart interrupted,
+        # then pick up inputs still queued for runtime chats.
+        async def _recover_chat_runtime():
+            try:
+                from agent_runtime.actor import recover
+                await recover()
+            except Exception:
+                log.exception("chat runtime recovery failed")
+        background_tasks.append(asyncio.create_task(_recover_chat_runtime()))
+
         await ensure_delete_worker_started()
 
         from drag_snapshots import cleanup_loop as cleanup_drag_snapshots
@@ -1445,12 +1455,19 @@ async def lifespan(app: FastAPI):
     # Background tasks are already running concurrently
     from mcp_server.server import lifespan as mcp_lifespan
     from mcp_server.listener import listener as mcp_direct_listener
+    from agent_runtime.mcp.endpoint import endpoint as agent_mcp_endpoint
     async with mcp_lifespan():
         async with mcp_direct_listener.lifespan():
-            yield
+            async with agent_mcp_endpoint.lifespan():
+                yield
 
     # === SHUTDOWN ===
     log.info("shutdown begin")
+    try:
+        from agent_runtime.actor import actors as runtime_actors
+        await asyncio.wait_for(runtime_actors.shutdown(), 15)
+    except Exception:
+        pass
     from utils.video_playback import shutdown as shutdown_video_playback
     shutdown_video_playback()
     # Drop queued eager image variants; let a running one finish its write.

@@ -272,6 +272,7 @@ async def fire_due_timers(profile_id: str) -> int:
     now = datetime.utcnow()
     claimed = time.monotonic()
     notes: list[tuple[int, dict]] = []
+    runtime_items: list[tuple[int, object]] = []
     async with db.async_session_maker() as session:
         due = (await session.execute(
             select(AgentTimer).where(AgentTimer.ended_at.is_(None), AgentTimer.fire_at <= now)
@@ -294,24 +295,42 @@ async def fire_due_timers(profile_id: str) -> int:
                 timer.end_reason = "fired"
             last_user = await _last_user_message_at(session, timer.chat_id)
             since_user = (now - last_user).total_seconds() if last_user else None
-            notes.append((timer.chat_id, {
+            note = {
                 "text": timer_text(timer, due_at=due_at, now=now, since_user=since_user),
                 "task": {"id": timer_ref(timer.id)},
                 "metadata": {"timer": {
                     "id": timer_ref(timer.id), "note": timer.note,
                     "repeats": bool(timer.repeat), "fired": timer.fire_count,
                 }},
-            }))
+            }
+            from agent_runtime import chats as runtime_chats
+            if await runtime_chats.is_runtime_chat(session, chat):
+                # The firing, its message and the chat runtime's input commit together.
+                item, row = runtime_chats.add_notification(session, timer.chat_id, note)
+                await session.flush()
+                row.source_item_id = item.id
+                runtime_items.append((timer.chat_id, item))
+            else:
+                notes.append((timer.chat_id, note))
         if due:
             await session.commit()
+            for chat_id, item in runtime_items:
+                await session.refresh(item)
 
     from utils.websocket import ws_manager
     from .service import deliver_background_notification
+    for chat_id, item in runtime_items:
+        await _broadcast_changed(chat_id)
+        await ws_manager.broadcast("chat_item_created", {"chat_id": chat_id, "item": item.to_dict()})
+        from agent_runtime import chats as runtime_chats
+        found = runtime_chats.actor(chat_id, profile_id)
+        if not found.stopped and not stopped_since(chat_id, claimed):
+            found.signal()
     for chat_id, note in notes:
         await _broadcast_changed(chat_id)
         # Delivery can run a whole agent turn; never hold the scheduler for it.
         asyncio.create_task(_deliver(profile_id, chat_id, note, ws_manager, deliver_background_notification, claimed))
-    return len(notes)
+    return len(notes) + len(runtime_items)
 
 
 async def _deliver(profile_id, chat_id, note, ws_manager, deliver, claimed: float) -> None:

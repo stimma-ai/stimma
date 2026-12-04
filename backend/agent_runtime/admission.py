@@ -141,9 +141,16 @@ async def record_pause(session, ws_manager, chat, *, kind: str, tool_use_id: str
     item = ChatItem(chat_id=chat.id, item_type="hitl_request", item_metadata=json.dumps(card))
     job = Ledger.new_row(chat.id, generation, tool_use_id, name, args, state="paused")
     job.receipt = Receipt.text(ASK_TEXT if kind == "ask_user" else PERMISSION_TEXT).to_json()
-    session.add_all([pause, item, job])
+    added = [pause, item, job]
+    if kind == "ask_user":
+        # The question shows as a call; its answer becomes the call's result.
+        added.insert(0, ChatItem(chat_id=chat.id, item_type="tool_call", tool_name=name, tool_call_id=tool_use_id,
+                                 tool_args=json.dumps(args)))
+    session.add_all(added)
     await session.commit()
-    await ws_manager.broadcast("chat_item_created", {"chat_id": chat.id, "item": item.to_dict()})
+    for added_item in added:
+        if isinstance(added_item, ChatItem):
+            await ws_manager.broadcast("chat_item_created", {"chat_id": chat.id, "item": added_item.to_dict()})
     return pause, item
 
 

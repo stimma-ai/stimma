@@ -56,15 +56,20 @@ def _chat_key(chat_id: int) -> tuple[str, int]:
     return get_current_profile(), chat_id
 
 def is_execution_active(chat_id: int) -> bool:
-    """Check if there's an active agent execution for this chat."""
-    return _chat_key(chat_id) in _active_chat_executions
+    """Check if there's an active agent execution for this chat (either loop)."""
+    if _chat_key(chat_id) in _active_chat_executions:
+        return True
+    from agent_runtime.chats import is_running
+    return is_running(chat_id)
 
 
 def get_active_chat_ids() -> list[int]:
     """Return chat ids with an active agent execution."""
     from core.profile_context import get_current_profile
     profile_id = get_current_profile()
-    return sorted(chat_id for profile, chat_id in _active_chat_executions if profile == profile_id)
+    from agent_runtime.chats import running_chat_ids
+    ours = {chat_id for profile, chat_id in _active_chat_executions if profile == profile_id}
+    return sorted(ours | set(running_chat_ids(profile_id)))
 
 
 async def claim_chat_task(chat_id: int) -> None:
@@ -276,10 +281,23 @@ async def deliver_background_notification(chat_id: int, note: dict, ws_manager, 
     step, like a steer. An idle chat gets it persisted now and, with ``wake``,
     a new turn so the agent can act on it.
     """
+    if await _is_runtime_chat_id(chat_id):
+        from agent_runtime.chats import deliver_notification
+        await deliver_notification(chat_id, note, ws_manager, wake=wake)
+        return
     if is_execution_active(chat_id):
         _pending_notifications.setdefault(_chat_key(chat_id), []).append({**note, "wake": wake})
         return
     await _flush_notifications(chat_id, [{**note, "wake": wake}], ws_manager, allow_wake=True)
+
+
+async def _is_runtime_chat_id(chat_id: int) -> bool:
+    from agent_runtime.chats import is_runtime_chat
+    from core.profile_context import get_current_profile
+    from database_registry import get_database_registry
+    db = get_database_registry().get_database(get_current_profile())
+    async with db.async_session_maker() as session:
+        return await is_runtime_chat(session, await session.get(Chat, chat_id))
 
 
 async def _flush_notifications(chat_id: int, notes: list[dict], ws_manager, *, allow_wake: bool) -> None:

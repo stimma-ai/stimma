@@ -90,6 +90,14 @@ async def requeue_unconsumed(session, chat_id: int) -> int:
     return result.rowcount or 0
 
 
+async def requeue_all_sent(session) -> None:
+    """After a restart no turn is running: whatever was sent and not taken in goes out again."""
+    from database import RuntimeInput
+    await session.execute(update(RuntimeInput).where(RuntimeInput.state == "sent", RuntimeInput.deleted_at.is_(None))
+                          .values(state="queued"))
+    await session.commit()
+
+
 async def drop_chat(session, chat_id: int) -> None:
     from database import RuntimeInput
     await session.execute(update(RuntimeInput).where(RuntimeInput.chat_id == chat_id,

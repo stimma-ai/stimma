@@ -11,6 +11,21 @@ async def run_agent(chat, user_message, session, ws_manager, selected_media_ids=
     A hardcoded default here shadows that intent — passing any value makes
     the v2 ``if max_turns is None`` fall-through dead — so leave it None.
     """
+    from agent_runtime.chats import is_runtime_chat
+    if await is_runtime_chat(session, chat):
+        # A Claude chat's turns belong to its runtime actor; Stimma's own loop
+        # must never run it. Outside starts on these chats aren't supported yet.
+        import json as _json
+        from database import ChatItem
+        message = ("Outside assistants can't start chats on a Claude plan model yet. "
+                   "Choose another Agent model for this profile, or continue the chat in Stimma.")
+        item = ChatItem(chat_id=chat.id, item_type="error", message_text=message,
+                        item_metadata=_json.dumps({"error_type": "harness_untested", "error_summary": message}))
+        session.add(item)
+        await session.commit()
+        await ws_manager.broadcast("chat_item_created", {"chat_id": chat.id, "item": item.to_dict()})
+        await ws_manager.broadcast("agent_stopped", {"chat_id": chat.id, "reason": "error", "error": message})
+        return
     from .v2 import run_agent as _v2_run_agent
     await _v2_run_agent(chat, user_message, session, ws_manager, selected_media_ids, max_turns, force_plan, artifact_context=artifact_context)
 
