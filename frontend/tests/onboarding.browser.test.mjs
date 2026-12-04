@@ -24,7 +24,7 @@ const session = (kind, phase, extra = {}) => ({ kind, id: `${kind}-1`, phase, pr
  * `failing` maps a model to the check it fails. Sign-in sessions step
  * through `sessionPhases`, one per poll.
  */
-async function boot(t, { served = [], failing = {}, profileDelayMs = 300, sessionPhases = [], comfyError = '' } = {}) {
+async function boot(t, { served = [], failing = {}, profileDelayMs = 300, sessionPhases = [], comfyError = '', headless = false, holdLast = false, terminal = null } = {}) {
   const browser = await chromium.launch()
   t.after(() => browser.close())
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } })
@@ -82,7 +82,7 @@ async function boot(t, { served = [], failing = {}, profileDelayMs = 300, sessio
       state.toolProviders.push({ ...body, enabled: true, status: 'connected', tool_count: 14 })
       return route.fulfill({ json: body })
     }
-    if (path.endsWith('/ai/connections/')) return route.fulfill({ json: { headless: false, connections: state.plans } })
+    if (path.endsWith('/ai/connections/')) return route.fulfill({ json: { headless, connections: state.plans } })
     let match = path.match(/\/ai\/connections\/(\w+)\/connect$/)
     if (match) {
       state.polls = 0
@@ -97,7 +97,10 @@ async function boot(t, { served = [], failing = {}, profileDelayMs = 300, sessio
     match = path.match(/\/ai\/connections\/sessions\/(\w+)-1$/)
     if (match) {
       const kind = match[1]
-      const next = sessionPhases[state.polls++] || 'done'
+      const step = sessionPhases[state.polls++] || (holdLast && sessionPhases.at(-1)) || 'done'
+      // A step is a phase name, or { phase, ...session fields } for a session the test shapes.
+      if (typeof step === 'object') return route.fulfill({ json: session(kind, step.phase, step) })
+      const next = step
       if (next === 'done') state.plans[kind] = { ...signedOut(kind), state: 'connected', account: 'person@example.com', plan: 'Pro' }
       if (next === 'code') return route.fulfill({ json: session(kind, 'waiting_for_input', { input: { kind: 'code', prompt: 'Paste the code' } }) })
       return route.fulfill({ json: session(kind, next) })
@@ -140,6 +143,8 @@ async function boot(t, { served = [], failing = {}, profileDelayMs = 300, sessio
     }
     return route.fulfill({ json: {} })
   })
+  // A sign-in terminal's socket, served by the test (routed before the page loads).
+  if (terminal) await page.routeWebSocket(/\/ai\/connections\/sessions\/[\w-]+\/terminal$/, terminal)
   await page.goto('http://onboarding.test/')
   for (const asset of output.filter(item => item.type === 'asset' && item.fileName.endsWith('.css'))) await page.addStyleTag({ content: String(asset.source) })
   await page.addScriptTag({ content: output.find(item => item.type === 'chunk').code })
@@ -292,6 +297,73 @@ test('Antigravity: the code Google shows is pasted in place', async t => {
   await steps.getByRole('button', { name: 'Connect' }).click()
   await expect(page.getByTestId('plan-tile-antigravity')).toContainText('Connected · Pro')
   assert.deepEqual(state.inputs, ['4/0abc'])
+})
+
+// Headless: the server runs elsewhere (Docker on another machine), so nothing
+// can return to its own address. Each plan signs in from any device instead.
+
+test('headless ChatGPT: open the link on any device, then paste the address it lands on', async t => {
+  const authUrl = 'https://auth.openai.com/api/accounts/authorize?client_id=stimma&state=s'
+  const { page, state } = await boot(t, { headless: true, holdLast: true, sessionPhases: [
+    { phase: 'waiting_for_input', auth_url: authUrl, input: { kind: 'url', prompt: 'Paste the address of the page you land on.' } },
+  ] })
+  await page.getByTestId('plan-tile-chatgpt').click()
+  const steps = page.getByTestId('plan-setup-chatgpt')
+  await expect(steps).toContainText('Sign in on any device, then paste the address you land on')
+  await expect(steps.locator('code')).toHaveText(authUrl)
+  await expect(steps.getByRole('button', { name: 'Copy link' })).toBeVisible()
+  await expect(steps).toContainText("The page won't load. Copy its address anyway.")
+  await steps.getByTestId('sign-in-paste').fill('http://127.0.0.1:1455/auth/callback?code=abc&state=s')
+  await steps.getByRole('button', { name: 'Connect' }).click()
+  await expect(page.getByTestId('plan-tile-chatgpt')).toContainText('Connected · Pro')
+  assert.deepEqual(state.inputs, ['http://127.0.0.1:1455/auth/callback?code=abc&state=s'])
+})
+
+test('headless Antigravity: sign in with Google on any device and paste its code here', async t => {
+  const { page, state } = await boot(t, { headless: true, holdLast: true, sessionPhases: [
+    { phase: 'waiting_for_input', auth_url: 'https://accounts.google.com/o/oauth2/auth?client_id=agy', input: { kind: 'code', prompt: 'Paste the code from the Google sign-in page.' } },
+  ] })
+  await page.getByTestId('plan-tile-antigravity').click()
+  const steps = page.getByTestId('plan-setup-antigravity')
+  await expect(steps.getByTestId('plan-step-1')).toContainText('Sign in with Google on any device')
+  await expect(steps.getByTestId('plan-step-2')).toHaveAttribute('data-state', 'now')
+  await expect(steps.locator('code')).toHaveText('https://accounts.google.com/o/oauth2/auth?client_id=agy')
+  await expect(steps.getByRole('button', { name: 'Copy link' })).toBeVisible()
+  await steps.getByTestId('sign-in-paste').fill('4/0AVG7fiQ-code')
+  await steps.getByRole('button', { name: 'Connect' }).click()
+  await expect(page.getByTestId('plan-tile-antigravity')).toContainText('Connected · Pro')
+  assert.deepEqual(state.inputs, ['4/0AVG7fiQ-code'])
+})
+
+test("headless Claude: sign-in runs in a small terminal, and the code goes to Claude Code's own prompt", async t => {
+  const phases = [{ phase: 'signing_in', terminal: true, message: 'Finish signing in to Claude below.', auth_url: 'https://claude.com/cai/oauth/authorize?code=true&state=s' }]
+  const typed = []
+  const { page, state } = await boot(t, { headless: true, holdLast: true, sessionPhases: phases, terminal: ws => {
+    // Stands in for Claude Code's sign-in prompt on the server's terminal.
+    ws.send(Buffer.from('Paste code here if prompted > '))
+    ws.onMessage(message => {
+      typed.push(typeof message === 'string' ? message : Buffer.from(message).toString())
+      if (typed.join('').includes('\r')) {
+        ws.send(Buffer.from('\r\nLogin successful.\r\n'))
+        phases.push('done')
+      }
+    })
+  } })
+  await page.getByTestId('plan-tile-claude').click()
+  const steps = page.getByTestId('plan-setup-claude')
+  await expect(steps.getByTestId('plan-step-1')).toContainText('Sign in to Claude')
+  const terminal = steps.getByTestId('sign-in-terminal')
+  await expect(terminal).toContainText('Claude Code')
+  await expect(terminal).toContainText('Paste code here if prompted')
+  await expect(terminal.getByRole('button', { name: 'Copy link' })).toBeVisible()
+  await terminal.locator('.xterm').click()
+  await page.keyboard.type('pasted-code')
+  await page.keyboard.press('Enter')
+  await expect(page.getByTestId('plan-tile-claude')).toContainText('Connected · Pro')
+  const keys = typed.filter(m => !m.startsWith('{')).join('')
+  assert.equal(keys, 'pasted-code\r')
+  assert.ok(typed.some(m => m.startsWith('{"resize":')), 'the terminal tells the program its size')
+  assert.deepEqual(state.inputs, [], 'the code goes to Claude Code, never through Stimma')
 })
 
 test('no AI: generation step, then "Continue without AI?" with its two buttons', async t => {
