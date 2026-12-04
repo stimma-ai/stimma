@@ -264,6 +264,8 @@ class ForegroundRun:
     label: str
     detach_requested: asyncio.Event = field(default_factory=asyncio.Event)
     detach_wake: bool = True
+    # Why the detach was asked for: "stop" (the default) or "long" (the call ran too long).
+    detach_reason: Optional[str] = None
     # Set once the turn has saved the detached call's tool result.
     result_saved: asyncio.Event = field(default_factory=asyncio.Event)
     detached_id: Optional[str] = None

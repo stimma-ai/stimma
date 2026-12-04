@@ -116,7 +116,7 @@ async def run_code_detachable(code: str, *, background: bool = False, **kwargs) 
                 break
             elapsed = time.monotonic() - started
             if fg.detach_requested.is_set():
-                detach_reason = "stop"
+                detach_reason = fg.detach_reason or "stop"
             elif background and elapsed >= bg.EXPLICIT_DETACH_GRACE_SECONDS:
                 detach_reason = "explicit"
             elif callable(has_steer) and has_steer() and elapsed >= bg.STEER_DETACH_GRACE_SECONDS:
@@ -147,7 +147,7 @@ async def run_code_detachable(code: str, *, background: bool = False, **kwargs) 
             usage_out["llm_usage"] = llm_usage
         return result
 
-    wake = fg.detach_wake if detach_reason == "stop" else True
+    wake = fg.detach_wake if fg.detach_requested.is_set() else True
     run = bg.detach(
         chat_id, fg, task,
         reason=detach_reason,

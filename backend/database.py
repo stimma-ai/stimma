@@ -7,6 +7,7 @@ from sqlalchemy import (
     JSON,
     Boolean,
     CheckConstraint,
+    UniqueConstraint,
     Column,
     DateTime,
     Float,
@@ -584,6 +585,136 @@ class AgentTimer(Base):
     # Set when the timer is over: a one-shot fired, or it was cancelled.
     ended_at = Column(DateTime, nullable=True, index=True)
     end_reason = Column(String, nullable=True)  # fired | cancelled | stopped | chat_deleted
+
+    __table_args__ = {'sqlite_autoincrement': True}
+
+
+class RuntimeJob(Base):
+    """A side-effecting or long tool call the chat runtime owns (agent_runtime/ledger.py).
+
+    Written before the tool runs. ``decision`` is what a cancel means for it:
+    ``detach`` keeps it running in the background, ``kill`` stops it.
+    """
+    __tablename__ = "runtime_jobs"
+
+    id = Column(Integer, primary_key=True)
+    chat_id = Column(Integer, ForeignKey('chats.id', ondelete='CASCADE'), nullable=False, index=True)
+    generation = Column(Integer, nullable=False, default=0)
+    tool_use_id = Column(String, nullable=True, index=True)
+    tool_name = Column(String, nullable=False)
+    args_hash = Column(String, nullable=False)
+    # Stable for one model-issued call: carried into paid work so a retry can't charge twice.
+    intent_id = Column(String, nullable=False, unique=True)
+    # admitted | running | detached | done | failed | cancelled | interrupted | outcome_unknown
+    state = Column(String, nullable=False, default="admitted", index=True)
+    decision = Column(String, nullable=False, default="none")  # none | detach | kill
+    bg_id = Column(String, nullable=True)
+    args_json = Column(Text, nullable=False, default="{}")
+    # The result the model was (or will be) given, committed before it is
+    # returned: {"content": [...], "is_error": bool}. A retried call with the
+    # same tool_use_id gets this back instead of a second run.
+    receipt = Column(Text, nullable=True)
+    started_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    settled_at = Column(DateTime, nullable=True)
+    deleted_at = Column(DateTime, nullable=True, index=True)
+
+    __table_args__ = {'sqlite_autoincrement': True}
+
+
+class RuntimeIntent(Base):
+    """One generation a runtime job submitted, written before the queue can run it.
+
+    The generation job carries ``intent_id`` in its parameters (same commit as
+    the job row), so after a crash the intent is matched to what the queue
+    did. Ambiguous ones become ``outcome_unknown`` and are never resubmitted
+    on their own.
+    """
+    __tablename__ = "runtime_intents"
+
+    id = Column(Integer, primary_key=True)
+    chat_id = Column(Integer, ForeignKey('chats.id', ondelete='CASCADE'), nullable=False, index=True)
+    job_id = Column(Integer, ForeignKey('runtime_jobs.id', ondelete='SET NULL'), nullable=True, index=True)
+    intent_id = Column(String, nullable=False, unique=True)
+    generation_job_id = Column(Integer, nullable=True, index=True)
+    # submitting | submitted | done | failed | not_submitted | outcome_unknown
+    state = Column(String, nullable=False, default="submitting", index=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    settled_at = Column(DateTime, nullable=True)
+    deleted_at = Column(DateTime, nullable=True, index=True)
+
+    __table_args__ = {'sqlite_autoincrement': True}
+
+
+class RuntimePause(Base):
+    """A chat waiting on the user: a question (ask_user) or a permission card."""
+    __tablename__ = "runtime_pauses"
+
+    id = Column(Integer, primary_key=True)
+    chat_id = Column(Integer, ForeignKey('chats.id', ondelete='CASCADE'), nullable=False, index=True)
+    kind = Column(String, nullable=False)  # ask_user | permission
+    tool_use_id = Column(String, nullable=False)
+    tool_name = Column(String, nullable=False)
+    args_json = Column(Text, nullable=False, default="{}")
+    args_hash = Column(String, nullable=False)
+    state = Column(String, nullable=False, default="open", index=True)  # open | answered | claimed | resolved
+    answer = Column(Text, nullable=True)  # JSON
+    # The execution receipt an approval created when it was claimed.
+    job_id = Column(Integer, ForeignKey('runtime_jobs.id', ondelete='SET NULL'), nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    claimed_at = Column(DateTime, nullable=True)
+    resolved_at = Column(DateTime, nullable=True)
+    deleted_at = Column(DateTime, nullable=True, index=True)
+
+    __table_args__ = {'sqlite_autoincrement': True}
+
+
+class RuntimeInput(Base):
+    """One input for a chat's actor: a message, steer, answer, notification or wake."""
+    __tablename__ = "runtime_inputs"
+
+    id = Column(Integer, primary_key=True)
+    chat_id = Column(Integer, ForeignKey('chats.id', ondelete='CASCADE'), nullable=False, index=True)
+    kind = Column(String, nullable=False)  # user | steer | answer | notification | wake | continuation
+    input_uid = Column(String, nullable=False)
+    payload = Column(Text, nullable=False, default="{}")  # JSON
+    state = Column(String, nullable=False, default="queued", index=True)  # queued | sent | consumed | dropped
+    generation = Column(Integer, nullable=True)
+    # The chat item written with this input (a user message, timer or notification).
+    source_item_id = Column(Integer, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    consumed_at = Column(DateTime, nullable=True)
+    deleted_at = Column(DateTime, nullable=True, index=True)
+
+    __table_args__ = (
+        UniqueConstraint('chat_id', 'input_uid', name='uq_runtime_inputs_chat_uid'),
+        {'sqlite_autoincrement': True},
+    )
+
+
+class RuntimeSession(Base):
+    """A vendor harness session for a chat. A cache: chat items stay the record."""
+    __tablename__ = "runtime_sessions"
+
+    id = Column(Integer, primary_key=True)
+    chat_id = Column(Integer, ForeignKey('chats.id', ondelete='CASCADE'), nullable=False, index=True)
+    driver = Column(String, nullable=False)  # claude
+    model = Column(String, nullable=True)
+    vendor_session_id = Column(String, nullable=True)
+    # The vendor's transcript files for this session and every fork of it
+    # (JSON list of paths), removed with the chat; never a whole folder.
+    transcript_files = Column(Text, nullable=True)
+    # Resume only on the same profile, connection and account
+    # (a hash of the three) and the same chat history (revision).
+    binding = Column(String, nullable=True)
+    transcript_revision = Column(String, nullable=True)
+    persist = Column(Boolean, nullable=False, default=True)
+    token_hash = Column(String, nullable=True)
+    context_version_sent = Column(Integer, nullable=False, default=0)
+    last_anchor = Column(String, nullable=True)  # the vendor's id of the last assistant message
+    state = Column(String, nullable=False, default="active")  # active | stale | closed
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+    deleted_at = Column(DateTime, nullable=True, index=True)
 
     __table_args__ = {'sqlite_autoincrement': True}
 

@@ -924,6 +924,11 @@ async def execute_call_tool(
     from ..background import GenerationCancelled
     if callable(cancel_checker) and cancel_checker():
         raise GenerationCancelled("Cancelled before it started")
+    # In a runtime chat, a durable intent for this generation is committed
+    # first and its id travels in the job's own parameters.
+    from agent_runtime import intents as runtime_intents
+    job_params = dict(job_params)
+    intent_id = await runtime_intents.before_submit(job_params)
     job_id = await queue.submit_job(
         generator_name=provider.provider_id,
         model_name=tool_descriptor.name,
@@ -936,6 +941,8 @@ async def execute_call_tool(
         auto_delete_duration=auto_delete_duration,
         **disposition_kwargs,
     )
+
+    await runtime_intents.after_submit(intent_id, job_id)
 
     # Resolve backend_name for logging and dispatch
     backend_name = queue._resolve_backend_info(tool_id, None, provider.provider_id)[0]

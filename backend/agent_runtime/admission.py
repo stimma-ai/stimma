@@ -1,0 +1,167 @@
+"""The admission barrier: every tool call for a chat passes here before it runs.
+
+Under one lock per chat:
+
+- A fenced chat (Stop, or a pause about to interrupt the turn) refuses new
+  calls, so nothing new starts between the decision and the interrupt.
+- An open pause refuses new calls with "paused for the user"; the refused
+  calls are recorded (``runtime_jobs`` state ``refused``) and listed when the
+  answer starts the next turn.
+- A call that needs the user (``ask_user``, or one that needs permission)
+  records the pause and its card in one transaction and fences the chat.
+  Siblings already running are asked to move to the background.
+
+Approvals bind to the exact arguments (``args_hash``) and are claimed once.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Optional
+
+from sqlalchemy import select
+
+from core.logging import get_logger
+
+from .ledger import args_hash
+
+log = get_logger(__name__)
+
+PAUSED_TEXT = ("Not run: this chat is waiting for the user to answer. If the call is still needed after "
+               "they answer, issue it again.")
+STOPPED_TEXT = "Not run: the user stopped this turn."
+ASK_TEXT = ("The question is shown to the user. Stop here and end your turn; their answer arrives as the "
+            "next message.")
+PERMISSION_TEXT = ("This call needs the user's permission, and the request is shown to them. Stop here and end "
+                   "your turn; if they approve, the call runs exactly as issued and its result arrives as the "
+                   "next message.")
+
+
+@dataclass
+class Gate:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    fenced: bool = False
+    reason: str = ""
+    # Pauses recorded this turn, by tool_use_id: the actor interrupts once each has committed.
+    paused: set[str] = field(default_factory=set)
+
+
+_gates: dict[tuple[str, int], Gate] = {}
+
+
+def gate(chat_key: tuple[str, int]) -> Gate:
+    return _gates.setdefault(chat_key, Gate())
+
+
+def fence(chat_key: tuple[str, int], reason: str) -> None:
+    g = gate(chat_key)
+    g.fenced = True
+    g.reason = reason
+
+
+def reopen(chat_key: tuple[str, int]) -> None:
+    """A new turn starts: admission opens again (an open pause still refuses)."""
+    g = gate(chat_key)
+    g.fenced = False
+    g.reason = ""
+    g.paused.clear()
+
+
+async def open_pause(session, chat_id: int):
+    from database import RuntimePause
+    return (await session.execute(
+        select(RuntimePause).where(RuntimePause.chat_id == chat_id, RuntimePause.state == "open",
+                                   RuntimePause.deleted_at.is_(None)).order_by(RuntimePause.id.desc()).limit(1)
+    )).scalar_one_or_none()
+
+
+async def _ask_card(session, chat, tool_use_id: str, args: dict, workspace_dir: Optional[str]) -> dict:
+    from agent.hitl import HumanActionRequest
+    from agent.v2.service import _resolve_ask_option_media
+    from agent.v2.workspace import get_project_workspace
+
+    project_dir = get_project_workspace(chat.project_id)
+    project_dir = str(project_dir) if project_dir else None
+    options = await _resolve_ask_option_media(args.get("options"), workspace_dir, session, chat.id, project_dir)
+    questions = args.get("questions")
+    if questions:
+        questions = [
+            {**q, "options": await _resolve_ask_option_media(q.get("options"), workspace_dir, session, chat.id,
+                                                             project_dir)} if isinstance(q, dict) else q
+            for q in questions
+        ]
+    return HumanActionRequest(
+        type="ask_user", prompt=args.get("question", ""), ask_options=options, ask_questions=questions,
+        ask_question_index=args.get("question_index"), ask_question_total=args.get("question_total"),
+        ask_question_plan=args.get("question_plan"), node_id=tool_use_id, tool_call_id=tool_use_id,
+    ).to_dict()
+
+
+def _permission_card(name: str, args: dict, tool_use_id: str) -> dict:
+    from agent.hitl import HumanActionRequest
+    from agent.v2.service import _build_tool_prompt
+
+    shown = {**args, "_v2_tool_name": name}
+    if name == "call_tool" and args.get("tool_id"):
+        try:
+            from agent.v2.permissions import can_allow_whole_provider
+            from agent.v2.tools.call_tool import _resolve_effective_task_type
+            from providers.registry import ProviderRegistry
+            found = ProviderRegistry().get_tool(args["tool_id"])
+            if found:
+                provider, descriptor = found
+                inputs = args.get("inputs", {}) or {}
+                shown.update({
+                    "_display_name": descriptor.name, "_provider_name": provider.provider_name,
+                    "_provider_id": provider.provider_id,
+                    "_provider_grantable": can_allow_whole_provider(provider.provider_id),
+                    "_task_type": _resolve_effective_task_type(descriptor, inputs) if isinstance(inputs, dict) else None,
+                })
+        except Exception:
+            pass
+    return HumanActionRequest(
+        type="v2_tool_permission", prompt=_build_tool_prompt(name, shown), node_id=tool_use_id,
+        tool_call_id=tool_use_id, v2_tool_args=shown,
+    ).to_dict()
+
+
+async def record_pause(session, ws_manager, chat, *, kind: str, tool_use_id: str, name: str, args: dict,
+                       workspace_dir: Optional[str], generation: int):
+    """Record a pause and its card, and the call's job row, in one transaction. Returns (pause, item)."""
+    from database import ChatItem, RuntimePause
+
+    from .ledger import Ledger, Receipt
+
+    card = (await _ask_card(session, chat, tool_use_id, args, workspace_dir) if kind == "ask_user"
+            else _permission_card(name, args, tool_use_id))
+    pause = RuntimePause(chat_id=chat.id, kind=kind, tool_use_id=tool_use_id, tool_name=name,
+                         args_json=json.dumps(args, default=str), args_hash=args_hash(name, args), state="open")
+    item = ChatItem(chat_id=chat.id, item_type="hitl_request", item_metadata=json.dumps(card))
+    job = Ledger.new_row(chat.id, generation, tool_use_id, name, args, state="paused")
+    job.receipt = Receipt.text(ASK_TEXT if kind == "ask_user" else PERMISSION_TEXT).to_json()
+    session.add_all([pause, item, job])
+    await session.commit()
+    await ws_manager.broadcast("chat_item_created", {"chat_id": chat.id, "item": item.to_dict()})
+    return pause, item
+
+
+async def record_refusal(session, chat_id: int, *, generation: int, tool_use_id: str, name: str, args: dict,
+                         text: str) -> None:
+    from .ledger import Ledger, Receipt
+
+    job = Ledger.new_row(chat_id, generation, tool_use_id, name, args, state="refused")
+    job.receipt = Receipt.text(text, is_error=True).to_json()
+    job.settled_at = datetime.utcnow()
+    session.add(job)
+    await session.commit()
+
+
+async def refused_since(session, chat_id: int, since) -> list:
+    from database import RuntimeJob
+    return list((await session.execute(
+        select(RuntimeJob).where(RuntimeJob.chat_id == chat_id, RuntimeJob.state == "refused",
+                                 RuntimeJob.started_at >= since, RuntimeJob.deleted_at.is_(None))
+        .order_by(RuntimeJob.id)
+    )).scalars().all())

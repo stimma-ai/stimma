@@ -1,0 +1,239 @@
+"""The job ledger: every tool call the runtime runs, its running task, and its result receipt.
+
+Each call the runtime admits gets a ``runtime_jobs`` row before the tool runs.
+The ledger, not the MCP request handler, owns the task that runs it, so a
+cancel from the harness can't take a running job down by accident: what a
+cancel means is the job's ``decision``:
+
+- ``detach``: Stop with "keep generating", a pause, or the call passing
+  :data:`DETACH_AFTER_SECONDS`. A ``run_code``/``run_file`` moves to the
+  background and the call's result is its ``bg-N`` handle.
+- ``kill``: Stop. The task is cancelled.
+- ``none``: a harness cancel with no decision (an interrupt we didn't ask
+  for) kills too.
+
+The result (or detach handle) is written as the job's receipt, in the same
+commit as the tool_result chat item, before it is returned over MCP. A call
+the harness retries with the same tool_use_id gets the receipt back instead
+of a second run.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Awaitable, Callable, Optional
+
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from core.logging import get_logger
+
+log = get_logger(__name__)
+
+# No tool call stays open longer than this: a detachable job moves to the background.
+DETACH_AFTER_SECONDS = 120.0
+DETACHABLE = frozenset({"run_code", "run_file"})
+FINAL = frozenset({"done", "failed", "cancelled", "interrupted", "outcome_unknown", "refused"})
+
+
+def args_hash(name: str, args: Any) -> str:
+    body = json.dumps({"name": name, "args": args}, sort_keys=True, default=str)
+    return hashlib.sha256(body.encode()).hexdigest()
+
+
+@dataclass
+class Receipt:
+    """What the model is given for one call: text and image blocks, and whether it failed."""
+    content: list[dict]
+    is_error: bool = False
+    delivered: bool = False
+
+    def to_json(self) -> str:
+        return json.dumps({"content": self.content, "is_error": self.is_error, "delivered": self.delivered})
+
+    @classmethod
+    def from_json(cls, raw: Optional[str]) -> Optional["Receipt"]:
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        return cls(content=list(data.get("content") or []), is_error=bool(data.get("is_error")),
+                   delivered=bool(data.get("delivered")))
+
+    @classmethod
+    def text(cls, text: str, *, is_error: bool = False) -> "Receipt":
+        return cls(content=[{"type": "text", "text": text}], is_error=is_error)
+
+    def summary(self, limit: int = 400) -> str:
+        texts = [c.get("text", "") for c in self.content if c.get("type") == "text"]
+        joined = " ".join(t for t in texts if t).strip()
+        return joined[:limit] + ("…" if len(joined) > limit else "")
+
+
+@dataclass
+class Running:
+    job_id: int
+    chat_key: tuple[str, int]
+    tool_name: str
+    task: asyncio.Task
+    started: float
+    detach_timer: Optional[asyncio.TimerHandle] = None
+    done: asyncio.Event = field(default_factory=asyncio.Event)
+    receipt: Optional[Receipt] = None
+
+
+class Ledger:
+    """Process-wide registry of running jobs; the rows are the durable record."""
+
+    def __init__(self) -> None:
+        self._running: dict[int, Running] = {}
+
+    # -- rows ---------------------------------------------------------------
+
+    @staticmethod
+    async def find(session: AsyncSession, chat_id: int, tool_use_id: str):
+        from database import RuntimeJob
+        return (await session.execute(
+            select(RuntimeJob).where(RuntimeJob.chat_id == chat_id, RuntimeJob.tool_use_id == tool_use_id,
+                                     RuntimeJob.deleted_at.is_(None)).order_by(RuntimeJob.id.desc()).limit(1)
+        )).scalar_one_or_none()
+
+    @staticmethod
+    def new_row(chat_id: int, generation: int, tool_use_id: str, name: str, args: dict, *, state: str = "admitted"):
+        from database import RuntimeJob
+        return RuntimeJob(
+            chat_id=chat_id, generation=generation, tool_use_id=tool_use_id, tool_name=name,
+            args_hash=args_hash(name, args), args_json=json.dumps(args, default=str),
+            intent_id=f"intent-{uuid.uuid4().hex}", state=state,
+        )
+
+    @staticmethod
+    async def write_receipt(session: AsyncSession, job_id: int, receipt: Receipt, state: str,
+                            bg_id: Optional[str] = None) -> None:
+        from database import RuntimeJob
+        values: dict[str, Any] = {"receipt": receipt.to_json(), "state": state}
+        if state in FINAL:
+            values["settled_at"] = datetime.utcnow()
+        if bg_id:
+            values["bg_id"] = bg_id
+        await session.execute(update(RuntimeJob).where(RuntimeJob.id == job_id).values(**values))
+
+    @staticmethod
+    async def mark_delivered(session: AsyncSession, job_id: int) -> None:
+        from database import RuntimeJob
+        job = await session.get(RuntimeJob, job_id)
+        receipt = Receipt.from_json(job.receipt) if job else None
+        if receipt is not None and not receipt.delivered:
+            receipt.delivered = True
+            job.receipt = receipt.to_json()
+            await session.commit()
+
+    # -- running ------------------------------------------------------------
+
+    def running(self, job_id: int) -> Optional[Running]:
+        return self._running.get(job_id)
+
+    def running_for_chat(self, chat_key: tuple[str, int]) -> list[Running]:
+        return [r for r in self._running.values() if r.chat_key == chat_key]
+
+    def start(self, job_id: int, chat_key: tuple[str, int], tool_name: str,
+              work: Callable[[], Awaitable[Receipt]]) -> Running:
+        """Run ``work`` under the ledger. Its task is never cancelled by the caller's cancel."""
+        loop = asyncio.get_running_loop()
+        run: Running
+
+        async def body() -> Receipt:
+            try:
+                return await work()
+            finally:
+                if run.detach_timer is not None:
+                    run.detach_timer.cancel()
+                self._running.pop(job_id, None)
+                run.done.set()
+
+        task = asyncio.create_task(body(), name=f"runtime-job-{job_id}")
+        run = Running(job_id=job_id, chat_key=chat_key, tool_name=tool_name, task=task, started=loop.time())
+        self._running[job_id] = run
+        if tool_name in DETACHABLE:
+            run.detach_timer = loop.call_later(
+                DETACH_AFTER_SECONDS, lambda: asyncio.create_task(self.detach(job_id, reason="long", wake=True)))
+        return run
+
+    async def detach(self, job_id: int, *, reason: str, wake: bool) -> bool:
+        """Move a running run_code/run_file to the background. True if it was asked to."""
+        run = self._running.get(job_id)
+        if run is None or run.tool_name not in DETACHABLE:
+            return False
+        from agent.v2 import background as bg
+        from core.profile_context import ProfileScope
+
+        with ProfileScope(run.chat_key[0]):
+            fg = bg.get_foreground(run.chat_key[1])
+        if fg is None:
+            return False
+        fg.detach_wake = wake
+        fg.detach_reason = reason
+        fg.detach_requested.set()
+        log.info("runtime job detaching", job=job_id, reason=reason)
+        return True
+
+    async def set_decision(self, session: AsyncSession, chat_id: int, decision: str) -> list[int]:
+        """Record what a cancel means for this chat's running jobs. Returns their ids."""
+        from database import RuntimeJob
+        rows = (await session.execute(
+            select(RuntimeJob).where(RuntimeJob.chat_id == chat_id, RuntimeJob.state.in_(("admitted", "running")),
+                                     RuntimeJob.deleted_at.is_(None))
+        )).scalars().all()
+        for row in rows:
+            row.decision = decision
+        await session.commit()
+        return [row.id for row in rows]
+
+    async def cancelled_by_harness(self, session: AsyncSession, job_id: int) -> None:
+        """The harness cancelled the call (interrupt or Stop): carry out the job's decision."""
+        from database import RuntimeJob
+        run = self._running.get(job_id)
+        if run is None:
+            return
+        row = await session.get(RuntimeJob, job_id)
+        decision = row.decision if row is not None else "kill"
+        if decision == "detach" and await self.detach(job_id, reason="stop", wake=False):
+            return
+        if decision == "detach" and run.tool_name not in DETACHABLE:
+            return  # finishes on its own; its receipt is kept for the next turn
+        run.task.cancel()
+
+    async def cancel_chat(self, chat_key: tuple[str, int], *, keep_generating: bool) -> None:
+        """Stop: detach what can keep generating (when asked), cancel the rest."""
+        for run in self.running_for_chat(chat_key):
+            if keep_generating and await self.detach(run.job_id, reason="stop", wake=False):
+                continue
+            run.task.cancel()
+
+
+ledger = Ledger()
+
+
+async def settle_lost_jobs(session: AsyncSession) -> list[int]:
+    """After a restart: jobs that were still running are interrupted. Returns their ids.
+
+    Their generations are reconciled separately (``intents.reconcile``); a
+    job's own receipt, if it was written, stands.
+    """
+    from database import RuntimeJob
+    rows = (await session.execute(
+        select(RuntimeJob).where(RuntimeJob.state.in_(("admitted", "running")), RuntimeJob.deleted_at.is_(None))
+    )).scalars().all()
+    for row in rows:
+        if ledger.running(row.id) is not None:
+            continue
+        row.state = "interrupted"
+        row.settled_at = datetime.utcnow()
+    await session.commit()
+    return [row.id for row in rows]
