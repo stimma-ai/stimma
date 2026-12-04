@@ -21,6 +21,14 @@ from routes import models as models_route
 from routes import settings as settings_route
 
 
+@pytest.fixture(autouse=True)
+def _keep_role_choices_in_memory(monkeypatch):
+    # Turning a model on can fill model roles; never write them to a real profile.
+    from ai_connections import picker
+
+    monkeypatch.setattr(picker, "set_roles", lambda _assignments: None)
+
+
 def compatible_openrouter_row(model_id="google/gemma-4-31b-it", **overrides):
     row = {
         "id": model_id,
