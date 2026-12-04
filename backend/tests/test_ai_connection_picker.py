@@ -142,30 +142,29 @@ class TestRolesOnConnect:
             "agent": "claude-plan:claude-opus-9-1", "fast": "claude-plan:claude-haiku-9-0",
         }
 
-    async def test_slots_that_still_work_are_kept(self, world):
+    async def test_a_slot_the_person_set_is_never_replaced(self, world):
         world.settings.llm_providers.append(local_provider())
         world.roles.update({"agent": "local-box:qwen", "fast": "gone-box:old-model"})
         await picker.plan_connected("claude", claude_models())
-        assert world.roles["agent"] == "local-box:qwen", "a working choice is never replaced"
-        assert world.roles["fast"] == "claude-plan:claude-haiku-9-0", "a dead choice is"
+        # A choice that can't run yields only for each run; the saved one stays.
+        assert world.roles == {"agent": "local-box:qwen", "fast": "gone-box:old-model"}
 
-    @pytest.mark.parametrize("cloud_chat,signed_in,kept", [
-        (True, True, True),    # runs as pinned, even with the same model on an API key
-        (True, False, False),  # can't run: signed out
-        (False, False, True),  # off: yields for now, comes back when turned on
+    @pytest.mark.parametrize("cloud_chat,signed_in,lockdown", [
+        (True, True, False),   # runs as pinned, even with the same model on an API key
+        (True, False, False),  # can't run now: signed out
+        (True, True, True),    # can't run now: Privacy Lockdown
+        (False, False, False), # off: yields for now, comes back when turned on
     ])
-    async def test_a_cloud_pin_is_kept_while_it_can_run(self, world, monkeypatch, cloud_chat, signed_in, kept):
+    async def test_a_cloud_pin_is_kept_whether_or_not_it_can_run(
+            self, world, monkeypatch, cloud_chat, signed_in, lockdown):
         import llm_resolver
 
         cloud = "stimma:claude-opus-5-5"
         monkeypatch.setattr(llm_resolver, "cloud_chat_enabled", lambda profile_id=None: cloud_chat)
+        monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: lockdown)
         if signed_in:
             monkeypatch.setattr("auth_storage.load_auth_state", lambda: {"credits": 0, "ever_had_credits": True})
-        world.settings.llm_providers.append(LLMProviderConfig(
-            id="claude-key", kind="anthropic", name="Anthropic", base_url="https://api.anthropic.com",
-            api_key="test-key", models=[LLMProviderModelConfig(
-                id="claude-key:claude-opus-5-5", model_id="claude-opus-5-5", name="Opus",
-                model_vendor="anthropic", last_test_passed=True)]))
+        world.settings.llm_providers.append(local_provider())
         llm_resolver.set_catalog_cache([{"slug": cloud, "name": "Opus", "model_vendor": "anthropic",
                                          "canonical_model_id": "anthropic:claude-opus-5-5"}])
         try:
@@ -173,11 +172,36 @@ class TestRolesOnConnect:
             await picker.plan_connected("claude", claude_models())
         finally:
             llm_resolver.set_catalog_cache([])
-        assert (world.roles["agent"] == cloud) is kept
+        assert world.roles["agent"] == cloud
+
+    async def test_only_an_automatic_slot_that_finds_nothing_is_filled(self, world):
+        world.roles.update({"agent": "gone-box:old-model"})
+        await picker.plan_connected("claude", claude_models())
+        assert world.roles == {"agent": "gone-box:old-model", "fast": "claude-plan:claude-haiku-9-0"}
 
     async def test_automatic_that_finds_a_model_counts_as_set(self, world):
         world.settings.llm_providers.append(local_provider())
         await picker.plan_connected("claude", claude_models())
+        assert world.roles == {"agent": "auto", "fast": "auto"}
+
+    async def test_automatic_that_runs_on_stimma_cloud_counts_as_set(self, world, monkeypatch):
+        import firebase_auth
+        import llm_resolver
+
+        async def token(*args, **kwargs):
+            return "token"
+
+        monkeypatch.setattr(firebase_auth, "get_valid_id_token", token)
+        monkeypatch.setattr(llm_resolver, "cloud_chat_enabled", lambda profile_id=None: True)
+        monkeypatch.setattr("auth_storage.load_auth_state", lambda: {"credits": 5, "ever_had_credits": True})
+        llm_resolver.set_catalog_cache([{"slug": f"stimma:{m}", "name": m, "model_vendor": "anthropic",
+                                         "canonical_model_id": f"anthropic:{m}"}
+                                        for m in ("claude-opus-5-5", "claude-haiku-5-5")])
+        try:
+            assert await picker.roles_without_model() == []
+            await picker.plan_connected("claude", claude_models())
+        finally:
+            llm_resolver.set_catalog_cache([])
         assert world.roles == {"agent": "auto", "fast": "auto"}
 
     async def test_plan_without_marked_defaults_uses_its_first_model(self, world):

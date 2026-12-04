@@ -175,39 +175,16 @@ async def _slug_runs(role: str, slug: str) -> bool:
     if llm_resolver._get_provider_model_config(slug, role=role) is not None:
         return True
     if slug.startswith("stimma:"):
-        return _cloud_pin_kept(slug)
+        return llm_resolver.cloud_model_runs_now(slug)
     return False
 
 
-def _cloud_pin_kept(slug: str) -> bool:
-    """Whether a slot pinned to a Stimma Cloud model keeps its pin when slots are filled.
-
-    With Cloud chat on, the pin runs as pinned while the account can pay for it
-    (a zero balance is fixed by topping up, not by a different model), even
-    when another connection offers the same model. With Cloud chat off the pin
-    already yields at run time, and keeping it brings it back when Cloud chat
-    is turned on again.
-    """
-    import llm_resolver
-    from auth_storage import load_auth_state
-    from privacy_lockdown import is_privacy_lockdown_enabled
-
-    if not llm_resolver.cloud_chat_enabled():
-        return True
-    if is_privacy_lockdown_enabled():
-        return False
-    try:
-        if not llm_resolver.account_ever_had_credits(load_auth_state()):
-            return False
-    except Exception:  # noqa: BLE001 — unreadable auth state means signed out
-        return False
-    return not llm_resolver._catalog_cache or slug in llm_resolver.get_known_catalog_slugs()
-
-
 async def roles_without_model() -> list[str]:
-    """Profile slots ("agent", "fast") that name nothing that can run now.
+    """Profile slots ("agent", "fast") left on Automatic that find nothing to run.
 
-    Automatic with nothing to pick counts as nothing.
+    These are the only slots connecting something fills. A slot the person
+    set keeps its choice, whether or not that model can run right now: a
+    choice that can't run yields to another model only for that run.
     """
     import llm_resolver
 
@@ -215,14 +192,11 @@ async def roles_without_model() -> list[str]:
     missing = []
     for slot, role in SLOT_ROLES.items():
         slug = llm_resolver.normalize_model_slug(settings.get_role_model_slug(role)) or "auto"
-        if slug == "auto":
-            # Automatic counts as set only while it finds something that runs.
-            resolved = await llm_resolver.resolve_auto_slug(role)
-            runs = bool(resolved and resolved != "auto" and await _slug_runs(role, resolved))
-            runs = runs or await _slug_runs(role, "local")
-        else:
-            runs = await _slug_runs(role, slug)
-        if not runs:
+        if slug != "auto":
+            continue
+        resolved = await llm_resolver.resolve_auto_slug(role)
+        runs = bool(resolved and resolved != "auto" and await _slug_runs(role, resolved))
+        if not (runs or await _slug_runs(role, "local")):
             missing.append(slot)
     return missing
 
