@@ -2720,6 +2720,8 @@ async def put_cloud_chat_models(request: CloudChatModelsSetting):
         set_cloud_chat_models(get_current_profile(), request.enabled)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    # Other windows and devices re-read their model lists.
+    await ws_manager.broadcast("llm_providers_updated", {}, include_profile=False)
     return CloudChatModelsSetting(enabled=request.enabled)
 
 

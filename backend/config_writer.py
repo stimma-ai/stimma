@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import stat
+import threading
 import uuid
 from datetime import datetime
 from contextlib import contextmanager
@@ -21,6 +22,10 @@ import app_dirs
 # Flag to suppress "Config Reloaded" toast when the app itself wrote the config.
 # Set by _atomic_write_config, checked/cleared by watch_config_file in app.py.
 _app_initiated_write = False
+
+# Serializes read-modify-write cycles on config.yaml for the writers that check
+# what is saved before writing (and the writers those checks must not miss).
+_config_lock = threading.RLock()
 
 
 def get_config_path() -> Path:
@@ -119,16 +124,54 @@ def patch_profile_section(profile_id: str, section: str, value: Any) -> None:
     Raises:
         ValueError: If the profile is not found.
     """
-    data, yaml = _load_config_yaml()
+    with _config_lock:
+        data, yaml = _load_config_yaml()
 
-    profile_idx = _find_profile_index(data, profile_id)
-    if profile_idx is None:
-        raise ValueError(f"Profile '{profile_id}' not found in config")
+        profile_idx = _find_profile_index(data, profile_id)
+        if profile_idx is None:
+            raise ValueError(f"Profile '{profile_id}' not found in config")
 
-    # Update the section
-    data['profiles'][profile_idx][section] = value
+        # Update the section
+        data['profiles'][profile_idx][section] = value
 
-    _atomic_write_config(data, yaml)
+        _atomic_write_config(data, yaml)
+
+
+def set_profile_section_if_unset(profile_id: str, section: str, value: Any) -> bool:
+    """Save ``value`` only while the profile still has no value for ``section``.
+
+    Returns whether it was saved. A value written in the meantime (by the
+    person, another window, another process) is kept.
+
+    Raises:
+        ValueError: If the profile is not found.
+    """
+    with _config_lock:
+        data, yaml = _load_config_yaml()
+        profile_idx = _find_profile_index(data, profile_id)
+        if profile_idx is None:
+            raise ValueError(f"Profile '{profile_id}' not found in config")
+        profile = data['profiles'][profile_idx]
+        if profile.get(section) is not None:
+            return False
+        profile[section] = value
+        _atomic_write_config(data, yaml)
+        return True
+
+
+def save_profiles_if_none(profiles: List[Dict[str, Any]]) -> bool:
+    """Write ``profiles`` into a config that has no profiles list yet.
+
+    An older config without one gets a profile made up each time it is read;
+    saving it keeps what was decided for that profile. Returns whether it was saved.
+    """
+    with _config_lock:
+        data, yaml = _load_config_yaml()
+        if data.get('profiles'):
+            return False
+        data['profiles'] = profiles
+        _atomic_write_config(data, yaml)
+        return True
 
 
 def remove_profile_section(profile_id: str, section: str) -> bool:

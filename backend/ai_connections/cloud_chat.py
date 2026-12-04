@@ -91,13 +91,50 @@ class _Usage:
             self.automatic.add(role)
 
 
-def _raw_profiles() -> dict[str, dict]:
-    """Profiles as saved, before any reading folds or fills them in."""
+def _raw_profiles() -> Optional[dict[str, dict]]:
+    """Profiles as saved, before any reading folds or fills them in.
+
+    None for an older config with no profiles list, whose one profile exists
+    only in memory until something saves it.
+    """
     import app_dirs
     import yaml
 
     data = yaml.safe_load(app_dirs.get_config_path().read_text()) or {}
+    if "profiles" not in data:
+        return None
     return {p.get("id"): p for p in data.get("profiles") or [] if isinstance(p, dict)}
+
+
+def _saved_form(profile, cloud_chat_models: bool) -> dict:
+    """A profile that exists only in memory, as it would be saved."""
+    return {
+        "id": profile.id,
+        "name": profile.name,
+        "folders": [folder.model_dump() for folder in profile.folders],
+        "legacy_managed_roots": list(profile.legacy_managed_roots),
+        "markers": [marker.model_dump(exclude_none=True) for marker in profile.markers],
+        "cloud_chat_models": cloud_chat_models,
+    }
+
+
+def _save_decision(profile, uses: bool, in_memory: bool) -> bool:
+    """Save the decision unless one was saved meanwhile. Returns whether it was."""
+    from config_writer import save_profiles_if_none, set_profile_section_if_unset
+
+    if in_memory:
+        return save_profiles_if_none([_saved_form(profile, uses)])
+    return set_profile_section_if_unset(profile.id, "cloud_chat_models", uses)
+
+
+async def _announce_decisions() -> None:
+    """Pickers and Settings re-read the model list once the decision is saved."""
+    from utils.websocket import ws_manager
+
+    try:
+        await ws_manager.broadcast("llm_providers_updated", {}, include_profile=False)
+    except Exception:  # noqa: BLE001 — open windows catch up on their next read
+        log.info("could not announce the cloud chat models decision", exc_info=True)
 
 
 def _selection_model(value: Any) -> Optional[str]:
@@ -198,13 +235,18 @@ def automatic_ran_on_cloud(roles: set[str]) -> bool:
 
 
 async def migrate_cloud_chat_models() -> list[str]:
-    """Decide each undecided profile's setting. Returns the profiles turned on."""
+    """Decide each undecided profile's setting. Returns the profiles turned on.
+
+    The decision is saved only where the profile is still undecided when it is
+    written: a choice the person made while this ran is kept.
+    """
     from config import get_settings, reload_settings
-    from config_writer import patch_profile_section
 
     settings = get_settings()
     raw = _raw_profiles()
-    undecided = [p.id for p in settings.profiles
+    in_memory = raw is None
+    raw = raw or {}
+    undecided = [p for p in settings.profiles
                  if (raw.get(p.id) or {}).get("cloud_chat_models") is None]
     if not undecided:
         return []
@@ -212,7 +254,9 @@ async def migrate_cloud_chat_models() -> list[str]:
     cloud = _cloud_could_answer()
     catalog: Optional[bool] = None
     turned_on = []
-    for profile_id in undecided:
+    saved = 0
+    for profile in undecided:
+        profile_id = profile.id
         try:
             usage = await profile_usage(profile_id, raw.get(profile_id) or {})
             if usage.cloud_pin:
@@ -230,13 +274,17 @@ async def migrate_cloud_chat_models() -> list[str]:
                         exc_info=True)
             uses = True
         try:
-            patch_profile_section(profile_id, "cloud_chat_models", uses)
+            if not _save_decision(profile, uses, in_memory):
+                continue
         except Exception:  # noqa: BLE001 — undecided stays on; try again next start
             log.warning("could not save the cloud chat models decision", profile=profile_id,
                         exc_info=True)
             continue
+        saved += 1
         if uses:
             turned_on.append(profile_id)
-    reload_settings()
-    log.info("cloud chat models decided", turned_on=turned_on, decided=len(undecided))
+    if saved:
+        reload_settings()
+        await _announce_decisions()
+    log.info("cloud chat models decided", turned_on=turned_on, decided=saved)
     return turned_on

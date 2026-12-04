@@ -106,6 +106,12 @@ def install(tmp_path, monkeypatch):
     return Install()
 
 
+def llm_resolver_cloud_chat(profile_id: str) -> bool:
+    import llm_resolver
+
+    return llm_resolver.cloud_chat_enabled(profile_id)
+
+
 class TestSlots:
     def test_older_role_choices_fold_into_two_slots(self):
         models = ProfileAgentModels.model_validate({
@@ -335,6 +341,59 @@ class TestCloudChatUpgrade:
         assert await self._run() == ["restored"]
         assert self._decided(install) == {"kept-off": False, "on": True, "restored": True}
 
+    async def test_a_choice_made_while_deciding_is_kept(self, install, library, monkeypatch):
+        """The person turns the setting on or off while the upgrade waits on the model list."""
+        from ai_connections import cloud_chat
+
+        library["entries"] = CLOUD_CATALOG
+        install.sign_in()
+        install.write([_older("qwen", {"quick_task": LOCAL}), _older("other", {"agent": LOCAL})],
+                      providers=[_local_provider()])
+        load = cloud_chat._load_cloud_catalog
+
+        async def load_while_the_person_chooses():
+            cloud_chat.set_cloud_chat_models("qwen", False)
+            cloud_chat.set_cloud_chat_models("other", True)
+            return await load()
+
+        monkeypatch.setattr(cloud_chat, "_load_cloud_catalog", load_while_the_person_chooses)
+        # Left alone, "qwen" would be decided on and "other" off.
+        assert await self._run() == []
+        assert self._decided(install) == {"qwen": False, "other": True}
+
+    async def test_open_windows_reload_once_decided(self, install, monkeypatch):
+        from utils.websocket import ws_manager
+
+        sent = []
+
+        async def broadcast(event, data, include_profile=True, **kwargs):
+            sent.append((event, data, include_profile))
+
+        monkeypatch.setattr(ws_manager, "broadcast", broadcast)
+        install.write([_older("auto")])
+        assert await self._run() == []
+        assert sent == [("llm_providers_updated", {}, False)]
+        # Nothing left to decide: nothing to announce.
+        assert await self._run() == []
+        assert len(sent) == 1
+
+    async def test_an_older_config_without_profiles_keeps_its_decision(self, install):
+        """Its one profile exists only in memory until the decision saves it."""
+        install.write([])
+        saved = install.saved()
+        saved.pop("profiles")
+        app_dirs.get_config_path().write_text(yaml.safe_dump(saved))
+        profile_id = config.reload_settings().profiles[0].id
+        assert llm_resolver_cloud_chat(profile_id) is True
+
+        assert await self._run() == []
+        (profile,) = install.saved()["profiles"]
+        assert (profile["id"], profile["name"], profile["cloud_chat_models"]) == (profile_id, "Default", False)
+        # Decided for good: the same profile on the next start, nothing left to decide.
+        assert config.reload_settings().profiles[0].id == profile_id
+        assert llm_resolver_cloud_chat(profile_id) is False
+        assert await self._run() == []
+
     def test_undecided_keeps_cloud_chat_and_new_profiles_start_without(self, install):
         import llm_resolver
 
@@ -462,3 +521,26 @@ class TestCloudChatSetting:
             assert settings_route._compute_readiness(settings).has_agent_llm is False
         with ProfileScope("on"):
             assert settings_route._compute_readiness(settings).has_agent_llm is True
+
+
+class TestFreshInstall:
+    @pytest.mark.parametrize("template", [True, False])
+    def test_the_first_profile_starts_without_cloud_chat(self, tmp_path, monkeypatch, template):
+        import llm_resolver
+
+        data_dir = tmp_path / "data"
+        monkeypatch.setattr(app_dirs, "get_data_dir", lambda: data_dir)
+        monkeypatch.setattr(app_dirs, "get_cache_dir", lambda: tmp_path / "cache")
+        monkeypatch.setattr(app_dirs, "get_config_path", lambda: data_dir / "config.yaml")
+        monkeypatch.setattr(app_dirs, "get_profile_dir",
+                            lambda profile_id=None: data_dir / (profile_id or "default"))
+        monkeypatch.setattr(config, "settings", None)
+        if not template:
+            real_exists = config.Path.exists
+            monkeypatch.setattr(config.Path, "exists", lambda self: (
+                False if self.name == "config.default.yaml" else real_exists(self)))
+
+        config.ensure_config_exists()
+        (profile,) = yaml.safe_load((data_dir / "config.yaml").read_text())["profiles"]
+        assert profile["cloud_chat_models"] is False
+        assert llm_resolver.cloud_chat_enabled(config.reload_settings().profiles[0].id) is False

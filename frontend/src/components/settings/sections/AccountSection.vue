@@ -197,11 +197,12 @@
 
 <script setup>
 import { formatDate as formatDateValue } from '../../../utils/timeFormat'
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import axios from 'axios'
 import { getApiBase } from '../../../apiConfig'
 import { useAvailableModels } from '../../../composables/useAvailableModels'
 import { useProfile } from '../../../composables/useProfile'
+import { useWebSocket } from '../../../composables/useWebSocket'
 import { reportActionError } from '../../../composables/useToasts'
 import SettingRow from '../SettingRow.vue'
 import Toggle from '../../ui/Toggle.vue'
@@ -263,6 +264,11 @@ async function setCloudChat(enabled) {
 }
 
 watch(currentProfileId, loadCloudChat)
+// Saved elsewhere (another window, or decided at startup): show it here too.
+const stopFollowingCloudChat = useWebSocket().on('llm_providers_updated', () => {
+  if (!cloudChatSaving.value) loadCloudChat()
+})
+onUnmounted(stopFollowingCloudChat)
 
 const cloudErrorMessage = computed(() => {
   return cloudError.value?.message || "Couldn't load account info."
