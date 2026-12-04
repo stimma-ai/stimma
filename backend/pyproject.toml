@@ -65,6 +65,7 @@ dependencies = [
     # Reliable cross-platform interface enumeration for LAN + Tailscale routes.
     "psutil>=5.9",
     "claude-agent-sdk>=0.2.189,<0.3",
+    "pydantic-ai-slim>=2.78,<3",
 ]
 
 [project.optional-dependencies]

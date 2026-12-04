@@ -236,8 +236,8 @@ class Ledger:
         """The harness canceled the call (interrupt or Stop): carry out the job's decision."""
         from database import RuntimeJob
         run = self._running.get(key)
-        if run is None:
-            return
+        if run is None or run.task.cancelling():
+            return  # already being canceled (Stop got there first): let it write its receipt
         row = await session.get(RuntimeJob, run.job_id)
         decision = row.decision if row is not None else "kill"
         if decision == "detach" and await self.detach(key, reason="stop", wake=False):

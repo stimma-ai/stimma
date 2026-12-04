@@ -506,12 +506,15 @@ class ChatActor:
 
     async def _ensure_session(self, session, chat, route: Route, prior: list) -> bool:
         """Attach a harness session for this turn. True when it must be seeded."""
+        if route.kind != "claude":
+            from .drivers.pydantic_ai import attach
+            return await attach(self, session, chat, route)
         from ai_connections.claude import provider as claude
         from ai_connections import claude_launch
         from config import get_settings
 
         from .mcp.tools import chat_tool_names
-        from .tool_calls import execution_workspace_dir
+        from .tool_calls import execution_workspace_dir, tool_scope
 
         located = await claude.locate()
         if located is None:
@@ -542,8 +545,9 @@ class ChatActor:
         await self.close()
         why = sessions.needs_fresh(row, bind=bind, revision=revision, persist=persist)
         resume = row.vendor_session_id if why is None else None
+        scope = tool_scope(chat)  # a flow chat gets the flow tools
         token, grant = grants.issue_chat(profile_id=self.profile_id, chat_id=self.chat_id, workspace_dir=workspace,
-                                         tool_scope="agent", generation=self.generation)
+                                         tool_scope=scope, generation=self.generation)
         from core.listener import port
         from .prompts import system_prompt
 
@@ -551,7 +555,7 @@ class ChatActor:
             program=str(located.path), declared_env=declared, cwd=workspace,
             system_prompt=await system_prompt(session, chat),
             mcp_url=f"http://127.0.0.1:{port()}/agent-mcp/", mcp_token=token,
-            tool_names=chat_tool_names("agent"), model=route.model_id, effort=route.effort,
+            tool_names=chat_tool_names(scope), model=route.model_id, effort=route.effort,
             resume=resume, persist=persist,
         )
         harness = ClaudeSession(spec)
@@ -679,8 +683,8 @@ class ChatActor:
                     model = next(iter(event.model_usage or {}), "") if event.model_usage else ""
                     turn.projection.usage.add(event.usage, event.duration_ms, model)
                     if event.is_error and not turn.stopped and not turn.paused and event.subtype != "error_during_execution":
-                        turn.projection.error = errors.from_turn(event.result, event.api_error_status, event.subtype,
-                                                                 turn.rate_limited, turn.limit_hit)
+                        turn.projection.error = event.error or errors.from_turn(
+                            event.result, event.api_error_status, event.subtype, turn.rate_limited, turn.limit_hit)
                     if event.taken_in is not None:
                         turn.awaiting.difference_update(event.taken_in)
                     if turn.stopped or turn.paused:

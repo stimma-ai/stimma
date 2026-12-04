@@ -708,3 +708,33 @@ async def test_setting_a_pin_between_turns_restarts_claude_without_saving_anythi
                                       json={"current_pin": "4321", "new_pin": None})
         assert response.status_code == 200, response.text
         keep_plan()
+
+
+async def test_a_flow_chat_runs_on_claude_with_the_flow_tools(client, db_session, claude_plan, endpoint_port, events,
+                                                               fake):
+    from agent.v2.tools_registry import get_tools_schema
+    from agent_runtime.actor import actors
+    from agent_runtime.routing import is_runtime_chat
+    from database import Chat
+
+    flow = (await client.post("/api/flows", json={"name": "Claude flow"})).json()
+    async with db_session() as session:
+        row = Chat(name="Flow chat", model_slug=SLUG, flow_id=flow["id"])
+        session.add(row)
+        await session.commit()
+        chat_id = row.id
+        assert await is_runtime_chat(session, row)
+    try:
+        before = len(fake.main_requests())
+        fake.script(Reply(text="Flow ready."))
+        await send(client, chat_id, "build the flow")
+        stopped = await turn_ends(events, chat_id)
+        assert stopped[-1]["reason"] == "completed", stopped
+        assert [i.message_text for i in await items(db_session, chat_id, "assistant_message")] == ["Flow ready."]
+        request = fake.main_requests()[before]
+        offered = {t["name"] for t in request.body["tools"]} - {"DeferredToolPlaceholder"}
+        expected = {q(f["function"]["name"]) for f in get_tools_schema("flow") if f["function"]["name"] != "finish"}
+        assert offered == expected, sorted(offered ^ expected)
+        assert q("flow_update") in offered and q("run_code") not in offered
+    finally:
+        await actors.forget("default", chat_id)

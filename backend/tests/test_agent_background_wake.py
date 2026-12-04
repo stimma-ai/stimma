@@ -1,6 +1,8 @@
 """A finished background task reports back to its chat."""
 import pytest
 
+from tests.helpers.turns import record_turn_starts
+
 
 @pytest.mark.asyncio
 async def test_finished_background_task_wakes_an_idle_chat(db_session, monkeypatch):
@@ -15,6 +17,7 @@ async def test_finished_background_task_wakes_an_idle_chat(db_session, monkeypat
         started.append(chat_id)
 
     monkeypatch.setattr("routes.chats._run_agent_background", fake_run)
+    record_turn_starts(monkeypatch, started.append)
     async with db_session() as s:
         chat = Chat(name="Shots")
         s.add(chat)
@@ -127,6 +130,7 @@ async def test_a_receipt_arriving_as_the_turn_ends_still_reaches_the_chat(db_ses
         woke.append(chat_id)
 
     monkeypatch.setattr("routes.chats._run_agent_background", fake_run)
+    record_turn_starts(monkeypatch, woke.append)
     async with db_session() as session:
         chat = Chat(name="Late receipt")
         session.add(chat)

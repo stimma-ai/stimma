@@ -13,6 +13,7 @@ from sqlalchemy import select
 from contact_sheet import SheetError, normalize_sheet_html, sheet_components
 from database import Asset, AssetRevision, Chat, ChatItem, ContainerMember, MediaItem
 from tests.helpers.media import create_media_item
+from tests.helpers.turns import record_turn_starts
 
 
 def _png(path: Path, color=(200, 80, 40), size=(64, 48)) -> Path:
@@ -151,6 +152,7 @@ def no_agent(monkeypatch):
         return None
 
     monkeypatch.setattr("routes.chats._run_agent_background", _fake_run)
+    record_turn_starts(monkeypatch, lambda chat_id: calls.append({"chat_id": chat_id}))
     monkeypatch.setattr("routes.chats.auto_name_chat", _fake_name)
     return calls
 

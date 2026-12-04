@@ -3,6 +3,8 @@ import json
 from datetime import datetime, timedelta
 
 import pytest
+
+from tests.helpers.turns import record_turn_starts
 from sqlalchemy import select
 
 
@@ -31,11 +33,24 @@ def fire(monkeypatch, db_session):
     from core.profile_context import get_current_profile
 
     delivered = []
+    notes = []
+    signaled = []
 
     async def fake_deliver(chat_id, note, ws, *, wake):
         delivered.append((chat_id, note, wake))
 
     monkeypatch.setattr("agent.v2.service.deliver_background_notification", fake_deliver)
+    # Chats run through the runtime: a firing is a notification and its input,
+    # committed together; the chat's actor is signaled unless Stop came first.
+    from agent_runtime import chats as runtime_chats
+    real_add = runtime_chats.add_notification
+
+    def add_notification(session, chat_id, note):
+        notes.append((chat_id, note))
+        return real_add(session, chat_id, note)
+
+    monkeypatch.setattr(runtime_chats, "add_notification", add_notification)
+    record_turn_starts(monkeypatch, signaled.append)
 
     class _DB:
         async_session_maker = db_session
@@ -47,9 +62,12 @@ def fire(monkeypatch, db_session):
     monkeypatch.setattr("database_registry.get_database_registry", lambda: _Registry())
 
     async def run():
+        notes.clear()
+        signaled.clear()
         n = await timers.fire_due_timers(get_current_profile())
         for _ in range(3):
             await asyncio.sleep(0)
+        delivered.extend((chat_id, note, chat_id in signaled) for chat_id, note in notes)
         return n
 
     run.delivered = delivered
@@ -158,6 +176,7 @@ async def test_timer_message_is_saved_with_timer_metadata(db_session, monkeypatc
         started.append(chat_id)
 
     monkeypatch.setattr("routes.chats._run_agent_background", fake_run)
+    record_turn_starts(monkeypatch, started.append)
     chat_id = await _chat(db_session)
     note = {"text": "<timer>\nYour timer timer-1 fired.\n</timer>", "task": {"id": "timer-1"},
             "metadata": {"timer": {"id": "timer-1", "note": "n", "repeats": False, "fired": 1}}}
@@ -239,13 +258,10 @@ async def test_stop_after_a_firing_is_claimed_records_it_without_waking(db_sessi
         t = await timers.create_timer(s, chat_id, minutes=10, note="Keep going.", repeat=True)
     await _make_due(db_session, t.id)
 
-    real_create_task = __import__("asyncio").create_task
-
-    def stop_then_deliver(coro):
+    async def stop_then_deliver(changed_chat_id):
         timers.note_stop(chat_id)  # the user presses Stop between claim and delivery
-        return real_create_task(coro)
 
-    monkeypatch.setattr("agent.v2.timers.asyncio.create_task", stop_then_deliver)
+    monkeypatch.setattr("agent.v2.timers._broadcast_changed", stop_then_deliver)
     assert await fire() == 1
     (_, _, wake), = fire.delivered
     assert wake is False

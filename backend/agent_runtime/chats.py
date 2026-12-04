@@ -6,6 +6,7 @@ actor is signaled only after that commits.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from typing import Optional
@@ -120,18 +121,15 @@ async def stop(chat_id: int, *, keep_generating: Optional[bool]) -> bool:
     return await actor(chat_id).stop(keep_generating=bool(keep_generating))
 
 
-async def owns_stop(session, chat) -> bool:
-    """Whether Stop goes to this chat's actor: the owner of the turn running now, not the chat's model now.
+async def owns_stop(session, chat, profile_id: Optional[str] = None) -> bool:
+    """Whether Stop (or the desktop's abort) goes to this chat's actor: the owner of the turn running now.
 
-    The user can switch the chat's model while a turn runs; Stop still has to
-    reach whichever loop is running it.
+    Not the chat's model now: the user can switch it while a turn runs, and
+    Stop still has to reach whichever loop is running it.
     """
-    if is_running(chat.id):
+    if is_running(chat.id, profile_id):
         return True
-    from agent.v2.service import get_active_task, is_execution_active
-
-    task = get_active_task(chat.id)
-    if is_execution_active(chat.id) or (task is not None and not task.done()):
+    if _legacy_loop_running(chat.id):
         return False  # Stimma's own loop is running this chat
     from .admission import open_pause
     if await open_pause(session, chat.id) is not None:
@@ -170,3 +168,75 @@ async def forget_chats(session, chat_ids: list[int], profile_id: Optional[str] =
             await inputs.drop_chat(session, chat_id)
         except Exception:  # noqa: BLE001 - deletion goes on regardless
             log.exception("couldn't clear a deleted chat's runtime state")
+
+
+async def wait_idle(chat_id: int, profile_id: Optional[str] = None) -> None:
+    """Until the chat's actor has nothing left to do (idle, or waiting on the user).
+
+    Waiting is never a claim on the turn: a caller canceled while it waits
+    (an outside job taken over from the desktop) leaves the turn running.
+    """
+    found = actor(chat_id, profile_id)
+    while found.task is not None and not found.task.done():
+        await asyncio.shield(found.task)
+
+
+async def start_outside_turn(session, chat, *, media_ids: Optional[list[int]] = None,
+                             artifact_context: Optional[dict] = None, profile_id: Optional[str] = None) -> None:
+    """A turn for the chat's newest user message, written by an outside start; waits until it's done.
+
+    The message is already saved; its input is added once (deduped by the
+    item), and the actor takes it like any other message.
+    """
+    from sqlalchemy import select
+
+    from database import ChatItem
+
+    profile_id = profile_id or _profile()
+    item = (await session.execute(select(ChatItem).where(
+        ChatItem.chat_id == chat.id, ChatItem.item_type == "user_message")
+        .order_by(ChatItem.id.desc()).limit(1))).scalar_one_or_none()
+    if item is not None and not await inputs.exists(session, chat.id, f"item-{item.id}"):
+        await attach_media(session, chat, item, media_ids)
+        enqueue_user(session, chat, item, artifact_context=artifact_context)
+        await session.commit()
+    elif item is None:
+        session.add(inputs.new(chat.id, "continuation", f"continue-{uuid.uuid4().hex}",
+                               {"text": "Please respond to the conversation above."}))
+        await session.commit()
+    signal(chat.id, profile_id)
+    await wait_idle(chat.id, profile_id)
+
+
+ABORT_WAIT_SECONDS = 20.0
+
+
+def _legacy_loop_running(chat_id: int) -> bool:
+    from agent.v2.service import get_active_task, is_execution_active
+
+    task = get_active_task(chat_id)
+    return is_execution_active(chat_id) or (task is not None and not task.done())
+
+
+async def abort(session, chat, *, profile_id: Optional[str] = None) -> Optional[bool]:
+    """The desktop's abort (sent before it edits or replays the conversation): a hard stop.
+
+    It goes to whoever runs the chat's turn now. Returns None when that is
+    Stimma's own loop (the caller aborts it); otherwise stops the chat's
+    actor (running jobs are killed, open cards resolve as interrupted) and
+    returns True once its turn has ended, False if it didn't end in time.
+    """
+    profile_id = profile_id or _profile()
+    if not await owns_stop(session, chat, profile_id):
+        return None
+    owner = actor(chat.id, profile_id)
+    await owner.stop(keep_generating=False, stop_marker=False)
+    try:
+        async with asyncio.timeout(ABORT_WAIT_SECONDS):
+            while owner.turn is not None:
+                await asyncio.shield(owner.turn_done.wait())
+                await asyncio.sleep(0)
+    except TimeoutError:
+        log.warning("a chat turn didn't stop after abort", chat=chat.id)
+        return False
+    return True

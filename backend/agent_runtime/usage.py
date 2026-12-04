@@ -12,6 +12,8 @@ class TurnUsage:
         self.completion = 0
         self.cache_read = 0
         self.cache_write = 0
+        self.reasoning = 0
+        self.context = 0  # the last request's prompt size, when the driver reports it
         self.seconds = 0.0
         self.model = ""
         self.windows: dict[str, float] = {}
@@ -22,6 +24,9 @@ class TurnUsage:
         self.completion += int(usage.get("output_tokens") or 0)
         self.cache_read += int(usage.get("cache_read_input_tokens") or 0)
         self.cache_write += int(usage.get("cache_creation_input_tokens") or 0)
+        self.reasoning += int(usage.get("reasoning_tokens") or 0)
+        if usage.get("context_tokens"):
+            self.context = int(usage["context_tokens"])
         self.seconds += duration_ms / 1000.0
         if model:
             self.model = model
@@ -36,14 +41,14 @@ class TurnUsage:
             "prompt_tokens": total_prompt,
             "completion_tokens": self.completion,
             "total_tokens": total_prompt + self.completion,
-            "reasoning_tokens": 0,
+            "reasoning_tokens": self.reasoning,
             "cache_creation_input_tokens": self.cache_write,
             "cache_read_input_tokens": self.cache_read,
             "model": self.model,
             "elapsed_seconds": round(self.seconds, 2),
             "tokens_per_second": round(self.completion / self.seconds, 1) if self.seconds else 0,
             "estimated_prompt_tokens": 0,
-            "context_tokens": total_prompt,
+            "context_tokens": self.context or total_prompt,
         }
 
     def broadcast(self, chat_id: int) -> dict:

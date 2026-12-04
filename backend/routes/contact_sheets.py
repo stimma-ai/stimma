@@ -133,14 +133,13 @@ async def send_review(asset_id: int, request: SendRequest,
         "title": asset.title,
         "items": items,
     }}
-    from agent.v2.service import add_steer
+    from agent_runtime import chats as runtime_chats
 
-    if add_steer(request.chat_id, {
-        "steer_id": f"sheet-review-{uuid.uuid4().hex[:12]}",
-        "message_text": message,
-        "item_metadata": metadata,
-        "selected_media_ids": [],
-    }):
+    # Mid-turn, the review joins the running turn as a steer; otherwise it's a new message.
+    steered = runtime_chats.is_running(request.chat_id) and await runtime_chats.steer(
+        request.chat_id, f"sheet-review-{uuid.uuid4().hex[:12]}",
+        {"message_text": message, "item_metadata": metadata})
+    if steered:
         await session.commit()
         await _changed(asset_id)
         return {"sent": len(items), "delivery": "steer"}

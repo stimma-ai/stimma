@@ -1,10 +1,18 @@
-"""Which chats run through the runtime: those whose Agent model is a Claude plan model."""
+"""Which driver runs a chat's turns. Every chat runs through the runtime.
+
+A chat whose Agent model is a Claude plan model runs through Claude Code;
+every other model (ChatGPT plan, API keys, local servers, Stimma Cloud) runs
+in process through Pydantic AI, which resolves the model on each request the
+way Stimma always has (so ``auto``, ``local`` and Cloud slugs keep working,
+and a model that can't run ends the turn with its own error).
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Optional
 
-RUNTIME_KINDS = frozenset({"claude"})
+HARNESS_KINDS = frozenset({"claude"})
+IN_PROCESS = "pydantic_ai"
 
 
 @dataclass(frozen=True)
@@ -17,7 +25,7 @@ class Route:
 
 
 async def chat_route(session, chat) -> Optional[Route]:
-    """The runtime route for this chat's Agent model, or None for Stimma's own loop."""
+    """The runtime route for this chat's Agent model."""
     from llm_resolver import (
         _get_provider_model_config,
         _provider_for_model_slug,
@@ -31,17 +39,29 @@ async def chat_route(session, chat) -> Optional[Route]:
     project_slug, project_effort = await read_project_slot(session, chat.project_id, "chat")
     slug = resolve_chat_model_slug(chat.model_slug, project_slug)
     effort = resolve_chat_effort(chat.reasoning_effort, project_effort)
-    provider = _provider_for_model_slug(slug)
-    if provider is None or provider.kind not in RUNTIME_KINDS:
-        return None
-    config = _get_provider_model_config(slug, role="agent", effort=effort)
-    model = next((m for m in provider.models if m.id == slug), None)
+    concrete = slug
+    if slug == "auto":
+        try:
+            from llm_resolver import resolve_auto_slug
+            concrete = await resolve_auto_slug("agent") or slug
+        except Exception:  # noqa: BLE001 - the request resolves it again and reports any failure
+            concrete = slug
+    provider = _provider_for_model_slug(concrete)
+    if provider is None or provider.kind not in HARNESS_KINDS:
+        return Route(kind=IN_PROCESS, provider_id=getattr(provider, "id", "") or "", model_id=concrete,
+                     model_slug=slug, effort=effort)
+    config = _get_provider_model_config(concrete, role="agent", effort=effort)
+    model = next((m for m in provider.models if m.id == concrete), None)
     model_id = getattr(config, "model", None) or (model.model_id if model else None)
     if not model_id:
-        return None
-    return Route(kind=provider.kind, provider_id=provider.id, model_id=model_id, model_slug=slug,
+        # The plan model can't run right now; the in-process route reports why.
+        return Route(kind=IN_PROCESS, provider_id=provider.id, model_id=concrete, model_slug=slug, effort=effort)
+    return Route(kind=provider.kind, provider_id=provider.id, model_id=model_id, model_slug=concrete,
                  effort=getattr(config, "reasoning_level", None) if config else effort)
 
 
 async def is_runtime_chat(session, chat) -> bool:
-    return chat is not None and chat.flow_id is None and await chat_route(session, chat) is not None
+    """Every chat with a route runs through the runtime, flow chats included (each driver serves the flow tools)."""
+    if chat is None:
+        return False
+    return await chat_route(session, chat) is not None

@@ -338,20 +338,21 @@ async def _project_chat(db_session, **project) -> Chat:
 async def test_a_project_slot_routes_a_chat_the_way_its_model_resolves(db_session, claude_connection):
     from datetime import datetime
 
-    from agent_runtime.routing import chat_route
+    from agent_runtime.routing import IN_PROCESS, chat_route
     from llm_resolver import read_project_slot, resolve_chat_model_slug
 
     # The Agent slot set through the older per-role column still puts the chat on Claude.
     legacy = await _project_chat(db_session, flow_model_slug=CLAUDE_SLUG, flow_effort="high")
-    # A deleted project's override no longer applies, so the chat runs on the profile's model.
+    # A deleted project's override no longer applies, so the chat runs on the profile's model, in process.
     gone = await _project_chat(db_session, chat_model_slug=CLAUDE_SLUG, deleted_at=datetime.utcnow())
     async with db_session() as session:
-        for chat, expected in ((legacy, CLAUDE_SLUG), (gone, None)):
+        for chat, kind in ((legacy, "claude"), (gone, IN_PROCESS)):
             slug, _ = await read_project_slot(session, chat.project_id, "chat")
             resolved = resolve_chat_model_slug(chat.model_slug, slug)
             route = await chat_route(session, chat)
-            assert (route.model_slug if route else None) == expected, (chat.project_id, resolved)
-            assert (resolved == CLAUDE_SLUG) == (route is not None)
+            assert route.kind == kind, (chat.project_id, resolved)
+            assert (resolved == CLAUDE_SLUG) == (route.kind == "claude")
+        assert (await chat_route(session, legacy)).model_slug == CLAUDE_SLUG
         assert (await chat_route(session, legacy)).effort == "high"
 
 
