@@ -1,6 +1,6 @@
 <template>
   <div class="space-y-6">
-    <section class="py-2">
+    <section v-if="testable" class="py-2">
       <div class="flex flex-wrap items-start gap-3">
         <div class="min-w-[220px] flex-1">
           <h5 class="text-xs font-semibold text-content-secondary">Test model</h5>
@@ -55,7 +55,7 @@
       </label>
     </section>
 
-    <section>
+    <section v-if="testable">
       <button type="button" @click="advancedOpen = !advancedOpen" class="flex w-full items-center justify-between py-3 text-left hover:text-content">
         <span class="text-xs font-semibold text-content-secondary">Advanced</span>
         <svg class="h-4 w-4 text-content-muted transition-transform" :class="advancedOpen ? 'rotate-90' : ''" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="m9 5 7 7-7 7" /></svg>
@@ -129,7 +129,7 @@
     </section>
 
     <div class="flex items-center gap-3 pt-2">
-      <button v-if="!isNew" type="button" @click="$emit('remove')" :disabled="saving" class="ml-auto inline-flex items-center gap-1.5 text-xs text-red-400 hover:text-red-300 disabled:opacity-50">
+      <button v-if="!isNew && removable" type="button" @click="$emit('remove')" :disabled="saving" class="ml-auto inline-flex items-center gap-1.5 text-xs text-red-400 hover:text-red-300 disabled:opacity-50">
         <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="m14.74 9-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166M4.772 5.79l1.068 13.133A2.25 2.25 0 0 0 8.084 21h7.832a2.25 2.25 0 0 0 2.244-2.077L19.228 5.79M9.75 5.393V4.477c0-1.18.91-2.164 2.09-2.201a51.964 51.964 0 0 1 3.32 0c1.18.037 2.09 1.022 2.09 2.201v.916" /></svg>
         Remove model
       </button>
@@ -152,6 +152,9 @@ const props = defineProps({
   error: { type: String, default: '' },
   commitLabel: { type: String, default: 'Add model' },
   savingLabel: { type: String, default: 'Adding…' },
+  // A curated model (a service's own list) has no test and stays in its list.
+  testable: { type: Boolean, default: true },
+  removable: { type: Boolean, default: true },
 })
 const emit = defineEmits(['test', 'commit', 'save', 'remove'])
 

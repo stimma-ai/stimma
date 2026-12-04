@@ -5,6 +5,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useAIConnections, PLAN_KINDS, type PlanKind } from '../../../composables/useAIConnections'
 import { useLocalModels, serverHost, type LocalProvider } from '../../../composables/useLocalModels'
+import { useApiKeyModels, apiKeyKind, modelsInMenu } from '../../../composables/useApiKeyModels'
 import ProviderRow from '../ProviderRow.vue'
 import ProviderBrandIcon from '../../models/ProviderBrandIcon.vue'
 import Tag from '../../ui/Tag.vue'
@@ -34,6 +35,13 @@ const { store: plans, refresh: refreshPlans } = useAIConnections()
 const { store: local, loadProviders } = useLocalModels()
 
 const servers = computed<LocalProvider[]>(() => local.providers.filter(provider => provider.enabled !== false))
+
+// Services connected with an API key, named on their row.
+const { store: keyed, loadProviders: loadKeyed } = useApiKeyModels()
+const keyedOn = computed(() => keyed.providers.reduce((count, provider) => count + modelsInMenu(provider).length, 0))
+const apiKeyDescription = computed(() => keyed.providers.length
+  ? keyed.providers.map(provider => (apiKeyKind(provider.kind)?.name || provider.name).replace(/ API key$/, '')).join(', ')
+  : 'OpenRouter, OpenAI, Anthropic, and more.')
 
 function planDescription(kind: PlanKind) {
   const status = plans.connections[kind]
@@ -100,6 +108,7 @@ watch(page, (next) => {
   if (!next) {
     void refreshPlans()
     void loadProviders().catch(() => {})
+    void loadKeyed().catch(() => {})
   }
 })
 onMounted(() => {
@@ -212,10 +221,14 @@ onMounted(() => {
         <ProviderRow
           data-testid="connection-row-api-keys"
           name="Use an API key"
-          description="OpenRouter, OpenAI, Anthropic, and more."
-          verb="Open"
+          :description="apiKeyDescription"
+          :verb="keyed.providers.length ? '' : 'Open'"
           @click="page = 'api-keys'"
         >
+          <template v-if="keyed.providers.length" #status>
+            <span class="h-2 w-2 shrink-0 rounded-full" :class="keyedOn ? 'bg-green-500' : 'bg-content-muted'"></span>
+            <span class="font-mono tabular-nums">{{ keyedOn }}</span> in menu
+          </template>
           <template #icon>
             <svg class="h-icon-nav w-icon-nav" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path stroke-linecap="round" d="M12 5v14M5 12h14" /></svg>
           </template>

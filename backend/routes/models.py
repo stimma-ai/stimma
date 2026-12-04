@@ -1054,8 +1054,10 @@ async def update_llm_provider(provider_id: str, request: ProviderUpdateRequest):
                 status_code=503, detail="Could not update saved model choices. Try again.",
             ) from exc
     turned_on = None
-    # A replacement carries the old model's role choices over instead.
-    if provider.kind == "local" and request.models is not None and not replaces:
+    # A replacement carries the old model's role choices over instead. Models
+    # turned on one at a time after a check (local servers, and API-key
+    # services with open catalogs) fill roles that have no working model.
+    if provider.kind in PROFILED_MODEL_PROVIDERS and request.models is not None and not replaces:
         turned_on = next((
             model for model in provider.models
             if model.id not in was_on and provider.model_available(model) and model.last_test_passed
