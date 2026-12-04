@@ -732,7 +732,7 @@ async def _refresh_stale_chatgpt_catalog():
     """
     import chatgpt_auth
     from ai_connections import model_series
-    from ai_connections.chatgpt import sync_model_settings
+    from ai_connections.chatgpt import remember_live_list, sync_model_settings
 
     model_series.refresh_soon()
     for provider in _active_providers():
@@ -744,6 +744,8 @@ async def _refresh_stale_chatgpt_catalog():
             continue
         try:
             entries = await chatgpt_auth.fetch_models(await chatgpt_auth.get_access_token())
+            # The saved list stays the one the pickers show, even when they don't change.
+            remember_live_list(entries)
             wanted = [entry["id"] for entry in chatgpt_auth.newest_per_series(entries)]
             if (
                 wanted != [model.model_id for model in provider.models]

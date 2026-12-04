@@ -235,3 +235,144 @@ class TestModelSettingsSync:
     async def test_plan_without_usable_models_is_rejected(self, settings):
         with pytest.raises(ValueError):
             await sync_model_settings([{"id": "gpt-5.5", "name": "GPT-5.5"}])
+
+
+def _profile(roles: dict[str, str]):
+    from config import ProfileAgentConfig
+
+    agent = ProfileAgentConfig.model_validate({"models": {r: {"model": s} for r, s in roles.items()}})
+    return SimpleNamespace(id="default", agent=agent)
+
+
+class TestSavedListMatchesThePickers:
+    """The account's saved list is what the pickers are rebuilt from, so it never falls behind them."""
+
+    @pytest.fixture
+    def signed_in(self, env, fake, settings, monkeypatch):
+        from ai_connections import picker, sessions
+
+        saved = {}
+        settings.profiles = []
+        settings.saved = saved
+        monkeypatch.setattr(picker, "save_profile_agents", saved.update)
+
+        async def nothing_missing():
+            return []
+
+        async def connected(*args, **kwargs):
+            pass
+
+        monkeypatch.setattr(picker, "roles_without_model", nothing_missing)
+        monkeypatch.setattr(picker, "plan_connected", connected)
+
+        async def sign_in():
+            provider = ChatGPTProvider()
+            session = await provider.connect(headless=False)
+            attempt = _sign_in_of(session)
+            fake.nonce = nonce_of(attempt)
+            chatgpt_auth.submit_callback_url(attempt, callback_url(attempt))
+            await sessions.get(session.id).task
+            return session
+
+        return sign_in
+
+    async def test_a_new_series_list_never_rolls_back_a_newer_list(self, signed_in, fake, settings, monkeypatch):
+        import routes.models as models_route
+        from ai_connections import picker
+
+        older = {"models": [m for m in chatgpt_fake.MODEL_LIST["models"] if m["slug"] != "gpt-6.2-sol"]}
+        fake.models_body = older
+        assert (await signed_in()).phase == "done"
+        [entry] = settings.llm_providers
+        assert entry.models[0].model_id == "gpt-6.1-sol"
+        settings.profiles = [_profile({"chat": f"{entry.id}:gpt-6.1-sol"})]
+
+        # The plan gains Sol 6.2; the pickers' periodic refresh picks it up and the role follows.
+        fake.models_body = chatgpt_fake.MODEL_LIST
+        monkeypatch.setattr(models_route, "_chatgpt_catalog_refreshed", {})
+        await models_route._refresh_stale_chatgpt_catalog()
+        assert settings.llm_providers[0].models[0].model_id == "gpt-6.2-sol"
+        assert settings.saved["default"]["models"]["chat"]["model"] == f"{entry.id}:gpt-6.2-sol"
+        assert "gpt-6.2-sol" in [m["id"] for m in chatgpt_auth.load_account().models]
+
+        # A new series list rebuilds the pickers from the saved list: Sol stays 6.2.
+        await picker.series_list_changed()
+        assert settings.llm_providers[0].models[0].model_id == "gpt-6.2-sol"
+
+        # Even a saved list left behind by an older Stimma never rolls it back.
+        account = chatgpt_auth.load_account()
+        account.models = [{"id": m["slug"], "name": m["display_name"]} for m in older["models"]
+                          if m["visibility"] == "list"]
+        chatgpt_auth.save_account(account)
+        await picker.series_list_changed()
+        assert settings.llm_providers[0].models[0].model_id == "gpt-6.2-sol"
+
+    async def test_retiring_every_model_clears_the_pickers_and_stays_connected(self, signed_in, fake, settings,
+                                                                               monkeypatch):
+        import routes.models as models_route
+
+        assert (await signed_in()).phase == "done"
+        assert settings.llm_providers[0].models
+        # The plan now lists only models Stimma retired.
+        fake.models_body = {"models": [m for m in chatgpt_fake.MODEL_LIST["models"]
+                                       if m["slug"].startswith("gpt-5")]}
+        monkeypatch.setattr(models_route, "_chatgpt_catalog_refreshed", {})
+        await models_route._refresh_stale_chatgpt_catalog()
+        [entry] = settings.llm_providers
+        assert entry.models == [] and not entry.deleted_at
+        assert (await ChatGPTProvider().status()).state == "connected"
+
+    async def test_a_series_list_retiring_every_model_clears_the_pickers(self, signed_in, settings, monkeypatch):
+        from ai_connections import model_series, picker
+
+        assert (await signed_in()).phase == "done"
+        manifest = model_series.load_bundled()
+        manifest["plans"]["chatgpt"]["retired"] = ["gpt-*"]
+        monkeypatch.setattr(model_series.store, "_data", manifest)
+        await picker.series_list_changed()
+        [entry] = settings.llm_providers
+        assert entry.models == [] and not entry.deleted_at
+
+
+class TestCancelWhileFinishing:
+    @pytest.mark.parametrize("waiting_in", ["series list", "roles"])
+    async def test_cancel_during_a_wait_saves_nothing(self, env, fake, settings, monkeypatch, waiting_in):
+        import asyncio
+
+        from ai_connections import model_series, picker, sessions
+
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def wait():
+            entered.set()
+            await release.wait()
+            return []
+
+        async def nothing_missing():
+            return []
+
+        connected = []
+
+        async def plan_connected(*args, **kwargs):
+            connected.append(True)
+
+        monkeypatch.setattr(model_series, "refresh", wait if waiting_in == "series list" else _no_change)
+        monkeypatch.setattr(picker, "roles_without_model", wait if waiting_in == "roles" else nothing_missing)
+        monkeypatch.setattr(picker, "plan_connected", plan_connected)
+        provider = ChatGPTProvider()
+        session = await provider.connect(headless=False)
+        attempt = _sign_in_of(session)
+        fake.nonce = nonce_of(attempt)
+        chatgpt_auth.submit_callback_url(attempt, callback_url(attempt))
+        await asyncio.wait_for(entered.wait(), 5)
+        cancelling = asyncio.create_task(provider.cancel(session))
+        await asyncio.sleep(0)
+        release.set()
+        await cancelling
+        await sessions.get(session.id).task
+        assert session.phase == "cancelled"
+        assert settings.llm_providers == [] and connected == []
+
+
+async def _no_change(*args, **kwargs):
+    return False
