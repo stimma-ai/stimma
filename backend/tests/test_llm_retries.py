@@ -205,3 +205,10 @@ async def test_connect_failures_and_disconnects_retry_across_transports(kind, er
     with pytest.raises((error_type, llm_http.LLMConnectionError)):
         await complete('https://model.example/v1', provider_kind=kind)
     assert len(requests) == 3 and len(delays) == 2
+
+
+async def test_a_chatgpt_plan_limit_is_not_asked_again(delays):
+    async with provider([(429, {}, {}), SUCCESS]) as (url, requests):
+        with pytest.raises(httpx.HTTPStatusError):
+            await complete(url, provider_kind='chatgpt')
+    assert len(requests) == 1 and not delays

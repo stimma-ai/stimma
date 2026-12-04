@@ -154,6 +154,26 @@ async def test_after_a_plan_limit_new_calls_fail_at_once_until_it_resets(fast_st
     plan_pacing.release("claude")
 
 
+async def test_a_call_waiting_to_start_does_not_start_once_the_plan_is_held(monkeypatch):
+    monkeypatch.setattr(plan_pacing, "STARTS_PER_MINUTE", 600.0)   # one every 0.1 s
+    monkeypatch.setattr(plan_pacing, "START_BURST", 1)
+    await plan_pacing.acquire("claude")
+    waiting = asyncio.create_task(plan_pacing.acquire("claude"))   # sleeps for its start
+    await asyncio.sleep(0.02)
+    plan_pacing.note("claude", PlanCallError(errors.TurnError("signed_out", "Sign in to Claude")))
+    with pytest.raises(PlanCallError):
+        await waiting
+    plan_pacing.release("claude")
+    assert plan_pacing.running("claude") == 0
+
+
+async def test_a_later_error_does_not_shorten_a_known_reset(fast_starts):
+    later = (datetime.now(timezone.utc) + timedelta(seconds=200)).isoformat()
+    plan_pacing.note("claude", PlanCallError(errors.TurnError("plan_limit", "limit", resets_at=later)))
+    plan_pacing.note("claude", PlanCallError(errors.TurnError("plan_limit", "limit")))   # no reset time
+    assert plan_pacing._plan("claude").held_until - time.monotonic() > 150
+
+
 async def test_a_far_reset_holds_for_a_few_minutes_at_most(fast_starts, monkeypatch):
     held: list[float] = []
     real = plan_pacing._hold

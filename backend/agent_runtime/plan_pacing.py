@@ -143,6 +143,8 @@ async def acquire(kind: str, *, background: Optional[bool] = None) -> int:
             plan.starts += 1
         if pause > 0:
             await asyncio.sleep(pause)
+            with plan.lock:
+                _check_hold(plan)   # a limit noted while this call waited to start
     except BaseException:
         release(kind)
         raise
@@ -198,8 +200,11 @@ def _seconds_until(resets_at: Any) -> Optional[float]:
 def _hold(kind: str, seconds: float, error: Callable[[], BaseException], why: str) -> None:
     seconds = max(1.0, min(HOLD_MAX, seconds))
     plan = _plan(kind)
+    until = time.monotonic() + seconds
     with plan.lock:
-        plan.held_until = time.monotonic() + seconds
+        if plan.held is not None and plan.held_until >= until:
+            return   # a longer hold (a known reset further away) stands
+        plan.held_until = until
         plan.held = error
     log.info("plan small calls held", kind=kind, why=why, seconds=int(seconds))
 

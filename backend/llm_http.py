@@ -1156,7 +1156,9 @@ async def acompletion(**kwargs) -> _Obj:
             response = error.response
             # The ChatGPT plan's "usage unavailable" is temporary by contract.
             temporary = getattr(error, "plan_code", None) in _CHATGPT_UNAVAILABLE_CODES
-            if not (temporary or _retryable_response(response)) or attempt == 2:
+            # A 429 on the plan is its limit: asking again at once is what a plan's abuse checks watch for.
+            plan_limit = (getattr(error, "chatgpt_plan_error", None) or ("",))[0] == "chatgpt_rate_limited"
+            if plan_limit or not (temporary or _retryable_response(response)) or attempt == 2:
                 raise
             delay = _retry_delay(attempt, response)
             if delay is None:
