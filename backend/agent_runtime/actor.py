@@ -75,6 +75,7 @@ class TurnState:
     limit_hit: bool = False
     stopped: bool = False
     sent: bool = False  # the turn's prompt went out to the harness
+    told: list[int] = field(default_factory=list)  # jobs whose late results this turn's prompt carries
 
 
 class ChatActor:
@@ -176,14 +177,14 @@ class ChatActor:
                     fenced = [] if keep_generating else await intents.fence_for_stop(session, stopped_jobs)
                     await session.commit()
                 await ledger.cancel_chat(self.key, keep_generating=bool(keep_generating))
-            if fenced:
-                # Then cancels each one the queue already has, submit_job returned or not.
-                await intents.cancel_for_stop(self.profile_id, fenced)
             starting = self._starting
             if starting is not None and not starting.done():
                 starting.cancel()  # Claude is still starting: the prompt never goes out
             if self.session is not None and turn is not None and turn.sent:
                 await self.session.interrupt()
+            if fenced:
+                # Then cancels each one the queue already has, submit_job returned or not.
+                await intents.cancel_for_stop(self.profile_id, fenced)
             if self.task is not None and was_running:
                 with suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(asyncio.shield(self.turn_done.wait()), 5)
@@ -374,10 +375,10 @@ class ChatActor:
             finally:
                 self._starting = None
             if turn.stopped:
-                return
+                return await self._unsent()
             text = await self._compose(session, chat, route, batch, prior if seed_needed else None)
             if turn.stopped:
-                return
+                return await self._unsent()
             await inputs.mark(session, [r.id for r in batch], "sent", generation=self.generation)
             for row in batch:
                 if row.kind == "steer":
@@ -386,7 +387,7 @@ class ChatActor:
             # Stopped while the inputs were marked: they go back, held, unsent.
             async with _db(self.profile_id).async_session_maker() as session:
                 await inputs.mark(session, turn.input_ids, "queued")
-            return
+            return await self._unsent()
         try:
             turn.sent = True
             await self.session.send(ev.TurnInput(uid=turn.uid, text=text, opens_turn=True))
@@ -470,6 +471,15 @@ class ChatActor:
         self.session_row_id = row.id
         return resume is None and bool(prior)
 
+    async def _unsent(self) -> None:
+        """Stopped after the session was ready, before the prompt went out.
+
+        The seed and context block it carried never reached the harness, so
+        the process goes: the next turn resumes or seeds afresh and sends the
+        context block in full.
+        """
+        await self.close()
+
     async def _compose(self, session, chat, route: Route, batch: list, seed_items: Optional[list]) -> str:
         parts = []
         if seed_items:
@@ -478,9 +488,11 @@ class ChatActor:
         unknown = await intents.outcome_unknown(session, self.chat_id)
         if unknown:
             extra.append(intents.describe_unknown(unknown))
-        undelivered = await _undelivered_receipts(session, self.chat_id)
+        undelivered, told = await _undelivered_receipts(session, self.chat_id)
         if undelivered:
             extra.append(undelivered)
+            if self.turn is not None:
+                self.turn.told = told
         refused = [r for r in batch if r.kind == "answer"]
         if refused:
             listed = await _refused_note(session, self.chat_id)
@@ -585,6 +597,9 @@ class ChatActor:
             rows = (await session.execute(select(RuntimeInput).where(RuntimeInput.id.in_(turn.input_ids))
                                           .order_by(RuntimeInput.id))).scalars().all()
             await turn.projection.taken_in(session, list(rows))
+            # The late results this prompt carried reached the harness with it.
+            for job_id in turn.told:
+                await ledger.mark_delivered(session, job_id)
             return
         input_id = turn.sent_steers.get(uid)
         if input_id is None or uid in turn.accepted_steers:
@@ -715,8 +730,11 @@ async def _prepare_workspace(workspace: str, chat) -> None:
         log.warning("couldn't mount memory into the workspace", error=type(exc).__name__)
 
 
-async def _undelivered_receipts(session, chat_id: int) -> str:
-    """Results committed after the harness gave up on the call (an interrupt): told once, here."""
+async def _undelivered_receipts(session, chat_id: int) -> tuple[str, list[int]]:
+    """Results committed after the harness gave up on the call (an interrupt), and their job ids.
+
+    They count as delivered once the turn that carries them is taken in.
+    """
     from database import RuntimeJob
     from sqlalchemy import select
 
@@ -725,18 +743,16 @@ async def _undelivered_receipts(session, chat_id: int) -> str:
     rows = (await session.execute(select(RuntimeJob).where(
         RuntimeJob.chat_id == chat_id, RuntimeJob.receipt.is_not(None), RuntimeJob.deleted_at.is_(None),
         RuntimeJob.state.in_(("done", "failed", "detached", "cancelled"))).order_by(RuntimeJob.id))).scalars().all()
-    lines = []
+    lines, told = [], []
     for row in rows:
         receipt = Receipt.from_json(row.receipt)
         if receipt is None or receipt.delivered:
             continue
         lines.append(f"- {row.tool_name} (call {row.tool_use_id}): {receipt.summary(300)}")
-        receipt.delivered = True
-        row.receipt = receipt.to_json()
-    await session.commit()
+        told.append(row.id)
     if not lines:
-        return ""
-    return "Results of calls that finished after the turn was interrupted:\n" + "\n".join(lines)
+        return "", []
+    return "Results of calls that finished after the turn was interrupted:\n" + "\n".join(lines), told
 
 
 async def _refused_note(session, chat_id: int) -> str:

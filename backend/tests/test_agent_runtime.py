@@ -1222,3 +1222,78 @@ async def test_a_warm_claude_process_is_reused_only_while_its_launch_is_unchange
             assert len(started) == 3, "what the connection declares changed"
     finally:
         await actor.close()
+
+
+async def test_a_turn_stopped_before_its_prompt_went_out_leaves_the_next_one_complete(
+        db_session, claude_connection, monkeypatch, tmp_path):
+    from ai_connections.claude import provider as claude
+    from ai_connections.connection import Located
+    from agent_runtime import actor as actor_module
+    from agent_runtime.actor import ChatActor
+    from agent_runtime.drivers.base import Accepted
+    from agent_runtime.drivers.claude import ClaudeSession
+    from agent_runtime.mcp.endpoint import endpoint
+    from database import RuntimeInput
+    from utils.websocket import ws_manager
+
+    async with db_session() as session:
+        chat = Chat(name="Stopped while composing", model_slug=CLAUDE_SLUG)
+        session.add(chat)
+        await session.commit()
+        chat_id = chat.id
+    started, sent = [], []
+
+    async def locate():
+        return Located(path=tmp_path / "claude", source="own")
+
+    async def start(self):
+        started.append(self)
+        self.client = object()
+
+    async def send(self, item):
+        sent.append(item)
+
+    async def close(self):
+        self.client = None
+
+    def events(self):
+        async def stream():
+            yield Accepted(uid=sent[-1].uid)
+            yield ended()
+        return stream()
+
+    async def nothing(*args, **kwargs):
+        return None
+
+    recorder = Broadcasts()
+    monkeypatch.setattr(ws_manager, "broadcast", recorder.broadcast)
+    monkeypatch.setattr(claude, "locate", locate)
+    monkeypatch.setattr(ClaudeSession, "start", start)
+    monkeypatch.setattr(ClaudeSession, "send", send)
+    monkeypatch.setattr(ClaudeSession, "close", close)
+    monkeypatch.setattr(ClaudeSession, "events", events)
+    monkeypatch.setattr(endpoint, "attached", lambda grant_id: {"initialize", "tools/list"})
+    monkeypatch.setattr(actor_module, "_prepare_workspace", nothing)
+    actor = ChatActor("default", chat_id)
+    real_compose = ChatActor._compose
+
+    async def compose_then_stopped(self, *args, **kwargs):
+        text = await real_compose(self, *args, **kwargs)
+        if len(started) == 1:
+            await self.stop(keep_generating=False)  # the user stops while the prompt is put together
+        return text
+
+    monkeypatch.setattr(ChatActor, "_compose", compose_then_stopped)
+    first = await _user_input(db_session, chat_id, "draw a fox")
+    actor.signal()
+    await asyncio.wait_for(actor.task, 10)
+    assert not sent and actor.session is None, "nothing went out, and the half-started session is gone"
+    async with db_session() as session:
+        assert (await session.get(RuntimeInput, first)).state == "queued"
+    await _user_input(db_session, chat_id, "a red one")
+    actor.signal()
+    await asyncio.wait_for(actor.task, 10)
+    assert len(started) == 2 and len(sent) == 1
+    assert "<stimma-context v=" in sent[0].text, "the next turn carries the context block in full"
+    assert "draw a fox" in sent[0].text and "a red one" in sent[0].text
+    await actor.close()
