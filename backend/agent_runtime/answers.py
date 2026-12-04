@@ -76,6 +76,7 @@ async def run_approved(grant, input_row) -> str:
     from database import ChatItem, RuntimeJob, RuntimePause
     from database_registry import get_database_registry
 
+    from . import admission
     from .dispatch import _await_job, _work
     from .tool_calls import tool_scope
 
@@ -87,28 +88,45 @@ async def run_approved(grant, input_row) -> str:
         if job is None or pause is None:
             return ""
         receipt = Receipt.from_json(job.receipt)
+        run = None
         if receipt is None and job.state == "admitted":
             from database import Chat
             from .tool_calls import execution_workspace_dir
-            chat = await session.get(Chat, grant.chat_id)
-            job.state = "running"
-            call_item = ChatItem(chat_id=chat.id, item_type="tool_call", tool_name=job.tool_name,
-                                 tool_call_id=pause.tool_use_id, tool_args=job.args_json,
-                                 item_metadata=json.dumps({"runtime_job": job.id}))
-            session.add(call_item)
-            await session.commit()
-            from utils.websocket import ws_manager
-            await ws_manager.broadcast("chat_item_created", {"chat_id": chat.id, "item": call_item.to_dict()})
-            run = ledger.start(job.id, grant.chat_key, job.tool_name, _work(
-                grant, job.id, pause.tool_use_id, job.tool_name, job.args_json, call_item.id,
-                str(execution_workspace_dir(chat)), tool_scope(chat), None))
+            gate = admission.gate(grant.chat_key)
+            # Admitted like any call: under the admission lock, against the Stop fence.
+            async with gate.lock:
+                if gate.fenced and gate.reason == "stop":
+                    receipt = Receipt.text(admission.STOPPED_TEXT, is_error=True)
+                    await ledger.write_receipt(session, job.id, receipt, "cancelled")
+                    await session.commit()
+                else:
+                    chat = await session.get(Chat, grant.chat_id)
+                    job.state = "running"
+                    call_item = ChatItem(chat_id=chat.id, item_type="tool_call", tool_name=job.tool_name,
+                                         tool_call_id=pause.tool_use_id, tool_args=job.args_json,
+                                         item_metadata=json.dumps({"runtime_job": job.id}))
+                    session.add(call_item)
+                    await session.commit()
+                    from utils.websocket import ws_manager
+                    await ws_manager.broadcast("chat_item_created", {"chat_id": chat.id, "item": call_item.to_dict()})
+                    run = ledger.start(job.id, grant.chat_key, job.tool_name, _work(
+                        grant, job.id, pause.tool_use_id, job.tool_name, job.args_json, call_item.id,
+                        str(execution_workspace_dir(chat)), tool_scope(chat), None))
+        if run is not None:
             receipt = await _await_job(run, None)
             await ledger.mark_delivered(session, job.id)
         elif receipt is None:
             receipt = Receipt.text("The approved call was interrupted before it finished; check its effects "
                                    "before issuing it again.", is_error=True)
+        await session.refresh(job)
         pause.state = "resolved"
         pause.resolved_at = datetime.utcnow()
         await session.commit()
+    if job.state == "cancelled" and run is None:
+        if receipt.summary() == admission.STOPPED_TEXT:
+            return (f"The user approved {job.tool_name}, then stopped before it started, so it did not run. "
+                    "Ask before issuing it again.")
+        return (f"The user approved {job.tool_name}, then stopped it before it finished. Check its effects "
+                "before issuing it again.")
     return (f"The user approved {job.tool_name}, and it ran exactly as you issued it. Its result:\n"
             f"{receipt.summary(4000)}")

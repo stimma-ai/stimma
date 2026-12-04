@@ -15,11 +15,13 @@ ends.
   actor interrupt the turn once the harness has committed that call's result
   (2 s fallback). The answer, written with its input in one transaction,
   starts the next turn.
-- Stop fences admission, carries out each running job's decision (detach
-  with "keep generating", otherwise kill), interrupts the harness, resolves
+- Stop fences admission and carries out each running job's decision
+  (detach with "keep generating", otherwise kill) under the admission lock,
+  so no call is admitted between the two; it cancels a Claude start still in
+  progress (the prompt never goes out), interrupts the harness, resolves
   open pauses and writes the stop marker. Inputs accepted but not yet taken
-  in stay queued; after a Stop only a new user message or an answer starts a
-  turn.
+  in stay queued; after a Stop (or a failed start) only a new user message,
+  an answer or a retry starts a turn, and the held inputs go out with it.
 """
 from __future__ import annotations
 
@@ -72,6 +74,7 @@ class TurnState:
     rate_limited: Optional[int] = None
     limit_hit: bool = False
     stopped: bool = False
+    sent: bool = False  # the turn's prompt went out to the harness
 
 
 class ChatActor:
@@ -88,6 +91,11 @@ class ChatActor:
         self.generation = 0
         self.turn: Optional[TurnState] = None
         self.stopped = False
+        # Inputs up to this id wait (a Stop, or a turn that failed to start) until a
+        # new user message, answer or retry comes; then they go out with it.
+        self.held_through: Optional[int] = None
+        self.stop_epoch = 0
+        self._starting: Optional[asyncio.Task] = None
         self.tools_lost = False
         self.context_digest: Optional[str] = None
         self.context_version = 0
@@ -143,16 +151,26 @@ class ChatActor:
     async def stop(self, *, keep_generating: bool, stop_marker: bool = True) -> bool:
         from core.profile_context import ProfileScope
 
-        was_running = self.turn is not None
-        admission.fence(self.key, "stop")
+        turn = self.turn
+        was_running = turn is not None
+        self.stop_epoch += 1
         self.stopped = True
-        if self.turn is not None:
-            self.turn.stopped = True
+        if turn is not None:
+            turn.stopped = True
+        gate = admission.gate(self.key)
         with ProfileScope(self.profile_id):
-            async with _db(self.profile_id).async_session_maker() as session:
-                await ledger.set_decision(session, self.chat_id, "detach" if keep_generating else "kill")
-            await ledger.cancel_chat(self.key, keep_generating=bool(keep_generating))
-            if self.session is not None and was_running:
+            # Under the lock admission holds while it admits a call: a call is either
+            # admitted (and then swept here) or sees the fence; nothing slips between.
+            async with gate.lock:
+                admission.fence(self.key, "stop")
+                async with _db(self.profile_id).async_session_maker() as session:
+                    self.held_through = await inputs.last_id(session, self.chat_id)
+                    await ledger.set_decision(session, self.chat_id, "detach" if keep_generating else "kill")
+                await ledger.cancel_chat(self.key, keep_generating=bool(keep_generating))
+            starting = self._starting
+            if starting is not None and not starting.done():
+                starting.cancel()  # Claude is still starting: the prompt never goes out
+            if self.session is not None and turn is not None and turn.sent:
                 await self.session.interrupt()
             if self.task is not None and was_running:
                 with suppress(asyncio.TimeoutError):
@@ -187,11 +205,14 @@ class ChatActor:
         with ProfileScope(self.profile_id):
             while True:
                 self.wake.clear()
+                epoch = self.stop_epoch
                 try:
                     batch = await self._next_batch()
                 except Exception:
                     log.exception("actor couldn't read its inputs", chat=self.chat_id)
                     return
+                if batch and epoch != self.stop_epoch:
+                    continue  # a Stop came while the queue was read: read again under it
                 if not batch:
                     if self.wake.is_set():
                         # signal() came while the queue was being read, and saw this
@@ -232,22 +253,34 @@ class ChatActor:
             queued = await inputs.queued(session, self.chat_id)
             if not queued:
                 return []
+            held = self.held_through
+            fresh = [i for i in queued if held is None or i.id > held]
             pause = await admission.open_pause(session, self.chat_id)
-            answers = [i for i in queued if i.kind == "answer"]
-            users = [i for i in queued if i.kind in ("user", "steer")]
+            answers = [i for i in fresh if i.kind == "answer"]
+            users = [i for i in fresh if i.kind in ("user", "steer")]
             if pause is not None:
                 if answers:
+                    self._release()
                     return answers[:1] + [i for i in queued if i.kind in ("notification", "wake")]
                 if users:
                     await self._resolve_pauses(session, approved=False, interrupted=True)
-                    self.stopped = False
+                    self._release()
                     return queued
                 return []
-            if self.stopped:
-                if not users and not answers:
+            if held is not None or self.stopped:
+                if not users and not answers and not [i for i in fresh if i.kind == "continuation"]:
                     return []
-                self.stopped = False
+                self._release()
             return queued
+
+    def _release(self) -> None:
+        self.held_through = None
+        self.stopped = False
+
+    def _hold(self, batch: list) -> None:
+        """The batch stays queued, waiting for the next user message, answer or retry."""
+        top = max((r.id for r in batch), default=0)
+        self.held_through = max(self.held_through or 0, top)
 
     async def _render(self, session, rows: list) -> str:
         from agent.v2.conversation import _item_to_message
@@ -285,6 +318,10 @@ class ChatActor:
 
         ws = _ws()
         self.generation += 1
+        # The turn exists (and admission opens for it) before anyone hears it started,
+        # so a Stop from here on finds it, cancels its start and keeps its prompt back.
+        turn = self.turn = TurnState(generation=self.generation, uid=str(uuid.uuid4()),
+                                     input_ids=[r.id for r in batch], projection=Projection(self.chat_id, ws))
         admission.reopen(self.key)
         await ws.broadcast("agent_started", {"chat_id": self.chat_id})
         async with _db(self.profile_id).async_session_maker() as session:
@@ -299,28 +336,43 @@ class ChatActor:
                 return
             first_source = min((r.source_item_id for r in batch if r.source_item_id), default=None)
             prior = await seeding.history(session, self.chat_id, before_id=first_source)
+            if turn.stopped:
+                return
+            self._starting = asyncio.create_task(self._ensure_session(session, chat, route, prior))
             try:
-                seed_needed = await self._ensure_session(session, chat, route, prior)
+                seed_needed = await self._starting
+            except asyncio.CancelledError:
+                if not turn.stopped or (asyncio.current_task() and asyncio.current_task().cancelling()):
+                    raise
+                return  # Stop cancelled the start; Stop writes its own marker and agent_stopped
             except ToolsNotConnected as exc:
-                await inputs.mark(session, [r.id for r in batch], "dropped")
+                self._hold(batch)
                 await self._end_with_error(errors.tools_not_connected(str(exc)), session=session)
                 await self.close()
                 return
             except _NotReady as exc:
-                await inputs.mark(session, [r.id for r in batch], "dropped")
+                self._hold(batch)
                 await self._end_with_error(exc.error, session=session)
                 return
+            finally:
+                self._starting = None
+            if turn.stopped:
+                return
             text = await self._compose(session, chat, route, batch, prior if seed_needed else None)
-            uid = str(uuid.uuid4())
-            projection = Projection(self.chat_id, ws)
-            self.turn = TurnState(generation=self.generation, uid=uid, input_ids=[r.id for r in batch],
-                                  projection=projection)
+            if turn.stopped:
+                return
             await inputs.mark(session, [r.id for r in batch], "sent", generation=self.generation)
             for row in batch:
                 if row.kind == "steer":
-                    self.turn.sent_steers[row.input_uid] = row.id
+                    turn.sent_steers[row.input_uid] = row.id
+        if turn.stopped:
+            # Stopped while the inputs were marked: they go back, held, unsent.
+            async with _db(self.profile_id).async_session_maker() as session:
+                await inputs.mark(session, turn.input_ids, "queued")
+            return
         try:
-            await self.session.send(ev.TurnInput(uid=uid, text=text, opens_turn=True))
+            turn.sent = True
+            await self.session.send(ev.TurnInput(uid=turn.uid, text=text, opens_turn=True))
             await self._consume()
         except (SessionLost, ToolsNotConnected) as exc:
             await self.close()

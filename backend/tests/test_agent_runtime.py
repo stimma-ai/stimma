@@ -742,3 +742,199 @@ async def test_forgetting_a_chat_drops_its_stop_fence(db_session):
     await actors.forget("default", chat_id)
     # A later chat that gets the same id (another database, a reused id) starts unfenced.
     assert not admission.gate(("default", chat_id)).fenced
+
+
+# -- Stop ----------------------------------------------------------------------------------------
+
+
+async def _user_input(db_session, chat_id: int, text: str) -> int:
+    from agent_runtime import inputs
+
+    async with db_session() as session:
+        item = ChatItem(chat_id=chat_id, item_type="user_message", message_text=text)
+        session.add(item)
+        await session.flush()
+        row = inputs.new(chat_id, "user", f"item-{item.id}", {}, source_item_id=item.id)
+        session.add(row)
+        await session.commit()
+        return row.id
+
+
+class Broadcasts:
+    def __init__(self) -> None:
+        self.items: list[tuple[str, dict]] = []
+
+    async def broadcast(self, event, data, *args, **kwargs):
+        self.items.append((event, data))
+
+    def of(self, event: str, chat_id: int) -> list[dict]:
+        return [d for e, d in self.items if e == event and d.get("chat_id") == chat_id]
+
+
+async def test_stop_while_claude_starts_cancels_the_start_and_never_sends_the_prompt(
+        db_session, claude_connection, monkeypatch, tmp_path):
+    from ai_connections.claude import provider as claude
+    from ai_connections.connection import Located
+    from agent_runtime.actor import ChatActor
+    from agent_runtime.drivers.claude import ClaudeSession
+    from database import RuntimeInput
+    from utils.websocket import ws_manager
+
+    async with db_session() as session:
+        chat = Chat(name="Stop at start", model_slug=CLAUDE_SLUG)
+        session.add(chat)
+        await session.commit()
+        chat_id = chat.id
+    entered, cancelled, sent = asyncio.Event(), [], []
+
+    async def locate():
+        return Located(path=tmp_path / "claude", source="own")
+
+    async def start(self):
+        entered.set()
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    async def send(self, item):
+        sent.append(item)
+
+    recorder = Broadcasts()
+    monkeypatch.setattr(claude, "locate", locate)
+    monkeypatch.setattr(ClaudeSession, "start", start)
+    monkeypatch.setattr(ClaudeSession, "send", send)
+    monkeypatch.setattr(ws_manager, "broadcast", recorder.broadcast)
+    input_id = await _user_input(db_session, chat_id, "draw a fox")
+    actor = ChatActor("default", chat_id)
+    actor.signal()
+    await asyncio.wait_for(entered.wait(), 20)
+    assert actor.running, "the turn is set before Claude starts"
+    await asyncio.wait_for(actor.stop(keep_generating=False), 10)
+    await asyncio.wait_for(actor.task, 5)
+    assert cancelled and not sent, "the start was cancelled and the prompt never went out"
+    assert actor.session is None and not actor.running
+    async with db_session() as session:
+        assert (await session.get(RuntimeInput, input_id)).state == "queued", "kept, not dropped"
+    assert [d["reason"] for d in recorder.of("agent_stopped", chat_id)] == ["cancelled"]
+    # Nothing starts again on its own: the stopped message waits for the next one.
+    actor.signal()
+    await asyncio.wait_for(actor.task, 5)
+    assert len(recorder.of("agent_started", chat_id)) == 1
+
+
+async def test_stop_during_a_calls_admission_kills_it_before_it_runs(db_session, monkeypatch):
+    from agent_runtime import dispatch, tool_calls
+    from agent_runtime.actor import ChatActor
+    from agent_runtime.mcp.grants import grants
+
+    chat_id = await _chat(db_session)
+    workspace, grant = await _workspace_grant(chat_id)
+    tool = ScriptedTool()
+    admitting, go_on = asyncio.Event(), asyncio.Event()
+    real_needs_permission = tool_calls.needs_permission
+
+    async def needs_permission(*args, **kwargs):
+        admitting.set()
+        await go_on.wait()
+        return await real_needs_permission(*args, **kwargs)
+
+    monkeypatch.setattr(tool_calls, "execute_tool", tool)
+    monkeypatch.setattr(tool_calls, "needs_permission", needs_permission)
+    call = asyncio.create_task(dispatch.call(grant, "toolu_admitting", "glob", {"pattern": "*"}))
+    try:
+        await asyncio.wait_for(admitting.wait(), 5)
+        stopping = asyncio.create_task(ChatActor("default", chat_id).stop(keep_generating=False))
+        await asyncio.sleep(0.2)
+        go_on.set()
+        await asyncio.wait_for(stopping, 10)
+        receipt = await asyncio.wait_for(call, 5)
+        assert receipt.is_error and "Stopped" in receipt.summary()
+        assert tool.finished == []
+        async with db_session() as session:
+            job = (await session.execute(select(RuntimeJob).where(
+                RuntimeJob.chat_id == chat_id, RuntimeJob.tool_use_id == "toolu_admitting"))).scalar_one()
+        assert (job.state, job.decision) == ("cancelled", "kill")
+    finally:
+        go_on.set()
+        tool._event(tool.release, "default").set()
+        await asyncio.gather(call, return_exceptions=True)
+        grants.revoke_chat("default", chat_id)
+
+
+async def test_stop_while_an_approved_call_is_admitted_keeps_it_from_running(db_session, monkeypatch):
+    from agent_runtime import admission, inputs
+    from agent_runtime.actor import ChatActor
+    from agent_runtime.answers import run_approved
+    from agent_runtime.ledger import Ledger
+    from agent_runtime.mcp.grants import grants
+    from database import RuntimePause
+
+    chat_id = await _chat(db_session)
+    workspace, grant = await _workspace_grant(chat_id)
+    args = {"file_path": "approved.txt", "content": "ran"}
+    async with db_session() as session:
+        pause = RuntimePause(chat_id=chat_id, kind="permission", tool_use_id="toolu_gated", tool_name="write_file",
+                             args_json=json.dumps(args), args_hash="h", state="claimed")
+        session.add(pause)
+        await session.flush()
+        job = Ledger.new_row(chat_id, 0, "toolu_gated:approved", "write_file", args, state="admitted")
+        session.add(job)
+        await session.flush()
+        pause.job_id = job.id
+        answer = inputs.new(chat_id, "answer", f"answer-{pause.id}",
+                            {"pause_id": pause.id, "job_id": job.id, "approved": True})
+        session.add(answer)
+        await session.commit()
+    gate = admission.gate(grant.chat_key)
+    admission.reopen(grant.chat_key)
+    # Something else holds admission when the Stop and the approved call arrive, in that order.
+    await gate.lock.acquire()
+    stopping = asyncio.create_task(ChatActor("default", chat_id).stop(keep_generating=False))
+    await asyncio.sleep(0.1)
+    approved = asyncio.create_task(run_approved(grant, answer))
+    await asyncio.sleep(0.1)
+    gate.lock.release()
+    try:
+        await asyncio.wait_for(stopping, 10)
+        text = await asyncio.wait_for(approved, 10)
+        assert not (workspace / "approved.txt").exists(), "the approved call never ran after the Stop"
+        assert "did not run" in text, text
+        async with db_session() as session:
+            row = await session.get(RuntimeJob, job.id)
+            assert row.state == "cancelled"
+            assert (await session.get(RuntimePause, pause.id)).state == "resolved"
+    finally:
+        grants.revoke_chat("default", chat_id)
+
+
+async def test_stop_goes_to_the_turn_that_is_running_whatever_the_chats_model_is_now(client, db_session,
+                                                                                    claude_connection, monkeypatch):
+    from agent_runtime.actor import ChatActor, actors
+
+    async with db_session() as session:
+        chat = Chat(name="Switched mid-turn", model_slug=CLAUDE_SLUG)
+        session.add(chat)
+        await session.commit()
+        chat_id = chat.id
+    actor = actors.get("default", chat_id)
+    actor.turn = _turn_for(chat_id)
+    stops = []
+
+    async def stop(self, *, keep_generating, stop_marker=True):
+        stops.append(keep_generating)
+        return True
+
+    monkeypatch.setattr(ChatActor, "stop", stop)
+    try:
+        # The user picks a model that runs on Stimma's own loop while Claude is still answering.
+        async with db_session() as session:
+            (await session.get(Chat, chat_id)).model_slug = "auto"
+            await session.commit()
+        response = await client.post(f"/api/chats/{chat_id}/stop", json={})
+        assert response.status_code == 200
+        assert stops == [False], "the running Claude turn was stopped"
+    finally:
+        actor.turn = None
+        await actors.forget("default", chat_id)

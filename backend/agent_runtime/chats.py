@@ -120,6 +120,25 @@ async def stop(chat_id: int, *, keep_generating: Optional[bool]) -> bool:
     return await actor(chat_id).stop(keep_generating=bool(keep_generating))
 
 
+async def owns_stop(session, chat) -> bool:
+    """Whether Stop goes to this chat's actor: the owner of the turn running now, not the chat's model now.
+
+    The user can switch the chat's model while a turn runs; Stop still has to
+    reach whichever loop is running it.
+    """
+    if is_running(chat.id):
+        return True
+    from agent.v2.service import get_active_task, is_execution_active
+
+    task = get_active_task(chat.id)
+    if is_execution_active(chat.id) or (task is not None and not task.done()):
+        return False  # Stimma's own loop is running this chat
+    from .admission import open_pause
+    if await open_pause(session, chat.id) is not None:
+        return True  # paused for the user inside a runtime turn
+    return await is_runtime_chat(session, chat)
+
+
 async def open_pause_for(session, chat_id: int, tool_use_id: Optional[str]):
     from .admission import open_pause
     pause = await open_pause(session, chat_id)

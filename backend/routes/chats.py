@@ -3053,7 +3053,7 @@ async def stop_agent_execution(
     await end_timers(session, chat_id, reason="stopped")
 
     from agent_runtime import chats as runtime_chats
-    if await runtime_chats.is_runtime_chat(session, chat):
+    if await runtime_chats.owns_stop(session, chat):
         await runtime_chats.stop(chat_id, keep_generating=request.keep_generating if request else None)
         return {"success": True}
 

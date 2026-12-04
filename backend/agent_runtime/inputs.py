@@ -57,6 +57,14 @@ async def queued(session, chat_id: int, kinds: Optional[Iterable[str]] = None) -
     return list((await session.execute(query.order_by(RuntimeInput.id))).scalars().all())
 
 
+async def last_id(session, chat_id: int) -> Optional[int]:
+    """The newest input of this chat, whatever its state."""
+    from sqlalchemy import func
+
+    from database import RuntimeInput
+    return (await session.execute(select(func.max(RuntimeInput.id)).where(RuntimeInput.chat_id == chat_id))).scalar()
+
+
 async def chats_with_queued(session) -> list[int]:
     from database import RuntimeInput
     return sorted(set((await session.execute(
