@@ -273,23 +273,20 @@ class TestLiveListsInPickers:
         from tests.test_ai_connection_model_series import agy_fixture, chatgpt_fixture, claude_fixture
 
         await picker.plan_connected("claude", claude.reduce_models(claude_fixture()))
-        assert world.roles == {
-            "chat": "claude-plan:claude-opus-5-5", "flow": "claude-plan:claude-opus-5-5",
-            "quick_task": "claude-plan:claude-haiku-5-5", "tool_assistant": "claude-plan:claude-haiku-5-5",
-        }
+        assert world.roles == {"agent": "claude-plan:claude-opus-5-5", "fast": "claude-plan:claude-haiku-5-5"}
 
-        world.roles.update({role: "auto" for role in ROLES})
+        world.roles.update({slot: "auto" for slot in SLOTS})
         world.settings.llm_providers.clear()
         provider = await chatgpt.sync_model_settings(chatgpt_fixture())
-        await picker.plan_connected("chatgpt", chatgpt.to_models(chatgpt_fixture()), missing=list(ROLES))
-        assert world.roles["chat"] == f"{provider.id}:gpt-6.2-sol"
-        assert world.roles["quick_task"] == f"{provider.id}:gpt-6-luna"
+        await picker.plan_connected("chatgpt", chatgpt.to_models(chatgpt_fixture()), missing=list(SLOTS))
+        assert world.roles["agent"] == f"{provider.id}:gpt-6.2-sol"
+        assert world.roles["fast"] == f"{provider.id}:gpt-6-luna"
 
-        world.roles.update({role: "auto" for role in ROLES})
+        world.roles.update({slot: "auto" for slot in SLOTS})
         world.settings.llm_providers = [p for p in world.settings.llm_providers if p.kind != "chatgpt"]
         await picker.plan_connected("antigravity", antigravity.reduce_models(agy_fixture()))
-        assert world.roles["chat"] == "antigravity-plan:gemini-4-neon"
-        assert world.roles["tool_assistant"] == "antigravity-plan:gemini-4-hydrogen"
+        assert world.roles["agent"] == "antigravity-plan:gemini-4-neon"
+        assert world.roles["fast"] == "antigravity-plan:gemini-4-hydrogen"
 
         picker.sync_models("claude", claude.reduce_models(claude_fixture()))
         await chatgpt.sync_model_settings(chatgpt_fixture())

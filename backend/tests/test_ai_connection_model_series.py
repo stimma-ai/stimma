@@ -607,9 +607,9 @@ class TestRolesFollowNewerModels:
                                        "flow": "local-box:qwen"})]
         picker.sync_models("claude", claude_mod.reduce_models(claude_fixture()))
         models = settings.saved["default"]["models"]
-        assert models["chat"]["model"] == "claude-plan:claude-opus-5-5"
-        assert models["quick_task"]["model"] == "claude-plan:claude-haiku-5-5"
-        assert models["flow"]["model"] == "local-box:qwen"
+        # Older role names load as the Agent and Fast slots.
+        assert models["agent"]["model"] == "claude-plan:claude-opus-5-5"
+        assert models["fast"]["model"] == "claude-plan:claude-haiku-5-5"
 
     async def test_chatgpt_roles_follow_a_newer_version(self, settings):
         settings.llm_providers = [LLMProviderConfig(
@@ -618,7 +618,7 @@ class TestRolesFollowNewerModels:
         )]
         settings.profiles = [_profile({"chat": "plan:gpt-6.1-sol"})]
         await chatgpt_conn.sync_model_settings(chatgpt_fixture())
-        assert settings.saved["default"]["models"]["chat"]["model"] == "plan:gpt-6.2-sol"
+        assert settings.saved["default"]["models"]["agent"]["model"] == "plan:gpt-6.2-sol"
 
     def test_nothing_is_saved_when_no_role_named_a_replaced_model(self, settings):
         picker.sync_models("claude", claude_mod.reduce_models([{"value": "opus"}]))
@@ -709,7 +709,7 @@ class TestOnlyFreshListsMoveRoles:
         assert settings.saved == {}, "a cached list never moves roles"
         CLAUDE._models_cache.clear()
         await CLAUDE.refresh_picker()
-        assert settings.saved["default"]["models"]["chat"]["model"] == "claude-plan:claude-sonnet-5-5"
+        assert settings.saved["default"]["models"]["agent"]["model"] == "claude-plan:claude-sonnet-5-5"
 
     async def test_a_plan_whose_every_model_is_retired_shows_none(self, settings, claude_world, cloud,
                                                                   monkeypatch):
