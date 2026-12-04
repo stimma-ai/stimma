@@ -920,151 +920,32 @@ async def _execute_tool_call(
 ) -> str:
     """Execute a single tool call and save the result ChatItem. Returns result string.
 
-    ``needs_continuation_out``, if provided, is a mutable list the tool can
-    append ``True`` to when its result represents unresolved work the agent
-    must act on (not just narrate). The loop uses this to detect stalls.
+    The shared implementation is ``agent_runtime.tool_calls.execute_tool``;
+    this loop adds its own Stop checks before the call and before the result
+    is saved. ``needs_continuation_out``, if provided, is a mutable list the
+    tool can append ``True`` to when its result represents unresolved work.
     """
-    _raise_if_interrupted(chat_id)
-    tool_llm_usage = None
-    injected_messages: list[dict] = []
-    after_result_saved: list = []
-    # Dispatch is scope-aware: a flow chat must never execute an agent-only
-    # tool even if one somehow made it into the model's tool_calls (stale
-    # schema from a prior turn, hallucination, etc.). Returns None → falls
-    # through to the "unknown tool" error path below.
-    scope = "flow" if (chat is not None and chat.flow_id is not None) else "agent"
-    tool = get_tool(fn_name, scope=scope)
-    if tool:
-        try:
-            kwargs = json.loads(fn_arguments) if fn_arguments else {}
-            kwargs["_tool_scope"] = scope
-            if shown_media_ids is not None:
-                kwargs["_shown_media_ids"] = shown_media_ids
-            # Pass model slug to all tools that may call the LLM
-            kwargs["_effective_model_slug"] = effective_model_slug
-            # Pass parent item id, ws_manager, and loop context for delegate subagent
-            if fn_name == "delegate" and call_item_id is not None:
-                kwargs["_parent_item_id"] = call_item_id
-                kwargs["_ws_manager"] = ws_manager
-                kwargs["_parent_turn"] = parent_turn
-                kwargs["_parent_remaining"] = parent_remaining or []
-            # run_code can move to the background: it needs to know when the user
-            # is waiting to be heard, and how to report back once it finishes.
-            if fn_name in ("run_code", "run_file"):
-                kwargs["_ws_manager"] = ws_manager
-                kwargs["_has_pending_input"] = lambda: _has_pending_steers(chat_id)
-                kwargs["_on_background_finished"] = _on_background_finished
-                kwargs["_after_result_saved"] = after_result_saved
-            # Pass enabled stimpacks so run_code can resolve stimpack lib modules
-            if enabled_stimpacks:
-                kwargs["_enabled_stimpacks"] = enabled_stimpacks
-            # Mutable containers for tools to stash data back to us
-            usage_out = {}
-            kwargs["_llm_usage_out"] = usage_out
-            kwargs["_injected_messages"] = injected_messages
-            if needs_continuation_out is not None:
-                kwargs["_needs_continuation_out"] = needs_continuation_out
-            handler = tool.handler
-            if fn_name == "bash" and chat is not None and not native_shell_approved:
-                from .workspace_commands import parse_workspace_command, run_workspace_command
-                if (await get_permission_decision("bash", chat, session) == "ask"
-                        and parse_workspace_command(str(kwargs.get("command", ""))) is not None):
-                    # Revalidate and execute through workspace capabilities. A
-                    # failed validation must never fall through to a real shell.
-                    handler = run_workspace_command
-            result_str = await handler(
-                session=session,
-                chat_id=chat_id,
-                workspace_dir=workspace_dir,
-                project_workspace_dir=project_workspace_dir,
-                project_id=chat.project_id if chat else None,
-                interrupt_checker=lambda: _is_interrupted(chat_id),
-                **kwargs,
-            )
-            # Pick up LLM usage from run_code (stashed on the mutable container)
-            tool_llm_usage = usage_out.get("llm_usage")
-            _raise_if_interrupted(chat_id)
-        except (_AgentInterrupted, asyncio.CancelledError):
-            raise
-        except HumanActionRequired:
-            raise
-        except Exception as e:
-            log.error(f"Tool {fn_name} error: {e}")
-            result_str = f"Error: {e}"
-    else:
-        result_str = f"Error: Unknown tool '{fn_name}'"
+    from agent_runtime.tool_calls import execute_tool
 
     _raise_if_interrupted(chat_id)
-
-    # Build tool_result metadata
-    result_metadata_dict = {}
-    if fn_name == "delegate" and call_item_id is not None:
-        # Store subagent trace info for the debug modal
-        try:
-            delegate_args = json.loads(fn_arguments) if fn_arguments else {}
-        except (json.JSONDecodeError, TypeError):
-            delegate_args = {}
-        result_metadata_dict["subagent_trace"] = {
-            "task": delegate_args.get("task", ""),
-            "specialist": delegate_args.get("specialist"),
-            "context": delegate_args.get("context"),
-            "parent_item_id": call_item_id,
-        }
-    if tool_llm_usage:
-        result_metadata_dict["llm_usage"] = tool_llm_usage
-
-    result_item = ChatItem(
-        chat_id=chat_id,
-        item_type="tool_result",
-        tool_call_id=tool_call_id,
-        tool_result=_serialize_tool_result(fn_name, result_str),
-        item_metadata=json.dumps(result_metadata_dict) if result_metadata_dict else None,
+    return await execute_tool(
+        fn_name, fn_arguments, tool_call_id, chat_id, workspace_dir, project_workspace_dir,
+        session, ws_manager,
+        chat=chat,
+        call_item_id=call_item_id,
+        shown_media_ids=shown_media_ids,
+        enabled_stimpacks=enabled_stimpacks,
+        parent_turn=parent_turn,
+        parent_remaining=parent_remaining,
+        effective_model_slug=effective_model_slug,
+        needs_continuation_out=needs_continuation_out,
+        native_shell_approved=native_shell_approved,
+        interrupt_checker=lambda: _is_interrupted(chat_id),
+        has_pending_input=lambda: _has_pending_steers(chat_id),
+        on_background_finished=_on_background_finished,
+        before_result_saved=lambda: _raise_if_interrupted(chat_id),
+        passthrough=(_AgentInterrupted,),
     )
-    session.add(result_item)
-    await session.commit()
-    await ws_manager.broadcast("chat_item_created", {
-        "chat_id": chat_id,
-        "item": result_item.to_dict(),
-    })
-    for hook in after_result_saved:
-        hook()
-
-    # Inject skill content as conversation messages (from skill tool invoke).
-    # The item_type stays "stimpack_injection" so existing history renders.
-    if injected_messages:
-        for inj in injected_messages:
-            inj_item = ChatItem(
-                chat_id=chat_id,
-                item_type="stimpack_injection",
-                message_text=inj["content"],
-                item_metadata=json.dumps({
-                    "skill_name": inj.get("skill_name", ""),
-                    "skill_display_name": inj.get("skill_display_name", ""),
-                }),
-            )
-            session.add(inj_item)
-            await session.commit()
-            await ws_manager.broadcast("chat_item_created", {
-                "chat_id": chat_id,
-                "item": inj_item.to_dict(),
-            })
-
-    # Broadcast run_code LLM usage so dev mode UI updates in real-time
-    if tool_llm_usage and tool_llm_usage.get("calls", 0) > 0:
-        tool_elapsed = tool_llm_usage.get("elapsed_seconds", 0.0)
-        tool_comp = tool_llm_usage.get("completion_tokens", 0)
-        await ws_manager.broadcast("llm_usage", {
-            "chat_id": chat_id,
-            "prompt_tokens": tool_llm_usage["prompt_tokens"],
-            "completion_tokens": tool_comp,
-            "total_tokens": tool_llm_usage["total_tokens"],
-            "reasoning_tokens": tool_llm_usage["reasoning_tokens"],
-            "tokens_per_second": round(tool_comp / tool_elapsed, 1) if tool_elapsed > 0 else 0,
-            "cumulative_llm_seconds": round(tool_elapsed, 2),
-            "source": "run_code",
-        })
-
-    return result_str
 
 
 def _build_tool_prompt(fn_name: str, kwargs: dict) -> str:
@@ -1097,12 +978,8 @@ def _build_tool_prompt(fn_name: str, kwargs: dict) -> str:
 
 def _execution_workspace_dir(chat: Chat) -> str | Path:
     """Where this chat's tool calls run: a flow chat edits its flow's directory."""
-    if chat.flow_id is not None:
-        from flow_runtime import get_flow_dir
-        flow_dir = get_flow_dir(chat.flow_id)
-        if flow_dir.exists():
-            return str(flow_dir)
-    return get_workspace_dir(chat.id, chat.project_id)
+    from agent_runtime.tool_calls import execution_workspace_dir
+    return execution_workspace_dir(chat)
 
 
 async def _needs_permission(
@@ -1112,33 +989,9 @@ async def _needs_permission(
     session: AsyncSession,
     workspace_dir: str | Path | None = None,
 ) -> bool:
-    """Check if a tool call needs permission — handles both V2 gating and STP tool gating.
-
-    workspace_dir is where the call will run; the bash preflight must check
-    that directory, not a default one.
-    """
-    if fn_name == "bash" and await get_permission_decision("bash", chat, session) == "ask":
-        from .workspace_commands import can_run_in_workspace
-        args = _parse_tool_args(fn_arguments)
-        if workspace_dir is None:
-            workspace_dir = _execution_workspace_dir(chat)
-        if can_run_in_workspace(str(args.get("command", "")), workspace_dir):
-            return False
-    # V2 tool-level gating (bash, browse_web, run_code)
-    if not await check_permission_for_call(fn_name, fn_arguments, chat, session):
-        return True
-
-    # For call_tool, also check per-STP-tool-id permission
-    if fn_name == "call_tool":
-        try:
-            args = json.loads(fn_arguments) if fn_arguments else {}
-            stp_tool_id = args.get("tool_id", "")
-            if stp_tool_id and not await check_stp_permission(stp_tool_id, chat, session):
-                return True
-        except (json.JSONDecodeError, TypeError):
-            pass
-
-    return False
+    """Check if a tool call needs permission (see ``agent_runtime.tool_calls.needs_permission``)."""
+    from agent_runtime.tool_calls import needs_permission
+    return await needs_permission(fn_name, fn_arguments, chat, session, workspace_dir)
 
 
 async def _pause_for_permission(
