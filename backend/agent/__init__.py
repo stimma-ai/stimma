@@ -16,28 +16,15 @@ async def run_agent(chat, user_message, session, ws_manager, selected_media_ids=
     from agent_runtime import chats as runtime_chats
     if await runtime_chats.is_runtime_chat(session, chat):
         # The chat's actor owns its turns, whoever starts them (an outside
-        # assistant here). This waits for the turn; a caller canceled while it
-        # waits (the desktop took over) leaves the turn running, and one whose
-        # access was revoked stops it.
-        try:
-            await runtime_chats.start_outside_turn(session, chat, media_ids=selected_media_ids,
-                                                   artifact_context=artifact_context)
-        except asyncio.CancelledError:
-            if _outside_caller_revoked():
-                await runtime_chats.stop(chat.id, keep_generating=False)
-            raise
+        # assistant here). This waits for the turn. A canceled wait never stops
+        # the turn by itself: the outside job runner stops it when its caller
+        # canceled the job or lost access, and leaves it running when the
+        # desktop took the chat over.
+        await runtime_chats.start_outside_turn(session, chat, media_ids=selected_media_ids,
+                                               artifact_context=artifact_context)
         return
     from .v2 import run_agent as _v2_run_agent
     await _v2_run_agent(chat, user_message, session, ws_manager, selected_media_ids, max_turns, force_plan, artifact_context=artifact_context)
-
-
-def _outside_caller_revoked() -> bool:
-    try:
-        from mcp_server.jobs import _revoked, execution_caller
-        caller = execution_caller.get(None)
-        return caller is not None and caller.key in _revoked
-    except Exception:  # noqa: BLE001
-        return False
 
 
 async def abort_plan(chat, session, ws_manager, stop_marker=False, keep_generating=None):

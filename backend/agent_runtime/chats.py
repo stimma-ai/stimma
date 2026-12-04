@@ -190,3 +190,44 @@ async def start_outside_turn(session, chat, *, media_ids: Optional[list[int]] = 
         await session.commit()
     signal(chat.id, profile_id)
     await wait_idle(chat.id, profile_id)
+
+
+ABORT_WAIT_SECONDS = 20.0
+
+
+def _legacy_loop_running(chat_id: int) -> bool:
+    from agent.v2.service import get_active_task, is_execution_active
+
+    task = get_active_task(chat_id)
+    return is_execution_active(chat_id) or (task is not None and not task.done())
+
+
+async def abort(session, chat, *, profile_id: Optional[str] = None) -> Optional[bool]:
+    """The desktop's abort (sent before it edits or replays the conversation): a hard stop.
+
+    It goes to whoever runs the chat's turn now. Returns None when that is
+    Stimma's own loop (the caller aborts it); otherwise stops the chat's
+    actor (running jobs are killed, open cards resolve as interrupted) and
+    returns True once its turn has ended, False if it didn't end in time.
+    """
+    from .actor import actors
+
+    profile_id = profile_id or _profile()
+    found = actors.existing(profile_id, chat.id)
+    if not (found and found.running):
+        if _legacy_loop_running(chat.id):
+            return None
+        from .admission import open_pause
+        if await open_pause(session, chat.id) is None and not await is_runtime_chat(session, chat):
+            return None
+    owner = actor(chat.id, profile_id)
+    await owner.stop(keep_generating=False, stop_marker=False)
+    try:
+        async with asyncio.timeout(ABORT_WAIT_SECONDS):
+            while owner.turn is not None:
+                await asyncio.shield(owner.turn_done.wait())
+                await asyncio.sleep(0)
+    except TimeoutError:
+        log.warning("a chat turn didn't stop after abort", chat=chat.id)
+        return False
+    return True

@@ -823,3 +823,93 @@ async def test_chatgpt_plan_limit_is_a_typed_card(client, db_session, providers,
         assert card["message_text"] == "ChatGPT plan limit reached."
     finally:
         await actors.forget("default", chat_id)
+
+
+# -- stopping from outside the turn ---------------------------------------------------
+
+
+async def test_abort_before_an_edit_stops_the_turn_and_nothing_more_runs(client, db_session, local_chat, events, fake):
+    from agent_runtime.actor import actors
+
+    fake.script(Reply(tool_calls=[ToolCall("run_code", {"code": SLOW_CODE.format(seconds=3)})]),
+                Reply(text="after the old turn"))
+    await send(client, local_chat, "run the slow step")
+    await running_tool(db_session, local_chat, "run_code")
+    requests_before = len(fake.main_requests())
+    response = await client.post(f"/api/chats/{local_chat}/abort")
+    assert response.status_code == 200, response.text
+    # It returns only once the turn is over.
+    assert not actors.existing("default", local_chat).running
+    job = [j for j in await jobs(db_session, local_chat) if j.tool_name == "run_code"][-1]
+    assert job.state == "cancelled" and job.decision == "kill"
+    results_before = len(await items(db_session, local_chat, "tool_result"))
+    await asyncio.sleep(4)  # past the step's own end
+    assert len(fake.main_requests()) == requests_before, "the old turn asked the model again"
+    assert len(await items(db_session, local_chat, "tool_result")) == results_before
+    assert "after the old turn" not in replies(events, local_chat)
+    # The edit that follows runs as a turn of its own.
+    fake.clear_script()
+    fake.script(Reply(text="fresh turn"))
+    await send(client, local_chat, "edited message")
+    await events.wait(lambda: "fresh turn" in replies(events, local_chat), 30)
+
+
+async def test_an_outside_cancel_stops_the_turn_and_a_takeover_does_not(db_session, local_chat, events, fake,
+                                                                         monkeypatch):
+    import threading
+    import uuid
+
+    from database import ChatItem
+    from mcp_server import jobs as mcp_jobs
+    from mcp_server.access import Caller
+    from mcp_server.models import McpOperation
+
+    monkeypatch.setattr(mcp_jobs, "check_execution", lambda: None)
+    monkeypatch.setattr(mcp_jobs.access, "resolve", lambda caller, ref, kind: ref)
+    caller = Caller(profile_id="default", client_id="outside", database_id="db", stamp="stamp")
+
+    async def start(brief: str) -> str:
+        job_id = uuid.uuid4().hex
+        async with db_session() as session:
+            session.add(ChatItem(chat_id=local_chat, item_type="user_message", message_text=brief))
+            session.add(McpOperation(id=job_id, client_id="outside", operation="agent_start", request_key=job_id,
+                                     input_hash="x", input_json=json.dumps({"brief": brief}), state="queued",
+                                     chat_id=local_chat))
+            await session.commit()
+        mcp_jobs.spawn(caller, job_id)
+        return job_id
+
+    async def state(job_id: str) -> str:
+        async with db_session() as session:
+            return (await session.get(McpOperation, job_id)).state
+
+    # The desktop takes the chat over: the job ends, the turn carries on.
+    hold = threading.Event()
+    fake.script(Reply(text="Kept going.", hold=hold))
+    first = await start("outside brief")
+
+    async def requested():
+        return fake.pending() == 0
+    await wait_until(requested, 30)
+    await mcp_jobs.takeover("default", local_chat)
+    await asyncio.sleep(0.2)
+    hold.set()
+    await events.wait(lambda: "Kept going." in replies(events, local_chat), 30)
+    assert await state(first) == "control_changed"
+
+    # The outside caller cancels its job: the turn stops, and nothing more is asked of the model.
+    fake.script(Reply(tool_calls=[ToolCall("run_code", {"code": SLOW_CODE.format(seconds=3)})]),
+                Reply(text="never sent"))
+    second = await start("second brief")
+    await running_tool(db_session, local_chat, "run_code")
+    requests_before = len(fake.main_requests())
+    await mcp_jobs.cancel(caller, second)
+    task = mcp_jobs._tasks.get(("default", second))
+    if task is not None:
+        await asyncio.wait_for(task, 30)
+    await asyncio.sleep(4)
+    assert len(fake.main_requests()) == requests_before, "the turn went on after its outside job was canceled"
+    assert "never sent" not in replies(events, local_chat)
+    job = [j for j in await jobs(db_session, local_chat) if j.tool_name == "run_code"][-1]
+    assert job.state == "cancelled"
+    assert await state(second) == "cancelled"

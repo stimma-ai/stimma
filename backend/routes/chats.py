@@ -2931,6 +2931,15 @@ async def abort_plan_execution(
     if not chat:
         raise HTTPException(status_code=404, detail="Chat not found")
 
+    # A runtime chat's turn is stopped hard by its actor; this returns only once
+    # that turn has ended, so an edit or replay never races the old turn.
+    from agent_runtime import chats as runtime_chats
+    stopped = await runtime_chats.abort(session, chat)
+    if stopped is False:
+        raise HTTPException(status_code=409, detail="The agent didn't stop in time. Try again.")
+    if stopped:
+        return {"success": True}
+
     from agent import abort_plan
     await abort_plan(
         chat=chat,

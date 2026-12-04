@@ -21,6 +21,28 @@ _tasks: dict[tuple[str, str], asyncio.Task] = {}
 _locks: dict[str, asyncio.Lock] = {}
 _callers: dict[tuple[str, str], Caller] = {}
 _revoked: set[tuple[str, str]] = set()
+# Jobs whose cancel also stops the chat's turn: the caller canceled the job or
+# lost access. A desktop takeover cancels the job but leaves the turn running.
+_stop_turn: set[tuple[str, str]] = set()
+
+
+def _cancel(profile_id, job_id, *, stop_turn: bool) -> None:
+    task = _tasks.get((profile_id, job_id))
+    if task:
+        if stop_turn:
+            _stop_turn.add((profile_id, job_id))
+        task.cancel()
+
+
+async def _stop_chat_turn(profile_id, chat_id) -> None:
+    """Hard-stop the chat's turn (its actor), as Stop does; nothing more is asked of the model."""
+    if chat_id is None:
+        return
+    from agent_runtime.actor import actors
+
+    found = actors.existing(profile_id, chat_id)
+    if found is not None and (found.running or (found.task is not None and not found.task.done())):
+        await found.stop(keep_generating=False)
 
 
 def check_execution():
@@ -431,6 +453,8 @@ async def run(caller, job_id, *, response=None, message=None):
                     job.updated_at = datetime.utcnow()
                     await session.commit()
         except asyncio.CancelledError:
+            if (caller.profile_id, job_id) in _stop_turn:
+                await asyncio.shield(_stop_chat_turn(caller.profile_id, execution_chat.get()))
             await set_state(caller, job_id, "cancelled")
         except Exception as exc:
             code = exc.code if isinstance(exc, McpError) else "execution_failed"
@@ -447,6 +471,7 @@ async def run(caller, job_id, *, response=None, message=None):
         finally:
             execution_caller.reset(token)
             _tasks.pop((caller.profile_id, job_id), None)
+            _stop_turn.discard((caller.profile_id, job_id))
             if "job" in locals() and job.state != "input_required":
                 _callers.pop((caller.profile_id, job_id), None)
 
@@ -731,9 +756,7 @@ async def cancel(caller, job_ref):
             raise McpError("control_changed", "The user took over this chat in Stimma; you can no longer drive it.")
         if job.state in ("succeeded", "failed", "cancelled", "interrupted"):
             return envelope(caller, job)
-        task = _tasks.get((caller.profile_id, job_id))
-        if task:
-            task.cancel()
+        _cancel(caller.profile_id, job_id, stop_turn=True)
         job.state = "cancelled"
         job.controller_version += 1
         await session.commit()
@@ -751,9 +774,7 @@ async def revoke(profile_id, client_id=None):
             query = query.where(McpOperation.client_id == client_id)
         for job in (await session.scalars(query)).all():
             _revoked.add((profile_id, job.client_id))
-            task = _tasks.get((profile_id, job.id))
-            if task:
-                task.cancel()
+            _cancel(profile_id, job.id, stop_turn=True)
             job.state = "cancelled"
             job.controller_version += 1
         await session.commit()
@@ -795,9 +816,7 @@ async def watch_revocations():
             try:
                 await revoke(caller.profile_id, caller.client_id)
             except (McpError, KeyError, ValueError):
-                task = _tasks.get(key)
-                if task:
-                    task.cancel()
+                _cancel(*key, stop_turn=True)
             _callers.pop(key, None)
 
 
