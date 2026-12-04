@@ -1,0 +1,110 @@
+"""Harness sessions for a chat (``runtime_sessions``): which one to resume, and its transcript files.
+
+A session is resumed only while it is bound to the same profile, connection
+and sign-in home, and the chat's history up to its last turn is unchanged;
+otherwise the next turn starts a new session seeded from the chat items. On
+a PIN-protected profile, sessions are never saved (no resume, a fresh seed
+for every new process), so nothing from that profile lands in the user's
+Claude folder.
+
+Claude Code keeps a session as ``<config>/projects/<key of cwd>/<id>.jsonl``
+plus a ``<id>/`` folder (tool-result copies, images). Deleting a chat or
+profile removes exactly those files for every session id the chat used,
+forks included; never a whole project folder (flow chats can share one).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+from pathlib import Path
+from typing import Iterable, Optional
+
+from sqlalchemy import select
+
+from core.logging import get_logger
+
+log = get_logger(__name__)
+
+
+def binding(profile_id: str, provider_id: str, config_dir: str) -> str:
+    return hashlib.sha256(f"{profile_id}|{provider_id}|{config_dir}".encode()).hexdigest()[:24]
+
+
+def config_dir(env: dict[str, str]) -> str:
+    """Where Claude Code keeps its sessions for this environment."""
+    if env.get("CLAUDE_CONFIG_DIR"):
+        return env["CLAUDE_CONFIG_DIR"]
+    home = env.get("HOME") or env.get("USERPROFILE") or str(Path.home())
+    return str(Path(home) / ".claude")
+
+
+def transcript_files(config: str, cwd: str, session_id: str) -> list[str]:
+    from claude_agent_sdk import project_key_for_directory
+
+    folder = Path(config) / "projects" / project_key_for_directory(cwd)
+    return [str(folder / f"{session_id}.jsonl"), str(folder / session_id)]
+
+
+async def current(session, chat_id: int, driver: str = "claude"):
+    from database import RuntimeSession
+    return (await session.execute(
+        select(RuntimeSession).where(RuntimeSession.chat_id == chat_id, RuntimeSession.driver == driver,
+                                     RuntimeSession.state == "active", RuntimeSession.deleted_at.is_(None))
+        .order_by(RuntimeSession.id.desc()).limit(1)
+    )).scalar_one_or_none()
+
+
+def add_files(row, paths: Iterable[str]) -> None:
+    existing = json.loads(row.transcript_files or "[]")
+    for path in paths:
+        if path not in existing:
+            existing.append(path)
+    row.transcript_files = json.dumps(existing)
+
+
+def _safe_to_remove(path: Path) -> bool:
+    # Only a session's own file or folder, directly inside a projects/<key>/ folder.
+    parts = path.parts
+    return len(parts) >= 3 and parts[-3] == "projects" and path.name not in ("", ".", "..") and (
+        path.suffix == ".jsonl" or len(path.name) >= 32)
+
+
+async def remove_chat_transcripts(session, chat_id: int) -> int:
+    """Delete the vendor transcript files of every session this chat used. Returns how many paths went."""
+    from database import RuntimeSession
+
+    rows = (await session.execute(select(RuntimeSession).where(RuntimeSession.chat_id == chat_id))).scalars().all()
+    removed = 0
+    for row in rows:
+        for raw in json.loads(row.transcript_files or "[]"):
+            path = Path(raw)
+            if not _safe_to_remove(path):
+                log.warning("not removing an unexpected transcript path")
+                continue
+            try:
+                if path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path)
+                    removed += 1
+                elif path.exists() or path.is_symlink():
+                    os.unlink(path)
+                    removed += 1
+            except OSError as exc:
+                log.warning("couldn't remove a transcript file", error=type(exc).__name__)
+        row.state = "closed"
+        row.transcript_files = json.dumps([])
+    return removed
+
+
+def needs_fresh(row, *, bind: str, revision: str, persist: bool) -> Optional[str]:
+    """Why the stored session can't be resumed, or None when it can."""
+    if row is None or not row.vendor_session_id:
+        return "none"
+    if not persist or not row.persist:
+        return "not saved"
+    if row.binding != bind:
+        return "another connection"
+    if row.transcript_revision != revision:
+        return "history changed"
+    return None

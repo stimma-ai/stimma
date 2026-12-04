@@ -1,0 +1,101 @@
+"""Seeding a fresh harness session from the chat's own record.
+
+Chat items are the record; a vendor session is a cache. When a session
+can't be resumed (none yet for this history, the history was edited or
+deleted, another model, account or profile, a PIN profile), the new session's
+first message carries the conversation so far as a typed transcript: roles
+kept, deleted items left out, each tool call summarized with its settled
+outcome and never replayed. Older history beyond the budget is summarized as
+a count.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Optional
+
+from sqlalchemy import select
+
+BUDGET_CHARS = 60_000
+CALL_CHARS = 300
+RESULT_CHARS = 500
+HISTORY_TYPES = ("user_message", "assistant_message", "tool_call", "tool_result", "hitl_request", "hitl_response")
+
+
+def _clip(text: str, limit: int) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+async def history(session, chat_id: int, *, before_id: Optional[int] = None) -> list:
+    from database import ChatItem
+
+    query = select(ChatItem).where(ChatItem.chat_id == chat_id, ChatItem.item_type.in_(HISTORY_TYPES))
+    if before_id is not None:
+        query = query.where(ChatItem.id < before_id)
+    return list((await session.execute(query.order_by(ChatItem.id))).scalars().all())
+
+
+def revision(items: list) -> str:
+    """A digest of the history: any edit or deletion changes it."""
+    h = hashlib.sha256()
+    for item in items:
+        h.update(f"{item.id}|{item.item_type}|{item.message_text or ''}|{item.tool_result or ''}|".encode())
+    return h.hexdigest()[:24]
+
+
+def _line(item, calls: dict[str, str]) -> Optional[str]:
+    try:
+        meta = json.loads(item.item_metadata or "{}") if isinstance(item.item_metadata, str) else (item.item_metadata or {})
+    except (TypeError, ValueError):
+        meta = {}
+    if item.item_type == "user_message":
+        if meta.get("stop_event"):
+            return "[The user stopped the turn here.]"
+        return f"User: {item.message_text or ''}".rstrip()
+    if item.item_type == "assistant_message":
+        if not (item.message_text or "").strip():
+            return None
+        return f"Assistant: {item.message_text}"
+    if item.item_type == "tool_call":
+        calls[item.tool_call_id or ""] = item.tool_name or "tool"
+        return f"[Assistant called {item.tool_name}({_clip(item.tool_args or '', CALL_CHARS)})]"
+    if item.item_type == "tool_result":
+        name = calls.get(item.tool_call_id or "", "tool")
+        result = item.tool_result or ""
+        if '"__view_image__"' in result:
+            result = "(an image was shown; view it again if needed)"
+        return f"[{name} result, already done, do not repeat: {_clip(result, RESULT_CHARS)}]"
+    if item.item_type == "hitl_request":
+        prompt = meta.get("prompt") or ""
+        return f"[Asked the user: {_clip(prompt, CALL_CHARS)}]"
+    if item.item_type == "hitl_response":
+        if "answer" in meta:
+            return f"[The user answered: {_clip(str(meta.get('answer') or ''), CALL_CHARS)}]"
+        if "approved" in meta:
+            return f"[The user {'approved' if meta.get('approved') else 'declined'} the request.]"
+    return None
+
+
+def transcript(items: list) -> str:
+    calls: dict[str, str] = {}
+    lines = [line for item in items if (line := _line(item, calls))]
+    kept: list[str] = []
+    size = 0
+    for line in reversed(lines):
+        size += len(line) + 1
+        if size > BUDGET_CHARS:
+            break
+        kept.append(line)
+    kept.reverse()
+    omitted = len(lines) - len(kept)
+    head = f"({omitted} earlier messages are not shown.)\n" if omitted else ""
+    return head + "\n".join(kept)
+
+
+def seed_text(items: list) -> str:
+    if not items:
+        return ""
+    return ("<conversation-so-far>\nThis chat already has history, from an earlier session. It is shown here "
+            "as a record: tool calls in it are finished and must not be run again.\n"
+            f"{transcript(items)}\n</conversation-so-far>")

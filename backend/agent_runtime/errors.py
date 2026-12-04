@@ -1,0 +1,82 @@
+"""Typed errors a runtime turn can end with, as chat error items.
+
+The item shapes match Stimma's own loop (``error_type``, ``error_summary``,
+``raw_error`` in metadata, a plain sentence as the message), so the chat UI
+shows them the same way.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Optional
+
+
+@dataclass
+class TurnError:
+    error_type: str
+    message: str
+    raw: str = ""
+    resets_at: Optional[str] = None
+
+    def metadata(self) -> dict:
+        data = {"error_type": self.error_type, "error_summary": self.message, "raw_error": self.raw}
+        if self.resets_at:
+            data["resets_at"] = self.resets_at
+        return data
+
+
+def tools_not_connected(detail: str = "") -> TurnError:
+    return TurnError("tools_not_connected",
+                     "Stimma's tools didn't connect to Claude, so this turn didn't run. Try again; if it keeps "
+                     "happening, check Claude in Settings > AI connections.", raw=detail)
+
+
+def signed_out(detail: str = "") -> TurnError:
+    return TurnError("signed_out", "Claude is signed out. Sign in again in Settings > AI connections.", raw=detail)
+
+
+def not_installed() -> TurnError:
+    return TurnError("llm_plan_not_ready", "Claude Code isn't installed. Set it up in Settings > AI connections.")
+
+
+def _reset_text(resets_at: Optional[int]) -> tuple[Optional[str], str]:
+    if not resets_at:
+        return None, ""
+    when = datetime.fromtimestamp(int(resets_at), tz=timezone.utc)
+    return when.isoformat(), f" It resets at {when.astimezone().strftime('%-I:%M %p')}."
+
+
+def plan_limit(resets_at: Optional[int], detail: str = "") -> TurnError:
+    iso, text = _reset_text(resets_at)
+    return TurnError("plan_limit", f"Claude plan limit reached.{text}", raw=detail, resets_at=iso)
+
+
+_SIGNED_OUT_HINTS = ("invalid api key", "please run /login", "not logged in", "oauth token", "authentication_error",
+                     "401")
+
+
+def from_turn(result_text: Optional[str], api_status: Optional[int], subtype: str,
+              rejected_limit: Optional[int] = None, limit_hit: bool = False) -> TurnError:
+    text = (result_text or "").strip()
+    lower = text.lower()
+    if limit_hit or api_status == 429 or "usage limit" in lower or "rate limit" in lower:
+        return plan_limit(rejected_limit, text)
+    if api_status in (401, 403) or any(h in lower for h in _SIGNED_OUT_HINTS):
+        return signed_out(text)
+    if api_status in (500, 502, 503, 529) or "overloaded" in lower:
+        return TurnError("llm_provider_unavailable", "Claude is busy right now. Try again in a moment.", raw=text)
+    if subtype == "error_max_turns":
+        return TurnError("max_turns", "This turn ran as long as it can. Tell me to continue and I'll pick up "
+                         "from the work already done.", raw=text)
+    return TurnError("harness_error", "Claude stopped with an error. Try again.", raw=text or subtype)
+
+
+async def write(session, ws_manager, chat_id: int, error: TurnError) -> None:
+    from database import ChatItem
+
+    item = ChatItem(chat_id=chat_id, item_type="error", message_text=error.message,
+                    item_metadata=json.dumps(error.metadata()))
+    session.add(item)
+    await session.commit()
+    await ws_manager.broadcast("chat_item_created", {"chat_id": chat_id, "item": item.to_dict()})
