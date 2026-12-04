@@ -15,7 +15,7 @@ const built = await build({ ...base, configFile: false, logLevel: 'error',
 })
 const output = (Array.isArray(built) ? built : [built]).flatMap(result => result.output)
 
-async function boot(t, { wizard = false } = {}) {
+async function boot(t) {
   const tests = []
   let connects = true
   const browser = await chromium.launch()
@@ -36,7 +36,7 @@ async function boot(t, { wizard = false } = {}) {
     }
     return route.fulfill({ json: {} })
   })
-  await page.goto(`http://tool-add.test/${wizard ? '?wizard' : ''}`)
+  await page.goto('http://tool-add.test/')
   for (const asset of output.filter(item => item.type === 'asset' && item.fileName.endsWith('.css'))) await page.addStyleTag({ content: String(asset.source) })
   await page.addScriptTag({ content: output.find(item => item.type === 'chunk').code })
   return { page, tests, setConnects: value => { connects = value }, creates: () => page.evaluate(() => window.toolTest.creates.map(c => ({ ...c }))) }
@@ -66,16 +66,6 @@ test('ComfyUI: one Connect; a failure stays inline; success adds it once and ope
   assert.equal(tests.at(-1).url, 'ws://render.local:8188/stp-v1')
   // Settings shows the new provider's own page.
   await expect(page.getByText('Remove provider')).toBeVisible()
-})
-
-test('ComfyUI in the setup wizard returns to the list showing it connected', async t => {
-  const { page, creates } = await boot(t, { wizard: true })
-  await page.getByText('ComfyUI', { exact: true }).click()
-  await page.getByTestId('tool-provider-connect').click()
-  await expect(page.getByTestId('tool-provider-form')).toHaveCount(0)
-  assert.equal((await creates()).length, 1)
-  await expect(page.getByText('ComfyUI · ws://localhost:8188/stp-v1')).toBeVisible()
-  await expect(page.getByText('Remove provider')).toHaveCount(0)
 })
 
 test('Cancel leaves the ComfyUI form without adding anything', async t => {

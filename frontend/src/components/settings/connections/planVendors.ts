@@ -12,6 +12,8 @@ export interface PlanVendor {
   /** The sign-in button. OpenAI's brand rules fix ChatGPT's wording. */
   signIn: string
   description: string
+  /** Which of the vendor's plans work, on the setup tile. */
+  tiers: string
 }
 
 export const PLAN_VENDORS: Record<PlanKind, PlanVendor> = {
@@ -22,6 +24,7 @@ export const PLAN_VENDORS: Record<PlanKind, PlanVendor> = {
     plan: 'Claude',
     signIn: 'Sign in with Claude',
     description: 'Uses your Claude plan via Claude Code.',
+    tiers: 'Pro or Max plan',
   },
   chatgpt: {
     name: 'ChatGPT',
@@ -29,6 +32,7 @@ export const PLAN_VENDORS: Record<PlanKind, PlanVendor> = {
     plan: 'ChatGPT',
     signIn: 'Continue with ChatGPT',
     description: 'Uses your ChatGPT Plus or Pro plan.',
+    tiers: 'Plus or Pro plan',
   },
   antigravity: {
     name: 'Antigravity',
@@ -37,6 +41,7 @@ export const PLAN_VENDORS: Record<PlanKind, PlanVendor> = {
     plan: 'Google AI',
     signIn: 'Sign in with Google',
     description: 'Uses your Google AI plan via Antigravity.',
+    tiers: 'Google AI plan',
   },
 }
 

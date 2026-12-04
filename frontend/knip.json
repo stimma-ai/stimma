@@ -21,6 +21,9 @@
     "acceptance/**/*.ts",
     "*.config.{js,ts}"
   ],
+  "ignore": [
+    "src/components/ui/GlowCanvas.vue"
+  ],
   "ignoreDependencies": [
     "@tauri-apps/cli"
   ]

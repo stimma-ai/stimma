@@ -1,16 +1,16 @@
 <template>
   <div>
     <template v-if="!showModal && !selectedProvider">
-    <div v-if="!wizard" class="mb-4 flex items-center gap-3">
+    <div class="mb-4 flex items-center gap-3">
       <h3 class="font-brand text-xl font-semibold leading-tight text-content compact:hidden">Generation tools</h3>
     </div>
 
-    <p v-if="!wizard" class="mb-6 max-w-2xl text-sm leading-6 text-content-tertiary">
+    <p class="mb-6 max-w-2xl text-sm leading-6 text-content-tertiary">
       Generation tools create and edit images, video, and audio.
     </p>
 
     <div
-      v-if="setupRequired && !wizard"
+      v-if="setupRequired"
       class="mb-6 flex w-full items-center gap-3 border-b border-edge-subtle px-1 py-2"
     >
       <span class="h-2 w-2 shrink-0 rounded-full bg-amber-400"></span>
@@ -391,7 +391,7 @@
           <a :href="comfyUiDocsUrl" target="_blank" rel="noopener noreferrer" class="shrink-0 text-[13px] text-accent-hi hover:text-accent" @click.prevent="openComfyUiDocs">Setup guide ↗</a>
         </div>
 
-        <div v-if="!wizard" class="flex items-center justify-end gap-5 pt-6">
+        <div class="flex items-center justify-end gap-5 pt-6">
           <button type="button" class="text-sm text-content-tertiary hover:text-content" @click="toggleProviderFromDetail(selectedProvider)">{{ selectedProvider.enabled === false ? 'Enable' : 'Disable' }}</button>
           <button v-if="selectedProvider.id !== 'stimma-cloud' && selectedProvider.type !== 'builtin'" type="button" class="text-sm text-red-400 hover:text-red-300" @click="confirmDelete(selectedProvider)">Remove provider</button>
         </div>
@@ -458,7 +458,6 @@
       <ToolProviderConnectForm
         v-else
         :key="addFormKey"
-        ref="connectForm"
         :mode="addMode === 'comfy' ? 'comfy' : 'custom'"
         :providers="providers"
         :comfy-docs-url="comfyUiDocsUrl"
@@ -467,7 +466,7 @@
         @open-docs="openComfyUiDocs"
       />
 
-      <div v-if="addMode === 'drawthings' && !wizard && drawThingsSetupProvider" class="mt-6 flex items-center gap-3">
+      <div v-if="addMode === 'drawthings' && drawThingsSetupProvider" class="mt-6 flex items-center gap-3">
         <button
           type="button"
           class="bg-accent rounded-md px-4 py-2 text-sm font-medium text-accent-on hover:bg-accent/90"
@@ -812,12 +811,6 @@ const props = defineProps({
   installedSidecars: {
     type: Array,
     default: () => []
-  },
-  // Setup-wizard variant: no section header/description/banner; rows and
-  // connect flows are unchanged.
-  wizard: {
-    type: Boolean,
-    default: false
   }
 })
 
@@ -857,7 +850,7 @@ const isCloudConnecting = ref(false)
 async function handleCloudConnect() {
   isCloudConnecting.value = true
   try {
-    await signInWithBrowser(props.wizard ? 'create' : undefined)
+    await signInWithBrowser()
   } catch (error) {
     addToast(error.message || 'Connection failed', 'error')
   } finally {
@@ -910,9 +903,6 @@ const comfyProviders = computed(() => configurableProviders.value.filter(isComfy
 const drawThingsProviders = computed(() => configurableProviders.value.filter(isDrawThingsProvider))
 const drawThingsAvailable = computed(() => props.availableSidecars.includes(DRAWTHINGS_SIDECAR))
 const drawThingsInstalled = computed(() => props.installedSidecars.includes(DRAWTHINGS_SIDECAR))
-// True while the engine is being fetched/started after enabling; the wizard
-// holds its "all set" banner until this clears.
-const settingUp = computed(() => !!drawThingsSetupProvider.value && drawThingsEngine.value.state !== 'ready')
 const customProviders = computed(() => configurableProviders.value.filter(provider => !isComfyUIProvider(provider) && !isDrawThingsProvider(provider)))
 const stimmaProviderDescription = computed(() => {
   if (!isAuthenticated.value) return 'A complete toolkit powered by one pool of credits.'
@@ -948,7 +938,6 @@ const detailView = ref('overview')
 const deleteConfirm = ref(null)
 const testing = ref(false)
 // The add form (ComfyUI or an STP server). A new key gives a fresh form.
-const connectForm = ref(null)
 const addFormKey = ref(0)
 // Draw Things setup screen: created on "Enable"; status and the embedded
 // manager render live from the provider itself.
@@ -1538,7 +1527,7 @@ function handleEscape() {
   return false
 }
 
-defineExpose({ handleEscape, commitWizardStep, settingUp })
+defineExpose({ handleEscape })
 
 // Logs modal functions
 async function openLogsModal(provider) {
@@ -1706,22 +1695,11 @@ async function copyAllToolsJson() {
   }
 }
 
-// The add form checked the connection: add the provider. Settings then shows
-// its page; the setup wizard returns to its list, where the new row reads
-// Connected and Continue moves on.
+// The add form checked the connection: add the provider and show its page.
 function onProviderConnected(config) {
   emit('create', config)
   showModal.value = false
-  if (!props.wizard) openProviderDetails(config.id)
-}
-
-/**
- * The wizard's Continue. An add form left open is connected first; when that
- * fails, the form shows why and the wizard stays (false).
- */
-async function commitWizardStep() {
-  if (!props.wizard || !showModal.value || addMode.value === 'drawthings') return true
-  return (await connectForm.value?.submit?.()) ?? true
+  openProviderDetails(config.id)
 }
 
 function confirmDelete(provider) {
