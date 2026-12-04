@@ -115,6 +115,12 @@ class GrantStore:
             for callback in list(self._on_revoke):
                 callback(grant_id)
 
+    def is_live(self, grant: Optional[Grant]) -> bool:
+        if grant is None:
+            return False
+        with self._lock:
+            return any(g.grant_id == grant.grant_id for g in self._live.values())
+
     def live_grants(self) -> list[Grant]:
         with self._lock:
             return list(self._live.values())

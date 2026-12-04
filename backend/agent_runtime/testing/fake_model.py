@@ -315,6 +315,11 @@ class FakeModelServer:
         with self._cond:
             return len(self._script)
 
+    def clear_script(self) -> None:
+        """Drop model turns still queued (a test that ended early leaves some)."""
+        with self._cond:
+            self._script.clear()
+
     def _next_reply(self, request: RecordedRequest) -> Reply:
         with self._cond:
             if request.main:

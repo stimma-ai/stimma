@@ -347,7 +347,7 @@ class ChatActor:
         workspace = str(execution_workspace_dir(chat))
 
         warm = (self.session is not None and self.session.client is not None and not self.tools_lost
-                and row is not None and row.id == self.session_row_id and row.binding == bind
+                and grants.is_live(self.grant) and row is not None and row.id == self.session_row_id and row.binding == bind
                 and row.transcript_revision == revision and self.route == route)
         if warm:
             await self.session.turn_check()
@@ -682,6 +682,7 @@ class ActorRegistry:
         for actor in list(self._actors.values()):
             with suppress(Exception):
                 await actor.close()
+        self._actors.clear()
 
 
 actors = ActorRegistry()

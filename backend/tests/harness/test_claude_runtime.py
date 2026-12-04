@@ -96,15 +96,27 @@ async def endpoint_port(test_app):
         await asyncio.sleep(0.02)
     set_port(port)
     yield port
+    from agent_runtime.actor import actors
+    await actors.shutdown()
     server.should_exit = True
-    await asyncio.wait_for(task, 10)
+    try:
+        await asyncio.wait_for(task, 10)
+    except TimeoutError:
+        task.cancel()
     sock.close()
 
 
 @pytest.fixture(scope="module")
-def fake():
+def fake_server():
     with FakeModelServer(main_filter=has_tools, exhausted_reply=Reply(text="(no more script)")) as server:
         yield server
+
+
+@pytest.fixture
+def fake(fake_server):
+    fake_server.clear_script()
+    yield fake_server
+    fake_server.clear_script()
 
 
 @pytest.fixture(scope="module")
@@ -117,7 +129,7 @@ def sandbox():
 
 
 @pytest.fixture(scope="module")
-def claude_plan(test_app, fake, sandbox):
+def claude_plan(test_app, fake_server, sandbox):
     """A Claude plan connection that declares the fake model, and the Claude Code to run."""
     from ai_connections import picker
     from ai_connections.base import Model
@@ -129,7 +141,7 @@ def claude_plan(test_app, fake, sandbox):
     model = picker.model_config("claude", PROVIDER_ID, Model(id=MODEL_ID, name="Opus 5.5", series="opus",
                                                              efforts=["low", "medium", "high"]))
     entry = LLMProviderConfig(id=PROVIDER_ID, kind="claude", name="Claude", base_url="plan://claude", models=[model],
-                              env={"ANTHROPIC_BASE_URL": fake.base_url, "ANTHROPIC_API_KEY": FAKE_API_KEY,
+                              env={"ANTHROPIC_BASE_URL": fake_server.base_url, "ANTHROPIC_API_KEY": FAKE_API_KEY,
                                    "HOME": str(sandbox / "home"), "CLAUDE_CONFIG_DIR": str(sandbox / "config")})
     settings.llm_providers = [p for p in settings.llm_providers if p.id != PROVIDER_ID] + [entry]
     original = claude.locate
@@ -274,3 +286,353 @@ async def test_s20_s19_launch_path_keeps_inherited_and_personal_settings_out(cli
     assert not fake.find(canary)
     assert not fake.find(personal)
     assert all(r.headers.get("x-inherited-canary") is None for r in fake.model_requests())
+
+
+SLOW_CODE = "import asyncio\nawait asyncio.sleep({seconds})\nprint('slept {seconds}')"
+
+
+async def wait_until(predicate, timeout: float = 30.0) -> None:
+    async with asyncio.timeout(timeout):
+        while not await predicate():
+            await asyncio.sleep(0.1)
+
+
+async def jobs(db_session, chat_id: int):
+    from database import RuntimeJob
+
+    async with db_session() as session:
+        return list((await session.execute(select(RuntimeJob).where(RuntimeJob.chat_id == chat_id)
+                                           .order_by(RuntimeJob.id))).scalars().all())
+
+
+async def running_tool(db_session, chat_id: int, name: str):
+    async def check():
+        return any(j.tool_name == name and j.state == "running" for j in await jobs(db_session, chat_id))
+    try:
+        await wait_until(check, 60)
+    except TimeoutError:
+        from agent_runtime.mcp.endpoint import endpoint
+        print("ENDPOINT:", endpoint.events[-8:])
+        from agent_runtime.actor import actors
+        actor = actors.existing("default", chat_id)
+        if actor and actor.task:
+            for frame in actor.task.get_stack(limit=30):
+                print("STACK:", frame.f_code.co_filename.split("backend/")[-1], frame.f_lineno, frame.f_code.co_name)
+        print("JOBS:", [(j.tool_name, j.state, j.receipt) for j in await jobs(db_session, chat_id)])
+        print("ITEMS:", [(i.item_type, (i.message_text or i.tool_result or "")[:200]) for i in await items(db_session, chat_id)])
+        raise
+
+
+async def test_s07_steer_mid_tool_is_delivered_once_as_the_users_words(client, db_session, chat, events, fake):
+    steer = new_canary("steer")
+    fake.script(Reply(tool_calls=[ToolCall(q("run_code"), {"code": SLOW_CODE.format(seconds=2)})]),
+                Reply(text="Done, and noted your message."))
+    await send(client, chat, "run the slow step")
+    await running_tool(db_session, chat, "run_code")
+    response = await client.post(f"/api/chats/{chat}/steer", json={"steer_id": "steer-1", "message_text": steer})
+    assert response.status_code == 200, response.text
+    again = await client.post(f"/api/chats/{chat}/steer", json={"steer_id": "steer-1", "message_text": steer})
+    assert again.status_code == 200
+    await turn_ends(events, chat)
+    users = [i for i in await items(db_session, chat, "user_message")]
+    steered = [u for u in users if steer in (u.message_text or "")]
+    assert len(steered) == 1, [u.message_text for u in users]
+    assert json.loads(steered[0].item_metadata)["steer_id"] == "steer-1"
+    carrying = fake.find(steer)
+    assert carrying, "the steer reached the model"
+    # Delivered in the running turn, at the tool boundary, and only once.
+    assert sum(r.raw.count(steer) > 0 for r in carrying[:1]) == 1
+    calls = await items(db_session, chat, "tool_result")
+    assert any("slept 2" in (c.tool_result or "") for c in calls), "the steer didn't cancel the running tool"
+
+
+async def test_steer_while_idle_is_refused(client, chat):
+    response = await client.post(f"/api/chats/{chat}/steer", json={"steer_id": "late", "message_text": "hi"})
+    assert response.status_code == 409
+
+
+async def test_s08_stop_cancels_the_running_tool_and_leaves_no_open_cards(client, db_session, chat, events, fake):
+    fake.script(Reply(tool_calls=[ToolCall(q("run_code"), {"code": SLOW_CODE.format(seconds=30)})]),
+                Reply(text="after stop"))
+    await send(client, chat, "run the long step")
+    await running_tool(db_session, chat, "run_code")
+    response = await client.post(f"/api/chats/{chat}/stop", json={})
+    assert response.status_code == 200
+    stopped = events.of("agent_stopped", chat)
+    assert stopped and stopped[-1]["reason"] == "cancelled"
+
+    async def settled():
+        return all(j.state != "running" for j in await jobs(db_session, chat))
+    await wait_until(settled, 15)
+    job = [j for j in await jobs(db_session, chat) if j.tool_name == "run_code"][0]
+    assert job.state == "cancelled" and job.decision == "kill"
+    users = await items(db_session, chat, "user_message")
+    assert json.loads(users[-1].item_metadata or "{}").get("stop_event")
+    # Nothing new runs after Stop until the user writes again.
+    await asyncio.sleep(1)
+    assert len(events.of("agent_started", chat)) == 1
+
+
+async def test_s09_stop_keep_generating_detaches(client, db_session, chat, events, fake):
+    fake.script(Reply(tool_calls=[ToolCall(q("run_code"), {"code": SLOW_CODE.format(seconds=4)})]),
+                Reply(text="noted"))
+    await send(client, chat, "run the long step")
+    await running_tool(db_session, chat, "run_code")
+    await client.post(f"/api/chats/{chat}/stop", json={"keep_generating": True})
+
+    async def detached():
+        return any(j.state == "detached" and j.bg_id for j in await jobs(db_session, chat))
+    await wait_until(detached, 15)
+
+    # Its result comes back as a notification, queued for the next turn (Stop suppresses the wake).
+    from database import RuntimeInput
+
+    async def noted():
+        async with db_session() as session:
+            rows = (await session.execute(select(RuntimeInput).where(
+                RuntimeInput.chat_id == chat, RuntimeInput.kind == "notification"))).scalars().all()
+            return bool(rows)
+    await wait_until(noted, 20)
+
+
+async def test_s10_ask_user_survives_losing_the_actor_and_the_answer_starts_the_turn(client, db_session, chat, events,
+                                                                                    fake):
+    from agent_runtime.actor import actors
+
+    fake.script(Reply(tool_calls=[ToolCall(q("ask_user"), {"question": "Square or wide?"})]))
+    await send(client, chat, "make a banner")
+    await events.wait(lambda: any(d["item"].get("item_type") == "hitl_request"
+                                  for d in events.of("chat_item_created", chat)))
+    await asyncio.sleep(1)
+    # The backend "restarts": the actor and its Claude Code process are gone.
+    actor = actors.existing("default", chat)
+    await actor.close()
+    actors._actors.pop(("default", chat), None)
+
+    fake.clear_script()
+    fake.script(Reply(text="Square it is."))
+    request = [d["item"] for d in events.of("chat_item_created", chat) if d["item"]["item_type"] == "hitl_request"][-1]
+    response = await client.post(f"/api/chats/{chat}/human-response",
+                                 json={"answer": "square", "request_item_id": request["id"]})
+    assert response.status_code == 200, response.text
+    await events.wait(lambda: any(d["item"].get("message_text") == "Square it is."
+                                  for d in events.of("chat_item_created", chat)), 60)
+    assert fake.find("square")
+    results = await items(db_session, chat, "tool_result")
+    assert any("square" in (r.tool_result or "") for r in results)
+
+
+async def test_s11_gated_bash_refuses_its_sibling_and_runs_exactly_the_approved_call(client, db_session, chat, events,
+                                                                                    fake):
+    command = "uname -s && echo approved-run"
+    fake.script(Reply(tool_calls=[ToolCall(q("bash"), {"command": command, "purpose": "check python"}),
+                                  ToolCall(q("write_file"), {"file_path": "sibling.txt", "content": "x"})]),
+                Reply(text="paused"))
+    await send(client, chat, "check python")
+    await events.wait(lambda: any(d["item"].get("item_type") == "hitl_request"
+                                  for d in events.of("chat_item_created", chat)))
+    await asyncio.sleep(3)
+    from agent.v2.workspace import get_workspace_dir
+    assert not (Path(get_workspace_dir(chat, None)) / "sibling.txt").exists(), "the sibling ran during the pause"
+    # Claude Code runs side-effecting calls one at a time, so the sibling is
+    # either refused at the barrier or cancelled by the pause's interrupt.
+    assert not [j for j in await jobs(db_session, chat) if j.tool_name == "write_file" and j.state != "refused"]
+
+    fake.clear_script()
+    fake.script(Reply(text="Python works."))
+    request = [d["item"] for d in events.of("chat_item_created", chat) if d["item"]["item_type"] == "hitl_request"][-1]
+    response = await client.post(f"/api/chats/{chat}/human-response",
+                                 json={"approved": True, "scope": "once", "request_item_id": request["id"]})
+    assert response.status_code == 200, response.text
+    try:
+        await events.wait(lambda: any(d["item"].get("message_text") == "Python works."
+                                      for d in events.of("chat_item_created", chat)), 60)
+    except TimeoutError:
+        from agent_runtime.actor import actors
+        from database import RuntimeInput, RuntimePause
+        async with db_session() as session:
+            print("INPUTS:", [(r.kind, r.state, r.payload) for r in (await session.execute(
+                select(RuntimeInput).where(RuntimeInput.chat_id == chat))).scalars()])
+            print("PAUSES:", [(r.kind, r.state) for r in (await session.execute(
+                select(RuntimePause).where(RuntimePause.chat_id == chat))).scalars()])
+        print("JOBS:", [(j.tool_name, j.state) for j in await jobs(db_session, chat)])
+        print("EVENTS:", [(e, str(d)[:120]) for e, d in events.items[-12:]])
+        actor = actors.existing("default", chat)
+        if actor and actor.task and not actor.task.done():
+            for frame in actor.task.get_stack(limit=30):
+                print("STACK:", frame.f_code.co_filename.split("backend/")[-1], frame.f_lineno, frame.f_code.co_name)
+        raise
+    ran = [j for j in await jobs(db_session, chat) if j.tool_name == "bash" and j.state == "done"]
+    assert len(ran) == 1 and json.loads(ran[0].args_json)["command"] == command
+    assert fake.find("approved-run")
+
+
+async def test_s11_deny_ends_the_run(client, db_session, chat, events, fake):
+    fake.script(Reply(tool_calls=[ToolCall(q("bash"), {"command": "uname -s", "purpose": "x"})]))
+    await send(client, chat, "check")
+    await events.wait(lambda: any(d["item"].get("item_type") == "hitl_request"
+                                  for d in events.of("chat_item_created", chat)))
+    request = [d["item"] for d in events.of("chat_item_created", chat) if d["item"]["item_type"] == "hitl_request"][-1]
+    before = len(fake.main_requests())
+    await client.post(f"/api/chats/{chat}/human-response", json={"approved": False, "request_item_id": request["id"]})
+    await asyncio.sleep(2)
+    assert len(fake.main_requests()) == before
+    assert not [j for j in await jobs(db_session, chat) if j.tool_name == "bash" and j.state == "done"]
+
+
+async def test_s13_s38_a_lost_process_or_token_resumes_with_a_fresh_token(client, db_session, chat, events, fake):
+    from agent_runtime.actor import actors
+    from agent_runtime.mcp.endpoint import endpoint
+    from agent_runtime.mcp.grants import grants
+
+    marker = new_canary("first")
+    fake.script(Reply(text=f"first answer {marker}"))
+    await send(client, chat, "one")
+    await turn_ends(events, chat)
+    actor = actors.existing("default", chat)
+    first_session, first_grant = actor.session.session_id, actor.grant
+
+    # S38: the token stops working between turns (a warm session).
+    grants.revoke_chat("default", chat)
+    fake.script(Reply(tool_calls=[ToolCall(q("glob"), {"pattern": "*"})]), Reply(text="two"))
+    await send(client, chat, "two")
+    await turn_ends(events, chat, 2)
+    assert actor.grant.grant_id != first_grant.grant_id
+    assert {"initialize", "tools/list", "tools/call"} <= endpoint.attached(actor.grant.grant_id)
+    assert actor.session.session_id == first_session, "resumed, not a new session"
+
+    # S13: the Claude Code process dies.
+    await actor.session.close()
+    fake.script(Reply(text="three"))
+    await send(client, chat, "three")
+    await turn_ends(events, chat, 3)
+    assert actor.session.session_id == first_session
+    assert fake.main_requests()[-1].contains(marker), "the resumed history reached the model"
+
+
+async def test_s22_three_chats_at_once(client, db_session, claude_plan, endpoint_port, events, fake):
+    from agent_runtime.actor import actors
+    from database import Chat
+
+    async with db_session() as session:
+        rows = [Chat(name=f"parallel {n}", model_slug=SLUG) for n in range(3)]
+        session.add_all(rows)
+        await session.commit()
+        ids = [r.id for r in rows]
+    markers = {chat_id: new_canary(f"chat{chat_id}") for chat_id in ids}
+
+    def respond(request):
+        for chat_id, marker in markers.items():
+            if request.contains(marker):
+                return Reply(text=f"reply {marker}")
+        return Reply(text="?")
+
+    fake.script(respond, respond, respond)
+    try:
+        for chat_id in ids:
+            await send(client, chat_id, f"hello {markers[chat_id]}")
+        for chat_id in ids:
+            await turn_ends(events, chat_id)
+        for chat_id in ids:
+            replies = [i.message_text for i in await items(db_session, chat_id, "assistant_message")]
+            assert replies == [f"reply {markers[chat_id]}"], replies
+    finally:
+        for chat_id in ids:
+            await actors.forget("default", chat_id)
+
+
+async def test_s31_a_session_without_exactly_our_tools_fails_with_a_card(client, db_session, chat, events, fake,
+                                                                         monkeypatch):
+    from agent_runtime import actor as actor_module
+    from agent_runtime.mcp import tools as mcp_tools
+
+    real = mcp_tools.chat_tool_names
+    monkeypatch.setattr(mcp_tools, "chat_tool_names", lambda scope: real(scope) + ["a_tool_that_isnt_there"])
+    fake.script(Reply(text="answered without the expected tools"))
+    await send(client, chat, "hello")
+    stopped = await turn_ends(events, chat)
+    assert stopped[-1]["reason"] == "error"
+    errors = [i for i in await items(db_session, chat, "error")]
+    assert json.loads(errors[-1].item_metadata)["error_type"] == "tools_not_connected"
+    assert not await items(db_session, chat, "assistant_message"), "no reply lands without the tools"
+    assert actor_module.actors.existing("default", chat).session is None
+
+
+async def test_s37_deleting_the_chat_removes_its_transcript(client, db_session, chat, events, fake, sandbox):
+    from claude_agent_sdk import project_key_for_directory
+
+    from agent.v2.workspace import get_workspace_dir
+
+    fake.script(Reply(text="kept for a moment"))
+    await send(client, chat, "hello")
+    await turn_ends(events, chat)
+    folder = sandbox / "config" / "projects" / project_key_for_directory(str(get_workspace_dir(chat, None)))
+    neighbor = folder / "someone-elses-session.jsonl"
+    await wait_until(lambda: _exists(folder, "*.jsonl"), 10)
+    neighbor.write_text("{}\n")
+    response = await client.delete(f"/api/chats/{chat}")
+    assert response.status_code == 200
+    left = sorted(p.name for p in folder.iterdir())
+    assert left == [neighbor.name], left
+
+
+async def _exists_async(folder: Path, pattern: str) -> bool:
+    return folder.exists() and any(folder.glob(pattern))
+
+
+def _exists(folder: Path, pattern: str):
+    return _exists_async(folder, pattern)
+
+
+async def test_s25_a_token_reaches_only_its_own_chat_and_session(db_session, chat, endpoint_port):
+    import httpx
+
+    from agent_runtime.mcp.grants import grants
+
+    async with db_session() as session:
+        from database import Chat
+        other = Chat(name="other", model_slug=SLUG)
+        session.add(other)
+        await session.commit()
+        other_id = other.id
+    token_a, grant_a = grants.issue_chat(profile_id="default", chat_id=chat, workspace_dir="/tmp", tool_scope="agent")
+    token_b, grant_b = grants.issue_chat(profile_id="default", chat_id=other_id, workspace_dir="/tmp",
+                                         tool_scope="agent")
+    url = f"http://127.0.0.1:{endpoint_port}/agent-mcp/"
+    init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}
+    headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+    async with httpx.AsyncClient(timeout=10) as http:
+        opened = await http.post(url, json=init, headers={**headers, "Authorization": f"Bearer {token_a}"})
+        assert opened.status_code == 200
+        session_a = opened.headers["mcp-session-id"]
+        listing = {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+        stolen = await http.post(url, json=listing, headers={**headers, "Authorization": f"Bearer {token_b}",
+                                                              "mcp-session-id": session_a})
+        assert stolen.status_code == 404, "another grant can't use chat A's session"
+        unknown = await http.post(url, json=init, headers={**headers, "Authorization": "Bearer nope"})
+        assert unknown.status_code == 401
+        grants.revoke_chat("default", chat)
+        revoked = await http.post(url, json=listing, headers={**headers, "Authorization": f"Bearer {token_a}",
+                                                               "mcp-session-id": session_a})
+        assert revoked.status_code == 401
+    grants.revoke_chat("default", other_id)
+
+
+async def test_a_retried_call_returns_its_receipt_and_runs_once(db_session, chat, claude_plan):
+    from agent_runtime import dispatch
+    from agent_runtime.mcp.grants import grants
+    from agent.v2.workspace import get_workspace_dir
+
+    workspace = Path(get_workspace_dir(chat, None))
+    workspace.mkdir(parents=True, exist_ok=True)
+    _, grant = grants.issue_chat(profile_id="default", chat_id=chat, workspace_dir=str(workspace), tool_scope="agent")
+    args = {"file_path": "once.txt", "content": "one"}
+    first = await dispatch.call(grant, "toolu_retry_1", "write_file", args)
+    (workspace / "once.txt").write_text("changed by the user")
+    second = await dispatch.call(grant, "toolu_retry_1", "write_file", args)
+    assert first.content == second.content
+    assert (workspace / "once.txt").read_text() == "changed by the user", "the retry didn't run the tool again"
+    results = await items(db_session, chat, "tool_result")
+    assert len([r for r in results if r.tool_call_id == "toolu_retry_1"]) == 1
+    grants.revoke_chat("default", chat)

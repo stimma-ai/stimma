@@ -97,6 +97,8 @@ async def run_approved(grant, input_row) -> str:
                                  item_metadata=json.dumps({"runtime_job": job.id}))
             session.add(call_item)
             await session.commit()
+            from utils.websocket import ws_manager
+            await ws_manager.broadcast("chat_item_created", {"chat_id": chat.id, "item": call_item.to_dict()})
             run = ledger.start(job.id, grant.chat_key, job.tool_name, _work(
                 grant, job.id, pause.tool_use_id, job.tool_name, job.args_json, call_item.id,
                 str(execution_workspace_dir(chat)), tool_scope(chat), None))
