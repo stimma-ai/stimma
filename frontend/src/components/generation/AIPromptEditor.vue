@@ -294,9 +294,9 @@ import type { PromptSyntaxMode } from '../../composables/useCodeMirrorPrompt'
 import WandSparklesIcon from '../icons/WandSparklesIcon.vue'
 import PromptAgentChat from './PromptAgentChat.vue'
 import { useCodeMirrorPrompt } from '../../composables/useCodeMirrorPrompt'
-import { slotEditing, wholeWords, wrapSlot, unwrapSlot, rewriteSlot, replaceDocument, replaceWithSlot, rangeRect, setVaryEffect, setAddsEffect, shownSuggestions, usableAdds, type VaryPhrase } from '../../composables/promptSlotEditing'
+import { slotEditing, wholeWords, wrapSlot, unwrapSlot, rewriteSlot, insertText, replaceWithSlot, rangeRect, setVaryEffect, setAddsEffect, shownSuggestions, usableAdds, type VaryPhrase } from '../../composables/promptSlotEditing'
 import { setSlotMarks, slotMarks as slotMarksExtension, type SlotMarks } from '../../composables/promptSlotMarks'
-import { insertAdd, NO_SUGGESTIONS, usePromptSuggestions, WAY_NAMES, type PhraseWay, type SuggestedAdd, type SuggestedPhrase, type Suggestions } from '../../composables/usePromptSuggestions'
+import { carryAdds, insertAdd, NO_SUGGESTIONS, usePromptSuggestions, WAY_NAMES, type PhraseWay, type SuggestedAdd, type SuggestedPhrase, type Suggestions } from '../../composables/usePromptSuggestions'
 import { findSlots, parseSlotInner, slotAt, slotWrapRange, usableVaryPhrases } from '../../utils/promptSyntax'
 import { useAgentModelAvailability } from '../../composables/useAgentModelAvailability'
 import { useViewport } from '../../composables/useViewport'
@@ -740,17 +740,15 @@ function addSlot(add: SuggestedAdd) {
   const view = getView()
   if (!view) return
   offer.value = null
-  const { text, slotAt: at } = insertAdd(view.state.doc.toString(), add)
-  // Another add at the same place that goes before this one (a face after a person who ends the
-  // prompt, when the camera is taken) stays before the words just written; later ones (the time
-  // of day, when the setting is taken) move after them.
-  const stay = shownSuggestions(view).adds
-    .filter(a => a.key !== add.key && a.at === add.at && (a.order ?? 0) < (add.order ?? 0)).map(a => a.key)
-  replaceDocument(view, text)
-  if (stay.length) {
-    view.dispatch({ effects: setAddsEffect.of(shownSuggestions(view).adds.map(a => (stay.includes(a.key) ? { ...a, at: add.at } : a))) })
-    shownTick.value++
-  }
+  const doc = view.state.doc.toString()
+  const { text, slotAt: at } = insertAdd(doc, add)
+  const where = Math.max(0, Math.min(doc.length, add.at))
+  // The other adds, carried past the words: one at the same place that goes before this one (a
+  // face after a person who ends the prompt, when the camera is taken) stays before them.
+  const others = carryAdds(shownSuggestions(view).adds, add, where, add.text.length)
+  insertText(view, where, add.text)
+  view.dispatch({ effects: setAddsEffect.of(usableAdds(text, others)) })
+  shownTick.value++
   void nextTick(() => openSlotAt(at + 1))
 }
 // The tips panel in Tool View: what you can type, slots first, in the user's words. Each kind

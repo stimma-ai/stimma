@@ -209,6 +209,7 @@ class TestAdds:
         assert [(a["key"], a["label"]) for a in got["adds"]] == [("face", "Face"), ("camera", "Camera")]
         face, camera = got["adds"]
         assert set(face) == {"key", "label", "at", "text", "order"}
+        assert camera["then"] == ", <camera>"
         assert put(FARMER, face) == "a farmer with <face> in rural Vietnam"
         assert put(FARMER, camera) == "a farmer in rural Vietnam, <camera>"
 
@@ -429,7 +430,8 @@ class TestRoutes:
                 "phrases": [{"from": 2, "to": 8, "text": "farmer", "kind": "person", "way": "detail", "mode": "kind",
                              "label": "farmer"}],
                 "adds": [{"key": "face", "label": "Face", "at": 8, "text": " with <face>", "order": 0},
-                         {"key": "camera", "label": "Camera", "at": 25, "text": ", <camera>", "order": 2}]}
+                         {"key": "camera", "label": "Camera", "at": 25, "text": ", <camera>", "order": 2,
+                          "then": ", <camera>"}]}
             again = await c.post("/api/prompt-programs/suggest", json={"prompt": FARMER})
             assert again.json() == r.json() and len(ask.calls) == 1
             assert (await c.post("/api/prompt-programs/suggest", json={"prompt": FARMER, "raw": True})).json() == EMPTY
@@ -527,6 +529,9 @@ class TestMoreAdds:
         assert [a["key"] for a in got["adds"]] == ["camera"]
         got = await sg.suggest(FOX + ", <camera>", Fake(reply(camera_stated=False, light_stated=False)))
         assert [a["key"] for a in got["adds"]] == []
+        # The editor drops Light too once a camera slot is typed, before a fresh answer.
+        got = await sg.suggest(FOX, Fake(reply(medium="watercolor", light_stated=False)))
+        assert got["adds"][0]["unless"] == ["camera"]
         # A photo that says how it is taken but not its light still gets Light.
         got = await sg.suggest("35mm photo of " + FOX, Fake(reply(camera_stated=True, light_stated=False)))
         assert [a["key"] for a in got["adds"]] == ["light"]
@@ -539,6 +544,9 @@ class TestMoreAdds:
         ("1girl, solo,", "", "1girl, solo, in <setting>"),
         ("a fox, <camera>", "", "a fox, <camera> in <setting>"),
         ("A fox sleeps.", "fox sleeps.", "A fox sleeps in <setting>."),
+        ("A fox sleeps, curled up", "fox sleeps,", "A fox sleeps in <setting>, curled up"),
+        ("Dr. King speaks, calmly", "Dr. King speaks", "Dr. King speaks in <setting>, calmly"),
+        ("Martin Luther King Jr. speaks", "Martin Luther King Jr.", "Martin Luther King Jr. in <setting> speaks"),
         # Words cutting into a slot, a note or a word aren't where it goes: the end is.
         ("a <sleepy fox> dozing", "sleepy", "a <sleepy fox> dozing in <setting>"),
         ("a foxglove", "fox", "a foxglove in <setting>"),

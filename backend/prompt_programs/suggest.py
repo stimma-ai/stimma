@@ -189,8 +189,10 @@ def _kind(value: Any) -> str:
 # last picture line, before a closing period), "after_person" (right after the person the reply
 # names) or "after_words" (right after the words the reply names for it, else the end). `stated`
 # is the reply's field that says the prompt already has it. `after_list` is the join after a
-# comma or semicolon. Each add says its `order` here: adds placed at the same point go in this
-# order, so the editor keeps the earlier ones before an add the user takes.
+# comma or semicolon; `unless` the slot words that make it moot. Each add says its `order` here:
+# adds placed at the same point go in this order, so the editor keeps the earlier ones before an
+# add the user takes, and the later ones move past it taking their `then` words (the join they
+# take after a slot).
 ADDS: List[Dict[str, str]] = [
     {"key": "face", "label": "Face", "slot": "face", "join": " with ", "place": "after_person", "stated": "face_described"},
     {"key": "setting", "label": "Setting", "slot": "setting", "join": " in ", "place": "after_words",
@@ -198,7 +200,7 @@ ADDS: List[Dict[str, str]] = [
     {"key": "camera", "label": "Camera", "slot": "camera", "join": ", ", "place": "end", "stated": "camera_stated",
      "after_list": " "},
     {"key": "light", "label": "Light", "slot": "lighting", "join": ", ", "place": "end", "stated": "light_stated",
-     "after_list": " "},
+     "after_list": " ", "unless": ["camera"]},
     {"key": "time", "label": "Time of day", "slot": "time of day", "join": " at ", "place": "end", "stated": "time_stated"},
 ]
 
@@ -221,8 +223,8 @@ def _end_before_period(prompt: str, at: int) -> int:
 
 
 def _find_words(prompt: str, text: str, blocked: List[Span], slots: List[Span]) -> Optional[int]:
-    """Where the first stretch of the prompt that is `text` ends (before any punctuation it ends
-    with), when it stands as whole words and crosses no comment line, exact text, list or name;
+    """Where the first stretch of the prompt that is `text` ends (before a comma it ends with, or
+    the period closing its line), when it stands as whole words and crosses no comment line, exact text, list or name;
     it may hold whole slots."""
     at = prompt.find(text)
     while at >= 0:
@@ -232,8 +234,11 @@ def _find_words(prompt: str, text: str, blocked: List[Span], slots: List[Span]) 
         whole = not (at > 0 and prompt[at - 1].isalnum() and prompt[at].isalnum()) and \
             not (b < len(prompt) and prompt[b].isalnum() and prompt[b - 1].isalnum())
         if whole and not cut and not _overlaps(at, b, inner):
-            while b > at + 1 and prompt[b - 1] in ".,;:!?":   # words, not the punctuation after them
+            # The words, not a comma after them, nor the period that closes the line.
+            while b > at + 1 and prompt[b - 1] in ",;:":
                 b -= 1
+            if prompt[b - 1] == "." and not prompt[b:].split("\n", 1)[0].strip():
+                b = _end_before_period(prompt, b)
             return b
         at = prompt.find(text, at + 1)
     return None
@@ -297,14 +302,14 @@ def check_suggestions(prompt: str, got: Dict[str, Any], previous: Optional[Dict[
     photo = medium.strip().lower() in ("", "photo", "photograph", "photography")
     adds: List[Dict[str, Any]] = []
     for add in ADDS:
-        if add["slot"] in slot_words or got.get(add["stated"]) is not False:
+        if add["slot"] in slot_words or set(add.get("unless") or ()) & slot_words or got.get(add["stated"]) is not False:
             continue
         at: Optional[int] = None
         at_end = False   # written at the end of the picture, where a list or a slot may come before it
         if add["key"] == "camera" and not photo:
             continue
         # A whole camera already draws its light: no Light beside a camera, offered or written.
-        if add["key"] == "light" and ("camera" in slot_words or any(a["key"] == "camera" for a in adds)):
+        if add["key"] == "light" and any(a["key"] == "camera" for a in adds):
             continue
         if add["place"] == "end":
             at = _end_of_picture(prompt)
@@ -347,7 +352,12 @@ def check_suggestions(prompt: str, got: Dict[str, Any], previous: Optional[Dict[
             head = prompt[:at].rstrip()
             if head.endswith((",", ";")) and "after_list" in add:
                 text = f"{add['after_list']}<{add['slot']}>"
-        adds.append({"key": add["key"], "label": add["label"], "at": at, "text": text, "order": ADDS.index(add)})
+        out = {"key": add["key"], "label": add["label"], "at": at, "text": text, "order": ADDS.index(add)}
+        if add["place"] != "after_person":
+            out["then"] = f"{add['join']}<{add['slot']}>"
+        if add.get("unless"):
+            out["unless"] = list(add["unless"])
+        adds.append(out)
     return {"phrases": phrases, "adds": adds}
 
 
