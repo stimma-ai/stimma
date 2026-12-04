@@ -65,6 +65,27 @@ SDK_SETS = frozenset({
 })
 
 
+# Fixed for every chat session (Claude Code chatting for Stimma), whatever the
+# connection declares: Claude Code's own memory stays off (Stimma brings its
+# memory in the context block), and only Stimma updates the program.
+CHAT_SESSION = {
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+    "DISABLE_AUTOUPDATER": "1",
+}
+
+
+def chat_declared(declared: Optional[Mapping[str, str]], extras: Optional[Mapping[str, str]] = None,
+                  *, client_app: str) -> dict[str, str]:
+    """What a chat session declares: the connection's own variables, the extras it
+    lists (an enterprise gateway, Bedrock or Vertex), then the fixed chat variables."""
+    env = {str(k): str(v) for k, v in (declared or {}).items()}
+    for key, value in (extras or {}).items():
+        env[str(key)] = str(value)
+    env.update(CHAT_SESSION)
+    env["CLAUDE_AGENT_SDK_CLIENT_APP"] = client_app
+    return env
+
+
 def _allowed(name: str, windows: bool) -> bool:
     key = name.upper() if windows else name
     if windows:

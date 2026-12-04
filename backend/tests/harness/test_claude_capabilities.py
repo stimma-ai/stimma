@@ -495,19 +495,24 @@ async def test_session_storage_is_controllable(sandbox, fake):
     note("--no-session-persistence (extra_args) writes no transcript")
 
 
-async def test_inherited_environment_reaches_claude(sandbox, fake, monkeypatch):
+async def test_inherited_environment_never_arrives(sandbox, fake, monkeypatch):
+    """S20: Stimma's own environment never reaches Claude Code; what the connection declares does."""
+    from ai_connections import claude_launch
+
     canary = new_canary("inherited")
     fake.main_filter = None
     monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", f"x-inherited-canary: {canary}")
-    fake.script(Reply(text="ok"), Reply(text="ok"))
-    async with ClaudeSDKClient(session_options(sandbox, fake.base_url)) as client:
-        await run_turn(client, "hello")
-    inherited = fake.model_requests()[-1].headers.get("x-inherited-canary")
-    env = session_env(sandbox, fake.base_url, ANTHROPIC_CUSTOM_HEADERS="")
-    async with ClaudeSDKClient(session_options(sandbox, fake.base_url, env=env)) as client:
-        await run_turn(client, "hello")
-    blanked = fake.model_requests()[-1].headers.get("x-inherited-canary")
-    note(f"the SDK passes its own environment to claude: inherited header arrived={inherited == canary}; "
-         f"blanked in options.env arrived={blanked == canary}")
-    assert inherited == canary, "options.env adds to the parent environment; it can't remove from it"
-    assert blanked is None
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:9/inherited-base-url")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "inherited-key")
+    monkeypatch.setenv("STIMMA_INHERITED_CANARY", canary)
+    fake.script(Reply(text="ok"))
+    declared = claude_launch.chat_declared(session_env(sandbox, fake.base_url), client_app="stimma-test")
+    options = session_options(sandbox, fake.base_url, env={})
+    async with claude_launch.client(options, declared) as client:
+        turn = await run_turn(client, "hello")
+    assert turn.result is not None and not turn.result.is_error
+    request = fake.model_requests()[-1]
+    assert request.headers.get("x-inherited-canary") is None
+    assert not fake.find(canary)
+    note("allowlisted environment: inherited ANTHROPIC_* and other variables never reach Claude Code; "
+         "the declared base URL and key are what it used")

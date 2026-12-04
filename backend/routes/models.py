@@ -145,7 +145,7 @@ def _provider_display_name(provider: LLMProviderConfig) -> str:
 
 
 def _provider_response(provider: LLMProviderConfig) -> dict:
-    data = provider.model_dump(exclude={"api_key"})
+    data = provider.model_dump(exclude={"api_key", "env"})
     data["name"] = _provider_display_name(provider)
     data["api_key_set"] = bool(provider.api_key)
     data["api_key"] = "***" if provider.api_key else None

@@ -190,6 +190,10 @@ class ClaudeConnection(ProgramConnection):
         """Claude Code's whole environment when Stimma runs it directly: an allowlist, never inherited."""
         return claude_launch.environment(self.declared_env(located))
 
+    def chat_env(self, located: Located, extras: Optional[dict] = None) -> dict:
+        """What a chat session declares (``claude_launch.client`` adds the allowlist)."""
+        return claude_launch.chat_declared(self.declared_env(located), extras, client_app=client_app())
+
     def workdir(self) -> Path:
         path = programs.programs_root() / "claude-code" / "work"
         path.mkdir(parents=True, exist_ok=True)

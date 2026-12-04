@@ -371,6 +371,10 @@ class LLMProviderConfig(BaseModel):
     # Starter model IDs already switched on once for this key, so saving the
     # key again never brings back one the user removed.
     starters_offered: List[str] = Field(default_factory=list)
+    # Variables a plan connection that runs the vendor's program declares for
+    # it: an enterprise gateway, Bedrock or Vertex, or (in tests) a stand-in
+    # model server. Never shown back to the app; set in config.yaml.
+    env: Dict[str, str] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def move_missing_model_error_to_model(self):
