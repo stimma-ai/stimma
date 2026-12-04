@@ -33,3 +33,17 @@ When these variables are present:
 The local env file is intentionally not used for release CI. Official canary,
 beta, and production builds continue to use the normal production cloud target
 unless their persisted user config says otherwise.
+
+## Plan model series list
+
+Plan connections (Claude, ChatGPT, Antigravity) show the newest model in each
+series from each plan's live model list. Which series an id belongs to, which
+models are retired and which series each role prefers come from a small list
+fetched from `<cloud base>/api/models/series.json`, cached in the data
+directory, with a copy bundled in `backend/ai_connections/model_series.json`.
+Ids the list doesn't mention are parsed.
+
+```bash
+STIMMA_MODEL_SERIES_URL=https://example.internal/series.json  # fetch from elsewhere
+STIMMA_MODEL_SERIES_URL=off                                   # bundled copy only (tests use this)
+```
