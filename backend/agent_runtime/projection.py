@@ -72,18 +72,44 @@ class Projection:
         if text.strip():
             self.produced = True
 
-    async def user_message(self, session, payload: dict, *, steer_id: Optional[str] = None):
-        """A steer (or other input) the harness took in, written where it was delivered."""
-        from database import ChatItem
+    async def taken_in(self, session, rows: list) -> list:
+        """Inputs the harness took in: each consumed once, a steer's chat item with it, in one transaction.
 
-        metadata = dict(payload.get("item_metadata") or {})
-        if steer_id:
-            metadata["steer_id"] = steer_id
-        if payload.get("workspace_files"):
-            metadata["workspace_files"] = payload["workspace_files"]
-        return await self._add(session, ChatItem(
-            chat_id=self.chat_id, item_type="user_message", message_text=payload.get("message_text"),
-            item_metadata=json.dumps(metadata)))
+        Keyed by the input: an input already consumed (a second echo, or the
+        same acceptance seen again after a restart) writes nothing, so a
+        steer's item exists exactly once. Returns the items written.
+        """
+        from sqlalchemy import update
+
+        from database import ChatItem, RuntimeInput
+
+        from . import inputs
+
+        written = []
+        now = datetime.utcnow()
+        for row in rows:
+            claimed = await session.execute(
+                update(RuntimeInput).where(RuntimeInput.id == row.id, RuntimeInput.state != "consumed")
+                .values(state="consumed", consumed_at=now).execution_options(synchronize_session=False))
+            if not claimed.rowcount or row.kind != "steer" or row.source_item_id is not None:
+                continue
+            payload = inputs.payload(row)
+            metadata = dict(payload.get("item_metadata") or {})
+            metadata["steer_id"] = row.input_uid
+            if payload.get("workspace_files"):
+                metadata["workspace_files"] = payload["workspace_files"]
+            item = ChatItem(chat_id=self.chat_id, item_type="user_message", message_text=payload.get("message_text"),
+                            item_metadata=json.dumps(metadata))
+            session.add(item)
+            await session.flush()
+            await session.execute(update(RuntimeInput).where(RuntimeInput.id == row.id)
+                                  .values(source_item_id=item.id).execution_options(synchronize_session=False))
+            written.append(item)
+        await session.commit()
+        for item in written:
+            await session.refresh(item)
+            await self.ws.broadcast("chat_item_created", {"chat_id": self.chat_id, "item": item.to_dict()})
+        return written
 
     async def finish(self, session) -> None:
         """End of a run: usage onto the last reply and out to the UI."""

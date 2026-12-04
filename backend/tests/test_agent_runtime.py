@@ -612,3 +612,120 @@ async def test_a_lost_response_is_retried_from_its_receipt_and_delivered_once_th
 class _Quiet:
     async def broadcast(self, *args, **kwargs):
         pass
+
+
+# -- steers ------------------------------------------------------------------------------------
+
+
+async def _input(db_session, chat_id: int, kind: str, uid: str, payload: dict, state: str = "sent") -> int:
+    from agent_runtime import inputs
+
+    async with db_session() as session:
+        row = inputs.new(chat_id, kind, uid, payload)
+        row.state = state
+        session.add(row)
+        await session.commit()
+        return row.id
+
+
+async def _steer_items(db_session, chat_id: int, uid: str) -> list:
+    async with db_session() as session:
+        rows = (await session.execute(select(ChatItem).where(
+            ChatItem.chat_id == chat_id, ChatItem.item_type == "user_message"))).scalars().all()
+    return [r for r in rows if json.loads(r.item_metadata or "{}").get("steer_id") == uid]
+
+
+async def _input_state(db_session, input_id: int) -> str:
+    from database import RuntimeInput
+
+    async with db_session() as session:
+        return (await session.get(RuntimeInput, input_id)).state
+
+
+def _turn_for(chat_id: int, *, input_ids=(), steers=None, ws=None):
+    from agent_runtime.actor import TurnState
+    from agent_runtime.projection import Projection
+
+    turn = TurnState(generation=1, uid="turn-uid", input_ids=list(input_ids), projection=Projection(chat_id, ws or _Quiet()))
+    turn.sent_steers.update(steers or {})
+    return turn
+
+
+async def test_a_steer_accepted_twice_is_written_once(db_session):
+    from agent_runtime.actor import ChatActor
+
+    chat_id = await _chat(db_session)
+    steer = await _input(db_session, chat_id, "steer", "steer-twice", {"message_text": "make it blue"})
+    actor = ChatActor("default", chat_id)
+    async with db_session() as session:
+        # The same echo, seen by this turn and again after the actor was rebuilt.
+        for _ in range(2):
+            await actor._accepted(session, _turn_for(chat_id, steers={"steer-twice": steer}), "steer-twice")
+    items = await _steer_items(db_session, chat_id, "steer-twice")
+    assert [i.message_text for i in items] == ["make it blue"]
+    assert await _input_state(db_session, steer) == "consumed"
+
+
+async def test_a_crash_right_after_a_steer_is_written_never_writes_it_twice(db_session):
+    from agent_runtime.actor import ChatActor
+
+    chat_id = await _chat(db_session)
+    steer = await _input(db_session, chat_id, "steer", "steer-crash", {"message_text": "smaller please"})
+    actor = ChatActor("default", chat_id)
+
+    class Crash(Exception):
+        pass
+
+    class CrashingWs:
+        async def broadcast(self, event, data, *args, **kwargs):
+            raise Crash("the process died here")
+
+    async with db_session() as session:
+        with pytest.raises(Crash):
+            await actor._accepted(session, _turn_for(chat_id, steers={"steer-crash": steer}, ws=CrashingWs()),
+                                  "steer-crash")
+    async with db_session() as session:
+        await actor._accepted(session, _turn_for(chat_id, steers={"steer-crash": steer}), "steer-crash")
+    assert len(await _steer_items(db_session, chat_id, "steer-crash")) == 1
+    assert await _input_state(db_session, steer) == "consumed"
+
+
+async def test_a_late_steer_is_taken_in_after_an_unrelated_event(db_session):
+    from agent_runtime.actor import ChatActor
+    from agent_runtime.drivers.base import Accepted, RateLimit, Text
+
+    chat_id = await _chat(db_session)
+    user = await _input(db_session, chat_id, "user", "user-1", {"message_text": "draw a fox"})
+    steer = await _input(db_session, chat_id, "steer", "steer-late", {"message_text": "make it orange"})
+    actor = ChatActor("default", chat_id)
+    actor.session = FakeHarness([
+        Accepted(uid="turn-uid"),
+        Text(text="Here is the fox.", message_id="m1", anchor="a1"),
+        ended(taken_in=["turn-uid"]),
+        RateLimit(status="allowed", resets_at=None, kind="five_hour", utilization=0.2),
+        Accepted(uid="steer-late"),
+        Text(text="Orange it is.", message_id="m2", anchor="a2"),
+        ended(taken_in=["steer-late"]),
+    ])
+    actor.turn = _turn_for(chat_id, input_ids=[user], steers={"steer-late": steer})
+    await asyncio.wait_for(actor._consume(), 10)
+    assert [i.message_text for i in await _steer_items(db_session, chat_id, "steer-late")] == ["make it orange"]
+    assert await _input_state(db_session, steer) == "consumed"
+    async with db_session() as session:
+        replies = (await session.execute(select(ChatItem.message_text).where(
+            ChatItem.chat_id == chat_id, ChatItem.item_type == "assistant_message"))).scalars().all()
+    assert replies == ["Here is the fox.", "Orange it is."]
+
+
+async def test_a_steer_sent_again_with_the_next_turn_gets_its_item_when_that_turn_is_taken_in(db_session):
+    from agent_runtime.actor import ChatActor
+    from agent_runtime.drivers.base import Accepted
+
+    chat_id = await _chat(db_session)
+    steer = await _input(db_session, chat_id, "steer", "steer-requeued", {"message_text": "add a hat"})
+    actor = ChatActor("default", chat_id)
+    actor.session = FakeHarness([Accepted(uid="turn-uid"), Accepted(uid="turn-uid"), ended(taken_in=["turn-uid"])])
+    actor.turn = _turn_for(chat_id, input_ids=[steer], steers={"steer-requeued": steer})
+    await asyncio.wait_for(actor._consume(), 10)
+    assert [i.message_text for i in await _steer_items(db_session, chat_id, "steer-requeued")] == ["add a hat"]
+    assert await _input_state(db_session, steer) == "consumed"

@@ -428,16 +428,34 @@ class ChatActor:
     async def _consume(self) -> None:
         turn = self.turn
         assert turn is not None and self.session is not None
+        loop = asyncio.get_running_loop()
         expect_more = 0
+        # Set once the turn has ended with a steer sent but not yet echoed: events
+        # are read (and handled as usual) until then, waiting for that echo.
+        grace_until: Optional[float] = None
         async with _db(self.profile_id).async_session_maker() as session:
             events = self.session.events()
             while True:
                 try:
-                    event = await asyncio.wait_for(events.__anext__(), timeout=3600)
+                    if grace_until is None:
+                        event = await asyncio.wait_for(events.__anext__(), timeout=3600)
+                    else:
+                        event = await asyncio.wait_for(events.__anext__(),
+                                                       timeout=max(0.0, grace_until - loop.time()))
                 except StopAsyncIteration:
+                    if grace_until is not None:
+                        break
                     raise SessionLost("Claude Code ended")
+                except asyncio.TimeoutError:
+                    if grace_until is not None:
+                        break  # no echo in time: the steer goes out again with the next turn
+                    raise
                 if isinstance(event, ev.Accepted):
                     await self._accepted(session, turn, event.uid)
+                    if grace_until is not None and event.uid in turn.accepted_steers:
+                        # The late steer was taken in: it opens one more turn.
+                        grace_until = None
+                        expect_more += 1
                 elif isinstance(event, ev.Text):
                     await turn.projection.text(session, event.text, anchor=event.anchor,
                                                session_id=self.session.session_id, user_uid=turn.uid)
@@ -471,33 +489,34 @@ class ChatActor:
                         continue
                     if (not turn.stopped and not turn.paused and set(turn.sent_steers) - turn.accepted_steers
                             and expect_more == 0):
-                        # Sent but not yet echoed: give the harness a moment to take it in.
-                        try:
-                            nxt = await asyncio.wait_for(events.__anext__(), timeout=STEER_GRACE_SECONDS)
-                        except (asyncio.TimeoutError, StopAsyncIteration):
-                            break
-                        if isinstance(nxt, ev.Accepted):
-                            await self._accepted(session, turn, nxt.uid)
-                            expect_more += 1
-                            continue
+                        # Sent but not yet echoed: give the harness a moment to take it in,
+                        # reading whatever comes meanwhile.
+                        if grace_until is None:
+                            grace_until = loop.time() + STEER_GRACE_SECONDS
+                        continue
                     break
 
     async def _accepted(self, session, turn: TurnState, uid: str) -> None:
-        if uid == turn.uid and not turn.accepted:
+        """The harness echoed one of our inputs: the only evidence it was taken in."""
+        from database import RuntimeInput
+        from sqlalchemy import select
+
+        if uid == turn.uid:
+            if turn.accepted:
+                return
             turn.accepted = True
-            await inputs.mark(session, turn.input_ids, "consumed")
+            # The turn's inputs, steers sent again with it included (their items are written now).
+            rows = (await session.execute(select(RuntimeInput).where(RuntimeInput.id.in_(turn.input_ids))
+                                          .order_by(RuntimeInput.id))).scalars().all()
+            await turn.projection.taken_in(session, list(rows))
             return
         input_id = turn.sent_steers.get(uid)
         if input_id is None or uid in turn.accepted_steers:
             return
         turn.accepted_steers.add(uid)
-        from database import RuntimeInput
         row = await session.get(RuntimeInput, input_id)
-        if row is None or row.state == "consumed":
-            return
-        if row.id not in turn.input_ids:
-            await turn.projection.user_message(session, inputs.payload(row), steer_id=uid)
-        await inputs.mark(session, [row.id], "consumed")
+        if row is not None:
+            await turn.projection.taken_in(session, [row])
 
     async def _after_turn(self) -> None:
         turn = self.turn
