@@ -128,6 +128,8 @@ class LLMResponse:
     # Opaque provider-native continuation data. This is persisted only on
     # assistant tool-call turns and replayed verbatim to the same transport.
     provider_state: Optional[Dict[str, Any]] = field(default=None, repr=False)
+    # Where the time went, for calls that run a plan's own program (queued, start, model, total ms).
+    timings: Optional[Dict[str, int]] = field(default=None, repr=False)
     _raw: object = field(default=None, repr=False)
 
 
@@ -819,6 +821,10 @@ async def llm_completion(
     messages = _normalize_parallel_tool_history(messages)
     if os.environ.get("STIMMA_TEST_PROVIDER") and api_base == _ACCEPTANCE_LLM_URL:
         return _acceptance_response(config, messages, tools)
+    from agent_runtime import small_calls
+    if small_calls.handles(config):
+        # Claude and Antigravity plans have no API to call: their own program answers.
+        return await small_calls.complete(config, messages, tools=tools, thinking=thinking)
     kwargs = await _call_kwargs(config, messages, tools=tools, max_tokens=max_tokens, temperature=temperature,
                                 thinking=thinking, extra_body=extra_body, cacheable=cacheable, session_id=session_id,
                                 apply_endpoint_extras=apply_endpoint_extras)
@@ -928,6 +934,9 @@ async def llm_stream_text(
     from llm_http import StreamUnsupported, astream_chat
     if os.environ.get("STIMMA_TEST_PROVIDER") and config.get_api_base() == _ACCEPTANCE_LLM_URL:
         raise StreamUnsupported("acceptance")
+    from agent_runtime import small_calls
+    if small_calls.handles(config):
+        raise StreamUnsupported("plan")
     kwargs = await _call_kwargs(config, _normalize_parallel_tool_history(messages), max_tokens=max_tokens,
                                 temperature=temperature, cacheable=cacheable,
                                 **agent_llm_options(enable_thinking=enable_thinking))

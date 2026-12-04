@@ -2219,6 +2219,10 @@ async def agent_step(request: AgentStepRequest):
         except LLMProviderHTTPError as e:
             _track_step("failed", error_type=classify_agent_error(e))
             raise _provider_http_exception(e) from e
+        except LLMUnavailableError as e:
+            # A plan that couldn't answer (limit, signed out, not installed): its typed error.
+            _track_step("failed", error_type=e.code)
+            raise HTTPException(status_code=e.status_code, detail={"code": e.code, "message": str(e)})
         except EntitlementError as e:
             log.warning("Prompt-agent step: no active subscription")
             _track_step("failed", error_type="subscription_required")

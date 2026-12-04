@@ -185,7 +185,8 @@ def classify_provider_http_error(exc: Exception) -> tuple[str, str] | None:
     """Turn common BYO-provider failures into short, actionable UI copy."""
     # The ChatGPT-plan route has no API key and no per-token billing, so the
     # generic key/quota copy below would name things the user cannot act on.
-    plan_error = getattr(exc, "chatgpt_plan_error", None)
+    # Claude and Antigravity plan calls carry their typed error the same way.
+    plan_error = getattr(exc, "chatgpt_plan_error", None) or getattr(exc, "plan_error", None)
     if plan_error:
         return plan_error
     if isinstance(exc, LLMConnectionError):

@@ -746,10 +746,12 @@ class AcpSession:
 
     def _session_fields(self) -> dict:
         spec = self.spec
+        # A session without Stimma's tools (a small call) gets no MCP server at all.
+        servers = [{"type": "http", "name": SERVER_NAME, "url": spec.mcp_url,
+                    "headers": [{"name": "Authorization", "value": f"Bearer {spec.mcp_token}"}]}] if spec.mcp_url else []
         fields = {
             "cwd": spec.cwd,
-            "mcpServers": [{"type": "http", "name": SERVER_NAME, "url": spec.mcp_url,
-                            "headers": [{"name": "Authorization", "value": f"Bearer {spec.mcp_token}"}]}],
+            "mcpServers": servers,
             "_meta": {"antigravity": {"systemPrompt": {"append": spec.system_prompt}}},
         }
         if DISABLE_BUILT_IN_TOOLS:

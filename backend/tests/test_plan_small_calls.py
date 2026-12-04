@@ -1,0 +1,436 @@
+"""Small calls (titles, quick tasks, Fluent, Improve, the tool screen's assistant, flow llm()) on plans.
+
+A Claude or Antigravity plan model in the Fast slot answers through one short
+session of the plan's own program. These tests run stand-ins for both
+programs (the environment-recording fake Claude Code, the scripted ACP agent)
+through the real settings, resolver and ``llm`` entry points. No account,
+plan or network is involved.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import yaml
+
+import app_dirs
+import config
+import config_writer
+from agent_runtime import small_calls
+from ai_connections import claude_launch, programs
+from config import LLMProviderConfig
+from core.profile_context import ProfileScope
+from tests.helpers import fake_plan_programs as fakes
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fake programs are POSIX scripts")
+
+CLAUDE_ID = "claude-plan"
+HAIKU = f"{CLAUDE_ID}:claude-haiku-9-0"
+OPUS = f"{CLAUDE_ID}:claude-opus-9-1"
+AGY_ID = "antigravity-plan"
+HYDROGEN = f"{AGY_ID}:gemini-5-hydrogen"
+NEON = f"{AGY_ID}:gemini-5-neon"
+PLANTED = {"ANTHROPIC_API_KEY": "CANARY-api-key", "ANTHROPIC_BASE_URL": "https://CANARY.example",
+           "CLAUDE_CODE_OAUTH_TOKEN": "CANARY-oauth", "SECRET": "CANARY-secret"}
+
+
+def _claude_provider(root: Path) -> dict:
+    from ai_connections import picker
+    from ai_connections.base import Model
+
+    models = [Model(id="claude-opus-9-1", name="Opus 9.1", series="opus", efforts=["low", "medium", "high"]),
+              Model(id="claude-sonnet-9-0", name="Sonnet 9", series="sonnet", efforts=["low", "medium", "high"]),
+              Model(id="claude-haiku-9-0", name="Haiku 9", series="haiku")]
+    return LLMProviderConfig(
+        id=CLAUDE_ID, kind="claude", name="Claude", base_url="plan://claude", last_test_passed=True,
+        models=[picker.model_config("claude", CLAUDE_ID, m) for m in models],
+        env={"FAKE_PROGRAM_LOG": str(root / "runs.jsonl"), "FAKE_CLAUDE_REPLY": str(root / "reply.json"),
+             "CLAUDE_CONFIG_DIR": str(root / "claude-config")},
+    ).model_dump(mode="json")
+
+
+def _agy_provider(root: Path) -> dict:
+    from ai_connections import picker
+    from ai_connections.base import Model
+
+    models = [Model(id="gemini-5-neon", name="Gemini 5 Neon", series="neon", efforts=["low", "medium", "high"]),
+              Model(id="gemini-5-hydrogen", name="Gemini 5 Hydrogen", series="hydrogen", efforts=["low", "high"])]
+    return LLMProviderConfig(
+        id=AGY_ID, kind="antigravity", name="Antigravity", base_url="plan://antigravity", last_test_passed=True,
+        models=[picker.model_config("antigravity", AGY_ID, m) for m in models],
+        env={"FAKE_ACP_SCRIPT": str(root / "acp.json"), "FAKE_ACP_LOG": str(root / "acp.jsonl"),
+             "HOME": str(root / "agy-home")},
+    ).model_dump(mode="json")
+
+
+def _profile(models: dict) -> dict:
+    return {"id": "default", "name": "Default", "agent": {"models": models}, "cloud_chat_models": False}
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    """Real settings from a config.yaml, both plan programs replaced by stand-ins, nothing else connected."""
+    from ai_connections.antigravity import provider as agy
+    from ai_connections.claude import provider as claude
+    from ai_connections.connection import Located
+    from agent_runtime.testing.fake_acp_agent import write_launcher
+
+    path = tmp_path / "config.yaml"
+    monkeypatch.setattr(app_dirs, "get_config_path", lambda: path)
+    monkeypatch.setattr(app_dirs, "get_profile_dir", lambda profile_id=None: tmp_path / (profile_id or "default"))
+    monkeypatch.setattr(config, "settings", None)
+    monkeypatch.setattr(config_writer, "_app_initiated_write", False)
+    monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: False)
+    monkeypatch.setattr("auth_storage.load_auth_state", lambda: None)
+    monkeypatch.setenv("STIMMA_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("STIMMA_HARNESS_ISOLATED", "1")
+    for key, value in PLANTED.items():
+        monkeypatch.setenv(key, value)
+    (tmp_path / "agy-home").mkdir()
+    claude_bin = fakes.write(tmp_path / "bin" / "claude", "claude", "9.1.0")
+    agy_bin = write_launcher(tmp_path / "agy-bin")
+
+    async def locate_claude():
+        return Located(claude_bin, "own", "9.1.0")
+
+    async def locate_agy():
+        return Located(agy_bin, "own", "1.5.24")
+
+    monkeypatch.setattr(claude, "locate", locate_claude)
+    monkeypatch.setattr(agy, "locate", locate_agy)
+    monkeypatch.setattr(small_calls, "_slots", {})
+    monkeypatch.setattr(small_calls, "peak", {})
+    monkeypatch.setattr(small_calls, "_running", {})
+    programs._version_cache.clear()
+
+    class World:
+        root = tmp_path
+
+        def write(self, models: dict, providers=None) -> None:
+            path.write_text(yaml.safe_dump({
+                "profiles": [_profile(models)],
+                "llm_providers": providers if providers is not None else [_claude_provider(tmp_path),
+                                                                          _agy_provider(tmp_path)],
+                "llms": {}, "server": {"port": 0},
+                "clip": {"model": "ViT-g-14", "pretrained": "laion2b_s12b_b42k"},
+                "face_detection": {"enabled": False},
+            }))
+            config.reload_settings()
+
+        def reply(self, **reply) -> None:
+            (tmp_path / "reply.json").write_text(json.dumps(reply))
+            Path(f"{tmp_path / 'reply.json'}.pos").unlink(missing_ok=True)
+
+        def runs(self) -> list[dict]:
+            log = tmp_path / "runs.jsonl"
+            return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+        def acp(self, turns=None, **conf) -> None:
+            (tmp_path / "acp.json").write_text(json.dumps({"turns": turns or [], "models": ["gemini-5-neon",
+                                                           "gemini-5-hydrogen"], **conf}))
+            Path(f"{tmp_path / 'acp.json'}.pos").unlink(missing_ok=True)
+
+        def acp_log(self, event: str | None = None) -> list[dict]:
+            log = tmp_path / "acp.jsonl"
+            rows = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+            return [r for r in rows if event is None or r["event"] == event]
+
+    w = World()
+    w.write({"agent": OPUS, "fast": HAIKU})
+    w.reply(text="fake reply")
+    w.acp()
+    with ProfileScope("default"):
+        yield w
+
+
+async def fast_config():
+    """The Fast slot's model, as the resolver builds it."""
+    import llm_resolver
+
+    slug = config.get_settings().get_role_model_slug("quick_task")
+    return llm_resolver._get_provider_model_config(slug, role="quick_task")
+
+
+TITLE = [{"role": "system", "content": "Reply with ONLY a descriptive title of 2-5 words."},
+         {"role": "user", "content": "Generate a short title for: a golden retriever on a beach @notes.txt"}]
+
+
+# ---------------------------------------------------------------------------
+# Claude
+# ---------------------------------------------------------------------------
+
+
+class TestClaude:
+    async def test_a_title_runs_one_claude_code_session_with_nothing_of_its_own(self, world):
+        from llm import llm_complete_text
+
+        world.reply(text="Golden Retriever Beach")
+        config = await fast_config()
+        assert config.provider_kind == "claude" and config.model == "claude-haiku-9-0"
+        assert await llm_complete_text(config, TITLE, max_tokens=48) == "Golden Retriever Beach"
+        await small_calls.drain()
+
+        run = next(r for r in world.runs() if r.get("initialize"))
+        argv = run["argv"]
+        assert "--no-session-persistence" in argv and "--strict-mcp-config" in argv
+        assert "--setting-sources=" in argv and "--mcp-config" not in argv
+        assert argv[argv.index("--tools") + 1] == "" and argv[argv.index("--max-turns") + 1] == "1"
+        assert argv[argv.index("--model") + 1] == "claude-haiku-9-0"
+        assert argv[argv.index("--system-prompt") + 1] == TITLE[0]["content"]
+        assert "--effort" not in argv, "Haiku offers no effort levels"
+        # The environment: the allowlist, what the connection declares, the fixed chat variables.
+        assert run["planted"] == {}, "nothing planted in Stimma's environment arrives"
+        names = set(run["env_names"])
+        from ai_connections.claude import provider as claude
+        provider = small_calls._provider(config)
+        declared = claude.chat_env(SimpleNamespace(path=Path("x"), source="own"), dict(provider.env))
+        allowed = set(claude_launch.environment(declared)) | claude_launch.SDK_SETS
+        assert names <= allowed, sorted(names - allowed)
+        assert run["env"]["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
+        assert run["env"]["CLAUDE_CONFIG_DIR"] == str(world.root / "claude-config")
+        assert run["env"]["ANTHROPIC_API_KEY"] is None
+        prompt = next(r for r in world.runs() if "prompt" in r)
+        assert prompt["prompt"] == TITLE[1]["content"]
+        assert prompt["client_composed"] is True, "our text goes as written (no @path expansion)"
+
+    async def test_effort_follows_the_slot_and_timings_are_reported(self, world):
+        from llm import llm_completion
+
+        world.write({"agent": OPUS, "fast": OPUS})
+        config = await fast_config()
+        response = await llm_completion(config, TITLE)
+        await small_calls.drain()
+        run = next(r for r in world.runs() if r.get("initialize"))
+        assert run["argv"][run["argv"].index("--effort") + 1] == "low", "Fast runs at the model's cheap level"
+        assert response.content == "fake reply" and response.usage.prompt_tokens == 21
+        assert set(response.timings) == {"queued_ms", "start_ms", "model_ms", "total_ms"}
+        assert response.timings["start_ms"] > 0 and response.timings["total_ms"] >= response.timings["model_ms"]
+
+    async def test_json_output_through_a_flow_llm_step(self, world):
+        from flow_runtime.evaluators import EvaluationRequest
+        from flow_runtime.production_evaluators import LLMEvaluator
+
+        world.reply(text='```json\n{"tones": ["warm", "golden"]}\n```')
+        config = await fast_config()
+
+        async def resolve(model):
+            return config
+
+        evaluator = LLMEvaluator(resolve_config=resolve)
+        result = await evaluator(EvaluationRequest(
+            equation_key="tones", equation_type="llm", attempt=1,
+            definition={"prompt_template": "Name two tones for a beach photo.",
+                        "response_format": {"schema": {"tones": "list[str]"}}},
+            resolved_inputs={}))
+        assert result.value == {"tones": ["warm", "golden"]}
+        prompt = next(r for r in world.runs() if "prompt" in r)["prompt"]
+        assert "Return ONLY valid JSON" in prompt
+
+    async def test_an_image_goes_along_as_an_image(self, world):
+        from llm import llm_complete_vision
+
+        world.reply(text="A dog on sand.")
+        config = await fast_config()
+        text, error = await llm_complete_vision(config, "Describe this.", "aGVsbG8=")
+        assert (text, error) == ("A dog on sand.", None)
+        prompt = next(r for r in world.runs() if "prompt" in r)
+        assert prompt["images"] == ["image/jpeg"] and prompt["prompt"].startswith("Describe this.")
+
+    async def test_the_tool_screen_assistant_gets_tool_calls_back(self, world):
+        from llm import FinishReason, llm_completion
+
+        tools = [{"type": "function", "function": {"name": "set_prompt", "description": "Replace the prompt.",
+                                                    "parameters": {"type": "object",
+                                                                   "properties": {"text": {"type": "string"}}}}}]
+        world.reply(text='Done.\n<tool_call>{"name": "set_prompt", "arguments": {"text": "a red fox"}}</tool_call>')
+        config = await fast_config()
+        history = [{"role": "system", "content": "You edit prompts."},
+                   {"role": "user", "content": "make it a fox"},
+                   {"role": "assistant", "content": "", "tool_calls": [
+                       {"id": "c1", "type": "function", "function": {"name": "set_prompt",
+                                                                     "arguments": '{"text": "a fox"}'}}]},
+                   {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                   {"role": "user", "content": "now red"}]
+        response = await llm_completion(config, history, tools=tools)
+        assert response.finish_reason == FinishReason.TOOL_CALLS
+        assert [(c.name, json.loads(c.arguments)) for c in response.tool_calls] == [("set_prompt", {"text": "a red fox"})]
+        assert response.content == "Done."
+        await small_calls.drain()
+        run = next(r for r in world.runs() if r.get("initialize"))
+        system = run["argv"][run["argv"].index("--system-prompt") + 1]
+        assert system.startswith("You edit prompts.") and '"name": "set_prompt"' in system
+        prompt = next(r for r in world.runs() if "prompt" in r)["prompt"]
+        assert '<tool_call>{"name": "set_prompt", "arguments": {"text": "a fox"}}</tool_call>' in prompt
+        assert '<tool_result name="set_prompt">\nok\n</tool_result>' in prompt
+        assert prompt.index("make it a fox") < prompt.index("now red")
+
+    async def test_an_unreadable_tool_call_is_asked_for_once_more(self, world):
+        from llm import llm_completion
+
+        tools = [{"type": "function", "function": {"name": "set_prompt", "parameters": {"type": "object"}}}]
+        world.reply(text=['<tool_call>{"name": "set_prompt", "arguments": {broken</tool_call>',
+                          '<tool_call>{"name": "set_prompt", "arguments": {"text": "x"}}</tool_call>'])
+        config = await fast_config()
+        response = await llm_completion(config, [{"role": "user", "content": "go"}], tools=tools)
+        assert [c.name for c in response.tool_calls] == ["set_prompt"]
+        prompts = [r["prompt"] for r in world.runs() if "prompt" in r]
+        assert len(prompts) == 2 and small_calls.RETRY_NOTE in prompts[1]
+
+    async def test_streaming_callers_get_whole_replies(self, world):
+        from llm import llm_stream_text
+        from llm_http import StreamUnsupported
+
+        config = await fast_config()
+        with pytest.raises(StreamUnsupported):
+            async for _ in llm_stream_text(config, TITLE):
+                pass
+
+    async def test_at_most_two_run_at_once(self, world, monkeypatch):
+        from llm import llm_complete_batch
+
+        monkeypatch.setenv("FAKE_CLAUDE_DELAY", "0.4")
+        monkeypatch.setattr(claude_launch, "PREFIXES", (*claude_launch.PREFIXES, "FAKE_CLAUDE_DELAY"))
+        config = await fast_config()
+        results = await llm_complete_batch(config, [f"prompt {i}" for i in range(6)], max_concurrency=50)
+        assert [r for r in results] == [("fake reply", None)] * 6
+        await small_calls.drain()
+        spans = [(r["started"], next(a["answered"] for a in world.runs()[i:] if "answered" in a))
+                 for i, r in enumerate(world.runs()) if "prompt" in r]
+        assert len(spans) == 6
+        overlap = max(sum(1 for s, e in spans if s <= t < e) for t, _ in spans)
+        assert overlap == 2, spans
+        assert small_calls.peak["claude"] == 2
+
+    async def test_plan_errors_are_typed(self, world):
+        from llm import llm_complete_text
+        from llm_http import classify_provider_http_error
+
+        config = await fast_config()
+        world.reply(rate_limit={"status": "rejected", "resetsAt": 1893456000, "rateLimitType": "five_hour"},
+                    error="Claude AI usage limit reached")
+        with pytest.raises(small_calls.PlanCallError) as raised:
+            await llm_complete_text(config, TITLE)
+        assert raised.value.code == "plan_limit" and raised.value.status_code == 429
+        assert raised.value.resets_at == "2030-01-01T00:00:00+00:00"
+        assert classify_provider_http_error(raised.value)[0] == "plan_limit"
+
+        world.reply(error="Invalid API key · Please run /login")
+        with pytest.raises(small_calls.PlanCallError) as raised:
+            await llm_complete_text(config, TITLE)
+        assert raised.value.code == "signed_out"
+
+        world.reply(error="API Error: 529 overloaded", api_error_status=529)
+        with pytest.raises(small_calls.PlanCallError) as raised:
+            await llm_complete_text(config, TITLE)
+        assert raised.value.code == "llm_provider_unavailable"
+
+    async def test_not_installed_is_typed(self, world, monkeypatch):
+        from ai_connections.claude import provider as claude
+        from llm import llm_complete_text
+        from llm_resolver import LLMUnavailableError
+
+        async def missing():
+            return None
+
+        monkeypatch.setattr(claude, "locate", missing)
+        with pytest.raises(LLMUnavailableError) as raised:
+            await llm_complete_text(await fast_config(), TITLE)
+        assert raised.value.code == "llm_plan_not_ready"
+
+
+# ---------------------------------------------------------------------------
+# Antigravity
+# ---------------------------------------------------------------------------
+
+
+class TestAntigravity:
+    async def test_a_call_runs_one_agy_session_without_mcp_and_cleans_up(self, world):
+        from llm import llm_complete_text
+
+        world.write({"agent": NEON, "fast": HYDROGEN})
+        world.acp([[{"thought": "short"}, {"text": "Golden Retriever Beach"}]])
+        config = await fast_config()
+        assert config.provider_kind == "antigravity" and config.model == "gemini-5-hydrogen"
+        assert await llm_complete_text(config, TITLE) == "Golden Retriever Beach"
+        await small_calls.drain()
+        new = world.acp_log("session/new")[0]
+        assert new["servers"] == [], "no MCP server at all"
+        assert new["params"]["_meta"]["antigravity"]["systemPrompt"]["append"] == TITLE[0]["content"]
+        assert new["params"]["disableBuiltInTools"] is True
+        assert [r["params"]["value"] for r in world.acp_log("set_config_option")
+                if r["params"]["configId"] == "model"] == ["gemini-5-hydrogen"]
+        assert world.acp_log("prompt")[0]["text"] == TITLE[1]["content"]
+        saved = world.acp_log("conversation_saved")[0]["path"]
+        assert not Path(saved).exists(), "the conversation was removed from agy's store"
+
+    async def test_at_most_two_run_at_once(self, world):
+        from llm import llm_complete_batch
+
+        world.write({"agent": NEON, "fast": HYDROGEN})
+        world.acp([[{"wait": 0.4}, {"text": f"reply {i}"}] for i in range(5)])
+        results = await llm_complete_batch(await fast_config(), [f"p{i}" for i in range(5)])
+        assert sorted(r[0] for r in results) == [f"reply {i}" for i in range(5)]
+        await small_calls.drain()
+        assert small_calls.peak["antigravity"] == 2
+        starts = [r["at"] for r in world.acp_log("initialize")]
+        assert len(starts) == 5
+
+    async def test_plan_limit_and_sign_out_are_typed(self, world):
+        from llm import llm_complete_text
+
+        world.write({"agent": NEON, "fast": HYDROGEN})
+        world.acp([[{"text": "Quota reached. Resets in 2h."}, {"stop": "refusal"}]])
+        with pytest.raises(small_calls.PlanCallError) as raised:
+            await llm_complete_text(await fast_config(), TITLE)
+        assert raised.value.code == "plan_limit" and raised.value.resets_at
+        world.acp(signed_in=False)
+        with pytest.raises(small_calls.PlanCallError) as raised:
+            await llm_complete_text(await fast_config(), TITLE)
+        assert raised.value.code == "signed_out"
+        await small_calls.drain()
+
+
+# ---------------------------------------------------------------------------
+# Rendering
+# ---------------------------------------------------------------------------
+
+
+def test_one_user_message_goes_as_it_is_and_system_messages_join():
+    rendered = small_calls.render([{"role": "system", "content": "A"}, {"role": "system", "content": "B"},
+                                   {"role": "user", "content": [{"type": "text", "text": "hi"}, {
+                                       "type": "image_url", "image_url": {"url": "data:image/png;base64,eA=="}}]}])
+    assert rendered.system == "A\n\nB"
+    assert rendered.text == "hi\n[image 1]"
+    assert rendered.images == [{"media_type": "image/png", "data": "eA=="}]
+
+
+def test_a_conversation_becomes_a_transcript_ending_on_the_last_message():
+    rendered = small_calls.render([{"role": "user", "content": "first"}, {"role": "assistant", "content": "draft"},
+                                   {"role": "user", "content": "shorter"}])
+    assert rendered.system == ""
+    assert rendered.text.index("<user>\nfirst\n</user>") < rendered.text.index("<assistant>\ndraft\n</assistant>")
+    assert rendered.text.index("draft") < rendered.text.index("<user>\nshorter\n</user>")
+    assert rendered.text.endswith("without <assistant> tags.")
+
+
+def test_tool_markup_inside_code_is_not_a_call():
+    content, calls, unreadable = small_calls.read_reply(
+        'Use `<tool_call>{"name": "set_prompt", "arguments": {}}</tool_call>` like this.', {"set_prompt"})
+    assert calls == [] and not unreadable and content.startswith("Use")
+
+
+def test_without_tools_markup_is_just_text():
+    text = '<tool_call>{"name": "x"}</tool_call>'
+    assert small_calls.read_reply(text, set()) == (text, [], False)
+
+
+async def test_the_cap_is_per_plan(monkeypatch):
+    monkeypatch.setattr(small_calls, "_slots", {})
+    assert small_calls._slot("claude") is small_calls._slot("claude")
+    assert small_calls._slot("claude") is not small_calls._slot("antigravity")
+    assert small_calls._slot("claude")._value == small_calls.CONCURRENCY == 2
+    await asyncio.sleep(0)

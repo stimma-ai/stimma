@@ -13,7 +13,7 @@ from pathlib import Path
 LOGGED_ENV = (
     "CLAUDE_CONFIG_DIR", "DISABLE_UPDATES", "DISABLE_AUTOUPDATER", "CLAUDE_AGENT_SDK_CLIENT_APP",
     "ANTHROPIC_API_KEY", "BROWSER", "HOME", "DBUS_SESSION_BUS_ADDRESS", "AGY_CLI_DISABLE_AUTO_UPDATE",
-    "GEMINI_API_KEY", "PATH", "CLAUDE_CODE_ENTRYPOINT",
+    "GEMINI_API_KEY", "PATH", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
 )
 
 _COMMON = '''
@@ -79,6 +79,46 @@ elif "--input-format" in args:
         sys.exit(1)
     for line in sys.stdin:
         msg = json.loads(line)
+        if msg.get("type") == "user":
+            # A prompt (a small call): answer from $FAKE_CLAUDE_REPLY, after $FAKE_CLAUDE_DELAY seconds.
+            content = msg["message"]["content"]
+            text = "".join(b.get("text", "") for b in content if b.get("type") == "text")
+            images = [b["source"]["media_type"] for b in content if b.get("type") == "image"]
+            record({{"prompt": text, "images": images, "client_composed": msg.get("client_composed"),
+                    "started": time.time()}})
+            time.sleep(float(os.environ.get("FAKE_CLAUDE_DELAY") or 0))
+            reply = {{}}
+            if os.environ.get("FAKE_CLAUDE_REPLY"):
+                with open(os.environ["FAKE_CLAUDE_REPLY"]) as f:
+                    reply = json.load(f)
+            say = reply.get("text", "fake reply")
+            if isinstance(say, list):
+                pos_file = os.environ["FAKE_CLAUDE_REPLY"] + ".pos"
+                pos = int(open(pos_file).read()) if os.path.exists(pos_file) else 0
+                open(pos_file, "w").write(str(pos + 1))
+                say = say[min(pos, len(say) - 1)]
+            model = reply.get("model", "claude-haiku-9-0")
+            session = "fake-session"
+            print(json.dumps({{"type": "system", "subtype": "init", "session_id": session, "tools": [],
+                              "mcp_servers": [], "model": model, "claude_code_version": "{version}"}}), flush=True)
+            if reply.get("rate_limit"):
+                print(json.dumps({{"type": "rate_limit_event", "uuid": "rl-1", "session_id": session,
+                                  "rate_limit_info": reply["rate_limit"]}}), flush=True)
+            error = reply.get("error")
+            if not error:
+                blocks = [{{"type": "thinking", "thinking": reply["thinking"], "signature": "x"}}] \\
+                    if reply.get("thinking") else []
+                blocks.append({{"type": "text", "text": say}})
+                print(json.dumps({{"type": "assistant", "parent_tool_use_id": None, "session_id": session,
+                                  "uuid": "a-1", "message": {{"model": model, "id": "m-1", "content": blocks}}}}),
+                      flush=True)
+            print(json.dumps({{"type": "result", "subtype": "success", "is_error": bool(error),
+                              "duration_ms": 5, "duration_api_ms": 4, "num_turns": 1, "session_id": session,
+                              "result": error or say, "api_error_status": reply.get("api_error_status"),
+                              "usage": {{"input_tokens": 21, "output_tokens": 4}}, "total_cost_usd": 0}}),
+                  flush=True)
+            record({{"answered": time.time()}})
+            continue
         if msg.get("type") != "control_request" or msg["request"].get("subtype") != "initialize":
             continue
         if os.environ.get("FAKE_CLAUDE_INIT"):
