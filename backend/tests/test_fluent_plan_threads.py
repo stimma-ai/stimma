@@ -50,7 +50,8 @@ class PlanWriter(FakeWriter):
             self.sent.append({"session": thread.session_id, "resumed": True, "text": text})
         else:
             text = small_calls.render(messages).text   # ReplayRefused for a conversation
-            thread.opened(self.config.provider_kind, self.config.model, uuid.uuid4().hex)
+            thread.opened(self.config.provider_kind, self.config.model, uuid.uuid4().hex,
+                          connection=llm_threads.connection_of(self.config))
             self.sent.append({"session": thread.session_id, "resumed": False, "text": text})
         return self.reply(messages, max_tokens, temperature)
 

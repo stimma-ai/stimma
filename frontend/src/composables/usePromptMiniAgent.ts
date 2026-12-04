@@ -1,7 +1,7 @@
-import { ref } from 'vue'
+import { getCurrentScope, onScopeDispose, ref } from 'vue'
 import axios from 'axios'
-import { devModeRef } from '../appConfig'
-import { afterAgentTool, coEditedText, isPromptCleared, screenEditsSince, type CoEditedText, type ScreenEdit } from '../utils/promptAgentScreenEdits'
+import { devModeRef } from '../appConfig.js'
+import { afterAgentTool, coEditedText, isPromptCleared, screenEditsSince, type CoEditedText, type ScreenEdit } from '../utils/promptAgentScreenEdits.ts'
 
 /**
  * Prompt-editor mini-agent loop driver.
@@ -81,6 +81,15 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
   // Stable id for the whole conversation (caching + trace grouping); a new
   // conversation (/clear) gets a fresh id.
   const sessionId = ref<string>(newSessionId())
+  // Whether a step went out under this id: on a plan that keeps conversations,
+  // the server holds one for it until we say it's over.
+  let started = false
+
+  function endConversation(): void {
+    if (!started) return
+    started = false
+    void axios.post('/api/prompt/agent/end', { session_id: sessionId.value }).catch(() => {})
+  }
 
   // Messages typed while a run is in flight queue here and fire in order, so the
   // user can rapid-fire type/enter/type/enter and everything settles out.
@@ -99,8 +108,12 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
     error.value = null
     errorCode.value = null
     lastReply.value = ''
+    endConversation()
     sessionId.value = newSessionId()
   }
+
+  // The screen going away ends the conversation too.
+  if (getCurrentScope()) onScopeDispose(endConversation)
 
   async function send(text: string): Promise<void> {
     const trimmed = text.trim()
@@ -181,6 +194,7 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
           ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
           ...(m.screen_edits ? { screen_edits: m.screen_edits } : {}),
         }))
+        started = true
         const resp = await axios.post('/api/prompt/agent/step', {
           conversation_history: wireHistory,
           state_context: stateForTurn,

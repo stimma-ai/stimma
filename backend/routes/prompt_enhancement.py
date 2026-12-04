@@ -2007,6 +2007,36 @@ class _AgentThread:
 
         self.thread = llm_threads.Thread()
         self.replies = 0   # the editor's assistant messages this thread's session holds replies for
+        self.last_reply: Optional[tuple] = None   # the session's own latest reply, as the editor sends it back
+        self.route: Optional[tuple] = None   # where the conversation's last step ran
+
+
+def _route_of(config) -> tuple:
+    """Where a step runs: its kind of connection, the connection and the model."""
+    return (str(getattr(config, "provider_kind", "") or ""), str(getattr(config, "model_route_id", "") or "")
+            or str(getattr(config, "url", "") or ""), str(getattr(config, "model", "") or ""))
+
+
+def _reply_mark(content: Optional[str], call_ids: list) -> tuple:
+    return ((content or "").strip(), tuple(str(i) for i in call_ids))
+
+
+def _last_reply_mark(history: List[dict]) -> Optional[tuple]:
+    last = next((m for m in reversed(history) if m.get("role") == "assistant"), None)
+    if last is None:
+        return None
+    return _reply_mark(last.get("content"), [c.get("id") for c in (last.get("tool_calls") or [])])
+
+
+def end_agent_conversation(session_id: str) -> bool:
+    """The editor started over or went away: its conversation's thread ends (its kept session is removed)."""
+    from core.profile_context import get_current_profile
+
+    entry = _PROMPT_AGENT_THREADS.pop((str(get_current_profile() or ""), str(session_id)), None)
+    if entry is None:
+        return False
+    entry.thread.end()
+    return True
 
 
 def _agent_thread(session_id: Optional[str]) -> tuple[Optional[tuple[str, str]], "_AgentThread"]:
@@ -2045,6 +2075,16 @@ def _summary_request(conversation_history: List[dict], system_prompt: str, remin
     messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": text}]
     _inject_last_user_context(messages, reminders)
     return messages
+
+
+class AgentEndRequest(BaseModel):
+    session_id: str
+
+
+@router.post("/agent/end")
+async def end_prompt_agent_conversation(request: AgentEndRequest) -> dict:
+    """The editor's conversation is over (/clear, a new prompt, the screen closed): its thread ends."""
+    return {"ended": end_agent_conversation(request.session_id)}
 
 
 @router.post("/agent/step", response_model=AgentStepResponse)
@@ -2184,8 +2224,15 @@ async def agent_step(request: AgentStepRequest):
 
     thread_key, agent_thread = _agent_thread(request.session_id)
     thread = agent_thread.thread
+    route = _route_of(llm_config)
+    if agent_thread.route is not None and agent_thread.route != route:
+        # Another model or connection took a step: what the kept session holds is no longer the conversation.
+        thread.end()
+    agent_thread.route = route
     replies = sum(1 for m in request.conversation_history if m.get("role") == "assistant")
-    goes_on = thread.continues(llm_config) and (not thread.held or agent_thread.replies == replies)
+    # Go on only when every reply in the editor's conversation came from this session, the latest one last.
+    goes_on = thread.continues(llm_config) and (not thread.held or (
+        agent_thread.replies == replies and agent_thread.last_reply == _last_reply_mark(request.conversation_history)))
     if not goes_on:
         thread.end()
         if any(m.get("role") in ("assistant", "tool") for m in request.conversation_history):
@@ -2225,6 +2272,7 @@ async def agent_step(request: AgentStepRequest):
                         resp = await _complete()
                     if thread.held:
                         agent_thread.replies = replies + 1
+                        agent_thread.last_reply = _reply_mark(resp.content, [c.id for c in resp.tool_calls or []])
                 except Exception as first_error:
                     reported_cap = _reported_provider_context_limit(first_error)
                     if not reported_cap or reported_cap >= max_ctx:

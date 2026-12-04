@@ -6,7 +6,7 @@
  */
 
 import { ref } from 'vue'
-import { migrateDebugScopedStorage } from './utils/debugPrefixMigration'
+import { migrateDebugScopedStorage } from './utils/debugPrefixMigration.ts'
 
 let bundleId = localStorage.getItem('stimma_bundle_id') || ''
 let sandbox = localStorage.getItem('stimma_sandbox') || ''

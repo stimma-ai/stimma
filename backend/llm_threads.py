@@ -14,7 +14,7 @@ prompt, the turns so far, the new message) and sends them inside ``using(thread)
   conversation into a plan's session.
 
 ``continues(config)`` says whether the next call goes on in this conversation.
-When it doesn't (no session yet, a new model, or the session ended), the caller
+When it doesn't (no session yet, another connection or model, or the session ended), the caller
 sends one self-contained message instead of its turns so far. A session that
 can't be resumed raises ``ThreadLost``; the thread is then empty, and the
 caller's next call opens a new one the same way.
@@ -47,11 +47,18 @@ def model_of(config: Any) -> str:
     return str(getattr(config, "model", "") or "")
 
 
+def connection_of(config: Any) -> str:
+    """The connection ``config`` runs on (its provider id), or "" when it has none."""
+    route = str(getattr(config, "model_route_id", "") or "")
+    return route.split(":", 1)[0] if ":" in route else ""
+
+
 @dataclass
 class Thread:
     """One conversation: on a Claude or Antigravity plan, the session its program keeps."""
 
     kind: str = ""          # the plan that keeps it ("" while nothing is kept)
+    connection: str = ""    # the connection it was opened on (a plan's provider id)
     model: str = ""         # the model it was opened with
     session_id: str = ""    # the plan's own session id
     store: str = ""         # where the session is kept: Claude Code's config dir, or agy's store (its json)
@@ -66,16 +73,18 @@ class Thread:
 
         With a message list (API keys, local servers, ChatGPT, Cloud) it always
         does: the caller's turns go along, compacted as the caller likes. On a
-        plan it does while the session lives, on the same model, and unless the
-        caller would ``restart`` here (it has written enough to compact its log:
-        a kept session isn't compacted, it starts again)."""
+        plan it does while the session lives, on the same connection and model,
+        and unless the caller would ``restart`` here (it has written enough to
+        compact its log: a kept session isn't compacted, it starts again)."""
         kind = vendor_kind(config)
         if kind is None:
             return True
-        return self.held and not restart and self.kind == kind and self.model == model_of(config)
+        return (self.held and not restart and self.kind == kind and self.connection == connection_of(config)
+                and self.model == model_of(config))
 
-    def opened(self, kind: str, model: str, session_id: str, store: str = "") -> None:
+    def opened(self, kind: str, model: str, session_id: str, store: str = "", connection: str = "") -> None:
         self.kind, self.model, self.session_id, self.store, self.turns = kind, model, session_id, store, 1
+        self.connection = connection
 
     def to_dict(self) -> dict:
         return asdict(self) if self.held else {}
@@ -84,7 +93,8 @@ class Thread:
     def of(cls, obj: Any) -> "Thread":
         if not isinstance(obj, dict) or not obj.get("session_id"):
             return cls()
-        return cls(kind=str(obj.get("kind") or ""), model=str(obj.get("model") or ""),
+        return cls(kind=str(obj.get("kind") or ""), connection=str(obj.get("connection") or ""),
+                   model=str(obj.get("model") or ""),
                    session_id=str(obj.get("session_id") or ""), store=str(obj.get("store") or ""),
                    turns=int(obj.get("turns") or 0))
 
@@ -95,6 +105,7 @@ class Thread:
 
             small_calls.end_thread(dict(asdict(self)))
         self.kind, self.model, self.session_id, self.store, self.turns = "", "", "", "", 0
+        self.connection = ""
 
 
 class ThreadLost(Exception):
@@ -120,4 +131,5 @@ def end_data(state: Any) -> None:
     Thread.of(state).end()
 
 
-__all__ = ["Thread", "ThreadLost", "VENDOR_KINDS", "current", "end_data", "model_of", "using", "vendor_kind"]
+__all__ = ["Thread", "ThreadLost", "VENDOR_KINDS", "connection_of", "current", "end_data", "model_of", "using",
+           "vendor_kind"]

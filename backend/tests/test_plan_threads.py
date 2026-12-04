@@ -70,7 +70,8 @@ class TestClaudeThreads:
 
     async def test_a_lost_session_empties_the_thread_and_the_next_call_opens_a_new_one(self, world):
         config = await fast_config()
-        thread = llm_threads.Thread(kind="claude", model=config.model, session_id=str(uuid.uuid4()), turns=4)
+        thread = llm_threads.Thread(kind="claude", connection=llm_threads.connection_of(config), model=config.model,
+                                    session_id=str(uuid.uuid4()), turns=4)
         log = [SYSTEM, {"role": "user", "content": "first"}, {"role": "assistant", "content": "x"},
                {"role": "user", "content": "more"}]
         with pytest.raises(small_calls.ThreadLostError) as raised:
@@ -470,6 +471,81 @@ class TestPromptAssistant:
         await _step([{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"},
                      {"role": "user", "content": "c"}])
         assert seen == [(["system", "user", "assistant", "user"], False)]
+
+
+class TestPromptAssistantSwitches:
+    async def test_a_step_on_another_model_ends_the_kept_session(self, world, editor_threads, monkeypatch):
+        """Claude, then a local model, then Claude again: the old Claude session is never resumed."""
+        import llm as llm_module
+        import llm_resolver
+        from llm import FinishReason, LLMResponse
+
+        world.reply(text=["Made it a fox.", "Made it red."])
+        history = [{"role": "user", "content": "make it a fox"}]
+        first = await _step(history)
+        await small_calls.drain()
+        [opened] = _claude_sessions(world)
+
+        local = type("Config", (), {"provider_kind": "local", "model": "qwen", "model_route_id": "local-1:qwen",
+                                    "max_context_tokens": 32000, "get_model": lambda self: "qwen",
+                                    "get_api_base": lambda self: "http://127.0.0.1:8000/v1"})()
+        real_resolve, real_completion = llm_resolver.get_effective_llm_config, llm_module.llm_completion
+
+        async def resolve(role, project_id=None):
+            return local
+
+        async def completion(config, messages, **kw):
+            return LLMResponse(content="Made it blue.", finish_reason=FinishReason.STOP)
+
+        monkeypatch.setattr(llm_resolver, "get_effective_llm_config", resolve)
+        monkeypatch.setattr(llm_module, "llm_completion", completion)
+        history += [_assistant(first), {"role": "user", "content": "now blue"}]
+        second = await _step(history)
+        await small_calls.drain()
+        assert not opened.exists(), "the Claude session ended when another model took the step"
+
+        monkeypatch.setattr(llm_resolver, "get_effective_llm_config", real_resolve)
+        monkeypatch.setattr(llm_module, "llm_completion", real_completion)
+        history += [_assistant(second), {"role": "user", "content": "now red"}]
+        third = await _step(history)
+        assert third.message == "Made it red."
+        await small_calls.drain()
+        prompts = _prompts(world)
+        assert [p["resumed"] for p in prompts] == [False, False]
+        assert "We've been working on this prompt together" in prompts[1]["prompt"]
+
+    async def test_a_conversation_whose_latest_reply_isnt_the_sessions_starts_over(self, world, editor_threads):
+        world.reply(text=["Hi.", "Sure."])
+        history = [{"role": "user", "content": "make it a fox"}]
+        first = await _step(history)
+        # Same number of replies, but the latest isn't the one this session gave.
+        history += [{"role": "assistant", "content": "Something else said this."}, {"role": "user", "content": "ok"}]
+        await _step(history)
+        await small_calls.drain()
+        assert first.message == "Hi." and [p["resumed"] for p in _prompts(world)] == [False, False]
+
+    async def test_the_editor_starting_over_ends_its_thread(self, world, editor_threads):
+        from routes.prompt_enhancement import AgentEndRequest, end_prompt_agent_conversation
+
+        world.reply(text=["Hi."])
+        await _step([{"role": "user", "content": "make it a fox"}])
+        await small_calls.drain()
+        assert len(_claude_sessions(world)) == 1
+        assert await end_prompt_agent_conversation(AgentEndRequest(session_id="editor-1")) == {"ended": True}
+        await small_calls.drain()
+        assert _claude_sessions(world) == [] and not editor_threads
+        assert await end_prompt_agent_conversation(AgentEndRequest(session_id="editor-1")) == {"ended": False}
+
+
+def test_a_thread_goes_on_only_on_the_connection_it_was_opened_on():
+    def config(route):
+        return type("Config", (), {"provider_kind": "claude", "model": "claude-opus-9-1", "model_route_id": route})()
+
+    thread = llm_threads.Thread()
+    thread.opened("claude", "claude-opus-9-1", "s1", "store", llm_threads.connection_of(config("work:claude-opus-9-1")))
+    assert thread.continues(config("work:claude-opus-9-1"))
+    assert not thread.continues(config("personal:claude-opus-9-1")), "same model, another account"
+    assert llm_threads.Thread.of(thread.to_dict()).connection == "work"
 
 
 class TestSessionShutdown:

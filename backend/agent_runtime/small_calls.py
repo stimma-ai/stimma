@@ -405,7 +405,8 @@ async def _call(kind: str, config: Any, rendered: Rendered, *, thread: Optional[
             if resume:
                 thread.turns += 1
             else:
-                thread.opened(kind, str(getattr(config, "model", "") or ""), reply.session_id, reply.store)
+                thread.opened(kind, str(getattr(config, "model", "") or ""), reply.session_id, reply.store,
+                              llm_threads.connection_of(config))
         return reply
     except asyncio.TimeoutError:
         outcome = "timeout"
