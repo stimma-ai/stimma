@@ -2,7 +2,7 @@
 // One local server. Its models are listed off; turning one on checks it first,
 // one model at a time. A model that fails can't be turned on. A model's own
 // page is the app's ProviderModelSetup.
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { TrashIcon } from '@heroicons/vue/24/outline'
 import { useLocalModels, errorDetail, type ProviderModel, type ServedModel } from '../../../composables/useLocalModels'
 import Button from '../../ui/Button.vue'
@@ -11,7 +11,6 @@ import Toggle from '../../ui/Toggle.vue'
 import SettingRow from '../SettingRow.vue'
 import ProviderModelSetup from '../ProviderModelSetup.vue'
 import ConnectionHeader from './ConnectionHeader.vue'
-import CheckChips from './CheckChips.vue'
 
 const props = defineProps<{ providerId: string }>()
 const emit = defineEmits<{ back: [] }>()
@@ -26,8 +25,6 @@ const listError = ref('')
 const actionError = ref('')
 const openModelId = ref('')
 const removing = ref(false)
-const now = ref(Date.now())
-let clock: ReturnType<typeof setInterval> | null = null
 
 interface Row { id: string; name: string; context_length?: number | null; saved: ProviderModel | null; notServed: boolean }
 
@@ -46,7 +43,6 @@ const rows = computed<Row[]>(() => {
   return list
 })
 const anyOn = computed(() => rows.value.some(row => row.saved?.enabled && row.saved.last_test_passed))
-const elapsed = computed(() => store.testing ? Math.max(0, Math.round((now.value - store.testing.startedAt) / 1000)) : 0)
 
 function failed(row: Row) {
   const failure = failureFor(props.providerId, row.id)
@@ -56,14 +52,14 @@ function failed(row: Row) {
 function isOn(row: Row) {
   return Boolean(row.saved?.enabled && row.saved.last_test_passed && !failed(row) && !row.notServed)
 }
+// One plain status per row. The check's details (text, tools, vision,
+// thinking, context) are on the model's own page.
 function statusOf(row: Row) {
-  if (isTesting(props.providerId, row.id)) return { dot: '', text: `Testing… ${elapsed.value}s` }
+  if (isTesting(props.providerId, row.id)) return { dot: 'bg-accent-hi animate-pulse-soft', text: 'Testing…' }
   const failure = failed(row)
   if (failure) return { dot: 'bg-red-500', text: failure.last_error || 'Failed' }
   if (row.notServed) return { dot: 'bg-amber-500', text: 'Not served' }
-  if (row.saved?.last_test_passed) {
-    return { dot: 'bg-green-500', text: row.saved.reasoning?.mode && row.saved.reasoning.mode !== 'none' ? 'Ready · Thinking' : 'Ready' }
-  }
+  if (row.saved?.last_test_passed) return { dot: 'bg-green-500', text: 'Ready' }
   return { dot: 'bg-content-muted', text: 'Not tested' }
 }
 
@@ -156,9 +152,7 @@ defineExpose({ back })
 onMounted(() => {
   if (!provider.value) void loadProviders().catch(() => {})
   void loadServed()
-  clock = setInterval(() => { now.value = Date.now() }, 1000)
 })
-onBeforeUnmount(() => { if (clock) clearInterval(clock) })
 </script>
 
 <template>
@@ -194,10 +188,9 @@ onBeforeUnmount(() => { if (clock) clearInterval(clock) })
         <div class="flex items-center gap-3">
           <button type="button" class="min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-2 ring-accent/60 rounded-md" @click="openModelId = row.id">
             <span class="block truncate text-[13px] text-content underline-offset-2 hover:underline">{{ row.name }}</span>
-            <span class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] text-content-tertiary">
-              <Spinner v-if="isTesting(providerId, row.id)" size="sm" />
-              <span v-else class="h-1.5 w-1.5 shrink-0 rounded-full" :class="statusOf(row).dot" />
-              <span class="truncate" :class="isTesting(providerId, row.id) ? 'font-mono tabular-nums' : ''">{{ statusOf(row).text }}</span>
+            <span class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] text-content-tertiary" data-testid="local-model-status">
+              <span class="h-1.5 w-1.5 shrink-0 rounded-full" :class="statusOf(row).dot" />
+              <span class="truncate">{{ statusOf(row).text }}</span>
             </span>
           </button>
           <Toggle
@@ -207,7 +200,6 @@ onBeforeUnmount(() => { if (clock) clearInterval(clock) })
             @update:model-value="toggle(row, $event)"
           />
         </div>
-        <CheckChips v-if="isTesting(providerId, row.id)" class="mt-2" :results="{}" testing />
       </div>
     </div>
     <p v-if="actionError" class="mt-3 text-xs text-red-400">{{ actionError }}</p>

@@ -9,13 +9,24 @@ import ConnectionHeader from './ConnectionHeader.vue'
 
 const emit = defineEmits<{ back: []; open: [providerId: string] }>()
 
-const { addServer } = useLocalModels()
+const { addServer, servedModels, check } = useLocalModels()
 const { allowsAutofocus } = useViewport()
 const address = ref('')
 const apiKey = ref('')
 const showKey = ref(false)
 const connecting = ref(false)
 const error = ref('')
+
+// A server with a single model: turn it on now. Its check runs as if switched
+// on by hand (one model, never the whole list), and the server's page shows it.
+async function checkOnlyModel(providerId: string) {
+  try {
+    const models = await servedModels(providerId)
+    if (models.length === 1) await check(providerId, models[0], { turnOn: true })
+  } catch {
+    // The server's page lists the models and shows any failure.
+  }
+}
 
 async function connect() {
   if (!address.value.trim() || connecting.value) return
@@ -24,6 +35,7 @@ async function connect() {
   try {
     const provider = await addServer(address.value, apiKey.value)
     emit('open', provider.id)
+    void checkOnlyModel(provider.id)
   } catch (err) {
     error.value = errorDetail(err, 'Could not reach that server.')
   } finally {
