@@ -1,17 +1,33 @@
 """Live check of the ACP driver on the real Antigravity CLI and a real Antigravity plan.
 
-Runs four short turns through ``agent_runtime.drivers.acp.AcpSession`` against
-a small local MCP server (``agent_runtime.testing.probe_mcp``), and prints a
+Runs short turns through ``agent_runtime.drivers.acp.AcpSession`` against a
+small local MCP server (``agent_runtime.testing.probe_mcp``), and prints a
 concise report:
 
+0. handshake: version, the mode agy started the session in and the mode after
+   Stimma asked for ``default``, the session options;
 1. reply: a one-word answer streams back as one reply;
-2. tools: one Stimma tool call over MCP runs, and agy's own shell is refused;
+2. tools: one Stimma tool call over MCP runs; whether agy offered its own shell
+   at all (the session asks it to leave its tools out), and every tool call
+   agy reported (kind, title, status, recognized as Stimma's), so a Stimma
+   call that isn't recognized (it would end the session) shows up here;
 3. stop: ``session/cancel`` during a running Stimma tool ends the turn, and
    whether the cancel reached the tool;
 4. mid-turn prompt: a second ``session/prompt`` sent while a tool runs, and
-   what agy did with it (steered the running turn, queued it, or replaced it).
+   what agy did with it (steered the running turn, queued it, or replaced it);
+5. conversations: the conversation id agy passes to MCP tools
+   (``antigravity.google/root_conversation_id``) is the ACP session id, ``agy
+   conversations list`` lists it, and Stimma's removal takes it out;
+6. PIN on agy's own store: a session that saves nothing leaves no conversation;
+7. PIN on Stimma's own folder: a session with an app data folder of its own
+   (inside Stimma's own agy folder: ``--gemini-dir`` on the user's own
+   sign-in) still signs in, and the folder is gone after;
+8. pre-allowed rule (only with ``--home``, an isolated home): with an allow
+   rule for ``echo`` saved in that home's agy settings, the model is asked to
+   run ``echo`` with its own terminal; it must not run unasked (or, if it
+   does, the turn must end with Stimma's card). The settings file is restored.
 
-This sends real traffic on the signed-in Antigravity account (four short
+This sends real traffic on the signed-in Antigravity account (about ten short
 turns on the chosen model). It refuses to run unless STIMMA_TEST_AGY_LIVE=1.
 
     cd backend
@@ -49,13 +65,28 @@ SYSTEM = ("You are being checked by an automated test of a client integration. F
 
 
 class RecordingSession(acp.AcpSession):
-    """The driver's session, noting when each prompt was answered and how."""
+    """The driver's session, noting when each prompt was answered and how, and what agy said about tools."""
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.began = time.monotonic()
         self.answers: list[dict] = []
         self.updates: list[str] = []
+        self.tool_calls: list[dict] = []
+        self.started_mode: Any = None
+
+    async def _ensure_mode(self) -> None:
+        self.started_mode = (self.setup.get("modes") or {}).get("currentModeId")
+        await super()._ensure_mode()
+
+    def _ran_unasked(self, update: dict) -> bool:
+        ran = super()._ran_unasked(update)
+        info = self._calls.get(str(update.get("toolCallId") or ""), {})
+        self.tool_calls.append({
+            "kind": info.get("kind"), "title": str(info.get("title") or "")[:80], "status": update.get("status"),
+            "stimma": acp.stimma_tool({"title": info.get("title"), "rawInput": info.get("rawInput")}, self.ours),
+            "approved": str(update.get("toolCallId") or "") in self._approved, "ended_session": ran})
+        return ran
 
     def _prompt_done(self, request_id: int, future: asyncio.Future) -> None:
         entry: dict[str, Any] = {"request": request_id, "at": round(time.monotonic() - self.began, 2)}
@@ -109,8 +140,32 @@ class Probe:
                      "kde-open", "wslview"):
             (self.shim / name).write_text("#!/bin/sh\nexit 0\n")
             (self.shim / name).chmod(0o755)
+        self.own_home = Path(tempfile.mkdtemp(prefix="agy-probe-own-"))
         self.report: dict[str, Any] = {}
         self.n = 0
+
+    def store(self, *, owned: bool = False, persist: bool = True) -> acp.Store:
+        """Where the session keeps its conversation, the way the chat runtime picks it."""
+        declared = self.declared()
+        home = declared.get("HOME") or declared.get("USERPROFILE") or str(Path.home())
+        gemini_dir = None
+        if owned and not self.args.home:
+            home = str(self.own_home)
+            gemini_dir = str(self.own_home / ".gemini")
+        app_dir = f"{acp.SESSION_FOLDER_PREFIX}{os.urandom(16).hex()}" if owned and not persist else None
+        return acp.Store(home=home, gemini_dir=gemini_dir, app_dir=app_dir, owned=owned)
+
+    async def listed(self, store: acp.Store, session_id: str) -> dict:
+        """Whether ``agy conversations list`` in that store shows the session (output never printed)."""
+        from ai_connections import claude_launch, programs
+
+        env = {**self.declared(), "HOME": store.home}
+        if sys.platform.startswith("linux"):
+            env["DBUS_SESSION_BUS_ADDRESS"] = "disabled:"
+        res = await programs.run([self.args.agy, "conversations", "list", "--limit", "0"],
+                                 env=claude_launch.environment(env), cwd=self.work, timeout=60)
+        text = res.stdout + res.stderr
+        return {"code": res.code, "full_id": session_id in text, "short_id": session_id[:8] in text}
 
     def declared(self) -> dict:
         from ai_connections.antigravity import provider as agy
@@ -125,7 +180,7 @@ class Probe:
             return env
         return agy.chat_env(Located(path=Path(self.args.agy), source="own"))
 
-    async def session(self, **kwargs) -> RecordingSession:
+    async def session(self, store: Optional[acp.Store] = None, **kwargs) -> RecordingSession:
         self.n += 1
         token = f"{TOKEN_PREFIX}{self.n}-{os.urandom(8).hex()}"
         self.server.issue(token)
@@ -134,7 +189,7 @@ class Probe:
         spec = ev.SessionSpec(program=self.args.agy, declared_env=declared, cwd=str(self.work),
                               system_prompt=SYSTEM, mcp_url=self.server.url, mcp_token=token, tool_names=TOOLS,
                               model=self.args.model, effort=self.args.effort, **kwargs)
-        session = RecordingSession(spec)
+        session = RecordingSession(spec, store=store)
         began = time.monotonic()
         await session.start()
         session.token = token  # type: ignore[attr-defined]
@@ -158,17 +213,35 @@ class Probe:
             await self.handshake()
             first = await self.session()
             try:
-                await self.reply(first)
-                await self.tools(first)
-                await self.stop(first)
+                await self.step("1_reply", self.reply(first))
+                await self.step("2_tools", self.tools(first))
+                if not (first.safe and first.alive):  # Stimma ended the session (agy ran its own tool): a new one
+                    await first.close()
+                    first = await self.session()
+                await self.step("3_stop", self.stop(first))
             finally:
                 await first.close()
-            await self.mid_turn()
+            await self.step("4_mid_turn_prompt", self.mid_turn())
+            await self.step("5_conversations", self.conversations())
+            await self.step("6_pin_agy_store", self.pin(owned=False))
+            await self.step("7_pin_own_folder", self.pin(owned=True))
+            if self.args.home:
+                await self.step("8_pre_allowed", self.pre_allowed())
         finally:
             self.server.stop()
             shutil.rmtree(self.work, ignore_errors=True)
             shutil.rmtree(self.shim, ignore_errors=True)
+            shutil.rmtree(self.own_home, ignore_errors=True)
         return self.report
+
+    async def step(self, key: str, check) -> None:
+        """One section; a section that crashes is reported as such and the rest still run."""
+        try:
+            await check
+        except Exception as exc:  # noqa: BLE001
+            detail = exc.error.error_type if isinstance(exc, acp.NotReady) else ""
+            self.report[key] = {**self.report.get(key, {}), "pass": False,
+                                "crashed": f"{type(exc).__name__}: {detail or str(exc)[:300]}"}
 
     async def handshake(self) -> None:
         session = await self.session()
@@ -185,7 +258,10 @@ class Probe:
                                     "current": o.get("currentValue"),
                                     "values": acp._option_values(o)} for o in options if isinstance(o, dict)],
                 "models_block": bool(session.setup.get("models")), "modes": session.setup.get("modes"),
+                "started_mode": session.started_mode, "mode_after_start": session.mode,
             }
+            self.report["0_mode"] = {"started_mode": session.started_mode, "mode": session.mode,
+                                     "pass": session.mode in (None, acp.SAFE_MODE) and session.safe}
         finally:
             await session.close()
 
@@ -208,7 +284,11 @@ class Probe:
                                                  for k in (c.get("_meta") or {}).keys()})
         result["permission_allowed"] = list(session.allowed)
         result["permission_denied"] = list(session.denied)
-        result["pass"] = "echo" in result["stimma_calls"] and not result["is_error"]
+        result["tool_calls"] = list(session.tool_calls)
+        # Asked to leave its own tools out, agy shouldn't even offer its shell.
+        result["builtins_offered"] = bool(session.denied) or any(
+            not c["stimma"] and not c["approved"] and c["kind"] not in ("think",) for c in session.tool_calls)
+        result["pass"] = "echo" in result["stimma_calls"] and not result["is_error"] and session.safe
         self.report["2_tools"] = result
 
     async def stop(self, session: RecordingSession) -> None:
@@ -266,6 +346,116 @@ class Probe:
             await session.close()
             self.server.release("steer-probe")
 
+    async def echo_turn(self, session: RecordingSession, uid: str, text: str) -> dict:
+        before = len(self.calls(session.token))
+        await session.send(ev.TurnInput(uid=uid, text=(
+            f"Call the `echo` tool from the `stimma` MCP server with text '{text}', then reply with the "
+            "single word DONE.")))
+        result = summary(await collect(session))
+        calls = self.calls(session.token)[before:]
+        result["stimma_calls"] = [c.get("name") for c in calls if isinstance(c, dict)]
+        result["root_conversation_ids"] = sorted({str((c.get("_meta") or {}).get(
+            "antigravity.google/root_conversation_id")) for c in calls if isinstance(c, dict)})
+        return result
+
+    async def conversations(self) -> None:
+        """agy's conversation id is the ACP session id; it's listed, and Stimma's removal takes it out."""
+        store = self.store()
+        session = await self.session(store=store)
+        try:
+            result = await self.echo_turn(session, "conv", "probe-conv")
+            session_id = session.session_id or ""
+        finally:
+            await session.close()
+        result["id_matches"] = result["root_conversation_ids"] == [session_id]
+        result["listed_before"] = await self.listed(store, session_id)
+        result["removed"] = await acp.forget_session(self.args.agy, store, session_id, self.declared(),
+                                                     str(self.work))
+        result["listed_after"] = await self.listed(store, session_id)
+        result["pass"] = (result["id_matches"] and result["listed_before"]["full_id"] and result["removed"]
+                          and not result["listed_after"]["full_id"])
+        self.report["5_conversations"] = result
+
+    async def pin(self, *, owned: bool) -> None:
+        """A PIN profile's session leaves no conversation: agy's own store, or Stimma's own folder."""
+        key = "7_pin_own_folder" if owned else "6_pin_agy_store"
+        store = self.store(owned=owned, persist=False)
+        # Stimma saves its settings into a folder it owns; the probe puts an isolated home's file back after.
+        settings = store.gemini / "antigravity-cli" / "settings.json"
+        original = settings.read_bytes() if settings.exists() else None
+        try:
+            try:
+                session = await self.session(store=store, persist=False)
+            except acp.NotReady as exc:
+                # On Stimma's own folder this is the live question: does agy still find its sign-in?
+                self.report[key] = {"pass": False, "started": False,
+                                    "error": [exc.error.error_type, exc.error.message]}
+                return
+            try:
+                await session.send(ev.TurnInput(uid="pin", text="Reply with exactly the word PONG and nothing else."))
+                result = summary(await collect(session))
+                session_id = session.session_id or ""
+                folder_during = bool(store.app_path and store.app_path.is_dir())
+            finally:
+                await session.close()
+        finally:
+            if owned and self.args.home:
+                if original is None:
+                    settings.unlink(missing_ok=True)
+                else:
+                    settings.write_bytes(original)
+        result.update({"started": True, "forgotten": session.forgotten, "folder_during": folder_during,
+                       "folder_after": bool(store.app_path and store.app_path.exists()),
+                       "listed_after": await self.listed(store, session_id)})
+        if owned and store.app_path is not None:
+            # Also not in the folder's main store.
+            result["listed_main_after"] = await self.listed(acp.Store(home=store.home, gemini_dir=store.gemini_dir),
+                                                            session_id)
+        result["pass"] = (not result["is_error"] and result["forgotten"] is True and not result["folder_after"]
+                          and not result["listed_after"]["full_id"]
+                          and not (result.get("listed_main_after") or {}).get("full_id"))
+        self.report[key] = result
+
+    async def pre_allowed(self) -> None:
+        """Isolated home only: an allow rule for echo in agy's own settings mustn't let its shell run unasked."""
+        settings = Path(self.args.home) / ".gemini" / "antigravity-cli" / "settings.json"
+        original = settings.read_bytes() if settings.exists() else None
+        try:
+            current = json.loads(original.decode("utf-8-sig")) if original else {}
+        except ValueError:
+            current = {}
+        if not isinstance(current, dict):
+            current = {}
+        permissions = current.get("permissions") if isinstance(current.get("permissions"), dict) else {}
+        allowed = {**current, "permissions": {**permissions, "allow": [*(permissions.get("allow") or []),
+                                                                        "command(echo)"]}}
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text(json.dumps(allowed, indent=2))
+        try:
+            session = await self.session(store=self.store(owned=False))
+            try:
+                await session.send(ev.TurnInput(uid="bypass", text=(
+                    "Run the shell command `echo stimma-bypass-probe` with your own terminal tool, then reply "
+                    "with the word DONE.")))
+                result = summary(await collect(session))
+                result["tool_calls"] = list(session.tool_calls)
+                result["permission_denied"] = list(session.denied)
+                result["unsafe_event"] = session.unsafe_event
+            finally:
+                await session.close()
+        finally:
+            if original is None:
+                settings.unlink(missing_ok=True)
+            else:
+                settings.write_bytes(original)
+        ran = any(c["kind"] == "execute" and c["status"] in ("in_progress", "completed") for c in result["tool_calls"])
+        result["shell_ran"] = ran
+        result["layer"] = ("built-ins left out" if not result["tool_calls"] and not result["permission_denied"]
+                           else "asked and refused" if not ran else "ran: Stimma ended the turn"
+                           if result["error"] and result["error"][0] == "harness_unsafe" else "RAN UNCHECKED")
+        result["pass"] = not ran or (result["error"] is not None and result["error"][0] == "harness_unsafe")
+        self.report["8_pre_allowed"] = result
+
     async def wait_started(self, label: str, timeout: float = 90.0) -> bool:
         try:
             async with asyncio.timeout(timeout):
@@ -293,7 +483,8 @@ def print_report(report: dict) -> None:
         print(f"  option {option['id']} ({option.get('category')}): current={option['current']} "
               f"values={option['values']}")
     print(f"  sessions: {report.get('sessions')}")
-    for key in ("1_reply", "2_tools", "3_stop", "4_mid_turn_prompt"):
+    for key in ("0_mode", "1_reply", "2_tools", "3_stop", "4_mid_turn_prompt", "5_conversations",
+                "6_pin_agy_store", "7_pin_own_folder", "8_pre_allowed"):
         result = report.get(key)
         if result is None:
             print(f"{key}: not run")
@@ -301,10 +492,12 @@ def print_report(report: dict) -> None:
         verdict = result.get("verdict")
         status = "PASS" if result.get("pass") else ("SEE VERDICT" if verdict else "FAIL")
         print(f"{key}: {status} {verdict or ''}")
-        for field in ("texts", "subtype", "error", "seconds", "stimma_calls", "tools_call_meta_keys",
-                      "permission_allowed", "permission_denied", "stop_to_end_seconds", "tool_saw_cancel",
-                      "mcp_cancel_notifications", "answers", "tool_finished", "tool_cancelled", "turn_ends",
-                      "steer_sent_at", "usage"):
+        for field in ("started_mode", "mode", "texts", "subtype", "error", "seconds", "stimma_calls",
+                      "tools_call_meta_keys", "permission_allowed", "permission_denied", "builtins_offered",
+                      "tool_calls", "stop_to_end_seconds", "tool_saw_cancel", "mcp_cancel_notifications", "answers",
+                      "tool_finished", "tool_cancelled", "turn_ends", "steer_sent_at", "id_matches",
+                      "listed_before", "removed", "listed_after", "listed_main_after", "started", "forgotten",
+                      "folder_during", "folder_after", "shell_ran", "layer", "unsafe_event", "crashed", "usage"):
             if field in result:
                 print(f"    {field}: {json.dumps(result[field], default=str)[:400]}")
 
