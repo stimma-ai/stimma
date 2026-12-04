@@ -40,6 +40,9 @@ def _load_specialist(name: str) -> Optional[str]:
         return None
     return path.read_text(encoding="utf-8").strip()
 
+# Plans whose own agent runs delegated tasks (agent_runtime.delegation); Stimma's loop never runs on them.
+PLAN_KINDS = frozenset({"claude", "antigravity"})
+
 # Tools excluded from subagent — no recursion, no user interaction, no display
 # (show is excluded so the parent agent controls what gets displayed)
 _EXCLUDED_TOOLS = {"delegate", "ask_user", "show"}
@@ -106,10 +109,17 @@ async def delegate_tool(
     if not session or not chat_id or not workspace_dir:
         return "Error: Missing required context (session, chat_id, or workspace_dir)"
 
+    effective_max_turns = min(max_turns or 20, 30)
+
+    # On a Claude or Antigravity plan the vendor's own agent does the task, in a session of its own.
+    route = await plan_route_for(chat_id)
+    if route is not None:
+        return await run_plan_task(route, chat_id, task, context=context, specialist=specialist,
+                                   max_turns=effective_max_turns, stopped=_while_its_turn_runs(chat_id),
+                                   interrupted=interrupt_checker)
+
     # Load chat for permission checks
     chat = await session.get(Chat, chat_id)
-
-    effective_max_turns = min(max_turns or 20, 30)
 
     turn_started = time.monotonic()
 
@@ -389,8 +399,38 @@ def _while_its_turn_runs(chat_id: Optional[int], owner=None, *, owner_known: boo
     return lambda: current_turn(profile_id, chat_id) is owner
 
 
+async def plan_route_for(chat_id: Optional[int]):
+    """The chat's route when its Agent model is a Claude or Antigravity plan model, else None."""
+    if not chat_id:
+        return None
+    from agent_runtime.delegation import plan_route
+    from core.profile_context import get_current_profile
+
+    return await plan_route(get_current_profile(), chat_id)
+
+
+async def run_plan_task(route, chat_id: int, task: str, *, context: str | None = None,
+                        specialist: str | None = None, max_turns: int | None = None, stopped=None,
+                        interrupted=None, run_control=None) -> str:
+    """A delegated task on a plan: a child session of the vendor's own agent; its reply or what stopped it."""
+    from agent_runtime.delegation import TaskFailed, run_task
+    from core.profile_context import get_current_profile
+
+    owned = stopped or (lambda: True)
+    halted = interrupted or (lambda: False)
+    try:
+        return await run_task(profile_id=get_current_profile(), chat_id=chat_id, route=route, task=task,
+                              context=context, specialist=specialist, max_turns=max_turns,
+                              stopped=lambda: halted() or not owned(), run_control=run_control)
+    except TaskFailed as exc:
+        return f"Subagent error: {exc}"
+
+
 async def _run_delegate_loop(**kwargs) -> tuple[str, dict]:
     """Run the delegate loop inside its own correlation scope.
+
+    Never on a Claude or Antigravity plan model: there the task runs in a
+    session of the vendor's own agent (``run_plan_task``).
 
     One delegate execution = one run id; nested LLM calls carry the
     `delegate` agent context on Stimma Cloud requests. Both call sites
@@ -402,6 +442,14 @@ async def _run_delegate_loop(**kwargs) -> tuple[str, dict]:
     owner = kwargs.pop("turn_owner", OWNER_UNKNOWN)
     owned = _while_its_turn_runs(kwargs.get("chat_id"), owner, owner_known=owner is not OWNER_UNKNOWN)
     kwargs["interrupt_checker"] = lambda: interrupted() or not owned()
+    try:
+        plan = getattr(await get_chat_llm_config(kwargs.get("effective_model_slug"), role="agent"),
+                       "provider_kind", None) in PLAN_KINDS
+    except Exception:  # noqa: BLE001 - the loop's own first request reports a model that can't run
+        plan = False
+    if plan:
+        return ("Subagent error: this task can't run on a Claude or Antigravity plan here. "
+                "Do the work in the chat instead."), {}
     with llm_correlation_context("delegate", chat_id=kwargs.get("chat_id")):
         return await _run_delegate_loop_inner(**kwargs)
 

@@ -16,6 +16,15 @@ class Capabilities(NamedTuple):
     tools_via: Literal["mcp", "in_process"]
 
 
+@dataclass(frozen=True)
+class Subagent:
+    """A subagent the vendor's own agent can hand work to (Claude Code's Agent tool)."""
+    description: str
+    prompt: str
+    tool_names: tuple[str, ...]  # our tools, unqualified; nothing else
+    max_turns: Optional[int] = None
+
+
 @dataclass
 class SessionSpec:
     program: str  # the harness program to run
@@ -31,8 +40,9 @@ class SessionSpec:
     resume_at: Optional[str] = None  # keep history up to this assistant message
     drop_turn: Optional[str] = None  # our uuid of the user turn to drop
     fork: bool = False
-    persist: bool = True  # False: not kept (an Antigravity small call's conversation is removed at close)
+    persist: bool = True  # False: not kept (Claude: no session file; Antigravity: conversation removed at close)
     max_turns: Optional[int] = None
+    subagents: dict[str, Subagent] = field(default_factory=dict)  # name -> subagent
 
 
 @dataclass

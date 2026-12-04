@@ -7,7 +7,7 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import select
 
-from database import Chat, ChatItem, GenerationJob, RuntimeIntent, RuntimeJob
+from database import Chat, ChatItem, GenerationJob, RuntimeIntent, RuntimeJob, RuntimePause
 
 
 async def _chat(db_session, name="Runtime unit") -> int:
@@ -150,6 +150,52 @@ def test_grants_are_per_chat_and_reissue_revokes():
     second, _ = store.issue_chat(profile_id="p", chat_id=1, workspace_dir="/w", tool_scope="agent")
     assert store.lookup(first) is None and store.lookup(second) is not None
     assert store.lookup(other).chat_id == 2
+
+
+def test_a_child_grant_sits_beside_the_chats_and_hides_tools():
+    from agent_runtime.mcp.grants import GrantStore
+    from agent_runtime.mcp.tools import for_grant
+
+    store = GrantStore()
+    stale = []
+    store.on_stale_use(stale.append)
+    chat_token, chat_grant = store.issue_chat(profile_id="p", chat_id=1, workspace_dir="/w", tool_scope="agent",
+                                              hidden=frozenset({"delegate"}))
+    task_token, task_grant = store.issue_child(profile_id="p", chat_id=1, workspace_dir="/w", tool_scope="agent",
+                                               hidden=frozenset({"delegate", "ask_user", "show"}))
+    assert store.lookup(chat_token) == chat_grant and store.lookup(task_token) == task_grant
+    assert task_grant.approvals == "wait" and chat_grant.approvals == "pause"
+    chat_tools = {t.name for t in for_grant(chat_grant)}
+    task_tools = {t.name for t in for_grant(task_grant)}
+    assert "delegate" not in chat_tools and "ask_user" in chat_tools
+    assert not {"delegate", "ask_user", "show"} & task_tools and "glob" in task_tools
+    store.revoke_grant(task_grant.grant_id)
+    assert store.lookup(task_token) is None and store.lookup(chat_token) == chat_grant
+    assert stale == [], "a finished task's late request says nothing about the chat's session"
+
+
+async def test_a_hidden_tool_is_refused_and_a_task_cant_ask_the_user(db_session):
+    from agent_runtime import dispatch
+    from agent_runtime.mcp.grants import grants
+    from agent.v2.workspace import get_workspace_dir
+
+    chat_id = await _chat(db_session)
+    workspace = Path(get_workspace_dir(chat_id, None))
+    workspace.mkdir(parents=True, exist_ok=True)
+    _, grant = grants.issue_child(profile_id="default", chat_id=chat_id, workspace_dir=str(workspace),
+                                  tool_scope="agent", hidden=frozenset({"delegate", "show"}))
+    try:
+        hidden = await dispatch.call(grant, "toolu_delegate", "delegate", {"task": "x"})
+        assert hidden.is_error and "isn't available here" in hidden.summary()
+        asked = await dispatch.call(grant, "toolu_ask", "ask_user", {"question": "Which one?"})
+        assert asked.is_error and "can't ask the user" in asked.summary()
+        async with db_session() as session:
+            jobs = (await session.execute(select(RuntimeJob).where(RuntimeJob.chat_id == chat_id))).scalars().all()
+            pauses = (await session.execute(select(RuntimePause).where(RuntimePause.chat_id == chat_id))
+                      ).scalars().all()
+        assert jobs == [] and pauses == [], "nothing ran and the chat didn't pause"
+    finally:
+        grants.revoke_chat("default", chat_id)
 
 
 # -- several profiles: job and chat ids repeat across profile databases -----------------------

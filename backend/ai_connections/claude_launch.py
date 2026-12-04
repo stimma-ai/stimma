@@ -79,10 +79,14 @@ SDK_SETS = frozenset({
 
 # Fixed for every chat session (Claude Code chatting for Stimma), whatever the
 # connection declares: Claude Code's own memory stays off (Stimma brings its
-# memory in the context block), and only Stimma updates the program.
+# memory in the context block), only Stimma updates the program, and only
+# Stimma's own subagents run, in the foreground, inside the turn (no
+# general-purpose or other built-in subagents, nothing left running after it).
 CHAT_SESSION = {
     "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
     "DISABLE_AUTOUPDATER": "1",
+    "CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS": "1",
+    "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
 }
 
 
