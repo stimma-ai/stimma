@@ -58,6 +58,7 @@ class Status:
     plan: Optional[str] = None  # "Pro", "Max", "Plus"...
     limit: Optional[Limit] = None
     error: Optional[str] = None  # user-facing, one sentence
+    manage_usage_url: Optional[str] = None  # the plan's own usage page, where it has one (ChatGPT)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

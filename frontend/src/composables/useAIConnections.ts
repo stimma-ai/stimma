@@ -34,6 +34,8 @@ export interface PlanStatus {
   plan: string | null
   limit: PlanLimit | null
   error: string | null
+  /** The plan's own usage page, where it has one (ChatGPT). */
+  manage_usage_url?: string | null
 }
 
 export type SessionPhase = 'installing' | 'signing_in' | 'waiting_for_input' | 'done' | 'error' | 'cancelled'
@@ -122,6 +124,19 @@ export async function openSignInPage(url: string) {
   } catch {
     window.open(url, '_blank', 'noopener,noreferrer')
   }
+}
+
+/** The plan's own usage page, once its status is known; null otherwise. */
+export function manageUsageUrl(kind: PlanKind): string | null {
+  return store.connections[kind]?.manage_usage_url || null
+}
+
+/** Opens the plan's own usage page in the system browser (desktop) or a new tab. */
+export async function openManageUsage(kind: PlanKind) {
+  const url = manageUsageUrl(kind)
+  if (!url) return
+  const { desktop } = await import('../desktop')
+  await desktop.openExternal(url)
 }
 
 function stopPolling(kind: PlanKind) {

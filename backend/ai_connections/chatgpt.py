@@ -195,6 +195,7 @@ class ChatGPTProvider:
             account=account.email,
             plan=account.plan,
             limit=Limit(resets_at=limit.get("resets_at")) if limit else None,
+            manage_usage_url=manage_usage_url(),
         )
 
     async def list_models(self) -> list[Model]:

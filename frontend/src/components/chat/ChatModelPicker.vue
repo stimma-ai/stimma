@@ -132,28 +132,34 @@
             </div>
           </div>
 
-          <div class="flex flex-shrink-0 items-end gap-2 border-t border-edge px-3 py-2">
-            <div v-if="reasoningOptions.length" class="min-w-0">
-              <div class="mb-1.5 text-[11px] font-medium text-content-muted">Reasoning</div>
-              <div class="flex flex-wrap gap-1">
-                <button
-                  v-for="level in reasoningOptions"
-                  :key="level"
-                  @click="selectReasoning(level)"
-                  class="rounded-md border px-2 py-1 text-[11px] capitalize"
-                  :class="level === currentReasoningLevel ? 'border-blue-500/50 bg-blue-500/15 text-blue-400' : 'border-edge-subtle bg-overlay-light text-content-secondary hover:text-content'"
-                >{{ reasoningLabel(level) }}</button>
-              </div>
+          <div class="flex-shrink-0 border-t border-edge px-3 py-2">
+            <div v-if="onChatGPTPlan" class="mb-2 flex items-center gap-2 text-[11px]" data-testid="chatgpt-plan-usage">
+              <span class="min-w-0 flex-1 truncate text-content-muted">Using ChatGPT plan</span>
+              <Button v-if="manageUsageUrl('chatgpt')" variant="link" @click="manageUsage">Manage usage</Button>
             </div>
-            <button
-              type="button"
-              class="ml-auto flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-content-tertiary transition-colors duration-150 hover:bg-overlay-subtle hover:text-content focus-visible:outline-none focus-visible:ring-2 ring-accent/60 coarse:min-h-11 coarse:min-w-11"
-              title="AI connections"
-              aria-label="AI connections"
-              @click="openConnections"
-            >
-              <svg class="h-icon-nav w-icon-nav" fill="none" viewBox="0 0 24 24" stroke-width="1.75" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M10.5 6h9.75M10.5 6a1.5 1.5 0 1 1-3 0m3 0a1.5 1.5 0 1 0-3 0M3.75 6H7.5m3 12h9.75m-9.75 0a1.5 1.5 0 0 1-3 0m3 0a1.5 1.5 0 0 0-3 0m-3.75 0H7.5m9-6h3.75m-3.75 0a1.5 1.5 0 0 1-3 0m3 0a1.5 1.5 0 0 0-3 0m-9.75 0h9.75" /></svg>
-            </button>
+            <div class="flex items-end gap-2">
+              <div v-if="reasoningOptions.length" class="min-w-0">
+                <div class="mb-1.5 text-[11px] font-medium text-content-muted">Reasoning</div>
+                <div class="flex flex-wrap gap-1">
+                  <button
+                    v-for="level in reasoningOptions"
+                    :key="level"
+                    @click="selectReasoning(level)"
+                    class="rounded-md border px-2 py-1 text-[11px] capitalize"
+                    :class="level === currentReasoningLevel ? 'border-blue-500/50 bg-blue-500/15 text-blue-400' : 'border-edge-subtle bg-overlay-light text-content-secondary hover:text-content'"
+                  >{{ reasoningLabel(level) }}</button>
+                </div>
+              </div>
+              <button
+                type="button"
+                class="ml-auto flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-content-tertiary transition-colors duration-150 hover:bg-overlay-subtle hover:text-content focus-visible:outline-none focus-visible:ring-2 ring-accent/60 coarse:min-h-11 coarse:min-w-11"
+                title="AI connections"
+                aria-label="AI connections"
+                @click="openConnections"
+              >
+                <svg class="h-icon-nav w-icon-nav" fill="none" viewBox="0 0 24 24" stroke-width="1.75" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M10.5 6h9.75M10.5 6a1.5 1.5 0 1 1-3 0m3 0a1.5 1.5 0 1 0-3 0M3.75 6H7.5m3 12h9.75m-9.75 0a1.5 1.5 0 0 1-3 0m3 0a1.5 1.5 0 0 0-3 0m-3.75 0H7.5m9-6h3.75m-3.75 0a1.5 1.5 0 0 1-3 0m3 0a1.5 1.5 0 0 0-3 0m-9.75 0h9.75" /></svg>
+              </button>
+            </div>
           </div>
         </template>
       </div>
@@ -172,9 +178,10 @@ import { normalizeModelSlug, useAvailableModels } from '../../composables/useAva
 import ModelVendorIcon from '../models/ModelVendorIcon.vue'
 import ProviderBrandIcon from '../models/ProviderBrandIcon.vue'
 import Tag from '../ui/Tag.vue'
+import Button from '../ui/Button.vue'
 import { getModelVendorInfo, sortModelsByBrand } from '../../utils/modelVendors'
-import { modelSourceLine } from '../../utils/modelFunding'
-import { useAIConnections } from '../../composables/useAIConnections'
+import { modelSourceLine, usesChatGPTPlan } from '../../utils/modelFunding'
+import { manageUsageUrl, openManageUsage, useAIConnections } from '../../composables/useAIConnections'
 import { PLAN_VENDORS, formatResetTime } from '../settings/connections/planVendors'
 
 const { allowsAutofocus } = useViewport()
@@ -259,6 +266,8 @@ const currentReasoningLevel = computed(() => {
   if (levels.includes(stored)) return stored
   return levels.includes(model.reasoning?.default) ? model.reasoning.default : levels[0]
 })
+// What the next message runs on, `auto` included: on a ChatGPT plan the menu says so (OpenAI's rules).
+const onChatGPTPlan = computed(() => usesChatGPTPlan(getSelectableModel(resolvedEffectiveSlug.value) || reasoningModel.value))
 const currentReasoningLabel = computed(() => currentReasoningLevel.value ? reasoningLabel(currentReasoningLevel.value) : '')
 
 const currentUnavailable = computed(() => {
@@ -327,6 +336,11 @@ const filteredGroups = computed(() => groups.value
   .map(group => ({ ...group, models: group.models.filter(modelMatchesSearch) }))
   .filter(group => group.models.length))
 const hasModelResults = computed(() => filteredAutoModels.value.length > 0 || filteredGroups.value.length > 0)
+
+function manageUsage() {
+  close()
+  void openManageUsage('chatgpt')
+}
 
 function openConnections() {
   close()

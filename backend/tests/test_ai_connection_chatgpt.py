@@ -98,6 +98,7 @@ class TestConnect:
         assert status.state == "connected"
         assert status.account == "someone@example.com"
         assert status.plan == "Plus"
+        assert status.manage_usage_url == "https://chatgpt.com/settings/usage"
         assert status.program is None
         assert status.limit is None
         # The plan's models are now in the pickers.

@@ -35,6 +35,12 @@ export function modelSourceLine(model?: FundingModel | null): string {
   // A ChatGPT subscription is not a balance that draws down per token — it is
   // a plan with usage windows. Saying "balance" would imply the wrong thing
   // about what running out looks like.
-  if (model.provider_kind === 'chatgpt') return 'Uses your ChatGPT plan'
+  // OpenAI's sign-in rules name it this way.
+  if (model.provider_kind === 'chatgpt') return 'Using ChatGPT plan'
   return model.provider_name ? `Uses your ${model.provider_name} balance` : ''
+}
+
+/** Whether a model runs on the person's ChatGPT plan (Sign in with ChatGPT). */
+export function usesChatGPTPlan(model?: FundingModel | null): boolean {
+  return model?.provider_kind === 'chatgpt'
 }

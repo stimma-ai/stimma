@@ -20,7 +20,7 @@ const local = route('local-1:qwen38', 'provider', { name: 'qwen38', model_vendor
 const auto = { slug: 'auto', source: 'auto', name: 'Auto: GPT-6.1 Sol', available: true, status: 'available', resolved_slug: chatgpt.slug }
 const many = Array.from({ length: 14 }, (_, i) => route(`openrouter-1:model-${i}`, 'provider', { name: `Model ${i}`, provider_id: 'openrouter-1', provider_kind: 'openrouter', provider_name: 'OpenRouter' }))
 
-async function boot(t, { modelSlug = null, roles = {}, catalogFailures = 0, extra = [], roleDefaults = {} } = {}) {
+async function boot(t, { modelSlug = null, roles = {}, catalogFailures = 0, extra = [], roleDefaults = {}, connections = {} } = {}) {
   let failuresLeft = catalogFailures
   const browser = await chromium.launch()
   t.after(() => browser.close())
@@ -29,6 +29,7 @@ async function boot(t, { modelSlug = null, roles = {}, catalogFailures = 0, extr
     const path = new URL(route.request().url()).pathname
     if (path === '/') return route.fulfill({ contentType: 'text/html', body: '<div id="app"></div><div id="settings"></div>' })
     if (path.endsWith('/models/available') && failuresLeft > 0) { failuresLeft--; return route.fulfill({ status: 502, json: { detail: 'unavailable' } }) }
+    if (path.endsWith('/ai/connections/')) return route.fulfill({ json: { headless: false, connections } })
     if (path.endsWith('/models/available')) return route.fulfill({ json: { models: [auto, cloud, key, chatgpt, local, ...extra], global_default: 'auto', role_defaults: roleDefaults, cloud_status: 'available', llm_configured: true } })
     return route.fulfill({ json: {} })
   })
@@ -95,4 +96,30 @@ test('the models this profile runs as Agent and Fast are named in the menu', asy
   await expect(dialog.locator('[data-model-group="chatgpt"] [data-slot-tag]')).toHaveText(['Agent'])
   await expect(dialog.locator('[data-model-group^="local:"] [data-slot-tag]')).toHaveText(['Fast'])
   await expect(dialog.locator('[data-slot-tag]')).toHaveCount(2)
+})
+
+const USAGE_PAGE = 'https://chatgpt.com/settings/usage'
+const chatgptConnected = { chatgpt: { kind: 'chatgpt', state: 'connected', program: null, account: 'someone@example.com', plan: 'Plus', limit: null, error: null, manage_usage_url: USAGE_PAGE } }
+
+test('a chat on a ChatGPT plan says so, with Manage usage opening the plan\'s usage page', async t => {
+  const { page, dialog } = await openPicker(t, { modelSlug: chatgpt.slug, connections: chatgptConnected })
+  await page.evaluate(() => { window.opened = []; window.open = url => { window.opened.push(url); return null } })
+  const line = dialog.getByTestId('chatgpt-plan-usage')
+  await expect(line).toContainText('Using ChatGPT plan')
+  await line.getByRole('button', { name: 'Manage usage' }).click()
+  await expect.poll(() => page.evaluate(() => window.opened)).toEqual([USAGE_PAGE])
+  await expect(dialog).toHaveCount(0)
+})
+
+test('automatic resolving to a ChatGPT plan model says so too', async t => {
+  const { dialog } = await openPicker(t, { connections: chatgptConnected })
+  await expect(dialog.getByTestId('chatgpt-plan-usage')).toContainText('Using ChatGPT plan')
+})
+
+test('other models show no ChatGPT plan line', async t => {
+  for (const slug of [local.slug, key.slug]) {
+    const { dialog } = await openPicker(t, { modelSlug: slug, connections: chatgptConnected })
+    await expect(dialog.getByRole('button', { name: 'AI connections' })).toBeVisible()
+    await expect(dialog.getByTestId('chatgpt-plan-usage')).toHaveCount(0)
+  }
 })

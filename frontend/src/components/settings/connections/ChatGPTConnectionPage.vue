@@ -4,6 +4,7 @@
 // first-connection notice follow OpenAI's brand rules.
 import { watch } from 'vue'
 import { usePlanSignIn } from '../../../composables/usePlanSignIn'
+import { openManageUsage } from '../../../composables/useAIConnections'
 import OpenSignInPage from './OpenSignInPage.vue'
 import ChatGPTPlanNotice from './ChatGPTPlanNotice.vue'
 import Button from '../../ui/Button.vue'
@@ -43,7 +44,11 @@ watch(() => session.value?.phase, (phase) => {
           <Button variant="secondary" size="sm" :loading="busy" @click="handleSignOut">Sign out</Button>
         </SettingRow>
         <SettingRow v-if="status.limit" label="Limit reached" :description="status.limit.resets_at ? `Resets at ${formatResetTime(status.limit.resets_at)}.` : ''">
-          <span class="h-2 w-2 rounded-full bg-amber-400" />
+          <Button v-if="status.manage_usage_url" variant="secondary" size="sm" @click="openManageUsage('chatgpt')">Manage usage</Button>
+          <span v-else class="h-2 w-2 rounded-full bg-amber-400" />
+        </SettingRow>
+        <SettingRow v-else-if="status.manage_usage_url" label="Usage" description="Using ChatGPT plan">
+          <Button variant="secondary" size="sm" @click="openManageUsage('chatgpt')">Manage usage</Button>
         </SettingRow>
       </div>
       <p v-if="actionError" class="mt-3 text-xs text-red-400">{{ actionError }}</p>

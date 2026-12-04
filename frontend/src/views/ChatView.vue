@@ -821,8 +821,13 @@
                   <span class="text-sm font-medium text-red-400">Error</span>
                 </div>
                 <div class="px-3.5 py-2.5 space-y-3">
-                  <div class="text-sm text-content-secondary">{{ item.item_metadata?.error_summary || GENERIC_CHAT_ERROR_MESSAGE }}</div>
-                  <div v-if="isLastChatItem(item)">
+                  <div class="text-sm text-content-secondary">{{ item.item_metadata?.error_summary || GENERIC_CHAT_ERROR_MESSAGE }}<template v-if="isChatGPTLimit(item) && item.item_metadata?.resets_at"> Resets at {{ formatResetTime(item.item_metadata.resets_at) }}.</template></div>
+                  <!-- OpenAI's rules: on a ChatGPT plan limit, Manage usage is the main action. -->
+                  <div v-if="isChatGPTLimit(item) && manageUsageUrl('chatgpt')" class="flex flex-wrap items-center gap-2" data-testid="chatgpt-limit-actions">
+                    <Button variant="secondary" size="sm" @click="openManageUsage('chatgpt')">Manage usage</Button>
+                    <Button v-if="isLastChatItem(item)" variant="ghost" size="sm" :disabled="agentRunning || agentPlanning || sending" @click="retryAfterError">Try again</Button>
+                  </div>
+                  <div v-else-if="isLastChatItem(item)">
                     <button
                       type="button"
                       @click="retryAfterError"
@@ -1476,6 +1481,9 @@ import { MediaImage, AppImage, MediaContextMenu } from '../components/media'
 import ChatInputAttachments from '../components/chat/ChatInputAttachments.vue'
 import ChatInputBox from '../components/chat/ChatInputBox.vue'
 import SendButton from '../components/ui/SendButton.vue'
+import Button from '../components/ui/Button.vue'
+import { manageUsageUrl, openManageUsage, useAIConnections } from '../composables/useAIConnections'
+import { formatResetTime } from '../components/settings/connections/planVendors'
 import ChatMessageQueue, { type QueuedMessage } from '../components/chat/ChatMessageQueue.vue'
 import BackgroundTasksBar, { type BackgroundTask } from '../components/chat/BackgroundTasksBar.vue'
 import AgentTimersBar, { type AgentTimer } from '../components/chat/AgentTimersBar.vue'
@@ -5201,6 +5209,12 @@ function openSlideshow(mediaId, itemId = null, slot = null) {
 
 function isLLMSetupError(item) {
   return LLM_SETUP_ERROR_TYPES.has(item?.item_metadata?.error_type)
+}
+
+// A ChatGPT plan limit offers the plan's own usage page; its address comes with the connection's status.
+useAIConnections()
+function isChatGPTLimit(item) {
+  return item?.item_metadata?.error_type === 'chatgpt_rate_limited'
 }
 
 function getRawErrorDetails(item) {
