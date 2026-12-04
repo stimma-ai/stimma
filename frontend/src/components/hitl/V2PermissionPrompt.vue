@@ -1,7 +1,7 @@
 <template>
   <!-- Compact completed state -->
   <div v-if="completed" class="flex items-start gap-2 py-0.5 min-w-0">
-    <svg v-if="response?.approved" class="w-4 h-4 text-green-500 flex-shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor">
+    <svg v-if="response?.approved && !response?.stopped" class="w-4 h-4 text-green-500 flex-shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor">
       <path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
     </svg>
     <svg v-else class="w-4 h-4 text-red-500/70 flex-shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor">
@@ -9,8 +9,8 @@
     </svg>
     <div class="min-w-0">
       <div class="text-sm leading-snug truncate">
-        <span class="text-content-muted">{{ response?.approved ? 'Allowed' : response?.interrupted ? 'Canceled' : 'Denied' }}</span>
-        <span class="text-content ml-1.5">{{ response?.approved && response?.scope === 'provider' ? `all ${providerName} tools` : displayName }}</span>
+        <span class="text-content-muted">{{ response?.stopped ? 'Not run' : response?.approved ? 'Allowed' : response?.interrupted ? 'Canceled' : 'Denied' }}</span>
+        <span class="text-content ml-1.5">{{ response?.approved && !response?.stopped && response?.scope === 'provider' ? `all ${providerName} tools` : displayName }}</span>
       </div>
       <div
         v-if="providerName"
@@ -216,7 +216,7 @@ const props = defineProps<{
     v2_tool_args?: Record<string, any>
   }
   completed?: boolean
-  response?: { approved: boolean; scope?: string } | null
+  response?: { approved: boolean; scope?: string; interrupted?: boolean; stopped?: boolean } | null
 }>()
 
 // 'provider' allows every tool from a local provider (ComfyUI, Draw Things).

@@ -194,7 +194,11 @@ class Ledger:
         return True
 
     async def set_decision(self, session: AsyncSession, chat_id: int, decision: str) -> list[int]:
-        """Record what a cancel means for this chat's running jobs. Returns their ids."""
+        """Record what a cancel means for this chat's running jobs. Returns their ids.
+
+        The caller commits, so a Stop's decision and its generation fence are
+        one transaction.
+        """
         from database import RuntimeJob
         rows = (await session.execute(
             select(RuntimeJob).where(RuntimeJob.chat_id == chat_id, RuntimeJob.state.in_(("admitted", "running")),
@@ -202,7 +206,30 @@ class Ledger:
         )).scalars().all()
         for row in rows:
             row.decision = decision
-        await session.commit()
+        return [row.id for row in rows]
+
+    @staticmethod
+    async def cancel_unstarted(session: AsyncSession, chat_id: int) -> list[int]:
+        """Stop: calls admitted but not started (an approval waiting for its turn) never run. Returns their ids.
+
+        Each one settles as ``cancelled`` with a "not run" receipt, so nothing
+        (a later turn reopening admission included) can start it. The caller
+        commits.
+        """
+        from database import RuntimeJob
+
+        from .admission import STOPPED_TEXT
+
+        rows = (await session.execute(
+            select(RuntimeJob).where(RuntimeJob.chat_id == chat_id, RuntimeJob.state == "admitted",
+                                     RuntimeJob.receipt.is_(None), RuntimeJob.deleted_at.is_(None))
+        )).scalars().all()
+        now = datetime.utcnow()
+        for row in rows:
+            row.decision = "kill"
+            row.state = "cancelled"
+            row.receipt = Receipt.text(STOPPED_TEXT, is_error=True).to_json()
+            row.settled_at = now
         return [row.id for row in rows]
 
     async def canceled_by_harness(self, session: AsyncSession, key: tuple[str, int]) -> None:

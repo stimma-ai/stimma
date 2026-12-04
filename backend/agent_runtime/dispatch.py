@@ -181,6 +181,7 @@ async def _call(grant: ChatGrant, tool_use_id: str, name: str, args: dict,
                     g.paused.add(tool_use_id)
                     # Siblings already running finish in the background and report back.
                     await ledger.set_decision(session, chat.id, "detach")
+                    await session.commit()
                     for sibling in ledger.running_for_chat(chat_key):
                         await ledger.detach(sibling.key, reason="pause", wake=False)
                     _notify_pause(chat_key, tool_use_id)

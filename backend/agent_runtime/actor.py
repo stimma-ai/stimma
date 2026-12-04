@@ -9,19 +9,31 @@ ends.
 
 - Steers go to the harness at once, carrying our uuid. The harness echoing
   that uuid is the only evidence that a steer was taken in; the steer's chat
-  item is written then. A steer with no echo by the end of the turn goes out
-  again as the next turn (once: its uid dedupes it).
+  item is written then. A steer echoed after the harness's last tool call
+  opens a turn of its own: the actor reads on until each one's result is in.
+  A steer with no echo by the end of the turn goes out again as the next turn
+  (once: its uid dedupes it). While the process is retiring (a PIN was set or
+  removed during the turn), steers wait and open the next turn in a process
+  started with the profile's new settings; the running turn finishes where
+  it is.
 - A pause (``ask_user`` or a permission card) recorded by dispatch makes the
   actor interrupt the turn once the harness has committed that call's result
   (2 s fallback). The answer, written with its input in one transaction,
   starts the next turn.
-- Stop fences admission and carries out each running job's decision
-  (detach with "keep generating", otherwise kill) under the admission lock,
-  so no call is admitted between the two; it cancels a Claude start still in
-  progress (the prompt never goes out), interrupts the harness, resolves
-  open pauses and writes the stop marker. Inputs accepted but not yet taken
-  in stay queued; after a Stop (or a failed start) only a new user message,
-  an answer or a retry starts a turn, and the held inputs go out with it.
+- Stop runs under the actor's queue lock, which the loop also holds while it
+  reads its inputs and starts a turn: Stop finds the turn, or the loop finds
+  the inputs Stop held. It fences admission and, in one transaction, records
+  each running job's decision (detach with "keep generating", otherwise
+  kill), fences their generations, settles approved calls that haven't
+  started as not run, and holds the chat's inputs (``held``, durable across
+  a restart), all under the admission lock so no call is admitted between.
+  It cancels a Claude start still in progress (the prompt never goes out),
+  interrupts the harness, resolves open pauses and writes the stop marker.
+  After a Stop (or a failed start) only a new user message, an answer or a
+  retry starts a turn, and the held inputs go out with it.
+- A turn whose harness fails (it can't start, or dies mid-turn) holds its
+  inputs and retries them on a backoff (:data:`RETRY_BACKOFF_SECONDS`); after
+  the last retry they wait for the next message. Never a tight retry loop.
 """
 from __future__ import annotations
 
@@ -35,7 +47,7 @@ from typing import Optional
 
 from core.logging import get_logger
 
-from . import admission, context_block, dispatch, errors, inputs, intents, seeding, sessions
+from . import admission, answers, context_block, dispatch, errors, inputs, intents, seeding, sessions
 from .drivers import base as ev
 from .drivers.claude import ClaudeSession, SessionLost, ToolsNotConnected
 from .ledger import ledger
@@ -48,6 +60,12 @@ log = get_logger(__name__)
 PAUSE_COMMIT_FALLBACK_SECONDS = 2.0
 STEER_GRACE_SECONDS = 3.0
 IDLE_CLOSE_SECONDS = 600.0
+# A failed turn's inputs are retried after these delays, then wait for the next message.
+RETRY_BACKOFF_SECONDS = (5.0, 30.0, 120.0)
+# How often startup recovery asks again whether Stimma's tools are reachable.
+SERVING_RETRY_SECONDS = 5.0
+# A launch that declares one of these runs on its own key, not on the connection's sign-in.
+OWN_KEY_VARIABLES = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 STOP_MARKER_TEXT = "The user interrupted the current operation."
 
 
@@ -68,12 +86,14 @@ class TurnState:
     input_ids: list[int]
     projection: Projection
     sent_steers: dict[str, int] = field(default_factory=dict)  # uid -> input id
-    accepted_steers: set[str] = field(default_factory=set)
+    accepted_steers: set[str] = field(default_factory=set)  # echoed
+    awaiting: set[str] = field(default_factory=set)  # echoed, not yet in any result's taken_in
     accepted: bool = False
     paused: set[str] = field(default_factory=set)
     rate_limited: Optional[int] = None
     limit_hit: bool = False
     stopped: bool = False
+    failed: bool = False  # the harness failed (start or mid-turn): its inputs are held and retried
     sent: bool = False  # the turn's prompt went out to the harness
     told: list[int] = field(default_factory=list)  # jobs whose late results this turn's prompt carries
 
@@ -92,10 +112,13 @@ class ChatActor:
         self.generation = 0
         self.turn: Optional[TurnState] = None
         self.stopped = False
-        # Inputs up to this id wait (a Stop, or a turn that failed to start) until a
-        # new user message, answer or retry comes; then they go out with it.
-        self.held_through: Optional[int] = None
-        self.stop_epoch = 0
+        # Held by the loop while it reads the queue and starts a turn, and by Stop:
+        # a Stop either finds the turn or holds the inputs before the loop reads them.
+        self._queue_lock = asyncio.Lock()
+        self._failures = 0  # failed turns in a row
+        self._retry: Optional[asyncio.TimerHandle] = None
+        self._retry_seq = 0  # a retry that fired after being superseded does nothing
+        self._retried: set[int] = set()  # inputs the last automatic retry released
         self._starting: Optional[asyncio.Task] = None
         self.tools_lost = False
         self.context_digest: Optional[str] = None
@@ -120,14 +143,23 @@ class ChatActor:
             self.task = asyncio.create_task(self._run(), name=f"chat-actor-{self.chat_id}")
 
     async def steer(self, steer_id: str, payload: dict) -> bool:
-        """Deliver a message into the running turn. False when no turn runs."""
+        """Deliver a message into the running turn. False when no turn runs (or it was stopped).
+
+        While the process is retiring (the profile's persistence changed during
+        this turn), the steer isn't sent to it: it waits in the queue and opens
+        the next turn, in a process started with the profile's new settings.
+        """
         turn = self.turn
-        if turn is None or self.session is None:
+        if turn is None or self.session is None or turn.stopped:
             return False
         async with _db(self.profile_id).async_session_maker() as session:
             if await inputs.exists(session, self.chat_id, steer_id):
                 return True
             row = inputs.new(self.chat_id, "steer", steer_id, payload)
+            if self.retire:
+                session.add(row)
+                await session.commit()
+                return True
             row.state = "sent"
             row.generation = turn.generation
             session.add(row)
@@ -157,26 +189,37 @@ class ChatActor:
     async def stop(self, *, keep_generating: bool, stop_marker: bool = True) -> bool:
         from core.profile_context import ProfileScope
 
-        turn = self.turn
-        was_running = turn is not None
-        self.stop_epoch += 1
-        self.stopped = True
-        if turn is not None:
-            turn.stopped = True
         gate = admission.gate(self.key)
         with ProfileScope(self.profile_id):
-            # Under the lock admission holds while it admits a call: a call is either
-            # admitted (and then swept here) or sees the fence; nothing slips between.
-            async with gate.lock:
-                admission.fence(self.key, "stop")
-                async with _db(self.profile_id).async_session_maker() as session:
-                    self.held_through = await inputs.last_id(session, self.chat_id)
-                    stopped_jobs = await ledger.set_decision(session, self.chat_id,
-                                                             "detach" if keep_generating else "kill")
-                    # A hard Stop fences the stopped jobs' generations at the queue first.
-                    fenced = [] if keep_generating else await intents.fence_for_stop(session, stopped_jobs)
-                    await session.commit()
-                await ledger.cancel_chat(self.key, keep_generating=bool(keep_generating))
+            async with self._queue_lock:
+                # The loop reads its queue and starts a turn under this lock: the turn
+                # found here is the one running, and inputs not in it are held below.
+                turn = self.turn
+                was_running = turn is not None
+                self.stopped = True
+                if turn is not None:
+                    turn.stopped = True
+                self._cancel_retry()
+                # Under the lock admission holds while it admits a call: a call is either
+                # admitted (and then swept here) or sees the fence; nothing slips between.
+                async with gate.lock:
+                    admission.fence(self.key, "stop")
+                    async with _db(self.profile_id).async_session_maker() as session:
+                        # One transaction: the jobs' decision, their generations' fence, approved
+                        # calls that never started, and the held inputs.
+                        stopped_jobs = await ledger.set_decision(session, self.chat_id,
+                                                                 "detach" if keep_generating else "kill")
+                        # A hard Stop fences the stopped jobs' generations at the queue first.
+                        fenced = [] if keep_generating else await intents.fence_for_stop(session, stopped_jobs)
+                        unstarted = await ledger.cancel_unstarted(session, self.chat_id)
+                        not_run = await answers.mark_not_run(session, self.chat_id, unstarted)
+                        await inputs.hold(session, self.chat_id)
+                        await session.commit()
+                        for item in not_run:
+                            await session.refresh(item)
+                    await ledger.cancel_chat(self.key, keep_generating=bool(keep_generating))
+            for item in not_run:
+                await _ws().broadcast("chat_item_updated", {"chat_id": self.chat_id, "item": item.to_dict()})
             starting = self._starting
             if starting is not None and not starting.done():
                 starting.cancel()  # Claude is still starting: the prompt never goes out
@@ -219,14 +262,15 @@ class ChatActor:
         with ProfileScope(self.profile_id):
             while True:
                 self.wake.clear()
-                epoch = self.stop_epoch
                 try:
-                    batch = await self._next_batch()
+                    # Reading the queue and starting the turn are one step under the queue
+                    # lock: a Stop sees either this turn or (after it) its held inputs.
+                    async with self._queue_lock:
+                        batch = await self._next_batch()
+                        turn = self._begin(batch) if batch else None
                 except Exception:
                     log.exception("actor couldn't read its inputs", chat=self.chat_id)
                     return
-                if batch and epoch != self.stop_epoch:
-                    continue  # a Stop came while the queue was read: read again under it
                 if not batch:
                     if self.wake.is_set():
                         # signal() came while the queue was being read, and saw this
@@ -239,16 +283,16 @@ class ChatActor:
                 if self._idle_close is not None:
                     self._idle_close.cancel()
                     self._idle_close = None
-                self.turn_done.clear()
                 try:
                     await self._turn(batch)
                 except Exception as exc:  # noqa: BLE001 - one failed turn never kills the actor
                     log.exception("runtime turn failed", chat=self.chat_id)
-                    await self._end_with_error(errors.TurnError("harness_error", "Claude stopped with an error. "
-                                                                "Try again.", raw=f"{type(exc).__name__}: {exc}"))
+                    await self._failed(turn, errors.TurnError("harness_error", "Claude stopped with an error. "
+                                                              "Try again.", raw=f"{type(exc).__name__}: {exc}"))
                 finally:
                     self.turn = None
                     self.turn_done.set()
+                self._after_outcome(turn)
                 if self.retire:
                     # The profile's persistence or identity changed during the turn.
                     self.retire = False
@@ -268,37 +312,100 @@ class ChatActor:
 
     async def _next_batch(self) -> list:
         async with _db(self.profile_id).async_session_maker() as session:
-            queued = await inputs.queued(session, self.chat_id)
-            if not queued:
+            fresh = await inputs.queued(session, self.chat_id)
+            if not fresh:
                 return []
-            held = self.held_through
-            fresh = [i for i in queued if held is None or i.id > held]
+            held = await inputs.held(session, self.chat_id)
             pause = await admission.open_pause(session, self.chat_id)
-            answers = [i for i in fresh if i.kind == "answer"]
+            answers_ = [i for i in fresh if i.kind == "answer"]
             users = [i for i in fresh if i.kind in ("user", "steer")]
             if pause is not None:
-                if answers:
-                    self._release()
-                    return answers[:1] + [i for i in queued if i.kind in ("notification", "wake")]
+                if answers_:
+                    self.stopped = False
+                    return answers_[:1] + [i for i in fresh if i.kind in ("notification", "wake")]
                 if users:
                     await self._resolve_pauses(session, approved=False, interrupted=True)
-                    self._release()
-                    return queued
+                    self.stopped = False
+                    return _in_order(held + fresh)
                 return []
-            if held is not None or self.stopped:
-                if not users and not answers and not [i for i in fresh if i.kind == "continuation"]:
+            if held or self.stopped:
+                # A Stop or a failed start holds inputs until the next message, answer or retry.
+                if not users and not answers_ and not [i for i in fresh if i.kind == "continuation"]:
                     return []
-                self._release()
-            return queued
+                self.stopped = False
+                return _in_order(held + fresh)
+            return fresh
 
-    def _release(self) -> None:
-        self.held_through = None
-        self.stopped = False
+    def _begin(self, batch: list) -> TurnState:
+        """The turn exists (and admission opens for it) before anyone hears it started.
 
-    def _hold(self, batch: list) -> None:
-        """The batch stays queued, waiting for the next user message, answer or retry."""
-        top = max((r.id for r in batch), default=0)
-        self.held_through = max(self.held_through or 0, top)
+        Called under the queue lock, so a Stop from here on finds it, cancels
+        its start and keeps its prompt back.
+        """
+        if any(r.kind in ("user", "steer", "answer", "continuation") and r.id not in self._retried for r in batch):
+            # The user's own message (or retry) starts afresh: its error shows, the backoff restarts.
+            self._failures = 0
+            self._cancel_retry()
+        self._retried = set()
+        self.generation += 1
+        self.turn = TurnState(generation=self.generation, uid=str(uuid.uuid4()), input_ids=[r.id for r in batch],
+                              projection=Projection(self.chat_id, _ws()))
+        self.turn_done.clear()
+        admission.reopen(self.key)
+        return self.turn
+
+    async def _hold(self, session, batch: list) -> None:
+        """The batch waits for the next user message, answer or retry."""
+        await inputs.hold(session, self.chat_id, [r.id for r in batch])
+        await session.commit()
+
+    async def _failed(self, turn: Optional[TurnState], error: errors.TurnError) -> None:
+        """The harness failed this turn: its inputs are held (retried on a backoff) and the error shown once."""
+        if turn is not None:
+            turn.failed = True
+        async with _db(self.profile_id).async_session_maker() as session:
+            if turn is not None:
+                await inputs.hold(session, self.chat_id, [*turn.input_ids, *turn.sent_steers.values()])
+                await session.commit()
+            if self._failures == 0:
+                await errors.write(session, _ws(), self.chat_id, error)
+        await _ws().broadcast("agent_stopped", {"chat_id": self.chat_id, "reason": "error", "error": error.message})
+
+    def _after_outcome(self, turn: Optional[TurnState]) -> None:
+        if turn is None or turn.stopped:
+            return
+        if not turn.failed:
+            self._failures = 0
+            return
+        self._failures += 1
+        if self._failures > len(RETRY_BACKOFF_SECONDS):
+            return  # held until the next message
+        ids = [*turn.input_ids, *turn.sent_steers.values()]
+        self._cancel_retry()
+        seq = self._retry_seq
+        self._retry = asyncio.get_running_loop().call_later(
+            RETRY_BACKOFF_SECONDS[self._failures - 1], lambda: asyncio.create_task(self._retry_held(ids, seq)))
+
+    async def _retry_held(self, ids: list[int], seq: int) -> None:
+        try:
+            async with self._queue_lock:
+                if self.stopped or seq != self._retry_seq:
+                    return
+                async with _db(self.profile_id).async_session_maker() as session:
+                    released = await inputs.release(session, ids)
+                self._retried = set(ids)
+            if released:
+                self.signal()
+        finally:
+            # Pending until the retried turn's task exists.
+            if seq == self._retry_seq:
+                self._retry = None
+
+    def _cancel_retry(self) -> None:
+        self._retry_seq += 1
+        if self._retry is not None:
+            self._retry.cancel()
+            self._retry = None
 
     async def _render(self, session, rows: list) -> str:
         from agent.v2.conversation import _item_to_message
@@ -319,8 +426,10 @@ class ChatActor:
                 parts.append(str(message.get("content") if message else item.message_text or ""))
             elif row.kind == "answer":
                 if data.get("job_id") and self.grant is not None:
-                    from .answers import run_approved
-                    parts.append(await run_approved(self.grant, row))
+                    parts.append(await answers.run_approved(self.grant, row))
+                    if self.turn is not None:
+                        # Delivered once the harness takes in the turn that carries it.
+                        self.turn.told.append(data["job_id"])
                 else:
                     parts.append(data.get("text") or "")
             elif row.kind in ("notification", "wake"):
@@ -335,12 +444,7 @@ class ChatActor:
         from database import Chat
 
         ws = _ws()
-        self.generation += 1
-        # The turn exists (and admission opens for it) before anyone hears it started,
-        # so a Stop from here on finds it, cancels its start and keeps its prompt back.
-        turn = self.turn = TurnState(generation=self.generation, uid=str(uuid.uuid4()),
-                                     input_ids=[r.id for r in batch], projection=Projection(self.chat_id, ws))
-        admission.reopen(self.key)
+        turn = self.turn or self._begin(batch)
         await ws.broadcast("agent_started", {"chat_id": self.chat_id})
         async with _db(self.profile_id).async_session_maker() as session:
             chat = await session.get(Chat, self.chat_id)
@@ -364,12 +468,12 @@ class ChatActor:
                     raise
                 return  # Stop canceled the start; Stop writes its own marker and agent_stopped
             except ToolsNotConnected as exc:
-                self._hold(batch)
+                await self._hold(session, batch)
                 await self._end_with_error(errors.tools_not_connected(str(exc)), session=session)
                 await self.close()
                 return
             except _NotReady as exc:
-                self._hold(batch)
+                await self._hold(session, batch)
                 await self._end_with_error(exc.error, session=session)
                 return
             finally:
@@ -386,7 +490,7 @@ class ChatActor:
         if turn.stopped:
             # Stopped while the inputs were marked: they go back, held, unsent.
             async with _db(self.profile_id).async_session_maker() as session:
-                await inputs.mark(session, turn.input_ids, "queued")
+                await inputs.mark(session, turn.input_ids, "held")
             return await self._unsent()
         try:
             turn.sent = True
@@ -394,9 +498,9 @@ class ChatActor:
             await self._consume()
         except (SessionLost, ToolsNotConnected) as exc:
             await self.close()
-            await self._end_with_error(errors.tools_not_connected(str(exc)) if isinstance(exc, ToolsNotConnected)
-                                       else errors.TurnError("harness_error", "Claude stopped unexpectedly. Try again.",
-                                                             raw=str(exc)))
+            await self._failed(turn, errors.tools_not_connected(str(exc)) if isinstance(exc, ToolsNotConnected)
+                               else errors.TurnError("harness_error", "Claude stopped unexpectedly. Try again.",
+                                                     raw=str(exc)))
         finally:
             await self._after_turn()
 
@@ -423,12 +527,14 @@ class ChatActor:
         workspace = str(execution_workspace_dir(chat))
         fingerprint = sessions.fingerprint(persist=persist, binding=bind, program=str(located.path),
                                            declared=declared, model=route.model_id, effort=route.effort)
-        account = _known_account(claude, located)
+        account = _sign_in(claude, located, declared)
 
+        # Reused only when Stimma knows the process runs as the same sign-in now:
+        # an unknown one on either side may be another account.
         warm = (self.session is not None and self.session.client is not None and not self.tools_lost
                 and grants.is_live(self.grant) and row is not None and row.id == self.session_row_id and row.binding == bind
                 and row.transcript_revision == revision and self.route == route
-                and self.fingerprint == fingerprint and not (account and self.account and account != self.account))
+                and self.fingerprint == fingerprint and account is not None and account == self.account)
         if warm:
             await self.session.turn_check()
             return False
@@ -488,7 +594,9 @@ class ChatActor:
         unknown = await intents.outcome_unknown(session, self.chat_id)
         if unknown:
             extra.append(intents.describe_unknown(unknown))
-        undelivered, told = await _undelivered_receipts(session, self.chat_id)
+        # An approved call's result goes out with its answer, not in this list.
+        approvals = {inputs.payload(r).get("job_id") for r in batch if r.kind == "answer"} - {None}
+        undelivered, told = await _undelivered_receipts(session, self.chat_id, exclude=approvals)
         if undelivered:
             extra.append(undelivered)
             if self.turn is not None:
@@ -512,12 +620,19 @@ class ChatActor:
         return "\n\n".join(p for p in parts if p)
 
     async def _consume(self) -> None:
+        """Project the harness's events until the turn is over.
+
+        The turn is over at a result once no steer is outstanding. A steer
+        echoed but not in any result's ``taken_in`` yet opens a turn of its
+        own, so reading goes on until each one's result is in. A steer sent
+        but not echoed gets :data:`STEER_GRACE_SECONDS` after the result for
+        its echo; so does an echoed one when the harness doesn't say what a
+        result took in. Anything the harness does for a turn (an echo of ours,
+        text, a tool call) ends the grace: it's working.
+        """
         turn = self.turn
         assert turn is not None and self.session is not None
         loop = asyncio.get_running_loop()
-        expect_more = 0
-        # Set once the turn has ended with a steer sent but not yet echoed: events
-        # are read (and handled as usual) until then, waiting for that echo.
         grace_until: Optional[float] = None
         async with _db(self.profile_id).async_session_maker() as session:
             events = self.session.events()
@@ -536,12 +651,11 @@ class ChatActor:
                     if grace_until is not None:
                         break  # no echo in time: the steer goes out again with the next turn
                     raise
+                if isinstance(event, (ev.Text, ev.Reasoning, ev.ToolUse, ev.ToolResultCommitted)) or (
+                        isinstance(event, ev.Accepted) and (event.uid == turn.uid or event.uid in turn.sent_steers)):
+                    grace_until = None
                 if isinstance(event, ev.Accepted):
                     await self._accepted(session, turn, event.uid)
-                    if grace_until is not None and event.uid in turn.accepted_steers:
-                        # The late steer was taken in: it opens one more turn.
-                        grace_until = None
-                        expect_more += 1
                 elif isinstance(event, ev.Text):
                     await turn.projection.text(session, event.text, anchor=event.anchor,
                                                session_id=self.session.session_id, user_uid=turn.uid)
@@ -567,20 +681,16 @@ class ChatActor:
                     if event.is_error and not turn.stopped and not turn.paused and event.subtype != "error_during_execution":
                         turn.projection.error = errors.from_turn(event.result, event.api_error_status, event.subtype,
                                                                  turn.rate_limited, turn.limit_hit)
-                    # A steer the harness took in after its last answer opens one more turn.
-                    pending = [u for u in turn.accepted_steers if event.taken_in is None or u not in event.taken_in]
                     if event.taken_in is not None:
-                        for u in event.taken_in:
-                            turn.accepted_steers.discard(u)
-                    if pending and not turn.stopped and not turn.paused and expect_more < len(pending):
-                        expect_more += 1
-                        continue
-                    if (not turn.stopped and not turn.paused and set(turn.sent_steers) - turn.accepted_steers
-                            and expect_more == 0):
-                        # Sent but not yet echoed: give the harness a moment to take it in,
-                        # reading whatever comes meanwhile.
-                        if grace_until is None:
-                            grace_until = loop.time() + STEER_GRACE_SECONDS
+                        turn.awaiting.difference_update(event.taken_in)
+                    if turn.stopped or turn.paused:
+                        break
+                    if turn.awaiting and event.taken_in is not None:
+                        continue  # each echoed steer not taken in yet opens a turn of its own: read on
+                    if turn.awaiting or set(turn.sent_steers) - turn.accepted_steers:
+                        # Sent but not yet echoed (or the harness didn't say what it took
+                        # in): give it a moment, reading whatever comes meanwhile.
+                        grace_until = loop.time() + STEER_GRACE_SECONDS
                         continue
                     break
 
@@ -593,6 +703,8 @@ class ChatActor:
             if turn.accepted:
                 return
             turn.accepted = True
+            # Steers sent again in this prompt were taken in with it.
+            turn.accepted_steers.update(u for u, i in turn.sent_steers.items() if i in turn.input_ids)
             # The turn's inputs, steers sent again with it included (their items are written now).
             rows = (await session.execute(select(RuntimeInput).where(RuntimeInput.id.in_(turn.input_ids))
                                           .order_by(RuntimeInput.id))).scalars().all()
@@ -605,6 +717,7 @@ class ChatActor:
         if input_id is None or uid in turn.accepted_steers:
             return
         turn.accepted_steers.add(uid)
+        turn.awaiting.add(uid)
         row = await session.get(RuntimeInput, input_id)
         if row is not None:
             await turn.projection.taken_in(session, [row])
@@ -615,8 +728,10 @@ class ChatActor:
             return
         ws = _ws()
         async with _db(self.profile_id).async_session_maker() as session:
-            # Sent but never echoed: back in the queue, delivered once with the next turn.
-            requeued = await inputs.requeue_unconsumed(session, self.chat_id)
+            # Sent but never echoed: back in the queue, delivered once with the next turn
+            # (held after a Stop or a failure, until the next message or retry).
+            requeued = await inputs.requeue_unconsumed(
+                session, self.chat_id, to="held" if turn.stopped or turn.failed else "queued")
             await turn.projection.finish(session)
             error = getattr(turn.projection, "error", None)
             if error is not None:
@@ -624,8 +739,8 @@ class ChatActor:
             await self._save_session(session)
         if turn.stopped:
             return  # Stop announces its own agent_stopped, after the stop marker
-        if turn.paused:
-            return  # waiting on the user; the card is up
+        if turn.paused or turn.failed:
+            return  # waiting on the user (the card is up), or the failure was announced
         if error is not None:
             await ws.broadcast("agent_stopped", {"chat_id": self.chat_id, "reason": "error", "error": error.message})
         else:
@@ -700,6 +815,21 @@ def _profile_has_pin(profile_id: str) -> bool:
         return False
 
 
+def _sign_in(connection, located, declared: dict) -> Optional[str]:
+    """Who a process started now runs as; None when Stimma can't tell.
+
+    A launch that declares its own key runs as that key, which the session
+    fingerprint covers. Otherwise it runs on the connection's sign-in, as the
+    connection last reported it. Never asked here (that would run the program
+    on the user's login from a chat turn); the connection forgets its answer
+    whenever a sign-in starts or ends, so a reconnect is unknown until the
+    connection reads it again, and unknown is never reused.
+    """
+    if any(declared.get(name) for name in OWN_KEY_VARIABLES):
+        return "own key"
+    return _known_account(connection, located)
+
+
 def _known_account(connection, located) -> Optional[str]:
     """The sign-in the connection last reported for this program, if it has one cached (never asks)."""
     cached = getattr(connection, "_status_cache", None)
@@ -709,6 +839,10 @@ def _known_account(connection, located) -> Optional[str]:
     except (IndexError, TypeError):
         pass
     return None
+
+
+def _in_order(rows: list) -> list:
+    return sorted({r.id: r for r in rows}.values(), key=lambda r: r.id)
 
 
 async def _prepare_workspace(workspace: str, chat) -> None:
@@ -730,7 +864,7 @@ async def _prepare_workspace(workspace: str, chat) -> None:
         log.warning("couldn't mount memory into the workspace", error=type(exc).__name__)
 
 
-async def _undelivered_receipts(session, chat_id: int) -> tuple[str, list[int]]:
+async def _undelivered_receipts(session, chat_id: int, exclude=frozenset()) -> tuple[str, list[int]]:
     """Results committed after the harness gave up on the call (an interrupt), and their job ids.
 
     They count as delivered once the turn that carries them is taken in.
@@ -746,7 +880,7 @@ async def _undelivered_receipts(session, chat_id: int) -> tuple[str, list[int]]:
     lines, told = [], []
     for row in rows:
         receipt = Receipt.from_json(row.receipt)
-        if receipt is None or receipt.delivered:
+        if receipt is None or receipt.delivered or row.id in exclude:
             continue
         lines.append(f"- {row.tool_name} (call {row.tool_use_id}): {receipt.summary(300)}")
         told.append(row.id)
@@ -833,12 +967,13 @@ class ActorRegistry:
 actors = ActorRegistry()
 
 
-async def recover(*, serving=None) -> None:
-    """At startup: settle lost jobs and intents and requeue inputs; then pick up queued inputs.
+async def settle_at_startup(*, queue=None) -> list[tuple[str, int]]:
+    """At startup, before the generation queue's workers run: settle what the last process left.
 
-    The actors start only once Stimma's tools are reachable (``serving``,
-    by default the MCP endpoint and the backend's listener both answering):
-    a harness started earlier can't attach its tools, and its turn would fail.
+    A hard Stop's generations stay stopped (their queued jobs are canceled
+    before any worker can dispatch them), lost jobs are settled, intents are
+    reconciled and inputs sent but not taken in go back in the queue. Returns
+    the chats with queued inputs.
     """
     from database_registry import get_database_registry
     from core.profile_context import ProfileScope
@@ -852,17 +987,32 @@ async def recover(*, serving=None) -> None:
         with ProfileScope(profile_id):
             db = registry.get_database(profile_id)
             async with db.async_session_maker() as session:
+                await intents.cancel_stopped(session, profile_id, queue=queue)
+            async with db.async_session_maker() as session:
                 await settle_lost_jobs(session, profile_id)
                 await intents.reconcile(session)
                 await inputs.requeue_all_sent(session)
                 pending += [(profile_id, chat_id) for chat_id in await inputs.chats_with_queued(session)]
+    return pending
+
+
+async def recover(*, serving=None, pending: Optional[list[tuple[str, int]]] = None) -> None:
+    """At startup: settle (unless :func:`settle_at_startup` already did), then pick up queued inputs.
+
+    The actors start only once Stimma's tools are reachable (``serving``,
+    by default the MCP endpoint and the backend's listener both answering):
+    a harness started earlier can't attach its tools, and its turn would
+    fail. Until then recovery keeps waiting; it never starts them anyway.
+    """
+    if pending is None:
+        pending = await settle_at_startup()
     if not pending:
         return
     if serving is None:
         from .mcp.endpoint import endpoint
         serving = endpoint.wait_until_serving
-    if not await serving():
-        # A turn that can't attach keeps its inputs queued for the next message.
-        log.warning("Stimma's tools aren't reachable yet; starting queued chats anyway")
+    while not await serving():
+        log.warning("Stimma's tools aren't reachable yet; queued chats wait for them")
+        await asyncio.sleep(SERVING_RETRY_SECONDS)
     for profile_id, chat_id in pending:
         actors.get(profile_id, chat_id).signal()

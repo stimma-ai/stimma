@@ -9,13 +9,17 @@ still queued after a restart.
 States: ``queued`` → ``sent`` (handed to the harness in a turn) →
 ``consumed`` (the harness echoed the input's uuid back) or back to
 ``queued`` (the turn ended without that evidence; it goes out again once,
-the uid keeps it from being delivered twice). ``dropped`` is for inputs that
-no longer apply (the chat was deleted).
+the uid keeps it from being delivered twice). ``held`` inputs wait for the
+next user message, answer or retry and go out with it: a Stop holds the
+chat's queued and sent inputs, and a turn that couldn't start or whose
+harness failed holds its own. The state is durable, so a restart doesn't
+release what a Stop held. ``dropped`` is for inputs that no longer apply
+(the chat was deleted).
 
 Order while paused: only the answer releases a pause; a user message
 dismisses the open pause (the card resolves as not answered) and starts the
 next turn; notifications and wakes wait until the pause is resolved. Stop
-leaves accepted but unconsumed inputs queued (they are shown and go out with
+leaves accepted but unconsumed inputs held (they are shown and go out with
 the next turn); timer wakes are unchanged by Stop (timers end on their own
 through the Stop route).
 """
@@ -49,8 +53,17 @@ async def exists(session, chat_id: int, input_uid: str) -> bool:
 
 
 async def queued(session, chat_id: int, kinds: Optional[Iterable[str]] = None) -> list:
+    return await _in_state(session, chat_id, "queued", kinds)
+
+
+async def held(session, chat_id: int) -> list:
+    """Inputs waiting for the next message, answer or retry (after a Stop or a failed start)."""
+    return await _in_state(session, chat_id, "held")
+
+
+async def _in_state(session, chat_id: int, state: str, kinds: Optional[Iterable[str]] = None) -> list:
     from database import RuntimeInput
-    query = select(RuntimeInput).where(RuntimeInput.chat_id == chat_id, RuntimeInput.state == "queued",
+    query = select(RuntimeInput).where(RuntimeInput.chat_id == chat_id, RuntimeInput.state == state,
                                        RuntimeInput.deleted_at.is_(None))
     if kinds is not None:
         query = query.where(RuntimeInput.kind.in_(tuple(kinds)))
@@ -87,13 +100,41 @@ async def mark(session, ids: Iterable[int], state: str, *, generation: Optional[
     await session.commit()
 
 
-async def requeue_unconsumed(session, chat_id: int) -> int:
-    """Inputs sent in a turn that ended without proof they were taken in go out again."""
+async def requeue_unconsumed(session, chat_id: int, *, to: str = "queued") -> int:
+    """Inputs sent in a turn that ended without proof they were taken in go out again (``held``: once released)."""
     from database import RuntimeInput
     result = await session.execute(
         update(RuntimeInput).where(RuntimeInput.chat_id == chat_id, RuntimeInput.state == "sent",
-                                   RuntimeInput.deleted_at.is_(None)).values(state="queued")
+                                   RuntimeInput.deleted_at.is_(None)).values(state=to)
     )
+    await session.commit()
+    return result.rowcount or 0
+
+
+async def hold(session, chat_id: int, ids: Optional[Iterable[int]] = None) -> None:
+    """Hold the chat's queued and sent inputs (or just ``ids``) until the next message, answer or retry.
+
+    The caller commits: a Stop holds them in the transaction that records it.
+    """
+    from database import RuntimeInput
+    query = update(RuntimeInput).where(RuntimeInput.chat_id == chat_id, RuntimeInput.state.in_(("queued", "sent")),
+                                       RuntimeInput.deleted_at.is_(None))
+    if ids is not None:
+        ids = list(ids)
+        if not ids:
+            return
+        query = query.where(RuntimeInput.id.in_(ids))
+    await session.execute(query.values(state="held").execution_options(synchronize_session=False))
+
+
+async def release(session, ids: Iterable[int]) -> int:
+    """Held inputs go back in the queue (a retry). Returns how many were still held."""
+    from database import RuntimeInput
+    ids = list(ids)
+    if not ids:
+        return 0
+    result = await session.execute(update(RuntimeInput).where(RuntimeInput.id.in_(ids), RuntimeInput.state == "held")
+                                   .values(state="queued"))
     await session.commit()
     return result.rowcount or 0
 
@@ -109,7 +150,7 @@ async def requeue_all_sent(session) -> None:
 async def drop_chat(session, chat_id: int) -> None:
     from database import RuntimeInput
     await session.execute(update(RuntimeInput).where(RuntimeInput.chat_id == chat_id,
-                                                     RuntimeInput.state.in_(("queued", "sent")))
+                                                     RuntimeInput.state.in_(("queued", "sent", "held")))
                           .values(state="dropped", deleted_at=datetime.utcnow()))
 
 

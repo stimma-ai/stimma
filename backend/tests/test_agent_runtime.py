@@ -816,7 +816,7 @@ async def test_stop_while_claude_starts_cancels_the_start_and_never_sends_the_pr
     assert canceled and not sent, "the start was canceled and the prompt never went out"
     assert actor.session is None and not actor.running
     async with db_session() as session:
-        assert (await session.get(RuntimeInput, input_id)).state == "queued", "kept, not dropped"
+        assert (await session.get(RuntimeInput, input_id)).state == "held", "kept, not dropped"
     assert [d["reason"] for d in recorder.of("agent_stopped", chat_id)] == ["cancelled"]
     # Nothing starts again on its own: the stopped message waits for the next one.
     actor.signal()
@@ -1156,7 +1156,7 @@ async def test_a_turn_that_cannot_attach_its_tools_keeps_its_input_for_the_next_
     actor.signal()
     await asyncio.wait_for(actor.task, 10)
     async with db_session() as session:
-        assert (await session.get(RuntimeInput, first)).state == "queued", "kept, never dropped"
+        assert (await session.get(RuntimeInput, first)).state == "held", "kept, never dropped"
         errors = (await session.execute(select(ChatItem).where(
             ChatItem.chat_id == chat_id, ChatItem.item_type == "error"))).scalars().all()
     assert errors and json.loads(errors[-1].item_metadata)["error_type"] == "tools_not_connected"
@@ -1207,6 +1207,7 @@ async def test_a_warm_claude_process_is_reused_only_while_its_launch_is_unchange
     monkeypatch.setattr(actor_module, "_prepare_workspace", nothing)
     pin = {"set": False}
     monkeypatch.setattr(actor_module, "_profile_has_pin", lambda profile_id: pin["set"])
+    _signed_in(monkeypatch, claude, tmp_path / "claude", "one@example.com")
     actor = ChatActor("default", chat.id)
     try:
         async with db_session() as session:
@@ -1289,7 +1290,7 @@ async def test_a_turn_stopped_before_its_prompt_went_out_leaves_the_next_one_com
     await asyncio.wait_for(actor.task, 10)
     assert not sent and actor.session is None, "nothing went out, and the half-started session is gone"
     async with db_session() as session:
-        assert (await session.get(RuntimeInput, first)).state == "queued"
+        assert (await session.get(RuntimeInput, first)).state == "held"
     await _user_input(db_session, chat_id, "a red one")
     actor.signal()
     await asyncio.wait_for(actor.task, 10)
@@ -1297,3 +1298,422 @@ async def test_a_turn_stopped_before_its_prompt_went_out_leaves_the_next_one_com
     assert "<stimma-context v=" in sent[0].text, "the next turn carries the context block in full"
     assert "draw a fox" in sent[0].text and "a red one" in sent[0].text
     await actor.close()
+
+
+# -- a hard Stop across a restart -----------------------------------------------------------------
+
+
+async def _runtime_job(db_session, chat_id: int, *, decision: str = "none", state: str = "running") -> int:
+    from agent_runtime.ledger import Ledger
+
+    async with db_session() as session:
+        row = Ledger.new_row(chat_id, 1, f"toolu-{decision}-{state}", "run_code", {"code": "generate()"}, state=state)
+        row.decision = decision
+        session.add(row)
+        await session.commit()
+        return row.id
+
+
+async def _linked_generation(db_session, chat_id: int, job_id: int, state: str) -> tuple[str, int]:
+    """An intent in ``state`` for a runtime job, and the queued generation it's linked to."""
+    import uuid
+
+    intent_id = f"gen-{uuid.uuid4().hex}"
+    async with db_session() as session:
+        generation = _job("queued", intent_id)
+        session.add(generation)
+        await session.flush()
+        session.add(RuntimeIntent(chat_id=chat_id, job_id=job_id, intent_id=intent_id, state=state,
+                                  generation_job_id=generation.id))
+        await session.commit()
+        return intent_id, generation.id
+
+
+async def test_restart_after_a_hard_stop_cancels_its_queued_generations_before_workers_run(db_session):
+    from agent_runtime.actor import settle_at_startup
+
+    chat_id = await _chat(db_session)
+    stopped = await _runtime_job(db_session, chat_id, decision="kill")
+    unrelated = await _runtime_job(db_session, chat_id)
+    # The Stop fenced this one; the process died before the queue confirmed the cancel.
+    fenced, fenced_job = await _linked_generation(db_session, chat_id, stopped, "cancelling")
+    # The Stop's kill decision is in, its generation still open.
+    open_, open_job = await _linked_generation(db_session, chat_id, stopped, "submitted")
+    other, other_job = await _linked_generation(db_session, chat_id, unrelated, "submitted")
+    queue = SlowQueue(db_session)
+    await settle_at_startup(queue=queue)
+    assert sorted(queue.canceled) == sorted([fenced_job, open_job])
+    async with db_session() as session:
+        assert (await session.get(GenerationJob, fenced_job)).status == "cancelled"
+        assert (await session.get(GenerationJob, open_job)).status == "cancelled"
+        assert (await session.get(GenerationJob, other_job)).status == "queued", "only a Stop's generations"
+        states = {r.intent_id: r.state for r in (await session.execute(select(RuntimeIntent).where(
+            RuntimeIntent.intent_id.in_([fenced, open_, other])))).scalars().all()}
+    assert states == {fenced: "cancelled", open_: "cancelled", other: "submitted"}
+
+
+async def test_a_stops_kill_decision_and_its_generation_fence_commit_together(db_session, monkeypatch):
+    from agent_runtime import intents
+    from agent_runtime.actor import ChatActor
+
+    chat_id = await _chat(db_session)
+    job_id = await _runtime_job(db_session, chat_id)
+    await _linked_generation(db_session, chat_id, job_id, "submitted")
+
+    async def crash(session, job_ids):
+        raise RuntimeError("the process died here")
+
+    monkeypatch.setattr(intents, "fence_for_stop", crash)
+    with pytest.raises(RuntimeError):
+        await ChatActor("default", chat_id).stop(keep_generating=False)
+    async with db_session() as session:
+        assert (await session.get(RuntimeJob, job_id)).decision == "none", "no kill decision without its fence"
+
+
+# -- an approved call and Stop ---------------------------------------------------------------------
+
+
+async def _approval(db_session, chat_id: int, args: dict, *, decision: str = "none"):
+    """A permission the user approved: its claimed pause, its admitted job, its card's answer and its input."""
+    from agent_runtime import inputs
+    from agent_runtime.ledger import Ledger
+    from database import RuntimePause
+
+    async with db_session() as session:
+        pause = RuntimePause(chat_id=chat_id, kind="permission", tool_use_id="toolu_gated", tool_name="write_file",
+                             args_json=json.dumps(args), args_hash="h", state="claimed")
+        session.add(pause)
+        await session.flush()
+        job = Ledger.new_row(chat_id, 0, "toolu_gated:approved", "write_file", args, state="admitted")
+        job.decision = decision
+        response = ChatItem(chat_id=chat_id, item_type="hitl_response",
+                            item_metadata=json.dumps({"approved": True, "scope": "once"}))
+        session.add_all([job, response])
+        await session.flush()
+        pause.job_id = job.id
+        answer = inputs.new(chat_id, "answer", f"answer-{pause.id}", {
+            "pause_id": pause.id, "job_id": job.id, "approved": True, "response_item_id": response.id})
+        session.add(answer)
+        await session.commit()
+        return pause.id, job.id, response.id, answer
+
+
+async def test_an_approval_stop_settled_never_runs_when_a_later_turn_reopens_admission(db_session):
+    from agent_runtime import admission
+    from agent_runtime.answers import run_approved
+    from agent_runtime.ledger import Receipt
+    from agent_runtime.mcp.grants import grants
+
+    chat_id = await _chat(db_session)
+    workspace, grant = await _workspace_grant(chat_id)
+    _, job_id, _, answer = await _approval(db_session, chat_id, {"file_path": "late.txt", "content": "ran"},
+                                           decision="kill")
+    admission.reopen(grant.chat_key)  # the next turn opened admission again
+    try:
+        text = await run_approved(grant, answer)
+        assert not (workspace / "late.txt").exists()
+        assert "did not run" in text, text
+        async with db_session() as session:
+            row = await session.get(RuntimeJob, job_id)
+        assert row.state == "cancelled" and Receipt.from_json(row.receipt).is_error
+    finally:
+        grants.revoke_chat("default", chat_id)
+
+
+async def test_stop_settles_an_approved_call_that_has_not_started_and_its_card_says_so(db_session, monkeypatch):
+    from agent_runtime import admission
+    from agent_runtime.actor import ChatActor
+    from agent_runtime.answers import run_approved
+    from agent_runtime.mcp.grants import grants
+    from database import RuntimePause
+    from utils.websocket import ws_manager
+
+    chat_id = await _chat(db_session)
+    workspace, grant = await _workspace_grant(chat_id)
+    pause_id, job_id, response_id, answer = await _approval(db_session, chat_id,
+                                                            {"file_path": "stopped.txt", "content": "ran"})
+    recorder = Broadcasts()
+    monkeypatch.setattr(ws_manager, "broadcast", recorder.broadcast)
+    try:
+        await ChatActor("default", chat_id).stop(keep_generating=False)
+        async with db_session() as session:
+            row = await session.get(RuntimeJob, job_id)
+            assert (row.state, row.decision) == ("cancelled", "kill")
+            assert (await session.get(RuntimePause, pause_id)).state == "resolved"
+            response = await session.get(ChatItem, response_id)
+        assert json.loads(response.item_metadata)["stopped"] is True
+        assert [d["item"]["id"] for d in recorder.of("chat_item_updated", chat_id)] == [response_id]
+        admission.reopen(grant.chat_key)
+        text = await run_approved(grant, answer)
+        assert "did not run" in text and not (workspace / "stopped.txt").exists()
+    finally:
+        grants.revoke_chat("default", chat_id)
+
+
+async def test_an_approved_calls_result_counts_as_delivered_only_when_its_turn_is_taken_in(db_session):
+    from agent_runtime import admission
+    from agent_runtime.actor import ChatActor
+    from agent_runtime.ledger import Receipt
+    from agent_runtime.mcp.grants import grants
+
+    chat_id = await _chat(db_session)
+    workspace, grant = await _workspace_grant(chat_id)
+    _, job_id, _, answer = await _approval(db_session, chat_id, {"file_path": "ran.txt", "content": "ran"})
+    admission.reopen(grant.chat_key)
+    actor = ChatActor("default", chat_id)
+    actor.grant = grant
+    actor.turn = _turn_for(chat_id, input_ids=[answer.id])
+    try:
+        async with db_session() as session:
+            text = await actor._render(session, [answer])
+        assert "ran exactly as you issued it" in text and (workspace / "ran.txt").exists()
+        async with db_session() as session:
+            assert not Receipt.from_json((await session.get(RuntimeJob, job_id)).receipt).delivered, \
+                "composing the prompt isn't delivery"
+            await actor._accepted(session, actor.turn, actor.turn.uid)
+        async with db_session() as session:
+            assert Receipt.from_json((await session.get(RuntimeJob, job_id)).receipt).delivered
+    finally:
+        grants.revoke_chat("default", chat_id)
+
+
+# -- a PIN set while a turn runs; who a warm process runs as ---------------------------------------
+
+
+async def test_a_steer_to_a_process_retiring_for_a_pin_waits_for_the_next_process(db_session):
+    from agent_runtime.actor import actors
+    from database import RuntimeInput
+
+    chat_id = await _chat(db_session)
+    actor = actors.get("default", chat_id)
+    harness = FakeHarness([])
+    actor.session = harness
+    actor.turn = _turn_for(chat_id)
+    try:
+        await actors.profile_changed("default")  # a PIN was set during the turn
+        assert actor.retire
+        assert await actor.steer("steer-after-pin", {"message_text": "and a hat"})
+        assert harness.sent == [], "nothing more goes to the process that saves the session"
+        async with db_session() as session:
+            row = (await session.execute(select(RuntimeInput).where(
+                RuntimeInput.chat_id == chat_id, RuntimeInput.input_uid == "steer-after-pin"))).scalar_one()
+        assert row.state == "queued", "it opens the next turn, in a process with the new settings"
+    finally:
+        actor.turn = None
+        actor.session = None
+        await actors.forget("default", chat_id)
+
+
+def _signed_in(monkeypatch, connection, path, account):
+    import time
+
+    from ai_connections.connection import Account
+
+    monkeypatch.setattr(connection, "_status_cache",
+                        None if account is None else (time.monotonic(), (str(path), None, False),
+                                                      Account(signed_in=True, account=account)))
+
+
+async def test_a_warm_claude_process_is_reused_only_under_a_known_unchanged_sign_in(db_session, claude_connection,
+                                                                                   monkeypatch, tmp_path):
+    from ai_connections.claude import provider as claude
+    from ai_connections.connection import Located
+    from agent_runtime import actor as actor_module
+    from agent_runtime.actor import ChatActor
+    from agent_runtime.drivers.claude import ClaudeSession
+    from agent_runtime.mcp.endpoint import endpoint
+    from agent_runtime.routing import chat_route
+
+    async with db_session() as session:
+        chat = Chat(name="Sign-in", model_slug=CLAUDE_SLUG)
+        session.add(chat)
+        await session.commit()
+    started = []
+    path = tmp_path / "claude"
+
+    async def locate():
+        return Located(path=path, source="own")
+
+    async def start(self):
+        started.append(self.spec)
+        self.client = object()
+
+    async def nothing(*args, **kwargs):
+        return None
+
+    async def close(self):
+        self.client = None
+
+    monkeypatch.setattr(claude, "locate", locate)
+    monkeypatch.setattr(ClaudeSession, "start", start)
+    monkeypatch.setattr(ClaudeSession, "turn_check", nothing)
+    monkeypatch.setattr(ClaudeSession, "close", close)
+    monkeypatch.setattr(endpoint, "attached", lambda grant_id: {"initialize", "tools/list"})
+    monkeypatch.setattr(actor_module, "_prepare_workspace", nothing)
+    monkeypatch.setattr(actor_module, "_profile_has_pin", lambda profile_id: False)
+    actor = ChatActor("default", chat.id)
+
+    async def turn(account):
+        _signed_in(monkeypatch, claude, path, account)
+        async with db_session() as session:
+            await actor._ensure_session(session, chat, await chat_route(session, chat), [])
+        return len(started)
+
+    try:
+        assert await turn("one@example.com") == 1
+        assert await turn("one@example.com") == 1, "same sign-in: reused"
+        assert await turn(None) == 2, "signed in again: unknown until the connection reads it, so not reused"
+        assert await turn("two@example.com") == 3, "the new process started under an unknown sign-in"
+        assert await turn("two@example.com") == 3
+        assert await turn("one@example.com") == 4, "another account"
+        claude_connection.env = {"ANTHROPIC_API_KEY": "test-key"}
+        assert await turn(None) == 5, "the launch changed"
+        assert await turn(None) == 5, "its own key: the sign-in doesn't matter"
+    finally:
+        await actor.close()
+
+
+# -- Stop and the queue -----------------------------------------------------------------------------
+
+
+async def test_a_stop_racing_the_actors_queue_read_holds_the_input(db_session, monkeypatch):
+    from agent_runtime import admission
+    from agent_runtime.actor import ChatActor
+
+    chat_id = await _chat(db_session)
+    first = await _user_input(db_session, chat_id, "draw a fox")
+    actor = ChatActor("default", chat_id)
+    ran = []
+
+    async def turn(batch):
+        ran.append([r.id for r in batch])
+
+    monkeypatch.setattr(actor, "_turn", turn)
+    gate = admission.gate(actor.key)
+    await gate.lock.acquire()  # admission is busy when the Stop comes
+    stopping = asyncio.create_task(actor.stop(keep_generating=False, stop_marker=False))
+    await asyncio.sleep(0.1)
+    actor.signal()  # the actor reads its queue while the Stop waits
+    await asyncio.sleep(0.1)
+    gate.lock.release()
+    await asyncio.wait_for(stopping, 10)
+    if actor.task is not None:
+        await asyncio.wait_for(actor.task, 5)
+    assert ran == [], "the input the Stop held never started a turn"
+    assert await _input_state(db_session, first) == "held"
+
+
+async def test_inputs_a_stop_held_stay_held_across_a_restart(db_session):
+    from agent_runtime.actor import ChatActor
+
+    chat_id = await _chat(db_session)
+    first = await _user_input(db_session, chat_id, "draw a fox")
+    await ChatActor("default", chat_id).stop(keep_generating=False, stop_marker=False)
+    restarted = ChatActor("default", chat_id)  # a new process: nothing in memory
+    assert await restarted._next_batch() == []
+    second = await _user_input(db_session, chat_id, "a red one")
+    assert [r.id for r in await restarted._next_batch()] == [first, second], "the next message takes it along"
+
+
+# -- steers taken in after the last answer -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("echoes", ["each_with_its_turn", "both_first"])
+async def test_two_late_steers_each_get_their_reply_before_the_turn_ends(db_session, echoes):
+    from agent_runtime.actor import ChatActor
+    from agent_runtime.drivers.base import Accepted, Text
+
+    chat_id = await _chat(db_session)
+    user = await _input(db_session, chat_id, "user", "user-1", {"message_text": "draw a fox"})
+    one = await _input(db_session, chat_id, "steer", f"steer-one-{echoes}", {"message_text": "make it orange"})
+    two = await _input(db_session, chat_id, "steer", f"steer-two-{echoes}", {"message_text": "add a hat"})
+    s1, s2 = f"steer-one-{echoes}", f"steer-two-{echoes}"
+    head = [Accepted(uid="turn-uid"), Text(text="Here is the fox.", message_id="m1", anchor="a1"),
+            ended(taken_in=["turn-uid"])]
+    if echoes == "each_with_its_turn":
+        tail = [Accepted(uid=s1), Text(text="Orange it is.", message_id="m2", anchor="a2"), ended(taken_in=[s1]),
+                Accepted(uid=s2), Text(text="Hat on.", message_id="m3", anchor="a3"), ended(taken_in=[s2])]
+    else:
+        tail = [Accepted(uid=s1), Accepted(uid=s2), Text(text="Orange it is.", message_id="m2", anchor="a2"),
+                ended(taken_in=[s1]), Text(text="Hat on.", message_id="m3", anchor="a3"), ended(taken_in=[s2])]
+    actor = ChatActor("default", chat_id)
+    actor.session = FakeHarness(head + tail)
+    actor.turn = _turn_for(chat_id, input_ids=[user], steers={s1: one, s2: two})
+    await asyncio.wait_for(actor._consume(), 10)
+    async with db_session() as session:
+        replies = (await session.execute(select(ChatItem.message_text).where(
+            ChatItem.chat_id == chat_id, ChatItem.item_type == "assistant_message"))).scalars().all()
+    assert replies == ["Here is the fox.", "Orange it is.", "Hat on."]
+    assert [await _input_state(db_session, i) for i in (one, two)] == ["consumed", "consumed"]
+
+
+# -- recovery readiness, failed turns ---------------------------------------------------------------
+
+
+async def test_recovery_never_starts_actors_before_the_tools_are_reachable(db_session, monkeypatch):
+    from agent_runtime import actor as actor_module
+
+    chat_id = await _chat(db_session)
+    asked = []
+    signaled = []
+
+    async def serving():
+        asked.append(True)
+        return len(asked) >= 3  # two readiness waits time out first
+
+    monkeypatch.setattr(actor_module, "SERVING_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(actor_module.ChatActor, "signal", lambda self: signaled.append(len(asked)))
+    await asyncio.wait_for(actor_module.recover(serving=serving, pending=[("default", chat_id)]), 5)
+    assert signaled == [3], "started only once reachable"
+
+
+async def test_a_turn_whose_harness_keeps_failing_is_retried_on_a_backoff_then_held(
+        db_session, claude_connection, monkeypatch):
+    from agent_runtime import actor as actor_module
+    from agent_runtime.actor import ChatActor
+    from agent_runtime.drivers.claude import ToolsNotConnected
+    from utils.websocket import ws_manager
+
+    async with db_session() as session:
+        chat = Chat(name="Failing harness", model_slug=CLAUDE_SLUG)
+        session.add(chat)
+        await session.commit()
+        chat_id = chat.id
+    recorder = Broadcasts()
+    monkeypatch.setattr(ws_manager, "broadcast", recorder.broadcast)
+    monkeypatch.setattr(actor_module, "RETRY_BACKOFF_SECONDS", (0.05, 0.1))
+    attempts = []
+
+    async def failing(self, *args, **kwargs):
+        attempts.append(asyncio.get_running_loop().time())
+        if len(attempts) > 10:
+            raise ToolsNotConnected("stop looping")  # only reached by a retry loop
+        raise RuntimeError("Claude Code couldn't start")
+
+    monkeypatch.setattr(ChatActor, "_ensure_session", failing)
+    first = await _user_input(db_session, chat_id, "draw a fox")
+    actor = ChatActor("default", chat_id)
+
+    async def settled():
+        # Idle, with no retry left to fire.
+        while actor._retry is not None or (actor.task is not None and not actor.task.done()):
+            await asyncio.sleep(0.02)
+
+    actor.signal()
+    await asyncio.wait_for(settled(), 10)
+    assert len(attempts) == 3, "the first try and one retry per backoff step, never a loop"
+    assert attempts[1] - attempts[0] >= 0.05 and attempts[2] - attempts[1] >= 0.1
+    assert await _input_state(db_session, first) == "held", "kept for the next message"
+    async with db_session() as session:
+        shown = (await session.execute(select(ChatItem).where(
+            ChatItem.chat_id == chat_id, ChatItem.item_type == "error"))).scalars().all()
+    assert len(shown) == 1, "the error is shown once"
+    second = await _user_input(db_session, chat_id, "try again")
+    assert [r.id for r in await actor._next_batch()] == [first, second], "the next message takes it along"
+    actor.signal()
+    await asyncio.wait_for(settled(), 10)
+    assert len(attempts) == 6, "the user's own retry starts a new streak, with its own backoff"
+    async with db_session() as session:
+        shown = (await session.execute(select(ChatItem).where(
+            ChatItem.chat_id == chat_id, ChatItem.item_type == "error"))).scalars().all()
+    assert len(shown) == 2

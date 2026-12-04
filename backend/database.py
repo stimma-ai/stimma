@@ -677,7 +677,7 @@ class RuntimeInput(Base):
     kind = Column(String, nullable=False)  # user | steer | answer | notification | wake | continuation
     input_uid = Column(String, nullable=False)
     payload = Column(Text, nullable=False, default="{}")  # JSON
-    state = Column(String, nullable=False, default="queued", index=True)  # queued | sent | consumed | dropped
+    state = Column(String, nullable=False, default="queued", index=True)  # queued | sent | held | consumed | dropped
     generation = Column(Integer, nullable=True)
     # The chat item written with this input (a user message, timer or notification).
     source_item_id = Column(Integer, nullable=True)

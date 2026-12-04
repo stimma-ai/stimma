@@ -1162,6 +1162,15 @@ async def lifespan(app: FastAPI):
             cancelled_ttl=timedelta(0),
         )
 
+        # The chat runtime's part, also before any generation worker runs: a hard
+        # Stop's queued generations are canceled, lost jobs and intents settled.
+        runtime_pending = None
+        try:
+            from agent_runtime.actor import settle_at_startup
+            runtime_pending = await settle_at_startup()
+        except Exception:
+            log.exception("chat runtime startup settlement failed")
+
         # Post-processing chain runs are in-memory tasks with no resume; mark any
         # left 'running' by a previous process as paused so they aren't stuck
         # in-flight bars after a restart.
@@ -1416,13 +1425,12 @@ async def lifespan(app: FastAPI):
         from agent.v2.timers import run_scheduler as run_agent_timers
         background_tasks.append(asyncio.create_task(run_agent_timers()))
 
-        # The chat runtime: settle jobs and generations a restart interrupted,
-        # then (once the agent MCP endpoint and the listener serve, after the
-        # yield below) pick up inputs still queued for runtime chats.
+        # The chat runtime: once the agent MCP endpoint and the listener serve
+        # (after the yield below), pick up inputs still queued for runtime chats.
         async def _recover_chat_runtime():
             try:
                 from agent_runtime.actor import recover
-                await recover()
+                await recover(pending=runtime_pending)
             except Exception:
                 log.exception("chat runtime recovery failed")
         background_tasks.append(asyncio.create_task(_recover_chat_runtime()))

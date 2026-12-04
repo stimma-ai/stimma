@@ -181,6 +181,41 @@ async def cancel_for_stop(profile_id: str, intent_ids: list[str], *, queue=None)
     return settled
 
 
+async def cancel_stopped(session, profile_id: str, *, queue=None) -> list[str]:
+    """At startup, before the generation queue's workers run: a hard Stop's generations stay stopped.
+
+    The process may have died after a Stop fenced its intents and before the
+    queue confirmed each cancel (intents left ``cancelling``). Open intents of
+    a job a Stop decided to kill count too. Each one is fenced, and its job
+    still waiting in the queue is canceled there, so no worker dispatches it;
+    :func:`reconcile` then settles them. Returns the intent ids.
+    """
+    from database import RuntimeIntent, RuntimeJob
+
+    killed = select(RuntimeJob.id).where(RuntimeJob.decision == "kill")
+    rows = (await session.execute(select(RuntimeIntent).where(
+        RuntimeIntent.deleted_at.is_(None),
+        (RuntimeIntent.state == "cancelling")
+        | (RuntimeIntent.state.in_(OPEN) & RuntimeIntent.job_id.in_(killed))))).scalars().all()
+    if not rows:
+        return []
+    for row in rows:
+        row.state = "cancelling"
+    await session.commit()
+    if queue is None:
+        from generation_queue import get_generation_queue
+        queue = get_generation_queue()
+    for row in rows:
+        job = await _job_for(session, row)
+        if job is None or job.status not in ("queued", "assigned", "processing"):
+            continue
+        try:
+            await queue.cancel_job(job.id, profile_id=profile_id, error=STOP_ERROR)
+        except Exception:  # noqa: BLE001 - reconcile still settles the intent from the job's state
+            log.exception("couldn't cancel a stopped generation at startup", job=job.id)
+    return [row.intent_id for row in rows]
+
+
 async def _job_for(session, intent):
     from database import GenerationJob
 
