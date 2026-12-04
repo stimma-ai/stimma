@@ -27,7 +27,6 @@ import json
 import re
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
-import llm_threads
 from core.logging import get_logger
 from prompt_programs.slots import Parsed, Segment
 
@@ -729,35 +728,26 @@ async def read_part(parsed: Parsed, kind: str, n: int, *, ask: Ask, project_id: 
     messages = [{"role": "system", "content": system_text()},
                 {"role": "user", "content": user_message(parsed, [(kind, n)], modes, named)}]
     why = ""
-    # The retry is the second turn of the same conversation (on a plan, of the session it keeps).
-    thread = llm_threads.Thread()
-    try:
-        for attempt in range(2):
-            try:
-                with llm_threads.using(thread):
-                    reply = await ask(messages, project_id, READING_TOKENS + SLOT_TOKENS)
-            except llm_threads.ThreadLost:
-                log.info("[slots] the reader's session ended before its retry")
-                break
-            slots, lists, bad = check_parts(reply, parsed, [(kind, n)], strict=attempt == 0, modes=modes, named=named)
-            if kind == "slot" and n in slots:
-                why = _unusable(parsed, n, slots[n]) or ""
-                if not why:
-                    if cache is not None:
-                        cache.put_raw(key, {k: v for k, v in slots[n].items() if k != "n"})
-                    return slots[n]
-            elif kind == "list" and n in lists:
+    for attempt in range(2):
+        reply = await ask(messages, project_id, READING_TOKENS + SLOT_TOKENS)
+        slots, lists, bad = check_parts(reply, parsed, [(kind, n)], strict=attempt == 0, modes=modes, named=named)
+        if kind == "slot" and n in slots:
+            why = _unusable(parsed, n, slots[n]) or ""
+            if not why:
                 if cache is not None:
-                    cache.put_raw(key, lists[n])
-                return lists[n]
-            else:
-                why = "; ".join(dict.fromkeys(bad.values()))
-            log.info(f"[slots] the reader's reply can't be used (try {attempt + 1}): {why}")
-            messages = [*messages, {"role": "assistant", "content": reply or ""},
-                        {"role": "user", "content": f"That reply can't be used: {why}. Reply again with the whole "
-                                                    "JSON, and nothing else."}]
-    finally:
-        thread.end()
+                    cache.put_raw(key, {k: v for k, v in slots[n].items() if k != "n"})
+                return slots[n]
+        elif kind == "list" and n in lists:
+            if cache is not None:
+                cache.put_raw(key, lists[n])
+            return lists[n]
+        else:
+            why = "; ".join(dict.fromkeys(bad.values()))
+        log.info(f"[slots] the reader's reply can't be used (try {attempt + 1}): {why}")
+        # Asked again as one self-contained message: the task and why the last reply couldn't be used.
+        messages = [messages[0], {"role": "user", "content": f"{messages[1]['content']}\n\nYour last reply to this "
+                                                             f"couldn't be used: {why}. Reply again with the whole "
+                                                             "JSON, and nothing else."}]
     log.warning(f"[slots] {'⟨%d⟩' % n if kind == 'slot' else '{L%d}' % n} is read as written: {why}")
     return as_written(n, seg, why) if kind == "slot" else ""
 

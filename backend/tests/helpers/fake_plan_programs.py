@@ -77,20 +77,20 @@ elif "--input-format" in args:
     if os.environ.get("FAKE_CLAUDE_INIT_FAILS"):
         print("Not logged in", file=sys.stderr)
         sys.exit(1)
-    # Sessions Claude Code keeps (without --no-session-persistence), by id; --resume continues one.
-    sessions_file = os.path.join(cfg, "fake-sessions.json")
-    known = json.load(open(sessions_file)) if os.path.exists(sessions_file) else []
+    # Sessions Claude Code keeps (without --no-session-persistence): <config>/projects/<cwd as a key>/<id>.jsonl,
+    # where Claude Code keeps them; --resume continues one.
+    import re, uuid
+    project = os.path.join(cfg, "projects", re.sub(r"[^a-zA-Z0-9]", "-", os.path.realpath(os.getcwd())))
     resume = args[args.index("--resume") + 1] if "--resume" in args else next(
         (a.split("=", 1)[1] for a in args if a.startswith("--resume=")), None)
-    if resume and resume not in known:
+    if resume and not os.path.exists(os.path.join(project, resume + ".jsonl")):
         print("No conversation found with session ID: " + resume, file=sys.stderr)
         sys.exit(1)
-    import uuid
-    session = resume or "fake-session-" + uuid.uuid4().hex[:12]
+    session = resume or str(uuid.uuid4())
     if not resume and "--no-session-persistence" not in args:
-        known.append(session)
-        with open(sessions_file, "w") as f:
-            json.dump(known, f)
+        os.makedirs(project, exist_ok=True)
+        with open(os.path.join(project, session + ".jsonl"), "w") as f:
+            f.write(json.dumps({{"type": "summary", "sessionId": session}}) + "\\n")
     for line in sys.stdin:
         msg = json.loads(line)
         if msg.get("type") == "user":

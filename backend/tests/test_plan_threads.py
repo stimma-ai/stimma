@@ -7,6 +7,7 @@ Claude Code and the Antigravity CLI (tests/test_plan_small_calls.py's world).
 from __future__ import annotations
 
 import sys
+import uuid
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,11 @@ SYSTEM = {"role": "system", "content": "Write variants."}
 
 def _prompts(world) -> list[dict]:
     return [r for r in world.runs() if "prompt" in r]
+
+
+def _claude_sessions(world) -> list[Path]:
+    """The session files Claude Code (the stand-in) keeps, where it keeps them."""
+    return sorted((world.root / "claude-config" / "projects").glob("*/*.jsonl"))
 
 
 async def _ask(config, thread, messages) -> str:
@@ -63,7 +69,7 @@ class TestClaudeThreads:
 
     async def test_a_lost_session_empties_the_thread_and_the_next_call_opens_a_new_one(self, world):
         config = await fast_config()
-        thread = llm_threads.Thread(kind="claude", model=config.model, session_id="fake-session-gone", turns=4)
+        thread = llm_threads.Thread(kind="claude", model=config.model, session_id=str(uuid.uuid4()), turns=4)
         log = [SYSTEM, {"role": "user", "content": "first"}, {"role": "assistant", "content": "x"},
                {"role": "user", "content": "more"}]
         with pytest.raises(small_calls.ThreadLostError) as raised:
@@ -193,7 +199,7 @@ class TestAntigravityThreads:
 
 
 class TestRetries:
-    async def test_the_readers_retry_resumes_its_session_with_only_the_note(self, world):
+    async def test_the_readers_retry_is_a_fresh_self_contained_call(self, world):
         from prompt_programs import program, reader
         from prompt_programs.slots import parse
         from tests.test_slots_reader import PORCH_PROMPT, PORCH_READING, _reply
@@ -203,35 +209,59 @@ class TestRetries:
         await small_calls.drain()
         assert got and not got.get("degraded")
         prompts = _prompts(world)
-        assert len(prompts) == 2 and not prompts[0]["resumed"] and prompts[1]["resumed"]
-        assert prompts[1]["session"] == prompts[0]["session"]
-        assert prompts[1]["prompt"].startswith("That reply can't be used:"), "the note alone, not the conversation"
-        assert PORCH_PROMPT.splitlines()[1] not in prompts[1]["prompt"]
+        assert len(prompts) == 2 and not any(p["resumed"] for p in prompts)
+        assert prompts[1]["prompt"].startswith(prompts[0]["prompt"]) and "couldn't be used" in prompts[1]["prompt"]
+        assert "not json at all" not in prompts[1]["prompt"], "never the bad reply"
+        runs = [r for r in world.runs() if r.get("initialize")]
+        assert all("--no-session-persistence" in r["argv"] for r in runs) and _claude_sessions(world) == []
 
-    async def test_suggests_retry_resumes_and_a_lost_session_degrades(self, world, monkeypatch):
+    async def test_suggests_retry_is_a_fresh_self_contained_call(self, world):
         from prompt_programs import suggest
 
         world.reply(text=["no json", '{"phrases": [], "adds": []}'])
         assert await suggest.suggest("a <red> fox in snow") == suggest.EMPTY
         await small_calls.drain()
         prompts = _prompts(world)
-        assert [p["resumed"] for p in prompts] == [False, True] and prompts[1]["session"] == prompts[0]["session"]
-        assert prompts[1]["prompt"].startswith("That reply wasn't a JSON object")
+        assert [p["resumed"] for p in prompts] == [False, False] and prompts[0]["session"] != prompts[1]["session"]
+        assert prompts[1]["prompt"].startswith(prompts[0]["prompt"]) and "wasn't a JSON object" in prompts[1]["prompt"]
+        assert "no json" not in prompts[1]["prompt"] and _claude_sessions(world) == []
 
-        # The session gone before the retry: nothing, never an error.
-        world.reply(text=["no json"])
-        sessions = world.root / "claude-config" / "fake-sessions.json"
-        real = small_calls._claude_call
 
-        async def forgetful(config, rendered, *, resume=None, keep=False):
-            if resume:
-                sessions.write_text("[]")
-            return await real(config, rendered, resume=resume, keep=keep)
-
-        monkeypatch.setattr(small_calls, "_claude_call", forgetful)
-        assert await suggest.suggest("a <blue> fox in snow") == suggest.EMPTY
+class TestClaudeSessionRemoval:
+    async def test_a_kept_session_is_removed_with_the_sdk_when_its_thread_ends(self, world):
+        config = await fast_config()
+        thread = llm_threads.Thread()
+        await _ask(config, thread, [SYSTEM, {"role": "user", "content": "first"}])
         await small_calls.drain()
-        assert len(_prompts(world)) == 3, "the lost retry sent nothing"
+        kept = _claude_sessions(world)
+        assert [k.stem for k in kept] == [thread.session_id]
+        assert thread.store == str(world.root / "claude-config"), "where this launch keeps it (the connection's dir)"
+        assert small_calls._kept_threads()[thread.session_id]["kind"] == "claude"
+        thread.end()
+        await small_calls.drain()
+        assert _claude_sessions(world) == [] and small_calls._kept_threads() == {}
+
+    async def test_claude_sessions_left_by_an_earlier_run_are_swept(self, world, monkeypatch):
+        config = await fast_config()
+        thread = llm_threads.Thread()
+        await _ask(config, thread, [SYSTEM, {"role": "user", "content": "first"}])
+        await small_calls.drain()
+        assert await small_calls.sweep_threads() == 0 and len(_claude_sessions(world)) == 1
+        monkeypatch.setattr(small_calls, "_BOOT", "a later run")
+        assert await small_calls.sweep_threads() == 1 and _claude_sessions(world) == []
+
+    async def test_a_prompt_assistant_thread_let_go_removes_its_session(self, world, editor_threads, monkeypatch):
+        from routes import prompt_enhancement
+
+        monkeypatch.setattr(prompt_enhancement, "PROMPT_AGENT_THREADS_MAX", 1)
+        world.reply(text=["Hi.", "Hello."])
+        await _step([{"role": "user", "content": "a"}], session_id="editor-1")
+        await _step([{"role": "user", "content": "b"}], session_id="editor-2")
+        await small_calls.drain()
+        assert len(_claude_sessions(world)) == 1, "the first conversation's session went with it"
+        await _step([{"role": "user", "content": "c"}], session_id=None)
+        await small_calls.drain()
+        assert len(_claude_sessions(world)) == 1, "a step without a conversation id keeps nothing"
 
 
 # ---------------------------------------------------------------------------
@@ -288,7 +318,8 @@ class TestPromptAssistant:
         world.reply(text=["Hi.", "Made it red."])
         history = [{"role": "user", "content": "make it a fox"}]
         first = await _step(history)
-        (world.root / "claude-config" / "fake-sessions.json").write_text("[]")   # gone from Claude Code's store
+        for kept in _claude_sessions(world):   # gone from Claude Code's store
+            kept.unlink()
         history += [_assistant(first), {"role": "user", "content": "now red"}]
         again = await _step(history)
         assert again.message == "Made it red."

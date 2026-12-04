@@ -28,7 +28,6 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import llm_threads
 from core.logging import get_logger
 from prompt_programs.narrow import Ask, NarrowCache
 from prompt_programs.slots import _VERBATIM, _line_marks, _lines, find_slots, is_comment, parse_slot_inner
@@ -432,28 +431,19 @@ async def suggest(prompt: str, ask: Optional[Ask] = None, cache: Optional[Narrow
             return shown({k: hit[k] for k in EMPTY}, previous)
     messages: List[Dict[str, Any]] = [{"role": "system", "content": SUGGEST_SYSTEM},
                                       {"role": "user", "content": _turn(prompt, previous)}]
-    # The retry is the second turn of the same conversation (on a plan, of the session it keeps).
-    thread = llm_threads.Thread()
-    try:
-        for attempt in range(2):
-            try:
-                with llm_threads.using(thread):
-                    reply = await ask(messages, project_id, SUGGEST_TOKENS)
-            except llm_threads.ThreadLost:
-                log.info("[suggest] the session ended before the retry")
-                break
-            got = _json_object(reply)
-            if got is not None:
-                checked = check_suggestions(prompt, got, previous)
-                if cache is not None:
-                    cache.put_raw(key, checked)
-                return shown(checked, previous)
-            log.info(f"[suggest] unreadable reply (try {attempt + 1}, length={len(str(reply or ''))})")
-            messages = messages + [{"role": "assistant", "content": str(reply or "")},
-                                   {"role": "user", "content": "That reply wasn't a JSON object, so none of it could "
-                                                               "be used. Reply with only the JSON, in the shape shown."}]
-    finally:
-        thread.end()
+    for attempt in range(2):
+        reply = await ask(messages, project_id, SUGGEST_TOKENS)
+        got = _json_object(reply)
+        if got is not None:
+            checked = check_suggestions(prompt, got, previous)
+            if cache is not None:
+                cache.put_raw(key, checked)
+            return shown(checked, previous)
+        log.info(f"[suggest] unreadable reply (try {attempt + 1}, length={len(str(reply or ''))})")
+        # Asked again as one self-contained message: the task and why the last reply couldn't be used.
+        messages = [messages[0], {"role": "user", "content": _turn(prompt, previous) + "\n\nYour last reply to this "
+                                  "wasn't a JSON object, so none of it could be used. Reply with only the JSON, "
+                                  "in the shape shown."}]
     return {k: [] for k in EMPTY}
 
 

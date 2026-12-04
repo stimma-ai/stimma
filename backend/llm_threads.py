@@ -1,9 +1,8 @@
 """Conversations with a model that go on over several calls ("threads").
 
 Some callers talk to the same model more than once about the same thing:
-Fluent's writer adds variants to a pool turn after turn, a reader or suggestion
-that couldn't be used is asked again, the tool screen's assistant runs step by
-step. Every caller builds its messages the way an API takes them (the system
+Fluent's writer adds variants to a pool turn after turn, and the tool screen's
+assistant runs step by step. Every caller builds its messages the way an API takes them (the system
 prompt, the turns so far, the new message) and sends them inside ``using(thread)``:
 
 - With an API key, a local server, a ChatGPT plan or Stimma Cloud, the messages
@@ -20,9 +19,11 @@ sends one self-contained message instead of its turns so far. A session that
 can't be resumed raises ``ThreadLost``; the thread is then empty, and the
 caller's next call opens a new one the same way.
 
-On Antigravity, a thread's conversation stays in agy's store until the thread
-ends (``end``): when its caller starts over or lets it go. Threads still open
-when Stimma stops are removed at the next start (``agent_runtime.small_calls``).
+A thread's session stays in the plan's store (Claude Code's config dir, agy's
+store) until the thread ends (``end``): when its caller starts over or lets it
+go; it is removed then. Threads still open when Stimma stops are removed at the
+next start (``agent_runtime.small_calls``). Only conversations that go on over
+many calls use a thread: Fluent's variant writer and the tool screen's assistant.
 """
 from __future__ import annotations
 
@@ -53,7 +54,7 @@ class Thread:
     kind: str = ""          # the plan that keeps it ("" while nothing is kept)
     model: str = ""         # the model it was opened with
     session_id: str = ""    # the plan's own session id
-    store: str = ""         # Antigravity: the store the conversation is kept in (its json)
+    store: str = ""         # where the session is kept: Claude Code's config dir, or agy's store (its json)
     turns: int = 0          # turns taken in this session
 
     @property
@@ -88,7 +89,7 @@ class Thread:
                    turns=int(obj.get("turns") or 0))
 
     def end(self) -> None:
-        """Let the conversation go (Antigravity: removed from agy's store, in the background); empty after."""
+        """Let the conversation go (its kept session is removed, in the background); empty after."""
         if self.held:
             from agent_runtime import small_calls
 

@@ -315,7 +315,7 @@ class Reply:
     start_ms: int = 0  # finding and starting the program, up to ready for the prompt
     model_ms: int = 0  # the prompt sent, up to the answer
     session_id: str = ""  # the plan's own session id (kept only in a thread)
-    store: str = ""  # Antigravity: the store the session's conversation is kept in (its json)
+    store: str = ""  # where a kept session lives: Claude Code's config dir, or agy's store (its json)
     # Ends the session (process, temporary files, agy's conversation). Run after the answer is
     # handed back, while the call still holds its slot.
     cleanup: Optional[Callable[[], Awaitable[None]]] = None
@@ -581,6 +581,12 @@ async def _claude_call(config: Any, rendered: Rendered, *, resume: Optional[str]
         reply.thinking = "\n\n".join(thoughts)
         reply.usage = dict(result.usage or {})
         reply.session_id = str(result.session_id or resume or "")
+        if keep or resume:
+            from .sessions import config_dir
+
+            # Where Claude Code keeps it: Stimma's own config dir when isolated, else the user's.
+            reply.store = config_dir(claude_launch.environment(declared))
+            remember_thread(reply.session_id, reply.store, "claude")
     except BaseException:
         await asyncio.shield(close())
         raise
@@ -643,7 +649,7 @@ async def _agy_call(config: Any, rendered: Rendered, *, resume: Optional[str] = 
         reply.start_ms = _ms(began)
         reply.session_id = session.session_id or ""
         if threaded:
-            remember_thread(reply.session_id, reply.store)
+            remember_thread(reply.session_id, reply.store, "antigravity")
         asked = time.monotonic()
         await session.send(TurnInput(uid=uuid.uuid4().hex, text=rendered.text, images=rendered.images,
                                      opens_turn=True))
@@ -679,15 +685,30 @@ async def _agy_call(config: Any, rendered: Rendered, *, resume: Optional[str] = 
 
 
 # ---------------------------------------------------------------------------
-# Threads on Antigravity: conversations kept between turns
+# Kept sessions: removed when their thread ends
 # ---------------------------------------------------------------------------
 #
-# A thread's conversation stays in agy's store (Stimma's own folder) until the
-# thread ends. Each one kept is listed in a small file, so one whose thread
-# never ended (Stimma stopped, its pool was let go) is removed at the next start.
+# A thread's session stays in the plan's own store until the thread ends:
+# Claude Code's config dir (Stimma's own when isolated, else the user's), or
+# agy's store (always Stimma's own folder). Each one kept is listed in a small
+# file, so one whose thread never ended (Stimma stopped, its pool was let go)
+# is removed at the next start.
+#
+# Claude Code: removed with the Agent SDK's documented ``delete_session``. It
+# finds sessions under the calling process's own CLAUDE_CONFIG_DIR (or
+# ~/.claude), so it runs in a short child process given the session's config
+# dir; Stimma's own environment is never changed.
 
 _threads_lock = threading.Lock()
 _BOOT = uuid.uuid4().hex   # this process: its own threads are never swept
+DELETE_CLAUDE_SESSION = """\
+import sys
+from claude_agent_sdk import delete_session
+try:
+    delete_session(sys.argv[1], directory=sys.argv[2])
+except FileNotFoundError:
+    pass
+"""
 
 
 def _threads_file() -> Path:
@@ -697,14 +718,15 @@ def _threads_file() -> Path:
 
 
 def _kept_threads() -> dict[str, dict]:
-    """session id -> {"store" (json), "boot" (the process that kept it)}."""
+    """session id -> {"kind", "store", "boot" (the process that kept it)}."""
     try:
         data = json.loads(_threads_file().read_text())
     except (OSError, ValueError):
         return {}
     if not isinstance(data, dict):
         return {}
-    return {str(k): {"store": str(v.get("store") or ""), "boot": str(v.get("boot") or "")}
+    return {str(k): {"kind": str(v.get("kind") or "antigravity"), "store": str(v.get("store") or ""),
+                     "boot": str(v.get("boot") or "")}
             for k, v in data.items() if isinstance(v, dict)}
 
 
@@ -716,13 +738,13 @@ def _save_threads(kept: dict[str, dict]) -> None:
         tmp.write_text(json.dumps(kept))
         tmp.replace(path)
     except OSError:
-        log.warning("couldn't record Antigravity threads", exc_info=True)
+        log.warning("couldn't record kept plan sessions", exc_info=True)
 
 
-def remember_thread(session_id: str, store: str) -> None:
+def remember_thread(session_id: str, store: str, kind: str) -> None:
     if not session_id:
         return
-    entry = {"store": store, "boot": _BOOT}
+    entry = {"kind": kind, "store": store, "boot": _BOOT}
     with _threads_lock:
         kept = _kept_threads()
         if kept.get(session_id) != entry:
@@ -737,7 +759,43 @@ def _let_go(session_id: str) -> None:
             _save_threads(kept)
 
 
-async def _forget_thread(session_id: str, store_json: str) -> bool:
+async def _forget_thread(kind: str, session_id: str, store: str) -> bool:
+    forget = {"claude": _forget_claude, "antigravity": _forget_agy}.get(kind)
+    if forget is None or not session_id:
+        _let_go(session_id)
+        return True
+    gone = await forget(session_id, store)
+    if gone:
+        _let_go(session_id)
+    return gone
+
+
+async def _forget_claude(session_id: str, config_dir: str) -> bool:
+    """Remove a kept Claude Code session from the config dir it was written to. True when it's gone."""
+    import sys
+
+    from ai_connections import claude_launch
+    from ai_connections.claude import provider as claude
+
+    if not config_dir:
+        return True
+    env = claude_launch.environment({"CLAUDE_CONFIG_DIR": config_dir})
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-I", "-c", DELETE_CLAUDE_SESSION, session_id, str(claude.workdir()),
+        env=env, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+    try:
+        _, err = await asyncio.wait_for(proc.communicate(), CLEANUP_SECONDS)
+    except asyncio.TimeoutError:
+        with suppress(ProcessLookupError):
+            proc.kill()
+        return False
+    if proc.returncode != 0:
+        log.warning("couldn't remove a Claude Code session", detail=err.decode(errors="replace")[-300:])
+        return False
+    return True
+
+
+async def _forget_agy(session_id: str, store_json: str) -> bool:
     """Remove a thread's conversation from agy's store (never one in use). True when it's gone."""
     from ai_connections.antigravity import provider as agy
 
@@ -747,17 +805,13 @@ async def _forget_thread(session_id: str, store_json: str) -> bool:
         return False   # its turn is running: removed at the next start
     store = acp.Store.from_json(store_json)
     if store is None or not store.owned:
-        _let_go(session_id)
         return True
     located = await agy.locate()
     if located is None:
         return False
     provider = next((p for p in _providers() if p.kind == "antigravity" and not p.deleted_at), None)
     declared = agy.chat_env(located, dict(getattr(provider, "env", {}) or {}))
-    gone = await acp.forget_session(str(located.path), store, session_id, declared, str(agy.workdir()))
-    if gone:
-        _let_go(session_id)
-    return gone
+    return await acp.forget_session(str(located.path), store, session_id, declared, str(agy.workdir()))
 
 
 def _providers() -> list:
@@ -767,8 +821,9 @@ def _providers() -> list:
 
 
 def end_thread(state: dict) -> None:
-    """A thread ended (``llm_threads.Thread.end``): on Antigravity its conversation is removed, in the background."""
-    if state.get("kind") != "antigravity" or not state.get("session_id"):
+    """A thread ended (``llm_threads.Thread.end``): its kept session is removed, in the background."""
+    kind, session_id = str(state.get("kind") or ""), str(state.get("session_id") or "")
+    if kind not in PLAN_KINDS or not session_id:
         return
     try:
         loop = asyncio.get_running_loop()
@@ -777,10 +832,10 @@ def end_thread(state: dict) -> None:
 
     async def run() -> None:
         try:
-            await asyncio.wait_for(_forget_thread(str(state["session_id"]), str(state.get("store") or "")),
-                                   CLEANUP_SECONDS)
+            await asyncio.wait_for(_forget_thread(kind, session_id, str(state.get("store") or "")),
+                                   CLEANUP_SECONDS + 5)
         except Exception as exc:  # noqa: BLE001 - removed at the next start
-            log.warning("removing an Antigravity thread's conversation failed", error=type(exc).__name__)
+            log.warning("removing a thread's kept session failed", kind=kind, error=type(exc).__name__)
 
     task = loop.create_task(run())
     _cleanups.add(task)
@@ -788,7 +843,7 @@ def end_thread(state: dict) -> None:
 
 
 async def sweep_threads() -> int:
-    """After startup: remove the conversations of earlier runs' Antigravity threads that never ended.
+    """After startup: remove the kept sessions of earlier runs' threads that never ended.
 
     Returns how many. Threads this process opened are left alone."""
     removed = 0
@@ -796,7 +851,8 @@ async def sweep_threads() -> int:
         if entry["boot"] == _BOOT:
             continue
         try:
-            removed += int(await asyncio.wait_for(_forget_thread(session_id, entry["store"]), CLEANUP_SECONDS))
+            removed += int(await asyncio.wait_for(_forget_thread(entry["kind"], session_id, entry["store"]),
+                                                  CLEANUP_SECONDS + 5))
         except Exception as exc:  # noqa: BLE001 - tried again next start
-            log.warning("removing a leftover Antigravity thread failed", error=type(exc).__name__)
+            log.warning("removing a leftover kept session failed", kind=entry["kind"], error=type(exc).__name__)
     return removed

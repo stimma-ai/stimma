@@ -322,7 +322,9 @@ class TestCall:
         ask = Fake("sure! here you go", reply("farmer"))
         got = await sg.suggest(FARMER, ask, cache)
         assert [v["text"] for v in got["phrases"]] == ["farmer"] and len(ask.calls) == 2
-        assert ask.calls[1][-2] == {"role": "assistant", "content": "sure! here you go"}
+        assert [m["role"] for m in ask.calls[1]] == ["system", "user"], "one self-contained message"
+        assert ask.calls[1][1]["content"].startswith(ask.calls[0][1]["content"])
+        assert "sure! here" not in ask.calls[1][1]["content"]
         assert "JSON" in ask.calls[1][-1]["content"]
         ask = Fake("no", "[1, 2]")
         assert await sg.suggest("a cat", ask, cache) == EMPTY
