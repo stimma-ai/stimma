@@ -113,6 +113,10 @@ class ProgramConnection:
     async def program_sign_out(self, located: Located) -> None:
         raise NotImplementedError
 
+    def env(self, located: Located) -> Optional[dict]:
+        """The program's whole environment for every run, its version check included."""
+        raise NotImplementedError
+
     def models_cache_key(self, located: Located, account: Account) -> tuple:
         return (str(located.path), located.version, account.account)
 
@@ -121,7 +125,8 @@ class ProgramConnection:
     async def locate(self) -> Optional[Located]:
         if not programs.isolated():
             for path, source in self.own_candidates():
-                return Located(path, source, await programs.program_version(path))
+                env = self.env(Located(path, source))
+                return Located(path, source, await programs.program_version(path, env))
         version = self.managed.current_version()
         if version:
             return Located(self.managed.path_for(version), "managed", version)

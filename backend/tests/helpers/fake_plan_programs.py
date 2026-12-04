@@ -22,7 +22,9 @@ LOGGED_ENV = {logged_env!r}
 def record(extra=None):
     path = os.environ.get("FAKE_PROGRAM_LOG")
     if path:
-        entry = {{"argv": sys.argv[1:], "env": {{k: os.environ.get(k) for k in LOGGED_ENV}}}}
+        entry = {{"argv": sys.argv[1:], "env": {{k: os.environ.get(k) for k in LOGGED_ENV}},
+                 "env_names": sorted(os.environ),
+                 "planted": {{k: v for k, v in os.environ.items() if "CANARY" in v}}}}
         entry.update(extra or {{}})
         with open(path, "a") as f:
             f.write(json.dumps(entry) + "\\n")
@@ -71,8 +73,7 @@ elif args[:2] == ["auth", "logout"]:
         os.remove(state)
     print("Successfully logged out.")
 elif "--input-format" in args:
-    record({{"initialize": True, "env_names": sorted(os.environ),
-            "planted": {{k: v for k, v in os.environ.items() if "CANARY" in v}}}})
+    record({{"initialize": True}})
     if os.environ.get("FAKE_CLAUDE_INIT_FAILS"):
         print("Not logged in", file=sys.stderr)
         sys.exit(1)
