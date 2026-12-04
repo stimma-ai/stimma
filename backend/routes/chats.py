@@ -2470,6 +2470,11 @@ async def delete_items_from_here(
     if settings_changed:
         chat.generation_settings = json.dumps(settings)
 
+    # Messages waiting to go out with the deleted turns (held by a Stop, say)
+    # go with them.
+    from agent_runtime import inputs as runtime_inputs
+    await runtime_inputs.drop_from(session, chat_id, item_id, earliest_created_at)
+
     await session.commit()
 
     for deleted_id in deleted_ids:

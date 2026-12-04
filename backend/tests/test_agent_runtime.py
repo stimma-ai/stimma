@@ -1917,3 +1917,39 @@ async def test_a_failed_in_process_turn_does_not_blame_claude(db_session, monkey
         shown = (await session.execute(select(ChatItem.message_text).where(
             ChatItem.chat_id == chat_id, ChatItem.item_type == "error"))).scalars().all()
     assert shown == ["The model stopped with an error. Try again."]
+
+
+async def test_deleting_from_an_item_drops_the_inputs_that_belonged_to_the_deleted_turns(db_session):
+    from datetime import datetime, timedelta
+
+    from sqlalchemy import select
+
+    from agent_runtime import inputs
+    from database import ChatItem, RuntimeInput
+
+    chat_id = await _chat(db_session)
+    async with db_session() as session:
+        kept = ChatItem(chat_id=chat_id, item_type="user_message", message_text="keep me")
+        doomed = ChatItem(chat_id=chat_id, item_type="user_message", message_text="edit me")
+        session.add_all([kept, doomed])
+        await session.commit()
+        old_wake = inputs.new(chat_id, "wake", "wake-old", {})
+        old_wake.created_at = datetime.utcnow() - timedelta(minutes=5)
+        rows = [
+            inputs.new(chat_id, "user", "kept-user", {}, source_item_id=kept.id),
+            inputs.new(chat_id, "user", "doomed-user", {}, source_item_id=doomed.id),
+            inputs.new(chat_id, "steer", "held-steer", {}),
+            old_wake,
+        ]
+        for row in rows:
+            row.state = "held"
+        session.add_all(rows)
+        await session.commit()
+
+        await inputs.drop_from(session, chat_id, doomed.id, doomed.created_at)
+        await session.commit()
+        session.expire_all()
+
+        result = await session.execute(select(RuntimeInput).where(RuntimeInput.chat_id == chat_id))
+        states = {r.input_uid: r.state for r in result.scalars()}
+    assert states == {"kept-user": "held", "doomed-user": "dropped", "held-steer": "dropped", "wake-old": "held"}
