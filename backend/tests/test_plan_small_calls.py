@@ -238,21 +238,27 @@ class TestClaude:
         assert prompt["images"] == ["image/jpeg"] and prompt["prompt"].startswith("Describe this.")
 
     async def test_the_tool_screen_assistant_gets_tool_calls_back(self, world):
+        import llm_threads
         from llm import FinishReason, llm_completion
 
         tools = [{"type": "function", "function": {"name": "set_prompt", "description": "Replace the prompt.",
                                                     "parameters": {"type": "object",
                                                                    "properties": {"text": {"type": "string"}}}}}]
-        world.reply(text='Done.\n<tool_call>{"name": "set_prompt", "arguments": {"text": "a red fox"}}</tool_call>')
+        world.reply(text=['<tool_call>{"name": "set_prompt", "arguments": {"text": "a fox"}}</tool_call>',
+                          'Done.\n<tool_call>{"name": "set_prompt", "arguments": {"text": "a red fox"}}</tool_call>'])
         config = await fast_config()
         history = [{"role": "system", "content": "You edit prompts."},
-                   {"role": "user", "content": "make it a fox"},
-                   {"role": "assistant", "content": "", "tool_calls": [
-                       {"id": "c1", "type": "function", "function": {"name": "set_prompt",
-                                                                     "arguments": '{"text": "a fox"}'}}]},
-                   {"role": "tool", "tool_call_id": "c1", "content": "ok"},
-                   {"role": "user", "content": "now red"}]
-        response = await llm_completion(config, history, tools=tools)
+                   {"role": "user", "content": "make it a fox"}]
+        thread = llm_threads.Thread()
+        with llm_threads.using(thread):
+            first = await llm_completion(config, history, tools=tools)
+            history += [{"role": "assistant", "content": "", "tool_calls": [
+                            {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}
+                            for c in first.tool_calls]},
+                        {"role": "tool", "tool_call_id": first.tool_calls[0].id, "content": "ok"},
+                        {"role": "assistant", "content": "Set."},
+                        {"role": "user", "content": "now red"}]
+            response = await llm_completion(config, history, tools=tools)
         assert response.finish_reason == FinishReason.TOOL_CALLS
         assert [(c.name, json.loads(c.arguments)) for c in response.tool_calls] == [("set_prompt", {"text": "a red fox"})]
         assert response.content == "Done."
@@ -260,10 +266,9 @@ class TestClaude:
         run = next(r for r in world.runs() if r.get("initialize"))
         system = run["argv"][run["argv"].index("--system-prompt") + 1]
         assert system.startswith("You edit prompts.") and '"name": "set_prompt"' in system
-        prompt = next(r for r in world.runs() if "prompt" in r)["prompt"]
-        assert '<tool_call>{"name": "set_prompt", "arguments": {"text": "a fox"}}</tool_call>' in prompt
-        assert '<tool_result name="set_prompt">\nok\n</tool_result>' in prompt
-        assert prompt.index("make it a fox") < prompt.index("now red")
+        prompts = [r for r in world.runs() if "prompt" in r]
+        assert [p["prompt"] for p in prompts] == ["make it a fox", "now red"], "only what's new travels"
+        assert prompts[1]["resumed"] and prompts[1]["session"] == prompts[0]["session"] == thread.session_id
 
     async def test_an_unreadable_tool_call_is_asked_for_once_more(self, world):
         from llm import llm_completion
@@ -568,13 +573,36 @@ def test_one_user_message_goes_as_it_is_and_system_messages_join():
     assert rendered.images == [{"media_type": "image/png", "data": "eA=="}]
 
 
-def test_a_conversation_becomes_a_transcript_ending_on_the_last_message():
-    rendered = small_calls.render([{"role": "user", "content": "first"}, {"role": "assistant", "content": "draft"},
-                                   {"role": "user", "content": "shorter"}])
-    assert rendered.system == ""
+def test_a_conversation_outside_a_thread_is_refused():
+    conversation = [{"role": "user", "content": "first"}, {"role": "assistant", "content": "draft"},
+                    {"role": "user", "content": "shorter"}]
+    with pytest.raises(small_calls.ReplayRefused):
+        small_calls.render(conversation)
+    with pytest.raises(small_calls.ReplayRefused):
+        small_calls.render([{"role": "user", "content": "go"}, {"role": "tool", "tool_call_id": "c1", "content": "ok"}])
+
+
+def test_delegate_keeps_its_transcript_until_it_moves_off_small_calls():
+    from llm_correlation import llm_correlation_context
+
+    with llm_correlation_context("delegate"):
+        rendered = small_calls.render([{"role": "user", "content": "first"}, {"role": "assistant", "content": "draft"},
+                                       {"role": "user", "content": "shorter"}])
     assert rendered.text.index("<user>\nfirst\n</user>") < rendered.text.index("<assistant>\ndraft\n</assistant>")
-    assert rendered.text.index("draft") < rendered.text.index("<user>\nshorter\n</user>")
     assert rendered.text.endswith("without <assistant> tags.")
+
+
+def test_a_threads_next_turn_is_only_what_follows_the_last_reply():
+    history = [{"role": "system", "content": "You edit prompts."},
+               {"role": "user", "content": "make it a fox"},
+               {"role": "assistant", "content": "", "tool_calls": [
+                   {"id": "c1", "type": "function", "function": {"name": "set_prompt", "arguments": "{}"}}]},
+               {"role": "tool", "tool_call_id": "c1", "content": "ok"}]
+    rendered = small_calls.render(history, new_only=True)
+    assert rendered.system == "You edit prompts."
+    assert rendered.text == '<tool_result name="set_prompt">\nok\n</tool_result>'
+    assert small_calls.render([*history, {"role": "assistant", "content": "Done."},
+                               {"role": "user", "content": "now red"}], new_only=True).text == "now red"
 
 
 def test_tool_markup_inside_code_is_not_a_call():

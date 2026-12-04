@@ -1219,7 +1219,8 @@ async def settle_at_startup(*, queue=None) -> list[tuple[str, int]]:
 
 
 async def sweep_after_startup() -> None:
-    """Antigravity's leftovers (conversations of deleted chats whose removal didn't finish).
+    """Antigravity's leftovers (conversations of deleted chats whose removal didn't finish, and of
+    small-call threads an earlier run never ended).
 
     Run as a background task once the backend serves; startup never waits
     for it (each removal runs agy, a few at a time, with a short timeout).
@@ -1227,8 +1228,13 @@ async def sweep_after_startup() -> None:
     from database_registry import get_database_registry
     from core.profile_context import ProfileScope
 
+    from . import small_calls
     from .drivers.acp import sweep as sweep_agy
 
+    try:
+        await small_calls.sweep_threads()
+    except Exception:  # noqa: BLE001 - tried again next start
+        log.warning("removing leftover Antigravity threads failed", exc_info=True)
     for profile in get_database_registry().list_profiles():
         with ProfileScope(profile["id"]):
             await sweep_agy(profile["id"])

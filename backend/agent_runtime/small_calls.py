@@ -19,15 +19,18 @@ servers and the slot's Gemini model; its conversation is removed from agy's
 store when it ends.
 
 What a caller sends becomes one prompt: system messages become the system
-prompt, and a conversation (earlier turns, tool calls and their results) is
-written out as a transcript ahead of the last message. Images in the messages
-go along as images. A caller that offers tools (the tool screen's assistant)
+prompt and the one user message is the prompt. Stimma never replays a
+conversation into a plan's session: a caller that talks to the model more than
+once does it in a thread (``llm_threads``), whose first call opens a session the
+program keeps and whose later calls resume it with only what is new. Outside a
+thread, a message list with an assistant or tool turn is refused
+(``ReplayRefused``). Images in the messages go along as images. A caller that offers tools (the tool screen's assistant)
 gets them described in the system prompt; the model writes each call as a
 ``<tool_call>`` block, read back into ordinary tool calls (one more try when a
 block can't be read). Structured output stays what it is for every model: the
 caller's prompt asks for JSON and the caller parses the text.
 
-Every call takes its turn from ``plan_pacing`` (a few at once per plan, a
+Every call (each turn of a thread, too) takes its turn from ``plan_pacing`` (a few at once per plan, a
 modest start rate, people ahead of background work, a pause after a plan
 limit), so a fan-out (Fluent, ``llm_complete_batch``) never starts a crowd of
 sessions. A call that fails ends with ``PlanCallError``, an
@@ -41,6 +44,7 @@ import json
 import re
 import shutil
 import tempfile
+import threading
 import time
 import uuid
 from contextlib import suppress
@@ -49,8 +53,10 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
 from core.logging import get_logger
+import llm_threads
 from llm import FinishReason, LLMResponse, ToolCall, Usage
 from llm_resolver import LLMUnavailableError
+from llm_threads import Thread, ThreadLost
 
 from . import errors, plan_pacing
 
@@ -186,8 +192,32 @@ def tool_names(tools: Optional[list[dict]]) -> set[str]:
     return names
 
 
-def render(messages: list[dict], tools: Optional[list[dict]] = None) -> Rendered:
-    """One system prompt and one prompt from a caller's chat messages."""
+class ReplayRefused(RuntimeError):
+    """A caller sent a conversation to a plan outside a thread: a programming error, never sent."""
+
+
+# Callers still on the transcript until they move off small calls.
+# TODO: remove once delegate in plan chats runs as a child session of its own.
+TRANSCRIPT_CONTEXTS = frozenset({"delegate"})
+
+
+def _replays(turns: list[dict]) -> bool:
+    return any(m.get("role") not in ("user", None) for m in turns)
+
+
+def _transcript_allowed() -> bool:
+    from llm_correlation import agent_context
+
+    return agent_context() in TRANSCRIPT_CONTEXTS
+
+
+def render(messages: list[dict], tools: Optional[list[dict]] = None, *, new_only: bool = False) -> Rendered:
+    """One system prompt and one prompt from a caller's chat messages.
+
+    ``new_only``: the next turn of a thread, only what follows the last assistant
+    turn (a user message, or the results of the tool calls it made). Otherwise
+    the messages are one self-contained request; one with an assistant or tool
+    turn is refused (``ReplayRefused``)."""
     images: list[dict] = []
     system_parts = []
     turns = []
@@ -203,9 +233,35 @@ def render(messages: list[dict], tools: Optional[list[dict]] = None) -> Rendered
         system_parts.append(TOOLS_SECTION.replace("{tools}", _tool_specs(tools)))
     system = "\n\n".join(system_parts)
 
-    if len(turns) == 1 and turns[0].get("role") == "user":
-        return Rendered(system=system, text=_text_and_images(turns[0].get("content"), images), images=images)
+    names: dict[str, str] = {}
+    if new_only:
+        last = max((i for i, m in enumerate(turns) if m.get("role") == "assistant"), default=-1)
+        for call in (turns[last].get("tool_calls") or []) if last >= 0 else []:
+            names[str(call.get("id") or "")] = str((call.get("function") or {}).get("name") or "")
+        turns = turns[last + 1:]
+        if not turns:
+            raise ReplayRefused("a thread's next turn has nothing new to send")
+    elif _replays(turns) and not _transcript_allowed():
+        raise ReplayRefused("a plan takes one self-contained message, or the next turn of a thread "
+                            "(llm_threads.using); never a conversation")
 
+    if len(turns) == 1 and turns[0].get("role") in ("user", None):
+        return Rendered(system=system, text=_text_and_images(turns[0].get("content"), images), images=images)
+    if new_only:
+        blocks = []
+        for message in turns:
+            text = _text_and_images(message.get("content"), images).strip()
+            if message.get("role") == "tool":
+                name = message.get("name") or names.get(str(message.get("tool_call_id") or ""), "")
+                blocks.append(f'<tool_result name="{name}">\n{text}\n</tool_result>')
+            elif text:
+                blocks.append(text)
+        return Rendered(system=system, text="\n\n".join(blocks), images=images)
+    return Rendered(system=system, text=_transcript(turns, images), images=images)
+
+
+def _transcript(turns: list[dict], images: list[dict]) -> str:
+    """Earlier turns written out ahead of the last message (only for TRANSCRIPT_CONTEXTS)."""
     names: dict[str, str] = {}
     blocks = []
     for message in turns:
@@ -223,9 +279,8 @@ def render(messages: list[dict], tools: Optional[list[dict]] = None) -> Rendered
             blocks.append(f'<tool_result name="{name}">\n{text}\n</tool_result>')
         else:
             blocks.append(f"<user>\n{text}\n</user>")
-    prompt = ("The conversation so far:\n\n" + "\n\n".join(blocks)
-              + "\n\nWrite the assistant's next reply. Reply with the reply only, without <assistant> tags.")
-    return Rendered(system=system, text=prompt, images=images)
+    return ("The conversation so far:\n\n" + "\n\n".join(blocks)
+            + "\n\nWrite the assistant's next reply. Reply with the reply only, without <assistant> tags.")
 
 
 def read_reply(text: str, offered: set[str]) -> tuple[str, list[ToolCall], bool]:
@@ -259,24 +314,49 @@ class Reply:
     queued_ms: int = 0  # waiting for the plan's slot
     start_ms: int = 0  # finding and starting the program, up to ready for the prompt
     model_ms: int = 0  # the prompt sent, up to the answer
+    session_id: str = ""  # the plan's own session id (kept only in a thread)
+    store: str = ""  # Antigravity: the store the session's conversation is kept in (its json)
     # Ends the session (process, temporary files, agy's conversation). Run after the answer is
     # handed back, while the call still holds its slot.
     cleanup: Optional[Callable[[], Awaitable[None]]] = None
 
 
+class ThreadLostError(PlanCallError, ThreadLost):
+    """A thread's session couldn't be resumed (gone from the plan's store, or it failed to start again).
+
+    The thread is empty now: the caller's next call opens a new one with one
+    self-contained message."""
+
+
+# Errors resuming a session that mean it can't go on; a plan limit, a sign-out or a busy plan leave it be.
+_LOST = frozenset({"harness_error", "model_unavailable"})
+
+
 async def complete(config: Any, messages: list[dict], *, tools: Optional[list[dict]] = None,
-                   thinking: Optional[dict] = None, **_ignored: Any) -> LLMResponse:
-    """One small call on the plan ``config`` resolves to, as an ``LLMResponse``."""
+                   thinking: Optional[dict] = None, thread: Optional[Thread] = None, **_ignored: Any) -> LLMResponse:
+    """One small call on the plan ``config`` resolves to, as an ``LLMResponse``.
+
+    In a thread (``thread``, else ``llm_threads.current()``) that goes on, only
+    what follows the last assistant turn is sent, resuming the thread's session;
+    otherwise the messages must be one self-contained request, and in a thread
+    the session they open is kept for its next turn."""
     kind = str(getattr(config, "provider_kind", ""))
-    rendered = render(messages, tools)
+    thread = thread if thread is not None else llm_threads.current()
+    resuming = thread is not None and thread.continues(config)
+    if thread is not None and not resuming and thread.held:
+        thread.end()   # another model, or started over: that conversation is done
+    rendered = render(messages, tools, new_only=resuming)
     offered = tool_names(tools)
     began = time.monotonic()
-    reply = await _call(kind, config, rendered)
+    reply = await _call(kind, config, rendered, thread=thread)
     content, calls, unreadable = read_reply(reply.text, offered)
     if unreadable:
         log.info("small call: a tool call couldn't be read; asking once more", kind=kind)
-        again = Rendered(system=rendered.system, text=f"{rendered.text}\n\n{RETRY_NOTE}", images=rendered.images)
-        retry = await _call(kind, config, again)
+        if thread is not None:   # the thread's next turn: the note alone
+            again = Rendered(system=rendered.system, text=RETRY_NOTE)
+        else:
+            again = Rendered(system=rendered.system, text=f"{rendered.text}\n\n{RETRY_NOTE}", images=rendered.images)
+        retry = await _call(kind, config, again, thread=thread)
         content, calls, unreadable = read_reply(retry.text, offered)
         if unreadable:
             content = retry.text  # the model's words, as they are
@@ -304,18 +384,26 @@ async def complete(config: Any, messages: list[dict], *, tools: Optional[list[di
     return response
 
 
-async def _call(kind: str, config: Any, rendered: Rendered) -> Reply:
-    """One session, inside the plan's slot. The slot is held until the session is cleaned up."""
+async def _call(kind: str, config: Any, rendered: Rendered, *, thread: Optional[Thread] = None) -> Reply:
+    """One session (or one turn of a thread's), inside the plan's slot, held until it is cleaned up.
+
+    Each call takes its own turn from the plan's pacing: a thread holds nothing between turns."""
     run = {"claude": _claude_call, "antigravity": _agy_call}.get(kind)
     if run is None:
         raise PlanCallError(errors.TurnError("llm_plan_not_ready", "This plan can't answer here."))
+    resume = thread.session_id if thread is not None and thread.held else None
     queued_ms = await plan_pacing.acquire(kind)
     reply: Optional[Reply] = None
     outcome = "error"
     try:
-        reply = await asyncio.wait_for(run(config, rendered), CALL_SECONDS)
+        reply = await asyncio.wait_for(run(config, rendered, resume=resume, keep=thread is not None), CALL_SECONDS)
         outcome = "ok"
         reply.queued_ms = queued_ms
+        if thread is not None:
+            if resume:
+                thread.turns += 1
+            else:
+                thread.opened(kind, str(getattr(config, "model", "") or ""), reply.session_id, reply.store)
         return reply
     except asyncio.TimeoutError:
         outcome = "timeout"
@@ -325,11 +413,16 @@ async def _call(kind: str, config: Any, rendered: Rendered) -> Reply:
     except PlanCallError as exc:
         outcome = exc.code
         plan_pacing.note(kind, exc)
+        if resume and exc.code in _LOST and thread is not None:
+            outcome = "thread lost"
+            thread.end()
+            log.info("a thread's session couldn't be resumed; the next call opens a new one", kind=kind)
+            raise ThreadLostError(exc.error) from None
         raise
     finally:
         log.info("plan small call", kind=kind, model=str(getattr(config, "model", "")), outcome=outcome,
                  queued_ms=queued_ms, start_ms=reply.start_ms if reply else None,
-                 model_ms=reply.model_ms if reply else None)
+                 model_ms=reply.model_ms if reply else None, thread=bool(thread), resumed=bool(resume))
         cleanup = reply.cleanup if reply is not None else None
         if cleanup is None:
             plan_pacing.release(kind)
@@ -358,12 +451,10 @@ async def drain() -> None:
 
 def _provider(config: Any):
     """The plan connection the config came from (its declared variables)."""
-    from config import get_settings
-
     route = str(getattr(config, "model_route_id", "") or "")
     provider_id = route.split(":", 1)[0] if ":" in route else ""
     kind = getattr(config, "provider_kind", None)
-    providers = list(getattr(get_settings(), "llm_providers", []) or [])
+    providers = _providers()
     return (next((p for p in providers if p.id == provider_id), None)
             or next((p for p in providers if p.kind == kind and not p.deleted_at), None))
 
@@ -377,8 +468,11 @@ def _ms(since: float) -> int:
 # ---------------------------------------------------------------------------
 
 
-def claude_options(program: str, cwd: str, system: str, model: str, effort: Optional[str], stderr=None):
-    """The session options of a small call on Claude (see the module docstring)."""
+def claude_options(program: str, cwd: str, system: str, model: str, effort: Optional[str], stderr=None, *,
+                   resume: Optional[str] = None, keep: bool = False):
+    """The session options of a small call on Claude (see the module docstring).
+
+    ``keep``: a thread's session, kept by Claude Code for its next turn; ``resume``: that next turn."""
     from claude_agent_sdk import ClaudeAgentOptions
 
     kwargs: dict[str, Any] = dict(
@@ -391,9 +485,11 @@ def claude_options(program: str, cwd: str, system: str, model: str, effort: Opti
         mcp_servers={},
         system_prompt=system,
         # A name of its own: otherwise Claude Code spends a model request naming the session.
-        extra_args={"no-session-persistence": None, "name": "Stimma"},
+        extra_args={"name": "Stimma"} if keep or resume else {"no-session-persistence": None, "name": "Stimma"},
         max_turns=1,
     )
+    if resume:
+        kwargs["resume"] = resume
     if model:
         kwargs["model"] = model
     if effort in CLAUDE_EFFORTS:
@@ -416,7 +512,7 @@ async def _one(message: dict):
     yield message
 
 
-async def _claude_call(config: Any, rendered: Rendered) -> Reply:
+async def _claude_call(config: Any, rendered: Rendered, *, resume: Optional[str] = None, keep: bool = False) -> Reply:
     began = time.monotonic()
     from claude_agent_sdk import AssistantMessage, RateLimitEvent, ResultMessage, TextBlock, ThinkingBlock
 
@@ -430,12 +526,13 @@ async def _claude_call(config: Any, rendered: Rendered) -> Reply:
     declared = claude.chat_env(located, dict(getattr(provider, "env", {}) or {}))
     stderr: list[str] = []
 
-    def keep(line: str) -> None:
+    def _keep_line(line: str) -> None:
         stderr.append(line)
         del stderr[:-20]
 
     options = claude_options(str(located.path), str(claude.workdir()), rendered.system,
-                             str(getattr(config, "model", "") or ""), getattr(config, "reasoning_level", None), keep)
+                             str(getattr(config, "model", "") or ""), getattr(config, "reasoning_level", None),
+                             _keep_line, resume=resume, keep=keep)
     reply = Reply(model=str(getattr(config, "model", "") or ""))
     client = claude_launch.client(options, declared)
 
@@ -483,6 +580,7 @@ async def _claude_call(config: Any, rendered: Rendered) -> Reply:
         reply.text = "".join(texts) or str(result.result or "")
         reply.thinking = "\n\n".join(thoughts)
         reply.usage = dict(result.usage or {})
+        reply.session_id = str(result.session_id or resume or "")
     except BaseException:
         await asyncio.shield(close())
         raise
@@ -495,7 +593,7 @@ async def _claude_call(config: Any, rendered: Rendered) -> Reply:
 # ---------------------------------------------------------------------------
 
 
-async def _agy_call(config: Any, rendered: Rendered) -> Reply:
+async def _agy_call(config: Any, rendered: Rendered, *, resume: Optional[str] = None, keep: bool = False) -> Reply:
     began = time.monotonic()
     from ai_connections.antigravity import provider as agy
 
@@ -507,22 +605,25 @@ async def _agy_call(config: Any, rendered: Rendered) -> Reply:
         raise PlanCallError(acp.not_installed())
     provider = _provider(config)
     declared = agy.chat_env(located, dict(getattr(provider, "env", {}) or {}))
-    # Stimma's own agy folder, the one chats use; never a per-session folder (the conversation is removed after).
+    # Stimma's own agy folder, the one chats use; never a per-session folder (its conversations are removed after).
     store = acp.chat_store()
-    work = Path(tempfile.mkdtemp(prefix="stimma-agy-call-"))
+    threaded = keep or bool(resume)
+    # A thread's sessions all start in the same folder, so agy finds them again; a one-off gets its own.
+    work = agy.workdir() if threaded else Path(tempfile.mkdtemp(prefix="stimma-agy-call-"))
     spec = SessionSpec(program=str(located.path), declared_env=declared, cwd=str(work), system_prompt=rendered.system,
                        mcp_url="", mcp_token="", tool_names=[], model=str(getattr(config, "model", "") or ""),
-                       effort=getattr(config, "reasoning_level", None), persist=False)
+                       effort=getattr(config, "reasoning_level", None), persist=threaded, resume=resume)
     session = acp.AcpSession(spec, sign_in_guard=True, store=store)
-    reply = Reply(model=spec.model or "")
+    reply = Reply(model=spec.model or "", store=store.to_json() if threaded else "")
 
     async def close() -> None:
         try:
-            await session.close()  # not persisted: agy's conversation is removed from its store
-            if session.session_id and session.forgotten is False:
+            await session.close()  # a one-off isn't kept: agy's conversation is removed from its store
+            if not threaded and session.session_id and session.forgotten is False:
                 log.warning("an Antigravity small call's conversation wasn't removed")
         finally:
-            shutil.rmtree(work, ignore_errors=True)
+            if not threaded:
+                shutil.rmtree(work, ignore_errors=True)
 
     try:
         try:
@@ -532,7 +633,17 @@ async def _agy_call(config: Any, rendered: Rendered) -> Reply:
         except (asyncio.TimeoutError, acp.SessionLost, OSError) as exc:
             raise PlanCallError(acp.harness_error(f"{type(exc).__name__}: {exc}",
                                                   "The Antigravity CLI didn't start. Try again.")) from None
+        if resume and not session.resumed:
+            # agy opened a new session instead: the thread's conversation is gone. This one isn't used.
+            new_id = session.session_id
+            await session.close()
+            if new_id:
+                await acp.forget_session(spec.program, store, new_id, declared, spec.cwd)
+            raise PlanCallError(acp.harness_error("session not resumed", "Antigravity lost the conversation."))
         reply.start_ms = _ms(began)
+        reply.session_id = session.session_id or ""
+        if threaded:
+            remember_thread(reply.session_id, reply.store)
         asked = time.monotonic()
         await session.send(TurnInput(uid=uuid.uuid4().hex, text=rendered.text, images=rendered.images,
                                      opens_turn=True))
@@ -565,3 +676,127 @@ async def _agy_call(config: Any, rendered: Rendered) -> Reply:
         raise
     reply.cleanup = close
     return reply
+
+
+# ---------------------------------------------------------------------------
+# Threads on Antigravity: conversations kept between turns
+# ---------------------------------------------------------------------------
+#
+# A thread's conversation stays in agy's store (Stimma's own folder) until the
+# thread ends. Each one kept is listed in a small file, so one whose thread
+# never ended (Stimma stopped, its pool was let go) is removed at the next start.
+
+_threads_lock = threading.Lock()
+_BOOT = uuid.uuid4().hex   # this process: its own threads are never swept
+
+
+def _threads_file() -> Path:
+    import app_dirs
+
+    return app_dirs.get_data_dir() / "plan-threads.json"
+
+
+def _kept_threads() -> dict[str, dict]:
+    """session id -> {"store" (json), "boot" (the process that kept it)}."""
+    try:
+        data = json.loads(_threads_file().read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): {"store": str(v.get("store") or ""), "boot": str(v.get("boot") or "")}
+            for k, v in data.items() if isinstance(v, dict)}
+
+
+def _save_threads(kept: dict[str, dict]) -> None:
+    path = _threads_file()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(kept))
+        tmp.replace(path)
+    except OSError:
+        log.warning("couldn't record Antigravity threads", exc_info=True)
+
+
+def remember_thread(session_id: str, store: str) -> None:
+    if not session_id:
+        return
+    entry = {"store": store, "boot": _BOOT}
+    with _threads_lock:
+        kept = _kept_threads()
+        if kept.get(session_id) != entry:
+            kept[session_id] = entry
+            _save_threads(kept)
+
+
+def _let_go(session_id: str) -> None:
+    with _threads_lock:
+        kept = _kept_threads()
+        if kept.pop(session_id, None) is not None:
+            _save_threads(kept)
+
+
+async def _forget_thread(session_id: str, store_json: str) -> bool:
+    """Remove a thread's conversation from agy's store (never one in use). True when it's gone."""
+    from ai_connections.antigravity import provider as agy
+
+    from .drivers import acp
+
+    if session_id in acp._LIVE_SESSIONS:
+        return False   # its turn is running: removed at the next start
+    store = acp.Store.from_json(store_json)
+    if store is None or not store.owned:
+        _let_go(session_id)
+        return True
+    located = await agy.locate()
+    if located is None:
+        return False
+    provider = next((p for p in _providers() if p.kind == "antigravity" and not p.deleted_at), None)
+    declared = agy.chat_env(located, dict(getattr(provider, "env", {}) or {}))
+    gone = await acp.forget_session(str(located.path), store, session_id, declared, str(agy.workdir()))
+    if gone:
+        _let_go(session_id)
+    return gone
+
+
+def _providers() -> list:
+    from config import get_settings
+
+    return list(getattr(get_settings(), "llm_providers", []) or [])
+
+
+def end_thread(state: dict) -> None:
+    """A thread ended (``llm_threads.Thread.end``): on Antigravity its conversation is removed, in the background."""
+    if state.get("kind") != "antigravity" or not state.get("session_id"):
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return   # no loop here: removed at the next start
+
+    async def run() -> None:
+        try:
+            await asyncio.wait_for(_forget_thread(str(state["session_id"]), str(state.get("store") or "")),
+                                   CLEANUP_SECONDS)
+        except Exception as exc:  # noqa: BLE001 - removed at the next start
+            log.warning("removing an Antigravity thread's conversation failed", error=type(exc).__name__)
+
+    task = loop.create_task(run())
+    _cleanups.add(task)
+    task.add_done_callback(_cleanups.discard)
+
+
+async def sweep_threads() -> int:
+    """After startup: remove the conversations of earlier runs' Antigravity threads that never ended.
+
+    Returns how many. Threads this process opened are left alone."""
+    removed = 0
+    for session_id, entry in _kept_threads().items():
+        if entry["boot"] == _BOOT:
+            continue
+        try:
+            removed += int(await asyncio.wait_for(_forget_thread(session_id, entry["store"]), CLEANUP_SECONDS))
+        except Exception as exc:  # noqa: BLE001 - tried again next start
+            log.warning("removing a leftover Antigravity thread failed", error=type(exc).__name__)
+    return removed

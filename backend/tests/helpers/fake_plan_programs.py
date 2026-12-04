@@ -77,6 +77,20 @@ elif "--input-format" in args:
     if os.environ.get("FAKE_CLAUDE_INIT_FAILS"):
         print("Not logged in", file=sys.stderr)
         sys.exit(1)
+    # Sessions Claude Code keeps (without --no-session-persistence), by id; --resume continues one.
+    sessions_file = os.path.join(cfg, "fake-sessions.json")
+    known = json.load(open(sessions_file)) if os.path.exists(sessions_file) else []
+    resume = args[args.index("--resume") + 1] if "--resume" in args else next(
+        (a.split("=", 1)[1] for a in args if a.startswith("--resume=")), None)
+    if resume and resume not in known:
+        print("No conversation found with session ID: " + resume, file=sys.stderr)
+        sys.exit(1)
+    import uuid
+    session = resume or "fake-session-" + uuid.uuid4().hex[:12]
+    if not resume and "--no-session-persistence" not in args:
+        known.append(session)
+        with open(sessions_file, "w") as f:
+            json.dump(known, f)
     for line in sys.stdin:
         msg = json.loads(line)
         if msg.get("type") == "user":
@@ -85,7 +99,7 @@ elif "--input-format" in args:
             text = "".join(b.get("text", "") for b in content if b.get("type") == "text")
             images = [b["source"]["media_type"] for b in content if b.get("type") == "image"]
             record({{"prompt": text, "images": images, "client_composed": msg.get("client_composed"),
-                    "started": time.time()}})
+                    "started": time.time(), "session": session, "resumed": bool(resume)}})
             time.sleep(float(os.environ.get("FAKE_CLAUDE_DELAY") or 0))
             reply = {{}}
             if os.environ.get("FAKE_CLAUDE_REPLY"):
@@ -98,7 +112,6 @@ elif "--input-format" in args:
                 open(pos_file, "w").write(str(pos + 1))
                 say = say[min(pos, len(say) - 1)]
             model = reply.get("model", "claude-haiku-9-0")
-            session = "fake-session"
             print(json.dumps({{"type": "system", "subtype": "init", "session_id": session, "tools": [],
                               "mcp_servers": [], "model": model, "claude_code_version": "{version}"}}), flush=True)
             if reply.get("rate_limit"):
