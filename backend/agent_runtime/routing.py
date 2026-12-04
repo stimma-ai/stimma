@@ -18,17 +18,17 @@ class Route:
 
 async def chat_route(session, chat) -> Optional[Route]:
     """The runtime route for this chat's Agent model, or None for Stimma's own loop."""
-    from llm_resolver import _get_provider_model_config, _provider_for_model_slug, resolve_chat_effort, resolve_chat_model_slug
+    from llm_resolver import (
+        _get_provider_model_config,
+        _provider_for_model_slug,
+        read_project_slot,
+        resolve_chat_effort,
+        resolve_chat_model_slug,
+    )
 
-    project_slug = project_effort = None
-    if chat.project_id:
-        from sqlalchemy import select
-
-        from database import Project
-        row = (await session.execute(select(Project.chat_model_slug, Project.chat_effort)
-                                     .where(Project.id == chat.project_id))).first()
-        if row:
-            project_slug, project_effort = row
+    # The same project reader the chat's own model resolution uses: the Agent
+    # slot's main column first, then the older per-role one.
+    project_slug, project_effort = await read_project_slot(session, chat.project_id, "chat")
     slug = resolve_chat_model_slug(chat.model_slug, project_slug)
     effort = resolve_chat_effort(chat.reasoning_effort, project_effort)
     provider = _provider_for_model_slug(slug)

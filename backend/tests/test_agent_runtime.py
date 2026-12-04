@@ -298,3 +298,57 @@ async def test_a_retry_in_one_profile_never_returns_another_profiles_result(two_
         await asyncio.gather(other, return_exceptions=True)
         for profile in (a, b):
             grants.revoke_chat(profile, 1)
+
+
+# -- routing ---------------------------------------------------------------------------------
+
+CLAUDE_PROVIDER = "claude-plan-routing"
+CLAUDE_SLUG = f"{CLAUDE_PROVIDER}:claude-opus-5-5"
+
+
+@pytest.fixture
+def claude_connection(test_app, monkeypatch):
+    from ai_connections import picker
+    from ai_connections.base import Model
+    from config import LLMProviderConfig, get_settings
+
+    settings = get_settings()
+    model = picker.model_config("claude", CLAUDE_PROVIDER, Model(id="claude-opus-5-5", name="Opus 5.5",
+                                                                 series="opus", efforts=["low", "high"]))
+    entry = LLMProviderConfig(id=CLAUDE_PROVIDER, kind="claude", name="Claude", base_url="plan://claude",
+                              models=[model])
+    monkeypatch.setattr(settings, "llm_providers", [*settings.llm_providers, entry])
+    return entry
+
+
+async def _project_chat(db_session, **project) -> Chat:
+    from database import Project
+
+    async with db_session() as session:
+        row = Project(name="Routing project", **project)
+        session.add(row)
+        await session.flush()
+        chat = Chat(name="Routing chat", project_id=row.id)
+        session.add(chat)
+        await session.commit()
+        return chat
+
+
+async def test_a_project_slot_routes_a_chat_the_way_its_model_resolves(db_session, claude_connection):
+    from datetime import datetime
+
+    from agent_runtime.routing import chat_route
+    from llm_resolver import read_project_slot, resolve_chat_model_slug
+
+    # The Agent slot set through the older per-role column still puts the chat on Claude.
+    legacy = await _project_chat(db_session, flow_model_slug=CLAUDE_SLUG, flow_effort="high")
+    # A deleted project's override no longer applies, so the chat runs on the profile's model.
+    gone = await _project_chat(db_session, chat_model_slug=CLAUDE_SLUG, deleted_at=datetime.utcnow())
+    async with db_session() as session:
+        for chat, expected in ((legacy, CLAUDE_SLUG), (gone, None)):
+            slug, _ = await read_project_slot(session, chat.project_id, "chat")
+            resolved = resolve_chat_model_slug(chat.model_slug, slug)
+            route = await chat_route(session, chat)
+            assert (route.model_slug if route else None) == expected, (chat.project_id, resolved)
+            assert (resolved == CLAUDE_SLUG) == (route is not None)
+        assert (await chat_route(session, legacy)).effort == "high"
