@@ -924,12 +924,17 @@ async def lifespan(app: FastAPI):
         await registry.init_all_databases()
 
         # Decide Stimma Cloud chat models for profiles that have no setting yet,
-        # from what each one uses (it reads their projects and chats).
-        try:
-            from ai_connections.cloud_chat import migrate_cloud_chat_models
-            await migrate_cloud_chat_models()
-        except Exception as e:
-            log.warning("cloud chat models upgrade failed", error=str(e))
+        # from what each one uses (it reads their projects and chats). An
+        # undecided profile keeps Cloud chat on, so this runs in the background
+        # and never holds up startup while it waits on the Cloud model list.
+        async def _decide_cloud_chat_models():
+            try:
+                from ai_connections.cloud_chat import migrate_cloud_chat_models
+                await migrate_cloud_chat_models()
+            except Exception as e:
+                log.warning("cloud chat models upgrade failed", error=str(e))
+
+        app.state.cloud_chat_models_task = asyncio.create_task(_decide_cloud_chat_models())
         await retire_legacy_receipts(settings, registry)
         from image_stack_service import retire_legacy_caches
         for profile in settings.profiles:
