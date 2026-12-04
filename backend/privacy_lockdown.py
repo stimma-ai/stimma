@@ -62,7 +62,8 @@ _TAILNET = ipaddress.ip_network("100.64.0.0/10")
 def is_local_endpoint_url(url: str | None) -> bool:
     """Whether a model endpoint is on this machine or the person's own network, by its host.
 
-    Local: loopback, private and link-local addresses, ``.local`` names, and
+    Local: loopback, private and link-local addresses, bare names such as
+    ``http://gpu-box:8000``, ``.local``/``.lan``/``.internal``/``.home.arpa`` names, and
     Tailscale (100.64.0.0/10, ``*.ts.net``). Anything else, a URL without a
     host included, is hosted.
     """
@@ -74,7 +75,9 @@ def is_local_endpoint_url(url: str | None) -> bool:
         return False
     if not host:
         return False
-    if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+    if host == "localhost" or "." not in host:
+        return True  # a bare name resolves only on this machine or the local network
+    if host.endswith((".localhost", ".local", ".lan", ".internal", ".home.arpa")):
         return True
     if host == "ts.net" or host.endswith(".ts.net"):
         return True

@@ -231,7 +231,7 @@ async def test_a_chat_turn_refused_at_dispatch_ends_with_the_lockdown_card(world
 @pytest.mark.parametrize("url", [
     "http://localhost:8000/v1", "http://127.0.0.1:8000/v1", "http://[::1]:8000/v1", "http://192.168.1.20:8000/v1",
     "http://10.0.0.5/v1", "http://172.16.3.4/v1", "http://169.254.10.10/v1", "http://[fe80::1]/v1",
-    "http://box.local:8000/v1", "http://100.101.102.103:8000/v1", "http://gpu-box.example-tail.ts.net:8000/v1",
+    "http://box.local:8000/v1", "http://gpu-box:8000/v1", "http://box.lan:8000/v1", "http://100.101.102.103:8000/v1", "http://gpu-box.example-tail.ts.net:8000/v1",
     "http://[fd7a:115c:a1e0::1]:8000/v1",
 ])
 def test_an_older_endpoint_on_the_persons_own_network_is_local(world, url):
