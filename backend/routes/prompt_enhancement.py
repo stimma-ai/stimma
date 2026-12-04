@@ -893,6 +893,9 @@ class EnhancePromptRequest(BaseModel):
     # Project whose model override should apply, when the editor is scoped
     # to one. Absent -> the profile's Tool Assistant setting.
     project_id: Optional[int] = None
+    # The editor's conversation: on a plan that keeps conversations, its thread
+    # (ended with POST /api/prompt/agent/end). Absent -> nothing is kept.
+    session_id: Optional[str] = None
 
 
 class EnhancePromptResponse(BaseModel):
@@ -1081,8 +1084,8 @@ async def enhance_prompt(request: EnhancePromptRequest):
     ]
 
     # Add conversation history
-    for msg in request.conversation_history:
-        messages.append({"role": msg.role, "content": msg.content})
+    history = [{"role": msg.role, "content": msg.content} for msg in request.conversation_history]
+    messages += history
 
     # Build the current user message with clear delimiters
     # Use XML-style tags to clearly delineate the prompt boundaries
@@ -1121,20 +1124,46 @@ IMPORTANT: The user's edits are INTENTIONAL. If they removed something, do NOT a
     # Trim to fit context window
     messages = trim_messages_to_fit(messages)
 
+    # On a plan that keeps conversations, the request goes on in the conversation's thread and sends
+    # only the new message; when that session is gone, the model or connection changed, or it holds
+    # other turns than the editor's, one self-contained message takes the conversation's place.
+    import llm_threads
+
+    system_prompt = messages[0]["content"]
+    thread_key, agent_thread = _agent_thread(request.session_id)
+    thread = agent_thread.thread
+    if not _thread_goes_on(agent_thread, llm_config, history) and history:
+        messages = _enhance_summary_request(history, system_prompt, user_content)
+
+    async def _complete(messages: list) -> str:
+        with llm_threads.using(thread):
+            return await llm_complete_text(
+                config=llm_config,
+                messages=messages,
+                max_tokens=8192,
+                temperature=0.7,
+            )
+
     with llm_correlation_context("prompt-agent"):
         try:
             # Calculate approximate input size for logging
             total_input_chars = sum(len(m.get('content', '')) for m in messages)
             log.info(f"Starting enhancement - {len(messages)} messages, ~{total_input_chars} input chars")
 
-            enhanced_prompt = await llm_complete_text(
-                config=llm_config,
-                messages=messages,
-                max_tokens=8192,
-                temperature=0.7,
+            try:
+                enhanced_prompt = await _complete(messages)
+            except llm_threads.ThreadLost:
+                # The plan lost the conversation's session: once more, self-contained.
+                log.info("Prompt enhancement: the plan's session ended; continuing in a new one")
+                enhanced_prompt = await _complete(_enhance_summary_request(history, system_prompt, user_content))
 
-            )
+            if not (enhanced_prompt or "").strip():
+                # A reply with no prompt in it: keep the user's prompt; the next request starts afresh.
+                log.warning("Prompt enhancement: the model returned no prompt; keeping the current one")
+                thread.end()
+                return EnhancePromptResponse(enhanced_prompt=request.prompt)
 
+            _note_reply(agent_thread, history, enhanced_prompt)
             log.info(f"Enhancement complete - output: {len(enhanced_prompt)} chars")
 
             return EnhancePromptResponse(enhanced_prompt=enhanced_prompt)
@@ -1146,12 +1175,38 @@ IMPORTANT: The user's edits are INTENTIONAL. If they removed something, do NOT a
             raise _provider_http_exception(e) from e
         except EntitlementError as e:
             raise _entitlement_http_exception(e)
+        except LLMUnavailableError as e:
+            # A plan that couldn't answer (limit, signed out, not installed): its typed error.
+            raise HTTPException(status_code=e.status_code, detail={"code": e.code, "message": str(e)})
         except Exception as e:
             log.error(
                 "Prompt enhancement error",
                 error_type=type(e).__name__,
             )
             raise HTTPException(status_code=500, detail=str(e))
+        finally:
+            if thread_key is None:
+                thread.end()   # a request with no conversation id: its thread ends with it
+
+
+_FEEDBACK_RE = re.compile(r"<feedback>(.*?)</feedback>", re.DOTALL)
+
+
+def _enhance_summary_request(history: List[dict], system_prompt: str, user_content: str) -> List[dict]:
+    """One self-contained message in place of an /enhance conversation a plan's session no longer
+    holds: the changes asked for so far, then the latest request with the current prompt."""
+    asked = []
+    for m in history:
+        if m.get("role") != "user":
+            continue
+        found = _FEEDBACK_RE.search(str(m.get("content") or ""))
+        asked.append(found.group(1).strip() if found else "Improve the prompt")
+    text = "We've been refining this prompt together."
+    if asked:
+        text += (" Changes asked for so far, oldest first (the current prompt already reflects them):\n"
+                 + "\n".join(f"- {a}" for a in asked if a))
+    text += "\n\n" + user_content
+    return [{"role": "system", "content": system_prompt}, {"role": "user", "content": text}]
 
 
 # Default system prompts (used if not configured in config.yaml)
@@ -2028,6 +2083,32 @@ def _last_reply_mark(history: List[dict]) -> Optional[tuple]:
     return _reply_mark(last.get("content"), [c.get("id") for c in (last.get("tool_calls") or [])])
 
 
+def _thread_goes_on(agent_thread: "_AgentThread", config, history: List[dict]) -> bool:
+    """Whether this step goes on in the conversation's kept session. When it doesn't, the thread
+    ends, and the caller sends one self-contained message in place of the conversation."""
+    thread = agent_thread.thread
+    route = _route_of(config)
+    if agent_thread.route is not None and agent_thread.route != route:
+        # Another model or connection took a step: what the kept session holds is no longer the conversation.
+        thread.end()
+    agent_thread.route = route
+    replies = sum(1 for m in history if m.get("role") == "assistant")
+    # Go on only when every reply in the editor's conversation came from this session, the latest one last.
+    goes_on = thread.continues(config) and (not thread.held or (
+        agent_thread.replies == replies and agent_thread.last_reply == _last_reply_mark(history)))
+    if not goes_on:
+        thread.end()
+    return goes_on
+
+
+def _note_reply(agent_thread: "_AgentThread", history: List[dict], content: Optional[str],
+                call_ids: Sequence = ()) -> None:
+    """The session's reply to this step, as the editor will send it back next time."""
+    if agent_thread.thread.held:
+        agent_thread.replies = sum(1 for m in history if m.get("role") == "assistant") + 1
+        agent_thread.last_reply = _reply_mark(content, list(call_ids))
+
+
 def end_agent_conversation(session_id: str) -> bool:
     """The editor started over or went away: its conversation's thread ends (its kept session is removed)."""
     from core.profile_context import get_current_profile
@@ -2224,17 +2305,7 @@ async def agent_step(request: AgentStepRequest):
 
     thread_key, agent_thread = _agent_thread(request.session_id)
     thread = agent_thread.thread
-    route = _route_of(llm_config)
-    if agent_thread.route is not None and agent_thread.route != route:
-        # Another model or connection took a step: what the kept session holds is no longer the conversation.
-        thread.end()
-    agent_thread.route = route
-    replies = sum(1 for m in request.conversation_history if m.get("role") == "assistant")
-    # Go on only when every reply in the editor's conversation came from this session, the latest one last.
-    goes_on = thread.continues(llm_config) and (not thread.held or (
-        agent_thread.replies == replies and agent_thread.last_reply == _last_reply_mark(request.conversation_history)))
-    if not goes_on:
-        thread.end()
+    if not _thread_goes_on(agent_thread, llm_config, request.conversation_history):
         if any(m.get("role") in ("assistant", "tool") for m in request.conversation_history):
             messages = _summary_request(request.conversation_history, system_prompt, reminders)
             if debug_info is not None:
@@ -2270,9 +2341,8 @@ async def agent_step(request: AgentStepRequest):
                         if debug_info is not None:
                             debug_info["messages"] = [dict(m) for m in messages]
                         resp = await _complete()
-                    if thread.held:
-                        agent_thread.replies = replies + 1
-                        agent_thread.last_reply = _reply_mark(resp.content, [c.id for c in resp.tool_calls or []])
+                    _note_reply(agent_thread, request.conversation_history, resp.content,
+                                [c.id for c in resp.tool_calls or []])
                 except Exception as first_error:
                     reported_cap = _reported_provider_context_limit(first_error)
                     if not reported_cap or reported_cap >= max_ctx:

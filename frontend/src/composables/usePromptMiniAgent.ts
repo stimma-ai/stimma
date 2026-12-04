@@ -61,7 +61,7 @@ export interface MiniAgentContext {
 const MAX_ITERATIONS = 8
 const CLEAR_COMMANDS = new Set(['/clear', '/reset'])
 
-function newSessionId(): string {
+export function newSessionId(): string {
   const rand = (globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2))
   return `prompt-editor-${rand}`
 }

@@ -537,6 +537,112 @@ class TestPromptAssistantSwitches:
         assert await end_prompt_agent_conversation(AgentEndRequest(session_id="editor-1")) == {"ended": False}
 
 
+# ---------------------------------------------------------------------------
+# The prompt-only assistant (/enhance): the same thread per editor conversation
+# ---------------------------------------------------------------------------
+
+async def _enhance(history, prompt, feedback, session_id="enhance-1"):
+    from routes.prompt_enhancement import EnhancePromptRequest, Message, enhance_prompt
+
+    result = await enhance_prompt(EnhancePromptRequest(
+        prompt=prompt, feedback=feedback, session_id=session_id,
+        conversation_history=[Message(**m) for m in history]))
+    request = f"<prompt>\n{prompt}\n</prompt>\n\n<feedback>{feedback}</feedback>"
+    return result.enhanced_prompt, history + [{"role": "user", "content": request},
+                                              {"role": "assistant", "content": result.enhanced_prompt}]
+
+
+class TestPromptOnlyAssistant:
+    async def test_a_second_request_resumes_and_sends_only_the_new_message(self, world, editor_threads):
+        world.reply(text=["A fox in the snow.", "A red fox in the snow.", "A red fox at dusk."])
+        fox, history = await _enhance([], "a dog in the snow", "make it a fox")
+        assert fox == "A fox in the snow."
+        red, history = await _enhance(history, fox, "now red")
+        dusk, history = await _enhance(history, red, "at dusk")
+        assert dusk == "A red fox at dusk."
+        await small_calls.drain()
+        prompts = _prompts(world)
+        assert [p["resumed"] for p in prompts] == [False, True, True]
+        assert len({p["session"] for p in prompts}) == 1
+        assert prompts[1]["prompt"].endswith("<feedback>now red</feedback>")
+        assert "make it a fox" not in prompts[1]["prompt"] and "a dog in the snow" not in prompts[1]["prompt"]
+        assert "at dusk" in prompts[2]["prompt"] and "now red" not in prompts[2]["prompt"]
+
+    async def test_a_lost_session_goes_on_with_one_self_contained_message(self, world, editor_threads):
+        world.reply(text=["A fox in the snow.", "A red fox in the snow."])
+        fox, history = await _enhance([], "a dog in the snow", "make it a fox")
+        await small_calls.drain()
+        for kept in _claude_sessions(world):   # gone from Claude Code's store
+            kept.unlink()
+        red, _ = await _enhance(history, fox, "now red")
+        assert red == "A red fox in the snow."
+        await small_calls.drain()
+        prompts = _prompts(world)
+        assert [p["resumed"] for p in prompts] == [False, False] and prompts[0]["session"] != prompts[1]["session"]
+        summary = prompts[1]["prompt"]
+        assert summary.startswith("We've been refining this prompt together.")
+        assert "- make it a fox" in summary and "<prompt>\nA fox in the snow.\n</prompt>" in summary
+        assert summary.endswith("<feedback>now red</feedback>") and "a dog in the snow" not in summary
+
+    async def test_a_conversation_the_session_doesnt_match_starts_a_new_thread(self, world, editor_threads):
+        world.reply(text=["A fox in the snow.", "A fox at night."])
+        fox, history = await _enhance([], "a dog in the snow", "make it a fox")
+        history[-1]["content"] = "Another reply."   # not what this session said
+        await _enhance(history, "Another reply.", "at night")
+        await small_calls.drain()
+        assert [p["resumed"] for p in _prompts(world)] == [False, False]
+
+    async def test_a_request_without_a_conversation_id_keeps_nothing(self, world, editor_threads, monkeypatch):
+        ended = []
+        monkeypatch.setattr(small_calls, "end_thread", lambda state: ended.append(state["session_id"]))
+        world.reply(text=["A fox in the snow."])
+        await _enhance([], "a dog in the snow", "make it a fox", session_id=None)
+        assert len(ended) == 1 and not editor_threads
+
+    async def test_the_editor_starting_over_ends_its_thread(self, world, editor_threads):
+        from routes.prompt_enhancement import AgentEndRequest, end_prompt_agent_conversation
+
+        world.reply(text=["A fox in the snow."])
+        await _enhance([], "a dog in the snow", "make it a fox")
+        await small_calls.drain()
+        assert len(_claude_sessions(world)) == 1
+        assert await end_prompt_agent_conversation(AgentEndRequest(session_id="enhance-1")) == {"ended": True}
+        await small_calls.drain()
+        assert _claude_sessions(world) == []
+
+    async def test_on_an_api_model_the_history_goes_as_before(self, world, editor_threads, monkeypatch):
+        import llm as llm_module
+        from llm import FinishReason, LLMResponse
+
+        api = type("Config", (), {"provider_kind": "openai", "model": "gpt", "max_context_tokens": 128000,
+                                  "get_model": lambda self: "gpt", "get_api_base": lambda self: "http://x"})()
+        seen = []
+
+        async def completion(config, messages, **kw):
+            seen.append(([m["role"] for m in messages], llm_threads.current().held))
+            return LLMResponse(content="A red fox.", finish_reason=FinishReason.STOP)
+
+        async def resolve(role, project_id=None):
+            return api
+
+        monkeypatch.setattr(llm_module, "llm_completion", completion)
+        monkeypatch.setattr("llm_resolver.get_effective_llm_config", resolve)
+        _, history = await _enhance([], "a dog", "make it a fox")
+        await _enhance(history, "A red fox.", "now red")
+        assert seen == [(["system", "user"], False), (["system", "user", "assistant", "user"], False)]
+
+    async def test_a_reply_with_no_prompt_keeps_the_current_one(self, world, editor_threads, monkeypatch):
+        import llm as llm_module
+        from llm import FinishReason, LLMResponse
+
+        async def completion(config, messages, **kw):
+            return LLMResponse(content="", finish_reason=FinishReason.STOP)
+
+        monkeypatch.setattr(llm_module, "llm_completion", completion)
+        kept, _ = await _enhance([], "a dog in the snow", "make it a fox")
+        assert kept == "a dog in the snow"
+
+
 def test_a_thread_goes_on_only_on_the_connection_it_was_opened_on():
     def config(route):
         return type("Config", (), {"provider_kind": "claude", "model": "claude-opus-9-1", "model_route_id": route})()

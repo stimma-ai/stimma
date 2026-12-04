@@ -374,6 +374,7 @@ import AgentIcon from '../icons/AgentIcon.vue'
 import { copyToClipboard } from '../../utils/clipboard'
 import { insertNewlineAtCaret } from '../../utils/textInput'
 import axios from 'axios'
+import { newSessionId } from '../../composables/usePromptMiniAgent'
 import { useTelemetry } from '../../composables/useTelemetry'
 import { extractVerbatim, restoreVerbatim, verifyVerbatimPreserved } from '../../utils/promptProcessor'
 import VoiceInputButton from '../voice/VoiceInputButton.vue'
@@ -603,6 +604,15 @@ function focusFeedback() {
   feedbackInput.value?.focus()
 }
 const conversationHistory = ref<Message[]>([])  // Sent to API for context
+// Stable id for the prompt-only conversation: on a plan that keeps conversations,
+// the server holds one for it until we say it's over (reset or unmount).
+let enhanceSessionId = newSessionId()
+let enhanceStarted = false
+function endEnhanceConversation() {
+  if (!enhanceStarted) return
+  enhanceStarted = false
+  void axios.post('/api/prompt/agent/end', { session_id: enhanceSessionId }).catch(() => {})
+}
 const debugHistory = ref<DebugEntry[]>([])  // Debug panel - shows actual requests/responses
 let debugEntryId = 0
 const lastAIPrompt = ref<string | null>(null)  // Track what AI last returned to detect human edits
@@ -689,6 +699,8 @@ async function copyAgentTrace() {
 
 // Reset conversation history
 function resetConversation() {
+  endEnhanceConversation()
+  enhanceSessionId = newSessionId()
   conversationHistory.value = []
   debugHistory.value = []
   debugEntryId = 0
@@ -896,13 +908,15 @@ IMPORTANT: The user's edits are INTENTIONAL. If they removed something, do NOT a
     const MAX_RETRIES = 3
 
     for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+      enhanceStarted = true
       const response = await axios.post('/api/prompt/enhance', {
         project_id: props.projectId,
         prompt: promptWithPlaceholders,
         feedback: feedback,
         conversation_history: conversationHistory.value,
         human_edited: humanEdited,
-        previous_prompt: previousPromptWithPlaceholders
+        previous_prompt: previousPromptWithPlaceholders,
+        session_id: enhanceSessionId,
       })
 
       const candidatePrompt = response.data.enhanced_prompt
@@ -961,6 +975,7 @@ IMPORTANT: The user's edits are INTENTIONAL. If they removed something, do NOT a
 }
 
 onUnmounted(() => {
+  endEnhanceConversation()
   agentFlashTimers.forEach(clearTimeout)
   agentFlashTimers.clear()
 })
