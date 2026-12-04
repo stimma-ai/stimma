@@ -39,6 +39,27 @@ def _profile(profile_id: str, models: dict | None = None, **extra) -> dict:
 
 
 @pytest.fixture
+async def profile_db(tmp_path):
+    """A profile database with the real tables, for projects, chats and frozen flows."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from database import Base
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'profile.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield async_sessionmaker(engine, expire_on_commit=False)
+    await engine.dispose()
+
+
+async def _add(session_maker, *rows):
+    async with session_maker() as session:
+        session.add_all(rows)
+        await session.commit()
+        return [row.id for row in rows]
+
+
+@pytest.fixture
 def install(tmp_path, monkeypatch):
     """A config.yaml on disk, read and written through the real settings code."""
     path = tmp_path / "config.yaml"
@@ -151,6 +172,24 @@ class TestSlots:
             chat = await llm_resolver.get_chat_llm_config(
                 llm_resolver.resolve_chat_model_slug(None, None), role="chat")
             assert chat.model == agent.split(":", 1)[1]
+
+    async def test_every_reader_takes_a_project_slot_from_either_column(self, profile_db):
+        from database import Project
+        from llm_resolver import read_project_slot
+
+        older, both = await _add(profile_db,
+                                 Project(name="older", flow_model_slug="a:flow", flow_effort="low"),
+                                 Project(name="both", chat_model_slug="a:chat", flow_model_slug="a:flow",
+                                         tool_assistant_model_slug="a:tool"))
+        async with profile_db() as session:
+            # A project that only set the older flow column shows and runs it as Agent.
+            for role in ("chat", "flow"):
+                assert await read_project_slot(session, older, role) == ("a:flow", "low")
+                assert (await read_project_slot(session, both, role))[0] == "a:chat"
+            for role in ("quick_task", "tool_assistant"):
+                assert await read_project_slot(session, older, role) == (None, None)
+                assert (await read_project_slot(session, both, role))[0] == "a:tool"
+            assert await read_project_slot(session, None, "chat") == (None, None)
 
     def test_projects_override_a_slot(self):
         from llm_resolver import PROJECT_ROLE_COLUMNS, project_slot_columns

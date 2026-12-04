@@ -708,6 +708,37 @@ def project_slot_columns(role: str, columns: dict[str, str]) -> tuple[str, ...]:
     return tuple(columns[r] for r in PROJECT_SLOT_ROLES[slot_for_role(role)])
 
 
+async def read_project_slot(
+    session, project_id: Optional[int], role: str
+) -> tuple[Optional[str], Optional[str]]:
+    """A project's (model slug, effort) override for ``role``'s slot.
+
+    The one reader every caller uses, so a chat, a flow and the settings screen
+    agree on what a project set: the slot's main column first, then the column
+    an older per-role override used. ``(None, None)`` when nothing is set or the
+    project is gone.
+    """
+    if project_id is None:
+        return None, None
+    from database import Project
+    from sqlalchemy import select
+
+    model_columns = project_slot_columns(role, PROJECT_ROLE_COLUMNS)
+    effort_columns = project_slot_columns(role, PROJECT_EFFORT_COLUMNS)
+    columns = model_columns + effort_columns
+    row = (await session.execute(
+        select(*(getattr(Project, c) for c in columns)).where(
+            Project.id == project_id, Project.deleted_at.is_(None))
+    )).first()
+    if not row:
+        return None, None
+    values = dict(zip(columns, row))
+    return (
+        next((values[c] for c in model_columns if values[c]), None),
+        next((values[c] for c in effort_columns if values[c]), None),
+    )
+
+
 async def resolve_role_effort(
     role: str,
     project_id: Optional[int] = None,
@@ -732,47 +763,27 @@ async def resolve_role_effort(
 
 async def _project_role_effort(role: str, project_id: int) -> Optional[str]:
     """A project's effort override for a role's slot, or None. Never fails a caller."""
-    for column in project_slot_columns(role, PROJECT_EFFORT_COLUMNS):
-        value = await _project_column(column, project_id, role)
-        if value:
-            return value
-    return None
+    return (await _project_slot(role, project_id))[1]
 
 
 async def _project_role_slug(role: str, project_id: int) -> Optional[str]:
     """A project's model override for a role's slot, or None. Never fails a caller."""
-    for column in project_slot_columns(role, PROJECT_ROLE_COLUMNS):
-        value = await _project_column(column, project_id, role)
-        if value:
-            return value
-    return None
+    return (await _project_slot(role, project_id))[0]
 
 
-async def _project_column(
-    column_name: Optional[str], project_id: int, role: str
-) -> Optional[str]:
-    """Read one nullable project column. An override lookup must never break a run."""
-    if not column_name:
-        return None
+async def _project_slot(role: str, project_id: int) -> tuple[Optional[str], Optional[str]]:
+    """``read_project_slot`` in its own session. An override lookup must never break a run."""
     try:
         from core.profile_context import get_current_profile
-        from database import Project
         from database_registry import get_database_registry
-        from sqlalchemy import select
 
         db = get_database_registry().get_database(get_current_profile())
         async with db.async_session_maker() as session:
-            result = await session.execute(
-                select(getattr(Project, column_name)).where(
-                    Project.id == project_id,
-                    Project.deleted_at.is_(None),
-                )
-            )
-            return result.scalar_one_or_none()
+            return await read_project_slot(session, project_id, role)
     except Exception:  # noqa: BLE001 — an override lookup must never break a run
-        log.debug("project override lookup failed", column=column_name, role=role,
+        log.debug("project override lookup failed", role=role,
                   project_id=project_id, exc_info=True)
-        return None
+        return None, None
 
 
 def _resolve_level(

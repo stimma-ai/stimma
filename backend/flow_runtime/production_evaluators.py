@@ -190,8 +190,8 @@ async def _resolve_flow_chat_model_slug(
     default so an LLM step never hard-fails on model lookup.
     """
     from config import get_settings
-    from database import Chat, Project
-    from llm_resolver import resolve_chat_model_slug
+    from database import Chat
+    from llm_resolver import read_project_slot, resolve_chat_model_slug
     from sqlalchemy import select
 
     chat_slug: Optional[str] = None
@@ -206,14 +206,7 @@ async def _resolve_flow_chat_model_slug(
                     .limit(1)
                 )
             ).scalar_one_or_none()
-            if project_id is not None:
-                project_slug = (
-                    await session.execute(
-                        select(Project.chat_model_slug).where(
-                            Project.id == project_id
-                        )
-                    )
-                ).scalar_one_or_none()
+            project_slug, _ = await read_project_slot(session, project_id, "flow")
     except Exception:  # noqa: BLE001 — never fail a flow on model lookup
         log.debug(
             "flow %s: chat model lookup failed; using global default",

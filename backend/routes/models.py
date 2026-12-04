@@ -33,7 +33,7 @@ from llm_resolver import (
     SETTINGS_ROLES,
     get_max_context_tokens,
     normalize_model_slug,
-    project_slot_columns,
+    read_project_slot,
     resolve_auto_slug,
     resolve_role_effort,
     resolve_role_model_slug,
@@ -1551,36 +1551,13 @@ async def get_available_models(project_id: Optional[int] = Query(None)):
         try:
             from core.profile_context import get_current_profile
             from database_registry import get_database_registry
-            from database import Project
-            from sqlalchemy import select
 
             db = get_database_registry().get_database(get_current_profile())
             async with db.async_session_maker() as session:
-                result = await session.execute(
-                    select(*(
-                        [getattr(Project, PROJECT_ROLE_COLUMNS[r]) for r in SETTINGS_ROLES]
-                        + [getattr(Project, PROJECT_EFFORT_COLUMNS[r]) for r in SETTINGS_ROLES]
-                    )).where(
-                        Project.id == project_id,
-                        Project.deleted_at.is_(None),
-                    )
-                )
-                row = result.first()
-                if row:
-                    n = len(SETTINGS_ROLES)
-                    by_column = dict(zip(
-                        [PROJECT_ROLE_COLUMNS[r] for r in SETTINGS_ROLES]
-                        + [PROJECT_EFFORT_COLUMNS[r] for r in SETTINGS_ROLES],
-                        row,
-                    ))
-                    # A project overrides a slot; read it the way the resolver does.
-                    first = lambda columns: next((by_column[c] for c in columns if by_column[c]), None)  # noqa: E731
-                    project_overrides = {
-                        r: first(project_slot_columns(r, PROJECT_ROLE_COLUMNS)) for r in SETTINGS_ROLES
-                    }
-                    project_efforts = {
-                        r: first(project_slot_columns(r, PROJECT_EFFORT_COLUMNS)) for r in SETTINGS_ROLES
-                    }
+                # A project overrides a slot; read it the way every runner does.
+                for role in SETTINGS_ROLES:
+                    project_overrides[role], project_efforts[role] = await read_project_slot(
+                        session, project_id, role)
         except Exception as e:
             log.warning("failed to fetch project model overrides", error=str(e))
 
