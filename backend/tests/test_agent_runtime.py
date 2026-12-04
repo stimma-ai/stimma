@@ -430,3 +430,43 @@ async def test_a_start_cancelled_while_connecting_leaves_nothing_behind(tmp_path
     with pytest.raises(asyncio.CancelledError):
         await task
     assert made[0].disconnected and not made[0].config.exists()
+
+
+# -- the chat actor ------------------------------------------------------------------------------
+
+
+async def test_an_input_signaled_while_the_actor_reads_an_empty_queue_is_not_lost(db_session, monkeypatch):
+    from agent_runtime import inputs
+    from agent_runtime.actor import ChatActor
+
+    chat_id = await _chat(db_session)
+    actor = ChatActor("default", chat_id)
+    real_queued = inputs.queued
+    reads = 0
+    ran: list[list[str]] = []
+
+    async def queued(session, chat, kinds=None):
+        nonlocal reads
+        reads += 1
+        found = await real_queued(session, chat, kinds)
+        if reads == 1:
+            # The read saw an empty queue; the route commits an input and signals
+            # before the actor gets to act on that result.
+            async with db_session() as other:
+                other.add(inputs.new(chat_id, "user", "late-input", {}))
+                await other.commit()
+            actor.signal()
+        return found
+
+    async def turn(batch):
+        ran.append([r.input_uid for r in batch])
+        async with db_session() as session:
+            await inputs.mark(session, [r.id for r in batch], "consumed")
+
+    monkeypatch.setattr(inputs, "queued", queued)
+    monkeypatch.setattr(actor, "_turn", turn)
+    actor.signal()
+    await asyncio.wait_for(actor.task, 5)
+    if actor.task is not None and not actor.task.done():
+        await asyncio.wait_for(actor.task, 5)
+    assert ran == [["late-input"]]

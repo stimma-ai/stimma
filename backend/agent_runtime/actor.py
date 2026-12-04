@@ -193,6 +193,12 @@ class ChatActor:
                     log.exception("actor couldn't read its inputs", chat=self.chat_id)
                     return
                 if not batch:
+                    if self.wake.is_set():
+                        # signal() came while the queue was being read, and saw this
+                        # task still running: read again rather than miss its input.
+                        continue
+                    # No await between this check and the return, so a later
+                    # signal() sees the task done and starts a new one.
                     self._schedule_idle_close()
                     return
                 if self._idle_close is not None:
