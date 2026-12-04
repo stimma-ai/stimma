@@ -78,7 +78,11 @@ def build_server() -> Server:
         if not isinstance(grant, ChatGrant):
             return CallToolResult(isError=True, content=[TextContent(type="text", text="Unknown tool.")])
         context = server.request_context
-        tool_use_id = _meta_value(context.meta, TOOL_USE_ID_META) or f"mcp-{context.request_id}"
+        # Without the harness's own call id, the MCP session and request id name the call: request
+        # ids start over in every session, and a receipt must never answer another session's call.
+        mcp_session = context.request.headers.get("mcp-session-id", "") if context.request is not None else ""
+        tool_use_id = (_meta_value(context.meta, TOOL_USE_ID_META)
+                       or f"mcp-{mcp_session[:32]}-{context.request_id}")
         progress_token = getattr(context.meta, "progressToken", None) if context.meta else None
 
         async def progress(elapsed: float, message: Optional[str]) -> None:

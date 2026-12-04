@@ -1,0 +1,1052 @@
+"""Antigravity through the unmodified Antigravity CLI (``agy``), over the Agent Client Protocol.
+
+agy runs as ``agy acp`` (JSON-RPC over stdio, one line per message) with an
+environment built from the allowlist (``claude_launch.environment``) plus what
+the Antigravity connection declares: its sign-in home (Stimma's own when
+isolated, the user's own otherwise) and agy's own updates off. The working
+directory is the chat's workspace. Stimma introduces itself as Stimma and
+never reads agy's sign-in.
+
+A session gets:
+
+- our MCP server only, over HTTP with the session's bearer token (the token
+  travels in the ``session/new`` request on stdin, never on the command line);
+- Stimma's system prompt through agy's ``_meta.antigravity.systemPrompt.append``
+  extension (agy keeps its own prompt; ours is appended);
+- the Agent model and its thinking level through the session's config options.
+
+agy asks the client before every tool call. Calls to Stimma's own tools are
+allowed; everything else agy has built in (shell, file edits, browser...) is
+refused at once, so only Stimma's tools ever run.
+
+Events: message chunks are joined into one reply per stretch of text, thought
+chunks into reasoning, tool calls are reported, and the ``session/prompt``
+answer ends the turn. Stop sends ``session/cancel``. A message sent during a
+turn steers it natively only on agy versions whose steering the live check has
+confirmed; otherwise it waits for the turn to end and goes out as the next one.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import time
+from contextlib import suppress
+from datetime import datetime, timedelta, timezone
+from typing import Any, AsyncIterator, Awaitable, Callable, Optional
+
+from core.logging import get_logger
+
+from .. import errors
+from ..mcp.tools import SERVER_NAME
+from .base import (
+    Accepted,
+    Capabilities,
+    Compacted,
+    Reasoning,
+    SessionSpec,
+    Started,
+    Text,
+    ToolResultCommitted,
+    ToolUse,
+    TurnEnded,
+    TurnInput,
+)
+from .claude import SessionLost, ToolsNotConnected
+
+log = get_logger(__name__)
+
+DRIVER = "antigravity"
+PROTOCOL_VERSION = 1
+# agy 1.5.1 serves every ACP client (not only allowlisted editors) and appends
+# a client's system prompt; older versions can't run a Stimma chat.
+MIN_VERSION = (1, 5, 1)
+# Versions the live check (tests/harness/agy_live_probe.py) has passed on.
+TESTED_VERSIONS: tuple[str, ...] = ()
+# Versions on which the live check saw a prompt sent mid-turn steer the running
+# turn (not replace it). Elsewhere a steer waits and goes out as the next turn.
+STEER_TESTED_VERSIONS: tuple[str, ...] = ()
+# agy's docs: required for HTTP MCP servers the client supplies.
+ACP_ARGS = ("acp", "--process-per-session")
+START_SECONDS = 60.0
+AUTH_SECONDS = 20.0
+MCP_ATTACH_SECONDS = 20.0
+CANCEL_SECONDS = 10.0
+REQUEST_SECONDS = 60.0
+
+CAPABILITIES = Capabilities(
+    steer="next_turn", cancel_reaches_tools=True, parallel_tools="all", truncate_tail=False,
+    compaction_events=False, image_input=True, usage="context_only", tools_via="mcp",
+)
+NATIVE_STEER = CAPABILITIES._replace(steer="native")
+
+PLAN = "Antigravity"
+SETTINGS = "Settings > AI connections"
+
+
+# -- typed errors ---------------------------------------------------------------------
+
+
+class AcpError(Exception):
+    """A JSON-RPC error answer from agy."""
+
+    def __init__(self, code: int, message: str, data: Any = None) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+        self.data = data
+
+
+class NotReady(Exception):
+    """The session can't start; ``error`` is the card the chat shows."""
+
+    def __init__(self, error: errors.TurnError) -> None:
+        super().__init__(error.message)
+        self.error = error
+
+
+def not_installed() -> errors.TurnError:
+    return errors.TurnError("llm_plan_not_ready",
+                            f"The Antigravity CLI isn't installed. Set it up in {SETTINGS}.")
+
+
+def outdated(version: str) -> errors.TurnError:
+    return errors.TurnError("harness_outdated",
+                            f"This Antigravity CLI ({version or 'unknown version'}) is too old for Stimma. "
+                            f"Update it in {SETTINGS}.", raw=version)
+
+
+def signed_out(detail: str = "") -> errors.TurnError:
+    return errors.TurnError("signed_out", f"Antigravity is signed out. Sign in again in {SETTINGS}.", raw=detail)
+
+
+def tools_not_connected(detail: str = "") -> errors.TurnError:
+    return errors.TurnError("tools_not_connected",
+                            "Stimma's tools didn't connect to Antigravity, so this turn didn't run. Try again; if it "
+                            f"keeps happening, check Antigravity in {SETTINGS}.", raw=detail)
+
+
+def model_unavailable(model: str, available: list[str]) -> errors.TurnError:
+    return errors.TurnError("model_unavailable",
+                            f"{model} isn't available on your Antigravity plan right now. Choose another model.",
+                            raw=f"{model} not in {available}")
+
+
+def plan_limit(resets_at: Optional[datetime], detail: str = "") -> errors.TurnError:
+    if resets_at is None:
+        return errors.TurnError("plan_limit", "Antigravity plan limit reached.", raw=detail)
+    local = resets_at.astimezone()
+    return errors.TurnError("plan_limit", f"Antigravity plan limit reached. It resets at "
+                            f"{local.strftime('%-I:%M %p')}.", raw=detail,
+                            resets_at=resets_at.astimezone(timezone.utc).isoformat())
+
+
+def harness_error(detail: str = "", message: str = "Antigravity stopped with an error. Try again.") -> errors.TurnError:
+    return errors.TurnError("harness_error", message, raw=detail)
+
+
+# agy reports an upstream API failure as the turn's text ("Error 429, Message: …,
+# Status: RESOURCE_EXHAUSTED" or "RESOURCE_EXHAUSTED (code 429): …").
+_API_ERROR = re.compile(r"Error (\d{3}), Message: (.+?), Status: ([A-Z_]+|\d{3}[^,\n]*)", re.S)
+_STATUS_ERROR = re.compile(r"(?<![A-Z_])([A-Z_]{4,}) \(code (\d{3})\): ([^\n]+)")
+_QUOTA = re.compile(r"\b(QUOTA_EXHAUSTED|RESOURCE_EXHAUSTED)\b")
+_RESET_STAMP = re.compile(r"quotaResetTimeStamp\"?\s*:\s*\"?([0-9T:.\-+Z]+)")
+_DURATION = r"((?:\d+(?:\.\d+)?(?:ms|h|m|s))+)"
+_RESET_DELAY = re.compile(r"(?:quotaResetDelay|retryDelay)\"?\s*:\s*\"?" + _DURATION)
+_RESETS_IN = re.compile(r"\bResets in " + _DURATION)
+
+
+def _duration(text: str) -> float:
+    seconds = 0.0
+    for amount, unit in re.findall(r"(\d+(?:\.\d+)?)(ms|h|m|s)", text):
+        seconds += float(amount) * {"ms": 0.001, "s": 1, "m": 60, "h": 3600}[unit]
+    return seconds
+
+
+def reset_time(text: str, now: Optional[datetime] = None) -> Optional[datetime]:
+    """When a quota resets, as agy's error text states it (a timestamp or a delay)."""
+    now = now or datetime.now(timezone.utc)
+    stamp = _RESET_STAMP.search(text or "")
+    if stamp:
+        with suppress(ValueError):
+            when = datetime.fromisoformat(stamp.group(1).replace("Z", "+00:00"))
+            return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+    delay = _RESET_DELAY.search(text or "") or _RESETS_IN.search(text or "")
+    if delay:
+        seconds = _duration(delay.group(1))
+        if seconds > 0:
+            return now + timedelta(seconds=seconds)
+    return None
+
+
+def api_error(text: str) -> Optional[tuple[int, str, str]]:
+    """(http status, status name, message) when ``text`` is agy's rendering of an API failure."""
+    found = _API_ERROR.search(text or "")
+    if found:
+        status = found.group(3)
+        return int(found.group(1)), status, found.group(2).strip()
+    found = _STATUS_ERROR.search(text or "")
+    if found:
+        return int(found.group(2)), found.group(1), found.group(3).strip()
+    return None
+
+
+def error_from_text(text: str, *, replied: bool) -> Optional[errors.TurnError]:
+    """A typed error for a turn whose last text is agy's rendering of an API failure, else None."""
+    if not text or len(text) > 4000:
+        return None
+    found = api_error(text)
+    if found is None:
+        return None
+    status, name, message = found
+    if status == 429 or _QUOTA.search(text):
+        return plan_limit(reset_time(text), text[:500])
+    if status == 401 or name == "UNAUTHENTICATED":
+        return signed_out(text[:500])
+    if status == 404 and not replied:
+        return errors.TurnError("model_unavailable", "This model isn't available on your Antigravity plan right now. "
+                                "Choose another model.", raw=text[:500])
+    if status >= 500:
+        return errors.TurnError("llm_provider_unavailable", "Antigravity is busy right now. Try again in a moment.",
+                                raw=text[:500])
+    return harness_error(text[:500], message=f"Antigravity stopped: {message}")
+
+
+def parse_version(version: Optional[str]) -> Optional[tuple[int, int, int]]:
+    found = re.match(r"^(?:v|agy_acp_server_)?(\d+)\.(\d+)\.(\d+)", (version or "").strip())
+    return (int(found.group(1)), int(found.group(2)), int(found.group(3))) if found else None
+
+
+def appends_system_prompt(init: dict) -> bool:
+    meta = ((init.get("agentCapabilities") or {}).get("_meta") or {}).get("antigravity") or {}
+    return isinstance(meta.get("systemPrompt"), dict) and meta["systemPrompt"].get("append") is True
+
+
+# -- which tool a permission request is for ---------------------------------------------
+
+_OUR_TITLE = re.compile(r"^Run mcp_" + re.escape(SERVER_NAME) + r"_(?P<tool>[A-Za-z0-9_]+)\??$")
+_PROXIED_TITLE = re.compile(r"^MCP Tool (?P<tool>[A-Za-z0-9_]+)\??$")
+
+
+def stimma_tool(tool_call: dict, ours: set[str]) -> Optional[str]:
+    """The Stimma tool a permission request asks to run, or None for anything else agy has."""
+    title = str(tool_call.get("title") or "").strip()
+    raw = tool_call.get("rawInput")
+    raw = raw if isinstance(raw, dict) else {}
+    proxied = _PROXIED_TITLE.match(title)
+    if proxied:
+        tool = proxied.group("tool")
+        if raw.get("ServerName") == SERVER_NAME and raw.get("ToolName") == tool and tool in ours:
+            return tool
+        return None
+    if "CommandLine" in raw:
+        return None
+    named = _OUR_TITLE.match(title)
+    if named and named.group("tool") in ours:
+        return named.group("tool")
+    if raw.get("ServerName") == SERVER_NAME and raw.get("ToolName") in ours:
+        return str(raw["ToolName"])
+    return None
+
+
+def _option(options: list, kinds: tuple[str, ...]) -> Optional[str]:
+    for kind in kinds:
+        for option in options or []:
+            if isinstance(option, dict) and option.get("kind") == kind and option.get("optionId"):
+                return str(option["optionId"])
+    return None
+
+
+# -- JSON-RPC over the program's stdio -----------------------------------------------------
+
+
+class _Rpc:
+    def __init__(self, proc, on_notification: Callable[[str, dict], None],
+                 on_request: Callable[[str, dict], Awaitable[Any]], on_exit: Callable[[], None]) -> None:
+        self.proc = proc
+        self._next = 0
+        self._pending: dict[int, asyncio.Future] = {}
+        self._on_notification = on_notification
+        self._on_request = on_request
+        self._on_exit = on_exit
+        self._write_lock = asyncio.Lock()
+        self.closed = False
+        self.stderr: list[str] = []
+        self._tasks = {asyncio.create_task(self._read(), name="acp-read"),
+                       asyncio.create_task(self._read_stderr(), name="acp-stderr")}
+
+    async def _write(self, message: dict) -> None:
+        if self.closed or self.proc.stdin is None:
+            raise SessionLost("agy isn't running")
+        data = (json.dumps(message, separators=(",", ":")) + "\n").encode()
+        async with self._write_lock:
+            try:
+                self.proc.stdin.write(data)
+                await self.proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError) as exc:
+                raise SessionLost("agy closed its input") from exc
+
+    def start_request(self, method: str, params: dict) -> tuple[int, asyncio.Future]:
+        self._next += 1
+        request_id = self._next
+        future = asyncio.get_running_loop().create_future()
+        self._pending[request_id] = future
+        asyncio.get_running_loop().create_task(self._send_request(request_id, method, params, future))
+        return request_id, future
+
+    async def _send_request(self, request_id: int, method: str, params: dict, future: asyncio.Future) -> None:
+        try:
+            await self._write({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+        except SessionLost as exc:
+            self._pending.pop(request_id, None)
+            if not future.done():
+                future.set_exception(exc)
+
+    async def request(self, method: str, params: dict, timeout: float = REQUEST_SECONDS) -> dict:
+        _, future = self.start_request(method, params)
+        return await asyncio.wait_for(future, timeout)
+
+    async def notify(self, method: str, params: dict) -> None:
+        await self._write({"jsonrpc": "2.0", "method": method, "params": params})
+
+    async def _answer(self, request_id: Any, method: str, params: dict) -> None:
+        try:
+            result = await self._on_request(method, params)
+            reply = {"jsonrpc": "2.0", "id": request_id, "result": result}
+        except AcpError as exc:
+            reply = {"jsonrpc": "2.0", "id": request_id, "error": {"code": exc.code, "message": exc.message}}
+        except Exception as exc:  # noqa: BLE001 - agy gets an error answer, never silence
+            log.warning("ACP client request failed", method=method, error=type(exc).__name__)
+            reply = {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": "internal error"}}
+        with suppress(SessionLost):
+            await self._write(reply)
+
+    async def _read(self) -> None:
+        stream = self.proc.stdout
+        try:
+            while True:
+                line = await stream.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", "replace").strip()
+                if not text.startswith("{"):
+                    continue  # agy prints the odd plain line (sign-in hints)
+                try:
+                    message = json.loads(text)
+                except ValueError:
+                    continue
+                if not isinstance(message, dict):
+                    continue
+                method = message.get("method")
+                if isinstance(method, str) and "id" in message:
+                    asyncio.get_running_loop().create_task(
+                        self._answer(message["id"], method, message.get("params") or {}))
+                elif isinstance(method, str):
+                    try:
+                        self._on_notification(method, message.get("params") or {})
+                    except Exception:  # noqa: BLE001
+                        log.exception("ACP notification handling failed", method=method)
+                elif "id" in message:
+                    future = self._pending.pop(message["id"], None)
+                    if future is None or future.done():
+                        continue
+                    if message.get("error"):
+                        err = message["error"] if isinstance(message["error"], dict) else {}
+                        future.set_exception(AcpError(int(err.get("code") or -32603), str(err.get("message") or ""),
+                                                      err.get("data")))
+                    else:
+                        future.set_result(message.get("result") or {})
+        except (asyncio.CancelledError, ValueError):
+            pass
+        finally:
+            self.closed = True
+            for future in self._pending.values():
+                if not future.done():
+                    future.set_exception(SessionLost("agy ended"))
+            self._pending.clear()
+            self._on_exit()
+
+    async def _read_stderr(self) -> None:
+        stream = self.proc.stderr
+        if stream is None:
+            return
+        with suppress(asyncio.CancelledError, ValueError):
+            while True:
+                line = await stream.readline()
+                if not line:
+                    return
+                self.stderr.append(line.decode("utf-8", "replace").rstrip()[:500])
+                del self.stderr[:-50]
+
+    def stop_reading(self) -> None:
+        for task in self._tasks:
+            task.cancel()
+
+
+# -- one agy session ----------------------------------------------------------------------
+
+
+class AcpSession:
+    """One chat's agy process and ACP session; the actor talks to it as it talks to any harness."""
+
+    capabilities = CAPABILITIES
+
+    def __init__(self, spec: SessionSpec, *, auth_url_file: Optional[str] = None,
+                 extra_args: tuple[str, ...] = ()) -> None:
+        self.spec = spec
+        self.session_id: Optional[str] = None
+        self.resumed = False
+        self.version: Optional[str] = None
+        self.init: dict = {}
+        self.setup: dict = {}
+        self.client: Optional[_Rpc] = None
+        self.proc = None
+        self.auth_url_file = auth_url_file
+        self.extra_args = extra_args
+        self.ours = set(spec.tool_names)
+        self.denied: list[dict] = []  # built-in tool requests refused (title, kind)
+        self.allowed: list[str] = []  # Stimma tools agy asked to run
+        self._events: asyncio.Queue = asyncio.Queue()
+        self._prompts: list[tuple[int, str]] = []  # (request id, input uid) still unanswered, oldest first
+        self._taken_in: list[str] = []
+        self._text = ""
+        self._thought = ""
+        self._replied = False
+        self._turn_text: list[str] = []
+        self._held: Optional[str] = None
+        self._stderr: list[str] = []
+        self._turn_open = False
+        self._turn_started = 0.0
+        self._cancel_requested = False
+        self._context: Optional[int] = None
+        self._usage: dict = {}
+        self._tool_calls: dict[str, str] = {}  # ACP tool call id -> Stimma tool name
+        self._steer_pending: dict[str, TurnInput] = {}
+        self._closed = False
+
+    @property
+    def steers_natively(self) -> bool:
+        return bool(self.version) and self.version in STEER_TESTED_VERSIONS
+
+    @property
+    def tested(self) -> bool:
+        return bool(self.version) and self.version in TESTED_VERSIONS
+
+    # -- lifecycle -----------------------------------------------------------------
+
+    async def start(self) -> None:
+        from ai_connections import claude_launch, programs
+
+        env = claude_launch.environment(self.spec.declared_env)
+        if self.auth_url_file:
+            # agy never opens a browser from a chat: a sign-in prompt is a signed-out card.
+            env = programs.without_browser(env, self.auth_url_file)
+        self.proc = await asyncio.create_subprocess_exec(
+            self.spec.program, *ACP_ARGS, *self.extra_args,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            env=env, cwd=self.spec.cwd, limit=16 * 1024 * 1024, **programs.new_group_kwargs(),
+        )
+        self.client = _Rpc(self.proc, self._notification, self._client_request, self._exited)
+        try:
+            await asyncio.wait_for(self._open(), START_SECONDS)
+        except BaseException:
+            await self.close()
+            raise
+
+    async def _open(self) -> None:
+        from user_agent import get_app_version
+
+        assert self.client is not None
+        try:
+            self.init = await self.client.request("initialize", {
+                "protocolVersion": PROTOCOL_VERSION,
+                "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
+                "clientInfo": {"name": "stimma", "title": "Stimma", "version": get_app_version()},
+            })
+        except SessionLost as exc:
+            raise NotReady(harness_error(self.stderr_tail(), "The Antigravity CLI didn't start. Try again.")) from exc
+        self.version = str((self.init.get("agentInfo") or {}).get("version") or "") or None
+        parsed = parse_version(self.version)
+        if parsed is None or parsed < MIN_VERSION or not appends_system_prompt(self.init):
+            raise NotReady(outdated(self.version or ""))
+        self.capabilities = session_capabilities(self)
+        try:
+            await self._open_session()
+        except AcpError as exc:
+            if exc.code != -32000:
+                raise NotReady(harness_error(exc.message)) from exc
+            await self._authenticate(exc)
+            try:
+                await self._open_session()
+            except AcpError as again:
+                raise NotReady(signed_out(again.message) if again.code == -32000 else harness_error(again.message))
+        await self._choose_model()
+
+    def _session_fields(self) -> dict:
+        spec = self.spec
+        return {
+            "cwd": spec.cwd,
+            "mcpServers": [{"type": "http", "name": SERVER_NAME, "url": spec.mcp_url,
+                            "headers": [{"name": "Authorization", "value": f"Bearer {spec.mcp_token}"}]}],
+            "_meta": {"antigravity": {"systemPrompt": {"append": spec.system_prompt}}},
+        }
+
+    async def _open_session(self) -> None:
+        assert self.client is not None
+        caps = (self.init.get("agentCapabilities") or {}).get("sessionCapabilities") or {}
+        if self.spec.resume and "resume" in caps:
+            try:
+                self.setup = await self.client.request("session/resume", {"sessionId": self.spec.resume,
+                                                                           **self._session_fields()})
+                self.session_id, self.resumed = self.spec.resume, True
+                return
+            except AcpError as exc:
+                if exc.code == -32000:
+                    raise
+                log.info("agy couldn't resume the session; starting a new one", code=exc.code)
+        self.setup = await self.client.request("session/new", self._session_fields())
+        self.session_id, self.resumed = str(self.setup.get("sessionId") or ""), False
+        if not self.session_id:
+            raise NotReady(harness_error("no session id", "The Antigravity CLI didn't start a session. Try again."))
+
+    async def _authenticate(self, first: AcpError) -> None:
+        """agy asked for a sign-in: its own saved one is loaded this way, never a new one."""
+        assert self.client is not None
+        try:
+            await self.client.request("authenticate", {"methodId": "oauth-personal"}, timeout=AUTH_SECONDS)
+        except (AcpError, asyncio.TimeoutError) as exc:
+            raise NotReady(signed_out(getattr(exc, "message", "") or first.message)) from exc
+        if self._sign_in_prompted():
+            raise NotReady(signed_out("agy wanted a new sign-in"))
+
+    def _sign_in_prompted(self) -> bool:
+        if not self.auth_url_file:
+            return False
+        from pathlib import Path
+        try:
+            return bool(Path(self.auth_url_file).read_text().strip())
+        except OSError:
+            return False
+
+    async def _choose_model(self) -> None:
+        spec = self.spec
+        assert self.client is not None and self.session_id
+        options = self.setup.get("configOptions") or []
+        model_option = next((o for o in options if isinstance(o, dict) and o.get("id") == "model"), None)
+        models_block = self.setup.get("models") or {}
+        if spec.model:
+            if model_option is not None:
+                values = _option_values(model_option)
+                wanted = spec.model
+                if wanted not in values:
+                    # Older agy lists one id per thinking level ("<model>-high").
+                    variants = [v for v in values if v.startswith(f"{wanted}-")]
+                    wanted = f"{wanted}-{spec.effort}" if f"{wanted}-{spec.effort}" in variants else (
+                        variants[0] if variants else "")
+                if not wanted:
+                    raise NotReady(model_unavailable(spec.model, values))
+                if model_option.get("currentValue") != wanted:
+                    await self._set_option("model", wanted)
+            elif models_block:
+                ids = [str(m.get("modelId")) for m in models_block.get("availableModels") or [] if isinstance(m, dict)]
+                if spec.model not in ids:
+                    raise NotReady(model_unavailable(spec.model, ids))
+                if models_block.get("currentModelId") != spec.model:
+                    await self.client.request("session/set_model", {"sessionId": self.session_id,
+                                                                    "modelId": spec.model})
+        if spec.effort:
+            options = self.setup.get("configOptions") or options
+            thought = next((o for o in options if isinstance(o, dict) and o.get("category") == "thought_level"), None)
+            if thought is not None:
+                value = _match_effort(thought, spec.effort)
+                if value and value != thought.get("currentValue"):
+                    await self._set_option(str(thought.get("id")), value)
+
+    async def _set_option(self, config_id: str, value: str) -> None:
+        assert self.client is not None
+        try:
+            result = await self.client.request("session/set_config_option", {
+                "sessionId": self.session_id, "configId": config_id, "value": value})
+        except AcpError as exc:
+            if config_id == "model":
+                raise NotReady(model_unavailable(value, [])) from exc
+            log.info("agy refused a session option", option=config_id, code=exc.code)
+            return
+        if isinstance(result, dict) and result.get("configOptions"):
+            self.setup["configOptions"] = result["configOptions"]
+
+    async def turn_check(self) -> None:
+        if self.client is None or self.client.closed or self.proc is None or self.proc.returncode is not None:
+            raise SessionLost("agy isn't running")
+
+    @property
+    def alive(self) -> bool:
+        return (not self._closed and self.client is not None and not self.client.closed and self.proc is not None
+                and self.proc.returncode is None)
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        from ai_connections import programs
+
+        client, self.client = self.client, None
+        proc = self.proc
+        if client is not None:
+            client.closed = True
+            with suppress(Exception):
+                if proc is not None and proc.stdin is not None:
+                    proc.stdin.close()
+        if proc is not None and proc.returncode is None:
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(proc.wait(), 2)
+            programs.kill_tree(proc)
+            with suppress(Exception):
+                await asyncio.wait_for(proc.wait(), 5)
+        if client is not None:
+            self._stderr = list(client.stderr)
+            client.stop_reading()
+        self._lost()
+        if not self.spec.persist and self.session_id:
+            await self._forget_conversation()
+
+    async def _forget_conversation(self) -> None:
+        """A PIN profile keeps nothing in agy's own folder: the session's conversation goes at close."""
+        from ai_connections import claude_launch, programs
+
+        if not re.fullmatch(r"[A-Za-z0-9_-]{6,128}", self.session_id or ""):
+            return
+        try:
+            await programs.run([self.spec.program, "conversations", "clean", "--yes", self.session_id],
+                               env=claude_launch.environment(self.spec.declared_env), cwd=self.spec.cwd, timeout=60)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("couldn't remove agy's conversation", error=type(exc).__name__)
+
+    def stderr_tail(self) -> str:
+        lines = self.client.stderr if self.client else getattr(self, "_stderr", [])
+        return "\n".join(lines[-10:])
+
+    def _lost(self) -> None:
+        """The process ended (or was ended) with a turn open."""
+        if not self._turn_open:
+            return
+        if self._cancel_requested:
+            self._end_turn(subtype="interrupted", is_error=False)
+        else:
+            self._end_turn(subtype="error", is_error=True,
+                           error=harness_error(self.stderr_tail(), "Antigravity stopped unexpectedly. Try again."))
+
+    def _exited(self) -> None:
+        if not self._closed:
+            self._lost()
+
+    # -- what the actor calls ------------------------------------------------------------
+
+    async def send(self, item: TurnInput) -> None:
+        if not self.alive:
+            raise SessionLost("agy isn't running")
+        if item.opens_turn:
+            if self._turn_open:
+                raise RuntimeError("a turn is already running")
+            self._turn_open = True
+            self._turn_started = time.monotonic()
+            self._cancel_requested = False
+            self._taken_in = []
+            self._turn_text = []
+            self._held = None
+            self._replied = False
+            self._usage = {}
+            self._emit(Started(session_id=self.session_id or "", version=self.version or "",
+                               tools=sorted(self.ours), servers=[{"name": SERVER_NAME}]))
+            self._prompt(item)
+            return
+        if not self._turn_open or not self.steers_natively:
+            return  # not taken in: the actor sends it again as the next turn
+        self._prompt(item)
+
+    def _prompt(self, item: TurnInput) -> None:
+        assert self.client is not None
+        content: list[dict] = [{"type": "text", "text": item.text}]
+        for image in item.images:
+            content.append({"type": "image", "mimeType": image.get("media_type", "image/jpeg"), "data": image["data"]})
+        request_id, future = self.client.start_request("session/prompt", {"sessionId": self.session_id,
+                                                                           "prompt": content})
+        self._prompts.append((request_id, item.uid))
+        future.add_done_callback(lambda f, rid=request_id: self._prompt_done(rid, f))
+
+    async def events(self) -> AsyncIterator:
+        while True:
+            yield await self._events.get()
+
+    async def interrupt(self) -> None:
+        if not self._turn_open or not self.alive:
+            return
+        self._cancel_requested = True
+        with suppress(SessionLost):
+            await self.client.notify("session/cancel", {"sessionId": self.session_id})
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + CANCEL_SECONDS
+        while self._turn_open and loop.time() < deadline:
+            await asyncio.sleep(0.05)
+        if self._turn_open:
+            log.warning("agy didn't end the turn after a cancel; stopping it")
+            await self.close()
+
+    # -- what agy sends ---------------------------------------------------------------------
+
+    def _emit(self, event) -> None:
+        self._events.put_nowait(event)
+
+    def _accept_oldest(self) -> None:
+        if self._prompts:
+            uid = self._prompts[0][1]
+            if uid not in self._taken_in:
+                self._taken_in.append(uid)
+                self._emit(Accepted(uid=uid))
+
+    def _flush_thought(self) -> None:
+        if self._thought.strip():
+            self._emit(Reasoning(text=self._thought.strip()))
+        self._thought = ""
+
+    def _flush_text(self, *, final: bool = False) -> None:
+        text, self._text = self._text, ""
+        if not text.strip():
+            return
+        self._turn_text.append(text)
+        if final and error_from_text(text, replied=self._replied) is not None:
+            self._held = text  # agy's report of an API failure: the turn's error card instead of a reply
+            return
+        self._replied = True
+        self._emit(Text(text=text.strip(), message_id=None, anchor=None))
+
+    def _notification(self, method: str, params: dict) -> None:
+        if method != "session/update" or params.get("sessionId") != self.session_id:
+            return
+        update = params.get("update") or {}
+        kind = update.get("sessionUpdate")
+        if not self._turn_open:
+            return  # replayed history, or agy's own housekeeping between turns
+        self._accept_oldest()
+        if kind == "agent_message_chunk":
+            self._flush_thought()
+            self._text += _chunk_text(update.get("content"))
+        elif kind == "agent_thought_chunk":
+            self._flush_text()
+            self._thought += _chunk_text(update.get("content"))
+        elif kind == "tool_call":
+            self._flush_thought()
+            self._flush_text()
+            call_id = str(update.get("toolCallId") or "")
+            title = str(update.get("title") or "")
+            tool = stimma_tool(update, self.ours)
+            if tool:
+                self._tool_calls[call_id] = tool
+            self._emit(ToolUse(tool_use_id=call_id, name=tool or title))
+            if update.get("status") in ("completed", "failed"):
+                self._tool_done(call_id, update)
+        elif kind == "tool_call_update":
+            if update.get("status") in ("completed", "failed"):
+                self._tool_done(str(update.get("toolCallId") or ""), update)
+        elif kind == "usage_update":
+            with suppress(TypeError, ValueError):
+                self._context = int(update.get("used"))
+        elif kind == "compaction_update" and update.get("status") == "completed":
+            self._emit(Compacted(trigger="auto"))
+
+    def _tool_done(self, call_id: str, update: dict) -> None:
+        if call_id in self._tool_calls:
+            self._emit(ToolResultCommitted(tool_use_id=call_id, is_error=update.get("status") == "failed",
+                                           text=_content_text(update.get("content"))))
+
+    async def _client_request(self, method: str, params: dict) -> Any:
+        if method == "session/request_permission":
+            return self._permission(params)
+        if method == "elicitation/create":
+            return {"action": "decline"}
+        raise AcpError(-32601, f"{method} isn't offered by Stimma")
+
+    def _permission(self, params: dict) -> dict:
+        """Allow Stimma's own tools; refuse everything else agy has built in. Never waits."""
+        tool_call = params.get("toolCall") or {}
+        options = params.get("options") or []
+        tool = stimma_tool(tool_call, self.ours) if params.get("sessionId") == self.session_id else None
+        if tool:
+            option = _option(options, ("allow_once", "allow_always"))
+            if option:
+                self.allowed.append(tool)
+                return {"outcome": {"outcome": "selected", "optionId": option}}
+        self.denied.append({"title": str(tool_call.get("title") or "")[:200], "kind": tool_call.get("kind")})
+        log.info("refused one of agy's built-in tools", kind=str(tool_call.get("kind") or "other"))
+        option = _option(options, ("reject_once", "reject_always"))
+        if option:
+            return {"outcome": {"outcome": "selected", "optionId": option}}
+        return {"outcome": {"outcome": "cancelled"}}
+
+    def _prompt_done(self, request_id: int, future: asyncio.Future) -> None:
+        index = next((i for i, (rid, _) in enumerate(self._prompts) if rid == request_id), None)
+        if index is None:
+            return
+        _, uid = self._prompts.pop(index)
+        if future.cancelled():
+            exc: Optional[BaseException] = SessionLost("cancelled")
+        else:
+            exc = future.exception()
+        if exc is None and uid not in self._taken_in:
+            self._taken_in.append(uid)
+            self._emit(Accepted(uid=uid))
+        if self._prompts and exc is None:
+            # A later prompt carries the turn on (agy steered it): that one is taken in now,
+            # after what was said before it.
+            self._flush_thought()
+            self._flush_text()
+            for _, later in self._prompts:
+                if later not in self._taken_in:
+                    self._taken_in.append(later)
+                    self._emit(Accepted(uid=later))
+            return
+        if not self._turn_open:
+            return
+        self._flush_thought()
+        self._flush_text(final=True)
+        if exc is not None:
+            if self._cancel_requested:
+                self._end_turn(subtype="interrupted", is_error=False)
+            elif isinstance(exc, AcpError):
+                text = exc.message
+                if exc.code == -32000:
+                    error = signed_out(text)
+                else:
+                    error = error_from_text(text, replied=self._replied) or harness_error(text)
+                self._end_turn(subtype="error", is_error=True, error=error, result=text[:500])
+            else:
+                self._lost()
+            return
+        result = future.result() or {}
+        stop = str(result.get("stopReason") or "end_turn")
+        self._usage = _usage_of(result.get("usage"))
+        text = "".join(self._turn_text)
+        if stop == "cancelled":
+            if self._cancel_requested:
+                self._end_turn(subtype="interrupted", is_error=False)
+            else:
+                self._end_turn(subtype="error", is_error=True,
+                               error=harness_error("cancelled", "Antigravity stopped this turn. Try again."))
+        elif stop == "refusal":
+            # agy turns only a plan quota into this stop reason.
+            self._end_turn(subtype="error", is_error=True, error=plan_limit(reset_time(text), text[:500]),
+                           result=text[:500])
+        elif stop == "max_turn_requests":
+            self._end_turn(subtype="error_max_turns", is_error=True, result=text[:500])
+        elif self._held is not None:
+            self._end_turn(subtype="error", is_error=True, result=self._held[:500],
+                           error=error_from_text(self._held, replied=self._replied))
+        else:
+            self._end_turn(subtype="success", is_error=False, result=text[-500:] or None)
+
+    def _end_turn(self, *, subtype: str, is_error: bool, error: Optional[errors.TurnError] = None,
+                  result: Optional[str] = None) -> None:
+        if not self._turn_open:
+            return
+        self._turn_open = False
+        self._prompts.clear()
+        usage = dict(self._usage)
+        if self._context:
+            usage["context_tokens"] = self._context
+        model = self.spec.model or ""
+        self._emit(TurnEnded(
+            session_id=self.session_id or "", subtype=subtype, is_error=is_error, result=result,
+            taken_in=list(self._taken_in), usage=usage, model_usage={model: {}} if model else None,
+            api_error_status=None, terminal_reason=None,
+            duration_ms=int((time.monotonic() - self._turn_started) * 1000), error=error,
+        ))
+
+
+def _chunk_text(content: Any) -> str:
+    if isinstance(content, dict) and content.get("type") == "text":
+        return str(content.get("text") or "")
+    if isinstance(content, list):
+        return "".join(_chunk_text(c) for c in content)
+    return ""
+
+
+def _content_text(content: Any) -> str:
+    parts = []
+    for block in content or []:
+        if isinstance(block, dict):
+            inner = block.get("content") if block.get("type") == "content" else block
+            parts.append(_chunk_text(inner))
+    return "\n".join(p for p in parts if p)[:2000]
+
+
+def _option_values(option: dict) -> list[str]:
+    values = []
+    for entry in option.get("options") or []:
+        if not isinstance(entry, dict):
+            continue
+        if "value" in entry:
+            values.append(str(entry["value"]))
+        for inner in entry.get("options") or []:  # grouped options
+            if isinstance(inner, dict) and "value" in inner:
+                values.append(str(inner["value"]))
+    return values
+
+
+_EFFORT_NAMES = {"xhigh": ("xhigh", "extra", "extra high"), "max": ("max", "maximum")}
+
+
+def _match_effort(option: dict, effort: str) -> Optional[str]:
+    wanted = {effort.lower(), *_EFFORT_NAMES.get(effort.lower(), ())}
+    for entry in option.get("options") or []:
+        if not isinstance(entry, dict):
+            continue
+        value = str(entry.get("value") or "")
+        name = str(entry.get("name") or "")
+        if value.lower() in wanted or name.lower() in wanted:
+            return value
+    return None
+
+
+def _usage_of(usage: Any) -> dict:
+    if not isinstance(usage, dict):
+        return {}
+    return {
+        "input_tokens": int(usage.get("inputTokens") or 0),
+        "output_tokens": int(usage.get("outputTokens") or 0),
+        "cache_read_input_tokens": int(usage.get("cachedReadTokens") or 0),
+        "cache_creation_input_tokens": int(usage.get("cachedWriteTokens") or 0),
+        "reasoning_tokens": int(usage.get("thoughtTokens") or 0),
+    }
+
+
+def session_capabilities(session: AcpSession) -> Capabilities:
+    return NATIVE_STEER if session.steers_natively else CAPABILITIES
+
+
+# -- attaching a session to a chat's actor ---------------------------------------------------
+
+
+async def attach(actor, db_session, chat, route, prior: list) -> bool:
+    """Make sure the actor has a live agy session for this turn. True when it must be seeded."""
+    import tempfile
+    from pathlib import Path
+
+    from ai_connections.antigravity import provider as agy
+    from config import get_settings
+    from core.listener import port
+
+    from .. import actor as actor_module
+    from .. import seeding, sessions
+    from ..mcp.endpoint import endpoint
+    from ..mcp.grants import grants
+    from ..mcp.tools import chat_tool_names
+    from ..prompts import system_prompt
+    from ..tool_calls import execution_workspace_dir, tool_scope
+
+    located = await agy.locate()
+    if located is None:
+        raise actor_module._NotReady(not_installed())
+    provider = next((p for p in get_settings().llm_providers if p.id == route.provider_id), None)
+    declared = agy.chat_env(located, dict(getattr(provider, "env", {}) or {}))
+    home = declared.get("HOME") or declared.get("USERPROFILE") or str(Path.home())
+    bind = sessions.binding(actor.profile_id, route.provider_id, home)
+    persist = not actor_module._profile_has_pin(actor.profile_id)
+    revision = seeding.revision(prior)
+    row = await sessions.current(db_session, actor.chat_id, driver=DRIVER)
+    workspace = str(execution_workspace_dir(chat))
+    scope = tool_scope(chat)
+
+    current = actor.session
+    warm = (isinstance(current, AcpSession) and current.alive and not actor.tools_lost
+            and grants.is_live(actor.grant) and row is not None and row.id == actor.session_row_id
+            and row.binding == bind and row.transcript_revision == revision and actor.route == route
+            and current.spec.declared_env == declared)
+    if warm:
+        await current.turn_check()
+        return False
+
+    await actor.close()
+    why = sessions.needs_fresh(row, bind=bind, revision=revision, persist=persist)
+    resume = row.vendor_session_id if why is None and row is not None else None
+    token, grant = grants.issue_chat(profile_id=actor.profile_id, chat_id=actor.chat_id, workspace_dir=workspace,
+                                     tool_scope=scope, generation=actor.generation)
+    spec = SessionSpec(
+        program=str(located.path), declared_env=declared, cwd=workspace,
+        system_prompt=await system_prompt(db_session, chat),
+        mcp_url=f"http://127.0.0.1:{port()}/agent-mcp/", mcp_token=token,
+        tool_names=chat_tool_names(scope), model=route.model_id, effort=route.effort,
+        resume=resume, persist=persist,
+    )
+    await actor_module._prepare_workspace(workspace, chat)
+    url_file = Path(tempfile.mkdtemp(prefix="stimma-agy-")) / "sign-in.url"
+    harness = AcpSession(spec, auth_url_file=str(url_file))
+    try:
+        await harness.start()
+    except NotReady as exc:
+        grants.revoke_chat(actor.profile_id, actor.chat_id)
+        raise actor_module._NotReady(exc.error) from None
+    except (asyncio.TimeoutError, SessionLost, OSError) as exc:
+        grants.revoke_chat(actor.profile_id, actor.chat_id)
+        raise actor_module._NotReady(harness_error(f"{type(exc).__name__}: {exc}",
+                                                   "The Antigravity CLI didn't start. Try again.")) from None
+    if not await _tools_attached(endpoint, grant.grant_id):
+        await harness.close()
+        grants.revoke_chat(actor.profile_id, actor.chat_id)
+        raise actor_module._NotReady(tools_not_connected("agy never listed Stimma's tools"))
+    actor.session, actor.grant, actor.route, actor.tools_lost = harness, grant, route, False
+    actor.context_digest = None
+    from database import RuntimeSession
+
+    if not harness.resumed:
+        if row is not None:
+            row.state = "stale"
+        row = RuntimeSession(chat_id=actor.chat_id, driver=DRIVER, model=route.model_id, binding=bind,
+                             persist=persist, transcript_revision=revision, state="active")
+        db_session.add(row)
+    row.vendor_session_id = harness.session_id
+    row.model = route.model_id
+    await db_session.commit()
+    actor.session_row_id = row.id
+    return not harness.resumed and bool(prior)
+
+
+async def _tools_attached(endpoint, grant_id: str) -> bool:
+    """Our endpoint saw agy's initialize and tools/list with this session's token."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + MCP_ATTACH_SECONDS
+    while loop.time() < deadline:
+        if {"initialize", "tools/list"} <= endpoint.attached(grant_id):
+            return True
+        await asyncio.sleep(0.1)
+    return False
+
+
+async def remove_conversations(session, chat_id: int) -> int:
+    """Chat deleted: agy's saved conversations for every session the chat used go too."""
+    from sqlalchemy import select
+
+    from ai_connections import claude_launch, programs
+    from ai_connections.antigravity import provider as agy
+    from config import get_settings
+    from database import RuntimeSession
+
+    rows = (await session.execute(select(RuntimeSession).where(
+        RuntimeSession.chat_id == chat_id, RuntimeSession.driver == DRIVER))).scalars().all()
+    ids = sorted({r.vendor_session_id for r in rows if r.vendor_session_id
+                  and re.fullmatch(r"[A-Za-z0-9_-]{6,128}", r.vendor_session_id)})
+    if not ids:
+        return 0
+    located = await agy.locate()
+    if located is None:
+        return 0
+    provider = next((p for p in get_settings().llm_providers if p.kind == DRIVER and not p.deleted_at), None)
+    env = claude_launch.environment(agy.chat_env(located, dict(getattr(provider, "env", {}) or {})))
+    try:
+        res = await programs.run([str(located.path), "conversations", "clean", "--yes", *ids], env=env,
+                                 cwd=agy.workdir(), timeout=60)
+    except Exception as exc:  # noqa: BLE001 - deletion goes on regardless
+        log.warning("couldn't remove agy's conversations", error=type(exc).__name__)
+        return 0
+    for row in rows:
+        row.state = "closed"
+    return len(ids) if res.code == 0 else 0
