@@ -752,3 +752,36 @@ async def test_a_flow_chat_runs_on_claude_with_the_flow_tools(client, db_session
         assert q("flow_update") in offered and q("run_code") not in offered
     finally:
         await actors.forget("default", chat_id)
+
+
+async def test_a_first_turn_that_stalls_leaves_nothing_behind(client, db_session, chat, events, fake, sandbox,
+                                                              monkeypatch):
+    """Claude goes silent on the chat's first turn: its session is recorded before it closes, so the
+    retry starts afresh and deleting the chat removes both transcripts."""
+    from claude_agent_sdk import project_key_for_directory
+
+    from agent.v2.workspace import get_workspace_dir
+    from agent_runtime import actor as actor_module
+    from database import RuntimeSession
+
+    monkeypatch.setattr(actor_module, "SILENT_TURN_SECONDS", 2.0)
+    monkeypatch.setattr(actor_module, "WATCH_SECONDS", 0.2)
+    monkeypatch.setattr(actor_module, "RETRY_BACKOFF_SECONDS", (1.5,))
+    fake.script(Reply(text="Too late.", delay=10), Reply(text="Answered on the retry."))
+    await send(client, chat, "hello")
+    stopped = await turn_ends(events, chat, timeout=40)
+    assert stopped[-1]["reason"] == "error"
+    async with db_session() as session:
+        rows = (await session.execute(select(RuntimeSession).where(RuntimeSession.chat_id == chat))).scalars().all()
+    stalled = [r for r in rows if r.vendor_session_id]
+    assert stalled, "the stalled session is recorded"
+    assert stalled[-1].transcript_revision == "stalled", "and never resumed"
+    first_session = stalled[-1].vendor_session_id
+    assert any(first_session in path for path in json.loads(stalled[-1].transcript_files))
+    await turn_ends(events, chat, count=2, timeout=60)
+    folder = sandbox / "config" / "projects" / project_key_for_directory(str(get_workspace_dir(chat, None)))
+    await wait_until(lambda: _exists(folder, "*.jsonl"), 10)
+    response = await client.delete(f"/api/chats/{chat}")
+    assert response.status_code == 200
+    left = sorted(p.name for p in folder.iterdir()) if folder.exists() else []
+    assert left == [], left

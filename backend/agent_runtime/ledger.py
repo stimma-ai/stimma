@@ -90,6 +90,8 @@ class Running:
     detach_timer: Optional[asyncio.TimerHandle] = None
     done: asyncio.Event = field(default_factory=asyncio.Event)
     receipt: Optional[Receipt] = None
+    # Settling it after its turn ended has been taken on (once per job, however many turns end).
+    settle_claimed: bool = False
 
     @property
     def key(self) -> tuple[str, int]:

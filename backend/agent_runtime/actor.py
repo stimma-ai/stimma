@@ -570,10 +570,14 @@ class ChatActor:
         except TurnStalled as exc:
             # The watchdog: nothing from the harness and nothing running. The session
             # is closed (a hung process is no use) and the inputs wait on the backoff;
-            # a turn that did nothing at all is retaken whole, on a fresh session.
+            # a turn that did nothing at all is retaken whole. What the session left
+            # behind (its id, its transcript files) is recorded before it closes, so
+            # deleting the chat removes it even when this was the chat's first turn;
+            # the next turn never resumes it.
+            async with _db(self.profile_id).async_session_maker() as session:
+                await self._save_session(session, revision=False)
             await self.close()
-            if not exc.worked:
-                await self._start_afresh(turn.driver)
+            await self._start_afresh(turn.driver)
             await self._failed(turn, errors.stalled(_who(turn.driver), exc.seconds), retake=not exc.worked)
         except (SessionLost, ToolsNotConnected) as exc:
             await self.close()
@@ -888,7 +892,11 @@ class ChatActor:
             self.wake.set()
 
     async def _start_afresh(self, driver: str) -> None:
-        """The next turn starts a new vendor session (seeded from the chat), not a resume of this one."""
+        """The next turn starts a new vendor session (seeded from the chat), not a resume of this one.
+
+        Only the resume is given up: the session's id and transcript files stay
+        recorded, so deleting the chat still removes them.
+        """
         from .drivers.acp import DRIVER as ACP_DRIVER
 
         name = {"claude": "claude", "antigravity": ACP_DRIVER}.get(driver)
@@ -909,8 +917,12 @@ class ChatActor:
         Either way the chat is told once it settles, so the result reaches
         the model as a notification turn (deduped by job).
         """
-        from database import RuntimeJob
+        from database import Chat, ChatItem, RuntimeJob
 
+        # Once per job: a later turn ending while it still runs leaves it to the first.
+        if run.settle_claimed:
+            return
+        run.settle_claimed = True
         if run.tool_name in DETACHABLE and await ledger.detach(run.key, reason="long", wake=True):
             return
         try:
@@ -926,36 +938,44 @@ class ChatActor:
                     await ledger.write_receipt(session, run.job_id, Receipt.text(
                         f"Error: {error.message}", is_error=True), "failed")
                     await session.commit()
-            run.task.cancel()
-            await asyncio.wait({run.task}, timeout=CANCEL_WAIT_SECONDS)
+                else:
+                    # It settled on its own as the limit passed: its own result stands.
+                    stopped, error = False, None
+            if stopped:
+                run.task.cancel()
+                await asyncio.wait({run.task}, timeout=CANCEL_WAIT_SECONDS)
         if self.ended or (not notify and error is None):
             return
-        from database import ChatItem
 
         uid = f"job-{run.job_id}"
         async with _db(self.profile_id).async_session_maker() as session:
             row = await session.get(RuntimeJob, run.job_id)
-            if row is None or row.deleted_at is not None or await inputs.exists(session, self.chat_id, uid):
+            chat = await session.get(Chat, self.chat_id)
+            if (row is None or row.deleted_at is not None or chat is None or chat.deleted_at is not None
+                    or (not stopped and row.state == "cancelled")  # Stop ended it: nothing to tell
+                    or await inputs.exists(session, self.chat_id, uid)):
                 return
-            if error is not None:
-                await errors.write(session, _ws(), self.chat_id, error)
-            if not notify:
-                await session.commit()
-                return
-            # The result itself goes with the turn (as a late result); this says why that turn runs.
-            text = (f"The {run.tool_name} call {row.tool_use_id}, still running when your turn ended, has "
-                    f"{'been stopped' if stopped else 'finished'}.")
-            item = ChatItem(chat_id=self.chat_id, item_type="user_message", message_text=text,
-                            item_metadata=json.dumps({"runtime_job": run.job_id}))
-            session.add(item)
-            await session.flush()
-            session.add(inputs.new(self.chat_id, "notification", uid, {"text": text}, source_item_id=item.id))
+            # The card and the notification that dedupes it are one transaction.
+            card = errors.add(session, self.chat_id, error) if error is not None else None
+            item = None
+            if notify:
+                # The result itself goes with the turn (as a late result); this says why that turn runs.
+                text = (f"The {run.tool_name} call {row.tool_use_id}, still running when your turn ended, has "
+                        f"{'been stopped' if stopped else 'finished'}.")
+                item = ChatItem(chat_id=self.chat_id, item_type="user_message", message_text=text,
+                                item_metadata=json.dumps({"runtime_job": run.job_id}))
+                session.add(item)
+                await session.flush()
+                session.add(inputs.new(self.chat_id, "notification", uid, {"text": text}, source_item_id=item.id))
             await session.commit()
-            await _ws().broadcast("chat_item_created", {"chat_id": self.chat_id, "item": item.to_dict()})
-        if not self.stopped:
+            for created in (card, item):
+                if created is not None:
+                    await _ws().broadcast("chat_item_created", {"chat_id": self.chat_id, "item": created.to_dict()})
+        if item is not None and not self.stopped:
             self.signal()
 
-    async def _save_session(self, session) -> None:
+    async def _save_session(self, session, *, revision: bool = True) -> None:
+        """Record the vendor session (its id and transcript files) and, with ``revision``, what it can resume from."""
         from database import RuntimeSession
 
         if self.session_row_id is None or self.session is None:
@@ -970,9 +990,10 @@ class ChatActor:
                 config = sessions.config_dir(claude_launch.environment(self.session.spec.declared_env))
                 sessions.add_files(row, sessions.transcript_files(config, self.session.spec.cwd,
                                                                   self.session.session_id))
-        # From the turn's start: an item deleted or edited during the turn makes the next turn start afresh.
-        row.transcript_revision = seeding.revision_after_turn(self.turn_history,
-                                                              await seeding.history(session, self.chat_id))
+        if revision:
+            # From the turn's start: an item deleted or edited during the turn makes the next turn start afresh.
+            row.transcript_revision = seeding.revision_after_turn(self.turn_history,
+                                                                  await seeding.history(session, self.chat_id))
         await session.commit()
 
     async def _end_with_error(self, error: errors.TurnError, session=None) -> None:

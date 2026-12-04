@@ -2356,3 +2356,84 @@ async def test_a_shell_card_shows_the_command_not_what_the_model_says_about_it(d
         assert "_display_name" not in shown
     finally:
         grants.revoke_chat("default", chat_id)
+
+
+async def _left_running(db_session, monkeypatch, name, work_of):
+    from agent_runtime import actor as actor_module
+    from agent_runtime.actor import ChatActor
+    from agent_runtime.ledger import Ledger, ledger
+    from utils.websocket import ws_manager
+
+    monkeypatch.setattr(ws_manager, "broadcast", Broadcasts().broadcast)
+    monkeypatch.setattr(actor_module, "ORPHAN_LIMIT_SECONDS", 0.5)
+    chat_id = await _chat(db_session, name)
+    actor = ChatActor("default", chat_id)
+    monkeypatch.setattr(actor, "signal", lambda: None)
+    async with db_session() as session:
+        row = Ledger.new_row(chat_id, 1, "toolu_left", "bash", {"command": "sleep"}, state="running")
+        session.add(row)
+        await session.commit()
+        job_id = row.id
+    return chat_id, actor, job_id, ledger.start(job_id, actor.key, "bash", work_of(job_id))
+
+
+async def _settled(db_session, chat_id):
+    from database import RuntimeInput
+
+    async with db_session() as session:
+        cards = (await session.execute(select(ChatItem).where(
+            ChatItem.chat_id == chat_id, ChatItem.item_type == "error"))).scalars().all()
+        notes = (await session.execute(select(RuntimeInput).where(RuntimeInput.chat_id == chat_id))).scalars().all()
+        told = (await session.execute(select(ChatItem).where(
+            ChatItem.chat_id == chat_id, ChatItem.item_type == "user_message"))).scalars().all()
+    return cards, notes, told
+
+
+async def test_a_call_left_running_across_two_turn_ends_is_settled_once(db_session, monkeypatch):
+    from agent_runtime.ledger import Receipt
+
+    def hangs(job_id):
+        async def work() -> Receipt:
+            await asyncio.sleep(3600)
+            return Receipt.text("never")
+        return work
+
+    chat_id, actor, job_id, run = await _left_running(db_session, monkeypatch, "Two turn ends", hangs)
+    try:
+        # A turn ends with it running, then the next one does too.
+        outcomes = await asyncio.wait_for(asyncio.gather(
+            actor._settle_left_running(run), actor._settle_left_running(run), return_exceptions=True), 10)
+    finally:
+        run.task.cancel()
+    assert outcomes == [None, None]
+    cards, notes, told = await _settled(db_session, chat_id)
+    assert [json.loads(c.item_metadata)["error_type"] for c in cards] == ["call_stalled"]
+    assert [n.input_uid for n in notes] == [f"job-{job_id}"] and len(told) == 1
+
+
+async def test_a_call_whose_result_lands_at_the_limit_keeps_it(db_session, monkeypatch):
+    """Its own receipt is in when the limit passes: no "stopped" card, and the call isn't cancelled."""
+    from agent_runtime.ledger import Receipt, ledger
+
+    def settles_then_lingers(job_id):
+        async def work() -> Receipt:
+            async with db_session() as session:
+                await ledger.write_receipt(session, job_id, Receipt.text("made it"), "done")
+                await session.commit()
+            await asyncio.sleep(3600)  # still winding down when the limit passes
+            return Receipt.text("made it")
+        return work
+
+    chat_id, actor, job_id, run = await _left_running(db_session, monkeypatch, "Result at the limit",
+                                                      settles_then_lingers)
+    try:
+        await asyncio.wait_for(actor._settle_left_running(run), 10)
+        assert not run.task.done(), "its own result stands; nothing cancels it"
+    finally:
+        run.task.cancel()
+    async with db_session() as session:
+        row = await session.get(RuntimeJob, job_id)
+        assert row.state == "done" and Receipt.from_json(row.receipt).summary() == "made it"
+    cards, notes, told = await _settled(db_session, chat_id)
+    assert cards == []
+    assert len(notes) == 1 and "has finished" in told[0].message_text
