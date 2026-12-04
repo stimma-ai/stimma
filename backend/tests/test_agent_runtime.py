@@ -1578,6 +1578,67 @@ async def test_a_warm_claude_process_is_reused_only_under_a_known_unchanged_sign
         await actor.close()
 
 
+async def test_a_cold_claude_resume_needs_the_same_known_sign_in(db_session, claude_connection, monkeypatch, tmp_path):
+    """A saved session resumes in a new process only under the sign-in it ran as; an unknown one reseeds."""
+    from ai_connections.claude import provider as claude
+    from ai_connections.connection import Located
+    from agent_runtime import actor as actor_module
+    from agent_runtime import sessions
+    from agent_runtime.actor import ChatActor
+    from agent_runtime.drivers.claude import ClaudeSession
+    from agent_runtime.mcp.endpoint import endpoint
+    from agent_runtime.routing import chat_route
+
+    async with db_session() as session:
+        chat = Chat(name="Cold resume", model_slug=CLAUDE_SLUG)
+        session.add(chat)
+        await session.commit()
+    started = []
+    path = tmp_path / "claude"
+
+    async def locate():
+        return Located(path=path, source="own")
+
+    async def start(self):
+        started.append(self.spec)
+        self.client = object()
+
+    async def nothing(*args, **kwargs):
+        return None
+
+    async def close(self):
+        self.client = None
+
+    monkeypatch.setattr(claude, "locate", locate)
+    monkeypatch.setattr(ClaudeSession, "start", start)
+    monkeypatch.setattr(ClaudeSession, "close", close)
+    monkeypatch.setattr(endpoint, "attached", lambda grant_id: {"initialize", "tools/list"})
+    monkeypatch.setattr(actor_module, "_prepare_workspace", nothing)
+    monkeypatch.setattr(actor_module, "_profile_has_pin", lambda profile_id: False)
+    actor = ChatActor("default", chat.id)
+
+    async def cold_turn(account):
+        await actor.close()  # a new process: only the saved session can carry on
+        _signed_in(monkeypatch, claude, path, account)
+        async with db_session() as session:
+            await actor._ensure_session(session, chat, await chat_route(session, chat), [])
+            row = await sessions.current(session, chat.id)
+            if not row.vendor_session_id:
+                row.vendor_session_id = f"session-{len(started)}"
+                await session.commit()
+        return started[-1].resume
+
+    try:
+        assert await cold_turn("one@example.com") is None
+        assert await cold_turn("one@example.com") == "session-1", "same sign-in: resumed"
+        assert await cold_turn("two@example.com") is None, "another account: seeded afresh"
+        assert await cold_turn(None) is None, "signed in again, not read yet: never resumed"
+        assert await cold_turn("two@example.com") is None
+        assert await cold_turn("two@example.com") == "session-5"
+    finally:
+        await actor.close()
+
+
 # -- Stop and the queue -----------------------------------------------------------------------------
 
 

@@ -1,7 +1,8 @@
 """Harness sessions for a chat (``runtime_sessions``): which one to resume, and its transcript files.
 
-A session is resumed only while it is bound to the same profile, connection
-and sign-in home, and the chat's history up to its last turn is unchanged;
+A session is resumed only while it is bound to the same profile, connection,
+sign-in home and known sign-in (an unknown one never matches), and the chat's
+history up to its last turn is unchanged;
 otherwise the next turn starts a new session seeded from the chat items. On
 a PIN-protected profile, sessions are never saved (no resume, a fresh seed
 for every new process), so nothing from that profile lands in the user's
@@ -29,6 +30,7 @@ log = get_logger(__name__)
 
 
 def binding(profile_id: str, provider_id: str, config_dir: str) -> str:
+    """``config_dir`` carries the sign-in home and the sign-in it ran as (a driver's own key for both)."""
     return hashlib.sha256(f"{profile_id}|{provider_id}|{config_dir}".encode()).hexdigest()[:24]
 
 

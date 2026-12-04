@@ -570,13 +570,15 @@ class ChatActor:
         declared = claude.chat_env(located, dict(getattr(provider, "env", {}) or {}))
         config = sessions.config_dir(claude_launch.environment(declared))
         persist = not _profile_has_pin(self.profile_id)
-        bind = sessions.binding(self.profile_id, route.provider_id, config)
+        account = _sign_in(claude, located, declared)
+        # A saved session resumes only under the sign-in it ran as; an unknown one never matches.
+        bind = sessions.binding(self.profile_id, route.provider_id,
+                                f"{config}|{account or 'unknown-' + uuid.uuid4().hex}")
         revision = seeding.revision(prior)
         row = await sessions.current(session, self.chat_id)
         workspace = str(execution_workspace_dir(chat))
         fingerprint = sessions.fingerprint(persist=persist, binding=bind, program=str(located.path),
                                            declared=declared, model=route.model_id, effort=route.effort)
-        account = _sign_in(claude, located, declared)
 
         # Reused only when Stimma knows the process runs as the same sign-in now:
         # an unknown one on either side may be another account.
