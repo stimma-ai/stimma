@@ -100,6 +100,7 @@ def data_dir(monkeypatch, tmp_path):
     monkeypatch.setenv("STIMMA_DATA_DIR", str(tmp_path / "data"))
     (tmp_path / "data").mkdir()
     model_series.store.reset()
+    monkeypatch.setattr(model_series, "_background", None)
     yield tmp_path / "data"
     model_series.store.reset()
 
@@ -501,6 +502,165 @@ class TestRolesFollowNewerModels:
         settings.profiles = [_profile({"chat": "auto"})]
         picker.sync_models("claude", claude_mod.reduce_models(claude_fixture()))
         assert settings.saved == {}
+
+
+class TestOnlyFreshListsMoveRoles:
+    @pytest.fixture
+    def settings(self, monkeypatch, data_dir):
+        import routes.models as models_route
+
+        settings = SimpleNamespace(llm_providers=[], profiles=[])
+        saved = {}
+        monkeypatch.setattr(models_route, "get_settings", lambda: settings)
+        monkeypatch.setattr(models_route, "_save_providers",
+                            lambda providers: setattr(settings, "llm_providers", providers))
+        monkeypatch.setattr(picker, "save_profile_agents", saved.update)
+        settings.saved = saved
+        return settings
+
+    def test_a_fallback_list_never_rewrites_saved_models_or_choices(self, settings):
+        picker.sync_models("claude", connection.ModelList(claude_mod.reduce_models(claude_fixture()), live=True))
+        settings.profiles = [_profile({"chat": "claude-plan:claude-opus-5-5"})]
+        fallback = connection.ModelList(claude_mod.reduce_models(CLAUDE.fallback_raw()), live=False)
+        picker.sync_models("claude", fallback)
+        assert settings.saved == {}
+        assert [m.model_id for m in settings.llm_providers[0].models] == [
+            "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
+        saved_list = connection.ModelList(claude_mod.reduce_models(
+            [i for i in claude_fixture() if "opus" not in i["value"]]), live=False)
+        picker.sync_models("claude", saved_list)
+        assert settings.saved == {}
+
+    async def test_a_fallback_connection_fills_roles_from_the_saved_models(self, settings, monkeypatch):
+        picker.sync_models("claude", connection.ModelList(claude_mod.reduce_models(claude_fixture()), live=True))
+        filled = {}
+
+        async def fill_roles(*, agent, fast, missing=None):
+            filled.update(agent=agent, fast=fast)
+
+        monkeypatch.setattr(picker, "fill_roles", fill_roles)
+        fallback = connection.ModelList(claude_mod.reduce_models(CLAUDE.fallback_raw()), live=False)
+        await picker.plan_connected("claude", fallback)
+        assert filled == {"agent": "claude-plan:claude-opus-5-5", "fast": "claude-plan:claude-haiku-5-5"}
+
+    def test_a_choice_never_moves_to_an_alias(self, settings):
+        picker.sync_models("claude", claude_mod.reduce_models(claude_fixture()))
+        settings.profiles = [_profile({"chat": "claude-plan:claude-opus-5-5"})]
+        picker.sync_models("claude", claude_mod.reduce_models(CLAUDE.fallback_raw()), live=True)
+        assert settings.saved == {}
+
+    async def test_a_choice_never_moves_to_an_older_version(self, settings):
+        settings.llm_providers = [LLMProviderConfig(
+            id="plan", kind="chatgpt", name="ChatGPT", base_url="https://api.openai.com/v1",
+            models=[LLMProviderModelConfig(id="plan:gpt-6.2-sol", model_id="gpt-6.2-sol", name="Sol")],
+        )]
+        settings.profiles = [_profile({"chat": "plan:gpt-6.2-sol"})]
+        await chatgpt_conn.sync_model_settings([{"id": "gpt-6.1-sol", "name": "Sol"}])
+        assert settings.saved == {}
+        assert picker.newer_models("chatgpt", "plan", ["plan:gpt-6.2-sol"], [SimpleNamespace(id="gpt-6.1-sol")]) == {}
+        assert picker.newer_models("chatgpt", "plan", ["plan:gpt-6.1-sol"],
+                                   [SimpleNamespace(id="gpt-6.2-sol")]) == {"plan:gpt-6.1-sol": "plan:gpt-6.2-sol"}
+
+    async def test_a_saved_chatgpt_list_never_moves_roles(self, settings):
+        settings.llm_providers = [LLMProviderConfig(
+            id="plan", kind="chatgpt", name="ChatGPT", base_url="https://api.openai.com/v1",
+            models=[LLMProviderModelConfig(id="plan:gpt-6.1-sol", model_id="gpt-6.1-sol", name="Sol")],
+        )]
+        settings.profiles = [_profile({"chat": "plan:gpt-6.1-sol"})]
+        await chatgpt_conn.sync_model_settings(chatgpt_fixture(), follow=False)
+        assert settings.saved == {}
+
+    async def test_a_failed_claude_discovery_is_not_a_fresh_list(self, claude_world, monkeypatch):
+        monkeypatch.setenv("FAKE_CLAUDE_INIT_FAILS", "1")
+        programs.set_enabled("claude", True)
+        model_series.save_last_seen("claude", claude_fixture())
+        models = await CLAUDE.list_models()
+        assert [m.id for m in models][0] == "claude-opus-5-5" and models.live is False
+
+
+class TestSeriesListReachesThePicker:
+    async def test_a_cached_live_list_is_reduced_with_the_series_list_in_use_now(self, claude_world, cloud,
+                                                                                  monkeypatch):
+        monkeypatch.setenv("FAKE_CLAUDE_INIT", str(FIXTURES / "claude_initialize.json"))
+        programs.set_enabled("claude", True)
+        cloud.serve(model_series.load_bundled())
+        assert [m.id for m in await CLAUDE.list_models()][-1] == "claude-haiku-5-5"
+        cloud.serve(bundled_with("claude", retired=["claude-haiku-*"]))
+        monkeypatch.setattr(picker, "series_list_changed", _no_resync)
+        assert await model_series.refresh(force=True) is True
+        models = await CLAUDE.list_models()
+        assert [m.id for m in models] == ["claude-opus-5-5", "claude-sonnet-5-5"] and models.live is True
+        assert len([r for r in claude_world.runs() if r.get("initialize")]) == 1, "the plan was asked once"
+
+    async def test_the_picker_refresh_fetches_a_due_series_list_in_the_background(self, cloud, monkeypatch):
+        import routes.models as models_route
+
+        changed = []
+
+        async def series_list_changed():
+            changed.append(True)
+
+        monkeypatch.setattr(picker, "series_list_changed", series_list_changed)
+        cloud.serve(bundled_with("chatgpt", retired=["gpt-6-luna"]))
+        monkeypatch.setattr(models_route, "_program_plans_refreshed", {})
+        models_route._refresh_program_plans()
+        assert model_series._background is not None
+        await model_series._background
+        assert cloud.hits == 1 and changed == [True]
+        assert model_series.classify("chatgpt", "gpt-6-luna") is None
+
+    async def test_chatgpt_sign_in_brings_the_series_list_up_to_date(self, cloud, monkeypatch):
+        cloud.serve(bundled_with("chatgpt", retired=["gpt-6-luna"]))
+        monkeypatch.setattr(picker, "series_list_changed", _no_resync)
+        synced = []
+
+        async def sync(entries, **kwargs):
+            synced.append([m.id for m in chatgpt_conn.to_models(entries)])
+
+        async def nothing_missing():
+            return []
+
+        async def connected(*args, **kwargs):
+            pass
+
+        account = SimpleNamespace(models=chatgpt_fixture())
+        task = asyncio.get_running_loop().create_future()
+        task.set_result(None)
+        sign_in = SimpleNamespace(task=task, cancelled=False, account=account, error=None)
+        monkeypatch.setattr(chatgpt_conn, "sync_model_settings", sync)
+        monkeypatch.setattr(picker, "roles_without_model", nothing_missing)
+        monkeypatch.setattr(picker, "plan_connected", connected)
+        session = chatgpt_conn.Session(kind="chatgpt")
+        sessions.register(session)
+        await chatgpt_conn.provider._watch(session, sign_in)
+        assert cloud.hits == 1 and synced and "gpt-6-luna" not in synced[0]
+
+    async def test_program_plans_are_asked_again_after_a_while(self, data_dir, monkeypatch):
+        import ai_connections
+        import routes.models as models_route
+
+        asked = []
+
+        class Plan:
+            async def refresh_picker(self):
+                asked.append(True)
+
+        refreshed = {}
+        monkeypatch.setattr(models_route, "_program_plans_refreshed", refreshed)
+        monkeypatch.setattr(ai_connections, "get_provider", lambda kind: Plan())
+        monkeypatch.setattr(programs, "is_enabled", lambda kind: kind == "claude")
+        for _ in range(2):
+            models_route._refresh_program_plans()
+            await asyncio.gather(*models_route._program_plan_refreshes)
+        assert len(asked) == 1
+        refreshed["claude"] -= models_route.PLAN_REFRESH_SECONDS
+        models_route._refresh_program_plans()
+        await asyncio.gather(*models_route._program_plan_refreshes)
+        assert len(asked) == 2
+
+
+async def _no_resync():
+    pass
 
 
 def test_bundled_list_is_valid():

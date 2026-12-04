@@ -24,7 +24,7 @@ from core.logging import get_logger
 
 from . import model_series, programs, sessions
 from .base import Limit, Model, ProgramSource, SessionInput
-from .connection import Account, Located, ModelList, ProgramConnection, wait_for_sign_in
+from .connection import Account, Located, ProgramConnection, wait_for_sign_in
 from .programs import ConnectionError_, ManagedProgram, Release
 
 log = get_logger(__name__)
@@ -290,22 +290,21 @@ class AntigravityConnection(ProgramConnection):
             programs.kill_tree(proc)
             await proc.wait()
 
-    async def fetch_models(self, located: Located) -> list[Model]:
-        """``agy models``; the last list seen when agy can't give one."""
-        await model_series.refresh()
-        rows: list[tuple[str, str]] = []
+    async def fetch_raw(self, located: Located) -> Optional[list]:
+        """``agy models`` as ``[id, name]`` rows."""
         try:
             res = await programs.run([str(located.path), "models"], env=self.env(located),
                                      cwd=self.workdir(), timeout=45)
-            rows = parse_models_text(res.stdout)
         except asyncio.TimeoutError:
             log.warning("agy models timed out")
-        if rows:
-            model_series.save_last_seen(self.kind, [list(r) for r in rows])
-            return ModelList(reduce_models(rows), live=True)
-        saved = model_series.last_seen(self.kind) or [
-            [m["id"], m.get("name") or m["id"]] for m in model_series.fallback(self.kind)]
-        return ModelList(reduce_models(saved), live=False)
+            return None
+        return [list(r) for r in parse_models_text(res.stdout)] or None
+
+    def reduce_raw(self, raw: list) -> list[Model]:
+        return reduce_models(raw)
+
+    def fallback_raw(self) -> list:
+        return [[m["id"], m.get("name") or m["id"]] for m in model_series.fallback(self.kind)]
 
 
 async def _acp_logout(proc) -> None:

@@ -6,6 +6,7 @@ merging Stimma Cloud catalog entries with locally configured endpoints.
 """
 import asyncio
 import os
+import time
 from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import urlparse
@@ -713,21 +714,31 @@ async def _test_local_provider_model(
     return results
 
 
-_chatgpt_catalog_refreshed: set[str] = set()
+# How often the pickers ask each connected plan for its model list again.
+PLAN_REFRESH_SECONDS = 15 * 60
+_chatgpt_catalog_refreshed: dict[str, float] = {}
+
+
+def _due(last: dict, key: str) -> bool:
+    at = last.get(key)
+    return at is None or time.monotonic() - at >= PLAN_REFRESH_SECONDS
 
 
 async def _refresh_stale_chatgpt_catalog():
-    """Refresh the saved plan model list against the signed-in account once per run.
+    """Refresh the saved plan model list against the signed-in account every so often.
 
     The account's list is authoritative and gains new versions over time;
     newest-per-series selection then carries settings over to them.
     """
     import chatgpt_auth
+    from ai_connections import model_series
     from ai_connections.chatgpt import sync_model_settings
+
+    model_series.refresh_soon()
     for provider in _active_providers():
         if provider.kind != "chatgpt" or not provider.enabled:
             continue
-        if provider.id in _chatgpt_catalog_refreshed:
+        if not _due(_chatgpt_catalog_refreshed, provider.id):
             continue
         if not chatgpt_auth.is_signed_in():
             continue
@@ -739,24 +750,25 @@ async def _refresh_stale_chatgpt_catalog():
                 or provider.base_url != PROVIDER_DEFAULTS["chatgpt"]["base_url"]
             ):
                 await sync_model_settings(entries)
-            _chatgpt_catalog_refreshed.add(provider.id)
+            _chatgpt_catalog_refreshed[provider.id] = time.monotonic()
         except Exception as exc:
             log.warning("Could not refresh saved ChatGPT model catalog", error=str(exc))
 
 
-_program_plans_refreshed: set[str] = set()
+_program_plans_refreshed: dict[str, float] = {}
 _program_plan_refreshes: set[asyncio.Task] = set()
 
 
 def _refresh_program_plans() -> None:
-    """Once per run, bring each connected program plan's models up to date, in the background."""
-    from ai_connections import get_provider, programs
+    """Every so often, bring each connected program plan's models up to date, in the background."""
+    from ai_connections import get_provider, model_series, programs
     from ai_connections.picker import PROGRAM_KINDS
 
+    model_series.refresh_soon()
     for kind in PROGRAM_KINDS:
-        if kind in _program_plans_refreshed or not programs.is_enabled(kind):
+        if not _due(_program_plans_refreshed, kind) or not programs.is_enabled(kind):
             continue
-        _program_plans_refreshed.add(kind)
+        _program_plans_refreshed[kind] = time.monotonic()
         try:
             task = asyncio.get_running_loop().create_task(get_provider(kind).refresh_picker())
         except Exception as exc:

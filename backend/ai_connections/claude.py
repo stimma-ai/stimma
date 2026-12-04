@@ -26,7 +26,7 @@ from core.logging import get_logger
 
 from . import claude_launch, model_series, programs, sessions
 from .base import Model, ProgramSource
-from .connection import Account, Located, ModelList, ProgramConnection, wait_for_sign_in
+from .connection import Account, Located, ProgramConnection, wait_for_sign_in
 from .programs import ConnectionError_, ManagedProgram, Release
 from .terminal import Terminal
 
@@ -274,18 +274,14 @@ class ClaudeConnection(ProgramConnection):
         await programs.run([str(located.path), "auth", "logout"], env=self.env(located),
                            cwd=self.workdir(), timeout=30)
 
-    async def fetch_models(self, located: Located) -> list[Model]:
-        """Claude Code's own model list; the last one seen, or a built-in one, when it can't give it."""
-        await model_series.refresh()
-        raw = await self.initialize_models(located)
-        if raw:
-            model_series.save_last_seen(self.kind, raw)
-            return ModelList(reduce_models(raw), live=True)
-        saved = model_series.last_seen(self.kind)
-        if saved is None:
-            saved = [{"value": m["id"], "displayName": m.get("name") or m["id"]}
-                     for m in model_series.fallback(self.kind)]
-        return ModelList(reduce_models(saved), live=False)
+    async def fetch_raw(self, located: Located) -> Optional[list[dict]]:
+        return await self.initialize_models(located)
+
+    def reduce_raw(self, raw: list) -> list[Model]:
+        return reduce_models(raw)
+
+    def fallback_raw(self) -> list:
+        return [{"value": m["id"], "displayName": m.get("name") or m["id"]} for m in model_series.fallback(self.kind)]
 
     async def initialize_models(self, located: Located, timeout: float = 45.0) -> Optional[list[dict]]:
         """Claude Code's model list, from the Agent SDK's ``initialize`` response.

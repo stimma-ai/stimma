@@ -15,7 +15,7 @@ from typing import Optional
 
 from core.logging import get_logger
 
-from . import programs, sessions
+from . import model_series, programs, sessions
 from .base import Kind, Limit, Model, Program, ProgramSource, Session, SessionError, Status
 from .programs import ConnectionError_, ManagedProgram, Release
 
@@ -25,6 +25,7 @@ SIGN_IN_TIMEOUT = 15 * 60
 STATUS_TTL = 2.0
 POLL_SECONDS = 2.0
 MODELS_TIMEOUT = 60.0
+MODELS_FRESH_SECONDS = 3600  # a plan's live list is asked for again after this long
 
 
 @dataclass
@@ -53,7 +54,7 @@ class ModelList(list):
 
 @dataclass
 class _ModelsCacheEntry:
-    models: list[Model]
+    raw: list  # the plan's own list; the series list is applied each time it's read
     at: float = field(default_factory=time.monotonic)
 
 
@@ -88,8 +89,26 @@ class ProgramConnection:
         """Run the program's sign-in until it finishes. Raise ConnectionError_ on failure."""
         raise NotImplementedError
 
-    async def fetch_models(self, located: Located) -> list[Model]:
+    async def fetch_raw(self, located: Located) -> Optional[list]:
+        """The plan's own live model list as the program gives it, or None when it can't."""
         raise NotImplementedError
+
+    def reduce_raw(self, raw: list) -> list[Model]:
+        """The models to show from a raw list, with the series list in use now."""
+        raise NotImplementedError
+
+    def fallback_raw(self) -> list:
+        """A raw list to show when the plan has never given one."""
+        return []
+
+    async def fetch_models(self, located: Located) -> ModelList:
+        """The plan's live list; the last one seen, or a built-in one, when it can't give it (``live`` False)."""
+        raw = await self.fetch_raw(located)
+        if raw:
+            model_series.save_last_seen(self.kind, raw)
+            return ModelList(self.reduce_raw(raw), live=True)
+        saved = model_series.last_seen(self.kind) or self.fallback_raw()
+        return ModelList(self.reduce_raw(saved), live=False)
 
     async def program_sign_out(self, located: Located) -> None:
         raise NotImplementedError
@@ -167,14 +186,21 @@ class ProgramConnection:
             return []
         acct = await self.account(located)
         key = self.models_cache_key(located, acct)
+        model_series.refresh_soon()
         async with self._models_lock:
             hit = self._models_cache.get(key)
+            if hit and time.monotonic() - hit.at < MODELS_FRESH_SECONDS:
+                return ModelList(self.reduce_raw(hit.raw), live=True)
+            raw = await self.fetch_raw(located)
+            if raw:
+                model_series.save_last_seen(self.kind, raw)
+                self._models_cache[key] = _ModelsCacheEntry(raw)
+                return ModelList(self.reduce_raw(raw), live=True)
             if hit:
-                return hit.models
-            models = await self.fetch_models(located)
-            if models and getattr(models, "live", True):
-                self._models_cache[key] = _ModelsCacheEntry(models)
-            return models
+                # The plan didn't answer this time; show what it gave earlier, but not as a fresh list.
+                return ModelList(self.reduce_raw(hit.raw), live=False)
+            saved = model_series.last_seen(self.kind) or self.fallback_raw()
+            return ModelList(self.reduce_raw(saved), live=False)
 
     async def connect(self, *, headless: bool) -> Session:
         existing = sessions.active(self.kind)

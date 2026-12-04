@@ -209,6 +209,10 @@ class ManifestStore:
         self.current()
         return time.time() - self._fetched_at >= FRESH_SECONDS
 
+    def due(self) -> bool:
+        """A fetch would happen now: the copy is old, no failure wait, and fetching is allowed."""
+        return self.stale() and time.monotonic() >= self._next_try and bool(manifest_url()) and not _offline()
+
     async def refresh(self, *, force: bool = False) -> bool:
         """Fetch the manifest when the copy in use is old. Never raises; True when it changed."""
         if not force and (not self.stale() or time.monotonic() < self._next_try):
@@ -265,9 +269,33 @@ async def _fetch_json(url: str) -> Any:
         return resp.json()
 
 
-async def refresh() -> None:
-    """Bring the manifest up to date if it's old; quick and quiet when it isn't."""
-    await store.refresh()
+async def refresh(*, force: bool = False) -> bool:
+    """Bring the manifest up to date if it's old; when it changed, bring the pickers up to date too."""
+    changed = await store.refresh(force=force)
+    if changed:
+        try:
+            from .picker import series_list_changed
+
+            await series_list_changed()
+        except Exception:
+            log.warning("could not apply the new model series list to the pickers", exc_info=True)
+    return changed
+
+
+_background: Optional[asyncio.Task] = None
+
+
+def refresh_soon() -> None:
+    """``refresh()`` in the background when it's due; never waits on the network."""
+    global _background
+    if _background is not None and not _background.done():
+        return
+    if not store.due():
+        return
+    try:
+        _background = asyncio.get_running_loop().create_task(refresh())
+    except RuntimeError:
+        return
 
 
 # ---------------------------------------------------------------------------

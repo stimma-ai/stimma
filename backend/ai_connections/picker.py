@@ -75,16 +75,26 @@ def model_config(kind: str, provider_id: str, model: Model):
     )
 
 
-def sync_models(kind: str, models: list[Model]):
-    """Save a program plan's live model list as its provider entry. Returns the entry, or None."""
+def sync_models(kind: str, models: list[Model], *, live: Optional[bool] = None):
+    """Save a program plan's model list as its provider entry. Returns the entry, or None.
+
+    ``live`` (default: the list's own ``live`` flag) says the plan just gave
+    this list. Only a live list moves model roles to newer versions. A saved
+    or built-in list is shown only while the plan has nothing saved; it never
+    replaces the models the roles name.
+    """
     import routes.models as models_route
     from config import LLMProviderConfig
 
     if not is_program_kind(kind) or not models:
         return None
+    if live is None:
+        live = bool(getattr(models, "live", True))
     providers = list(models_route.get_settings().llm_providers)
     provider = next((p for p in providers if p.kind == kind and not p.deleted_at), None) \
         or next((p for p in providers if p.kind == kind), None)
+    if provider is not None and not live and not provider.deleted_at and provider.models:
+        return provider
     if provider is None:
         provider = LLMProviderConfig(id=f"{kind}-plan", kind=kind, name=PLAN_NAMES[kind],
                                      base_url=ROUTE_URLS[kind])
@@ -100,71 +110,101 @@ def sync_models(kind: str, models: list[Model]):
             config.content_policy_enabled = prior.content_policy_enabled
             config.extra_system_prompt = prior.extra_system_prompt
         refreshed.append(config)
-    if (not provider.deleted_at and provider.enabled
+    if not (not provider.deleted_at and provider.enabled
             and [m.model_dump() for m in refreshed] == [m.model_dump() for m in provider.models]):
-        return provider
-    replaced = newer_models(kind, provider.models, refreshed)
-    provider.models = refreshed
-    provider.name = PLAN_NAMES[kind]
-    provider.base_url = ROUTE_URLS[kind]
-    provider.enabled = True
-    provider.deleted_at = None
-    provider.last_tested_at = _now_iso()
-    provider.last_test_passed = True
-    provider.last_error = None
-    provider.credentials_validated_at = provider.last_tested_at
-    models_route._save_providers(providers)
-    follow_newer(replaced)
+        provider.models = refreshed
+        provider.name = PLAN_NAMES[kind]
+        provider.base_url = ROUTE_URLS[kind]
+        provider.enabled = True
+        provider.deleted_at = None
+        provider.last_tested_at = _now_iso()
+        provider.last_test_passed = True
+        provider.last_error = None
+        provider.credentials_validated_at = provider.last_tested_at
+        models_route._save_providers(providers)
+    if live:
+        follow_newer(kind, provider.id, refreshed)
     return provider
 
 
-def newer_models(kind: str, old: Iterable, new: Iterable) -> dict[str, str]:
-    """{old slug: new slug} for saved models a newer model of the same series replaces."""
+def newer_models(kind: str, provider_id: str, saved_ids: Iterable[str], models: Iterable) -> dict[str, str]:
+    """{old slug: new slug} for chosen models a newer version of the same series replaces.
+
+    A model the plan still lists stays. Otherwise its choice moves to the
+    newest model of its series only when that one's version is higher: never
+    to an older version, and never from a versioned model to a bare alias.
+    """
     from .model_series import series_of
 
-    new = list(new)
-    kept = {m.model_id for m in new}
-    by_series: dict[str, object] = {}
-    for model in new:
-        found = series_of(kind, model.model_id)
-        series = found.series if found else None
-        if series:
-            by_series.setdefault(series, model)
+    listed: set[str] = set()
+    newest: dict[str, tuple[str, tuple]] = {}
+    for model in models:
+        model_id = getattr(model, "model_id", None) or model.id
+        listed.add(model_id)
+        found = series_of(kind, model_id)
+        if found and (found.series not in newest or found.version > newest[found.series][1]):
+            newest[found.series] = (model_id, found.version)
+    prefix = f"{provider_id}:"
     out = {}
-    for model in old:
-        if model.model_id in kept:
+    for slug in saved_ids:
+        if not slug.startswith(prefix) or slug[len(prefix):] in listed:
             continue
-        found = series_of(kind, model.model_id)
-        target = by_series.get(found.series if found else "")
-        if target is not None:
-            out[model.id] = target.id  # type: ignore[attr-defined]
+        found = series_of(kind, slug[len(prefix):])
+        target = newest.get(found.series) if found else None
+        if target is not None and target[1] > found.version:
+            out[slug] = f"{prefix}{target[0]}"
     return out
 
 
-def follow_newer(replaced: dict[str, str]) -> None:
-    """Point every profile's roles that chose a replaced model at its newer one."""
-    if not replaced:
-        return
+def follow_newer(kind: str, provider_id: str, models: Iterable) -> None:
+    """Point every profile's roles that chose a replaced model of this plan at its newer one."""
     try:
         import routes.models as models_route
 
+        models = list(models)
         updates = {}
+        moved = 0
         for profile in getattr(models_route.get_settings(), "profiles", None) or []:
             agent = profile.agent.model_dump()
-            models = dict(agent.get("models") or {})
-            hit = False
-            for role, selection in models.items():
+            roles = dict(agent.get("models") or {})
+            chosen = [s["model"] for s in roles.values() if isinstance(s, dict) and isinstance(s.get("model"), str)]
+            replaced = newer_models(kind, provider_id, chosen, models)
+            if not replaced:
+                continue
+            for role, selection in roles.items():
                 if isinstance(selection, dict) and selection.get("model") in replaced:
-                    models[role] = {**selection, "model": replaced[selection["model"]]}
-                    hit = True
-            if hit:
-                agent["models"] = models
-                updates[profile.id] = agent
+                    roles[role] = {**selection, "model": replaced[selection["model"]]}
+                    moved += 1
+            agent["models"] = roles
+            updates[profile.id] = agent
         if updates:
             save_profile_agents(updates)
-            log.info("model roles moved to newer models", count=len(replaced))
+            log.info("model roles moved to newer models", count=moved)
     except Exception:
         log.warning("could not move model roles to newer models", exc_info=True)
+
+
+async def series_list_changed() -> None:
+    """A new model series list arrived: show each connected plan's models under it."""
+    import chatgpt_auth
+
+    from . import get_provider, programs
+
+    for kind in PROGRAM_KINDS:
+        if programs.is_enabled(kind):
+            try:
+                await get_provider(kind).refresh_picker()
+            except Exception:
+                log.warning("could not refresh plan models", kind=kind, exc_info=True)
+    account = chatgpt_auth.load_account()
+    if account is not None and account.models and chatgpt_auth.is_signed_in():
+        from .chatgpt import sync_model_settings
+
+        try:
+            # The saved list, not one the plan just gave: roles stay where they are.
+            await sync_model_settings(account.models, follow=False)
+        except ValueError:
+            pass
 
 
 def save_profile_agents(updates: dict[str, dict]) -> None:
@@ -190,6 +230,18 @@ def remove_models(kind: str) -> None:
         models_route._save_providers(providers)
 
 
+def saved_models(kind: str, provider) -> list[Model]:
+    """A provider's saved models as plan models, with the plan's defaults marked."""
+    from .model_series import mark_defaults, series_of
+
+    models = []
+    for config in provider.models:
+        found = series_of(kind, config.model_id)
+        models.append(Model(id=config.model_id, name=config.name, series=found.series if found else ""))
+    mark_defaults(kind, models)
+    return models
+
+
 def default_slugs(provider_id: str, models: Iterable[Model]) -> tuple[Optional[str], Optional[str]]:
     """The (agent, fast) model slugs a plan's defaults name, falling back to its first model."""
     models = list(models)
@@ -209,6 +261,9 @@ async def plan_connected(kind: str, models: list[Model], *, missing: Optional[li
         if is_program_kind(kind):
             provider = sync_models(kind, models)
             provider_id = provider.id if provider else None
+            if provider is not None and any(m.id not in {c.model_id for c in provider.models} for m in models):
+                # A saved or built-in list didn't replace the saved models; defaults come from those.
+                models = saved_models(kind, provider)
         else:
             import routes.models as models_route
 
