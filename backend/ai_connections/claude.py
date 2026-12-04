@@ -19,14 +19,15 @@ import re
 import secrets
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Optional
 
 from core.logging import get_logger
 
-from . import programs, sessions
+from . import model_series, programs, sessions
 from .base import Model, ProgramSource
-from .connection import Account, Located, ProgramConnection, wait_for_sign_in
+from .connection import Account, Located, ModelList, ProgramConnection, wait_for_sign_in
 from .programs import ConnectionError_, ManagedProgram, Release
 from .terminal import Terminal
 
@@ -44,7 +45,6 @@ PLAN_NAMES = {
     "team": "Team",
     "enterprise": "Enterprise",
 }
-DEFAULT_SERIES = {"agent": "opus", "fast": "haiku"}
 AUTH_URL_HINTS = ("oauth", "authorize")
 # How long to wait for Claude Code to hand the browser its address before
 # using the one it printed.
@@ -76,43 +76,23 @@ def _scrubbed(key: str, isolated: bool) -> bool:
 
 def parse_model_id(model_id: str) -> tuple[Optional[str], tuple[int, ...]]:
     """("opus", (5, 5)) from "claude-opus-5-5"; also handles "claude-3-5-sonnet-20241022"."""
-    base = re.sub(r"\[.*?\]$", "", model_id.strip().lower())
-    tokens = [t for t in re.split(r"[-_.]", base) if t]
-    if tokens and tokens[0] == "claude":
-        tokens = tokens[1:]
-    series = next((t for t in tokens if t.isalpha()), None)
-    version = tuple(int(t) for t in tokens if t.isdigit() and len(t) <= 3)
-    return series, version
+    found = model_series.parse_claude(model_id)
+    return (found.series, found.version) if found else (None, ())
+
+
+def _model_id(item: dict) -> str:
+    return str(item.get("resolvedModel") or item.get("value") or "")
 
 
 def reduce_models(raw: list[dict]) -> list[Model]:
     """The newest model in each series, with Stimma's defaults marked."""
-    best: dict[str, tuple[tuple[int, ...], Model]] = {}
-    order: list[str] = []
-    for item in raw:
-        if not isinstance(item, dict):
-            continue
-        value = str(item.get("value") or "")
-        if not value or value == "default":
-            continue
-        model_id = str(item.get("resolvedModel") or value)
-        series, version = parse_model_id(model_id)
-        if not series:
-            series, version = parse_model_id(value)
-        if not series:
-            continue
+    items = [i for i in raw if isinstance(i, dict) and i.get("value") and i.get("value") != "default"]
+    models = []
+    for item, found in model_series.newest("claude", items, _model_id):
         efforts = [str(e) for e in item.get("supportedEffortLevels") or []] if item.get("supportsEffort", True) else []
-        model = Model(id=model_id, name=_display_name(item, series, version), series=series, efforts=efforts)
-        if series not in best:
-            order.append(series)
-            best[series] = (version, model)
-        elif version > best[series][0]:
-            best[series] = (version, model)
-    models = [best[s][1] for s in order]
-    for role, series in DEFAULT_SERIES.items():
-        for model in models:
-            if model.series == series:
-                model.default_for.append(role)  # type: ignore[arg-type]
+        models.append(Model(id=_model_id(item), name=_display_name(item, found.series, found.version),
+                            series=found.series, efforts=efforts))
+    model_series.mark_defaults("claude", models)
     return models
 
 
@@ -121,6 +101,9 @@ def _display_name(item: dict, series: str, version: tuple[int, ...]) -> str:
     first = description.split("·")[0].strip()
     if first.lower().startswith(series) and re.search(r"\d", first):
         return first
+    shown = str(item.get("displayName") or "").strip()
+    if not version and shown.lower().startswith(series):
+        return shown
     label = series.capitalize()
     return f"{label} {'.'.join(str(v) for v in version)}" if version else label
 
@@ -299,62 +282,60 @@ class ClaudeConnection(ProgramConnection):
                            cwd=self.workdir(), timeout=30)
 
     async def fetch_models(self, located: Located) -> list[Model]:
+        """Claude Code's own model list; the last one seen, or a built-in one, when it can't give it."""
+        await model_series.refresh()
         raw = await self.initialize_models(located)
-        return reduce_models(raw)
+        if raw:
+            model_series.save_last_seen(self.kind, raw)
+            return reduce_models(raw)
+        saved = model_series.last_seen(self.kind)
+        if saved is None:
+            saved = [{"value": m["id"], "displayName": m.get("name") or m["id"]}
+                     for m in model_series.fallback(self.kind)]
+        return ModelList(reduce_models(saved), live=False)
 
-    async def initialize_models(self, located: Located, timeout: float = 45.0) -> list[dict]:
-        """Ask Claude Code for its model list with the stream-json ``initialize`` request.
+    def sdk_env(self, located: Located) -> dict:
+        """``env()`` for the Agent SDK, which starts Claude Code from this process's environment
+        plus these: the variables Stimma keeps from Claude Code are blanked."""
+        env = self.env(located)
+        for key in os.environ:
+            if key not in env and key != "CLAUDECODE":
+                env[key] = ""
+        return env
 
-        No prompt is sent, so nothing runs a model.
+    async def initialize_models(self, located: Located, timeout: float = 45.0) -> Optional[list[dict]]:
+        """Claude Code's model list, from the Agent SDK's ``initialize`` response.
+
+        No prompt is sent, so nothing runs a model. None when Claude Code can't
+        answer (for example, before it is signed in).
         """
-        argv = [
-            str(located.path), "--output-format", "stream-json", "--verbose",
-            "--input-format", "stream-json", "--setting-sources=", "--no-session-persistence",
-            "--system-prompt", "",
-        ]
-        proc = await asyncio.create_subprocess_exec(
-            *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, env=self.env(located), cwd=str(self.workdir()),
-            limit=16 * 1024 * 1024, **programs.new_group_kwargs(),
+        from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
+
+        options = ClaudeAgentOptions(
+            cli_path=str(located.path),
+            cwd=str(self.workdir()),
+            env=self.sdk_env(located),
+            setting_sources=[],
+            system_prompt="",
+            tools=[],
+            extra_args={"no-session-persistence": None},
+            client_app=client_app(),
         )
-        request_id = f"stimma_{secrets.token_hex(4)}"
-        request = {"type": "control_request", "request_id": request_id,
-                   "request": {"subtype": "initialize", "hooks": None}}
+        client = ClaudeSDKClient(options)
         try:
-            assert proc.stdin and proc.stdout
-            proc.stdin.write((json.dumps(request) + "\n").encode())
-            await proc.stdin.drain()
-
-            async def read_response() -> list[dict]:
-                while True:
-                    line = await proc.stdout.readline()
-                    if not line:
-                        return []
-                    try:
-                        msg = json.loads(line)
-                    except ValueError:
-                        continue
-                    if msg.get("type") != "control_response":
-                        continue
-                    resp = msg.get("response") or {}
-                    if resp.get("request_id") not in (None, request_id):
-                        continue
-                    body = resp.get("response") or {}
-                    models = body.get("models")
-                    return models if isinstance(models, list) else []
-
-            return await asyncio.wait_for(read_response(), timeout)
+            await asyncio.wait_for(client.connect(), timeout)
+            info = await client.get_server_info() or {}
         except asyncio.TimeoutError:
             log.warning("claude model list timed out")
-            return []
+            return None
+        except Exception as exc:
+            log.warning("claude model list unavailable", reason=type(exc).__name__)
+            return None
         finally:
-            if proc.stdin and not proc.stdin.is_closing():
-                proc.stdin.close()
-            try:
-                await asyncio.wait_for(proc.wait(), 5)
-            except asyncio.TimeoutError:
-                programs.kill_tree(proc)
-                await proc.wait()
+            with suppress(Exception):
+                await asyncio.wait_for(client.disconnect(), 10)
+        models = info.get("models")
+        return models if isinstance(models, list) and models else None
 
 
 async def _pump(stream, sink) -> None:

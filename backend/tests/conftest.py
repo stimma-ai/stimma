@@ -69,7 +69,9 @@ def no_fluent_background_generation():
     was_ask, variant_pools.ASK = variant_pools.ASK, no_model   # a profile's pool writes fail: slots stand as written
     pinned = {"STIMMA_FLUENT_JUDGE": "none",
               # the pinned pick judge (fix_model: default) is never fetched from settings()
-              "STIMMA_FLUENT_FIX_MODEL": "off"}
+              "STIMMA_FLUENT_FIX_MODEL": "off",
+              # plan model lists use the bundled series list, never Stimma Cloud's or a cached one
+              "STIMMA_MODEL_SERIES_URL": "off"}
     old = {k: os.environ.get(k) for k in pinned}
     os.environ.update(pinned)
     was_enabled, pick_judge.ENABLED = pick_judge.ENABLED, False   # tests of the pick judge turn it on

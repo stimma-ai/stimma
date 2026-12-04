@@ -43,6 +43,14 @@ class Account:
     error: Optional[str] = None  # user-facing
 
 
+class ModelList(list):
+    """A model list; ``live`` is False for a saved or built-in list shown when the plan can't give one."""
+
+    def __init__(self, models=(), *, live: bool = True):
+        super().__init__(models)
+        self.live = live
+
+
 @dataclass
 class _ModelsCacheEntry:
     models: list[Model]
@@ -164,7 +172,7 @@ class ProgramConnection:
             if hit:
                 return hit.models
             models = await self.fetch_models(located)
-            if models:
+            if models and getattr(models, "live", True):
                 self._models_cache[key] = _ModelsCacheEntry(models)
             return models
 

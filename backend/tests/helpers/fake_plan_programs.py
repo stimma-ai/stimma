@@ -71,9 +71,20 @@ elif args[:2] == ["auth", "logout"]:
         os.remove(state)
     print("Successfully logged out.")
 elif "--input-format" in args:
+    record({{"initialize": True}})
+    if os.environ.get("FAKE_CLAUDE_INIT_FAILS"):
+        print("Not logged in", file=sys.stderr)
+        sys.exit(1)
     for line in sys.stdin:
         msg = json.loads(line)
-        if msg.get("type") == "control_request" and msg["request"].get("subtype") == "initialize":
+        if msg.get("type") != "control_request" or msg["request"].get("subtype") != "initialize":
+            continue
+        if os.environ.get("FAKE_CLAUDE_INIT"):
+            with open(os.environ["FAKE_CLAUDE_INIT"]) as f:
+                body = json.load(f)
+            print(json.dumps({{"type": "control_response", "response": {{"subtype": "success",
+                  "request_id": msg["request_id"], "response": body}}}}), flush=True)
+        else:
             efforts = ["low", "medium", "high", "max"]
             models = [
                 {{"value": "default", "resolvedModel": "claude-opus-9-1", "displayName": "Default (recommended)",

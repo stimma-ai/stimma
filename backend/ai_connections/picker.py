@@ -103,6 +103,7 @@ def sync_models(kind: str, models: list[Model]):
     if (not provider.deleted_at and provider.enabled
             and [m.model_dump() for m in refreshed] == [m.model_dump() for m in provider.models]):
         return provider
+    replaced = newer_models(kind, provider.models, refreshed)
     provider.models = refreshed
     provider.name = PLAN_NAMES[kind]
     provider.base_url = ROUTE_URLS[kind]
@@ -113,7 +114,64 @@ def sync_models(kind: str, models: list[Model]):
     provider.last_error = None
     provider.credentials_validated_at = provider.last_tested_at
     models_route._save_providers(providers)
+    follow_newer(replaced)
     return provider
+
+
+def newer_models(kind: str, old: Iterable, new: Iterable) -> dict[str, str]:
+    """{old slug: new slug} for saved models a newer model of the same series replaces."""
+    from .model_series import series_of
+
+    new = list(new)
+    kept = {m.model_id for m in new}
+    by_series: dict[str, object] = {}
+    for model in new:
+        series = series_of(kind, model.model_id)
+        if series:
+            by_series.setdefault(series, model)
+    out = {}
+    for model in old:
+        if model.model_id in kept:
+            continue
+        target = by_series.get(series_of(kind, model.model_id) or "")
+        if target is not None:
+            out[model.id] = target.id  # type: ignore[attr-defined]
+    return out
+
+
+def follow_newer(replaced: dict[str, str]) -> None:
+    """Point every profile's roles that chose a replaced model at its newer one."""
+    if not replaced:
+        return
+    try:
+        import routes.models as models_route
+
+        updates = {}
+        for profile in getattr(models_route.get_settings(), "profiles", None) or []:
+            agent = profile.agent.model_dump()
+            models = dict(agent.get("models") or {})
+            hit = False
+            for role, selection in models.items():
+                if isinstance(selection, dict) and selection.get("model") in replaced:
+                    models[role] = {**selection, "model": replaced[selection["model"]]}
+                    hit = True
+            if hit:
+                agent["models"] = models
+                updates[profile.id] = agent
+        if updates:
+            save_profile_agents(updates)
+            log.info("model roles moved to newer models", count=len(replaced))
+    except Exception:
+        log.warning("could not move model roles to newer models", exc_info=True)
+
+
+def save_profile_agents(updates: dict[str, dict]) -> None:
+    from config import reload_settings
+    from config_writer import patch_profile_section
+
+    for profile_id, agent in updates.items():
+        patch_profile_section(profile_id, "agent", agent)
+    reload_settings()
 
 
 def remove_models(kind: str) -> None:

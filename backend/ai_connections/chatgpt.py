@@ -14,7 +14,7 @@ from uuid import uuid4
 import chatgpt_auth
 from core.logging import get_logger
 
-from . import sessions
+from . import model_series, sessions
 from .base import Limit, Model, Session, SessionError, SessionInput, Status
 
 log = get_logger(__name__)
@@ -23,13 +23,6 @@ log = get_logger(__name__)
 SUBMIT_WAIT_SECONDS = 20
 
 _PASTE_PROMPT = "Paste the address of the page you land on."
-
-# Preferred model per role, by series, first present wins.
-_DEFAULTS = {
-    "agent": ("sol", "astra", "terra", "luna"),
-    "fast": ("luna", "terra", "sol", "astra"),
-}
-
 
 def _session_error(error: chatgpt_auth.ChatGPTAuthError) -> SessionError:
     return SessionError(code=error.code, message=error.message)
@@ -54,10 +47,7 @@ def to_models(entries: list[dict[str, Any]]) -> list[Model]:
             series=series,
             efforts=list(config.reasoning.levels),
         ))
-    for role, order in _DEFAULTS.items():
-        chosen = next((m for s in order for m in models if m.series == s), None)
-        if chosen is not None:
-            chosen.default_for.append(role)  # type: ignore[arg-type]
+    model_series.mark_defaults("chatgpt", models)
     return models
 
 
@@ -112,6 +102,9 @@ async def sync_model_settings(entries: list[dict[str, Any]]):
             model.content_policy_enabled = prior.content_policy_enabled
             model.extra_system_prompt = prior.extra_system_prompt
         refreshed.append(model)
+    from .picker import follow_newer, newer_models
+
+    replaced = newer_models("chatgpt", provider.models, refreshed)
     provider.models = refreshed
 
     now = _now_iso()
@@ -121,6 +114,7 @@ async def sync_model_settings(entries: list[dict[str, Any]]):
     provider.credentials_validated_at = now
     provider.deleted_at = None
     models_route._save_providers(providers)
+    follow_newer(replaced)
     return provider
 
 
@@ -159,6 +153,7 @@ class ChatGPTProvider:
         account = chatgpt_auth.load_account()
         if account is None:
             return []
+        await model_series.refresh()
         try:
             entries = await chatgpt_auth.fetch_models(await chatgpt_auth.get_access_token())
         except chatgpt_auth.ChatGPTAuthError as e:
