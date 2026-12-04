@@ -149,17 +149,19 @@ class ClaudeSession:
         del self._stderr[:-50]
 
     async def start(self) -> None:
+        """Start Claude Code and check its inventory. Any failure (or a cancel) leaves nothing behind."""
         from ai_connections import claude_launch
 
-        self.client = claude_launch.client(self.options(), self.spec.declared_env)
         try:
+            self.client = claude_launch.client(self.options(), self.spec.declared_env)
             await self.client.connect()
-        except Exception:
-            await self.close()
+            info = await self.client.get_server_info() or {}
+            self.version = str(info.get("claude_code_version") or "") or None
+            await self._check_servers()
+        except BaseException:
+            # The process and the temporary MCP config file go with the failed start.
+            await asyncio.shield(self.close())
             raise
-        info = await self.client.get_server_info() or {}
-        self.version = str(info.get("claude_code_version") or "") or None
-        await self._check_servers()
 
     async def _check_servers(self) -> None:
         loop = asyncio.get_running_loop()

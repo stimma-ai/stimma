@@ -352,3 +352,81 @@ async def test_a_project_slot_routes_a_chat_the_way_its_model_resolves(db_sessio
             assert (route.model_slug if route else None) == expected, (chat.project_id, resolved)
             assert (resolved == CLAUDE_SLUG) == (route is not None)
         assert (await chat_route(session, legacy)).effort == "high"
+
+
+# -- the Claude driver's start -----------------------------------------------------------------
+
+
+class FakeClaudeClient:
+    def __init__(self, servers) -> None:
+        self.servers = servers
+        self.connected = False
+        self.disconnected = False
+
+    async def connect(self):
+        self.connected = True
+
+    async def get_server_info(self):
+        return {"claude_code_version": "2.1.325"}
+
+    async def get_mcp_status(self):
+        return {"mcpServers": self.servers}
+
+    async def disconnect(self):
+        self.disconnected = True
+
+
+def _spec(tmp_path):
+    from agent_runtime.drivers.base import SessionSpec
+
+    return SessionSpec(program="claude", declared_env={}, cwd=str(tmp_path), system_prompt="x",
+                       mcp_url="http://127.0.0.1:1/agent-mcp/", mcp_token="t", tool_names=["glob"])
+
+
+async def test_a_start_that_fails_its_inventory_closes_the_process_and_removes_the_config(tmp_path, monkeypatch):
+    from ai_connections import claude_launch
+    from agent_runtime.drivers.claude import ClaudeSession, ToolsNotConnected
+
+    made = []
+
+    def client(options, declared_env):
+        made.append(FakeClaudeClient([{"name": "someone-else", "status": "connected"}]))
+        made[-1].config = Path(options.mcp_servers).parent
+        return made[-1]
+
+    monkeypatch.setattr(claude_launch, "client", client)
+    harness = ClaudeSession(_spec(tmp_path))
+    with pytest.raises(ToolsNotConnected):
+        await harness.start()
+    assert made[0].connected and made[0].disconnected, "the started process was closed"
+    assert harness.client is None and harness._config_dir is None
+    assert not made[0].config.exists(), "the MCP config file went with it"
+
+
+async def test_a_start_cancelled_while_connecting_leaves_nothing_behind(tmp_path, monkeypatch):
+    from ai_connections import claude_launch
+    from agent_runtime.drivers.claude import ClaudeSession
+
+    entered = asyncio.Event()
+    made = []
+
+    class SlowClient(FakeClaudeClient):
+        async def connect(self):
+            self.connected = True
+            entered.set()
+            await asyncio.sleep(3600)
+
+    def client(options, declared_env):
+        made.append(SlowClient([]))
+        made[-1].config = Path(options.mcp_servers).parent
+        return made[-1]
+
+    monkeypatch.setattr(claude_launch, "client", client)
+    harness = ClaudeSession(_spec(tmp_path))
+    task = asyncio.create_task(harness.start())
+    await asyncio.wait_for(entered.wait(), 5)
+    assert made[0].config.exists()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert made[0].disconnected and not made[0].config.exists()
