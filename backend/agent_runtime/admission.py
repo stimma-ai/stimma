@@ -61,6 +61,11 @@ def fence(chat_key: tuple[str, int], reason: str) -> None:
     g.reason = reason
 
 
+def forget(chat_key: tuple[str, int]) -> None:
+    """The chat is gone: its gate goes too, so nothing (a Stop fence) outlives it."""
+    _gates.pop(chat_key, None)
+
+
 def reopen(chat_key: tuple[str, int]) -> None:
     """A new turn starts: admission opens again (an open pause still refuses)."""
     g = gate(chat_key)

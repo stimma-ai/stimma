@@ -704,6 +704,7 @@ class ActorRegistry:
             await actor.close()
         else:
             grants.revoke_chat(profile_id, chat_id)
+        admission.forget((profile_id, chat_id))
 
     async def shutdown(self) -> None:
         for actor in list(self._actors.values()):

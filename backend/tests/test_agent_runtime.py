@@ -205,6 +205,7 @@ class ScriptedTool:
         result = f"result from {profile}"
         if kwargs.get("on_result") is not None:
             await kwargs["on_result"](session, result)
+            await session.commit()  # as the real one does, with its result item
         return result
 
 
@@ -729,3 +730,15 @@ async def test_a_steer_sent_again_with_the_next_turn_gets_its_item_when_that_tur
     await asyncio.wait_for(actor._consume(), 10)
     assert [i.message_text for i in await _steer_items(db_session, chat_id, "steer-requeued")] == ["add a hat"]
     assert await _input_state(db_session, steer) == "consumed"
+
+
+async def test_forgetting_a_chat_drops_its_stop_fence(db_session):
+    from agent_runtime import admission
+    from agent_runtime.actor import actors
+
+    chat_id = await _chat(db_session)
+    await actors.get("default", chat_id).stop(keep_generating=False)
+    assert admission.gate(("default", chat_id)).fenced
+    await actors.forget("default", chat_id)
+    # A later chat that gets the same id (another database, a reused id) starts unfenced.
+    assert not admission.gate(("default", chat_id)).fenced
