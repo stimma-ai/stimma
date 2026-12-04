@@ -48,6 +48,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from core.logging import get_logger
 from prompt_programs.store import MAX_ROOT_CACHES
+import llm_threads
 from prompt_programs.variants import (
     AGE, CUT, DEFAULT_VARIETY, HAVE_SHOWN, MIN_POOL, MORE_TURNS, TOPUP, TURN, VARIANTS_VERSION, Ask, Pins, Seeds,
     Session, Slot, Turn, age_stages, age_years, ask_writer, clamp_variety, draw_seeds, first_turn, more_turn,
@@ -256,7 +257,9 @@ class VariantStore:
         self._state.pools[key] = pool
         self._state.pools.move_to_end(key)
         while len(self._state.pools) > self._state.max_pools:
-            self._state.pools.popitem(last=False)
+            _, gone = self._state.pools.popitem(last=False)
+            if isinstance(gone.session, dict) and gone.session.get("thread"):
+                llm_threads.end_data(gone.session["thread"])   # the pool is gone: so is its plan thread
         return pool
 
     def batches(self, key: str) -> List[Dict[str, Any]]:
@@ -1073,8 +1076,9 @@ class PoolWriter:
     stored: `failed(key)` says why until the next first write is asked."""
 
     def __init__(self, store: VariantStore, ask: Ask = ask_writer, paused: Optional[Callable[[], bool]] = None,
-                 streams: int = STREAMS):
+                 streams: int = STREAMS, config: Optional[Callable[[Optional[int]], Any]] = None):
         self.store, self.ask = store, ask
+        self._resolve = config   # the writer's model config for a project (tests); None: the app's
         self.paused = paused or (lambda: False)
         self.loop: Optional[asyncio.AbstractEventLoop] = None
         self._lock = threading.Lock()
@@ -1090,6 +1094,17 @@ class PoolWriter:
         self._streams = streams
         self._active_runs = 0
         self.calls = 0   # turns asked
+
+    async def _config(self, job: "Job") -> Any:
+        """The writer's model config, to tell whether a pool's plan thread goes on; None when unknown
+        (a message list then, as before)."""
+        try:
+            if self._resolve is not None:
+                return await self._resolve(job.project_id)
+            from llm_resolver import get_effective_llm_config
+            return await get_effective_llm_config("tool_assistant", job.project_id)
+        except Exception:   # no model configured: the call itself says so
+            return None
 
     # -- state
     def is_active(self) -> bool:
@@ -1333,7 +1348,22 @@ class PoolWriter:
                 if job.role == "top_up" and not job.pins and i > 0 and \
                         len(self.store.variants(job.key)) - len(have) - len(out) >= n - len(out):
                     break   # More like these went ahead and wrote at least what this top-up had left
-                session = Session() if fresh else Session.of(self.store.session(job.key))
+                stored = Session.of(self.store.session(job.key))
+                session = Session() if fresh else stored
+                thread = llm_threads.Thread.of(session.thread)
+                if fresh and stored.thread:
+                    llm_threads.end_data(stored.thread)   # the session starts again: so does its plan thread
+                    stored.thread = {}
+                    self.store.save_session(job.key, stored.to_dict())
+                cfg = await self._config(job)
+                if session.open and cfg is not None and \
+                        not thread.continues(cfg, restart=session.long):
+                    # On a plan whose session for this log ended (lost, another model, or long enough
+                    # that a message list would be compacted): a fresh first turn over the pool, as
+                    # after a restart, never the log replayed.
+                    thread.end()
+                    session = Session()
+                resumed = thread.held
                 removed = list(self.store.removed(job.key))
                 pool = self.store.variants(job.key)
                 seen = {_norm(v["text"]) for v in pool} | set(removed)
@@ -1363,9 +1393,12 @@ class PoolWriter:
                 cut = asyncio.Event() if job.role == "top_up" and not job.pins else None
                 if cut is not None:
                     self._cuts[job.key] = cut
+                lost = False
                 try:
-                    turn = await write_turn(job.slot, part, sent, ask=self.ask, a=a, project_id=job.project_id,
-                                            seen=seen, landed=landed, cut=cut, variety=v_write)
+                    with llm_threads.using(thread):
+                        turn = await write_turn(job.slot, part, sent, ask=self.ask, a=a, project_id=job.project_id,
+                                                seen=seen, landed=landed, cut=cut, variety=v_write)
+                    lost = resumed and not thread.held   # the plan couldn't resume the pool's session
                 finally:
                     if cut is not None and self._cuts.get(job.key) is cut:
                         del self._cuts[job.key]
@@ -1380,8 +1413,16 @@ class PoolWriter:
                     session.fixed = session.fixed or turn.fixed   # the writer's own first "fixed" line, quoted back later
                     if opened_seeded:
                         session.seeded = True   # what an unseeded opening lacked has been shown now
+                    session.thread = thread.to_dict()
                     self.store.save_session(job.key, session.to_dict())
                     fresh = False
+                elif thread.held or resumed:
+                    # The plan's session holds a reply the log leaves out: it ends, and the log's next
+                    # turn on that plan opens a fresh one over the pool.
+                    thread.end()
+                    if stored.open and stored.thread:
+                        stored.thread = {}
+                        self.store.save_session(job.key, stored.to_dict())
                 self.store.append(job.key, self._tally(job, batch, turn, logged=logged, restarted=restarted))
             if turn_written:
                 self._schedule_prescore(job, turn_written)
@@ -1389,6 +1430,12 @@ class PoolWriter:
                 log.info(f"[variants] a top-up of pool {job.key} gave way to More like these, "
                          f"keeping {len(turn.variants)}")
                 break   # More writes now; a later draw tops up again when one is due
+            if not logged and lost:
+                # The plan lost this pool's session before the turn began: the same turn again from
+                # a fresh first turn over the pool (not a restart: nothing was written wrong).
+                log.info(f"[variants] pool {job.key}: its plan session couldn't be resumed; opening a new one")
+                fresh = True
+                continue
             if not logged:
                 if restarted or job.role == "early":   # an unseeded opening is asked once; the first write follows
                     if job.role == "early":

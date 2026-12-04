@@ -440,9 +440,10 @@ async def suggest(prompt: str, ask: Optional[Ask] = None, cache: Optional[Narrow
                 cache.put_raw(key, checked)
             return shown(checked, previous)
         log.info(f"[suggest] unreadable reply (try {attempt + 1}, length={len(str(reply or ''))})")
-        messages = messages + [{"role": "assistant", "content": str(reply or "")},
-                               {"role": "user", "content": "That reply wasn't a JSON object, so none of it could be used. "
-                                                           "Reply with only the JSON, in the shape shown."}]
+        # Asked again as one self-contained message: the task and why the last reply couldn't be used.
+        messages = [messages[0], {"role": "user", "content": _turn(prompt, previous) + "\n\nYour last reply to this "
+                                  "wasn't a JSON object, so none of it could be used. Reply with only the JSON, "
+                                  "in the shape shown."}]
     return {k: [] for k in EMPTY}
 
 

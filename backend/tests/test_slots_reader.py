@@ -161,7 +161,8 @@ async def test_bad_json_gets_one_retry_that_says_why():
     got = await reader.read_part(parse(PORCH_PROMPT), "slot", 2, ask=model, project_id=None, model="m")
     assert len(model.asked) == 2
     retry = model.asked[1]
-    assert retry[-2] == {"role": "assistant", "content": "Sure! Here is the reading: {"}
+    assert [m["role"] for m in retry] == ["system", "user"], "one self-contained message, never the bad reply"
+    assert retry[1]["content"].startswith(model.asked[0][1]["content"]) and "Sure! Here" not in retry[1]["content"]
     assert "isn't valid JSON" in retry[-1]["content"]
     assert got["kind"] == "free"
 

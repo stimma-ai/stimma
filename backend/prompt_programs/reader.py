@@ -744,9 +744,10 @@ async def read_part(parsed: Parsed, kind: str, n: int, *, ask: Ask, project_id: 
         else:
             why = "; ".join(dict.fromkeys(bad.values()))
         log.info(f"[slots] the reader's reply can't be used (try {attempt + 1}): {why}")
-        messages = [*messages, {"role": "assistant", "content": reply or ""},
-                    {"role": "user", "content": f"That reply can't be used: {why}. Reply again with the whole JSON, "
-                                                "and nothing else."}]
+        # Asked again as one self-contained message: the task and why the last reply couldn't be used.
+        messages = [messages[0], {"role": "user", "content": f"{messages[1]['content']}\n\nYour last reply to this "
+                                                             f"couldn't be used: {why}. Reply again with the whole "
+                                                             "JSON, and nothing else."}]
     log.warning(f"[slots] {'⟨%d⟩' % n if kind == 'slot' else '{L%d}' % n} is read as written: {why}")
     return as_written(n, seg, why) if kind == "slot" else ""
 

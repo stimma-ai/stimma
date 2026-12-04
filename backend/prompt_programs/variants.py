@@ -1738,16 +1738,19 @@ def reply_text(variants: Sequence[Dict[str, Any]], a: int, rejected: Sequence[st
 class Session:
     """One pool's chat log: the system prompt, the first user turn, then each logged turn's reply
     (its survivors only) and the next user turn. Stored with the pool (variant_pools.VariantStore)
-    so every later write continues it. `texts`: the variants the logged replies hold, in order."""
+    so every later write continues it. `texts`: the variants the logged replies hold, in order.
+    `thread`: on a Claude or Antigravity plan, the session the plan's program keeps for this log
+    (llm_threads.Thread.to_dict); its later turns are sent only the new user turn."""
     messages: List[Dict[str, str]] = field(default_factory=list)
     texts: List[str] = field(default_factory=list)
     seeded: bool = True        # the log has shown the slot's seeds (False: opened unseeded while they were narrowed)
     restarts: int = 0
     fixed: str = ""            # what the writer first said the prompt fixes; every later turn quotes it back
+    thread: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {"v": 1, "messages": self.messages, "texts": self.texts, "seeded": self.seeded,
-                "restarts": self.restarts, "fixed": self.fixed}
+                "restarts": self.restarts, "fixed": self.fixed, "thread": self.thread}
 
     @classmethod
     def of(cls, obj: Any) -> "Session":
@@ -1757,18 +1760,24 @@ class Session:
         if len(msgs) < 3 or msgs[-1]["role"] != "assistant":
             return cls()   # nothing logged (or unreadable): the next turn starts it afresh
         return cls(msgs, [str(t) for t in o.get("texts") or [] if isinstance(t, str)], bool(o.get("seeded", True)),
-                   int(o.get("restarts") or 0), str(o.get("fixed") or ""))
+                   int(o.get("restarts") or 0), str(o.get("fixed") or ""),
+                   dict(o["thread"]) if isinstance(o.get("thread"), dict) else {})
 
     @property
     def open(self) -> bool:
         return bool(self.messages)
+
+    @property
+    def long(self) -> bool:
+        """Past COMPACT_AT: a message list is sent compacted; a plan's kept session starts again."""
+        return len(self.texts) > COMPACT_AT
 
     def sent(self, user: str, removed: Sequence[str] = ()) -> List[Dict[str, str]]:
         """What a turn sends: the whole log and `user`, or past COMPACT_AT variants the system
         prompt, the first user turn and its reply, then the other variants already written as a
         compact list (most recent last, at most COMPACT_CHARS; never a removed one) before `user`.
         A long log is slow to read uncached and slows one local model's writing by half."""
-        if len(self.texts) <= COMPACT_AT:
+        if not self.long:
             return [*self.messages, {"role": "user", "content": user}]
         head = self.messages[:3]
         gone = {_norm(t).lower() for t in removed}

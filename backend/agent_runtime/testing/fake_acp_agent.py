@@ -268,7 +268,9 @@ class Agent:
                 await self.reply(request_id, error={"code": -32000, "message": "Authentication required"})
                 return
             if method == "session/resume":
-                if params.get("sessionId") not in known_sessions():
+                # A conversation removed from the store (conversations clean) can't be resumed either.
+                if params.get("sessionId") not in known_sessions() or \
+                        not (store_dir() / f"{params.get('sessionId')}.pb").exists():
                     await self.reply(request_id, error={"code": -32002, "message": "Resource not found"})
                     return
                 self.session_id = params["sessionId"]
@@ -317,7 +319,8 @@ class Agent:
         elif method == "session/prompt":
             text = "".join(b.get("text", "") for b in params.get("prompt") or [] if b.get("type") == "text")
             images = sum(1 for b in params.get("prompt") or [] if b.get("type") == "image")
-            log("prompt", text=text, images=images, running=self.running is not None and not self.running.done())
+            log("prompt", text=text, images=images, running=self.running is not None and not self.running.done(),
+                session=self.session_id)
             await self.prompt(request_id, text, conf)
         elif method == "session/cancel":
             log("cancel")
