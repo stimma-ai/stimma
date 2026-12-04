@@ -147,18 +147,19 @@ const localToolConfig = ref({
   v2_permissions: {},
 })
 
+// A project overrides the two slots. Each slot is saved in its leading role's
+// column; the second column holds an older per-role override, read only while
+// the first is empty and cleared whenever the slot is saved.
 const ROLE_COLUMNS = {
-  quick_task: 'quick_task_model_slug',
-  tool_assistant: 'tool_assistant_model_slug',
-  chat: 'chat_model_slug',
-  flow: 'flow_model_slug',
+  agent: ['chat_model_slug', 'flow_model_slug'],
+  fast: ['quick_task_model_slug', 'tool_assistant_model_slug'],
 }
 const EFFORT_COLUMNS = {
-  quick_task: 'quick_task_effort',
-  tool_assistant: 'tool_assistant_effort',
-  chat: 'chat_effort',
-  flow: 'flow_effort',
+  agent: ['chat_effort', 'flow_effort'],
+  fast: ['quick_task_effort', 'tool_assistant_effort'],
 }
+const slotValue = (project, columns) => columns.map(column => project[column]).find(Boolean) || ''
+const slotPatch = (columns, value) => ({ [columns[0]]: value, [columns[1]]: '' })
 const localModels = ref({})
 const localEfforts = ref({})
 
@@ -203,10 +204,10 @@ watch(() => props.project, (project) => {
   localMemory.value = project.memory || ''
   localToolConfig.value = normalizeToolConfig(project.agent_tool_config || {})
   localModels.value = Object.fromEntries(
-    Object.entries(ROLE_COLUMNS).map(([role, column]) => [role, project[column] || ''])
+    Object.entries(ROLE_COLUMNS).map(([slot, columns]) => [slot, slotValue(project, columns)])
   )
   localEfforts.value = Object.fromEntries(
-    Object.entries(EFFORT_COLUMNS).map(([role, column]) => [role, project[column] || ''])
+    Object.entries(EFFORT_COLUMNS).map(([slot, columns]) => [slot, slotValue(project, columns)])
   )
 }, { immediate: true, deep: true })
 
@@ -217,8 +218,8 @@ async function saveRoleModel(role, slug) {
   localModels.value = { ...localModels.value, [role]: slug }
   localEfforts.value = { ...localEfforts.value, [role]: '' }
   const updated = await updateProject(props.project.id, {
-    [ROLE_COLUMNS[role]]: slug,
-    [EFFORT_COLUMNS[role]]: '',
+    ...slotPatch(ROLE_COLUMNS[role], slug),
+    ...slotPatch(EFFORT_COLUMNS[role], ''),
   })
   Object.assign(props.project, updated)
 }
@@ -232,15 +233,15 @@ async function resetOverrides() {
   localModels.value = Object.fromEntries(Object.keys(ROLE_COLUMNS).map(r => [r, '']))
   localEfforts.value = Object.fromEntries(Object.keys(EFFORT_COLUMNS).map(r => [r, '']))
   const payload = {}
-  for (const column of Object.values(ROLE_COLUMNS)) payload[column] = ''
-  for (const column of Object.values(EFFORT_COLUMNS)) payload[column] = ''
+  for (const column of Object.values(ROLE_COLUMNS).flat()) payload[column] = ''
+  for (const column of Object.values(EFFORT_COLUMNS).flat()) payload[column] = ''
   const updated = await updateProject(props.project.id, payload)
   Object.assign(props.project, updated)
 }
 
 async function saveRoleEffort(role, effort) {
   localEfforts.value = { ...localEfforts.value, [role]: effort }
-  const updated = await updateProject(props.project.id, { [EFFORT_COLUMNS[role]]: effort })
+  const updated = await updateProject(props.project.id, slotPatch(EFFORT_COLUMNS[role], effort))
   Object.assign(props.project, updated)
 }
 

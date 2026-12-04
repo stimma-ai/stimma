@@ -76,8 +76,8 @@ test('the gear opens AI connections', async t => {
 })
 
 test('settings offer one route, plus the one a row is already pinned to', async t => {
-  // Quick tasks is the first row.
-  const page = await boot(t, { roles: { quick_task: cloud.slug } })
+  // Agent is the first row.
+  const page = await boot(t, { roles: { agent: cloud.slug } })
   await page.locator('#settings button').first().click()
   await expect(page.getByText('Uses Stimma Account credits')).toHaveCount(1)
   await expect(page.getByText('Uses your OpenAI balance')).toHaveCount(0)

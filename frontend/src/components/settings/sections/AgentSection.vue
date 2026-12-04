@@ -25,7 +25,7 @@
           >Reset to defaults</button>
         </div>
         <p class="mt-1 max-w-xl text-xs leading-relaxed text-content-tertiary">
-          Projects can override any of these.
+          Projects can override either one.
         </p>
         <div class="mt-3">
           <RoleModelRows
@@ -133,7 +133,9 @@ interface ProfileAgentSettings {
   models: RoleModels
 }
 
-const ROLE_KEYS = ['quick_task', 'tool_assistant', 'chat', 'flow'] as const
+// The profile's two model slots: Agent for chats and flows, Fast for the tool
+// screen, Fluent and quick tasks.
+const ROLE_KEYS = ['agent', 'fast'] as const
 
 function emptyModels(): RoleModels {
   return Object.fromEntries(
@@ -270,8 +272,8 @@ async function saveSelection(role: string, patch: Partial<RoleSelection>) {
   const selection = { ...current, ...patch }
   localModels.value = { ...localModels.value, [role]: selection }
   try {
-    // Send ONLY the role that changed. Posting the whole map would let a tab
-    // opened before an edit elsewhere quietly reset the other three roles.
+    // Send ONLY the slot that changed. Posting the whole map would let a tab
+    // opened before an edit elsewhere quietly reset the other slot.
     await axios.patch(`${getApiBase()}/settings/agent`, { models: { [role]: selection } })
     await fetchModels(null, true)
   } catch (err) {
@@ -293,7 +295,7 @@ const hasExplicitModels = computed(() => ROLE_KEYS.some(role => {
 }))
 
 /**
- * Back to a clean slate: every role decides for itself again.
+ * Back to a clean slate: both slots decide for themselves again.
  *
  * The rows repaint from the `auto` block the server already sent, so this is
  * instant. Persisting happens behind it; there is no second, visible flip when

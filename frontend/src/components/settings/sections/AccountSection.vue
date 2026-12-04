@@ -110,7 +110,7 @@
             </div>
           </div>
           <p class="ml-auto max-w-[300px] text-[13px] leading-5 text-content-tertiary">
-            Use your credits for hosted image and video generation and LLM services.
+            Use your credits for image, video, and audio generation.
           </p>
           <div v-if="isFirstLoad" class="h-9 w-28 shrink-0 animate-pulse rounded-lg bg-overlay-light"></div>
           <button
@@ -140,6 +140,31 @@
           Retry
         </button>
       </div>
+
+      <!-- Stimma Cloud now sells generation; its chat models stay for those who keep them. -->
+      <section class="mt-7" data-cloud-chat-setting>
+        <SettingRow label="Stimma Cloud chat models">
+          <template #label>
+            <span class="inline-flex items-center gap-2">Stimma Cloud chat models <Tag>Legacy</Tag></span>
+          </template>
+          <template #description>
+            <span class="block max-w-[480px] leading-relaxed">
+              Stimma credits power image, video, and audio generation and editing. For chat, connecting your own AI plan usually costs much less. This setting lets you keep using chat models through Stimma credits.
+              <button
+                type="button"
+                class="text-content-secondary underline underline-offset-2 hover:text-content"
+                @click="emit('navigate', 'ai-services')"
+              >Connect your AI</button>
+            </span>
+          </template>
+          <Toggle
+            :model-value="cloudChat"
+            :disabled="cloudChat === null || cloudChatSaving"
+            label="Stimma Cloud chat models"
+            @update:model-value="setCloudChat"
+          />
+        </SettingRow>
+      </section>
 
       <section class="mt-9">
         <h3 class="text-xs font-semibold text-content-secondary">Account details</h3>
@@ -173,6 +198,14 @@
 <script setup>
 import { formatDate as formatDateValue } from '../../../utils/timeFormat'
 import { ref, computed, onMounted, watch } from 'vue'
+import axios from 'axios'
+import { getApiBase } from '../../../apiConfig'
+import { useAvailableModels } from '../../../composables/useAvailableModels'
+import { useProfile } from '../../../composables/useProfile'
+import { reportActionError } from '../../../composables/useToasts'
+import SettingRow from '../SettingRow.vue'
+import Toggle from '../../ui/Toggle.vue'
+import Tag from '../../ui/Tag.vue'
 import { useAuth } from '../../../composables/useAuth'
 import { useCloudAccount } from '../../../composables/useCloudAccount'
 import { usePrivacyLockdown } from '../../../composables/usePrivacyLockdown'
@@ -183,7 +216,7 @@ defineProps({
   toolProviders: { type: Array, default: () => [] },
 })
 
-defineEmits(['close', 'navigate'])
+const emit = defineEmits(['close', 'navigate'])
 
 const { user, authError, signOut, signInWithBrowser } = useAuth()
 const { cloudBaseUrl, cloudUser, isCloudLoading, cloudError, fetchCloudAccount, ensureCloudBaseUrl, formatBalance } = useCloudAccount()
@@ -199,11 +232,44 @@ const isFirstLoad = computed(() => isCloudLoading.value && !cloudUser.value)
 
 const connectMessage = computed(() => connectError.value || authError.value || '')
 
+// Per profile: null until loaded.
+const { currentProfileId } = useProfile()
+const { fetchModels } = useAvailableModels()
+const cloudChat = ref(null)
+const cloudChatSaving = ref(false)
+
+async function loadCloudChat() {
+  try {
+    const { data } = await axios.get(`${getApiBase()}/settings/cloud-chat-models`)
+    cloudChat.value = Boolean(data.enabled)
+  } catch {
+    cloudChat.value = null
+  }
+}
+
+async function setCloudChat(enabled) {
+  const previous = cloudChat.value
+  cloudChat.value = enabled
+  cloudChatSaving.value = true
+  try {
+    await axios.put(`${getApiBase()}/settings/cloud-chat-models`, { enabled })
+    await fetchModels(null, true)
+  } catch (err) {
+    cloudChat.value = previous
+    reportActionError("Couldn't save the setting.", err)
+  } finally {
+    cloudChatSaving.value = false
+  }
+}
+
+watch(currentProfileId, loadCloudChat)
+
 const cloudErrorMessage = computed(() => {
   return cloudError.value?.message || "Couldn't load account info."
 })
 
 onMounted(async () => {
+  loadCloudChat()
   await ensureCloudBaseUrl()
   if (user.value) {
     fetchCloudAccount()
