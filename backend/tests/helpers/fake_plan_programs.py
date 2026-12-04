@@ -78,7 +78,7 @@ elif "--input-format" in args:
         print("Not logged in", file=sys.stderr)
         sys.exit(1)
     # Sessions Claude Code keeps (without --no-session-persistence): <config>/projects/<cwd as a key>/<id>.jsonl,
-    # where Claude Code keeps them; --resume continues one.
+    # where Claude Code keeps them; --resume continues one, --session-id names a new one.
     import re, uuid
     project = os.path.join(cfg, "projects", re.sub(r"[^a-zA-Z0-9]", "-", os.path.realpath(os.getcwd())))
     resume = args[args.index("--resume") + 1] if "--resume" in args else next(
@@ -86,7 +86,11 @@ elif "--input-format" in args:
     if resume and not os.path.exists(os.path.join(project, resume + ".jsonl")):
         print("No conversation found with session ID: " + resume, file=sys.stderr)
         sys.exit(1)
-    session = resume or str(uuid.uuid4())
+    chosen = next((a.split("=", 1)[1] for a in args if a.startswith("--session-id=")), None)
+    if chosen and resume:
+        print("--session-id can only be used with --resume if --fork-session is also specified", file=sys.stderr)
+        sys.exit(1)
+    session = resume or chosen or str(uuid.uuid4())
     if not resume and "--no-session-persistence" not in args:
         os.makedirs(project, exist_ok=True)
         with open(os.path.join(project, session + ".jsonl"), "w") as f:

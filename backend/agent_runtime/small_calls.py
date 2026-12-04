@@ -429,10 +429,12 @@ def _ms(since: float) -> int:
 
 
 def claude_options(program: str, cwd: str, system: str, model: str, effort: Optional[str], stderr=None, *,
-                   resume: Optional[str] = None, keep: bool = False):
+                   resume: Optional[str] = None, keep: bool = False, session_id: Optional[str] = None):
     """The session options of a small call on Claude (see the module docstring).
 
-    ``keep``: a thread's session, kept by Claude Code for its next turn; ``resume``: that next turn."""
+    ``keep``: a thread's session, kept by Claude Code for its next turn, under
+    ``session_id`` (Claude Code's documented ``--session-id``) so it is known
+    before anything is sent; ``resume``: that next turn."""
     from claude_agent_sdk import ClaudeAgentOptions
 
     kwargs: dict[str, Any] = dict(
@@ -450,6 +452,8 @@ def claude_options(program: str, cwd: str, system: str, model: str, effort: Opti
     )
     if resume:
         kwargs["resume"] = resume
+    elif keep and session_id:
+        kwargs["session_id"] = session_id
     if model:
         kwargs["model"] = model
     if effort in CLAUDE_EFFORTS:
@@ -490,10 +494,22 @@ async def _claude_call(config: Any, rendered: Rendered, *, resume: Optional[str]
         stderr.append(line)
         del stderr[:-20]
 
+    fresh = keep and not resume  # a thread's first turn: its session is kept from here on
+    session_id = str(uuid.uuid4()) if fresh else None
     options = claude_options(str(located.path), str(claude.workdir()), rendered.system,
                              str(getattr(config, "model", "") or ""), getattr(config, "reasoning_level", None),
-                             _keep_line, resume=resume, keep=keep)
+                             _keep_line, resume=resume, keep=keep, session_id=session_id)
     reply = Reply(model=str(getattr(config, "model", "") or ""))
+    if keep or resume:
+        from .sessions import config_dir
+
+        # Where Claude Code keeps it: Stimma's own config dir when isolated, else the user's.
+        reply.store = config_dir(claude_launch.environment(declared))
+    if fresh:
+        # Listed before anything is sent: a first turn that fails, times out or is cancelled
+        # still leaves a session behind, and it is removed like any other.
+        reply.session_id = session_id
+        remember_thread(session_id, reply.store, "claude")
     client = claude_launch.client(options, declared)
 
     async def close() -> None:
@@ -540,15 +556,13 @@ async def _claude_call(config: Any, rendered: Rendered, *, resume: Optional[str]
         reply.text = "".join(texts) or str(result.result or "")
         reply.thinking = "\n\n".join(thoughts)
         reply.usage = dict(result.usage or {})
-        reply.session_id = str(result.session_id or resume or "")
+        reply.session_id = str(result.session_id or resume or session_id or "")
         if keep or resume:
-            from .sessions import config_dir
-
-            # Where Claude Code keeps it: Stimma's own config dir when isolated, else the user's.
-            reply.store = config_dir(claude_launch.environment(declared))
             remember_thread(reply.session_id, reply.store, "claude")
     except BaseException:
         await asyncio.shield(close())
+        if fresh:
+            end_thread({"kind": "claude", "session_id": session_id, "store": reply.store})
         raise
     reply.cleanup = close
     return reply
@@ -639,9 +653,16 @@ async def _agy_call(config: Any, rendered: Rendered, *, resume: Optional[str] = 
         reply.usage = dict(ended.usage or {})
     except BaseException:
         await asyncio.shield(close())
+        _forget_failed_first_turn("antigravity", reply, keep, resume)
         raise
     reply.cleanup = close
     return reply
+
+
+def _forget_failed_first_turn(kind: str, reply: Reply, keep: bool, resume: Optional[str]) -> None:
+    """A thread's first turn failed: its thread never holds the session, so it is removed now."""
+    if keep and not resume and reply.session_id:
+        end_thread({"kind": kind, "session_id": reply.session_id, "store": reply.store})
 
 
 # ---------------------------------------------------------------------------
@@ -659,7 +680,8 @@ async def _agy_call(config: Any, rendered: Rendered, *, resume: Optional[str] = 
 # ~/.claude). A session there (the desktop case) is removed in this process; one
 # in another config dir (isolated, or set by the connection) by a short child
 # Python given that dir, and not at all in a packaged build, which has no
-# Python to run. Stimma's own environment is never changed.
+# Python to run; its record stays, so it is tried again at each start (noted once
+# per session). Stimma's own environment is never changed.
 
 _threads_lock = threading.Lock()
 _BOOT = uuid.uuid4().hex   # this process: its own threads are never swept
@@ -680,7 +702,7 @@ def _threads_file() -> Path:
 
 
 def _kept_threads() -> dict[str, dict]:
-    """session id -> {"kind", "store", "boot" (the process that kept it)}."""
+    """session id -> {"kind", "store", "boot" (the process that kept it), "deferred" (can't be removed here)}."""
     try:
         data = json.loads(_threads_file().read_text())
     except (OSError, ValueError):
@@ -688,7 +710,7 @@ def _kept_threads() -> dict[str, dict]:
     if not isinstance(data, dict):
         return {}
     return {str(k): {"kind": str(v.get("kind") or "antigravity"), "store": str(v.get("store") or ""),
-                     "boot": str(v.get("boot") or "")}
+                     "boot": str(v.get("boot") or ""), **({"deferred": True} if v.get("deferred") else {})}
             for k, v in data.items() if isinstance(v, dict)}
 
 
@@ -712,6 +734,18 @@ def remember_thread(session_id: str, store: str, kind: str) -> None:
         if kept.get(session_id) != entry:
             kept[session_id] = entry
             _save_threads(kept)
+
+
+def _defer(session_id: str) -> bool:
+    """Mark a kept session as one this build can't remove. True the first time."""
+    with _threads_lock:
+        kept = _kept_threads()
+        entry = kept.get(session_id)
+        if entry is None or entry.get("deferred"):
+            return False
+        entry["deferred"] = True
+        _save_threads(kept)
+        return True
 
 
 def _let_go(session_id: str) -> None:
@@ -745,17 +779,13 @@ def _same_dir(a: str, b: str) -> bool:
     return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
 
 
-_frozen_noted = False
-
-
 async def _forget_claude(session_id: str, config_dir: str) -> bool:
     """Remove a kept Claude Code session from the config dir it was written to. True when it's gone
-    (or can't ever be removed here, and is let go)."""
+    (or never could be: no config dir, an id that isn't one)."""
     import sys
 
     from ai_connections.claude import provider as claude
 
-    global _frozen_noted
     if not config_dir:
         return True
     workdir = str(claude.workdir())
@@ -772,11 +802,11 @@ async def _forget_claude(session_id: str, config_dir: str) -> bool:
         return True
     if getattr(sys, "frozen", False):
         # Another config dir (isolated, or set by the connection). In a packaged build there is no
-        # Python to run the SDK in for it, and Stimma's own environment is never changed: left as is.
-        if not _frozen_noted:
-            _frozen_noted = True
-            log.info("kept Claude Code sessions in another config dir aren't removed in this build")
-        return True
+        # Python to run the SDK in for it, and Stimma's own environment is never changed: left as is,
+        # its record kept so it is tried again (and stays visible).
+        if _defer(session_id):
+            log.info("a kept Claude Code session in another config dir isn't removed in this build")
+        return False
     from ai_connections import claude_launch
 
     env = claude_launch.environment({"CLAUDE_CONFIG_DIR": config_dir})

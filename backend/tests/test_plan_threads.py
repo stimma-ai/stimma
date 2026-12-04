@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 import llm_threads
+from structlog.testing import capture_logs
 from agent_runtime import small_calls
 from tests.test_plan_small_calls import HAIKU, HYDROGEN, NEON, OPUS, fast_config, world  # noqa: F401
 
@@ -276,11 +277,67 @@ class TestClaudeSessionRemoval:
         thread = llm_threads.Thread()
         await _ask(config, thread, [SYSTEM, {"role": "user", "content": "first"}])
         await small_calls.drain()
+        thread_id = thread.session_id
         thread.end()
         await small_calls.drain()
         assert children == [], "no second backend started"
         assert len(_claude_sessions(world)) == 1, "left as is"
-        assert small_calls._kept_threads() == {}, "and not tried again at every start"
+        kept = small_calls._kept_threads()
+        assert kept[thread_id]["deferred"], "still listed, so it stays visible and is tried again"
+        monkeypatch.setattr(small_calls, "_BOOT", "a later run")
+        with capture_logs() as logs:
+            assert await small_calls.sweep_threads() == 0
+        assert small_calls._kept_threads() == kept and len(_claude_sessions(world)) == 1
+        assert not [e for e in logs if "isn't removed" in e["event"]], "noted once, not at every start"
+
+    async def test_a_kept_session_is_named_and_listed_before_its_first_turn_is_sent(self, world, monkeypatch):
+        listed = []
+        real = small_calls.remember_thread
+
+        def spy(session_id, store, kind):
+            listed.append((session_id, [p["session"] for p in _prompts(world)]))
+            real(session_id, store, kind)
+
+        monkeypatch.setattr(small_calls, "remember_thread", spy)
+        config = await fast_config()
+        thread = llm_threads.Thread()
+        await _ask(config, thread, [SYSTEM, {"role": "user", "content": "first"}])
+        await small_calls.drain()
+        assert listed[0] == (thread.session_id, []), "listed before Claude Code was asked anything"
+        assert [p["session"] for p in _prompts(world)] == [thread.session_id]
+        uuid.UUID(thread.session_id)
+
+    @pytest.mark.parametrize("failure", ["plan limit", "timeout", "cancelled"])
+    async def test_a_first_turn_that_fails_leaves_no_session_behind(self, world, monkeypatch, failure):
+        import asyncio
+
+        from ai_connections import claude_launch
+
+        config = await fast_config()
+        thread = llm_threads.Thread()
+        first = [SYSTEM, {"role": "user", "content": "first"}]
+        if failure == "plan limit":
+            world.reply(rate_limit={"status": "rejected", "resetsAt": 1893456000, "rateLimitType": "five_hour"},
+                        error="Claude AI usage limit reached")
+            with pytest.raises(small_calls.PlanCallError):
+                await _ask(config, thread, first)
+        else:
+            monkeypatch.setenv("FAKE_CLAUDE_DELAY", "5")
+            monkeypatch.setattr(claude_launch, "PREFIXES", (*claude_launch.PREFIXES, "FAKE_CLAUDE_DELAY"))
+            if failure == "timeout":
+                monkeypatch.setattr(small_calls, "CALL_SECONDS", 1.5)
+            ask = asyncio.ensure_future(_ask(config, thread, first))
+            async with asyncio.timeout(10):
+                while not _prompts(world):
+                    await asyncio.sleep(0.05)
+            assert len(_claude_sessions(world)) == 1, "the turn is under way and its session exists"
+            if failure == "cancelled":
+                ask.cancel()
+            with pytest.raises((asyncio.CancelledError, small_calls.PlanCallError)):
+                await ask
+        await small_calls.drain()
+        assert not thread.held
+        assert _claude_sessions(world) == [] and small_calls._kept_threads() == {}
 
     async def test_claude_sessions_left_by_an_earlier_run_are_swept(self, world, monkeypatch):
         config = await fast_config()
