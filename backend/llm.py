@@ -806,6 +806,7 @@ async def llm_completion(
     cacheable: bool = False,
     session_id: Optional[str] = None,
     apply_endpoint_extras: bool = True,
+    small_call: bool = True,
 ) -> LLMResponse:
     """Make an LLM call and return a normalized response.
 
@@ -816,6 +817,8 @@ async def llm_completion(
         cacheable: Signal that this request is part of a multi-turn conversation
             with a stable message prefix. Enables prompt caching on supported
             providers (Anthropic explicit caching, OpenAI automatic prefix caching).
+        small_call: Anything but a chat turn. On a subscription plan small calls
+            take turns (agent_runtime.plan_pacing); a chat turn passes False.
     """
     api_base = config.get_api_base()
     messages = _normalize_parallel_tool_history(messages)
@@ -830,14 +833,26 @@ async def llm_completion(
                                 apply_endpoint_extras=apply_endpoint_extras)
 
     start = time.time()
-    raw = await _raw_acompletion(**kwargs)
-    retry_kwargs = _malformed_tool_retry_kwargs(raw, kwargs)
-    if retry_kwargs is not None:
-        log.warning(
-            "Provider produced a malformed function call; retrying the same "
-            "tool request once at low reasoning effort"
-        )
-        raw = await _raw_acompletion(**retry_kwargs)
+    from agent_runtime import plan_pacing
+    paced = small_call and plan_pacing.paces(getattr(config, "provider_kind", None))
+    if paced:
+        await plan_pacing.acquire(config.provider_kind)
+    try:
+        raw = await _raw_acompletion(**kwargs)
+        retry_kwargs = _malformed_tool_retry_kwargs(raw, kwargs)
+        if retry_kwargs is not None:
+            log.warning(
+                "Provider produced a malformed function call; retrying the same "
+                "tool request once at low reasoning effort"
+            )
+            raw = await _raw_acompletion(**retry_kwargs)
+    except Exception as exc:
+        if paced:
+            plan_pacing.note(config.provider_kind, exc)
+        raise
+    finally:
+        if paced:
+            plan_pacing.release(config.provider_kind)
     elapsed = time.time() - start
 
     resp = _normalize_response(raw)

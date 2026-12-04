@@ -507,6 +507,16 @@ async def delete_worker_test_lifetime():
     await stop_delete_worker()
 
 
+@pytest.fixture(autouse=True)
+def fresh_plan_pacing():
+    """Each test starts with no plan call waiting, running or held (a plan limit holds new calls)."""
+    from agent_runtime import plan_pacing
+
+    plan_pacing.reset()
+    yield
+    plan_pacing.reset()
+
+
 @pytest.fixture(scope="module")
 def event_loop():
     """Create an event loop for the test module."""

@@ -918,7 +918,8 @@ class PydanticSession:
                 resp = await llm_completion(
                     config, outgoing, tools=tools, cacheable=True,
                     max_tokens=max_output_tokens(window, getattr(config, "max_output_tokens", None)),
-                    session_id=f"chat-{self.chat_id}", **agent_llm_options(enable_thinking=True))
+                    session_id=f"chat-{self.chat_id}", small_call=False,
+                    **agent_llm_options(enable_thinking=True))
             except Exception as exc:
                 if tools and is_auto_tool_choice_unsupported_error(exc):
                     log.error("the local server rejected tool calling (it needs --enable-auto-tool-choice and "

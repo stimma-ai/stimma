@@ -57,6 +57,11 @@ def llm_correlation_context(
         _agent_context.reset(ctx_token)
 
 
+def agent_context() -> Optional[str]:
+    """The current scope's agent context (None outside any scope)."""
+    return _agent_context.get()
+
+
 def correlation_headers() -> Dict[str, str]:
     """Headers for the current correlation scope (empty outside any scope)."""
     headers: Dict[str, str] = {}

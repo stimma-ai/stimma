@@ -1910,6 +1910,7 @@ async def _run_agentic_loop_inner(
                 cacheable=True,
                 max_tokens=max_response_tokens,
                 session_id=f"chat-{chat_id}",
+                small_call=False,
                 **agent_llm_options(enable_thinking=True),
             )
         except Exception as e:

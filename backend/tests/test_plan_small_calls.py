@@ -8,7 +8,6 @@ plan or network is involved.
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import sys
 from pathlib import Path
@@ -20,7 +19,7 @@ import yaml
 import app_dirs
 import config
 import config_writer
-from agent_runtime import small_calls
+from agent_runtime import plan_pacing, small_calls
 from ai_connections import claude_launch, programs
 from config import LLMProviderConfig
 from core.profile_context import ProfileScope
@@ -102,9 +101,6 @@ def world(tmp_path, monkeypatch):
 
     monkeypatch.setattr(claude, "locate", locate_claude)
     monkeypatch.setattr(agy, "locate", locate_agy)
-    monkeypatch.setattr(small_calls, "_slots", {})
-    monkeypatch.setattr(small_calls, "peak", {})
-    monkeypatch.setattr(small_calls, "_running", {})
     programs._version_cache.clear()
 
     class World:
@@ -319,11 +315,13 @@ class TestClaude:
         assert raised.value.resets_at == "2030-01-01T00:00:00+00:00"
         assert classify_provider_http_error(raised.value)[0] == "plan_limit"
 
+        plan_pacing.reset()   # a plan limit holds new calls for a while
         world.reply(error="Invalid API key · Please run /login")
         with pytest.raises(small_calls.PlanCallError) as raised:
             await llm_complete_text(config, TITLE)
         assert raised.value.code == "signed_out"
 
+        plan_pacing.reset()
         world.reply(error="API Error: 529 overloaded", api_error_status=529)
         with pytest.raises(small_calls.PlanCallError) as raised:
             await llm_complete_text(config, TITLE)
@@ -390,6 +388,7 @@ class TestAntigravity:
         with pytest.raises(small_calls.PlanCallError) as raised:
             await llm_complete_text(await fast_config(), TITLE)
         assert raised.value.code == "plan_limit" and raised.value.resets_at
+        plan_pacing.reset()   # a plan limit holds new calls for a while
         world.acp(signed_in=False)
         with pytest.raises(small_calls.PlanCallError) as raised:
             await llm_complete_text(await fast_config(), TITLE)
@@ -589,9 +588,11 @@ def test_without_tools_markup_is_just_text():
     assert small_calls.read_reply(text, set()) == (text, [], False)
 
 
-async def test_the_cap_is_per_plan(monkeypatch):
-    monkeypatch.setattr(small_calls, "_slots", {})
-    assert small_calls._slot("claude") is small_calls._slot("claude")
-    assert small_calls._slot("claude") is not small_calls._slot("antigravity")
-    assert small_calls._slot("claude")._value == small_calls.CONCURRENCY == 2
-    await asyncio.sleep(0)
+async def test_the_cap_is_per_plan():
+    for _ in range(2):
+        await plan_pacing.acquire("claude")
+    assert plan_pacing.running("claude") == plan_pacing.CONCURRENCY == 2
+    await plan_pacing.acquire("antigravity")   # another plan's calls don't wait on Claude's
+    assert plan_pacing.running("antigravity") == 1
+    for kind in ("claude", "claude", "antigravity"):
+        plan_pacing.release(kind)

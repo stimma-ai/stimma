@@ -27,11 +27,12 @@ gets them described in the system prompt; the model writes each call as a
 block can't be read). Structured output stays what it is for every model: the
 caller's prompt asks for JSON and the caller parses the text.
 
-Each plan runs at most ``CONCURRENCY`` small calls at once; the rest wait, so a
-fan-out (Fluent, ``llm_complete_batch``) never starts a crowd of sessions. A
-call that fails ends with ``PlanCallError``, an ``LLMUnavailableError`` carrying
-the same typed error a chat turn shows (plan limit with its reset time, signed
-out, not installed, model unavailable, busy).
+Every call takes its turn from ``plan_pacing`` (a few at once per plan, a
+modest start rate, people ahead of background work, a pause after a plan
+limit), so a fan-out (Fluent, ``llm_complete_batch``) never starts a crowd of
+sessions. A call that fails ends with ``PlanCallError``, an
+``LLMUnavailableError`` carrying the same typed error a chat turn shows (plan
+limit with its reset time, signed out, not installed, model unavailable, busy).
 """
 from __future__ import annotations
 
@@ -51,13 +52,11 @@ from core.logging import get_logger
 from llm import FinishReason, LLMResponse, ToolCall, Usage
 from llm_resolver import LLMUnavailableError
 
-from . import errors
+from . import errors, plan_pacing
 
 log = get_logger(__name__)
 
 PLAN_KINDS = ("claude", "antigravity")
-# Small calls each plan runs at once; the rest wait their turn.
-CONCURRENCY = 2
 # Longest a small call may take, waiting excluded: a wedged program never holds a slot for good.
 CALL_SECONDS = 300.0
 CLEANUP_SECONDS = 60.0
@@ -247,19 +246,8 @@ def read_reply(text: str, offered: set[str]) -> tuple[str, list[ToolCall], bool]
 # Taking turns
 # ---------------------------------------------------------------------------
 
-_slots: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Semaphore]] = {}
 _cleanups: set[asyncio.Task] = set()
-_running: dict[str, int] = {}
-peak: dict[str, int] = {}  # most small calls seen running at once, per plan (for tests and the probe)
-
-
-def _slot(kind: str) -> asyncio.Semaphore:
-    loop = asyncio.get_running_loop()
-    entry = _slots.get(kind)
-    if entry is None or entry[0] is not loop:
-        entry = (loop, asyncio.Semaphore(CONCURRENCY))
-        _slots[kind] = entry
-    return entry[1]
+peak = plan_pacing.peak  # most small calls seen running at once, per plan (for tests and the probe)
 
 
 @dataclass
@@ -321,12 +309,7 @@ async def _call(kind: str, config: Any, rendered: Rendered) -> Reply:
     run = {"claude": _claude_call, "antigravity": _agy_call}.get(kind)
     if run is None:
         raise PlanCallError(errors.TurnError("llm_plan_not_ready", "This plan can't answer here."))
-    slot = _slot(kind)
-    waited = time.monotonic()
-    await slot.acquire()
-    queued_ms = int((time.monotonic() - waited) * 1000)
-    _running[kind] = _running.get(kind, 0) + 1
-    peak[kind] = max(peak.get(kind, 0), _running[kind])
+    queued_ms = await plan_pacing.acquire(kind)
     reply: Optional[Reply] = None
     outcome = "error"
     try:
@@ -341,6 +324,7 @@ async def _call(kind: str, config: Any, rendered: Rendered) -> Reply:
                                              f"{name} took too long to answer. Try again.", raw="small call timeout"))
     except PlanCallError as exc:
         outcome = exc.code
+        plan_pacing.note(kind, exc)
         raise
     finally:
         log.info("plan small call", kind=kind, model=str(getattr(config, "model", "")), outcome=outcome,
@@ -348,14 +332,14 @@ async def _call(kind: str, config: Any, rendered: Rendered) -> Reply:
                  model_ms=reply.model_ms if reply else None)
         cleanup = reply.cleanup if reply is not None else None
         if cleanup is None:
-            _release(kind, slot)
+            plan_pacing.release(kind)
         else:
-            task = asyncio.get_running_loop().create_task(_clean(kind, slot, cleanup))
+            task = asyncio.get_running_loop().create_task(_clean(kind, cleanup))
             _cleanups.add(task)
             task.add_done_callback(_cleanups.discard)
 
 
-async def _clean(kind: str, slot: asyncio.Semaphore, cleanup: Callable[[], Awaitable[None]]) -> None:
+async def _clean(kind: str, cleanup: Callable[[], Awaitable[None]]) -> None:
     began = time.monotonic()
     try:
         await asyncio.wait_for(cleanup(), CLEANUP_SECONDS)
@@ -363,12 +347,7 @@ async def _clean(kind: str, slot: asyncio.Semaphore, cleanup: Callable[[], Await
         log.warning("small call cleanup failed", kind=kind, error=type(exc).__name__)
     finally:
         log.debug("plan small call cleaned up", kind=kind, cleanup_ms=int((time.monotonic() - began) * 1000))
-        _release(kind, slot)
-
-
-def _release(kind: str, slot: asyncio.Semaphore) -> None:
-    _running[kind] = max(0, _running.get(kind, 0) - 1)
-    slot.release()
+        plan_pacing.release(kind)
 
 
 async def drain() -> None:
