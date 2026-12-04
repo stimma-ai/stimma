@@ -1417,7 +1417,8 @@ async def lifespan(app: FastAPI):
         background_tasks.append(asyncio.create_task(run_agent_timers()))
 
         # The chat runtime: settle jobs and generations a restart interrupted,
-        # then pick up inputs still queued for runtime chats.
+        # then (once the agent MCP endpoint and the listener serve, after the
+        # yield below) pick up inputs still queued for runtime chats.
         async def _recover_chat_runtime():
             try:
                 from agent_runtime.actor import recover

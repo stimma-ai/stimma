@@ -13,8 +13,9 @@ profile's scope.
 """
 from __future__ import annotations
 
+import asyncio
 import json
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import Any, Optional
 
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
@@ -124,6 +125,30 @@ class AgentMcpEndpoint:
                 self._sessions.clear()
         self.manager = None
 
+    async def wait_until_serving(self, timeout: float = 300.0) -> bool:
+        """True once this endpoint runs and the backend's listener accepts connections on its port.
+
+        A harness started before both are up can't reach Stimma's tools.
+        False if that doesn't happen within ``timeout`` seconds.
+        """
+        from core.listener import port
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while loop.time() < deadline:
+            if self.manager is not None:
+                try:
+                    _, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port()), 1.0)
+                except (OSError, asyncio.TimeoutError):
+                    pass
+                else:
+                    writer.close()
+                    with suppress(Exception):
+                        await writer.wait_closed()
+                    return True
+            await asyncio.sleep(0.1)
+        return False
+
     def attached(self, grant_id: str) -> set[str]:
         """The MCP methods this grant's harness has sent (initialize, tools/list...)."""
         return {method for gid, method, _ in self.events if gid == grant_id}
@@ -132,7 +157,6 @@ class AgentMcpEndpoint:
         manager = self.manager
         if manager is None:
             return
-        import asyncio
 
         for session_id, owner in list(self._sessions.items()):
             if owner != grant_id:

@@ -1091,3 +1091,77 @@ async def test_stop_with_keep_generating_leaves_generations_alone(db_session, mo
         call.cancel()
         await asyncio.gather(call, return_exceptions=True)
         grants.revoke_chat("default", chat_id)
+
+
+# -- startup ---------------------------------------------------------------------------------------
+
+
+async def test_startup_recovery_starts_actors_only_once_the_tools_are_reachable(db_session, monkeypatch):
+    import socket
+
+    from agent_runtime import actor as actor_module
+    from agent_runtime.mcp.endpoint import endpoint
+    from core import listener
+    from database import RuntimeInput
+
+    chat_id = await _chat(db_session)
+    input_id = await _input(db_session, chat_id, "user", "before-restart", {}, state="sent")
+    signaled = []
+    monkeypatch.setattr(actor_module.ChatActor, "signal", lambda self: signaled.append(self.key))
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    free_port = probe.getsockname()[1]
+    probe.close()
+    monkeypatch.setattr(listener, "_port", free_port)
+    monkeypatch.setattr(endpoint, "manager", None)
+    recovering = asyncio.create_task(actor_module.recover())
+    try:
+        await asyncio.sleep(0.6)
+        assert not signaled, "no actor starts before the endpoint and the listener serve"
+        async with db_session() as session:
+            assert (await session.get(RuntimeInput, input_id)).state == "queued", "requeued at once"
+        monkeypatch.setattr(endpoint, "manager", object())
+        await asyncio.sleep(0.3)
+        assert not signaled, "the endpoint alone isn't enough: the listener must accept connections"
+        server = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", free_port)
+        async with server:
+            await asyncio.wait_for(recovering, 5)
+        assert ("default", chat_id) in signaled
+    finally:
+        recovering.cancel()
+        await asyncio.gather(recovering, return_exceptions=True)
+
+
+async def test_a_turn_that_cannot_attach_its_tools_keeps_its_input_for_the_next_message(
+        db_session, claude_connection, monkeypatch):
+    from agent_runtime.actor import ChatActor
+    from agent_runtime.drivers.claude import ToolsNotConnected
+    from database import RuntimeInput
+    from utils.websocket import ws_manager
+
+    async with db_session() as session:
+        chat = Chat(name="Tools missing", model_slug=CLAUDE_SLUG)
+        session.add(chat)
+        await session.commit()
+        chat_id = chat.id
+    recorder = Broadcasts()
+    monkeypatch.setattr(ws_manager, "broadcast", recorder.broadcast)
+
+    async def no_tools(self, *args, **kwargs):
+        raise ToolsNotConnected("the session never listed Stimma's tools")
+
+    monkeypatch.setattr(ChatActor, "_ensure_session", no_tools)
+    first = await _user_input(db_session, chat_id, "recovered after a restart")
+    actor = ChatActor("default", chat_id)
+    actor.signal()
+    await asyncio.wait_for(actor.task, 10)
+    async with db_session() as session:
+        assert (await session.get(RuntimeInput, first)).state == "queued", "kept, never dropped"
+        errors = (await session.execute(select(ChatItem).where(
+            ChatItem.chat_id == chat_id, ChatItem.item_type == "error"))).scalars().all()
+    assert errors and json.loads(errors[-1].item_metadata)["error_type"] == "tools_not_connected"
+    assert len(recorder.of("agent_started", chat_id)) == 1, "no retry loop on its own"
+    # The next message goes out together with the kept one.
+    second = await _user_input(db_session, chat_id, "and this")
+    async with db_session() as session:
+        assert [r.id for r in await actor._next_batch()] == [first, second]

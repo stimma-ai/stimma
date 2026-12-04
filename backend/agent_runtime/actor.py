@@ -777,14 +777,20 @@ class ActorRegistry:
 actors = ActorRegistry()
 
 
-async def recover() -> None:
-    """At startup: settle lost jobs and intents, and pick up queued inputs."""
+async def recover(*, serving=None) -> None:
+    """At startup: settle lost jobs and intents and requeue inputs; then pick up queued inputs.
+
+    The actors start only once Stimma's tools are reachable (``serving``,
+    by default the MCP endpoint and the backend's listener both answering):
+    a harness started earlier can't attach its tools, and its turn would fail.
+    """
     from database_registry import get_database_registry
     from core.profile_context import ProfileScope
 
     from .ledger import settle_lost_jobs
 
     registry = get_database_registry()
+    pending: list[tuple[str, int]] = []
     for profile in registry.list_profiles():
         profile_id = profile["id"]
         with ProfileScope(profile_id):
@@ -793,5 +799,14 @@ async def recover() -> None:
                 await settle_lost_jobs(session, profile_id)
                 await intents.reconcile(session)
                 await inputs.requeue_all_sent(session)
-                for chat_id in await inputs.chats_with_queued(session):
-                    actors.get(profile_id, chat_id).signal()
+                pending += [(profile_id, chat_id) for chat_id in await inputs.chats_with_queued(session)]
+    if not pending:
+        return
+    if serving is None:
+        from .mcp.endpoint import endpoint
+        serving = endpoint.wait_until_serving
+    if not await serving():
+        # A turn that can't attach keeps its inputs queued for the next message.
+        log.warning("Stimma's tools aren't reachable yet; starting queued chats anyway")
+    for profile_id, chat_id in pending:
+        actors.get(profile_id, chat_id).signal()
