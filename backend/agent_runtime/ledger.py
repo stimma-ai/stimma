@@ -37,6 +37,9 @@ log = get_logger(__name__)
 # No tool call stays open longer than this: a detachable job moves to the background.
 DETACH_AFTER_SECONDS = 120.0
 DETACHABLE = frozenset({"run_code", "run_file"})
+# Calls that run a model loop of their own (a delegated task): they end with their turn, never detach.
+OWN_LOOP = frozenset({"delegate"})
+LOOP_END_SECONDS = 5.0
 FINAL = frozenset({"done", "failed", "cancelled", "interrupted", "outcome_unknown", "refused"})
 
 
@@ -242,9 +245,23 @@ class Ledger:
         decision = row.decision if row is not None else "kill"
         if decision == "detach" and await self.detach(key, reason="stop", wake=False):
             return
-        if decision == "detach" and run.tool_name not in DETACHABLE:
+        if decision == "detach" and run.tool_name not in DETACHABLE and run.tool_name not in OWN_LOOP:
             return  # finishes on its own; its receipt is kept for the next turn
         run.task.cancel()
+
+    async def end_own_loops(self, chat_key: tuple[str, int]) -> int:
+        """The chat's turn is over: a delegated task still running (its own model loop) ends with it.
+
+        It never outlives the turn that waits for its result: running beside
+        the next turn, it would be a second loop driving the chat's tools.
+        Returns how many were canceled.
+        """
+        runs = [r for r in self.running_for_chat(chat_key) if r.tool_name in OWN_LOOP]
+        for run in runs:
+            run.task.cancel()
+        if runs:
+            await asyncio.wait([r.task for r in runs], timeout=LOOP_END_SECONDS)
+        return len(runs)
 
     async def cancel_chat(self, chat_key: tuple[str, int], *, keep_generating: bool) -> None:
         """Stop: detach what can keep generating (when asked), cancel the rest."""

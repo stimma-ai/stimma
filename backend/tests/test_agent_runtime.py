@@ -2027,6 +2027,37 @@ async def test_startup_never_waits_for_agy_and_its_leftovers_go_a_few_at_a_time(
     assert states == ["closed"] * len(ids), "each closed in its own transaction once removed"
 
 
+async def test_a_delegated_task_still_running_ends_with_its_turn(db_session, monkeypatch):
+    from agent_runtime.actor import ChatActor
+    from agent_runtime.ledger import Receipt, ledger
+    from utils.websocket import ws_manager
+
+    monkeypatch.setattr(ws_manager, "broadcast", Broadcasts().broadcast)
+    chat_id = await _chat(db_session, "Delegated, then the turn ended")
+    actor = ChatActor("default", chat_id)
+    actor.turn = _turn_for(chat_id)
+    release = asyncio.Event()
+
+    async def forever() -> Receipt:
+        await asyncio.sleep(3600)
+        return Receipt.text("never")
+
+    async def command() -> Receipt:
+        await release.wait()
+        return Receipt.text("done")
+
+    delegated = ledger.start(910001, actor.key, "delegate", forever)
+    shell = ledger.start(910002, actor.key, "bash", command)
+    try:
+        # The harness ended the turn without waiting for the delegated task (it gave up on the call).
+        await asyncio.wait_for(actor._after_turn(), 10)
+        assert delegated.task.cancelled(), "no model loop of its own runs on beside the next turn"
+        assert not shell.task.done(), "a single command still finishes on its own"
+    finally:
+        release.set()
+        await asyncio.wait([shell.task], timeout=5)
+
+
 # -- a steer left over at the end of a turn ------------------------------------------------------------
 
 

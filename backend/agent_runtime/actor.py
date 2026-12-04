@@ -785,6 +785,8 @@ class ChatActor:
         turn = self.turn
         if turn is None:
             return
+        # A delegated task the harness gave up on (or never saw finish) doesn't run on past its turn.
+        await ledger.end_own_loops(self.key)
         ws = _ws()
         async with _db(self.profile_id).async_session_maker() as session:
             # Sent but never echoed: back in the queue, delivered once with the next turn
@@ -963,6 +965,12 @@ async def _refused_note(session, chat_id: int) -> str:
         return ""
     calls = "; ".join(f"{r.tool_name}({r.args_json[:120]})" for r in refused)
     return f"Not run while waiting for the user: {calls}. Issue them again if they're still needed."
+
+
+def current_turn(profile_id: str, chat_id: int) -> Optional[TurnState]:
+    """The turn the chat's actor is running now, if any (an identity: a new turn is a new object)."""
+    found = actors.existing(profile_id, chat_id)
+    return found.turn if found is not None else None
 
 
 class ActorRegistry:

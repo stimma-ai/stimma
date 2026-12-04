@@ -263,6 +263,44 @@ async def test_delegate_answers_unusable_arguments_and_loads_skills_into_its_his
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("started_in, then", [("a turn", "it ended"), ("a turn", "another began"),
+                                              ("no turn", "one began")])
+async def test_a_delegated_task_runs_only_while_the_turn_it_started_in_runs(db_session, tmp_path, monkeypatch,
+                                                                           started_in, then):
+    from agent_runtime.actor import actors
+
+    async with db_session() as session:
+        chat = Chat(name="Delegated")
+        session.add(chat)
+        await session.commit()
+    actor = actors.get("default", chat.id)
+    actor.turn = SimpleNamespace() if started_in == "a turn" else None
+
+    async def step(**kwargs):
+        # Meanwhile the chat's turns moved on (the harness gave up on the call, say).
+        actor.turn = None if then == "it ended" else SimpleNamespace()
+        return "one step done"
+
+    sent = _delegate_fakes(monkeypatch, {"noop": SimpleNamespace(handler=step)}, [
+        LLMResponse(tool_calls=[ToolCall(id="a", name="noop", arguments="{}"),
+                                ToolCall(id="b", name="noop", arguments="{}")]),
+        LLMResponse(content="Never asked for."),
+    ])
+    try:
+        async with db_session() as session:
+            result, _ = await delegate._run_delegate_loop(
+                task="Do two steps", context=None, specialist=None, max_turns=4, session=session,
+                chat_id=chat.id, workspace_dir=str(tmp_path), project_workspace_dir=None,
+                interrupt_checker=lambda: False, ws_manager=MockWebSocketManager(), chat=None,
+            )
+    finally:
+        actor.turn = None
+        await actors.forget("default", chat.id)
+    assert result == "Subagent was interrupted."
+    assert len(sent) == 1, "no model request beside another turn"
+
+
+@pytest.mark.asyncio
 async def test_skill_invoke_checks_the_history_it_is_given(monkeypatch):
     from agent.v2.tools import skill
 

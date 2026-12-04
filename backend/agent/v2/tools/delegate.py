@@ -356,6 +356,25 @@ async def _pause_delegate_for_permission(
     raise HumanActionRequired(hitl_action)
 
 
+def _while_its_turn_runs(chat_id: Optional[int]):
+    """True while the chat's turn that was running when the task started still runs.
+
+    A delegated task is a model loop of its own: it must never drive the
+    chat's tools beside another turn. Started inside a turn (the delegate
+    tool, or run_code's delegate), it stops at its next step once that turn
+    is over, even inside work moved to the background; started with no turn
+    running, it stops once one starts.
+    """
+    if chat_id is None:
+        return lambda: True
+    from agent_runtime.actor import current_turn
+    from core.profile_context import get_current_profile
+
+    profile_id = get_current_profile()
+    owner = current_turn(profile_id, chat_id)
+    return lambda: current_turn(profile_id, chat_id) is owner
+
+
 async def _run_delegate_loop(**kwargs) -> tuple[str, dict]:
     """Run the delegate loop inside its own correlation scope.
 
@@ -363,6 +382,9 @@ async def _run_delegate_loop(**kwargs) -> tuple[str, dict]:
     `delegate` agent context on Stimma Cloud requests. Both call sites
     (delegate_tool and the HITL resume path) pass keyword args only.
     """
+    interrupted = kwargs.get("interrupt_checker") or (lambda: False)
+    owned = _while_its_turn_runs(kwargs.get("chat_id"))
+    kwargs["interrupt_checker"] = lambda: interrupted() or not owned()
     with llm_correlation_context("delegate", chat_id=kwargs.get("chat_id")):
         return await _run_delegate_loop_inner(**kwargs)
 
