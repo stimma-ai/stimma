@@ -185,3 +185,50 @@ class TestAntigravityThreads:
         monkeypatch.setattr(small_calls, "_BOOT", "a later run")
         assert await small_calls.sweep_threads() == 1 and not saved.exists()
         assert small_calls._kept_threads() == {}
+
+
+# ---------------------------------------------------------------------------
+# Fluent's reader and suggestions: a retry is the thread's second turn
+# ---------------------------------------------------------------------------
+
+
+class TestRetries:
+    async def test_the_readers_retry_resumes_its_session_with_only_the_note(self, world):
+        from prompt_programs import program, reader
+        from prompt_programs.slots import parse
+        from tests.test_slots_reader import PORCH_PROMPT, PORCH_READING, _reply
+
+        world.reply(text=["not json at all", _reply(PORCH_READING)])
+        got = await reader.read_part(parse(PORCH_PROMPT), "slot", 2, ask=program.ask_model, project_id=None, model="m")
+        await small_calls.drain()
+        assert got and not got.get("degraded")
+        prompts = _prompts(world)
+        assert len(prompts) == 2 and not prompts[0]["resumed"] and prompts[1]["resumed"]
+        assert prompts[1]["session"] == prompts[0]["session"]
+        assert prompts[1]["prompt"].startswith("That reply can't be used:"), "the note alone, not the conversation"
+        assert PORCH_PROMPT.splitlines()[1] not in prompts[1]["prompt"]
+
+    async def test_suggests_retry_resumes_and_a_lost_session_degrades(self, world, monkeypatch):
+        from prompt_programs import suggest
+
+        world.reply(text=["no json", '{"phrases": [], "adds": []}'])
+        assert await suggest.suggest("a <red> fox in snow") == suggest.EMPTY
+        await small_calls.drain()
+        prompts = _prompts(world)
+        assert [p["resumed"] for p in prompts] == [False, True] and prompts[1]["session"] == prompts[0]["session"]
+        assert prompts[1]["prompt"].startswith("That reply wasn't a JSON object")
+
+        # The session gone before the retry: nothing, never an error.
+        world.reply(text=["no json"])
+        sessions = world.root / "claude-config" / "fake-sessions.json"
+        real = small_calls._claude_call
+
+        async def forgetful(config, rendered, *, resume=None, keep=False):
+            if resume:
+                sessions.write_text("[]")
+            return await real(config, rendered, resume=resume, keep=keep)
+
+        monkeypatch.setattr(small_calls, "_claude_call", forgetful)
+        assert await suggest.suggest("a <blue> fox in snow") == suggest.EMPTY
+        await small_calls.drain()
+        assert len(_prompts(world)) == 3, "the lost retry sent nothing"
