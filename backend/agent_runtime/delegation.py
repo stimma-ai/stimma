@@ -149,7 +149,33 @@ async def plan_route(profile_id: str, chat_id: int) -> Optional[Route]:
 
 
 class TaskFailed(RuntimeError):
-    """The child session couldn't start or ended with an error; the message is for the model."""
+    """The child session couldn't start or ended with an error; the message is for the model.
+
+    ``error``: the plan's typed error, when the plan gave one (a limit, a sign-out)."""
+
+    def __init__(self, message: str, error: Any = None) -> None:
+        super().__init__(message)
+        self.error = error
+
+
+def _held(kind: str) -> None:
+    """A child session doesn't start while the plan holds after a limit or sign-out: the same error."""
+    from . import plan_pacing
+    from .small_calls import PlanCallError
+
+    try:
+        plan_pacing.check(kind)
+    except PlanCallError as exc:
+        raise TaskFailed(exc.error.message, exc.error) from None
+
+
+def _note(kind: str, error: Any) -> None:
+    """A child session's plan error (a limit, a sign-out) holds the plan's other calls, as a small call's does."""
+    from . import plan_pacing
+    from .small_calls import PlanCallError
+
+    if getattr(error, "error_type", None) in ("plan_limit", "signed_out"):
+        plan_pacing.note(kind, PlanCallError(error))
 
 
 async def run_task(*, profile_id: str, chat_id: int, route: Route, task: str, context: Optional[str] = None,
@@ -164,10 +190,12 @@ async def run_task(*, profile_id: str, chat_id: int, route: Route, task: str, co
     """
     if in_task():
         raise TaskFailed(NESTED_TEXT)
+    _held(route.kind)
     lock = _PLAN_LOCKS.setdefault(route.kind, asyncio.Lock())
     async with lock:
         if stopped():
             return "The delegated task was stopped before it started."
+        _held(route.kind)   # a limit noted while it waited its turn
         return await _run(profile_id, chat_id, route, task, context, specialist, max_turns, stopped, run_control)
 
 
@@ -225,7 +253,7 @@ async def _run(profile_id, chat_id, route, task, context, specialist, max_turns,
             scratch = Path(tempfile.mkdtemp(prefix="stimma-agy-task-"))
             harness = await _agy(route, prompt, workspace, mcp_url, token, tools)
         await _check_attached(grant.grant_id, route.kind)
-        return await _converse(harness, grant, task, stopped, task_state)
+        return await _converse(harness, grant, task, stopped, task_state, kind=route.kind)
     finally:
         _TASKS.pop(grant.grant_id, None)
         if harness is not None:
@@ -283,7 +311,8 @@ async def _agy(route: Route, prompt: str, workspace: str, mcp_url: str, token: s
         await harness.start()
     except acp.NotReady as exc:
         await asyncio.shield(harness.close())
-        raise TaskFailed(exc.error.message) from None
+        _note(route.kind, exc.error)
+        raise TaskFailed(exc.error.message, exc.error) from None
     except (asyncio.TimeoutError, acp.SessionLost, OSError) as exc:
         await asyncio.shield(harness.close())
         raise TaskFailed(f"The Antigravity CLI didn't start for the delegated task ({type(exc).__name__}). "
@@ -310,7 +339,8 @@ def _busy(grant, state: Optional[_Task]) -> bool:
     return bool(ledger.running_for_grant(grant.grant_id)) or bool(state is not None and state.asking)
 
 
-async def _converse(harness, grant, task: str, stopped: Callable[[], bool], state: Optional[_Task] = None) -> str:
+async def _converse(harness, grant, task: str, stopped: Callable[[], bool], state: Optional[_Task] = None, *,
+                    kind: str = "") -> str:
     """Send the task as the session's one message and read until its turn ends; the final reply.
 
     A session that says nothing for :data:`SILENT_SECONDS` is ended, unless one
@@ -324,6 +354,7 @@ async def _converse(harness, grant, task: str, stopped: Callable[[], bool], stat
     seen = loop.time()
     events = harness.events()
     pending: Optional[asyncio.Future] = None
+    limited: Optional[ev.RateLimit] = None   # the plan said its limit is reached
     try:
         while True:
             if pending is None:
@@ -347,14 +378,21 @@ async def _converse(harness, grant, task: str, stopped: Callable[[], bool], stat
             seen = loop.time()
             if isinstance(event, ev.Text):
                 texts.append(event.text)
+            elif isinstance(event, ev.RateLimit) and event.status == "rejected":
+                limited = event
             elif isinstance(event, ev.ToolResultCommitted):
                 texts = []
                 await dispatch.confirm_delivered(grant, event.tool_use_id, event.text)
             elif isinstance(event, ev.TurnEnded):
                 if event.is_error:
-                    error = getattr(event, "error", None)
-                    message = getattr(error, "message", None) or (event.result or "it stopped with an error")
-                    raise TaskFailed(f"The delegated task didn't finish: {message}")
+                    from . import errors
+
+                    given = getattr(event, "error", None)
+                    error = given or errors.from_turn(event.result, event.api_error_status, event.subtype,
+                                                      limited.resets_at if limited else None, limited is not None)
+                    _note(kind, error)
+                    message = getattr(given, "message", None) or (event.result or "it stopped with an error")
+                    raise TaskFailed(f"The delegated task didn't finish: {message}", error)
                 reply = "\n\n".join(t for t in texts if t).strip() or (event.result or "").strip()
                 return reply or "The delegated task finished without a reply."
     finally:

@@ -585,6 +585,32 @@ class TestOverload:
         assert calls[0] == calls[1]
         assert len(sleeps) == 1 and sleeps[0] > 0
 
+    async def test_each_retry_of_a_small_call_counts_against_the_plans_start_rate(self, monkeypatch):
+        from agent_runtime import plan_pacing
+
+        monkeypatch.setattr(llm_http.asyncio, "sleep", _no_sleep)
+        _sequenced_stream(monkeypatch, [_sse([_OVERLOADED]), _sse([_OVERLOADED]), _sse([_text_reply("done")])])
+        await plan_pacing.acquire("chatgpt")
+        turn = plan_pacing.in_turn("chatgpt")
+        try:
+            await llm_http.acompletion(model="gpt-6-luna", messages=[{"role": "user", "content": "hi"}],
+                                       api_key="access-token", api_base=chatgpt_auth.API_BASE_URL,
+                                       provider_kind="chatgpt")
+        finally:
+            plan_pacing.end_turn(turn)
+            plan_pacing.release("chatgpt")
+        assert plan_pacing._plan("chatgpt").starts == 3, "the turn's own start, then one for each retry"
+
+    async def test_a_chat_turns_requests_dont_take_small_call_starts(self, monkeypatch):
+        from agent_runtime import plan_pacing
+
+        monkeypatch.setattr(llm_http.asyncio, "sleep", _no_sleep)
+        _sequenced_stream(monkeypatch, [_sse([_OVERLOADED]), _sse([_text_reply("done")])])
+        await llm_http.acompletion(model="gpt-6-luna", messages=[{"role": "user", "content": "hi"}],
+                                   api_key="access-token", api_base=chatgpt_auth.API_BASE_URL,
+                                   provider_kind="chatgpt")
+        assert plan_pacing._plan("chatgpt").starts == 0
+
     async def test_persistent_overload_is_bounded_and_named(self, monkeypatch):
         monkeypatch.setattr(llm_http.asyncio, "sleep", _no_sleep)
         calls = _sequenced_stream(monkeypatch, [_sse([_OVERLOADED])])

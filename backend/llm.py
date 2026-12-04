@@ -837,8 +837,10 @@ async def llm_completion(
     start = time.time()
     from agent_runtime import plan_pacing
     paced = small_call and plan_pacing.paces(getattr(config, "provider_kind", None))
+    turn = None
     if paced:
         await plan_pacing.acquire(config.provider_kind)
+        turn = plan_pacing.in_turn(config.provider_kind)   # each request it sends counts
     try:
         raw = await _raw_acompletion(**kwargs)
         retry_kwargs = _malformed_tool_retry_kwargs(raw, kwargs)
@@ -853,6 +855,8 @@ async def llm_completion(
             plan_pacing.note(config.provider_kind, exc)
         raise
     finally:
+        if turn is not None:
+            plan_pacing.end_turn(turn)
         if paced:
             plan_pacing.release(config.provider_kind)
     elapsed = time.time() - start

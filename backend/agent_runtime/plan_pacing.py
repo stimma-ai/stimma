@@ -10,18 +10,23 @@ one limiter per plan, for the whole process (any thread, any event loop):
 - at most ``CONCURRENCY`` run at once; the rest wait their turn;
 - calls start at most ``STARTS_PER_MINUTE`` a minute, after a burst of
   ``START_BURST`` (each one may start a new program, so a fast run of short or
-  failing calls never becomes a stream of program launches);
+  failing calls never becomes a stream of program launches). On ChatGPT each
+  request a call sends counts, retries included (``attempt``);
 - calls a person is waiting on go ahead of background work (Fluent reading a
   prompt and writing its variants, Suggest);
 - after the plan says its limit is reached, or that the user is signed out, new
   calls fail at once with that same error for a while (until the limit resets,
   at most ``HOLD_MAX`` seconds) instead of each asking the plan again.
 
-Chat turns are not small calls and don't pass through here.
+Chat turns are not small calls and don't pass through here. Neither do delegated
+tasks in a plan chat (a child session of the chat's own agent, like a chat turn),
+but they don't start while a limit or sign-out holds (``check``), and their plan
+errors are noted like a small call's.
 """
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import threading
 import time
 from collections import deque
@@ -102,6 +107,58 @@ def _check_hold(plan: _Plan) -> None:
         raise plan.held()
 
 
+def check(kind: str) -> None:
+    """Raise the plan's held error (a limit or a sign-out noted lately); nothing otherwise."""
+    if paces(kind):
+        plan = _plan(kind)
+        with plan.lock:
+            _check_hold(plan)
+
+
+def _take_start(plan: _Plan) -> float:
+    """Take one start from the plan's rate (under its lock); the seconds to wait before it."""
+    now = time.monotonic()
+    rate = STARTS_PER_MINUTE / 60.0
+    plan.tokens = min(float(START_BURST), plan.tokens + (now - plan.refilled) * rate)
+    plan.refilled = now
+    pause = 0.0 if plan.tokens >= 1 else (1 - plan.tokens) / rate
+    plan.tokens -= 1
+    plan.starts += 1
+    return pause
+
+
+# The paced call running here: {"kind", "sent" (requests it has sent)}; see ``attempt``.
+_turn: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar("plan_turn", default=None)
+
+
+def in_turn(kind: str) -> contextvars.Token:
+    """Mark what runs from here as one paced call on ``kind`` (its requests count, see ``attempt``)."""
+    return _turn.set({"kind": kind, "sent": 0})
+
+
+def end_turn(token: contextvars.Token) -> None:
+    _turn.reset(token)
+
+
+async def attempt() -> None:
+    """Before each request a paced call sends: the first was counted when it got its turn; each
+    retry (a refreshed sign-in, a transient failure, a malformed reply) takes a start of its own."""
+    turn = _turn.get()
+    if turn is None:
+        return
+    turn["sent"] += 1
+    if turn["sent"] == 1:
+        return
+    plan = _plan(turn["kind"])
+    with plan.lock:
+        _check_hold(plan)
+        pause = _take_start(plan)
+    if pause > 0:
+        await asyncio.sleep(pause)
+        with plan.lock:
+            _check_hold(plan)
+
+
 async def acquire(kind: str, *, background: Optional[bool] = None) -> int:
     """Wait for this plan's turn; returns the milliseconds waited. Pair with ``release``.
 
@@ -134,13 +191,7 @@ async def acquire(kind: str, *, background: Optional[bool] = None) -> int:
             _check_hold(plan)   # a limit noted while this call waited
             plan.peak = max(plan.peak, plan.running)
             peak[kind] = max(peak.get(kind, 0), plan.running)
-            now = time.monotonic()
-            rate = STARTS_PER_MINUTE / 60.0
-            plan.tokens = min(float(START_BURST), plan.tokens + (now - plan.refilled) * rate)
-            plan.refilled = now
-            pause = 0.0 if plan.tokens >= 1 else (1 - plan.tokens) / rate
-            plan.tokens -= 1
-            plan.starts += 1
+            pause = _take_start(plan)
         if pause > 0:
             await asyncio.sleep(pause)
             with plan.lock:
@@ -251,4 +302,5 @@ def _chatgpt_error(code: str, message: str, status: int) -> BaseException:
 
 
 __all__ = ["BACKGROUND_CONTEXTS", "CONCURRENCY", "HOLD_MAX", "PLAN_KINDS", "START_BURST", "STARTS_PER_MINUTE",
-           "acquire", "note", "paces", "peak", "release", "reset", "running"]
+           "acquire", "attempt", "check", "end_turn", "in_turn", "note", "paces", "peak", "release", "reset",
+           "running"]

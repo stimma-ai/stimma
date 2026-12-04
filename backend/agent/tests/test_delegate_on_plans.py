@@ -193,3 +193,61 @@ async def test_inside_a_task_delegation_is_refused_plainly(session, test_chat, t
         delegation.leave_task(token)
     assert delegation.NESTED_TEXT in result
     assert recorded["task"] == [] and recorded["loop"] == 0
+
+
+@pytest.fixture
+def fresh_pacing():
+    from agent_runtime import plan_pacing
+
+    plan_pacing.reset()
+    yield
+    plan_pacing.reset()
+
+
+@pytest.mark.asyncio
+async def test_a_held_plan_starts_no_child_session_and_says_why(monkeypatch, fresh_pacing):
+    from agent_runtime import errors, plan_pacing
+    from agent_runtime.small_calls import PlanCallError
+
+    async def run(*args, **kwargs):
+        raise AssertionError("a child session started while the plan was held")
+
+    monkeypatch.setattr(delegation, "_run", run)
+    plan_pacing.note("antigravity", PlanCallError(errors.plan_limit(None, "limit reached")))
+    with pytest.raises(delegation.TaskFailed) as failed:
+        await REAL_RUN_TASK(profile_id="default", chat_id=1, route=PLAN, task="x")
+    assert failed.value.error.error_type == "plan_limit"
+    assert plan_pacing.running("antigravity") == 0, "a child session never takes a small call's turn"
+
+
+class _Ends:
+    """A child session whose turn ends on the plan's limit."""
+
+    def __init__(self, events):
+        self._events = events
+
+    async def send(self, turn_input):
+        pass
+
+    async def events(self):
+        for event in self._events:
+            yield event
+
+    async def interrupt(self):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_a_child_sessions_plan_limit_holds_the_plans_other_calls(fresh_pacing):
+    from agent_runtime import plan_pacing
+    from agent_runtime.drivers import base as ev
+    from agent_runtime.small_calls import PlanCallError
+
+    ended = ev.TurnEnded(session_id="s", subtype="error_during_execution", is_error=True, result="usage limit",
+                         taken_in=None, usage=None, model_usage=None, api_error_status=None, terminal_reason=None)
+    harness = _Ends([ev.RateLimit(status="rejected", resets_at=None, kind="five_hour", utilization=1.0), ended])
+    with pytest.raises(delegation.TaskFailed) as failed:
+        await delegation._converse(harness, _Grant(), "x", lambda: False, kind="claude")
+    assert failed.value.error.error_type == "plan_limit"
+    with pytest.raises(PlanCallError):
+        plan_pacing.check("claude")

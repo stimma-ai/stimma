@@ -786,6 +786,9 @@ async def _acompletion_chatgpt(*, model, messages, api_key, api_base=None, **kwa
     body = chatgpt_request_body(model, messages, kwargs)
 
     async def _call(token: str) -> _Obj:
+        from agent_runtime import plan_pacing
+
+        await plan_pacing.attempt()   # a small call's retries count against the plan's start rate
         headers = {
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
