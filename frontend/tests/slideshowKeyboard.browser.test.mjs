@@ -284,6 +284,26 @@ test('an open slideshow keeps the screen awake and hides the idle cursor outside
   assert.equal(await page.evaluate(() => document.body.classList.contains('slideshow-cursor-hidden')), false)
 })
 
+test('in quiet focus mode, bar keys bring the chrome back without the pointer; stepping stays quiet', async t => {
+  const page = await fixture(t)
+  const root = page.locator('.slideshow-chrome-autohide')
+  const cursorHidden = () => page.evaluate(() => document.body.classList.contains('slideshow-cursor-hidden'))
+  await expect(page.locator('.slideshow-control-bar')).toBeVisible()
+  await page.keyboard.press('f')
+  await expect(root).toHaveClass(/slideshow-chrome-idle/, { timeout: 5000 })
+  for (const key of ['Space', 'ArrowUp', 'ArrowDown', 'l', 'm']) {
+    await page.keyboard.press(key)
+    await expect(root).not.toHaveClass(/slideshow-chrome-idle/)
+    assert.equal(await cursorHidden(), true, `${key} leaves the pointer hidden`)
+    await expect(root).toHaveClass(/slideshow-chrome-idle/, { timeout: 5000 })
+  }
+  for (const key of ['ArrowRight', 'ArrowLeft', '=', '0']) {
+    await page.keyboard.press(key)
+    await page.waitForTimeout(100)
+    await expect(root).toHaveClass(/slideshow-chrome-idle/)
+  }
+})
+
 test('a second Delete while the first is still trashing sends nothing more', async t => {
   const calls = []
   let release
