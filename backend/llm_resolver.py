@@ -74,32 +74,71 @@ def _is_cloud_slug(slug: Optional[str]) -> bool:
     return bool(slug) and str(slug).startswith("stimma:")
 
 
-def pinned_slug_falls_through(slug: Optional[str]) -> bool:
-    """Whether a saved model choice yields to the next one down for now.
+def _is_cloud_choice(slug: str) -> bool:
+    """A Stimma Cloud chat model: a ``stimma:`` id, or an older bare alias."""
+    return slug not in ("auto", "local") and (_is_cloud_slug(slug) or ":" not in slug)
 
-    True for a Stimma Cloud chat model while this profile has them off, and for
-    a model whose connection was removed, turned off or failed its check. A
-    model its server merely stopped serving does not yield: the person is asked
-    to switch, and the switch moves saved choices with it.
+
+def cloud_model_runs_now(slug: str) -> bool:
+    """Whether a Stimma Cloud chat model can be offered and run right now.
+
+    Off for this profile, Privacy Lockdown, signed out, or an id missing from
+    the Cloud model list once that list is known: it can't. An account out of
+    credits can; topping up fixes that, not another model.
+    """
+    from privacy_lockdown import is_privacy_lockdown_enabled
+
+    if not cloud_chat_enabled() or is_privacy_lockdown_enabled():
+        return False
+    try:
+        from auth_storage import load_auth_state
+
+        if not load_auth_state():
+            return False
+    except Exception:  # noqa: BLE001 — unreadable auth state means signed out
+        return False
+    # Older bare aliases go to Cloud as they are; only ids are listed.
+    return not (_catalog_cache and _is_cloud_slug(slug)) or slug in _catalog_cache
+
+
+def pinned_slug_falls_through(slug: Optional[str]) -> bool:
+    """Whether a saved model choice can't run right now and yields to the next one down.
+
+    The one rule for every saved choice (a chat's, a project's, a slot's): a
+    Stimma Cloud chat model that can't run now (see ``cloud_model_runs_now``),
+    a hosted model under Privacy Lockdown, and a model whose connection was
+    removed, turned off or failed its check, or that was turned off itself. A
+    model its server merely stopped serving does not yield: the person is
+    asked to switch, and the switch moves saved choices with it.
     """
     slug = normalize_model_slug(slug)
     if not slug or slug in ("auto", "local"):
         return False
-    if _is_cloud_slug(slug):
-        return not cloud_chat_enabled()
+    if _is_cloud_choice(slug):
+        return not cloud_model_runs_now(slug)
     provider = _provider_for_model_slug(slug)
     if provider is None:
-        # A provider-qualified slug whose connection is gone. Bare names are
-        # older Cloud aliases and stay with the Cloud path.
-        prefix = slug.split(":", 1)[0] if ":" in slug else None
-        return bool(prefix) and not any(
-            p.id == prefix for p in getattr(get_settings(), "llm_providers", []))
-    if provider.deleted_at or not provider.enabled or provider.last_test_passed is False:
+        # A connection that was removed. One still saved may run models it
+        # doesn't list (a plan run by its own program).
+        prefix = slug.split(":", 1)[0]
+        provider = next((p for p in getattr(get_settings(), "llm_providers", []) if p.id == prefix), None)
+        if provider is None:
+            return True
+        return _provider_cannot_run(provider)
+    if _provider_cannot_run(provider):
         return True
     if _get_provider_model_config(slug) is not None:
         return False
     model = next((m for m in provider.models if m.id == slug), None)
     return not (model is not None and not model.served)
+
+
+def _provider_cannot_run(provider) -> bool:
+    from privacy_lockdown import is_privacy_lockdown_enabled
+
+    if is_privacy_lockdown_enabled() and provider.kind != "local":
+        return True
+    return bool(provider.deleted_at or not provider.enabled or provider.last_test_passed is False)
 
 
 def _cloud_chat_off_error() -> "LLMNotConfiguredError":

@@ -877,6 +877,34 @@ async def get_chat(
     return ChatResponse(**chat.to_dict())
 
 
+class ChatModelInUse(PydanticBaseModel):
+    """The model a chat's next message runs on, as the message path resolves it."""
+    model_slug: Optional[str] = None
+    run_model_slug: str
+    # The chat's own model can't run right now, so the one it would inherit
+    # (its project's, else the profile's) runs instead. Nothing is saved.
+    stands_in: bool = False
+
+
+@router.get("/{chat_id}/model-in-use", response_model=ChatModelInUse)
+async def get_chat_model_in_use(
+    chat_id: int,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Which model this chat's next message runs on, by the rule sending uses."""
+    from llm_resolver import pinned_slug_falls_through, read_project_slot, resolve_chat_model_slug
+
+    chat = (await session.execute(select(Chat).where(Chat.id == chat_id))).scalar_one_or_none()
+    if not chat:
+        raise HTTPException(status_code=404, detail="Chat not found")
+    project_slug, _ = await read_project_slot(session, chat.project_id, "chat")
+    return ChatModelInUse(
+        model_slug=chat.model_slug,
+        run_model_slug=resolve_chat_model_slug(chat.model_slug, project_slug),
+        stands_in=bool(chat.model_slug) and pinned_slug_falls_through(chat.model_slug),
+    )
+
+
 @router.get("/{chat_id}/preview")
 async def get_chat_preview(
     chat_id: int,

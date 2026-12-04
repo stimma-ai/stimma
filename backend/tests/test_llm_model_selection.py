@@ -65,6 +65,8 @@ def test_retired_model_aliases_normalize_to_minimax(monkeypatch):
     assert llm_resolver.normalize_model_slug("stimma:gpt-6.2-sol") == "stimma:gpt-6.2-sol"
     assert llm_resolver.normalize_model_slug("stimma:gpt-6.1-sol") == "stimma:gpt-6.2-sol"
     assert llm_resolver.normalize_model_slug("stimma:gpt-6-astra") == "stimma:gpt-6.2-astra"
+    # Signed in, so the Cloud model can run.
+    monkeypatch.setattr("auth_storage.load_auth_state", lambda: {"credits": 5})
     assert (
         llm_resolver.resolve_chat_model_slug("agent-max", None, "auto")
         == "stimma:minimax-m3"
@@ -183,7 +185,8 @@ def test_chat_cloud_default_becomes_auto_in_privacy_lockdown(monkeypatch):
     )
 
     assert llm_resolver.resolve_chat_model_slug(None, None, "agent-max") == "auto"
-    assert llm_resolver.resolve_chat_model_slug("agent-max", None, "local") == "auto"
+    # A chat's Cloud model can't run here, so the chat runs the profile's.
+    assert llm_resolver.resolve_chat_model_slug("agent-max", None, "local") == "local"
     assert llm_resolver.resolve_chat_model_slug(None, None, "local") == "local"
 
 

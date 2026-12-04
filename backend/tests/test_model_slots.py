@@ -418,11 +418,71 @@ class TestCloudChatSetting:
     def test_on_keeps_a_cloud_choice(self, install):
         import llm_resolver
 
+        install.sign_in()
         install.write([_profile("default", {"agent": LOCAL}, cloud_chat_models=True)],
                       providers=[_local_provider()])
         with ProfileScope("default"):
             assert llm_resolver.cloud_chat_enabled() is True
             assert llm_resolver.resolve_chat_model_slug(CLOUD, None) == CLOUD
+            # Out of credits still runs as chosen: topping up fixes that.
+            install.sign_in(credits=0)
+            assert llm_resolver.resolve_chat_model_slug(CLOUD, None) == CLOUD
+
+    @pytest.mark.parametrize("why", ["signed out", "lockdown", "not offered"])
+    async def test_on_but_unable_to_run_the_chat_runs_what_the_ui_shows(
+            self, install, profile_db, monkeypatch, why):
+        """The chat's pinned model can't run: sending and the chat screen agree on the stand-in."""
+        import llm_resolver
+        from database import Chat, Project
+        from routes.chats import get_chat_model_in_use
+
+        async def no_token(*args, **kwargs):
+            return None
+
+        monkeypatch.setattr("firebase_auth.get_valid_id_token", no_token)
+        if why != "signed out":
+            install.sign_in()
+        if why == "lockdown":
+            monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: True)
+        if why == "not offered":
+            llm_resolver.set_catalog_cache([e for e in CLOUD_CATALOG if e["slug"] != CLOUD])
+        install.write([_profile("default", cloud_chat_models=True)], providers=[_local_provider()])
+        (project_id,) = await _add(profile_db, Project(name="p", chat_model_slug=LOCAL))
+        (chat_id,) = await _add(profile_db, Chat(name="Untitled", model_slug=CLOUD, project_id=project_id))
+        try:
+            with ProfileScope("default"):
+                async with profile_db() as session:
+                    shown = await get_chat_model_in_use(chat_id, session)
+                    # What sending resolves, the way the message path reads it.
+                    chat = await session.get(Chat, chat_id)
+                    project_slug, _ = await llm_resolver.read_project_slot(session, chat.project_id, "chat")
+                    sent = llm_resolver.resolve_chat_model_slug(chat.model_slug, project_slug)
+                assert (shown.stands_in, shown.run_model_slug, shown.model_slug) == (True, LOCAL, CLOUD)
+                assert sent == shown.run_model_slug
+                assert (await llm_resolver.get_chat_llm_config(sent, role="chat")).model == "qwen"
+        finally:
+            llm_resolver.set_catalog_cache([])
+        async with profile_db() as session:
+            assert (await session.get(Chat, chat_id)).model_slug == CLOUD
+
+    async def test_a_chat_whose_model_runs_has_no_stand_in(self, install, profile_db):
+        import llm_resolver
+        from database import Chat
+        from routes.chats import get_chat_model_in_use
+
+        install.sign_in()
+        install.write([_profile("default", cloud_chat_models=True)], providers=[_local_provider()])
+        llm_resolver.set_catalog_cache(CLOUD_CATALOG)
+        (cloud_chat, local_chat) = await _add(profile_db, Chat(name="a", model_slug=CLOUD),
+                                              Chat(name="b", model_slug=LOCAL))
+        try:
+            with ProfileScope("default"):
+                async with profile_db() as session:
+                    for chat_id, slug in ((cloud_chat, CLOUD), (local_chat, LOCAL)):
+                        shown = await get_chat_model_in_use(chat_id, session)
+                        assert (shown.stands_in, shown.run_model_slug) == (False, slug)
+        finally:
+            llm_resolver.set_catalog_cache([])
 
     async def test_off_means_automatic_never_reaches_cloud(self, install, monkeypatch):
         import firebase_auth

@@ -4160,27 +4160,52 @@ const showingConnectCloudCta = computed(() => {
   return isChatModelUnavailable.value || noUsableChatModels.value
 })
 
-// What a chat with no model of its own runs: its project's, else the profile's.
-const inheritedChatSlug = computed(() => (
-  (chat.value?.project_id ? roleDefaults.value?.chat?.project : null) || globalDefault.value
-))
-
-// A chat whose saved model can't run right now (a Stimma Cloud chat model
-// while those are off, a connection that was removed or turned off) runs on
-// the model it would inherit, for now. The saved choice is never rewritten:
-// turning Cloud chat back on, or reconnecting, brings it straight back. A
-// model its server stopped serving waits for the person to switch instead.
-const savedChatModelYields = computed(() => {
-  const saved = chat.value?.model_slug
-  if (!saved || modelsLoading.value || !modelsFetched.value) return false
-  if (getSelectableModel(saved)) return false
-  if (isAwaitingSwitch(availableModels.value, saved)) return false
-  return Boolean(getSelectableModel(inheritedChatSlug.value))
+// Which model this chat's next message runs on, as the server resolves it for
+// sending. A chat whose saved model can't run right now (Stimma Cloud chat
+// models off, signed out, Privacy Lockdown, a connection removed or turned
+// off) runs on the model it would inherit, for now. The saved choice is never
+// rewritten: once it can run again it is used again. A model its server
+// stopped serving doesn't stand in; the person is asked to switch.
+const chatModelInUse = ref(null)
+let chatModelInUseRead = 0
+async function readChatModelInUse() {
+  const id = chatId.value
+  const saved = chat.value?.model_slug ?? null
+  const read = ++chatModelInUseRead
+  if (id == null || !saved) {
+    chatModelInUse.value = null
+    return
+  }
+  let answer
+  try {
+    const response = await fetch(`${getApiBase()}/chats/${id}/model-in-use`)
+    if (!response.ok) throw new Error(`Chat model read failed: ${response.status}`)
+    answer = await response.json()
+  } catch (err) {
+    console.warn('Failed to read the model this chat runs on:', err)
+    answer = { model_slug: saved, run_model_slug: saved, stands_in: false }
+  }
+  if (read !== chatModelInUseRead) return
+  chatModelInUse.value = { ...answer, chatId: id, model_slug: saved }
+}
+// Re-read whenever the chat, its model, or what can run changes.
+watch(
+  [() => chatId.value, () => chat.value?.model_slug, availableModels],
+  () => { void readChatModelInUse() },
+  { immediate: true }
+)
+const chatModelInUseKnown = computed(() => {
+  const answer = chatModelInUse.value
+  return Boolean(answer && answer.chatId === chatId.value && answer.model_slug === (chat.value?.model_slug ?? null))
 })
+
+const savedChatModelYields = computed(() => (
+  Boolean(chat.value?.model_slug) && chatModelInUseKnown.value && chatModelInUse.value.stands_in
+))
 
 // The model this chat's next message runs on.
 const runChatSlug = computed(() => (
-  savedChatModelYields.value ? inheritedChatSlug.value : (chat.value?.model_slug || globalDefault.value)
+  savedChatModelYields.value ? chatModelInUse.value.run_model_slug : (chat.value?.model_slug || globalDefault.value)
 ))
 
 const selectedChatModel = computed(() => getSelectableModel(runChatSlug.value))
@@ -4188,6 +4213,8 @@ const selectedChatModel = computed(() => getSelectableModel(runChatSlug.value))
 const isChatModelUnavailable = computed(() => {
   if (modelsLoading.value) return false
   if (noUsableChatModels.value) return true
+  // Until the server says whether a saved model stands in, say nothing.
+  if (chat.value?.model_slug && !chatModelInUseKnown.value) return false
   return Boolean(modelsFetched.value && runChatSlug.value && !selectedChatModel.value)
 })
 
