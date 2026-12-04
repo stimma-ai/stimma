@@ -1358,20 +1358,20 @@ def chats_home() -> Path:
     return agy.stimma_home()
 
 
-def chat_store(declared: dict) -> Store:
+def chat_store() -> Store:
     """Where a new agy session (a chat's or a small call's) keeps its conversation: always Stimma's own folder.
 
     Isolated, that is the connection's managed home (its sign-in is a file in
-    it). On the user's own sign-in it is :func:`chats_home`'s ``.gemini``,
-    passed as ``--gemini-dir`` while agy signs in from the user's home and
-    keyring.
+    it). On the user's own sign-in it is :func:`chats_home`. Either way it comes
+    from the connection, never from the launch's HOME (which a connection's
+    extra variables may set), and goes to agy as ``--gemini-dir``, so the
+    session, Stimma's saved settings and the connection's sign-in and status
+    all use the same folder.
     """
     from ai_connections import programs
+    from ai_connections.antigravity import provider as agy
 
-    if programs.isolated():
-        home = declared.get("HOME") or declared.get("USERPROFILE") or str(Path.home())
-        return Store(home=home, owned=True)
-    home = str(chats_home())
+    home = str(agy.managed.home if programs.isolated() else chats_home())
     return Store(home=home, gemini_dir=str(Path(home) / ".gemini"), owned=True)
 
 
@@ -1407,7 +1407,7 @@ async def attach(actor, db_session, chat, route, prior: list) -> bool:
         raise actor_module._NotReady(not_installed())
     provider = next((p for p in get_settings().llm_providers if p.id == route.provider_id), None)
     declared = agy.chat_env(located, dict(getattr(provider, "env", {}) or {}))
-    store = chat_store(declared)
+    store = chat_store()
     # Resume only on the same profile, connection, agy folder and sign-in; an unknown sign-in never matches.
     account = known_account(agy, located)
     bind = sessions.binding(actor.profile_id, route.provider_id,
@@ -1496,11 +1496,18 @@ async def _tools_attached(endpoint, grant_id: str) -> bool:
 
 async def forget_session(program: str, store: Store, session_id: str, declared: dict,
                          cwd: Optional[str] = None, timeout: float = REMOVE_SECONDS) -> bool:
-    """Remove one session's conversation from the store it was made in. True when it's gone (or already was)."""
+    """Remove one session's conversation from the store it was made in. True when it's gone (or already was).
+
+    Only ever in a store Stimma owns: Stimma runs nothing against the user's own
+    agy folder, so a session recorded there is left alone (and counts as done).
+    """
     import sys
 
     from ai_connections import claude_launch, programs
 
+    if not store.owned:
+        log.info("not removing a conversation outside Stimma's own agy folder")
+        return True
     if not _CONVERSATION_ID.fullmatch(session_id or ""):
         log.warning("not removing an agy conversation with an unexpected id")
         return True
@@ -1564,16 +1571,17 @@ async def _forget_rows(rows: list, *, timeout: float = REMOVE_SECONDS, concurren
         async with limit:
             if row.vendor_session_id in _LIVE_SESSIONS:
                 return 0
-            if row.vendor_session_id:
-                store = Store.from_json(row.transcript_files) or Store(
-                    home=declared.get("HOME") or declared.get("USERPROFILE") or str(Path.home()))
+            store = Store.from_json(row.transcript_files)
+            # A session recorded without Stimma's own folder (the user's, or not recorded at all) is
+            # only closed: Stimma never runs agy against the user's folder.
+            if row.vendor_session_id and store is not None and store.owned:
                 if not await forget_session(str(located.path), store, row.vendor_session_id, declared,
                                             str(agy.workdir()), timeout=timeout):
                     return 0
             row.state = "closed"
             if profile_id is not None:
                 await _mark_closed(profile_id, row.id)
-            return 1 if row.vendor_session_id else 0
+            return 1 if row.vendor_session_id and store is not None and store.owned else 0
 
     return sum(await asyncio.gather(*(one(row) for row in rows)))
 

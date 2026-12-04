@@ -1955,8 +1955,11 @@ async def test_startup_never_waits_for_agy_and_its_leftovers_go_a_few_at_a_time(
     chat_id = await _chat(db_session, "Deleted on Antigravity")
     ids = [f"conversation-left-{i}" for i in range(5)]
     async with db_session() as session:
+        from agent_runtime.drivers.acp import Store
+        own = Store(home="stimma-folder", gemini_dir="stimma-folder/.gemini", owned=True).to_json()
         session.add_all([RuntimeSession(chat_id=chat_id, driver="antigravity", model="gemini-x", binding="b",
-                                        persist=True, state="forgetting", vendor_session_id=i) for i in ids])
+                                        persist=True, state="forgetting", vendor_session_id=i,
+                                        transcript_files=own) for i in ids])
         await session.commit()
     calls, running, most = [], 0, 0
     release = asyncio.Event()

@@ -398,18 +398,26 @@ class TestAntigravity:
 
 
     async def test_the_ask_first_setting_is_saved_before_every_call(self, world):
+        from ai_connections.antigravity import provider as agy
+        from agent_runtime.testing.folder_watch import untouched
         from llm import llm_complete_text
 
         world.write({"agent": NEON, "fast": HYDROGEN})
-        # Isolated: the connection's home is Stimma's own agy folder.
-        settings = world.root / "agy-home" / ".gemini" / "antigravity-cli" / "settings.json"
+        # Isolated: Stimma's folder is the connection's managed home, the one Settings signs in to,
+        # even though the connection's extra variables set another HOME for the launch.
+        managed = agy.managed.home / ".gemini"
+        settings = managed / "antigravity-cli" / "settings.json"
         settings.parent.mkdir(parents=True)
         settings.write_text(json.dumps({"toolPermission": "always-proceed", "theme": "dark"}))
         world.acp([[{"text": "ok"}]])
-        assert await llm_complete_text(await fast_config(), TITLE) == "ok"
-        await small_calls.drain()
+        with untouched(world.root / "agy-home") as watch:
+            assert await llm_complete_text(await fast_config(), TITLE) == "ok"
+            await small_calls.drain()
         assert json.loads(settings.read_text()) == {"toolPermission": "strict", "theme": "dark"}
-        assert world.acp_log("argv")[0]["tool_permission"] == "strict"
+        argv = world.acp_log("argv")[0]
+        assert argv["flags"] == {"--gemini-dir": str(managed)} and argv["tool_permission"] == "strict"
+        assert world.acp_log("clean")[0]["home"] == str(agy.managed.home)
+        assert watch.seen == [] and not watch.changed, "nothing in the HOME the extra variables named"
 
     async def test_on_the_users_own_sign_in_a_call_runs_in_stimmas_folder(self, world, monkeypatch):
         from agent_runtime.drivers import acp

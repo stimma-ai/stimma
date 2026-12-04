@@ -5,8 +5,9 @@
   extension, and a missing sign-in ends as the signed-out card without opening
   a browser. No account is involved, so nothing reaches a plan.
 - ``STIMMA_TEST_AGY_LIVE=1`` (with the user's own sign-in, or ``--home`` style
-  via ``STIMMA_TEST_AGY_HOME``): the live probe's turns on the real plan. Run
-  on demand only.
+  via ``STIMMA_TEST_AGY_HOME``; ``STIMMA_TEST_AGY_FOLDER`` for ``--folder``):
+  the live probe's turns on the real plan, every session in Stimma's own agy
+  folder. Run on demand only.
 """
 from __future__ import annotations
 
@@ -62,11 +63,11 @@ async def test_live_probe_on_the_real_plan():
     from agy_live_probe import Probe, find_agy, print_report
 
     args = SimpleNamespace(agy=AGY or find_agy(), home=os.environ.get("STIMMA_TEST_AGY_HOME"),
+                           folder=os.environ.get("STIMMA_TEST_AGY_FOLDER"), compare_user_folder=False,
                            model=os.environ.get("STIMMA_TEST_AGY_MODEL"), effort=None)
     report = await Probe(args).run()
     print_report(report)
-    # 7 (Stimma's own folder) is informational: that option is off by default.
-    for key in ("0_mode", "1_reply", "2_tools", "3_stop", "5_conversations", "6_pin_agy_store"):
+    for key in ("0_mode", "1_reply", "2_tools", "3_stop", "5_conversations", "6_user_rules", "7_status"):
         assert report[key]["pass"], (key, report[key])
     if "8_pre_allowed" in report:
         assert report["8_pre_allowed"]["pass"], report["8_pre_allowed"]

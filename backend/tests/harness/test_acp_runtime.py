@@ -473,7 +473,7 @@ async def test_a_session_saved_in_the_users_folder_is_not_resumed_but_seeded(cli
 
     fake.script([[{"text": "One."}], [{"text": "Two."}]])
     real = acp.chat_store
-    monkeypatch.setattr(acp, "chat_store", lambda declared: acp.Store(home=str(sandbox.home)))
+    monkeypatch.setattr(acp, "chat_store", lambda: acp.Store(home=str(sandbox.home)))
     await send(client, chat, "first message")
     await turn_ends(events, chat)
     assert "--gemini-dir" not in fake.log("argv")[0]["flags"]
@@ -491,7 +491,34 @@ async def test_a_session_saved_in_the_users_folder_is_not_resumed_but_seeded(cli
                                       .order_by(RuntimeSession.id))).scalars().all()
         stores = [acp.Store.from_json(r.transcript_files) for r in rows]
     assert [s.owned for s in stores] == [False, True] and [r.state for r in rows] == ["stale", "active"]
-    shutil.rmtree(sandbox.home / ".gemini", ignore_errors=True)
+
+    # Deleting the chat removes the session in Stimma's folder; the old one in the user's folder is only
+    # closed: Stimma never runs agy there. The same for the startup sweep, and for a row with no store.
+    from agent_runtime.testing.folder_watch import untouched
+
+    async with db_session() as session:
+        legacy = RuntimeSession(chat_id=chat, driver="antigravity", model=MODEL_ID, binding="old", persist=True,
+                                transcript_revision="r", state="forgetting", vendor_session_id="no-store-recorded")
+        session.add(legacy)
+        await session.commit()
+    users = sandbox.home / ".gemini"
+    try:
+        with untouched(users) as watch:
+            await acp.sweep("default")
+            async with db_session() as session:
+                assert (await session.get(RuntimeSession, legacy.id)).state == "closed"
+            response = await client.delete(f"/api/chats/{chat}")
+            assert response.status_code == 200, response.text
+            cleaned = await fake.wait("clean")
+            await asyncio.sleep(0.3)
+            async with db_session() as session:
+                states = (await session.execute(select(RuntimeSession.state).where(
+                    RuntimeSession.chat_id == chat))).scalars().all()
+        assert set(states) == {"closed"}
+        assert [c["home"] for c in fake.log("clean")] == [str(sandbox.own)] and cleaned
+        assert watch.seen == [] and not watch.changed, "the user's agy folder was never read, listed or changed"
+    finally:
+        shutil.rmtree(users, ignore_errors=True)
 
 
 async def test_s13_resume_after_the_process_ends_with_a_fresh_token_and_no_seed(client, db_session, chat, events,

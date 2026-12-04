@@ -477,7 +477,9 @@ class Probe:
         self.report["5_conversations"] = result
 
     async def ask_rules(self, store: acp.Store) -> dict:
-        session = await self.session(store=store, persist=False)  # its conversation is removed at close
+        # In Stimma's folder its conversation is removed at close. Stimma never runs agy against the
+        # user's own folder, so for the comparison the probe removes that one itself.
+        session = await self.session(store=store, persist=not store.owned)
         try:
             await session.send(ev.TurnInput(uid="rules", text=(
                 "Were you given any user rules or custom instructions from the user's own configuration (for "
@@ -487,8 +489,22 @@ class Probe:
             await session.close()
         words = set(re.findall(r"\b(YES|NO)\b", " ".join(result["texts"]).upper()))
         result["answer"] = words.pop() if len(words) == 1 else "unclear"
-        result["forgotten"] = session.forgotten
+        if store.owned:
+            result["forgotten"] = session.forgotten
+        elif session.session_id:
+            result["forgotten"] = await self.clean_users_folder(store, session.session_id)
         return result
+
+    async def clean_users_folder(self, store: acp.Store, session_id: str) -> bool:
+        """The probe's own comparison session, removed from the user's agy store (Stimma never does this)."""
+        from ai_connections import claude_launch, programs
+
+        env = {**self.declared(), "HOME": store.home}
+        if sys.platform.startswith("linux"):
+            env["DBUS_SESSION_BUS_ADDRESS"] = "disabled:"
+        res = await programs.run([self.args.agy, "conversations", "clean", "--yes", session_id],
+                                 env=claude_launch.environment(env), cwd=self.work, timeout=60)
+        return res.code == 0
 
     async def user_rules(self) -> None:
         """Whether the user's own rules (GEMINI.md and the like) reached the model: never in Stimma's folder."""

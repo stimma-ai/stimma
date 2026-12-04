@@ -411,7 +411,8 @@ async def test_resume_reattaches_with_a_fresh_token_and_unknown_sessions_start_o
 
 
 async def test_a_session_that_is_not_kept_leaves_no_conversation_behind(fake, mcp_server):
-    session = await started(fake, mcp_server, persist=False)
+    # (the launch home stands in for Stimma's folder here)
+    session = await started(fake, mcp_server, store=acp.Store(home=str(fake.home), owned=True), persist=False)
     session_id = session.session_id
     saved = fake.home / ".gemini" / "antigravity-cli" / "conversations" / f"{session_id}.pb"
     assert saved.exists()
@@ -422,24 +423,26 @@ async def test_a_session_that_is_not_kept_leaves_no_conversation_behind(fake, mc
 
 @pytest.mark.parametrize("isolated", [False, True])
 def test_every_session_runs_in_stimmas_own_agy_folder(monkeypatch, tmp_path, isolated):
+    from ai_connections.antigravity import provider as agy
+
     monkeypatch.setenv("STIMMA_HARNESS_ISOLATED", "1" if isolated else "0")
+    monkeypatch.setenv("STIMMA_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(acp, "chats_home", lambda: tmp_path / "chat-home")
-    store = acp.chat_store({"HOME": str(tmp_path / "home")})
+    store = acp.chat_store()
+    # The connection's folder (never the launch's HOME): the same one Settings signs in to and checks.
+    own = agy.managed.home if isolated else tmp_path / "chat-home"
     if isolated:
-        # The managed home is Stimma's; its sign-in is a file in it.
-        assert store == acp.Store(home=str(tmp_path / "home"), owned=True) and store.launch_args() == ()
-    else:
-        own = tmp_path / "chat-home"
-        assert store == acp.Store(home=str(own), gemini_dir=str(own / ".gemini"), owned=True)
-        assert store.launch_args() == ("--gemini-dir", str(own / ".gemini"))
+        assert own == agy.home() == tmp_path / "data" / "programs" / "antigravity-cli" / "home"
+    assert store == acp.Store(home=str(own), gemini_dir=str(own / ".gemini"), owned=True)
+    assert store.launch_args() == ("--gemini-dir", str(own / ".gemini"))
     # A store recorded by an earlier build (with a session folder of its own) still reads back.
     old = json.dumps({"agy_store": {"home": "h", "gemini_dir": "g", "app_dir": "stimma-session-x", "owned": True}})
     assert acp.Store.from_json(old) == acp.Store(home="h", gemini_dir="g", owned=True)
 
 
 async def test_removing_a_conversation_checks_agys_answer(fake, mcp_server):
-    store = acp.Store(home=str(fake.home))
-    session = await started(fake, mcp_server)
+    store = acp.Store(home=str(fake.home), owned=True)
+    session = await started(fake, mcp_server, store=store)
     session_id = session.session_id
     await session.close()
     declared = fake.spec(mcp_server.url).declared_env
@@ -450,6 +453,10 @@ async def test_removing_a_conversation_checks_agys_answer(fake, mcp_server):
     # Already gone: agy says "not found", which counts as removed.
     assert await acp.forget_session(str(fake.program), store, session_id, declared) is True
     assert acp.Store.from_json(store.to_json()) == store and acp.Store.from_json('["a.jsonl"]') is None
+    # A store that isn't Stimma's (the user's own folder): agy is never run there.
+    runs = len(fake.log("clean"))
+    assert await acp.forget_session(str(fake.program), acp.Store(home=str(fake.home)), session_id, declared) is True
+    assert len(fake.log("clean")) == runs
 
 
 # -- agy's own tools never run ----------------------------------------------------------
