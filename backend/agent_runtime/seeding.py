@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import dataclass
 from typing import Optional
 
 from sqlalchemy import select
@@ -42,6 +43,34 @@ def revision(items: list) -> str:
     for item in items:
         h.update(f"{item.id}|{item.item_type}|{item.message_text or ''}|{item.tool_result or ''}|".encode())
     return h.hexdigest()[:24]
+
+
+@dataclass(frozen=True)
+class Seen:
+    """What :func:`revision` reads of an item, kept as it was when a turn started."""
+
+    id: int
+    item_type: str
+    message_text: Optional[str]
+    tool_result: Optional[str]
+
+
+def snapshot(items: list) -> list[Seen]:
+    return [Seen(i.id, i.item_type, i.message_text, i.tool_result) for i in items]
+
+
+def revision_after_turn(at_start: Optional[list], now: list) -> str:
+    """The history's revision once a turn is over: what it was at the turn's start plus what came after.
+
+    An item deleted or edited while the turn ran keeps its form from the turn's
+    start here, so the next turn (which reads the history as it is) sees a
+    different revision and starts the harness afresh instead of resuming a
+    session that still holds the old item.
+    """
+    if at_start is None:
+        return revision(now)
+    last = max((i.id for i in at_start), default=0)
+    return revision([*at_start, *(i for i in now if i.id > last)])
 
 
 def _line(item, calls: dict[str, str]) -> Optional[str]:

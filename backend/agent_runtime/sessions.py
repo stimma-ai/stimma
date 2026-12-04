@@ -58,6 +58,8 @@ async def current(session, chat_id: int, driver: str = "claude"):
 
 def add_files(row, paths: Iterable[str]) -> None:
     existing = json.loads(row.transcript_files or "[]")
+    if not isinstance(existing, list):
+        return  # another harness's record (an Antigravity row's store), not transcript files
     for path in paths:
         if path not in existing:
             existing.append(path)
@@ -75,10 +77,18 @@ async def remove_chat_transcripts(session, chat_id: int) -> int:
     """Delete the vendor transcript files of every session this chat used. Returns how many paths went."""
     from database import RuntimeSession
 
-    rows = (await session.execute(select(RuntimeSession).where(RuntimeSession.chat_id == chat_id))).scalars().all()
+    # Antigravity's conversations live in agy's store; ``drivers.acp`` removes them.
+    rows = (await session.execute(select(RuntimeSession).where(
+        RuntimeSession.chat_id == chat_id, RuntimeSession.driver != "antigravity"))).scalars().all()
     removed = 0
     for row in rows:
-        for raw in json.loads(row.transcript_files or "[]"):
+        try:
+            listed = json.loads(row.transcript_files or "[]")
+        except ValueError:
+            listed = []
+        for raw in listed if isinstance(listed, list) else []:
+            if not isinstance(raw, str):
+                continue
             path = Path(raw)
             if not _safe_to_remove(path):
                 log.warning("not removing an unexpected transcript path")

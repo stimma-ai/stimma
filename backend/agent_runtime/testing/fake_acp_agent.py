@@ -14,21 +14,31 @@ Environment:
 
     {"version": "1.5.24", "signed_in": true | "after_auth" | false,
      "append_prompt": true, "models": [...], "efforts": [...],
-     "mid_prompt": "steer" | "queue" | "replace", "skip_mcp": false,
+     "mid_prompt": "steer" | "queue" | "replace" | "reject" | [one per mid-turn prompt],
+     "skip_mcp": false, "mode": "default", "modes": [...], "refuse_set_mode": false,
+     "pre_allowed": [builtin, ...], "honor_disable": true, "clean_exit": null,
      "turns": [[step, ...], ...]}
 
   A turn's steps: ``{"text": s}``, ``{"thought": s}``, ``{"tool": name,
   "args": {...}}`` (one of the client's MCP tools, after asking permission),
   ``{"builtin": name, "command": s}`` (one of agy's own tools: asks
-  permission and logs whether it would have run), ``{"wait": seconds}``,
-  ``{"wait_cancel": true}``, ``{"usage": {"used": n, "size": n}}``,
-  ``{"stop": reason}``, ``{"error": {"code": n, "message": s}}``,
+  permission and logs whether it would have run; a name in ``pre_allowed``
+  runs without asking, as agy does for what the user's own rules allow; none
+  is offered when the session asked for ``disableBuiltInTools`` and
+  ``honor_disable`` is on), ``{"wait": seconds}``, ``{"wait_cancel": true}``,
+  ``{"usage": {"used": n, "size": n}}``, ``{"mode": id}`` (agy switches the
+  session's mode itself), ``{"stop": reason}``, ``{"meta": {...}}`` (the
+  prompt answer's ``_meta``), ``{"error": {"code": n, "message": s}}``,
   ``{"exit": true}``. Turns are taken in order; the position is kept next to
   the script (``<script>.pos``), so it survives a restart.
 - ``FAKE_ACP_LOG``: the JSON-lines log.
 
-Run as ``<launcher> acp ...``; ``<launcher> conversations clean --yes <id>...``
-logs the ids it was asked to remove.
+Run as ``<launcher> [--settings <file>] acp [--gemini-dir D] [--app-data-dir A] ...``.
+Each session keeps a conversation file where agy keeps its conversations
+(``<gemini dir>/<app data dir>/conversations/<id>.pb``, by default under
+``$HOME/.gemini/antigravity-cli``). ``<launcher> conversations clean --yes <id>...``
+removes them from ``$HOME``'s store like agy (exit 1 with "not found" for an
+unknown id; ``clean_exit`` forces another exit code).
 """
 from __future__ import annotations
 
@@ -43,6 +53,7 @@ from typing import Any, Optional
 
 SCRIPT = os.environ.get("FAKE_ACP_SCRIPT", "")
 LOG = os.environ.get("FAKE_ACP_LOG", "")
+FLAGS: dict[str, str] = {}  # agy's own command-line flags this run was given
 
 
 def write_launcher(directory: Path) -> Path:
@@ -88,6 +99,19 @@ def known_sessions() -> set[str]:
 
 def remember_session(session_id: str) -> None:
     Path(SCRIPT + ".sessions").write_text(json.dumps(sorted(known_sessions() | {session_id})))
+
+
+def store_dir() -> Path:
+    """Where this run keeps conversations: ``<gemini dir>/<app data dir>/conversations``."""
+    gemini = Path(FLAGS.get("--gemini-dir") or Path(os.environ.get("HOME", "/nonexistent")) / ".gemini")
+    return gemini / FLAGS.get("--app-data-dir", "antigravity-cli") / "conversations"
+
+
+def save_conversation(session_id: str) -> None:
+    folder = store_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{session_id}.pb").write_text("conversation")
+    log("conversation_saved", path=str(folder / f"{session_id}.pb"))
 
 
 class McpLink:
@@ -138,6 +162,10 @@ class Agent:
         self.cancelled = asyncio.Event()
         self.extra_steps: list = []
         self.queued: list[tuple[Any, dict]] = []
+        self.mode = "default"
+        self.builtins_off = False
+        self.mid_count = 0
+        self.meta: dict = {}
 
     async def write(self, message: dict) -> None:
         async with self.out_lock:
@@ -201,7 +229,7 @@ class Agent:
             servers = [{"name": s.get("name"), "type": s.get("type"), "url": s.get("url"),
                         "header_names": [h.get("name") for h in s.get("headers") or []]}
                        for s in params.get("mcpServers") or []]
-            log(method, params=safe, servers=servers)
+            log(method, params=safe, servers=servers, flags=FLAGS)
             signed = conf.get("signed_in", True)
             if signed is False or (signed == "after_auth" and not self.authenticated):
                 await self.reply(request_id, error={"code": -32000, "message": "Authentication required"})
@@ -214,6 +242,9 @@ class Agent:
             else:
                 self.session_id = uuid.uuid4().hex
                 remember_session(self.session_id)
+            save_conversation(self.session_id)
+            self.builtins_off = bool(params.get("disableBuiltInTools")) and conf.get("honor_disable", True)
+            self.mode = conf.get("mode", "default")
             for link in self.links:
                 link.stop.set()
             servers = [] if conf.get("skip_mcp") else params.get("mcpServers") or []
@@ -223,11 +254,20 @@ class Agent:
             models = conf.get("models") or ["gemini-4-neon"]
             efforts = conf.get("efforts") or ["low", "medium", "high"]
             self.model = models[0]
+            modes = conf.get("modes") or ["default", "accept-edits", "auto", "plan"]
             await self.reply(request_id, {
                 "sessionId": self.session_id,
-                "modes": {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Default"}]},
+                "modes": {"currentModeId": self.mode, "availableModes": [{"id": m, "name": m} for m in modes]},
                 "configOptions": self.config_options(models, efforts),
             })
+        elif method == "session/set_mode":
+            log("set_mode", params=params)
+            if conf.get("refuse_set_mode"):
+                await self.reply(request_id, error={"code": -32602, "message": "Invalid params"})
+                return
+            self.mode = params.get("modeId")
+            await self.reply(request_id, {})
+            await self.update({"sessionUpdate": "current_mode_update", "currentModeId": self.mode})
         elif method == "session/set_config_option":
             log("set_config_option", params=params)
             models = conf.get("models") or ["gemini-4-neon"]
@@ -266,9 +306,16 @@ class Agent:
 
     async def prompt(self, request_id: Any, text: str, conf: dict) -> None:
         if self.running is not None and not self.running.done():
-            mode = conf.get("mid_prompt", "steer")
+            plan = conf.get("mid_prompt", "steer")
+            if isinstance(plan, list):
+                mode = plan[min(self.mid_count, len(plan) - 1)] if plan else "steer"
+            else:
+                mode = plan
+            self.mid_count += 1
             log("mid_prompt", mode=mode, text=text)
-            if mode == "steer":
+            if mode == "reject":
+                await self.reply(request_id, error={"code": -32603, "message": "Internal error"})
+            elif mode == "steer":
                 earlier, self.answer_to = self.answer_to, request_id
                 await self.reply(earlier, {"stopReason": "end_turn"})
                 self.extra_steps.extend(next_turn())
@@ -285,6 +332,7 @@ class Agent:
         self.cancelled = asyncio.Event()
         self.answer_to = request_id
         self.extra_steps = []
+        self.meta = {}
         self.running = asyncio.create_task(self.run(next_turn()))
 
     async def run(self, steps: list) -> None:
@@ -305,6 +353,8 @@ class Agent:
                     break
                 if isinstance(step, dict) and "stop" in step:
                     stop = step["stop"]
+                if isinstance(step, dict) and "meta" in step:
+                    self.meta = step["meta"]
                 if isinstance(step, dict) and "error" in step:
                     error = step["error"]
                     break
@@ -313,8 +363,10 @@ class Agent:
             if error is not None:
                 await self.reply(target, error=error)
             else:
-                await self.reply(target, {"stopReason": stop,
-                                          "usage": {"inputTokens": 120, "outputTokens": 30, "totalTokens": 150}})
+                answer = {"stopReason": stop, "usage": {"inputTokens": 120, "outputTokens": 30, "totalTokens": 150}}
+                if self.meta:
+                    answer["_meta"] = self.meta
+                await self.reply(target, answer)
             log("turn_end", stop=stop, error=error)
             if self.queued:
                 request_id, _ = self.queued.pop(0)
@@ -339,6 +391,10 @@ class Agent:
                                "content": {"type": "text", "text": step["thought"]}})
         elif "usage" in step:
             await self.update({"sessionUpdate": "usage_update", **step["usage"]})
+        elif "mode" in step:
+            self.mode = step["mode"]
+            log("mode_switched", mode=self.mode)
+            await self.update({"sessionUpdate": "current_mode_update", "currentModeId": self.mode})
         elif "wait" in step:
             if await self.wait_or_cancel(float(step["wait"])):
                 return "cancelled"
@@ -381,7 +437,9 @@ class Agent:
             await self.update({"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "failed"})
             return None
         await self.update({"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "in_progress"})
-        call = asyncio.create_task(link.session.call_tool(name, args))
+        # agy 1.5 tells MCP servers the conversation a call belongs to.
+        call = asyncio.create_task(link.session.call_tool(
+            name, args, meta={"antigravity.google/root_conversation_id": self.session_id}))
         cancel = asyncio.create_task(self.cancelled.wait())
         done, _ = await asyncio.wait({call, cancel}, return_when=asyncio.FIRST_COMPLETED)
         if call not in done:
@@ -403,13 +461,29 @@ class Agent:
         return None
 
     async def builtin(self, name: str, command: str) -> Optional[str]:
+        if self.builtins_off:
+            log("builtin_unavailable", name=name)
+            return None
         call_id = f"call-{uuid.uuid4().hex[:8]}"
-        titles = {"run_command": "Run command", "edit_file": "Edit file", "browser": "Open browser"}
-        kinds = {"run_command": "execute", "edit_file": "edit", "browser": "fetch"}
+        titles = {"run_command": "Run command", "edit_file": "Edit file", "browser": "Open browser",
+                  "view_file": "Read file", "task_note": "Planning"}
+        kinds = {"run_command": "execute", "edit_file": "edit", "browser": "fetch", "view_file": "read",
+                 "task_note": "think"}
         raw = {"CommandLine": command} if name == "run_command" else {"path": command}
         title = titles.get(name, name)
-        await self.update({"sessionUpdate": "tool_call", "toolCallId": call_id, "title": title,
-                           "kind": kinds.get(name, "other"), "status": "pending", "rawInput": raw})
+        start = {"sessionUpdate": "tool_call", "toolCallId": call_id, "title": title,
+                 "kind": kinds.get(name, "other"), "status": "pending", "rawInput": raw}
+        if name in ("view_file", "edit_file"):
+            start["locations"] = [{"path": command}]
+        await self.update(start)
+        if name in (script().get("pre_allowed") or []):
+            # The user's own agy rules allow it: agy runs it without asking the client.
+            log("builtin_ran", name=name, asked=False)
+            await self.update({"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "in_progress"})
+            if await self.wait_or_cancel(0.3):
+                return "cancelled"
+            await self.update({"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "completed"})
+            return None
         choice = await self.ask(call_id, title, kinds.get(name, "other"), raw)
         log("permission", title=title, builtin=name, choice=choice)
         if choice in ("allow", "always"):
@@ -442,17 +516,61 @@ async def serve() -> None:
         link.stop.set()
 
 
+def _flags(args: list[str]) -> tuple[dict[str, str], list[str]]:
+    """agy's value flags (``--settings``, ``--gemini-dir``, ``--app-data-dir``) and what is left."""
+    flags: dict[str, str] = {}
+    rest: list[str] = []
+    i = 0
+    while i < len(args):
+        if args[i] in ("--settings", "--gemini-dir", "--app-data-dir") and i + 1 < len(args):
+            flags[args[i]] = args[i + 1]
+            i += 2
+            continue
+        rest.append(args[i])
+        i += 1
+    return flags, rest
+
+
+def clean(ids: list[str]) -> int:
+    conf = script()
+    log("clean", ids=ids, home=os.environ.get("HOME"))
+    if conf.get("clean_exit") is not None:
+        print("Error: couldn't remove conversations", file=sys.stderr)
+        return int(conf["clean_exit"])
+    folder = Path(os.environ.get("HOME", "/nonexistent")) / ".gemini" / "antigravity-cli" / "conversations"
+    for conversation in ids:
+        path = folder / f"{conversation}.pb"
+        if not path.exists():
+            print(f'Error: conversation "{conversation}" not found', file=sys.stderr)
+            return 1
+        path.unlink()
+    print(f"Removed {len(ids)} conversation(s).")
+    return 0
+
+
 def main(argv: list[str]) -> int:
-    log("argv", argv=argv, env=sorted(os.environ), cwd=os.getcwd(),
+    flags, rest = _flags(argv)
+    FLAGS.update(flags)
+    settings = None
+    if "--settings" in flags:
+        try:
+            settings = json.loads(Path(flags["--settings"]).read_text())
+        except (OSError, ValueError):
+            settings = flags["--settings"]
+    log("argv", argv=argv, env=sorted(os.environ), cwd=os.getcwd(), flags=flags, settings=settings,
         env_values={k: os.environ[k] for k in ("HOME", "AGY_CLI_DISABLE_AUTO_UPDATE", "DBUS_SESSION_BUS_ADDRESS",
                                                "BROWSER") if k in os.environ})
-    if argv[:1] == ["acp"]:
+    if rest[:1] == ["acp"]:
         asyncio.run(serve())
         return 0
-    if argv[:2] == ["conversations", "clean"]:
-        log("clean", ids=[a for a in argv[2:] if not a.startswith("-")])
+    if rest[:2] == ["conversations", "clean"]:
+        return clean([a for a in rest[2:] if not a.startswith("-")])
+    if rest[:2] == ["conversations", "list"]:
+        folder = Path(os.environ.get("HOME", "/nonexistent")) / ".gemini" / "antigravity-cli" / "conversations"
+        found = sorted(p.stem for p in folder.glob("*.pb")) if folder.is_dir() else []
+        print("\n".join(found) if found else "No saved conversations found.")
         return 0
-    if argv[:1] == ["--version"]:
+    if rest[:1] == ["--version"]:
         print(script().get("version", "1.5.24"))
         return 0
     return 2

@@ -5,8 +5,8 @@
   extension, and a missing sign-in ends as the signed-out card without opening
   a browser. No account is involved, so nothing reaches a plan.
 - ``STIMMA_TEST_AGY_LIVE=1`` (with the user's own sign-in, or ``--home`` style
-  via ``STIMMA_TEST_AGY_HOME``): the live probe's four turns on the real plan.
-  Run on demand only.
+  via ``STIMMA_TEST_AGY_HOME``): the live probe's turns on the real plan. Run
+  on demand only.
 """
 from __future__ import annotations
 
@@ -21,7 +21,6 @@ import pytest
 from agent_runtime.drivers import acp
 from agent_runtime.drivers import base as ev
 
-pytestmark = pytest.mark.asyncio
 
 AGY = os.environ.get("STIMMA_TEST_AGY_CLI")
 LIVE = os.environ.get("STIMMA_TEST_AGY_LIVE") == "1"
@@ -45,7 +44,8 @@ async def test_real_agy_handshake_and_a_missing_sign_in_is_the_signed_out_card()
     if sys.platform.startswith("linux"):
         declared["DBUS_SESSION_BUS_ADDRESS"] = "disabled:"
     spec = ev.SessionSpec(program=AGY, declared_env=declared, cwd=str(root / "work"), system_prompt="x",
-                          mcp_url="http://127.0.0.1:9/agent-mcp/", mcp_token="unused", tool_names=["echo"])
+                          mcp_url="http://127.0.0.1:9/agent-mcp/", mcp_token="unused", tool_names=["echo"],
+                          model="gemini-4-neon")
     session = acp.AcpSession(spec)
     with pytest.raises(acp.NotReady) as raised:
         await session.start()
@@ -65,7 +65,7 @@ async def test_live_probe_on_the_real_plan():
                            model=os.environ.get("STIMMA_TEST_AGY_MODEL"), effort=None)
     report = await Probe(args).run()
     print_report(report)
-    assert report["1_reply"]["pass"], report["1_reply"]
-    assert report["2_tools"]["pass"], report["2_tools"]
-    assert report["2_tools"]["permission_denied"] or "terminal" not in str(report["2_tools"]["tools"]).lower()
-    assert report["3_stop"]["pass"], report["3_stop"]
+    for key in ("0_mode", "1_reply", "2_tools", "3_stop", "5_conversations", "6_pin_agy_store", "7_pin_own_folder"):
+        assert report[key]["pass"], (key, report[key])
+    if "8_pre_allowed" in report:
+        assert report["8_pre_allowed"]["pass"], report["8_pre_allowed"]

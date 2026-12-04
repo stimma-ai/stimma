@@ -92,6 +92,7 @@ class ChatActor:
         self.context_digest: Optional[str] = None
         self.context_version = 0
         self.turn_before_id: Optional[int] = None  # the first chat item this turn's inputs carry
+        self.turn_history: Optional[list] = None  # the chat history as it was when this turn started
         self._idle_close: Optional[asyncio.TimerHandle] = None
         self.turn_done = asyncio.Event()
 
@@ -295,6 +296,7 @@ class ChatActor:
             first_source = min((r.source_item_id for r in batch if r.source_item_id), default=None)
             prior = await seeding.history(session, self.chat_id, before_id=first_source)
             self.turn_before_id = first_source
+            self.turn_history = seeding.snapshot(await seeding.history(session, self.chat_id))
             try:
                 seed_needed = await self._ensure_session(session, chat, route, prior)
             except ToolsNotConnected as exc:
@@ -320,9 +322,14 @@ class ChatActor:
             await self._consume()
         except (SessionLost, ToolsNotConnected) as exc:
             await self.close()
-            await self._end_with_error(errors.tools_not_connected(str(exc)) if isinstance(exc, ToolsNotConnected)
-                                       else errors.TurnError("harness_error", "Claude stopped unexpectedly. Try again.",
-                                                             raw=str(exc)))
+            typed = getattr(exc, "error", None)  # the harness refused the turn and said why
+            if typed is not None and self.turn is not None:
+                # Shown once and not rerun at once (the same refusal would come back).
+                async with _db(self.profile_id).async_session_maker() as session:
+                    await inputs.mark(session, self.turn.input_ids, "dropped")
+            await self._end_with_error(typed or (
+                errors.tools_not_connected(str(exc)) if isinstance(exc, ToolsNotConnected)
+                else errors.TurnError("harness_error", "Claude stopped unexpectedly. Try again.", raw=str(exc))))
         finally:
             await self._after_turn()
 
@@ -546,7 +553,9 @@ class ChatActor:
                 config = sessions.config_dir(claude_launch.environment(self.session.spec.declared_env))
                 sessions.add_files(row, sessions.transcript_files(config, self.session.spec.cwd,
                                                                   self.session.session_id))
-        row.transcript_revision = seeding.revision(await seeding.history(session, self.chat_id))
+        # From the turn's start: an item deleted or edited during the turn makes the next turn start afresh.
+        row.transcript_revision = seeding.revision_after_turn(self.turn_history,
+                                                              await seeding.history(session, self.chat_id))
         await session.commit()
 
     async def _end_with_error(self, error: errors.TurnError, session=None) -> None:
@@ -719,6 +728,8 @@ async def recover() -> None:
             async with db.async_session_maker() as session:
                 await settle_lost_jobs(session)
                 await intents.reconcile(session)
+                from .drivers.acp import sweep as sweep_agy
+                await sweep_agy(session)
                 await inputs.requeue_all_sent(session)
                 for chat_id in await inputs.chats_with_queued(session):
                     actors.get(profile_id, chat_id).signal()

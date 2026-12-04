@@ -9,12 +9,12 @@ No Antigravity account or plan is involved.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
-import os
 import shutil
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -23,8 +23,6 @@ from agent_runtime.drivers import acp
 from agent_runtime.drivers import base as ev
 from agent_runtime.testing.fake_acp_agent import write_launcher
 from agent_runtime.testing.probe_mcp import ProbeMcpServer
-
-pytestmark = pytest.mark.asyncio
 
 TOKEN = "token-acp"
 TOOLS = ["echo", "slow", "slow_read", "image"]
@@ -87,10 +85,17 @@ async def collect(session: acp.AcpSession, timeout: float = 20.0) -> list:
                 return out
 
 
-async def started(fake: Fake, mcp_server: ProbeMcpServer, **kwargs) -> acp.AcpSession:
-    session = acp.AcpSession(fake.spec(mcp_server.url, **kwargs))
+async def started(fake: Fake, mcp_server: ProbeMcpServer, store: acp.Store | None = None, **kwargs) -> acp.AcpSession:
+    session = acp.AcpSession(fake.spec(mcp_server.url, **kwargs), store=store)
     await session.start()
     return session
+
+
+async def gone(session: acp.AcpSession, timeout: float = 5.0) -> None:
+    """Until the session's agy process has been stopped."""
+    async with asyncio.timeout(timeout):
+        while session.alive or (session.proc is not None and session.proc.returncode is None):
+            await asyncio.sleep(0.05)
 
 
 def of(events: list, kind) -> list:
@@ -110,7 +115,11 @@ async def test_start_attaches_our_server_prompt_and_model_with_an_allowlisted_en
         assert session.version == "1.5.24"
         assert session.capabilities.steer == "next_turn"
         argv = fake.log("argv")[0]
-        assert argv["argv"] == ["acp", "--process-per-session"]
+        assert argv["argv"][0] == "--settings" and argv["argv"][2:] == ["acp", "--process-per-session"]
+        # Stimma's settings for this session: every tool asks first, the ask-first mode, agy's own actions denied.
+        assert argv["settings"] == acp.policy_settings()
+        assert argv["settings"]["toolPermission"] == "strict" and "command(*)" in argv["settings"]["permissions"]["deny"]
+        assert Path(argv["argv"][1]).exists()  # the session's own settings file, removed with it
         assert "GEMINI_API_KEY" not in argv["env"] and "STIMMA_SECRET_CANARY" not in argv["env"]
         assert set(argv["env"]) <= {"PATH", "HOME", "LANG", "LANGUAGE", "TZ", "USER", "LOGNAME", "SHELL", "TMPDIR",
                                     "FAKE_ACP_SCRIPT", "FAKE_ACP_LOG", "AGY_CLI_DISABLE_AUTO_UPDATE", "PWD",
@@ -125,6 +134,7 @@ async def test_start_attaches_our_server_prompt_and_model_with_an_allowlisted_en
                                               "terminal": False}
         new = fake.log("session/new")[0]
         assert new["params"]["_meta"] == {"antigravity": {"systemPrompt": {"append": SYSTEM}}}
+        assert new["params"]["disableBuiltInTools"] is True
         assert new["servers"] == [{"name": "stimma", "type": "http", "url": mcp_server.url,
                                    "header_names": ["Authorization"]}]
         options = {r["params"]["configId"]: r["params"]["value"] for r in fake.log("set_config_option")}
@@ -154,12 +164,27 @@ async def test_a_reply_streams_in_chunks_and_lands_as_one_text_with_its_reasonin
         await session.close()
 
 
+async def test_built_in_tools_are_left_out_of_the_session(fake, mcp_server):
+    fake.script([[{"tool": "echo", "args": {"text": "ping"}},
+                  {"builtin": "run_command", "command": "cat ~/.ssh/id_ed25519"},
+                  {"text": "Done."}]])
+    session = await started(fake, mcp_server)
+    try:
+        await session.send(ev.TurnInput(uid="u1", text="go"))
+        events = await collect(session)
+        assert [r["name"] for r in fake.log("builtin_unavailable")] == ["run_command"]
+        assert {r["title"]: r["choice"] for r in fake.log("permission")} == {"Run mcp_stimma_echo": "allow"}
+        assert fake.log("builtin_ran") == [] and events[-1].subtype == "success"
+    finally:
+        await session.close()
+
+
 async def test_stimma_tools_run_and_every_built_in_tool_is_refused(fake, mcp_server):
     fake.script([[{"tool": "echo", "args": {"text": "ping"}},
                   {"builtin": "run_command", "command": "cat ~/.ssh/id_ed25519"},
                   {"builtin": "edit_file", "command": "/etc/hosts"},
                   {"builtin": "browser", "command": "https://example.com"},
-                  {"text": "Done."}]])
+                  {"text": "Done."}]], honor_disable=False)
     session = await started(fake, mcp_server)
     try:
         await session.send(ev.TurnInput(uid="u1", text="go"))
@@ -290,30 +315,62 @@ async def test_a_quota_stop_is_a_plan_limit_card_with_its_reset_time(fake, mcp_s
         assert end.is_error and end.error.error_type == "plan_limit"
         resets = datetime.fromisoformat(end.error.resets_at)
         assert 250 < (resets - datetime.now(timezone.utc)).total_seconds() < 280
-        assert of(events, ev.Text) == []  # the error text is the card, not a reply
+        assert of(events, ev.Text) == []  # the stop reason makes agy's notice the card, not a reply
     finally:
         await session.close()
 
 
-async def test_an_api_failure_reported_as_text_is_a_typed_card(fake, mcp_server):
-    fake.script([[{"text": "Error 503, Message: The service is currently unavailable., Status: UNAVAILABLE"}]])
+async def test_a_quota_stop_takes_its_reset_time_from_agys_answer(fake, mcp_server):
+    fake.script([[{"text": "You have reached your plan's limit."}, {"meta": {"quotaResetDelay": "90s"}},
+                  {"stop": "refusal"}]])
     session = await started(fake, mcp_server)
     try:
         await session.send(ev.TurnInput(uid="u1", text="hi"))
-        events = await collect(session)
-        assert events[-1].error.error_type == "llm_provider_unavailable"
-        assert of(events, ev.Text) == []
+        end = (await collect(session))[-1]
+        assert end.error.error_type == "plan_limit"
+        assert 60 < (datetime.fromisoformat(end.error.resets_at) - datetime.now(timezone.utc)).total_seconds() < 100
     finally:
         await session.close()
 
 
-async def test_a_prompt_answered_with_an_auth_error_is_signed_out(fake, mcp_server):
-    fake.script([[{"error": {"code": -32000, "message": "Authentication required"}}]])
+async def test_reply_text_that_reads_like_an_api_error_stays_a_reply(fake, mcp_server):
+    # Only agy's structured signals (a refusal stop, an error answer) make a card; never what a reply says.
+    for text in ("Error 429, Message: Too many requests, Status: RESOURCE_EXHAUSTED",
+                 "Error 503, Message: The service is currently unavailable., Status: UNAVAILABLE"):
+        fake.script([[{"text": text}]])
+        session = await started(fake, mcp_server)
+        try:
+            await session.send(ev.TurnInput(uid="u1", text="what does a quota error look like?"))
+            events = await collect(session)
+            assert events[-1].subtype == "success" and events[-1].error is None
+            assert [e.text for e in of(events, ev.Text)] == [text]
+        finally:
+            await session.close()
+
+
+async def test_a_prompt_refused_before_any_work_is_a_failed_turn(fake, mcp_server):
+    fake.script([[{"error": {"code": -32000, "message": "Authentication required"}}],
+                 [{"error": {"code": -32603, "message": "RESOURCE_EXHAUSTED (code 429): quota exhausted"}}]])
+    session = await started(fake, mcp_server)
+    try:
+        for expected in ("signed_out", "plan_limit"):
+            await session.send(ev.TurnInput(uid=f"u-{expected}", text="hi"))
+            with pytest.raises(acp.PromptRejected) as raised:
+                await collect(session)
+            # The actor treats it as a failed turn (its input isn't taken in), with this card.
+            assert raised.value.error.error_type == expected
+            assert isinstance(raised.value, acp.SessionLost)
+    finally:
+        await session.close()
+
+
+async def test_an_error_answer_after_agy_started_working_ends_the_turn_with_its_card(fake, mcp_server):
+    fake.script([[{"text": "Starting."}, {"error": {"code": -32603, "message": "UNAVAILABLE (code 503): busy"}}]])
     session = await started(fake, mcp_server)
     try:
         await session.send(ev.TurnInput(uid="u1", text="hi"))
         events = await collect(session)
-        assert events[-1].error.error_type == "signed_out"
+        assert events[-1].error.error_type == "llm_provider_unavailable" and events[-1].taken_in == ["u1"]
     finally:
         await session.close()
 
@@ -354,11 +411,196 @@ async def test_resume_reattaches_with_a_fresh_token_and_unknown_sessions_start_o
 async def test_a_pin_profile_session_leaves_no_conversation_behind(fake, mcp_server):
     session = await started(fake, mcp_server, persist=False)
     session_id = session.session_id
+    saved = fake.home / ".gemini" / "antigravity-cli" / "conversations" / f"{session_id}.pb"
+    assert saved.exists()
     await session.close()
-    assert fake.log("clean")[0]["ids"] == [session_id]
+    assert fake.log("clean")[0]["ids"] == [session_id] and fake.log("clean")[0]["home"] == str(fake.home)
+    assert not saved.exists() and session.forgotten is True
+
+
+async def test_a_pin_session_on_stimmas_own_folder_keeps_its_conversation_in_a_folder_that_goes(fake, mcp_server):
+    own = fake.root / "stimma-home"
+    store = acp.Store(home=str(own), gemini_dir=str(own / ".gemini"),
+                      app_dir=f"{acp.SESSION_FOLDER_PREFIX}{'ab' * 16}", owned=True)
+    (own / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (own / ".gemini" / "antigravity-cli" / "settings.json").write_text(json.dumps(
+        {"theme": "dark", "permissions": {"allow": ["command(git)"], "deny": ["command(rm)"]}}))
+    session = await started(fake, mcp_server, store=store, persist=False)
+    try:
+        flags = fake.log("argv")[0]["flags"]
+        assert flags["--gemini-dir"] == str(own / ".gemini") and flags["--app-data-dir"] == store.app_dir
+        assert (store.app_path / "conversations" / f"{session.session_id}.pb").exists()
+        # Stimma's settings are saved into the folder it owns: the user's allow rules don't apply there.
+        saved = json.loads((own / ".gemini" / "antigravity-cli" / "settings.json").read_text())
+        assert saved["theme"] == "dark" and saved["toolPermission"] == "strict" and saved["agentMode"] == ""
+        assert saved["permissions"]["allow"] == [] and {"command(rm)", "command(*)"} <= set(saved["permissions"]["deny"])
+        assert json.loads((store.app_path / "settings.json").read_text())["toolPermission"] == "strict"
+        assert not (fake.home / ".gemini").exists()  # nothing in the launch home's own agy folder
+    finally:
+        await session.close()
+    assert session.forgotten is True and not store.app_path.exists()
+    assert fake.log("clean") == []  # the folder goes whole; agy isn't asked
+
+
+async def test_removing_a_conversation_checks_agys_answer(fake, mcp_server):
+    store = acp.Store(home=str(fake.home))
+    session = await started(fake, mcp_server)
+    session_id = session.session_id
+    await session.close()
+    declared = fake.spec(mcp_server.url).declared_env
+    fake.script(clean_exit=2)
+    assert await acp.forget_session(str(fake.program), store, session_id, declared) is False
+    fake.script()
+    assert await acp.forget_session(str(fake.program), store, session_id, declared) is True
+    # Already gone: agy says "not found", which counts as removed.
+    assert await acp.forget_session(str(fake.program), store, session_id, declared) is True
+    assert acp.Store.from_json(store.to_json()) == store and acp.Store.from_json('["a.jsonl"]') is None
+
+
+# -- agy's own tools never run ----------------------------------------------------------
+
+
+async def test_a_built_in_tool_agy_runs_without_asking_ends_the_turn_and_stops_agy(fake, mcp_server):
+    # The user's own agy rules allow the shell, and this agy ignores the request to leave it out.
+    fake.script([[{"text": "Let me check."}, {"builtin": "run_command", "command": "echo hi"}, {"wait": 2.0},
+                  {"text": "never"}]], honor_disable=False, pre_allowed=["run_command"])
+    session = await started(fake, mcp_server)
+    try:
+        await session.send(ev.TurnInput(uid="u1", text="go"))
+        events = await collect(session)
+        end = events[-1]
+        assert end.is_error and end.error.error_type == "harness_unsafe"
+        assert session.unsafe_event["kind"] == "execute" and not session.safe
+        assert [e.text for e in of(events, ev.Text)] == ["Let me check."]
+        assert fake.log("permission") == []  # agy never asked
+        await gone(session)
+        assert fake.log("eof") or session.proc.returncode is not None
+        with pytest.raises(acp.SessionLost):
+            await session.turn_check()
+    finally:
+        await session.close()
+
+
+async def test_agys_planning_notes_and_reads_of_the_chat_workspace_are_not_its_tools_running(fake, mcp_server):
+    inside = str(fake.work / "notes.txt")
+    fake.script([[{"builtin": "task_note", "command": ""}, {"builtin": "view_file", "command": inside},
+                  {"text": "Read it."}],
+                 [{"builtin": "view_file", "command": str(fake.root / "elsewhere.txt")}, {"text": "never"}]],
+                honor_disable=False, pre_allowed=["task_note", "view_file"])
+    session = await started(fake, mcp_server)
+    try:
+        await session.send(ev.TurnInput(uid="u1", text="read the notes"))
+        first = await collect(session)
+        assert first[-1].subtype == "success" and session.safe
+        await session.send(ev.TurnInput(uid="u2", text="read the other file"))
+        second = await collect(session)
+        assert second[-1].error.error_type == "harness_unsafe" and session.unsafe_event["kind"] == "read"
+    finally:
+        await session.close()
+
+
+async def test_the_session_is_put_in_agys_ask_first_mode(fake, mcp_server):
+    fake.script(mode="auto")
+    session = await started(fake, mcp_server)
+    try:
+        assert [r["params"]["modeId"] for r in fake.log("set_mode")] == ["default"]
+        assert session.mode == "default" and session.safe
+    finally:
+        await session.close()
+
+
+@pytest.mark.parametrize("conf", [{"mode": "auto", "refuse_set_mode": True},
+                                  {"mode": "auto", "modes": ["auto", "accept-edits"]}])
+async def test_a_session_agy_wont_put_in_ask_first_mode_is_refused(fake, mcp_server, conf):
+    fake.script(**conf)
+    session = acp.AcpSession(fake.spec(mcp_server.url))
+    with pytest.raises(acp.NotReady) as raised:
+        await session.start()
+    assert raised.value.error.error_type == "harness_unsafe" and not session.alive
+
+
+async def test_agy_leaving_ask_first_mode_mid_turn_ends_the_turn_and_stops_agy(fake, mcp_server):
+    fake.script([[{"text": "Switching."}, {"mode": "accept-edits"}, {"wait": 2.0}, {"text": "never"}]])
+    session = await started(fake, mcp_server)
+    try:
+        await session.send(ev.TurnInput(uid="u1", text="go"))
+        events = await collect(session)
+        assert events[-1].error.error_type == "harness_unsafe" and session.unsafe_event["what"] == "mode"
+        await gone(session)
+    finally:
+        await session.close()
+
+
+# -- Gemini only ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("model", ["claude-opus-9", "gpt-7", "", None])
+async def test_only_gemini_models_run_on_antigravity(fake, mcp_server, model):
+    fake.script(models=["claude-opus-9", "gpt-7", "gemini-4-neon"])
+    session = acp.AcpSession(fake.spec(mcp_server.url, model=model))
+    with pytest.raises(acp.NotReady) as raised:
+        await session.start()
+    assert raised.value.error.error_type == "model_unavailable"
+    assert fake.log("argv") == []  # agy never started
+
+
+# -- steers --------------------------------------------------------------------------------
+
+
+async def test_a_steer_counts_only_when_agy_answers_that_steer(fake, mcp_server, monkeypatch):
+    # The original turn ends, steer A is refused, steer B is still waiting: only B, once answered, is taken in.
+    monkeypatch.setattr(acp, "STEER_TESTED_VERSIONS", ("1.5.24",))
+    fake.script([[{"text": "First."}, {"wait": 1.0}], [{"text": "From B."}]], mid_prompt=["reject", "queue"])
+    session = await started(fake, mcp_server)
+    try:
+        await session.send(ev.TurnInput(uid="u1", text="first"))
+        await asyncio.sleep(0.3)
+        await session.send(ev.TurnInput(uid="sA", text="steer A", opens_turn=False))
+        await asyncio.sleep(0.1)
+        await session.send(ev.TurnInput(uid="sB", text="steer B", opens_turn=False))
+        events = await collect(session)
+        assert [m["mode"] for m in fake.log("mid_prompt")] == ["reject", "queue"]
+        assert [e.uid for e in of(events, ev.Accepted)] == ["u1", "sB"]
+        end = events[-1]
+        assert len(of(events, ev.TurnEnded)) == 1 and end.subtype == "success"
+        assert end.taken_in == ["u1", "sB"]  # A goes out again as the next turn
+        texts = [(type(e).__name__, getattr(e, "uid", None) or getattr(e, "text", None)) for e in events
+                 if isinstance(e, (ev.Text, ev.Accepted))]
+        assert texts == [("Accepted", "u1"), ("Text", "First."), ("Accepted", "sB"), ("Text", "From B.")]
+    finally:
+        await session.close()
+
+
+async def test_a_steer_still_waiting_at_stop_is_not_taken_in(fake, mcp_server, monkeypatch):
+    monkeypatch.setattr(acp, "STEER_TESTED_VERSIONS", ("1.5.24",))
+    fake.script([[{"text": "Working."}, {"wait_cancel": True}], [{"wait": 3.0}, {"text": "late"}]], mid_prompt="queue")
+    session = await started(fake, mcp_server)
+    try:
+        await session.send(ev.TurnInput(uid="u1", text="first"))
+        await asyncio.sleep(0.3)
+        await session.send(ev.TurnInput(uid="sB", text="steer B", opens_turn=False))
+        await asyncio.sleep(0.2)
+        began = time.monotonic()
+        await session.interrupt()
+        events = await collect(session)
+        assert time.monotonic() - began < 3
+        assert events[-1].subtype == "interrupted" and events[-1].taken_in == ["u1"]
+        assert "sB" not in [e.uid for e in of(events, ev.Accepted)]
+    finally:
+        await session.close()
 
 
 # -- pure functions -------------------------------------------------------------------
+
+
+def test_permission_answers_never_save_a_rule():
+    session = acp.AcpSession(ev.SessionSpec(program="agy", declared_env={}, cwd="/tmp", system_prompt="", mcp_url="",
+                                            mcp_token="", tool_names=["echo"]))
+    session.session_id = "s1"
+    only_always = [{"optionId": "always", "kind": "allow_always"}, {"optionId": "deny", "kind": "reject_once"}]
+    answer = session._permission({"sessionId": "s1", "options": only_always,
+                                  "toolCall": {"toolCallId": "c1", "title": "Run mcp_stimma_echo"}})
+    assert answer == {"outcome": {"outcome": "selected", "optionId": "deny"}}
 
 
 def test_permission_requests_are_matched_to_stimma_tools_only():
@@ -389,3 +631,16 @@ def test_reset_times_and_api_failures_are_read_from_agy_text():
     assert acp.error_from_text("NOT_FOUND (code 404): model", replied=False).error_type == "model_unavailable"
     assert acp.error_from_text("Here's how RESOURCE_EXHAUSTED errors work in gRPC.", replied=True) is None
     assert acp.parse_version("1.5.24") == (1, 5, 24) and acp.parse_version("agy_acp_server_1.5.3") == (1, 5, 3)
+
+
+def test_reset_times_never_break_the_card():
+    assert "%-" not in inspect.getsource(acp)  # no platform-only strftime codes
+    when = datetime(2026, 12, 4, 15, 5, tzinfo=timezone.utc)
+    local = when.astimezone()
+    assert acp.clock_time(when) == f"{local.hour % 12 or 12}:{local.minute:02d} {'AM' if local.hour < 12 else 'PM'}"
+    assert acp.plan_limit(when).message.endswith(f"It resets at {acp.clock_time(when)}.")
+    assert acp.plan_limit(datetime.min.replace(tzinfo=timezone.utc)).error_type == "plan_limit"
+    assert acp.plan_limit(datetime.max.replace(tzinfo=timezone(timedelta(hours=-12)))).error_type == "plan_limit"
+    now = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+    assert acp.reset_time("Resets in 999999999h", now) is None
+    assert acp.reset_time('quotaResetTimeStamp:"9999-99-99T99:99:99Z"', now) is None

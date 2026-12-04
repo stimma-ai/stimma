@@ -14,6 +14,7 @@ import json
 import shutil
 import socket
 import tempfile
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -28,6 +29,7 @@ pytestmark = [pytest.mark.asyncio(loop_scope="module")]
 PROVIDER_ID = "antigravity-plan-test"
 MODEL_ID = "gemini-4-neon"
 SLUG = f"{PROVIDER_ID}:{MODEL_ID}"
+ACCOUNT = "someone@example.com"
 
 
 class Events:
@@ -151,7 +153,23 @@ def agy_plan(test_app, sandbox):
     agy.locate = locate
     yield entry
     agy.locate = original
+    agy.forget_account()
     settings.llm_providers = [p for p in settings.llm_providers if p.id != PROVIDER_ID]
+
+
+def signed_in_as(sandbox, account: str | None) -> None:
+    """What the connection last read of agy's sign-in (the runtime only ever reads this cache)."""
+    from ai_connections.antigravity import provider as agy
+    from ai_connections.connection import Account
+
+    agy._status_cache = (time.monotonic(), (str(sandbox.program), "1.5.24", False),
+                         Account(signed_in=True, account=account))
+
+
+@pytest.fixture(autouse=True)
+def signed_in(agy_plan, sandbox):
+    signed_in_as(sandbox, ACCOUNT)
+    yield
 
 
 @pytest_asyncio.fixture(loop_scope="module")
@@ -237,12 +255,23 @@ async def test_s01_plain_reply_with_our_prompt_server_and_context(client, db_ses
     assert fake.log("set_config_option") == []
 
 
+async def test_built_in_tools_are_left_out_of_a_chat_session(client, db_session, chat, events, fake):
+    fake.script([[{"tool": "glob", "args": {"pattern": "*"}}, {"builtin": "run_command", "command": "ls /"},
+                  {"text": "Listed."}]])
+    await send(client, chat, "what's in the workspace?")
+    await turn_ends(events, chat)
+    assert fake.log("session/new")[0]["params"]["disableBuiltInTools"] is True
+    assert [r["name"] for r in fake.log("builtin_unavailable")] == ["run_command"]
+    argv = fake.log("argv")[0]
+    assert argv["argv"][0] == "--settings" and argv["settings"]["toolPermission"] == "strict"
+
+
 async def test_s02_a_stimma_tool_runs_through_the_endpoint_and_built_ins_are_refused(client, db_session, chat,
                                                                                      events, fake):
     fake.script([[{"tool": "glob", "args": {"pattern": "*"}},
                   {"builtin": "run_command", "command": "ls /"},
                   {"builtin": "edit_file", "command": "notes.txt"},
-                  {"text": "Listed the workspace."}]])
+                  {"text": "Listed the workspace."}]], honor_disable=False)
     await send(client, chat, "what's in the workspace?")
     await turn_ends(events, chat)
     calls = await items(db_session, chat, "tool_call")
@@ -398,3 +427,174 @@ async def test_s10_ask_user_pauses_the_turn_and_the_answer_starts_the_next(clien
     await events.wait(lambda: any(d["item"].get("message_text") == "Square it is."
                                   for d in events.of("chat_item_created", chat)), 30)
     assert "square" in fake.log("prompt")[1]["text"]
+
+
+async def test_a_built_in_tool_running_unasked_ends_the_turn_and_agy(client, db_session, chat, events, fake):
+    from agent_runtime.actor import actors
+
+    fake.script([[{"text": "Checking."}, {"builtin": "run_command", "command": "echo hi"}, {"wait": 2.0},
+                  {"text": "never"}],
+                 [{"text": "Fresh start."}]], honor_disable=False, pre_allowed=["run_command"])
+    await send(client, chat, "run something")
+    await events.wait(lambda: any(e["error_type"] == "harness_unsafe" for e in error_items_sync(events, chat)))
+    session = actors.get("default", chat).session
+    async with asyncio.timeout(5):
+        while session is not None and session.alive:
+            await asyncio.sleep(0.05)
+    texts = [r.message_text for r in await items(db_session, chat, "assistant_message") if r.message_text]
+    assert "never" not in texts
+    await send(client, chat, "again")
+    await events.wait(lambda: any(d["item"].get("message_text") == "Fresh start."
+                                  for d in events.of("chat_item_created", chat)))
+    assert len(fake.log("argv")) == 2  # a new agy process
+
+
+def error_items_sync(events: Events, chat_id: int) -> list[dict]:
+    out = []
+    for d in events.of("chat_item_created", chat_id):
+        item = d["item"]
+        if item.get("item_type") == "error":
+            meta = item.get("item_metadata")
+            out.append(json.loads(meta) if isinstance(meta, str) else (meta or {}))
+    return out
+
+
+async def test_a_prompt_agy_refuses_shows_its_card_once_and_is_not_rerun(client, db_session, chat, events, fake):
+    from agent_runtime import inputs as runtime_inputs
+    from database import RuntimeInput
+
+    fake.script([[{"error": {"code": -32602, "message": "Invalid params"}}], [{"text": "never"}]])
+    await send(client, chat, "hi")
+    await events.wait(lambda: error_items_sync(events, chat))
+    await asyncio.sleep(1.5)
+    assert len(fake.log("prompt")) == 1  # not sent again in a loop
+    assert len(error_items_sync(events, chat)) == 1
+    async with db_session() as session:
+        rows = (await session.execute(select(RuntimeInput).where(RuntimeInput.chat_id == chat))).scalars().all()
+        assert [r.state for r in rows] == ["dropped"]
+        assert await runtime_inputs.queued(session, chat) == []
+
+
+async def test_resume_needs_the_history_as_it_was_when_the_last_turn_started(client, db_session, chat, events, fake):
+    from agent_runtime.actor import actors
+    from database import ChatItem
+
+    fake.script([[{"text": "One."}], [{"wait": 1.0}, {"text": "Two."}], [{"text": "Three."}]])
+    await send(client, chat, "first message")
+    await turn_ends(events, chat)
+    await send(client, chat, "second message")
+    await fake.wait("prompt", 2)
+    # The user deletes an earlier message while the turn runs.
+    async with db_session() as session:
+        first = (await session.execute(select(ChatItem).where(
+            ChatItem.chat_id == chat, ChatItem.message_text == "first message"))).scalar_one()
+        await session.delete(first)
+        await session.commit()
+    await turn_ends(events, chat, count=2)
+    await actors.get("default", chat).close()
+    await send(client, chat, "third message")
+    await turn_ends(events, chat, count=3)
+    # agy's session still holds the deleted message: a new one, seeded from the chat as it is now.
+    assert fake.log("session/resume") == [] and len(fake.log("session/new")) == 2
+    third = fake.log("prompt")[-1]["text"]
+    assert "second message" in third and "first message" not in third
+
+
+async def test_resume_needs_the_same_sign_in(client, db_session, chat, events, fake, sandbox):
+    from agent_runtime.actor import actors
+
+    fake.script([[{"text": "One."}], [{"text": "Two."}], [{"text": "Three."}]])
+    await send(client, chat, "first message")
+    await turn_ends(events, chat)
+    await actors.get("default", chat).close()
+    await send(client, chat, "second message")
+    await turn_ends(events, chat, count=2)
+    assert len(fake.log("session/resume")) == 1  # same sign-in: resumed
+    await actors.get("default", chat).close()
+    signed_in_as(sandbox, "someone-else@example.com")
+    await send(client, chat, "third message")
+    await turn_ends(events, chat, count=3)
+    assert len(fake.log("session/resume")) == 1 and len(fake.log("session/new")) == 2
+
+
+async def test_a_pin_profile_chat_on_stimmas_own_folder_keeps_nothing(client, db_session, chat, events, fake,
+                                                                     sandbox, agy_plan, monkeypatch):
+    from agent_runtime import actor as actor_module
+    from agent_runtime.actor import actors
+    from agent_runtime.drivers import acp
+    from database import RuntimeSession
+
+    own = sandbox.root / "own-folder"
+    monkeypatch.setattr(actor_module, "_profile_has_pin", lambda profile_id: True)
+    monkeypatch.setattr(acp, "chats_home", lambda: own)
+    monkeypatch.setattr(agy_plan, "antigravity_stimma_folder", True)
+    fake.script([[{"text": "Kept nowhere."}]])
+    await send(client, chat, "hello")
+    await turn_ends(events, chat)
+    flags = fake.log("argv")[0]["flags"]
+    folder = own / ".gemini" / flags["--app-data-dir"]
+    assert flags["--gemini-dir"] == str(own / ".gemini") and folder.is_dir()
+    saved = [Path(r["path"]) for r in fake.log("conversation_saved")]
+    assert len(saved) == 1 and saved[0].parent.parent == folder  # only in the session's own folder
+    await actors.get("default", chat).close()
+    assert not folder.exists()
+    async with db_session() as session:
+        rows = (await session.execute(select(RuntimeSession).where(RuntimeSession.chat_id == chat))).scalars().all()
+        assert [(r.persist, r.state) for r in rows] == [(False, "closed")]
+
+
+async def test_a_pin_session_whose_removal_fails_is_tried_again(client, db_session, chat, events, fake, monkeypatch):
+    from agent_runtime import actor as actor_module
+    from agent_runtime.actor import actors
+    from agent_runtime.drivers import acp
+    from database import RuntimeSession
+
+    monkeypatch.setattr(actor_module, "_profile_has_pin", lambda profile_id: True)
+    fake.script([[{"text": "One."}]], clean_exit=2)
+    await send(client, chat, "hello")
+    await turn_ends(events, chat)
+    await actors.get("default", chat).close()
+    async with db_session() as session:
+        row = (await session.execute(select(RuntimeSession).where(RuntimeSession.chat_id == chat))).scalar_one()
+        assert row.state != "closed"  # agy said no: kept, to try again
+        session_id = row.vendor_session_id
+    fake.script()
+    async with db_session() as session:
+        await acp.sweep(session)
+    async with db_session() as session:
+        row = (await session.execute(select(RuntimeSession).where(RuntimeSession.chat_id == chat))).scalar_one()
+        assert row.state == "closed"
+    assert fake.log("clean")[-1]["ids"] == [session_id]
+
+
+async def test_deleting_a_chat_cleans_each_session_in_its_own_store(client, db_session, chat, events, fake,
+                                                                    sandbox, agy_plan, monkeypatch):
+    from agent_runtime.drivers import acp
+    from database import RuntimeSession
+
+    fake.script([[{"text": "Hi."}]])
+    await send(client, chat, "hello")
+    await turn_ends(events, chat)
+    async with db_session() as session:
+        row = (await session.execute(select(RuntimeSession).where(RuntimeSession.chat_id == chat))).scalar_one()
+        session_id = row.vendor_session_id
+        assert acp.Store.from_json(row.transcript_files).home == str(sandbox.home)
+    # The connection's home changes afterwards; the conversation is still where it was made.
+    elsewhere = sandbox.root / "elsewhere"
+    elsewhere.mkdir(exist_ok=True)
+    monkeypatch.setitem(agy_plan.env, "HOME", str(elsewhere))
+    fake.script(clean_exit=2)
+    response = await client.delete(f"/api/chats/{chat}")
+    assert response.status_code == 200, response.text
+    cleaned = await fake.wait("clean")
+    assert cleaned[-1]["ids"] == [session_id] and cleaned[-1]["home"] == str(sandbox.home)
+    async with db_session() as session:
+        row = (await session.execute(select(RuntimeSession).where(RuntimeSession.chat_id == chat))).scalar_one()
+        assert row.state == "forgetting"
+    fake.script()
+    async with db_session() as session:
+        await acp.retry_pending(session)
+    async with db_session() as session:
+        row = (await session.execute(select(RuntimeSession).where(RuntimeSession.chat_id == chat))).scalar_one()
+        assert row.state == "closed"
+    assert not (sandbox.home / ".gemini" / "antigravity-cli" / "conversations" / f"{session_id}.pb").exists()
