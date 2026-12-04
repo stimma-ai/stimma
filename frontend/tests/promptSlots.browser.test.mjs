@@ -37,8 +37,9 @@ function endOfPicture(prompt) {
     as asked), a face after him (a slot or not) and a camera at the end, each while its slot
     isn't in the prompt. `reverse` gives the adds the other way round; `more` adds a setting after
     him (at the end when `more` is 'end'), and the light and the time of day at the end, as
-    suggest.py orders them; the camera goes in with no comma after one. */
-function answer(prompt, { way = 'detail', mode = 'kind', reverse = false, more = false } = {}) {
+    suggest.py orders them; the camera goes in with no comma after one. `keys` keeps only those
+    adds, as one answer of at most three. */
+function answer(prompt, { way = 'detail', mode = 'kind', reverse = false, more = false, keys = null } = {}) {
   const inNote = at => prompt.slice(prompt.lastIndexOf('\n', at) + 1).trimStart().startsWith('#')
   let i = prompt.indexOf('young man')
   while (i >= 0 && inNote(i)) i = prompt.indexOf('young man', i + 1)
@@ -52,7 +53,8 @@ function answer(prompt, { way = 'detail', mode = 'kind', reverse = false, more =
   if (end != null && !prompt.includes('<camera>')) adds.push({ key: 'camera', label: 'Camera', at: end, text: comma ? ' <camera>' : ', <camera>', order: 2, then: ', <camera>' })
   if (more && end != null && !prompt.includes('<lighting>') && !prompt.includes('<camera>')) adds.push({ key: 'light', label: 'Light', at: end, text: ', <lighting>', order: 3, then: ', <lighting>', unless: ['camera'] })
   if (more && end != null && !prompt.includes('<time of day>')) adds.push({ key: 'time', label: 'Time of day', at: end, text: ' at <time of day>', order: 4, then: ' at <time of day>' })
-  return { phrases, adds: reverse ? adds.reverse() : adds }
+  const kept = keys ? adds.filter(a => keys.includes(a.key)) : adds
+  return { phrases, adds: reverse ? kept.reverse() : kept }
 }
 
 async function open(t, { start = PROMPT, theme = 'dark', suggest = {}, delay = 0, kindDelay = 0 } = {}) {
@@ -366,23 +368,30 @@ test('an add writes its slot where Suggest placed it, opens it, and undoes in on
 
 test('adds taken one after another before Suggest answers again go in their order', async t => {
   // Every answer after the first is slow: the chips are carried by the editor alone.
-  const { page } = await open(t, { suggest: { more: true }, delay: n => (n > 1 ? 20000 : 0) })
-  await expect(page.locator('[data-slot-add]')).toHaveText(['Face', 'Setting', 'Camera', 'Light', 'Time of day'], { timeout: 3000 })
+  const { page } = await open(t, { suggest: { more: true, keys: ['face', 'setting', 'time'] }, delay: n => (n > 1 ? 20000 : 0) })
+  await expect(page.locator('[data-slot-add]')).toHaveText(['Face', 'Setting', 'Time of day'], { timeout: 3000 })
   await page.locator('[data-slot-add="face"]').click()
   await expect.poll(() => text(page)).toBe(`${PROMPT} with <face>`)
   await page.locator('[data-slot-add="setting"]').click()
   await expect.poll(() => text(page)).toBe(`${PROMPT} with <face> in <setting>`)
   await page.locator('[data-slot-add="time"]').click()
   await expect.poll(() => text(page)).toBe(`${PROMPT} with <face> in <setting> at <time of day>`)
-  await page.locator('[data-slot-add="camera"]').click()
-  await expect.poll(() => text(page)).toBe(`${PROMPT} with <face> in <setting>, <camera> at <time of day>`)
-  // A camera draws its own light: Light goes with it.
   await expect(page.locator('[data-slot-add]')).toHaveCount(0)
 })
 
+test('Light goes as soon as a camera is typed, before Suggest answers again', async t => {
+  const { page, editor } = await open(t, { suggest: { more: true, keys: ['light', 'time'] }, delay: n => (n > 1 ? 20000 : 0) })
+  await expect(page.locator('[data-slot-add]')).toHaveText(['Light', 'Time of day'], { timeout: 3000 })
+  await editor.click()
+  await page.keyboard.press('End')
+  await page.keyboard.type(', <camera>')
+  await expect.poll(() => text(page)).toBe(`${PROMPT}, <camera>`)
+  await expect(page.locator('[data-slot-add]')).toHaveText(['Time of day'])
+})
+
 test('an add after a comma takes its join once another add goes before it', async t => {
-  const { page } = await open(t, { start: `${PROMPT},`, suggest: { more: 'end' }, delay: n => (n > 1 ? 20000 : 0) })
-  await expect(page.locator('[data-slot-add="time"]')).toHaveCount(1, { timeout: 3000 })
+  const { page } = await open(t, { start: `${PROMPT},`, suggest: { more: 'end', keys: ['face', 'setting', 'camera'] }, delay: n => (n > 1 ? 20000 : 0) })
+  await expect(page.locator('[data-slot-add]')).toHaveText(['Face', 'Setting', 'Camera'], { timeout: 3000 })
   await page.locator('[data-slot-add="setting"]').click()
   await expect.poll(() => text(page)).toBe(`${PROMPT}, in <setting>`)
   await page.locator('[data-slot-add="camera"]').click()

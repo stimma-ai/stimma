@@ -215,9 +215,10 @@ def _end_of_picture(prompt: str) -> Optional[int]:
 
 
 def _end_before_period(prompt: str, at: int) -> int:
-    """`at`, moved before a single closing period ("a fox asleep." takes words before the ".")."""
+    """`at`, moved before a single closing period, "!" or "?" ("a fox asleep." takes words before
+    the ".")."""
     head = prompt[:at].rstrip()
-    if head.endswith(".") and not head.endswith(".."):
+    if head.endswith((".", "!", "?")) and not head.endswith(".."):
         return len(head) - 1
     return at
 
@@ -237,7 +238,7 @@ def _find_words(prompt: str, text: str, blocked: List[Span], slots: List[Span]) 
             # The words, not a comma after them, nor the period that closes the line.
             while b > at + 1 and prompt[b - 1] in ",;:":
                 b -= 1
-            if prompt[b - 1] == "." and not prompt[b:].split("\n", 1)[0].strip():
+            if prompt[b - 1] in ".!?" and not prompt[b:].split("\n", 1)[0].strip():
                 b = _end_before_period(prompt, b)
             return b
         at = prompt.find(text, at + 1)

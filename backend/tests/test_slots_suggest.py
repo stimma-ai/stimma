@@ -544,6 +544,7 @@ class TestMoreAdds:
         ("1girl, solo,", "", "1girl, solo, in <setting>"),
         ("a fox, <camera>", "", "a fox, <camera> in <setting>"),
         ("A fox sleeps.", "fox sleeps.", "A fox sleeps in <setting>."),
+        ("A fox sleeps!", "fox sleeps!", "A fox sleeps in <setting>!"),
         ("A fox sleeps, curled up", "fox sleeps,", "A fox sleeps in <setting>, curled up"),
         ("Dr. King speaks, calmly", "Dr. King speaks", "Dr. King speaks in <setting>, calmly"),
         ("Martin Luther King Jr. speaks", "Martin Luther King Jr.", "Martin Luther King Jr. in <setting> speaks"),
@@ -560,6 +561,7 @@ class TestMoreAdds:
     @pytest.mark.parametrize("prompt, time", [
         ("a fox asleep", "a fox asleep at <time of day>"),
         ("A fox sleeps.", "A fox sleeps at <time of day>."),
+        ("Does a fox sleep?", "Does a fox sleep at <time of day>?"),
         ("a fox, ", "a fox, at <time of day> "),
         ("a <fox>", "a <fox> at <time of day>"),
         ("a fox...", "a fox... at <time of day>"),
