@@ -251,4 +251,3 @@ def describe_unknown(intents: list) -> str:
     return (f"{len(intents)} generation(s) were running when Stimma restarted (generation jobs {ids}); "
             "whether they finished or were charged is unknown. Don't submit them again on your own: "
             "tell the user and ask before retrying.")
-

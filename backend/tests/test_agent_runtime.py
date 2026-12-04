@@ -404,7 +404,7 @@ async def test_a_start_that_fails_its_inventory_closes_the_process_and_removes_t
     assert not made[0].config.exists(), "the MCP config file went with it"
 
 
-async def test_a_start_cancelled_while_connecting_leaves_nothing_behind(tmp_path, monkeypatch):
+async def test_a_start_canceled_while_connecting_leaves_nothing_behind(tmp_path, monkeypatch):
     from ai_connections import claude_launch
     from agent_runtime.drivers.claude import ClaudeSession
 
@@ -785,7 +785,7 @@ async def test_stop_while_claude_starts_cancels_the_start_and_never_sends_the_pr
         session.add(chat)
         await session.commit()
         chat_id = chat.id
-    entered, cancelled, sent = asyncio.Event(), [], []
+    entered, canceled, sent = asyncio.Event(), [], []
 
     async def locate():
         return Located(path=tmp_path / "claude", source="own")
@@ -795,7 +795,7 @@ async def test_stop_while_claude_starts_cancels_the_start_and_never_sends_the_pr
         try:
             await asyncio.sleep(3600)
         except asyncio.CancelledError:
-            cancelled.append(True)
+            canceled.append(True)
             raise
 
     async def send(self, item):
@@ -813,7 +813,7 @@ async def test_stop_while_claude_starts_cancels_the_start_and_never_sends_the_pr
     assert actor.running, "the turn is set before Claude starts"
     await asyncio.wait_for(actor.stop(keep_generating=False), 10)
     await asyncio.wait_for(actor.task, 5)
-    assert cancelled and not sent, "the start was cancelled and the prompt never went out"
+    assert canceled and not sent, "the start was canceled and the prompt never went out"
     assert actor.session is None and not actor.running
     async with db_session() as session:
         assert (await session.get(RuntimeInput, input_id)).state == "queued", "kept, not dropped"
@@ -953,7 +953,7 @@ class SlowQueue:
         self.hold_cancel = asyncio.Event()
         self.hold_cancel.set()
         self.cancel_asked = asyncio.Event()
-        self.cancelled: list[int] = []
+        self.canceled: list[int] = []
         self.job_id = None
 
     async def submit_job(self, *, parameters, **kwargs) -> int:
@@ -980,7 +980,7 @@ class SlowQueue:
                 return False
             job.status, job.error = "cancelled", error
             await session.commit()
-        self.cancelled.append(job_id)
+        self.canceled.append(job_id)
         return True
 
 
@@ -1025,7 +1025,7 @@ async def test_hard_stop_cancels_a_generation_whose_submission_has_not_returned(
         assert intent.state == "cancelling", "not canceled until the queue confirms"
         queue.hold_cancel.set()
         await asyncio.wait_for(stopping, 10)
-        assert queue.cancelled == [queue.job_id]
+        assert queue.canceled == [queue.job_id]
         [intent] = await _intents_of(db_session, chat_id)
         assert intent.state == "cancelled"
         async with db_session() as session:
@@ -1062,7 +1062,7 @@ async def test_hard_stop_before_the_queue_commits_keeps_the_job_from_being_creat
             with pytest.raises(intents.IntentCancelled):
                 await intents.admit_job(session, {"_runtime_intent": intent.intent_id}, job)
             await session.rollback()
-        assert not queue.cancelled
+        assert not queue.canceled
     finally:
         queue.hold_commit.set()
         await asyncio.gather(call, return_exceptions=True)
@@ -1084,7 +1084,7 @@ async def test_stop_with_keep_generating_leaves_generations_alone(db_session, mo
     try:
         await asyncio.wait_for(queue.committed.wait(), 5)
         await asyncio.wait_for(ChatActor("default", chat_id).stop(keep_generating=True), 10)
-        assert not queue.cancelled
+        assert not queue.canceled
         [intent] = await _intents_of(db_session, chat_id)
         assert intent.state == "submitted"
     finally:

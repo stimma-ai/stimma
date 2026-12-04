@@ -8,7 +8,7 @@ cancel means is the job's ``decision``:
 - ``detach``: Stop with "keep generating", a pause, or the call passing
   :data:`DETACH_AFTER_SECONDS`. A ``run_code``/``run_file`` moves to the
   background and the call's result is its ``bg-N`` handle.
-- ``kill``: Stop. The task is cancelled.
+- ``kill``: Stop. The task is canceled.
 - ``none``: a harness cancel with no decision (an interrupt we didn't ask
   for) kills too.
 
@@ -152,7 +152,7 @@ class Ledger:
 
     def start(self, job_id: int, chat_key: tuple[str, int], tool_name: str,
               work: Callable[[], Awaitable[Receipt]]) -> Running:
-        """Run ``work`` under the ledger. Its task is never cancelled by the caller's cancel."""
+        """Run ``work`` under the ledger. Its task is never canceled by the caller's cancel."""
         loop = asyncio.get_running_loop()
         key = (chat_key[0], job_id)
         run: Running
@@ -205,8 +205,8 @@ class Ledger:
         await session.commit()
         return [row.id for row in rows]
 
-    async def cancelled_by_harness(self, session: AsyncSession, key: tuple[str, int]) -> None:
-        """The harness cancelled the call (interrupt or Stop): carry out the job's decision."""
+    async def canceled_by_harness(self, session: AsyncSession, key: tuple[str, int]) -> None:
+        """The harness canceled the call (interrupt or Stop): carry out the job's decision."""
         from database import RuntimeJob
         run = self._running.get(key)
         if run is None:

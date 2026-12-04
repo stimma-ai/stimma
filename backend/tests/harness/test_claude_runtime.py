@@ -208,7 +208,7 @@ async def turn_ends(events: Events, chat_id: int, count: int = 1, timeout: float
 # ---------------------------------------------------------------------------
 
 
-async def test_s01_plain_reply_and_every_tool_with_its_schema(client, db_session, chat, events, fake):
+async def test_plain_reply_and_every_tool_with_its_schema(client, db_session, chat, events, fake):
     from agent.v2.tools_registry import get_tools_schema
 
     before = len(fake.main_requests())
@@ -235,7 +235,7 @@ async def test_s01_plain_reply_and_every_tool_with_its_schema(client, db_session
     assert "<stimma-context v=1>" in request.raw
 
 
-async def test_s02_tool_call_lands_as_items(client, db_session, chat, events, fake):
+async def test_tool_call_lands_as_items(client, db_session, chat, events, fake):
     from agent.v2.workspace import get_workspace_dir
 
     workspace = Path(get_workspace_dir(chat, None))
@@ -255,7 +255,7 @@ async def test_s02_tool_call_lands_as_items(client, db_session, chat, events, fa
     assert [i.message_text for i in await items(db_session, chat, "assistant_message")][-1] == "It says teal."
 
 
-async def test_s03_image_from_a_tool_reaches_the_model(client, db_session, chat, events, fake):
+async def test_image_from_a_tool_reaches_the_model(client, db_session, chat, events, fake):
     from PIL import Image
 
     from agent.v2.workspace import get_workspace_dir
@@ -270,7 +270,7 @@ async def test_s03_image_from_a_tool_reaches_the_model(client, db_session, chat,
     assert results and results[0]["images"] == 1, results
 
 
-async def test_s20_s19_launch_path_keeps_inherited_and_personal_settings_out(client, db_session, chat, events, fake,
+async def test_launch_path_keeps_inherited_and_personal_settings_out(client, db_session, chat, events, fake,
                                                                              sandbox, monkeypatch):
     canary = new_canary("inherited")
     monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", f"x-inherited-canary: {canary}")
@@ -323,7 +323,7 @@ async def running_tool(db_session, chat_id: int, name: str):
         raise
 
 
-async def test_s07_steer_mid_tool_is_delivered_once_as_the_users_words(client, db_session, chat, events, fake):
+async def test_steer_mid_tool_is_delivered_once_as_the_users_words(client, db_session, chat, events, fake):
     steer = new_canary("steer")
     fake.script(Reply(tool_calls=[ToolCall(q("run_code"), {"code": SLOW_CODE.format(seconds=2)})]),
                 Reply(text="Done, and noted your message."))
@@ -351,7 +351,7 @@ async def test_steer_while_idle_is_refused(client, chat):
     assert response.status_code == 409
 
 
-async def test_s08_stop_cancels_the_running_tool_and_leaves_no_open_cards(client, db_session, chat, events, fake):
+async def test_stop_cancels_the_running_tool_and_leaves_no_open_cards(client, db_session, chat, events, fake):
     fake.script(Reply(tool_calls=[ToolCall(q("run_code"), {"code": SLOW_CODE.format(seconds=30)})]),
                 Reply(text="after stop"))
     await send(client, chat, "run the long step")
@@ -373,7 +373,7 @@ async def test_s08_stop_cancels_the_running_tool_and_leaves_no_open_cards(client
     assert len(events.of("agent_started", chat)) == 1
 
 
-async def test_s09_stop_keep_generating_detaches(client, db_session, chat, events, fake):
+async def test_stop_keep_generating_detaches(client, db_session, chat, events, fake):
     fake.script(Reply(tool_calls=[ToolCall(q("run_code"), {"code": SLOW_CODE.format(seconds=4)})]),
                 Reply(text="noted"))
     await send(client, chat, "run the long step")
@@ -395,7 +395,7 @@ async def test_s09_stop_keep_generating_detaches(client, db_session, chat, event
     await wait_until(noted, 20)
 
 
-async def test_s10_ask_user_survives_losing_the_actor_and_the_answer_starts_the_turn(client, db_session, chat, events,
+async def test_ask_user_survives_losing_the_actor_and_the_answer_starts_the_turn(client, db_session, chat, events,
                                                                                     fake):
     from agent_runtime.actor import actors
 
@@ -422,7 +422,7 @@ async def test_s10_ask_user_survives_losing_the_actor_and_the_answer_starts_the_
     assert any("square" in (r.tool_result or "") for r in results)
 
 
-async def test_s11_gated_bash_refuses_its_sibling_and_runs_exactly_the_approved_call(client, db_session, chat, events,
+async def test_gated_bash_refuses_its_sibling_and_runs_exactly_the_approved_call(client, db_session, chat, events,
                                                                                     fake):
     command = "uname -s && echo approved-run"
     fake.script(Reply(tool_calls=[ToolCall(q("bash"), {"command": command, "purpose": "check python"}),
@@ -435,7 +435,7 @@ async def test_s11_gated_bash_refuses_its_sibling_and_runs_exactly_the_approved_
     from agent.v2.workspace import get_workspace_dir
     assert not (Path(get_workspace_dir(chat, None)) / "sibling.txt").exists(), "the sibling ran during the pause"
     # Claude Code runs side-effecting calls one at a time, so the sibling is
-    # either refused at the barrier or cancelled by the pause's interrupt.
+    # either refused at the barrier or canceled by the pause's interrupt.
     assert not [j for j in await jobs(db_session, chat) if j.tool_name == "write_file" and j.state != "refused"]
 
     fake.clear_script()
@@ -467,7 +467,7 @@ async def test_s11_gated_bash_refuses_its_sibling_and_runs_exactly_the_approved_
     assert fake.find("approved-run")
 
 
-async def test_s11_deny_ends_the_run(client, db_session, chat, events, fake):
+async def test_deny_ends_the_run(client, db_session, chat, events, fake):
     fake.script(Reply(tool_calls=[ToolCall(q("bash"), {"command": "uname -s", "purpose": "x"})]))
     await send(client, chat, "check")
     await events.wait(lambda: any(d["item"].get("item_type") == "hitl_request"
@@ -480,7 +480,7 @@ async def test_s11_deny_ends_the_run(client, db_session, chat, events, fake):
     assert not [j for j in await jobs(db_session, chat) if j.tool_name == "bash" and j.state == "done"]
 
 
-async def test_s13_s38_a_lost_process_or_token_resumes_with_a_fresh_token(client, db_session, chat, events, fake):
+async def test_a_lost_process_or_token_resumes_with_a_fresh_token(client, db_session, chat, events, fake):
     from agent_runtime.actor import actors
     from agent_runtime.mcp.endpoint import endpoint
     from agent_runtime.mcp.grants import grants
@@ -492,7 +492,7 @@ async def test_s13_s38_a_lost_process_or_token_resumes_with_a_fresh_token(client
     actor = actors.existing("default", chat)
     first_session, first_grant = actor.session.session_id, actor.grant
 
-    # S38: the token stops working between turns (a warm session).
+    # The token stops working between turns (a warm session).
     grants.revoke_chat("default", chat)
     fake.script(Reply(tool_calls=[ToolCall(q("glob"), {"pattern": "*"})]), Reply(text="two"))
     await send(client, chat, "two")
@@ -501,7 +501,7 @@ async def test_s13_s38_a_lost_process_or_token_resumes_with_a_fresh_token(client
     assert {"initialize", "tools/list", "tools/call"} <= endpoint.attached(actor.grant.grant_id)
     assert actor.session.session_id == first_session, "resumed, not a new session"
 
-    # S13: the Claude Code process dies.
+    # The Claude Code process dies.
     await actor.session.close()
     fake.script(Reply(text="three"))
     await send(client, chat, "three")
@@ -510,7 +510,7 @@ async def test_s13_s38_a_lost_process_or_token_resumes_with_a_fresh_token(client
     assert fake.main_requests()[-1].contains(marker), "the resumed history reached the model"
 
 
-async def test_s22_three_chats_at_once(client, db_session, claude_plan, endpoint_port, events, fake):
+async def test_three_chats_at_once(client, db_session, claude_plan, endpoint_port, events, fake):
     from agent_runtime.actor import actors
     from database import Chat
 
@@ -541,7 +541,7 @@ async def test_s22_three_chats_at_once(client, db_session, claude_plan, endpoint
             await actors.forget("default", chat_id)
 
 
-async def test_s31_a_session_without_exactly_our_tools_fails_with_a_card(client, db_session, chat, events, fake,
+async def test_a_session_without_exactly_our_tools_fails_with_a_card(client, db_session, chat, events, fake,
                                                                          monkeypatch):
     from agent_runtime import actor as actor_module
     from agent_runtime.mcp import tools as mcp_tools
@@ -558,7 +558,7 @@ async def test_s31_a_session_without_exactly_our_tools_fails_with_a_card(client,
     assert actor_module.actors.existing("default", chat).session is None
 
 
-async def test_s37_deleting_the_chat_removes_its_transcript(client, db_session, chat, events, fake, sandbox):
+async def test_deleting_the_chat_removes_its_transcript(client, db_session, chat, events, fake, sandbox):
     from claude_agent_sdk import project_key_for_directory
 
     from agent.v2.workspace import get_workspace_dir
@@ -584,7 +584,7 @@ def _exists(folder: Path, pattern: str):
     return _exists_async(folder, pattern)
 
 
-async def test_s25_a_token_reaches_only_its_own_chat_and_session(db_session, chat, endpoint_port):
+async def test_a_token_reaches_only_its_own_chat_and_session(db_session, chat, endpoint_port):
     import httpx
 
     from agent_runtime.mcp.grants import grants
@@ -638,7 +638,7 @@ async def test_a_retried_call_returns_its_receipt_and_runs_once(db_session, chat
     grants.revoke_chat("default", chat)
 
 
-async def test_s15_deleting_the_last_turn_reseeds_without_it(client, db_session, chat, events, fake):
+async def test_deleting_the_last_turn_reseeds_without_it(client, db_session, chat, events, fake):
     from agent_runtime.actor import actors
 
     kept, dropped = new_canary("kept"), new_canary("dropped")

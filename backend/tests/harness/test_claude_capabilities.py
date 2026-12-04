@@ -496,7 +496,7 @@ async def test_session_storage_is_controllable(sandbox, fake):
 
 
 async def test_inherited_environment_never_arrives(sandbox, fake, monkeypatch):
-    """S20: Stimma's own environment never reaches Claude Code; what the connection declares does."""
+    """Stimma's own environment never reaches Claude Code; what the connection declares does."""
     from ai_connections import claude_launch
 
     canary = new_canary("inherited")

@@ -319,7 +319,7 @@ async def _carry_out_decision(key: tuple[str, int]) -> None:
     with ProfileScope(profile_id):
         db = get_database_registry().get_database(profile_id)
         async with db.async_session_maker() as session:
-            await ledger.cancelled_by_harness(session, key)
+            await ledger.canceled_by_harness(session, key)
 
 
 def is_our_result(receipt: Receipt, committed_text: str) -> bool:

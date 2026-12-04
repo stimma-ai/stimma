@@ -361,7 +361,7 @@ class ChatActor:
             except asyncio.CancelledError:
                 if not turn.stopped or (asyncio.current_task() and asyncio.current_task().cancelling()):
                     raise
-                return  # Stop cancelled the start; Stop writes its own marker and agent_stopped
+                return  # Stop canceled the start; Stop writes its own marker and agent_stopped
             except ToolsNotConnected as exc:
                 self._hold(batch)
                 await self._end_with_error(errors.tools_not_connected(str(exc)), session=session)
