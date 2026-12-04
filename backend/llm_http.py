@@ -773,20 +773,16 @@ async def _acompletion_chatgpt(*, model, messages, api_key, api_base=None, **kwa
     * requests must stream, so the reply arrives as SSE and is reassembled;
     * the route rejects several Responses fields outright, so they are removed.
 
-    A connection saved by an earlier build still names the ChatGPT backend
-    as its base; that is mapped to ``api.openai.com/v1``. Success means
-    ``response.completed``; a usage limit can arrive as ``response.failed``
-    after streaming began.
+    The sign-in token only ever goes to OpenAI's public API: whatever base
+    a saved connection names (an earlier build saved the ChatGPT backend) is
+    ignored. Success means ``response.completed``; a usage limit can arrive as
+    ``response.failed`` after streaming began.
     """
     import chatgpt_auth
 
-    base = api_base or chatgpt_auth.API_BASE_URL
-    try:
-        if (urlparse(base).hostname or "").lower() == "chatgpt.com":
-            base = chatgpt_auth.API_BASE_URL
-    except ValueError:
-        base = chatgpt_auth.API_BASE_URL
-    url = f"{base.rstrip('/')}/responses"
+    if api_base and api_base.rstrip("/") != chatgpt_auth.API_BASE_URL:
+        log.warning("ChatGPT plan request ignored a saved endpoint; using OpenAI's API")
+    url = chatgpt_auth.RESPONSES_URL
     body = chatgpt_request_body(model, messages, kwargs)
 
     async def _call(token: str) -> _Obj:

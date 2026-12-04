@@ -86,6 +86,10 @@ def providers(test_app, fake_server):
     from config import get_settings
 
     settings = get_settings()
+    # The plan's address is fixed to OpenAI's API; tests stand the fake server in for it.
+    pinned = (chatgpt_auth.API_BASE_URL, chatgpt_auth.RESPONSES_URL)
+    chatgpt_auth.API_BASE_URL = fake_server.openai_base_url.rstrip("/")
+    chatgpt_auth.RESPONSES_URL = f"{chatgpt_auth.API_BASE_URL}/responses"
     entries = [provider_entry(w, fake_server.openai_base_url) for w in [*WIRES, *EXTRA_WIRES]]
     ids = {e.id for e in entries}
     settings.llm_providers = [p for p in settings.llm_providers if p.id not in ids] + entries
@@ -100,6 +104,7 @@ def providers(test_app, fake_server):
         entry.models[0].id = f"{entry.id}:{entry.models[0].model_id}"
     yield {e.id.removesuffix("-test"): e for e in entries}
     chatgpt_auth.get_access_token = original
+    chatgpt_auth.API_BASE_URL, chatgpt_auth.RESPONSES_URL = pinned
     settings.llm_providers = [p for p in settings.llm_providers if p.id not in ids]
 
 

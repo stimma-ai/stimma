@@ -820,6 +820,8 @@ async def llm_completion(
         small_call: Anything but a chat turn. On a subscription plan small calls
             take turns (agent_runtime.plan_pacing); a chat turn passes False.
     """
+    from llm_resolver import refuse_under_lockdown
+    refuse_under_lockdown(config)  # before any pacing turn or request
     api_base = config.get_api_base()
     messages = _normalize_parallel_tool_history(messages)
     if os.environ.get("STIMMA_TEST_PROVIDER") and api_base == _ACCEPTANCE_LLM_URL:
@@ -947,6 +949,8 @@ async def llm_stream_text(
     reply. Sets no deadline: the caller enforces its own."""
     from agent.v2.llm_options import agent_llm_options
     from llm_http import StreamUnsupported, astream_chat
+    from llm_resolver import refuse_under_lockdown
+    refuse_under_lockdown(config)
     if os.environ.get("STIMMA_TEST_PROVIDER") and config.get_api_base() == _ACCEPTANCE_LLM_URL:
         raise StreamUnsupported("acceptance")
     from agent_runtime import small_calls

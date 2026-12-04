@@ -1329,7 +1329,8 @@ def test_saved_openai_provider_gains_astra_and_migrates_retired_models():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("saved,base,expect_sync", [
     (["gpt-6.1-sol"], "https://chatgpt.com/backend-api/codex", True),
-    (["gpt-6.2-sol", "gpt-6-luna"], "https://chatgpt.com/backend-api/codex", True),
+    # An address saved by an earlier build is pinned when the config loads; nothing to sync.
+    (["gpt-6.2-sol", "gpt-6-luna"], "https://chatgpt.com/backend-api/codex", False),
     (["gpt-6.1-sol"], "https://api.openai.com/v1", True),
     (["gpt-6.2-sol", "gpt-6-luna"], "https://api.openai.com/v1", False),
 ])

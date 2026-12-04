@@ -748,10 +748,7 @@ async def _refresh_stale_chatgpt_catalog():
             # The saved list stays the one the pickers show, even when they don't change.
             remember_live_list(entries)
             wanted = [entry["id"] for entry in chatgpt_auth.newest_per_series(entries)]
-            if (
-                wanted != [model.model_id for model in provider.models]
-                or provider.base_url != PROVIDER_DEFAULTS["chatgpt"]["base_url"]
-            ):
+            if wanted != [model.model_id for model in provider.models]:
                 await sync_model_settings(entries)
             _chatgpt_catalog_refreshed[provider.id] = time.monotonic()
         except Exception as exc:
@@ -1097,6 +1094,13 @@ async def update_llm_provider(provider_id: str, request: ProviderUpdateRequest):
     updates = request.model_dump(exclude_unset=True)
     if "api_key" in updates and str(updates["api_key"] or "").startswith("***"):
         updates.pop("api_key")
+    if provider.kind in OAUTH_MODEL_PROVIDERS:
+        if "base_url" in updates and str(updates["base_url"] or "").rstrip("/") != provider.base_url:
+            raise HTTPException(
+                status_code=400,
+                detail="ChatGPT's address can't be changed.",
+            )
+        updates.pop("base_url", None)
     candidate = provider.model_copy(deep=True)
     for field in ("name", "base_url", "api_key", "enabled"):
         if field in updates:

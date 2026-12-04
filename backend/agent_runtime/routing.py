@@ -48,7 +48,10 @@ async def chat_route(session, chat) -> Optional[Route]:
         except Exception:  # noqa: BLE001 - the request resolves it again and reports any failure
             concrete = slug
     provider = _provider_for_model_slug(concrete)
-    if provider is None or provider.kind not in HARNESS_KINDS:
+    from privacy_lockdown import is_privacy_lockdown_enabled
+    if provider is None or provider.kind not in HARNESS_KINDS or is_privacy_lockdown_enabled():
+        # Under Privacy Lockdown no plan program starts: the in-process route
+        # refuses a hosted model before any request goes out.
         return Route(kind=IN_PROCESS, provider_id=getattr(provider, "id", "") or "", model_id=concrete,
                      model_slug=slug, effort=effort)
     config = _get_provider_model_config(concrete, role="agent", effort=effort)

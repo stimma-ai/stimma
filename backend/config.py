@@ -379,6 +379,17 @@ class LLMProviderConfig(BaseModel):
     env: Dict[str, str] = Field(default_factory=dict)
 
     @model_validator(mode="after")
+    def pin_chatgpt_endpoint(self):
+        # A ChatGPT plan connection only ever talks to OpenAI's public API:
+        # its sign-in token must never be sent anywhere else, whatever a saved
+        # config says.
+        if self.kind == "chatgpt":
+            from chatgpt_auth import API_BASE_URL
+
+            self.base_url = API_BASE_URL
+        return self
+
+    @model_validator(mode="after")
     def move_missing_model_error_to_model(self):
         # Earlier builds failed the whole provider when one saved model was no
         # longer served. That is a fact about the model, not the connection:

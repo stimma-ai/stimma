@@ -24,6 +24,7 @@ from config import LEGACY_LLM_MODEL_SLUGS, get_settings, LLMEndpointConfig, slot
 from core.logging import get_logger
 from llm_provider_catalog import STIMMA_ROUTE, canonical_model_id, shadowed_routes
 from model_tiers import ModelCandidate, ROLE_TIERS, seed_effort, select_auto_model
+from privacy_lockdown import PrivacyLockdownError
 
 log = get_logger(__name__)
 
@@ -200,6 +201,35 @@ class LLMInsufficientBalanceError(LLMUnavailableError):
     """Raised when the user is signed in but has no spendable balance."""
 
     code = "llm_insufficient_balance"
+
+
+class LLMPrivacyLockdownError(LLMUnavailableError, PrivacyLockdownError):
+    """Raised when a hosted model is called while Privacy Lockdown is on."""
+
+    code = "llm_privacy_lockdown"
+
+
+def refuse_under_lockdown(config) -> None:
+    """Under Privacy Lockdown only local models run: refuse any other before a request goes out.
+
+    Every model call passes here, whatever chose its model (a saved Fast or
+    flow choice, a project override, an ``llm()`` call naming one), so a
+    hosted connection, a subscription plan or Stimma Cloud never runs in
+    lockdown. A connection counts as local only when it is the local kind; a
+    config with no connection behind it is the configured local endpoint
+    unless it points at Stimma's own service.
+    """
+    import privacy_lockdown
+
+    if not privacy_lockdown.is_privacy_lockdown_enabled():
+        return
+    kind = getattr(config, "provider_kind", None)
+    if kind == "local":
+        return
+    url = getattr(config, "url", None) or (config.get_api_base() if hasattr(config, "get_api_base") else None)
+    if kind is None and not privacy_lockdown.is_stimma_service_url(url):
+        return
+    raise LLMPrivacyLockdownError(privacy_lockdown.disabled_message("Hosted models"))
 
 
 async def _get_effective_llm_config_inner(
@@ -1132,9 +1162,13 @@ async def _apply_runtime_credentials(
     """
     if getattr(config, "provider_kind", None) != "chatgpt":
         return config
+    # No sign-in token is minted for a plan that can't run under Privacy Lockdown.
+    refuse_under_lockdown(config)
 
     import chatgpt_auth
 
+    # The sign-in token is only ever for OpenAI's public API.
+    config.url = chatgpt_auth.API_BASE_URL
     try:
         config.api_key = await chatgpt_auth.get_access_token()
     except chatgpt_auth.ChatGPTAuthError as e:
