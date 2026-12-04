@@ -328,6 +328,9 @@ class ChatActor:
 
     async def _ensure_session(self, session, chat, route: Route, prior: list) -> bool:
         """Attach a harness session for this turn. True when it must be seeded."""
+        if route.kind == "antigravity":
+            from .drivers.acp import attach as attach_acp
+            return await attach_acp(self, session, chat, route, prior)
         if route.kind != "claude":
             from .drivers.pydantic_ai import attach
             return await attach(self, session, chat, route)
@@ -483,6 +486,14 @@ class ChatActor:
         if uid == turn.uid and not turn.accepted:
             turn.accepted = True
             await inputs.mark(session, turn.input_ids, "consumed")
+            # Steers that missed their turn went out as this one: their items are written now.
+            from database import RuntimeInput
+            for steer_uid, input_id in list(turn.sent_steers.items()):
+                if input_id in turn.input_ids and steer_uid not in turn.accepted_steers:
+                    turn.sent_steers.pop(steer_uid)  # taken in as this turn's input, not as a steer
+                    row = await session.get(RuntimeInput, input_id)
+                    if row is not None:
+                        await turn.projection.user_message(session, inputs.payload(row), steer_id=steer_uid)
             return
         input_id = turn.sent_steers.get(uid)
         if input_id is None or uid in turn.accepted_steers:
@@ -530,7 +541,7 @@ class ChatActor:
             return
         if self.session.session_id:
             row.vendor_session_id = self.session.session_id
-            if row.persist:
+            if row.persist and row.driver == "claude":
                 from ai_connections import claude_launch
                 config = sessions.config_dir(claude_launch.environment(self.session.spec.declared_env))
                 sessions.add_files(row, sessions.transcript_files(config, self.session.spec.cwd,

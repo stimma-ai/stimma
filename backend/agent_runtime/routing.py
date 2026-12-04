@@ -1,6 +1,7 @@
 """Which driver runs a chat's turns. Every chat runs through the runtime.
 
-A chat whose Agent model is a Claude plan model runs through Claude Code;
+A chat whose Agent model is a Claude plan model runs through Claude Code,
+and one on an Antigravity plan model through the Antigravity CLI (ACP);
 every other model (ChatGPT plan, API keys, local servers, Stimma Cloud) runs
 in process through Pydantic AI, which resolves the model on each request the
 way Stimma always has (so ``auto``, ``local`` and Cloud slugs keep working,
@@ -11,7 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
-HARNESS_KINDS = frozenset({"claude"})
+HARNESS_KINDS = frozenset({"claude", "antigravity"})
 IN_PROCESS = "pydantic_ai"
 
 
