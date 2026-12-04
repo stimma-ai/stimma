@@ -88,11 +88,11 @@ def _saved_section(section: str) -> Optional[dict]:
 async def _repoint_profile_database(
     profile_id: str, replaces: dict[str, str], levels: dict[str, list[str]],
 ) -> dict[str, int]:
-    from database import Chat, Project, UserTool
+    from database import Chat, Project
     from database_registry import get_database_registry
     from llm_resolver import PROJECT_EFFORT_COLUMNS, PROJECT_ROLE_COLUMNS
 
-    counts = {"projects": 0, "chats": 0, "user_tools": 0}
+    counts = {"projects": 0, "chats": 0}
     db = get_database_registry().get_database(profile_id)
     old_slugs = list(replaces)
     async with db.async_session_maker() as session:
@@ -117,12 +117,6 @@ async def _repoint_profile_database(
                 chat.reasoning_effort, levels.get(chat.model_slug, []),
             )
             counts["chats"] += 1
-        tools = (await session.execute(
-            select(UserTool).where(UserTool.model_slug.in_(old_slugs))
-        )).scalars().all()
-        for tool in tools:
-            tool.model_slug = replaces[tool.model_slug]
-            counts["user_tools"] += 1
         await session.commit()
     return counts
 

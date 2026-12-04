@@ -3,7 +3,7 @@
 The DSL already rejects a handful of misuses at graph-build time
 (``NodeUsageError``, unknown tool ids, wrong output type strings). That layer
 catches surface-level mistakes but doesn't track what shape each NodeRef
-will resolve to — so a flow whose upstream ``llm(response_format=…)``
+will resolve to — so a flow whose upstream ``code(output_type="json")``
 returns a dict can still wire the node straight into ``hitl.select``
 (which needs a list) and the error surfaces at evaluation time.
 
@@ -205,79 +205,6 @@ def web_search_result_shape(kind: str) -> Shape:
         ),
         closed=True,
     )
-
-
-def shape_from_response_format(response_format: Any) -> Shape:
-    """Map an ``llm(response_format=…)`` spec into a Shape.
-
-    Accepts two shapes the DSL documents / uses in practice:
-
-    - ``{"type": "json", "schema": {field: type_string}}`` — the simplified
-      DSL form (each field value is a DSL type string).
-    - ``{"type": "json", "schema": {"type": "object", "properties": {…}}}``
-      — a JSON-schema-shaped block. We read ``properties``.
-
-    Everything else (None, unrecognized shape) yields ``Unknown`` or an
-    open ``Dict`` depending on whether we at least know it's a dict.
-    """
-    if response_format is None:
-        return Scalar(kind="str")
-    if not isinstance(response_format, dict):
-        return UNKNOWN
-
-    schema = response_format.get("schema")
-    if schema is None:
-        # Declared JSON response but no schema — we know it's a dict, not
-        # its fields.
-        return DictShape(fields=(), closed=False)
-
-    # Case 1: schema is a JSON-schema-style block with 'properties'.
-    if isinstance(schema, dict) and isinstance(schema.get("properties"), dict):
-        fields: list[tuple[str, Shape]] = []
-        for name, prop in schema["properties"].items():
-            if isinstance(prop, dict):
-                fields.append((name, _shape_from_jsonschema_prop(prop)))
-            elif isinstance(prop, str):
-                fields.append((name, shape_from_type_string(prop)))
-            else:
-                fields.append((name, UNKNOWN))
-        return DictShape(fields=tuple(fields), closed=True)
-
-    # Case 2: schema is {field: type_string} directly.
-    if isinstance(schema, dict):
-        fields = []
-        for name, type_str in schema.items():
-            if isinstance(type_str, str):
-                fields.append((name, shape_from_type_string(type_str)))
-            elif isinstance(type_str, dict):
-                fields.append((name, _shape_from_jsonschema_prop(type_str)))
-            else:
-                fields.append((name, UNKNOWN))
-        return DictShape(fields=tuple(fields), closed=True)
-
-    return UNKNOWN
-
-
-def _shape_from_jsonschema_prop(prop: dict) -> Shape:
-    """Turn a single JSON-schema ``properties.<name>`` block into a Shape."""
-    t = prop.get("type")
-    if t == "array":
-        items = prop.get("items") or {}
-        if isinstance(items, dict):
-            return ListShape(element=_shape_from_jsonschema_prop(items))
-        return ListShape(element=UNKNOWN)
-    if t == "object":
-        props = prop.get("properties") or {}
-        if isinstance(props, dict):
-            fields = tuple(
-                (name, _shape_from_jsonschema_prop(p) if isinstance(p, dict) else UNKNOWN)
-                for name, p in props.items()
-            )
-            return DictShape(fields=fields, closed=True)
-        return DictShape(fields=(), closed=False)
-    if isinstance(t, str):
-        return shape_from_type_string(t)
-    return UNKNOWN
 
 
 def shape_from_code_output_type(output_type: str) -> Shape:
@@ -533,7 +460,6 @@ __all__ = [
     "Shape",
     "describe",
     "shape_from_type_string",
-    "shape_from_response_format",
     "shape_from_code_output_type",
     "web_search_result_shape",
     "shape_from_literal",

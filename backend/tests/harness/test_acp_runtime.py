@@ -728,7 +728,7 @@ async def test_deleting_a_chat_cleans_each_session_in_its_own_store(client, db_s
 
 
 async def test_a_call_from_antigravity_runs_on_the_chats_model(client, db_session, chat, events, fake, monkeypatch):
-    """Stimma's own model work inside a call (a delegated task, stimma.llm) uses the chat's model, not Automatic."""
+    """Stimma's own model work inside a call (a delegated task) uses the chat's model, not Automatic."""
     from agent_runtime import dispatch
 
     seen = []

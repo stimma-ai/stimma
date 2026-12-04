@@ -739,7 +739,7 @@ async def test_a_first_turn_that_stalls_leaves_nothing_behind(client, db_session
 
 
 async def test_a_call_from_claude_runs_on_the_chats_model(client, db_session, chat, events, fake, monkeypatch):
-    """Stimma's own model work inside a call (a delegated task, stimma.llm) uses the chat's model, not Automatic."""
+    """Stimma's own model work inside a call (a delegated task) uses the chat's model, not Automatic."""
     from agent_runtime import dispatch
 
     seen = []

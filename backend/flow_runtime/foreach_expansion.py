@@ -106,12 +106,7 @@ def early_expansion_items(
     wrapper. The upstream's iteration-key cache defines order.
     """
     upstream_iter_keys = list(input_eq._iteration_keys_cache)
-    # llm_gather's iteration children (the slots) live under its batch
-    # equation, not under the gather itself — it declares that root.
-    children_root = input_eq.definition.get(
-        "iteration_children_root", input_eq.key,
-    )
-    prefix = f"{children_root}/"
+    prefix = f"{input_eq.key}/"
     upstream_children: dict[str, str] = {}
     for k in graph.keys():
         if not k.startswith(prefix):
@@ -142,7 +137,7 @@ def early_expansion_items(
 # Children kinds that carry an iteration_key and can serve as upstream items
 # during early-mode expansion. Includes ``slot`` so a foreach can iterate over
 # a hitl.approve result without waiting for the whole list to resolve.
-_ITERATION_CHILD_KINDS = frozenset({"foreach_iteration", "llm_slot", "slot"})
+_ITERATION_CHILD_KINDS = frozenset({"foreach_iteration", "slot"})
 
 
 def probe_early_callback(
@@ -236,7 +231,7 @@ def find_eager_expansion(
         indices; values are statically known.
       - ``foreach`` over a literal collection (flow-input list, literal
         list, ``range(N)``) — values come from ``definition["values"]``.
-      - ``foreach`` over a previously-expanded foreach / LLM_BATCH — the
+      - ``foreach`` over a previously-expanded foreach — the
         upstream iteration wrappers already exist in the graph, so we can
         early-expand against them. The fixed-point loop in the loader
         re-runs after each expansion so cascades unblock automatically.
@@ -247,17 +242,13 @@ def find_eager_expansion(
     if input_eq is None:
         return None
 
-    # Early mode: upstream is a foreach/approve/LLM_BATCH whose iteration
+    # Early mode: upstream is a foreach/approve whose iteration
     # wrappers already exist. Items are NodeRefs to those wrappers — the
     # downstream foreach iterates over them without waiting for the upstream
     # list to fully resolve.
     if (
         deferred.kind == "foreach"
-        and (
-            input_eq.definition.get("control_kind")
-            in ("foreach", "approve", "llm_gather")
-            or input_eq.equation_type == EquationType.LLM_BATCH
-        )
+        and input_eq.definition.get("control_kind") in ("foreach", "approve")
         and getattr(input_eq, "_iteration_keys_cache", None) is not None
     ):
         try:

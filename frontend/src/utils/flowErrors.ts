@@ -8,7 +8,6 @@ export interface FlowErrorInfo {
 const CATEGORY_LABELS: Record<string, string> = {
   tool_error: 'Tool error',
   code_error: 'Code error',
-  llm_error: 'LLM error',
   transient: 'Temporary error',
   resource: 'Resource error',
   tool_unavailable: 'Tool unavailable',

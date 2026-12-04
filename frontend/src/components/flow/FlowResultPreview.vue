@@ -1,6 +1,6 @@
 <template>
   <!-- Friendly text rendering for any equation `result` value. The
-       common case for hitl.approve / llm() is a dict with a single
+       common case for hitl.approve / code() is a dict with a single
        text-bearing field (`{prompt: "..."}`), which we collapse to
        just the value. Multi-key dicts list the remaining fields under
        the primary so the user can still see them without reading raw
@@ -87,7 +87,7 @@ interface Props {
   renderMarkdown?: boolean
   // Cap at which the body collapses behind a "Show more" toggle.
   // Measured in CSS line-height multiples, not characters — long
-  // single-paragraph LLM outputs benefit from the line cap, short
+  // single-paragraph text outputs benefit from the line cap, short
   // many-line ones don't get cut prematurely.
   maxLines?: number
   overflowMode?: 'toggle' | 'none'
@@ -100,7 +100,7 @@ const props = withDefaults(defineProps<Props>(), {
 
 // Primary field heuristic. Order matters: `prompt` first because it's
 // the dominant pattern for hitl.approve / image-gen flows; the rest
-// catch generic LLM/tool outputs. Keys are checked case-insensitively.
+// catch generic tool outputs. Keys are checked case-insensitively.
 const PRIMARY_KEYS = [
   'prompt', 'text', 'content', 'message', 'value', 'description',
   'output', 'response', 'answer', 'result', 'body', 'caption',
@@ -181,7 +181,7 @@ const extras = computed<{ key: string; value: string }[]>(() => {
 
 // Show-more behavior — measured against rendered height vs. the
 // max-lines line-height cap. We check after render and on updates so
-// dynamic content (LLM streaming results into a complete state)
+// dynamic content (results streaming into a complete state)
 // re-evaluates whether the toggle is needed.
 const expanded = ref(false)
 const overflows = ref(false)

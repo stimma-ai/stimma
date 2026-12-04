@@ -1,4 +1,4 @@
-"""Small calls (titles, quick tasks, Fluent, Improve, the tool screen's assistant, flow llm()) on plans.
+"""Small calls (titles, quick tasks, Fluent, Improve, the tool screen's assistant) on plans.
 
 A Claude or Antigravity plan model in the Fast slot answers through one short
 session of the plan's own program. These tests run stand-ins for both
@@ -206,26 +206,6 @@ class TestClaude:
         assert set(response.timings) == {"queued_ms", "start_ms", "model_ms", "total_ms"}
         assert response.timings["start_ms"] > 0 and response.timings["total_ms"] >= response.timings["model_ms"]
         print(f"EVIDENCE: Claude small call on the stand-in: {response.timings}")
-
-    async def test_json_output_through_a_flow_llm_step(self, world):
-        from flow_runtime.evaluators import EvaluationRequest
-        from flow_runtime.production_evaluators import LLMEvaluator
-
-        world.reply(text='```json\n{"tones": ["warm", "golden"]}\n```')
-        config = await fast_config()
-
-        async def resolve(model):
-            return config
-
-        evaluator = LLMEvaluator(resolve_config=resolve)
-        result = await evaluator(EvaluationRequest(
-            equation_key="tones", equation_type="llm", attempt=1,
-            definition={"prompt_template": "Name two tones for a beach photo.",
-                        "response_format": {"schema": {"tones": "list[str]"}}},
-            resolved_inputs={}))
-        assert result.value == {"tones": ["warm", "golden"]}
-        prompt = next(r for r in world.runs() if "prompt" in r)["prompt"]
-        assert "Return ONLY valid JSON" in prompt
 
     async def test_an_image_goes_along_as_an_image(self, world):
         from llm import llm_complete_vision

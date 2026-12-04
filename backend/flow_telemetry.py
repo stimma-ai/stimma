@@ -57,8 +57,8 @@ def note_stopped(flow_id: int) -> None:
 
 
 def _counts_from_runtime(flow_id: int) -> Dict[str, int]:
-    """taskCount / llmCallCount / toolCallCount from the live graph."""
-    counts = {"taskCount": 0, "llmCallCount": 0, "toolCallCount": 0}
+    """taskCount / toolCallCount from the live graph."""
+    counts = {"taskCount": 0, "toolCallCount": 0}
     try:
         import flow_registry
         runtime = flow_registry.get_runtime(flow_id)
@@ -67,9 +67,7 @@ def _counts_from_runtime(flow_id: int) -> Dict[str, int]:
             return counts
         for eq in graph.all_equations():
             eq_type = eq.equation_type.value
-            if eq_type in ("llm_call", "llm_batch", "llm_slot"):
-                counts["llmCallCount"] += 1
-            elif eq_type == "tool_call":
+            if eq_type == "tool_call":
                 counts["toolCallCount"] += 1
             elif eq_type == "hitl":
                 counts["taskCount"] += 1

@@ -44,10 +44,7 @@ from flow_runtime import (
     get_flow_state_db_path,
     graph_db,
 )
-from flow_runtime.production_evaluators import (
-    build_production_registry,
-    make_flow_llm_resolve_config,
-)
+from flow_runtime.production_evaluators import build_production_registry
 from utils.websocket import ws_manager
 
 
@@ -271,13 +268,7 @@ def _build_runtime(flow: Flow, *, profile_id: Optional[str] = None) -> FlowRunti
         state_db_path,
         program_path=program_path,
         inputs=_flow_inputs(flow),
-        evaluators=build_production_registry(
-            # `agent` LLM steps run on the flow's chat model; `agent-fast`
-            # runs on the Settings "quick tasks" model.
-            llm_resolve_config=make_flow_llm_resolve_config(
-                flow.id, flow.project_id
-            ),
-        ),
+        evaluators=build_production_registry(),
         store=store,
         broadcast=_make_profile_broadcast(resolved_profile_id),
         project_id=flow.project_id,

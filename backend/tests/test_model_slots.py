@@ -532,9 +532,8 @@ class TestCloudChatSetting:
             assert await llm_resolver._cloud_is_available() is True
 
     async def test_off_runs_a_captured_cloud_model_on_the_slot(self, install):
-        """A frozen flow or an llm() call that names a Cloud model keeps working."""
+        """A saved choice that names a Cloud model keeps working."""
         import llm_resolver
-        from flow_runtime.production_evaluators import make_frozen_flow_llm_resolve_config
 
         install.write([_profile("default", {"agent": LOCAL, "fast": LOCAL})],
                       providers=[_local_provider()])
@@ -543,9 +542,6 @@ class TestCloudChatSetting:
                 config = await llm_resolver.get_chat_llm_config(CLOUD, role=role)
                 assert config.model == "qwen", role
             assert await llm_resolver.resolve_role_model_slug("flow", project_slug=CLOUD) == LOCAL
-            resolve = make_frozen_flow_llm_resolve_config(CLOUD)
-            for model in ("agent", "flow", "", CLOUD):
-                assert (await resolve(model)).model == "qwen", model
 
     def test_a_pin_that_cannot_run_yields_for_now_and_stays_saved(self, install):
         import llm_resolver

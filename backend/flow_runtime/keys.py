@@ -16,7 +16,7 @@ In short:
       scalar list[str|int|float|bool]  -> value stringified
       list[media]                      -> media content hash
       list[json|dict]                  -> canonical-JSON sha256
-      llm(n=N) / hand-built node list  -> positional index
+      hand-built node list             -> positional index
       upstream foreach                 -> inherited from upstream
 
 - Reserved characters in the key format are `:`, `/`, `$`, `@`. The first
@@ -156,7 +156,7 @@ def make_nested_dsl_key(
 ) -> str:
     """Nested DSL call inside a callback body: `<parent>/kind$N`.
 
-    `primitive_kind` is one of 'tool', 'llm', 'code', 'hitl.select',
+    `primitive_kind` is one of 'tool', 'code', 'hitl.select',
     'hitl.approve', 'zip_nodes',
     'foreach'. `positional_index` is the 0-based position of this call among
     calls of the same kind in the enclosing function body.
@@ -188,7 +188,7 @@ class IterationKeySource:
       - KEYED: keys come from the upstream node or the raw values (scalars,
         media hashes, canonical-JSON hashes).
       - POSITIONAL: only positional indices are meaningful (hand-built list
-        of nodes, llm n=N, hitl.select count>1).
+        of nodes, hitl.select count>1).
       - INHERITED: the upstream producer is another keyed foreach; iteration
         keys flow through by position-in-result.
     """

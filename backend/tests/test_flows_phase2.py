@@ -13,7 +13,7 @@ Covers:
 Plus unit tests for keys, store keys, graph diff, status transitions.
 
 These use real per-flow SQLite files + real equation store but mock the
-tool/llm evaluators so tests stay hermetic and fast.
+tool evaluators so tests stay hermetic and fast.
 """
 
 from __future__ import annotations
@@ -52,7 +52,6 @@ from flow_runtime.dsl import (
     gate,
     hitl,
     input as dsl_input,
-    llm,
     output as dsl_output,
     phase,
     flow,
@@ -79,7 +78,6 @@ from flow_runtime.store_key import (
     StoreKeyError,
     compute_store_key,
     definition_hash_for_code,
-    definition_hash_for_llm,
     definition_hash_for_tool,
     derive_seed,
     inputs_hash_for_values,
@@ -195,23 +193,6 @@ class TestStoreKeys:
         s2 = derive_seed("fn:mojito/tool$0", 2)
         assert s1 != s2
 
-    def test_definition_hash_for_llm_template_independence(self):
-        """Same template + same model = same definition_hash, regardless of
-        whether the substituted values differ."""
-        h1 = definition_hash_for_llm("claude-sonnet", "Research '{name}'.")
-        h2 = definition_hash_for_llm("claude-sonnet", "Research '{name}'.")
-        assert h1 == h2
-        # Different template string -> different hash
-        h3 = definition_hash_for_llm("claude-sonnet", "Research '{name}' in detail.")
-        assert h3 != h1
-
-
-# =============================================================================
-# Unit tests — graph status transitions
-# =============================================================================
-
-
-class TestStatusTransitions:
     def test_pending_to_computing_allowed(self):
         assert can_transition(EquationStatus.PENDING, EquationStatus.COMPUTING)
 
@@ -482,7 +463,7 @@ async def test_media_finalizer_failure_becomes_equation_failure(isolated_store_a
 )
 def _cocktail_flow(cocktail_names, style):
     def research(name):
-        return llm(prompt=f"Research '{name}'")
+        return tool("text", task_type="text-to-image", prompt=f"Research '{name}'")
 
     def illustrate(info, style):
         cands = foreach(range(4), lambda _: tool("flux:text-to-image", task_type="text-to-image", prompt="paint"))
@@ -553,7 +534,6 @@ def isolated_store_and_db():
 def _make_mock_evaluators(
     *,
     tool_response: Any = "tool_result",
-    llm_response: Any = "llm_result",
     code_response: Any = "code_result",
     tool_call_counter: dict[str, int] | None = None,
     fail_keys: set[str] | None = None,
@@ -570,16 +550,11 @@ def _make_mock_evaluators(
         # Append the iteration index so foreach(range(N), …) produces
         # distinct values per slot (matches legacy `tool(n=N)` markers).
         match = re.search(r":(\d+)/tool\$", req.equation_key)
-        if match:
-            return EvaluationResult(value=f"{tool_response}#{match.group(1)}")
-        return EvaluationResult(value=tool_response)
-
-    async def llm_eval(req: EvaluationRequest) -> EvaluationResult:
-        tool_call_counter[req.equation_key] = tool_call_counter.get(req.equation_key, 0) + 1
-        if req.equation_key in fail_keys:
-            raise EvaluatorError(f"mock llm failure for {req.equation_key}", category=fail_category)
-        template = req.definition.get("prompt_template", "")
-        return EvaluationResult(value=f"{llm_response}|{template}|attempt{req.attempt}")
+        value = f"{tool_response}#{match.group(1)}" if match else tool_response
+        # A direct re-roll produces a new value, so downstream steps re-run.
+        if req.attempt > 1:
+            value = f"{value}|attempt{req.attempt}"
+        return EvaluationResult(value=value)
 
     async def code_eval(req: EvaluationRequest) -> EvaluationResult:
         tool_call_counter[req.equation_key] = tool_call_counter.get(req.equation_key, 0) + 1
@@ -589,7 +564,6 @@ def _make_mock_evaluators(
         return EvaluationResult(value={"src": src, "inputs": inputs})
 
     reg.register("tool_call", tool_eval)
-    reg.register("llm_call", llm_eval)
     reg.register("code", code_eval)
     return reg
 
@@ -606,7 +580,7 @@ async def test_linear_chain_executes_in_order(isolated_store_and_db):
     @flow(name="linear", inputs={"name": dsl_input(type="str")}, outputs={"out": dsl_output(type="str")})
     def linear_flow(name):
         with phase("Compute"):
-            a = llm(prompt="A stage")
+            a = tool("text", task_type="text-to-image", prompt="A stage")
             b = code("return a", inputs={"a": a})
             return b
 
@@ -778,7 +752,7 @@ async def test_parallel_branches_run_concurrently(isolated_store_and_db):
     running_count = 0
     lock = asyncio.Lock()
 
-    async def parallel_llm(req):
+    async def parallel_tool(req):
         nonlocal running_count
         async with lock:
             running_count += 1
@@ -788,13 +762,13 @@ async def test_parallel_branches_run_concurrently(isolated_store_and_db):
         return EvaluationResult(value=f"ok-{req.equation_key}")
 
     reg = EvaluatorRegistry()
-    reg.register("llm_call", parallel_llm)
+    reg.register("tool_call", parallel_tool)
 
     @flow()
     def parallel_flow():
         with phase("Generate"):
-            b = llm(prompt="B")
-            c = llm(prompt="C")
+            b = tool("text", task_type="text-to-image", prompt="B")
+            c = tool("text", task_type="text-to-image", prompt="C")
         with phase("Combine"):
             return code("return [b, c]", inputs={"b": b, "c": c})
 
@@ -829,7 +803,7 @@ async def test_foreach_expansion(isolated_store_and_db):
     @flow(inputs={"names": dsl_input(type="list[str]")})
     def simple(names):
         def one(name):
-            return llm(prompt=f"Greet {name}")
+            return tool("text", task_type="text-to-image", prompt=f"Greet {name}")
         return foreach(names, one)
 
     reg = _make_mock_evaluators()
@@ -867,7 +841,7 @@ async def test_nested_foreach(isolated_store_and_db):
         def process_group(group):
             items = group["items"]
             def process_item(item):
-                return llm(prompt=f"handle {item}")
+                return tool("text", task_type="text-to-image", prompt=f"handle {item}")
             return foreach(items, process_item)
         return foreach(groups, process_group)
 
@@ -1096,7 +1070,7 @@ async def test_chained_foreach_falls_back_when_callback_inspects_item(
         with phase("Downstream"):
             def needs_field(item):
                 # Build-time subscript — probe rejects this; fall back.
-                return llm(prompt=f"use {item['v']}")
+                return tool("text", task_type="text-to-image", prompt=f"use {item['v']}")
             downstream = foreach(upstream, needs_field)
 
         with phase("Output"):
@@ -1344,7 +1318,7 @@ def test_info_inherits_phase_dependencies():
 
 def test_info_depends_on_foreach_wrapper_in_same_phase():
     """info() following a foreach() in the same phase must wait for the
-    foreach wrapper, not just for cheaper siblings (code/llm).
+    foreach wrapper, not just for cheaper siblings (code).
 
     Regression: foreach/hitl.approve/zip_nodes built their wrapper equations
     via ctx.graph.add_equation directly and never registered the wrapper in
@@ -1481,7 +1455,7 @@ async def test_foreach_iteration_callback_error_creates_task(isolated_store_and_
     @flow(inputs={"items": dsl_input(type="list[str]")})
     def r(items):
         def bad_callback(item, item2):  # takes two positional args
-            return llm(prompt="ignored")
+            return tool("text", task_type="text-to-image", prompt="ignored")
         return foreach(items, bad_callback)  # foreach only passes one
 
     reg = _make_mock_evaluators()
@@ -1633,7 +1607,7 @@ async def test_invalidation_cascades_and_rebumps_attempt(isolated_store_and_db):
     @flow()
     def chain():
         with phase("Compute"):
-            a = llm(prompt="a")
+            a = tool("text", task_type="text-to-image", prompt="a")
             b = code("return a+'!'", inputs={"a": a})
             return b
 
@@ -1646,7 +1620,7 @@ async def test_invalidation_cascades_and_rebumps_attempt(isolated_store_and_db):
     await runtime.start()
     await runtime.wait_quiescent(timeout=5.0)
 
-    a_key = next(k for k in runtime.graph.keys() if k.endswith("/llm$0"))
+    a_key = next(k for k in runtime.graph.keys() if k.endswith("/tool$0"))
     b_key = next(k for k in runtime.graph.keys() if k.endswith("/code$0"))
 
     a_before = runtime.graph.get(a_key)
@@ -1682,7 +1656,7 @@ async def test_store_hits_prevent_redundant_computation(isolated_store_and_db):
     @flow(inputs={"names": dsl_input(type="list[str]")})
     def r(names):
         def research(name):
-            return llm(prompt=f"Research {name}")
+            return tool("text", task_type="text-to-image", prompt=f"Research {name}")
         return foreach(names, research)
 
     # First run: populate the store.
@@ -1696,8 +1670,8 @@ async def test_store_hits_prevent_redundant_computation(isolated_store_and_db):
     await rt1.start()
     await rt1.wait_quiescent(timeout=5.0)
     await rt1.stop()
-    first_run_llm_calls = sum(v for k, v in counter1.items() if "/llm$0" in k)
-    assert first_run_llm_calls == 2
+    first_run_tool_calls = sum(v for k, v in counter1.items() if "/tool$0" in k)
+    assert first_run_tool_calls == 2
 
     # Second run on a fresh state.db but SAME store: every LLM should be a store hit.
     db_path2 = db_path.parent / "state2.db"
@@ -1715,9 +1689,9 @@ async def test_store_hits_prevent_redundant_computation(isolated_store_and_db):
     await rt2.stop()
 
     # Evaluators should never have been called on the second run.
-    second_run_llm_calls = sum(v for k, v in counter2.items() if "/llm$0" in k)
-    assert second_run_llm_calls == 0, (
-        f"expected store hits, but evaluator ran {second_run_llm_calls} times"
+    second_run_tool_calls = sum(v for k, v in counter2.items() if "/tool$0" in k)
+    assert second_run_tool_calls == 0, (
+        f"expected store hits, but evaluator ran {second_run_tool_calls} times"
     )
 
 
@@ -1733,19 +1707,19 @@ async def test_pause_resume_preserves_state(isolated_store_and_db):
     gate = asyncio.Event()
     calls = 0
 
-    async def gated_llm(req):
+    async def gated_tool(req):
         nonlocal calls
         calls += 1
         await gate.wait()
         return EvaluationResult(value="done")
 
     reg = EvaluatorRegistry()
-    reg.register("llm_call", gated_llm)
+    reg.register("tool_call", gated_tool)
 
     @flow()
     def r():
         with phase("Generate"):
-            return llm(prompt="stuck")
+            return tool("text", task_type="text-to-image", prompt="stuck")
 
     runtime = FlowRuntime(
         20, db_path, flow_callable=r, evaluators=reg, store=store,
@@ -1782,7 +1756,7 @@ async def test_invalidate_computing_equation_reruns_immediately(isolated_store_a
     second_started = asyncio.Event()
     first_release = asyncio.Event()
 
-    async def gated_llm(req):
+    async def gated_tool(req):
         if req.attempt == 1:
             first_started.set()
             await first_release.wait()
@@ -1793,12 +1767,12 @@ async def test_invalidate_computing_equation_reruns_immediately(isolated_store_a
         return EvaluationResult(value=f"attempt-{req.attempt}")
 
     reg = EvaluatorRegistry()
-    reg.register("llm_call", gated_llm)
+    reg.register("tool_call", gated_tool)
 
     @flow()
     def r():
         with phase("Generate"):
-            return llm(prompt="stuck")
+            return tool("text", task_type="text-to-image", prompt="stuck")
 
     runtime = FlowRuntime(
         21, db_path, flow_callable=r, evaluators=reg, store=store,
@@ -1807,17 +1781,17 @@ async def test_invalidate_computing_equation_reruns_immediately(isolated_store_a
     await runtime.start()
     try:
         await asyncio.wait_for(first_started.wait(), timeout=1.0)
-        [llm_key] = [k for k in runtime.graph.keys() if "/llm$" in k]
-        assert runtime.graph.get(llm_key).status == EquationStatus.COMPUTING
+        [tool_key] = [k for k in runtime.graph.keys() if "/tool$" in k]
+        assert runtime.graph.get(tool_key).status == EquationStatus.COMPUTING
 
-        runtime.invalidate(llm_key)
+        runtime.invalidate(tool_key)
 
         # Invalidating a computing equation should free the slot immediately
         # and launch a fresh attempt without waiting for the stale one.
         await asyncio.wait_for(second_started.wait(), timeout=1.0)
         await runtime.wait_quiescent(timeout=1.0)
-        assert runtime.graph.get(llm_key).attempt == 2
-        assert runtime.graph.get(llm_key).result == "fresh"
+        assert runtime.graph.get(tool_key).attempt == 2
+        assert runtime.graph.get(tool_key).result == "fresh"
     finally:
         first_release.set()
         await runtime.stop()
@@ -1831,7 +1805,7 @@ async def test_invalidate_restarts_dead_scheduler_task(isolated_store_and_db):
     second_started = asyncio.Event()
     first_release = asyncio.Event()
 
-    async def gated_llm(req):
+    async def gated_tool(req):
         if req.attempt == 1:
             first_started.set()
             await first_release.wait()
@@ -1842,12 +1816,12 @@ async def test_invalidate_restarts_dead_scheduler_task(isolated_store_and_db):
         return EvaluationResult(value=f"attempt-{req.attempt}")
 
     reg = EvaluatorRegistry()
-    reg.register("llm_call", gated_llm)
+    reg.register("tool_call", gated_tool)
 
     @flow()
     def r():
         with phase("Generate"):
-            return llm(prompt="stuck")
+            return tool("text", task_type="text-to-image", prompt="stuck")
 
     runtime = FlowRuntime(
         22, db_path, flow_callable=r, evaluators=reg, store=store,
@@ -1856,20 +1830,20 @@ async def test_invalidate_restarts_dead_scheduler_task(isolated_store_and_db):
     await runtime.start()
     try:
         await asyncio.wait_for(first_started.wait(), timeout=1.0)
-        [llm_key] = [k for k in runtime.graph.keys() if "/llm$" in k]
+        [tool_key] = [k for k in runtime.graph.keys() if "/tool$" in k]
 
         scheduler_task = runtime.run._task
         scheduler_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await scheduler_task
 
-        runtime.invalidate(llm_key)
+        runtime.invalidate(tool_key)
 
         await asyncio.wait_for(second_started.wait(), timeout=1.0)
         await runtime.wait_quiescent(timeout=1.0)
-        assert runtime.graph.get(llm_key).attempt == 2
-        assert runtime.graph.get(llm_key).status == EquationStatus.COMPLETED
-        assert runtime.graph.get(llm_key).result == "fresh"
+        assert runtime.graph.get(tool_key).attempt == 2
+        assert runtime.graph.get(tool_key).status == EquationStatus.COMPLETED
+        assert runtime.graph.get(tool_key).result == "fresh"
     finally:
         first_release.set()
         await runtime.stop()
@@ -1893,12 +1867,12 @@ async def test_transient_error_retries_up_to_3(isolated_store_and_db):
         return EvaluationResult(value="ok")
 
     reg = EvaluatorRegistry()
-    reg.register("llm_call", flaky)
+    reg.register("tool_call", flaky)
 
     @flow()
     def r():
         with phase("Run"):
-            return llm(prompt="test")
+            return tool("text", task_type="text-to-image", prompt="test")
 
     runtime = FlowRuntime(
         30, db_path, flow_callable=r, evaluators=reg, store=store,
@@ -1908,7 +1882,7 @@ async def test_transient_error_retries_up_to_3(isolated_store_and_db):
     await runtime.wait_quiescent(timeout=5.0)
     await runtime.stop()
 
-    eq = next(eq for eq in runtime.graph.all_equations() if eq.key.endswith("/llm$0"))
+    eq = next(eq for eq in runtime.graph.all_equations() if eq.key.endswith("/tool$0"))
     assert eq.status == EquationStatus.COMPLETED
     assert attempts == 3
 
@@ -1941,51 +1915,18 @@ async def test_tool_error_fails_immediately(isolated_store_and_db):
 
 
 @pytest.mark.asyncio
-async def test_llm_error_retries_once(isolated_store_and_db):
-    db_path, store = isolated_store_and_db
-
-    attempts = 0
-    async def sometimes_fails(req):
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            raise EvaluatorError("schema mismatch", category="llm_error")
-        return EvaluationResult(value="ok")
-
-    reg = EvaluatorRegistry()
-    reg.register("llm_call", sometimes_fails)
-
-    @flow()
-    def r():
-        with phase("Run"):
-            return llm(prompt="x")
-
-    runtime = FlowRuntime(
-        32, db_path, flow_callable=r, evaluators=reg, store=store,
-    )
-    runtime.build_initial_graph()
-    await runtime.start()
-    await runtime.wait_quiescent(timeout=5.0)
-    await runtime.stop()
-
-    eq = next(eq for eq in runtime.graph.all_equations() if eq.key.endswith("/llm$0"))
-    assert eq.status == EquationStatus.COMPLETED
-    assert attempts == 2
-
-
-@pytest.mark.asyncio
 async def test_resource_exhaustion_pauses_flow(isolated_store_and_db):
     db_path, store = isolated_store_and_db
 
     async def out_of_credits(req):
         raise EvaluatorError("no more credits", category="resource")
     reg = EvaluatorRegistry()
-    reg.register("llm_call", out_of_credits)
+    reg.register("tool_call", out_of_credits)
 
     @flow()
     def r():
         with phase("Run"):
-            return llm(prompt="x")
+            return tool("text", task_type="text-to-image", prompt="x")
 
     runtime = FlowRuntime(
         33, db_path, flow_callable=r, evaluators=reg, store=store,
@@ -2007,19 +1948,18 @@ async def test_loop_failure_isolation(isolated_store_and_db):
     db_path, store = isolated_store_and_db
 
     async def fails_on_B(req):
-        template = req.definition.get("prompt_template", "")
-        # Template is just the literal prompt string in our simple DSL.
-        if "B" in template:
+        described = repr(req.definition)
+        if "hi B" in described:
             raise EvaluatorError("nope", category="tool_error")
-        return EvaluationResult(value=f"ok-{template}")
+        return EvaluationResult(value="ok")
 
     reg = EvaluatorRegistry()
-    reg.register("llm_call", fails_on_B)
+    reg.register("tool_call", fails_on_B)
 
     @flow(inputs={"names": dsl_input(type="list[str]")})
     def r(names):
         def one(name):
-            return llm(prompt=f"hi {name}")
+            return tool("text", task_type="text-to-image", prompt=f"hi {name}")
         return foreach(names, one)
 
     runtime = FlowRuntime(
@@ -2034,7 +1974,7 @@ async def test_loop_failure_isolation(isolated_store_and_db):
     by_iter = {}
     for eq in runtime.graph.all_equations():
         for name in ["A", "B", "C"]:
-            if eq.key.endswith(f"/llm$0") and f":{name}/" in eq.key:
+            if eq.key.endswith(f"/tool$0") and f":{name}/" in eq.key:
                 by_iter[name] = eq
     assert by_iter["A"].status == EquationStatus.COMPLETED
     assert by_iter["C"].status == EquationStatus.COMPLETED
@@ -2065,13 +2005,13 @@ async def test_concurrency_cap_holds_under_load(isolated_store_and_db):
         return EvaluationResult(value="ok")
 
     reg = EvaluatorRegistry()
-    reg.register("llm_call", slow)
+    reg.register("tool_call", slow)
 
     # 20 independent equations — all directly under the flow root.
     @flow()
     def wide():
         with phase("Run"):
-            return [llm(prompt=f"p{i}") for i in range(20)]
+            return [tool("text", task_type="text-to-image", prompt=f"p{i}") for i in range(20)]
 
     runtime = FlowRuntime(
         40, db_path, flow_callable=wide, evaluators=reg, store=store,
@@ -2083,9 +2023,9 @@ async def test_concurrency_cap_holds_under_load(isolated_store_and_db):
     await runtime.stop()
 
     # All 20 completed
-    llm_eqs = [eq for eq in runtime.graph.all_equations() if eq.key.endswith(("/llm$0","/llm$1","/llm$2","/llm$3","/llm$4","/llm$5","/llm$6","/llm$7","/llm$8","/llm$9","/llm$10","/llm$11","/llm$12","/llm$13","/llm$14","/llm$15","/llm$16","/llm$17","/llm$18","/llm$19"))]
-    assert len(llm_eqs) == 20
-    assert all(eq.status == EquationStatus.COMPLETED for eq in llm_eqs)
+    tool_eqs = [eq for eq in runtime.graph.all_equations() if "/tool$" in eq.key]
+    assert len(tool_eqs) == 20
+    assert all(eq.status == EquationStatus.COMPLETED for eq in tool_eqs)
     assert max_in_flight <= CONCURRENCY_CAP
     # Also verify the cap was actually exercised (otherwise the test proves nothing).
     assert max_in_flight >= 5
@@ -2101,16 +2041,16 @@ class TestGraphDiff:
         @flow(inputs={"names": dsl_input(type="list[str]")})
         def old_r(names):
             def one(name):
-                return llm(prompt=f"hi {name}")
+                return tool("text", task_type="text-to-image", prompt=f"hi {name}")
             with phase("Run"):
                 return foreach(names, one)
 
         @flow(inputs={"names": dsl_input(type="list[str]")})
         def new_r(names):
             def one(name):
-                return llm(prompt=f"hi {name}")
+                return tool("text", task_type="text-to-image", prompt=f"hi {name}")
             def two(name):
-                return llm(prompt=f"extra {name}")
+                return tool("text", task_type="text-to-image", prompt=f"extra {name}")
             with phase("Run"):
                 res = foreach(names, one)
                 extra = foreach(names, two)
@@ -2128,14 +2068,14 @@ class TestGraphDiff:
             @flow()
             def r():
                 with phase("Run"):
-                    return llm(prompt=prompt)
+                    return tool("text", task_type="text-to-image", prompt=prompt)
             return r
 
         g1 = build_graph_from_callable(_make("old prompt"))
         g2 = build_graph_from_callable(_make("new prompt"))
         diff = diff_graphs(g1, g2)
-        changed_llm = [k for k in diff.changed if k.endswith("/llm$0")]
-        assert len(changed_llm) == 1
+        changed_tool = [k for k in diff.changed if k.endswith("/tool$0")]
+        assert len(changed_tool) == 1
 
 
 @pytest.mark.asyncio
@@ -2147,9 +2087,9 @@ async def test_reload_program_same_name_preserves_unchanged(isolated_store_and_d
         @flow()
         def r():
             with phase("Run"):
-                a = llm(prompt="A stage")
+                a = tool("text", task_type="text-to-image", prompt="A stage")
                 b_prompt = "B v1" if v == 1 else "B v2"
-                b = llm(prompt=b_prompt)
+                b = tool("text", task_type="text-to-image", prompt=b_prompt)
                 return [a, b]
         return r
 
@@ -2162,8 +2102,8 @@ async def test_reload_program_same_name_preserves_unchanged(isolated_store_and_d
     await runtime.start()
     await runtime.wait_quiescent(timeout=5.0)
 
-    a_key = "r/llm$0"
-    b_key = "r/llm$1"
+    a_key = "r/tool$0"
+    b_key = "r/tool$1"
     assert counter.get(a_key, 0) == 1
     assert counter.get(b_key, 0) == 1
 
@@ -2197,8 +2137,8 @@ async def test_app_restart_recovery_resets_computing(isolated_store_and_db):
             "INSERT INTO equations (equation_key, equation_type, status, attempt, created_at) "
             "VALUES (?, ?, ?, 1, '2026-01-01')",
             [
-                ("crashed/llm$0", "llm_call", "computing"),
-                ("crashed/llm$1", "llm_call", "completed"),
+                ("crashed/tool$0", "tool_call", "computing"),
+                ("crashed/tool$1", "tool_call", "completed"),
             ],
         )
         conn.commit()
@@ -2217,8 +2157,8 @@ async def test_app_restart_recovery_resets_computing(isolated_store_and_db):
         )
     finally:
         conn.close()
-    assert rows["crashed/llm$0"] == "pending"
-    assert rows["crashed/llm$1"] == "completed"
+    assert rows["crashed/tool$0"] == "pending"
+    assert rows["crashed/tool$1"] == "completed"
 
 
 def test_runtime_recovery_resets_orphaned_in_memory_computing(isolated_store_and_db):
@@ -2227,11 +2167,11 @@ def test_runtime_recovery_resets_orphaned_in_memory_computing(isolated_store_and
     @flow(name="orphaned", outputs={"out": dsl_output(type="str")})
     def orphaned():
         with phase("Choose"):
-            return llm(prompt="choose")
+            return tool("text", task_type="text-to-image", prompt="choose")
 
     graph = build_graph_from_callable(orphaned)
     graph_db.upsert_equations(db_path, graph.all_equations())
-    eq = next(eq for eq in graph.all_equations() if eq.equation_type == EquationType.LLM_CALL)
+    eq = next(eq for eq in graph.all_equations() if eq.equation_type == EquationType.TOOL_CALL)
     eq.status = EquationStatus.COMPUTING
     graph_db.update_equation_status(db_path, eq.key, EquationStatus.COMPUTING)
 

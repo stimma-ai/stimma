@@ -114,6 +114,17 @@ class LintWarning:
     suggestion: str = ""
 
 
+def _llm_removed(line: int) -> LintWarning:
+    return LintWarning(
+        line=line,
+        message="stimma.llm() is gone: code can't ask a model for text.",
+        suggestion=(
+            "Write the text yourself (prompts, captions, summaries) and put it in the code, "
+            "or look at images with view_image before running the code."
+        ),
+    )
+
+
 def lint_code(code: str) -> list[LintWarning]:
     """Lint agent-generated code and return warnings.
 
@@ -168,6 +179,8 @@ class _LintVisitor(ast.NodeVisitor):
             for alias in node.names:
                 local = alias.asname or alias.name
                 self.bare_imports[local] = alias.name
+                if alias.name == "llm":
+                    self.warnings.append(_llm_removed(node.lineno))
         elif node.module and node.module.startswith("stimma.tools") and node.names:
             for alias in node.names:
                 self.tool_imports.add(alias.asname or alias.name)
@@ -196,7 +209,9 @@ class _LintVisitor(ast.NodeVisitor):
         # stimma.X (direct attribute)
         elif isinstance(node.value, ast.Name) and node.value.id == "stimma":
             attr = node.attr
-            if attr == "call_tool":
+            if attr == "llm":
+                self.warnings.append(_llm_removed(node.lineno))
+            elif attr == "call_tool":
                 self.warnings.append(LintWarning(
                     line=node.lineno,
                     message="stimma.call_tool() was removed — call tools by importing them.",

@@ -215,13 +215,6 @@
               >
                 <div class="absolute inset-0 flow-shimmer" />
               </div>
-              <!-- LLM body: render the prompt template so the user sees what
-                   this step is being asked, instead of an empty card. -->
-              <div
-                v-else-if="isLlm(n) && n.description"
-                class="text-[10.5px] leading-snug line-clamp-3 text-content-muted self-start whitespace-pre-wrap break-words"
-                :title="n.description"
-              >{{ n.description }}</div>
             </template>
             <template #footer-actions>
               <FlowRefButton
@@ -325,7 +318,6 @@ import { renderSafeMarkdown } from '../../utils/sanitizeHtml'
 import {
   buildForeachSuperNodes,
   buildApproveSuperNodes,
-  buildLlmBatchSuperNodes,
   type ForeachSuperNodeData,
 } from '../../composables/useForeachSuperNodes'
 import ForeachSuperNode from './ForeachSuperNode.vue'
@@ -518,7 +510,7 @@ const selectedSuperNode = computed<ForeachSuperNodeData | null>(() => {
   return superNodes.value.get(selectedKey.value) || null
 })
 // Resolve focused-iteration drill-down to the equation we'd inspect: the
-// iteration's primary (the body position with the producing tool/llm/code).
+// iteration's primary (the body position with the producing tool/code).
 // Used by the panel trace fetcher.
 const focusedIterationEquation = computed<FlowEquation | null>(() => {
   const sn = selectedSuperNode.value
@@ -667,7 +659,7 @@ function capsuleLabel(eq: FlowEquation): { title: string; subtitle: string | nul
 
 function equationSize(eq: FlowEquation): { w: number; h: number } {
   if (hasMedia(eq)) return { w: NODE_W, h: HERO_CHROME_H + heroMediaHeight(eq) }
-  // Info nodes render markdown; LLM nodes render their prompt — keep bodies.
+  // Info nodes render markdown — keep bodies.
   if (COMPACT_TYPES.has(eq.equation_type)) {
     const { title, subtitle } = capsuleLabel(eq)
     return { w: capsuleWidth(title, subtitle), h: NODE_H_COMPACT }
@@ -748,7 +740,6 @@ const superNodes = computed<Map<string, ForeachSuperNodeData>>(() => {
   const m = new Map<string, ForeachSuperNodeData>()
   for (const s of buildForeachSuperNodes(props.equationsByKey)) m.set(s.foreachKey, s)
   for (const s of buildApproveSuperNodes(props.equationsByKey)) m.set(s.foreachKey, s)
-  for (const s of buildLlmBatchSuperNodes(props.equationsByKey)) m.set(s.foreachKey, s)
   return m
 })
 
@@ -926,8 +917,8 @@ function buildLayout() {
       }
     }
   }
-  // Non-input nodes with no incoming edges (e.g. an LLM call whose prompt
-  // references flow inputs via string interpolation rather than NodeRefs)
+  // Non-input nodes with no incoming edges (e.g. a tool call whose params
+  // are literals rather than NodeRefs)
   // would otherwise be placed at rank 0, visually colliding with inputs.
   // Anchor them off an input so dagre ranks them at column ≥ 1.
   const anchorInput = eqs.find(e => inputKeys.has(e.equation_key))
@@ -1322,12 +1313,6 @@ function isHeroNode(n: LayoutNode): boolean {
   return !(n.equation_type === 'info' && infoText(n))
 }
 
-function isLlm(n: LayoutNode): boolean {
-  return n.equation_type === 'llm_call'
-    || n.equation_type === 'llm_batch'
-    || n.equation_type === 'llm_slot'
-}
-
 function infoText(n: LayoutNode): string {
   if (n.equation_type !== 'info') return ''
   const r = n.result
@@ -1432,14 +1417,11 @@ function nodeRuntimeLabel(n: LayoutNode): string | null {
 
 // Titles prefer the user's display_name (set in DSL or derived backend-side).
 // Fallbacks are deliberate English words in the same voice as the steps view —
-// no "Using LLM" / "Logic" / raw type names. Actionable HITL nodes title as
+// no "Logic" / raw type names. Actionable HITL nodes title as
 // "Your turn" with the action label as subtitle.
 function nodeTitle(n: LayoutNode): string {
   switch (n.equation_type) {
     case 'tool_call':    return toolTaskTitle(n)
-    case 'llm_call':
-    case 'llm_batch':
-    case 'llm_slot':     return n.display_name || 'LLM'
     // Plain code() nodes title from the agent-authored description
     // ("Extract Vibe", "Build Prompt"). Routing helpers (filter/switch/...)
     // keep their type-level display_name ("Filter Items") so the action
@@ -1484,7 +1466,7 @@ function nodeTitle(n: LayoutNode): string {
 //   flow_output → producing step's title
 // With the ALL-CAPS type chips retired, the sentence-case type word from
 // flowNodeVisuals fills in when no better subtitle exists — unless it would
-// just echo the title (e.g. an LLM node titled "LLM").
+// just echo the title.
 function nodeSubtitle(n: LayoutNode): string | null {
   const raw = nodeSubtitleRaw(n)
   if (raw) return raw

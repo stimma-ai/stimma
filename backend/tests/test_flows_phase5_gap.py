@@ -431,12 +431,11 @@ async def test_get_equation_trace_falls_back_to_serialized_definition(client, db
     flow_id = rr["id"]
     state_db = get_flow_state_db_path(flow_id)
     eq = Equation(
-        key="r/llm$0",
-        equation_type=EquationType.LLM_CALL,
+        key="r/code$0",
+        equation_type=EquationType.CODE,
         definition={
-            "prompt_template": "Analyze {product}",
-            "system_template": "You are concise.",
-            "model": "agent",
+            "source": "summarize(product)",
+            "output_type": "json",
         },
         dependencies=[],
     )
@@ -444,12 +443,11 @@ async def test_get_equation_trace_falls_back_to_serialized_definition(client, db
     eq.result = {"summary": "ok"}
     graph_db.insert_equation(state_db, eq)
 
-    r = await client.get(f"/api/flows/{flow_id}/equations/r/llm$0/trace")
+    r = await client.get(f"/api/flows/{flow_id}/equations/r/code$0/trace")
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["detail_availability"] == "serialized"
-    assert body["prompt"] == "Analyze {product}"
-    assert body["system"] == "You are concise."
+    assert body["source"] == "summarize(product)"
     assert body["result"] == {"summary": "ok"}
 
 

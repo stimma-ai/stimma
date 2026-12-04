@@ -295,7 +295,7 @@
 
         <!-- ============= Body-rendered step types ============= -->
         <!-- Shared trace body covers tool_call (incl. web_search / create_*
-             trace subtypes), llm_call, and code so the panel and the steps
+             trace subtypes) and code so the panel and the steps
              view show the same content for the same step. The panel's
              sidebar already provides retry / fix-with-agent actions, so the
              body's inline failed-state buttons are suppressed; the panel
@@ -671,11 +671,10 @@ function hitlKindLabel(kind: string | null | undefined): string {
 const title = computed<string>(() => {
   if (props.superNode && props.focusedIterIdx == null) {
     const dn = props.superNode.foreach.display_name
-    const generic = new Set(['Loop', 'Pick', 'LLM', 'Gather Results'])
+    const generic = new Set(['Loop', 'Pick', 'Gather Results'])
     if (dn && !generic.has(dn)) return dn
     const n = props.superNode.iterCount
     const eq = props.superNode.foreach
-    if (eq.equation_type === 'llm_batch') return `LLM · ${n} variants`
     if (eq.equation_type === 'control' && eq.control_kind === 'approve') return `Pick · ${n} slots`
     return `Loop · ${n} items`
   }
@@ -693,9 +692,6 @@ const title = computed<string>(() => {
 function equationTitle(eq: FlowEquation): string {
   switch (eq.equation_type) {
     case 'tool_call': return toolTitle(eq)
-    case 'llm_call':
-    case 'llm_batch':
-    case 'llm_slot':  return eq.display_name || 'LLM'
     case 'code':
       if (eq.routing_kind) return eq.display_name || 'Code'
       return (eq.description && eq.description.trim()) || eq.display_name || 'Code'
@@ -818,9 +814,6 @@ const iconBgClass = computed<string>(() => {
   const eq = focusEquation.value
   switch (eq?.equation_type) {
     case 'tool_call': return getTaskTypeGradientClass(eq.task_type || '')
-    case 'llm_call':
-    case 'llm_batch':
-    case 'llm_slot':  return 'bg-gradient-to-br from-blue-500/80 to-blue-700/80'
     case 'code':      return 'bg-gradient-to-br from-emerald-500/80 to-emerald-700/80'
     case 'hitl':      return 'bg-gradient-to-br from-teal-500/80 to-teal-700/80'
     case 'info':      return 'bg-gradient-to-br from-teal-500/80 to-teal-700/80'
@@ -831,7 +824,6 @@ const iconBgClass = computed<string>(() => {
   }
 })
 
-const LLM_ICON = 'M9.813 15.904L9 18.75l-.813-2.846a4.5 4.5 0 00-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 003.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 003.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 00-3.09 3.09zM18.259 8.715L18 9.75l-.259-1.035a3.375 3.375 0 00-2.455-2.456L14.25 6l1.036-.259a3.375 3.375 0 002.455-2.456L18 2.25l.259 1.035a3.375 3.375 0 002.456 2.456L21.75 6l-1.035.259a3.375 3.375 0 00-2.456 2.456z'
 const CODE_ICON = 'M17.25 6.75L22.5 12l-5.25 5.25M6.75 17.25L1.5 12l5.25-5.25M14.25 3.75L9.75 20.25'
 const HITL_ICON = 'M15.75 6a3.75 3.75 0 11-7.5 0 3.75 3.75 0 017.5 0zM4.501 20.118a7.5 7.5 0 0114.998 0A17.933 17.933 0 0112 21.75c-2.676 0-5.216-.584-7.499-1.632z'
 const INFO_ICON = 'M11.25 11.25l.041-.02a.75.75 0 011.063.852l-.708 2.836a.75.75 0 001.063.853l.041-.021M21 12a9 9 0 11-18 0 9 9 0 0118 0zm-9-3.75h.008v.008H12V8.25z'
@@ -848,9 +840,6 @@ const iconPath = computed<string>(() => {
   const eq = focusEquation.value
   switch (eq?.equation_type) {
     case 'tool_call': return getTaskTypeIconPath(eq.task_type || '')
-    case 'llm_call':
-    case 'llm_batch':
-    case 'llm_slot':  return LLM_ICON
     case 'code':      return CODE_ICON
     case 'hitl':      return HITL_ICON
     case 'info':      return INFO_ICON
@@ -1154,9 +1143,6 @@ const detailsInputEntries = computed<InputEntry[]>(() => {
     } else if (def && typeof def === 'object') {
       addObjectEntries(def)
     }
-  } else if (t?.equation_type === 'llm_call') {
-    addEntry('system', t.system || t.system_template)
-    addEntry('prompt', t.prompt || t.prompt_template)
   } else {
     addObjectEntries(t?.inputs || t?.definition?.params || t?.definition || null)
   }
@@ -1328,7 +1314,7 @@ watch(editableInputName, () => {
 // hitl, super-node summary, slot iteration) or falls through to the
 // generic "Nothing to show" line.
 const BODY_RENDERABLE_TYPES = new Set([
-  'tool_call', 'llm_call', 'code',
+  'tool_call', 'code',
   'create_set', 'create_grid', 'create_image', 'create_document',
 ])
 const bodyRenderableType = computed<boolean>(() => {

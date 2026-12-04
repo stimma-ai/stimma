@@ -881,7 +881,6 @@ function buildSubSteps(
       kind = 'hitl-approve'
     } else if (
       equationType === 'tool_call'
-      || equationType === 'llm_call'
       || equationType === 'code'
       || equationType === 'create_image'
       || equationType === 'create_layout'
@@ -994,23 +993,17 @@ function buildGroupItem(
 // Decide whether a group of iterations renders as media tiles or text
 // rows. The signal we trust most is "did anything actually produce
 // media?" — once any sibling has populated `result_media_ids`, the row
-// is media-shaped; otherwise we lean on equation-type hints (llm_call
-// always produces a value, never media) so in-flight rows pick the
-// right layout before any iteration completes.
+// is media-shaped; otherwise we lean on equation-type hints so in-flight
+// rows pick the right layout before any iteration completes.
 export function classifyGroupContentKind(
   primaries: (FlowEquation | null)[],
 ): 'media' | 'text' {
   for (const p of primaries) {
     if (p?.result_media_ids && p.result_media_ids.length > 0) return 'media'
   }
-  // No media observed yet. If every iteration's primary is an LLM
-  // call, treat as text — the result will be JSON / a string. Mixed /
-  // tool / code groups default to media so an empty grid of
-  // placeholder tiles still reads as "image work in progress" rather
-  // than flipping layouts mid-run.
-  const types = new Set<string>()
-  for (const p of primaries) if (p) types.add(p.equation_type)
-  if (types.size === 1 && types.has('llm_call')) return 'text'
+  // No media observed yet. Tool / code groups default to media so an
+  // empty grid of placeholder tiles still reads as "image work in
+  // progress" rather than flipping layouts mid-run.
   // A foreach over `code()` ops with completed iterations and no media
   // is text-shaped (code returning a value). Only flip once the
   // iterations have actually finished — otherwise the placeholder

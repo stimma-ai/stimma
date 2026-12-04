@@ -412,8 +412,8 @@ def _append_definition_block(
 ) -> None:
     """Render a compact static definition: output type, tool id, model, etc.
 
-    We intentionally do NOT dump the full source of a code() callable or
-    the full text of an llm() prompt — those already live in program.py,
+    We intentionally do NOT dump the full source of a code() callable —
+    it already lives in program.py,
     which the agent can read_file on demand. Dumping them here bloats the
     tool output without adding information. A one-line preview is enough
     to jog the agent's memory about which step this is."""
@@ -426,21 +426,6 @@ def _append_definition_block(
             lines.append(f"Output type: {d['output_type']}")
         if d.get("description"):
             lines.append(f"Description: {d['description']}")
-        return
-
-    if etype == "llm_call":
-        lines.append("")
-        if d.get("model"):
-            lines.append(f"Model: {d['model']}")
-        prompt = d.get("prompt")
-        if isinstance(prompt, str) and prompt:
-            lines.append(f"Prompt preview: {_first_line(prompt, 200)}")
-        elif prompt is not None:
-            lines.append("Prompt: (built from upstream node at runtime)")
-        if d.get("response_format"):
-            lines.append(
-                f"Response format: {_value_preview(d.get('response_format'), 200)}"
-            )
         return
 
     if etype == "tool_call":
@@ -526,8 +511,8 @@ def _append_input_wiring(
 ) -> None:
     """Show input names → upstream equations and the dependency results.
 
-    This is the single highest-value section for debugging: when a code or
-    llm step fails with a shape mismatch, the agent needs to see the actual
+    This is the single highest-value section for debugging: when a code
+    step fails with a shape mismatch, the agent needs to see the actual
     resolved values that were handed in. We reconstruct them from the
     upstream equations' persisted results (they survive restarts)."""
     by_key = {r["equation_key"]: r for r in rows}
@@ -535,8 +520,8 @@ def _append_input_wiring(
     definition = row.get("definition") or {}
 
     # Map input name → upstream equation key, when the runtime recorded one.
-    # code/info/llm store this as ``_dynamic.inputs`` (or ``_dynamic.prompt``
-    # for llm); other types keep dynamic refs at the top level of _dynamic.
+    # code/info store this as ``_dynamic.inputs``; other types keep dynamic
+    # refs at the top level of _dynamic.
     input_map: dict[str, str] = {}
     dynamic = definition.get("_dynamic") or {}
     if etype in ("code", "info", "create_image", "create_layout"):
@@ -545,15 +530,6 @@ def _append_input_wiring(
             dep_key = _extract_noderef_key(v)
             if dep_key is not None:
                 input_map[k] = dep_key
-    elif etype == "llm_call":
-        # prompt / system / images can each be a NodeRef
-        for slot in ("prompt", "system", "images"):
-            v = dynamic.get(slot)
-            if v is None:
-                continue
-            dep_key = _extract_noderef_key(v)
-            if dep_key is not None:
-                input_map[slot] = dep_key
     elif etype == "tool_call":
         # The runtime stores every NodeRef param under _dynamic directly.
         for k, v in dynamic.items():
@@ -843,7 +819,7 @@ def _loads_or_empty(raw: Any) -> dict[str, Any]:
 def _summarize_definition(etype: str, d: dict[str, Any]) -> dict[str, str]:
     """Compact key/value summary for phase/overview rendering.
 
-    ``_append_definition_block`` handles code/llm/tool equations in the
+    ``_append_definition_block`` handles code/tool equations in the
     equation scope with a fuller treatment; this summary is the fallback
     for everything else (hitl, info, flow_input, control, create_*).
     """
@@ -857,11 +833,6 @@ def _summarize_definition(etype: str, d: dict[str, Any]) -> dict[str, str]:
             out["params"] = ", ".join(
                 f"{k}={_value_preview(v, 40)}" for k, v in params.items()
             )
-    elif etype == "llm_call":
-        if "model" in d:
-            out["model"] = str(d.get("model"))
-        if "prompt" in d:
-            out["prompt"] = _value_preview(d.get("prompt"), 160)
     elif etype == "code":
         out["source"] = _value_preview(d.get("source"), 200)
         if d.get("output_type"):

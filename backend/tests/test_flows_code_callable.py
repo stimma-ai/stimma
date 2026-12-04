@@ -19,10 +19,10 @@ from flow_dsl import (
     build_graph_from_source,
     code,
     foreach,
-    llm,
     output as dsl_output,
     phase,
     flow,
+    tool,
 )
 from flow_runtime.graph import EquationType
 from flow_runtime.store_key import definition_hash_for_code
@@ -51,7 +51,7 @@ def test_named_def_captured():
     @flow(name="r", outputs={"out": dsl_output("str")})
     def r():
         with phase("P"):
-            greeting = llm("whoever")
+            greeting = tool("stub", task_type="text-to-image", prompt="whoever")
             return code(_build_greeting, inputs={"name": greeting}, output_type="text")
 
     g = build_graph_from_callable(r)
@@ -65,7 +65,7 @@ def test_string_form_still_accepted():
     @flow(name="r", outputs={"out": dsl_output("str")})
     def r():
         with phase("P"):
-            greeting = llm("x")
+            greeting = tool("stub", task_type="text-to-image", prompt="x")
             return code(
                 "return g.upper()", inputs={"g": greeting}, output_type="text",
             )
@@ -113,7 +113,7 @@ def test_closure_over_noderef_rejected():
     @flow(name="r", outputs={"o": dsl_output("text")})
     def r():
         with phase("P"):
-            greeting = llm("x")
+            greeting = tool("stub", task_type="text-to-image", prompt="x")
             # BAD: greeting is a NodeRef; accessing it in the lambda body
             # via closure bypasses the runtime's resolution.
             return code(lambda: greeting, inputs={}, output_type="text")
@@ -193,7 +193,7 @@ def test_single_declared_output_allows_bare_return_and_tracks_name():
     @flow(name="r", outputs={"final_photos": dsl_output("list[media]")})
     def r():
         with phase("P"):
-            return llm("x")
+            return tool("stub", task_type="text-to-image", prompt="x")
 
     g = build_graph_from_callable(r)
     assert len(g.output_keys) == 1
@@ -205,7 +205,7 @@ def test_single_declared_output_allows_named_dict_return():
     @flow(name="r", outputs={"final_photos": dsl_output("list[media]")})
     def r():
         with phase("P"):
-            photos = llm("x")
+            photos = tool("stub", task_type="text-to-image", prompt="x")
             return {"final_photos": photos}
 
     g = build_graph_from_callable(r)
@@ -226,8 +226,8 @@ def test_multiple_declared_outputs_require_named_dict_return():
     )
     def r():
         with phase("P"):
-            images = llm("images")
-            _caption = llm("caption")
+            images = tool("stub", task_type="text-to-image", prompt="images")
+            _caption = tool("stub", task_type="text-to-image", prompt="caption")
             return images
 
     with pytest.raises(ProgramLoadError) as exc:
@@ -247,8 +247,8 @@ def test_multiple_declared_outputs_reject_wrong_dict_keys():
     )
     def r():
         with phase("P"):
-            images = llm("images")
-            caption = llm("caption")
+            images = tool("stub", task_type="text-to-image", prompt="images")
+            caption = tool("stub", task_type="text-to-image", prompt="caption")
             return {"images": images, "wrong": caption}
 
     with pytest.raises(ProgramLoadError) as exc:

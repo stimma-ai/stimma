@@ -427,16 +427,6 @@ and wants to preserve most of its original generation setup.""",
         group="library",
         is_async=True,
     ),
-    "llm": SDKMethodHelp(
-        name="llm",
-        signature="await stimma.llm(prompt: str, *, images=None)",
-        summary="Ask the configured language model for text or vision reasoning.",
-        details="""\
-Use stimma.llm() for local reasoning inside a code workflow, especially prompt
-rewriting or structured summaries. Pass images only when needed.""",
-        group="ai",
-        is_async=True,
-    ),
     "progress": SDKMethodHelp(
         name="progress",
         signature="stimma.progress(iterable, *, desc=None)",
@@ -770,7 +760,7 @@ Example:
 }
 
 
-_GROUP_ORDER = ["core", "display", "library", "contact_sheets", "packages", "image", "similarity", "ai"]
+_GROUP_ORDER = ["core", "display", "library", "contact_sheets", "packages", "image", "similarity"]
 _GROUP_LABELS = {
     "core": "Core",
     "display": "Display",
@@ -779,7 +769,6 @@ _GROUP_LABELS = {
     "packages": "Packages",
     "image": "Image",
     "similarity": "Similarity",
-    "ai": "AI",
 }
 _GROUP_DESCRIPTIONS = {
     "core": "generated tools, parallel batches, progress, run times, shared project paths",
@@ -789,7 +778,6 @@ _GROUP_DESCRIPTIONS = {
     "packages": "assemble, preview, edit and save deliverable packages",
     "image": "adjust, filters, rasterize, ffmpeg",
     "similarity": "faces and CLIP: detect_faces, same-person search, similar images, pairwise matrices",
-    "ai": "llm text and vision reasoning",
 }
 
 
@@ -863,7 +851,7 @@ stimma quick reference (inside run_code / run_file):
     Same title alone creates a separate asset. Verify asset_id and revision number in the display receipt.
     await stimma.packages.recipes() lists recipes.
   Editable layout delivery: await stimma.export_layout_html(layout_id, out="application.html") embeds fonts/images; add that file to the package.
-  stimma.* also has: .library (search/browse/get/save), .llm(), .show(), .detect_faces(),
+  stimma.* also has: .library (search/browse/get/save), .show(), .detect_faces(),
     face_similarity/find_faces_like (same person?), clip_similarity/find_similar/pairwise_similarity (looks alike?),
     await stimma.ffmpeg(...) / stimma.ffprobe(...) for workspace-jailed video/audio processing.
 NOT available in run_code (use as agent tools outside run_code): create_layout, bash, view_image, ask_user, browse_web, skill"""

@@ -80,8 +80,6 @@ def _build_transposed_group_steps(
     rows_by_key: dict[str, Row],
     order_index: dict[str, int],
 ) -> list[dict[str, Any]]:
-    if primitive.get("equation_type") == "llm_batch":
-        return _build_leaf_batch_step(primitive, wrappers, rows_by_key, order_index)
     if primitive.get("control_kind") == "foreach":
         nested = _nested_singleton_approve_slots(wrappers, rows_by_key)
         if nested is not None:
@@ -263,60 +261,6 @@ def _build_nested_approve_each_steps(
             ),
         })
     return out
-
-
-def _build_leaf_batch_step(
-    primitive: Row,
-    slots: list[Row],
-    rows_by_key: dict[str, Row],
-    order_index: dict[str, int],
-) -> list[dict[str, Any]]:
-    iterations = [
-        _substep_iteration(slot, slot, rows_by_key)
-        for slot in slots
-    ]
-    represented_keys = [slot["equation_key"] for slot in slots]
-    represented_keys.append(primitive["equation_key"])
-    group_key = f"{primitive['equation_key']}/slot"
-    aggregate = {
-        **_aggregate_iterations(iterations),
-        "queued": sum(1 for i in iterations if i.get("isQueued")),
-    }
-    # A single llm(n=N) batch is ONE upstream call that fills every slot at
-    # once. While that call is in flight the slots all sit "pending", so the
-    # rolled-up "LLM ×N" row would read as idle (a grid of clock glyphs) even
-    # though work is actively happening — the "flow says Running but shows no
-    # feedback" report. Fold the batch equation's own status into the rollup
-    # so the row shows a spinner while generating, and surfaces the failure if
-    # the batch call errors out (e.g. an LLM timeout). Only applies before any
-    # slot has reached a terminal state — once slots resolve, their own
-    # statuses are the truth.
-    batch_status = primitive.get("status")
-    if aggregate["completed"] == 0 and aggregate["failed"] == 0:
-        unstarted = aggregate["total"] - aggregate["computing"]
-        if batch_status == "computing" and aggregate["computing"] == 0 and unstarted > 0:
-            aggregate["computing"] = unstarted
-            aggregate["pending"] = 0
-        elif batch_status == "failed" and unstarted > 0:
-            aggregate["failed"] = unstarted
-            aggregate["computing"] = 0
-            aggregate["pending"] = 0
-    return [{
-        "kind": "group",
-        "groupKey": group_key,
-        "foreach": primitive,
-        "iterations": iterations,
-        "aggregate": aggregate,
-        "totalDurationMs": _aggregate_duration(slots),
-        "displayName": primitive.get("display_name") or "LLM",
-        "cellMode": "tile",
-        "instructions": None,
-        "parentSlots": None,
-        "contentKind": _classify_group_content_kind(slots),
-        "_representedKeys": represented_keys,
-        "_stepId": f"group:{group_key}",
-        "_order": min(order_index.get(k, 10**9) for k in represented_keys),
-    }]
 
 
 def _transpose_direct_children(
@@ -522,16 +466,12 @@ def _public_step(step: dict[str, Any]) -> dict[str, Any]:
 def _is_iteration_primitive(row: Row) -> bool:
     if row.get("equation_type") == "control":
         return row.get("control_kind") in {"foreach", "approve"}
-    if row.get("equation_type") == "llm_batch":
-        return True
     return False
 
 
 def _is_iteration_wrapper(row: Row) -> bool:
     if row.get("equation_type") == "control":
         return row.get("control_kind") in {"foreach_iteration", "slot"}
-    if row.get("equation_type") == "llm_slot":
-        return True
     return False
 
 
@@ -697,8 +637,6 @@ def _substep_kind(eq: Optional[Row]) -> str:
         return "hitl-approve"
     if eq.get("equation_type") in {
         "tool_call",
-        "llm_call",
-        "llm_slot",
         "code",
         "create_image",
         "create_layout",
@@ -798,9 +736,6 @@ def _classify_group_content_kind(primaries: Iterable[Optional[Row]]) -> str:
     values = [p for p in primaries if p is not None]
     if any(p.get("result_media_ids") for p in values):
         return "media"
-    types = {p.get("equation_type") for p in values}
-    if len(types) == 1 and "llm_call" in types:
-        return "text"
     if values and all(p.get("equation_type") == "code" and p.get("status") == "completed" for p in values):
         return "text"
     return "media"

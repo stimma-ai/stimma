@@ -2,7 +2,7 @@
 
 Dry-run reuses the real graph builder and FRP scheduler, but swaps provider
 evaluators for deterministic synthetic ones and runs against temporary state.
-The goal is to catch structural flow bugs before spending real tool/LLM
+The goal is to catch structural flow bugs before spending real tool
 calls: bad dynamic bindings, foreach expansion errors, code() shape mistakes,
 and HITL handoff problems.
 """
@@ -321,9 +321,6 @@ def build_dry_run_registry(media_dir: Path) -> EvaluatorRegistry:
     media_path.write_bytes(_ONE_BY_ONE_PNG)
 
     reg.register("tool_call", DryRunToolEvaluator())
-    reg.register("llm_call", DryRunLLMEvaluator())
-    reg.register("llm_batch", DryRunLLMBatchEvaluator())
-    reg.register("llm_slot", DryRunLLMSlotEvaluator())
     reg.register("code", DryRunCodeEvaluator(media_path))
     reg.register("create_image", DryRunCreateImageEvaluator(media_path))
     reg.register("create_layout", DryRunCreateLayoutEvaluator(media_path))
@@ -351,44 +348,6 @@ class DryRunToolEvaluator:
         )
         media_id = _stable_fake_media_id(request.equation_key)
         return EvaluationResult(value=media_id, media_ids=[media_id])
-
-
-class DryRunLLMEvaluator:
-    async def __call__(self, request: EvaluationRequest) -> EvaluationResult:
-        return EvaluationResult(
-            value=synthesize_response_format(request.definition.get("response_format"))
-        )
-
-
-class DryRunLLMBatchEvaluator:
-    async def __call__(self, request: EvaluationRequest) -> EvaluationResult:
-        n = int(request.definition.get("n", 1) or 1)
-        return EvaluationResult(
-            value=[
-                synthesize_response_format(
-                    request.definition.get("response_format"),
-                    salt=str(i),
-                )
-                for i in range(n)
-            ]
-        )
-
-
-class DryRunLLMSlotEvaluator:
-    async def __call__(self, request: EvaluationRequest) -> EvaluationResult:
-        slot_index = int(request.definition.get("slot_index", -1))
-        batch = request.resolved_inputs.get("batch")
-        if not isinstance(batch, list):
-            raise EvaluatorError(
-                f"llm_slot expected batch list, got {type(batch).__name__}",
-                category=CODE_ERROR,
-            )
-        if slot_index < 0 or slot_index >= len(batch):
-            raise EvaluatorError(
-                f"llm_slot index {slot_index} out of range for batch size {len(batch)}",
-                category=CODE_ERROR,
-            )
-        return EvaluationResult(value=batch[slot_index])
 
 
 class DryRunCodeEvaluator:
@@ -715,29 +674,6 @@ def _auto_resolve_hitl(eq: Equation, resolved_inputs: dict[str, Any]) -> Any:
     raise ValueError(f"unknown HITL type {hitl_type!r}")
 
 
-def synthesize_response_format(response_format: Any, *, salt: str = "") -> Any:
-    if response_format is None:
-        return f"dry-run text{salt}"
-    if not isinstance(response_format, dict):
-        return {"dry_run": True}
-    schema = response_format.get("schema")
-    if not isinstance(schema, dict):
-        return {"dry_run": True}
-    if schema.get("type") == "object" and isinstance(schema.get("properties"), dict):
-        return {
-            str(name): synthesize_jsonschema_prop(prop, salt=salt)
-            for name, prop in schema["properties"].items()
-        }
-    return {
-        str(name): (
-            synthesize_jsonschema_prop(spec, salt=salt)
-            if isinstance(spec, dict)
-            else synthesize_type_string(str(spec), salt=salt)
-        )
-        for name, spec in schema.items()
-    }
-
-
 def synthesize_type_string(type_str: str, *, salt: str = "") -> Any:
     t = (type_str or "json").strip().lower()
     if t.startswith("list[") and t.endswith("]"):
@@ -750,25 +686,6 @@ def synthesize_type_string(type_str: str, *, salt: str = "") -> Any:
         return 1.0
     if t in {"bool", "boolean"}:
         return True
-    return {"dry_run": True}
-
-
-def synthesize_jsonschema_prop(prop: Any, *, salt: str = "") -> Any:
-    if not isinstance(prop, dict):
-        return {"dry_run": True}
-    t = prop.get("type")
-    if t == "array":
-        return [synthesize_jsonschema_prop(prop.get("items") or {}, salt=salt)]
-    if t == "object":
-        props = prop.get("properties") or {}
-        if isinstance(props, dict):
-            return {
-                str(name): synthesize_jsonschema_prop(spec, salt=salt)
-                for name, spec in props.items()
-            }
-        return {"dry_run": True}
-    if isinstance(t, str):
-        return synthesize_type_string(t, salt=salt)
     return {"dry_run": True}
 
 

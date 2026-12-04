@@ -37,8 +37,8 @@ async def test_blocking_code_leaves_backend_responsive(session, test_chat, tmp_p
         return 'SDK reached'
 
     monkeypatch.setattr('numpy.linalg.det', blocking_operation)
-    monkeypatch.setattr(StimmaSDK, 'llm', sdk_call)
-    code = "import numpy as np\nnp.linalg.det([[1]])\nprint(await stimma.llm('hello'))"
+    monkeypatch.setattr(StimmaSDK, 'delegate', sdk_call)
+    code = "import numpy as np\nnp.linalg.det([[1]])\nprint(await stimma.delegate('hello'))"
     if from_file:
         (tmp_path / 'compute.py').write_text(code)
         coro = run_file(file_path='compute.py', session=session, chat_id=test_chat.id, workspace_dir=tmp_path)
@@ -111,8 +111,8 @@ async def test_cancel_propagates_to_backend_sdk_call(session, test_chat, tmp_pat
             await asyncio.sleep(.05)
             cancelled.set()
 
-    monkeypatch.setattr(StimmaSDK, 'llm', blocked)
-    task = asyncio.create_task(run_code(code="await stimma.llm('wait')", session=session,
+    monkeypatch.setattr(StimmaSDK, 'delegate', blocked)
+    task = asyncio.create_task(run_code(code="await stimma.delegate('wait')", session=session,
                                        chat_id=test_chat.id, workspace_dir=tmp_path))
     await asyncio.wait_for(entered.wait(), 3)
     task.cancel()
@@ -127,9 +127,9 @@ async def test_nested_sdk_code_reuses_workspace_lease(session, test_chat, tmp_pa
         return await run_code(code="print('nested run')", session=self.session,
                               chat_id=self.chat_id, workspace_dir=self.workspace_dir)
 
-    monkeypatch.setattr(StimmaSDK, 'llm', nested)
+    monkeypatch.setattr(StimmaSDK, 'delegate', nested)
     result = await asyncio.wait_for(run_code(
-        code="print(await stimma.llm('nested'))", session=session,
+        code="print(await stimma.delegate('nested'))", session=session,
         chat_id=test_chat.id, workspace_dir=tmp_path,
     ), 3)
     assert result == 'nested run'

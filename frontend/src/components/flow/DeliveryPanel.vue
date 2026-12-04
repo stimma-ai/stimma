@@ -12,7 +12,7 @@
         <span class="flex-shrink-0 font-mono text-xs tabular-nums text-content-muted">{{ group.iterations.length }}</span>
       </div>
 
-      <!-- Text-shaped outputs (llm() strings, code() returning a value) get
+      <!-- Text-shaped outputs (code() returning a value) get
            the full-width row stack so multi-line content reads cleanly.
            Media outputs keep the tile grid. Mirrors IterationGroup so the
            Outputs panel and the per-step group treat the same iteration
@@ -211,7 +211,7 @@ const groups = computed<OutputGroup[]>(() => {
 
   // Classify each group as text- or media-shaped using the same rule
   // IterationGroup uses (any iteration produced media → media; pure
-  // llm()/completed-code() with no media → text). Done after population
+  // completed code() with no media → text). Done after population
   // so the classifier sees every primary in the group.
   for (const g of byKey.values()) {
     g.contentKind = classifyGroupContentKind(g.iterations.map((i) => i.primary))

@@ -34,7 +34,7 @@ class ChatGrant:
     generation: int = 0
     kind: str = "chat"
     # The chat's resolved model for this session: what its calls run Stimma's own
-    # model work on (a delegated task, stimma.llm, stimma.delegate).
+    # model work on (a delegated task, stimma.delegate).
     model_slug: Optional[str] = None
 
     @property

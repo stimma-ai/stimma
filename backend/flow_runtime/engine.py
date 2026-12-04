@@ -39,7 +39,6 @@ from .evaluators import (
     EvaluationResult,
     EvaluatorError,
     EvaluatorRegistry,
-    LLM_ERROR,
     RESOURCE_ERROR,
     TOOL_ERROR,
     TOOL_UNAVAILABLE,
@@ -77,9 +76,6 @@ log = logging.getLogger(__name__)
 # iteration's distinct seed.
 _SEED_KEYED_EQUATION_TYPES = frozenset({
     EquationType.TOOL_CALL,
-    EquationType.LLM_CALL,
-    EquationType.LLM_BATCH,
-    EquationType.LLM_SLOT,
 })
 
 
@@ -205,7 +201,7 @@ class FlowRun:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._tools_changed_cb: Optional[Callable[[], None]] = None
         # Correlation run id for this flow run — stable across pause/resume
-        # so all of the run's Stimma Cloud LLM calls group together.
+        # so all of the run's Stimma Cloud requests group together.
         self._correlation_run_id = str(uuid.uuid4())
 
     # ------------------------------------------------------------------
@@ -996,17 +992,6 @@ class FlowRun:
             direct_target_key=equation_key,
         )
 
-        # LLM_BATCH invalidation: the cascade below will reset slot children
-        # to PENDING, but we also need their attempts back at 1 so their
-        # re-eval takes from the fresh batch result instead of doing
-        # peer-aware solo-gen (which is the attempt>1 path). Solo-gen is
-        # only correct when the user directly invalidates ONE slot.
-        if direct and eq.equation_type == EquationType.LLM_BATCH:
-            for child_key in self.graph.dependents_of(equation_key):
-                child = self.graph.try_get(child_key)
-                if child is not None and child.equation_type == EquationType.LLM_SLOT:
-                    child.attempt = 1
-
         count = 1
         for dep_key in descendants:
             dep = self.graph.try_get(dep_key)
@@ -1048,8 +1033,8 @@ class FlowRun:
         """Return the slot-local roots that must rerun when approving rejects.
 
         The approve equation depends on the candidate asset. For a scoped
-        generator like ``llm -> code -> tool -> approve``, rejecting the image
-        must rerun the prompt LLM too. Walk upstream from the candidate while
+        generator like ``code -> tool -> approve``, rejecting the image
+        must rerun the code step too. Walk upstream from the candidate while
         staying inside the same slot wrapper and invalidate the earliest
         slot-local producers.
         """
@@ -1089,7 +1074,7 @@ class FlowRun:
         because that is what the user sees. For ``hitl.approve`` slots, the
         semantic replacement unit is the whole generator body that feeds the
         slot's auto-injected approve equation. If that body is
-        ``llm -> code -> tool -> approve``, invalidating only the visible
+        ``code -> tool -> approve``, invalidating only the visible
         tool keeps the old prompt. Redirect candidate invalidation to the same
         roots used by an explicit HITL reject.
         """
@@ -1360,7 +1345,7 @@ class FlowRun:
 
     async def _run_loop(self) -> None:
         # Correlation scope for Stimma Cloud LLM requests: equation
-        # evaluations (llm_call nodes etc.) run in tasks created inside this
+        # evaluations run in tasks created inside this
         # loop and inherit the flow context + run id via contextvars.
         from llm_correlation import llm_correlation_context
 
@@ -2071,16 +2056,6 @@ class FlowRun:
                 else:
                     eq.result = results
                 eq.result_media_ids = self._collect_foreach_media_ids(eq)
-            elif kind == "llm_gather":
-                # Assemble the llm(n=N) list from the slot equations, in
-                # slot order. Runs only once every slot dependency is
-                # COMPLETED, so results are always present.
-                batch_key = eq.definition["batch_key"]
-                n = int(eq.definition.get("n") or 0)
-                eq.result = [
-                    self.graph.get(f"{batch_key}/slot:{i}").result
-                    for i in range(n)
-                ]
             elif kind == "zip_nodes":
                 eq.result = self._collect_zip_result(eq)
                 eq.result_media_ids = list(dict.fromkeys(
@@ -2288,11 +2263,7 @@ class FlowRun:
             if (
                 deferred.kind == "foreach"
                 and not deferred.early_blocked
-                and (
-                    input_eq.definition.get("control_kind")
-                    in ("foreach", "approve", "llm_gather")
-                    or input_eq.equation_type == EquationType.LLM_BATCH
-                )
+                and input_eq.definition.get("control_kind") in ("foreach", "approve")
                 and getattr(input_eq, "_iteration_keys_cache", None) is not None
             ):
                 mode = "early"
@@ -2436,9 +2407,6 @@ def _is_inside_foreach_iteration(equation_key: str) -> bool:
     sits inside (or is) a foreach-iteration wrapper. The equation key
     format uses `:` to separate a function name from its iteration key,
     while `/` separates nesting levels.
-
-    LLM slots use `slot:N`; they are not foreach iterations and should not
-    expose the foreach-only "skip" action.
     """
     if not equation_key:
         return False
@@ -2449,11 +2417,7 @@ def _is_inside_foreach_iteration(equation_key: str) -> bool:
 
 
 def _is_foreach_iteration_segment(segment: str) -> bool:
-    if ":" not in segment:
-        return False
-    if segment.startswith("slot:"):
-        return False
-    return True
+    return ":" in segment
 
 
 def _iteration_prefix_for(equation_key: str) -> Optional[str]:

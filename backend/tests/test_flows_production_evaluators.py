@@ -1,17 +1,15 @@
 """Tests for the production evaluator registry (Phase 5.5 gap filler).
 
-Covers the three production evaluators in ``flow_runtime.production_evaluators``:
+Covers the production evaluators in ``flow_runtime.production_evaluators``:
 
   - ``ToolCallEvaluator`` submits through the generation path and tags
     produced media with a flow marker.
-  - ``LLMEvaluator`` renders the DSL prompt template and parses structured
-    output when ``response_format`` is set.
   - ``CodeEvaluator`` executes ``code()`` snippets via the agent's sandbox
     primitives with ``resolved_inputs`` bound as globals.
 
 Plus the registry wiring + exception-to-category mapping + an integration
 test that runs a ``tool() → code()`` flow through a real ``FlowRuntime``
-with mocked providers. External services (generation queue, LLM, library
+with mocked providers. External services (generation queue, library
 DB) are mocked in every unit test — the goal is to verify the flow
 runtime's contract with the evaluator surface, not re-test the agent's
 generation path.
@@ -20,11 +18,9 @@ generation path.
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import tempfile
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -41,7 +37,6 @@ from flow_runtime import (
 )
 from flow_runtime.evaluators import (
     CODE_ERROR,
-    LLM_ERROR,
     RESOURCE_ERROR,
     TOOL_ERROR,
     TRANSIENT,
@@ -53,11 +48,9 @@ from flow_runtime.production_evaluators import (
     CreateGridEvaluator,
     CreateSetEvaluator,
     InfoEvaluator,
-    LLMEvaluator,
     ToolCallEvaluator,
     _classify_tool_error,
     _format_info_value,
-    _parse_structured_response,
     build_production_registry,
 )
 
@@ -100,36 +93,6 @@ def _tool_request(
         seed=seed,
         flow_id=flow_id,
         phase_path=list(phase_path or ["Stage 1"]),
-    )
-
-
-def _llm_request(
-    *,
-    prompt_template: str,
-    prompt_bindings: dict | None = None,
-    response_format=None,
-    system_template: str = "",
-    images: Any = None,
-) -> EvaluationRequest:
-    resolved: dict = {}
-    if prompt_bindings:
-        resolved["prompt"] = prompt_bindings
-    if images is not None:
-        resolved["images"] = images
-    return EvaluationRequest(
-        equation_key="r/llm$0",
-        equation_type="llm_call",
-        attempt=1,
-        definition={
-            "model": "stub",
-            "prompt_template": prompt_template,
-            "system_template": system_template,
-            "response_format": response_format,
-            "definition_hash": "deadbeef",
-        },
-        resolved_inputs=resolved,
-        flow_id=1,
-        phase_path=[],
     )
 
 
@@ -369,306 +332,6 @@ async def _noop_tag(*args, **kwargs):
 # ---------------------------------------------------------------------------
 
 
-class TestLLMEvaluator:
-    @pytest.mark.asyncio
-    async def test_plain_text_returns_raw_content(self):
-        async def fake_resolve_config(role):
-            return SimpleNamespace(model=role)
-
-        async def fake_completion(config, messages, **kwargs):
-            # Echo the prompt back — we only care about the render here.
-            assert messages[0]["role"] == "user"
-            return SimpleNamespace(content="hello world")
-
-        ev = LLMEvaluator(
-            completion=fake_completion, resolve_config=fake_resolve_config,
-        )
-        result = await ev(_llm_request(prompt_template="say hi"))
-        assert result.value == "hello world"
-
-    @pytest.mark.asyncio
-    async def test_template_renders_bindings(self):
-        captured: dict = {}
-
-        async def fake_resolve_config(role):
-            return object()
-
-        async def fake_completion(config, messages, **kwargs):
-            captured["user"] = messages[-1]["content"]
-            return SimpleNamespace(content='{"x": 1}')
-
-        ev = LLMEvaluator(
-            completion=fake_completion, resolve_config=fake_resolve_config,
-        )
-        await ev(
-            _llm_request(
-                prompt_template="hello {0}",
-                prompt_bindings={"0": "world"},
-            )
-        )
-        assert captured["user"] == "hello world"
-
-    @pytest.mark.asyncio
-    async def test_response_format_parses_json(self):
-        async def fake_resolve_config(role):
-            return object()
-
-        async def fake_completion(config, messages, **kwargs):
-            return SimpleNamespace(content='{"title": "ok", "items": [1, 2]}')
-
-        ev = LLMEvaluator(
-            completion=fake_completion, resolve_config=fake_resolve_config,
-        )
-        result = await ev(
-            _llm_request(
-                prompt_template="give me json",
-                response_format={"type": "object"},
-            )
-        )
-        assert result.value == {"title": "ok", "items": [1, 2]}
-
-    @pytest.mark.asyncio
-    async def test_response_format_adds_json_instruction_to_prompt(self):
-        captured: dict = {}
-
-        async def fake_resolve_config(role):
-            return object()
-
-        async def fake_completion(config, messages, **kwargs):
-            captured["messages"] = messages
-            return SimpleNamespace(content='{"prompt": "ok"}')
-
-        ev = LLMEvaluator(
-            completion=fake_completion, resolve_config=fake_resolve_config,
-        )
-        result = await ev(
-            _llm_request(
-                prompt_template="generate a prompt",
-                response_format={"schema": {"prompt": "str"}},
-            )
-        )
-
-        user_content = captured["messages"][-1]["content"]
-        assert "Return ONLY valid JSON" in user_content
-        assert '"prompt": "str"' in user_content
-        assert result.value == {"prompt": "ok"}
-
-    @pytest.mark.asyncio
-    async def test_response_format_rejects_invalid_json_as_llm_error(self):
-        async def fake_resolve_config(role):
-            return object()
-
-        async def fake_completion(config, messages, **kwargs):
-            return SimpleNamespace(content="not json at all")
-
-        ev = LLMEvaluator(
-            completion=fake_completion, resolve_config=fake_resolve_config,
-        )
-        with pytest.raises(EvaluatorError) as ei:
-            await ev(
-                _llm_request(
-                    prompt_template="",
-                    response_format={"type": "object"},
-                )
-            )
-        assert ei.value.category == LLM_ERROR
-
-    @pytest.mark.asyncio
-    async def test_fenced_json_is_accepted(self):
-        async def fake_resolve_config(role):
-            return object()
-
-        async def fake_completion(config, messages, **kwargs):
-            return SimpleNamespace(content="```json\n{\"k\": 1}\n```")
-
-        ev = LLMEvaluator(
-            completion=fake_completion, resolve_config=fake_resolve_config,
-        )
-        result = await ev(
-            _llm_request(prompt_template="", response_format="object")
-        )
-        assert result.value == {"k": 1}
-
-    @pytest.mark.asyncio
-    async def test_think_default_disables_thinking(self):
-        captured: dict = {}
-
-        async def fake_resolve_config(role):
-            return object()
-
-        async def fake_completion(config, messages, **kwargs):
-            captured.update(kwargs)
-            return SimpleNamespace(content="ok")
-
-        ev = LLMEvaluator(
-            completion=fake_completion, resolve_config=fake_resolve_config,
-        )
-        await ev(_llm_request(prompt_template="hi"))
-        assert captured["extra_body"] == {
-            "chat_template_kwargs": {"enable_thinking": False},
-        }
-        assert "thinking" not in captured
-
-    @pytest.mark.asyncio
-    async def test_think_true_enables_thinking(self):
-        captured: dict = {}
-
-        async def fake_resolve_config(role):
-            return object()
-
-        async def fake_completion(config, messages, **kwargs):
-            captured.update(kwargs)
-            return SimpleNamespace(content="ok")
-
-        ev = LLMEvaluator(
-            completion=fake_completion, resolve_config=fake_resolve_config,
-        )
-        req = _llm_request(prompt_template="hi")
-        req.definition["think"] = True
-        await ev(req)
-        assert captured["extra_body"] == {
-            "chat_template_kwargs": {"enable_thinking": True},
-        }
-        assert captured["thinking"] == {"type": "enabled", "budget_tokens": 1024}
-
-    @pytest.mark.asyncio
-    async def test_images_single_media_id_builds_vision_content(self):
-        captured: dict = {}
-
-        async def fake_resolve_config(role):
-            return object()
-
-        async def fake_completion(config, messages, **kwargs):
-            captured["messages"] = messages
-            return SimpleNamespace(content="it's a cat")
-
-        async def fake_resolve_image(media_id: int):
-            assert media_id == 101
-            return b"\x89PNG\r\n\x1a\nfake", "image/png"
-
-        ev = LLMEvaluator(
-            completion=fake_completion,
-            resolve_config=fake_resolve_config,
-            resolve_image=fake_resolve_image,
-        )
-        result = await ev(_llm_request(prompt_template="describe", images=101))
-        assert result.value == "it's a cat"
-
-        # User message is a content-block list with text + one image_url.
-        user = captured["messages"][-1]
-        assert user["role"] == "user"
-        assert isinstance(user["content"], list)
-        assert user["content"][0] == {"type": "text", "text": "describe"}
-        assert user["content"][1]["type"] == "image_url"
-        expected_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode("ascii")
-        assert user["content"][1]["image_url"]["url"] == (
-            f"data:image/png;base64,{expected_b64}"
-        )
-
-    @pytest.mark.asyncio
-    async def test_images_list_attaches_every_block_in_order(self):
-        captured: dict = {}
-
-        async def fake_resolve_config(role):
-            return object()
-
-        async def fake_completion(config, messages, **kwargs):
-            captured["messages"] = messages
-            return SimpleNamespace(content="candidate 2")
-
-        seen: list[int] = []
-
-        async def fake_resolve_image(media_id: int):
-            seen.append(media_id)
-            return f"bytes-{media_id}".encode(), "image/jpeg"
-
-        ev = LLMEvaluator(
-            completion=fake_completion,
-            resolve_config=fake_resolve_config,
-            resolve_image=fake_resolve_image,
-        )
-        await ev(_llm_request(prompt_template="pick one", images=[7, 8, 9]))
-        # Order preserved — important for "best of N" prompts referring to
-        # candidates by index.
-        assert seen == [7, 8, 9]
-        user = captured["messages"][-1]
-        blocks = user["content"][1:]
-        assert [b["type"] for b in blocks] == ["image_url"] * 3
-
-    @pytest.mark.asyncio
-    async def test_images_none_sends_plain_text_user_message(self):
-        """No images= → content stays a bare string, matching text-only path."""
-        captured: dict = {}
-
-        async def fake_resolve_config(role):
-            return object()
-
-        async def fake_completion(config, messages, **kwargs):
-            captured["messages"] = messages
-            return SimpleNamespace(content="ok")
-
-        ev = LLMEvaluator(
-            completion=fake_completion, resolve_config=fake_resolve_config,
-        )
-        await ev(_llm_request(prompt_template="hi"))
-        user = captured["messages"][-1]
-        assert user["content"] == "hi"
-
-    @pytest.mark.asyncio
-    async def test_image_load_failure_raises_resource_error(self):
-        async def fake_resolve_config(role):
-            return object()
-
-        async def fake_completion(config, messages, **kwargs):
-            raise AssertionError("should not reach completion when load fails")
-
-        async def fake_resolve_image(media_id: int):
-            raise FileNotFoundError(f"media {media_id} missing")
-
-        ev = LLMEvaluator(
-            completion=fake_completion,
-            resolve_config=fake_resolve_config,
-            resolve_image=fake_resolve_image,
-        )
-        with pytest.raises(EvaluatorError) as ei:
-            await ev(_llm_request(prompt_template="describe", images=999))
-        assert ei.value.category == RESOURCE_ERROR
-
-    @pytest.mark.asyncio
-    async def test_non_int_image_binding_raises_llm_error(self):
-        """Defense in depth: evaluator rejects a malformed binding even if
-        the DSL layer was bypassed. Media IDs are ints at this layer."""
-        async def fake_resolve_config(role):
-            return object()
-
-        async def fake_completion(config, messages, **kwargs):
-            raise AssertionError("should not reach completion")
-
-        ev = LLMEvaluator(
-            completion=fake_completion, resolve_config=fake_resolve_config,
-        )
-        with pytest.raises(EvaluatorError) as ei:
-            await ev(_llm_request(prompt_template="x", images="/tmp/c.png"))
-        assert ei.value.category == LLM_ERROR
-
-
-class TestParseStructuredResponse:
-    """Unit-level coverage for the JSON parser so category mapping stays tight."""
-
-    def test_none_format_returns_raw(self):
-        assert _parse_structured_response("hello", None) == "hello"
-
-    def test_empty_content_errors_as_llm_error(self):
-        with pytest.raises(EvaluatorError) as ei:
-            _parse_structured_response("", {"type": "object"})
-        assert ei.value.category == LLM_ERROR
-
-
-# ---------------------------------------------------------------------------
-# Code evaluator
-# ---------------------------------------------------------------------------
-
-
 class TestCodeEvaluator:
     @pytest.mark.asyncio
     async def test_runs_snippet_with_bound_inputs(self):
@@ -733,11 +396,16 @@ class TestClassifyToolError:
 
 
 class TestBuildProductionRegistry:
-    def test_resolves_all_three_keys(self):
+    def test_resolves_tool_and_code(self):
         reg = build_production_registry()
         assert reg.resolve("tool_call") is not None
-        assert reg.resolve("llm_call") is not None
         assert reg.resolve("code") is not None
+
+    def test_no_model_steps(self):
+        reg = build_production_registry()
+        for key in ("llm_call", "llm_batch", "llm_slot"):
+            with pytest.raises(KeyError):
+                reg.resolve(key)
 
     def test_overrides_are_respected(self):
         async def stub_tool(req):

@@ -3,12 +3,11 @@
 The runtime's scheduler hands each ready equation to the appropriate
 evaluator. For Phase 2 we keep this indirection small and testable:
 
-  - tests supply a dict of evaluators (tool -> lambda, llm -> lambda,
-    code -> lambda) so integration tests can drive the scheduler without
+  - tests supply a dict of evaluators (tool -> lambda, code -> lambda) so integration tests can drive the scheduler without
     hitting real providers.
   - production wiring (done in Phase 3 when we wire the flow agent) will
-    provide concrete evaluators that call the existing `generation_queue`,
-    `llm_completion`, and `run_code_in_sandbox`.
+    provide concrete evaluators that call the existing `generation_queue`
+    and `run_code_in_sandbox`.
 
 The protocol is intentionally async. Evaluators return `EvaluatorResult`
 which the runtime uses to update equation state and fire store writes.
@@ -41,7 +40,6 @@ class EvaluatorError(RuntimeError):
 TRANSIENT = "transient"
 TOOL_ERROR = "tool_error"
 CODE_ERROR = "code_error"
-LLM_ERROR = "llm_error"
 RESOURCE_ERROR = "resource"
 # Tool referenced by a tool_call equation isn't registered. Not treated as
 # a failure — engine parks the equation in WAITING_FOR_TOOL and resets it
@@ -97,7 +95,6 @@ class EvaluatorRegistry:
 
     Keys used:
       - 'tool_call'
-      - 'llm_call'
       - 'code'
       - 'hitl.select', 'hitl.approve'
     """
@@ -144,7 +141,6 @@ def classify_exception(exc: BaseException) -> str:
 
 RETRY_POLICY = {
     TRANSIENT: 3,    # 3 retries with exponential backoff
-    LLM_ERROR: 1,    # single retry
     TOOL_ERROR: 0,   # no retry
     CODE_ERROR: 0,   # no retry
     RESOURCE_ERROR: 0,  # pause the flow (handled by runtime)

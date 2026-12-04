@@ -163,7 +163,7 @@
       <!-- HITL approve cells: layout depends on contentKind. Media
            candidates use the existing 4-col tile grid (square thumbs +
            buttons). Text candidates render as a vertical row stack so
-           multi-line LLM outputs read at full width with the
+           multi-line text outputs read at full width with the
            Approve/Replace controls pinned right. -->
       <div
         v-if="group.cellMode === 'hitl-approve' && group.contentKind === 'text'"
@@ -195,7 +195,7 @@
         />
       </div>
 
-      <!-- Producer rows: text iterations (llm() loops, code() with
+      <!-- Producer rows: text iterations (code() with
            non-media output) render as a vertical stack of full-width
            rows. Media iterations keep the tile grid (3→6 cols inline,
            denser at compact, summary ribbon at the high end). -->

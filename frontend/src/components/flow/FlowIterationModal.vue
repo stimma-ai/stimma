@@ -165,7 +165,6 @@ const toolTitle = computed(() => {
   if (!eq) return ''
   if (resolvedTool.value?.name) return resolvedTool.value.name
   if (eq.display_name) return eq.display_name
-  if (eq.equation_type === 'llm_call') return 'LLM'
   if (eq.equation_type === 'code') return 'Code'
   if (eq.tool_id) {
     const parts = eq.tool_id.split(':').filter(Boolean)
@@ -180,7 +179,6 @@ const headerIconBgClass = computed(() => {
   const eq = focalEquation.value
   if (!eq) return DEFAULT_TASK_TYPE_GRADIENT_CLASS
   if (eq.equation_type === 'tool_call') return getTaskTypeGradientClass(eq.task_type || '')
-  if (eq.equation_type === 'llm_call') return 'bg-gradient-to-br from-blue-500/80 to-blue-700/80'
   if (eq.equation_type === 'code') return 'bg-gradient-to-br from-emerald-500/80 to-emerald-700/80'
   return DEFAULT_TASK_TYPE_GRADIENT_CLASS
 })
@@ -189,7 +187,6 @@ const headerIconPath = computed(() => {
   const eq = focalEquation.value
   if (!eq) return DEFAULT_TASK_TYPE_ICON_PATH
   if (eq.equation_type === 'tool_call') return getTaskTypeIconPath(eq.task_type || '')
-  if (eq.equation_type === 'llm_call') return 'M9.813 15.904L9 18.75l-.813-2.846a4.5 4.5 0 00-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 003.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 003.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 00-3.09 3.09z'
   if (eq.equation_type === 'code') return 'M17.25 6.75L22.5 12l-5.25 5.25M6.75 17.25L1.5 12l5.25-5.25M14.25 3.75L9.75 20.25'
   return DEFAULT_TASK_TYPE_ICON_PATH
 })
@@ -270,13 +267,6 @@ const inputEntries = computed<InputEntry[]>(() => {
     || t?.equation_type === 'rasterize_layout'
   ) {
     addObjectEntries(t.inputs || null)
-  } else if (t?.equation_type === 'llm_call') {
-    if (t.prompt) {
-      entries.push({ key: 'prompt', label: 'Prompt', value: formatParamValue('prompt', t.prompt), fullWidth: true })
-    }
-    if (t.system) {
-      entries.push({ key: 'system', label: 'System', value: formatParamValue('system', t.system), fullWidth: true })
-    }
   } else if (t?.definition && typeof t.definition === 'object') {
     addObjectEntries(t.definition.params || t.definition.inputs || t.definition)
   }

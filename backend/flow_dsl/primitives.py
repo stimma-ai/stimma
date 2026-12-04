@@ -1,4 +1,4 @@
-"""DSL primitives — @flow, phase, foreach, tool, llm, code, hitl.*, zip_nodes.
+"""DSL primitives — @flow, phase, foreach, tool, code, hitl.*, zip_nodes.
 
 This is the Python surface the flow agent imports. Each primitive
 registers an equation in the graph and returns a NodeRef (a value
@@ -40,7 +40,6 @@ from flow_runtime.keys import (
     canonical_json_hash,
     encode_iteration_key,
     make_nested_dsl_key,
-    make_nested_foreach_iteration_key,
     validate_function_name,
 )
 from flow_runtime.store_key import (
@@ -53,9 +52,6 @@ from flow_runtime.store_key import (
     definition_hash_for_create_set,
     definition_hash_for_fetch_media,
     definition_hash_for_info,
-    definition_hash_for_llm,
-    definition_hash_for_llm_batch,
-    definition_hash_for_llm_slot,
     definition_hash_for_rasterize_layout,
     definition_hash_for_tool,
     definition_hash_for_web_search,
@@ -77,7 +73,6 @@ from .shapes import (
     parse_tool_param_expectations,
     shape_from_code_output_type,
     shape_from_literal,
-    shape_from_response_format,
     shape_from_type_string,
     shape_matches_array,
     shape_matches_scalar_kind,
@@ -540,7 +535,7 @@ def _tool_param_suggestion(
     )
 
 
-# ----- Core primitives: tool / llm / code -----------------------------------
+# ----- Core primitives: tool / code ----------------------------------------
 
 
 _TASK_TYPE_MISSING = object()
@@ -687,294 +682,16 @@ def _tool_output_element_shape(tool_id: str) -> Shape:
     return Scalar(kind="media")
 
 
-# Legacy role aliases. Programs written before flows named their model use
-# these; they still resolve, so an old flow keeps running untouched.
-_LLM_LEGACY_MODELS = ("agent", "agent-fast")
+LLM_REMOVED_MESSAGE = "llm() is gone: flows can't ask a model to write text anymore."
+LLM_REMOVED_SUGGESTION = (
+    "Write the text into the flow yourself, or add an input so the person "
+    "running the flow can type it."
+)
 
 
-def llm(
-    prompt: Any,
-    *,
-    model: Optional[str] = None,
-    think: bool = False,
-    response_format: Any = None,
-    system: Optional[str] = None,
-    images: Any = None,
-    n: int = 1,
-) -> NodeRef:
-    ctx = current_context()
-
-    if model is not None and (not isinstance(model, str) or not model.strip()):
-        raise DSLMisuseError(
-            f"llm(): model must be a model slug string; got {model!r}",
-            suggestion=(
-                "Pass a slug from the user's available models, e.g. "
-                "model='stimma:claude-sonnet-5-5'. Omit model= to use the model "
-                "configured for flows. The slug is written into the program on "
-                "purpose: a flow keeps running on the model it was built and "
-                "tested against instead of drifting when Settings change."
-            ),
-        )
-
-    if not isinstance(think, bool):
-        raise DSLMisuseError(
-            f"llm(): think must be True or False; got {think!r}",
-        )
-
-    if not isinstance(n, int) or n < 1:
-        raise DSLMisuseError(
-            f"llm(n={n!r}): n must be a positive integer",
-            suggestion=(
-                "Omit n= (default 1) for a single call. Pass n=N for N diverse "
-                "outputs: one fast call plans N distinct directions, then each "
-                "slot expands its direction with its own parallel LLM call. "
-                "Each slot is independently invalidatable and solo-regenerated "
-                "with peer context. Use n=N only when you want slot-level "
-                "re-roll."
-            ),
-        )
-
-    images_binding = _validate_llm_images(images)
-
-    prompt_template, prompt_dynamic = _template_of(prompt)
-    system_template, system_dynamic = _template_of(system) if system is not None else ("", {})
-
-    dynamic: dict[str, Any] = {}
-    if prompt_dynamic:
-        dynamic["prompt"] = prompt_dynamic
-    if isinstance(prompt, NodeRef):
-        dynamic["prompt_value"] = prompt
-    if system_dynamic:
-        dynamic["system"] = system_dynamic
-    if images_binding is not None:
-        dynamic["images"] = images_binding
-
-    if n == 1:
-        definition = {
-            "model": model,
-            "think": think,
-            "prompt_template": prompt_template,
-            "system_template": system_template,
-            "response_format": response_format,
-            "definition_hash": definition_hash_for_llm(
-                model,
-                prompt_template,
-                system_template=system_template,
-                response_format=response_format,
-                think=think,
-            ),
-        }
-        return _register_nested_equation(
-            ctx,
-            "llm",
-            EquationType.LLM_CALL,
-            definition,
-            dynamic,
-            shape=shape_from_response_format(response_format),
-        )
-
-    # n > 1: batched generation with per-slot invalidation.
-    # Register 1 LLM_BATCH equation (one fast call planning N seed
-    # directions), N LLM_SLOT equations (one per index, depend on batch,
-    # each expanding its seed into the actual item with its own parallel
-    # LLM call), and 1 hidden llm_gather control equation assembling the
-    # final list from the slots. The returned NodeRef points at the gather
-    # and is marked collection=True with positional iteration keys
-    # "0".."N-1" so foreach() over it iterates in slot order, with each
-    # iteration depending on its specific slot equation (via foreach
-    # early-expansion). That path is what makes per-slot invalidation
-    # cascade to the downstream items a user actually cares about — e.g.
-    # re-rolling one prompt re-fires only the image group that prompt feeds
-    # into, not all N.
-    batch_definition = {
-        "model": model,
-        "think": think,
-        "prompt_template": prompt_template,
-        "system_template": system_template,
-        "response_format": response_format,
-        "n": n,
-        "definition_hash": definition_hash_for_llm_batch(
-            model,
-            prompt_template,
-            n,
-            system_template=system_template,
-            response_format=response_format,
-            think=think,
-        ),
-    }
-    slot_shape = shape_from_response_format(response_format)
-    batch_node = _register_nested_equation(
-        ctx,
-        "llm",
-        EquationType.LLM_BATCH,
-        batch_definition,
-        dynamic,
-        collection=True,
-        iteration_key_source=IterationKeySource(
-            IterationKeySource.POSITIONAL, "llm_slot"
-        ),
-        shape=ListShape(element=slot_shape),
-    )
-    batch_key = batch_node.equation_key
-
-    # Set the batch's iteration-keys cache so foreach early-expansion can
-    # fire before the batch evaluates. Matches the pattern used by foreach
-    # wrappers themselves (engine.py _expand_foreach sets it there).
-    batch_eq = ctx.graph.get(batch_key)
-    setattr(batch_eq, "_iteration_keys_cache", [str(i) for i in range(n)])
-
-    for i in range(n):
-        slot_key = make_nested_foreach_iteration_key(batch_key, "slot", str(i))
-        slot_definition = {
-            "control_kind": "llm_slot",
-            "batch_key": batch_key,
-            "slot_index": i,
-            "iteration_key": str(i),
-            "response_format": response_format,
-            "definition_hash": definition_hash_for_llm_slot(batch_key, i),
-        }
-        # Slot carries the same prompt/system/images bindings as the batch
-        # so the solo-gen path (attempt > 1) can re-render the user's
-        # template without going back to the batch's resolved_inputs —
-        # which aren't persisted. "batch" is an extra binding that
-        # resolves to the batch equation's list result.
-        slot_dynamic: dict[str, Any] = dict(dynamic)
-        slot_dynamic["batch"] = NodeRef(equation_key=batch_key)
-        slot_deps = sorted({
-            ref.equation_key for ref in _collect_noderefs(list(slot_dynamic.values()))
-        })
-        slot_eq = Equation(
-            key=slot_key,
-            equation_type=EquationType.LLM_SLOT,
-            definition=slot_definition,
-            dependencies=slot_deps,
-            phase_path=list(ctx.current_frame.phase_stack),
-        )
-        slot_eq.definition.setdefault("_dynamic", slot_dynamic)
-        ctx.graph.add_equation(slot_eq)
-        ctx.current_frame.registered_equations.append(
-            (tuple(ctx.current_frame.phase_stack), slot_key)
-        )
-
-    # Hidden gather: assembles the final list from the slots so direct
-    # (non-foreach) consumers — `return prompts`, code() bindings — see the
-    # slots' actual values, including post-re-roll ones, instead of the
-    # batch's seed list. Keyed under the batch so timeline grouping and
-    # subtree operations treat it as part of the llm(n=N) unit; foreach over
-    # the returned NodeRef still early-expands against the slot children via
-    # iteration_children_root.
-    gather_key = f"{batch_key}/gather"
-    gather_eq = Equation(
-        key=gather_key,
-        equation_type=EquationType.CONTROL,
-        definition={
-            "control_kind": "llm_gather",
-            "batch_key": batch_key,
-            "n": n,
-            "iteration_children_root": batch_key,
-        },
-        dependencies=[
-            make_nested_foreach_iteration_key(batch_key, "slot", str(i))
-            for i in range(n)
-        ],
-        phase_path=list(ctx.current_frame.phase_stack),
-    )
-    ctx.graph.add_equation(gather_eq)
-    ctx.current_frame.registered_equations.append(
-        (tuple(ctx.current_frame.phase_stack), gather_key)
-    )
-    setattr(gather_eq, "_iteration_keys_cache", [str(i) for i in range(n)])
-
-    gather_node = NodeRef(
-        equation_key=gather_key,
-        collection=True,
-        iteration_key_source=IterationKeySource(
-            IterationKeySource.POSITIONAL, "llm_slot"
-        ),
-        shape=ListShape(element=slot_shape),
-    )
-    gather_node.known_iteration_keys = [str(i) for i in range(n)]
-    return gather_node
-
-
-def _validate_llm_images(images: Any) -> Any:
-    """Validate the ``images=`` argument to ``llm()``.
-
-    Returns the binding to register in ``_dynamic['images']`` (either a single
-    NodeRef or a list of NodeRefs), or ``None`` when no images were passed.
-    Rejects non-media shapes and non-NodeRef literals at build time so vision
-    failures surface with a clear message before evaluation.
-    """
-    if images is None:
-        return None
-
-    def _is_media_scalar(shape: Any) -> bool:
-        if shape is None or shape is UNKNOWN:
-            return True
-        if isinstance(shape, Scalar):
-            return shape.kind in ("media", "int", "any")
-        if isinstance(shape, DictShape):
-            fields = shape.field_map
-            return "media_id" in fields or "media" in fields
-        return False
-
-    def _is_media_list(shape: Any) -> bool:
-        return isinstance(shape, ListShape) and _is_media_scalar(shape.element)
-
-    if isinstance(images, NodeRef):
-        shape = images.shape
-        if _is_media_scalar(shape) or _is_media_list(shape):
-            return images
-        raise DSLMisuseError(
-            f"llm(images=...): expected a media node or list of media nodes, "
-            f"got shape {describe_shape(shape)}",
-            suggestion=(
-                "images= must be a media node (produced by tool() with image "
-                "output, passed in via a flow input of type='media', or a "
-                "selected web_search image row that will carry media_id after "
-                "URL-media promotion), or a collection of them. If the "
-                "upstream is plain text, pass it through the prompt instead."
-            ),
-        )
-
-    if isinstance(images, (list, tuple)):
-        if not images:
-            raise DSLMisuseError(
-                "llm(images=[]): empty list",
-                suggestion="Omit images= entirely when no image is available.",
-            )
-        items = list(images)
-        for item in items:
-            if not isinstance(item, NodeRef):
-                raise DSLMisuseError(
-                    f"llm(images=[...]): every element must be a media node; "
-                    f"got {type(item).__name__}",
-                    suggestion=(
-                        "Build the list from media nodes only — either tool() "
-                        "results or flow inputs of type='media'. Plain strings, "
-                        "paths, or ints are not accepted."
-                    ),
-                )
-            if not _is_media_scalar(item.shape):
-                raise DSLMisuseError(
-                    f"llm(images=[...]): list element has non-media shape "
-                    f"{describe_shape(item.shape)}",
-                    suggestion=(
-                        "Every element of images= must resolve to a media id. "
-                        "Check the upstream equation's output type."
-                    ),
-                )
-        return items
-
-    raise DSLMisuseError(
-        f"llm(images=...): expected a media node or a list of media nodes; "
-        f"got {type(images).__name__}",
-        suggestion=(
-            "Pass the NodeRef returned by tool() (for a single image) or a "
-            "list of NodeRefs (e.g. the result of a foreach over tool() "
-            "calls). Do not pass raw paths, bytes, or strings."
-        ),
-    )
+def llm(*_args: Any, **_kwargs: Any) -> NodeRef:
+    """Kept only so a flow that still calls it fails in plain words."""
+    raise DSLMisuseError(LLM_REMOVED_MESSAGE, suggestion=LLM_REMOVED_SUGGESTION)
 
 
 _CODE_SCALAR_OUTPUT_TYPES = ("json", "media", "text", "markdown")
@@ -1430,10 +1147,9 @@ def _validate_code_subscripts(source: str, inputs: dict[str, Any]) -> None:
         f"code(): {first.binding_name}[{first.key!r}] — key not in "
         f"upstream's declared shape",
         suggestion=(
-            f"{first.binding_name!r} has keys: {available}. If the field "
-            "name is different in your llm() response_format schema, "
-            "match the spelling. If the schema is wrong, fix the llm() "
-            "call instead of the code() access."
+            f"{first.binding_name!r} has keys: {available}. Match the "
+            "spelling of the upstream step's keys, or fix the upstream step "
+            "instead of the code() access."
         ),
     )
 
@@ -1554,7 +1270,7 @@ def _validate_items_list_of_media(
                 "expected list[media]",
                 suggestion=(
                     f"{field} must resolve to a list of media ids. If the upstream "
-                    "is an llm() result, extract the list field with code() and "
+                    "is a dict, extract the list field with code() and "
                     "ensure the elements are media nodes."
                 ),
             )
@@ -1856,7 +1572,7 @@ def create_document(
     """Save rendered text content as a library document MediaItem.
 
     ``content`` is a str (static) or a NodeRef[str] (typically the output of
-    ``llm()`` or ``code(output_type='text')``). ``format`` is currently
+    ``code(output_type='text')``). ``format`` is currently
     ``"markdown"`` only — the file is saved with a matching extension.
     """
     if not isinstance(title, str):
@@ -1875,8 +1591,8 @@ def create_document(
                 f"create_document(): content shape is {describe_shape(shape)}, "
                 "expected str",
                 suggestion=(
-                    "content must resolve to a string. Use llm() (returns a "
-                    "string by default) or code(output_type='text')."
+                    "content must resolve to a string. Use "
+                    "code(output_type='text')."
                 ),
             )
         dynamic: dict[str, Any] = {"content": content}
@@ -1889,7 +1605,7 @@ def create_document(
             f"create_document(): content must be a string or a NodeRef[str]; "
             f"got {type(content).__name__}",
             suggestion=(
-                "Pass an llm()/code(output_type='text') result or a literal "
+                "Pass a code(output_type='text') result or a literal "
                 "string."
             ),
         )
@@ -2860,10 +2576,9 @@ def foreach(items: Any, callback: Callable[..., Any], **extra_kwargs) -> NodeRef
                 f"foreach(): items node {items.equation_key!r} is not a collection",
                 suggestion=(
                     "foreach needs a node that resolves to a list. Another "
-                    "foreach, llm(..., n=N), or a code() with list[...] "
-                    "output produces one; an llm() result with "
-                    "response_format is a dict, not a list — extract the "
-                    "list first with code()."
+                    "foreach or a code() with list[...] output produces one; "
+                    "a dict is not a list — extract the list first with "
+                    "code()."
                 ),
             )
         ik_source = items.iteration_key_source or IterationKeySource(
@@ -2890,8 +2605,8 @@ def foreach(items: Any, callback: Callable[..., Any], **extra_kwargs) -> NodeRef
         raise DSLMisuseError(
             f"foreach(): items must be a NodeRef or list, got {type(items).__name__}",
             suggestion=(
-                "Pass a flow input list, a node returned by foreach or "
-                "llm(n=N), or a Python list (range works too)."
+                "Pass a flow input list, a node returned by foreach, "
+                "or a Python list (range works too)."
             ),
         )
 
@@ -2915,7 +2630,7 @@ def foreach(items: Any, callback: Callable[..., Any], **extra_kwargs) -> NodeRef
     ctx.graph.add_equation(wrapper)
     # Track the wrapper as a phase equation so a later info() in the same
     # phase picks it up as an implicit dependency. Without this, info() fires
-    # as soon as the cheaper siblings (code/llm) complete, even though the
+    # as soon as the cheaper siblings (code) complete, even though the
     # foreach hasn't finished.
     frame.registered_equations.append((tuple(frame.phase_stack), wrapper_key))
     ctx.graph.register_deferred(
@@ -3027,7 +2742,7 @@ def _validate_approve_generator(
             "hitl.approve(generate=...): generator must return a NodeRef "
             f"(got {type(result).__name__})",
             suggestion=(
-                "Build the candidate with tool(), llm(), or code() inside the "
+                "Build the candidate with tool() or code() inside the "
                 "lambda and return that node. Returning a literal value or "
                 "None is not supported."
             ),
@@ -3141,7 +2856,7 @@ def zip_nodes(*collections: NodeRef) -> NodeRef:
                 "zip_nodes(): all arguments must be NodeRefs",
                 suggestion=(
                     "zip_nodes joins collection nodes — pass nodes returned "
-                    "by foreach or llm(n=N), not literal lists."
+                    "by foreach, not literal lists."
                 ),
             )
         if not c.collection:
@@ -3393,15 +3108,15 @@ def lift_flow_input(
 
 
 def _template_of(value: Any) -> tuple[str, dict[str, NodeRef]]:
-    """Extract a template string + dynamic bindings from a prompt value.
+    """Extract a template string + dynamic bindings from a query value.
 
     Accepts a plain string (no dynamic bindings) or a single NodeRef
     (template ``"{0}"``). f-strings that mix literal text with nodes are
     rejected by ``NodeRef.__format__`` before control reaches here, with a
     helpful error pointing at code() / foreach-callback alternatives.
 
-    A plain string is forwarded to the LLM verbatim at evaluation time, so
-    any ``{name}`` or ``{0}`` left in it reaches the model literally. That's
+    A plain string is used verbatim at evaluation time, so any ``{name}`` or
+    ``{0}`` left in it is sent literally. That's
     almost never what the agent intended — it's a sign they wanted to inject
     a resolved value and reached for Python's f-string syntax by habit. We
     detect that here and point at ``code()`` as the correct path.
@@ -3414,15 +3129,14 @@ def _template_of(value: Any) -> tuple[str, dict[str, NodeRef]]:
         except (IndexError, KeyError) as exc:
             placeholder = exc.args[0] if exc.args else "?"
             raise DSLMisuseError(
-                f"prompt contains unbound placeholder {{{placeholder}}} — "
-                f"llm() prompts are plain strings or a single NodeRef; there is "
+                f"query contains unbound placeholder {{{placeholder}}} — "
+                f"queries are plain strings or a single NodeRef; there is "
                 f"no multi-variable template form.",
                 suggestion=(
-                    "Build the prompt with code() first, then pass the result to "
-                    "llm():\n"
-                    "  prompt = code(\"f'Describe {x} using {y}'\", "
+                    "Build the query with code() first, then pass the result:\n"
+                    "  query = code(\"f'{x} {y}'\", "
                     "inputs={'x': node_x, 'y': node_y}, output_type='text')\n"
-                    "  result = llm(prompt)\n"
+                    "  results = web_search(query)\n"
                     "If you meant literal braces, escape them: {{text}}."
                 ),
             ) from None
@@ -3430,5 +3144,5 @@ def _template_of(value: Any) -> tuple[str, dict[str, NodeRef]]:
     if isinstance(value, NodeRef):
         return "{0}", {"0": value}
     raise DSLMisuseError(
-        f"llm/hitl prompt must be str or NodeRef at build time; got {type(value).__name__}",
+        f"query must be str or NodeRef at build time; got {type(value).__name__}",
     )
