@@ -269,6 +269,20 @@ class TestSeriesList:
         assert not any(m.id.startswith("claude") for m in models), "Antigravity shows Gemini models only"
         assert [m.id for m in models if m.series == "neon"] == ["gemini-4-carbon"], "entries still map series"
 
+    async def test_antigravity_shows_gemini_only_whatever_the_series_list_says(self, cloud):
+        manifest = model_series.load_bundled()
+        manifest["plans"]["antigravity"] = {
+            "models": {"claude-opus-5-5": {"series": "opus", "version": "5.5"}},
+            "defaults": {"agent": ["opus", "neon"]},
+        }
+        cloud.serve(manifest)
+        await model_series.store.refresh(force=True)
+        assert "include" not in model_series.store.plan("antigravity")
+        raw = [*agy_fixture(), ("claude-opus-5-5", "Claude Opus 5.5"), ("gpt-oss-120b", "GPT OSS")]
+        models = agy_mod.reduce_models(raw)
+        assert models and all(m.id.startswith("gemini-") for m in models)
+        assert model_series.classify("antigravity", "claude-opus-5-5-high") is None
+
     def test_address_follows_the_cloud_setting_unless_overridden(self, monkeypatch):
         monkeypatch.delenv(model_series.URL_ENV, raising=False)
         monkeypatch.delenv("STIMMA_CLOUD_BASE_URL", raising=False)
