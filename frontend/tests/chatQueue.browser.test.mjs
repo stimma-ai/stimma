@@ -19,7 +19,7 @@ const built = await build({ ...base, configFile: false, logLevel: 'error',
 })
 const output = (Array.isArray(built) ? built : [built]).flatMap(result => result.output)
 
-test('Enter steers into the running turn, Alt+Enter queues, and Stop sends what is pending', async t => {
+test('Enter steers into the running turn, Alt+Enter queues, and the server delivers what it accepted', async t => {
   const browser = await chromium.launch()
   t.after(() => browser.close())
   const page = await browser.newPage()
@@ -107,8 +107,21 @@ test('Enter steers into the running turn, Alt+Enter queues, and Stop sends what 
   await expect.poll(() => steers().length, { timeout: 3000 }).toBe(4)
   await expect.poll(queue).toEqual([{ text: 'make it warmer', mode: 'steer', steering: true }])
 
-  // Stop keeps pending messages: the first starts the next turn, the rest steer into it.
+  // A steer the server accepted is the server's to deliver: the turn ending
+  // never sends it again, as a message or a steer. The server's next turn
+  // carries it (a steer left over at the end of a turn opens one more).
   await page.evaluate(() => { window.queueView.messageInput.value = '' })
+  socket.send(JSON.stringify({ event: 'agent_stopped', data: { chat_id: 1, reason: 'completed' } }))
+  await page.waitForTimeout(1500) // past the steer retry
+  assert.equal(itemPosts().length, 0)
+  assert.equal(steers().length, 4)
+  assert.deepEqual(await queue(), [{ text: 'make it warmer', mode: 'steer', steering: true }])
+  socket.send(JSON.stringify({ event: 'agent_started', data: { chat_id: 1 } }))
+  await expect.poll(() => page.evaluate(() => window.queueView.agentRunning.value)).toBe(true)
+  assert.equal(steers().length, 4, 'not steered again into the next turn either')
+
+  // Stop: accepted steers stay with the server (they go out with the next
+  // message); only what it never took is sent, once the turn is over.
   await textarea.fill('and a square crop')
   await textarea.press('Alt+Enter')
   await send('no text overlay')
@@ -119,16 +132,37 @@ test('Enter steers into the running turn, Alt+Enter queues, and Stop sends what 
   assert.equal((await queue()).length, 3)
   socket.send(JSON.stringify({ event: 'agent_stopped', data: { chat_id: 1, reason: 'cancelled' } }))
   await expect.poll(() => itemPosts().length).toBe(1)
-  assert.equal(itemPosts()[0].body.message_text, 'make it warmer')
-  // The server dropped the held steer on Stop; it goes to the new turn.
-  await expect.poll(() => steers().length).toBe(6)
-  assert.equal(steers()[5].body.message_text, 'no text overlay')
-  await expect.poll(queue).toEqual([
-    { text: 'and a square crop', mode: 'queue', steering: false },
+  assert.equal(itemPosts()[0].body.message_text, 'and a square crop')
+  await page.waitForTimeout(1500)
+  assert.equal(itemPosts().length, 1, 'no accepted steer is posted again after the turn ends')
+  assert.equal(steers().length, 5)
+  assert.deepEqual(await queue(), [
+    { text: 'make it warmer', mode: 'steer', steering: true },
     { text: 'no text overlay', mode: 'steer', steering: true },
   ])
-  deliver(steers()[5].body.steer_id)
-  await expect.poll(queue).toEqual([{ text: 'and a square crop', mode: 'queue', steering: false }])
+  // The server delivers them with that message's turn.
+  deliver(steers()[3].body.steer_id)
+  deliver(steers()[4].body.steer_id)
+  await expect.poll(queue).toEqual([])
+
+  // A steer a stopping turn refuses (409) is sent after the turn ends, exactly once.
+  steerStatus = 409
+  await send('add a thin border')
+  await expect.poll(() => steers().length).toBeGreaterThan(5)
+  await expect.poll(queue).toEqual([{ text: 'add a thin border', mode: 'steer', steering: false }])
+  socket.send(JSON.stringify({ event: 'agent_stopped', data: { chat_id: 1, reason: 'cancelled' } }))
+  await expect.poll(() => itemPosts().length).toBe(2)
+  assert.equal(itemPosts()[1].body.message_text, 'add a thin border')
+  await page.waitForTimeout(2500) // the steer retry and the queue watchdog had their chance
+  assert.equal(itemPosts().filter(p => p.body.message_text === 'add a thin border').length, 1)
+  await expect.poll(queue).toEqual([])
+  steerStatus = 200
+
+  // A steer the server drops (its turn was deleted) leaves the queue.
+  await send('make it pop')
+  await expect.poll(queue).toEqual([{ text: 'make it pop', mode: 'steer', steering: true }])
+  socket.send(JSON.stringify({ event: 'chat_steers_dropped', data: { chat_id: 1, steer_ids: [steers().at(-1).body.steer_id] } }))
+  await expect.poll(queue).toEqual([])
 
   // A delivery missed over WebSocket still acknowledges the steer when the
   // transcript is reconciled (reconnect/KeepAlive), or loaded afresh.
@@ -144,18 +178,24 @@ test('Enter steers into the running turn, Alt+Enter queues, and Stop sends what 
         ? JSON.stringify({ steer_id: steer.steer_id }) : { steer_id: steer.steer_id },
     }, ...serverItems]
     await page.evaluate(reload => window.queueView[reload](), reload)
-    await expect.poll(queue).toEqual([{ text: 'and a square crop', mode: 'queue', steering: false }])
+    await expect.poll(queue).toEqual([])
     await expect(textarea).toHaveValue('')
   }
 
-  // Leaving a chat with messages queued puts them in that chat's composer.
+  // Leaving a chat with messages queued puts them in that chat's composer;
+  // a steer the server holds stays with the server (and in the chat's queue).
   await textarea.fill('keep this one')
   await textarea.press('Alt+Enter')
-  assert.equal((await queue()).length, 2)
+  await send('a steer the server holds')
+  await expect.poll(queue).toEqual([
+    { text: 'keep this one', mode: 'queue', steering: false },
+    { text: 'a steer the server holds', mode: 'steer', steering: true },
+  ])
   await page.evaluate(() => window.queueTest.router.push('/chat/2'))
   await expect.poll(queue).toEqual([])
   await page.evaluate(() => window.queueTest.router.push('/chat/1'))
-  await expect.poll(() => page.evaluate(() => window.queueView.messageInput.value)).toBe('and a square crop\nkeep this one')
-  assert.equal(itemPosts().length, 1)
+  await expect.poll(() => page.evaluate(() => window.queueView.messageInput.value)).toBe('keep this one')
+  await expect.poll(queue).toEqual([{ text: 'a steer the server holds', mode: 'steer', steering: true }])
+  assert.equal(itemPosts().length, 2)
   assert.deepEqual(errors, [])
 })

@@ -4056,9 +4056,12 @@ function editQueuedMessage(id: string) {
 }
 
 // Steer: deliver a queued message into the running turn at the agent's next
-// step. It stays in the queue (marked steering) until the server broadcasts it
-// as a user_message carrying its steer_id. If the run ends first, the server
-// drops it and the normal queue drain sends it instead.
+// step. Once the server accepts it, it is the server's to deliver: in this
+// turn, in the next one, or (after a Stop) with the next message. It stays in
+// the queue (marked steering) until the server broadcasts it as a user_message
+// carrying its steer_id, or says it dropped it; it is never sent again from
+// here. Only a steer the server refused (409: the turn had ended or was
+// stopping) goes out as an ordinary message once the turn is over.
 function steerQueuedMessage(id: string) {
   const msg = messageQueue.value.find(m => m.id === id)
   if (!msg) return
@@ -4068,7 +4071,7 @@ function steerQueuedMessage(id: string) {
 
 // Hand every steer-mode message the server doesn't hold yet to the running
 // turn. Runs whenever a turn may be accepting steers, including the turn that
-// starts after Stop, so messages left pending by Stop all reach it.
+// starts after Stop, so messages a stopping turn refused reach it.
 function pumpSteers() {
   if (!liveState.isOwner.value || reconcilingQueue || !queueReconciled) return
   if (!(agentRunning.value || agentPlanning.value) || hasActiveHITLRequest.value || sending.value) return
@@ -4091,14 +4094,18 @@ async function postSteer(msg: QueuedMessage) {
         attachments: msg.attachments.length > 0 ? msg.attachments : null,
       }),
     })
+    // Accepted: the server delivers it from here on (see steerQueuedMessage).
     if (response.ok) return
-    // 409: no run is registered. Either the turn just ended (the queue drain
-    // sends it) or the one just started hasn't registered yet — retry shortly.
+    // 409: no turn takes it. Either the turn ended or is stopping (the queue
+    // drain sends it once the turn is over) or the one just started hasn't
+    // registered yet — retry shortly.
     msg.steering = false
   } catch (error) {
     console.error('Error steering message:', error)
     msg.steering = false
   }
+  // The turn may have ended while this was in flight: nothing else wakes the drain.
+  processNextQueuedMessage()
   if (!steerRetryTimer) {
     steerRetryTimer = setTimeout(() => {
       steerRetryTimer = null
@@ -4109,8 +4116,8 @@ async function postSteer(msg: QueuedMessage) {
 
 // Put queued messages back into a chat's composer, unsent, for the user to
 // edit and resend (Edit on one message, or every message when leaving the
-// chat with messages queued).
-function restoreQueueToComposer(targetChatId, messages = messageQueue.value) {
+// chat with messages queued). Steers the server holds stay with it.
+function restoreQueueToComposer(targetChatId, messages = messageQueue.value.filter(m => !m.steering)) {
   if (messages.length === 0 || targetChatId == null) return
   const draft = getChatDraft(targetChatId)
   const refsApi = useFlowReferences(targetChatId)
@@ -4502,12 +4509,14 @@ function processNextQueuedMessage() {
   if (!queueReconciled) { reconcileQueueFromServer(); return }
   if (sending.value || agentRunning.value || agentPlanning.value) return
   if (chatId.value != null && isChatRunningAnywhere(chatId.value)) return
-  if (messageQueue.value.length === 0) return
   if (Date.now() < queueBackoffUntil) return
 
-  // No run is active, so the server dropped any steers it was holding.
-  for (const msg of messageQueue.value) msg.steering = false
-  sendMessage(messageQueue.value.shift())
+  // Steers the server took (or may have: a send still in flight) are its to
+  // deliver; only what it never took goes out from here, oldest first.
+  const next = messageQueue.value.find(msg => !msg.steering)
+  if (!next) return
+  messageQueue.value = messageQueue.value.filter(msg => msg !== next)
+  sendMessage(next)
 }
 
 // Watch for idle state to process queue, and for a running turn to steer into
@@ -4569,10 +4578,13 @@ const { isChatGenerating: isChatRunningAnywhere, resyncAgentActivity } = useAgen
 // agent_stopped over WebSocket, a send that never started a run), nothing
 // ever changes and the queue would sit "queued" forever. The watchdog asks
 // the backend for the truth (syncAgentStatus) and retries the drain.
-watch(() => messageQueue.value.length, (len) => {
+// Only messages this view still has to send need it: steers the server holds
+// are delivered by the server.
+const unsentQueueLength = computed(() => messageQueue.value.filter(msg => !msg.steering).length)
+watch(unsentQueueLength, (len) => {
   if (len > 0 && !queueWatchdogTimer) {
     queueWatchdogTimer = setInterval(async () => {
-      if (messageQueue.value.length === 0) {
+      if (unsentQueueLength.value === 0) {
         clearInterval(queueWatchdogTimer)
         queueWatchdogTimer = null
         return
@@ -6443,7 +6455,7 @@ function setupWebSocketSubscriptions() {
       ? JSON.parse(newItem.item_metadata || '{}')
       : (newItem.item_metadata || {})
 
-    // A steered queue message has been delivered into the running turn.
+    // A steered queue message has been delivered (into this turn or the next).
     if (metadata.steer_id) removeQueuedMessage(metadata.steer_id)
 
     // Handle stop event: this is the stop marker from the backend
@@ -6497,6 +6509,13 @@ function setupWebSocketSubscriptions() {
     if (index !== -1) {
       items.value[index] = updatedItem
     }
+  }))
+
+  // Steers the server held for turns that were deleted: they will never be delivered.
+  wsUnsubscribes.push(onWsEvent('chat_steers_dropped', (data) => {
+    if (data.chat_id !== chatId.value) return
+    const dropped = new Set(data.steer_ids || [])
+    messageQueue.value = messageQueue.value.filter(msg => !dropped.has(msg.id))
   }))
 
   // chat_item_deleted - items removed (e.g., empty thinking-only messages)

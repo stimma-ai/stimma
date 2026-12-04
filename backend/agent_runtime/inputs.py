@@ -154,25 +154,30 @@ async def drop_chat(session, chat_id: int) -> None:
                           .values(state="dropped", deleted_at=datetime.utcnow()))
 
 
-async def drop_from(session, chat_id: int, item_id: int, since: Optional[datetime]) -> None:
+async def drop_from(session, chat_id: int, item_id: int, since: Optional[datetime]) -> list[str]:
     """Inputs that belong to chat items being deleted from ``item_id`` on don't go out.
 
     An input tied to an item in the range, or with no item and written at or after
     ``since`` (the earliest deleted item; e.g. a steer held by a Stop and never
-    shown), is dropped. The caller commits, with the deletion.
+    shown), is dropped. The caller commits, with the deletion. Returns the
+    dropped steers' ids, for the client still showing them as pending.
     """
     from sqlalchemy import and_, or_
     from database import RuntimeInput
     in_range = RuntimeInput.source_item_id >= item_id
     if since is not None:
         in_range = or_(in_range, and_(RuntimeInput.source_item_id.is_(None), RuntimeInput.created_at >= since))
+    where = (RuntimeInput.chat_id == chat_id, RuntimeInput.state.in_(("queued", "sent", "held")),
+             RuntimeInput.deleted_at.is_(None), in_range)
+    steers = list((await session.execute(
+        select(RuntimeInput.input_uid).where(*where, RuntimeInput.kind == "steer"))).scalars().all())
     await session.execute(
         update(RuntimeInput)
-        .where(RuntimeInput.chat_id == chat_id, RuntimeInput.state.in_(("queued", "sent", "held")),
-               RuntimeInput.deleted_at.is_(None), in_range)
+        .where(*where)
         .values(state="dropped", deleted_at=datetime.utcnow())
         .execution_options(synchronize_session=False)
     )
+    return steers
 
 
 def payload(row) -> dict:

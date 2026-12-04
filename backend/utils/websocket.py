@@ -268,6 +268,7 @@ _CHAT_DETAIL_EVENTS = frozenset({
     "chat_item_created",
     "chat_item_updated",
     "chat_item_deleted",
+    "chat_steers_dropped",
     "agent_node_progress",
     "agent_planning",
     "agent_executing",

@@ -78,7 +78,9 @@ export interface QueuedMessage {
   // 'steer' goes into the running turn at its next step; 'queue' waits for
   // the turn to end.
   mode: 'steer' | 'queue'
-  // The server holds it for the running turn (accepted, not yet delivered).
+  // The server holds it (accepted, not yet delivered: in this turn, the next
+  // one, or after a Stop with the next message), or a send of it is in flight.
+  // Either way it is never sent again from the queue.
   steering: boolean
 }
 

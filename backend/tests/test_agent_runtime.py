@@ -2126,6 +2126,23 @@ async def test_a_failed_in_process_turn_does_not_blame_claude(db_session, monkey
     assert shown == ["The model stopped with an error. Try again."]
 
 
+async def test_deleting_from_here_tells_the_client_which_held_steers_it_dropped(client, db_session, monkeypatch):
+    from utils.websocket import ws_manager
+
+    broadcasts = Broadcasts()
+    monkeypatch.setattr(ws_manager, "broadcast", broadcasts.broadcast)
+    chat_id = await _chat(db_session, "Edited after a Stop")
+    async with db_session() as session:
+        doomed = ChatItem(chat_id=chat_id, item_type="user_message", message_text="edit me")
+        session.add(doomed)
+        await session.commit()
+        doomed_id = doomed.id
+    await _input(db_session, chat_id, "steer", "steer-held-by-stop", {"message_text": "and blue"}, state="held")
+    response = await client.post(f"/api/chats/{chat_id}/items/{doomed_id}/delete-from-here")
+    assert response.status_code == 200, response.text
+    assert broadcasts.of("chat_steers_dropped", chat_id) == [{"chat_id": chat_id, "steer_ids": ["steer-held-by-stop"]}]
+
+
 async def test_deleting_from_an_item_drops_the_inputs_that_belonged_to_the_deleted_turns(db_session):
     from datetime import datetime, timedelta
 
@@ -2153,8 +2170,9 @@ async def test_deleting_from_an_item_drops_the_inputs_that_belonged_to_the_delet
         session.add_all(rows)
         await session.commit()
 
-        await inputs.drop_from(session, chat_id, doomed.id, doomed.created_at)
+        dropped_steers = await inputs.drop_from(session, chat_id, doomed.id, doomed.created_at)
         await session.commit()
+        assert dropped_steers == ["held-steer"], "reported, so a client showing it as pending lets it go"
         session.expire_all()
 
         result = await session.execute(select(RuntimeInput).where(RuntimeInput.chat_id == chat_id))

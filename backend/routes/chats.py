@@ -2502,7 +2502,7 @@ async def delete_items_from_here(
     # Messages waiting to go out with the deleted turns (held by a Stop, say)
     # go with them.
     from agent_runtime import inputs as runtime_inputs
-    await runtime_inputs.drop_from(session, chat_id, item_id, earliest_created_at)
+    dropped_steers = await runtime_inputs.drop_from(session, chat_id, item_id, earliest_created_at)
 
     await session.commit()
 
@@ -2511,6 +2511,9 @@ async def delete_items_from_here(
             "chat_id": chat_id,
             "item_id": deleted_id,
         })
+    if dropped_steers:
+        # Steers the client still shows as pending: they will never be delivered now.
+        await ws_manager.broadcast("chat_steers_dropped", {"chat_id": chat_id, "steer_ids": dropped_steers})
 
     return {"success": True, "deleted_ids": deleted_ids}
 
