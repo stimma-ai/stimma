@@ -256,3 +256,18 @@ async def test_a_chatgpt_usage_limit_holds_new_calls_without_asking_again(chatgp
         assert classify_provider_http_error(raised.value) == ("chatgpt_rate_limited", "ChatGPT plan limit reached.")
     assert chatgpt["gauge"].calls == 1   # nothing more was sent
     assert plan_pacing.running("chatgpt") == 0
+
+
+async def test_a_chatgpt_limit_holds_until_the_reset_its_response_gave(chatgpt, fast_starts):
+    from llm import llm_completion
+    from llm_http import ChatGPTPlanHTTPError
+
+    url = "https://api.openai.com/v1/responses"
+    response = httpx.Response(429, json={"error": {"code": "subscription_sharing_usage_limit_exceeded"}},
+                              request=httpx.Request("POST", url))
+    error = ChatGPTPlanHTTPError(response)
+    error.resets_at = (datetime.now(timezone.utc) + timedelta(seconds=240)).isoformat()
+    chatgpt["fail"] = error
+    with pytest.raises(ChatGPTPlanHTTPError):
+        await llm_completion(CHATGPT, [{"role": "user", "content": "hi"}])
+    assert plan_pacing._plan("chatgpt").held_until - time.monotonic() > 200

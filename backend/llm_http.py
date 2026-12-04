@@ -808,7 +808,8 @@ async def _acompletion_chatgpt(*, model, messages, api_key, api_base=None, **kwa
                         + (f" (code={error.plan_code})" if error.plan_code else "")
                     )
                     if error.chatgpt_plan_error and error.chatgpt_plan_error[0] == "chatgpt_rate_limited":
-                        _note_chatgpt_limit(_limit_resets_at(resp.headers.get("Retry-After")))
+                        error.resets_at = _limit_resets_at(resp.headers.get("Retry-After"))
+                        _note_chatgpt_limit(error.resets_at)
                     raise error
 
                 final: dict | None = None
@@ -847,12 +848,16 @@ async def _acompletion_chatgpt(*, model, messages, api_key, api_base=None, **kwa
                             input_items=len(body.get("input") or []),
                             output_items=len(items),
                         )
+                        resets_at = None
                         if code == "subscription_sharing_usage_limit_exceeded":
                             error = payload.get("error") or (payload.get("response") or {}).get("error") or {}
-                            _note_chatgpt_limit(_limit_resets_at(
+                            resets_at = _limit_resets_at(
                                 error.get("resets_in_seconds") if isinstance(error, dict) else None
-                            ))
-                        raise ChatGPTPlanStreamError(_responses_stream_error(payload), code)
+                            )
+                            _note_chatgpt_limit(resets_at)
+                        failed = ChatGPTPlanStreamError(_responses_stream_error(payload), code)
+                        failed.resets_at = resets_at
+                        raise failed
                     if event_type == "response.output_item.done":
                         item = payload.get("item")
                         if isinstance(item, dict):

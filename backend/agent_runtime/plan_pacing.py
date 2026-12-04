@@ -226,14 +226,16 @@ def note(kind: str, exc: BaseException) -> None:
         return
     code, message = typed
     if code == "chatgpt_rate_limited":
-        left = None
-        try:
-            import chatgpt_auth
+        # The reset this very response gave; else the one remembered for the account.
+        left = _seconds_until(getattr(exc, "resets_at", None))
+        if left is None:
+            try:
+                import chatgpt_auth
 
-            limit = chatgpt_auth.current_limit(chatgpt_auth.load_account())
-            left = _seconds_until((limit or {}).get("resets_at"))
-        except Exception:  # noqa: BLE001 - no reset time known: the default hold
-            left = None
+                limit = chatgpt_auth.current_limit(chatgpt_auth.load_account())
+                left = _seconds_until((limit or {}).get("resets_at"))
+            except Exception:  # noqa: BLE001 - no reset time known: the default hold
+                left = None
         _hold(kind, HOLD_NO_RESET if left is None else left, lambda: _chatgpt_error(code, message, 429), "plan limit")
     elif code == "chatgpt_not_signed_in":
         _hold(kind, HOLD_SIGNED_OUT, lambda: _chatgpt_error(code, message, 401), "signed out")
