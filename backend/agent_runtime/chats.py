@@ -6,6 +6,7 @@ actor is signaled only after that commits.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from typing import Optional
@@ -151,3 +152,41 @@ async def forget_chats(session, chat_ids: list[int], profile_id: Optional[str] =
             await inputs.drop_chat(session, chat_id)
         except Exception:  # noqa: BLE001 - deletion goes on regardless
             log.exception("couldn't clear a deleted chat's runtime state")
+
+
+async def wait_idle(chat_id: int, profile_id: Optional[str] = None) -> None:
+    """Until the chat's actor has nothing left to do (idle, or waiting on the user).
+
+    Waiting is never a claim on the turn: a caller canceled while it waits
+    (an outside job taken over from the desktop) leaves the turn running.
+    """
+    found = actor(chat_id, profile_id)
+    while found.task is not None and not found.task.done():
+        await asyncio.shield(found.task)
+
+
+async def start_outside_turn(session, chat, *, media_ids: Optional[list[int]] = None,
+                             artifact_context: Optional[dict] = None, profile_id: Optional[str] = None) -> None:
+    """A turn for the chat's newest user message, written by an outside start; waits until it's done.
+
+    The message is already saved; its input is added once (deduped by the
+    item), and the actor takes it like any other message.
+    """
+    from sqlalchemy import select
+
+    from database import ChatItem
+
+    profile_id = profile_id or _profile()
+    item = (await session.execute(select(ChatItem).where(
+        ChatItem.chat_id == chat.id, ChatItem.item_type == "user_message")
+        .order_by(ChatItem.id.desc()).limit(1))).scalar_one_or_none()
+    if item is not None and not await inputs.exists(session, chat.id, f"item-{item.id}"):
+        await attach_media(session, chat, item, media_ids)
+        enqueue_user(session, chat, item, artifact_context=artifact_context)
+        await session.commit()
+    elif item is None:
+        session.add(inputs.new(chat.id, "continuation", f"continue-{uuid.uuid4().hex}",
+                               {"text": "Please respond to the conversation above."}))
+        await session.commit()
+    signal(chat.id, profile_id)
+    await wait_idle(chat.id, profile_id)

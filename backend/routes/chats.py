@@ -2809,6 +2809,8 @@ async def apply_human_response(
         if runtime_pause is not None:
             await runtime_chats.answer(session, ws_manager, chat, runtime_pause,
                                        hitl_item.id if hitl_item is not None else None, response_data)
+            if wait:
+                await runtime_chats.wait_idle(chat_id)
             return {"success": True}
 
         # In-process permission gate (STP tool call made from inside run_code): the turn

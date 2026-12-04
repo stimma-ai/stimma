@@ -1,4 +1,6 @@
 # Agent system - visual media copilot
+import asyncio
+
 from .context import WorkingContext, MediaRef, ToolOutput
 from .hitl import HumanActionRequest, HumanActionRequired
 
@@ -11,23 +13,31 @@ async def run_agent(chat, user_message, session, ws_manager, selected_media_ids=
     A hardcoded default here shadows that intent — passing any value makes
     the v2 ``if max_turns is None`` fall-through dead — so leave it None.
     """
-    from agent_runtime.chats import is_runtime_chat
-    if await is_runtime_chat(session, chat):
-        # A Claude chat's turns belong to its runtime actor; Stimma's own loop
-        # must never run it. Outside starts on these chats aren't supported yet.
-        import json as _json
-        from database import ChatItem
-        message = ("Outside assistants can't start chats on a Claude plan model yet. "
-                   "Choose another Agent model for this profile, or continue the chat in Stimma.")
-        item = ChatItem(chat_id=chat.id, item_type="error", message_text=message,
-                        item_metadata=_json.dumps({"error_type": "harness_untested", "error_summary": message}))
-        session.add(item)
-        await session.commit()
-        await ws_manager.broadcast("chat_item_created", {"chat_id": chat.id, "item": item.to_dict()})
-        await ws_manager.broadcast("agent_stopped", {"chat_id": chat.id, "reason": "error", "error": message})
+    from agent_runtime import chats as runtime_chats
+    if await runtime_chats.is_runtime_chat(session, chat):
+        # The chat's actor owns its turns, whoever starts them (an outside
+        # assistant here). This waits for the turn; a caller canceled while it
+        # waits (the desktop took over) leaves the turn running, and one whose
+        # access was revoked stops it.
+        try:
+            await runtime_chats.start_outside_turn(session, chat, media_ids=selected_media_ids,
+                                                   artifact_context=artifact_context)
+        except asyncio.CancelledError:
+            if _outside_caller_revoked():
+                await runtime_chats.stop(chat.id, keep_generating=False)
+            raise
         return
     from .v2 import run_agent as _v2_run_agent
     await _v2_run_agent(chat, user_message, session, ws_manager, selected_media_ids, max_turns, force_plan, artifact_context=artifact_context)
+
+
+def _outside_caller_revoked() -> bool:
+    try:
+        from mcp_server.jobs import _revoked, execution_caller
+        caller = execution_caller.get(None)
+        return caller is not None and caller.key in _revoked
+    except Exception:  # noqa: BLE001
+        return False
 
 
 async def abort_plan(chat, session, ws_manager, stop_marker=False, keep_generating=None):
@@ -54,6 +64,13 @@ async def resume_agent_after_hitl(chat, response_data, session, ws_manager, acti
     from sqlalchemy import select
     from database import ChatItem
 
+    from agent_runtime import chats as runtime_chats
+    if await runtime_chats.is_runtime_chat(session, chat):
+        # A pause saved by an earlier version: its answer goes to the chat's
+        # actor as the next turn's input; the earlier loop never resumes.
+        await _answer_legacy_pause(chat, response_data, session)
+        return
+
     if action_type is None:
         # Peek at the pending HITL action type to decide which handler to use
         result = await session.execute(
@@ -79,3 +96,26 @@ async def resume_agent_after_hitl(chat, response_data, session, ws_manager, acti
         from .v2.service import resume_after_ask_user
         await resume_after_ask_user(chat, response_data, session, ws_manager, response_persisted=response_persisted,
                                     expected_tool_call_id=tool_call_id)
+
+
+async def _answer_legacy_pause(chat, response_data, session):
+    import json
+
+    from agent_runtime import chats as runtime_chats
+
+    try:
+        settings = json.loads(chat.generation_settings or "{}")
+    except (json.JSONDecodeError, TypeError):
+        settings = {}
+    pending = settings.pop("_v2_pending", None) or {}
+    asked = settings.pop("_v2_ask_pending", None) or {}
+    chat.generation_settings = json.dumps(settings)
+    await session.commit()
+    if "answer" in response_data or asked:
+        text = f"The user answered your question: {response_data.get('answer') or ''}"
+    elif response_data.get("approved"):
+        tool = pending.get("fn_name") or "the request"
+        text = f"The user approved {tool}. Issue the call again to run it."
+    else:
+        return  # declined: the run ends, as it always has
+    await runtime_chats.continue_chat(chat.id, text=text)
