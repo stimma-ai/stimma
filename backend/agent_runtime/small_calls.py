@@ -269,7 +269,7 @@ class Reply:
     usage: dict = field(default_factory=dict)
     model: str = ""
     queued_ms: int = 0  # waiting for the plan's slot
-    start_ms: int = 0  # the program starting, up to ready for the prompt
+    start_ms: int = 0  # finding and starting the program, up to ready for the prompt
     model_ms: int = 0  # the prompt sent, up to the answer
     # Ends the session (process, temporary files, agy's conversation). Run after the answer is
     # handed back, while the call still holds its slot.
@@ -411,7 +411,8 @@ def claude_options(program: str, cwd: str, system: str, model: str, effort: Opti
         strict_mcp_config=True,
         mcp_servers={},
         system_prompt=system,
-        extra_args={"no-session-persistence": None},
+        # A name of its own: otherwise Claude Code spends a model request naming the session.
+        extra_args={"no-session-persistence": None, "name": "Stimma"},
         max_turns=1,
     )
     if model:
@@ -437,6 +438,7 @@ async def _one(message: dict):
 
 
 async def _claude_call(config: Any, rendered: Rendered) -> Reply:
+    began = time.monotonic()
     from claude_agent_sdk import AssistantMessage, RateLimitEvent, ResultMessage, TextBlock, ThinkingBlock
 
     from ai_connections import claude_launch
@@ -456,7 +458,6 @@ async def _claude_call(config: Any, rendered: Rendered) -> Reply:
     options = claude_options(str(located.path), str(claude.workdir()), rendered.system,
                              str(getattr(config, "model", "") or ""), getattr(config, "reasoning_level", None), keep)
     reply = Reply(model=str(getattr(config, "model", "") or ""))
-    began = time.monotonic()
     client = claude_launch.client(options, declared)
 
     async def close() -> None:
@@ -516,6 +517,7 @@ async def _claude_call(config: Any, rendered: Rendered) -> Reply:
 
 
 async def _agy_call(config: Any, rendered: Rendered) -> Reply:
+    began = time.monotonic()
     from ai_connections.antigravity import provider as agy
 
     from .drivers import acp
@@ -543,7 +545,6 @@ async def _agy_call(config: Any, rendered: Rendered) -> Reply:
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
-    began = time.monotonic()
     try:
         try:
             await session.start()

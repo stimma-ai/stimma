@@ -176,6 +176,7 @@ class TestClaude:
         run = next(r for r in world.runs() if r.get("initialize"))
         argv = run["argv"]
         assert "--no-session-persistence" in argv and "--strict-mcp-config" in argv
+        assert argv[argv.index("--name") + 1] == "Stimma", "named, so Claude Code doesn't ask the model for a name"
         assert "--setting-sources=" in argv and "--mcp-config" not in argv
         assert argv[argv.index("--tools") + 1] == "" and argv[argv.index("--max-turns") + 1] == "1"
         assert argv[argv.index("--model") + 1] == "claude-haiku-9-0"
@@ -208,6 +209,7 @@ class TestClaude:
         assert response.content == "fake reply" and response.usage.prompt_tokens == 21
         assert set(response.timings) == {"queued_ms", "start_ms", "model_ms", "total_ms"}
         assert response.timings["start_ms"] > 0 and response.timings["total_ms"] >= response.timings["model_ms"]
+        print(f"EVIDENCE: Claude small call on the stand-in: {response.timings}")
 
     async def test_json_output_through_a_flow_llm_step(self, world):
         from flow_runtime.evaluators import EvaluationRequest
@@ -348,13 +350,15 @@ class TestClaude:
 
 class TestAntigravity:
     async def test_a_call_runs_one_agy_session_without_mcp_and_cleans_up(self, world):
-        from llm import llm_complete_text
+        from llm import llm_completion
 
         world.write({"agent": NEON, "fast": HYDROGEN})
         world.acp([[{"thought": "short"}, {"text": "Golden Retriever Beach"}]])
         config = await fast_config()
         assert config.provider_kind == "antigravity" and config.model == "gemini-5-hydrogen"
-        assert await llm_complete_text(config, TITLE) == "Golden Retriever Beach"
+        response = await llm_completion(config, TITLE)
+        assert (response.content, response.thinking) == ("Golden Retriever Beach", "short")
+        print(f"EVIDENCE: Antigravity small call on the stand-in: {response.timings}")
         await small_calls.drain()
         new = world.acp_log("session/new")[0]
         assert new["servers"] == [], "no MCP server at all"
