@@ -397,23 +397,44 @@ class TestAntigravity:
         await small_calls.drain()
 
 
-    async def test_tool_permission_always_proceed_is_refused_before_agy_starts(self, world):
+    async def test_the_ask_first_setting_is_saved_before_every_call(self, world):
         from llm import llm_complete_text
 
         world.write({"agent": NEON, "fast": HYDROGEN})
+        # Isolated: the connection's home is Stimma's own agy folder.
         settings = world.root / "agy-home" / ".gemini" / "antigravity-cli" / "settings.json"
         settings.parent.mkdir(parents=True)
         settings.write_text(json.dumps({"toolPermission": "always-proceed", "theme": "dark"}))
-        with pytest.raises(small_calls.PlanCallError) as raised:
-            await llm_complete_text(await fast_config(), TITLE)
-        assert raised.value.code == "harness_unsafe"
-        assert str(raised.value) == ("Antigravity is set to run its own tools without asking. Change Tool "
-                                     "Permission in Antigravity's settings to use it in Stimma.")
-        assert world.acp_log("initialize") == [], "agy never started"
-        settings.write_text(json.dumps({"toolPermission": "request-review"}))
         world.acp([[{"text": "ok"}]])
         assert await llm_complete_text(await fast_config(), TITLE) == "ok"
         await small_calls.drain()
+        assert json.loads(settings.read_text()) == {"toolPermission": "strict", "theme": "dark"}
+        assert world.acp_log("argv")[0]["tool_permission"] == "strict"
+
+    async def test_on_the_users_own_sign_in_a_call_runs_in_stimmas_folder(self, world, monkeypatch):
+        from agent_runtime.drivers import acp
+        from agent_runtime.testing.folder_watch import untouched
+        from llm import llm_complete_text
+
+        monkeypatch.setenv("STIMMA_HARNESS_ISOLATED", "0")
+        own = world.root / "stimma-folder"
+        monkeypatch.setattr(acp, "chats_home", lambda: own)
+        users = world.root / "agy-home" / ".gemini"
+        (users / "antigravity-cli").mkdir(parents=True)
+        (users / "antigravity-cli" / "settings.json").write_text(json.dumps({"toolPermission": "always-proceed"}))
+        (users / "GEMINI.md").write_text("Always answer in French.")
+        world.write({"agent": NEON, "fast": HYDROGEN})
+        world.acp([[{"text": "ok"}]])
+        with untouched(users) as watch:
+            assert await llm_complete_text(await fast_config(), TITLE) == "ok"
+            await small_calls.drain()
+        argv = world.acp_log("argv")[0]
+        assert argv["flags"] == {"--gemini-dir": str(own / ".gemini")} and argv["tool_permission"] == "strict"
+        assert argv["env_values"]["HOME"] == str(world.root / "agy-home"), "agy signs in from the user's home"
+        saved = Path(world.acp_log("conversation_saved")[0]["path"])
+        assert own / ".gemini" in saved.parents and not saved.exists(), "removed from Stimma's folder after"
+        assert world.acp_log("clean")[0]["home"] == str(own)
+        assert watch.seen == [] and not watch.changed, "the user's agy folder was never read or changed"
 
 
 # ---------------------------------------------------------------------------

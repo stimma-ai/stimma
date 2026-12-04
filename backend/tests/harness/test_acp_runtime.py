@@ -473,7 +473,7 @@ async def test_a_session_saved_in_the_users_folder_is_not_resumed_but_seeded(cli
 
     fake.script([[{"text": "One."}], [{"text": "Two."}]])
     real = acp.chat_store
-    monkeypatch.setattr(acp, "chat_store", lambda declared, *, persist: acp.Store(home=str(sandbox.home)))
+    monkeypatch.setattr(acp, "chat_store", lambda declared: acp.Store(home=str(sandbox.home)))
     await send(client, chat, "first message")
     await turn_ends(events, chat)
     assert "--gemini-dir" not in fake.log("argv")[0]["flags"]
@@ -663,93 +663,6 @@ async def test_resume_needs_the_same_sign_in(client, db_session, chat, events, f
     await send(client, chat, "third message")
     await turn_ends(events, chat, count=3)
     assert len(fake.log("session/resume")) == 1 and len(fake.log("session/new")) == 2
-
-
-async def test_a_pin_profile_chat_on_stimmas_own_folder_keeps_nothing(client, db_session, chat, events, fake,
-                                                                     sandbox, agy_plan, monkeypatch):
-    from agent_runtime import actor as actor_module
-    from agent_runtime.actor import actors
-    from agent_runtime.drivers import acp
-    from database import RuntimeSession
-
-    own = sandbox.own
-    monkeypatch.setattr(actor_module, "_profile_has_pin", lambda profile_id: True)
-    fake.script([[{"text": "Kept nowhere."}]])
-    await send(client, chat, "hello")
-    await turn_ends(events, chat)
-    flags = fake.log("argv")[0]["flags"]
-    folder = own / ".gemini" / flags["--app-data-dir"]
-    assert flags["--gemini-dir"] == str(own / ".gemini") and folder.is_dir()
-    saved = [Path(r["path"]) for r in fake.log("conversation_saved")]
-    assert len(saved) == 1 and saved[0].parent.parent == folder  # only in the session's own folder
-    await actors.get("default", chat).close()
-    assert not folder.exists()
-    async with db_session() as session:
-        rows = (await session.execute(select(RuntimeSession).where(RuntimeSession.chat_id == chat))).scalars().all()
-        assert [(r.persist, r.state) for r in rows] == [(False, "closed")]
-
-
-async def test_a_pin_chat_without_a_keyring_runs_in_stimmas_folder_and_keeps_nothing(client, db_session, chat,
-                                                                                     events, fake, stimma_folder,
-                                                                                     monkeypatch):
-    from agent_runtime import actor as actor_module
-    from agent_runtime.actor import actors
-    from agent_runtime.drivers import acp
-    from database import RuntimeSession
-
-    monkeypatch.setattr(actor_module, "_profile_has_pin", lambda profile_id: True)
-    sign_in = stimma_folder / "antigravity-cli" / "fake-sign-in"
-    sign_in.parent.mkdir(parents=True, exist_ok=True)
-    sign_in.write_text("signed in")  # signed in for Stimma; a session folder of its own can't see it
-    try:
-        fake.script([[{"text": "Kept nowhere."}]], keyring=False)
-        await send(client, chat, "hello")
-        stopped = await turn_ends(events, chat)
-        assert stopped[-1]["reason"] == "completed", error_items(await items(db_session, chat))
-        first, second = [r["flags"] for r in fake.log("argv")]
-        assert first["--app-data-dir"].startswith(acp.SESSION_FOLDER_PREFIX)
-        assert second == {"--gemini-dir": str(stimma_folder)}
-        assert not (stimma_folder / first["--app-data-dir"]).exists()
-        saved = Path(fake.log("conversation_saved")[0]["path"])
-        assert saved.parent == stimma_folder / "antigravity-cli" / "conversations"
-        await actors.get("default", chat).close()
-        cleaned = fake.log("clean")
-        assert cleaned and cleaned[-1]["home"] == str(stimma_folder.parent) and cleaned[-1]["ids"] == [saved.stem]
-        assert not saved.exists()
-        async with db_session() as session:
-            rows = (await session.execute(select(RuntimeSession).where(RuntimeSession.chat_id == chat))).scalars().all()
-            assert [(r.persist, r.state) for r in rows] == [(False, "closed")]
-    finally:
-        sign_in.unlink()
-
-
-async def test_a_pin_session_whose_removal_fails_is_tried_again(client, db_session, chat, events, fake, sandbox,
-                                                                agy_plan, monkeypatch):
-    from agent_runtime import actor as actor_module
-    from agent_runtime.actor import actors
-    from agent_runtime.drivers import acp
-    from database import RuntimeSession
-
-    # Isolated: the session runs in the managed home itself, and its conversation is removed by agy.
-    managed = sandbox.root / "managed-home"
-    managed.mkdir(exist_ok=True)
-    monkeypatch.setenv("STIMMA_HARNESS_ISOLATED", "1")
-    monkeypatch.setitem(agy_plan.env, "HOME", str(managed))
-    monkeypatch.setattr(actor_module, "_profile_has_pin", lambda profile_id: True)
-    fake.script([[{"text": "One."}]], clean_exit=2)
-    await send(client, chat, "hello")
-    await turn_ends(events, chat)
-    await actors.get("default", chat).close()
-    async with db_session() as session:
-        row = (await session.execute(select(RuntimeSession).where(RuntimeSession.chat_id == chat))).scalar_one()
-        assert row.state != "closed"  # agy said no: kept, to try again
-        session_id = row.vendor_session_id
-    fake.script()
-    await acp.sweep("default")
-    async with db_session() as session:
-        row = (await session.execute(select(RuntimeSession).where(RuntimeSession.chat_id == chat))).scalar_one()
-        assert row.state == "closed"
-    assert fake.log("clean")[-1]["ids"] == [session_id]
 
 
 async def test_deleting_a_chat_cleans_each_session_in_its_own_store(client, db_session, chat, events, fake,

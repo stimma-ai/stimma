@@ -31,7 +31,7 @@ class SessionSpec:
     resume_at: Optional[str] = None  # keep history up to this assistant message
     drop_turn: Optional[str] = None  # our uuid of the user turn to drop
     fork: bool = False
-    persist: bool = True
+    persist: bool = True  # False: not kept (an Antigravity small call's conversation is removed at close)
     max_turns: Optional[int] = None
 
 

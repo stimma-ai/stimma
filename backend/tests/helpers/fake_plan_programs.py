@@ -151,7 +151,12 @@ else:
 AGY = _COMMON + '''
 args = sys.argv[1:]
 home = os.path.expanduser("~")
-gemini = os.path.join(home, ".gemini", "antigravity-cli")
+gemini_dir = os.path.join(home, ".gemini")
+if "--gemini-dir" in args:  # agy acp's own flag; other commands find the folder through HOME
+    at = args.index("--gemini-dir")
+    gemini_dir = args[at + 1]
+    del args[at:at + 2]
+gemini = os.path.join(gemini_dir, "antigravity-cli")
 os.makedirs(gemini, exist_ok=True)
 state = os.path.join(gemini, "fake-login")
 

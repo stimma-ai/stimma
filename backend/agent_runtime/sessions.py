@@ -3,10 +3,7 @@
 A session is resumed only while it is bound to the same profile, connection,
 sign-in home and known sign-in (an unknown one never matches), and the chat's
 history up to its last turn is unchanged;
-otherwise the next turn starts a new session seeded from the chat items. On
-a PIN-protected profile, sessions are never saved (no resume, a fresh seed
-for every new process), so nothing from that profile lands in the user's
-Claude folder.
+otherwise the next turn starts a new session seeded from the chat items.
 
 Claude Code keeps a session as ``<config>/projects/<key of cwd>/<id>.jsonl``
 plus a ``<id>/`` folder (tool-result copies, images). Deleting a chat or
@@ -34,15 +31,15 @@ def binding(profile_id: str, provider_id: str, config_dir: str) -> str:
     return hashlib.sha256(f"{profile_id}|{provider_id}|{config_dir}".encode()).hexdigest()[:24]
 
 
-def fingerprint(*, persist: bool, binding: str, program: str, declared: dict[str, str],
+def fingerprint(*, binding: str, program: str, declared: dict[str, str],
                 model: Optional[str], effort: Optional[str]) -> str:
     """What a harness process was started with. A warm process is reused only while this is unchanged.
 
-    Persistence (a PIN set or removed), the connection and sign-in home, the
-    variables the connection declares, the program, and the model and effort
-    all need a new process when they change. Kept in memory only.
+    The connection and sign-in home, the variables the connection declares,
+    the program, and the model and effort all need a new process when they
+    change. Kept in memory only.
     """
-    body = json.dumps({"persist": persist, "binding": binding, "program": program,
+    body = json.dumps({"binding": binding, "program": program,
                        "env": sorted(declared.items()), "model": model, "effort": effort}, sort_keys=True)
     return hashlib.sha256(body.encode()).hexdigest()
 
@@ -122,12 +119,12 @@ async def remove_chat_transcripts(session, chat_id: int) -> int:
     return removed
 
 
-def needs_fresh(row, *, bind: str, revision: str, persist: bool) -> Optional[str]:
+def needs_fresh(row, *, bind: str, revision: str) -> Optional[str]:
     """Why the stored session can't be resumed, or None when it can."""
     if row is None or not row.vendor_session_id:
         return "none"
-    if not persist or not row.persist:
-        return "not saved"
+    if not row.persist:
+        return "not saved"  # recorded by an earlier build that kept no session
     if row.binding != bind:
         return "another connection"
     if row.transcript_revision != revision:

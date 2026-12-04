@@ -114,8 +114,6 @@ class ClaudeSession:
         spec = self.spec
         # A name of its own: otherwise Claude Code spends a model request naming the session.
         extra: dict[str, Optional[str]] = {"replay-user-messages": None, "name": "Stimma"}
-        if not spec.persist:
-            extra["no-session-persistence"] = None
         kwargs = dict(
             cli_path=spec.program,
             cwd=spec.cwd,
@@ -135,7 +133,7 @@ class ClaudeSession:
             kwargs["effort"] = spec.effort
         if spec.max_turns:
             kwargs["max_turns"] = spec.max_turns
-        if spec.resume and spec.persist:
+        if spec.resume:
             kwargs["resume"] = spec.resume
             if spec.resume_at:
                 kwargs["resume_session_at"] = spec.resume_at

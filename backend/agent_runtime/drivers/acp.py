@@ -28,9 +28,9 @@ Only Stimma's tools may ever run. agy's own tools (shell, file edits,
 browser...) are kept out in layers:
 
 - before every launch the ask-first "Tool Permission" (``strict``) is saved
-  into the settings.json agy reads for the session, in Stimma's own folder (a
-  PIN session's own app data folder too); agy's ``--settings`` doesn't reach
-  ``agy acp``, so the saved setting is what counts;
+  into the settings.json agy reads for the session, in Stimma's own folder;
+  agy's ``--settings`` doesn't reach ``agy acp``, so the saved setting is what
+  counts;
 - the session asks agy to leave its built-in tools out (``disableBuiltInTools``;
   agy 1.5.24 accepts the field but keeps the tools of its default agent);
 - the session is put in agy's ``default`` mode at start and refused when agy
@@ -53,14 +53,11 @@ A steer counts as taken in only when agy answers that steer's own prompt with
 ``end_turn``.
 
 Conversations live where agy keeps them (its store, inside Stimma's folder);
-each session records its store, and a chat's deletion removes them there. A
-session saved in the user's own folder (from before) is never resumed: the
-chat starts a new session in Stimma's folder, seeded from its transcript. A
-PIN profile's sessions keep nothing: on the user's own sign-in each gets an app
-data folder of its own that goes with it (where that folder can't see the
-sign-in, no keyring, the session runs in the main folder instead); isolated,
-the conversation is removed from the store when the session ends. A removal
-that fails stays pending and is tried again.
+each session records its store, and a chat's deletion removes them there (a
+removal that fails stays pending and is tried again). A session saved in the
+user's own folder (from before) is never resumed: the chat starts a new
+session in Stimma's folder, seeded from its transcript. A session that isn't
+kept (a small call) has its conversation removed when it closes.
 """
 from __future__ import annotations
 
@@ -120,9 +117,6 @@ SAFE_MODE = "default"
 # What Stimma saves into its own agy folder: agy's "Tool Permission" that asks before
 # every one of its own tools, in every mode. agy reads it from settings.json only.
 ASK_FIRST = {"toolPermission": "strict"}
-# A PIN profile's per-session agy app data folder, inside Stimma's own agy folder.
-SESSION_FOLDER_PREFIX = "stimma-session-"
-_SESSION_FOLDER = re.compile(re.escape(SESSION_FOLDER_PREFIX) + r"[0-9a-f]{32}")
 _CONVERSATION_ID = re.compile(r"[A-Za-z0-9_-]{6,128}")
 # Antigravity offers other vendors' models too; Stimma runs only Gemini through it.
 GEMINI_MODEL = re.compile(r"gemini-[a-z0-9][a-z0-9.\-]*")
@@ -354,36 +348,25 @@ class Store:
     ``home`` is the HOME whose ``.gemini`` folder is the store, the way agy's
     ``conversations`` commands find it. ``gemini_dir`` goes to ``agy acp`` as
     ``--gemini-dir`` when the store isn't the launch HOME's own (Stimma's
-    folder while agy signs in from the user's home and keyring). ``app_dir`` is
-    a PIN session's own app data folder inside it, removed whole when the
-    session ends. ``owned``: the folder is Stimma's, so Stimma's settings are
-    saved in it (sessions recorded before Stimma had a folder of its own ran in
-    the user's, which is never written to).
+    folder while agy signs in from the user's home and keyring). ``owned``: the
+    folder is Stimma's, so Stimma's settings are saved in it (sessions recorded
+    before Stimma had a folder of its own ran in the user's, which is never
+    written to).
     """
 
     home: str
     gemini_dir: Optional[str] = None
-    app_dir: Optional[str] = None
     owned: bool = False
 
     @property
     def gemini(self) -> Path:
         return Path(self.gemini_dir) if self.gemini_dir else Path(self.home) / ".gemini"
 
-    @property
-    def app_path(self) -> Optional[Path]:
-        return self.gemini / self.app_dir if self.app_dir and _SESSION_FOLDER.fullmatch(self.app_dir) else None
-
     def launch_args(self) -> tuple[str, ...]:
-        args: tuple[str, ...] = ()
-        if self.gemini_dir:
-            args += ("--gemini-dir", self.gemini_dir)
-        if self.app_dir:
-            args += ("--app-data-dir", self.app_dir)
-        return args
+        return ("--gemini-dir", self.gemini_dir) if self.gemini_dir else ()
 
     def key(self) -> str:
-        """What resume binds to: the folder, not one session's own app folder (those never resume)."""
+        """What resume binds to: the folder."""
         return str(self.gemini)
 
     def to_json(self) -> str:
@@ -400,13 +383,12 @@ class Store:
         found = data.get("agy_store") if isinstance(data, dict) else None
         if not isinstance(found, dict) or not isinstance(found.get("home"), str):
             return None
-        return cls(home=found["home"], gemini_dir=found.get("gemini_dir"), app_dir=found.get("app_dir"),
-                   owned=bool(found.get("owned")))
+        return cls(home=found["home"], gemini_dir=found.get("gemini_dir"), owned=bool(found.get("owned")))
 
 
 def settings_file(store: Store) -> Path:
     """The app data folder whose settings.json agy reads its "Tool Permission" from for a session in ``store``."""
-    return store.app_path or (store.gemini / "antigravity-cli")
+    return store.gemini / "antigravity-cli"
 
 
 def policy_settings() -> dict:
@@ -665,8 +647,7 @@ class AcpSession:
         self.mode: Optional[str] = None  # agy's session mode, as agy last reported it
         self.unsafe_event: Optional[dict] = None  # agy ran one of its own tools (or left the ask-first mode)
         self.account: Optional[str] = None  # the sign-in this process started as, when known
-        self.row_key: Optional[tuple[str, int]] = None  # (profile, runtime_sessions id), for cleanup
-        self.forgotten: Optional[bool] = None  # a PIN session's conversation removed at close
+        self.forgotten: Optional[bool] = None  # a session not kept: its conversation removed at close
         self._scratch: Optional[Path] = None
         self._opening = False
         self._events: asyncio.Queue = asyncio.Queue()
@@ -712,14 +693,10 @@ class AcpSession:
         if not GEMINI_MODEL.fullmatch(self.spec.model or ""):
             raise NotReady(not_gemini(self.spec.model))
         self._scratch = Path(tempfile.mkdtemp(prefix="stimma-agy-"))
-        if self.store.app_path is not None:
-            _LIVE_FOLDERS.add(str(self.store.app_path))
         try:
             if self.store.owned:
                 # Saved before every launch, where agy reads it for this session.
-                save_policy(self.store.gemini / "antigravity-cli")
-                if self.store.app_path is not None:
-                    save_policy(self.store.app_path)
+                save_policy(settings_file(self.store))
             env = claude_launch.environment(self.spec.declared_env)
             if self.sign_in_guard:
                 # agy never opens a browser from a chat: a sign-in prompt is a signed-out card.
@@ -952,14 +929,7 @@ class AcpSession:
         if not self.spec.persist and self.session_id:
             self.forgotten = await forget_session(self.spec.program, self.store, self.session_id,
                                                   self.spec.declared_env, self.spec.cwd)
-            if self.forgotten and self.row_key is not None:
-                await _mark_closed(*self.row_key)
-        elif self.store.app_path is not None:
-            # A session's own folder whose session never started: nothing to keep in it.
-            shutil.rmtree(self.store.app_path, ignore_errors=True)
         _LIVE_SESSIONS.discard(self.session_id or "")
-        if self.store.app_path is not None:
-            _LIVE_FOLDERS.discard(str(self.store.app_path))
 
     def stderr_tail(self) -> str:
         lines = self.client.stderr if self.client else getattr(self, "_stderr", [])
@@ -1377,10 +1347,8 @@ def session_capabilities(session: AcpSession) -> Capabilities:
 
 # -- attaching a session to a chat's actor ---------------------------------------------------
 
-# Sessions and PIN session folders of agy processes running now (never swept or removed under them).
+# Sessions of agy processes running now (never removed under them).
 _LIVE_SESSIONS: set[str] = set()
-_LIVE_FOLDERS: set[str] = set()
-_swept_folders = False
 
 
 def chats_home() -> Path:
@@ -1390,15 +1358,13 @@ def chats_home() -> Path:
     return agy.stimma_home()
 
 
-def chat_store(declared: dict, *, persist: bool) -> Store:
+def chat_store(declared: dict) -> Store:
     """Where a new agy session (a chat's or a small call's) keeps its conversation: always Stimma's own folder.
 
     Isolated, that is the connection's managed home (its sign-in is a file in
     it). On the user's own sign-in it is :func:`chats_home`'s ``.gemini``,
     passed as ``--gemini-dir`` while agy signs in from the user's home and
-    keyring; a PIN profile's session there gets an app data folder of its own
-    (removed when it ends). Isolated, a PIN session runs in the folder itself (a
-    folder of its own would have no sign-in) and its conversation is removed.
+    keyring.
     """
     from ai_connections import programs
 
@@ -1406,13 +1372,7 @@ def chat_store(declared: dict, *, persist: bool) -> Store:
         home = declared.get("HOME") or declared.get("USERPROFILE") or str(Path.home())
         return Store(home=home, owned=True)
     home = str(chats_home())
-    app_dir = None if persist else f"{SESSION_FOLDER_PREFIX}{uuid.uuid4().hex}"
-    return Store(home=home, gemini_dir=str(Path(home) / ".gemini"), app_dir=app_dir, owned=True)
-
-
-def _without_session_folder(store: Store) -> Store:
-    """The same folder without a session's own app data folder (agy finds the sign-in there when it's a file)."""
-    return Store(home=store.home, gemini_dir=store.gemini_dir, owned=store.owned)
+    return Store(home=home, gemini_dir=str(Path(home) / ".gemini"), owned=True)
 
 
 def known_account(connection, located) -> Optional[str]:
@@ -1447,8 +1407,7 @@ async def attach(actor, db_session, chat, route, prior: list) -> bool:
         raise actor_module._NotReady(not_installed())
     provider = next((p for p in get_settings().llm_providers if p.id == route.provider_id), None)
     declared = agy.chat_env(located, dict(getattr(provider, "env", {}) or {}))
-    persist = not actor_module._profile_has_pin(actor.profile_id)
-    store = chat_store(declared, persist=persist)
+    store = chat_store(declared)
     # Resume only on the same profile, connection, agy folder and sign-in; an unknown sign-in never matches.
     account = known_account(agy, located)
     bind = sessions.binding(actor.profile_id, route.provider_id,
@@ -1469,12 +1428,7 @@ async def attach(actor, db_session, chat, route, prior: list) -> bool:
         return False
 
     await actor.close()
-    if row is not None:
-        await db_session.refresh(row)  # closing a PIN session may have just closed its row
-        if row.state != "active":
-            row = None
-    await retry_pending(db_session, chat_id=actor.chat_id)
-    why = sessions.needs_fresh(row, bind=bind, revision=revision, persist=persist)
+    why = sessions.needs_fresh(row, bind=bind, revision=revision)
     resume = row.vendor_session_id if why is None and row is not None else None
     token, grant = grants.issue_chat(profile_id=actor.profile_id, chat_id=actor.chat_id, workspace_dir=workspace,
                                      tool_scope=scope, generation=actor.generation, model_slug=route.model_slug)
@@ -1483,24 +1437,13 @@ async def attach(actor, db_session, chat, route, prior: list) -> bool:
         system_prompt=await system_prompt(db_session, chat),
         mcp_url=f"http://127.0.0.1:{port()}/agent-mcp/", mcp_token=token,
         tool_names=chat_tool_names(scope), model=route.model_id, effort=route.effort,
-        resume=resume, persist=persist,
+        resume=resume,
     )
     await actor_module._prepare_workspace(workspace, chat)
     harness = AcpSession(spec, sign_in_guard=True, store=store)
     harness.account = account
     try:
-        try:
-            await harness.start()
-        except NotReady as exc:
-            if exc.error.error_type != "signed_out" or store.app_path is None:
-                raise
-            # No keyring: the sign-in is a file in Stimma's folder, which a session's own folder
-            # doesn't see. The PIN session runs in the folder itself; its conversation is removed.
-            log.info("agy has no sign-in in a session folder of its own; using Stimma's folder")
-            store = _without_session_folder(store)
-            harness = AcpSession(spec, sign_in_guard=True, store=store)
-            harness.account = account
-            await harness.start()
+        await harness.start()
         attached = await _tools_attached(endpoint, grant.grant_id)
     except NotReady as exc:
         grants.revoke_chat(actor.profile_id, actor.chat_id)
@@ -1527,14 +1470,13 @@ async def attach(actor, db_session, chat, route, prior: list) -> bool:
         if row is not None:
             row.state = "stale"
         row = RuntimeSession(chat_id=actor.chat_id, driver=DRIVER, model=route.model_id, binding=bind,
-                             persist=persist, transcript_revision=revision, state="active")
+                             persist=True, transcript_revision=revision, state="active")
         db_session.add(row)
     row.vendor_session_id = harness.session_id
     row.transcript_files = store.to_json()  # the store this session's conversation lives in
     row.model = route.model_id
     await db_session.commit()
     actor.session_row_id = row.id
-    harness.row_key = (actor.profile_id, row.id)
     return not harness.resumed and bool(prior)
 
 
@@ -1559,16 +1501,6 @@ async def forget_session(program: str, store: Store, session_id: str, declared: 
 
     from ai_connections import claude_launch, programs
 
-    app = store.app_path
-    if app is not None:
-        try:
-            shutil.rmtree(app)
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            log.warning("couldn't remove a session's agy folder", error=type(exc).__name__)
-            return False
-        return not app.exists()
     if not _CONVERSATION_ID.fullmatch(session_id or ""):
         log.warning("not removing an agy conversation with an unexpected id")
         return True
@@ -1668,21 +1600,18 @@ async def remove_conversations(session, chat_id: int) -> int:
 
 
 def _pending_query(chat_ids: Optional[list[int]] = None):
-    from sqlalchemy import and_, or_, select
+    from sqlalchemy import select
 
     from database import RuntimeSession
 
-    query = select(RuntimeSession).where(
-        RuntimeSession.driver == DRIVER,
-        or_(RuntimeSession.state == "forgetting",
-            and_(RuntimeSession.persist.is_(False), RuntimeSession.state != "closed")))
+    query = select(RuntimeSession).where(RuntimeSession.driver == DRIVER, RuntimeSession.state == "forgetting")
     if chat_ids is not None:
         query = query.where(RuntimeSession.chat_id.in_(chat_ids))
     return query
 
 
 async def retry_pending(session, chat_id: Optional[int] = None) -> int:
-    """Try again the removals that didn't finish: deleted chats' sessions, and PIN sessions' conversations."""
+    """Try again the removals that didn't finish (deleted chats' sessions)."""
     rows = (await session.execute(_pending_query(None if chat_id is None else [chat_id]))).scalars().all()
     if not rows:
         return 0
@@ -1725,35 +1654,13 @@ def remove_later(profile_id: str, chat_ids: Optional[list[int]] = None) -> async
     return task
 
 
-def _sweep_folders() -> int:
-    """PIN session folders left in Stimma's own agy folders by a process that ended."""
-    from ai_connections.antigravity import provider as agy
-
-    removed = 0
-    for gemini in {chats_home() / ".gemini", agy.managed.home / ".gemini"}:
-        try:
-            children = list(gemini.iterdir()) if gemini.is_dir() else []
-        except OSError:
-            continue
-        for child in children:
-            if _SESSION_FOLDER.fullmatch(child.name) and str(child) not in _LIVE_FOLDERS and child.is_dir():
-                shutil.rmtree(child, ignore_errors=True)
-                removed += not child.exists()
-    return removed
-
-
 async def sweep(profile_id: str) -> None:
-    """After startup, in the background: removals that didn't finish, and PIN session folders left behind.
+    """After startup, in the background: removals that didn't finish.
 
     Startup never waits for it: serving and the generation workers start
-    first, and live sessions and folders are never touched.
+    first, and live sessions are never touched.
     """
-    global _swept_folders
     try:
         await remove_in_background(profile_id)
     except Exception:  # noqa: BLE001 - tried again next time
         log.warning("retrying agy conversation removals failed", exc_info=True)
-    if not _swept_folders:
-        _swept_folders = True
-        with suppress(Exception):
-            _sweep_folders()

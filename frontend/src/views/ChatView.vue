@@ -833,11 +833,11 @@
                       Try again
                     </button>
                     <button
-                      v-if="item.item_metadata?.error_type?.startsWith('provider_')"
+                      v-if="item.item_metadata?.error_type?.startsWith('provider_') || item.item_metadata?.error_type === 'signed_out'"
                       type="button"
                       @click="openAISettings"
                       class="ml-2 inline-flex items-center px-2.5 py-1 rounded-md bg-overlay-light text-content-secondary hover:text-content text-xs font-medium transition-colors"
-                    >AI connections</button>
+                    >{{ item.item_metadata?.error_type === 'signed_out' ? 'Sign in' : 'AI connections' }}</button>
                   </div>
                   <ChatErrorDisclosure :raw="getRawErrorDetails(item)" />
                 </div>

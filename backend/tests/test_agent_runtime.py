@@ -1210,8 +1210,6 @@ async def test_a_warm_claude_process_is_reused_only_while_its_launch_is_unchange
     monkeypatch.setattr(ClaudeSession, "close", close)
     monkeypatch.setattr(endpoint, "attached", lambda grant_id: {"initialize", "tools/list"})
     monkeypatch.setattr(actor_module, "_prepare_workspace", nothing)
-    pin = {"set": False}
-    monkeypatch.setattr(actor_module, "_profile_has_pin", lambda profile_id: pin["set"])
     _signed_in(monkeypatch, claude, tmp_path / "claude", "one@example.com")
     actor = ChatActor("default", chat.id)
     try:
@@ -1220,12 +1218,10 @@ async def test_a_warm_claude_process_is_reused_only_while_its_launch_is_unchange
             for _ in range(2):
                 await actor._ensure_session(session, chat, route, [])
             assert len(started) == 1, "the same launch reuses the warm process"
-            pin["set"] = True
-            await actor._ensure_session(session, chat, route, [])
-            assert len(started) == 2 and started[-1].persist is False, "a PIN needs a process that saves nothing"
+            assert started[-1].persist, "chats keep their session, PIN or not"
             claude_connection.env = {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9/gateway"}
             await actor._ensure_session(session, chat, route, [])
-            assert len(started) == 3, "what the connection declares changed"
+            assert len(started) == 2, "what the connection declares changed"
     finally:
         await actor.close()
 
@@ -1482,31 +1478,7 @@ async def test_an_approved_calls_result_counts_as_delivered_only_when_its_turn_i
         grants.revoke_chat("default", chat_id)
 
 
-# -- a PIN set while a turn runs; who a warm process runs as ---------------------------------------
-
-
-async def test_a_steer_to_a_process_retiring_for_a_pin_waits_for_the_next_process(db_session):
-    from agent_runtime.actor import actors
-    from database import RuntimeInput
-
-    chat_id = await _chat(db_session)
-    actor = actors.get("default", chat_id)
-    harness = FakeHarness([])
-    actor.session = harness
-    actor.turn = _turn_for(chat_id)
-    try:
-        await actors.profile_changed("default")  # a PIN was set during the turn
-        assert actor.retire
-        assert await actor.steer("steer-after-pin", {"message_text": "and a hat"})
-        assert harness.sent == [], "nothing more goes to the process that saves the session"
-        async with db_session() as session:
-            row = (await session.execute(select(RuntimeInput).where(
-                RuntimeInput.chat_id == chat_id, RuntimeInput.input_uid == "steer-after-pin"))).scalar_one()
-        assert row.state == "queued", "it opens the next turn, in a process with the new settings"
-    finally:
-        actor.turn = None
-        actor.session = None
-        await actors.forget("default", chat_id)
+# -- who a warm process runs as ---------------------------------------------------------------
 
 
 def _signed_in(monkeypatch, connection, path, account):
@@ -1555,7 +1527,6 @@ async def test_a_warm_claude_process_is_reused_only_under_a_known_unchanged_sign
     monkeypatch.setattr(ClaudeSession, "close", close)
     monkeypatch.setattr(endpoint, "attached", lambda grant_id: {"initialize", "tools/list"})
     monkeypatch.setattr(actor_module, "_prepare_workspace", nothing)
-    monkeypatch.setattr(actor_module, "_profile_has_pin", lambda profile_id: False)
     actor = ChatActor("default", chat.id)
 
     async def turn(account):
@@ -1614,7 +1585,6 @@ async def test_a_cold_claude_resume_needs_the_same_known_sign_in(db_session, cla
     monkeypatch.setattr(ClaudeSession, "close", close)
     monkeypatch.setattr(endpoint, "attached", lambda grant_id: {"initialize", "tools/list"})
     monkeypatch.setattr(actor_module, "_prepare_workspace", nothing)
-    monkeypatch.setattr(actor_module, "_profile_has_pin", lambda profile_id: False)
     actor = ChatActor("default", chat.id)
 
     async def cold_turn(account):

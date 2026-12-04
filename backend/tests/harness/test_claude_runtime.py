@@ -675,55 +675,6 @@ async def test_deleting_the_last_turn_reseeds_without_it(client, db_session, cha
     assert actors.existing("default", chat).session.session_id != first_session
 
 
-async def test_setting_a_pin_between_turns_restarts_claude_without_saving_anything(client, db_session, chat, events,
-                                                                                  fake, sandbox, claude_plan):
-    from agent_runtime.actor import actors
-    from config import get_settings
-
-    pin = {"X-Profile-PIN": "4321"}
-    projects = sandbox / "config" / "projects"
-
-    def keep_plan():
-        # Changing the PIN reloads settings from disk; this test's connection lives in memory only.
-        settings = get_settings()
-        if not any(p.id == claude_plan.id for p in settings.llm_providers):
-            settings.llm_providers = [*settings.llm_providers, claude_plan]
-
-    def saved() -> dict:
-        return {str(p): p.stat().st_size for p in projects.rglob("*") if p.is_file()} if projects.exists() else {}
-
-    marker = new_canary("before-pin")
-    fake.script(Reply(text=f"before the pin {marker}"))
-    await send(client, chat, "one")
-    await turn_ends(events, chat)
-    actor = actors.existing("default", chat)
-    assert actor.session.spec.persist
-    await wait_until(lambda: _exists(projects, "*/*.jsonl"), 10)
-
-    response = await client.patch("/api/profiles/default/pin", json={"new_pin": "4321"})
-    assert response.status_code == 200, response.text
-    keep_plan()
-    try:
-        assert actor.session is None, "setting the PIN closed the warm Claude Code"
-        before = saved()
-        fake.script(Reply(text="after the pin"))
-        sent = await client.post(f"/api/chats/{chat}/items", headers=pin,
-                                 json={"item_type": "user_message", "message_text": "two"})
-        assert sent.status_code == 200, sent.text
-        await turn_ends(events, chat, 2)
-        replies = [i.message_text for i in await items(db_session, chat, "assistant_message")]
-        assert replies[-1] == "after the pin"
-        assert not actor.session.spec.persist
-        assert fake.main_requests()[-1].contains(marker), "a new process, seeded from the chat"
-        await asyncio.sleep(0.5)
-        assert saved() == before, "nothing new landed in the Claude projects folder"
-    finally:
-        response = await client.patch("/api/profiles/default/pin", headers=pin,
-                                      json={"current_pin": "4321", "new_pin": None})
-        assert response.status_code == 200, response.text
-        keep_plan()
-
-
 async def test_a_flow_chat_runs_on_claude_with_the_flow_tools(client, db_session, claude_plan, endpoint_port, events,
                                                                fake):
     from agent.v2.tools_registry import get_tools_schema

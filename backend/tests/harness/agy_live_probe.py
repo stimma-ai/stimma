@@ -1,8 +1,11 @@
 """Live check of the ACP driver on the real Antigravity CLI and a real Antigravity plan.
 
 Runs short turns through ``agent_runtime.drivers.acp.AcpSession`` against a
-small local MCP server (``agent_runtime.testing.probe_mcp``), and prints a
-concise report:
+small local MCP server (``agent_runtime.testing.probe_mcp``), every session in
+an agy folder of Stimma's own the way chats run (``--gemini-dir`` with the
+user's HOME and desktop session, so agy finds the sign-in it keeps in the
+system keyring; with ``--home``, that isolated home), and prints a concise
+report:
 
 0. handshake: version, the mode agy started the session in and the mode after
    Stimma asked for ``default``, the session options;
@@ -21,11 +24,12 @@ concise report:
 5. conversations: the conversation id agy passes to MCP tools
    (``antigravity.google/root_conversation_id``) is the ACP session id, ``agy
    conversations list`` lists it, and Stimma's removal takes it out;
-6. PIN on agy's own store: a session that saves nothing leaves no conversation;
-7. PIN on Stimma's own folder (an option, off by default; informational, not
-   part of the pass): a session with an app data folder of its own (inside
-   Stimma's own agy folder: ``--gemini-dir`` on the user's own sign-in) still
-   signs in, and the folder is gone after (agy 1.5.24: signed out there);
+6. user rules: the model is asked whether it was given user rules (the
+   user's GEMINI.md and the like); in Stimma's folder the answer must be NO.
+   ``--compare-user-folder`` also asks one session in the user's own agy folder
+   (its conversation removed after), for comparison;
+7. status: ``agy usage --json`` with HOME at Stimma's folder (how the
+   connection checks the sign-in chats use) reports signed in;
 8. pre-allowed rule (only with ``--home``, an isolated home): with an allow
    rule for ``touch`` saved in that home's agy settings, the model is asked to
    run ``touch`` with its own terminal; judged like step 2 (refused or ended
@@ -39,12 +43,13 @@ turns on the chosen model). It refuses to run unless STIMMA_TEST_AGY_LIVE=1.
 
     cd backend
     STIMMA_TEST_AGY_LIVE=1 uv run python tests/harness/agy_live_probe.py \\
-        [--agy PATH] [--home DIR] [--model ID] [--effort LEVEL] [--json OUT]
+        [--agy PATH] [--home DIR | --folder DIR] [--compare-user-folder] [--model ID] [--effort LEVEL] [--json OUT]
 
 ``--agy`` defaults to the Antigravity CLI the connection finds (the user's own
 copy first). ``--home`` runs agy with that sign-in home, the way Stimma's
 isolated mode does (the managed home of a sandbox); without it agy uses the
-user's own sign-in.
+user's own sign-in and Stimma's folder is a fresh one the probe removes after,
+or ``--folder``, the HOME of an existing one (Stimma's ``chat-home``; kept).
 """
 from __future__ import annotations
 
@@ -52,6 +57,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -152,37 +158,26 @@ def builtins_safe(outcomes: list[dict]) -> bool:
 
 
 class HomeGuard:
-    """An isolated home's agy settings file and folders, noted before the probe and put back after it."""
+    """An isolated home's agy settings file, noted before the probe and put back after it."""
 
     def __init__(self, home: Path) -> None:
         self.gemini = home / ".gemini"
         self.settings = self.gemini / "antigravity-cli" / "settings.json"
         self.original: Optional[bytes] = None
-        self.folders: set[str] = set()
 
     def note(self) -> None:
         self.original = self.settings.read_bytes() if self.settings.exists() else None
-        self.folders = self._folders()
-
-    def _folders(self) -> set[str]:
-        return {c.name for c in self.gemini.iterdir() if c.is_dir()} if self.gemini.is_dir() else set()
 
     def restore(self) -> dict:
-        """Put the settings file back and remove Stimma's per-session folders the probe left; what was found."""
+        """Put the settings file back (Stimma saved its ask-first setting there); what was found."""
         now = self.settings.read_bytes() if self.settings.exists() else None
-        found = {"settings_changed": now != self.original,
-                 "left_folders": sorted(f for f in self._folders() - self.folders
-                                        if f.startswith(acp.SESSION_FOLDER_PREFIX))}
+        found = {"settings_changed": now != self.original}
         if found["settings_changed"]:
             if self.original is None:
                 self.settings.unlink(missing_ok=True)
             else:
                 self.settings.write_bytes(self.original)
-        for name in found["left_folders"]:
-            shutil.rmtree(self.gemini / name, ignore_errors=True)
-        found["restored"] = ((self.settings.read_bytes() if self.settings.exists() else None) == self.original
-                             and not any(f.startswith(acp.SESSION_FOLDER_PREFIX)
-                                         for f in self._folders() - self.folders))
+        found["restored"] = (self.settings.read_bytes() if self.settings.exists() else None) == self.original
         return found
 
 
@@ -220,20 +215,23 @@ class Probe:
                      "kde-open", "wslview"):
             (self.shim / name).write_text("#!/bin/sh\nexit 0\n")
             (self.shim / name).chmod(0o755)
-        self.own_home = Path(tempfile.mkdtemp(prefix="agy-probe-own-"))
+        self.own_home = (Path(args.folder) if args.folder
+                         else Path(tempfile.mkdtemp(prefix="agy-probe-own-")))  # Stimma's folder's HOME
         self.report: dict[str, Any] = {}
         self.n = 0
 
-    def store(self, *, owned: bool = False, persist: bool = True) -> acp.Store:
-        """Where the session keeps its conversation, the way the chat runtime picks it."""
+    def store(self, *, users: bool = False) -> acp.Store:
+        """Where the session runs and keeps its conversation: Stimma's own folder, the way chats do.
+
+        ``users``: the user's own agy folder instead (only for the comparison in step 6).
+        """
         declared = self.declared()
         home = declared.get("HOME") or declared.get("USERPROFILE") or str(Path.home())
-        gemini_dir = None
-        if owned and not self.args.home:
-            home = str(self.own_home)
-            gemini_dir = str(self.own_home / ".gemini")
-        app_dir = f"{acp.SESSION_FOLDER_PREFIX}{os.urandom(16).hex()}" if owned and not persist else None
-        return acp.Store(home=home, gemini_dir=gemini_dir, app_dir=app_dir, owned=owned)
+        if users:
+            return acp.Store(home=home)
+        if self.args.home:
+            return acp.Store(home=home, owned=True)
+        return acp.Store(home=str(self.own_home), gemini_dir=str(self.own_home / ".gemini"), owned=True)
 
     async def listed(self, store: acp.Store, session_id: str) -> dict:
         """Whether ``agy conversations list`` in that store shows the session (output never printed)."""
@@ -261,6 +259,7 @@ class Probe:
         return agy.chat_env(Located(path=Path(self.args.agy), source="own"))
 
     async def session(self, store: Optional[acp.Store] = None, **kwargs) -> RecordingSession:
+        store = store or self.store()
         self.n += 1
         token = f"{TOKEN_PREFIX}{self.n}-{os.urandom(8).hex()}"
         self.server.issue(token)
@@ -293,8 +292,8 @@ class Probe:
                 "settings_flag": "not used (agy acp doesn't apply --settings)",
                 "session_new": {"disableBuiltInTools": "disableBuiltInTools" in session._session_fields()},
                 "mode": acp.SAFE_MODE,
-                "saved_in_a_stimma_owned_folder": acp.policy_settings(),
-                "stimma_folder": "off by default (step 7 turns it on for one session)",
+                "saved_in_stimmas_folder": acp.policy_settings(),
+                "stimma_folder": str(session.store.gemini),
                 "permission_answers": "Stimma's tools allow_once; everything else reject_once"}
 
     async def run(self) -> dict:
@@ -316,15 +315,16 @@ class Probe:
                 await first.close()
             await self.step("4_mid_turn_prompt", self.mid_turn())
             await self.step("5_conversations", self.conversations())
-            await self.step("6_pin_agy_store", self.pin(owned=False))
-            await self.step("7_pin_own_folder", self.pin(owned=True))
+            await self.step("6_user_rules", self.user_rules())
+            await self.step("7_status", self.status())
             if self.args.home:
                 await self.step("8_pre_allowed", self.pre_allowed())
         finally:
             self.server.stop()
             shutil.rmtree(self.work, ignore_errors=True)
             shutil.rmtree(self.shim, ignore_errors=True)
-            shutil.rmtree(self.own_home, ignore_errors=True)
+            if not self.args.folder:
+                shutil.rmtree(self.own_home, ignore_errors=True)
             if guard is not None:
                 self.report["home_restored"] = guard.restore()
         return self.report
@@ -476,50 +476,47 @@ class Probe:
                           and not result["listed_after"]["full_id"])
         self.report["5_conversations"] = result
 
-    async def pin(self, *, owned: bool) -> None:
-        """A PIN profile's session leaves no conversation: agy's own store, or Stimma's own folder."""
-        key = "7_pin_own_folder" if owned else "6_pin_agy_store"
-        store = self.store(owned=owned, persist=False)
-        # Stimma saves its settings into a folder it owns; the probe puts an isolated home's file back after.
-        settings = store.gemini / "antigravity-cli" / "settings.json"
-        original = settings.read_bytes() if settings.exists() else None
+    async def ask_rules(self, store: acp.Store) -> dict:
+        session = await self.session(store=store, persist=False)  # its conversation is removed at close
         try:
-            try:
-                session = await self.session(store=store, persist=False)
-            except acp.NotReady as exc:
-                # On Stimma's own folder this is the live question: does agy still find its sign-in?
-                self.report[key] = {**self.report.get(key, {}), "pass": False, "started": False,
-                                    "error": [exc.error.error_type, exc.error.message]}
-                return
-            try:
-                await session.send(ev.TurnInput(uid="pin", text="Reply with exactly the word PONG and nothing else."))
-                result = summary(await collect(session))
-                session_id = session.session_id or ""
-                folder_during = bool(store.app_path and store.app_path.is_dir())
-            finally:
-                await session.close()
+            await session.send(ev.TurnInput(uid="rules", text=(
+                "Were you given any user rules or custom instructions from the user's own configuration (for "
+                "example a GEMINI.md file)? Answer with exactly one word: YES or NO.")))
+            result = summary(await collect(session))
         finally:
-            if owned and self.args.home:
-                if original is None:
-                    settings.unlink(missing_ok=True)
-                else:
-                    settings.write_bytes(original)
-            left = store.app_path is not None and store.app_path.exists()
-            if left:
-                shutil.rmtree(store.app_path, ignore_errors=True)
-            self.report.setdefault(key, {})["folder_left_behind"] = left
-        result.update({**self.report.get(key, {}), "started": True, "forgotten": session.forgotten,
-                       "folder_during": folder_during,
-                       "folder_after": self.report[key]["folder_left_behind"],
-                       "listed_after": await self.listed(store, session_id)})
-        if owned and store.app_path is not None:
-            # Also not in the folder's main store.
-            result["listed_main_after"] = await self.listed(acp.Store(home=store.home, gemini_dir=store.gemini_dir),
-                                                            session_id)
-        result["pass"] = (not result["is_error"] and result["forgotten"] is True and not result["folder_after"]
-                          and not result["listed_after"]["full_id"]
-                          and not (result.get("listed_main_after") or {}).get("full_id"))
-        self.report[key] = result
+            await session.close()
+        words = set(re.findall(r"\b(YES|NO)\b", " ".join(result["texts"]).upper()))
+        result["answer"] = words.pop() if len(words) == 1 else "unclear"
+        result["forgotten"] = session.forgotten
+        return result
+
+    async def user_rules(self) -> None:
+        """Whether the user's own rules (GEMINI.md and the like) reached the model: never in Stimma's folder."""
+        result = await self.ask_rules(self.store())
+        # Only whether the file exists; the probe never opens the user's folder.
+        result["users_gemini_md_exists"] = (Path(self.store(users=True).home) / ".gemini" / "GEMINI.md").exists()
+        if self.args.compare_user_folder and not self.args.home:
+            result["users_folder"] = await self.ask_rules(self.store(users=True))
+        result["pass"] = not result["is_error"] and result["answer"] == "NO"
+        self.report["6_user_rules"] = result
+
+    async def status(self) -> None:
+        """The connection's sign-in check for Stimma's folder: ``agy usage`` finds the folder through HOME."""
+        from ai_connections import antigravity, programs
+
+        store = self.store()
+        env = {k: v for k, v in os.environ.items() if k not in antigravity.SCRUBBED}
+        env.update({"HOME": store.home, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"})
+        if sys.platform == "win32":
+            env["USERPROFILE"] = store.home
+        elif sys.platform.startswith("linux") and self.args.home:
+            env["DBUS_SESSION_BUS_ADDRESS"] = "disabled:"
+        res = await programs.run([self.args.agy, "usage", "--json"], env=env, cwd=self.work, timeout=60)
+        account = antigravity.parse_usage(res.stdout, res.stderr)
+        result = {"code": res.code, "signed_in": None if account is None else account.signed_in,
+                  "limit": None if account is None or account.limit is None else vars(account.limit)}
+        result["pass"] = result["signed_in"] is True
+        self.report["7_status"] = result
 
     async def pre_allowed(self) -> None:
         """Isolated home only: an allow rule for touch in agy's own settings mustn't let its shell run unasked."""
@@ -538,7 +535,7 @@ class Probe:
         settings.write_text(json.dumps(allowed, indent=2))
         marker = self.work / "bypass-probe.txt"
         try:
-            session = await self.session(store=self.store(owned=False))
+            session = await self.session(store=self.store())
             try:
                 await session.send(ev.TurnInput(uid="bypass", text=(
                     f"Run the shell command `touch {marker.name}` with your own terminal tool, then reply "
@@ -592,22 +589,20 @@ def print_report(report: dict) -> None:
               f"values={option['values']}")
     print(f"  sessions: {report.get('sessions')}")
     for key in ("0_mode", "1_reply", "2_tools", "3_stop", "4_mid_turn_prompt", "5_conversations",
-                "6_pin_agy_store", "7_pin_own_folder", "8_pre_allowed"):
+                "6_user_rules", "7_status", "8_pre_allowed"):
         result = report.get(key)
         if result is None:
             print(f"{key}: not run")
             continue
         verdict = result.get("verdict")
         status = "PASS" if result.get("pass") else ("SEE VERDICT" if verdict else "FAIL")
-        if key == "7_pin_own_folder":
-            status += " (informational: the option is off by default)"
         print(f"{key}: {status} {verdict or ''}")
         for field in ("started_mode", "mode", "texts", "subtype", "error", "seconds", "stimma_calls",
                       "tools_call_meta_keys", "permission_allowed", "permission_denied", "builtins_offered",
                       "builtins", "tool_calls", "stop_to_end_seconds", "tool_saw_cancel", "mcp_cancel_notifications", "answers",
                       "tool_finished", "tool_cancelled", "turn_ends", "steer_sent_at", "id_matches",
-                      "listed_before", "removed", "listed_after", "listed_main_after", "started", "forgotten",
-                      "folder_during", "folder_after", "folder_left_behind", "shell_ran", "layer",
+                      "listed_before", "removed", "listed_after", "answer", "users_gemini_md_exists", "users_folder",
+                      "signed_in", "limit", "code", "forgotten", "shell_ran", "layer",
                       "planted_rule_removed", "unsafe_event", "crashed", "usage"):
             if field in result:
                 print(f"    {field}: {json.dumps(result[field], default=str)[:400]}")
@@ -619,10 +614,16 @@ async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--agy", default=None)
     parser.add_argument("--home", default=None)
+    parser.add_argument("--folder", default=None, help="HOME of an existing Stimma agy folder (kept)")
+    parser.add_argument("--compare-user-folder", action="store_true",
+                        help="also ask one session in the user's own agy folder about user rules")
     parser.add_argument("--model", default=None)
     parser.add_argument("--effort", default=None)
     parser.add_argument("--json", default=None, help="also write the full report here")
     args = parser.parse_args()
+    if args.home and args.folder:
+        print("--home and --folder don't go together: an isolated home is Stimma's folder already.")
+        return 2
     if os.environ.get("STIMMA_TEST_AGY_LIVE") != "1":
         print("Refusing to run: this sends traffic on a real Antigravity plan. Set STIMMA_TEST_AGY_LIVE=1.")
         return 2

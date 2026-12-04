@@ -12,10 +12,7 @@ ends.
   item is written then. A steer echoed after the harness's last tool call
   opens a turn of its own: the actor reads on until each one's result is in.
   A steer with no echo by the end of the turn goes out again as the next turn
-  (once: its uid dedupes it). While the process is retiring (a PIN was set or
-  removed during the turn), steers wait and open the next turn in a process
-  started with the profile's new settings; the running turn finishes where
-  it is.
+  (once: its uid dedupes it).
 - A pause (``ask_user`` or a permission card) recorded by dispatch makes the
   actor interrupt the turn once the harness has committed that call's result
   (2 s fallback). The answer, written with its input in one transaction,
@@ -149,7 +146,6 @@ class ChatActor:
         # sign-in it ran under when Stimma knew it.
         self.fingerprint: Optional[str] = None
         self.account: Optional[str] = None
-        self.retire = False  # close the process once the running turn ends
         self.turn_history: Optional[list] = None  # the chat history as it was when this turn started
         self._idle_close: Optional[asyncio.TimerHandle] = None
         self.turn_done = asyncio.Event()
@@ -169,12 +165,7 @@ class ChatActor:
             self.task = asyncio.create_task(self._run(), name=f"chat-actor-{self.chat_id}")
 
     async def steer(self, steer_id: str, payload: dict) -> bool:
-        """Deliver a message into the running turn. False when no turn runs (or it was stopped).
-
-        While the process is retiring (the profile's persistence changed during
-        this turn), the steer isn't sent to it: it waits in the queue and opens
-        the next turn, in a process started with the profile's new settings.
-        """
+        """Deliver a message into the running turn. False when no turn runs (or it was stopped)."""
         turn = self.turn
         if turn is None or self.session is None or turn.stopped:
             return False
@@ -182,10 +173,6 @@ class ChatActor:
             if await inputs.exists(session, self.chat_id, steer_id):
                 return True
             row = inputs.new(self.chat_id, "steer", steer_id, payload)
-            if self.retire:
-                session.add(row)
-                await session.commit()
-                return True
             row.state = "sent"
             row.generation = turn.generation
             session.add(row)
@@ -356,10 +343,6 @@ class ChatActor:
                     self.turn = None
                     self.turn_done.set()
                 self._after_outcome(turn)
-                if self.retire:
-                    # The profile's persistence or identity changed during the turn.
-                    self.retire = False
-                    await self.close()
 
     def _schedule_idle_close(self) -> None:
         if self.session is None:
@@ -611,7 +594,6 @@ class ChatActor:
         provider = next((p for p in settings.llm_providers if p.id == route.provider_id), None)
         declared = claude.chat_env(located, dict(getattr(provider, "env", {}) or {}))
         config = sessions.config_dir(claude_launch.environment(declared))
-        persist = not _profile_has_pin(self.profile_id)
         account = _sign_in(claude, located, declared)
         # A saved session resumes only under the sign-in it ran as; an unknown one never matches.
         bind = sessions.binding(self.profile_id, route.provider_id,
@@ -619,7 +601,7 @@ class ChatActor:
         revision = seeding.revision(prior)
         row = await sessions.current(session, self.chat_id)
         workspace = str(execution_workspace_dir(chat))
-        fingerprint = sessions.fingerprint(persist=persist, binding=bind, program=str(located.path),
+        fingerprint = sessions.fingerprint(binding=bind, program=str(located.path),
                                            declared=declared, model=route.model_id, effort=route.effort)
 
         # Reused only when Stimma knows the process runs as the same sign-in now:
@@ -633,7 +615,7 @@ class ChatActor:
             return False
 
         await self.close()
-        why = sessions.needs_fresh(row, bind=bind, revision=revision, persist=persist)
+        why = sessions.needs_fresh(row, bind=bind, revision=revision)
         resume = row.vendor_session_id if why is None else None
         scope = tool_scope(chat)  # a flow chat gets the flow tools
         token, grant = grants.issue_chat(profile_id=self.profile_id, chat_id=self.chat_id, workspace_dir=workspace,
@@ -646,7 +628,7 @@ class ChatActor:
             system_prompt=await system_prompt(session, chat),
             mcp_url=f"http://127.0.0.1:{port()}/agent-mcp/", mcp_token=token,
             tool_names=chat_tool_names(scope), model=route.model_id, effort=route.effort,
-            resume=resume, persist=persist,
+            resume=resume,
         )
         harness = ClaudeSession(spec)
         await _prepare_workspace(workspace, chat)
@@ -663,7 +645,7 @@ class ChatActor:
                 row.state = "stale"
             from database import RuntimeSession
             row = RuntimeSession(chat_id=self.chat_id, driver="claude", model=route.model_id, binding=bind,
-                                 persist=persist, transcript_revision=revision, state="active")
+                                 persist=True, transcript_revision=revision, state="active")
             session.add(row)
         row.token_hash = None
         row.model = route.model_id
@@ -985,7 +967,7 @@ class ChatActor:
             return
         if self.session.session_id:
             row.vendor_session_id = self.session.session_id
-            if row.persist and row.driver == "claude":
+            if row.driver == "claude":
                 from ai_connections import claude_launch
                 config = sessions.config_dir(claude_launch.environment(self.session.spec.declared_env))
                 sessions.add_files(row, sessions.transcript_files(config, self.session.spec.cwd,
@@ -1047,15 +1029,6 @@ class _NotReady(Exception):
     def __init__(self, error: errors.TurnError) -> None:
         super().__init__(error.message)
         self.error = error
-
-
-def _profile_has_pin(profile_id: str) -> bool:
-    try:
-        from config import get_settings
-        profile = next((p for p in get_settings().profiles if p.id == profile_id), None)
-        return bool(profile is not None and (getattr(profile, "pin_hash", None) or getattr(profile, "pin", None)))
-    except Exception:  # noqa: BLE001
-        return False
 
 
 def _sign_in(connection, located, declared: dict) -> Optional[str]:
@@ -1182,20 +1155,6 @@ class ActorRegistry:
         if actor is not None:
             actor.tools_lost = True
 
-    async def profile_changed(self, profile_id: str) -> None:
-        """A profile's persistence or identity changed (a PIN set or removed): no warm process carries on.
-
-        Idle processes close now; one running a turn closes when the turn ends.
-        The next turn starts a process with the profile's new settings.
-        """
-        for (owner, _), actor in list(self._actors.items()):
-            if owner != profile_id:
-                continue
-            if actor.running:
-                actor.retire = True
-            else:
-                await actor.close()
-
     async def forget(self, profile_id: str, chat_id: int) -> bool:
         """Drop a chat's actor for good: its turn stops, and its loop ends before this returns.
 
@@ -1260,7 +1219,7 @@ async def settle_at_startup(*, queue=None) -> list[tuple[str, int]]:
 
 
 async def sweep_after_startup() -> None:
-    """Antigravity's leftovers (conversations of deleted chats and PIN sessions, PIN session folders).
+    """Antigravity's leftovers (conversations of deleted chats whose removal didn't finish).
 
     Run as a background task once the backend serves; startup never waits
     for it (each removal runs agy, a few at a time, with a short timeout).

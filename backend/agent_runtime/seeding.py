@@ -2,7 +2,7 @@
 
 Chat items are the record; a vendor session is a cache. When a session
 can't be resumed (none yet for this history, the history was edited or
-deleted, another model, account or profile, a PIN profile), the new session's
+deleted, another model, account or profile), the new session's
 first message carries the conversation so far as a typed transcript: roles
 kept, deleted items left out, each tool call summarized with its settled
 outcome and never replayed. Older history beyond the budget is summarized as

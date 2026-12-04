@@ -305,10 +305,6 @@ async def set_pin(profile_id: str, request: SetPinRequest):
     # Clear PIN verification cache for this profile
     from core.middleware import clear_pin_cache
     clear_pin_cache(profile_id)
-    # A PIN decides whether Claude chat sessions are saved: running Claude Code
-    # processes for this profile don't carry on with the old setting.
-    from agent_runtime.actor import actors as runtime_actors
-    await runtime_actors.profile_changed(profile_id)
     from mcp_server.jobs import revoke
     await revoke(profile_id)
 

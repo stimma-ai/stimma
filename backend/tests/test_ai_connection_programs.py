@@ -510,7 +510,8 @@ class TestAntigravityRoutes:
         assert [(m["id"], m["efforts"], m["default_for"]) for m in models] == [
             ("gemini-5-neon", ["low", "high"], ["agent"]), ("gemini-5-hydrogen", ["medium"], ["fast"])]
 
-        login = next(r for r in world.runs() if r["argv"] == ["acp", "--login"])
+        login = next(r for r in world.runs() if r["argv"][:2] == ["acp", "--login"])
+        assert login["argv"][2:] == ["--gemini-dir", str(AGY.managed.home / ".gemini")]
         assert login["env"]["PATH"].split(os.pathsep)[0].endswith("ai-connections-bin")
         assert not (world.tmp / "opened.txt").exists(), "agy's xdg-open only records the address"
         assert login["env"]["HOME"] == str(AGY.managed.home)
@@ -523,6 +524,38 @@ class TestAntigravityRoutes:
         init = next(r for r in world.runs() if r.get("client"))
         assert init["client"]["name"] == "stimma" and init["client"]["title"] == "Stimma"
         assert any(r.get("method") == "logout" for r in world.runs())
+
+    async def test_on_the_users_own_sign_in_everything_runs_on_stimmas_folder(self, client, world, monkeypatch):
+        """Not isolated: sign-in, status and models use Stimma's agy folder, never the user's own."""
+        monkeypatch.setenv("STIMMA_HARNESS_ISOLATED", "0")
+        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+        fakes.write(world.bin / "agy", "agy", "1.9.0")
+        users = world.home / ".gemini" / "antigravity-cli"
+        users.mkdir(parents=True)
+        (users / "fake-login").write_text("the user's own")  # signed in on their own agy folder only
+        stimma = AGY.stimma_home()
+        assert stimma == world.data / "programs" / "antigravity-cli" / "chat-home"
+        session = (await client.post("/api/ai/connections/antigravity/connect")).json()
+        await wait_phase(client, session["id"], ("waiting_for_input",))
+        await client.post(f"/api/ai/connections/sessions/{session['id']}/input", json={"text": "good-code"})
+        assert (await wait_phase(client, session["id"], ("done", "error")))["phase"] == "done"
+        status = (await client.get("/api/ai/connections")).json()["connections"]["antigravity"]
+        assert status["state"] == "connected" and status["account"] == "person@example.com"
+
+        login = next(r for r in world.runs() if r["argv"][:2] == ["acp", "--login"])
+        assert login["argv"][2:] == ["--gemini-dir", str(stimma / ".gemini")]
+        usage = [r for r in world.runs() if r["argv"][:1] == ["usage"]]
+        assert usage and all(r["env"]["HOME"] == str(stimma) for r in usage)
+        if sys.platform.startswith("linux"):
+            # The desktop session stays, so agy finds a keyring sign-in where there is one.
+            assert login["env"]["DBUS_SESSION_BUS_ADDRESS"] == "unix:path=/run/user/1000/bus"
+        assert (stimma / ".gemini" / "antigravity-cli" / "fake-login").exists()
+        assert sorted(p.name for p in users.iterdir()) == ["fake-login"], "the user's folder is untouched"
+        # Signed out in Stimma's folder: that's the status, whatever the user's own folder holds.
+        (stimma / ".gemini" / "antigravity-cli" / "fake-login").unlink()
+        AGY.forget_account()
+        status = (await client.get("/api/ai/connections")).json()["connections"]["antigravity"]
+        assert status["state"] == "signed_out"
 
     async def test_wrong_code_is_an_error(self, client, world):
         install_managed(AGY, "agy", "1.9.0")
