@@ -13,6 +13,20 @@ def _cloud_chat_kept(monkeypatch):
     monkeypatch.setattr(llm_resolver, "cloud_chat_enabled", lambda profile_id=None: True)
 
 
+@pytest.fixture(autouse=True)
+def _no_real_account(monkeypatch):
+    """No test here signs in for real or saves an install id: a token refresh
+    rewrites the saved sign-in, and a new install id is written to config.
+    Tests that need a token stub their own."""
+    import user_agent
+
+    async def no_token(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("firebase_auth.get_valid_id_token", no_token)
+    monkeypatch.setattr(user_agent, "ensure_install_id", lambda: "test-install")
+
+
 def _stub_settings(*, role_models=None, role_efforts=None, **overrides):
     """A settings stub with the per-role model accessor the resolver needs.
 
