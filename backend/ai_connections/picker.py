@@ -126,14 +126,16 @@ def newer_models(kind: str, old: Iterable, new: Iterable) -> dict[str, str]:
     kept = {m.model_id for m in new}
     by_series: dict[str, object] = {}
     for model in new:
-        series = series_of(kind, model.model_id)
+        found = series_of(kind, model.model_id)
+        series = found.series if found else None
         if series:
             by_series.setdefault(series, model)
     out = {}
     for model in old:
         if model.model_id in kept:
             continue
-        target = by_series.get(series_of(kind, model.model_id) or "")
+        found = series_of(kind, model.model_id)
+        target = by_series.get(found.series if found else "")
         if target is not None:
             out[model.id] = target.id  # type: ignore[attr-defined]
     return out

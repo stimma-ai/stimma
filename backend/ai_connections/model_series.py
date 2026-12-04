@@ -331,40 +331,55 @@ def _matches(model_id: str, patterns: Iterable[str]) -> bool:
     return any(fnmatch.fnmatchcase(model_id, p) for p in patterns)
 
 
-def classify(kind: str, model_id: str) -> Optional[Series]:
-    """The series and version of one id, or None when it isn't shown."""
-    plan = store.plan(kind)
+def _rule_id(kind: str, model_id: str) -> str:
+    """The id the manifest's rules apply to: Antigravity's effort variants follow their base model."""
     mid = model_id.strip().lower()
+    return split_antigravity(mid)[0] if kind == "antigravity" else mid
+
+
+def _entry(plan: dict, mid: str) -> Optional[dict]:
+    entries = plan.get("models") if isinstance(plan.get("models"), dict) else {}
+    entry = entries.get(mid)
+    return entry if isinstance(entry, dict) else None
+
+
+def classify(kind: str, model_id: str) -> Optional[Series]:
+    """The series and version of one id, or None when it isn't shown.
+
+    The plan's ``include`` list limits everything, explicit entries included;
+    then hidden entries, ``exclude`` and ``retired``; then an entry's series, or
+    the parsed id.
+    """
+    plan = store.plan(kind)
+    mid = _rule_id(kind, model_id)
     if not mid:
         return None
-    entries = plan.get("models") if isinstance(plan.get("models"), dict) else {}
-    entry = entries.get(mid) or entries.get(model_id)
-    if isinstance(entry, dict):
-        if entry.get("hidden"):
-            return None
-        if entry.get("series"):
-            parsed = PARSERS[kind](mid) if kind in PARSERS else None
-            version = parse_version(entry["version"]) if "version" in entry else (parsed.version if parsed else ())
-            return Series(str(entry["series"]).lower(), version)
     include = _patterns(plan, "include")
     if include and not _matches(mid, include):
+        return None
+    entry = _entry(plan, mid)
+    if entry is not None and entry.get("hidden"):
         return None
     if _matches(mid, _patterns(plan, "exclude")) or _matches(mid, _patterns(plan, "retired")):
         return None
     parser = PARSERS.get(kind)
-    return parser(mid) if parser else None
+    parsed = parser(mid) if parser else None
+    if entry is not None and entry.get("series"):
+        version = parse_version(entry["version"]) if "version" in entry else (parsed.version if parsed else ())
+        return Series(str(entry["series"]).lower(), version)
+    return parsed
 
 
-def series_of(kind: str, model_id: str) -> Optional[str]:
-    """A model's series even when it is retired, so choices of it can follow the newest."""
-    plan = store.plan(kind)
-    entries = plan.get("models") if isinstance(plan.get("models"), dict) else {}
-    entry = entries.get(model_id.strip().lower())
-    if isinstance(entry, dict) and entry.get("series"):
-        return str(entry["series"]).lower()
+def series_of(kind: str, model_id: str) -> Optional[Series]:
+    """A model's series and version even when it is retired, so choices of it can follow the newest."""
+    mid = _rule_id(kind, model_id)
+    entry = _entry(store.plan(kind), mid)
     parser = PARSERS.get(kind)
-    found = parser(model_id) if parser else None
-    return found.series if found else None
+    parsed = parser(mid) if parser else None
+    if entry is not None and entry.get("series"):
+        version = parse_version(entry["version"]) if "version" in entry else (parsed.version if parsed else ())
+        return Series(str(entry["series"]).lower(), version)
+    return parsed
 
 
 def newest(kind: str, items: Sequence[T], model_id: Callable[[T], str]) -> list[tuple[T, Series]]:

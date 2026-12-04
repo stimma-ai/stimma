@@ -250,6 +250,24 @@ class TestSeriesList:
         finally:
             elsewhere.close()
 
+    async def test_antigravity_rules_apply_to_the_base_model_of_each_effort(self, cloud):
+        cloud.serve(bundled_with("antigravity", models={"gemini-4-carbon": {"hidden": True}}))
+        await model_series.store.refresh(force=True)
+        assert [m.id for m in agy_mod.reduce_models(agy_fixture())] == ["gemini-4-neon", "gemini-4-hydrogen"]
+        cloud.serve(bundled_with("antigravity", retired=["gemini-4-hydrogen"]))
+        await model_series.store.refresh(force=True)
+        assert "gemini-4-hydrogen" not in [m.id for m in agy_mod.reduce_models(agy_fixture())]
+
+    async def test_an_entry_cant_bring_in_a_model_the_plan_excludes(self, cloud):
+        cloud.serve(bundled_with("antigravity", models={
+            "claude-opus-5-5": {"series": "opus", "version": "5.5"},
+            "gemini-4-carbon": {"series": "neon", "version": "9"},
+        }))
+        await model_series.store.refresh(force=True)
+        models = agy_mod.reduce_models(agy_fixture())
+        assert not any(m.id.startswith("claude") for m in models), "Antigravity shows Gemini models only"
+        assert [m.id for m in models if m.series == "neon"] == ["gemini-4-carbon"], "entries still map series"
+
     def test_address_follows_the_cloud_setting_unless_overridden(self, monkeypatch):
         monkeypatch.delenv(model_series.URL_ENV, raising=False)
         monkeypatch.delenv("STIMMA_CLOUD_BASE_URL", raising=False)
