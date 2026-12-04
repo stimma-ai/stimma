@@ -216,8 +216,8 @@ def refuse_under_lockdown(config) -> None:
     flow choice, a project override, a tool's pinned model), so a
     hosted connection, a subscription plan or Stimma Cloud never runs in
     lockdown. A connection counts as local only when it is the local kind; a
-    config with no connection behind it is the configured local endpoint
-    unless it points at Stimma's own service.
+    config with no connection behind it (an older endpoint setting) counts as
+    local only when its host is (``privacy_lockdown.is_local_endpoint_url``).
     """
     import privacy_lockdown
 
@@ -227,9 +227,19 @@ def refuse_under_lockdown(config) -> None:
     if kind == "local":
         return
     url = getattr(config, "url", None) or (config.get_api_base() if hasattr(config, "get_api_base") else None)
-    if kind is None and not privacy_lockdown.is_stimma_service_url(url):
+    if kind is None and privacy_lockdown.is_local_endpoint_url(url):
         return
     raise _lockdown_error()
+
+
+def _endpoint_may_run(endpoint) -> bool:
+    """An older endpoint setting can stand in for a model: under Privacy Lockdown only a local one."""
+    import privacy_lockdown
+
+    url = getattr(endpoint, "url", None) if endpoint is not None else None
+    if not url:
+        return False
+    return not privacy_lockdown.is_privacy_lockdown_enabled() or privacy_lockdown.is_local_endpoint_url(url)
 
 
 def _lockdown_error() -> "LLMPrivacyLockdownError":
@@ -264,7 +274,7 @@ async def _local_instead(role: str, excluded: str) -> Optional[str]:
     if automatic and automatic != "auto":
         return automatic
     role_config = _wire_role_config(role)
-    if role_config and role_config.endpoint and role_config.endpoint.url:
+    if role_config and _endpoint_may_run(role_config.endpoint):
         return "local"
     return None
 
@@ -298,7 +308,7 @@ async def _get_effective_llm_config_inner(
         if fallback:
             return fallback
         role_config = _wire_role_config(role)
-        if role_config and role_config.endpoint and role_config.endpoint.url:
+        if role_config and _endpoint_may_run(role_config.endpoint):
             return role_config.endpoint
         raise
 
@@ -335,8 +345,10 @@ async def _resolve_role_llm_config(
     role_config = _wire_role_config(role)
 
     if selected_slug == "local":
-        if role_config and role_config.endpoint and role_config.endpoint.url:
+        if role_config and _endpoint_may_run(role_config.endpoint):
             return role_config.endpoint
+        if role_config and role_config.endpoint and role_config.endpoint.url:
+            raise _lockdown_error()   # the older endpoint setting is a hosted service
         raise LLMNotConfiguredError(
             "No local model is set up. Add one in Settings > AI connections.",
             code="llm_local_missing",
@@ -359,7 +371,7 @@ async def _resolve_role_llm_config(
     # `auto` reaching here means the tiering heuristic found nothing to choose
     # from: no cloud, no enabled provider model. The legacy endpoint pair is the
     # last place a working model can be hiding.
-    if role_config and role_config.endpoint and role_config.endpoint.url:
+    if role_config and _endpoint_may_run(role_config.endpoint):
         return role_config.endpoint
 
     _raise_no_llm_error()
@@ -1158,7 +1170,7 @@ async def _get_chat_llm_config_inner(
             return await _get_chat_llm_config_inner(auto_slug, role=role, effort=effort,
                                                     instead_of=instead_of or 'auto')
         role_config = _wire_role_config(role)
-        if role_config and role_config.endpoint and role_config.endpoint.url:
+        if role_config and _endpoint_may_run(role_config.endpoint):
             return role_config.endpoint
         fallback = _fallback_provider_model_config(role=role, effort=effort)
         if fallback:
@@ -1170,8 +1182,10 @@ async def _get_chat_llm_config_inner(
 
     if model_slug == 'local':
         role_config = _wire_role_config(role)
-        if role_config and role_config.endpoint and role_config.endpoint.url:
+        if role_config and _endpoint_may_run(role_config.endpoint):
             return role_config.endpoint
+        if role_config and role_config.endpoint and role_config.endpoint.url:
+            raise _lockdown_error()   # the older endpoint setting is a hosted service
         raise LLMNotConfiguredError(
             "No local model is set up. Add one in Settings > AI connections.",
             code="llm_local_missing",

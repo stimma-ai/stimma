@@ -224,3 +224,59 @@ async def test_a_chat_turn_refused_at_dispatch_ends_with_the_lockdown_card(world
         await llm.llm_completion(_config("claude"), _messages(), small_call=False)
     assert turn_error(refused.value).error_type == "llm_privacy_lockdown"
     assert world.seen == []
+
+
+# -- older endpoint settings: local only by their host --------------------------
+
+@pytest.mark.parametrize("url", [
+    "http://localhost:8000/v1", "http://127.0.0.1:8000/v1", "http://[::1]:8000/v1", "http://192.168.1.20:8000/v1",
+    "http://10.0.0.5/v1", "http://172.16.3.4/v1", "http://169.254.10.10/v1", "http://[fe80::1]/v1",
+    "http://box.local:8000/v1", "http://100.101.102.103:8000/v1", "http://gpu-box.example-tail.ts.net:8000/v1",
+    "http://[fd7a:115c:a1e0::1]:8000/v1",
+])
+def test_an_older_endpoint_on_the_persons_own_network_is_local(world, url):
+    llm_resolver.refuse_under_lockdown(LLMEndpointConfig(url=url, model="m"))
+
+
+@pytest.mark.parametrize("url", [
+    "https://openrouter.ai/api/v1", "https://api.openai.com/v1", "http://8.8.8.8/v1", "http://100.128.0.1/v1",
+    "https://models.example.com/v1", "https://api.stimma.ai/api/llm/v1", "http://notts.net.example.com/v1", "",
+])
+def test_an_older_endpoint_anywhere_else_is_hosted(world, url):
+    with pytest.raises(LLMPrivacyLockdownError):
+        llm_resolver.refuse_under_lockdown(LLMEndpointConfig(url=url, model="m"))
+
+
+def test_a_local_connection_is_local_wherever_it_points(world):
+    llm_resolver.refuse_under_lockdown(_config("local", url="https://models.example.com/v1"))
+
+
+def _older_endpoint(world, url):
+    endpoint = LLMEndpointConfig(url=url, model="older")
+    world.settings.get_llm_role_config = lambda role: SimpleNamespace(endpoint=endpoint)
+    return endpoint
+
+
+@pytest.mark.parametrize("slot", ["auto", "local", HOSTED])
+async def test_an_older_hosted_endpoint_is_never_chosen_under_lockdown(world, slot):
+    _no_local(world)
+    _older_endpoint(world, "https://openrouter.ai/api/v1")
+    world.settings.roles["quick_task"] = slot
+    with pytest.raises(LLMUnavailableError):
+        await llm_resolver.get_effective_llm_config("quick_task")
+    with pytest.raises(LLMUnavailableError):
+        await llm_resolver.get_chat_llm_config(slot, role="flow")
+    assert world.seen == []
+
+
+async def test_an_older_endpoint_on_the_tailnet_still_stands_in(world):
+    _no_local(world)
+    endpoint = _older_endpoint(world, "http://100.101.102.103:8000/v1")
+    world.settings.roles["quick_task"] = HOSTED
+    assert await llm_resolver.get_effective_llm_config("quick_task") is endpoint
+
+
+async def test_an_older_hosted_endpoint_is_refused_at_dispatch(world):
+    with pytest.raises(LLMPrivacyLockdownError):
+        await llm.llm_complete_text(LLMEndpointConfig(url="https://openrouter.ai/api/v1", model="m"), _messages())
+    assert world.seen == []

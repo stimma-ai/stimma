@@ -7,6 +7,7 @@ Stimma Cloud, or buffer volunteerable data for later submission.
 
 from __future__ import annotations
 
+import ipaddress
 import os
 from urllib.parse import urlparse
 
@@ -53,6 +54,37 @@ def is_stimma_service_url(url: str | None) -> bool:
     except Exception:
         return False
     return host == "stimma.ai" or host.endswith(".stimma.ai")
+
+
+_TAILNET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def is_local_endpoint_url(url: str | None) -> bool:
+    """Whether a model endpoint is on this machine or the person's own network, by its host.
+
+    Local: loopback, private and link-local addresses, ``.local`` names, and
+    Tailscale (100.64.0.0/10, ``*.ts.net``). Anything else, a URL without a
+    host included, is hosted.
+    """
+    if not url:
+        return False
+    try:
+        host = (urlparse(str(url).strip()).hostname or "").lower().rstrip(".")
+    except Exception:
+        return False
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+        return True
+    if host == "ts.net" or host.endswith(".ts.net"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if getattr(ip, "ipv4_mapped", None):
+        ip = ip.ipv4_mapped
+    return ip.is_loopback or ip.is_private or ip.is_link_local or (ip.version == 4 and ip in _TAILNET)
 
 
 def raise_for_stimma_url_if_enabled(url: str | None, feature: str = "Stimma services") -> None:
