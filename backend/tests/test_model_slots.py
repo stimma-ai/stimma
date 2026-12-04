@@ -484,6 +484,38 @@ class TestCloudChatSetting:
         finally:
             llm_resolver.set_catalog_cache([])
 
+    async def test_off_with_an_older_cloud_alias_in_the_slot_does_not_loop(self, install, monkeypatch):
+        """A frozen flow's Cloud model falls back to the slot once, never to Cloud again."""
+        import llm_resolver
+
+        async def no_token(*args, **kwargs):
+            return None
+
+        monkeypatch.setattr("firebase_auth.get_valid_id_token", no_token)
+        install.write([_profile("default", {"agent": "sonnet", "fast": "sonnet"})],
+                      providers=[_local_provider()])
+        with ProfileScope("default"):
+            for role in ("flow", "agent", "agent-fast"):
+                assert (await llm_resolver.get_chat_llm_config(CLOUD, role=role)).model == "qwen", role
+        install.sign_in(credits=0)
+        install.write([_profile("default", {"agent": "sonnet", "fast": "sonnet"})])
+        with ProfileScope("default"), pytest.raises(llm_resolver.LLMNotConfiguredError) as raised:
+            await llm_resolver.get_chat_llm_config(CLOUD, role="flow")
+        assert str(raised.value) == "Connect your AI in Settings > AI connections."
+
+    async def test_off_and_nothing_connected_never_asks_for_credits(self, install, monkeypatch):
+        import llm_resolver
+
+        async def no_token(*args, **kwargs):
+            return None
+
+        monkeypatch.setattr("firebase_auth.get_valid_id_token", no_token)
+        install.sign_in(credits=0)
+        install.write([_profile("default")])
+        with ProfileScope("default"), pytest.raises(llm_resolver.LLMNotConfiguredError) as raised:
+            await llm_resolver.get_chat_llm_config("auto", role="chat")
+        assert str(raised.value) == "Connect your AI in Settings > AI connections."
+
     async def test_off_means_automatic_never_reaches_cloud(self, install, monkeypatch):
         import firebase_auth
         import llm_resolver

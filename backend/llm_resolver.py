@@ -1051,6 +1051,9 @@ async def _get_chat_llm_config_inner(
         fallback = _fallback_provider_model_config(role=role, effort=effort)
         if fallback:
             return fallback
+        if not cloud_chat_enabled():
+            # Credits don't bring chat back here; a connected AI does.
+            raise LLMNotConfiguredError("Connect your AI in Settings > AI connections.")
         await _raise_cloud_llm_error()
 
     if model_slug == 'local':
@@ -1066,10 +1069,13 @@ async def _get_chat_llm_config_inner(
     if not cloud_chat_enabled():
         # A Cloud model captured earlier (a frozen flow, an llm() call naming
         # one) runs on this role's slot instead of failing.
-        fallback = get_settings().get_role_model_slug(role if role in ROLE_TIERS else _settings_role(role))
-        if pinned_slug_falls_through(fallback):
+        # The slot is read once, and never as another Cloud model, so this
+        # can't come back here.
+        fallback = normalize_model_slug(
+            get_settings().get_role_model_slug(role if role in ROLE_TIERS else _settings_role(role)))
+        if not fallback or _is_cloud_choice(fallback) or pinned_slug_falls_through(fallback):
             fallback = 'auto'
-        return await _get_chat_llm_config_inner(fallback or 'auto', role=role, effort=effort)
+        return await _get_chat_llm_config_inner(fallback, role=role, effort=effort)
     alias = _resolve_catalog_alias(model_slug, _wire_role(role))
     cloud_config = await _get_stimma_cloud_config(
         alias,
