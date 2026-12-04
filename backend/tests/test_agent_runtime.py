@@ -470,3 +470,145 @@ async def test_an_input_signaled_while_the_actor_reads_an_empty_queue_is_not_los
     if actor.task is not None and not actor.task.done():
         await asyncio.wait_for(actor.task, 5)
     assert ran == [["late-input"]]
+
+
+# -- receipts --------------------------------------------------------------------------------
+
+
+class FakeHarness:
+    """Stands in for a Claude session inside the actor: a scripted event stream."""
+
+    def __init__(self, events, session_id: str = "fake-session") -> None:
+        self._events = list(events)
+        self.session_id = session_id
+        self.client = object()
+        self.interrupted = 0
+        self.sent = []
+
+    async def events(self):
+        for event in self._events:
+            if callable(event):
+                event = await event()
+                if event is None:
+                    continue
+            yield event
+
+    async def interrupt(self):
+        self.interrupted += 1
+
+    async def send(self, item):
+        self.sent.append(item)
+
+    async def close(self):
+        self.client = None
+
+
+def ended(**fields):
+    from agent_runtime.drivers.base import TurnEnded
+
+    values = dict(session_id="fake-session", subtype="success", is_error=False, result="", taken_in=None, usage=None,
+                  model_usage=None, api_error_status=None, terminal_reason=None)
+    values.update(fields)
+    return TurnEnded(**values)
+
+
+async def _workspace_grant(chat_id: int):
+    from agent_runtime.mcp.grants import grants
+    from agent.v2.workspace import get_workspace_dir
+
+    workspace = Path(get_workspace_dir(chat_id, None))
+    workspace.mkdir(parents=True, exist_ok=True)
+    _, grant = grants.issue_chat(profile_id="default", chat_id=chat_id, workspace_dir=str(workspace),
+                                 tool_scope="agent")
+    return workspace, grant
+
+
+async def _job_and_result(db_session, chat_id: int, tool_use_id: str):
+    async with db_session() as session:
+        job = (await session.execute(select(RuntimeJob).where(
+            RuntimeJob.chat_id == chat_id, RuntimeJob.tool_use_id == tool_use_id))).scalar_one_or_none()
+        results = (await session.execute(select(ChatItem).where(
+            ChatItem.chat_id == chat_id, ChatItem.tool_call_id == tool_use_id,
+            ChatItem.item_type == "tool_result"))).scalars().all()
+    return job, list(results)
+
+
+async def test_a_crash_right_after_the_result_is_saved_keeps_its_receipt(db_session, monkeypatch):
+    from agent_runtime import dispatch
+    from agent_runtime.mcp.grants import grants
+    from utils.websocket import ws_manager
+
+    chat_id = await _chat(db_session)
+    workspace, grant = await _workspace_grant(chat_id)
+    real = ws_manager.broadcast
+
+    class Crash(Exception):
+        pass
+
+    async def crash_after_the_result_commit(event, data, *args, **kwargs):
+        if event == "chat_item_created" and (data.get("item") or {}).get("item_type") == "tool_result":
+            raise Crash("the process died here")
+        return await real(event, data, *args, **kwargs)
+
+    monkeypatch.setattr(ws_manager, "broadcast", crash_after_the_result_commit)
+    try:
+        await dispatch.call(grant, "toolu_crash", "write_file", {"file_path": "crash.txt", "content": "one"})
+        job, results = await _job_and_result(db_session, chat_id, "toolu_crash")
+        assert len(results) == 1, "the result item was saved"
+        assert job.receipt is not None and job.state == "done", "its receipt was saved with it"
+        monkeypatch.setattr(ws_manager, "broadcast", real)
+        (workspace / "crash.txt").write_text("changed by the user")
+        retried = await dispatch.call(grant, "toolu_crash", "write_file", {"file_path": "crash.txt", "content": "one"})
+        assert not retried.is_error and retried.summary() in results[0].tool_result
+        assert (workspace / "crash.txt").read_text() == "changed by the user", "the retry didn't run it again"
+    finally:
+        grants.revoke_chat("default", chat_id)
+
+
+async def test_a_lost_response_is_retried_from_its_receipt_and_delivered_once_the_harness_commits_it(db_session):
+    from agent_runtime import dispatch
+    from agent_runtime.actor import ChatActor, TurnState
+    from agent_runtime.drivers.base import ToolResultCommitted
+    from agent_runtime.ledger import Receipt
+    from agent_runtime.mcp.grants import grants
+    from agent_runtime.projection import Projection
+
+    chat_id = await _chat(db_session)
+    workspace, grant = await _workspace_grant(chat_id)
+    args = {"file_path": "lost.txt", "content": "one"}
+    try:
+        first = await dispatch.call(grant, "toolu_lost_response", "write_file", args)
+        # The MCP response never reached the harness: not delivered.
+        job, _ = await _job_and_result(db_session, chat_id, "toolu_lost_response")
+        assert not Receipt.from_json(job.receipt).delivered
+        (workspace / "lost.txt").write_text("changed by the user")
+        second = await dispatch.call(grant, "toolu_lost_response", "write_file", args)
+        assert second.content == first.content
+        assert (workspace / "lost.txt").read_text() == "changed by the user", "the retry didn't run it again"
+
+        # The harness's own stand-in for an interrupted call isn't our result.
+        actor = ChatActor("default", chat_id)
+        actor.grant = grant
+        actor.session = FakeHarness([
+            ToolResultCommitted(tool_use_id="toolu_lost_response", is_error=True,
+                                text="The user doesn't want to proceed with this tool use."),
+            ended()])
+        actor.turn = TurnState(generation=1, uid="turn-1", input_ids=[], projection=Projection(chat_id, _Quiet()))
+        await actor._consume()
+        job, _ = await _job_and_result(db_session, chat_id, "toolu_lost_response")
+        assert not Receipt.from_json(job.receipt).delivered
+
+        actor.session = FakeHarness([
+            ToolResultCommitted(tool_use_id="toolu_lost_response", is_error=False, text=first.summary(2000)),
+            ended()])
+        await actor._consume()
+        job, results = await _job_and_result(db_session, chat_id, "toolu_lost_response")
+        assert Receipt.from_json(job.receipt).delivered
+        assert len(results) == 1
+    finally:
+        grants.revoke_chat("default", chat_id)
+
+
+class _Quiet:
+    async def broadcast(self, *args, **kwargs):
+        pass

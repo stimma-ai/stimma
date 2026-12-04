@@ -86,9 +86,11 @@ def build_server() -> Server:
                 await context.session.send_progress_notification(
                     progress_token, elapsed, None, message=message, related_request_id=context.request_id)
 
+        # The receipt is committed before this returns. It counts as delivered
+        # only once the harness commits it (the actor hears that), not here:
+        # this response can be lost, and a retry gets the same receipt.
         receipt = await dispatch.call(grant, tool_use_id, name, arguments or {}, progress=progress,
                                       model_slug=None)
-        await dispatch.mark_delivered(grant, tool_use_id)
         return CallToolResult(isError=receipt.is_error, content=_content(receipt))
 
     return server

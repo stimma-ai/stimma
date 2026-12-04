@@ -111,6 +111,7 @@ async def execute_tool(
     has_pending_input: Optional[Callable[[], bool]] = None,
     on_background_finished: Optional[Callable[..., Awaitable[None]]] = None,
     before_result_saved: Optional[Callable[[], None]] = None,
+    on_result: Optional[Callable[[AsyncSession, str], Awaitable[None]]] = None,
     passthrough: tuple[type[BaseException], ...] = (),
     extra_kwargs: Optional[dict[str, Any]] = None,
 ) -> str:
@@ -120,6 +121,9 @@ async def execute_tool(
     any other exception becomes an "Error: ..." result. ``before_result_saved``
     runs between the handler and the result item (Stimma's own loop raises
     there on Stop; the runtime passes nothing, so a result is always saved).
+    ``on_result(session, result)`` adds the caller's own record of the result
+    to the transaction that saves the tool_result item (the runtime's
+    receipt), so history and that record never disagree.
     """
     import asyncio
 
@@ -221,6 +225,8 @@ async def execute_tool(
         item_metadata=json.dumps(result_metadata) if result_metadata else None,
     )
     session.add(result_item)
+    if on_result is not None:
+        await on_result(session, result_str)
     await session.commit()
     await ws_manager.broadcast("chat_item_created", {"chat_id": chat_id, "item": result_item.to_dict()})
     for hook in after_result_saved:

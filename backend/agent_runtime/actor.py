@@ -444,6 +444,8 @@ class ChatActor:
                 elif isinstance(event, ev.Reasoning):
                     await turn.projection.reasoning(session, event.text)
                 elif isinstance(event, ev.ToolResultCommitted):
+                    if self.grant is not None:
+                        await dispatch.confirm_delivered(self.grant, event.tool_use_id, event.text)
                     if event.tool_use_id in turn.paused:
                         await self.session.interrupt()
                 elif isinstance(event, ev.Compacted):

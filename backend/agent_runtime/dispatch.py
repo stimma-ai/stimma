@@ -218,7 +218,15 @@ def _work(grant: ChatGrant, job_id: int, tool_use_id: str, name: str, args_json:
 
         db = get_database_registry().get_database(grant.profile_id)
         token = intents.current_job.set(intents.JobContext(grant.profile_id, grant.chat_id, job_id))
-        state = "done"
+        written: list[Receipt] = []
+
+        async def record(session, result: str) -> None:
+            # In the transaction that saves the tool_result item: the receipt
+            # and the chat's history never disagree, even across a crash.
+            receipt, state, bg_id = _settle(name, result, grant.chat_id)
+            await ledger.write_receipt(session, job_id, receipt, state, bg_id=bg_id)
+            written.append(receipt)
+
         try:
             with ProfileScope(grant.profile_id):
                 async with db.async_session_maker() as session:
@@ -233,29 +241,46 @@ def _work(grant: ChatGrant, job_id: int, tool_use_id: str, name: str, args_json:
                             enabled_stimpacks=enabled or None, effective_model_slug=model_slug,
                             has_pending_input=lambda: False,
                             on_background_finished=_on_background_finished,
+                            on_result=record,
                         )
                     except asyncio.CancelledError:
-                        # Killed (Stop, or a harness cancel with no detach decision).
-                        receipt = Receipt.text("Error: Stopped before it finished.", is_error=True)
+                        # Killed (Stop, or a harness cancel with no detach decision). A
+                        # result already committed with its item stands.
+                        from database import RuntimeJob
+
                         async with db.async_session_maker() as fresh:
-                            await ledger.write_receipt(fresh, job_id, receipt, "cancelled")
-                            await fresh.commit()
+                            row = await fresh.get(RuntimeJob, job_id)
+                            if row is not None and row.receipt is None:
+                                await ledger.write_receipt(fresh, job_id, Receipt.text(
+                                    "Error: Stopped before it finished.", is_error=True), "cancelled")
+                                await fresh.commit()
                         raise
-                    from agent.v2 import background as bg
-                    detached = bg.DETACHED_CLAIM_RE.search(result or "")
-                    if detached:
-                        state = "detached"
-                    elif isinstance(result, str) and result.startswith("Error"):
-                        state = "failed"
-                    receipt = _with_active_jobs(receipt_from_result(name, result), grant.chat_id)
-                    await ledger.write_receipt(session, job_id, receipt, state,
-                                               bg_id=detached.group(1) if detached else None)
+                    if written:
+                        return written[-1]
+                    # The tool saved no result item (it shouldn't happen): the receipt alone.
+                    receipt, state, bg_id = _settle(name, result, grant.chat_id)
+                    await ledger.write_receipt(session, job_id, receipt, state, bg_id=bg_id)
                     await session.commit()
                     return receipt
         finally:
             intents.current_job.reset(token)
 
     return work
+
+
+def _settle(name: str, result: str, chat_id: int) -> tuple[Receipt, str, Optional[str]]:
+    """A finished call's receipt, its job state and (when it moved to the background) its handle."""
+    from agent.v2 import background as bg
+
+    detached = bg.DETACHED_CLAIM_RE.search(result or "")
+    if detached:
+        state = "detached"
+    elif isinstance(result, str) and result.startswith("Error"):
+        state = "failed"
+    else:
+        state = "done"
+    receipt = _with_active_jobs(receipt_from_result(name, result), chat_id)
+    return receipt, state, detached.group(1) if detached else None
 
 
 async def _await_job(running, progress: Optional[Progress]) -> Receipt:
@@ -297,15 +322,37 @@ async def _carry_out_decision(key: tuple[str, int]) -> None:
             await ledger.cancelled_by_harness(session, key)
 
 
-async def mark_delivered(grant: ChatGrant, tool_use_id: str) -> None:
-    """The harness got this call's result (the MCP response went out)."""
+def is_our_result(receipt: Receipt, committed_text: str) -> bool:
+    """Whether the result the harness committed is this receipt, not its own stand-in.
+
+    When a call is interrupted, the harness commits a result of its own
+    ("the user doesn't want to proceed") in place of ours; that one doesn't
+    count as delivered.
+    """
+    ours = "\n".join(c.get("text", "") for c in receipt.content if c.get("type") == "text").strip()
+    theirs = (committed_text or "").strip()
+    if not ours:
+        return True  # images only: nothing of ours to compare, and the harness has no image stand-in
+    return ours == theirs or ours[:200] in theirs
+
+
+async def confirm_delivered(grant: ChatGrant, tool_use_id: str, committed_text: str) -> bool:
+    """The harness committed a result for this call: mark the receipt delivered if it was ours.
+
+    Only this (the harness's own record of the result) counts as delivery;
+    the MCP response going out doesn't, since it can be lost. Returns
+    whether the receipt is now delivered.
+    """
     from database_registry import get_database_registry
 
     db = get_database_registry().get_database(grant.profile_id)
     async with db.async_session_maker() as session:
         job = await ledger.find(session, grant.chat_id, tool_use_id)
-        if job is not None:
-            await ledger.mark_delivered(session, job.id)
+        receipt = Receipt.from_json(job.receipt) if job is not None else None
+        if receipt is None or not is_our_result(receipt, committed_text):
+            return False
+        await ledger.mark_delivered(session, job.id)
+        return True
 
 
 def workspace_path(grant: ChatGrant) -> Path:
