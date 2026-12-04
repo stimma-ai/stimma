@@ -251,3 +251,32 @@ async def test_a_child_sessions_plan_limit_holds_the_plans_other_calls(fresh_pac
     assert failed.value.error.error_type == "plan_limit"
     with pytest.raises(PlanCallError):
         plan_pacing.check("claude")
+
+
+class _Rejects(_Ends):
+    """An Antigravity child session whose opening message the plan refuses before working on it."""
+
+    def __init__(self, error):
+        super().__init__([])
+        self._error = error
+
+    async def events(self):
+        from agent_runtime.drivers.acp import PromptRejected
+
+        raise PromptRejected(self._error)
+        yield  # pragma: no cover
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", ["plan_limit", "signed_out"])
+async def test_a_refused_opening_message_holds_the_plans_other_calls(fresh_pacing, error_type):
+    from agent_runtime import errors, plan_pacing
+    from agent_runtime.small_calls import PlanCallError
+
+    error = errors.plan_limit(None, "quota reached") if error_type == "plan_limit" else errors.signed_out("sign in")
+    with pytest.raises(delegation.TaskFailed) as failed:
+        await delegation._converse(_Rejects(error), _Grant(), "x", lambda: False, kind="antigravity")
+    assert failed.value.error.error_type == error_type
+    assert str(failed.value) == f"The delegated task didn't finish: {error.message}"
+    with pytest.raises(PlanCallError):
+        plan_pacing.check("antigravity")

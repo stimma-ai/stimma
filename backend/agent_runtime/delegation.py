@@ -348,6 +348,7 @@ async def _converse(harness, grant, task: str, stopped: Callable[[], bool], stat
     parent's calls don't count: the parent may be the one waiting on this task."""
     from . import dispatch
     from .drivers import base as ev
+    from .drivers.acp import PromptRejected
     await harness.send(ev.TurnInput(uid=uuid.uuid4().hex, text=task, opens_turn=True))
     texts: list[str] = []  # the reply since the last tool result
     loop = asyncio.get_running_loop()
@@ -375,6 +376,11 @@ async def _converse(harness, grant, task: str, stopped: Callable[[], bool], stat
                 event = future.result()
             except StopAsyncIteration:
                 raise TaskFailed("The delegated task's session ended before it finished.") from None
+            except PromptRejected as exc:
+                # The plan refused the task's message before working on it (a limit, a sign-out):
+                # held like a failed turn, with the same error.
+                _note(kind, exc.error)
+                raise TaskFailed(f"The delegated task didn't finish: {exc.error.message}", exc.error) from None
             seen = loop.time()
             if isinstance(event, ev.Text):
                 texts.append(event.text)
