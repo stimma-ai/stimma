@@ -262,6 +262,9 @@ def read_reply(text: str, offered: set[str]) -> tuple[str, list[ToolCall], bool]
 # ---------------------------------------------------------------------------
 
 _cleanups: set[asyncio.Task] = set()
+# A kept session whose last process is still shutting down (session id -> done when it has exited).
+# Resuming it, or removing it, waits for that first.
+_closing: dict[str, asyncio.Future] = {}
 peak = plan_pacing.peak  # most small calls seen running at once, per plan (for tests and the probe)
 
 
@@ -344,19 +347,58 @@ async def complete(config: Any, messages: list[dict], *, tools: Optional[list[di
     return response
 
 
+async def settled(session_id: str) -> None:
+    """Wait until the last process of kept session ``session_id`` has exited (at once if none runs)."""
+    while True:
+        pending = _closing.get(session_id)
+        if pending is None or pending.done():
+            return
+        if pending.get_loop() is not asyncio.get_running_loop():
+            _closing.pop(session_id, None)   # left by a loop that's gone
+            return
+        await asyncio.shield(pending)
+
+
+def _closing_from_now(session_id: str) -> Callable[[], None]:
+    """Mark ``session_id``'s process as running until the returned callback says it has exited."""
+    if not session_id:
+        return lambda: None
+    future = asyncio.get_running_loop().create_future()
+    _closing[session_id] = future
+
+    def exited() -> None:
+        if not future.done():
+            future.set_result(None)
+        if _closing.get(session_id) is future:
+            del _closing[session_id]
+
+    return exited
+
+
 async def _call(kind: str, config: Any, rendered: Rendered, *, thread: Optional[Thread] = None) -> Reply:
     """One session (or one turn of a thread's), inside the plan's slot, held until it is cleaned up.
 
-    Each call takes its own turn from the plan's pacing: a thread holds nothing between turns."""
+    Each call takes its own turn from the plan's pacing: a thread holds nothing between turns.
+    A thread's turn starts only once its session's previous process has exited."""
     run = {"claude": _claude_call, "antigravity": _agy_call}.get(kind)
     if run is None:
         raise PlanCallError(errors.TurnError("llm_plan_not_ready", "This plan can't answer here."))
     resume = thread.session_id if thread is not None and thread.held else None
-    queued_ms = await plan_pacing.acquire(kind)
+    exited: Callable[[], None] = lambda: None
+    if resume:
+        await settled(resume)
+        exited = _closing_from_now(resume)
+    try:
+        queued_ms = await plan_pacing.acquire(kind)
+    except BaseException:
+        exited()
+        raise
     reply: Optional[Reply] = None
     outcome = "error"
     try:
         reply = await asyncio.wait_for(run(config, rendered, resume=resume, keep=thread is not None), CALL_SECONDS)
+        if thread is not None and not resume:
+            exited = _closing_from_now(reply.session_id)
         outcome = "ok"
         reply.queued_ms = queued_ms
         if thread is not None:
@@ -385,14 +427,15 @@ async def _call(kind: str, config: Any, rendered: Rendered, *, thread: Optional[
                  model_ms=reply.model_ms if reply else None, thread=bool(thread), resumed=bool(resume))
         cleanup = reply.cleanup if reply is not None else None
         if cleanup is None:
+            exited()
             plan_pacing.release(kind)
         else:
-            task = asyncio.get_running_loop().create_task(_clean(kind, cleanup))
+            task = asyncio.get_running_loop().create_task(_clean(kind, cleanup, exited))
             _cleanups.add(task)
             task.add_done_callback(_cleanups.discard)
 
 
-async def _clean(kind: str, cleanup: Callable[[], Awaitable[None]]) -> None:
+async def _clean(kind: str, cleanup: Callable[[], Awaitable[None]], exited: Callable[[], None] = lambda: None) -> None:
     began = time.monotonic()
     try:
         await asyncio.wait_for(cleanup(), CLEANUP_SECONDS)
@@ -400,6 +443,7 @@ async def _clean(kind: str, cleanup: Callable[[], Awaitable[None]]) -> None:
         log.warning("small call cleanup failed", kind=kind, error=type(exc).__name__)
     finally:
         log.debug("plan small call cleaned up", kind=kind, cleanup_ms=int((time.monotonic() - began) * 1000))
+        exited()
         plan_pacing.release(kind)
 
 
@@ -760,6 +804,7 @@ async def _forget_thread(kind: str, session_id: str, store: str) -> bool:
     if forget is None or not session_id:
         _let_go(session_id)
         return True
+    await settled(session_id)   # never while its last process is still writing it
     gone = await forget(session_id, store)
     if gone:
         _let_go(session_id)
@@ -831,8 +876,8 @@ async def _forget_agy(session_id: str, store_json: str) -> bool:
 
     from .drivers import acp
 
-    if session_id in acp._LIVE_SESSIONS:
-        return False   # its turn is running: removed at the next start
+    if not await _left_live(session_id):
+        return False   # still in use: removed at the next start
     store = acp.Store.from_json(store_json)
     if store is None or not store.owned:
         return True
@@ -842,6 +887,22 @@ async def _forget_agy(session_id: str, store_json: str) -> bool:
     provider = next((p for p in _providers() if p.kind == "antigravity" and not p.deleted_at), None)
     declared = agy.chat_env(located, dict(getattr(provider, "env", {}) or {}))
     return await acp.forget_session(str(located.path), store, session_id, declared, str(agy.workdir()))
+
+
+LIVE_WAIT_SECONDS = 30.0
+
+
+async def _left_live(session_id: str) -> bool:
+    """Wait (a while) for agy's session to be out of use; True once it is."""
+    from .drivers import acp
+
+    loop = asyncio.get_running_loop()
+    until = loop.time() + LIVE_WAIT_SECONDS
+    while session_id in acp._LIVE_SESSIONS:
+        if loop.time() >= until:
+            return False
+        await asyncio.sleep(0.1)
+    return True
 
 
 def _providers() -> list:

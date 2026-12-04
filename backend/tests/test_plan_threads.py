@@ -470,3 +470,70 @@ class TestPromptAssistant:
         await _step([{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"},
                      {"role": "user", "content": "c"}])
         assert seen == [(["system", "user", "assistant", "user"], False)]
+
+
+class TestSessionShutdown:
+    """A small call returns while its program is still shutting down: the session's next use waits for it."""
+
+    @pytest.fixture
+    def timeline(self, world, monkeypatch):
+        import asyncio
+
+        events: list[str] = []
+
+        async def call(config, rendered, *, resume=None, keep=False):
+            session_id = resume or "kept-1"
+            events.append(f"turn {'resumed' if resume else 'opened'}")
+
+            async def close():
+                await asyncio.sleep(0.3)   # the program flushing its conversation and exiting
+                events.append("exited")
+
+            return small_calls.Reply(text="ok", session_id=session_id, store="store", cleanup=close)
+
+        async def forget(session_id, store):
+            events.append("removed")
+            return True
+
+        monkeypatch.setattr(small_calls, "_claude_call", call)
+        monkeypatch.setattr(small_calls, "_forget_claude", forget)
+        return events
+
+    async def test_resuming_waits_for_the_previous_process_to_exit(self, timeline):
+        config = await fast_config()
+        thread = llm_threads.Thread()
+        await _ask(config, thread, [SYSTEM, {"role": "user", "content": "first"}])
+        await _ask(config, thread, [SYSTEM, {"role": "user", "content": "first"},
+                                    {"role": "assistant", "content": "ok"}, {"role": "user", "content": "more"}])
+        await small_calls.drain()
+        assert timeline == ["turn opened", "exited", "turn resumed", "exited"]
+
+    async def test_removing_waits_for_the_last_process_to_exit(self, timeline):
+        config = await fast_config()
+        thread = llm_threads.Thread()
+        await _ask(config, thread, [SYSTEM, {"role": "user", "content": "first"}])
+        thread.end()   # right after the turn, as Fluent does when a reply isn't kept
+        await small_calls.drain()
+        assert timeline == ["turn opened", "exited", "removed"]
+        assert small_calls._kept_threads() == {}
+
+    async def test_an_antigravity_session_still_in_use_is_removed_once_it_isnt(self, world, monkeypatch):
+        import asyncio
+
+        from agent_runtime.drivers import acp
+
+        removed = []
+
+        async def forget_session(program, store, session_id, declared, cwd):
+            removed.append(session_id)
+            return True
+
+        monkeypatch.setattr(acp, "forget_session", forget_session)
+        monkeypatch.setattr(acp, "_LIVE_SESSIONS", {"agy-1"})
+        small_calls.remember_thread("agy-1", acp.chat_store().to_json(), "antigravity")
+        small_calls.end_thread({"kind": "antigravity", "session_id": "agy-1", "store": acp.chat_store().to_json()})
+        await asyncio.sleep(0.3)
+        assert removed == [], "never while agy still has it open"
+        acp._LIVE_SESSIONS.discard("agy-1")
+        await small_calls.drain()
+        assert removed == ["agy-1"] and small_calls._kept_threads() == {}
