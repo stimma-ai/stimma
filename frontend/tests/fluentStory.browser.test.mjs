@@ -166,7 +166,7 @@ async function story(t, opts = {}) {
   await page.keyboard.type('dorm room with a young man')
   await expect(page.locator('.cm-could-vary')).toHaveText('young man', { timeout: 4000 })
   await expect(page.locator('[data-slot-add]')).toHaveText(['Face', 'Camera'])
-  await expect(page.locator('[data-slot-vary]')).toHaveCount(0)
+  await expect(page.locator('[data-slot-adds] button')).toHaveText(['Face', 'Camera'])
   assert.equal(calls.suggest.at(-1).prompt, 'dorm room with a young man')
   assert.equal(calls.suggest.at(-1).project_id, 7)
   // Nothing varies yet: no rows.

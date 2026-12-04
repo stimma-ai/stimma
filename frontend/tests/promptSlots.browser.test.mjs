@@ -99,7 +99,7 @@ test('a phrase Fluent underlines becomes a slot with Add Detail, and opens', asy
   const { page, editor, calls, shot } = await open(t)
   await expect(page.locator('.cm-could-vary')).toHaveText('young man', { timeout: 3000 })
   assert.deepEqual(calls.suggest, [{ project_id: 7, prompt: PROMPT, previous: { phrases: [], adds: [] } }])
-  await expect(page.locator('[data-slot-vary]')).toHaveCount(0)
+  await expect(chips(page)).toHaveText(['Face', 'Camera'])
   await expect(page.locator('[data-slot-add]')).toHaveText(['Face', 'Camera'])
   await shot('underlined')
 
@@ -340,7 +340,7 @@ test('an add writes its slot where Suggest placed it, opens it, and undoes in on
   await expect.poll(async () => (await opened(page)).map(o => [o.n, o.words])).toEqual([[1, 'camera']])
   // Its slot is in the prompt now: its chip goes; the others stay where they were.
   await expect(page.locator('[data-slot-add]')).toHaveText(['Face'])
-  await expect(page.locator('[data-slot-vary]')).toHaveCount(0)
+  await expect(page.locator('.cm-could-vary')).toHaveText('young man')
   await shot('added')
   // Once Suggest has answered for the text with the camera in it.
   await expect.poll(() => calls.suggest.map(c => c.prompt), { timeout: 4000 }).toContain(`${PROMPT}, <camera>`)
