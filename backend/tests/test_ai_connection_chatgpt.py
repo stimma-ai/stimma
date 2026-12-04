@@ -237,10 +237,10 @@ class TestModelSettingsSync:
             await sync_model_settings([{"id": "gpt-5.5", "name": "GPT-5.5"}])
 
 
-def _profile(roles: dict[str, str]):
+def _profile(slots: dict[str, str]):
     from config import ProfileAgentConfig
 
-    agent = ProfileAgentConfig.model_validate({"models": {r: {"model": s} for r, s in roles.items()}})
+    agent = ProfileAgentConfig.model_validate({"models": {k: {"model": s} for k, s in slots.items()}})
     return SimpleNamespace(id="default", agent=agent)
 
 
@@ -285,14 +285,14 @@ class TestSavedListMatchesThePickers:
         assert (await signed_in()).phase == "done"
         [entry] = settings.llm_providers
         assert entry.models[0].model_id == "gpt-6.1-sol"
-        settings.profiles = [_profile({"chat": f"{entry.id}:gpt-6.1-sol"})]
+        settings.profiles = [_profile({"agent": f"{entry.id}:gpt-6.1-sol"})]
 
-        # The plan gains Sol 6.2; the pickers' periodic refresh picks it up and the role follows.
+        # The plan gains Sol 6.2; the pickers' periodic refresh picks it up and the Agent slot follows.
         fake.models_body = chatgpt_fake.MODEL_LIST
         monkeypatch.setattr(models_route, "_chatgpt_catalog_refreshed", {})
         await models_route._refresh_stale_chatgpt_catalog()
         assert settings.llm_providers[0].models[0].model_id == "gpt-6.2-sol"
-        assert settings.saved["default"]["models"]["chat"]["model"] == f"{entry.id}:gpt-6.2-sol"
+        assert settings.saved["default"]["models"]["agent"]["model"] == f"{entry.id}:gpt-6.2-sol"
         assert "gpt-6.2-sol" in [m["id"] for m in chatgpt_auth.load_account().models]
 
         # A new series list rebuilds the pickers from the saved list: Sol stays 6.2.
