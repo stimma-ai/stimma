@@ -241,13 +241,17 @@ async def test_where_a_mid_turn_message_lands(sandbox, fake, mcp):
         Reply(text="first turn done"),
         Reply(text="saw the steer"),
     )
-    options = session_options(sandbox, fake.base_url, mcp_servers=mcp.config("token-a"))
+    # The driver's settings: our own uuid on every message, and replay-user-messages
+    # for the acceptance echo. Without that flag Claude Code 2.1.325 never
+    # delivered this message; 2.1.332 delivers it either way.
+    options = session_options(sandbox, fake.base_url, mcp_servers=mcp.config("token-a"),
+                              extra_args={"replay-user-messages": None})
     async with ClaudeSDKClient(options) as client:
-        await client.query("start the work")
+        await client.query(one(user_prompt("start the work", str(uuidlib.uuid4()))))
         sink = Turn()
         turn_task = asyncio.create_task(collect(client, results=1, timeout=60, sink=sink))
         assert await wait_mcp(mcp, lambda m: bool(m.kinds("started")))
-        await client.query(steer)
+        await client.query(one(user_prompt(steer, str(uuidlib.uuid4()))))
         await turn_task
         # A second result arrives if the steer opened a turn of its own.
         try:
@@ -255,10 +259,11 @@ async def test_where_a_mid_turn_message_lands(sandbox, fake, mcp):
         except TimeoutError:
             pass
     requests = fake.main_requests()
-    carrying = [r.index for r in requests if steer in "\n".join(r.user_texts())]
-    first_with = next(r for r in requests if steer in "\n".join(r.user_texts()))
+    carrying = [r.index for r in requests if r.contains(steer)]
+    assert carrying, "the steer reached the model"
+    first_with = next(r for r in requests if r.contains(steer))
     tool_result_in_same = bool(first_with.tool_results())
-    carrier = next(m for m in reversed(first_with.messages()) if m.get("role") == "user")
+    carrier = next(m for m in first_with.messages() if steer in json.dumps(m))
     shape = [b.get("type") for b in carrier["content"]] if isinstance(carrier["content"], list) else "text"
     note(f"the steer rides in a user message shaped {shape}: {json.dumps(carrier['content'])[:300]}")
     results = len(sink.of(ResultMessage))
@@ -267,6 +272,35 @@ async def test_where_a_mid_turn_message_lands(sandbox, fake, mcp):
          f"tool finished before it was sent: {bool(mcp.kinds('finished'))}")
     assert carrying, "the steer reached the model"
     assert mcp.kinds("finished"), "the steer did not cancel the running tool"
+
+
+@pytest.mark.parametrize("verbatim", [False, True])
+async def test_mid_turn_delivery_with_replay_and_verbatim(sandbox, fake, mcp, verbatim):
+    steer, steer_uuid = new_canary("steer"), str(uuidlib.uuid4())
+    fake.script(Reply(tool_calls=[ToolCall(SLOW, {"label": "w", "seconds": 1.5})]), Reply(text="ok"), Reply(text="ok"))
+    options = session_options(sandbox, fake.base_url, mcp_servers=mcp.config("token-a"), verbatim_prompts=verbatim,
+                              extra_args={"replay-user-messages": None})
+    async with ClaudeSDKClient(options) as client:
+        await client.query(one(user_prompt("start", str(uuidlib.uuid4()))))
+        sink = Turn()
+        turn_task = asyncio.create_task(collect(client, results=2, timeout=8, sink=sink))
+        assert await wait_mcp(mcp, lambda m: bool(m.kinds("started")))
+        await client.query(one(user_prompt(steer, steer_uuid)))
+        try:
+            await turn_task
+        except TimeoutError:
+            pass
+    echoed = any(isinstance(m, UserMessage) and m.uuid == steer_uuid for m in sink.messages)
+    carriers = fake.find(steer)
+    merged = bool(carriers) and bool(carriers[0].tool_results()) and "while you were working" in carriers[0].raw
+    if verbatim and merged:
+        steer_message = next(m for m in carriers[0].messages() if steer in json.dumps(m))
+        note(f"with verbatim_prompts the steer arrives as: {json.dumps(steer_message)[:200]}")
+    note(f"replay-user-messages echoes a mid-turn message: {echoed}; verbatim_prompts={verbatim}: "
+         f"turns={len(sink.of(ResultMessage))}, reached the model={bool(carriers)}, "
+         f"merged into the running turn={merged}")
+    assert echoed, "the echo confirms acceptance, not delivery"
+    assert merged
 
 
 async def test_a_message_with_no_tool_running_opens_the_next_turn(sandbox, fake):
