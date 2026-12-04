@@ -247,7 +247,7 @@ async def _start_job(session, chat, grant: ChatGrant, tool_use_id: str, name: st
     await _ws().broadcast("chat_item_created", {"chat_id": chat.id, "item": call_item.to_dict()})
     return ledger.start(job.id, grant.chat_key, name, _work(
         grant, job.id, tool_use_id, name, args_json, call_item.id, workspace_dir, scope, model_slug,
-        approved=approved))
+        approved=approved), grant_id=grant.grant_id)
 
 
 async def _ask_in_place(grant: ChatGrant, chat_id: int, name: str, args: dict) -> Optional[dict]:
@@ -263,6 +263,8 @@ async def _ask_in_place(grant: ChatGrant, chat_id: int, name: str, args: dict) -
 
     task = task_for_grant(grant.grant_id)
     db = get_database_registry().get_database(grant.profile_id)
+    if task is not None:
+        task.asking += 1
     if task is not None and task.run_control is not None:
         task.run_control.begin_user_wait()
     try:
@@ -272,6 +274,8 @@ async def _ask_in_place(grant: ChatGrant, chat_id: int, name: str, args: dict) -
             stopped=task.stopped if task is not None else (lambda: False),
         )
     finally:
+        if task is not None:
+            task.asking -= 1
         if task is not None and task.run_control is not None:
             task.run_control.end_user_wait()
 
@@ -288,8 +292,12 @@ def _work(grant: ChatGrant, job_id: int, tool_use_id: str, name: str, args_json:
 
         from .tool_calls import execute_tool
 
+        from . import delegation
+
         db = get_database_registry().get_database(grant.profile_id)
         token = intents.current_job.set(intents.JobContext(grant.profile_id, grant.chat_id, job_id))
+        # A delegated task's call (its run_code too) knows it's inside the task.
+        in_task = delegation.enter_task(grant.grant_id) if grant.child else None
         written: list[Receipt] = []
 
         async def record(session, result: str) -> None:
@@ -335,6 +343,8 @@ def _work(grant: ChatGrant, job_id: int, tool_use_id: str, name: str, args_json:
                     await session.commit()
                     return receipt
         finally:
+            if in_task is not None:
+                delegation.leave_task(in_task)
             intents.current_job.reset(token)
 
     return work

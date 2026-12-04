@@ -2672,6 +2672,11 @@ class StimmaSDK:
         """
         effective_max_turns = min(max_turns, 30)
 
+        from agent_runtime import delegation
+        if delegation.in_task():
+            # The task's parent holds the plan's turn for it: a nested task would wait on it for good.
+            return f"Subagent error: {delegation.NESTED_TEXT}"
+
         # On a Claude or Antigravity plan the vendor's own agent does the task, in a session of its own.
         from .background import OWNER_UNKNOWN
         from .tools.delegate import _while_its_turn_runs, plan_route_for, run_plan_task

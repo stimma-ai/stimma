@@ -1,4 +1,6 @@
 """Delegated tasks on a Claude or Antigravity plan never run Stimma's own delegate loop."""
+import asyncio
+
 import pytest
 
 from agent.v2.tools import delegate as delegate_module
@@ -6,6 +8,7 @@ from agent.v2.tools.run_code import run_code
 from agent_runtime import delegation
 from agent_runtime.routing import Route
 
+REAL_RUN_TASK = delegation.run_task
 PLAN = Route(kind="antigravity", provider_id="agy", model_id="gemini-3-flash", model_slug="agy:gemini-3-flash",
              effort=None)
 
@@ -104,3 +107,89 @@ def test_claude_subagents_get_stimmas_tools_only():
         assert agent.tool_names == ("glob", "read_file", "bash", "call_tool")
         assert agent.prompt.startswith("BASE PROMPT") and "## Delegated task" in agent.prompt
     assert "## Specialist: layout-design" in agents["layout-design"].prompt
+
+
+class _Silent:
+    """A child session that never says anything."""
+
+    def __init__(self):
+        self.interrupted = False
+
+    async def send(self, turn_input):
+        pass
+
+    async def events(self):
+        await asyncio.Event().wait()
+        yield  # pragma: no cover
+
+    async def interrupt(self):
+        self.interrupted = True
+
+
+class _Grant:
+    grant_id = "task-own"
+    chat_key = ("default", 7)
+
+
+@pytest.fixture
+def quick_watchdog(monkeypatch):
+    monkeypatch.setattr(delegation, "SILENT_SECONDS", 0.3)
+    monkeypatch.setattr(delegation, "POLL_SECONDS", 0.05)
+
+
+async def _job(grant_id):
+    from agent_runtime.ledger import ledger
+
+    release = asyncio.Event()
+
+    async def work():
+        await release.wait()
+
+    return ledger.start(10_000 + len(grant_id or ""), _Grant.chat_key, "run_code", work, grant_id=grant_id), release
+
+
+@pytest.mark.asyncio
+async def test_the_parents_own_call_doesnt_keep_a_silent_task_alive(quick_watchdog):
+    """The parent's run_code is what waits on the task, so it can't count as the task working."""
+    running, release = await _job("parent-grant")
+    harness = _Silent()
+    try:
+        with pytest.raises(delegation.TaskFailed, match="stopped responding"):
+            await asyncio.wait_for(delegation._converse(harness, _Grant(), "x", lambda: False,
+                                                        delegation._Task(stopped=lambda: False)), 5)
+        assert harness.interrupted
+    finally:
+        release.set()
+        await running.task
+
+
+@pytest.mark.asyncio
+async def test_a_task_is_kept_while_its_own_call_runs_or_waits_for_the_user(quick_watchdog):
+    running, release = await _job(_Grant.grant_id)
+    state = delegation._Task(stopped=lambda: False)
+    converse = asyncio.ensure_future(delegation._converse(_Silent(), _Grant(), "x", lambda: False, state))
+    await asyncio.sleep(0.8)
+    assert not converse.done()  # its own call runs
+    state.asking = 1
+    release.set()
+    await running.task
+    await asyncio.sleep(0.8)
+    assert not converse.done()  # its call waits for the chat's card
+    state.asking = 0
+    with pytest.raises(delegation.TaskFailed, match="stopped responding"):
+        await asyncio.wait_for(converse, 5)
+
+
+@pytest.mark.asyncio
+async def test_inside_a_task_delegation_is_refused_plainly(session, test_chat, tmp_path, monkeypatch, recorded):
+    _route(monkeypatch, PLAN)
+    token = delegation.enter_task("task-own")
+    try:
+        result = await run_code(code="print(await stimma.delegate('a smaller piece'))",
+                                session=session, chat_id=test_chat.id, workspace_dir=tmp_path)
+        with pytest.raises(delegation.TaskFailed, match="can't hand work on"):
+            await REAL_RUN_TASK(profile_id="default", chat_id=test_chat.id, route=PLAN, task="x")
+    finally:
+        delegation.leave_task(token)
+    assert delegation.NESTED_TEXT in result
+    assert recorded["task"] == [] and recorded["loop"] == 0

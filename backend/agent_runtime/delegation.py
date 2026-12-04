@@ -26,6 +26,7 @@ time; others wait their turn.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import shutil
 import tempfile
 import uuid
@@ -100,15 +101,34 @@ def claude_subagents(base_prompt: str, tool_names: list[str]) -> dict[str, Subag
 class _Task:
     stopped: Callable[[], bool]
     run_control: Any = None
+    asking: int = 0  # the task's calls waiting on the chat's permission card
 
 
 _TASKS: dict[str, _Task] = {}
 _PLAN_LOCKS: dict[str, asyncio.Lock] = {}
+# The grant of the delegated task whose call is running here (set while one of its calls runs).
+_in_task: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("delegated_task", default=None)
+NESTED_TEXT = ("A delegated task can't hand work on to another task. Do this part yourself, or say in your "
+               "reply what's left for the main agent.")
 
 
 def task_for_grant(grant_id: str) -> Optional[_Task]:
     """The running child session a grant belongs to (how its calls ask, and when they stop asking)."""
     return _TASKS.get(grant_id)
+
+
+def in_task() -> bool:
+    """True inside a call made by a delegated task (its run_code included)."""
+    return _in_task.get() is not None
+
+
+def enter_task(grant_id: str) -> contextvars.Token:
+    """Mark what runs from here as part of the delegated task ``grant_id``; undo with :func:`leave_task`."""
+    return _in_task.set(grant_id)
+
+
+def leave_task(token: contextvars.Token) -> None:
+    _in_task.reset(token)
 
 
 async def plan_route(profile_id: str, chat_id: int) -> Optional[Route]:
@@ -139,8 +159,11 @@ async def run_task(*, profile_id: str, chat_id: int, route: Route, task: str, co
 
     The session gets Stimma's tools (minus :data:`TASK_HIDDEN`) under a grant
     of its own and isn't kept afterwards. ``stopped`` ends it early (the
-    reply so far is returned). Raises :class:`TaskFailed` when it can't run.
+    reply so far is returned). Raises :class:`TaskFailed` when it can't run, or when asked from inside a
+    delegated task (it would wait for the plan's turn its own parent holds).
     """
+    if in_task():
+        raise TaskFailed(NESTED_TEXT)
     lock = _PLAN_LOCKS.setdefault(route.kind, asyncio.Lock())
     async with lock:
         if stopped():
@@ -190,7 +213,7 @@ async def _run(profile_id, chat_id, route, task, context, specialist, max_turns,
     token, grant = grants.issue_child(profile_id=profile_id, chat_id=chat_id, workspace_dir=workspace,
                                       tool_scope=scope, generation=getattr(turn, "generation", 0),
                                       model_slug=route.model_slug, hidden=TASK_HIDDEN)
-    _TASKS[grant.grant_id] = _Task(stopped=stopped, run_control=run_control)
+    task_state = _TASKS[grant.grant_id] = _Task(stopped=stopped, run_control=run_control)
     harness = None
     scratch: Optional[Path] = None
     try:
@@ -202,7 +225,7 @@ async def _run(profile_id, chat_id, route, task, context, specialist, max_turns,
             scratch = Path(tempfile.mkdtemp(prefix="stimma-agy-task-"))
             harness = await _agy(route, prompt, workspace, mcp_url, token, tools)
         await _check_attached(grant.grant_id, route.kind)
-        return await _converse(harness, grant, task, stopped)
+        return await _converse(harness, grant, task, stopped, task_state)
     finally:
         _TASKS.pop(grant.grant_id, None)
         if harness is not None:
@@ -280,12 +303,21 @@ async def _check_attached(grant_id: str, kind: str) -> None:
         raise TaskFailed("The delegated task's session couldn't reach Stimma's tools. Try again.")
 
 
-async def _converse(harness, grant, task: str, stopped: Callable[[], bool]) -> str:
-    """Send the task as the session's one message and read until its turn ends; the final reply."""
-    from . import dispatch
-    from .drivers import base as ev
+def _busy(grant, state: Optional[_Task]) -> bool:
+    """The task is working without saying anything: one of its own calls runs, or waits for the user."""
     from .ledger import ledger
 
+    return bool(ledger.running_for_grant(grant.grant_id)) or bool(state is not None and state.asking)
+
+
+async def _converse(harness, grant, task: str, stopped: Callable[[], bool], state: Optional[_Task] = None) -> str:
+    """Send the task as the session's one message and read until its turn ends; the final reply.
+
+    A session that says nothing for :data:`SILENT_SECONDS` is ended, unless one
+    of the task's own calls is running or waiting on the chat's card. The
+    parent's calls don't count: the parent may be the one waiting on this task."""
+    from . import dispatch
+    from .drivers import base as ev
     await harness.send(ev.TurnInput(uid=uuid.uuid4().hex, text=task, opens_turn=True))
     texts: list[str] = []  # the reply since the last tool result
     loop = asyncio.get_running_loop()
@@ -301,7 +333,7 @@ async def _converse(harness, grant, task: str, stopped: Callable[[], bool]) -> s
                 await harness.interrupt()
                 return ("\n\n".join(texts) + "\n\n" if texts else "") + "(The delegated task was stopped.)"
             if not done:
-                if ledger.running_for_chat(grant.chat_key):
+                if _busy(grant, state):
                     seen = loop.time()
                 elif loop.time() - seen > SILENT_SECONDS:
                     await harness.interrupt()

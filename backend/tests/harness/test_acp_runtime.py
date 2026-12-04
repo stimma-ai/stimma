@@ -812,3 +812,23 @@ async def test_a_child_sessions_call_that_needs_permission_waits_for_the_chats_c
     assert "I wasn't allowed to." in results[calls[0].tool_call_id]
     assert [r.message_text for r in await items(db_session, chat, "assistant_message") if r.message_text][-1] == \
         "Reported back."
+
+
+async def test_code_in_a_child_session_cant_delegate_again(client, db_session, chat, events, fake):
+    """The parent holds the plan's turn for its task: a nested task is refused in plain words, never waited on."""
+    from agent_runtime.delegation import NESTED_TEXT
+
+    fake.script([
+        [{"tool": "delegate", "args": {"task": "Split this up."}}, {"text": "Reported back."}],
+        [{"tool": "run_code", "args": {"code": "print(await stimma.delegate('a smaller piece'))"}},
+         {"text": "I couldn't hand it on."}],
+    ])
+    await send(client, chat, "hand this to a subagent")
+    stopped = await turn_ends(events, chat, timeout=60.0)
+    assert stopped[-1]["reason"] == "completed", stopped
+    assert len(fake.log("mcp_attached")) == 2  # no third session was started
+    calls = await items(db_session, chat, "tool_call")
+    results = {r.tool_call_id: r.tool_result for r in await items(db_session, chat, "tool_result")}
+    assert [c.tool_name for c in calls] == ["delegate", "run_code"]
+    assert NESTED_TEXT in results[calls[1].tool_call_id]
+    assert "I couldn't hand it on." in results[calls[0].tool_call_id]

@@ -92,6 +92,7 @@ class Running:
     receipt: Optional[Receipt] = None
     # Settling it after its turn ended has been taken on (once per job, however many turns end).
     settle_claimed: bool = False
+    grant_id: Optional[str] = None  # the grant whose call this is (a delegated task's own, for one)
 
     @property
     def key(self) -> tuple[str, int]:
@@ -156,8 +157,11 @@ class Ledger:
     def running_for_chat(self, chat_key: tuple[str, int]) -> list[Running]:
         return [r for r in self._running.values() if r.chat_key == chat_key]
 
+    def running_for_grant(self, grant_id: str) -> list[Running]:
+        return [r for r in self._running.values() if r.grant_id == grant_id]
+
     def start(self, job_id: int, chat_key: tuple[str, int], tool_name: str,
-              work: Callable[[], Awaitable[Receipt]]) -> Running:
+              work: Callable[[], Awaitable[Receipt]], *, grant_id: Optional[str] = None) -> Running:
         """Run ``work`` under the ledger. Its task is never canceled by the caller's cancel."""
         loop = asyncio.get_running_loop()
         key = (chat_key[0], job_id)
@@ -174,7 +178,8 @@ class Ledger:
                 run.done.set()
 
         task = asyncio.create_task(body(), name=f"runtime-job-{chat_key[0]}-{job_id}")
-        run = Running(job_id=job_id, chat_key=chat_key, tool_name=tool_name, task=task, started=loop.time())
+        run = Running(job_id=job_id, chat_key=chat_key, tool_name=tool_name, task=task, started=loop.time(),
+                      grant_id=grant_id)
         self._running[key] = run
         if tool_name in DETACHABLE:
             run.detach_timer = loop.call_later(DETACH_AFTER_SECONDS, lambda: self._long(key))
