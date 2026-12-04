@@ -148,11 +148,10 @@ def world(tmp_path, monkeypatch):
 
 
 async def fast_config():
-    """The Fast slot's model, as the resolver builds it."""
+    """The Fast slot's model, through the resolver every small call uses."""
     import llm_resolver
 
-    slug = config.get_settings().get_role_model_slug("quick_task")
-    return llm_resolver._get_provider_model_config(slug, role="quick_task")
+    return await llm_resolver.get_effective_llm_config("quick_task")
 
 
 TITLE = [{"role": "system", "content": "Reply with ONLY a descriptive title of 2-5 words."},
@@ -392,6 +391,116 @@ class TestAntigravity:
             await llm_complete_text(await fast_config(), TITLE)
         assert raised.value.code == "signed_out"
         await small_calls.drain()
+
+
+# ---------------------------------------------------------------------------
+# Automatic, and a plan model its plan retired
+# ---------------------------------------------------------------------------
+
+RETIRED = f"{CLAUDE_ID}:claude-opus-8-0"
+
+
+def _chat(model_slug=None):
+    return SimpleNamespace(model_slug=model_slug, project_id=None, reasoning_effort=None)
+
+
+def _legacy_cloud_on(world, monkeypatch):
+    """Stimma Cloud chat models on for this profile, signed in with credits."""
+    import firebase_auth
+
+    profile = config.get_settings().profiles[0]
+    profile.cloud_chat_models = True
+
+    async def token(*args, **kwargs):
+        return "id-token"
+
+    monkeypatch.setattr(firebase_auth, "get_valid_id_token", token)
+    monkeypatch.setattr("auth_storage.load_auth_state", lambda: {"credits": 50, "ever_had_credits": True})
+
+
+class TestAutomatic:
+    async def test_a_claude_only_install_runs_its_defaults_on_automatic(self, world):
+        import llm_resolver
+        from agent_runtime.routing import chat_route
+
+        world.write({"agent": "auto", "fast": "auto"}, providers=[_claude_provider(world.root)])
+        assert await llm_resolver.resolve_auto_slug("chat") == OPUS
+        assert await llm_resolver.resolve_auto_slug("quick_task") == HAIKU
+        fast = await llm_resolver.get_effective_llm_config("quick_task")
+        assert (fast.provider_kind, fast.model) == ("claude", "claude-haiku-9-0")
+        agent = await llm_resolver.get_chat_llm_config("auto", role="chat")
+        assert (agent.provider_kind, agent.model) == ("claude", "claude-opus-9-1")
+        route = await chat_route(None, _chat())
+        assert (route.kind, route.model_id) == ("claude", "claude-opus-9-1")
+
+    async def test_an_antigravity_only_install_runs_neon_and_hydrogen(self, world):
+        import llm_resolver
+        from agent_runtime.routing import chat_route
+
+        world.write({"agent": "auto", "fast": "auto"}, providers=[_agy_provider(world.root)])
+        assert await llm_resolver.resolve_auto_slug("flow") == NEON
+        assert await llm_resolver.resolve_auto_slug("tool_assistant") == HYDROGEN
+        assert (await llm_resolver.get_effective_llm_config("quick_task")).model == "gemini-5-hydrogen"
+        route = await chat_route(None, _chat())
+        assert (route.kind, route.model_id) == ("antigravity", "gemini-5-neon")
+
+    async def test_the_picker_shows_automatic_on_the_plan(self, world):
+        import routes.models as models_route
+
+        world.write({"agent": "auto", "fast": "auto"}, providers=[_claude_provider(world.root)])
+        auto = (await models_route.get_available_models())["models"][0]
+        assert (auto["available"], auto["resolved_slug"]) == (True, OPUS)
+
+
+class TestRetiredPlanModel:
+    """A plan model a live refresh retired while its connection stays: can't run, and never Cloud."""
+
+    def test_it_counts_as_unable_to_run(self, world):
+        import llm_resolver
+
+        assert llm_resolver.pinned_slug_falls_through(RETIRED) is True
+        assert llm_resolver.pinned_slug_falls_through(OPUS) is False
+        assert llm_resolver.resolve_chat_model_slug(RETIRED, None) == OPUS
+
+    async def test_a_chat_turn_or_timer_wake_runs_on_the_next_choice(self, world, monkeypatch):
+        from agent_runtime.routing import chat_route
+
+        _legacy_cloud_on(world, monkeypatch)
+        world.write({"agent": RETIRED, "fast": HAIKU})
+        config.get_settings().profiles[0].cloud_chat_models = True
+        # The actor resolves the route this way for every turn, a timer's wake included.
+        route = await chat_route(None, _chat(RETIRED))
+        assert (route.kind, route.model_id) == ("claude", "claude-opus-9-1")
+
+    async def test_a_named_retired_model_never_becomes_a_cloud_request(self, world, monkeypatch):
+        import llm_resolver
+
+        world.write({"agent": RETIRED, "fast": HAIKU})
+        _legacy_cloud_on(world, monkeypatch)
+        assert llm_resolver.cloud_chat_enabled() is True
+        for role in ("chat", "flow", "agent"):
+            resolved = await llm_resolver.get_chat_llm_config(RETIRED, role=role)
+            assert resolved.provider_kind == "claude" and resolved.model == "claude-opus-9-1", role
+            assert "plan://" in resolved.url
+
+    async def test_the_same_retired_model_in_the_agent_slot_resolves_once(self, world):
+        import llm_resolver
+
+        world.write({"agent": RETIRED, "fast": RETIRED})
+        assert llm_resolver.cloud_chat_enabled() is False
+        resolved = await llm_resolver.get_chat_llm_config(RETIRED, role="chat")
+        assert resolved.model == "claude-opus-9-1"
+        assert (await llm_resolver.get_effective_llm_config("quick_task")).model == "claude-haiku-9-0"
+
+    async def test_with_nothing_else_to_run_it_fails_plainly(self, world):
+        import llm_resolver
+
+        provider = _claude_provider(world.root)
+        for model in provider["models"]:
+            model["enabled"] = False
+        world.write({"agent": RETIRED, "fast": RETIRED}, providers=[provider])
+        with pytest.raises(llm_resolver.LLMUnavailableError):
+            await llm_resolver.get_chat_llm_config(RETIRED, role="chat")
 
 
 # ---------------------------------------------------------------------------

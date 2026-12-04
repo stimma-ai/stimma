@@ -94,7 +94,8 @@ class TestPlanModelsInPickers:
         assert [(m["name"], m["available"]) for m in plan] == [
             ("Opus 9.1", True), ("Sonnet 9", True), ("Haiku 9", True)]
         auto = payload["models"][0]
-        assert auto["available"] is False, "automatic selection never picks a plan Stimma can't run yet"
+        assert (auto["available"], auto["resolved_slug"], auto["name"]) == (
+            True, "claude-plan:claude-opus-9-1", "Auto: Opus 9.1"), "automatic takes the plan's Agent default"
         assert payload["llm_configured"] is True
 
     async def test_sync_is_quiet_when_nothing_changed_and_sign_out_removes(self, world):
@@ -105,24 +106,21 @@ class TestPlanModelsInPickers:
         picker.remove_models("antigravity")
         assert world.settings.llm_providers[0].deleted_at
 
-    async def test_choosing_a_plan_model_fails_with_one_plain_sentence(self, world):
+    async def test_choosing_a_plan_model_resolves_to_the_plan(self, world):
         import llm_resolver
 
         picker.sync_models("claude", claude_models())
-        with pytest.raises(llm_resolver.LLMUnavailableError) as raised:
-            await llm_resolver.get_chat_llm_config("claude-plan:claude-opus-9-1")
-        assert raised.value.code == "llm_plan_not_ready"
-        assert str(raised.value) == (
-            "Chatting through your Claude plan isn't available in this version yet; choose another model.")
+        config = await llm_resolver.get_chat_llm_config("claude-plan:claude-opus-9-1")
+        assert (config.provider_kind, config.model) == ("claude", "claude-opus-9-1")
 
-    async def test_background_roles_fall_back_to_a_model_that_runs(self, world):
+    async def test_background_roles_run_on_the_plans_fast_model(self, world):
         import llm_resolver
 
         world.settings.llm_providers.append(local_provider())
         picker.sync_models("claude", claude_models())
         world.roles["fast"] = "claude-plan:claude-haiku-9-0"
         config = await llm_resolver.get_effective_llm_config("quick_task")
-        assert config.model == "qwen"
+        assert (config.provider_kind, config.model) == ("claude", "claude-haiku-9-0")
 
     async def test_program_plans_have_no_public_model_list(self, world):
         from fastapi import HTTPException

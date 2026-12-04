@@ -173,6 +173,8 @@ class ModelCandidate:
     # Bare identifier used for tier lookup — the provider's own model id when we
     # have it, else the slug with its namespace stripped.
     model_id: Optional[str] = None
+    # A tier the model's source sets itself (a plan's own defaults); wins over the table.
+    tier: Optional[str] = None
 
     @property
     def lookup_key(self) -> str:
@@ -197,7 +199,9 @@ def _size_tier(key: str) -> Optional[str]:
 
 
 def tier_for(candidate: ModelCandidate) -> str:
-    """Capability tier for a model: curated, then size, then name, then balanced."""
+    """Capability tier for a model: its source's own, curated, then size, then name, then balanced."""
+    if candidate.tier in TIER_ORDER:
+        return candidate.tier
     key = candidate.lookup_key
     curated = CURATED_TIERS.get(key)
     if curated:

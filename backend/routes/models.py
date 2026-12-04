@@ -1276,7 +1276,6 @@ def _fallback_provider_model_entry(models: list[dict], lockdown: bool) -> Option
             m for m in models
             if m.get("source") == "provider" and m.get("available")
             and (not lockdown or m.get("provider_kind") == "local")
-            and not is_program_kind(m.get("provider_kind"))
         ),
         None,
     )

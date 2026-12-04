@@ -2,10 +2,10 @@
 
 A connected Claude or Antigravity plan is saved as a provider of its own kind
 ("claude", "antigravity"), the way a ChatGPT plan is saved as kind "chatgpt",
-so its models appear in every model picker grouped under the plan. Chatting
-through these two plans runs through their own programs, which this version
-does not do yet: picking one fails with a plain sentence (see
-``llm_resolver``) and automatic selection never chooses one.
+so its models appear in every model picker grouped under the plan. Chats on
+these two plans run through their own programs (``agent_runtime``), and so do
+small calls (``agent_runtime.small_calls``); automatic selection takes the
+plan's own defaults for each slot.
 
 When any connection finishes, or a local model is first turned on, the
 profile's model slots that are unset or name nothing that can run are filled:
@@ -37,11 +37,6 @@ SLOT_ROLES = {"agent": "chat", "fast": "quick_task"}
 
 def is_program_kind(kind: Optional[str]) -> bool:
     return kind in PROGRAM_KINDS
-
-
-def not_ready_message(kind: str) -> str:
-    name = PLAN_NAMES.get(kind, kind)
-    return f"Chatting through your {name} plan isn't available in this version yet; choose another model."
 
 
 # ---------------------------------------------------------------------------
@@ -261,8 +256,13 @@ async def plan_connected(kind: str, models: list[Model], *, missing: Optional[li
 
     ``missing`` is ``roles_without_model()`` from before the plan's models were
     saved, for a plan whose models automatic selection may already choose.
+    Without it, it is taken here before they are saved: automatic selection
+    chooses Claude and Antigravity models too, so afterwards a slot that
+    found nothing before would look set.
     """
     try:
+        if missing is None:
+            missing = await roles_without_model()
         if is_program_kind(kind):
             provider = sync_models(kind, models)
             provider_id = provider.id if provider else None

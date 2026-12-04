@@ -118,13 +118,10 @@ def pinned_slug_falls_through(slug: Optional[str]) -> bool:
         return not cloud_model_runs_now(slug)
     provider = _provider_for_model_slug(slug)
     if provider is None:
-        # A connection that was removed. One still saved may run models it
-        # doesn't list (a plan run by its own program).
-        prefix = slug.split(":", 1)[0]
-        provider = next((p for p in getattr(get_settings(), "llm_providers", []) if p.id == prefix), None)
-        if provider is None:
-            return True
-        return _provider_cannot_run(provider)
+        # No connection lists it: the connection was removed, or a refresh of
+        # its live list retired the model (a plan keeps only its newest). Nothing
+        # can run it, whatever its connection's state.
+        return True
     if _provider_cannot_run(provider):
         return True
     if _get_provider_model_config(slug) is not None:
@@ -260,7 +257,7 @@ async def _resolve_role_llm_config(
 
     provider_config = _get_provider_model_config(selected_slug, role=role, effort=effort)
     if provider_config:
-        return _require_runnable(provider_config)
+        return provider_config
     provider = _provider_for_model_slug(selected_slug)
     if provider:
         raise _provider_unavailable_error(provider, selected_slug)
@@ -616,9 +613,7 @@ def auto_candidates(*, cloud_available: bool) -> list[ModelCandidate]:
             continue
         if lockdown and provider.kind != "local":
             continue
-        if _plan_not_ready(provider.kind):
-            # Shown in the pickers, but `auto` must only choose what can answer.
-            continue
+        plan_tiers = _plan_tiers(provider)
         for model in provider.models:
             if not provider.model_available(model):
                 continue
@@ -627,6 +622,7 @@ def auto_candidates(*, cloud_available: bool) -> list[ModelCandidate]:
                 name=model.name or model.model_id,
                 vendor=model.model_vendor,
                 model_id=model.model_id,
+                tier=plan_tiers.get(model.model_id),
             ))
             routes.append((model.id, canonical_model_id(provider.kind, model.model_id), provider.kind))
 
@@ -634,6 +630,28 @@ def auto_candidates(*, cloud_available: bool) -> list[ModelCandidate]:
     # leads with: otherwise `auto` can spend credits the user's own key covers.
     shadowed = shadowed_routes(routes)
     return [candidate for candidate in candidates if candidate.slug not in shadowed]
+
+
+def _plan_tiers(provider) -> dict[str, Optional[str]]:
+    """{model id: tier} for a plan run by its own program (Claude, Antigravity); empty otherwise.
+
+    The plan's own defaults decide what `auto` takes from it: its Agent default
+    sits in the deep tier, its Fast default in the fast tier, and every other
+    model in between, so the slots land on the plan's defaults (Opus and Haiku,
+    Neon and Hydrogen) whatever their names say.
+    """
+    from ai_connections.picker import is_program_kind, saved_models
+
+    if not is_program_kind(provider.kind):
+        return {}
+    from model_tiers import BALANCED, DEEP, FAST
+
+    tiers: dict[str, Optional[str]] = {}
+    for model in saved_models(provider.kind, provider):
+        roles = {role for role in model.default_for if role in ("agent", "fast")}
+        tiers[model.id] = (DEEP if roles == {"agent"} else FAST if roles == {"fast"}
+                           else None if roles else BALANCED)
+    return tiers
 
 
 async def _cloud_is_available() -> bool:
@@ -982,34 +1000,43 @@ def _fallback_provider_model_config(
             continue
         if lockdown and provider.kind != "local":
             continue
-        if _plan_not_ready(provider.kind):
-            continue
-        for model in provider.models:
-            if provider.model_available(model):
-                return _get_provider_model_config(model.id, role=role, effort=effort)
+        models = [model for model in provider.models if provider.model_available(model)]
+        plan_tiers = _plan_tiers(provider)
+        if plan_tiers:
+            # A plan's own model for this role's slot first (its Fast default for quick work).
+            wanted = ROLE_TIERS.get(_settings_role(role))
+            models.sort(key=lambda m: plan_tiers.get(m.model_id) != wanted)
+        if models:
+            return _get_provider_model_config(models[0].id, role=role, effort=effort)
     return None
 
 
-def _plan_not_ready(kind: Optional[str]) -> bool:
-    """Plans that chat through their own program, which this version can't run yet."""
-    from ai_connections.picker import is_program_kind
+def _slot_instead(role: str, excluded: str) -> str:
+    """The role's slot model, to run in place of ``excluded`` (a model that can't run now); else ``auto``."""
+    slot = normalize_model_slug(
+        get_settings().get_role_model_slug(role if role in ROLE_TIERS else _settings_role(role)))
+    if not slot or slot == excluded or pinned_slug_falls_through(slot):
+        return 'auto'
+    return slot
 
-    return is_program_kind(kind)
 
-
-def _require_runnable(config: LLMEndpointConfig) -> LLMEndpointConfig:
-    kind = getattr(config, "provider_kind", None)
-    if _plan_not_ready(kind):
-        from ai_connections.picker import not_ready_message
-
-        raise LLMUnavailableError(not_ready_message(kind), code="llm_plan_not_ready")
-    return config
+def _model_gone_error(model_slug: str) -> "LLMUnavailableError":
+    prefix = model_slug.split(":", 1)[0]
+    provider = next((p for p in getattr(get_settings(), "llm_providers", [])
+                     if p.id == prefix and not p.deleted_at), None)
+    if provider is not None:
+        message = f"{provider.name} no longer offers this model. Choose another model."
+    else:
+        message = "This model isn't connected anymore. Choose another model."
+    return LLMUnavailableError(message, code="llm_provider_unavailable")
 
 
 async def _get_chat_llm_config_inner(
     model_slug: Optional[str],
     role: str = 'agent',
     effort: Optional[str] = None,
+    *,
+    instead_of: Optional[str] = None,
 ) -> LLMEffectiveConfig:
     """Get LLM config for a chat message, respecting per-chat model selection.
 
@@ -1019,6 +1046,8 @@ async def _get_chat_llm_config_inner(
                     configured local endpoint, anything else names a model.
         role: A settings role, or the wire roles 'agent' / 'agent-fast'. Only
             affects reasoning level and the cloud alias, not which model is used.
+        instead_of: Set when this resolution already stands in for a model
+            that can't run; nothing yields a second time.
 
     Returns:
         Config object with get_model(), get_api_key(), get_api_base() methods
@@ -1034,7 +1063,7 @@ async def _get_chat_llm_config_inner(
 
     provider_config = _get_provider_model_config(model_slug, role=role, effort=effort)
     if provider_config:
-        return _require_runnable(provider_config)
+        return provider_config
     provider = _provider_for_model_slug(model_slug)
     if provider:
         raise _provider_unavailable_error(provider, model_slug)
@@ -1044,7 +1073,8 @@ async def _get_chat_llm_config_inner(
         # available model for this role, tier-matched against what's installed.
         auto_slug = await resolve_auto_slug(role)
         if auto_slug and auto_slug != 'auto':
-            return await _get_chat_llm_config_inner(auto_slug, role=role, effort=effort)
+            return await _get_chat_llm_config_inner(auto_slug, role=role, effort=effort,
+                                                    instead_of=instead_of or 'auto')
         role_config = _wire_role_config(role)
         if role_config and role_config.endpoint and role_config.endpoint.url:
             return role_config.endpoint
@@ -1065,17 +1095,17 @@ async def _get_chat_llm_config_inner(
             code="llm_local_missing",
         )
 
+    if not _is_cloud_choice(model_slug) or not cloud_chat_enabled():
+        # A model no connection lists (retired by a refresh of its plan's list,
+        # or its connection removed) is never sent to Stimma Cloud, and a Cloud
+        # model captured earlier (a frozen flow, an llm() call naming one) can't
+        # run while Cloud chat models are off. Either runs on this role's slot
+        # instead, chosen once with this model left out; a second miss fails.
+        if instead_of is not None:
+            raise _model_gone_error(model_slug) if not _is_cloud_choice(model_slug) else _cloud_chat_off_error()
+        return await _get_chat_llm_config_inner(_slot_instead(role, model_slug), role=role, effort=effort,
+                                                instead_of=model_slug)
     # Cloud model — resolve catalog slug to model alias, carry catalog context
-    if not cloud_chat_enabled():
-        # A Cloud model captured earlier (a frozen flow, an llm() call naming
-        # one) runs on this role's slot instead of failing.
-        # The slot is read once, and never as another Cloud model, so this
-        # can't come back here.
-        fallback = normalize_model_slug(
-            get_settings().get_role_model_slug(role if role in ROLE_TIERS else _settings_role(role)))
-        if not fallback or _is_cloud_choice(fallback) or pinned_slug_falls_through(fallback):
-            fallback = 'auto'
-        return await _get_chat_llm_config_inner(fallback, role=role, effort=effort)
     alias = _resolve_catalog_alias(model_slug, _wire_role(role))
     cloud_config = await _get_stimma_cloud_config(
         alias,
