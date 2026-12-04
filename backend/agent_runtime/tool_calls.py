@@ -97,6 +97,24 @@ async def needs_permission(
     return False
 
 
+async def shell_handler(handler, fn_name: str, kwargs: dict, chat, session: AsyncSession,
+                        native_shell_approved: bool = False):
+    """The handler a call runs with: a workspace command runs through workspace capabilities.
+
+    :func:`needs_permission` lets a shell command through without asking only
+    because it can run that way; it must never fall through to a real shell.
+    A shell call the user approved runs natively.
+    """
+    if fn_name != "bash" or chat is None or native_shell_approved:
+        return handler
+    from agent.v2.permissions import get_permission_decision
+    from agent.v2.workspace_commands import parse_workspace_command, run_workspace_command
+    if (await get_permission_decision("bash", chat, session) == "ask"
+            and parse_workspace_command(str(kwargs.get("command", ""))) is not None):
+        return run_workspace_command
+    return handler
+
+
 async def execute_tool(
     fn_name: str,
     fn_arguments: str,
@@ -137,7 +155,6 @@ async def execute_tool(
     import asyncio
 
     from agent.hitl import HumanActionRequired
-    from agent.v2.permissions import get_permission_decision
     from agent.v2.tools_registry import get_tool
     from database import ChatItem
 
@@ -178,14 +195,7 @@ async def execute_tool(
                 kwargs["_needs_continuation_out"] = needs_continuation_out
             if extra_kwargs:
                 kwargs.update(extra_kwargs)
-            handler = tool.handler
-            if fn_name == "bash" and chat is not None and not native_shell_approved:
-                from agent.v2.workspace_commands import parse_workspace_command, run_workspace_command
-                if (await get_permission_decision("bash", chat, session) == "ask"
-                        and parse_workspace_command(str(kwargs.get("command", ""))) is not None):
-                    # Revalidate and execute through workspace capabilities. A
-                    # failed validation must never fall through to a real shell.
-                    handler = run_workspace_command
+            handler = await shell_handler(tool.handler, fn_name, kwargs, chat, session, native_shell_approved)
             result_str = await handler(
                 session=session,
                 chat_id=chat_id,

@@ -2626,6 +2626,10 @@ class StimmaSDK:
                     interrupt_checker=self.interrupt_checker,
                     parent_item_id=None,
                     ws_manager=None,
+                    effective_model_slug=self._effective_model_slug,
+                    # Code can't unwind: a call that needs permission waits for the card in place.
+                    approvals="wait",
+                    run_control=self._control,
                 )
                 # Accumulate delegate usage into SDK totals
                 self._llm_usage["prompt_tokens"] += delegate_usage.get("prompt_tokens", 0)

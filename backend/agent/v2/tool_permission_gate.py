@@ -314,3 +314,52 @@ async def ensure_tool_permission(
     run_cache[tool_id] = approved
     if not approved:
         raise ToolPermissionDenied(f"Tool '{tool_id}' was denied by the user.")
+
+
+async def await_call_approval(
+    *,
+    chat_id: int,
+    name: str,
+    args: dict,
+    session_maker: async_sessionmaker,
+    stopped,
+    poll_seconds: float = 0.25,
+) -> dict | None:
+    """Ask the user about one call a delegated task inside running code wants to make.
+
+    The chat's own permission card for the call (``name`` + ``args``, exactly
+    as a call of the chat would show it) goes up, and the task waits on it in
+    place: code can't be unwound and replayed without running its earlier
+    calls again. Returns the answer (``{"approved", "scope"}``; a chat or
+    always grant is saved by whoever answered), or None when ``stopped()``
+    turned true first (Stop, or the turn the task belongs to ended); the card
+    is then shown as closed. Each call gets its own card: approving one never
+    answers another.
+    """
+    from agent_runtime.admission import _permission_card
+    from core.profile_context import get_current_profile
+    from utils.websocket import ws_manager
+
+    request_id = f"{get_current_profile()}:{chat_id}:call:{uuid.uuid4().hex[:12]}"
+    fut = asyncio.get_running_loop().create_future()
+    _PENDING[request_id] = fut
+    try:
+        card = _permission_card(name, args, request_id)
+        card["v2_tool_args"]["_inprocess_request_id"] = request_id
+        async with session_maker() as session:
+            item = ChatItem(chat_id=chat_id, item_type="hitl_request", item_metadata=json.dumps(card))
+            session.add(item)
+            await session.commit()
+            item_dict = item.to_dict()
+        await ws_manager.broadcast("chat_item_created", {"chat_id": chat_id, "item": item_dict})
+        while not fut.done():
+            if stopped():
+                return None
+            await asyncio.wait({fut}, timeout=poll_seconds)
+        return fut.result()
+    finally:
+        if not fut.done():
+            fut.cancel()
+        _PENDING.pop(request_id, None)
+        if fut.cancelled():
+            await asyncio.shield(_close_permission_card(session_maker, chat_id, request_id))

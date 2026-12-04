@@ -89,11 +89,36 @@ class RunControl:
         # Set while the run's code waits for another chat's code to finish
         # (they take turns holding the process working directory).
         self.waiting_for: Optional[str] = None
+        # A delegated task inside the run waits for the user to answer a
+        # permission card (how many), and when the last such wait ended. The
+        # wait doesn't count toward the time after which the run moves to the
+        # background: the task ends with its turn, so moving would stop it.
+        self.awaiting_user = 0
+        self.user_wait_ended: Optional[float] = None
         # Job ids are profile-local; cancels must stay in the owning profile.
         from core.profile_context import get_current_profile
         self.profile_id = get_current_profile()
 
     # -- hooks used by the SDK ------------------------------------------------
+
+    def begin_user_wait(self) -> None:
+        self.awaiting_user += 1
+
+    def end_user_wait(self) -> None:
+        self.awaiting_user = max(0, self.awaiting_user - 1)
+        self.user_wait_ended = time.monotonic()
+
+    def holds_turn(self, after: float, now: float) -> Optional[float]:
+        """Seconds the run stays with its turn past ``after`` seconds of running, or None to move it now.
+
+        While a delegated task inside waits for the user's answer the run
+        stays; after the answer it gets ``after`` seconds again.
+        """
+        if self.awaiting_user > 0:
+            return min(after, 5.0)
+        if self.user_wait_ended is not None and now - self.user_wait_ended < after:
+            return after - (now - self.user_wait_ended)
+        return None
 
     def begin_call(self, tool: str, prompt: Optional[str], task: Optional[str] = None) -> CallItem:
         if self.cancel_new:

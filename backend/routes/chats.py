@@ -2865,9 +2865,15 @@ async def apply_human_response(
             # Persist chat/always grants using this request's session (the parked
             # coroutine never holds a write txn across the wait).
             tool_id = v2_args.get("tool_id")
-            if tool_id and scope in ("chat", "always", "provider"):
+            tool_name = v2_args.get("_v2_tool_name") or "call_tool"
+            if tool_name == "call_tool" and tool_id and scope in ("chat", "always", "provider"):
                 from agent.v2.permissions import apply_stp_permission
                 await apply_stp_permission(tool_id, scope, approved, chat)
+                await session.commit()
+            elif tool_name != "call_tool" and scope in ("chat", "always"):
+                # A shell call inside a delegated task's code: the chat's own grant.
+                from agent.v2.permissions import apply_permission
+                await apply_permission(tool_name, scope, approved, chat)
                 await session.commit()
             # Record the response so the card renders as resolved (not still actionable).
             resp_item = ChatItem(

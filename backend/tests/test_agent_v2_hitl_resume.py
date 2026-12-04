@@ -240,7 +240,8 @@ async def test_delegate_answers_unusable_arguments_and_loads_skills_into_its_his
         LLMResponse(tool_calls=[ToolCall(id="d", name="skill", arguments='{"name": "brand"}')]),
         LLMResponse(content="Done."),
     ])
-    needs_permission = AsyncMock(return_value=True)
+    # Every call is checked (the task finds its chat itself); only the shell ones would ask.
+    needs_permission = AsyncMock(side_effect=lambda name, *args, **kwargs: name == "bash")
     monkeypatch.setattr(delegate, "_delegate_needs_permission", needs_permission)
     async with db_session() as session:
         chat = Chat(name="Torn args")
@@ -298,6 +299,121 @@ async def test_a_delegated_task_runs_only_while_the_turn_it_started_in_runs(db_s
         await actors.forget("default", chat.id)
     assert result == "Subagent was interrupted."
     assert len(sent) == 1, "no model request beside another turn"
+
+
+async def _code_card(session_maker, chat_id):
+    for item in reversed(await _items_fresh(session_maker, chat_id, "hitl_request")):
+        args = json.loads(item.item_metadata).get("v2_tool_args") or {}
+        if args.get("_inprocess_request_id"):
+            return item, args
+    return None, None
+
+
+async def _items_fresh(session_maker, chat_id, item_type):
+    async with session_maker() as session:
+        return await _items(session, chat_id, item_type)
+
+
+@pytest.mark.asyncio
+async def test_a_chat_wide_grant_from_a_task_in_code_holds_for_its_next_shell_call(db_session, tmp_path, monkeypatch):
+    """A delegated task started by code asks with the chat's card; "for this chat" covers the task's next call."""
+    from routes.chats import HITLResponseRequest, apply_human_response
+
+    ws = MockWebSocketManager()
+    monkeypatch.setattr("utils.websocket.ws_manager", ws)
+    monkeypatch.setattr("routes.chats.ws_manager", ws)
+    bash = SimpleNamespace(handler=AsyncMock(side_effect=["Linux one", "Linux two"]))
+    _delegate_fakes(monkeypatch, {"bash": bash}, [
+        LLMResponse(tool_calls=[ToolCall(id="a", name="bash", arguments='{"command": "uname -s && echo one"}')]),
+        LLMResponse(tool_calls=[ToolCall(id="b", name="bash", arguments='{"command": "uname -a && echo two"}')]),
+        LLMResponse(content="Both checked."),
+    ])
+    async with db_session() as session:
+        chat = Chat(name="Task in code")
+        session.add(chat)
+        await session.commit()
+    async with db_session() as session:
+        task = asyncio.create_task(delegate._run_delegate_loop(
+            task="Check the shell twice", context=None, specialist=None, max_turns=4, session=session,
+            chat_id=chat.id, workspace_dir=str(tmp_path), project_workspace_dir=None,
+            interrupt_checker=lambda: False, parent_item_id=None, ws_manager=None, approvals="wait",
+        ))
+        async with asyncio.timeout(10):
+            while (await _code_card(db_session, chat.id))[0] is None:
+                await asyncio.sleep(0.05)
+        card, args = await _code_card(db_session, chat.id)
+        assert args["_v2_tool_name"] == "bash" and args["command"] == "uname -s && echo one"
+        bash.handler.assert_not_awaited()
+        async with db_session() as answer_session:
+            await apply_human_response(chat.id, HITLResponseRequest(
+                approved=True, scope="chat", request_item_id=card.id), answer_session, wait=True)
+        result, _ = await asyncio.wait_for(task, 10)
+    assert result == "Both checked."
+    assert [c.kwargs["command"] for c in bash.handler.await_args_list] == ["uname -s && echo one",
+                                                                          "uname -a && echo two"]
+    assert len(await _items_fresh(db_session, chat.id, "hitl_request")) == 1, "asked again after a chat-wide grant"
+    async with db_session() as session:
+        saved = json.loads((await session.get(Chat, chat.id)).agent_tool_config)
+    assert saved["v2_permissions"]["bash"] == "allow"
+
+
+@pytest.mark.asyncio
+async def test_a_task_whose_chat_is_gone_runs_nothing_that_could_need_permission(db_session, tmp_path, monkeypatch):
+    from datetime import datetime
+
+    bash = SimpleNamespace(handler=AsyncMock(return_value="ran"))
+    sent = _delegate_fakes(monkeypatch, {"bash": bash}, [
+        LLMResponse(tool_calls=[ToolCall(id="a", name="bash", arguments='{"command": "uname -s"}')]),
+        LLMResponse(content="Could not."),
+    ])
+    async with db_session() as session:
+        chat = Chat(name="Gone", deleted_at=datetime.utcnow())
+        session.add(chat)
+        await session.commit()
+        result, _ = await delegate._run_delegate_loop(
+            task="Check", context=None, specialist=None, max_turns=3, session=session, chat_id=chat.id,
+            workspace_dir=str(tmp_path), project_workspace_dir=None, interrupt_checker=lambda: False,
+        )
+    assert result == "Could not."
+    bash.handler.assert_not_awaited()
+    assert delegate.NO_CHAT_TO_ASK_TEXT in [m["content"] for m in sent[1] if m["role"] == "tool"]
+
+
+@pytest.mark.asyncio
+async def test_a_task_runs_a_workspace_command_the_way_the_chat_does(db_session, tmp_path, monkeypatch):
+    """Not asked about, because it never reaches a shell: it runs through workspace capabilities."""
+    bash = SimpleNamespace(handler=AsyncMock(return_value="real shell"))
+    in_workspace = AsyncMock(return_value="42")
+    monkeypatch.setattr("agent.v2.workspace_commands.run_workspace_command", in_workspace)
+    _delegate_fakes(monkeypatch, {"bash": bash}, [
+        LLMResponse(tool_calls=[ToolCall(id="a", name="bash", arguments='{"command": "python -c \'print(41+1)\'"}')]),
+        LLMResponse(content="It is 42."),
+    ])
+    async with db_session() as session:
+        chat = Chat(name="Workspace command")
+        session.add(chat)
+        await session.commit()
+        result, _ = await delegate._run_delegate_loop(
+            task="Compute", context=None, specialist=None, max_turns=3, session=session, chat_id=chat.id,
+            workspace_dir=str(tmp_path), project_workspace_dir=None, interrupt_checker=lambda: False, chat=chat,
+        )
+    assert result == "It is 42."
+    in_workspace.assert_awaited_once()
+    bash.handler.assert_not_awaited()
+
+
+def test_waiting_for_the_user_keeps_code_with_its_turn():
+    from agent.v2.background import RunControl
+
+    control = RunControl()
+    assert control.holds_turn(120, now=1000.0) is None
+    control.begin_user_wait()
+    assert control.holds_turn(120, now=1000.0) == 5.0
+    control.end_user_wait()
+    ended = control.user_wait_ended
+    # After the answer the run gets its full time again.
+    assert control.holds_turn(120, now=ended + 20) == pytest.approx(100)
+    assert control.holds_turn(120, now=ended + 121) is None
 
 
 @pytest.mark.asyncio

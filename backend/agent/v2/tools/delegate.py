@@ -23,7 +23,6 @@ from ..llm_options import agent_llm_options
 from core.logging import get_logger
 from database import Chat, ChatItem, LLMTrace
 from utils.websocket import WebSocketManager
-from ..permissions import check_permission_for_call, check_stp_permission
 from ...hitl import HumanActionRequest, HumanActionRequired
 
 log = get_logger(__name__)
@@ -237,19 +236,51 @@ async def _delegate_needs_permission(
     fn_arguments: str,
     chat: Chat,
     session: AsyncSession,
+    workspace_dir: str | None = None,
 ) -> bool:
-    """Check if a tool call needs permission — mirrors _needs_permission from service.py."""
-    if not await check_permission_for_call(fn_name, fn_arguments, chat, session):
-        return True
-    if fn_name == "call_tool":
-        try:
-            args = json.loads(fn_arguments) if fn_arguments else {}
-            stp_tool_id = args.get("tool_id", "")
-            if stp_tool_id and not await check_stp_permission(stp_tool_id, chat, session):
-                return True
-        except (json.JSONDecodeError, TypeError):
-            pass
-    return False
+    """Whether a call inside the task needs the user's permission: the chat's own check, nothing else."""
+    from agent_runtime.tool_calls import needs_permission
+
+    return await needs_permission(fn_name, fn_arguments, chat, session, workspace_dir)
+
+
+# Calls that can need permission. With no chat to ask in, they are not run.
+_MAY_NEED_PERMISSION = {"bash", "call_tool"}
+NO_CHAT_TO_ASK_TEXT = "Error: This call needs the user's permission, and there is no chat to ask in, so it was not run."
+
+
+async def _wait_for_approval(
+    fn_name: str,
+    fn_arguments: str,
+    chat_id: int,
+    session: AsyncSession,
+    stopped,
+    run_control=None,
+) -> dict | None:
+    """The chat's permission card for one call, waited on in place (code running the task can't unwind)."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from ..tool_permission_gate import await_call_approval
+
+    try:
+        args = json.loads(fn_arguments) if fn_arguments else {}
+    except (json.JSONDecodeError, TypeError):
+        args = {}
+    if run_control is not None:
+        run_control.begin_user_wait()
+    try:
+        return await await_call_approval(
+            chat_id=chat_id, name=fn_name, args=args if isinstance(args, dict) else {},
+            session_maker=async_sessionmaker(session.bind, expire_on_commit=False), stopped=stopped,
+        )
+    finally:
+        if run_control is not None:
+            run_control.end_user_wait()
+
+
+def _declined_text(fn_name: str, fn_arguments: str) -> str:
+    step = _build_delegate_tool_prompt(fn_name, fn_arguments)
+    return f"The user declined a step inside the delegated task ({step}), so the task stopped there."
 
 
 def _build_delegate_tool_prompt(fn_name: str, fn_arguments: str) -> str:
@@ -412,11 +443,28 @@ async def _run_delegate_loop_inner(
     resume_remaining_tools: list | None = None,
     resume_created_media_ids: list[int] | None = None,
     resume_invoked_skills: list[str] | None = None,
+    approvals: str = "pause",
+    run_control=None,
 ) -> tuple[str, dict]:
     """Run an ephemeral agentic loop with DB-persisted child items for UI visibility.
 
+    Every call inside goes through the chat's own permission check, whoever
+    started the task. A call that needs the user's permission:
+
+    - ``approvals="pause"`` (the chat's delegate call): saves the task's
+      state and raises ``HumanActionRequired``; the chat pauses for the card
+      and approving resumes the task from that call.
+    - ``approvals="wait"`` (code running the task, which can't unwind): the
+      same card goes up and the task waits for the answer in place
+      (``run_control`` keeps the code with its turn meanwhile). Approving runs
+      exactly that call; declining stops the task.
+
     Returns (result_text, cumulative_usage_dict).
     """
+    if chat is None and chat_id:
+        chat = await session.get(Chat, chat_id)
+        if chat is not None and chat.deleted_at is not None:
+            chat = None
 
     # Build system prompt with optional specialist and context
     system_prompt = get_system_prompt()
@@ -597,11 +645,28 @@ async def _run_delegate_loop_inner(
             args_error = tool_arguments_error(fn_name, fn_arguments)
             # The user just approved this exact call. "Allow once" records no
             # grant, so checking again would prompt for it forever.
-            approved_on_resume = turn == start_turn and resume_pending_tool is not None and i == 0
+            approved = turn == start_turn and resume_pending_tool is not None and i == 0
+            refused = None
 
-            # Permission check — pause for HITL if tool is not authorized
-            if (chat and not args_error and not approved_on_resume
-                    and await _delegate_needs_permission(fn_name, fn_arguments, chat, session)):
+            # Permission check: the chat's own, for every call (grants the user
+            # just gave count, so the chat's settings are read again).
+            if chat is not None and chat in session:
+                await session.refresh(chat, ["agent_tool_config"])
+            needs = False
+            if not args_error and not approved:
+                if chat is None:
+                    refused = NO_CHAT_TO_ASK_TEXT if fn_name in _MAY_NEED_PERMISSION else None
+                else:
+                    needs = await _delegate_needs_permission(fn_name, fn_arguments, chat, session, workspace_dir)
+            if needs and approvals == "wait":
+                answer = await _wait_for_approval(fn_name, fn_arguments, chat_id, session, interrupt_checker,
+                                                  run_control)
+                if answer is None:
+                    return (last_text or "Subagent was interrupted."), cumulative_usage
+                if not answer.get("approved"):
+                    return _declined_text(fn_name, fn_arguments), cumulative_usage
+                approved = True
+            elif needs:
                 remaining_tools = tool_calls_data[i + 1:]
                 delegate_state = {
                     "messages": messages,
@@ -641,6 +706,8 @@ async def _run_delegate_loop_inner(
             # Safety: skip excluded tools even if LLM hallucinates them
             if args_error:
                 result_str = args_error
+            elif refused:
+                result_str = refused
             elif fn_name in _EXCLUDED_TOOLS:
                 if fn_name == "show":
                     result_str = "Error: show is not available in delegation mode. The parent agent will call show() with the media_ids from your create_layout results."
@@ -658,7 +725,10 @@ async def _run_delegate_loop_inner(
                         kwargs["_loaded_skills"] = set(invoked_skills)
                         if invoked_skills:
                             kwargs["_enabled_stimpacks"] = list(invoked_skills)
-                        result_str = await tool_def.handler(
+                        from agent_runtime.tool_calls import shell_handler
+                        handler = await shell_handler(tool_def.handler, fn_name, kwargs, chat, session,
+                                                      native_shell_approved=approved)
+                        result_str = await handler(
                             session=session,
                             chat_id=chat_id,
                             workspace_dir=workspace_dir,
