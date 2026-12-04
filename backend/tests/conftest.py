@@ -434,9 +434,32 @@ async def test_app(temp_appdata_dir: Path):
         yield app
 
         # Cleanup
+        await _end_chat_work()
         from delete_operations import stop_delete_worker
         await stop_delete_worker()
         await registry.dispose_all()
+
+
+async def _end_chat_work() -> None:
+    """Chat actors and background runs are process-wide, and chat ids restart in every module's database.
+
+    None outlives its module: otherwise an actor left by one module (a turn,
+    a pending retry) runs a turn on the next module's chat with the same id,
+    and a background run still going there blocks that chat's moves.
+    """
+    from agent.v2 import background
+    from agent_runtime.actor import actors
+
+    keys = list(actors._actors)
+    if keys:
+        await asyncio.wait_for(asyncio.gather(*(actors.forget(*key) for key in keys), return_exceptions=True), 30)
+    tasks = [run.task for runs in background._runs.values() for run in runs.values() if not run.task.done()]
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.wait(tasks, timeout=10)
+    for registry in (background._runs, background._foreground, background._next_id, background._started_here):
+        registry.clear()
 
 
 @pytest.fixture(scope="module")
