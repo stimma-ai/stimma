@@ -23,8 +23,8 @@
           :class="check.classes"
           :title="check.title"
         >
-          <Spinner v-if="testing && !check.result" size="sm" hue="border-t-blue-300" />
-          <span v-else>{{ check.passed ? '✓' : '×' }}</span>
+          <Spinner v-if="testing && !check.result" size="sm" hue="border-t-accent-hi" />
+          <span v-else :class="check.passed ? 'text-accent-hi' : ''">{{ check.passed ? '✓' : '×' }}</span>
           <span>{{ check.label }}</span>
           <span v-if="check.detail" class="text-content-muted">· {{ check.detail }}</span>
         </span>
@@ -220,9 +220,9 @@ const checks = computed(() => [
     detail: detailFor(key, result),
     title: result?.detail || result?.error || '',
     classes: !result && props.testing
-      ? 'bg-accent/10 text-accent-hi'
+      ? 'bg-overlay-subtle text-content-tertiary'
       : passed
-        ? 'bg-green-500/10 text-green-500'
+        ? 'bg-overlay-subtle text-content-secondary'
         : 'bg-red-500/10 text-red-400',
   }
 }))
