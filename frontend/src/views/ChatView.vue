@@ -1226,6 +1226,9 @@
       >
         {{ modelUnavailableMessage }}
       </div>
+      <div v-else-if="modelStandInNote" class="mb-2 text-xs text-content-muted" data-testid="chat-model-stand-in">
+        {{ modelStandInNote }}
+      </div>
       <div v-if="imageUnsupportedMessage" class="mb-2 text-xs text-amber-500">
         {{ imageUnsupportedMessage }}
       </div>
@@ -1282,7 +1285,7 @@
         <template #model-picker>
           <ChatModelPicker
             v-if="showModelPicker"
-            :model-slug="chat.model_slug"
+            :model-slug="savedChatModelYields ? null : chat.model_slug"
             :reasoning-effort="chat.reasoning_effort"
             :chat-id="chatId"
             :project-id="chat.project_id"
@@ -1610,7 +1613,7 @@ const { listSkills: listSkillsApi } = useStimpacksApi()
 const { cloudBaseUrl, cloudUser } = useCloudAccount()
 const { privacyLockdownActive } = usePrivacyLockdown()
 const { isAuthenticated } = useAuth()
-const { models: availableModels, selectableModels, globalDefault, cloudStatus, loading: modelsLoading, hasFetched: modelsFetched, invalidateCache: invalidateModelCache, fetchModels: fetchAvailableModels, getSelectableModel, getResolvedModel } = useAvailableModels()
+const { models: availableModels, selectableModels, globalDefault, roleDefaults, cloudStatus, loading: modelsLoading, hasFetched: modelsFetched, invalidateCache: invalidateModelCache, fetchModels: fetchAvailableModels, getSelectableModel, getResolvedModel } = useAvailableModels()
 const { slideshowState, enterSlideshow, exitSlideshow } = useSlideshow()
 const mediaDetailsModal = useMediaDetailsModal()
 const { compareState, enterCompare, exitCompare, swapImages: swapCompareImages } = useCompare()
@@ -4157,16 +4160,35 @@ const showingConnectCloudCta = computed(() => {
   return isChatModelUnavailable.value || noUsableChatModels.value
 })
 
-const selectedChatModel = computed(() => {
-  const slug = chat.value?.model_slug || globalDefault.value
-  return getSelectableModel(slug)
+// What a chat with no model of its own runs: its project's, else the profile's.
+const inheritedChatSlug = computed(() => (
+  (chat.value?.project_id ? roleDefaults.value?.chat?.project : null) || globalDefault.value
+))
+
+// A chat whose saved model can't run right now (a Stimma Cloud chat model
+// while those are off, a connection that was removed or turned off) runs on
+// the model it would inherit, for now. The saved choice is never rewritten:
+// turning Cloud chat back on, or reconnecting, brings it straight back. A
+// model its server stopped serving waits for the person to switch instead.
+const savedChatModelYields = computed(() => {
+  const saved = chat.value?.model_slug
+  if (!saved || modelsLoading.value || !modelsFetched.value) return false
+  if (getSelectableModel(saved)) return false
+  if (isAwaitingSwitch(availableModels.value, saved)) return false
+  return Boolean(getSelectableModel(inheritedChatSlug.value))
 })
+
+// The model this chat's next message runs on.
+const runChatSlug = computed(() => (
+  savedChatModelYields.value ? inheritedChatSlug.value : (chat.value?.model_slug || globalDefault.value)
+))
+
+const selectedChatModel = computed(() => getSelectableModel(runChatSlug.value))
 
 const isChatModelUnavailable = computed(() => {
   if (modelsLoading.value) return false
   if (noUsableChatModels.value) return true
-  const slug = chat.value?.model_slug || globalDefault.value
-  return Boolean(modelsFetched.value && slug && !selectedChatModel.value)
+  return Boolean(modelsFetched.value && runChatSlug.value && !selectedChatModel.value)
 })
 
 const modelUnavailableMessage = computed(() => {
@@ -4174,17 +4196,10 @@ const modelUnavailableMessage = computed(() => {
   return 'This chat’s model is no longer available. Choose another model.'
 })
 
-// Never dead-end on a stale model: when this chat's saved model is gone but the
-// catalog still has usable models, silently switch to a reasonable one instead
-// of stranding the composer. Prefer the user's global default (usually "auto",
-// which resolves to the Stimma Cloud default) and fall back to the first usable
-// model. Only fires when models are loaded and at least one is selectable, so it
-// never fights the "no models configured" setup flow.
-function pickFallbackModelSlug() {
-  if (getSelectableModel(globalDefault.value)) return globalDefault.value
-  const first = selectableModels.value.find(m => m.source !== 'auto') || selectableModels.value[0]
-  return first?.slug || null
-}
+const modelStandInNote = computed(() => {
+  if (!savedChatModelYields.value || !selectedChatModel.value) return ''
+  return `This chat’s model isn’t available right now. Using ${selectedChatModel.value.name} instead.`
+})
 
 // The model this chat has saved now. A model switch repoints saved chats on
 // the server, so the saved row can be ahead of what this view holds.
@@ -4201,37 +4216,22 @@ async function adoptSavedChatModel() {
   return moved
 }
 
+// When this chat's model can't run, follow a choice the server already moved
+// (a switch whose catalog refresh landed here before its event did). Opening a
+// chat only reads it; nothing here saves a model to it.
 let recoveringChatModel = false
 async function recoverUnavailableChatModel() {
   if (recoveringChatModel) return
   if (!modelsFetched.value || modelsLoading.value) return
   if (noUsableChatModels.value) return
-  if (!chat.value || !isChatModelUnavailable.value) return
-  // Its server stopped serving it: the person switches or chooses in Settings,
-  // and a switch carries this chat along. Moving it now would lose that.
+  if (!chat.value || !(isChatModelUnavailable.value || savedChatModelYields.value)) return
   if (isAwaitingSwitch(availableModels.value, chat.value.model_slug || globalDefault.value)) return
-  if (!pickFallbackModelSlug()) return
   recoveringChatModel = true
   let adopted = false
   try {
-    // Never overwrite a choice the server already moved (a switch whose
-    // catalog refresh landed here before its event did): follow it instead.
     adopted = await adoptSavedChatModel()
-    if (!adopted && chat.value && isChatModelUnavailable.value) {
-      const fallback = pickFallbackModelSlug()
-      if (fallback) {
-        chat.value.model_slug = fallback
-        if (chatId.value != null) {
-          await fetch(`${getApiBase()}/chats/${chatId.value}`, {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ model_slug: fallback }),
-          })
-        }
-      }
-    }
   } catch (err) {
-    console.warn('Failed to persist fallback chat model:', err)
+    console.warn('Failed to read the chat model:', err)
   } finally {
     recoveringChatModel = false
   }
@@ -4240,7 +4240,7 @@ async function recoverUnavailableChatModel() {
 }
 
 watch(
-  [isChatModelUnavailable, () => chatId.value],
+  [isChatModelUnavailable, savedChatModelYields, () => chatId.value],
   () => { void recoverUnavailableChatModel() },
   { immediate: true }
 )
@@ -6137,8 +6137,7 @@ function openTraceForItem(item) {
 // Context limit for this chat's model, from the model catalog (auto resolves to
 // its concrete model). Conservative 128k fallback when no catalog info exists.
 const contextLimit = computed(() => {
-  const slug = chat.value?.model_slug || globalDefault.value
-  return getResolvedModel(slug)?.max_context_tokens || 131072
+  return getResolvedModel(runChatSlug.value)?.max_context_tokens || 131072
 })
 
 const tokenUsagePercent = computed(() => {

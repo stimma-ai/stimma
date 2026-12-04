@@ -297,11 +297,53 @@ class TestCloudChatSetting:
         install.write([_profile("off"), _profile("on", cloud_chat_models=True)])
         with ProfileScope("off"):
             assert await llm_resolver._cloud_is_available() is False
-            with pytest.raises(llm_resolver.LLMUnavailableError) as raised:
-                await llm_resolver.get_chat_llm_config(CLOUD, role="agent")
-            assert raised.value.code == "llm_cloud_chat_off"
         with ProfileScope("on"):
             assert await llm_resolver._cloud_is_available() is True
+
+    async def test_off_runs_a_captured_cloud_model_on_the_slot(self, install):
+        """A frozen flow or an llm() call that names a Cloud model keeps working."""
+        import llm_resolver
+        from flow_runtime.production_evaluators import make_frozen_flow_llm_resolve_config
+
+        install.write([_profile("default", {"agent": LOCAL, "fast": LOCAL})],
+                      providers=[_local_provider()])
+        with ProfileScope("default"):
+            for role in ("chat", "flow", "agent", "agent-fast"):
+                config = await llm_resolver.get_chat_llm_config(CLOUD, role=role)
+                assert config.model == "qwen", role
+            assert await llm_resolver.resolve_role_model_slug("flow", project_slug=CLOUD) == LOCAL
+            resolve = make_frozen_flow_llm_resolve_config(CLOUD)
+            for model in ("agent", "flow", "", CLOUD):
+                assert (await resolve(model)).model == "qwen", model
+
+    def test_a_pin_that_cannot_run_yields_for_now_and_stays_saved(self, install):
+        import llm_resolver
+
+        gone = dict(_local_provider(), id="gone-box", enabled=False)
+        gone["models"] = [dict(gone["models"][0], id="gone-box:qwen")]
+        install.write([_profile("default", {"agent": LOCAL})], providers=[_local_provider(), gone])
+        with ProfileScope("default"):
+            assert llm_resolver.pinned_slug_falls_through(CLOUD) is True
+            assert llm_resolver.pinned_slug_falls_through("gone-box:qwen") is True
+            assert llm_resolver.pinned_slug_falls_through("removed-box:qwen") is True
+            assert llm_resolver.pinned_slug_falls_through(LOCAL) is False
+            assert llm_resolver.resolve_chat_model_slug("gone-box:qwen", None) == LOCAL
+            assert llm_resolver.resolve_chat_model_slug("removed-box:qwen", CLOUD) == LOCAL
+
+    async def test_opening_a_chat_never_rewrites_its_cloud_model(self, install, profile_db, monkeypatch):
+        """Reading a chat and resolving what it runs leaves its saved choice alone."""
+        import llm_resolver
+        from database import Chat
+
+        install.write([_profile("default", {"agent": LOCAL})], providers=[_local_provider()])
+        (chat_id,) = await _add(profile_db, Chat(name="Untitled", model_slug=CLOUD))
+        with ProfileScope("default"):
+            async with profile_db() as session:
+                chat = await session.get(Chat, chat_id)
+                assert llm_resolver.resolve_chat_model_slug(chat.model_slug, None) == LOCAL
+                assert (await llm_resolver.get_chat_llm_config(chat.model_slug, role="chat")).model == "qwen"
+        async with profile_db() as session:
+            assert (await session.get(Chat, chat_id)).model_slug == CLOUD
 
     async def test_the_setting_is_per_profile_and_saved(self, install):
         from routes import settings as settings_route

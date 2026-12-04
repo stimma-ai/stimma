@@ -33,6 +33,7 @@ from llm_resolver import (
     SETTINGS_ROLES,
     get_max_context_tokens,
     normalize_model_slug,
+    pinned_slug_falls_through,
     read_project_slot,
     resolve_auto_slug,
     resolve_role_effort,
@@ -1594,7 +1595,10 @@ async def get_available_models(project_id: Optional[int] = Query(None)):
         profile_setting = _lockdown_safe(
             normalize_model_slug(settings.get_role_model_slug(role))
         )
-        override = _lockdown_safe(normalize_model_slug(project_overrides.get(role)))
+        override = normalize_model_slug(project_overrides.get(role))
+        # A project choice that can't run now yields to the profile's, as it
+        # does when the project's chats and flows run.
+        override = None if pinned_slug_falls_through(override) else _lockdown_safe(override)
         profile_effort = settings.get_role_effort(role)
         project_effort = project_efforts.get(role)
 

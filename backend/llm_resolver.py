@@ -71,6 +71,34 @@ def _is_cloud_slug(slug: Optional[str]) -> bool:
     return bool(slug) and str(slug).startswith("stimma:")
 
 
+def pinned_slug_falls_through(slug: Optional[str]) -> bool:
+    """Whether a saved model choice yields to the next one down for now.
+
+    True for a Stimma Cloud chat model while this profile has them off, and for
+    a model whose connection was removed, turned off or failed its check. A
+    model its server merely stopped serving does not yield: the person is asked
+    to switch, and the switch moves saved choices with it.
+    """
+    slug = normalize_model_slug(slug)
+    if not slug or slug in ("auto", "local"):
+        return False
+    if _is_cloud_slug(slug):
+        return not cloud_chat_enabled()
+    provider = _provider_for_model_slug(slug)
+    if provider is None:
+        # A provider-qualified slug whose connection is gone. Bare names are
+        # older Cloud aliases and stay with the Cloud path.
+        prefix = slug.split(":", 1)[0] if ":" in slug else None
+        return bool(prefix) and not any(
+            p.id == prefix for p in getattr(get_settings(), "llm_providers", []))
+    if provider.deleted_at or not provider.enabled or provider.last_test_passed is False:
+        return True
+    if _get_provider_model_config(slug) is not None:
+        return False
+    model = next((m for m in provider.models if m.id == slug), None)
+    return not (model is not None and not model.served)
+
+
 def _cloud_chat_off_error() -> "LLMNotConfiguredError":
     return LLMNotConfiguredError(
         "Stimma Cloud chat models are off. Choose another model, or turn them on "
@@ -323,13 +351,15 @@ def resolve_chat_model_slug(
     """
     if profile_default is None:
         profile_default = get_settings().get_role_model_slug("chat")
+    # A saved choice that cannot run as saved (a Cloud chat model while they are
+    # off, a connection that was removed or turned off) continues on the next
+    # choice down for this run only. The saved choice itself is never rewritten:
+    # turning Cloud chat back on, or reconnecting, brings it straight back.
     levels = (chat_model_slug, project_default_slug, profile_default)
-    if not cloud_chat_enabled():
-        # A chat or project still naming a Cloud chat model after they were
-        # turned off continues on the next choice down, not on an error.
-        levels = tuple(None if _is_cloud_slug(normalize_model_slug(level)) else level
-                       for level in levels)
-    slug = normalize_model_slug(next((level for level in levels if level), None) or 'auto')
+    slug = normalize_model_slug(
+        next((level for level in levels if level and not pinned_slug_falls_through(level)), None)
+        or 'auto'
+    )
 
     from privacy_lockdown import is_privacy_lockdown_enabled
 
@@ -644,6 +674,9 @@ async def resolve_role_model_slug(
     """
     if project_slug is None and project_id is not None:
         project_slug = await _project_role_slug(role, project_id)
+    if pinned_slug_falls_through(project_slug):
+        # As in a chat: a project choice that can't run now yields to the profile's.
+        project_slug = None
 
     slug = project_slug or get_settings().get_role_model_slug(role)
     slug = normalize_model_slug(slug) or "auto"
@@ -989,7 +1022,12 @@ async def _get_chat_llm_config_inner(
 
     # Cloud model — resolve catalog slug to model alias, carry catalog context
     if not cloud_chat_enabled():
-        raise _cloud_chat_off_error()
+        # A Cloud model captured earlier (a frozen flow, an llm() call naming
+        # one) runs on this role's slot instead of failing.
+        fallback = get_settings().get_role_model_slug(role if role in ROLE_TIERS else _settings_role(role))
+        if pinned_slug_falls_through(fallback):
+            fallback = 'auto'
+        return await _get_chat_llm_config_inner(fallback or 'auto', role=role, effort=effort)
     alias = _resolve_catalog_alias(model_slug, _wire_role(role))
     cloud_config = await _get_stimma_cloud_config(
         alias,
