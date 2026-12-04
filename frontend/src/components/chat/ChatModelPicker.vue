@@ -186,6 +186,8 @@ const PLAN_ORDER = ['claude', 'chatgpt', 'antigravity']
 
 const props = defineProps({
   modelSlug: { type: String, default: null },
+  /** What the chat's next message runs on, as the server resolves it (null until known). */
+  runModelSlug: { type: String, default: null },
   /** This chat's pinned reasoning effort, or null to inherit. */
   reasoningEffort: { type: String, default: null },
   chatId: { type: Number, default: null },
@@ -206,8 +208,9 @@ const searchQuery = ref('')
 const dropdownStyle = ref({})
 const { store: plans } = useAIConnections()
 
-// The effective slug (what's actually being used)
-const effectiveSlug = computed(() => normalizeModelSlug(props.modelSlug || (props.projectId ? roleDefaults.value?.chat?.project : null) || globalDefault.value))
+// The effective slug (what's actually being used): the server's answer once known,
+// so a choice that can't run now shows the model standing in for it.
+const effectiveSlug = computed(() => normalizeModelSlug(props.runModelSlug || props.modelSlug || (props.projectId ? roleDefaults.value?.chat?.project : null) || globalDefault.value))
 
 const currentDisplayName = computed(() => {
   if (catalogReady.value && selectableModels.value.length === 0) return 'No models available'

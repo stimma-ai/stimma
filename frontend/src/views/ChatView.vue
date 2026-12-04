@@ -1285,7 +1285,8 @@
         <template #model-picker>
           <ChatModelPicker
             v-if="showModelPicker"
-            :model-slug="savedChatModelYields ? null : chat.model_slug"
+            :model-slug="chat.model_slug"
+            :run-model-slug="chatModelInUseKnown ? chatModelInUse.run_model_slug : null"
             :reasoning-effort="chat.reasoning_effort"
             :chat-id="chatId"
             :project-id="chat.project_id"
@@ -4161,18 +4162,20 @@ const showingConnectCloudCta = computed(() => {
 })
 
 // Which model this chat's next message runs on, as the server resolves it for
-// sending. A chat whose saved model can't run right now (Stimma Cloud chat
-// models off, signed out, Privacy Lockdown, a connection removed or turned
-// off) runs on the model it would inherit, for now. The saved choice is never
-// rewritten: once it can run again it is used again. A model its server
-// stopped serving doesn't stand in; the person is asked to switch.
+// sending, whether the chat saved a model of its own or inherits one. A choice
+// that can't run right now (Stimma Cloud chat models off, signed out, Privacy
+// Lockdown, a connection removed or turned off) runs on the next one down, for
+// now. The saved choice is never rewritten: once it can run again it is used
+// again. A model its server stopped serving doesn't stand in; the person is
+// asked to switch. The composer's check and the model picker both go by this.
 const chatModelInUse = ref(null)
 let chatModelInUseRead = 0
 async function readChatModelInUse() {
   const id = chatId.value
   const saved = chat.value?.model_slug ?? null
+  const projectId = chat.value?.project_id ?? null
   const read = ++chatModelInUseRead
-  if (id == null || !saved) {
+  if (id == null || !chat.value) {
     chatModelInUse.value = null
     return
   }
@@ -4183,29 +4186,32 @@ async function readChatModelInUse() {
     answer = await response.json()
   } catch (err) {
     console.warn('Failed to read the model this chat runs on:', err)
-    answer = { model_slug: saved, run_model_slug: saved, stands_in: false }
+    answer = { model_slug: saved, run_model_slug: saved || globalDefault.value, stands_in: false }
   }
   if (read !== chatModelInUseRead) return
-  chatModelInUse.value = { ...answer, chatId: id, model_slug: saved }
+  chatModelInUse.value = { ...answer, chatId: id, model_slug: saved, projectId }
 }
-// Re-read whenever the chat, its model, or what can run changes.
+// Re-read whenever the chat, its model or project, or what can run changes.
 watch(
-  [() => chatId.value, () => chat.value?.model_slug, availableModels],
+  [() => chatId.value, () => chat.value?.id, () => chat.value?.model_slug, () => chat.value?.project_id, availableModels],
   () => { void readChatModelInUse() },
   { immediate: true }
 )
 const chatModelInUseKnown = computed(() => {
   const answer = chatModelInUse.value
-  return Boolean(answer && answer.chatId === chatId.value && answer.model_slug === (chat.value?.model_slug ?? null))
+  return Boolean(answer && answer.chatId === chatId.value && answer.model_slug === (chat.value?.model_slug ?? null)
+    && answer.projectId === (chat.value?.project_id ?? null))
 })
 
 const savedChatModelYields = computed(() => (
   Boolean(chat.value?.model_slug) && chatModelInUseKnown.value && chatModelInUse.value.stands_in
 ))
 
-// The model this chat's next message runs on.
+// The model this chat's next message runs on: the server's answer once known.
 const runChatSlug = computed(() => (
-  savedChatModelYields.value ? chatModelInUse.value.run_model_slug : (chat.value?.model_slug || globalDefault.value)
+  chatModelInUseKnown.value && chatModelInUse.value.run_model_slug
+    ? chatModelInUse.value.run_model_slug
+    : (chat.value?.model_slug || globalDefault.value)
 ))
 
 const selectedChatModel = computed(() => getSelectableModel(runChatSlug.value))
@@ -4213,8 +4219,8 @@ const selectedChatModel = computed(() => getSelectableModel(runChatSlug.value))
 const isChatModelUnavailable = computed(() => {
   if (modelsLoading.value) return false
   if (noUsableChatModels.value) return true
-  // Until the server says whether a saved model stands in, say nothing.
-  if (chat.value?.model_slug && !chatModelInUseKnown.value) return false
+  // Until the server says what the next message runs on, say nothing.
+  if (!chatModelInUseKnown.value) return false
   return Boolean(modelsFetched.value && runChatSlug.value && !selectedChatModel.value)
 })
 
