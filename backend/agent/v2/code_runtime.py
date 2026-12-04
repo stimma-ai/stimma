@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import importlib as _importlib
 import builtins as py_builtins
 import hashlib
@@ -52,7 +51,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterable, Sequence
 
-from llm import llm_completion
 import numpy
 import PIL
 import PIL.Image
@@ -224,13 +222,12 @@ PIL.Image.Image.show = _disabled_image_show
 from config import get_settings
 from core.profile_context import get_current_profile
 from database import MediaItem
-from llm_resolver import get_effective_llm_config, get_chat_llm_config
+from llm_resolver import get_effective_llm_config
 
 from core.logging import get_logger
 
 from project_service import infer_project_id_from_workspace_path
 from .code_lint import lint_code, format_lint_errors
-from .vision_payload import encode_agent_jpeg
 from .tools.call_tool import execute_call_tool, _json_safe_pathlikes
 from .tools.delegate import _run_delegate_loop
 from .tools.library import get_media_for_workspace, save_workspace_file
@@ -1961,7 +1958,7 @@ class StimmaSDK:
         # Per-run STP tool permission decisions (tool_id -> allowed). Populated by
         # the in-run permission gate so repeat calls in this run don't re-prompt.
         self._tool_perm_cache: dict[str, bool] = {}
-        # Accumulated LLM token usage from ctx.llm() and ctx.delegate() calls
+        # Accumulated LLM token usage from stimma.delegate() calls
         self._llm_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "reasoning_tokens": 0, "calls": 0, "elapsed_seconds": 0.0}
 
     @property
@@ -2675,6 +2672,21 @@ class StimmaSDK:
         """
         effective_max_turns = min(max_turns, 30)
 
+        # On a Claude or Antigravity plan the vendor's own agent does the task, in a session of its own.
+        from .background import OWNER_UNKNOWN
+        from .tools.delegate import _while_its_turn_runs, plan_route_for, run_plan_task
+        route = await plan_route_for(self.chat_id)
+        if route is not None:
+            try:
+                return await run_plan_task(
+                    route, self.chat_id, task, context=context, specialist=specialist,
+                    max_turns=effective_max_turns,
+                    stopped=_while_its_turn_runs(self.chat_id, self._control.turn_owner,
+                                                 owner_known=self._control.turn_owner is not OWNER_UNKNOWN),
+                    interrupted=self.interrupt_checker, run_control=self._control)
+            except asyncio.CancelledError:
+                return "Subagent was interrupted."
+
         # Each subagent gets its own DB session so gather() can run many concurrently
         from database_registry import get_database_registry
         db = get_database_registry().get_database(get_current_profile())
@@ -2712,38 +2724,6 @@ class StimmaSDK:
             except Exception as e:
                 log.error(f"SDK delegate error: {type(e).__name__}: {e}")
                 return f"Subagent error: {type(e).__name__}: {e}"
-
-    async def llm(self, prompt: str, images: Sequence[str | Path] | None = None) -> str:
-        llm_config = await get_chat_llm_config(self._effective_model_slug, role="agent")
-        text_part: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
-        # Cap to the same max side as view_image's "high" detail — full-resolution
-        # photos base64-encode to megabytes each and waste the multimodal body
-        # budget without improving the model's visual embeddings.
-        max_side = 1024
-        for image in images or []:
-            image_path = self._resolve_path(image)
-            from PIL import Image
-            from utils.image_ops import open_oriented
-            with open_oriented(image_path) as img:
-                if img.mode != "RGB":
-                    img = img.convert("RGB")
-                if max(img.size) > max_side:
-                    scale = max_side / max(img.size)
-                    w, h = int(img.width * scale), int(img.height * scale)
-                    img = img.resize((w, h), Image.LANCZOS)
-                encoded = encode_agent_jpeg(img)
-            b64 = base64.b64encode(encoded).decode("ascii")
-            text_part.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
-        messages = [{"role": "user", "content": text_part if len(text_part) > 1 else prompt}]
-        resp = await llm_completion(llm_config, messages)
-        # Accumulate usage
-        self._llm_usage["prompt_tokens"] += resp.usage.prompt_tokens
-        self._llm_usage["completion_tokens"] += resp.usage.completion_tokens
-        self._llm_usage["total_tokens"] += resp.usage.total_tokens
-        self._llm_usage["reasoning_tokens"] += resp.usage.reasoning_tokens
-        self._llm_usage["elapsed_seconds"] += resp.elapsed_seconds
-        self._llm_usage["calls"] += 1
-        return resp.content
 
     def show(
         self,

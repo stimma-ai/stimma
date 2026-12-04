@@ -151,8 +151,6 @@ export default {
           'stale-strong': 'var(--color-flow-stale-strong)',
           'tool-tint':    'var(--color-flow-type-tool-tint)',
           'tool-strong':  'var(--color-flow-type-tool-strong)',
-          'llm-tint':     'var(--color-flow-type-llm-tint)',
-          'llm-strong':   'var(--color-flow-type-llm-strong)',
           'code-tint':    'var(--color-flow-type-code-tint)',
           'code-strong':  'var(--color-flow-type-code-strong)',
           'hitl-tint':    'var(--color-flow-type-hitl-tint)',

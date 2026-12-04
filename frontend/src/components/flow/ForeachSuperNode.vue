@@ -241,14 +241,12 @@ const groupBreadcrumb = computed<string>(() => {
 // Title rule: the super-node describes the *loop*, not the body. If the user
 // gave the iteration primitive an explicit display_name, that wins. Otherwise
 // fall back to a deliberate count-suffixed label keyed to the rollup kind
-// ("Loop · 8 items", "Pick · 4 slots", "LLM · 5 variants").
+// ("Loop · 8 items", "Pick · 4 slots").
 
-// What kind of rollup is this? Drives the count-suffix word and (later) the
-// llm-batch detection that needs no super-node-specific control_kind check.
-type RollupKind = 'loop' | 'slots' | 'variants'
+// What kind of rollup is this? Drives the count-suffix word.
+type RollupKind = 'loop' | 'slots'
 const rollupKind = computed<RollupKind>(() => {
   const eq = props.data.foreach
-  if (eq.equation_type === 'llm_batch') return 'variants'
   if (eq.equation_type === 'control' && eq.control_kind === 'approve') return 'slots'
   return 'loop'
 })
@@ -257,16 +255,15 @@ const defaultLoopLabel = computed<string>(() => {
   const n = props.data.iterCount
   switch (rollupKind.value) {
     case 'slots':    return `Pick · ${n} slots`
-    case 'variants': return `LLM · ${n} variants`
     default:         return `Loop · ${n} items`
   }
 })
 
-// Backend produces type-level fallbacks like "Loop", "Pick", "LLM", and
+// Backend produces type-level fallbacks like "Loop", "Pick", and
 // historically "Gather Results". Treat those as "no name set" so we upgrade
 // to the count-suffixed label; pass any other display_name through verbatim.
 const GENERIC_DISPLAY_NAMES = new Set([
-  'Loop', 'Pick', 'LLM', 'Gather Results', 'Iterations',
+  'Loop', 'Pick', 'Gather Results', 'Iterations',
 ])
 
 const headerTitle = computed<string>(() => {
@@ -275,12 +272,11 @@ const headerTitle = computed<string>(() => {
   return defaultLoopLabel.value
 })
 
-// Type icon tile — encodes whether this is a generic loop, an llm-batch
-// rollup, or a HITL "approve" multi-slot, via the shared node vocabulary
-// (llm sparkles for batches, hand for slots, repeat arrows for loops).
+// Type icon tile — encodes whether this is a generic loop or a HITL
+// "approve" multi-slot, via the shared node vocabulary (hand for slots,
+// repeat arrows for loops).
 const headerVisual = computed(() => {
   switch (rollupKind.value) {
-    case 'variants': return flowNodeVisual('llm_batch')
     case 'slots':    return flowNodeVisual('hitl')
     default:         return flowNodeVisual('control')
   }

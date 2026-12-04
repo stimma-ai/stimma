@@ -484,47 +484,19 @@ async def test_run_code_show_auto_saves_external_paths_to_library(session, test_
 
 
 @pytest.mark.asyncio
-async def test_run_code_llm_uses_sdk_helper(session, test_chat, tmp_path, monkeypatch):
+@pytest.mark.parametrize("code", [
+    "reply = await stimma.llm('say hi')\nprint(reply)\n",
+    "from stimma import llm\nreply = await llm('say hi')\n",
+])
+async def test_run_code_llm_is_gone(session, test_chat, tmp_path, code):
+    """Code can't ask a model for text: the run is refused before it starts, in plain words."""
     workspace = tmp_path / "workspace"
     workspace.mkdir()
 
-    from dataclasses import dataclass, field
-    from llm import LLMResponse, Usage
+    result = await run_code(code=code, session=session, chat_id=test_chat.id, workspace_dir=workspace)
 
-    class _FakeConfig:
-        def get_model(self):
-            return "mock-model"
-
-        def get_api_base(self):
-            return "http://fake"
-
-        def get_api_key(self):
-            return "dummy"
-
-    async def _fake_get_chat_llm_config(_model_slug, role="agent"):
-        return _FakeConfig()
-
-    async def _fake_llm_completion(config, messages, **kwargs):
-        assert config.get_model() == "mock-model"
-        return LLMResponse(
-            content="LLM output",
-            usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
-        )
-
-    monkeypatch.setattr("agent.v2.code_runtime.get_chat_llm_config", _fake_get_chat_llm_config)
-    monkeypatch.setattr("agent.v2.code_runtime.llm_completion", _fake_llm_completion)
-
-    result = await run_code(
-        code=(
-            "reply = await stimma.llm('say hi')\n"
-            "print(reply)\n"
-        ),
-        session=session,
-        chat_id=test_chat.id,
-        workspace_dir=workspace,
-    )
-
-    assert result == "LLM output"
+    assert "stimma.llm() is gone: code can't ask a model for text." in result
+    assert "Write the text yourself" in result
 
 
 @pytest.mark.asyncio

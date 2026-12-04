@@ -9,7 +9,7 @@ Mechanical headers that let Stimma Cloud group requests server-side:
 (`X-Stimma-Session` already flows separately via llm_http's ``session_id``
 parameter and is unchanged.)
 
-Scoped via contextvars so nested helpers (run_code's ``llm()``, specialists,
+Scoped via contextvars so nested helpers (delegated tasks, specialists,
 flow equation evaluations) inherit the enclosing execution's IDs without
 explicit threading. ``llm_http.acompletion`` attaches the headers only on
 requests to Stimma Cloud — BYOAI / custom endpoints never see them.

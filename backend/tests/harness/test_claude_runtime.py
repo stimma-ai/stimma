@@ -224,11 +224,13 @@ async def test_plain_reply_and_every_tool_with_its_schema(client, db_session, ch
     request = fake.main_requests()[before]
     offered = {t["name"]: t for t in request.body["tools"]}
     expected = {f["function"]["name"]: f["function"] for f in get_tools_schema("agent")
-                if f["function"]["name"] != "finish"}
+                if f["function"]["name"] not in ("finish", "delegate")}
     # Every tool arrives at turn 1 with its full schema (nothing deferred behind a search).
-    # Claude Code adds one stub of its own; nothing else.
-    assert set(offered) - {"DeferredToolPlaceholder"} == {q(n) for n in expected}, \
+    # Claude Code adds one stub of its own and its Agent tool (Stimma's subagents take
+    # the place of delegate); nothing else.
+    assert set(offered) - {"DeferredToolPlaceholder", "Agent"} == {q(n) for n in expected}, \
         sorted(set(offered) ^ {q(n) for n in expected})
+    assert "Agent" in offered and q("delegate") not in offered
     for name, function in expected.items():
         assert offered[q(name)]["input_schema"].get("properties") == function["parameters"].get("properties"), name
     assert "hi there" in request.user_texts()[-1]
@@ -561,7 +563,8 @@ async def test_a_session_without_exactly_our_tools_fails_with_a_card(client, db_
     from agent_runtime.mcp import tools as mcp_tools
 
     real = mcp_tools.chat_tool_names
-    monkeypatch.setattr(mcp_tools, "chat_tool_names", lambda scope: real(scope) + ["a_tool_that_isnt_there"])
+    monkeypatch.setattr(mcp_tools, "chat_tool_names",
+                        lambda scope, hidden=frozenset(): real(scope, hidden) + ["a_tool_that_isnt_there"])
     fake.script(Reply(text="answered without the expected tools"))
     await send(client, chat, "hello")
     stopped = await turn_ends(events, chat)
@@ -697,8 +700,9 @@ async def test_a_flow_chat_runs_on_claude_with_the_flow_tools(client, db_session
         assert stopped[-1]["reason"] == "completed", stopped
         assert [i.message_text for i in await items(db_session, chat_id, "assistant_message")] == ["Flow ready."]
         request = fake.main_requests()[before]
-        offered = {t["name"] for t in request.body["tools"]} - {"DeferredToolPlaceholder"}
-        expected = {q(f["function"]["name"]) for f in get_tools_schema("flow") if f["function"]["name"] != "finish"}
+        offered = {t["name"] for t in request.body["tools"]} - {"DeferredToolPlaceholder", "Agent"}
+        expected = {q(f["function"]["name"]) for f in get_tools_schema("flow")
+                    if f["function"]["name"] not in ("finish", "delegate")}
         assert offered == expected, sorted(offered ^ expected)
         assert q("flow_update") in offered and q("run_code") not in offered
     finally:
@@ -739,7 +743,7 @@ async def test_a_first_turn_that_stalls_leaves_nothing_behind(client, db_session
 
 
 async def test_a_call_from_claude_runs_on_the_chats_model(client, db_session, chat, events, fake, monkeypatch):
-    """Stimma's own model work inside a call (a delegated task, stimma.llm) uses the chat's model, not Automatic."""
+    """Stimma's own model work inside a call (a delegated task) uses the chat's model, not Automatic."""
     from agent_runtime import dispatch
 
     seen = []
@@ -755,3 +759,83 @@ async def test_a_call_from_claude_runs_on_the_chats_model(client, db_session, ch
     stopped = await turn_ends(events, chat)
     assert stopped[-1]["reason"] == "completed"
     assert seen == [("glob", SLUG)]
+
+
+# -- delegated work: Claude Code's own subagents ------------------------------------------
+
+
+def _no_stimma_loop(monkeypatch):
+    """Stimma's own delegate loop and small calls must not run for a delegated task on a plan."""
+    from agent.v2.tools import delegate as delegate_module
+    from agent_runtime import small_calls
+
+    async def refuse(*args, **kwargs):
+        raise AssertionError("Stimma's own model loop ran on a plan")
+
+    monkeypatch.setattr(small_calls, "complete", refuse)
+    monkeypatch.setattr(delegate_module, "_run_delegate_loop_inner", refuse)
+
+
+def _subagent_requests(fake):
+    return [r for r in fake.main_requests() if "## Delegated task" in r.system_text()]
+
+
+async def test_a_subagent_does_delegated_work_with_stimmas_tools_only(client, db_session, chat, events, fake,
+                                                                       monkeypatch):
+    from agent.v2.workspace import get_workspace_dir
+    from agent_runtime.delegation import GENERAL, TASK_HIDDEN
+    from agent_runtime.mcp.tools import chat_tool_names
+
+    _no_stimma_loop(monkeypatch)
+    workspace = Path(get_workspace_dir(chat, None))
+    workspace.mkdir(parents=True, exist_ok=True)
+    (workspace / "notes.txt").write_text("the secret word is teal\n")
+    before = len(fake.main_requests())
+    fake.script(
+        Reply(tool_calls=[ToolCall("Agent", {"description": "Read the notes",
+                                             "prompt": "Read notes.txt and say what it says.",
+                                             "subagent_type": GENERAL})]),
+        Reply(tool_calls=[ToolCall(q("read_file"), {"file_path": "notes.txt"})]),
+        Reply(text="The note says teal."),
+        Reply(text="Done: the note says teal."),
+    )
+    await send(client, chat, "have a subagent read notes.txt")
+    stopped = await turn_ends(events, chat)
+    assert stopped[-1]["reason"] == "completed", stopped
+
+    main = fake.main_requests()[before]
+    assert "Agent" in main.tool_names() and q("delegate") not in main.tool_names()
+    subagent = _subagent_requests(fake)
+    assert subagent, "the subagent never asked the model"
+    expected = {q(n) for n in chat_tool_names("agent", TASK_HIDDEN)}
+    assert set(subagent[0].tool_names()) - {"DeferredToolPlaceholder"} == expected, \
+        sorted(set(subagent[0].tool_names()) ^ expected)
+    assert not {"Agent", "Bash", "Read", "Write", "WebFetch"} & set(subagent[0].tool_names())
+    # The subagent's call went through Stimma's own call path, as a call of the chat.
+    calls = await items(db_session, chat, "tool_call")
+    assert [c.tool_name for c in calls][-1:] == ["read_file"]
+    assert "teal" in fake.main_requests()[-1].raw  # the subagent's reply came back to the main agent
+    assert [i.message_text for i in await items(db_session, chat, "assistant_message")][-1] == \
+        "Done: the note says teal."
+
+
+async def test_a_subagent_call_that_needs_permission_asks_the_chat(client, db_session, chat, events, fake,
+                                                                    monkeypatch):
+    from agent_runtime.delegation import GENERAL
+
+    _no_stimma_loop(monkeypatch)
+    fake.script(
+        Reply(tool_calls=[ToolCall("Agent", {"description": "Check the system",
+                                             "prompt": "Run uname -s.", "subagent_type": GENERAL})]),
+        Reply(tool_calls=[ToolCall(q("bash"), {"command": "uname -s", "purpose": "check"})]),
+        Reply(text="paused"),
+    )
+    await send(client, chat, "have a subagent check the system")
+    await events.wait(lambda: any(d["item"].get("item_type") == "hitl_request"
+                                  for d in events.of("chat_item_created", chat)))
+    assert _subagent_requests(fake)
+    request = [d["item"] for d in events.of("chat_item_created", chat) if d["item"]["item_type"] == "hitl_request"][-1]
+    fake.clear_script()
+    await client.post(f"/api/chats/{chat}/human-response", json={"approved": False, "request_item_id": request["id"]})
+    await asyncio.sleep(2)
+    assert not [j for j in await jobs(db_session, chat) if j.tool_name == "bash" and j.state == "done"]

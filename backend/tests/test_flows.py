@@ -234,7 +234,7 @@ class TestEquationStore:
 
     def test_touch_updates_last_accessed_and_increments_count(self, tmp_path):
         store = EquationStore(tmp_path / "equation_store")
-        store.insert("sk-touch", "llm_call", result_small={"text": "hi"})
+        store.insert("sk-touch", "tool_call", result_small={"text": "hi"})
 
         initial = store.lookup("sk-touch")
         assert initial["access_count"] == 1

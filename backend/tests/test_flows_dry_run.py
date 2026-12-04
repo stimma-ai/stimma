@@ -332,12 +332,12 @@ async def test_dry_run_catches_runtime_code_shape_error(tmp_path):
     program = _write_program(
         tmp_path,
         '''
-from stimma.flow import flow, output, llm, code, phase
+from stimma.flow import flow, output, code, phase
 
 @flow(name="bad", outputs={"items": output("list[str]")})
 def bad():
     with phase("Check"):
-        data = llm("return some prose")
+        data = code("'some prose'", output_type="text")
         return code("data['items']", inputs={"data": data}, output_type="list[str]")
 ''',
     )
@@ -349,27 +349,3 @@ def bad():
         issue.equation_type == "code" and "TypeError" in issue.message
         for issue in report.issues
     )
-
-
-@pytest.mark.asyncio
-async def test_dry_run_llm_response_format_flows_through_code_and_hitl(tmp_path):
-    program = _write_program(
-        tmp_path,
-        '''
-from stimma.flow import flow, output, llm, code, hitl, phase
-
-@flow(name="structured", outputs={"item": output("str")})
-def structured():
-    with phase("Check"):
-        data = llm(
-            "return json",
-            response_format={"schema": {"items": "list[str]"}},
-        )
-        items = code("data['items']", inputs={"data": data}, output_type="list[str]")
-        return hitl.select(items, instructions="pick", count=1)
-''',
-    )
-
-    report = await dry_run_flow(flow_id=3, program_path=program)
-
-    assert report.ok, report.to_dict()

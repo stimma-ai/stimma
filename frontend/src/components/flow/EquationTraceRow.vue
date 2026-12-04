@@ -354,7 +354,6 @@ const toolActionLabel = computed<string>(() => {
 const title = computed<string>(() => {
   switch (props.equation.equation_type) {
     case 'tool_call': return toolActionLabel.value
-    case 'llm_call':  return props.equation.display_name || 'LLM'
     // Routing helpers are code equations with first-class display names
     // ("Filter Items", "Choose Value"). Plain code rows still prefer the
     // agent-authored description as their title.
@@ -425,7 +424,7 @@ const durationLabel = computed<string | null>(() => {
   let ms: number | null = null
   // For tool_call equations we prefer compute_duration_ms — the tool's
   // self-reported pure compute time, excluding queue wait at the tool side.
-  // Other equation types (llm, code, hitl, control) have no queue-wait
+  // Other equation types (code, hitl, control) have no queue-wait
   // problem so the engine's execution_duration_ms is the right number.
   if (
     equation_type === 'tool_call'

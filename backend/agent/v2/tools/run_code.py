@@ -13,7 +13,7 @@ from ..tools_registry import tool, ToolParameter
         "Execute Python code in a restricted workspace sandbox with a pre-injected `stimma` SDK. "
         "Each call has a fresh Python scope: persist work in files/scripts, not variables from a previous call. "
         "Code already runs inside `async def` — use `await` directly at the top level. Do NOT wrap in `async def main()` or use `asyncio.run()`. "
-        "`stimma` is already available — no import needed (it has .show, .library, .llm, etc.). "
+        "`stimma` is already available — no import needed (it has .show, .library, etc.). "
         "Generation/transformation tools are imported by their REAL name from the catalog: read .stimma/tools/<category>/ first "
         "with glob/read_file to get the exact function name, then `from stimma.tools.<category> import <name_from_catalog>` "
         "and `r = await <name_from_catalog>(...)` — the awaited result is a ToolResult (.media_id, .path, .seed). "

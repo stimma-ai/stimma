@@ -1519,7 +1519,7 @@ async def _run_agentic_loop(
 
     Each entry (fresh run or HITL resume) is one agent-loop execution: it
     mints a run id and stamps chat id + agent context so Stimma Cloud LLM
-    requests made anywhere inside (main loop, run_code llm(), specialists)
+    requests made anywhere inside (main loop, delegated tasks, specialists)
     carry the mechanical X-Stimma-* correlation headers.
     """
     agent_context = "flow" if chat.flow_id is not None else "main"
@@ -1589,12 +1589,11 @@ async def _run_agentic_loop_inner(
     # the workspace for program.py edits. Everything else (tools, LLM,
     # broadcast) is shared with the main agent loop.
     if chat.flow_id is not None:
-        from .flow_prompt import build_available_models_section, get_flow_system_prompt
+        from .flow_prompt import get_flow_system_prompt
         system_prompt = get_flow_system_prompt(
             additional_instructions=resolved_config.additional_instructions,
             global_memory=resolved_config.global_memory,
             project_memory=resolved_config.project_memory,
-            available_models=await build_available_models_section(chat.project_id),
         )
         workspace_dir = _execution_workspace_dir(chat)
     else:

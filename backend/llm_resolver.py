@@ -1180,7 +1180,7 @@ async def _get_chat_llm_config_inner(
     if not _is_cloud_choice(model_slug) or not cloud_chat_enabled():
         # A model no connection lists (retired by a refresh of its plan's list,
         # or its connection removed) is never sent to Stimma Cloud, and a Cloud
-        # model captured earlier (a frozen flow, an llm() call naming one) can't
+        # model saved earlier (a chat or project choice) can't
         # run while Cloud chat models are off. Either runs on this role's slot
         # instead, chosen once with this model left out; a second miss fails.
         if instead_of is not None:

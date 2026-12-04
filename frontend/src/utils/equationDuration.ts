@@ -3,9 +3,6 @@
 // (assembly, scaffolding, code, HITL human-wait, sub-second rasterize)
 // hides duration to keep the UI free of meaningless numbers.
 const DURATION_DISPLAY_TYPES = new Set([
-  'llm_call',
-  'llm_batch',
-  'llm_slot',
   'tool_call',
   'fetch_media',
   'web_search',

@@ -4,7 +4,7 @@ Flow dry-run is a fast preflight execution path for catching structural
 flow errors before real provider calls run.
 
 It uses the real graph builder and `FlowRun` scheduler against a temporary
-state DB and temporary equation store. Tool and LLM evaluators are replaced by
+state DB and temporary equation store. Tool evaluators are replaced by
 deterministic synthetic evaluators, and HITL equations are auto-resolved:
 
 - `hitl.select` picks the first candidate(s)
@@ -25,7 +25,7 @@ Dry-run is intentionally a sampled execution validator. It catches:
   `fill_slots` callbacks (which the build can't see because the callback
   hasn't run yet).
 
-It does not certify real provider behavior, LLM semantic quality, safety
+It does not certify real provider behavior, safety
 outcomes, token limits, credit availability, or every possible branch/item.
 
 When dry-run runs:
@@ -39,5 +39,5 @@ When dry-run runs:
 2. Explicit endpoints for ad-hoc preflight:
    - `POST /api/flows/{flow_id}/dry-run`
    - `POST /api/flows/{flow_id}/start?dry_run=true` — when enabled and
-     dry-run reports issues, execution is blocked before real tool/LLM
+     dry-run reports issues, execution is blocked before real tool
      calls are submitted.

@@ -24,7 +24,7 @@ log = get_logger(__name__)
 
 # Roles as they were before the two slots, each with its own saved choice.
 _ROLES = ("chat", "flow", "quick_task", "tool_assistant")
-# A quoted Cloud model id in a flow program: llm(model="stimma:...").
+# A quoted Cloud model id in a flow program, from when flows could name a model.
 _QUOTED_CLOUD_SLUG = re.compile(r"""["']stimma:[\w.\-]+["']""")
 _CATALOG_TIMEOUT_SECONDS = 8.0
 
@@ -192,7 +192,7 @@ async def _database_choices(profile_id: str, usage: _Usage) -> None:
 
 
 def _flow_program_choices(profile_id: str, usage: _Usage) -> None:
-    """Flow programs that name a Cloud model in an llm() call."""
+    """Flow programs that name a Cloud model (written when flows could call one)."""
     from flow_runtime.paths import get_flows_root
 
     root = get_flows_root(profile_id)

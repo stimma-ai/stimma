@@ -93,15 +93,6 @@ class FlowRuntime:
         self.flow_callable = flow_callable
         self.inputs = dict(inputs or {})
         self.evaluators = evaluators or EvaluatorRegistry()
-        # Wire any LLM slot evaluators to read from our graph — slots do
-        # peer-aware solo-gen by reading sibling slot .result fields at eval
-        # time, and the evaluator needs a handle to find them. The registry
-        # is typically built before the runtime exists (so the graph getter
-        # can't be a constructor arg there); we inject it here.
-        for _eval in self.evaluators.evaluators.values():
-            setter = getattr(_eval, "set_graph_getter", None)
-            if callable(setter):
-                setter(lambda: self.graph)
         self.store = (
             store
             if store is not None

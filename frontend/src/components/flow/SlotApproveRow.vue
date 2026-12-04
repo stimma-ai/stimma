@@ -3,7 +3,7 @@
        approve equation status + pending task list, resolve the
        candidate producer to find what the user is actually approving
        — but lays out as a full-width row so the candidate's text
-       (LLM prompts, JSON, etc.) reads at full size with the
+       (prompts, JSON, etc.) reads at full size with the
        Approve/Replace controls pinned to the right. The square-tile
        SlotApproveCell stays for media candidates. -->
   <div

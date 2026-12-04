@@ -6,11 +6,11 @@ In short:
                        + inputs_hash + ":" + attempt)
 
 Where:
-  - `equation_type` is one of 'tool_call', 'llm_call', 'code'. HITL
+  - `equation_type` is one of 'tool_call', 'code', 'info', 'create_*'... HITL
     equations do NOT use the global store — their results live in the
     per-flow hitl_results table keyed on (equation_key, inputs_hash).
   - `definition_hash` captures the static identity of the computation
-    (tool_id + static params; model + prompt template; code source).
+    (tool_id + static params; code source).
   - `inputs_hash` captures the resolved values flowing in from upstream
     equations (prompts after f-string substitution; media content hashes;
     etc.).
@@ -39,9 +39,6 @@ from .keys import canonical_json_hash
 # 'hitl' and 'control' are intentionally omitted — see module docstring.
 STOREABLE_EQUATION_TYPES = frozenset({
     "tool_call",
-    "llm_call",
-    "llm_batch",
-    "llm_slot",
     "code",
     "info",
     "create_set",
@@ -73,68 +70,6 @@ def definition_hash_for_tool(tool_id: str, static_params: Mapping[str, Any]) -> 
         "tool_id": tool_id,
         "static_params": dict(static_params),
     }
-    return canonical_json_hash(payload)
-
-
-def definition_hash_for_llm(
-    model: str,
-    prompt_template: str,
-    *,
-    system_template: str | None = None,
-    response_format: Any = None,
-    think: bool = False,
-) -> str:
-    """definition_hash for an llm_call equation.
-
-    `prompt_template` is the UNRESOLVED f-string skeleton — i.e. the static
-    pieces with placeholders, not the substituted value. The DSL layer is
-    responsible for passing the template (not the resolved string) here.
-    """
-    payload = {
-        "model": model,
-        "think": think,
-        "prompt_template": prompt_template,
-        "system_template": system_template,
-        "response_format": response_format,
-    }
-    return canonical_json_hash(payload)
-
-
-def definition_hash_for_llm_batch(
-    model: str,
-    prompt_template: str,
-    n: int,
-    *,
-    system_template: str | None = None,
-    response_format: Any = None,
-    think: bool = False,
-) -> str:
-    """definition_hash for an llm_batch equation (llm() with n>1).
-
-    Distinct from llm_call: n participates so 5-item and 10-item batches of
-    otherwise-identical templates don't collide in the store. "stage" marks
-    the seed-planning semantics — before it, a batch produced the N full
-    items, and those cached results must not replay as seed lists.
-    """
-    payload = {
-        "model": model,
-        "think": think,
-        "prompt_template": prompt_template,
-        "system_template": system_template,
-        "response_format": response_format,
-        "n": n,
-        "stage": "seeds",
-    }
-    return canonical_json_hash(payload)
-
-
-def definition_hash_for_llm_slot(batch_key: str, slot_index: int) -> str:
-    """definition_hash for an llm_slot equation.
-
-    Batch-scoped: includes the owning batch equation key so two different
-    batches (different prompts / different flows) never share slot keys.
-    """
-    payload = {"batch_key": batch_key, "slot_index": slot_index}
     return canonical_json_hash(payload)
 
 

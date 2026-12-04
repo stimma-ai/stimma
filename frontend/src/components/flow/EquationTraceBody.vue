@@ -16,36 +16,10 @@
       Showing saved step details.
     </div>
 
-    <!-- LLM trace — labeled text panes, hairline-separated. No box-in-wash:
-         this body already renders inside the row's wash inset. -->
-    <template v-if="trace.equation_type === 'llm_call'">
-      <div v-if="trace.model" class="text-[11px] text-content-muted">
-        Model: <span class="text-content font-mono">{{ trace.model }}</span>
-      </div>
-      <div class="divide-y divide-edge-subtle">
-        <div v-if="trace.system || trace.system_template" class="py-2 first:pt-0">
-          <div class="text-xs text-content-tertiary mb-1">
-            {{ trace.detail_availability === 'serialized' ? 'System template' : 'System' }}
-          </div>
-          <pre class="text-[11px] font-mono text-content-secondary whitespace-pre-wrap select-text" :class="scrollBlockClass('max-h-48')">{{ trace.system || trace.system_template }}</pre>
-        </div>
-        <div class="py-2 first:pt-0">
-          <div class="text-xs text-content-tertiary mb-1">
-            {{ trace.detail_availability === 'serialized' ? 'Prompt template' : 'Prompt' }}
-          </div>
-          <pre class="text-[11px] font-mono text-content-secondary whitespace-pre-wrap select-text" :class="scrollBlockClass('max-h-64')">{{ trace.prompt || trace.prompt_template || '(empty)' }}</pre>
-        </div>
-        <div v-if="trace.result !== undefined && trace.result !== null" class="py-2 last:pb-0">
-          <div class="text-xs text-content-tertiary mb-1">Response</div>
-          <pre class="text-[11px] font-mono text-content-secondary whitespace-pre-wrap select-text" :class="scrollBlockClass('max-h-64')">{{ formatResult(trace.result) }}</pre>
-        </div>
-      </div>
-    </template>
-
     <!-- Code trace — user-facing treatment only. Title carries the agent
          description; subtitle adds context. Failed-state error block is
          shared at the bottom so retry/fix buttons render once. -->
-    <template v-else-if="trace.equation_type === 'code'">
+    <template v-if="trace.equation_type === 'code'">
       <div v-if="equation.status === 'computing'" class="text-[11px] text-content-muted italic">
         Preparing…
       </div>
@@ -478,18 +452,13 @@ const documentContent = computed<string | null>(() => {
   return null
 })
 
-function formatResult(v: any): string {
-  if (typeof v === 'string') return v
-  try { return JSON.stringify(v, null, 2) } catch { return String(v) }
-}
-
 // ---- Trace fetch ----
 //
 // Skip types whose useful data lives on the equation already (flow_input/
-// output, control supernodes, llm_batch fan-out parents) or that have their
+// output, control supernodes) or that have their
 // own non-trace UI elsewhere (info markdown, hitl tasks).
 const SKIP_TRACE_TYPES = new Set([
-  'flow_input', 'flow_output', 'control', 'llm_batch', 'info', 'hitl',
+  'flow_input', 'flow_output', 'control', 'info', 'hitl',
 ])
 
 async function fetchTrace({ silent = false }: { silent?: boolean } = {}) {

@@ -139,10 +139,6 @@ await stimma.library.save(result)
 await stimma.library.save("composite.png", tags=["composite"])
 media = await stimma.library.get(media_id=42)
 
-# LLM
-response = await stimma.llm("Write a detailed prompt for: a cat in a cyberpunk city")
-response = await stimma.llm("Describe this image", images=["photo.png"])
-
 # Display to user
 stimma.show("result.png")
 stimma.show(["a.png", "b.png", "c.png"])

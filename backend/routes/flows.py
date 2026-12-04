@@ -823,8 +823,6 @@ def _display_name_for_equation(
         if isinstance(n, int) and n > 1:
             label = f"{label} (×{n})"
         return label
-    if equation_type == "llm_call":
-        return "LLM"
     if equation_type == "code":
         routing_kind = d.get("routing_kind")
         if routing_kind == "switch":
@@ -932,57 +930,6 @@ def _definition_from_runtime(flow_id: int, equation_key: str) -> Optional[dict[s
     if eq is None:
         return None
     return eq.definition
-
-
-def _resolve_live_dynamic_value(flow_id: int, value: Any) -> Any:
-    """Resolve NodeRefs from the live flow graph for lightweight previews."""
-    try:
-        from flow_runtime.graph import NodeRef
-    except ImportError:  # pragma: no cover
-        NodeRef = None  # type: ignore
-
-    if NodeRef is not None and isinstance(value, NodeRef):
-        runtime = flow_registry.get_runtime(flow_id)
-        if runtime is None or runtime.graph is None:
-            return None
-        dep = runtime.graph.try_get(value.equation_key)
-        if dep is None or dep.result is None:
-            return None
-        return dep.result
-    if isinstance(value, list):
-        return [_resolve_live_dynamic_value(flow_id, item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_resolve_live_dynamic_value(flow_id, item) for item in value)
-    if isinstance(value, dict):
-        return {k: _resolve_live_dynamic_value(flow_id, v) for k, v in value.items()}
-    return value
-
-
-def _render_prompt_preview(
-    flow_id: Optional[int],
-    prompt_template: str,
-    prompt_dynamic: dict[str, Any],
-) -> str:
-    if not prompt_template:
-        return ""
-    if flow_id is None or not prompt_dynamic:
-        return prompt_template
-
-    bindings = _resolve_live_dynamic_value(flow_id, prompt_dynamic) or {}
-    if not isinstance(bindings, dict) or not bindings:
-        return prompt_template
-
-    positional = [
-        v for _, v in sorted(
-            ((int(k), v) for k, v in bindings.items() if str(k).isdigit()),
-            key=lambda kv: kv[0],
-        )
-    ]
-    named = {k: v for k, v in bindings.items() if not str(k).isdigit()}
-    try:
-        return prompt_template.format(*positional, **named)
-    except Exception:  # noqa: BLE001 - preview should never break the route
-        return prompt_template
 
 
 def _output_name_by_key_for_flow(flow_id: int) -> dict[str, str]:
@@ -1131,21 +1078,6 @@ def _equation_to_response(
         raw_subtitle = definition.get("subtitle")
         if isinstance(raw_subtitle, str) and raw_subtitle.strip():
             description = raw_subtitle.strip()
-    elif equation_type in ("llm_call", "llm_batch", "llm_slot") and definition:
-        # Surface a prompt preview so graph nodes can show "what this LLM
-        # is being asked" in the body. Literal prompts render as-is; dynamic
-        # NodeRef prompts resolve from the live graph when possible.
-        raw_prompt = definition.get("prompt_template")
-        if isinstance(raw_prompt, str) and raw_prompt.strip():
-            dynamic = definition.get("_dynamic") or {}
-            prompt_dynamic = dynamic.get("prompt") if isinstance(dynamic, dict) else None
-            if not isinstance(prompt_dynamic, dict):
-                prompt_dynamic = {}
-            description = _render_prompt_preview(
-                flow_id,
-                raw_prompt,
-                prompt_dynamic,
-            ).strip()
     surfaced_output_name = None
     surfaced_output_type = None
     if output_name_by_key:
@@ -1715,12 +1647,12 @@ async def get_equation_trace(
     equation_key: str,
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Return the rendered prompt/source and result for an LLM or code equation.
+    """Return the source, resolved inputs and result for an equation.
 
-    Intended to answer "what is this LLM actually doing?" while it's running.
-    Requires a live runtime — the rendered prompt is computed by resolving
-    upstream results on demand (we don't persist the rendered form). For an
-    idle flow we return the template with placeholders unrendered.
+    Intended to answer "what is this step actually doing?" while it's running.
+    Requires a live runtime — inputs are computed by resolving upstream
+    results on demand (we don't persist the resolved form). For an idle flow
+    we return the static definition only.
     """
     flow = await get_flow_or_404(session, flow_id)
     runtime = _inflate_runtime_for_read(flow)
@@ -1807,35 +1739,7 @@ async def get_equation_trace(
     d = definition
     dynamic = d.get("_dynamic") or {}
 
-    if etype == "llm_call":
-        prompt_tmpl = d.get("prompt_template", "") or ""
-        system_tmpl = d.get("system_template", "") or ""
-        prompt_bindings = (
-            _safe_resolve(dynamic.get("prompt") or {}) or {}
-            if detail_availability == "live"
-            else {}
-        )
-        system_bindings = (
-            _safe_resolve(dynamic.get("system") or {}) or {}
-            if detail_availability == "live"
-            else {}
-        )
-        out["prompt_template"] = prompt_tmpl
-        out["system_template"] = system_tmpl
-        out["prompt"] = (
-            _render(prompt_tmpl, prompt_bindings)
-            if detail_availability == "live"
-            else prompt_tmpl
-        )
-        out["system"] = (
-            _render(system_tmpl, system_bindings) if detail_availability == "live" and system_tmpl else system_tmpl
-        )
-        out["model"] = d.get("model")
-        out["response_format"] = d.get("response_format")
-        if status == "completed":
-            out["result"] = result
-
-    elif etype == "code":
+    if etype == "code":
         static_inputs = d.get("static_inputs") or {}
         dyn_inputs = (
             _safe_resolve(dynamic.get("inputs") or {}) or {}

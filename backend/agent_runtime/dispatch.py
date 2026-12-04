@@ -8,7 +8,9 @@ call:
    call's receipt back (or waits for the running one); it never runs twice.
 2. Passes the admission barrier (``admission``): a Stop or an open pause
    refuses it; ``ask_user`` or a call that needs permission records the
-   pause and its card, fences the chat and returns at once.
+   pause and its card, fences the chat and returns at once. A delegated
+   task's own session (a grant with ``approvals="wait"``) can't pause the
+   chat: its call puts the same card up and waits in place for the answer.
 3. Gets a job row and a tool_call item, then runs under the ledger in a task
    of its own (with the job set as the context for generation intents).
 4. Its tool_result item and receipt are committed before the result is
@@ -33,6 +35,9 @@ log = get_logger(__name__)
 Progress = Callable[[float, Optional[str]], Awaitable[None]]
 PROGRESS_EVERY_SECONDS = 15.0
 NO_CHAT_TEXT = "This chat is no longer available, so the call was not run."
+DECLINED_TEXT = "The user declined this call, so it was not run."
+STOPPED_ASKING_TEXT = "The task was stopped before the user answered, so this call was not run."
+NO_ASKING_TEXT = "Error: This task can't ask the user anything; finish with what you have and say what you need."
 
 # Who hears about pauses (the chat's actor): (chat_key, tool_use_id) -> None.
 _pause_listeners: list[Callable[[tuple[str, int], str], None]] = []
@@ -124,7 +129,7 @@ async def call(grant: ChatGrant, tool_use_id: str, name: str, args: dict, *,
 
 async def _call(grant: ChatGrant, tool_use_id: str, name: str, args: dict,
                 progress: Optional[Progress], model_slug: Optional[str]) -> Receipt:
-    from database import Chat, ChatItem
+    from database import Chat
     from database_registry import get_database_registry
 
     from .tool_calls import execution_workspace_dir, needs_permission, normalize_tool_args, tool_scope
@@ -135,6 +140,8 @@ async def _call(grant: ChatGrant, tool_use_id: str, name: str, args: dict,
     if not isinstance(args, dict):
         return Receipt.text(f"Error: The arguments for {name} must be a JSON object, so the call was not run.",
                             is_error=True)
+    if name in grant.hidden:
+        return Receipt.text(f"Error: {name} isn't available here, so the call was not run.", is_error=True)
     # Read once as the tool runs them: the permission check, its card, the job
     # row and the call itself all use these.
     args = normalize_tool_args(name, args)
@@ -145,6 +152,7 @@ async def _call(grant: ChatGrant, tool_use_id: str, name: str, args: dict,
         if chat is None or chat.deleted_at is not None:
             return Receipt.text(NO_CHAT_TEXT, is_error=True)
 
+        ask_in_place = False
         async with g.lock:
             existing = await ledger.find(session, chat.id, tool_use_id)
             if existing is not None:
@@ -176,7 +184,11 @@ async def _call(grant: ChatGrant, tool_use_id: str, name: str, args: dict,
                     pause_kind = "ask_user"
                 elif await needs_permission(name, args_json, chat, session, workspace_dir):
                     pause_kind = "permission"
-                if pause_kind is not None:
+                if pause_kind == "ask_user" and grant.approvals == "wait":
+                    return Receipt.text(NO_ASKING_TEXT, is_error=True)
+                if pause_kind is not None and grant.approvals == "wait":
+                    ask_in_place = True  # the card goes up below, outside the lock
+                elif pause_kind is not None:
                     await admission.record_pause(session, _ws(), chat, kind=pause_kind, tool_use_id=tool_use_id,
                                                  name=name, args=args, workspace_dir=workspace_dir,
                                                  generation=grant.generation)
@@ -191,25 +203,81 @@ async def _call(grant: ChatGrant, tool_use_id: str, name: str, args: dict,
                     return Receipt.text(admission.ASK_TEXT if pause_kind == "ask_user"
                                         else admission.PERMISSION_TEXT)
 
-                job = ledger.new_row(chat.id, grant.generation, tool_use_id, name, args, state="running")
-                session.add(job)
-                await session.flush()
-                from agent.v2.service import _enrich_tool_args
-                call_item = ChatItem(chat_id=chat.id, item_type="tool_call", tool_name=name,
-                                     tool_call_id=tool_use_id, tool_args=_enrich_tool_args(name, args_json),
-                                     item_metadata=json.dumps({"runtime_job": job.id}))
-                session.add(call_item)
-                await session.commit()
-                await _ws().broadcast("chat_item_created", {"chat_id": chat.id, "item": call_item.to_dict()})
-                running = ledger.start(job.id, chat_key, name, _work(
-                    grant, job.id, tool_use_id, name, args_json, call_item.id, workspace_dir,
-                    tool_scope(chat), model_slug))
+                else:
+                    running = await _start_job(session, chat, grant, tool_use_id, name, args, args_json,
+                                               workspace_dir, tool_scope(chat), model_slug)
+
+        if ask_in_place:
+            answer = await _ask_in_place(grant, chat.id, name, args)
+            if answer is None:
+                return Receipt.text(STOPPED_ASKING_TEXT, is_error=True)
+            if answer.get("timed_out"):
+                from agent.v2.tool_permission_gate import APPROVAL_WAIT_SECONDS
+                return Receipt.text(f"The user didn't answer the request to allow this call within "
+                                    f"{round(APPROVAL_WAIT_SECONDS / 60)} minutes, so it was not run.",
+                                    is_error=True)
+            if not answer.get("approved"):
+                return Receipt.text(DECLINED_TEXT, is_error=True)
+            async with g.lock:
+                if g.fenced:
+                    return Receipt.text(admission.STOPPED_TEXT if g.reason == "stop" else admission.PAUSED_TEXT,
+                                        is_error=True)
+                await session.refresh(chat)
+                running = await _start_job(session, chat, grant, tool_use_id, name, args, args_json,
+                                           str(execution_workspace_dir(chat)), tool_scope(chat), model_slug,
+                                           approved=True)
 
     return await _await_job(running, progress)
 
 
+async def _start_job(session, chat, grant: ChatGrant, tool_use_id: str, name: str, args: dict, args_json: str,
+                     workspace_dir: str, scope: str, model_slug: Optional[str], *, approved: bool = False):
+    """The call's job row and tool_call item, then the call itself under the ledger."""
+    from database import ChatItem
+
+    job = ledger.new_row(chat.id, grant.generation, tool_use_id, name, args, state="running")
+    session.add(job)
+    await session.flush()
+    from agent.v2.service import _enrich_tool_args
+    call_item = ChatItem(chat_id=chat.id, item_type="tool_call", tool_name=name,
+                         tool_call_id=tool_use_id, tool_args=_enrich_tool_args(name, args_json),
+                         item_metadata=json.dumps({"runtime_job": job.id}))
+    session.add(call_item)
+    await session.commit()
+    await _ws().broadcast("chat_item_created", {"chat_id": chat.id, "item": call_item.to_dict()})
+    return ledger.start(job.id, grant.chat_key, name, _work(
+        grant, job.id, tool_use_id, name, args_json, call_item.id, workspace_dir, scope, model_slug,
+        approved=approved))
+
+
+async def _ask_in_place(grant: ChatGrant, chat_id: int, name: str, args: dict) -> Optional[dict]:
+    """The chat's permission card for a delegated task's call, waited on where the call is.
+
+    Returns the answer, None when the task was stopped first, or a
+    ``timed_out`` answer when nobody answered in time.
+    """
+    from agent.v2.tool_permission_gate import await_call_approval
+    from database_registry import get_database_registry
+
+    from .delegation import task_for_grant
+
+    task = task_for_grant(grant.grant_id)
+    db = get_database_registry().get_database(grant.profile_id)
+    if task is not None and task.run_control is not None:
+        task.run_control.begin_user_wait()
+    try:
+        return await await_call_approval(
+            chat_id=chat_id, name=name, args=args,
+            session_maker=db.async_session_maker,
+            stopped=task.stopped if task is not None else (lambda: False),
+        )
+    finally:
+        if task is not None and task.run_control is not None:
+            task.run_control.end_user_wait()
+
+
 def _work(grant: ChatGrant, job_id: int, tool_use_id: str, name: str, args_json: str, call_item_id: int,
-          workspace_dir: str, scope: str, model_slug: Optional[str]):
+          workspace_dir: str, scope: str, model_slug: Optional[str], *, approved: bool = False):
     async def work() -> Receipt:
         from core.profile_context import ProfileScope
         from database import Chat
@@ -243,7 +311,7 @@ def _work(grant: ChatGrant, job_id: int, tool_use_id: str, name: str, args_json:
                             str(project_dir) if project_dir else None, session, _ws(),
                             chat=chat, call_item_id=call_item_id, shown_media_ids=set(),
                             enabled_stimpacks=enabled or None, effective_model_slug=model_slug,
-                            has_pending_input=lambda: False,
+                            native_shell_approved=approved, has_pending_input=lambda: False,
                             on_background_finished=_on_background_finished,
                             on_result=record,
                         )

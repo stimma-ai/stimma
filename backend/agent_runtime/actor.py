@@ -618,17 +618,23 @@ class ChatActor:
         why = sessions.needs_fresh(row, bind=bind, revision=revision)
         resume = row.vendor_session_id if why is None else None
         scope = tool_scope(chat)  # a flow chat gets the flow tools
+        from .delegation import CLAUDE_CHAT_HIDDEN, claude_subagents
+
+        # Claude Code's own subagents take the place of delegate.
         token, grant = grants.issue_chat(profile_id=self.profile_id, chat_id=self.chat_id, workspace_dir=workspace,
-                                         tool_scope=scope, generation=self.generation, model_slug=route.model_slug)
+                                         tool_scope=scope, generation=self.generation, model_slug=route.model_slug,
+                                         hidden=CLAUDE_CHAT_HIDDEN)
         from core.listener import port
         from .prompts import system_prompt
 
+        prompt = await system_prompt(session, chat)
+        tool_names = chat_tool_names(scope, CLAUDE_CHAT_HIDDEN)
         spec = ev.SessionSpec(
             program=str(located.path), declared_env=declared, cwd=workspace,
-            system_prompt=await system_prompt(session, chat),
+            system_prompt=prompt,
             mcp_url=f"http://127.0.0.1:{port()}/agent-mcp/", mcp_token=token,
-            tool_names=chat_tool_names(scope), model=route.model_id, effort=route.effort,
-            resume=resume,
+            tool_names=tool_names, model=route.model_id, effort=route.effort,
+            resume=resume, subagents=claude_subagents(prompt, tool_names),
         )
         harness = ClaudeSession(spec)
         await _prepare_workspace(workspace, chat)

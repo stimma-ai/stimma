@@ -80,7 +80,7 @@ log = logging.getLogger(__name__)
 # DSL namespace injected into every program's module globals. This matches
 # the import shape flows declare at the top of ``program.py``:
 #
-#     from stimma.flow import flow, foreach, tool, llm, code, hitl, ...
+#     from stimma.flow import flow, foreach, tool, code, hitl, ...
 def _dsl_namespace() -> dict[str, Any]:
     return {
         "flow": flow,
@@ -98,6 +98,7 @@ def _dsl_namespace() -> dict[str, Any]:
         "take": take,
         "zip_nodes": zip_nodes,
         "tool": tool,
+        # Gone; kept so a flow that still calls it gets a plain error.
         "llm": llm,
         "code": code,
         "hitl": hitl,
@@ -293,7 +294,7 @@ def _collect_return_output_bindings(
                 f"{flow_name}: output {name!r} must be a NodeRef, got {type(value).__name__}",
                 category="dsl",
                 suggestion=(
-                    "Return the node produced by tool()/llm()/code()/hitl.*()/foreach(). "
+                    "Return the node produced by tool()/code()/hitl.*()/foreach(). "
                     "If you need multiple named outputs, return a dict that maps each "
                     "declared output name to a NodeRef."
                 ),
@@ -619,7 +620,6 @@ def _eagerly_expand_static_deferreds(
 # FLOW_INPUT are structural/declarative and are exempt.
 _PHASE_REQUIRED_TYPES = frozenset({
     EquationType.TOOL_CALL,
-    EquationType.LLM_CALL,
     EquationType.CODE,
     EquationType.HITL,
     EquationType.INFO,
@@ -632,7 +632,6 @@ _PHASE_REQUIRED_TYPES = frozenset({
 # isn't yet wired up — both are exempt.
 _TERMINAL_REQUIRED_TYPES = frozenset({
     EquationType.TOOL_CALL,
-    EquationType.LLM_CALL,
     EquationType.CODE,
     EquationType.HITL,
     EquationType.CONTROL,
@@ -665,7 +664,7 @@ def _validate_all_equations_have_phase(graph: EquationGraph, flow_name: str) -> 
         f"{flow_name}: {len(orphans)} equation(s) are outside any phase: {sample}{more}",
         category="dsl",
         suggestion=(
-            "Every tool(), llm(), code(), and hitl.*() call must be inside a "
+            "Every tool(), code(), and hitl.*() call must be inside a "
             "`with phase(\"Phase name\"):` block. Wrap the orphaned calls in "
             "a phase so the UI can group and surface their status."
         ),
@@ -701,7 +700,7 @@ def _validate_no_dangling_equations(graph: EquationGraph, flow_name: str) -> Non
         f"{flow_name}: {len(dangling)} equation(s) produce a value nothing uses: {sample}{more}",
         category="dsl",
         suggestion=(
-            "Every tool()/llm()/code()/hitl.*()/foreach()/create_* call must "
+            "Every tool()/code()/hitl.*()/foreach()/create_* call must "
             "either feed another DSL call or be reachable from the flow's "
             "return value. Either wire the result into a downstream call, "
             "include it in the returned tuple/dict, or delete the call. If "
@@ -878,7 +877,7 @@ def _classify_exception(exc: Exception, tb: str) -> ProgramLoadError:
             program_traceback=tb,
             suggestion=(
                 "Flow programs only have access to the DSL surface "
-                "(flow, input, output, phase, foreach, tool, llm, code, "
+                "(flow, input, output, phase, foreach, tool, code, "
                 "hitl, switch, when, gate, filter, partition, take, "
                 "zip_nodes, info, create_set, create_package, create_grid, "
                 "create_document). "

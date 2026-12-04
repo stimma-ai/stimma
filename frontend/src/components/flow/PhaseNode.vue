@@ -105,7 +105,7 @@
         : (depth > 0 ? 'ml-4 pl-3' : '')"
     >
 
-        <!-- Unified step list: info, LLM, code, tool, and HITL live in one
+        <!-- Unified step list: info, code, tool, and HITL live in one
              ordered stream. Foreach iterations collapse into a single
              IterationGroup so N=4 (or N=400) reads as one unit. Top-level
              phases get rows separated by subtle dividers (no gaps); nested
@@ -285,7 +285,7 @@
               </Transition>
             </div>
 
-            <!-- LLM / tool / code / control call — trace row -->
+            <!-- tool / code / control call — trace row -->
             <EquationTraceRow
               v-else-if="eq.equation_type !== 'hitl'"
               :equation="eq"
@@ -596,7 +596,7 @@ function isEquationActionable(eq: FlowEquation): boolean {
 // "Your turn" means a HITL task whose deps are actually done — not just
 // "some task exists in the subtree". Without this check a downstream phase
 // whose HITL was pre-spawned (or an upstream HITL blocked behind a still-
-// computing LLM) mis-advertises "Your turn" when the user genuinely can't
+// computing tool) mis-advertises "Your turn" when the user genuinely can't
 // act yet.
 function hasActionableTaskInSubtree(n: PhaseNodeType): boolean {
   for (const key of n.equation_keys || []) {
@@ -633,7 +633,7 @@ const hasUnavailableTool = computed(() =>
 // Phase-level status chip (replaces the icon soup).
 // Priority:
 //   1. error  — surface failures first; user must intervene
-//   2. active — something is actually running right now (LLM / tool / code)
+//   2. active — something is actually running right now (tool / code)
 //   3. tasks  — an actionable HITL is ready for the user
 //   4. unavailable — a tool is offline or the person needs to log in
 //   5. waiting — pending / blocked but nothing running
@@ -641,7 +641,7 @@ const hasUnavailableTool = computed(() =>
 // Vocabulary mirrors useFlowStatus: Error > Your Turn > Tool unavailable >
 // Running > Waiting > Done.
 // `Running` keeps its spinner-only treatment (no inline label) so the existing
-// "Using LLM…" hint sits next to the spinner rather than fighting a redundant chip.
+// running step's label sits next to the spinner rather than fighting a redundant chip.
 const phaseStatus = computed(() => {
   const s = summary.value
   const failed = (s['failed'] || 0) as number
@@ -863,7 +863,7 @@ const phaseDurationLabel = computed<string | null>(() => {
 })
 
 // Label shown next to the phase header spinner when computing. Picks the
-// first in-flight non-scaffolding equation so the user sees "Using LLM…"
+// first in-flight non-scaffolding equation so the user sees its name
 // instead of an anonymous spinner — mirrors the ChatView
 // "Thinking…Generating…" pattern.
 const activeEquationLabel = computed<string | null>(() => {

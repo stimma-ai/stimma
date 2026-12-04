@@ -17,11 +17,12 @@ NOT_OFFERED = frozenset({"finish"})
 SERVER_NAME = "stimma"
 
 
-def chat_tool_names(tool_scope: str) -> list[str]:
+def chat_tool_names(tool_scope: str, hidden: frozenset = frozenset()) -> list[str]:
     from agent.v2 import tools as _registered  # noqa: F401 - registers the tools
     from agent.v2.tools_registry import get_tools_schema
 
-    return [s["function"]["name"] for s in get_tools_schema(tool_scope) if s["function"]["name"] not in NOT_OFFERED]
+    return [s["function"]["name"] for s in get_tools_schema(tool_scope)
+            if s["function"]["name"] not in NOT_OFFERED and s["function"]["name"] not in hidden]
 
 
 def qualified(name: str) -> str:
@@ -38,7 +39,7 @@ def for_grant(grant: Grant) -> list[Tool]:
     tools = []
     for schema in get_tools_schema(grant.tool_scope):
         function = schema["function"]
-        if function["name"] in NOT_OFFERED:
+        if function["name"] in NOT_OFFERED or function["name"] in grant.hidden:
             continue
         annotations = ToolAnnotations(readOnlyHint=True) if function["name"] in READ_ONLY else None
         tools.append(Tool(name=function["name"], description=function.get("description") or "",

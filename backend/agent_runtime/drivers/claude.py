@@ -5,7 +5,10 @@ allowlisted environment, nothing inherited) with Claude Code's own tools,
 settings, skills, memory and MCP servers off: ``setting_sources=[]``,
 ``tools=[]``, ``strict_mcp_config``, our MCP server only, our tools
 pre-allowed, a system prompt of our own, the chat's workspace as its working
-directory. The MCP server address and token go in a file only this user can
+directory. A session given subagents (``spec.subagents``) gets one built-in
+tool, ``Agent``, to hand them work; each subagent can use only the Stimma
+tools it lists, and Claude Code's own subagents, forks and background agents
+stay off. The MCP server address and token go in a file only this user can
 read (``--mcp-config <path>``), never on the command line.
 
 At start the session must show exactly our server, connected, and exactly
@@ -51,6 +54,12 @@ CAPABILITIES = Capabilities(
     steer="tool_boundary", cancel_reaches_tools=True, parallel_tools="read_only", truncate_tail=True,
     compaction_events=True, image_input=True, usage="plan_windows", tools_via="mcp",
 )
+# The built-in tool that hands work to a subagent ("Task" before Claude Code 2.1.63; its
+# init list still says "Task").
+AGENT_TOOL = "Agent"
+AGENT_TOOL_NAMES = frozenset({"Agent", "Task"})
+# Forks copy the whole conversation with all of its tools: only our own subagents run.
+NO_FORKS = "Agent(fork)"
 # Claude Code versions the runtime's checks have passed on.
 TESTED_VERSIONS = ("2.1.325", "2.1.332")
 MCP_CONNECT_SECONDS = 20.0
@@ -114,6 +123,8 @@ class ClaudeSession:
         spec = self.spec
         # A name of its own: otherwise Claude Code spends a model request naming the session.
         extra: dict[str, Optional[str]] = {"replay-user-messages": None, "name": "Stimma"}
+        if not spec.persist:
+            extra["no-session-persistence"] = None
         kwargs = dict(
             cli_path=spec.program,
             cwd=spec.cwd,
@@ -127,6 +138,8 @@ class ClaudeSession:
             extra_args=extra,
             stderr=self._stderr_line,
         )
+        if spec.subagents:
+            kwargs.update(_subagent_options(spec))
         if spec.model:
             kwargs["model"] = spec.model
         if spec.effort:
@@ -179,12 +192,15 @@ class ClaudeSession:
             await asyncio.sleep(0.2)
 
     def check_init(self, data: dict) -> None:
-        """The session's own inventory: our server only, connected, our tools only."""
+        """The session's own inventory: our server only, connected, our tools only (plus Agent, given subagents)."""
         servers = data.get("mcp_servers") or []
         if [(s.get("name"), s.get("status")) for s in servers] != [(SERVER_NAME, "connected")]:
             raise ToolsNotConnected(f"servers {servers}")
         expected = {qualified(n) for n in self.spec.tool_names}
         tools = set(data.get("tools") or [])
+        built_in = tools - expected
+        if self.spec.subagents and len(built_in) == 1 and built_in <= AGENT_TOOL_NAMES:
+            tools -= built_in
         if tools != expected:
             raise ToolsNotConnected(f"tools differ: missing {sorted(expected - tools)}, extra {sorted(tools - expected)}")
         self._inventory_checked = True
@@ -281,6 +297,21 @@ class ClaudeSession:
                     api_error_status=getattr(message, "api_error_status", None),
                     terminal_reason=getattr(message, "terminal_reason", None), duration_ms=message.duration_ms,
                 )
+
+
+def _subagent_options(spec: SessionSpec) -> dict:
+    """Claude Code's Agent tool and nothing else built in, for our subagents only."""
+    from claude_agent_sdk import AgentDefinition
+
+    agents = {
+        name: AgentDefinition(
+            description=sub.description, prompt=sub.prompt, tools=[qualified(n) for n in sub.tool_names],
+            model="inherit", maxTurns=sub.max_turns, background=False,
+        )
+        for name, sub in spec.subagents.items()
+    }
+    return {"tools": [AGENT_TOOL], "agents": agents, "disallowed_tools": [NO_FORKS],
+            "allowed_tools": [qualified(n) for n in spec.tool_names] + [AGENT_TOOL]}
 
 
 def _text_of(content) -> str:

@@ -31,9 +31,6 @@ const ICONS = {
     '<path d="M5 21V4"/><path d="M5 4h12l-2.5 3.5L17 11H5"/>',
   code:
     '<path d="m8 8-4 4 4 4"/><path d="m16 8 4 4-4 4"/>',
-  // Two sparkles — the model doing something clever.
-  llm:
-    '<path d="M12 4l1.7 4.3L18 10l-4.3 1.7L12 16l-1.7-4.3L6 10l4.3-1.7z"/><path d="M18.5 15.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z"/>',
   // Raised hand — your turn.
   hitl:
     '<path d="M18 11V6a2 2 0 0 0-4 0v5"/><path d="M14 10V4a2 2 0 0 0-4 0v2"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="m7 15-1.76-1.76a2 2 0 0 0-2.83 2.82l3.6 3.6A8 8 0 0 0 22 14V7a2 2 0 0 0-4 0"/>',
@@ -65,10 +62,6 @@ export function flowNodeVisual(
         tileClass: 'bg-flow-tool-tint text-flow-tool-strong',
         label: 'Tool',
       }
-    case 'llm_call':
-    case 'llm_batch':
-    case 'llm_slot':
-      return { icon: ICONS.llm, tileClass: 'bg-flow-llm-tint text-flow-llm-strong', label: 'LLM' }
     case 'code':
       return { icon: ICONS.code, tileClass: 'bg-flow-code-tint text-flow-code-strong', label: 'Code' }
     case 'hitl':

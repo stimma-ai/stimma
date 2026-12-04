@@ -534,8 +534,6 @@ body {
 
   --color-flow-type-tool-tint:    #2a2113;
   --color-flow-type-tool-strong:  #dab36a;
-  --color-flow-type-llm-tint:     #221f3a;
-  --color-flow-type-llm-strong:   #a09bf0;
   --color-flow-type-code-tint:    #14302d;
   --color-flow-type-code-strong:  #5fc6bd;
   --color-flow-type-hitl-tint:    #281c2a;
@@ -553,7 +551,6 @@ body {
 
   --color-flow-edge-media:   #d68a76;
   --color-flow-edge-tool:    #8794d8;
-  --color-flow-edge-llm:     #6fb5a8;
   --color-flow-edge-code:    #d4af65;
   --color-flow-edge-hitl:    #d29ad8;
   --color-flow-edge-info:    #5fc6bd;
@@ -680,8 +677,6 @@ body {
 
   --color-flow-type-tool-tint:    #efe6d4;
   --color-flow-type-tool-strong:  #7c5512;
-  --color-flow-type-llm-tint:     #e8e7f4;
-  --color-flow-type-llm-strong:   #4842a8;
   --color-flow-type-code-tint:    #d9eceb;
   --color-flow-type-code-strong:  #0e6f6a;
   --color-flow-type-hitl-tint:    #efe5ed;
@@ -699,7 +694,6 @@ body {
 
   --color-flow-edge-media:   #b85f48;
   --color-flow-edge-tool:    #3f53a8;
-  --color-flow-edge-llm:     #3d7a72;
   --color-flow-edge-code:    #9c7724;
   --color-flow-edge-hitl:    #774081;
   --color-flow-edge-info:    #266c64;

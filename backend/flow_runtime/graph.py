@@ -36,9 +36,6 @@ class EquationStatus(str, Enum):
 
 class EquationType(str, Enum):
     TOOL_CALL = "tool_call"
-    LLM_CALL = "llm_call"
-    LLM_BATCH = "llm_batch"
-    LLM_SLOT = "llm_slot"
     CODE = "code"
     HITL = "hitl"
     CONTROL = "control"  # wrapper / foreach / zip / flow_input

@@ -4,7 +4,9 @@ A grant's kind chooses its tool list, its access check and its call path:
 
 - ``chat``: minted by Stimma for one harness session of one chat. It reaches
   that chat's agent tools and nothing else, and is re-issued (the old one
-  revoked at once) on every session start and resume.
+  revoked at once) on every session start and resume. A delegated task's own
+  session (``issue_child``) gets one beside the chat's, with fewer tools; it
+  never revokes the chat's, and goes when the task ends or the chat's do.
 - ``outside``: an outside assistant on a profile. The type exists so the
   server's seams take it; today's outside connections still use the
   stateless server and move here later.
@@ -34,8 +36,15 @@ class ChatGrant:
     generation: int = 0
     kind: str = "chat"
     # The chat's resolved model for this session: what its calls run Stimma's own
-    # model work on (a delegated task, stimma.llm, stimma.delegate).
+    # model work on (a delegated task, stimma.delegate).
     model_slug: Optional[str] = None
+    # Tools this session isn't offered (and can't call).
+    hidden: frozenset = frozenset()
+    # How a call that needs the user's permission asks: "pause" stops the chat
+    # for the card (the chat's own session); "wait" puts the card up and waits
+    # in place (a delegated task's session, whose caller can't unwind).
+    approvals: str = "pause"
+    child: bool = False  # a delegated task's own session, beside the chat's
 
     @property
     def chat_key(self) -> tuple[str, int]:
@@ -74,16 +83,33 @@ class GrantStore:
         self._on_stale.append(callback)
 
     def issue_chat(self, *, profile_id: str, chat_id: int, workspace_dir: str, tool_scope: str,
-                   generation: int = 0, model_slug: Optional[str] = None) -> tuple[str, ChatGrant]:
+                   generation: int = 0, model_slug: Optional[str] = None,
+                   hidden: frozenset = frozenset()) -> tuple[str, ChatGrant]:
         """A fresh token for a chat's session; every earlier token for that chat stops working."""
         self.revoke_chat(profile_id, chat_id)
         grant = ChatGrant(grant_id=f"chat-{uuid.uuid4().hex}", profile_id=profile_id, chat_id=chat_id,
                           workspace_dir=str(workspace_dir), tool_scope=tool_scope, generation=generation,
-                          model_slug=model_slug)
+                          model_slug=model_slug, hidden=frozenset(hidden))
+        return self._add(grant), grant
+
+    def issue_child(self, *, profile_id: str, chat_id: int, workspace_dir: str, tool_scope: str,
+                    generation: int = 0, model_slug: Optional[str] = None,
+                    hidden: frozenset = frozenset()) -> tuple[str, ChatGrant]:
+        """A token for a delegated task's own session in a chat; the chat's tokens keep working.
+
+        Revoke it with :meth:`revoke_grant` when the task ends. Revoking the
+        chat (its session restarting, Stop, deletion) revokes it too.
+        """
+        grant = ChatGrant(grant_id=f"task-{uuid.uuid4().hex}", profile_id=profile_id, chat_id=chat_id,
+                          workspace_dir=str(workspace_dir), tool_scope=tool_scope, generation=generation,
+                          model_slug=model_slug, hidden=frozenset(hidden), approvals="wait", child=True)
+        return self._add(grant), grant
+
+    def _add(self, grant: ChatGrant) -> str:
         token = secrets.token_urlsafe(32)
         with self._lock:
             self._live[_digest(token)] = grant
-        return token, grant
+        return token
 
     def lookup(self, token: str) -> Optional[Grant]:
         digest = _digest(token)
@@ -101,7 +127,8 @@ class GrantStore:
                     if isinstance(g, ChatGrant) and g.profile_id == profile_id and g.chat_id == chat_id]
             for digest, grant in gone:
                 del self._live[digest]
-                self._revoked[digest] = grant
+                if not grant.child:
+                    self._revoked[digest] = grant
         ids = [g.grant_id for _, g in gone]
         for grant_id in ids:
             for callback in list(self._on_revoke):
@@ -113,7 +140,8 @@ class GrantStore:
             gone = [(d, g) for d, g in self._live.items() if g.grant_id == grant_id]
             for digest, grant in gone:
                 del self._live[digest]
-                if isinstance(grant, ChatGrant):
+                # A delegated task's late request after it ended says nothing about the chat's own session.
+                if isinstance(grant, ChatGrant) and not grant.child:
                     self._revoked[digest] = grant
         if gone:
             for callback in list(self._on_revoke):

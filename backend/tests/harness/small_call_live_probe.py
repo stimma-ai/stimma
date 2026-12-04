@@ -1,12 +1,10 @@
 """Live check of small calls (titles, quick tasks, Fluent, Improve...) on real Claude and Antigravity plans.
 
-For each plan asked for, three small calls through ``agent_runtime.small_calls``,
+For each plan asked for, two small calls through ``agent_runtime.small_calls``,
 the path every model call outside a chat turn takes on these plans:
 
 1. plain: a one-word answer;
-2. json: a flow ``llm()`` step's structured output (the flow's own JSON
-   instruction appended to the prompt, the reply parsed the way flows parse it);
-3. title: a chat title from the title code's own prompt
+2. title: a chat title from the title code's own prompt
    (``routes.chats.title_messages``), cleaned the way chats clean it.
 
 Each line reports pass or fail, the wait / start / model / total milliseconds
@@ -16,7 +14,7 @@ Each call is one short session of the plan's own program on the plan's Fast
 model: Claude Code with no tools, settings, MCP servers or session
 persistence; agy with no MCP server and its conversation removed afterwards.
 
-This sends real traffic on the signed-in accounts (three short replies per
+This sends real traffic on the signed-in accounts (two short replies per
 plan). It refuses to run unless STIMMA_TEST_PLAN_LIVE=1.
 
     cd backend
@@ -55,25 +53,14 @@ from agent_runtime import small_calls  # noqa: E402
 
 PLAIN = [{"role": "system", "content": "Follow the instruction exactly. Reply with one word only."},
          {"role": "user", "content": "Reply with the word ready."}]
-JSON_PROMPT = "Name two colors you would see at a beach at sunset."
-JSON_FORMAT = {"schema": {"colors": "list[str]"}}
 TITLE_REQUEST = "a golden retriever running on a beach at sunset, warm light, shallow depth of field"
 
 
 def _calls() -> list[tuple[str, list[dict], Any]]:
-    from flow_runtime.production_evaluators import _parse_structured_response, _structured_response_instruction
     from routes.chats import _clean_auto_generated_name, title_messages
 
     def plain(text: str) -> tuple[bool, Any]:
         return "ready" in text.lower(), text
-
-    def as_json(text: str) -> tuple[bool, Any]:
-        try:
-            value = _parse_structured_response(text, JSON_FORMAT)
-        except Exception as exc:  # noqa: BLE001 - reported
-            return False, f"unparsed: {exc}"
-        ok = isinstance(value, dict) and isinstance(value.get("colors"), list) and len(value["colors"]) >= 1
-        return ok, value
 
     def title(text: str) -> tuple[bool, Any]:
         cleaned = _clean_auto_generated_name(text)
@@ -81,7 +68,6 @@ def _calls() -> list[tuple[str, list[dict], Any]]:
 
     return [
         ("plain", PLAIN, plain),
-        ("json", [{"role": "user", "content": JSON_PROMPT + _structured_response_instruction(JSON_FORMAT)}], as_json),
         ("title", title_messages(TITLE_REQUEST), title),
     ]
 

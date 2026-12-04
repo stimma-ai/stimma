@@ -11,7 +11,7 @@ this first. The source of truth for behavior is the code (see the file map in
 A flow is a parameterized, repeatable creative workflow authored as a Python
 program. The user defines inputs (a list of artist names, a style enum, a
 reference image, etc.), phases (organizational grouping), and steps (tool
-calls, LLM calls, human decisions, code transforms). Running a flow
+calls, human decisions, code transforms). Running a flow
 evaluates its equation graph for a given set of inputs and produces library
 assets.
 
@@ -25,12 +25,12 @@ content-addressed store.
 
 Flow files have **two lives in the same Python source**:
 
-1. **Graph-build time.** The DSL primitives (`tool`, `llm`, `code`, `hitl.*`,
+1. **Graph-build time.** The DSL primitives (`tool`, `code`, `hitl.*`,
    `foreach`, `switch`, `filter`, `partition`) don't execute anything. They return opaque `NodeRef`
    objects and register equations in the graph. The whole decorated `@flow`
    function runs once to shape the graph.
 2. **Evaluation time.** The FRP runtime walks the graph, resolves
-   dependencies, runs tools/LLMs/code/HITL tasks, writes results to the store.
+   dependencies, runs tools/code/HITL tasks, writes results to the store.
 
 Consequences an agent must internalize:
 
@@ -55,7 +55,6 @@ All importable from `flow_dsl.primitives` (compat shim exists at
 | `input(spec)` / `output(spec)` | Declare flow I/O schema | spec objects |
 | `phase(name)` | Context manager; groups equations in the tree | context mgr |
 | `tool(tool_id, *, task_type, **params)` | Invoke a registered tool (`task_type` required, must match the tool's declared `task_types`) | `NodeRef` |
-| `llm(template, inputs=..., ...)` | LLM call | `NodeRef` |
 | `code(fn_or_src, *, inputs, output_type)` | Run Python in sandbox | `NodeRef` |
 | `info(body, *, title, subtitle="", inputs=None)` | Render inline markdown card | `NodeRef` |
 | `foreach(items, callback, **kwargs)` | Iterate over a collection | `NodeRef` (list) |
@@ -87,7 +86,7 @@ Source of truth: `backend/flow_dsl/primitives.py`.
 Be precise about media representation:
 
 - `media` means a library asset, usually a media id. It can participate in
-  lineage and can be passed to tools, `llm(images=...)`, `create_layout`, etc.
+  lineage and can be passed to tools, `create_layout`, etc.
 - URL media is a previewable remote image descriptor:
   `{type: "url_media", url, mime_type, title, source}`. It is not in the
   library and has no media id yet.
@@ -117,7 +116,7 @@ re-runs. Derivation is automatic (`backend/flow_runtime/keys.py`):
   - `"scalar"` → the value itself (e.g. `"Monet"`)
   - `"media"` → media content hash
   - `"json"` / `"dict"` → stable JSON hash
-- **`POSITIONAL`** — `range(N)`, `llm(..., n=N)`, and hand-built node lists use indices `"0".."N-1"`
+- **`POSITIONAL`** — `range(N)` and hand-built node lists use indices `"0".."N-1"`
 - **`INHERITED`** — callbacks inside `foreach` inherit the outer iteration key
 
 Rules to remember:
@@ -165,7 +164,7 @@ Plus transient `INVALIDATED` during re-computation.
   evaluations in parallel, routes to evaluators, applies store + HITL-result
   lookup before eval, classifies errors.
 - Evaluators — `evaluators.py` (stubs, for dev) and
-  `production_evaluators.py` (real tool/LLM/code dispatch).
+  `production_evaluators.py` (real tool/code dispatch).
 
 **Invalidation.** User clicks "regenerate" on an equation: attempt counter
 bumps, equation recomputes with a fresh seed, downstream cascades.

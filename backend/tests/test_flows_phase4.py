@@ -49,7 +49,6 @@ from flow_runtime.dsl import (
     foreach,
     hitl,
     input as dsl_input,
-    llm,
     output as dsl_output,
     phase,
     flow,
@@ -84,7 +83,6 @@ def isolated_store_and_db():
 def _mock_evaluators(
     *,
     tool_value: Any = None,
-    llm_value: Any = None,
     code_value: Any = None,
     fail_keys: set[str] | None = None,
     fail_category: str = "transient",
@@ -106,12 +104,6 @@ def _mock_evaluators(
         idx = int(match.group(1)) if match else 0
         return EvaluationResult(value=f"cand#{idx}" if match else "asset")
 
-    async def llm_eval(req: EvaluationRequest) -> EvaluationResult:
-        call_counter[req.equation_key] = call_counter.get(req.equation_key, 0) + 1
-        if req.equation_key in fail_keys:
-            raise EvaluatorError(f"mock llm failure for {req.equation_key}", category=fail_category)
-        return EvaluationResult(value=llm_value if llm_value is not None else "llm_out")
-
     async def code_eval(req: EvaluationRequest) -> EvaluationResult:
         call_counter[req.equation_key] = call_counter.get(req.equation_key, 0) + 1
         if req.equation_key in fail_keys:
@@ -119,7 +111,6 @@ def _mock_evaluators(
         return EvaluationResult(value=code_value if code_value is not None else "code_out")
 
     reg.register("tool_call", tool_eval)
-    reg.register("llm_call", llm_eval)
     reg.register("code", code_eval)
     return reg
 
@@ -148,13 +139,11 @@ class TestHelpers:
         assert _is_inside_foreach_iteration("outer:A/inner:B")
         assert not _is_inside_foreach_iteration("fn")
         assert not _is_inside_foreach_iteration("fn/tool$0")
-        assert not _is_inside_foreach_iteration("r/llm$0/slot:0")
 
     def test_iteration_prefix_for(self):
         assert _iteration_prefix_for("fn:Mojito") == "fn:Mojito/"
         assert _iteration_prefix_for("fn:Mojito/tool$0") == "fn:Mojito/"
         assert _iteration_prefix_for("outer:A/inner:B/tool$0") == "outer:A/inner:B/"
-        assert _iteration_prefix_for("r/llm$0/slot:0") is None
         assert _iteration_prefix_for("fn") is None
 
     def test_error_actions_for_loop(self):
@@ -404,7 +393,7 @@ async def test_error_task_created_on_failure(isolated_store_and_db):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("category", ["transient", "tool_error", "code_error", "llm_error", "resource"])
+@pytest.mark.parametrize("category", ["transient", "tool_error", "code_error", "resource"])
 async def test_error_task_metadata_per_failure_category(isolated_store_and_db, category):
     """Error task records the category across all five failure categories
     RESOURCE pauses the flow but still
@@ -460,23 +449,23 @@ async def test_error_task_skip_rejected_for_non_loop(isolated_store_and_db):
 async def test_error_task_retry(isolated_store_and_db):
     db_path, store = isolated_store_and_db
 
-    counter: dict[str, int] = {"r/llm$0": 0}
+    counter: dict[str, int] = {"r/tool$0": 0}
     reg = EvaluatorRegistry()
     fail_budget = {"n": 1}
 
-    async def llm_eval(req: EvaluationRequest) -> EvaluationResult:
-        counter["r/llm$0"] = counter.get("r/llm$0", 0) + 1
+    async def tool_eval(req: EvaluationRequest) -> EvaluationResult:
+        counter["r/tool$0"] = counter.get("r/tool$0", 0) + 1
         if fail_budget["n"] > 0:
             fail_budget["n"] -= 1
             raise EvaluatorError("transient go away", category="tool_error")
         return EvaluationResult(value="recovered")
 
-    reg.register("llm_call", llm_eval)
+    reg.register("tool_call", tool_eval)
 
     @flow()
     def r():
         with phase("Run"):
-            return llm(prompt="go")
+            return tool("gen", task_type="text-to-image", prompt="go")
 
     runtime = FlowRuntime(
         122, db_path, flow_callable=r, evaluators=reg, store=store,
@@ -489,7 +478,7 @@ async def test_error_task_retry(isolated_store_and_db):
     await runtime.wait_quiescent(timeout=3.0)
     await runtime.stop()
 
-    eq = next(eq for eq in runtime.graph.all_equations() if eq.key.endswith("/llm$0"))
+    eq = next(eq for eq in runtime.graph.all_equations() if eq.key.endswith("/tool$0"))
     assert eq.status == EquationStatus.COMPLETED
     assert eq.result == "recovered"
 
@@ -499,14 +488,14 @@ async def test_error_task_skip_in_foreach(isolated_store_and_db):
     db_path, store = isolated_store_and_db
 
     def gen_item(n):
-        return llm(prompt=f"go {n}")
+        return tool("gen", task_type="text-to-image", prompt=f"go {n}")
 
     @flow(inputs={"names": dsl_input("list[str]")})
     def r(names):
         return foreach(names, gen_item)
 
     # Fail only the middle iteration.
-    fail_keys = {"r/foreach$0/gen_item:B/llm$0"}
+    fail_keys = {"r/foreach$0/gen_item:B/tool$0"}
     reg = _mock_evaluators(fail_keys=fail_keys, fail_category="tool_error")
     runtime = FlowRuntime(
         123, db_path, flow_callable=r, inputs={"names": ["A", "B", "C"]},

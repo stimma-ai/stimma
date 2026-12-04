@@ -77,10 +77,6 @@ function isApprovePrimitive(eq: FlowEquation): boolean {
   return eq.equation_type === 'control' && eq.control_kind === 'approve'
 }
 
-function isLlmBatchPrimitive(eq: FlowEquation): boolean {
-  return eq.equation_type === 'llm_batch'
-}
-
 function equationIsRenderable(eq: FlowEquation): boolean {
   // Hide control-flow scaffolding (filter/switch/take/etc — backend marks
   // these via is_scaffolding) until they fail, where the error is the only
@@ -192,7 +188,6 @@ function deriveTitle(
   if (prefixes.size === 1) return [...prefixes][0]
   if (sample.display_name) return sample.display_name
   switch (sample.equation_type) {
-    case 'llm_call':    return 'LLM'
     case 'code':        return 'Code'
     case 'hitl':        return 'Approve'
     case 'info':        return 'Note'
@@ -208,7 +203,6 @@ function deriveTitle(
       if (sample.control_kind === 'foreach') return 'Loop'
       if (sample.control_kind === 'approve') return 'Pick'
       return 'Control'
-    case 'llm_batch':   return 'LLM'
     default: return sample.equation_type
   }
 }
@@ -426,69 +420,6 @@ export function buildApproveSuperNodes(
   const out: ForeachSuperNodeData[] = []
   for (const eq of equationsByKey.values()) {
     if (isApprovePrimitive(eq)) out.push(buildApproveOne(eq, equationsByKey))
-  }
-  return out
-}
-
-// `llm(n>1)` builds an LLM_BATCH primitive plus N LLM_SLOT children at keys
-// `{batch}/slot:0`..`{batch}/slot:N-1` (see backend/flow_dsl/primitives.py
-// llm() and flow_runtime/keys.py make_nested_foreach_iteration_key). Unlike
-// foreach/hitl.approve, slots are leaf equations — there's no per-iteration
-// wrapper layer with body children. Each slot is its own iteration.
-//
-// Body collapses to a single position (all slots map to the position id
-// "slot" via positionIdForChild's colon-strip), so the super-node renders
-// as one row of N navigator blocks behind a single LLM body tile.
-function buildLlmBatchOne(
-  llmBatch: FlowEquation,
-  equationsByKey: Map<string, FlowEquation>,
-): ForeachSuperNodeData {
-  const prefix = llmBatch.equation_key + '/'
-  const slots: FlowEquation[] = []
-  for (const eq of equationsByKey.values()) {
-    if (eq.equation_type !== 'llm_slot') continue
-    if (!eq.equation_key.startsWith(prefix)) continue
-    const tail = eq.equation_key.slice(prefix.length)
-    if (tail.includes('/')) continue
-    slots.push(eq)
-  }
-  // Slot keys carry the slot index after the colon (`slot:0`, `slot:1`, ...);
-  // sort numerically so 10 lands after 9 instead of between 1 and 2.
-  slots.sort((a, b) => {
-    const at = a.equation_key.slice(prefix.length)
-    const bt = b.equation_key.slice(prefix.length)
-    const ai = Number(at.split(':')[1] ?? '')
-    const bi = Number(bt.split(':')[1] ?? '')
-    if (Number.isFinite(ai) && Number.isFinite(bi)) return ai - bi
-    return at.localeCompare(bt)
-  })
-
-  // Each slot is its own leaf iteration. Use the batch key as the wrapper
-  // so positionIdForChild collapses all slots to a single body position
-  // (without a wrapper, all positions would derive from `''`).
-  const flatIterations: FlatIteration[] = slots.map((slot, idx) => ({
-    wrapperKey: llmBatch.equation_key,
-    dims: [idx],
-    levelLabels: [String(idx)],
-    equations: [slot],
-    primary: slot,
-  }))
-
-  return buildSuperNodeFromIterations(
-    llmBatch, flatIterations, [flatIterations.length], equationsByKey,
-  )
-}
-
-/**
- * Build super-nodes for every llm(n>1) (LLM_BATCH) in the equation map.
- * LLM batches don't nest, so emit one super-node per primitive.
- */
-export function buildLlmBatchSuperNodes(
-  equationsByKey: Map<string, FlowEquation>,
-): ForeachSuperNodeData[] {
-  const out: ForeachSuperNodeData[] = []
-  for (const eq of equationsByKey.values()) {
-    if (isLlmBatchPrimitive(eq)) out.push(buildLlmBatchOne(eq, equationsByKey))
   }
   return out
 }

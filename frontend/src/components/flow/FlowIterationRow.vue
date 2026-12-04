@@ -3,7 +3,7 @@
        open / regenerate affordances, but laid out as a full-width row
        so multi-line text content reads cleanly instead of being
        crammed into a square tile. Used when an IterationGroup is
-       text-shaped (e.g. an llm() loop returning structured prompts).
+       text-shaped (e.g. a code() loop returning structured prompts).
        Media iterations stay on IterationCard — the tile + thumbnail
        grid is the right read for image grids. -->
   <div

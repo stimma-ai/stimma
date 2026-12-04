@@ -2,8 +2,8 @@
 
 Covers the v1 build-time shape checks:
 
-- ``code()`` subscript access against an upstream ``llm(response_format=…)``
-  dict: invalid keys flagged, valid keys pass through.
+- ``code()`` subscript access against an upstream dict with known keys
+  (a web search result row): invalid keys flagged, valid keys pass through.
 - Tool input-schema conformance: required missing, scalar-vs-array mismatch,
   well-formed calls pass.
 
@@ -24,7 +24,7 @@ from flow_dsl.primitives import (
     foreach,
     hitl,
     input as dsl_input,
-    llm,
+    web_search,
     output as dsl_output,
     phase,
     flow,
@@ -40,7 +40,6 @@ from flow_dsl.shapes import (
     find_bad_subscripts,
     parse_tool_param_expectations,
     shape_from_literal,
-    shape_from_response_format,
     shape_from_type_string,
 )
 
@@ -68,39 +67,6 @@ class TestShapeFromTypeString:
         # Unknown types yield Unknown — never raises.
         s = shape_from_type_string("something-weird")
         assert s is UNKNOWN or s.__class__.__name__ == "Unknown"
-
-
-class TestShapeFromResponseFormat:
-    def test_no_format_is_string(self):
-        assert shape_from_response_format(None) == Scalar(kind="str")
-
-    def test_simplified_schema(self):
-        shape = shape_from_response_format(
-            {"type": "json", "schema": {"a": "str", "items": "list[str]"}},
-        )
-        assert isinstance(shape, DictShape)
-        assert shape.closed is True
-        fields = shape.field_map
-        assert fields["a"] == Scalar(kind="str")
-        assert fields["items"] == ListShape(element=Scalar(kind="str"))
-
-    def test_jsonschema_properties(self):
-        shape = shape_from_response_format(
-            {
-                "type": "json",
-                "schema": {
-                    "type": "object",
-                    "properties": {
-                        "name": {"type": "string"},
-                        "tags": {"type": "array", "items": {"type": "string"}},
-                    },
-                },
-            }
-        )
-        assert isinstance(shape, DictShape)
-        fields = shape.field_map
-        assert fields["name"] == Scalar(kind="str")
-        assert fields["tags"] == ListShape(element=Scalar(kind="str"))
 
 
 class TestTupleShape:
@@ -301,47 +267,41 @@ class TestParseToolParamExpectations:
 
 
 class TestCodeSubscriptValidator:
-    def test_bad_key_from_llm_response_format_is_caught(self):
+    def test_bad_key_from_known_dict_is_caught(self):
         @flow(
             name="bad",
             inputs={"x": dsl_input(type="str")},
-            outputs={"out": dsl_output(type="list[str]")},
+            outputs={"out": dsl_output(type="str")},
         )
         def r(x):
             with phase("p"):
-                info = llm(
-                    "hi",
-                    response_format={"schema": {"briefs": "list[str]"}},
-                )
-                # 'items' not in declared schema
+                row = hitl.select(web_search(x), instructions="Pick one.")
+                # 'items' is not a key of a text search row
                 wrong = code(
-                    "data['items']",
-                    inputs={"data": info},
-                    output_type="list[str]",
+                    "row['items']",
+                    inputs={"row": row},
+                    output_type="text",
                 )
             return wrong
 
         with pytest.raises(ProgramLoadError) as excinfo:
             build_graph_from_callable(r, inputs={"x": "v"})
         assert "items" in str(excinfo.value)
-        assert "briefs" in excinfo.value.suggestion
+        assert "snippet" in excinfo.value.suggestion
 
     def test_valid_key_accepted(self):
         @flow(
             name="ok",
             inputs={"x": dsl_input(type="str")},
-            outputs={"out": dsl_output(type="list[str]")},
+            outputs={"out": dsl_output(type="str")},
         )
         def r(x):
             with phase("p"):
-                info = llm(
-                    "hi",
-                    response_format={"schema": {"briefs": "list[str]"}},
-                )
+                row = hitl.select(web_search(x), instructions="Pick one.")
                 ok = code(
-                    "data['briefs']",
-                    inputs={"data": info},
-                    output_type="list[str]",
+                    "row['snippet']",
+                    inputs={"row": row},
+                    output_type="text",
                 )
             return ok
 
@@ -349,8 +309,8 @@ class TestCodeSubscriptValidator:
         assert g.all_equations()  # builds without raising
 
     def test_unknown_upstream_shape_permissive(self):
-        # llm() without response_format → Scalar(str), not a dict. code()
-        # subscript access never triggers the dict-key check in that case.
+        # A text code() result is Scalar(str), not a dict. code() subscript
+        # access never triggers the dict-key check in that case.
         @flow(
             name="perm",
             inputs={"x": dsl_input(type="str")},
@@ -358,7 +318,7 @@ class TestCodeSubscriptValidator:
         )
         def r(x):
             with phase("p"):
-                text = llm("hi")
+                text = code("'hi'", output_type="text")
                 # Fabricated dict access on a string node — we don't flag
                 # this; it'll fail at runtime if it's really wrong, but the
                 # validator is not smart enough to know the upstream is a
@@ -734,7 +694,7 @@ class TestToolInputValidator:
         )
         def r(x):
             with phase("p"):
-                return llm("hi")
+                return code("'hi'", output_type="text")
 
         # No registry patching; empty registry path is exercised.
         g = build_graph_from_callable(r, inputs={"x": "v"})
@@ -821,143 +781,3 @@ class TestCodeInputsInsideForeach:
 
         resolved = _Stub(graph)._resolve_dynamic_bindings(eq)
         assert resolved == {"inputs": {"i": 2}}
-
-
-# =============================================================================
-# llm(images=) validation
-# =============================================================================
-
-
-class TestLLMImagesValidation:
-    """Build-time checks on the images= argument to llm().
-
-    The DSL must accept media nodes and lists of them, and reject anything
-    else before evaluation — non-media shapes, raw strings, empty lists.
-    """
-
-    def test_accepts_single_media_node(self):
-        @flow(
-            name="ok1",
-            inputs={"photo": dsl_input(type="media")},
-            outputs={"out": dsl_output(type="str")},
-        )
-        def r(photo):
-            with phase("p"):
-                return llm("describe this", images=photo)
-
-        g = build_graph_from_callable(r, inputs={"photo": 42})
-        # llm equation registered with images in _dynamic
-        llm_eqs = [e for e in g.all_equations() if e.equation_type.value == "llm_call"]
-        assert len(llm_eqs) == 1
-        assert "images" in llm_eqs[0].definition["_dynamic"]
-
-    def test_accepts_list_of_media_nodes(self):
-        with patch("flow_dsl.primitives._tool_id_is_known", return_value=True):
-            with patch("flow_dsl.primitives._get_tool_schema", return_value=None):
-                @flow(
-                    name="ok2",
-                    inputs={"x": dsl_input(type="str")},
-                    outputs={"out": dsl_output(type="str")},
-                )
-                def r(x):
-                    with phase("p"):
-                        cands = foreach(
-                            range(3), lambda _: tool("fake:gen", task_type="text-to-image", prompt="a"),
-                        )
-                        return llm("pick one", images=cands)
-
-                g = build_graph_from_callable(r, inputs={"x": "v"})
-                llm_eqs = [
-                    e for e in g.all_equations() if e.equation_type.value == "llm_call"
-                ]
-                assert len(llm_eqs) == 1
-                assert "images" in llm_eqs[0].definition["_dynamic"]
-
-    def test_rejects_non_media_noderef(self):
-        # llm() without response_format is Scalar(str) — not a media.
-        @flow(
-            name="bad",
-            inputs={"x": dsl_input(type="str")},
-            outputs={"out": dsl_output(type="str")},
-        )
-        def r(x):
-            with phase("p"):
-                text = llm("first, summarize")  # Scalar(str)
-                return llm("now classify", images=text)
-
-        with pytest.raises(ProgramLoadError) as ei:
-            build_graph_from_callable(r, inputs={"x": "v"})
-        msg = str(ei.value)
-        assert "images" in msg
-        assert "media" in msg.lower()
-
-    def test_rejects_plain_string(self):
-        @flow(
-            name="bad",
-            inputs={"x": dsl_input(type="str")},
-            outputs={"out": dsl_output(type="str")},
-        )
-        def r(x):
-            with phase("p"):
-                return llm("describe", images="/tmp/cat.png")
-
-        with pytest.raises(ProgramLoadError) as ei:
-            build_graph_from_callable(r, inputs={"x": "v"})
-        assert "images" in str(ei.value)
-
-    def test_rejects_empty_list(self):
-        @flow(
-            name="bad",
-            inputs={"x": dsl_input(type="str")},
-            outputs={"out": dsl_output(type="str")},
-        )
-        def r(x):
-            with phase("p"):
-                return llm("describe", images=[])
-
-        with pytest.raises(ProgramLoadError) as ei:
-            build_graph_from_callable(r, inputs={"x": "v"})
-        assert "images" in str(ei.value)
-
-    def test_none_is_accepted_and_no_binding_registered(self):
-        @flow(
-            name="ok3",
-            inputs={"x": dsl_input(type="str")},
-            outputs={"out": dsl_output(type="str")},
-        )
-        def r(x):
-            with phase("p"):
-                return llm("describe", images=None)
-
-        g = build_graph_from_callable(r, inputs={"x": "v"})
-        llm_eqs = [e for e in g.all_equations() if e.equation_type.value == "llm_call"]
-        assert "images" not in llm_eqs[0].definition["_dynamic"]
-
-    def test_images_do_not_affect_definition_hash(self):
-        """images= is a dynamic binding — it goes into inputs_hash, not
-        definition_hash. Two llm() calls with identical static params but
-        different images should share the same definition_hash.
-        """
-        @flow(
-            name="a",
-            inputs={"p": dsl_input(type="media")},
-            outputs={"out": dsl_output(type="str")},
-        )
-        def with_images(p):
-            with phase("p"):
-                return llm("describe", images=p)
-
-        @flow(
-            name="b",
-            inputs={"x": dsl_input(type="str")},
-            outputs={"out": dsl_output(type="str")},
-        )
-        def without(x):
-            with phase("p"):
-                return llm("describe")
-
-        g1 = build_graph_from_callable(with_images, inputs={"p": 1})
-        g2 = build_graph_from_callable(without, inputs={"x": "v"})
-        llm1 = next(e for e in g1.all_equations() if e.equation_type.value == "llm_call")
-        llm2 = next(e for e in g2.all_equations() if e.equation_type.value == "llm_call")
-        assert llm1.definition["definition_hash"] == llm2.definition["definition_hash"]

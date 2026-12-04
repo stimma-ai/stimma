@@ -11,7 +11,6 @@ In short:
   are derived by the runtime; no ``key=``.
 - ``tool(tool_id, **params)`` — STP tool invocation. Always returns a
   single-call NodeRef; wrap in ``foreach`` for N candidates.
-- ``llm(prompt, *, model, response_format=None, system=None)`` — LLM call.
 - ``code(source, *, inputs, output_type="json")`` — sandboxed Python block.
 - ``hitl.select / hitl.approve`` — human
   task gates.

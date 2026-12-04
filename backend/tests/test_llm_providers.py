@@ -2060,28 +2060,6 @@ async def test_replace_repoints_chat_model_selections(swap_app):
 
 
 @pytest.mark.asyncio
-async def test_replace_repoints_frozen_user_tools(swap_app, db_session):
-    from sqlalchemy import select
-    from database import UserTool
-
-    async with db_session() as session:
-        pinned = UserTool(name="Pinned tool", program_text="x", model_slug=OLD)
-        unrelated = UserTool(name="Unrelated tool", program_text="x", model_slug=OTHER)
-        session.add_all([pinned, unrelated])
-        await session.commit()
-        ids = (pinned.id, unrelated.id)
-
-    await _swap(swap_app.client)
-
-    async with db_session() as session:
-        rows = {
-            tool.id: tool.model_slug
-            for tool in (await session.execute(select(UserTool).where(UserTool.id.in_(ids)))).scalars()
-        }
-    assert rows == {ids[0]: NEW, ids[1]: OTHER}
-
-
-@pytest.mark.asyncio
 async def test_replace_moves_per_model_reasoning_levels(swap_app):
     client = swap_app.client
     assert (await client.patch("/api/settings/model-reasoning", json={"model": OLD, "level": "off"})).status_code == 200

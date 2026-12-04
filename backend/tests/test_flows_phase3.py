@@ -108,7 +108,7 @@ class TestNodeInspectionGuards:
     def test_subscript_rejected(self):
         @flow(name="r")
         def r():
-            x = llm(prompt="hi")
+            x = tool("text", task_type="text-to-image", prompt="hi")
             y = x["field"]
             return y
         with pytest.raises(ProgramLoadError) as exc:
@@ -119,7 +119,7 @@ class TestNodeInspectionGuards:
     def test_attribute_access_rejected(self):
         @flow(name="r")
         def r():
-            x = llm(prompt="hi")
+            x = tool("text", task_type="text-to-image", prompt="hi")
             return x.name  # type: ignore[attr-defined]
         with pytest.raises(ProgramLoadError) as exc:
             build_graph_from_callable(r)
@@ -129,7 +129,7 @@ class TestNodeInspectionGuards:
     def test_bool_rejected(self):
         @flow(name="r")
         def r():
-            x = llm(prompt="hi")
+            x = tool("text", task_type="text-to-image", prompt="hi")
             if x:  # type: ignore[truthy-bool]
                 return x
             return x
@@ -141,7 +141,7 @@ class TestNodeInspectionGuards:
     def test_arithmetic_rejected(self):
         @flow(name="r")
         def r():
-            x = llm(prompt="hi")
+            x = tool("text", task_type="text-to-image", prompt="hi")
             return x + "suffix"  # type: ignore[operator]
         with pytest.raises(ProgramLoadError) as exc:
             build_graph_from_callable(r)
@@ -150,7 +150,7 @@ class TestNodeInspectionGuards:
     def test_comparison_rejected(self):
         @flow(name="r")
         def r():
-            x = llm(prompt="hi")
+            x = tool("text", task_type="text-to-image", prompt="hi")
             _ = x > 3  # type: ignore[operator]
             return x
         with pytest.raises(ProgramLoadError) as exc:
@@ -160,8 +160,8 @@ class TestNodeInspectionGuards:
     def test_f_string_rejected(self):
         @flow(name="r")
         def r():
-            x = llm(prompt="hi")
-            return llm(prompt=f"follow up about {x}")
+            x = tool("text", task_type="text-to-image", prompt="hi")
+            return tool("text", task_type="text-to-image", prompt=f"follow up about {x}")
         with pytest.raises(ProgramLoadError) as exc:
             build_graph_from_callable(r)
         assert exc.value.category == "dsl"
@@ -171,7 +171,7 @@ class TestNodeInspectionGuards:
         """Inside a foreach callback, the item is resolved — inspection is fine."""
         def gen(name):
             # name is a resolved str; f-string and attribute-like dict access are fine
-            return llm(prompt=f"Research cocktail '{name}'")
+            return tool("text", task_type="text-to-image", prompt=f"Research cocktail '{name}'")
 
         @flow(name="r", inputs={"names": dsl_input("list[str]")})
         def r(names):
@@ -213,60 +213,30 @@ class TestPrimitiveShapes:
         foreach_keys = [k for k in g.keys() if k.endswith("/foreach$0")]
         assert len(foreach_keys) == 1
 
-    def test_llm_captures_prompt_template(self):
+    def test_llm_is_gone(self):
         @flow(name="r")
         def r():
             with phase("s"):
-                return llm(prompt="Hello world", model="agent")
-        g = build_graph_from_callable(r)
-        [key] = [k for k in g.keys() if "/llm$" in k]
-        eq = g.get(key)
-        assert eq.definition["prompt_template"] == "Hello world"
-        assert eq.definition["model"] == "agent"
-        assert eq.definition["think"] is False
-
-    def test_llm_think_flag_persisted(self):
-        @flow(name="r")
-        def r():
-            with phase("s"):
-                return llm(prompt="Reason carefully", think=True)
-        g = build_graph_from_callable(r)
-        [key] = [k for k in g.keys() if "/llm$" in k]
-        assert g.get(key).definition["think"] is True
-
-    def test_llm_rejects_unbound_placeholder(self):
-        @flow(name="r")
-        def r():
-            with phase("s"):
-                return llm(prompt="Based on {analysis}, write a caption.")
+                return llm(prompt="Hello world")
         with pytest.raises(ProgramLoadError) as exc:
             build_graph_from_callable(r)
         assert exc.value.category == "dsl"
-        assert "analysis" in str(exc.value)
-        assert "code()" in exc.value.suggestion
-
-    def test_llm_allows_escaped_braces(self):
-        @flow(name="r")
-        def r():
-            with phase("s"):
-                return llm(prompt="Write JSON like {{\"x\": 1}}")
-        g = build_graph_from_callable(r)
-        [key] = [k for k in g.keys() if "/llm$" in k]
-        assert "{{" in g.get(key).definition["prompt_template"]
+        assert "llm() is gone" in str(exc.value)
+        assert "add an input" in exc.value.suggestion
 
     def test_code_sets_output_type(self):
         @flow(name="r")
         def r():
             with phase("Run"):
-                data = llm(prompt="hi")
+                data = tool("text", task_type="text-to-image", prompt="hi")
                 return code("data['x']", inputs={"data": data}, output_type="text")
         g = build_graph_from_callable(r)
         [key] = [k for k in g.keys() if "/code$" in k]
         eq = g.get(key)
         assert eq.definition["output_type"] == "text"
         assert "data['x']" in eq.definition["source"]
-        # Upstream LLM becomes a dependency:
-        assert any(d.endswith("/llm$0") for d in eq.dependencies)
+        # The upstream step becomes a dependency:
+        assert any(d.endswith("/tool$0") for d in eq.dependencies)
 
     def test_code_rejects_bad_output_type(self):
         @flow(name="r")
@@ -279,7 +249,7 @@ class TestPrimitiveShapes:
     def test_hitl_select_rejects_dict(self):
         @flow(name="r")
         def r():
-            d = llm(prompt="hi", response_format={"type": "json", "schema": {"x": "list[str]"}})
+            d = code("{'x': []}", output_type="json")
             return hitl.select(d, instructions="pick", count=1)
         with pytest.raises(ProgramLoadError) as exc:
             build_graph_from_callable(r)
@@ -537,7 +507,7 @@ class TestPrimitiveShapes:
         @flow(name="r")
         def r():
             with phase("Route"):
-                cond = llm(prompt="pick jazz or rock")
+                cond = tool("text", task_type="text-to-image", prompt="pick jazz or rock")
                 return switch(
                     cond,
                     {"jazz": "smoky", "rock": "electric"},
@@ -593,8 +563,8 @@ class TestPrimitiveShapes:
     def test_zip_nodes_requires_collections(self):
         @flow(name="r")
         def r():
-            a = llm(prompt="foo")  # scalar node
-            b = llm(prompt="bar")
+            a = tool("text", task_type="text-to-image", prompt="foo")  # scalar node
+            b = tool("text", task_type="text-to-image", prompt="bar")
             return zip_nodes(a, b)
         with pytest.raises(ProgramLoadError) as exc:
             build_graph_from_callable(r)
@@ -625,15 +595,15 @@ class TestPhases:
         @flow(name="r")
         def r():
             with phase("Research"):
-                a = llm(prompt="a")
+                a = tool("text", task_type="text-to-image", prompt="a")
             with phase("Synthesis"):
                 with phase("Step 1"):
-                    b = llm(prompt="b")
+                    b = tool("text", task_type="text-to-image", prompt="b")
             return [a, b]
 
         g = build_graph_from_callable(r)
-        research = next(g.get(k) for k in g.keys() if k == "r/llm$0")
-        synth = next(g.get(k) for k in g.keys() if k == "r/llm$1")
+        research = next(g.get(k) for k in g.keys() if k == "r/tool$0")
+        synth = next(g.get(k) for k in g.keys() if k == "r/tool$1")
         assert research.phase_path == ["Research"]
         assert synth.phase_path == ["Synthesis", "Step 1"]
 
@@ -642,46 +612,46 @@ class TestPhases:
         # Use source parsing so the Python function names stay identical
         # across parses (the flow's __name__ is the equation-key root).
         src_before = """
-from stimma.flow import flow, phase, llm
+from stimma.flow import flow, phase, tool
 
 @flow(name="r")
 def r():
     with phase("A"):
-        x = llm(prompt="x")
+        x = tool("text", task_type="text-to-image", prompt="x")
     with phase("B"):
-        y = llm(prompt="y")
+        y = tool("text", task_type="text-to-image", prompt="y")
     return [x, y]
 """
         src_after = """
-from stimma.flow import flow, phase, llm
+from stimma.flow import flow, phase, tool
 
 @flow(name="r")
 def r():
     with phase("B"):
-        y = llm(prompt="y")
+        y = tool("text", task_type="text-to-image", prompt="y")
     with phase("A"):
-        x = llm(prompt="x")
+        x = tool("text", task_type="text-to-image", prompt="x")
     return [x, y]
 """
         g1 = build_graph_from_source(src_before)
         g2 = build_graph_from_source(src_after)
-        # Same equation keys — the llm$0/$1 positional indices reflect
+        # Same equation keys — the tool$0/$1 positional indices reflect
         # lexical order within the function body, which changed, so the
         # keys ARE allowed to shift. What we care about is the SET of
         # equation keys is the same structure.
         assert len(g1.keys()) == len(g2.keys())
         # Phase paths are updated on each equation — the ``with phase(...)``
-        # in g2 has "B" come first, so llm$0 now lives under "B".
+        # in g2 has "B" come first, so tool$0 now lives under "B".
         g1_phases = {k: g1.get(k).phase_path for k in g1.keys()}
         g2_phases = {k: g2.get(k).phase_path for k in g2.keys()}
-        # Collect the set of (llm body, phase) pairs; order-independent.
+        # Collect the set of (tool body, phase) pairs; order-independent.
         g1_bodies = {
-            g1.get(k).definition.get("prompt_template"): g1.get(k).phase_path
-            for k in g1.keys() if "/llm$" in k
+            g1.get(k).definition["params"]["prompt"]: g1.get(k).phase_path
+            for k in g1.keys() if "/tool$" in k
         }
         g2_bodies = {
-            g2.get(k).definition.get("prompt_template"): g2.get(k).phase_path
-            for k in g2.keys() if "/llm$" in k
+            g2.get(k).definition["params"]["prompt"]: g2.get(k).phase_path
+            for k in g2.keys() if "/tool$" in k
         }
         assert g1_bodies == g2_bodies
 
@@ -695,7 +665,7 @@ class TestForeachKeyDerivation:
     def test_scalar_list_keys_by_value(self):
         @flow(name="r", inputs={"names": dsl_input("list[str]")})
         def r(names):
-            return foreach(names, lambda x: llm(prompt="x"))
+            return foreach(names, lambda x: tool("text", task_type="text-to-image", prompt="x"))
 
         g = build_graph_from_callable(r, inputs={"names": ["Mojito", "Daiquiri"]})
         # The flow_input equation knows the keys.
@@ -706,7 +676,7 @@ class TestForeachKeyDerivation:
     def test_json_list_canonical_hash(self):
         @flow(name="r", inputs={"items": dsl_input("list[json]")})
         def r(items):
-            return foreach(items, lambda x: llm(prompt="x"))
+            return foreach(items, lambda x: tool("text", task_type="text-to-image", prompt="x"))
 
         g = build_graph_from_callable(
             r, inputs={"items": [{"k": 1}, {"k": 2}]}
@@ -718,7 +688,7 @@ class TestForeachKeyDerivation:
         @flow(name="r")
         def r():
             with phase("s"):
-                return foreach(range(3), lambda _: llm(prompt="x"))
+                return foreach(range(3), lambda _: tool("text", task_type="text-to-image", prompt="x"))
 
         g = build_graph_from_callable(r)
         deferred = g.all_deferred()
@@ -730,8 +700,8 @@ class TestForeachKeyDerivation:
     def test_foreach_inherits_upstream_keys(self):
         @flow(name="r", inputs={"names": dsl_input("list[str]")})
         def r(names):
-            a = foreach(names, lambda n: llm(prompt="x"))
-            b = foreach(a, lambda x: llm(prompt="y"))
+            a = foreach(names, lambda n: tool("text", task_type="text-to-image", prompt="x"))
+            b = foreach(a, lambda x: tool("text", task_type="text-to-image", prompt="y"))
             return b
 
         g = build_graph_from_callable(r, inputs={"names": ["Mojito"]})
@@ -759,7 +729,7 @@ class TestEagerForeachExpansion:
             with phase("Generate"):
                 return hitl.approve(
                     3,
-                    lambda i: llm(prompt="x"),
+                    lambda i: tool("text", task_type="text-to-image", prompt="x"),
                     instructions="Approve?",
                 )
         g = build_graph_from_callable(r)
@@ -769,7 +739,7 @@ class TestEagerForeachExpansion:
         ]
         assert len(slot_keys) == 3
         # Each slot wrapper has the auto-injected hitl.approve plus the
-        # generator's llm equation under it — at minimum 2 children.
+        # generator's tool equation under it — at minimum 2 children.
         for slot_key in slot_keys:
             descendants = [
                 k for k in g.keys()
@@ -787,10 +757,10 @@ class TestEagerForeachExpansion:
             with phase("p"):
                 slots = hitl.approve(
                     2,
-                    lambda i: llm(prompt="seed"),
+                    lambda i: tool("text", task_type="text-to-image", prompt="seed"),
                     instructions="ok?",
                 )
-                return foreach(slots, lambda slot: llm(prompt="downstream"))
+                return foreach(slots, lambda slot: tool("text", task_type="text-to-image", prompt="downstream"))
         g = build_graph_from_callable(r)
         # The inner foreach's iteration wrappers must exist with the same
         # iteration keys as the upstream slots.
@@ -812,7 +782,7 @@ class TestEagerForeachExpansion:
         @flow(name="r")
         def r():
             with phase("p"):
-                return foreach(["a", "b", "c"], lambda x: llm(prompt="x"))
+                return foreach(["a", "b", "c"], lambda x: tool("text", task_type="text-to-image", prompt="x"))
         g = build_graph_from_callable(r)
         iter_keys = sorted(
             eq.definition.get("iteration_key")
@@ -831,7 +801,7 @@ class TestEagerForeachExpansion:
                     inputs={},
                     output_type="list[int]",
                 )
-                return foreach(xs, lambda x: llm(prompt="y"))
+                return foreach(xs, lambda x: tool("text", task_type="text-to-image", prompt="y"))
         g = build_graph_from_callable(r)
         # No foreach_iteration wrappers materialized yet — the engine will
         # expand once the code() completes at run time.
@@ -855,10 +825,10 @@ class TestEagerForeachExpansion:
 class TestKeyStability:
     def test_rebuild_identical_graph(self):
         src = """
-from stimma.flow import flow, input, output, foreach, tool, llm, hitl, phase
+from stimma.flow import flow, input, output, foreach, tool, hitl, phase
 
 def research(name):
-    return llm(prompt=f"research {name}")
+    return tool("text", task_type="text-to-image", prompt=f"research {name}")
 
 def gen(info):
     cands = foreach(range(4), lambda _: tool("stub", task_type="text-to-image", prompt="x"))
@@ -891,30 +861,30 @@ def r(names):
     def test_program_edit_preserves_unrelated_keys(self):
         """Adding a new phase shouldn't change existing equation keys."""
         src_a = """
-from stimma.flow import flow, input, output, llm, phase
+from stimma.flow import flow, input, output, tool, phase
 
 @flow(name="x", inputs={"n": input("str")}, outputs={"r": output("str")})
 def r(n):
     with phase("a"):
-        return llm(prompt="x")
+        return tool("text", task_type="text-to-image", prompt="x")
 """
         src_b = """
-from stimma.flow import flow, input, output, llm, code, phase
+from stimma.flow import flow, input, output, tool, code, phase
 
 @flow(name="x", inputs={"n": input("str")}, outputs={"r": output("str")})
 def r(n):
     with phase("a"):
-        x = llm(prompt="x")
+        x = tool("text", task_type="text-to-image", prompt="x")
     with phase("b"):
-        y = llm(prompt="y")
+        y = tool("text", task_type="text-to-image", prompt="y")
         return code("return x + y", inputs={"x": x, "y": y})
 """
         g_a = build_graph_from_source(src_a, inputs={"n": "x"})
         g_b = build_graph_from_source(src_b, inputs={"n": "x"})
         diff = diff_graphs(g_a, g_b)
-        assert "r/llm$0" in diff.unchanged
-        # Second llm is new, with a new key.
-        assert "r/llm$1" in diff.added
+        assert "r/tool$0" in diff.unchanged
+        # Second tool is new, with a new key.
+        assert "r/tool$1" in diff.added
         assert not diff.removed
 
 
@@ -954,12 +924,12 @@ import definitely_not_a_real_module
         # Iterating a scalar (non-collection) node is a DSL misuse — should
         # surface with category="dsl" so the loader classifies it correctly.
         src = """
-from stimma.flow import flow, output, llm, hitl, phase
+from stimma.flow import flow, output, tool, hitl, phase
 
 @flow(name="x", outputs={"r": output("str")})
 def r():
     with phase("s"):
-        scalar = llm(prompt="pick one")
+        scalar = tool("text", task_type="text-to-image", prompt="pick one")
         return hitl.select(scalar, instructions="pick", count=1)
 """
         with pytest.raises(ProgramLoadError) as exc:
@@ -978,17 +948,17 @@ def not_a_flow():
 
     def test_multiple_flow_decorators_rejected(self):
         src = """
-from stimma.flow import flow, output, llm, phase
+from stimma.flow import flow, output, tool, phase
 
 @flow(name="a", outputs={"r": output("str")})
 def a():
     with phase("p"):
-        return llm(prompt="a")
+        return tool("text", task_type="text-to-image", prompt="a")
 
 @flow(name="b", outputs={"r": output("str")})
 def b():
     with phase("p"):
-        return llm(prompt="b")
+        return tool("text", task_type="text-to-image", prompt="b")
 """
         with pytest.raises(ProgramLoadError) as exc:
             build_graph_from_source(src)
@@ -1078,7 +1048,7 @@ class TestVersionStore:
 
 
 # Minimal no-op evaluator so FlowRuntime.build_initial_graph completes when
-# the graph contains tool()/llm() equations that we don't actually run here.
+# the graph contains tool() equations that we don't actually run here.
 # The authoring-loop integration tests construct graphs only; we don't spin
 # up FlowRun.
 def _blank_evaluators() -> EvaluatorRegistry:
@@ -1101,12 +1071,12 @@ class TestRuntimeUpdateFlow:
     def test_successful_edit_preserves_unchanged_keys(self, flow_setup):
         flow_dir, state_db = flow_setup
         src_a = """
-from stimma.flow import flow, input, output, llm, phase
+from stimma.flow import flow, input, output, tool, phase
 
 @flow(name="x", inputs={"n": input("str")}, outputs={"r": output("str")})
 def r(n):
     with phase("a"):
-        return llm(prompt="x")
+        return tool("text", task_type="text-to-image", prompt="x")
 """
         _write_program(flow_dir, src_a)
         runtime = FlowRuntime(
@@ -1119,23 +1089,23 @@ def r(n):
         runtime.build_initial_graph()
         old_keys = set(runtime.graph.keys())
 
-        # Edit: add a second phase with a new llm.
+        # Edit: add a second phase with a new tool.
         src_b = """
-from stimma.flow import flow, input, output, llm, code, phase
+from stimma.flow import flow, input, output, tool, code, phase
 
 @flow(name="x", inputs={"n": input("str")}, outputs={"r": output("str")})
 def r(n):
     with phase("a"):
-        x = llm(prompt="x")
+        x = tool("text", task_type="text-to-image", prompt="x")
     with phase("b"):
-        y = llm(prompt="y")
+        y = tool("text", task_type="text-to-image", prompt="y")
         return code("return x + y", inputs={"x": x, "y": y})
 """
         _write_program(flow_dir, src_b)
         diff = runtime.reload_program()
-        # Original llm is unchanged, new llm is added.
-        assert "r/llm$0" in diff.unchanged
-        assert "r/llm$1" in diff.added
+        # Original tool is unchanged, new tool is added.
+        assert "r/tool$0" in diff.unchanged
+        assert "r/tool$1" in diff.added
         assert set(runtime.graph.keys()) >= old_keys  # superset after add
 
     def test_build_initial_graph_completes_provided_flow_input(self, flow_setup):
@@ -1230,12 +1200,12 @@ def r(n):
     def test_broken_edit_keeps_previous_graph(self, flow_setup):
         flow_dir, state_db = flow_setup
         src_good = """
-from stimma.flow import flow, input, output, llm, phase
+from stimma.flow import flow, input, output, tool, phase
 
 @flow(name="x", inputs={"n": input("str")}, outputs={"r": output("str")})
 def r(n):
     with phase("Run"):
-        return llm(prompt="good")
+        return tool("text", task_type="text-to-image", prompt="good")
 """
         _write_program(flow_dir, src_good)
         runtime = FlowRuntime(
@@ -1260,12 +1230,12 @@ def r(n):
     def test_rollback_restores_good_program(self, flow_setup):
         flow_dir, state_db = flow_setup
         src_good = """
-from stimma.flow import flow, input, output, llm, phase
+from stimma.flow import flow, input, output, tool, phase
 
 @flow(name="x", inputs={"n": input("str")}, outputs={"r": output("str")})
 def r(n):
     with phase("Run"):
-        return llm(prompt="good")
+        return tool("text", task_type="text-to-image", prompt="good")
 """
         _write_program(flow_dir, src_good)
         runtime = FlowRuntime(
@@ -1292,12 +1262,12 @@ def r(n):
     def test_version_list_tracks_each_edit(self, flow_setup):
         flow_dir, state_db = flow_setup
         v1 = """
-from stimma.flow import flow, input, output, llm, phase
+from stimma.flow import flow, input, output, tool, phase
 
 @flow(name="x", inputs={"n": input("str")}, outputs={"r": output("str")})
 def r(n):
     with phase("Run"):
-        return llm(prompt="v1")
+        return tool("text", task_type="text-to-image", prompt="v1")
 """
         _write_program(flow_dir, v1)
         runtime = FlowRuntime(
@@ -1475,12 +1445,12 @@ class TestAgentAuthoredPrograms:
     def test_social_media_posts_shape(self):
         """The simplest happy-path flow."""
         src = """
-from stimma.flow import flow, input, output, phase, foreach, llm, hitl
+from stimma.flow import flow, input, output, phase, foreach, tool, hitl
 
 def review_post(product_name, tone):
     return hitl.approve(
         1,
-        lambda _: llm(prompt=f"Write a {tone} post about {product_name}"),
+        lambda _: tool("text", task_type="text-to-image", prompt=f"Write a {tone} post about {product_name}"),
         instructions="Approve?",
     )
 
@@ -1509,17 +1479,17 @@ def social_posts(product_names, tone):
     def test_cocktail_posters_structure(self):
         """Matches the canonical §9 Example 2 — exercises nearly every primitive."""
         src = """
-from stimma.flow import flow, input, output, phase, foreach, tool, llm, hitl, zip_nodes
+from stimma.flow import flow, input, output, phase, foreach, tool, hitl, zip_nodes
 
 def research_cocktail(name):
-    return llm(prompt=f"research {name}", response_format={"type": "json", "schema": {"name": "str"}})
+    return tool("text", task_type="text-to-image", prompt=f"research {name}", response_format={"type": "json", "schema": {"name": "str"}})
 
 def generate_illustration(info, style):
     cands = foreach(range(2), lambda _: tool("stub:text-to-image", task_type="text-to-image", prompt="x"))
     return hitl.select(cands, instructions="pick", count=1)
 
 def generate_text_block(info):
-    return llm(prompt="text")
+    return tool("text", task_type="text-to-image", prompt="text")
 
 def assemble_poster(triple, style):
     return hitl.approve(
@@ -1559,10 +1529,10 @@ def cocktail_posters(cocktail_names, style):
     def test_program_with_switch_builds_static_shape(self):
         """switch() selects values while keeping graph shape auditable."""
         src = """
-from stimma.flow import flow, input, output, foreach, tool, llm, code, switch
+from stimma.flow import flow, input, output, foreach, tool, code, switch
 
 def process(name):
-    genre = llm(prompt=f"classify {name}", response_format={"type": "json", "schema": {"g": "str"}})
+    genre = tool("text", task_type="text-to-image", prompt=f"classify {name}", response_format={"type": "json", "schema": {"g": "str"}})
     cond = code(lambda data: data["g"], inputs={"data": genre}, output_type="text")
     prompt = switch(
         cond,
@@ -1613,16 +1583,10 @@ def _mock_evaluators() -> EvaluatorRegistry:
             return EvaluationResult(value=[f"cand-{req.equation_key}-{i}" for i in range(n)])
         return EvaluationResult(value=f"tool-{req.equation_key}")
 
-    async def llm_eval(req: EvaluationRequest) -> EvaluationResult:
-        return EvaluationResult(
-            value=f"llm-{req.definition.get('prompt_template', '')}"
-        )
-
     async def code_eval(req: EvaluationRequest) -> EvaluationResult:
         return EvaluationResult(value={"inputs": req.resolved_inputs})
 
     reg.register("tool_call", tool_eval)
-    reg.register("llm_call", llm_eval)
     reg.register("code", code_eval)
     return reg
 
@@ -1756,16 +1720,16 @@ async def test_approve_reject_regenerates_full_slot_scope(isolated_store_and_db)
     flow_dir, state_db, store = isolated_store_and_db
 
     src = """
-from stimma.flow import flow, output, phase, tool, llm, code, hitl
+from stimma.flow import flow, output, phase, tool, code, hitl
 
 @flow(name="slot_scope", outputs={"image": output("media")})
 def r():
     with phase("Generate"):
         def generate_slot(_i):
-            prompt_data = llm(
-                "make one prompt",
-                model="agent-fast",
-                response_format={"schema": {"prompt": "str"}},
+            prompt_data = code(
+                "{'prompt': 'make one prompt'}",
+                output_type="json",
+                description="draft prompt",
             )
             prompt = code(
                 lambda d: d["prompt"],
@@ -1795,11 +1759,12 @@ def r():
     await runtime.start()
     await runtime.wait_quiescent(timeout=5.0)
 
-    llm_eq = next(
+    draft_eq = next(
         eq for eq in runtime.graph.all_equations()
-        if eq.equation_type == EquationType.LLM_CALL
+        if eq.equation_type == EquationType.CODE
+        and eq.definition.get("description") == "draft prompt"
     )
-    assert llm_eq.attempt == 1
+    assert draft_eq.attempt == 1
     tasks = graph_db.list_tasks(state_db, status="pending", task_types=["approve"])
     assert len(tasks) == 1
 
@@ -1807,9 +1772,9 @@ def r():
     await runtime.wait_quiescent(timeout=5.0)
     await runtime.stop()
 
-    llm_eq = runtime.graph.get(llm_eq.key)
-    assert llm_eq.attempt == 2
-    assert llm_eq.status == EquationStatus.COMPLETED
+    draft_eq = runtime.graph.get(draft_eq.key)
+    assert draft_eq.attempt == 2
+    assert draft_eq.status == EquationStatus.COMPLETED
     fresh_tasks = graph_db.list_tasks(state_db, status="pending", task_types=["approve"])
     assert len(fresh_tasks) == 1
 
@@ -1819,16 +1784,16 @@ async def test_slot_wrapper_invalidation_regenerates_full_slot_scope(isolated_st
     flow_dir, state_db, store = isolated_store_and_db
 
     src = """
-from stimma.flow import flow, output, phase, tool, llm, code, hitl
+from stimma.flow import flow, output, phase, tool, code, hitl
 
 @flow(name="slot_scope", outputs={"image": output("media")})
 def r():
     with phase("Generate"):
         def generate_slot(_i):
-            prompt_data = llm(
-                "make one prompt",
-                model="agent-fast",
-                response_format={"schema": {"prompt": "str"}},
+            prompt_data = code(
+                "{'prompt': 'make one prompt'}",
+                output_type="json",
+                description="draft prompt",
             )
             prompt = code(
                 lambda d: d["prompt"],
@@ -1858,9 +1823,10 @@ def r():
     await runtime.start()
     await runtime.wait_quiescent(timeout=5.0)
 
-    llm_eq = next(
+    draft_eq = next(
         eq for eq in runtime.graph.all_equations()
-        if eq.equation_type == EquationType.LLM_CALL
+        if eq.equation_type == EquationType.CODE
+        and eq.definition.get("description") == "draft prompt"
     )
     slot_wrapper = next(
         eq for eq in runtime.graph.all_equations()
@@ -1868,15 +1834,15 @@ def r():
         and eq.definition.get("control_kind") == "slot"
     )
 
-    assert llm_eq.attempt == 1
+    assert draft_eq.attempt == 1
     reset = runtime.invalidate(slot_wrapper.key)
     assert reset > 0
     await runtime.wait_quiescent(timeout=5.0)
     await runtime.stop()
 
-    llm_eq = runtime.graph.get(llm_eq.key)
-    assert llm_eq.attempt == 2
-    assert llm_eq.status == EquationStatus.COMPLETED
+    draft_eq = runtime.graph.get(draft_eq.key)
+    assert draft_eq.attempt == 2
+    assert draft_eq.status == EquationStatus.COMPLETED
 
 
 @pytest.mark.asyncio
@@ -1884,16 +1850,16 @@ async def test_candidate_invalidation_regenerates_full_approve_slot_scope(isolat
     flow_dir, state_db, store = isolated_store_and_db
 
     src = """
-from stimma.flow import flow, output, phase, tool, llm, code, hitl
+from stimma.flow import flow, output, phase, tool, code, hitl
 
 @flow(name="slot_scope", outputs={"image": output("media")})
 def r():
     with phase("Generate"):
         def generate_slot(_i):
-            prompt_data = llm(
-                "make one prompt",
-                model="agent-fast",
-                response_format={"schema": {"prompt": "str"}},
+            prompt_data = code(
+                "{'prompt': 'make one prompt'}",
+                output_type="json",
+                description="draft prompt",
             )
             prompt = code(
                 lambda d: d["prompt"],
@@ -1923,25 +1889,26 @@ def r():
     await runtime.start()
     await runtime.wait_quiescent(timeout=5.0)
 
-    llm_eq = next(
+    draft_eq = next(
         eq for eq in runtime.graph.all_equations()
-        if eq.equation_type == EquationType.LLM_CALL
+        if eq.equation_type == EquationType.CODE
+        and eq.definition.get("description") == "draft prompt"
     )
     tool_eq = next(
         eq for eq in runtime.graph.all_equations()
         if eq.equation_type == EquationType.TOOL_CALL
     )
 
-    assert llm_eq.attempt == 1
+    assert draft_eq.attempt == 1
     reset = runtime.invalidate(tool_eq.key)
     assert reset > 0
     await runtime.wait_quiescent(timeout=5.0)
     await runtime.stop()
 
-    llm_eq = runtime.graph.get(llm_eq.key)
+    draft_eq = runtime.graph.get(draft_eq.key)
     tool_eq = runtime.graph.get(tool_eq.key)
-    assert llm_eq.attempt == 2
-    assert llm_eq.status == EquationStatus.COMPLETED
+    assert draft_eq.attempt == 2
+    assert draft_eq.status == EquationStatus.COMPLETED
     assert tool_eq.status == EquationStatus.COMPLETED
     fresh_tasks = graph_db.list_tasks(state_db, status="pending", task_types=["approve"])
     assert len(fresh_tasks) == 1
@@ -2087,7 +2054,8 @@ class TestFlowAgentPrompt:
         assert "switch" in FLOW_SYSTEM_PROMPT
         assert "filter" in FLOW_SYSTEM_PROMPT
         assert "Copy these signatures exactly" in FLOW_SYSTEM_PROMPT
-        assert 'llm(prompt, *, model=None, think=False' in FLOW_SYSTEM_PROMPT
+        assert "Flows don't ask a model for text" in FLOW_SYSTEM_PROMPT
+        assert "llm(" not in FLOW_SYSTEM_PROMPT
         assert "info(body, *, title, subtitle=\"\", inputs={})" in FLOW_SYSTEM_PROMPT
         assert "gate(condition, value, *, otherwise=None" in FLOW_SYSTEM_PROMPT
         assert "partition(items, classifier, *, labels" in FLOW_SYSTEM_PROMPT
@@ -2106,7 +2074,7 @@ class TestFlowAgentPrompt:
         assert "Put every step that should change inside" in FLOW_SYSTEM_PROMPT
         assert "Use approval kwargs for context" in FLOW_SYSTEM_PROMPT
         assert "hitl" in FLOW_SYSTEM_PROMPT
-        assert "title=\"Mood Reading\"" in FLOW_SYSTEM_PROMPT
+        assert "title=\"Candidates Ready\"" in FLOW_SYSTEM_PROMPT
         assert "title=\"Selection Confirmed\"" in FLOW_SYSTEM_PROMPT
         assert "info(template" not in FLOW_SYSTEM_PROMPT
         assert "resolved" in FLOW_SYSTEM_PROMPT
@@ -2115,8 +2083,6 @@ class TestFlowAgentPrompt:
         # from the authoring docs so new programs stop emitting them.
         assert 'model="agent-fast"' not in FLOW_SYSTEM_PROMPT
         assert 'model="agent"' not in FLOW_SYSTEM_PROMPT
-        assert 'model="stimma:claude-haiku-5-5"' in FLOW_SYSTEM_PROMPT
-        assert "do not write" in FLOW_SYSTEM_PROMPT and "think=True" in FLOW_SYSTEM_PROMPT
         assert "Be extremely brief" in FLOW_SYSTEM_PROMPT
         assert "The flow UI is the status report" in FLOW_SYSTEM_PROMPT
         assert "Do not write code-change summaries" in FLOW_SYSTEM_PROMPT

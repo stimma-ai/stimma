@@ -728,7 +728,7 @@ async def test_deleting_a_chat_cleans_each_session_in_its_own_store(client, db_s
 
 
 async def test_a_call_from_antigravity_runs_on_the_chats_model(client, db_session, chat, events, fake, monkeypatch):
-    """Stimma's own model work inside a call (a delegated task, stimma.llm) uses the chat's model, not Automatic."""
+    """Stimma's own model work inside a call (a delegated task) uses the chat's model, not Automatic."""
     from agent_runtime import dispatch
 
     seen = []
@@ -743,3 +743,72 @@ async def test_a_call_from_antigravity_runs_on_the_chats_model(client, db_sessio
     await send(client, chat, "look around")
     await turn_ends(events, chat)
     assert seen == [("glob", SLUG)]
+
+
+# -- delegated work: a child session on the same plan -------------------------------------
+
+
+async def test_delegate_runs_in_a_child_session_of_agy_and_never_in_stimmas_own_loop(client, db_session, chat,
+                                                                                    events, fake, monkeypatch):
+    from agent.v2.tools import delegate as delegate_module
+    from agent_runtime import small_calls
+    from agent_runtime.delegation import TASK_HIDDEN
+
+    async def refuse(*args, **kwargs):
+        raise AssertionError("Stimma's own model loop ran on a plan")
+
+    monkeypatch.setattr(small_calls, "complete", refuse)
+    monkeypatch.setattr(delegate_module, "_run_delegate_loop_inner", refuse)
+    fake.script([
+        [{"tool": "delegate", "args": {"task": "List the workspace and say what's there."}},
+         {"text": "The task is done."}],
+        # The child session's one turn.
+        [{"tool": "glob", "args": {"pattern": "*"}}, {"text": "The workspace has a few files."}],
+    ])
+    await send(client, chat, "hand the listing to a subagent")
+    stopped = await turn_ends(events, chat, timeout=60.0)
+    assert stopped[-1]["reason"] == "completed", stopped
+
+    attached = fake.log("mcp_attached")
+    assert len(attached) == 2, attached  # the chat's session, then the task's own
+    parent_tools, child_tools = set(attached[0]["tools"]), set(attached[1]["tools"])
+    assert "delegate" in parent_tools and "ask_user" in parent_tools
+    assert not TASK_HIDDEN & child_tools and child_tools == parent_tools - TASK_HIDDEN
+    prompts = fake.log("prompt")
+    assert prompts[-1]["text"] == "List the workspace and say what's there."
+    calls = await items(db_session, chat, "tool_call")
+    results = {r.tool_call_id: r.tool_result for r in await items(db_session, chat, "tool_result")}
+    assert [c.tool_name for c in calls] == ["delegate", "glob"]
+    assert "The workspace has a few files." in results[calls[0].tool_call_id]
+    # The child's conversation isn't kept; the chat's is.
+    saved = fake.log("conversation_saved")
+    assert len(saved) == 2, saved
+    child_id = Path(saved[1]["path"]).stem
+    await fake.wait("clean")
+    assert any(child_id in r["ids"] for r in fake.log("clean"))
+    assert not Path(saved[1]["path"]).exists() and Path(saved[0]["path"]).exists()
+    assert [r.message_text for r in await items(db_session, chat, "assistant_message") if r.message_text][-1] == \
+        "The task is done."
+
+
+async def test_a_child_sessions_call_that_needs_permission_waits_for_the_chats_card(client, db_session, chat,
+                                                                                   events, fake):
+    fake.script([
+        [{"tool": "delegate", "args": {"task": "Check the system."}}, {"text": "Reported back."}],
+        [{"tool": "bash", "args": {"command": "uname -s", "purpose": "check"}}, {"text": "I wasn't allowed to."}],
+    ])
+    await send(client, chat, "hand the check to a subagent")
+    await events.wait(lambda: any(d["item"].get("item_type") == "hitl_request"
+                                  for d in events.of("chat_item_created", chat)), 30)
+    request = [d["item"] for d in events.of("chat_item_created", chat) if d["item"]["item_type"] == "hitl_request"][-1]
+    response = await client.post(f"/api/chats/{chat}/human-response",
+                                 json={"approved": False, "request_item_id": request["id"]})
+    assert response.status_code == 200, response.text
+    stopped = await turn_ends(events, chat, timeout=60.0)
+    assert stopped[-1]["reason"] == "completed", stopped
+    calls = await items(db_session, chat, "tool_call")
+    results = {r.tool_call_id: r.tool_result for r in await items(db_session, chat, "tool_result")}
+    assert [c.tool_name for c in calls] == ["delegate"]  # bash never ran
+    assert "I wasn't allowed to." in results[calls[0].tool_call_id]
+    assert [r.message_text for r in await items(db_session, chat, "assistant_message") if r.message_text][-1] == \
+        "Reported back."
