@@ -7,8 +7,9 @@ the two source types: stimma_cloud and endpoint.
 Two vocabularies meet here and are easy to confuse:
 
 - **Settings roles** — ``quick_task``, ``tool_assistant``, ``chat``, ``flow``.
-  These are the four user-facing model selections, stored per profile and
-  overridable per project. Call sites ask for these.
+  Call sites ask for these. Each runs on one of the profile's two model slots
+  (``config.ROLE_SLOTS``): Agent for chats and flows, Fast for the rest. The
+  slots are what a profile stores and a project overrides.
 - **Wire roles** — ``agent`` and ``agent-fast``. These are Stimma Cloud alias
   names and the keys of the legacy ``settings.llms`` endpoint pair. They are a
   routing detail; nothing user-facing should name them.
@@ -19,7 +20,7 @@ the cloud alias and which reasoning level the model's catalog entry supplies.
 import os
 from typing import Optional
 
-from config import LEGACY_LLM_MODEL_SLUGS, get_settings, LLMEndpointConfig
+from config import LEGACY_LLM_MODEL_SLUGS, get_settings, LLMEndpointConfig, slot_for_role
 from core.logging import get_logger
 from llm_provider_catalog import STIMMA_ROUTE, canonical_model_id, shadowed_routes
 from model_tiers import ModelCandidate, ROLE_TIERS, seed_effort, select_auto_model
@@ -48,6 +49,104 @@ def _wire_role(role: str) -> str:
 
 def _is_quick(role: str) -> bool:
     return _wire_role(role) == "agent-fast"
+
+
+def cloud_chat_enabled(profile_id: Optional[str] = None) -> bool:
+    """Whether this profile still uses Stimma Cloud chat models.
+
+    Stimma Cloud sells generation; its chat models stay reachable only for the
+    profiles that turned them on (or were using them when this setting arrived).
+    Off, they are absent from the pickers and from automatic selection. A
+    profile not decided yet keeps them, so nothing it runs stops working.
+    """
+    settings = get_settings()
+    if profile_id is None:
+        from core.profile_context import get_current_profile
+        profile_id = get_current_profile()
+    get_profile = getattr(settings, "get_profile", None)
+    profile = get_profile(profile_id) if get_profile else None
+    if profile is None:
+        return False
+    return getattr(profile, "cloud_chat_models", False) is not False
+
+
+def _is_cloud_slug(slug: Optional[str]) -> bool:
+    return bool(slug) and str(slug).startswith("stimma:")
+
+
+def _is_cloud_choice(slug: str) -> bool:
+    """A Stimma Cloud chat model: a ``stimma:`` id, or an older bare alias."""
+    return slug not in ("auto", "local") and (_is_cloud_slug(slug) or ":" not in slug)
+
+
+def cloud_model_runs_now(slug: str) -> bool:
+    """Whether a Stimma Cloud chat model can be offered and run right now.
+
+    Off for this profile, Privacy Lockdown, signed out, or an id missing from
+    the Cloud model list once that list is known: it can't. An account out of
+    credits can; topping up fixes that, not another model.
+    """
+    from privacy_lockdown import is_privacy_lockdown_enabled
+
+    if not cloud_chat_enabled() or is_privacy_lockdown_enabled():
+        return False
+    try:
+        from auth_storage import load_auth_state
+
+        if not load_auth_state():
+            return False
+    except Exception:  # noqa: BLE001 — unreadable auth state means signed out
+        return False
+    # Older bare aliases go to Cloud as they are; only ids are listed.
+    return not (_catalog_cache and _is_cloud_slug(slug)) or slug in _catalog_cache
+
+
+def pinned_slug_falls_through(slug: Optional[str]) -> bool:
+    """Whether a saved model choice can't run right now and yields to the next one down.
+
+    The one rule for every saved choice (a chat's, a project's, a slot's): a
+    Stimma Cloud chat model that can't run now (see ``cloud_model_runs_now``),
+    a hosted model under Privacy Lockdown, and a model whose connection was
+    removed, turned off or failed its check, or that was turned off itself. A
+    model its server merely stopped serving does not yield: the person is
+    asked to switch, and the switch moves saved choices with it.
+    """
+    slug = normalize_model_slug(slug)
+    if not slug or slug in ("auto", "local"):
+        return False
+    if _is_cloud_choice(slug):
+        return not cloud_model_runs_now(slug)
+    provider = _provider_for_model_slug(slug)
+    if provider is None:
+        # A connection that was removed. One still saved may run models it
+        # doesn't list (a plan run by its own program).
+        prefix = slug.split(":", 1)[0]
+        provider = next((p for p in getattr(get_settings(), "llm_providers", []) if p.id == prefix), None)
+        if provider is None:
+            return True
+        return _provider_cannot_run(provider)
+    if _provider_cannot_run(provider):
+        return True
+    if _get_provider_model_config(slug) is not None:
+        return False
+    model = next((m for m in provider.models if m.id == slug), None)
+    return not (model is not None and not model.served)
+
+
+def _provider_cannot_run(provider) -> bool:
+    from privacy_lockdown import is_privacy_lockdown_enabled
+
+    if is_privacy_lockdown_enabled() and provider.kind != "local":
+        return True
+    return bool(provider.deleted_at or not provider.enabled or provider.last_test_passed is False)
+
+
+def _cloud_chat_off_error() -> "LLMNotConfiguredError":
+    return LLMNotConfiguredError(
+        "Stimma Cloud chat models are off. Choose another model, or turn them on "
+        "in Settings > Stimma account.",
+        code="llm_cloud_chat_off",
+    )
 
 # Type alias for configs that can be passed to llm_http
 LLMEffectiveConfig = LLMEndpointConfig
@@ -177,6 +276,8 @@ async def _resolve_role_llm_config(
         )
 
     if selected_slug.startswith("stimma:"):
+        if not cloud_chat_enabled():
+            raise _cloud_chat_off_error()
         cloud_config = await _get_stimma_cloud_config(
             _resolve_catalog_alias(selected_slug, _wire_role(role)),
             model_slug=selected_slug,
@@ -292,8 +393,14 @@ def resolve_chat_model_slug(
     """
     if profile_default is None:
         profile_default = get_settings().get_role_model_slug("chat")
+    # A saved choice that cannot run as saved (a Cloud chat model while they are
+    # off, a connection that was removed or turned off) continues on the next
+    # choice down for this run only. The saved choice itself is never rewritten:
+    # turning Cloud chat back on, or reconnecting, brings it straight back.
+    levels = (chat_model_slug, project_default_slug, profile_default)
     slug = normalize_model_slug(
-        chat_model_slug or project_default_slug or profile_default or 'auto'
+        next((level for level in levels if level and not pinned_slug_falls_through(level)), None)
+        or 'auto'
     )
 
     from privacy_lockdown import is_privacy_lockdown_enabled
@@ -530,10 +637,10 @@ def auto_candidates(*, cloud_available: bool) -> list[ModelCandidate]:
 
 
 async def _cloud_is_available() -> bool:
-    """True when a Stimma Cloud call would actually succeed."""
+    """True when this profile uses Stimma Cloud chat and a call would succeed."""
     from privacy_lockdown import is_privacy_lockdown_enabled
 
-    if is_privacy_lockdown_enabled():
+    if is_privacy_lockdown_enabled() or not cloud_chat_enabled():
         return False
     try:
         from firebase_auth import get_valid_id_token
@@ -609,6 +716,9 @@ async def resolve_role_model_slug(
     """
     if project_slug is None and project_id is not None:
         project_slug = await _project_role_slug(role, project_id)
+    if pinned_slug_falls_through(project_slug):
+        # As in a chat: a project choice that can't run now yields to the profile's.
+        project_slug = None
 
     slug = project_slug or get_settings().get_role_model_slug(role)
     slug = normalize_model_slug(slug) or "auto"
@@ -663,6 +773,46 @@ PROJECT_EFFORT_COLUMNS = {
     "flow": "flow_effort",
 }
 
+# A project overrides a slot, not a role. Each slot reads its own role's column
+# first and, when that is empty, the column an older per-role override used.
+PROJECT_SLOT_ROLES = {"agent": ("chat", "flow"), "fast": ("quick_task", "tool_assistant")}
+
+
+def project_slot_columns(role: str, columns: dict[str, str]) -> tuple[str, ...]:
+    """The project columns (from ``columns``) that hold ``role``'s slot override, in order."""
+    return tuple(columns[r] for r in PROJECT_SLOT_ROLES[slot_for_role(role)])
+
+
+async def read_project_slot(
+    session, project_id: Optional[int], role: str
+) -> tuple[Optional[str], Optional[str]]:
+    """A project's (model slug, effort) override for ``role``'s slot.
+
+    The one reader every caller uses, so a chat, a flow and the settings screen
+    agree on what a project set: the slot's main column first, then the column
+    an older per-role override used. ``(None, None)`` when nothing is set or the
+    project is gone.
+    """
+    if project_id is None:
+        return None, None
+    from database import Project
+    from sqlalchemy import select
+
+    model_columns = project_slot_columns(role, PROJECT_ROLE_COLUMNS)
+    effort_columns = project_slot_columns(role, PROJECT_EFFORT_COLUMNS)
+    columns = model_columns + effort_columns
+    row = (await session.execute(
+        select(*(getattr(Project, c) for c in columns)).where(
+            Project.id == project_id, Project.deleted_at.is_(None))
+    )).first()
+    if not row:
+        return None, None
+    values = dict(zip(columns, row))
+    return (
+        next((values[c] for c in model_columns if values[c]), None),
+        next((values[c] for c in effort_columns if values[c]), None),
+    )
+
 
 async def resolve_role_effort(
     role: str,
@@ -687,40 +837,28 @@ async def resolve_role_effort(
 
 
 async def _project_role_effort(role: str, project_id: int) -> Optional[str]:
-    """A project's effort override for a role, or None. Never fails a caller."""
-    return await _project_column(PROJECT_EFFORT_COLUMNS.get(role), project_id, role)
+    """A project's effort override for a role's slot, or None. Never fails a caller."""
+    return (await _project_slot(role, project_id))[1]
 
 
 async def _project_role_slug(role: str, project_id: int) -> Optional[str]:
-    """A project's model override for a role, or None. Never fails a caller."""
-    return await _project_column(PROJECT_ROLE_COLUMNS.get(role), project_id, role)
+    """A project's model override for a role's slot, or None. Never fails a caller."""
+    return (await _project_slot(role, project_id))[0]
 
 
-async def _project_column(
-    column_name: Optional[str], project_id: int, role: str
-) -> Optional[str]:
-    """Read one nullable project column. An override lookup must never break a run."""
-    if not column_name:
-        return None
+async def _project_slot(role: str, project_id: int) -> tuple[Optional[str], Optional[str]]:
+    """``read_project_slot`` in its own session. An override lookup must never break a run."""
     try:
         from core.profile_context import get_current_profile
-        from database import Project
         from database_registry import get_database_registry
-        from sqlalchemy import select
 
         db = get_database_registry().get_database(get_current_profile())
         async with db.async_session_maker() as session:
-            result = await session.execute(
-                select(getattr(Project, column_name)).where(
-                    Project.id == project_id,
-                    Project.deleted_at.is_(None),
-                )
-            )
-            return result.scalar_one_or_none()
+            return await read_project_slot(session, project_id, role)
     except Exception:  # noqa: BLE001 — an override lookup must never break a run
-        log.debug("project override lookup failed", column=column_name, role=role,
+        log.debug("project override lookup failed", role=role,
                   project_id=project_id, exc_info=True)
-        return None
+        return None, None
 
 
 def _resolve_level(
@@ -913,6 +1051,9 @@ async def _get_chat_llm_config_inner(
         fallback = _fallback_provider_model_config(role=role, effort=effort)
         if fallback:
             return fallback
+        if not cloud_chat_enabled():
+            # Credits don't bring chat back here; a connected AI does.
+            raise LLMNotConfiguredError("Connect your AI in Settings > AI connections.")
         await _raise_cloud_llm_error()
 
     if model_slug == 'local':
@@ -925,6 +1066,16 @@ async def _get_chat_llm_config_inner(
         )
 
     # Cloud model — resolve catalog slug to model alias, carry catalog context
+    if not cloud_chat_enabled():
+        # A Cloud model captured earlier (a frozen flow, an llm() call naming
+        # one) runs on this role's slot instead of failing.
+        # The slot is read once, and never as another Cloud model, so this
+        # can't come back here.
+        fallback = normalize_model_slug(
+            get_settings().get_role_model_slug(role if role in ROLE_TIERS else _settings_role(role)))
+        if not fallback or _is_cloud_choice(fallback) or pinned_slug_falls_through(fallback):
+            fallback = 'auto'
+        return await _get_chat_llm_config_inner(fallback, role=role, effort=effort)
     alias = _resolve_catalog_alias(model_slug, _wire_role(role))
     cloud_config = await _get_stimma_cloud_config(
         alias,

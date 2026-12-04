@@ -1,4 +1,4 @@
-"""Plan models in the model pickers, model roles a new connection fills, and AI readiness."""
+"""Plan models in the model pickers, model slots a new connection fills, and AI readiness."""
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -7,9 +7,9 @@ import pytest
 
 from ai_connections import picker, programs
 from ai_connections.base import Model
-from config import LLMProviderConfig, LLMProviderModelConfig, LLMRoleConfig
+from config import LLMProviderConfig, LLMProviderModelConfig, LLMRoleConfig, slot_for_role
 
-ROLES = ("quick_task", "tool_assistant", "chat", "flow")
+SLOTS = ("agent", "fast")
 
 
 def claude_models() -> list[Model]:
@@ -33,11 +33,11 @@ def local_provider(**overrides) -> LLMProviderConfig:
 
 
 class World:
-    """One settings object shared by the resolver, the routes and the role writer."""
+    """One settings object shared by the resolver, the routes and the slot writer."""
 
-    def __init__(self, providers=None, roles=None):
-        self.roles = {role: "auto" for role in ROLES}
-        self.roles.update(roles or {})
+    def __init__(self, providers=None, slots=None):
+        self.roles = {slot: "auto" for slot in SLOTS}
+        self.roles.update(slots or {})
         self.saves = 0
         self.settings = SimpleNamespace(
             llm_providers=list(providers or []),
@@ -45,7 +45,7 @@ class World:
             llm_model_prompts={},
             llms={"agent": LLMRoleConfig(source="auto"), "agent-fast": LLMRoleConfig(source="auto")},
             cloud=SimpleNamespace(base_url="https://cloud.example"),
-            get_role_model_slug=lambda role, profile_id=None: self.roles.get(role, "auto"),
+            get_role_model_slug=lambda role, profile_id=None: self.roles.get(slot_for_role(role), "auto"),
             get_role_effort=lambda role, profile_id=None: None,
             get_llm_role_config=lambda role: LLMRoleConfig(source="auto"),
         )
@@ -120,7 +120,7 @@ class TestPlanModelsInPickers:
 
         world.settings.llm_providers.append(local_provider())
         picker.sync_models("claude", claude_models())
-        world.roles["quick_task"] = "claude-plan:claude-haiku-9-0"
+        world.roles["fast"] = "claude-plan:claude-haiku-9-0"
         config = await llm_resolver.get_effective_llm_config("quick_task")
         assert config.model == "qwen"
 
@@ -136,21 +136,73 @@ class TestPlanModelsInPickers:
 
 
 class TestRolesOnConnect:
-    async def test_new_plan_fills_every_unset_role(self, world):
+    async def test_new_plan_fills_both_unset_slots(self, world):
         await picker.plan_connected("claude", claude_models())
         assert world.roles == {
-            "chat": "claude-plan:claude-opus-9-1", "flow": "claude-plan:claude-opus-9-1",
-            "quick_task": "claude-plan:claude-haiku-9-0", "tool_assistant": "claude-plan:claude-haiku-9-0",
+            "agent": "claude-plan:claude-opus-9-1", "fast": "claude-plan:claude-haiku-9-0",
         }
 
-    async def test_roles_that_still_work_are_kept(self, world):
+    async def test_a_slot_the_person_set_is_never_replaced(self, world):
         world.settings.llm_providers.append(local_provider())
-        world.roles.update({"chat": "local-box:qwen", "quick_task": "gone-box:old-model"})
+        world.roles.update({"agent": "local-box:qwen", "fast": "gone-box:old-model"})
         await picker.plan_connected("claude", claude_models())
-        assert world.roles["chat"] == "local-box:qwen", "a working choice is never replaced"
-        assert world.roles["quick_task"] == "claude-plan:claude-haiku-9-0", "a dead choice is"
-        # Automatic already finds the local model for the rest.
-        assert world.roles["flow"] == "auto" and world.roles["tool_assistant"] == "auto"
+        # A choice that can't run yields only for each run; the saved one stays.
+        assert world.roles == {"agent": "local-box:qwen", "fast": "gone-box:old-model"}
+
+    @pytest.mark.parametrize("cloud_chat,signed_in,lockdown", [
+        (True, True, False),   # runs as pinned, even with the same model on an API key
+        (True, False, False),  # can't run now: signed out
+        (True, True, True),    # can't run now: Privacy Lockdown
+        (False, False, False), # off: yields for now, comes back when turned on
+    ])
+    async def test_a_cloud_pin_is_kept_whether_or_not_it_can_run(
+            self, world, monkeypatch, cloud_chat, signed_in, lockdown):
+        import llm_resolver
+
+        cloud = "stimma:claude-opus-5-5"
+        monkeypatch.setattr(llm_resolver, "cloud_chat_enabled", lambda profile_id=None: cloud_chat)
+        monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: lockdown)
+        if signed_in:
+            monkeypatch.setattr("auth_storage.load_auth_state", lambda: {"credits": 0, "ever_had_credits": True})
+        world.settings.llm_providers.append(local_provider())
+        llm_resolver.set_catalog_cache([{"slug": cloud, "name": "Opus", "model_vendor": "anthropic",
+                                         "canonical_model_id": "anthropic:claude-opus-5-5"}])
+        try:
+            world.roles.update({"agent": cloud})
+            await picker.plan_connected("claude", claude_models())
+        finally:
+            llm_resolver.set_catalog_cache([])
+        assert world.roles["agent"] == cloud
+
+    async def test_only_an_automatic_slot_that_finds_nothing_is_filled(self, world):
+        world.roles.update({"agent": "gone-box:old-model"})
+        await picker.plan_connected("claude", claude_models())
+        assert world.roles == {"agent": "gone-box:old-model", "fast": "claude-plan:claude-haiku-9-0"}
+
+    async def test_automatic_that_finds_a_model_counts_as_set(self, world):
+        world.settings.llm_providers.append(local_provider())
+        await picker.plan_connected("claude", claude_models())
+        assert world.roles == {"agent": "auto", "fast": "auto"}
+
+    async def test_automatic_that_runs_on_stimma_cloud_counts_as_set(self, world, monkeypatch):
+        import firebase_auth
+        import llm_resolver
+
+        async def token(*args, **kwargs):
+            return "token"
+
+        monkeypatch.setattr(firebase_auth, "get_valid_id_token", token)
+        monkeypatch.setattr(llm_resolver, "cloud_chat_enabled", lambda profile_id=None: True)
+        monkeypatch.setattr("auth_storage.load_auth_state", lambda: {"credits": 5, "ever_had_credits": True})
+        llm_resolver.set_catalog_cache([{"slug": f"stimma:{m}", "name": m, "model_vendor": "anthropic",
+                                         "canonical_model_id": f"anthropic:{m}"}
+                                        for m in ("claude-opus-5-5", "claude-haiku-5-5")])
+        try:
+            assert await picker.roles_without_model() == []
+            await picker.plan_connected("claude", claude_models())
+        finally:
+            llm_resolver.set_catalog_cache([])
+        assert world.roles == {"agent": "auto", "fast": "auto"}
 
     async def test_plan_without_marked_defaults_uses_its_first_model(self, world):
         await picker.plan_connected("antigravity", [Model(id="gemini-5-neon", name="Neon", series="neon")])
@@ -165,8 +217,8 @@ class TestRolesOnConnect:
             Model(id="gpt-9-sol", name="Sol", series="sol", default_for=["agent"]),
             Model(id="gpt-9-luna", name="Luna", series="luna", default_for=["fast"]),
         ], missing=missing)
-        assert world.roles["chat"] == "chatgpt-abc:gpt-9-sol"
-        assert world.roles["quick_task"] == "chatgpt-abc:gpt-9-luna"
+        assert world.roles["agent"] == "chatgpt-abc:gpt-9-sol"
+        assert world.roles["fast"] == "chatgpt-abc:gpt-9-luna"
 
     async def test_turning_on_the_first_local_model_fills_roles(self, world, monkeypatch):
         import routes.models as models_route

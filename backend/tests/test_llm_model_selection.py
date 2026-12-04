@@ -5,6 +5,28 @@ import pytest
 from config import LLMEndpointConfig, LLMRoleConfig
 
 
+@pytest.fixture(autouse=True)
+def _cloud_chat_kept(monkeypatch):
+    """These tests describe a profile that kept Stimma Cloud chat models."""
+    import llm_resolver
+
+    monkeypatch.setattr(llm_resolver, "cloud_chat_enabled", lambda profile_id=None: True)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_account(monkeypatch):
+    """No test here signs in for real or saves an install id: a token refresh
+    rewrites the saved sign-in, and a new install id is written to config.
+    Tests that need a token stub their own."""
+    import user_agent
+
+    async def no_token(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("firebase_auth.get_valid_id_token", no_token)
+    monkeypatch.setattr(user_agent, "ensure_install_id", lambda: "test-install")
+
+
 def _stub_settings(*, role_models=None, role_efforts=None, **overrides):
     """A settings stub with the per-role model accessor the resolver needs.
 
@@ -43,6 +65,8 @@ def test_retired_model_aliases_normalize_to_minimax(monkeypatch):
     assert llm_resolver.normalize_model_slug("stimma:gpt-6.2-sol") == "stimma:gpt-6.2-sol"
     assert llm_resolver.normalize_model_slug("stimma:gpt-6.1-sol") == "stimma:gpt-6.2-sol"
     assert llm_resolver.normalize_model_slug("stimma:gpt-6-astra") == "stimma:gpt-6.2-astra"
+    # Signed in, so the Cloud model can run.
+    monkeypatch.setattr("auth_storage.load_auth_state", lambda: {"credits": 5})
     assert (
         llm_resolver.resolve_chat_model_slug("agent-max", None, "auto")
         == "stimma:minimax-m3"
@@ -161,7 +185,8 @@ def test_chat_cloud_default_becomes_auto_in_privacy_lockdown(monkeypatch):
     )
 
     assert llm_resolver.resolve_chat_model_slug(None, None, "agent-max") == "auto"
-    assert llm_resolver.resolve_chat_model_slug("agent-max", None, "local") == "auto"
+    # A chat's Cloud model can't run here, so the chat runs the profile's.
+    assert llm_resolver.resolve_chat_model_slug("agent-max", None, "local") == "local"
     assert llm_resolver.resolve_chat_model_slug(None, None, "local") == "local"
 
 
@@ -252,10 +277,8 @@ async def test_auto_draws_the_whole_lineup_from_one_family(monkeypatch):
     finally:
         llm_resolver.set_catalog_cache([])
 
-    assert chosen["chat"] == "stimma:claude-opus-5-5"
-    assert chosen["tool_assistant"] == "stimma:claude-sonnet-5-5"
-    assert chosen["flow"] == "stimma:claude-sonnet-5-5"
-    assert chosen["quick_task"] == "stimma:claude-haiku-5-5"
+    assert chosen["chat"] == chosen["flow"] == "stimma:claude-opus-5-5"
+    assert chosen["quick_task"] == chosen["tool_assistant"] == "stimma:claude-haiku-5-5"
 
 
 @pytest.mark.asyncio
@@ -1389,3 +1412,23 @@ async def test_local_servers_never_collapse_each_other(monkeypatch):
 
     assert not models["local-abc123:qwen3-vl"].get("collapsed")
     assert not models["local-def456:qwen3-vl"].get("collapsed")
+
+
+@pytest.mark.asyncio
+async def test_cloud_chat_models_off_leave_the_picker_and_automatic(monkeypatch):
+    import llm_resolver
+
+    monkeypatch.setattr(llm_resolver, "cloud_chat_enabled", lambda profile_id=None: False)
+    payload, models = await _available_models_with_cloud(monkeypatch, [_route_provider("openai", "gpt-6.2-sol")])
+
+    assert not any(slug.startswith("stimma:") for slug in models)
+    assert payload["cloud_status"] == "cloud_chat_off"
+    assert payload["models"][0]["resolved_slug"] == "openai-1:gpt-6.2-astra"
+
+
+@pytest.mark.asyncio
+async def test_kept_cloud_chat_models_are_tagged_legacy(monkeypatch):
+    _, models = await _available_models_with_cloud(monkeypatch, [_route_provider("openai", "gpt-6.2-sol")])
+
+    assert models["stimma:gpt-6.2-sol"]["legacy"] is True
+    assert "legacy" not in models["openai-1:gpt-6.2-sol"]

@@ -89,40 +89,37 @@ class TestConnecting:
             assert model.max_context_tokens == 500_000, "the live context length wins"
         assert provider.last_test_passed is True and provider.credentials_validated_at
 
-    async def test_fills_empty_roles_with_the_defaults(self, world, monkeypatch):  # noqa: F811
+    async def test_fills_empty_slots_with_the_defaults(self, world, monkeypatch):  # noqa: F811
         world.roles.update({role: GONE for role in world.roles})
         live_list(monkeypatch, "openrouter")
         provider_id = await connect("openrouter")
         assert world.roles == {
-            "chat": f"{provider_id}:z-ai/glm-5.4",
-            "flow": f"{provider_id}:z-ai/glm-5.4",
-            "quick_task": f"{provider_id}:deepseek/deepseek-v4.1-flash-1017",
-            "tool_assistant": f"{provider_id}:deepseek/deepseek-v4.1-flash-1017",
+            "agent": f"{provider_id}:z-ai/glm-5.4",
+            "fast": f"{provider_id}:deepseek/deepseek-v4.1-flash-1017",
         }
 
     async def test_missing_default_falls_back_to_the_next_listed_model(self, world, monkeypatch):  # noqa: F811
         world.roles.update({role: GONE for role in world.roles})
         live_list(monkeypatch, "openrouter", without=("z-ai/glm-5.4", "deepseek/deepseek-v4.1-flash-1017"))
         provider_id = await connect("openrouter")
-        assert world.roles["chat"] == f"{provider_id}:moonshotai/kimi-k3.1-pro"
-        assert world.roles["quick_task"] == f"{provider_id}:qwen/qwen3.8-flash"
+        assert world.roles["agent"] == f"{provider_id}:moonshotai/kimi-k3.1-pro"
+        assert world.roles["fast"] == f"{provider_id}:qwen/qwen3.8-flash"
 
-    async def test_working_role_choices_are_kept(self, world, monkeypatch):  # noqa: F811
+    async def test_working_slot_choices_are_kept(self, world, monkeypatch):  # noqa: F811
         world.settings.llm_providers.append(local_provider())
-        world.roles.update({"chat": "local-box:qwen", "flow": GONE, "quick_task": GONE, "tool_assistant": GONE})
+        world.roles.update({"agent": "local-box:qwen", "fast": GONE})
         live_list(monkeypatch, "fireworks")
         provider_id = await connect("fireworks")
-        assert world.roles["chat"] == "local-box:qwen"
-        assert world.roles["flow"] == f"{provider_id}:accounts/fireworks/models/kimi-k3p1-pro"
-        assert world.roles["quick_task"] == f"{provider_id}:accounts/fireworks/models/deepseek-v4p1-flash-1017"
+        assert world.roles["agent"] == "local-box:qwen"
+        assert world.roles["fast"] == f"{provider_id}:accounts/fireworks/models/deepseek-v4p1-flash-1017"
 
     async def test_together_starters(self, world, monkeypatch):  # noqa: F811
         world.roles.update({role: GONE for role in world.roles})
         live_list(monkeypatch, "together")
         provider = saved(world, await connect("together"))
         assert model_ids(provider) == [row["model_id"] for row in STARTER_MODELS["together"]["models"]]
-        assert world.roles["chat"] == f"{provider.id}:moonshotai/Kimi-K3.1-Pro"
-        assert world.roles["quick_task"] == f"{provider.id}:deepseek-ai/DeepSeek-V4.1-Flash-1017"
+        assert world.roles["agent"] == f"{provider.id}:moonshotai/Kimi-K3.1-Pro"
+        assert world.roles["fast"] == f"{provider.id}:deepseek-ai/DeepSeek-V4.1-Flash-1017"
 
 
 class TestListUnavailable:
@@ -136,7 +133,7 @@ class TestListUnavailable:
         assert all(model.enabled for model in provider.models)
         assert provider.last_test_passed is None, "the key was not confirmed"
         assert provider.credentials_validated_at is None
-        assert world.roles["chat"] == f"{provider.id}:accounts/fireworks/models/kimi-k3p1-pro"
+        assert world.roles["agent"] == f"{provider.id}:accounts/fireworks/models/kimi-k3p1-pro"
 
     async def test_a_rejected_key_still_fails(self, world, monkeypatch):  # noqa: F811
         list_fails(monkeypatch, HTTPException(status_code=400, detail="API key is invalid."))
@@ -188,11 +185,11 @@ class TestSavingTheKeyAgain:
         world.roles.update({role: GONE for role in world.roles})
         live_list(monkeypatch, "openrouter", without=("minimax/minimax-m4",))
         provider_id = await connect("openrouter")
-        world.roles["chat"] = f"{provider_id}:qwen/qwen3.8-27b"
+        world.roles["agent"] = f"{provider_id}:qwen/qwen3.8-27b"
 
         live_list(monkeypatch, "openrouter")
         await models_route.update_llm_provider(provider_id, models_route.ProviderUpdateRequest(api_key="new-key"))
-        assert world.roles["chat"] == f"{provider_id}:qwen/qwen3.8-27b"
+        assert world.roles["agent"] == f"{provider_id}:qwen/qwen3.8-27b"
 
     async def test_list_unavailable_keeps_saved_models_served(self, world, monkeypatch):  # noqa: F811
         import routes.models as models_route

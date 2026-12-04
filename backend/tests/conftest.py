@@ -10,9 +10,12 @@ Provides:
 
 import asyncio
 import os
+import tempfile
+
+# The real data and cache directories are kept out of every test run by the
+# conftest.py beside pyproject.toml, which loads before this one.
 import pytest
 import pytest_asyncio
-import tempfile
 import shutil
 from pathlib import Path
 from typing import AsyncGenerator

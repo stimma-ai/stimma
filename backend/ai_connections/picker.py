@@ -8,9 +8,9 @@ does not do yet: picking one fails with a plain sentence (see
 ``llm_resolver``) and automatic selection never chooses one.
 
 When any connection finishes, or a local model is first turned on, the
-profile's model roles that are unset or name nothing that can run are filled:
-the agent model for chat and flows, the fast model for quick tasks and the
-tool assistant. A role the person chose and that still works is never changed.
+profile's model slots that are unset or name nothing that can run are filled:
+Agent (chats and flows) and Fast (the tool screen, Fluent and quick tasks). A
+slot the person chose and that still works is never changed.
 """
 from __future__ import annotations
 
@@ -31,8 +31,8 @@ VENDORS = {"claude": "anthropic", "antigravity": "google"}
 ROUTE_URLS = {"claude": "plan://claude", "antigravity": "plan://antigravity"}
 CONTEXT_TOKENS = {"claude": 200_000, "antigravity": 1_000_000}
 
-AGENT_ROLES = ("chat", "flow")
-FAST_ROLES = ("quick_task", "tool_assistant")
+# The profile's two model slots, each checked through the role that leads it.
+SLOT_ROLES = {"agent": "chat", "fast": "quick_task"}
 
 
 def is_program_kind(kind: Optional[str]) -> bool:
@@ -295,37 +295,34 @@ async def _slug_runs(role: str, slug: str) -> bool:
     if llm_resolver._get_provider_model_config(slug, role=role) is not None:
         return True
     if slug.startswith("stimma:"):
-        if not await llm_resolver._cloud_is_available():
-            return False
-        if not llm_resolver._catalog_cache:
-            return True
-        candidates = llm_resolver.auto_candidates(cloud_available=True)
-        return any(c.slug == slug for c in candidates)
+        return llm_resolver.cloud_model_runs_now(slug)
     return False
 
 
 async def roles_without_model() -> list[str]:
-    """Profile roles that name nothing that can run now (automatic with nothing to pick counts)."""
+    """Profile slots ("agent", "fast") left on Automatic that find nothing to run.
+
+    These are the only slots connecting something fills. A slot the person
+    set keeps its choice, whether or not that model can run right now: a
+    choice that can't run yields to another model only for that run.
+    """
     import llm_resolver
 
     settings = llm_resolver.get_settings()
     missing = []
-    for role in AGENT_ROLES + FAST_ROLES:
+    for slot, role in SLOT_ROLES.items():
         slug = llm_resolver.normalize_model_slug(settings.get_role_model_slug(role)) or "auto"
-        if slug == "auto":
-            # Automatic counts as set only while it finds something that runs.
-            resolved = await llm_resolver.resolve_auto_slug(role)
-            runs = bool(resolved and resolved != "auto" and await _slug_runs(role, resolved))
-            runs = runs or await _slug_runs(role, "local")
-        else:
-            runs = await _slug_runs(role, slug)
-        if not runs:
-            missing.append(role)
+        if slug != "auto":
+            continue
+        resolved = await llm_resolver.resolve_auto_slug(role)
+        runs = bool(resolved and resolved != "auto" and await _slug_runs(role, resolved))
+        if not (runs or await _slug_runs(role, "local")):
+            missing.append(slot)
     return missing
 
 
 def set_roles(assignments: dict[str, str]) -> None:
-    """Save model choices for some of the current profile's roles (automatic effort)."""
+    """Save model choices for some of the current profile's slots (automatic effort)."""
     from config import get_settings, reload_settings
     from config_writer import patch_profile_section
     from core.profile_context import get_current_profile
@@ -340,12 +337,12 @@ def set_roles(assignments: dict[str, str]) -> None:
     agent_data["models"] = models
     patch_profile_section(profile_id, "agent", agent_data)
     reload_settings()
-    log.info("model roles filled", profile=profile_id, roles=sorted(assignments))
+    log.info("model slots filled", profile=profile_id, slots=sorted(assignments))
 
 
 async def fill_roles(*, agent: Optional[str], fast: Optional[str],
                      missing: Optional[list[str]] = None) -> dict[str, str]:
-    """Point the roles that have no working model at ``agent`` / ``fast``.
+    """Point the slots that have no working model at ``agent`` / ``fast``.
 
     ``missing`` is the list from ``roles_without_model`` taken before the new
     model was saved; without it the roles are checked now.
@@ -353,9 +350,9 @@ async def fill_roles(*, agent: Optional[str], fast: Optional[str],
     if missing is None:
         missing = await roles_without_model()
     assignments = {}
-    for role in missing:
-        slug = agent if role in AGENT_ROLES else (fast or agent)
+    for slot in missing:
+        slug = agent if slot == "agent" else (fast or agent)
         if slug:
-            assignments[role] = slug
+            assignments[slot] = slug
     set_roles(assignments)
     return assignments

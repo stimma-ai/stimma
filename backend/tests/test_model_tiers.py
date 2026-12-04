@@ -97,10 +97,19 @@ class TestSelectAutoModels:
             c("stimma:gpt-6.2-sol", vendor="openai"),
             c("stimma:minimax-m3", vendor="minimax"),
         ])
-        assert chosen["chat"] == "stimma:claude-opus-5-5"
-        assert chosen["tool_assistant"] == "stimma:claude-sonnet-5-5"
-        assert chosen["flow"] == "stimma:claude-sonnet-5-5"
-        assert chosen["quick_task"] == "stimma:claude-haiku-5-5"
+        # Each slot runs one model: Agent roles deep, Fast roles fast.
+        assert chosen["chat"] == chosen["flow"] == "stimma:claude-opus-5-5"
+        assert chosen["quick_task"] == chosen["tool_assistant"] == "stimma:claude-haiku-5-5"
+
+    def test_before_slots_each_role_had_its_own_tier(self):
+        from model_tiers import PRE_SLOT_ROLE_TIERS
+
+        chosen = select_auto_models([
+            c("stimma:claude-opus-5-5", vendor="anthropic"),
+            c("stimma:claude-sonnet-5-5", vendor="anthropic"),
+            c("stimma:claude-haiku-5-5", vendor="anthropic"),
+        ], PRE_SLOT_ROLE_TIERS)
+        assert chosen["tool_assistant"] == chosen["flow"] == "stimma:claude-sonnet-5-5"
 
     def test_fable_never_auto_selected(self):
         chosen = select_auto_models([
@@ -118,9 +127,8 @@ class TestSelectAutoModels:
             c("openai:gpt-6.2-sol", vendor="openai", model_id="gpt-6.2-sol"),
             c("openai:gpt-6-luna", vendor="openai", model_id="gpt-6-luna"),
         ])
-        assert chosen["chat"] == "openai:gpt-6.2-astra"
-        assert chosen["tool_assistant"] == "openai:gpt-6.2-sol"
-        assert chosen["quick_task"] == "openai:gpt-6-luna"
+        assert chosen["chat"] == chosen["flow"] == "openai:gpt-6.2-astra"
+        assert chosen["quick_task"] == chosen["tool_assistant"] == "openai:gpt-6-luna"
 
     def test_multiple_local_models_span_tiers(self):
         chosen = select_auto_models([
@@ -147,8 +155,7 @@ class TestSelectAutoModels:
         ])
         assert chosen["chat"] == "stimma:claude-opus-5-5"
         assert chosen["quick_task"] == "stimma:claude-haiku-5-5"
-        # No balanced model in the family; tool assistant biases up, not down.
-        assert chosen["tool_assistant"] == "stimma:claude-opus-5-5"
+        assert chosen["tool_assistant"] == "stimma:claude-haiku-5-5"
 
 
 class TestSeedEffort:

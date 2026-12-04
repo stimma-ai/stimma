@@ -1,6 +1,8 @@
 <script setup lang="ts">
 /**
- * The four LLM role selectors, shared by profile settings and project settings.
+ * The profile's two model slots, Agent and Fast, shared by profile settings and
+ * project settings. Agent runs chats and flows; Fast runs the tool screen,
+ * Fluent, Improve and quick tasks.
  *
  * Automatic and inheritance are never options in a menu — nobody picks them,
  * they are what happens when nothing is set. A row always shows the model
@@ -13,7 +15,6 @@
  * still legible where it can be acted on: the section's "Reset to defaults"
  * appears only when something is set.
  */
-import { flowsEnabled } from '../../composables/useExperimentalFlows'
 import { computed, onMounted } from 'vue'
 import { useAvailableModels } from '../../composables/useAvailableModels'
 import { resolveModelVendorId } from '../../utils/modelVendors'
@@ -40,28 +41,8 @@ const emit = defineEmits<{
 const { selectableModels, roleDefaults, fetchModels } = useAvailableModels()
 
 const ROLES = [
-  {
-    key: 'quick_task',
-    label: 'Quick Tasks',
-    description: 'Captions, chat names, background work.',
-  },
-  {
-    key: 'tool_assistant',
-    label: 'Tool Screen',
-    description: `Used for the assistant, prompt enhancement, and ${PROMPT_BRAND}.`,
-  },
-  {
-    key: 'chat',
-    label: 'New Chats',
-    description: 'The model that new chats use by default.',
-  },
-  {
-    key: 'flow',
-    label: 'Flows',
-    // Flows run on a deterministic execution environment; an LLM is something
-    // they call, not something they run on.
-    description: 'The model that is used inside of flow steps.',
-  },
+  { key: 'agent', label: 'Agent', description: 'Chats and longer tasks.' },
+  { key: 'fast', label: 'Fast', description: `Tool screen, ${PROMPT_BRAND}, and quick tasks.` },
 ]
 
 function optionFor(model: any) {
@@ -74,12 +55,23 @@ function optionFor(model: any) {
     // name still gets the full width.
     description: modelSourceLine(model),
     meta: model.cost_tier || '',
+    tag: model.legacy ? 'Legacy' : undefined,
   }
+}
+
+/** The chat picker's connection order: local servers, plans, API keys, then Stimma Cloud. */
+function connectionRank(model: any) {
+  if (model.source === 'stimma_cloud') return 3
+  if (model.source === 'endpoint' || model.provider_kind === 'local') return 0
+  if (['claude', 'chatgpt', 'antigravity'].includes(model.provider_kind)) return 1
+  return 2
 }
 
 const modelOptions = computed(() => selectableModels.value
   .filter(model => model.source !== 'auto' && !model.collapsed)
-  .map(optionFor))
+  .map((model, index) => ({ model, index }))
+  .sort((a, b) => connectionRank(a.model) - connectionRank(b.model) || a.index - b.index)
+  .map(({ model }) => optionFor(model)))
 
 /** Whether this row is running on something the user actually chose. */
 function isExplicit(role: string) {
@@ -164,8 +156,9 @@ onMounted(() => fetchModels(props.projectId ?? null, true))
 <template>
   <div>
     <div
-      v-for="role in ROLES.filter(r => flowsEnabled || r.key !== 'flow')"
+      v-for="role in ROLES"
       :key="role.key"
+      :data-model-slot="role.key"
       class="flex items-center justify-between gap-1 border-b border-edge-subtle py-2.5 last:border-b-0"
     >
       <span class="min-w-0">

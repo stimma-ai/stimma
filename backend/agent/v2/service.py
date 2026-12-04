@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional
 
 from llm import FinishReason, llm_completion, QuotaExceededError, ContentFilteredError, Usage, classify_provider_http_error, is_auto_tool_choice_unsupported_error, strip_thinking_tags
 from llm_correlation import llm_correlation_context
-from llm_resolver import get_effective_llm_config, get_chat_llm_config, resolve_chat_effort, resolve_chat_model_slug, LLMNotConfiguredError, LLMInsufficientBalanceError, LLMUnavailableError
+from llm_resolver import get_effective_llm_config, get_chat_llm_config, read_project_slot, resolve_chat_effort, resolve_chat_model_slug, LLMNotConfiguredError, LLMInsufficientBalanceError, LLMUnavailableError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -1589,18 +1589,9 @@ async def _run_agentic_loop_inner(
     resolved_config = await resolve_agent_config(chat, session)
 
     # Resolve the effective model + effort for this chat (chat -> project -> profile)
-    project_default_slug = None
-    project_effort = None
-    if chat.project_id:
-        from database import Project
-        from sqlalchemy import select as sa_select
-        proj_result = await session.execute(
-            sa_select(Project.chat_model_slug, Project.chat_effort)
-            .where(Project.id == chat.project_id)
-        )
-        proj_row = proj_result.first()
-        if proj_row:
-            project_default_slug, project_effort = proj_row
+    project_default_slug, project_effort = await read_project_slot(
+        session, chat.project_id, "chat"
+    )
     effective_model_slug = resolve_chat_model_slug(
         chat.model_slug, project_default_slug
     )
@@ -2356,14 +2347,7 @@ async def _resume_delegate_after_permission(
     }
 
     # Resolve model slug for this chat
-    _project_default = None
-    if chat.project_id:
-        from database import Project
-        from sqlalchemy import select as sa_select
-        _proj_r = await session.execute(
-            sa_select(Project.chat_model_slug).where(Project.id == chat.project_id)
-        )
-        _project_default = _proj_r.scalar_one_or_none()
+    _project_default, _ = await read_project_slot(session, chat.project_id, "chat")
     from config import get_settings as _get_settings
     _eff_slug = resolve_chat_model_slug(
         chat.model_slug, _project_default
@@ -2534,14 +2518,7 @@ async def resume_after_hitl(
         project_workspace_dir = get_project_workspace(chat.project_id)
 
         # Resolve model slug for this chat
-        _project_default_slug = None
-        if chat.project_id:
-            from database import Project
-            from sqlalchemy import select as sa_select
-            _proj_result = await session.execute(
-                sa_select(Project.chat_model_slug).where(Project.id == chat.project_id)
-            )
-            _project_default_slug = _proj_result.scalar_one_or_none()
+        _project_default_slug, _ = await read_project_slot(session, chat.project_id, "chat")
         from config import get_settings as _get_settings
         _effective_model_slug = resolve_chat_model_slug(
             chat.model_slug, _project_default_slug

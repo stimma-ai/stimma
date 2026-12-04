@@ -15,6 +15,8 @@ profiles:
   - id: __PROFILE_ID__
     name: "Default"
     folders: []
+    # Chat models through Stimma credits (Settings > Account, Legacy).
+    cloud_chat_models: false
     markers:
       - name: favorite
         icon_svg: heroicons:heart

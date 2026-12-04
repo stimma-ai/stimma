@@ -1999,24 +1999,20 @@ async def test_replace_repoints_profile_role_selections(swap_app):
 
     client = swap_app.client
     await client.patch("/api/settings/agent", json={"models": {
-        "chat": {"model": OLD, "effort": "low"},       # new-model has no "low"
-        "tool_assistant": {"model": OLD, "effort": "high"},
-        "quick_task": {"model": OLD, "effort": "off"},
-        "flow": {"model": OTHER, "effort": "high"},
+        "agent": {"model": OLD, "effort": "low"},       # new-model has no "low"
+        "fast": {"model": OLD, "effort": "off"},
     }})
 
     await _swap(client)
 
     models = (await client.get("/api/settings/agent")).json()["models"]
-    assert models["chat"] == {"model": NEW, "effort": None}
-    assert models["tool_assistant"] == {"model": NEW, "effort": "high"}
-    assert models["quick_task"] == {"model": NEW, "effort": "off"}
-    assert models["flow"] == {"model": OTHER, "effort": "high"}
+    assert models["agent"] == {"model": NEW, "effort": None}
+    assert models["fast"] == {"model": NEW, "effort": "off"}
     persisted = yaml.safe_load(app_dirs.get_config_path().read_text())
-    assert persisted["profiles"][0]["agent"]["models"]["chat"] == {"model": NEW, "effort": None}
+    assert persisted["profiles"][0]["agent"]["models"]["agent"] == {"model": NEW, "effort": None}
     from config import reload_settings
     reloaded = reload_settings().get_agent_for_profile("default").models
-    assert (reloaded.quick_task.model, reloaded.quick_task.effort) == (NEW, "off")
+    assert (reloaded.fast.model, reloaded.fast.effort) == (NEW, "off")
 
 
 @pytest.mark.asyncio
@@ -2178,14 +2174,14 @@ async def test_a_failed_database_repoint_saves_nothing_and_can_be_retried(swap_a
     provider = next(p for p in get_settings().llm_providers if p.id == "local-gpu")
     assert [model.id for model in provider.models] == [OLD]
     assert (await client.get(f"/api/chats/{chat['id']}")).json()["model_slug"] == OLD
-    assert (await client.get("/api/settings/agent")).json()["models"]["chat"]["model"] == OLD
+    assert (await client.get("/api/settings/agent")).json()["models"]["agent"]["model"] == OLD
 
     response = await client.patch("/api/models/providers/local-gpu", json=request)
 
     assert response.status_code == 200, response.text
     assert [model["id"] for model in response.json()["models"]] == [NEW]
     assert (await client.get(f"/api/chats/{chat['id']}")).json()["model_slug"] == NEW
-    assert (await client.get("/api/settings/agent")).json()["models"]["chat"]["model"] == NEW
+    assert (await client.get("/api/settings/agent")).json()["models"]["agent"]["model"] == NEW
 
 
 @pytest.mark.asyncio

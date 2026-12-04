@@ -20,7 +20,7 @@ const local = route('local-1:qwen38', 'provider', { name: 'qwen38', model_vendor
 const auto = { slug: 'auto', source: 'auto', name: 'Auto: GPT-6.1 Sol', available: true, status: 'available', resolved_slug: chatgpt.slug }
 const many = Array.from({ length: 14 }, (_, i) => route(`openrouter-1:model-${i}`, 'provider', { name: `Model ${i}`, provider_id: 'openrouter-1', provider_kind: 'openrouter', provider_name: 'OpenRouter' }))
 
-async function boot(t, { modelSlug = null, roles = {}, catalogFailures = 0, extra = [] } = {}) {
+async function boot(t, { modelSlug = null, roles = {}, catalogFailures = 0, extra = [], roleDefaults = {} } = {}) {
   let failuresLeft = catalogFailures
   const browser = await chromium.launch()
   t.after(() => browser.close())
@@ -29,7 +29,7 @@ async function boot(t, { modelSlug = null, roles = {}, catalogFailures = 0, extr
     const path = new URL(route.request().url()).pathname
     if (path === '/') return route.fulfill({ contentType: 'text/html', body: '<div id="app"></div><div id="settings"></div>' })
     if (path.endsWith('/models/available') && failuresLeft > 0) { failuresLeft--; return route.fulfill({ status: 502, json: { detail: 'unavailable' } }) }
-    if (path.endsWith('/models/available')) return route.fulfill({ json: { models: [auto, cloud, key, chatgpt, local, ...extra], global_default: 'auto', cloud_status: 'available', llm_configured: true } })
+    if (path.endsWith('/models/available')) return route.fulfill({ json: { models: [auto, cloud, key, chatgpt, local, ...extra], global_default: 'auto', role_defaults: roleDefaults, cloud_status: 'available', llm_configured: true } })
     return route.fulfill({ json: {} })
   })
   await page.goto('http://chat-model-picker.test/')
@@ -76,8 +76,8 @@ test('the gear opens AI connections', async t => {
 })
 
 test('settings offer one route, plus the one a row is already pinned to', async t => {
-  // Quick tasks is the first row.
-  const page = await boot(t, { roles: { quick_task: cloud.slug } })
+  // Agent is the first row.
+  const page = await boot(t, { roles: { agent: cloud.slug } })
   await page.locator('#settings button').first().click()
   await expect(page.getByText('Uses Stimma Account credits')).toHaveCount(1)
   await expect(page.getByText('Uses your OpenAI balance')).toHaveCount(0)
@@ -87,4 +87,12 @@ test('a failed first catalog read retries on its own instead of spinning forever
   const page = await boot(t, { catalogFailures: 2 })
   await expect(page.locator('#app button')).toContainText('GPT-6.1 Sol')
   await expect(page.locator('#app button svg.animate-spin')).toHaveCount(0)
+})
+
+test('the models this profile runs as Agent and Fast are named in the menu', async t => {
+  const resolved = slug => ({ resolved: { model: slug, effort: null, levels: [] } })
+  const { dialog } = await openPicker(t, { roleDefaults: { agent: resolved(chatgpt.slug), fast: resolved(local.slug) } })
+  await expect(dialog.locator('[data-model-group="chatgpt"] [data-slot-tag]')).toHaveText(['Agent'])
+  await expect(dialog.locator('[data-model-group^="local:"] [data-slot-tag]')).toHaveText(['Fast'])
+  await expect(dialog.locator('[data-slot-tag]')).toHaveCount(2)
 })

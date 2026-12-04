@@ -81,6 +81,8 @@ def _get_builtin_default_config() -> dict:
             'name': 'Default',
             # Note: database is not specified - it's always stimma_v1.db in the profile folder
             'folders': [],
+            # A new install starts without Stimma Cloud chat models.
+            'cloud_chat_models': False,
             'markers': [
                 {
                     'name': 'favorite',
@@ -616,18 +618,57 @@ class RoleModelSelection(BaseModel):
         return LLMReasoningConfig._yaml_level(value)
 
 
+# Which of a profile's two model slots each LLM role runs on. Call sites keep
+# naming the finer role (it still sets tiering and effort), but the person picks
+# only two models: Agent for chats and flows, Fast for everything quick.
+ROLE_SLOTS: Dict[str, str] = {
+    "chat": "agent",
+    "flow": "agent",
+    "quick_task": "fast",
+    "tool_assistant": "fast",
+}
+MODEL_SLOTS = ("agent", "fast")
+# Older configs stored one selection per role. The first of each pair that was
+# actually set becomes the slot; the tool screen's own choice yields to quick tasks.
+_SLOT_SOURCES = {"agent": ("chat", "flow"), "fast": ("quick_task", "tool_assistant")}
+
+
+def slot_for_role(role: str) -> str:
+    """The model slot a role runs on; a slot name maps to itself."""
+    if role in MODEL_SLOTS:
+        return role
+    return ROLE_SLOTS.get(role, "agent")
+
+
 class ProfileAgentModels(BaseModel):
-    """Per-profile model selection for each LLM role.
+    """Per-profile model selection: the Agent slot and the Fast slot.
 
     ``auto`` resolves against whatever models the install actually has (see
     model_tiers.py). Profiles carry different privacy and cost postures — one
     local-only, one on frontier models — so these never fall back to a global
     value; ``auto`` is the only cross-install default that can be honest.
     """
-    quick_task: RoleModelSelection = RoleModelSelection()      # chat titles
-    tool_assistant: RoleModelSelection = RoleModelSelection()  # ToolView assistant
-    chat: RoleModelSelection = RoleModelSelection()            # chat agent + sub-agents
-    flow: RoleModelSelection = RoleModelSelection()            # new flow programs
+    agent: RoleModelSelection = RoleModelSelection()  # chats, sub-agents, flows
+    fast: RoleModelSelection = RoleModelSelection()   # tool screen, Fluent, quick tasks
+
+    @model_validator(mode="before")
+    @classmethod
+    def fold_role_selections(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        if any(slot in value for slot in MODEL_SLOTS):
+            return {slot: value[slot] for slot in MODEL_SLOTS if slot in value}
+        folded = {}
+        for slot, roles in _SLOT_SOURCES.items():
+            for role in roles:
+                selection = value.get(role)
+                if selection is None:
+                    continue
+                parsed = RoleModelSelection.model_validate(selection)
+                if (parsed.model or "auto") != "auto" or parsed.effort:
+                    folded[slot] = parsed
+                    break
+        return folded
 
 
 class ProfileAgentConfig(BaseModel):
@@ -690,6 +731,10 @@ class ProfileConfig(BaseModel):
     pin_hash: Optional[str] = None  # bcrypt hash of profile PIN (None = no PIN required)
     pin_idle_timeout_minutes: int = 30  # Minutes of inactivity before PIN is required again
     agent: ProfileAgentConfig = ProfileAgentConfig()  # Per-profile agent settings
+    # Stimma Cloud chat models in the pickers and in automatic selection. Off for
+    # new profiles. None means not decided yet (a profile from before this
+    # setting): it stays on until startup decides it from what the profile uses.
+    cloud_chat_models: Optional[bool] = None
 
 
 class FrameCountConfig(BaseModel):
@@ -1002,6 +1047,9 @@ class Settings(BaseSettings):
     # (routes/settings.py) — bumping that constant re-runs the wizard for
     # everyone who hasn't seen the current one.
     setup_wizard_seen_version: int = 0
+    # No longer read: each profile now records its own cloud_chat_models
+    # decision. Kept so a config that has it still loads.
+    cloud_chat_models_migrated: bool = False
     # Last first-run-tour version this install has completed/dismissed.
     # The three-coachmark sidebar tour auto-shows whenever this is behind
     # FIRST_RUN_TOUR_VERSION (routes/settings.py) — bumping that constant
@@ -1152,7 +1200,7 @@ class Settings(BaseSettings):
     def get_role_selection(
         self, role: str, profile_id: Optional[str] = None
     ) -> "RoleModelSelection":
-        """A profile's model + effort for an LLM role.
+        """A profile's model + effort for an LLM role (read from the role's slot).
 
         Returns the automatic default for an unknown role rather than raising —
         a new role added to a call site before it exists in config should
@@ -1162,7 +1210,7 @@ class Settings(BaseSettings):
             from core.profile_context import get_current_profile
             profile_id = get_current_profile()
         models = self.get_agent_for_profile(profile_id).models
-        return getattr(models, role, None) or RoleModelSelection()
+        return getattr(models, slot_for_role(role), None) or RoleModelSelection()
 
     def get_role_model_slug(self, role: str, profile_id: Optional[str] = None) -> str:
         """The model slug a profile has selected for an LLM role."""
@@ -1473,10 +1521,9 @@ class Settings(BaseSettings):
                         additional_instructions=agent_data.get('additional_instructions', ''),
                         memory=agent_data.get('memory', ''),
                         tool_config=tool_config,
-                        models=ProfileAgentModels(**{
-                            key: value
-                            for key, value in models_data.items()
-                            if key in ProfileAgentModels.model_fields and value
+                        # Older configs name four roles; the model folds them into slots.
+                        models=ProfileAgentModels.model_validate({
+                            key: value for key, value in models_data.items() if value
                         }),
                     )
 
@@ -1510,6 +1557,7 @@ class Settings(BaseSettings):
                     pin_hash=profile.get('pin_hash'),
                     pin_idle_timeout_minutes=profile.get('pin_idle_timeout_minutes', 30),
                     agent=profile_agent,
+                    cloud_chat_models=profile.get('cloud_chat_models'),
                 ))
             config_data['profiles'] = parsed_profiles
         else:

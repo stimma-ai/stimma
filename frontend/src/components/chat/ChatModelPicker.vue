@@ -119,6 +119,7 @@
                 :class="modelButtonClass(model)"
               >
                 <span class="min-w-0 flex-1 truncate text-sm" :class="group.warn ? 'text-content-tertiary' : 'text-content'">{{ model.name }}</span>
+                <Tag v-for="slot in slotTags[model.slug] || []" :key="slot" data-slot-tag>{{ slot }}</Tag>
                 <svg v-if="isSelectedModel(model)" class="h-4 w-4 shrink-0 text-selection" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor">
                   <path stroke-linecap="round" stroke-linejoin="round" d="m4.5 12.75 6 6 9-13.5" />
                 </svg>
@@ -304,6 +305,15 @@ const groups = computed(() => {
   return [...byId.values()]
     .sort((a, b) => a.rank - b.rank)
     .map(group => ({ ...group, models: group.rank === 1 ? group.models : sortModelsByBrand(group.models) }))
+})
+/** Which models this profile runs as Agent and Fast, named beside them. */
+const slotTags = computed(() => {
+  const tags = {}
+  for (const [slot, label] of [['agent', 'Agent'], ['fast', 'Fast']]) {
+    const slug = roleDefaults.value?.[slot]?.resolved?.model
+    if (slug) (tags[slug] ||= []).push(label)
+  }
+  return tags
 })
 const modelCount = computed(() => connectedModels.value.length)
 const showSearch = computed(() => modelCount.value > SEARCH_THRESHOLD)
