@@ -549,3 +549,229 @@ async def test_context_overflow_is_a_typed_card(client, db_session, local_chat, 
     await turn_ends(events, local_chat)
     card = events.created(local_chat, "error")[-1]
     assert meta(card)["error_type"] == "context_overflow"
+
+
+# -- runtime scenarios on the in-process driver -----------------------------------------
+
+
+async def test_s04_s05_long_run_code_detaches_and_its_finish_wakes_the_chat(client, db_session, local_chat, events,
+                                                                            fake, monkeypatch):
+    from agent_runtime import ledger
+
+    monkeypatch.setattr(ledger, "DETACH_AFTER_SECONDS", 1.0)
+    fake.script(Reply(tool_calls=[ToolCall("run_code", {"code": SLOW_CODE.format(seconds=4)})]),
+                Reply(text="It's running in the background."),
+                Reply(text="The background step finished."))
+    await send(client, local_chat, "run the long step")
+    stopped = await turn_ends(events, local_chat)
+    assert stopped[-1]["reason"] == "completed"
+    job = [j for j in await jobs(db_session, local_chat) if j.tool_name == "run_code"][0]
+    assert job.state == "detached" and job.bg_id, (job.state, job.bg_id)
+    assert "in the background as task bg-" in json.dumps(fake.main_requests()[-1].body["messages"][-1])
+    # The finish arrives as a notification and wakes the idle chat for one more turn.
+    await events.wait(lambda: "The background step finished." in replies(events, local_chat), 30)
+    assert len(events.of("agent_started", local_chat)) == 2
+    assert "slept 4" in fake.main_requests()[-1].raw
+
+
+async def test_s06_timer_fires_after_a_restart(client, db_session, local_chat, events, fake):
+    from datetime import datetime, timedelta
+
+    from agent.v2 import timers
+    from agent_runtime.actor import actors
+    from database import AgentTimer
+
+    note = new_canary("timer")
+    async with db_session() as session:
+        await timers.create_timer(session, local_chat, minutes=5, note=f"check the render {note}", repeat=False)
+    # The backend "restarts": no actor for the chat; the timer row is all there is.
+    actors._actors.pop(("default", local_chat), None)
+    async with db_session() as session:
+        row = (await session.execute(select(AgentTimer).where(AgentTimer.chat_id == local_chat))).scalar_one()
+        row.fire_at = datetime.utcnow() - timedelta(seconds=1)
+        await session.commit()
+    fake.script(Reply(text="Checked the render."))
+    assert await timers.fire_due_timers("default") == 1
+    await events.wait(lambda: "Checked the render." in replies(events, local_chat), 30)
+    assert note in fake.main_requests()[-1].raw
+
+
+async def test_s14_a_lost_session_rebuilds_from_items_with_media_and_replays_nothing(client, db_session, local_chat,
+                                                                                    events, fake):
+    from PIL import Image
+
+    from agent.v2.workspace import get_workspace_dir
+    from agent_runtime.actor import actors
+
+    workspace = Path(get_workspace_dir(local_chat, None))
+    workspace.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (40, 40), (20, 160, 40)).save(workspace / "green.png")
+    fake.script(Reply(tool_calls=[ToolCall("view_image", {"path": "green.png"})]), Reply(text="Green."))
+    await send(client, local_chat, "look at green.png")
+    await turn_ends(events, local_chat)
+    actor = actors.existing("default", local_chat)
+    await actor.close()
+    actors._actors.pop(("default", local_chat), None)
+
+    fake.script(Reply(text="Still green."))
+    await send(client, local_chat, "what color was it?")
+    await turn_ends(events, local_chat, 2)
+    messages = fake.main_requests()[-1].body["messages"]
+    assert any(isinstance(m.get("content"), list) and any(p.get("type") == "image_url" for p in m["content"])
+               for m in messages if m["role"] == "tool"), "the earlier image is in the rebuilt history"
+    assert len([j for j in await jobs(db_session, local_chat) if j.tool_name == "view_image"]) == 1
+
+
+async def test_s16_switching_provider_mid_chat_keeps_the_conversation(client, db_session, providers, events, fake):
+    from agent_runtime.actor import actors
+    from database import Chat
+
+    chat_id = await new_chat(db_session, providers["chat"].models[0].id)
+    try:
+        said = new_canary("before")
+        fake.script(Reply(text="Noted on the local model."))
+        await send(client, chat_id, f"remember {said}")
+        await turn_ends(events, chat_id)
+        assert fake.main_requests()[-1].api == "chat"
+        async with db_session() as session:
+            chat = await session.get(Chat, chat_id)
+            chat.model_slug = providers["responses"].models[0].id
+            await session.commit()
+        fake.script(Reply(text="Noted on the key."))
+        await send(client, chat_id, "and now?")
+        await turn_ends(events, chat_id, 2)
+        request = fake.main_requests()[-1]
+        assert request.api == "responses" and said in request.raw
+        assert replies(events, chat_id)[-1] == "Noted on the key."
+    finally:
+        await actors.forget("default", chat_id)
+
+
+async def test_s23_a_local_only_chat_starts_no_harness_and_calls_only_the_local_server(
+        client, db_session, local_chat, events, fake, monkeypatch):
+    import httpx
+
+    from ai_connections import claude_launch
+
+    def no_harness(*args, **kwargs):
+        raise AssertionError("a harness program was started for a local chat")
+
+    monkeypatch.setattr(claude_launch, "client", no_harness)
+    hosts = []
+    original = httpx.AsyncClient.send
+
+    async def record(self, request, *args, **kwargs):
+        hosts.append(request.url.host)
+        return await original(self, request, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", record)
+    fake.script(Reply(tool_calls=[ToolCall("glob", {"pattern": "*"})]), Reply(text="Local only."))
+    await send(client, local_chat, "hello")
+    await turn_ends(events, local_chat)
+    assert replies(events, local_chat) == ["Local only."]
+    model_hosts = {h for h in hosts if h not in ("test", "testserver")}
+    assert model_hosts == {"127.0.0.1"}, hosts
+
+
+async def test_s24_lockdown_runs_hosted_choices_on_the_local_model(client, db_session, providers, events, fake,
+                                                                   monkeypatch):
+    from agent_runtime.actor import actors
+    from privacy_lockdown import PRIMARY_ENV
+
+    monkeypatch.setenv(PRIMARY_ENV, "1")
+    for wire in ("responses", "chatgpt"):
+        chat_id = await new_chat(db_session, providers[wire].models[0].id)
+        try:
+            before = len(fake.main_requests())
+            fake.script(Reply(text="from the local model"))
+            await send(client, chat_id, "hello")
+            await turn_ends(events, chat_id)
+            sent = fake.main_requests()[before:]
+            assert sent and {r.api for r in sent} == {"chat"}, [r.api for r in sent]
+            assert all(r.model == WIRES["chat"][1] for r in sent)
+        finally:
+            await actors.forget("default", chat_id)
+
+
+async def test_s27_flow_chat_runs_with_flow_tools_and_a_broken_build_gets_one_nudge(client, db_session, providers,
+                                                                                     events, fake):
+    from agent_runtime.actor import actors
+    from database import Chat
+
+    flow = (await client.post("/api/flows", json={"name": "Runtime flow"})).json()
+    async with db_session() as session:
+        row = Chat(name="Flow chat", model_slug=providers["chat"].models[0].id, flow_id=flow["id"])
+        session.add(row)
+        await session.commit()
+        chat_id = row.id
+    try:
+        fake.script(Reply(tool_calls=[ToolCall("write_file", {"file_path": "program.py",
+                                                              "content": "def broken(:\n    pass\n"})]),
+                    Reply(text="I'll fix it later."),
+                    Reply(text="Fixed now."))
+        await send(client, chat_id, "build the flow")
+        await turn_ends(events, chat_id)
+        first = [r for r in fake.main_requests() if "build the flow" in r.raw][0]
+        offered = set(first.tool_names())
+        assert "flow_update" in offered and "run_code" not in offered and "finish" not in offered
+        results = await items(db_session, chat_id, "tool_result")
+        assert any("FAILED to build" in (r.tool_result or "") for r in results), [r.tool_result for r in results]
+        assert replies(events, chat_id)[-1] == "Fixed now."
+        assert "reported unresolved work" in fake.main_requests()[-1].raw
+    finally:
+        await actors.forget("default", chat_id)
+
+
+async def test_s28_outside_start_runs_on_the_actor_and_survives_takeover(client, db_session, local_chat, events,
+                                                                         fake):
+    import threading
+
+    from agent import run_agent
+    from database import Chat, ChatItem
+    from utils.websocket import ws_manager
+
+    async with db_session() as session:
+        session.add(ChatItem(chat_id=local_chat, item_type="user_message", message_text="outside brief"))
+        await session.commit()
+    fake.script(Reply(text="Brief done."))
+    async with db_session() as session:
+        chat = await session.get(Chat, local_chat)
+        await asyncio.wait_for(run_agent(chat, "outside brief", session, ws_manager), 30)
+    # The outside start waited for the actor's turn.
+    assert replies(events, local_chat) == ["Brief done."]
+
+    # Taken over from the desktop while the next outside turn runs: the waiter is
+    # canceled, the turn carries on.
+    hold = threading.Event()
+    async with db_session() as session:
+        session.add(ChatItem(chat_id=local_chat, item_type="user_message", message_text="second brief"))
+        await session.commit()
+    fake.script(Reply(text="Second done.", hold=hold))
+    async with db_session() as session:
+        chat = await session.get(Chat, local_chat)
+        waiter = asyncio.create_task(run_agent(chat, "second brief", session, ws_manager))
+
+        async def requested():
+            return fake.pending() == 0
+        await wait_until(requested, 30)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+    hold.set()
+    await events.wait(lambda: "Second done." in replies(events, local_chat), 30)
+
+
+async def test_s35_unknown_generation_outcomes_reach_the_model_and_are_not_resubmitted(client, db_session, local_chat,
+                                                                                       events, fake):
+    from database import RuntimeIntent
+
+    async with db_session() as session:
+        session.add(RuntimeIntent(chat_id=local_chat, intent_id="gen-lost-1", generation_job_id=4242,
+                                  state="outcome_unknown"))
+        await session.commit()
+    fake.script(Reply(text="I'll ask before retrying."))
+    await send(client, local_chat, "did my render finish?")
+    await turn_ends(events, local_chat)
+    request = fake.main_requests()[-1]
+    assert "generation jobs 4242" in request.raw and "ask before retrying" in request.raw
+    assert not await jobs(db_session, local_chat)

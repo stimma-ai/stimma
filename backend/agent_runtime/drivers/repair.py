@@ -55,6 +55,12 @@ EMPTY_NUDGE = (
     "Reply with a message now, or make the appropriate tool call if there is work to do.\n"
     "</system-reminder>"
 )
+CONTINUATION_NUDGE = (
+    "<system-reminder>\n"
+    "Your last tool call reported unresolved work (the flow build is still broken). "
+    "Continue with the tool call that fixes it — do not end on a narration-only message.\n"
+    "</system-reminder>"
+)
 INCOMPLETE_TEXT = ("The model stopped responding before I could finish, so I've paused here. "
                    "Tell me to continue and I'll pick up from the work already done.")
 
@@ -168,8 +174,12 @@ def calls_of(response: ModelResponse) -> list[ToolCallPart]:
     return [p for p in response.parts if isinstance(p, ToolCallPart)]
 
 
-def nudge_for(response: Optional[ModelResponse]) -> Optional[str]:
-    """The one retry a reply that ended the run gets, or None when it's a real ending."""
+def nudge_for(response: Optional[ModelResponse], *, unfinished: bool = False) -> Optional[str]:
+    """The one retry a reply that ended the run gets, or None when it's a real ending.
+
+    ``unfinished``: a tool in the last step reported work still to do (a flow
+    program that doesn't build), so a narration-only ending isn't one.
+    """
     if response is None:
         return None
     text = text_of(response)
@@ -179,6 +189,8 @@ def nudge_for(response: Optional[ModelResponse]) -> Optional[str]:
         return MARKUP_NUDGE
     if response.finish_reason == "length":
         return TRUNCATED_NUDGE
+    if unfinished:
+        return CONTINUATION_NUDGE
     return None
 
 

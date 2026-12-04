@@ -375,6 +375,7 @@ class PydanticSession:
         self._schemas: Optional[list[dict]] = None
         self._agent: Optional[Agent] = None
         self._closed = False
+        self._unfinished = False  # a tool in the last step reported work still to do
 
     # -- what the actor calls --------------------------------------------------
 
@@ -457,6 +458,7 @@ class PydanticSession:
             BinaryContent(data=base64.b64decode(i["data"]), media_type=i.get("media_type", "image/jpeg"))
             for i in item.images]]
         nudged = False
+        self._unfinished = False
         try:
             with llm_correlation_context(self._agent_context, chat_id=self.chat_id):
                 while True:
@@ -469,9 +471,10 @@ class PydanticSession:
                         totals.taken_in.extend(s.uid for s in steers)
                         prompt = [p.content for p in self._steer_parts(steers)]
                         continue
-                    nudge = repair.nudge_for(last)
+                    nudge = repair.nudge_for(last, unfinished=self._unfinished)
                     if nudge and not nudged:
                         nudged = True
+                        self._unfinished = False
                         prompt = nudge
                         continue
                     if nudge:
@@ -516,6 +519,8 @@ class PydanticSession:
                     last = node.model_response
                     totals.steps += 1
                     totals.add(last)
+                    if repair.calls_of(last):
+                        self._unfinished = False  # a new batch supersedes the last one's report
                     self._project(last)
                 node = await run.next(node)
             history[:] = run.all_messages()
@@ -687,8 +692,17 @@ class PydanticSession:
             return repair.CUT_OFF_TEXT
         if repair.INVALID_ARGS_KEY in args:
             return f"Error: The arguments for {name} must be a JSON object, so the call was not run."
+        from ..tool_calls import continuation_flags
+
         self._emit(ToolUse(tool_use_id=tool_use_id, name=name))
-        receipt = await dispatch.call(self.grant, tool_use_id, name, args, model_slug=self.route.model_slug)
+        flags: list[bool] = []
+        token = continuation_flags.set(flags)
+        try:
+            receipt = await dispatch.call(self.grant, tool_use_id, name, args, model_slug=self.route.model_slug)
+        finally:
+            continuation_flags.reset(token)
+        if flags:
+            self._unfinished = True
         await self._stamp_state(tool_use_id)
         self._emit(ToolResultCommitted(tool_use_id=tool_use_id, is_error=receipt.is_error,
                                        text=receipt.summary(400)))

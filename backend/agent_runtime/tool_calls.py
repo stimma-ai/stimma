@@ -10,6 +10,7 @@ comes in as arguments.
 from __future__ import annotations
 
 import json
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
@@ -18,6 +19,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.logging import get_logger
 
 log = get_logger(__name__)
+
+# Where a tool reports unfinished work (a flow program that no longer builds),
+# for a caller that can't pass ``needs_continuation_out`` itself: an in-process
+# driver sets it around ``dispatch.call``, and the job's task inherits it.
+continuation_flags: ContextVar[Optional[list[bool]]] = ContextVar("continuation_flags", default=None)
 
 
 def tool_scope(chat) -> str:
@@ -159,6 +165,8 @@ async def execute_tool(
             usage_out: dict = {}
             kwargs["_llm_usage_out"] = usage_out
             kwargs["_injected_messages"] = injected_messages
+            if needs_continuation_out is None:
+                needs_continuation_out = continuation_flags.get()
             if needs_continuation_out is not None:
                 kwargs["_needs_continuation_out"] = needs_continuation_out
             if extra_kwargs:

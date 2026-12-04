@@ -10,6 +10,8 @@ import json
 
 import pytest
 
+from tests.helpers.turns import record_turn_starts
+
 
 @pytest.fixture
 def agent_spy(monkeypatch):
@@ -20,6 +22,7 @@ def agent_spy(monkeypatch):
         calls.append({"chat_id": chat_id, "user_message": user_message})
 
     monkeypatch.setattr("routes.chats._run_agent_background", _fake_run)
+    record_turn_starts(monkeypatch, lambda chat_id: calls.append({"chat_id": chat_id, "user_message": None}))
     return calls
 
 
