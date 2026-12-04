@@ -1,0 +1,296 @@
+"""Claude through the unmodified Claude Code program, driven by the Agent SDK.
+
+Every session starts through ``ai_connections.claude_launch`` (the
+allowlisted environment, nothing inherited) with Claude Code's own tools,
+settings, skills, memory and MCP servers off: ``setting_sources=[]``,
+``tools=[]``, ``strict_mcp_config``, our MCP server only, our tools
+pre-allowed, a system prompt of our own, the chat's workspace as its working
+directory. The MCP server address and token go in a file only this user can
+read (``--mcp-config <path>``), never on the command line.
+
+At start the session must show exactly our server, connected, and exactly
+our tools; anything else ends the start with :class:`ToolsNotConnected`.
+
+Each input carries our own uuid, and Claude Code runs with
+``--replay-user-messages``: the echo of that uuid is the runtime's evidence
+that a specific input was taken in.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import shutil
+import tempfile
+from contextlib import suppress
+from pathlib import Path
+from typing import AsyncIterator, Optional
+
+from core.logging import get_logger
+
+from ..mcp.tools import SERVER_NAME, qualified
+from .base import (
+    Accepted,
+    Capabilities,
+    Compacted,
+    RateLimit,
+    Reasoning,
+    SessionSpec,
+    Started,
+    Text,
+    ToolResultCommitted,
+    ToolUse,
+    TurnEnded,
+    TurnInput,
+)
+
+log = get_logger(__name__)
+
+CAPABILITIES = Capabilities(
+    steer="tool_boundary", cancel_reaches_tools=True, parallel_tools="read_only", truncate_tail=True,
+    compaction_events=True, image_input=True, usage="plan_windows", tools_via="mcp",
+)
+# Claude Code versions the runtime's checks have passed on.
+TESTED_VERSIONS = ("2.1.325", "2.1.332")
+MCP_CONNECT_SECONDS = 20.0
+
+
+class ToolsNotConnected(RuntimeError):
+    """Claude Code started without exactly Stimma's tools attached."""
+
+
+class SessionLost(RuntimeError):
+    """The Claude Code process ended or stopped answering."""
+
+
+def _user_message(item: TurnInput) -> dict:
+    content: list[dict] = []
+    for image in item.images:
+        content.append({"type": "image", "source": {"type": "base64", "media_type": image.get("media_type", "image/jpeg"),
+                                                    "data": image["data"]}})
+    content.append({"type": "text", "text": item.text})
+    message = {"type": "user", "uuid": item.uid, "session_id": "default", "parent_tool_use_id": None,
+               "message": {"role": "user", "content": content}}
+    if item.opens_turn:
+        # Text we assembled: delivered as written (no @path expansion). A steer is
+        # the user's own words and must stay a user message, so it never sets this.
+        message["client_composed"] = True
+    return message
+
+
+async def _one(message: dict):
+    yield message
+
+
+class ClaudeSession:
+    capabilities = CAPABILITIES
+
+    def __init__(self, spec: SessionSpec) -> None:
+        self.spec = spec
+        self.client = None
+        self.session_id: Optional[str] = spec.resume
+        self.version: Optional[str] = None
+        self._config_dir: Optional[Path] = None
+        self._stderr: list[str] = []
+        self._inventory_checked = False
+
+    # -- lifecycle ----------------------------------------------------------
+
+    def _write_mcp_config(self) -> str:
+        self._config_dir = Path(tempfile.mkdtemp(prefix="stimma-claude-"))
+        os.chmod(self._config_dir, 0o700)
+        path = self._config_dir / "mcp.json"
+        config = {"mcpServers": {SERVER_NAME: {"type": "http", "url": self.spec.mcp_url,
+                                               "headers": {"Authorization": f"Bearer {self.spec.mcp_token}"}}}}
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as handle:
+            json.dump(config, handle)
+        return str(path)
+
+    def options(self):
+        from claude_agent_sdk import ClaudeAgentOptions
+
+        spec = self.spec
+        extra: dict[str, Optional[str]] = {"replay-user-messages": None}
+        if not spec.persist:
+            extra["no-session-persistence"] = None
+        kwargs = dict(
+            cli_path=spec.program,
+            cwd=spec.cwd,
+            setting_sources=[],
+            tools=[],
+            skills=[],
+            strict_mcp_config=True,
+            mcp_servers=self._write_mcp_config(),
+            allowed_tools=[qualified(n) for n in spec.tool_names],
+            system_prompt=spec.system_prompt,
+            extra_args=extra,
+            stderr=self._stderr_line,
+        )
+        if spec.model:
+            kwargs["model"] = spec.model
+        if spec.effort:
+            kwargs["effort"] = spec.effort
+        if spec.max_turns:
+            kwargs["max_turns"] = spec.max_turns
+        if spec.resume and spec.persist:
+            kwargs["resume"] = spec.resume
+            if spec.resume_at:
+                kwargs["resume_session_at"] = spec.resume_at
+            if spec.drop_turn:
+                kwargs["resume_drops_turn"] = spec.drop_turn
+            if spec.fork:
+                kwargs["fork_session"] = True
+        return ClaudeAgentOptions(**kwargs)
+
+    def _stderr_line(self, line: str) -> None:
+        self._stderr.append(line)
+        del self._stderr[:-50]
+
+    async def start(self) -> None:
+        from ai_connections import claude_launch
+
+        self.client = claude_launch.client(self.options(), self.spec.declared_env)
+        try:
+            await self.client.connect()
+        except Exception:
+            await self.close()
+            raise
+        info = await self.client.get_server_info() or {}
+        self.version = str(info.get("claude_code_version") or "") or None
+        await self._check_servers()
+
+    async def _check_servers(self) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + MCP_CONNECT_SECONDS
+        while True:
+            status = await self.client.get_mcp_status()
+            servers = status.get("mcpServers") or []
+            names = [s.get("name") for s in servers]
+            if names != [SERVER_NAME]:
+                raise ToolsNotConnected(f"unexpected MCP servers: {names}")
+            state = servers[0].get("status")
+            if state == "connected":
+                return
+            if state not in ("pending", "connecting") or loop.time() > deadline:
+                raise ToolsNotConnected(f"Stimma's tools are {state or 'missing'}")
+            await asyncio.sleep(0.2)
+
+    def check_init(self, data: dict) -> None:
+        """The session's own inventory: our server only, connected, our tools only."""
+        servers = data.get("mcp_servers") or []
+        if [(s.get("name"), s.get("status")) for s in servers] != [(SERVER_NAME, "connected")]:
+            raise ToolsNotConnected(f"servers {servers}")
+        expected = {qualified(n) for n in self.spec.tool_names}
+        tools = set(data.get("tools") or [])
+        if tools != expected:
+            raise ToolsNotConnected(f"tools differ: missing {sorted(expected - tools)}, extra {sorted(tools - expected)}")
+        self._inventory_checked = True
+
+    async def turn_check(self) -> None:
+        """At each turn start: our server is still connected."""
+        if self.client is None:
+            raise SessionLost("no session")
+        await self._check_servers()
+
+    async def send(self, item: TurnInput) -> None:
+        if self.client is None:
+            raise SessionLost("no session")
+        await self.client.query(_one(_user_message(item)))
+
+    async def interrupt(self) -> None:
+        if self.client is not None:
+            with suppress(Exception):
+                await asyncio.wait_for(self.client.interrupt(), 10)
+
+    async def close(self) -> None:
+        client, self.client = self.client, None
+        if client is not None:
+            with suppress(Exception):
+                await asyncio.wait_for(client.disconnect(), 10)
+        if self._config_dir is not None:
+            shutil.rmtree(self._config_dir, ignore_errors=True)
+            self._config_dir = None
+
+    def stderr_tail(self) -> str:
+        return "\n".join(self._stderr[-10:])
+
+    # -- events -------------------------------------------------------------
+
+    async def events(self) -> AsyncIterator:
+        """Driver events until the process ends; the caller stops reading when it wants."""
+        from claude_agent_sdk import (
+            AssistantMessage,
+            RateLimitEvent,
+            ResultMessage,
+            SystemMessage,
+            TextBlock,
+            ThinkingBlock,
+            ToolResultBlock,
+            ToolUseBlock,
+            UserMessage,
+        )
+
+        if self.client is None:
+            raise SessionLost("no session")
+        async for message in self.client.receive_messages():
+            if isinstance(message, SystemMessage):
+                if message.subtype == "init":
+                    data = message.data
+                    self.session_id = data.get("session_id") or self.session_id
+                    self.version = data.get("claude_code_version") or self.version
+                    if not self._inventory_checked:
+                        self.check_init(data)
+                    yield Started(session_id=self.session_id or "", version=self.version or "",
+                                  tools=list(data.get("tools") or []), servers=list(data.get("mcp_servers") or []))
+                elif message.subtype == "compact_boundary":
+                    meta = message.data.get("compact_metadata") or {}
+                    yield Compacted(trigger=str(meta.get("trigger") or "auto"))
+            elif isinstance(message, UserMessage):
+                if message.uuid:
+                    # Our inputs come back by the uuid we gave them; the actor
+                    # ignores uuids it didn't send (Claude Code's own messages).
+                    yield Accepted(uid=message.uuid)
+                if isinstance(message.content, list):
+                    for block in message.content:
+                        if isinstance(block, ToolResultBlock):
+                            yield ToolResultCommitted(tool_use_id=block.tool_use_id, is_error=bool(block.is_error),
+                                                      text=_text_of(block.content))
+            elif isinstance(message, AssistantMessage):
+                if message.parent_tool_use_id:
+                    continue
+                for block in message.content:
+                    if isinstance(block, ThinkingBlock) and block.thinking:
+                        yield Reasoning(text=block.thinking)
+                    elif isinstance(block, TextBlock) and block.text:
+                        yield Text(text=block.text, message_id=message.message_id, anchor=message.uuid)
+                    elif isinstance(block, ToolUseBlock):
+                        yield ToolUse(tool_use_id=block.id, name=block.name)
+            elif isinstance(message, RateLimitEvent):
+                info = message.rate_limit_info
+                yield RateLimit(status=info.status, resets_at=info.resets_at, kind=info.rate_limit_type,
+                                utilization=getattr(info, "utilization", None))
+            elif isinstance(message, ResultMessage):
+                self.session_id = message.session_id or self.session_id
+                yield TurnEnded(
+                    session_id=message.session_id, subtype=message.subtype, is_error=bool(message.is_error),
+                    result=message.result, taken_in=getattr(message, "user_message_uuids", None),
+                    usage=message.usage, model_usage=message.model_usage,
+                    api_error_status=getattr(message, "api_error_status", None),
+                    terminal_reason=getattr(message, "terminal_reason", None), duration_ms=message.duration_ms,
+                )
+
+
+def _text_of(content) -> str:
+    if isinstance(content, str):
+        return content
+    parts = []
+    for block in content or []:
+        if isinstance(block, dict) and block.get("type") == "text":
+            parts.append(str(block.get("text", "")))
+    return "\n".join(parts)
+
+
+def image_input(media_type: str, raw: bytes) -> dict:
+    return {"media_type": media_type, "data": base64.b64encode(raw).decode()}
