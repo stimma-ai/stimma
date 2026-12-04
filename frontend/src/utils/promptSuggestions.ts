@@ -7,7 +7,8 @@
  *          in brackets ("Add Detail: dog"); Add Variety writes their kind in their place, in
  *          brackets ("Add Variety: hairstyle").
  * adds     something good prompts state and this one leaves to the image model's habits,
- *          written in as a new slot ("+ Camera", "+ Face").
+ *          written in as a new slot ("+ Face", "+ Camera", "+ Light", "+ Setting", "+ Time of day"),
+ *          at most three at once.
  */
 
 /** 'detail' (Add Detail): every picture keeps the words, each a specific one of them. 'any'

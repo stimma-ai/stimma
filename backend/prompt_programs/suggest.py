@@ -10,8 +10,9 @@ phrases  up to 3 phrases the user wrote worth changing from picture to picture, 
          Detail wraps the words in brackets, Add Variety writes the kind in their place, in
          brackets.
 adds     things good prompts of this kind state and this one leaves to the image model's habits,
-         each written in as a new slot: the camera of a photo, the face of a person. They come
-         from a fixed list (ADDS); the model only says which apply.
+         each written in as a new slot: the face of a person, the camera of a photo, the light,
+         where it is, the time of day. They come from a fixed list (ADDS); the model only says
+         which apply, and at most MAX_ADDS show.
 
 The model decides meaning; code checks only structure: a phrase is an exact stretch of the
 prompt where a slot can stand, a kind is plain words, and the counts fit. [exact text] is never
@@ -33,8 +34,9 @@ from prompt_programs.slots import _VERBATIM, _line_marks, _lines, find_slots, is
 
 log = get_logger(__name__)
 
-SUGGEST_VERSION = "suggest-12"   # suggest-12: a kind may be "none" (nothing wider), and that answer is kept; "any" only for a phrase with a wider kind. suggest-11: phrases give a label for their chip. suggest-10: people listed, faces described or not. suggest-9: the person a face is offered for may be a slot; phrases on screen stay. suggest-8: phrases say detail (more specific) or any (its kind), with their kind; adds are slots from a fixed list (camera, face), no fixed words. suggest-7: "one" labels say flesh out. suggest-6: vary phrases say how. suggest-5: vary, looks and adds.
+SUGGEST_VERSION = "suggest-13"   # suggest-13: adds for the light, the setting (after the words the model names) and the time of day. suggest-12: a kind may be "none" (nothing wider), and that answer is kept; "any" only for a phrase with a wider kind. suggest-11: phrases give a label for their chip. suggest-10: people listed, faces described or not. suggest-9: the person a face is offered for may be a slot; phrases on screen stay. suggest-8: phrases say detail (more specific) or any (its kind), with their kind; adds are slots from a fixed list (camera, face), no fixed words. suggest-7: "one" labels say flesh out. suggest-6: vary phrases say how. suggest-5: vary, looks and adds.
 MAX_PHRASES, MAX_ANY = 3, 1
+MAX_ADDS = 3
 SUGGEST_TOKENS = 400
 KIND_TOKENS = 40
 NO_KIND = "none"   # the kind reply that says there is nothing wider
@@ -62,8 +64,16 @@ people: every human in the picture, each copied exactly as written, the shortest
 
 face_described: true when the prompt already says what any of their faces look like (features, expression, makeup), else false.
 
+light_stated: true when the prompt already says what the light is like (its quality, direction, color or source: "soft window light", "neon", "golden hour"), or the picture has no light to speak of (a flat logo, an icon, a pattern). Otherwise false.
+
+setting_stated: true when the prompt already says or plainly shows where the picture is (a place, a room, a backdrop, "studio portrait"), or it is a thing meant to be shown on its own (a logo, an icon, a sticker, a pattern, a product cutout). Otherwise false.
+
+setting_after: when setting_stated is false, the words of the prompt, copied exactly, right after which "in" and a place would read naturally: usually the subject and what it is doing ("fox curled up asleep", "woman reading a book"). "" otherwise.
+
+time_stated: true when the prompt already says or settles the time of day (night, dawn, sunset, golden hour, under the midday sun), or the time of day couldn't show (indoors away from windows, a studio, a logo, an abstract picture). Otherwise false.
+
 Reply with JSON only, in this shape:
-{"phrases": [{"phrase": "dog", "way": "detail", "kind": "animal", "names": "kind", "label": "dog"}], "medium": "photo", "camera_stated": false, "people": ["boy"], "face_described": false}"""
+{"phrases": [{"phrase": "dog", "way": "detail", "kind": "animal", "names": "kind", "label": "dog"}], "medium": "photo", "camera_stated": false, "people": ["boy"], "face_described": false, "light_stated": false, "setting_stated": false, "setting_after": "boy walking his dog", "time_stated": false}"""
 
 KIND_SYSTEM = """You name the wider kind of a phrase in an image prompt: the plain word that could stand in the prompt in its place so the pictures show other things of that kind. Reply with only that word, one or two words, singular: "hairstyle" for "short bob", "dog" for "golden retriever", "animal" for "dog", "person" for "woman", "city" for "Paris", "dress" for "red dress", "landmark" for "Eiffel Tower".
 
@@ -175,11 +185,21 @@ def _kind(value: Any) -> str:
 
 
 # The things a prompt can be given as a new slot, each when the reply says it applies: what
-# chip it shows and the words it writes. `place` is "end" (after a comma at the end of the last
-# picture line) or "after_person" (right after the person the reply names).
+# chip it shows and the words it writes, in the order chips show. `place` is "end" (the end of the
+# last picture line, before a closing period), "after_person" (right after the person the reply
+# names) or "after_words" (right after the words the reply names for it, else the end). `stated`
+# is the reply's field that says the prompt already has it. `after_list` is the join after a
+# comma or semicolon; `after_slot` the join after a slot ("<camera>, at <time of day>").
 ADDS: List[Dict[str, str]] = [
-    {"key": "face", "label": "Face", "slot": "face", "join": " with ", "place": "after_person"},
-    {"key": "camera", "label": "Camera", "slot": "camera", "join": ", ", "place": "end"},
+    {"key": "face", "label": "Face", "slot": "face", "join": " with ", "place": "after_person", "stated": "face_described"},
+    {"key": "camera", "label": "Camera", "slot": "camera", "join": ", ", "place": "end", "stated": "camera_stated",
+     "after_list": " "},
+    {"key": "light", "label": "Light", "slot": "lighting", "join": ", ", "place": "end", "stated": "light_stated",
+     "after_list": " "},
+    {"key": "setting", "label": "Setting", "slot": "setting", "join": " in ", "place": "after_words",
+     "stated": "setting_stated", "words": "setting_after", "after_list": " in ", "after_slot": ", in "},
+    {"key": "time", "label": "Time of day", "slot": "time of day", "join": " at ", "place": "end",
+     "stated": "time_stated", "after_list": " at ", "after_slot": ", at "},
 ]
 
 
@@ -190,6 +210,30 @@ def _end_of_picture(prompt: str) -> Optional[int]:
         if line.strip() and not is_comment(line):
             best = at + len(line.rstrip())
     return best
+
+
+def _end_before_period(prompt: str, at: int) -> int:
+    """`at`, moved before a single closing period ("a fox asleep." takes words before the ".")."""
+    head = prompt[:at].rstrip()
+    if head.endswith(".") and not head.endswith(".."):
+        return len(head) - 1
+    return at
+
+
+def _find_words(prompt: str, text: str, blocked: List[Span], slots: List[Span]) -> Optional[int]:
+    """Where the first stretch of the prompt that is `text` ends, when it stands as whole words
+    and crosses no comment line, exact text, list or name; it may hold whole slots."""
+    at = prompt.find(text)
+    while at >= 0:
+        b = at + len(text)
+        inner = [s for s in blocked if s not in slots]
+        cut = any(x < at < y or x < b < y for x, y in slots)
+        whole = not (at > 0 and prompt[at - 1].isalnum() and prompt[at].isalnum()) and \
+            not (b < len(prompt) and prompt[b].isalnum() and prompt[b - 1].isalnum())
+        if whole and not cut and not _overlaps(at, b, inner):
+            return b
+        at = prompt.find(text, at + 1)
+    return None
 
 
 def _find_phrase(prompt: str, text: str, blocked: List[Span], taken: List[Span]) -> Optional[Span]:
@@ -250,18 +294,30 @@ def check_suggestions(prompt: str, got: Dict[str, Any], previous: Optional[Dict[
     photo = medium.strip().lower() in ("", "photo", "photograph", "photography")
     adds: List[Dict[str, Any]] = []
     for add in ADDS:
-        if add["slot"] in slot_words:
+        if add["slot"] in slot_words or got.get(add["stated"]) is not False:
             continue
         at: Optional[int] = None
-        if add["key"] == "camera":
-            if not photo or got.get("camera_stated") is not False:
-                continue
+        at_end = False   # written at the end of the picture, where a list or a slot may come before it
+        if add["key"] == "camera" and not photo:
+            continue
+        # A whole camera already draws its light: no Light beside a camera, offered or written.
+        if add["key"] == "light" and ("camera" in slot_words or any(a["key"] == "camera" for a in adds)):
+            continue
+        if add["place"] == "end":
             at = _end_of_picture(prompt)
             if at is None:
                 continue
+            at, at_end = _end_before_period(prompt, at), True
+        elif add["place"] == "after_words":
+            words = got.get(add["words"])
+            words = words.strip() if isinstance(words, str) else ""
+            at = _find_words(prompt, words, blocked, slots) if len(words) >= 2 else None
+            if at is None:
+                at = _end_of_picture(prompt)
+                if at is None:
+                    continue
+                at, at_end = _end_before_period(prompt, at), True
         elif add["key"] == "face":
-            if got.get("face_described") is not False:
-                continue
             people = [p.strip() for p in got.get("people") if isinstance(p, str) and len(p.strip()) >= 2] \
                 if isinstance(got.get("people"), list) else []
             for who in people:
@@ -284,15 +340,35 @@ def check_suggestions(prompt: str, got: Dict[str, Any], previous: Optional[Dict[
         if add["place"] == "after_person" and at is not None and re.match(r"\s+with\s", prompt[at:]):
             at = at + re.match(r"\s+with\s+", prompt[at:]).end()
             text = f"<{add['slot']}> and "
-        if add["place"] == "end" and at is not None and prompt[:at].rstrip().endswith((",", ";")):
-            text = f" <{add['slot']}>"
+        if at_end:
+            head = prompt[:at].rstrip()
+            if head.endswith((",", ";")) and "after_list" in add:
+                text = f"{add['after_list']}<{add['slot']}>"
+            elif head.endswith(">") and "after_slot" in add:
+                text = f"{add['after_slot']}<{add['slot']}>"
         adds.append({"key": add["key"], "label": add["label"], "at": at, "text": text})
     return {"phrases": phrases, "adds": adds}
+
+
+def shown(checked: Dict[str, Any], previous: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """What the editor shows of checked suggestions: at most MAX_ADDS adds, in the list's order,
+    those on screen now (`previous`) first so chips stay put through edits, then the rest. Applied
+    after the cache, so the adds on screen never cost a model call."""
+    adds = checked["adds"]
+    on_screen = set(_previous_adds(previous))
+    keep = [a for a in adds if a.get("key") in on_screen][:MAX_ADDS]
+    keep += [a for a in adds if a not in keep][:MAX_ADDS - len(keep)]
+    return {**checked, "adds": [a for a in adds if a in keep]}
 
 
 def suggest_key(prompt: str, model: str, previous: Optional[Dict[str, Any]] = None) -> str:
     blob = json.dumps([SUGGEST_VERSION, model, prompt, _previous(previous)], ensure_ascii=False)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
+
+
+def _previous_adds(previous: Optional[Dict[str, Any]]) -> List[str]:
+    """The adds the editor shows now, by key: they keep their place under the cap."""
+    return [k for k in (previous or {}).get("adds") or [] if isinstance(k, str)]
 
 
 def _previous(previous: Optional[Dict[str, Any]]) -> List[str]:
@@ -340,7 +416,7 @@ async def suggest(prompt: str, ask: Optional[Ask] = None, cache: Optional[Narrow
     if cache is not None:
         hit = cache.get_raw(key)
         if isinstance(hit, dict) and all(isinstance(hit.get(k), list) for k in EMPTY):
-            return {k: hit[k] for k in EMPTY}
+            return shown({k: hit[k] for k in EMPTY}, previous)
     messages: List[Dict[str, Any]] = [{"role": "system", "content": SUGGEST_SYSTEM},
                                       {"role": "user", "content": _turn(prompt, previous)}]
     for attempt in range(2):
@@ -350,7 +426,7 @@ async def suggest(prompt: str, ask: Optional[Ask] = None, cache: Optional[Narrow
             checked = check_suggestions(prompt, got, previous)
             if cache is not None:
                 cache.put_raw(key, checked)
-            return checked
+            return shown(checked, previous)
         log.info(f"[suggest] unreadable reply (try {attempt + 1}, length={len(str(reply or ''))})")
         messages = messages + [{"role": "assistant", "content": str(reply or "")},
                                {"role": "user", "content": "That reply wasn't a JSON object, so none of it could be used. "

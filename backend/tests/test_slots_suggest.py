@@ -31,10 +31,13 @@ def phrase(text, way="detail", kind="", names="kind"):
     return {"phrase": text, "way": way, "kind": kind, "names": names}
 
 
-def reply(*phrases, medium="photo", camera_stated=True, people=(), face_described=True):
+def reply(*phrases, medium="photo", camera_stated=True, people=(), face_described=True, light_stated=True,
+          setting_stated=True, setting_after="", time_stated=True):
     """A reply in the model's shape. By default nothing is missing: no adds."""
     return {"phrases": [p if isinstance(p, dict) else phrase(p) for p in phrases], "medium": medium,
-            "camera_stated": camera_stated, "people": list(people), "face_described": face_described}
+            "camera_stated": camera_stated, "people": list(people), "face_described": face_described,
+            "light_stated": light_stated, "setting_stated": setting_stated, "setting_after": setting_after,
+            "time_stated": time_stated}
 
 
 def put(prompt, add):
@@ -267,7 +270,11 @@ class TestAdds:
             assert {"face", "camera"} - {a["key"] for a in got["adds"]} == skipped
 
     def test_the_adds_are_a_fixed_list(self):
-        assert [(a["key"], a["slot"], a["place"]) for a in sg.ADDS] == [("face", "face", "after_person"), ("camera", "camera", "end")]
+        assert [(a["key"], a["slot"], a["place"]) for a in sg.ADDS] == [
+            ("face", "face", "after_person"), ("camera", "camera", "end"), ("light", "lighting", "end"),
+            ("setting", "setting", "after_words"), ("time", "time of day", "end")]
+        for a in sg.ADDS:
+            assert f'"{a["stated"]}"' in sg.SUGGEST_SYSTEM
         for gone in ("looks", "vary", "shot_stated"):
             assert f'"{gone}"' not in sg.SUGGEST_SYSTEM
         # A label is only a phrase's now, never an add's (adds take theirs from ADDS).
@@ -380,9 +387,9 @@ class TestKindOf:
 
     async def test_a_new_version_asks_again(self, tmp_path, monkeypatch):
         cache = NarrowCache(tmp_path)
-        assert sg.SUGGEST_VERSION == "suggest-12"
+        assert sg.SUGGEST_VERSION == "suggest-13"
         assert await sg.kind_of(self.PROMPT, *self.span("woman"), Fake("none"), cache, model="m") == ""
-        monkeypatch.setattr(sg, "SUGGEST_VERSION", "suggest-13")
+        monkeypatch.setattr(sg, "SUGGEST_VERSION", "suggest-14")
         assert await sg.kind_of(self.PROMPT, *self.span("woman"), Fake("person"), cache, model="m") == "person"
 
     def test_the_prompts_say_when_nothing_is_wider(self):
@@ -496,3 +503,80 @@ class TestExactTextIsNeverSent:
                                                   people=["EXACT_1"], face_described=False)))
         assert [(v["text"], v["way"], v["kind"]) for v in got["phrases"]] == [("park", "detail", "")]
         assert got["adds"] == []
+
+
+# --------------------------------------------------------------------------- light, setting, time of day
+
+FOX = "a fox curled up asleep"
+
+
+class TestMoreAdds:
+    async def test_light_setting_and_time_for_an_illustration(self):
+        got = await sg.suggest(FOX, Fake(reply(medium="watercolor", camera_stated=False, light_stated=False,
+                                               setting_stated=False, setting_after="fox curled up asleep",
+                                               time_stated=False)))
+        assert [(a["key"], a["label"]) for a in got["adds"]] == [("light", "Light"), ("setting", "Setting"),
+                                                                 ("time", "Time of day")]
+        light, setting, time = got["adds"]
+        assert put(FOX, light) == "a fox curled up asleep, <lighting>"
+        assert put(FOX, setting) == "a fox curled up asleep in <setting>"
+        assert put(FOX, time) == "a fox curled up asleep at <time of day>"
+
+    async def test_no_light_beside_a_camera_offered_or_written(self):
+        got = await sg.suggest(FOX, Fake(reply(camera_stated=False, light_stated=False)))
+        assert [a["key"] for a in got["adds"]] == ["camera"]
+        got = await sg.suggest(FOX + ", <camera>", Fake(reply(camera_stated=False, light_stated=False)))
+        assert [a["key"] for a in got["adds"]] == []
+        # A photo that says how it is taken but not its light still gets Light.
+        got = await sg.suggest("35mm photo of " + FOX, Fake(reply(camera_stated=True, light_stated=False)))
+        assert [a["key"] for a in got["adds"]] == ["light"]
+
+    @pytest.mark.parametrize("prompt, after, setting", [
+        ("a woman reading a book, smiling", "woman reading a book", "a woman reading a book in <setting>, smiling"),
+        ("a sleepy <fox> by itself", "sleepy <fox>", "a sleepy <fox> in <setting> by itself"),
+        ("a fox asleep.", "nowhere here", "a fox asleep in <setting>."),
+        ("a fox asleep", "", "a fox asleep in <setting>"),
+        ("1girl, solo,", "", "1girl, solo, in <setting>"),
+        ("a fox, <camera>", "", "a fox, <camera>, in <setting>"),
+        # Words cutting into a slot, a note or a word aren't where it goes: the end is.
+        ("a <sleepy fox> dozing", "sleepy", "a <sleepy fox> dozing in <setting>"),
+        ("a foxglove", "fox", "a foxglove in <setting>"),
+        ("# a fox\na fox dozing", "a fox", "# a fox\na fox in <setting> dozing"),
+    ])
+    async def test_the_setting_goes_after_the_words_named_else_at_the_end(self, prompt, after, setting):
+        got = await sg.suggest(prompt, Fake(reply(setting_stated=False, setting_after=after)))
+        assert [a["key"] for a in got["adds"]] == ["setting"]
+        assert put(prompt, got["adds"][0]) == setting
+
+    @pytest.mark.parametrize("prompt, time", [
+        ("a fox asleep", "a fox asleep at <time of day>"),
+        ("A fox sleeps.", "A fox sleeps at <time of day>."),
+        ("a fox, ", "a fox, at <time of day> "),
+        ("a fox, <camera>", "a fox, <camera>, at <time of day>"),
+        ("a fox...", "a fox... at <time of day>"),
+    ])
+    async def test_the_time_of_day_goes_at_the_end(self, prompt, time):
+        got = await sg.suggest(prompt, Fake(reply(time_stated=False)))
+        assert [a["key"] for a in got["adds"]] == ["time"]
+        assert put(prompt, got["adds"][0]) == time
+
+    async def test_a_missing_or_true_field_offers_nothing(self):
+        got = await sg.suggest(FOX, Fake({"phrases": [], "medium": "watercolor", "light_stated": True}))
+        assert got["adds"] == []
+
+    async def test_at_most_three_adds_and_the_ones_on_screen_stay(self):
+        everything = reply(medium="photo", camera_stated=False, people=["fox"], face_described=False,
+                           light_stated=False, setting_stated=False, time_stated=False)
+        got = await sg.suggest(FOX, Fake(everything))
+        assert [a["key"] for a in got["adds"]] == ["face", "camera", "setting"]
+        got = await sg.suggest(FOX, Fake(everything), previous={"phrases": [], "adds": ["time", "setting"]})
+        assert [a["key"] for a in got["adds"]] == ["face", "setting", "time"]
+
+    async def test_the_cap_applies_to_a_cached_answer_too(self, tmp_path):
+        cache = NarrowCache(tmp_path)
+        everything = reply(camera_stated=False, people=["fox"], face_described=False,
+                           setting_stated=False, time_stated=False)
+        first = await sg.suggest(FOX, Fake(everything), cache=cache)
+        assert [a["key"] for a in first["adds"]] == ["face", "camera", "setting"]
+        again = await sg.suggest(FOX, Fake(), cache=cache, previous={"phrases": [], "adds": ["time"]})
+        assert [a["key"] for a in again["adds"]] == ["face", "camera", "time"]

@@ -2,7 +2,8 @@
  * Suggest, the prompt editor's recommendations in Fluent.
  *
  * It asks, for the prompt as it stands, which written phrases are worth changing (`phrases`:
- * Add Detail or Add Variety, with their kind and label) and which slots it could add (`adds`: the camera, a face).
+ * Add Detail or Add Variety, with their kind and label) and which slots it could add (`adds`: a face, the camera,
+ * the light, the setting, the time of day; at most three).
  * It runs a moment after typing stops and when the box loses focus, remembers each answer by
  * the exact prompt text, and drops answers that come back for text that has since changed.
  * The answer's shapes and checks are in utils/promptSuggestions.ts. A failure changes nothing.
