@@ -437,6 +437,22 @@ class TestCloudChatSetting:
             assert (await settings_route.get_cloud_chat_models()).enabled is False
         assert [p.get("cloud_chat_models") for p in install.saved()["profiles"]] == [True, False]
 
+    async def test_with_nothing_connected_it_points_to_connecting_an_ai(self, install, monkeypatch):
+        from routes import models as models_route
+
+        async def no_token(*args, **kwargs):
+            return None
+
+        monkeypatch.setattr("firebase_auth.get_valid_id_token", no_token)
+        install.write([_profile("off"), _profile("on", cloud_chat_models=True)])
+        for profile_id, description in (
+            ("off", "Connect your AI in Settings > AI connections."),
+            ("on", "Add a model provider or sign in to your Stimma account."),
+        ):
+            with ProfileScope(profile_id):
+                auto = (await models_route.get_available_models())["models"][0]
+            assert (auto["slug"], auto["description"]) == ("auto", description)
+
     def test_readiness_counts_cloud_balance_only_where_cloud_chat_is_kept(self, install, monkeypatch):
         from routes import settings as settings_route
 

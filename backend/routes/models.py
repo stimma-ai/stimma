@@ -1449,7 +1449,10 @@ async def get_available_models(project_id: Optional[int] = Query(None)):
         "description": (
             "Connect AI in Settings > AI connections."
             if lockdown
+            # Signing in brings chat models only where Stimma Cloud chat is kept.
             else "Add a model provider or sign in to your Stimma account."
+            if cloud_chat
+            else "Connect your AI in Settings > AI connections."
         ),
         "available": False,
         "status": "llm_not_configured",
