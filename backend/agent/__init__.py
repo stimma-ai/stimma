@@ -86,23 +86,32 @@ async def resume_agent_after_hitl(chat, response_data, session, ws_manager, acti
 
 
 async def _answer_legacy_pause(chat, response_data, session):
+    """A card an earlier version of Stimma left (its turn unwound): answered through the chat's actor.
+
+    An approved call runs exactly as it was issued (a delegated task resumes
+    from its step); a question's answer goes to the model as the next turn.
+    """
     import json
 
     from agent_runtime import chats as runtime_chats
+    from agent_runtime.answers import answer_saved_pause
+    from utils.websocket import ws_manager
 
     try:
         settings = json.loads(chat.generation_settings or "{}")
     except (json.JSONDecodeError, TypeError):
         settings = {}
-    pending = settings.pop("_v2_pending", None) or {}
+    if "answer" not in response_data and "_v2_ask_pending" not in settings and "_v2_pending" in settings:
+        starts = await answer_saved_pause(session, ws_manager, chat, response_data)
+        if starts:
+            runtime_chats.signal(chat.id)
+        elif starts is False:
+            await ws_manager.broadcast("agent_stopped", {"chat_id": chat.id, "reason": "completed"})
+        return
+    settings.pop("_v2_pending", None)
     asked = settings.pop("_v2_ask_pending", None) or {}
     chat.generation_settings = json.dumps(settings)
     await session.commit()
     if "answer" in response_data or asked:
         text = f"The user answered your question: {response_data.get('answer') or ''}"
-    elif response_data.get("approved"):
-        tool = pending.get("fn_name") or "the request"
-        text = f"The user approved {tool}. Issue the call again to run it."
-    else:
-        return  # declined: the run ends, as it always has
-    await runtime_chats.continue_chat(chat.id, text=text)
+        await runtime_chats.continue_chat(chat.id, text=text)

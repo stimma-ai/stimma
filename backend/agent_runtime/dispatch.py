@@ -274,10 +274,17 @@ async def _await_job(running, progress: Optional[Progress]) -> Receipt:
     except asyncio.CancelledError:
         await asyncio.shield(_carry_out_decision(running.job_id))
         raise
+    from agent.hitl import HumanActionRequired
+
     try:
         receipt = running.task.result()
     except asyncio.CancelledError:
         return Receipt.text("Error: Stopped before it finished.", is_error=True)
+    except HumanActionRequired:
+        # A delegated task stopped for a permission inside it: the chat pauses
+        # for that card, and approving resumes the task from there.
+        from .answers import delegate_paused
+        return await delegate_paused(running.job_id, running.chat_key)
     except Exception as exc:  # noqa: BLE001 - execute_tool turns tool errors into results already
         log.error("runtime job failed", job=running.job_id, error=type(exc).__name__)
         return Receipt.text(f"Error: {type(exc).__name__}: {exc}", is_error=True)

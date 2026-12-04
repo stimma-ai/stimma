@@ -913,3 +913,176 @@ async def test_an_outside_cancel_stops_the_turn_and_a_takeover_does_not(db_sessi
     job = [j for j in await jobs(db_session, local_chat) if j.tool_name == "run_code"][-1]
     assert job.state == "cancelled"
     assert await state(second) == "cancelled"
+
+
+# -- stopping from outside the turn ---------------------------------------------------
+
+
+async def test_abort_before_an_edit_stops_the_turn_and_nothing_more_runs(client, db_session, local_chat, events, fake):
+    from agent_runtime.actor import actors
+
+    fake.script(Reply(tool_calls=[ToolCall("run_code", {"code": SLOW_CODE.format(seconds=3)})]),
+                Reply(text="after the old turn"))
+    await send(client, local_chat, "run the slow step")
+    await running_tool(db_session, local_chat, "run_code")
+    requests_before = len(fake.main_requests())
+    response = await client.post(f"/api/chats/{local_chat}/abort")
+    assert response.status_code == 200, response.text
+    # It returns only once the turn is over.
+    assert not actors.existing("default", local_chat).running
+    job = [j for j in await jobs(db_session, local_chat) if j.tool_name == "run_code"][-1]
+    assert job.state == "cancelled" and job.decision == "kill"
+    results_before = len(await items(db_session, local_chat, "tool_result"))
+    await asyncio.sleep(4)  # past the step's own end
+    assert len(fake.main_requests()) == requests_before, "the old turn asked the model again"
+    assert len(await items(db_session, local_chat, "tool_result")) == results_before
+    assert "after the old turn" not in replies(events, local_chat)
+    # The edit that follows runs as a turn of its own.
+    fake.clear_script()
+    fake.script(Reply(text="fresh turn"))
+    await send(client, local_chat, "edited message")
+    await events.wait(lambda: "fresh turn" in replies(events, local_chat), 30)
+
+
+async def test_an_outside_cancel_stops_the_turn_and_a_takeover_does_not(db_session, local_chat, events, fake,
+                                                                         monkeypatch):
+    import threading
+    import uuid
+
+    from database import ChatItem
+    from mcp_server import jobs as mcp_jobs
+    from mcp_server.access import Caller
+    from mcp_server.models import McpOperation
+
+    monkeypatch.setattr(mcp_jobs, "check_execution", lambda: None)
+    monkeypatch.setattr(mcp_jobs.access, "resolve", lambda caller, ref, kind: ref)
+    caller = Caller(profile_id="default", client_id="outside", database_id="db", stamp="stamp")
+
+    async def start(brief: str) -> str:
+        job_id = uuid.uuid4().hex
+        async with db_session() as session:
+            session.add(ChatItem(chat_id=local_chat, item_type="user_message", message_text=brief))
+            session.add(McpOperation(id=job_id, client_id="outside", operation="agent_start", request_key=job_id,
+                                     input_hash="x", input_json=json.dumps({"brief": brief}), state="queued",
+                                     chat_id=local_chat))
+            await session.commit()
+        mcp_jobs.spawn(caller, job_id)
+        return job_id
+
+    async def state(job_id: str) -> str:
+        async with db_session() as session:
+            return (await session.get(McpOperation, job_id)).state
+
+    # The desktop takes the chat over: the job ends, the turn carries on.
+    hold = threading.Event()
+    fake.script(Reply(text="Kept going.", hold=hold))
+    first = await start("outside brief")
+
+    async def requested():
+        return fake.pending() == 0
+    await wait_until(requested, 30)
+    await mcp_jobs.takeover("default", local_chat)
+    await asyncio.sleep(0.2)
+    hold.set()
+    await events.wait(lambda: "Kept going." in replies(events, local_chat), 30)
+    assert await state(first) == "control_changed"
+
+    # The outside caller cancels its job: the turn stops, and nothing more is asked of the model.
+    fake.script(Reply(tool_calls=[ToolCall("run_code", {"code": SLOW_CODE.format(seconds=3)})]),
+                Reply(text="never sent"))
+    second = await start("second brief")
+    await running_tool(db_session, local_chat, "run_code")
+    requests_before = len(fake.main_requests())
+    await mcp_jobs.cancel(caller, second)
+    task = mcp_jobs._tasks.get(("default", second))
+    if task is not None:
+        await asyncio.wait_for(task, 30)
+    await asyncio.sleep(4)
+    assert len(fake.main_requests()) == requests_before, "the turn went on after its outside job was canceled"
+    assert "never sent" not in replies(events, local_chat)
+    job = [j for j in await jobs(db_session, local_chat) if j.tool_name == "run_code"][-1]
+    assert job.state == "cancelled"
+    assert await state(second) == "cancelled"
+
+
+# -- approvals -------------------------------------------------------------------------
+
+
+async def test_a_card_saved_by_the_earlier_loop_runs_exactly_the_approved_call(client, db_session, local_chat, events,
+                                                                                 fake):
+    from agent.hitl import HumanActionRequest
+    from database import Chat, ChatItem
+
+    command = "uname -s && echo legacy-approved"
+    async with db_session() as session:
+        chat = await session.get(Chat, local_chat)
+        settings = json.loads(chat.generation_settings or "{}")
+        settings["_v2_pending"] = {
+            "tool_name": "bash", "tool_call_id": "call_legacy_1",
+            "fn_arguments": json.dumps({"command": command, "purpose": "check"}),
+            "remaining_tool_calls": [{"fn_name": "write_file", "tool_call_id": "call_legacy_2",
+                                      "fn_arguments": json.dumps({"file_path": "later.txt", "content": "x"})}],
+            "turn": 1, "llm_provider_state": None,
+        }
+        chat.generation_settings = json.dumps(settings)
+        card = HumanActionRequest(type="v2_tool_permission", prompt="Run a shell command?", node_id="call_legacy_1",
+                                  tool_call_id="call_legacy_1",
+                                  v2_tool_args={"command": command, "_v2_tool_name": "bash"}).to_dict()
+        session.add(ChatItem(chat_id=local_chat, item_type="user_message", message_text="check the shell"))
+        session.add(ChatItem(chat_id=local_chat, item_type="hitl_request", item_metadata=json.dumps(card)))
+        await session.commit()
+        request_id = (await items(db_session, local_chat, "hitl_request"))[-1].id
+    fake.script(Reply(text="The shell works."))
+    response = await client.post(f"/api/chats/{local_chat}/human-response",
+                                 json={"approved": True, "scope": "once", "request_item_id": request_id})
+    assert response.status_code == 200, response.text
+    await events.wait(lambda: "The shell works." in replies(events, local_chat), 60)
+    ran = [j for j in await jobs(db_session, local_chat) if j.tool_name == "bash"]
+    assert len(ran) == 1 and ran[0].state == "done" and json.loads(ran[0].args_json)["command"] == command
+    calls = [c for c in await items(db_session, local_chat, "tool_call") if c.tool_call_id == "call_legacy_1"]
+    assert len(calls) == 1
+    sent = fake.main_requests()[-1].raw
+    assert "legacy-approved" in sent and "later.txt" in sent
+    assert "Issue the call again" not in sent
+    async with db_session() as session:
+        chat = await session.get(Chat, local_chat)
+        assert "_v2_pending" not in json.loads(chat.generation_settings or "{}")
+    assert not (Path(get_workspace(local_chat)) / "later.txt").exists()
+
+
+def get_workspace(chat_id):
+    from agent.v2.workspace import get_workspace_dir
+    return get_workspace_dir(chat_id, None)
+
+
+async def test_approving_a_step_inside_a_delegated_task_resumes_that_task(client, db_session, local_chat, events,
+                                                                         fake):
+    command = "uname -s && echo delegated-run"
+    fake.script(
+        Reply(tool_calls=[ToolCall("delegate", {"task": "check the shell for me"})]),  # the chat's turn
+        Reply(tool_calls=[ToolCall("bash", {"command": command, "purpose": "check"})]),  # inside the task
+        Reply(text="Task report: delegated-run seen."),  # the task, after its approved step
+        Reply(text="All done."),  # the chat's next turn
+    )
+    before = len(fake.main_requests())
+    await send(client, local_chat, "delegate a shell check")
+    await events.wait(lambda: bool(events.created(local_chat, "hitl_request")), 60)
+    await asyncio.sleep(1)
+    assert fake.pending() == 2, "the chat kept going while the card was up"
+    request = events.created(local_chat, "hitl_request")[-1]
+    response = await client.post(f"/api/chats/{local_chat}/human-response",
+                                 json={"approved": True, "scope": "once", "request_item_id": request["id"]})
+    assert response.status_code == 200, response.text
+    await events.wait(lambda: "All done." in replies(events, local_chat), 90)
+    assert fake.pending() == 0
+    # The task carried on from the approved step: four requests in all (the task wasn't
+    # started over), and the step's output reached the task once.
+    assert len(fake.main_requests()) - before == 4
+    assert len([r for r in fake.main_requests()[before:] if any(
+        "delegated-run" in str(t.get("text")) and "Task report" not in str(t.get("text"))
+        for t in r.tool_results())]) == 1
+    delegate_call = [c for c in await items(db_session, local_chat, "tool_call") if c.tool_name == "delegate"][-1]
+    results = [r for r in await items(db_session, local_chat, "tool_result")
+               if r.tool_call_id == delegate_call.tool_call_id]
+    assert results and "Task report" in results[-1].tool_result
+    assert "Task report" in fake.main_requests()[-1].raw
