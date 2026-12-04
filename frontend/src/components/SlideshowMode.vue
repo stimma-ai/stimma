@@ -4324,14 +4324,19 @@ function cursorOverSlideshow() {
   return !el || overlay.value.contains(el)
 }
 
-function resetCursorTimeout() {
+// A key press brings the chrome back but leaves the pointer hidden: only the
+// mouse shows the pointer.
+let keyWokeChrome = false
+function resetCursorTimeout({ showPointer = true } = {}) {
   // Clear existing timeout
   if (cursorTimeout) {
     clearTimeout(cursorTimeout)
   }
 
-  // Show cursor
-  showCursor()
+  // Chrome a key brought back under a resting pointer isn't being hovered,
+  // until the mouse moves.
+  keyWokeChrome = !showPointer && (keyWokeChrome || chromeIdle.value)
+  if (showPointer) showCursor()
   chromeIdle.value = false
 
   // Hide the idle cursor like a video player does.
@@ -4341,7 +4346,7 @@ function resetCursorTimeout() {
       if (cursorOverSlideshow()) {
         hideCursor()
         // Keep the chrome up while the mouse rests on it or drags the bar.
-        if (chromeAutoHides.value && !mouseOverChrome() && !isDragging.value) chromeIdle.value = true
+        if (chromeAutoHides.value && (keyWokeChrome || !mouseOverChrome()) && !isDragging.value) chromeIdle.value = true
       }
     }, CURSOR_HIDE_DELAY)
   }
@@ -4374,6 +4379,14 @@ function handleMouseMove(event) {
   if (slideshowViewActive) {
     resetCursorTimeout()
   }
+}
+
+// Keys whose setting lives on the bar (play, interval, shuffle, loop, sound)
+// or that show the scrubber bring the quiet chrome back briefly. Stepping,
+// zoom and the like stay on the picture.
+const CHROME_WAKE_KEYS = new Set([' ', 'ArrowUp', 'w', 'ArrowDown', 's', 'r', 'l', 'm', 'v'])
+function wakeChromeForKey(key) {
+  if (chromeAutoHides.value && CHROME_WAKE_KEYS.has(key)) resetCursorTimeout({ showPointer: false })
 }
 
 function cleanupCursorTimeout() {
@@ -4642,6 +4655,7 @@ function handleKeydown(event) {
   // The host's keys come first (a sheet's 1–5, Flow's ↑/W ↓/S).
   if (handleContextKey(event)) return
 
+  wakeChromeForKey(event.key)
   switch (event.key) {
     case ' ':
       event.preventDefault()
