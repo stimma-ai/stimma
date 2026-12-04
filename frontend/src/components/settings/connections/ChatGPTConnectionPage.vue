@@ -2,8 +2,8 @@
 // ChatGPT: OpenAI's sign-in for apps, straight into Stimma's own agent. Plus
 // and Pro plans only; nothing to install. The button's wording and the
 // first-connection notice follow OpenAI's brand rules.
-import { computed, ref, watch } from 'vue'
-import { useAIConnections, errorMessage } from '../../../composables/useAIConnections'
+import { watch } from 'vue'
+import { usePlanSignIn } from '../../../composables/usePlanSignIn'
 import OpenSignInPage from './OpenSignInPage.vue'
 import ChatGPTPlanNotice from './ChatGPTPlanNotice.vue'
 import Button from '../../ui/Button.vue'
@@ -16,65 +16,18 @@ import { PLAN_VENDORS, accountLine, formatResetTime } from './planVendors'
 
 const emit = defineEmits<{ back: [] }>()
 
-const { store, connect, cancel, submitInput, clearSession, signOut } = useAIConnections()
+const { store, status, connected, session, active, busy, actionError, planRefused, error, start, submit: submitAddress, cancel, signOut, clearSession } = usePlanSignIn(() => 'chatgpt')
 const vendor = PLAN_VENDORS.chatgpt
-const status = computed(() => store.connections.chatgpt)
-const connected = computed(() => status.value?.state === 'connected')
-const session = computed(() => store.sessions.chatgpt)
-const active = computed(() => !!session.value && !['done', 'error', 'cancelled'].includes(session.value.phase))
-const busy = ref(false)
-const actionError = ref('')
-
-const planRefused = computed(() => {
-  const code = session.value?.phase === 'error' ? session.value.error?.code || '' : ''
-  return /plan/i.test(code)
-})
-const sessionError = computed(() => (
-  session.value?.phase === 'error' && !planRefused.value ? session.value.error?.message || 'Sign-in failed.' : ''
-))
-const statusError = computed(() => status.value?.state === 'error' ? status.value.error || '' : '')
-
-async function start() {
-  if (busy.value) return
-  busy.value = true
-  actionError.value = ''
-  clearSession('chatgpt')
-  try {
-    await connect('chatgpt')
-  } catch (error) {
-    actionError.value = errorMessage(error, 'Could not connect ChatGPT.')
-  } finally {
-    busy.value = false
-  }
-}
-
-async function submitAddress(text: string) {
-  actionError.value = ''
-  try {
-    await submitInput('chatgpt', text)
-  } catch (error) {
-    actionError.value = errorMessage(error, 'That address did not work.')
-  }
-}
 
 async function handleSignOut() {
-  busy.value = true
-  actionError.value = ''
-  try {
-    await signOut('chatgpt')
-    emit('back')
-  } catch (error) {
-    actionError.value = errorMessage(error, 'Could not sign out.')
-  } finally {
-    busy.value = false
-  }
+  if (await signOut()) emit('back')
 }
 
 // Signed in: back to the list, which shows the connection (and OpenAI's notice
 // the first time).
 watch(() => session.value?.phase, (phase) => {
   if (phase !== 'done') return
-  clearSession('chatgpt')
+  clearSession()
   emit('back')
 }, { immediate: true })
 </script>
@@ -118,21 +71,21 @@ watch(() => session.value?.phase, (phase) => {
       </div>
 
       <div v-else-if="session?.phase === 'waiting_for_input' && session.input" class="mt-6">
-        <SignInCodeSteps :auth-url="session.auth_url" :input="session.input" :headless="store.headless" :message="session.message" @submit="submitAddress" @cancel="cancel('chatgpt')" />
+        <SignInCodeSteps :auth-url="session.auth_url" :input="session.input" :headless="store.headless" :message="session.message" @submit="submitAddress" @cancel="cancel()" />
       </div>
 
       <div v-else-if="!store.headless" class="mt-6 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-content-secondary" data-testid="sign-in-waiting">
         <Spinner size="sm" /> Complete sign-in in your browser.
         <OpenSignInPage :url="session?.auth_url" />
-        <button type="button" class="text-content-tertiary hover:text-content" @click="cancel('chatgpt')">Cancel</button>
+        <button type="button" class="text-content-tertiary hover:text-content" @click="cancel()">Cancel</button>
       </div>
 
       <div v-else class="mt-6 flex items-center gap-2 text-xs text-content-secondary">
         <Spinner size="sm" /> {{ session?.message || '' }}
-        <button type="button" class="text-content-tertiary hover:text-content" @click="cancel('chatgpt')">Cancel</button>
+        <button type="button" class="text-content-tertiary hover:text-content" @click="cancel()">Cancel</button>
       </div>
 
-      <p v-if="sessionError || statusError || actionError" class="mt-3 text-xs text-red-400">{{ actionError || sessionError || statusError }}</p>
+      <p v-if="error" class="mt-3 text-xs text-red-400">{{ error }}</p>
     </template>
   </div>
 </template>

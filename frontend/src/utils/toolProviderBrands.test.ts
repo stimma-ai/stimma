@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { DEFAULT_COMFYUI_STP_URL, isComfyUIProvider, isDrawThingsProvider, nextComfyUIIdentity, nextDrawThingsIdentity, preserveConnectingToolProviderStatuses, toolProviderUpdateStartsConnection } from './toolProviderBrands.ts'
+import { DEFAULT_COMFYUI_STP_URL, comfyUIStpUrl, toolProviderHost, isComfyUIProvider, isDrawThingsProvider, nextComfyUIIdentity, nextDrawThingsIdentity, preserveConnectingToolProviderStatuses, toolProviderUpdateStartsConnection } from './toolProviderBrands.ts'
 
 test('recognizes existing and guided ComfyUI providers', () => {
   assert.equal(isComfyUIProvider({ id: 'comfyui', name: 'ComfyUI' }), true)
@@ -59,4 +59,13 @@ test('keeps a just-created provider until the backend reports it', () => {
   const previous = [{ id: 'drawthings', status: 'connecting', enabled: true }]
   assert.deepEqual(preserveConnectingToolProviderStatuses(previous, []), previous)
   assert.deepEqual(preserveConnectingToolProviderStatuses([{ id: 'old', status: 'connected' }], []), [])
+})
+
+test('ComfyUI addresses become the extension socket', () => {
+  assert.equal(comfyUIStpUrl(''), DEFAULT_COMFYUI_STP_URL)
+  assert.equal(comfyUIStpUrl('localhost:8188'), 'ws://localhost:8188/stp-v1')
+  assert.equal(comfyUIStpUrl('http://renderbox:8188/'), 'ws://renderbox:8188/stp-v1')
+  assert.equal(comfyUIStpUrl('https://renderbox:8188'), 'wss://renderbox:8188/stp-v1')
+  assert.equal(comfyUIStpUrl('ws://renderbox:9000/custom'), 'ws://renderbox:9000/custom')
+  assert.equal(toolProviderHost('ws://renderbox:8188/stp-v1'), 'renderbox:8188')
 })

@@ -2,8 +2,9 @@
 // Claude and Antigravity: one page. Not connected, one button installs the
 // program if it's missing and then signs in. Models come with the connection;
 // they're never chosen here.
-import { computed, ref, watch } from 'vue'
-import { useAIConnections, errorMessage, type PlanKind } from '../../../composables/useAIConnections'
+import { computed, watch } from 'vue'
+import { type PlanKind } from '../../../composables/useAIConnections'
+import { usePlanSignIn } from '../../../composables/usePlanSignIn'
 import OpenSignInPage from './OpenSignInPage.vue'
 import Button from '../../ui/Button.vue'
 import ProgressBar from '../../ui/ProgressBar.vue'
@@ -17,57 +18,16 @@ import { PLAN_VENDORS, accountLine, formatResetTime, programFound } from './plan
 const props = defineProps<{ kind: Exclude<PlanKind, 'chatgpt'> }>()
 const emit = defineEmits<{ back: [] }>()
 
-const { store, connect, cancel, submitInput, clearSession, signOut } = useAIConnections()
+const { store, status, connected, session, active, busy, actionError, error, start, submit: submitCode, cancel, signOut, clearSession } = usePlanSignIn(() => props.kind)
 const vendor = computed(() => PLAN_VENDORS[props.kind])
-const status = computed(() => store.connections[props.kind])
-const connected = computed(() => status.value?.state === 'connected')
-const session = computed(() => store.sessions[props.kind])
-const active = computed(() => !!session.value && !['done', 'error', 'cancelled'].includes(session.value.phase))
-const busy = ref(false)
-const actionError = ref('')
-
-const sessionError = computed(() => session.value?.phase === 'error' ? session.value.error?.message || 'Sign-in failed.' : '')
-const statusError = computed(() => status.value?.state === 'error' ? status.value.error || '' : '')
-
-async function start() {
-  if (busy.value) return
-  busy.value = true
-  actionError.value = ''
-  clearSession(props.kind)
-  try {
-    await connect(props.kind)
-  } catch (error) {
-    actionError.value = errorMessage(error, `Could not connect ${vendor.value.name}.`)
-  } finally {
-    busy.value = false
-  }
-}
-
-async function submitCode(text: string) {
-  actionError.value = ''
-  try {
-    await submitInput(props.kind, text)
-  } catch (error) {
-    actionError.value = errorMessage(error, 'That code did not work.')
-  }
-}
 
 async function handleSignOut() {
-  busy.value = true
-  actionError.value = ''
-  try {
-    await signOut(props.kind)
-    emit('back')
-  } catch (error) {
-    actionError.value = errorMessage(error, 'Could not sign out.')
-  } finally {
-    busy.value = false
-  }
+  if (await signOut()) emit('back')
 }
 
 watch(() => session.value?.phase, (phase) => {
   if (phase === 'done') {
-    clearSession(props.kind)
+    clearSession()
     emit('back')
   }
 }, { immediate: true })
@@ -107,7 +67,7 @@ watch(() => session.value?.phase, (phase) => {
         <template v-else-if="session?.terminal">
           <p class="mb-3 text-xs text-content-secondary">Open the link on another device, sign in, and paste the code below.</p>
           <SignInTerminal :session-id="session.id" :program="vendor.program || vendor.name" :auth-url="session.auth_url" />
-          <button type="button" class="mt-3 text-xs text-content-tertiary transition-colors duration-150 hover:text-content" @click="cancel(kind)">Cancel</button>
+          <button type="button" class="mt-3 text-xs text-content-tertiary transition-colors duration-150 hover:text-content" @click="cancel()">Cancel</button>
         </template>
 
         <template v-else-if="session?.phase === 'waiting_for_input' && session.input">
@@ -117,23 +77,23 @@ watch(() => session.value?.phase, (phase) => {
             :headless="store.headless"
             :message="session.message"
             @submit="submitCode"
-            @cancel="cancel(kind)"
+            @cancel="cancel()"
           />
         </template>
 
         <div v-else-if="!store.headless" class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-content-secondary" data-testid="sign-in-waiting">
           <Spinner size="sm" /> Complete sign-in in your browser.
           <OpenSignInPage :url="session?.auth_url" />
-          <button type="button" class="text-content-tertiary hover:text-content" @click="cancel(kind)">Cancel</button>
+          <button type="button" class="text-content-tertiary hover:text-content" @click="cancel()">Cancel</button>
         </div>
 
         <div v-else class="flex items-center gap-2 text-xs text-content-secondary">
           <Spinner size="sm" /> {{ session?.message || '' }}
-          <button type="button" class="text-content-tertiary hover:text-content" @click="cancel(kind)">Cancel</button>
+          <button type="button" class="text-content-tertiary hover:text-content" @click="cancel()">Cancel</button>
         </div>
       </div>
 
-      <p v-if="sessionError || statusError || actionError" class="mt-3 text-xs text-red-400">{{ actionError || sessionError || statusError }}</p>
+      <p v-if="error" class="mt-3 text-xs text-red-400">{{ error }}</p>
     </template>
   </div>
 </template>

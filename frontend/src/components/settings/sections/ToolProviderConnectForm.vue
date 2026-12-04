@@ -5,23 +5,10 @@
 // decides where to go next. A failed check stays here, said plainly. Nothing
 // is added by leaving the form.
 import { computed, ref, watch } from 'vue'
-import axios from 'axios'
-import { getApiBase } from '../../../apiConfig'
 import { DEFAULT_COMFYUI_STP_URL, nextComfyUIIdentity } from '../../../utils/toolProviderBrands'
-import { formatToolProviderConnectionError } from '../../../utils/toolProviderErrors'
+import { checkToolProvider, type ToolProviderConfig } from '../../../composables/useToolProviderCheck'
 import { parseArgs } from '../../../utils/shellArgs'
 import Button from '../../ui/Button.vue'
-
-export interface ToolProviderConfig {
-  id: string
-  name: string
-  type: 'websocket' | 'stdio'
-  url?: string
-  auth_token?: string
-  command?: string
-  args?: string[]
-  working_dir?: string
-}
 
 const props = defineProps<{
   mode: 'comfy' | 'custom'
@@ -88,20 +75,13 @@ async function submit(): Promise<boolean> {
   failure.value = null
   const candidate = config()
   try {
-    const body: Record<string, unknown> = { type: candidate.type }
-    for (const key of ['url', 'auth_token', 'command', 'args', 'working_dir'] as const) {
-      if (candidate[key] !== undefined) body[key] = candidate[key]
-    }
-    const { data } = await axios.post(`${getApiBase()}/tools/test-connection`, body)
-    if (data?.success !== true) {
-      failure.value = formatToolProviderConnectionError(data?.error, candidate.url)
+    const result = await checkToolProvider(candidate)
+    if (!result.ok) {
+      failure.value = result.failure
       return false
     }
-    emit('connected', candidate, { tool_count: data.tool_count ?? null })
+    emit('connected', candidate, { tool_count: result.toolCount })
     return true
-  } catch (error: any) {
-    failure.value = formatToolProviderConnectionError(error?.response?.data?.detail || error?.message, candidate.url)
-    return false
   } finally {
     checking.value = false
   }

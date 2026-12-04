@@ -1,6 +1,6 @@
 <template>
   <div>
-    <div v-if="!wizard" class="mb-3">
+    <div class="mb-3">
       <h3 class="font-brand text-xl font-semibold leading-tight text-content compact:hidden">Folders</h3>
       <p class="mt-1 text-xs text-content-tertiary">
         Add folders Stimma may scan for external media. Stimma never writes new files here; deleting an item and emptying the trash deletes its file from disk.
@@ -170,7 +170,7 @@ import { consumeEscape, isTopmostEscapeLayer } from '../../../utils/escapeLayers
 import { ref, onMounted, onUnmounted } from 'vue'
 import { useMarkers } from '../../../composables/useMarkers'
 import ConfirmModal from '../../ConfirmModal.vue'
-import { pickDirectory } from '../../../composables/useDirectoryPicker'
+import { chooseFolder, newFolderEntry } from '../../../composables/useLibraryFolders'
 import FolderSettingsModal from '../FolderSettingsModal.vue'
 import { sanitizeSvg } from '../../../utils/sanitizeHtml'
 
@@ -193,11 +193,6 @@ const props = defineProps({
   folders: {
     type: Array,
     default: () => []
-  },
-  // Setup-wizard variant: the step provides its own header, so skip ours.
-  wizard: {
-    type: Boolean,
-    default: false
   }
 })
 
@@ -382,7 +377,7 @@ function cancelRemoveFolder() {
 async function addFolder() {
   // Native dialog when the backend is this machine, in-app picker otherwise
   // (remote server or plain browser) — the path must exist where the backend runs.
-  const selected = await pickDirectory({ title: 'Add folder' })
+  const selected = await chooseFolder()
   if (selected) {
     await addFolderPath(selected)
   }
@@ -391,14 +386,7 @@ async function addFolder() {
 async function addFolderPath(path) {
   if (!path) return
 
-  const updatedFolders = [
-    ...props.folders,
-    {
-      path,
-      refresh_interval_seconds: 300,
-      markers: []
-    }
-  ]
+  const updatedFolders = [...props.folders, newFolderEntry(path)]
   await immediateSave(updatedFolders)
 }
 

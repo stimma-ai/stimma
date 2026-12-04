@@ -1,5 +1,29 @@
 export const DEFAULT_COMFYUI_STP_URL = 'ws://localhost:8188/stp-v1'
 
+/**
+ * The extension's socket from what a person types for ComfyUI: "localhost:8188",
+ * "http://renderbox:8188", or the full ws:// address. Empty means this computer.
+ */
+export function comfyUIStpUrl(address: string): string {
+  let text = address.trim().replace(/\/+$/, '')
+  if (!text) return DEFAULT_COMFYUI_STP_URL
+  if (/^https?:\/\//i.test(text)) text = text.replace(/^http/i, 'ws')
+  else if (!/^wss?:\/\//i.test(text)) text = `ws://${text}`
+  try {
+    const url = new URL(text)
+    if (url.pathname === '' || url.pathname === '/') url.pathname = '/stp-v1'
+    return url.toString().replace(/\/+$/, '')
+  } catch {
+    return text
+  }
+}
+
+/** "renderbox:8188" from a provider's socket address. */
+export function toolProviderHost(url: string | null | undefined): string {
+  if (!url) return ''
+  try { return new URL(url).host || url } catch { return url }
+}
+
 type ToolProviderIdentity = {
   id?: string | null
   name?: string | null
