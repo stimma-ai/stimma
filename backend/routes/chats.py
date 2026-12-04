@@ -1092,12 +1092,37 @@ async def _commit_with_workspace_moves(session: AsyncSession, moves) -> None:
         raise
 
 
+async def _end_chat_actors(chat_ids: list[int]) -> None:
+    """Before chats are deleted, before anything is written: their turns stop and their actors end.
+
+    A running actor's Stop writes on its own connection; started after the
+    deletion's own writes, it would wait behind them. 409 (nothing deleted)
+    when one is still running.
+    """
+    from agent_runtime import chats as runtime_chats
+
+    if chat_ids and await runtime_chats.end_actors(chat_ids):
+        raise HTTPException(status_code=409, detail="A chat is still stopping. Try again in a moment.")
+
+
+async def _end_chat_actors_started_meanwhile(chat_ids: list[int]) -> None:
+    """After the deletion commits: an actor a message started during it ends too (its next turn sees the deletion)."""
+    from agent_runtime import chats as runtime_chats
+
+    if chat_ids:
+        await runtime_chats.end_actors(chat_ids)
+
+
 async def _cancel_chat_work(
     session: AsyncSession,
     chat_ids: list[int],
     cancelled_at: datetime,
 ) -> None:
-    """Stop chat-scoped work from creating new owners after deletion."""
+    """Stop chat-scoped work from creating new owners after deletion.
+
+    The chats' actors have ended already (:func:`_end_chat_actors`, before
+    the deletion wrote anything).
+    """
     if not chat_ids:
         return
 
@@ -1143,10 +1168,12 @@ async def delete_chat(
     if chat.deleted_at is not None:
         return {"success": True}
 
+    await _end_chat_actors([chat_id])
     deleted_at = datetime.utcnow()
     chat.deleted_at = deleted_at
     await _cancel_chat_work(session, [chat_id], deleted_at)
     await session.commit()
+    await _end_chat_actors_started_meanwhile([chat_id])
 
     # Broadcast chat deletion via WebSocket
     await ws_manager.broadcast("chat_deleted", {
@@ -1175,18 +1202,17 @@ async def batch_delete_chats(
         select(Chat).where(Chat.id.in_(request.ids), Chat.deleted_at.is_(None))
     )
     chats_to_delete = result.scalars().all()
+    chat_ids = [chat.id for chat in chats_to_delete]
 
+    await _end_chat_actors(chat_ids)
     deleted_at = datetime.utcnow()
     for chat in chats_to_delete:
         chat.deleted_at = deleted_at
 
-    await _cancel_chat_work(
-        session,
-        [chat.id for chat in chats_to_delete],
-        deleted_at,
-    )
+    await _cancel_chat_work(session, chat_ids, deleted_at)
 
     await session.commit()
+    await _end_chat_actors_started_meanwhile(chat_ids)
 
     # Broadcast deletion for each chat
     from object_hash import salted_hash

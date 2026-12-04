@@ -155,15 +155,38 @@ async def answer(session, ws_manager, chat, pause, request_item_id: Optional[int
         await ws_manager.broadcast("agent_stopped", {"chat_id": chat.id, "reason": "completed"})
 
 
-async def forget_chats(session, chat_ids: list[int], profile_id: Optional[str] = None) -> None:
-    """Chats deleted: stop their actors, revoke their tokens, remove their Claude transcripts."""
+async def end_actors(chat_ids: list[int], profile_id: Optional[str] = None) -> list[int]:
+    """Chats about to be deleted: stop their actors and wait for their loops. Returns the chats still running.
+
+    Call it before the deletion writes anything, and again after it commits
+    (for a turn a message started meanwhile): a running actor's Stop writes on
+    its own connection, which waits for (and times out behind) a transaction
+    that already holds the database's write lock. A chat returned here must
+    not be deleted yet.
+    """
     from .actor import actors
+
+    profile_id = profile_id or _profile()
+    running = []
+    for chat_id in chat_ids:
+        try:
+            if not await actors.forget(profile_id, chat_id):
+                running.append(chat_id)
+        except Exception:  # noqa: BLE001 - reported as still running: the deletion waits
+            log.exception("couldn't end a deleted chat's actor")
+            running.append(chat_id)
+    return running
+
+
+async def forget_chats(session, chat_ids: list[int], profile_id: Optional[str] = None) -> None:
+    """Chats deleted (their actors ended by :func:`end_actors`): revoke their tokens, remove their transcripts."""
+    from .mcp.grants import grants
     from .sessions import remove_chat_transcripts
 
     profile_id = profile_id or _profile()
     for chat_id in chat_ids:
         try:
-            await actors.forget(profile_id, chat_id)
+            grants.revoke_chat(profile_id, chat_id)
             await remove_chat_transcripts(session, chat_id)
             from .drivers.acp import remove_conversations
             await remove_conversations(session, chat_id)

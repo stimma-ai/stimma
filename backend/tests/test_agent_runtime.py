@@ -1885,6 +1885,96 @@ async def test_forgetting_a_chat_cancels_a_claude_start_in_progress(db_session, 
     assert actor.task.done() and actor.session is None
 
 
+def _running_actor(chat_id: int):
+    """An actor in the middle of a turn: its Stop writes (it holds the chat's inputs) and interrupts the harness."""
+    from agent_runtime.actor import actors
+
+    actor = actors.get("default", chat_id)
+    actor.session = FakeHarness([])
+    actor.turn = _turn_for(chat_id)
+    actor.turn.sent = True
+    return actor
+
+
+async def test_deleting_an_idle_and_a_running_chat_together_stops_the_running_one_first(
+        client, db_session, monkeypatch):
+    from agent_runtime.actor import actors
+    from utils.websocket import ws_manager
+
+    broadcasts = Broadcasts()
+    monkeypatch.setattr(ws_manager, "broadcast", broadcasts.broadcast)
+    idle = await _chat(db_session, "Idle, deleted first")
+    running = await _chat(db_session, "Running, deleted second")
+    waiting = await _user_input(db_session, running, "one more thing")
+    harness = _running_actor(running).session
+
+    # The idle chat's cleanup used to write through the deletion's transaction first, so the
+    # running chat's Stop waited behind that write lock and timed out.
+    response = await asyncio.wait_for(client.post("/api/chats/batch/delete", json={"ids": [idle, running]}), 10)
+    assert response.status_code == 200 and response.json()["deleted"] == 2
+    assert harness.interrupted == 1, "the running turn was stopped before the chats were deleted"
+    assert broadcasts.of("agent_stopped", running)
+    assert actors.existing("default", running) is None
+    assert await _input_state(db_session, waiting) == "dropped"
+    async with db_session() as session:
+        for chat_id in (idle, running):
+            assert (await session.get(Chat, chat_id)).deleted_at is not None
+
+
+async def test_deleting_a_project_stops_its_running_chat_before_writing(client, db_session, monkeypatch):
+    from database import Project
+    from utils.websocket import ws_manager
+
+    monkeypatch.setattr(ws_manager, "broadcast", Broadcasts().broadcast)
+    async with db_session() as session:
+        project = Project(name="Deleted with a chat running")
+        session.add(project)
+        await session.commit()
+        chat = Chat(name="Running in the project", project_id=project.id)
+        session.add(chat)
+        await session.commit()
+        project_id, chat_id = project.id, chat.id
+    harness = _running_actor(chat_id).session
+    response = await asyncio.wait_for(client.delete(f"/api/projects/{project_id}"), 10)
+    assert response.status_code == 200, response.text
+    assert harness.interrupted == 1
+    async with db_session() as session:
+        assert (await session.get(Chat, chat_id)).deleted_at is not None
+
+
+async def test_a_chat_whose_actor_wont_end_is_not_deleted(client, db_session, monkeypatch):
+    from agent_runtime import actor as actor_module
+    from agent_runtime.actor import actors
+    from utils.websocket import ws_manager
+
+    monkeypatch.setattr(ws_manager, "broadcast", Broadcasts().broadcast)
+    monkeypatch.setattr(actor_module, "END_WAIT_SECONDS", 0.1)
+    monkeypatch.setattr(actor_module, "CANCEL_WAIT_SECONDS", 0.1)
+    chat_id = await _chat(db_session, "Won't stop")
+    actor = actors.get("default", chat_id)
+    release = asyncio.Event()
+
+    async def stuck():
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                continue  # a loop that doesn't end even canceled
+
+    actor.task = asyncio.create_task(stuck())
+    response = await client.delete(f"/api/chats/{chat_id}")
+    assert response.status_code == 409
+    async with db_session() as session:
+        assert (await session.get(Chat, chat_id)).deleted_at is None, "nothing deleted while its actor runs"
+    assert actors.get("default", chat_id) is actor and actor.ended, "no second actor for the chat meanwhile"
+    release.set()
+    await asyncio.wait_for(actor.task, 5)
+    await asyncio.sleep(0)
+    assert actors.existing("default", chat_id) is None, "dropped once its loop ended"
+    response = await client.delete(f"/api/chats/{chat_id}")
+    assert response.status_code == 200
+
+
 # -- a steer left over at the end of a turn ------------------------------------------------------------
 
 

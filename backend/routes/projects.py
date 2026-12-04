@@ -235,13 +235,15 @@ async def delete_project(project_id: int, session: AsyncSession = Depends(get_db
     )
     deleted_chat_ids = [row[0] for row in chat_result.all()]
     if deleted_chat_ids:
+        from routes.chats import _cancel_chat_work, _end_chat_actors
+
+        # Before anything is written: a running chat's Stop writes on its own connection.
+        await _end_chat_actors(deleted_chat_ids)
         await session.execute(
             update(Chat)
             .where(Chat.id.in_(deleted_chat_ids))
             .values(deleted_at=deleted_at)
         )
-        from routes.chats import _cancel_chat_work
-
         await _cancel_chat_work(session, deleted_chat_ids, deleted_at)
 
     collection_result = await session.execute(
@@ -293,6 +295,10 @@ async def delete_project(project_id: int, session: AsyncSession = Depends(get_db
     project.deleted_at = deleted_at
     project.updated_at = deleted_at
     await session.commit()
+    if deleted_chat_ids:
+        from routes.chats import _end_chat_actors_started_meanwhile
+
+        await _end_chat_actors_started_meanwhile(deleted_chat_ids)
 
     await _cancel_project_jobs(session, project_id)
     if deleted_flow_ids:

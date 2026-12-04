@@ -64,8 +64,9 @@ IDLE_CLOSE_SECONDS = 600.0
 RETRY_BACKOFF_SECONDS = (5.0, 30.0, 120.0)
 # How often startup recovery asks again whether Stimma's tools are reachable.
 SERVING_RETRY_SECONDS = 5.0
-# How long forgetting a chat waits for its actor's loop to finish.
+# How long forgetting a chat waits for its actor's loop to finish, and then for it to end once canceled.
 END_WAIT_SECONDS = 15.0
+CANCEL_WAIT_SECONDS = 5.0
 # A launch that declares one of these runs on its own key, not on the connection's sign-in.
 OWN_KEY_VARIABLES = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 STOP_MARKER_TEXT = "The user interrupted the current operation."
@@ -253,13 +254,14 @@ class ChatActor:
             await _ws().broadcast("agent_stopped", {"chat_id": self.chat_id, "reason": "cancelled"})
         return was_running
 
-    async def end(self) -> None:
+    async def end(self) -> bool:
         """This actor is forgotten (its chat was deleted): the running turn stops and no other one starts.
 
         A Claude start still in progress is canceled, a pending retry and the
         idle close are dropped, and the loop is waited for, so input still in
         the queue never runs as one more turn on a fresh session. The inputs
         themselves are left as they are (deleting the chat drops them).
+        Returns False when the loop still runs after being canceled.
         """
         self.ended = True
         self._cancel_retry()
@@ -267,7 +269,10 @@ class ChatActor:
             self._idle_close.cancel()
             self._idle_close = None
         if self.turn is not None:
-            await self.stop(keep_generating=False, stop_marker=False)
+            try:
+                await self.stop(keep_generating=False, stop_marker=False)
+            except Exception:  # noqa: BLE001 - the loop is canceled below if it doesn't end
+                log.exception("couldn't stop a forgotten chat's turn", chat=self.chat_id)
         starting = self._starting
         if starting is not None and not starting.done():
             starting.cancel()
@@ -277,7 +282,9 @@ class ChatActor:
             if not task.done():
                 log.warning("a forgotten chat's actor didn't end in time", chat=self.chat_id)
                 task.cancel()
+                await asyncio.wait({task}, timeout=CANCEL_WAIT_SECONDS)
         await self.close()
+        return task is None or task.done() or task is asyncio.current_task()
 
     async def close(self) -> None:
         if self.session is not None:
@@ -1001,14 +1008,29 @@ class ActorRegistry:
             else:
                 await actor.close()
 
-    async def forget(self, profile_id: str, chat_id: int) -> None:
-        """Drop a chat's actor for good: its turn stops, and its loop ends before this returns."""
-        actor = self._actors.pop((profile_id, chat_id), None)
-        if actor is not None:
-            await actor.end()
-        else:
+    async def forget(self, profile_id: str, chat_id: int) -> bool:
+        """Drop a chat's actor for good: its turn stops, and its loop ends before this returns.
+
+        False when the loop didn't end even canceled: the ended actor stays
+        registered (it starts no turn, and no second actor starts for the
+        chat) until its loop ends.
+        """
+        key = (profile_id, chat_id)
+        actor = self._actors.get(key)
+        if actor is None:
             grants.revoke_chat(profile_id, chat_id)
-        admission.forget((profile_id, chat_id))
+            admission.forget(key)
+            return True
+        if not await actor.end():
+            actor.task.add_done_callback(lambda _task: self._drop(key, actor))
+            return False
+        self._drop(key, actor)
+        return True
+
+    def _drop(self, key: tuple[str, int], actor: ChatActor) -> None:
+        if self._actors.get(key) is actor:
+            del self._actors[key]
+            admission.forget(key)
 
     async def shutdown(self) -> None:
         for actor in list(self._actors.values()):
