@@ -64,6 +64,7 @@ dependencies = [
     "cryptography>=50.0.0",
     # Reliable cross-platform interface enumeration for LAN + Tailscale routes.
     "psutil>=5.9",
+    "claude-agent-sdk>=0.2.189,<0.3",
 ]
 
 [project.optional-dependencies]
@@ -81,6 +82,9 @@ cv2-parity = [
 [tool.uv]
 # onnx-clip 4.0.1 caps Pillow <11; its PIL preprocessing matches on Pillow 12/13.
 override-dependencies = ["pillow>=12.2"]
+# The claude-agent-sdk wheels bundle a Claude Code binary. Stimma runs the user's
+# own (or a managed) copy through cli_path instead, so build it from the sdist.
+no-binary-package = ["claude-agent-sdk"]
 
 [tool.ruff.lint]
 # Crash-class rules only: syntax errors, undefined names, broken comparisons.
