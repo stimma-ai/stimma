@@ -1,4 +1,4 @@
-"""Turning on a model behind an API key fills model roles that have nothing to run."""
+"""Turning on a model behind an API key fills Automatic model roles that have nothing to run."""
 from __future__ import annotations
 
 from config import LLMProviderConfig, LLMProviderModelConfig
@@ -19,7 +19,6 @@ def keyed_provider() -> LLMProviderConfig:
 async def test_first_model_turned_on_behind_a_key_fills_roles(world, monkeypatch):  # noqa: F811
     import routes.models as models_route
 
-    world.roles.update({role: "missing-provider:gone" for role in world.roles})
     provider = keyed_provider()
     world.settings.llm_providers.append(provider)
     monkeypatch.setattr(models_route, "_validated_models",
