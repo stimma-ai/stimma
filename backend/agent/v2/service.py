@@ -31,6 +31,7 @@ from .permissions import get_permission_decision, check_permission_for_call, che
 from .prompts import get_system_prompt
 from .tools.bash import get_shell_runtime_name
 from .tools_registry import get_tools_schema, get_tool, get_all_tools, tool_arguments_error
+from agent_runtime.tool_calls import normalize_tool_arguments
 from .tools.notepad import format_notepad_for_prompt
 from .workspace import get_project_workspace, get_workspace_dir
 
@@ -988,8 +989,11 @@ def _build_tool_prompt(fn_name: str, kwargs: dict) -> str:
         return f"Search the web{suffix}: {query}"
     elif fn_name == "call_tool":
         tool_id = kwargs.get("tool_id", "")
-        inputs = kwargs.get("inputs", {})
-        prompt = str(inputs.get("prompt", ""))[:80]
+        # The generation's own parameters (older saved cards called them inputs).
+        params = kwargs.get("parameters")
+        if not isinstance(params, dict):
+            params = kwargs.get("inputs") if isinstance(kwargs.get("inputs"), dict) else {}
+        prompt = str(params.get("prompt", ""))[:80]
         return f"Generate with {tool_id}: {prompt}" if prompt else f"Generate with {tool_id}"
     return f"Use tool: {fn_name}"
 
@@ -1023,45 +1027,18 @@ async def _pause_for_permission(
     ws_manager: WebSocketManager,
     llm_provider_state: dict | None = None,
 ) -> None:
-    """Pause execution and create a HITL request for tool permission."""
-    from ..hitl import HumanActionRequest, HumanActionRequired
+    """Pause execution and create a HITL request for tool permission.
+
+    ``fn_arguments`` are the call's arguments as they will run
+    (``tool_calls.normalize_tool_arguments``); the card shows exactly those.
+    """
+    from agent_runtime.admission import permission_request
+
+    from ..hitl import HumanActionRequired
 
     chat_id = chat.id
     kwargs = json.loads(fn_arguments) if fn_arguments else {}
-    kwargs["_v2_tool_name"] = fn_name
-
-    # Add tool display name for frontend when calling an STP tool
-    if fn_name == "call_tool":
-        tool_id = kwargs.get("tool_id", "")
-        if tool_id:
-            try:
-                from providers.registry import ProviderRegistry
-                from .tools.call_tool import _resolve_effective_task_type
-                registry = ProviderRegistry()
-                pt = registry.get_tool(tool_id)
-                if pt:
-                    provider, descriptor = pt
-                    inputs = kwargs.get("inputs", {}) or {}
-                    task_type = _resolve_effective_task_type(descriptor, inputs) if isinstance(inputs, dict) else None
-                    kwargs = {
-                        **kwargs,
-                        "_display_name": descriptor.name,
-                        "_provider_name": provider.provider_name,
-                        "_provider_id": provider.provider_id,
-                        "_provider_grantable": can_allow_whole_provider(provider.provider_id),
-                        "_task_type": task_type,
-                    }
-            except Exception:
-                pass
-
-    # Build HITL action
-    hitl_action = HumanActionRequest(
-        type="v2_tool_permission",
-        prompt=_build_tool_prompt(fn_name, kwargs),
-        node_id=tool_call_id,
-        tool_call_id=tool_call_id,
-        v2_tool_args=kwargs,
-    )
+    hitl_action = permission_request(fn_name, kwargs if isinstance(kwargs, dict) else {}, tool_call_id)
 
     # Save pending state so resume can continue the loop
     pending = {
@@ -1757,6 +1734,9 @@ async def _run_agentic_loop_inner(
 
             # Unusable arguments get an error result, never a prompt.
             args_error = tool_arguments_error(fn_name, fn_arguments)
+            if not args_error:
+                # Checked, shown and run as the tool reads them.
+                fn_arguments = normalize_tool_arguments(fn_name, fn_arguments)
 
             # Permission check (the first one was already approved, but
             # remaining calls in the same batch might need prompting too)
@@ -2091,6 +2071,9 @@ async def _run_agentic_loop_inner(
 
                 # Unusable arguments get an error result, never a prompt.
                 args_error = tool_arguments_error(fn_name, fn_arguments)
+                if not args_error:
+                    # Checked, shown and run as the tool reads them.
+                    fn_arguments = normalize_tool_arguments(fn_name, fn_arguments)
 
                 # Permission check before execution
                 if (resp.finish_reason != FinishReason.LENGTH and not args_error

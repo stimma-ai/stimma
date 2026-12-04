@@ -552,3 +552,90 @@ async def test_stop_while_the_card_is_saved_leaves_no_gate_to_join(monkeypatch):
     assert gate._live_request_id(43, "p:t") is None
     assert not gate.is_pending_permission(old_id)
     assert closed == [old_id]
+
+
+@pytest.mark.asyncio
+async def test_a_generation_named_inside_its_parameters_needs_permission(db_session):
+    """call_tool lifts a nested tool_id and runs it, so the check must see it there too."""
+    from agent_runtime.tool_calls import needs_permission
+
+    async with db_session() as session:
+        chat = Chat(name="Nested", agent_tool_config=json.dumps({"allowed_tools": ["comfyui:approved"]}))
+        session.add(chat)
+        await session.commit()
+        nested = json.dumps({"parameters": {"tool_id": "comfyui:unapproved", "prompt": "a fox"}})
+        assert await needs_permission("call_tool", nested, chat, session)
+        # Named in both places, the top-level one runs and is the one checked.
+        both = json.dumps({"tool_id": "comfyui:approved",
+                           "parameters": {"tool_id": "comfyui:unapproved", "prompt": "a fox"}})
+        assert not await needs_permission("call_tool", both, chat, session)
+        # Parameters sent as a JSON string are read the same way.
+        as_text = json.dumps({"parameters": json.dumps({"tool_id": "comfyui:unapproved", "prompt": "a fox"})})
+        assert await needs_permission("call_tool", as_text, chat, session)
+
+
+@pytest.mark.asyncio
+async def test_a_task_in_code_asks_before_a_generation_named_inside_its_parameters(db_session, tmp_path,
+                                                                                    monkeypatch):
+    from routes.chats import HITLResponseRequest, apply_human_response
+
+    ws = MockWebSocketManager()
+    monkeypatch.setattr("utils.websocket.ws_manager", ws)
+    monkeypatch.setattr("routes.chats.ws_manager", ws)
+    generate = SimpleNamespace(handler=AsyncMock(return_value="<result media_id=7 />"))
+    _delegate_fakes(monkeypatch, {"call_tool": generate}, [
+        LLMResponse(tool_calls=[ToolCall(id="g", name="call_tool", arguments=json.dumps(
+            {"parameters": {"tool_id": "comfyui:unapproved", "prompt": "a lighthouse"}}))]),
+        LLMResponse(content="Made it."),
+    ])
+    async with db_session() as session:
+        chat = Chat(name="Nested in code")
+        session.add(chat)
+        await session.commit()
+    async with db_session() as session:
+        task = asyncio.create_task(delegate._run_delegate_loop(
+            task="Make a lighthouse", context=None, specialist=None, max_turns=3, session=session,
+            chat_id=chat.id, workspace_dir=str(tmp_path), project_workspace_dir=None,
+            interrupt_checker=lambda: False, parent_item_id=None, ws_manager=None, approvals="wait",
+        ))
+        async with asyncio.timeout(10):
+            while (await _code_card(db_session, chat.id))[0] is None:
+                await asyncio.sleep(0.05)
+        card, args = await _code_card(db_session, chat.id)
+        generate.handler.assert_not_awaited()
+        assert args["_v2_tool_name"] == "call_tool" and args["tool_id"] == "comfyui:unapproved"
+        assert args["parameters"] == {"prompt": "a lighthouse"}
+        async with db_session() as answer_session:
+            await apply_human_response(chat.id, HITLResponseRequest(
+                approved=True, scope="once", request_item_id=card.id), answer_session, wait=True)
+        result, _ = await asyncio.wait_for(task, 10)
+    assert result == "Made it."
+    ran = generate.handler.await_args.kwargs
+    assert ran["tool_id"] == "comfyui:unapproved" and ran["parameters"] == {"prompt": "a lighthouse"}
+
+
+@pytest.mark.asyncio
+async def test_the_chat_delegate_pauses_with_the_arguments_that_run(db_session, tmp_path, monkeypatch):
+    from agent.hitl import HumanActionRequired
+
+    generate = SimpleNamespace(handler=AsyncMock(return_value="made"))
+    _delegate_fakes(monkeypatch, {"call_tool": generate}, [
+        LLMResponse(tool_calls=[ToolCall(id="g", name="call_tool", arguments=json.dumps(
+            {"parameters": {"tool_id": "comfyui:unapproved", "prompt": "a lighthouse"}}))]),
+    ])
+    async with db_session() as session:
+        chat = Chat(name="Delegate tool")
+        session.add(chat)
+        await session.commit()
+        with pytest.raises(HumanActionRequired) as raised:
+            await delegate._run_delegate_loop(
+                task="Make a lighthouse", context=None, specialist=None, max_turns=3, session=session,
+                chat_id=chat.id, workspace_dir=str(tmp_path), project_workspace_dir=None,
+                interrupt_checker=lambda: False, chat=chat)
+        saved = json.loads((await session.get(Chat, chat.id)).generation_settings)["_v2_pending"]
+    shown = raised.value.action.v2_tool_args
+    assert json.loads(saved["fn_arguments"]) == {"tool_id": "comfyui:unapproved",
+                                                 "parameters": {"prompt": "a lighthouse"}}
+    assert shown["_v2_tool_name"] == "call_tool" and shown["tool_id"] == "comfyui:unapproved"
+    assert shown["parameters"] == {"prompt": "a lighthouse"}
+    generate.handler.assert_not_awaited()

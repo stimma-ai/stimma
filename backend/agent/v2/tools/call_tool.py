@@ -114,6 +114,47 @@ def _coerce_dict_arg(value: Any) -> Any:
         return value
 
 
+# Generation fields some models send at the top level instead of inside "parameters".
+_FLAT_PARAMETER_KEYS = ("prompt", "input_images", "width", "height", "seed")
+
+
+def normalize_call_tool_args(args: dict) -> dict:
+    """call_tool's arguments as they will run, from whatever shape the model sent.
+
+    The permission check, the card that asks for permission and the call
+    itself all read this one result, so a tool named in an unusual place
+    can't be checked as one tool, shown as another and run as a third.
+
+    - ``parameters`` sent as a JSON string is decoded.
+    - Generation fields sent at the top level (``prompt``, ``input_images``,
+      ...) with no ``parameters`` become the parameters.
+    - ``tool_id`` sent inside the parameters (some models wrap every argument
+      there) is lifted out; when one is given at the top level too, that one
+      runs and the nested one is dropped (it isn't a generation knob).
+    """
+    out = dict(args)
+    if out.get("parameters") is None:
+        out.pop("parameters", None)
+        flat = {k: out.pop(k) for k in _FLAT_PARAMETER_KEYS if k in out}
+        if flat:
+            out["parameters"] = flat
+    if "parameters" in out:
+        out["parameters"] = _coerce_dict_arg(out["parameters"])
+    params = out.get("parameters")
+    if isinstance(params, dict) and "tool_id" in params:
+        params = dict(params)
+        nested = params.get("tool_id")
+        if out.get("tool_id") is None:
+            if isinstance(nested, str):
+                out["tool_id"] = params.pop("tool_id")
+        else:
+            params.pop("tool_id")
+        out["parameters"] = params
+    if out.get("tool_id") is None:
+        out.pop("tool_id", None)
+    return out
+
+
 def _extract_controlnet_config(
     params: Dict[str, Any],
 ) -> tuple[Optional[str], Optional[Dict[str, Any]]]:
@@ -1113,30 +1154,18 @@ async def call_tool(
     enhance_prompt: Optional[bool] = None,
     **kwargs,
 ) -> str:
-    # Some models wrap every arg under "parameters" so that ``tool_id`` lands
-    # nested ({"parameters": {"tool_id": ..., "prompt": ..., ...}}). Lift it
-    # back out before the missing-arg check below fires.
-    if tool_id is None and isinstance(parameters, dict) and isinstance(parameters.get("tool_id"), str):
-        tool_id = parameters.pop("tool_id")
+    # The same reading of the model's arguments the permission check and its
+    # card use (normalize_call_tool_args), so what runs is what was approved.
+    model_args: Dict[str, Any] = {"tool_id": tool_id, "parameters": parameters}
+    if parameters is None:
+        model_args.update({k: kwargs.pop(k) for k in _FLAT_PARAMETER_KEYS if k in kwargs})
+    model_args = normalize_call_tool_args(model_args)
+    tool_id, parameters = model_args.get("tool_id"), model_args.get("parameters")
 
     if tool_id is None:
         return "Error: call_tool() missing required argument: 'tool_id'"
-
-    # Some models (e.g. GPT-5.6) flatten args to top-level instead of nesting under
-    # "parameters". Recover: if parameters is missing but known fields appear in
-    # kwargs, rebuild the parameters object from them.
     if parameters is None:
-        _known_keys = {"prompt", "input_images", "width", "height", "seed"}
-        flat = {k: kwargs.pop(k) for k in list(kwargs) if k in _known_keys}
-        if flat:
-            parameters = flat
-        else:
-            return "Error: call_tool() missing required argument: 'parameters'"
-    # Some models pass dict-valued args as JSON-encoded strings (vLLM tool-call
-    # template hiccups, Claude-XML "<parameter=...>" escapes, weaker models that
-    # double-encode). Try to recover by json-decoding; only error out if the
-    # decoded value still isn't a dict, so the agent gets a clear next step.
-    parameters = _coerce_dict_arg(parameters)
+        return "Error: call_tool() missing required argument: 'parameters'"
     if not isinstance(parameters, dict):
         return (
             f"Error: 'parameters' must be a JSON object, got {type(parameters).__name__}. "

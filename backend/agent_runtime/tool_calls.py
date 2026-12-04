@@ -41,6 +41,34 @@ def parse_tool_args(raw_arguments: Optional[str]) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def normalize_tool_args(fn_name: str, args: dict) -> dict:
+    """A call's arguments as its tool will run them.
+
+    Every path that checks, shows or runs a call (the chat's calls, a
+    delegated task's calls, Stimma's own loop) reads them through this once,
+    then uses the result for all three, so the permission check and its card
+    always describe what actually runs.
+    """
+    if fn_name == "call_tool" and isinstance(args, dict):
+        from agent.v2.tools.call_tool import normalize_call_tool_args
+        return normalize_call_tool_args(args)
+    return args
+
+
+def normalize_tool_arguments(fn_name: str, raw_arguments: Optional[str]) -> Optional[str]:
+    """:func:`normalize_tool_args` for a raw JSON argument string; one that isn't a JSON object stays as it is."""
+    if fn_name != "call_tool" or not raw_arguments:
+        return raw_arguments
+    try:
+        parsed = json.loads(raw_arguments)
+    except (json.JSONDecodeError, TypeError):
+        return raw_arguments
+    if not isinstance(parsed, dict):
+        return raw_arguments
+    normalized = normalize_tool_args(fn_name, parsed)
+    return raw_arguments if normalized == parsed else json.dumps(normalized)
+
+
 def serialize_tool_result(fn_name: str, result_str: str) -> str:
     if isinstance(result_str, str) and result_str.startswith("Error"):
         return json.dumps({
@@ -73,10 +101,13 @@ async def needs_permission(
     """Whether a call needs the user's permission (tool-level gating and generation tools).
 
     ``workspace_dir`` is where the call will run; the bash preflight checks
-    that directory, not a default one.
+    that directory, not a default one. The arguments are read as the tool
+    runs them (:func:`normalize_tool_args`), so a generation tool named
+    inside ``parameters`` is checked like one named at the top level.
     """
     from agent.v2.permissions import check_permission_for_call, check_stp_permission, get_permission_decision
 
+    fn_arguments = normalize_tool_arguments(fn_name, fn_arguments)
     if fn_name == "bash" and await get_permission_decision("bash", chat, session) == "ask":
         from agent.v2.workspace_commands import can_run_in_workspace
         args = parse_tool_args(fn_arguments)

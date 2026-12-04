@@ -284,27 +284,11 @@ def _declined_text(fn_name: str, fn_arguments: str) -> str:
 
 
 def _build_delegate_tool_prompt(fn_name: str, fn_arguments: str) -> str:
-    """Build a human-readable permission prompt for a delegate tool call."""
-    kwargs = json.loads(fn_arguments) if fn_arguments else {}
-    if fn_name == "call_tool":
-        tool_id = kwargs.get("tool_id", "")
-        inputs = kwargs.get("inputs", {})
-        prompt = str(inputs.get("prompt", ""))[:80] if isinstance(inputs, dict) else ""
-        return f"Generate with {tool_id}: {prompt}" if prompt else f"Generate with {tool_id}"
-    elif fn_name == "bash":
-        cmd = kwargs.get("command", "")
-        return f"Run shell command: {cmd}"
-    elif fn_name == "run_code":
-        code = str(kwargs.get("code", "")).strip()
-        preview = code.splitlines()[0][:80] if code else ""
-        return f"Run Python code: {preview}" if preview else "Run Python code"
-    elif fn_name == "browse_web":
-        action = kwargs.get("action", "")
-        if action == "fetch":
-            return f"Fetch URL: {kwargs.get('url', '')}"
-        query = kwargs.get("query", "")
-        return f"Search the web: {query}"
-    return f"Use tool: {fn_name}"
+    """A step of the task in the user's words: what its permission card says."""
+    from ..service import _build_tool_prompt
+    from agent_runtime.tool_calls import parse_tool_args
+
+    return _build_tool_prompt(fn_name, parse_tool_args(fn_arguments))
 
 
 async def _pause_delegate_for_permission(
@@ -316,40 +300,16 @@ async def _pause_delegate_for_permission(
     ws_manager: WebSocketManager,
     delegate_state: dict,
 ) -> None:
-    """Pause the delegate for a permission prompt, saving delegate state for resume."""
+    """Pause the delegate for a permission prompt, saving delegate state for resume.
+
+    The card is the chat's own (``admission.permission_request``) for the
+    call's arguments as they will run.
+    """
+    from agent_runtime.admission import permission_request
+    from agent_runtime.tool_calls import parse_tool_args
+
     chat_id = chat.id
-    kwargs = json.loads(fn_arguments) if fn_arguments else {}
-    kwargs["_v2_tool_name"] = fn_name
-
-    # Add tool display name for frontend when calling an STP tool
-    if fn_name == "call_tool":
-        tool_id = kwargs.get("tool_id", "")
-        if tool_id:
-            try:
-                from providers.registry import ProviderRegistry
-                from .call_tool import _resolve_effective_task_type
-                registry = ProviderRegistry()
-                pt = registry.get_tool(tool_id)
-                if pt:
-                    provider, descriptor = pt
-                    inputs = kwargs.get("inputs", {}) or {}
-                    task_type = _resolve_effective_task_type(descriptor, inputs) if isinstance(inputs, dict) else None
-                    kwargs = {
-                        **kwargs,
-                        "_display_name": descriptor.name,
-                        "_provider_name": provider.provider_name,
-                        "_task_type": task_type,
-                    }
-            except Exception:
-                pass
-
-    hitl_action = HumanActionRequest(
-        type="v2_tool_permission",
-        prompt=_build_delegate_tool_prompt(fn_name, fn_arguments),
-        node_id=tool_call_id,
-        tool_call_id=tool_call_id,
-        v2_tool_args=kwargs,
-    )
+    hitl_action = permission_request(fn_name, parse_tool_args(fn_arguments), tool_call_id)
 
     # Save pending state with delegate context so resume can continue the delegate loop
     pending = {
@@ -643,6 +603,10 @@ async def _run_delegate_loop_inner(
 
             # Unusable arguments get an error result, never a prompt.
             args_error = tool_arguments_error(fn_name, fn_arguments)
+            if not args_error:
+                # Checked, shown, saved for a resume and run as the tool reads them.
+                from agent_runtime.tool_calls import normalize_tool_arguments
+                fn_arguments = normalize_tool_arguments(fn_name, fn_arguments)
             # The user just approved this exact call. "Allow once" records no
             # grant, so checking again would prompt for it forever.
             approved = turn == start_turn and resume_pending_tool is not None and i == 0

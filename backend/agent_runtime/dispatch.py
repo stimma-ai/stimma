@@ -127,7 +127,7 @@ async def _call(grant: ChatGrant, tool_use_id: str, name: str, args: dict,
     from database import Chat, ChatItem
     from database_registry import get_database_registry
 
-    from .tool_calls import execution_workspace_dir, needs_permission, tool_scope
+    from .tool_calls import execution_workspace_dir, needs_permission, normalize_tool_args, tool_scope
 
     db = get_database_registry().get_database(grant.profile_id)
     chat_key = grant.chat_key
@@ -135,6 +135,9 @@ async def _call(grant: ChatGrant, tool_use_id: str, name: str, args: dict,
     if not isinstance(args, dict):
         return Receipt.text(f"Error: The arguments for {name} must be a JSON object, so the call was not run.",
                             is_error=True)
+    # Read once as the tool runs them: the permission check, its card, the job
+    # row and the call itself all use these.
+    args = normalize_tool_args(name, args)
     args_json = json.dumps(args)
 
     async with db.async_session_maker() as session:

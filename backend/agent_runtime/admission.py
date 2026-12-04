@@ -104,12 +104,21 @@ async def _ask_card(session, chat, tool_use_id: str, args: dict, workspace_dir: 
     ).to_dict()
 
 
-def _permission_card(name: str, args: dict, tool_use_id: str) -> dict:
+def permission_request(name: str, args: dict, tool_use_id: str):
+    """The permission card for one call: every path that asks (the chat's calls, a delegated task's) builds it here.
+
+    ``args`` are the call's arguments as they will run
+    (``tool_calls.normalize_tool_args``). The card shows those and nothing the
+    model made up about itself: keys starting with ``_`` are the server's
+    (display name, provider, the tool's name ``_v2_tool_name`` the card picks
+    its layout by), so the model's own are dropped.
+    """
     from agent.hitl import HumanActionRequest
     from agent.v2.service import _build_tool_prompt
 
-    shown = {**args, "_v2_tool_name": name}
-    if name == "call_tool" and args.get("tool_id"):
+    shown = {k: v for k, v in args.items() if not str(k).startswith("_")}
+    shown["_v2_tool_name"] = name
+    if name == "call_tool" and isinstance(args.get("tool_id"), str) and args["tool_id"]:
         try:
             from agent.v2.permissions import can_allow_whole_provider
             from agent.v2.tools.call_tool import _resolve_effective_task_type
@@ -117,19 +126,24 @@ def _permission_card(name: str, args: dict, tool_use_id: str) -> dict:
             found = ProviderRegistry().get_tool(args["tool_id"])
             if found:
                 provider, descriptor = found
-                inputs = args.get("inputs", {}) or {}
+                parameters = args.get("parameters") or {}
                 shown.update({
                     "_display_name": descriptor.name, "_provider_name": provider.provider_name,
                     "_provider_id": provider.provider_id,
                     "_provider_grantable": can_allow_whole_provider(provider.provider_id),
-                    "_task_type": _resolve_effective_task_type(descriptor, inputs) if isinstance(inputs, dict) else None,
+                    "_task_type": (_resolve_effective_task_type(descriptor, parameters)
+                                   if isinstance(parameters, dict) else None),
                 })
         except Exception:
             pass
     return HumanActionRequest(
         type="v2_tool_permission", prompt=_build_tool_prompt(name, shown), node_id=tool_use_id,
         tool_call_id=tool_use_id, v2_tool_args=shown,
-    ).to_dict()
+    )
+
+
+def _permission_card(name: str, args: dict, tool_use_id: str) -> dict:
+    return permission_request(name, args, tool_use_id).to_dict()
 
 
 async def record_pause(session, ws_manager, chat, *, kind: str, tool_use_id: str, name: str, args: dict,

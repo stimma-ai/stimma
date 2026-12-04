@@ -267,7 +267,18 @@ const isLight = computed(() => resolvedTheme.value === 'light')
 
 const args = computed(() => props.action.v2_tool_args || {})
 
-const isCallTool = computed(() => !!args.value.tool_id)
+// The layout follows the tool the server says this call is; a stray tool_id on
+// another call (a shell command) must never hide what that call runs.
+const isCallTool = computed(() => {
+  const toolName = args.value._v2_tool_name
+  return typeof toolName === 'string' && toolName ? toolName === 'call_tool' : !!args.value.tool_id
+})
+// A generation's own parameters (cards saved before parameters were sent call them inputs).
+const generationParams = computed<Record<string, any>>(() => {
+  if (!isCallTool.value) return {}
+  const params = args.value.parameters ?? args.value.inputs
+  return params && typeof params === 'object' && !Array.isArray(params) ? params : {}
+})
 
 // "Always Allow" (a global/profile grant) only applies to per-tool trust for call_tool.
 // Shell (bash) tops out at chat scope — there is no persistent global shell grant — so its
@@ -287,7 +298,7 @@ const v2ToolLabels: Record<string, string> = {
 
 const displayName = computed(() => {
   if (args.value._display_name) return args.value._display_name
-  if (args.value.tool_id) return args.value.tool_id
+  if (isCallTool.value && args.value.tool_id) return args.value.tool_id
   const toolName = args.value._v2_tool_name
   // Shell: the agent-supplied purpose is the subject ("Download the reference image"),
   // replacing the generic "Running Command". The raw command stays visible below.
@@ -316,7 +327,7 @@ const taskTypeLabel = computed(() => {
     return formatTaskType(args.value._task_type)
   }
 
-  const inputs = args.value.inputs || {}
+  const inputs = generationParams.value
   const hasInputImages = Array.isArray(inputs.input_images) && inputs.input_images.some(val => typeof val === 'number')
   if (hasInputImages) {
     return 'Image to Image'
@@ -326,8 +337,7 @@ const taskTypeLabel = computed(() => {
 })
 
 const inputMediaIds = computed(() => {
-  const inputs = args.value.inputs
-  if (!inputs) return []
+  const inputs = generationParams.value
   const ids = new Set<number>()
 
   const addId = (value: unknown) => {
@@ -365,9 +375,9 @@ const inputMediaIds = computed(() => {
 })
 
 const promptText = computed(() => {
-  const inputs = args.value.inputs
-  if (!inputs) return ''
-  return inputs.prompt || inputs.positive_prompt || ''
+  const inputs = generationParams.value
+  const text = inputs.prompt || inputs.positive_prompt || ''
+  return typeof text === 'string' ? text : ''
 })
 
 const compactDetail = computed(() => {
