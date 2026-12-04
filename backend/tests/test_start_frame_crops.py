@@ -270,3 +270,30 @@ async def test_shutdown_with_writer_outliving_worker_timeout(
         resume.set()
     await asyncio.wait_for(finished.wait(), 5)
     assert not list(crops.cache_dir("default").glob("*.png"))
+
+
+@pytest.mark.asyncio
+async def test_a_job_canceled_while_it_is_prepared_never_reaches_the_provider(
+        generation_db_session, generation_queue, test_provider, tmp_path, monkeypatch):
+    async with generation_db_session() as session:
+        job = await create_generation_job(session, folder_path=str(tmp_path))
+        job.parameters = json.dumps({"prompt": "no crop here"})
+        await session.commit()
+    calls = []
+
+    async def execute(*, parameters, **kwargs):
+        calls.append(parameters)
+        yield ExecutionResult(success=False, error="fixture complete")
+
+    real_lineage = generation_queue._resolve_lineage
+
+    async def cancel_while_preparing(*args, **kwargs):
+        # A Stop reaches the queue after the worker marked the job processing.
+        assert await generation_queue.cancel_job(job.id, "default")
+        return await real_lineage(*args, **kwargs)
+
+    monkeypatch.setattr(test_provider, "execute", execute)
+    monkeypatch.setattr(generation_queue, "_resolve_lineage", cancel_while_preparing)
+    await generation_queue._process_job(job, "default")
+    assert calls == []
+    assert (await generation_queue.get_job(job.id))["status"] == "cancelled"

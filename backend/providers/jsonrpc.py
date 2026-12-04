@@ -1731,6 +1731,11 @@ class JsonRpcProvider(ToolProvider):
 
             if prepared_sidecars and self._capabilities.get("media_sidecars"):
                 execute_params["input_sidecars"] = prepared_sidecars
+            # Canceled while the inputs uploaded: the run never starts at the provider.
+            from .base import still_wanted
+            if not result_queue.empty() or not await still_wanted():
+                yield ExecutionResult(success=False, error="Generation canceled")
+                return
             result = await self._send_request("tools.execute", execute_params)
 
             if not result.get("accepted", False):

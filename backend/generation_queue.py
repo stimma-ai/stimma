@@ -4027,42 +4027,56 @@ class GenerationQueue:
                     payload['preview_mime'] = p.preview_mime or 'image/jpeg'
                 await self._websocket_manager.broadcast('generation_job_progress', payload)
 
-            if crop_shape:
-                # Bridge the DB status read and provider registration. Cancellation
-                # can finish while the status-check session is closing.
-                guard = asyncio.Event()
-                self._dispatch_guards[(profile_id, job.id)] = guard
+            # A cancel while the job was prepared (tool, inputs, crop) keeps it from
+            # the provider: its state is read afresh right before. The guard bridges
+            # that read and the provider call (cancel_job sets it after its commit,
+            # possibly while the status-check session is closing), and the provider
+            # asks again before it starts the run.
+            guard = asyncio.Event()
+            self._dispatch_guards[(profile_id, job.id)] = guard
+
+            async def still_active() -> bool:
+                if guard.is_set():
+                    return False
                 async with self._get_db(profile_id).async_session_maker() as session:
                     active = await session.scalar(select(GenerationJob.id).where(
                         GenerationJob.id == job.id, GenerationJob.status == 'processing',
                         GenerationJob.started_at == started_at))
-                if not active or guard.is_set():
-                    return
+                return bool(active) and not guard.is_set()
 
-            if is_builtin:
-                # Builtin providers write directly to output_path
-                async for progress_or_result in provider.execute(
-                    tool_id=tool_id_in_provider,
-                    parameters=exec_params,
-                    output_path=output_path,
-                    request_id=request_id,
-                ):
-                    if isinstance(progress_or_result, ExecutionResult):
-                        exec_result = progress_or_result
-                    elif isinstance(progress_or_result, ExecutionProgress):
-                        await _broadcast_progress(progress_or_result)
-            else:
-                # External providers (JSON-RPC, etc.) return output_data, we write to output_path
-                async for progress_or_result in provider.execute(
-                    tool_id=tool_id_in_provider,
-                    parameters=exec_params,
-                    output_path=output_path,
-                    request_id=request_id,
-                ):
-                    if isinstance(progress_or_result, ExecutionResult):
-                        exec_result = progress_or_result
-                    elif isinstance(progress_or_result, ExecutionProgress):
-                        await _broadcast_progress(progress_or_result)
+            if not await still_active():
+                log.info("job canceled before it reached the provider", job_id=job.id)
+                return
+
+            from providers.base import execution_wanted
+            wanted_token = execution_wanted.set(still_active)
+            try:
+                if is_builtin:
+                    # Builtin providers write directly to output_path
+                    async for progress_or_result in provider.execute(
+                        tool_id=tool_id_in_provider,
+                        parameters=exec_params,
+                        output_path=output_path,
+                        request_id=request_id,
+                    ):
+                        if isinstance(progress_or_result, ExecutionResult):
+                            exec_result = progress_or_result
+                        elif isinstance(progress_or_result, ExecutionProgress):
+                            await _broadcast_progress(progress_or_result)
+                else:
+                    # External providers (JSON-RPC, etc.) return output_data, we write to output_path
+                    async for progress_or_result in provider.execute(
+                        tool_id=tool_id_in_provider,
+                        parameters=exec_params,
+                        output_path=output_path,
+                        request_id=request_id,
+                    ):
+                        if isinstance(progress_or_result, ExecutionResult):
+                            exec_result = progress_or_result
+                        elif isinstance(progress_or_result, ExecutionProgress):
+                            await _broadcast_progress(progress_or_result)
+            finally:
+                execution_wanted.reset(wanted_token)
 
             if not exec_result:
                 raise ValueError("Provider did not return a result")

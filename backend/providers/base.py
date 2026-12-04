@@ -8,7 +8,25 @@ Multiple providers can offer similar tools; they're distinct (no system-level lo
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Union
+from contextvars import ContextVar
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Union
+
+# Set by the generation queue while a job runs on a provider: True while the job
+# is still wanted (not canceled). A provider that does work before it starts the
+# run (uploading inputs) asks again right before starting it.
+execution_wanted: ContextVar[Optional[Callable[[], Awaitable[bool]]]] = ContextVar(
+    "provider_execution_wanted", default=None)
+
+
+async def still_wanted() -> bool:
+    """Whether the job this execution is for is still wanted. True outside the generation queue."""
+    check = execution_wanted.get()
+    if check is None:
+        return True
+    try:
+        return bool(await check())
+    except Exception:  # noqa: BLE001 - the queue still discards a canceled job's result
+        return True
 
 
 class ProviderStatus(str, Enum):

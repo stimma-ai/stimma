@@ -435,3 +435,41 @@ async def test_companion_upload_over_websocket_reaches_provider_with_valid_asset
     assert record.get("status") != "unavailable", record
     assert _valid_asset_id(record["asset_id"]) and stp_asset_id.match(record["asset_id"])
     assert (record["asset_id"], b"latents") in [(asset_id, data) for asset_id, data, _ in received]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["queue_cancel", "provider_cancel"])
+async def test_a_run_canceled_while_its_inputs_upload_never_starts_at_the_provider(monkeypatch, how):
+    from providers.base import execution_wanted
+
+    provider = JsonRpcProvider(StdioProviderConfig(id="stimma-cloud", command="noop"))
+    provider._status = ProviderStatus.CONNECTED
+    provider._tools = [ToolDescriptor(id="edit", name="Edit", parameter_schema={
+        "type": "object", "properties": {"prompt": {"type": "string"}}}, output_schema={})]
+    wanted = {"job": True}
+    sent = []
+
+    async def uploads(parameters, *args, **kwargs):
+        # The job is canceled while its inputs upload.
+        if how == "queue_cancel":
+            wanted["job"] = False
+        else:
+            await provider.cancel_execution("job-canceled")
+        return parameters
+
+    async def send_request(method, params=None, timeout=30.0):
+        sent.append(method)
+        return {"accepted": True}
+
+    async def still_wanted():
+        return wanted["job"]
+
+    monkeypatch.setattr(provider, "_upload_input_assets", uploads)
+    monkeypatch.setattr(provider, "_send_request", send_request)
+    token = execution_wanted.set(still_wanted)
+    try:
+        results = [item async for item in provider.execute("edit", {"prompt": "x"}, request_id="job-canceled")]
+    finally:
+        execution_wanted.reset(token)
+    assert "tools.execute" not in sent
+    assert results[-1].success is False and "cancel" in results[-1].error.lower()
