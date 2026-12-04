@@ -81,6 +81,8 @@ def _get_builtin_default_config() -> dict:
             'name': 'Default',
             # Note: database is not specified - it's always stimma_v1.db in the profile folder
             'folders': [],
+            # A new install starts without Stimma Cloud chat models.
+            'cloud_chat_models': False,
             'markers': [
                 {
                     'name': 'favorite',
