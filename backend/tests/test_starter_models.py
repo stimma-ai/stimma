@@ -9,7 +9,7 @@ from fastapi import HTTPException
 from config import LLMProviderModelConfig
 from llm import _apply_endpoint_reasoning
 from llm_provider_catalog import STARTER_MODELS, starter_models
-from tests.test_ai_connection_picker import World, local_provider, world  # noqa: F401  (fixture)
+from tests.test_ai_connection_picker import World, world  # noqa: F401  (fixture)
 
 GONE = "missing-provider:gone"
 
@@ -75,7 +75,6 @@ def model_ids(provider) -> list[str]:
 
 class TestConnecting:
     async def test_switches_on_listed_starters_ready_to_use(self, world, monkeypatch):  # noqa: F811
-        world.roles.update({role: GONE for role in world.roles})
         live_list(monkeypatch, "openrouter", without=("minimax/minimax-m4",))
         provider = saved(world, await connect("openrouter"))
 
@@ -90,7 +89,6 @@ class TestConnecting:
         assert provider.last_test_passed is True and provider.credentials_validated_at
 
     async def test_fills_empty_slots_with_the_defaults(self, world, monkeypatch):  # noqa: F811
-        world.roles.update({role: GONE for role in world.roles})
         live_list(monkeypatch, "openrouter")
         provider_id = await connect("openrouter")
         assert world.roles == {
@@ -99,22 +97,19 @@ class TestConnecting:
         }
 
     async def test_missing_default_falls_back_to_the_next_listed_model(self, world, monkeypatch):  # noqa: F811
-        world.roles.update({role: GONE for role in world.roles})
         live_list(monkeypatch, "openrouter", without=("z-ai/glm-5.4", "deepseek/deepseek-v4.1-flash-1017"))
         provider_id = await connect("openrouter")
         assert world.roles["agent"] == f"{provider_id}:moonshotai/kimi-k3.1-pro"
         assert world.roles["fast"] == f"{provider_id}:qwen/qwen3.8-flash"
 
-    async def test_working_slot_choices_are_kept(self, world, monkeypatch):  # noqa: F811
-        world.settings.llm_providers.append(local_provider())
-        world.roles.update({"agent": "local-box:qwen", "fast": GONE})
+    async def test_a_chosen_slot_is_kept_even_when_it_cannot_run(self, world, monkeypatch):  # noqa: F811
+        world.roles.update({"agent": GONE})
         live_list(monkeypatch, "fireworks")
         provider_id = await connect("fireworks")
-        assert world.roles["agent"] == "local-box:qwen"
+        assert world.roles["agent"] == GONE
         assert world.roles["fast"] == f"{provider_id}:accounts/fireworks/models/deepseek-v4p1-flash-1017"
 
     async def test_together_starters(self, world, monkeypatch):  # noqa: F811
-        world.roles.update({role: GONE for role in world.roles})
         live_list(monkeypatch, "together")
         provider = saved(world, await connect("together"))
         assert model_ids(provider) == [row["model_id"] for row in STARTER_MODELS["together"]["models"]]
@@ -126,7 +121,6 @@ class TestListUnavailable:
     async def test_starters_go_on_without_the_list(self, world, monkeypatch):  # noqa: F811
         import routes.models as models_route
 
-        world.roles.update({role: GONE for role in world.roles})
         list_fails(monkeypatch, models_route.CatalogUnavailable(status_code=400, detail="The provider is unavailable."))
         provider = saved(world, await connect("fireworks"))
         assert model_ids(provider) == [row["model_id"] for row in STARTER_MODELS["fireworks"]["models"]]
@@ -182,7 +176,6 @@ class TestSavingTheKeyAgain:
     async def test_existing_role_choices_are_kept(self, world, monkeypatch):  # noqa: F811
         import routes.models as models_route
 
-        world.roles.update({role: GONE for role in world.roles})
         live_list(monkeypatch, "openrouter", without=("minimax/minimax-m4",))
         provider_id = await connect("openrouter")
         world.roles["agent"] = f"{provider_id}:qwen/qwen3.8-27b"
