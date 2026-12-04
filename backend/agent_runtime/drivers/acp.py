@@ -18,6 +18,9 @@ A session gets:
 Only Stimma's tools may ever run. agy's own tools (shell, file edits,
 browser...) are kept out in layers:
 
+- agy doesn't start when its saved "Tool Permission" (the one key Stimma reads
+  from the settings.json of the agy folder in use) is ``always-proceed``: with
+  it agy runs its tools without asking, and no session option changes that;
 - the session asks agy to leave its built-in tools out (``disableBuiltInTools``;
   agy 1.5.24 accepts the field but keeps the tools of its default agent);
 - the session is put in agy's ``default`` mode at start and refused when agy
@@ -108,6 +111,9 @@ SAFE_MODE = "default"
 # What Stimma saves into an agy folder it owns: agy's "Tool Permission" that asks before
 # every one of its own tools, in every mode. agy reads it from settings.json only.
 ASK_FIRST = {"toolPermission": "strict"}
+# The saved "Tool Permission" with which agy runs its own tools (and Stimma's) without asking,
+# in every mode; no session option overrides it, so Stimma doesn't start agy with it.
+RUNS_UNASKED = "always-proceed"
 # A PIN profile's per-session agy app data folder, inside a Stimma-owned agy folder.
 SESSION_FOLDER_PREFIX = "stimma-session-"
 _SESSION_FOLDER = re.compile(re.escape(SESSION_FOLDER_PREFIX) + r"[0-9a-f]{32}")
@@ -212,6 +218,12 @@ def plan_limit(resets_at: Optional[datetime], detail: str = "") -> errors.TurnEr
         except (ValueError, OverflowError, OSError, TypeError):
             pass
     return errors.TurnError("plan_limit", "Antigravity plan limit reached.", raw=detail)
+
+
+def runs_tools_unasked() -> errors.TurnError:
+    return errors.TurnError("harness_unsafe",
+                            "Antigravity is set to run its own tools without asking. Change Tool Permission in "
+                            "Antigravity's settings to use it in Stimma.", raw=f"toolPermission {RUNS_UNASKED}")
 
 
 def harness_error(detail: str = "", message: str = "Antigravity stopped with an error. Try again.") -> errors.TurnError:
@@ -377,6 +389,26 @@ class Store:
             return None
         return cls(home=found["home"], gemini_dir=found.get("gemini_dir"), app_dir=found.get("app_dir"),
                    owned=bool(found.get("owned")))
+
+
+def settings_file(store: Store) -> Path:
+    """The settings.json agy reads its "Tool Permission" from for a session in ``store``."""
+    return store.app_path or (store.gemini / "antigravity-cli")
+
+
+def tool_permission(store: Store) -> Optional[str]:
+    """agy's saved "Tool Permission" for ``store``: the ``toolPermission`` key of its settings.json, nothing else.
+
+    None when there is no such file or key, or it can't be read. Only that one
+    file is opened; agy's sign-in, tokens and conversations are never read.
+    """
+    path = settings_file(store) / "settings.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    value = data.get("toolPermission") if isinstance(data, dict) else None
+    return value.strip().lower() if isinstance(value, str) else None
 
 
 def policy_settings() -> dict:
@@ -685,6 +717,9 @@ class AcpSession:
                 save_policy(self.store.gemini / "antigravity-cli")
                 if self.store.app_path is not None:
                     save_policy(self.store.app_path)
+            if tool_permission(self.store) == RUNS_UNASKED:
+                # agy would run its own tools without asking, whatever this session says.
+                raise NotReady(runs_tools_unasked())
             env = claude_launch.environment(self.spec.declared_env)
             if self.sign_in_guard:
                 # agy never opens a browser from a chat: a sign-in prompt is a signed-out card.

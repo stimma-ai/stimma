@@ -116,6 +116,18 @@ async def endpoint_port(test_app):
     sock.close()
 
 
+@pytest.fixture(autouse=True)
+def no_chat_titles(monkeypatch):
+    """A chat's title is a small call of its own on the same plan (its own agy session, covered in
+    test_plan_small_calls); here it would take this chat's scripted turns."""
+    import routes.chats as chats_route
+
+    async def skip(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(chats_route, "auto_name_chat", skip)
+
+
 @pytest.fixture(scope="module")
 def sandbox():
     root = Path(tempfile.mkdtemp(prefix="acp-runtime-"))
@@ -355,6 +367,25 @@ async def test_s31_tools_not_connected_card(client, db_session, chat, events, fa
     errors = error_items(await items(db_session, chat))
     assert errors[-1]["error_type"] == "tools_not_connected"
     assert fake.log("prompt") == []
+
+
+async def test_a_tool_permission_that_runs_tools_unasked_refuses_the_chat(client, db_session, chat, events, fake):
+    settings = fake.home / ".gemini" / "antigravity-cli" / "settings.json"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(json.dumps({"toolPermission": "always-proceed"}))
+    try:
+        fake.script([[{"text": "never"}]])
+        await send(client, chat, "hi")
+        stopped = await turn_ends(events, chat)
+        assert stopped[-1]["reason"] == "error"
+        rows = await items(db_session, chat)
+        assert error_items(rows)[-1]["error_type"] == "harness_unsafe"
+        assert [r for r in rows if r.item_type == "error"][-1].message_text == (
+            "Antigravity is set to run its own tools without asking. Change Tool Permission in Antigravity's "
+            "settings to use it in Stimma.")
+        assert fake.log("initialize") == [], "agy never started"
+    finally:
+        settings.unlink()
 
 
 async def test_s17_plan_limit_card_with_reset_time(client, db_session, chat, events, fake):

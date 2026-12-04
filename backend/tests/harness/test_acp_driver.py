@@ -736,3 +736,33 @@ def test_the_probe_puts_an_isolated_home_back(tmp_path, original):
     assert not (gemini / left).exists() and (gemini / "config").is_dir()
     assert guard.restore() == {"settings_changed": False, "left_folders": [], "restored": True}
 
+
+# -- agy's saved Tool Permission ---------------------------------------------------------------
+
+
+async def test_always_proceed_in_the_agy_folder_refuses_the_session_before_agy_starts(fake):
+    folder = fake.home / ".gemini" / "antigravity-cli"
+    folder.mkdir(parents=True)
+    (folder / "settings.json").write_text(json.dumps({"toolPermission": "Always-Proceed", "other": 1}))
+    session = acp.AcpSession(fake.spec("http://127.0.0.1:9/agent-mcp/"))
+    with pytest.raises(acp.NotReady) as raised:
+        await session.start()
+    assert raised.value.error.error_type == "harness_unsafe"
+    assert fake.log() == [], "agy never started"
+    assert session.proc is None
+
+
+async def test_a_folder_stimma_owns_is_unaffected_and_only_the_one_key_is_read(fake, tmp_path):
+    owned = acp.Store(home=str(fake.home), gemini_dir=str(tmp_path / "owned" / ".gemini"), owned=True)
+    folder = Path(owned.gemini) / "antigravity-cli"
+    folder.mkdir(parents=True)
+    (folder / "settings.json").write_text(json.dumps({"toolPermission": "always-proceed"}))
+    acp.save_policy(folder)  # what start does for a Stimma-owned folder, before the check
+    assert acp.tool_permission(owned) == "strict"
+    plain = acp.Store(home=str(fake.home))
+    assert acp.tool_permission(plain) is None, "no settings.json: nothing to refuse"
+    (fake.home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (fake.home / ".gemini" / "antigravity-cli" / "settings.json").write_text("{not json")
+    assert acp.tool_permission(plain) is None
+    source = inspect.getsource(acp.tool_permission)
+    assert source.count("read_text") == 1 and "toolPermission" in source

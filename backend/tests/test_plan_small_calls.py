@@ -393,6 +393,25 @@ class TestAntigravity:
         await small_calls.drain()
 
 
+    async def test_tool_permission_always_proceed_is_refused_before_agy_starts(self, world):
+        from llm import llm_complete_text
+
+        world.write({"agent": NEON, "fast": HYDROGEN})
+        settings = world.root / "agy-home" / ".gemini" / "antigravity-cli" / "settings.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_text(json.dumps({"toolPermission": "always-proceed", "theme": "dark"}))
+        with pytest.raises(small_calls.PlanCallError) as raised:
+            await llm_complete_text(await fast_config(), TITLE)
+        assert raised.value.code == "harness_unsafe"
+        assert str(raised.value) == ("Antigravity is set to run its own tools without asking. Change Tool "
+                                     "Permission in Antigravity's settings to use it in Stimma.")
+        assert world.acp_log("initialize") == [], "agy never started"
+        settings.write_text(json.dumps({"toolPermission": "request-review"}))
+        world.acp([[{"text": "ok"}]])
+        assert await llm_complete_text(await fast_config(), TITLE) == "ok"
+        await small_calls.drain()
+
+
 # ---------------------------------------------------------------------------
 # Automatic, and a plan model its plan retired
 # ---------------------------------------------------------------------------
