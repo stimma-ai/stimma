@@ -28,3 +28,11 @@ test('keeps privacy lockdown and unrelated cloud failures distinct', () => {
     cloudStatus: 'cloud_unreachable',
   }), 'unavailable')
 })
+
+test('with Stimma Cloud chat models off, an empty balance is not the reason chat is unavailable', () => {
+  assert.equal(resolveAgentUnavailableState({
+    isAuthenticated: true,
+    cloudCredits: 0,
+    cloudStatus: 'cloud_chat_off',
+  }), 'unavailable')
+})

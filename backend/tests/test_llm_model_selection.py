@@ -1397,3 +1397,23 @@ async def test_local_servers_never_collapse_each_other(monkeypatch):
 
     assert not models["local-abc123:qwen3-vl"].get("collapsed")
     assert not models["local-def456:qwen3-vl"].get("collapsed")
+
+
+@pytest.mark.asyncio
+async def test_cloud_chat_models_off_leave_the_picker_and_automatic(monkeypatch):
+    import llm_resolver
+
+    monkeypatch.setattr(llm_resolver, "cloud_chat_enabled", lambda profile_id=None: False)
+    payload, models = await _available_models_with_cloud(monkeypatch, [_route_provider("openai", "gpt-6.2-sol")])
+
+    assert not any(slug.startswith("stimma:") for slug in models)
+    assert payload["cloud_status"] == "cloud_chat_off"
+    assert payload["models"][0]["resolved_slug"] == "openai-1:gpt-6.2-astra"
+
+
+@pytest.mark.asyncio
+async def test_kept_cloud_chat_models_are_tagged_legacy(monkeypatch):
+    _, models = await _available_models_with_cloud(monkeypatch, [_route_provider("openai", "gpt-6.2-sol")])
+
+    assert models["stimma:gpt-6.2-sol"]["legacy"] is True
+    assert "legacy" not in models["openai-1:gpt-6.2-sol"]

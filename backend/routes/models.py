@@ -1667,6 +1667,11 @@ async def get_available_models(project_id: Optional[int] = Query(None)):
             "max_context_tokens": get_max_context_tokens(slug),
         })
 
+    if not cloud_chat and not lockdown and not os.environ.get("STIMMA_TEST_PROVIDER"):
+        # Credits say nothing about chat here; the client must not offer them for it.
+        cloud_status = "cloud_chat_off"
+        cloud_message = ""
+
     return {
         "models": models,
         "global_default": effective_global_default,
