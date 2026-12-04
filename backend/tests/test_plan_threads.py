@@ -241,6 +241,47 @@ class TestClaudeSessionRemoval:
         await small_calls.drain()
         assert _claude_sessions(world) == [] and small_calls._kept_threads() == {}
 
+    @staticmethod
+    def _children(monkeypatch) -> list:
+        """Child processes started to remove a Claude Code session."""
+        import asyncio
+
+        started = []
+        real = asyncio.create_subprocess_exec
+
+        async def spy(*args, **kw):
+            if small_calls.DELETE_CLAUDE_SESSION in args:
+                started.append(args)
+            return await real(*args, **kw)
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spy)
+        return started
+
+    async def test_in_this_processs_own_config_dir_it_is_removed_in_process(self, world, monkeypatch):
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(world.root / "claude-config"))   # what the SDK resolves here
+        children = self._children(monkeypatch)
+        config = await fast_config()
+        thread = llm_threads.Thread()
+        await _ask(config, thread, [SYSTEM, {"role": "user", "content": "first"}])
+        await small_calls.drain()
+        assert len(_claude_sessions(world)) == 1
+        thread.end()
+        await small_calls.drain()
+        assert _claude_sessions(world) == [] and children == [], "the SDK's delete_session, in this process"
+
+    async def test_a_packaged_build_starts_no_child_process_for_another_config_dir(self, world, monkeypatch):
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        children = self._children(monkeypatch)
+        config = await fast_config()
+        thread = llm_threads.Thread()
+        await _ask(config, thread, [SYSTEM, {"role": "user", "content": "first"}])
+        await small_calls.drain()
+        thread.end()
+        await small_calls.drain()
+        assert children == [], "no second backend started"
+        assert len(_claude_sessions(world)) == 1, "left as is"
+        assert small_calls._kept_threads() == {}, "and not tried again at every start"
+
     async def test_claude_sessions_left_by_an_earlier_run_are_swept(self, world, monkeypatch):
         config = await fast_config()
         thread = llm_threads.Thread()

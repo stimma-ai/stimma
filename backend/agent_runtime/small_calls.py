@@ -696,8 +696,10 @@ async def _agy_call(config: Any, rendered: Rendered, *, resume: Optional[str] = 
 #
 # Claude Code: removed with the Agent SDK's documented ``delete_session``. It
 # finds sessions under the calling process's own CLAUDE_CONFIG_DIR (or
-# ~/.claude), so it runs in a short child process given the session's config
-# dir; Stimma's own environment is never changed.
+# ~/.claude). A session there (the desktop case) is removed in this process; one
+# in another config dir (isolated, or set by the connection) by a short child
+# Python given that dir, and not at all in a packaged build, which has no
+# Python to run. Stimma's own environment is never changed.
 
 _threads_lock = threading.Lock()
 _BOOT = uuid.uuid4().hex   # this process: its own threads are never swept
@@ -770,18 +772,56 @@ async def _forget_thread(kind: str, session_id: str, store: str) -> bool:
     return gone
 
 
+def _own_claude_config_dir() -> str:
+    """The config dir the Agent SDK's session functions use in this process (never changed by Stimma)."""
+    import os
+
+    return os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")
+
+
+def _same_dir(a: str, b: str) -> bool:
+    import os
+
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+_frozen_noted = False
+
+
 async def _forget_claude(session_id: str, config_dir: str) -> bool:
-    """Remove a kept Claude Code session from the config dir it was written to. True when it's gone."""
+    """Remove a kept Claude Code session from the config dir it was written to. True when it's gone
+    (or can't ever be removed here, and is let go)."""
     import sys
 
-    from ai_connections import claude_launch
     from ai_connections.claude import provider as claude
 
+    global _frozen_noted
     if not config_dir:
         return True
+    workdir = str(claude.workdir())
+    if _same_dir(config_dir, _own_claude_config_dir()):
+        # The SDK finds it on its own (the desktop case: the user's ~/.claude).
+        from claude_agent_sdk import delete_session
+
+        try:
+            await asyncio.to_thread(delete_session, session_id, workdir)
+        except FileNotFoundError:
+            pass
+        except ValueError:
+            log.warning("not removing a Claude Code session with an unexpected id")
+        return True
+    if getattr(sys, "frozen", False):
+        # Another config dir (isolated, or set by the connection). In a packaged build there is no
+        # Python to run the SDK in for it, and Stimma's own environment is never changed: left as is.
+        if not _frozen_noted:
+            _frozen_noted = True
+            log.info("kept Claude Code sessions in another config dir aren't removed in this build")
+        return True
+    from ai_connections import claude_launch
+
     env = claude_launch.environment({"CLAUDE_CONFIG_DIR": config_dir})
     proc = await asyncio.create_subprocess_exec(
-        sys.executable, "-I", "-c", DELETE_CLAUDE_SESSION, session_id, str(claude.workdir()),
+        sys.executable, "-I", "-c", DELETE_CLAUDE_SESSION, session_id, workdir,
         env=env, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
     try:
         _, err = await asyncio.wait_for(proc.communicate(), CLEANUP_SECONDS)
