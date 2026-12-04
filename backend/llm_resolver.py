@@ -213,7 +213,7 @@ def refuse_under_lockdown(config) -> None:
     """Under Privacy Lockdown only local models run: refuse any other before a request goes out.
 
     Every model call passes here, whatever chose its model (a saved Fast or
-    flow choice, a project override, an ``llm()`` call naming one), so a
+    flow choice, a project override, a tool's pinned model), so a
     hosted connection, a subscription plan or Stimma Cloud never runs in
     lockdown. A connection counts as local only when it is the local kind; a
     config with no connection behind it is the configured local endpoint
@@ -1136,7 +1136,7 @@ async def _get_chat_llm_config_inner(
     model_slug = normalize_model_slug(model_slug) or 'auto'
 
     if _locked_out(model_slug):
-        # A named hosted model (a flow's model, an llm() call) runs on a local
+        # A named hosted model (a flow's or a project's model) runs on a local
         # one under Privacy Lockdown; with nothing local, the lockdown error.
         instead = None if instead_of is not None else await _local_instead(role, model_slug)
         if instead is None:

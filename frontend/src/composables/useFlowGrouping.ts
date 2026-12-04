@@ -101,7 +101,7 @@ export interface SlotGroupItem {
   instructions: string
   // Per-slot rows. Reuses GroupedIteration so the cell rendering can share
   // status/media derivations with the foreach grouping; the slot's primary
-  // is the candidate-producing tool/llm/code, which is what the user sees
+  // is the candidate-producing tool/code, which is what the user sees
   // in the cell media frame.
   slots: GroupedIteration[]
   // Sub-steps: the slot body, transposed. Each sub-step is one
@@ -130,7 +130,7 @@ export interface SlotSubStep {
   // Used as a stable key and as the bridge across slots.
   relativePath: string
   // Drives the cell renderer:
-  //   producer    — tool / llm / code / create_image / create_layout / etc.
+  //   producer    — tool / code / create_image / create_layout / etc.
   //                 Renders as a tile (IterationCard).
   //   hitl-approve — auto-injected approval gate. Renders as an approve
   //                  cell with approve/reject controls.
@@ -814,7 +814,7 @@ function subStepDisplayName(sub: SlotSubStep, approve: FlowEquation): string {
   // Match the HITL-elsewhere convention ("Your Turn" for actionable user
   // input). Bare "Approve" was ambiguous on a rolled-up row.
   if (sub.kind === 'hitl-approve') return 'Your turn'
-  // Producer rows surface the underlying tool/llm name when available,
+  // Producer rows surface the underlying tool name when available,
   // matching the chrome of a normal foreach group row.
   if (sub.displayName && sub.displayName !== sub.relativePath) return sub.displayName
   if (sub.toolId) return sub.toolId

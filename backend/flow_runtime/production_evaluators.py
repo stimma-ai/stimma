@@ -934,7 +934,7 @@ def _coerce_media_id(value: Any) -> int:
     """Tolerate resolved upstream values that look like media ids.
 
     Flow graphs sometimes carry single media ids as dicts (e.g., from a
-    tool result or from an llm response_format extraction). Normalize to a
+    tool result or a code step's output). Normalize to a
     plain ``int`` so assembly tools receive clean input.
     """
     if isinstance(value, bool):

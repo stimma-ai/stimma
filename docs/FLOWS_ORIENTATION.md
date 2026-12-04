@@ -169,7 +169,7 @@ Plus transient `INVALIDATED` during re-computation.
 **Invalidation.** User clicks "regenerate" on an equation: attempt counter
 bumps, equation recomputes with a fresh seed, downstream cascades.
 
-**Error classes** — transient, tool, code, LLM, resource. Errors inside
+**Error classes** — transient, tool, code, resource. Errors inside
 `foreach` are isolated per iteration; errors outside loops block downstream
 work.
 
@@ -270,7 +270,7 @@ Load-bearing places where current behavior may not match expectations:
 | `backend/flow_runtime/engine.py` | FRP scheduler (`FlowRun`) |
 | `backend/flow_runtime/runtime.py` | Top-level orchestrator (`FlowRuntime`) |
 | `backend/flow_runtime/evaluators.py` | Stub evaluators |
-| `backend/flow_runtime/production_evaluators.py` | Real tool/LLM/code evaluators |
+| `backend/flow_runtime/production_evaluators.py` | Real tool/code evaluators |
 | `backend/flow_lifecycle.py` | CRUD, fork, soft-delete, task-count, WS broadcasts |
 | `backend/flow_registry.py` | Active runtime registry |
 | `backend/flow_service.py` | Service-layer glue |

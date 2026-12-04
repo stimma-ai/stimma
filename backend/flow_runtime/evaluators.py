@@ -28,7 +28,6 @@ class EvaluatorError(RuntimeError):
       - transient      (retryable — network, rate limit, 5xx)
       - tool_error     (no retry — safety filter, bad input)
       - code_error     (no retry — exception in code())
-      - llm_error      (retry once — schema mismatch, refusal)
       - resource       (pause flow — out of credits, disk)
     """
 
