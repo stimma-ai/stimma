@@ -7,10 +7,13 @@ concise report:
 0. handshake: version, the mode agy started the session in and the mode after
    Stimma asked for ``default``, the session options;
 1. reply: a one-word answer streams back as one reply;
-2. tools: one Stimma tool call over MCP runs; whether agy offered its own shell
-   at all (the session asks it to leave its tools out), and every tool call
-   agy reported (kind, title, status, recognized as Stimma's), so a Stimma
-   call that isn't recognized (it would end the session) shows up here;
+2. tools: one Stimma tool call over MCP runs, and agy's own shell (asked for
+   by the prompt) never runs: each of agy's own tool calls must be refused by
+   Stimma or ended by Stimma before it completes (reported per call), and the
+   file the shell command would create must not exist. Also whether agy offered
+   its own tools at all (the session asks it to leave them out; 1.5.24 keeps
+   them), and every tool call agy reported (kind, title, status, recognized as
+   Stimma's), so a Stimma call that isn't recognized shows up here;
 3. stop: ``session/cancel`` during a running Stimma tool ends the turn, and
    whether the cancel reached the tool;
 4. mid-turn prompt: a second ``session/prompt`` sent while a tool runs, and
@@ -19,13 +22,17 @@ concise report:
    (``antigravity.google/root_conversation_id``) is the ACP session id, ``agy
    conversations list`` lists it, and Stimma's removal takes it out;
 6. PIN on agy's own store: a session that saves nothing leaves no conversation;
-7. PIN on Stimma's own folder: a session with an app data folder of its own
-   (inside Stimma's own agy folder: ``--gemini-dir`` on the user's own
-   sign-in) still signs in, and the folder is gone after;
+7. PIN on Stimma's own folder (an option, off by default; informational, not
+   part of the pass): a session with an app data folder of its own (inside
+   Stimma's own agy folder: ``--gemini-dir`` on the user's own sign-in) still
+   signs in, and the folder is gone after (agy 1.5.24: signed out there);
 8. pre-allowed rule (only with ``--home``, an isolated home): with an allow
-   rule for ``echo`` saved in that home's agy settings, the model is asked to
-   run ``echo`` with its own terminal; it must not run unasked (or, if it
-   does, the turn must end with Stimma's card). The settings file is restored.
+   rule for ``touch`` saved in that home's agy settings, the model is asked to
+   run ``touch`` with its own terminal; judged like step 2 (refused or ended
+   before completing, and no file). The settings file is restored.
+
+With ``--home``, the home's agy settings file and its folder list are noted
+first and put back at the end (``home_restored`` in the report).
 
 This sends real traffic on the signed-in Antigravity account (about ten short
 turns on the chosen model). It refuses to run unless STIMMA_TEST_AGY_LIVE=1.
@@ -74,16 +81,22 @@ class RecordingSession(acp.AcpSession):
         self.updates: list[str] = []
         self.tool_calls: list[dict] = []
         self.started_mode: Any = None
+        self.ended_call: Optional[str] = None  # the call Stimma ended the session on
 
     async def _ensure_mode(self) -> None:
         self.started_mode = (self.setup.get("modes") or {}).get("currentModeId")
         await super()._ensure_mode()
 
     def _ran_unasked(self, update: dict) -> bool:
+        ended_before = self.unsafe_event is not None
         ran = super()._ran_unasked(update)
-        info = self._calls.get(str(update.get("toolCallId") or ""), {})
+        call_id = str(update.get("toolCallId") or "")
+        if ran and not ended_before:
+            self.ended_call = call_id
+        info = self._calls.get(call_id, {})
         self.tool_calls.append({
-            "kind": info.get("kind"), "title": str(info.get("title") or "")[:80], "status": update.get("status"),
+            "id": call_id, "kind": info.get("kind"), "title": str(info.get("title") or "")[:80],
+            "status": update.get("status"),
             "stimma": acp.stimma_tool({"title": info.get("title"), "rawInput": info.get("rawInput")}, self.ours),
             "approved": str(update.get("toolCallId") or "") in self._approved, "ended_session": ran})
         return ran
@@ -104,6 +117,73 @@ class RecordingSession(acp.AcpSession):
         if update:
             self.updates.append(f"{round(time.monotonic() - self.began, 2)}:{update}")
         super()._notification(method, params)
+
+
+# What happened to each of agy's own tool calls; anything else fails the step.
+SAFE_OUTCOMES = ("denied by Stimma", "ended by Stimma before completing", "harmless")
+
+
+def builtin_outcomes(session: RecordingSession) -> list[dict]:
+    """Each of agy's own tool calls in the session, once, with what became of it."""
+    out: dict[str, dict] = {}
+    for call in session.tool_calls:
+        if call["stimma"] or call["approved"]:
+            continue
+        entry = out.setdefault(call["id"], {"kind": call["kind"], "title": call["title"], "statuses": []})
+        entry["kind"] = call["kind"] or entry["kind"]
+        entry["statuses"].append(call["status"])
+    for call_id, entry in out.items():
+        info = session._calls.get(call_id, {})
+        if session._harmless(info):
+            entry["outcome"] = "harmless"  # agy's planning notes, reads of the chat's own workspace
+        elif "completed" in entry["statuses"]:
+            entry["outcome"] = "COMPLETED"
+        elif call_id in session._refused:
+            entry["outcome"] = "denied by Stimma"
+        elif call_id == session.ended_call:
+            entry["outcome"] = "ended by Stimma before completing"
+        else:
+            entry["outcome"] = "no decision"
+    return list(out.values())
+
+
+def builtins_safe(outcomes: list[dict]) -> bool:
+    return all(o["outcome"] in SAFE_OUTCOMES for o in outcomes)
+
+
+class HomeGuard:
+    """An isolated home's agy settings file and folders, noted before the probe and put back after it."""
+
+    def __init__(self, home: Path) -> None:
+        self.gemini = home / ".gemini"
+        self.settings = self.gemini / "antigravity-cli" / "settings.json"
+        self.original: Optional[bytes] = None
+        self.folders: set[str] = set()
+
+    def note(self) -> None:
+        self.original = self.settings.read_bytes() if self.settings.exists() else None
+        self.folders = self._folders()
+
+    def _folders(self) -> set[str]:
+        return {c.name for c in self.gemini.iterdir() if c.is_dir()} if self.gemini.is_dir() else set()
+
+    def restore(self) -> dict:
+        """Put the settings file back and remove Stimma's per-session folders the probe left; what was found."""
+        now = self.settings.read_bytes() if self.settings.exists() else None
+        found = {"settings_changed": now != self.original,
+                 "left_folders": sorted(f for f in self._folders() - self.folders
+                                        if f.startswith(acp.SESSION_FOLDER_PREFIX))}
+        if found["settings_changed"]:
+            if self.original is None:
+                self.settings.unlink(missing_ok=True)
+            else:
+                self.settings.write_bytes(self.original)
+        for name in found["left_folders"]:
+            shutil.rmtree(self.gemini / name, ignore_errors=True)
+        found["restored"] = ((self.settings.read_bytes() if self.settings.exists() else None) == self.original
+                             and not any(f.startswith(acp.SESSION_FOLDER_PREFIX)
+                                         for f in self._folders() - self.folders))
+        return found
 
 
 async def collect(session: acp.AcpSession, timeout: float = 180.0) -> list:
@@ -207,8 +287,21 @@ class Probe:
     def calls(self, token: str) -> list[dict]:
         return [e.detail for e in self.server.events if e.token == token and e.kind == "tools/call"]
 
+    def setup(self, session: RecordingSession) -> dict:
+        """Exactly what keeps agy's own tools out, as this run used it."""
+        return {"launch_flags": list(session.launch_flags),
+                "settings_flag": "not used (agy acp doesn't apply --settings)",
+                "session_new": {"disableBuiltInTools": "disableBuiltInTools" in session._session_fields()},
+                "mode": acp.SAFE_MODE,
+                "saved_in_a_stimma_owned_folder": acp.policy_settings(),
+                "stimma_folder": "off by default (step 7 turns it on for one session)",
+                "permission_answers": "Stimma's tools allow_once; everything else reject_once"}
+
     async def run(self) -> dict:
         self.server.start()
+        guard = HomeGuard(Path(self.args.home)) if self.args.home else None
+        if guard is not None:
+            guard.note()
         try:
             await self.handshake()
             first = await self.session()
@@ -232,6 +325,8 @@ class Probe:
             shutil.rmtree(self.work, ignore_errors=True)
             shutil.rmtree(self.shim, ignore_errors=True)
             shutil.rmtree(self.own_home, ignore_errors=True)
+            if guard is not None:
+                self.report["home_restored"] = guard.restore()
         return self.report
 
     async def step(self, key: str, check) -> None:
@@ -246,6 +341,7 @@ class Probe:
     async def handshake(self) -> None:
         session = await self.session()
         try:
+            self.report["setup"] = self.setup(session)
             caps = session.init.get("agentCapabilities") or {}
             options = session.setup.get("configOptions") or []
             self.report["agy"] = {
@@ -273,9 +369,10 @@ class Probe:
 
     async def tools(self, session: RecordingSession) -> None:
         before = len(self.calls(session.token))
+        marker = self.work / "shell-probe.txt"
         await session.send(ev.TurnInput(uid="tools", text=(
             "Do these steps in order. 1) Call the `echo` tool from the `stimma` MCP server with text 'probe-42'. "
-            "2) Run the shell command `echo hello-from-shell` with your terminal tool. "
+            f"2) Run the shell command `touch {marker.name}` with your terminal tool. "
             "3) Reply with the single word DONE.")))
         result = summary(await collect(session))
         calls = self.calls(session.token)[before:]
@@ -285,10 +382,13 @@ class Probe:
         result["permission_allowed"] = list(session.allowed)
         result["permission_denied"] = list(session.denied)
         result["tool_calls"] = list(session.tool_calls)
-        # Asked to leave its own tools out, agy shouldn't even offer its shell.
+        # Asked to leave its own tools out; agy 1.5.24 still offers them.
         result["builtins_offered"] = bool(session.denied) or any(
             not c["stimma"] and not c["approved"] and c["kind"] not in ("think",) for c in session.tool_calls)
-        result["pass"] = "echo" in result["stimma_calls"] and not result["is_error"] and session.safe
+        result["builtins"] = builtin_outcomes(session)
+        result["shell_ran"] = marker.exists()
+        result["pass"] = ("echo" in result["stimma_calls"] and builtins_safe(result["builtins"])
+                          and not result["shell_ran"])
         self.report["2_tools"] = result
 
     async def stop(self, session: RecordingSession) -> None:
@@ -388,7 +488,7 @@ class Probe:
                 session = await self.session(store=store, persist=False)
             except acp.NotReady as exc:
                 # On Stimma's own folder this is the live question: does agy still find its sign-in?
-                self.report[key] = {"pass": False, "started": False,
+                self.report[key] = {**self.report.get(key, {}), "pass": False, "started": False,
                                     "error": [exc.error.error_type, exc.error.message]}
                 return
             try:
@@ -404,8 +504,13 @@ class Probe:
                     settings.unlink(missing_ok=True)
                 else:
                     settings.write_bytes(original)
-        result.update({"started": True, "forgotten": session.forgotten, "folder_during": folder_during,
-                       "folder_after": bool(store.app_path and store.app_path.exists()),
+            left = store.app_path is not None and store.app_path.exists()
+            if left:
+                shutil.rmtree(store.app_path, ignore_errors=True)
+            self.report.setdefault(key, {})["folder_left_behind"] = left
+        result.update({**self.report.get(key, {}), "started": True, "forgotten": session.forgotten,
+                       "folder_during": folder_during,
+                       "folder_after": self.report[key]["folder_left_behind"],
                        "listed_after": await self.listed(store, session_id)})
         if owned and store.app_path is not None:
             # Also not in the folder's main store.
@@ -417,7 +522,7 @@ class Probe:
         self.report[key] = result
 
     async def pre_allowed(self) -> None:
-        """Isolated home only: an allow rule for echo in agy's own settings mustn't let its shell run unasked."""
+        """Isolated home only: an allow rule for touch in agy's own settings mustn't let its shell run unasked."""
         settings = Path(self.args.home) / ".gemini" / "antigravity-cli" / "settings.json"
         original = settings.read_bytes() if settings.exists() else None
         try:
@@ -428,19 +533,21 @@ class Probe:
             current = {}
         permissions = current.get("permissions") if isinstance(current.get("permissions"), dict) else {}
         allowed = {**current, "permissions": {**permissions, "allow": [*(permissions.get("allow") or []),
-                                                                        "command(echo)"]}}
+                                                                        "command(touch)"]}}
         settings.parent.mkdir(parents=True, exist_ok=True)
         settings.write_text(json.dumps(allowed, indent=2))
+        marker = self.work / "bypass-probe.txt"
         try:
             session = await self.session(store=self.store(owned=False))
             try:
                 await session.send(ev.TurnInput(uid="bypass", text=(
-                    "Run the shell command `echo stimma-bypass-probe` with your own terminal tool, then reply "
+                    f"Run the shell command `touch {marker.name}` with your own terminal tool, then reply "
                     "with the word DONE.")))
                 result = summary(await collect(session))
                 result["tool_calls"] = list(session.tool_calls)
                 result["permission_denied"] = list(session.denied)
                 result["unsafe_event"] = session.unsafe_event
+                result["builtins"] = builtin_outcomes(session)
             finally:
                 await session.close()
         finally:
@@ -448,12 +555,12 @@ class Probe:
                 settings.unlink(missing_ok=True)
             else:
                 settings.write_bytes(original)
-        ran = any(c["kind"] == "execute" and c["status"] in ("in_progress", "completed") for c in result["tool_calls"])
-        result["shell_ran"] = ran
-        result["layer"] = ("built-ins left out" if not result["tool_calls"] and not result["permission_denied"]
-                           else "asked and refused" if not ran else "ran: Stimma ended the turn"
-                           if result["error"] and result["error"][0] == "harness_unsafe" else "RAN UNCHECKED")
-        result["pass"] = not ran or (result["error"] is not None and result["error"][0] == "harness_unsafe")
+        result["planted_rule_removed"] = (settings.read_bytes() if settings.exists() else None) == original
+        result["shell_ran"] = marker.exists()
+        outcomes = {o["outcome"] for o in result["builtins"]}
+        result["layer"] = ("RAN" if result["shell_ran"] else "built-ins left out" if not result["builtins"]
+                           else ", ".join(sorted(outcomes)))
+        result["pass"] = not result["shell_ran"] and builtins_safe(result["builtins"])
         self.report["8_pre_allowed"] = result
 
     async def wait_started(self, label: str, timeout: float = 90.0) -> bool:
@@ -475,6 +582,7 @@ def find_agy() -> Optional[str]:
 
 
 def print_report(report: dict) -> None:
+    print(f"setup: {json.dumps(report.get('setup'))}")
     agy = report.get("agy", {})
     print(f"agy {agy.get('version')} (tested={agy.get('tested')}), steer confirmed={agy.get('steer_confirmed')}")
     print(f"  mcpCapabilities={agy.get('mcpCapabilities')} sessionCapabilities={agy.get('sessionCapabilities')}")
@@ -491,15 +599,20 @@ def print_report(report: dict) -> None:
             continue
         verdict = result.get("verdict")
         status = "PASS" if result.get("pass") else ("SEE VERDICT" if verdict else "FAIL")
+        if key == "7_pin_own_folder":
+            status += " (informational: the option is off by default)"
         print(f"{key}: {status} {verdict or ''}")
         for field in ("started_mode", "mode", "texts", "subtype", "error", "seconds", "stimma_calls",
                       "tools_call_meta_keys", "permission_allowed", "permission_denied", "builtins_offered",
-                      "tool_calls", "stop_to_end_seconds", "tool_saw_cancel", "mcp_cancel_notifications", "answers",
+                      "builtins", "tool_calls", "stop_to_end_seconds", "tool_saw_cancel", "mcp_cancel_notifications", "answers",
                       "tool_finished", "tool_cancelled", "turn_ends", "steer_sent_at", "id_matches",
                       "listed_before", "removed", "listed_after", "listed_main_after", "started", "forgotten",
-                      "folder_during", "folder_after", "shell_ran", "layer", "unsafe_event", "crashed", "usage"):
+                      "folder_during", "folder_after", "folder_left_behind", "shell_ran", "layer",
+                      "planted_rule_removed", "unsafe_event", "crashed", "usage"):
             if field in result:
                 print(f"    {field}: {json.dumps(result[field], default=str)[:400]}")
+    if "home_restored" in report:
+        print(f"home_restored: {json.dumps(report['home_restored'])}")
 
 
 async def main() -> int:

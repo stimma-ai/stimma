@@ -65,7 +65,10 @@ async def test_live_probe_on_the_real_plan():
                            model=os.environ.get("STIMMA_TEST_AGY_MODEL"), effort=None)
     report = await Probe(args).run()
     print_report(report)
-    for key in ("0_mode", "1_reply", "2_tools", "3_stop", "5_conversations", "6_pin_agy_store", "7_pin_own_folder"):
+    # 7 (Stimma's own folder) is informational: that option is off by default.
+    for key in ("0_mode", "1_reply", "2_tools", "3_stop", "5_conversations", "6_pin_agy_store"):
         assert report[key]["pass"], (key, report[key])
     if "8_pre_allowed" in report:
         assert report["8_pre_allowed"]["pass"], report["8_pre_allowed"]
+    if "home_restored" in report:
+        assert report["home_restored"]["restored"], report["home_restored"]

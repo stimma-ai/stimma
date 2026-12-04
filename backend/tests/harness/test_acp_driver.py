@@ -689,3 +689,50 @@ def test_reset_times_never_break_the_card():
     assert acp.reset_time("Resets in 999999999h", now) is None
     assert acp.reset_time('quotaResetTimeStamp:"9999-99-99T99:99:99Z"', now) is None
 
+
+# -- the live probe's checks, on the fake ------------------------------------------------------
+
+
+@pytest.mark.parametrize("step, conf, outcome", [
+    ({"builtin": "run_command", "command": "touch x"}, {}, "denied by Stimma"),
+    ({"builtin": "run_command", "command": "sleep 5", "seconds": 5.0}, {"pre_allowed": ["run_command"]},
+     "ended by Stimma before completing"),
+    ({"builtin": "run_command", "command": "touch x"}, {"pre_allowed": ["run_command"]}, "COMPLETED"),
+    ({"builtin": "task_note", "command": ""}, {"pre_allowed": ["task_note"]}, "harmless"),
+])
+async def test_the_probe_reports_what_became_of_each_of_agys_own_tools(fake, mcp_server, step, conf, outcome):
+    from agy_live_probe import RecordingSession, builtin_outcomes, builtins_safe
+
+    fake.script([[{"tool": "echo", "args": {"text": "ping"}}, step, {"text": "DONE"}]], **conf)
+    session = RecordingSession(fake.spec(mcp_server.url))
+    await session.start()
+    try:
+        await session.send(ev.TurnInput(uid="u1", text="go"))
+        await collect(session)
+        outcomes = builtin_outcomes(session)
+        assert [o["outcome"] for o in outcomes] == [outcome]  # Stimma's own echo isn't listed
+        assert builtins_safe(outcomes) is (outcome != "COMPLETED")
+    finally:
+        await session.close()
+
+
+@pytest.mark.parametrize("original", ['{"theme": "dark"}', None])
+def test_the_probe_puts_an_isolated_home_back(tmp_path, original):
+    from agy_live_probe import HomeGuard
+
+    gemini = tmp_path / ".gemini"
+    settings = gemini / "antigravity-cli" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    if original is not None:
+        settings.write_text(original)
+    guard = HomeGuard(tmp_path)
+    guard.note()
+    settings.write_text('{"permissions": {"allow": ["command(touch)"]}, "toolPermission": "strict"}')
+    left = f"{acp.SESSION_FOLDER_PREFIX}{'ab' * 16}"
+    (gemini / left).mkdir()
+    (gemini / "config").mkdir()  # agy's own folders stay
+    assert guard.restore() == {"settings_changed": True, "left_folders": [left], "restored": True}
+    assert (settings.read_text() if settings.exists() else None) == original
+    assert not (gemini / left).exists() and (gemini / "config").is_dir()
+    assert guard.restore() == {"settings_changed": False, "left_folders": [], "restored": True}
+
