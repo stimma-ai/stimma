@@ -2,8 +2,11 @@
 
 ChatGPT plan, API keys (OpenAI, Anthropic, OpenRouter, Together, Fireworks,
 any OpenAI-compatible service), local servers and Stimma Cloud chat models.
-Pydantic AI runs the agent loop: model request, the reply's tool calls run
-concurrently, their results go back, until the model answers without a call.
+Pydantic AI runs the agent loop: model request, the reply's tool calls, their
+results back, until the model answers without a call (or calls ``finish``).
+Calls run one at a time in the model's order, as Stimma's own loop ran them;
+only tools that just read (the ones the MCP endpoint marks read-only) run
+side by side.
 
 - The model is :class:`StimmaModel`: every request goes through Stimma's own
   transport (``llm.llm_completion``), so each provider keeps exactly what it
@@ -13,14 +16,17 @@ concurrently, their results go back, until the model answers without a call.
 - Tools are the chat agent's registry, the same schemas the MCP endpoint
   serves, and every call goes through ``dispatch.call`` in process: one
   admission, one ledger, one receipt per call.
-- History is the chat's own record: each request is the conversation up to
-  this turn, rebuilt from chat items (as Stimma's own loop always did, with its
-  compression and context budget), followed by this turn's messages. So a
-  history edit, a retry or a switch of model needs no session repair; the next
-  request simply reflects it.
+- History is the chat's own record: each request is the conversation as it
+  stood when this turn started (every item of the turns before it, whatever
+  order they finished in), rebuilt from chat items as Stimma's own loop always
+  did, with its compression and context budget, followed by this turn's
+  messages. So a history edit, a retry or a switch of model needs no session
+  repair; the next request simply reflects it. A long run sheds its oldest
+  tool output first and drops whole steps only as a last resort.
 - A steer joins the next step: it is appended to the request that carries the
-  step's tool results. One that arrives while the model writes its final answer
-  opens one more step.
+  step's tool results, and counts as taken in only once that request goes out.
+  One that arrives while the model writes its final answer opens one more step.
+- A skill loaded by a call reaches the model in the very next request.
 - A pause (``ask_user``, a permission card) or a Stop ends the turn at the next
   step boundary; nothing more is asked of the model.
 """
@@ -76,7 +82,7 @@ from . import repair  # noqa: E402
 log = get_logger(__name__)
 
 CAPABILITIES = Capabilities(
-    steer="step_boundary", cancel_reaches_tools=True, parallel_tools="all", truncate_tail=True,
+    steer="step_boundary", cancel_reaches_tools=True, parallel_tools="read_only", truncate_tail=True,
     compaction_events=False, image_input=True, usage="tokens", tools_via="in_process",
 )
 DRIVER = "pydantic_ai"
@@ -226,8 +232,12 @@ def _assistant_message(response: ModelResponse) -> Optional[dict]:
     return message
 
 
-def to_wire(messages: list[ModelMessage]) -> list[dict]:
-    """This turn's messages in the shape Stimma's transport takes (OpenAI chat messages)."""
+def to_wire(messages: list[ModelMessage], context: frozenset[str] | set[str] = frozenset()) -> list[dict]:
+    """This turn's messages in the shape Stimma's transport takes (OpenAI chat messages).
+
+    ``context``: texts Stimma added (a loaded skill), sent user-shaped but
+    marked as context, the way replayed history marks them.
+    """
     out: list[dict] = []
     for message in messages:
         if isinstance(message, ModelResponse):
@@ -237,6 +247,9 @@ def to_wire(messages: list[ModelMessage]) -> list[dict]:
             continue
         for part in message.parts:
             if isinstance(part, UserPromptPart):
+                if isinstance(part.content, str) and part.content in context:
+                    out.append({"role": "user", "name": "_stimma_context", "content": part.content})
+                    continue
                 out.append({"role": "user", "content": _user_content(part.content)})
             elif isinstance(part, ToolReturnPart):
                 out.append({"role": "tool", "tool_call_id": part.tool_call_id, "content": _tool_content(part.content)})
@@ -374,6 +387,38 @@ class _TurnTotals:
                 "reasoning_tokens": self.reasoning, "context_tokens": self.context}
 
 
+class _Halted(Exception):
+    """A pause or Stop fenced the chat before the next request went out."""
+
+
+def _renamed_state(state: dict, renamed: list[tuple[str, str]]) -> dict:
+    """The provider's copy of a reply with its call ids renamed, call by call, in order."""
+    fresh: dict[str, list[str]] = {}
+    for old, new in renamed:
+        fresh.setdefault(old, []).append(new)
+
+    def rename(old: Any) -> Any:
+        queue = fresh.get(old)
+        return queue.pop(0) if queue else old
+
+    kind = state.get("kind")
+    if kind == "openai_chat_tool_batch" and isinstance(state.get("tool_calls"), list):
+        return {**state, "tool_calls": [{**c, "id": rename(c.get("id"))} if isinstance(c, dict) else c
+                                         for c in state["tool_calls"]]}
+    if kind == "anthropic_message" and isinstance(state.get("content"), list):
+        return {**state, "content": [{**b, "id": rename(b.get("id"))}
+                                     if isinstance(b, dict) and b.get("type") == "tool_use" else b
+                                     for b in state["content"]]}
+    return state
+
+
+def _batch_state(calls: list[ToolCallPart]) -> dict:
+    """A reply's calls as one batch, so their results replay together whatever order they finished in."""
+    return {"kind": "openai_chat_tool_batch", "tool_calls": [
+        {"id": c.tool_call_id, "type": "function", "function": {"name": c.tool_name, "arguments": c.args_as_json_str()}}
+        for c in calls]}
+
+
 class PydanticSession:
     """One chat's in-process session; the actor talks to it as it talks to a harness."""
 
@@ -394,11 +439,15 @@ class PydanticSession:
         self._turn_open = False
         self._steers: list[TurnInput] = []
         self._steer_uids: set[str] = set()
+        self._unsent: list[TurnInput] = []  # steers in a request that hasn't gone out yet
         self._halt = False
-        self._before_id: Optional[int] = None
         self._system_prompt = ""
         self._agent_context = "main"
         self._prefix: Optional[list[dict]] = None
+        # What this turn's history is: chat items up to _upto, without the ones
+        # still waiting to go out as input (this turn's own, and later ones).
+        self._upto: Optional[int] = None
+        self._exclude: set[int] = set()
         self._correction = 1.0
         self._states: dict[str, Any] = {}
         self._seen_ids: set[str] = set()
@@ -406,16 +455,28 @@ class PydanticSession:
         self._agent: Optional[Agent] = None
         self._closed = False
         self._unfinished = False  # a tool in the last step reported work still to do
+        self._totals: Optional[_TurnTotals] = None
+        self._injections: list[str] = []  # skills loaded this step, for the next request
+        self._context_texts: set[str] = set()
+        self._finished = False  # the model called finish
+        self._shown = False  # the turn showed the user media
+        # A long run's oldest tool output, replaced to fit the window: call id -> replacement.
+        self._squeezed: dict[str, str] = {}
+        self._squeezed_code: dict[str, str] = {}
         self.last_config = None  # the endpoint the last request resolved to (telemetry)
 
     # -- what the actor calls --------------------------------------------------
 
-    def begin_turn(self, *, before_id: Optional[int], system_prompt: str, agent_context: str) -> None:
-        self._before_id = before_id
+    def begin_turn(self, *, system_prompt: str, agent_context: str) -> None:
         self._system_prompt = system_prompt
         self._agent_context = agent_context
         self._prefix = None
+        self._upto = None
+        self._exclude = set()
         self._states.clear()
+        self._squeezed.clear()
+        self._squeezed_code.clear()
+        self._context_texts.clear()
 
     async def turn_check(self) -> None:
         return None
@@ -424,10 +485,12 @@ class PydanticSession:
         if item.opens_turn:
             if self._task is not None and not self._task.done():
                 raise RuntimeError("a turn is already running")
+            await self._mark_history()
             self._turn_open = True
             self._halt = False
             self._steers.clear()
             self._steer_uids.clear()
+            self._unsent.clear()
             self._task = asyncio.create_task(self._run_turn(item), name=f"pydantic-turn-{self.chat_id}")
             return
         if not self._turn_open or item.uid in self._steer_uids:
@@ -469,17 +532,35 @@ class PydanticSession:
         return steers
 
     def _steer_parts(self, steers: list[TurnInput]) -> list[UserPromptPart]:
-        parts = []
-        for steer in steers:
-            parts.append(UserPromptPart(content=f"{steer.text}\n\n{STEER_REMINDER}"))
+        """The steers as parts of the next request; they count as taken in once it goes out."""
+        self._unsent.extend(steers)
+        return [UserPromptPart(content=f"{steer.text}\n\n{STEER_REMINDER}") for steer in steers]
+
+    def _going_out(self) -> None:
+        """A request is about to go out. Nothing goes out once the chat is fenced (a pause or Stop);
+        the steers it carries are taken in only now, with no wait in between."""
+        from .. import admission
+
+        if self._halt or admission.gate(self.grant.chat_key).fenced:
+            raise _Halted()
+        for steer in self._unsent:
             self._emit(Accepted(uid=steer.uid))
-        return parts
+            if self._totals is not None:
+                self._totals.taken_in.append(steer.uid)
+        self._unsent.clear()
+
+    def _visible(self) -> bool:
+        totals = self._totals
+        return self._shown or bool(totals is not None and totals.last_text.strip())
+
+    def _finish_requested(self) -> None:
+        self._finished = True
 
     async def _run_turn(self, item: TurnInput) -> None:
         from llm_correlation import llm_correlation_context
 
         started = time.monotonic()
-        totals = _TurnTotals()
+        totals = self._totals = _TurnTotals()
         history: list[ModelMessage] = []
         subtype, is_error, error, result = "success", False, None, None
         self._emit(Started(session_id=self.session_id, version="", tools=self._tool_names(), servers=[]))
@@ -491,6 +572,9 @@ class PydanticSession:
         nudged = False
         failure: Optional[BaseException] = None
         self._unfinished = False
+        self._finished = False
+        self._shown = False
+        self._injections.clear()
         try:
             with llm_correlation_context(self._agent_context, chat_id=self.chat_id):
                 while True:
@@ -500,10 +584,12 @@ class PydanticSession:
                     steers = self._take_steers()
                     if steers:
                         # Arrived while the model wrote its answer: one more step takes it in.
-                        totals.taken_in.extend(s.uid for s in steers)
                         totals.steered()
+                        self._finished = False
                         prompt = [p.content for p in self._steer_parts(steers)]
                         continue
+                    if self._finished:
+                        break
                     nudge = repair.nudge_for(last, unfinished=self._unfinished)
                     if nudge and not nudged:
                         nudged = True
@@ -515,6 +601,8 @@ class PydanticSession:
                     break
         except asyncio.CancelledError:
             subtype = "interrupted"
+        except _Halted:
+            pass  # fenced before the next request: the turn ends at this step boundary
         except UsageLimitExceeded as exc:
             subtype, is_error, result = "error_max_turns", True, str(exc)
         except Exception as exc:  # noqa: BLE001 - every failure ends the turn as a typed error
@@ -524,8 +612,9 @@ class PydanticSession:
         finally:
             _track_turn(self, subtype, totals, started, failure)
             self._turn_open = False
-            for steer in self._take_steers():
-                self._steer_uids.discard(steer.uid)  # never taken in: the actor sends it again
+            for steer in [*self._unsent, *self._take_steers()]:
+                self._steer_uids.discard(steer.uid)  # never sent: the actor sends it again
+            self._unsent.clear()
             model_usage = {totals.model: {}} if totals.model else None
             self._emit(TurnEnded(
                 session_id=self.session_id, subtype=subtype, is_error=is_error, result=result,
@@ -540,17 +629,22 @@ class PydanticSession:
         agent = self._agent_for_session()
         limits = UsageLimits(request_limit=max(1, MAX_STEPS - totals.steps), tool_calls_limit=None)
         last: Optional[ModelResponse] = None
+        unsent: Optional[ModelRequest] = None
         async with agent.iter(prompt, message_history=list(history), usage_limits=limits) as run:
             node = run.next_node
             while not isinstance(node, End):
                 if isinstance(node, ModelRequestNode):
-                    if self._halt:
+                    if self._halt or totals.stuck or self._finished:
+                        unsent = node.request  # its tool results stay in the history
                         break
-                    if totals.stuck:
-                        break
+                    if self._injections:
+                        # A skill loaded in the last step: its instructions go in with the results.
+                        for text in self._injections:
+                            self._context_texts.add(text)
+                            node.request.parts.append(UserPromptPart(content=text))
+                        self._injections.clear()
                     steers = self._take_steers()
                     if steers:
-                        totals.taken_in.extend(s.uid for s in steers)
                         totals.steered()
                         node.request.parts.extend(self._steer_parts(steers))
                     if totals.note:
@@ -565,6 +659,7 @@ class PydanticSession:
                     if text.strip():
                         totals.last_text = text
                     calls = repair.calls_of(last)
+                    self._keep_state(last, calls)
                     if calls:
                         self._unfinished = False  # a new batch supersedes the last one's report
                         totals.batch(calls)
@@ -573,12 +668,27 @@ class PydanticSession:
                             totals.stuck = True  # this batch still runs; nothing is asked after it
                         elif totals.repeats == REPEAT_NUDGE_AT:
                             totals.note = REPEAT_NUDGE.format(n=totals.repeats)
+                    elif self._finished:
+                        break  # finish with nothing left to run: the turn is over
                 node = await run.next(node)
                 if totals.stuck and isinstance(node, ModelRequestNode):
                     self._emit(Text(text=REPEAT_STOP_TEXT.format(n=totals.repeats), message_id=None, anchor=None))
+                    unsent = node.request
                     break
             history[:] = run.all_messages()
+            if unsent is not None and all(m is not unsent for m in history) and any(
+                    isinstance(p, ToolReturnPart) for p in unsent.parts):
+                history.append(unsent)
         return last
+
+    def _keep_state(self, response: ModelResponse, calls: list[ToolCallPart]) -> None:
+        """Remember the vendor's copy of this reply for each of its calls (stamped on their items)."""
+        state = (response.provider_details or {}).get("provider_state")
+        if not state and len(calls) > 1:
+            state = _batch_state(calls)
+        if state:
+            for call in calls:
+                self._states[call.tool_call_id] = state
 
     def _project(self, response: ModelResponse) -> None:
         thinking = "\n\n".join(p.content for p in response.parts if isinstance(p, ThinkingPart) and p.content)
@@ -604,7 +714,9 @@ class PydanticSession:
 
             from ..mcp.tools import NOT_OFFERED
 
-            self._schemas = [s for s in get_tools_schema(self.tool_scope) if s["function"]["name"] not in NOT_OFFERED]
+            # finish ends a turn here, as it did in Stimma's own loop (harnesses end turns on their own).
+            hidden = NOT_OFFERED - {repair.FINISH}
+            self._schemas = [s for s in get_tools_schema(self.tool_scope) if s["function"]["name"] not in hidden]
         return self._schemas
 
     def _tool_names(self) -> list[str]:
@@ -612,32 +724,50 @@ class PydanticSession:
 
     def _agent_for_session(self) -> Agent:
         if self._agent is None:
+            from ..mcp.tools import READ_ONLY
+
+            # Tools that change something run one at a time, in the model's order;
+            # tools that only read may run side by side.
             tools = [Tool.from_schema(self._tool_function(s["function"]["name"]), name=s["function"]["name"],
                                       description=s["function"].get("description") or "",
-                                      json_schema=s["function"]["parameters"], takes_ctx=True)
+                                      json_schema=s["function"]["parameters"], takes_ctx=True,
+                                      sequential=s["function"]["name"] not in READ_ONLY)
                      for s in self._tool_schemas()]
-            self._agent = Agent(repair.RepairModel(StimmaModel(self)), tools=tools, output_type=str, retries=1)
+            model = repair.RepairModel(StimmaModel(self), visible=self._visible, on_finish=self._finish_requested)
+            self._agent = Agent(model, tools=tools, output_type=str, retries=1)
         return self._agent
+
+    async def _mark_history(self) -> None:
+        """Fix what this turn's history is, before it starts: every chat item so far, except the
+        ones still waiting to go out as input (this turn's own go out as its prompt)."""
+        from sqlalchemy import func, select
+
+        from database import ChatItem, RuntimeInput
+
+        async with _db(self.profile_id).async_session_maker() as session:
+            self._upto = int(await session.scalar(select(func.coalesce(func.max(ChatItem.id), 0))
+                                                  .where(ChatItem.chat_id == self.chat_id)) or 0)
+            self._exclude = set((await session.execute(select(RuntimeInput.source_item_id).where(
+                RuntimeInput.chat_id == self.chat_id, RuntimeInput.state.in_(("queued", "sent")),
+                RuntimeInput.source_item_id.is_not(None), RuntimeInput.deleted_at.is_(None)))).scalars().all())
 
     async def _prefix_messages(self) -> list[dict]:
         """The conversation before this turn, rebuilt from chat items the way Stimma's own loop did."""
         if self._prefix is not None:
             return self._prefix
-        from sqlalchemy import func, select
+        from sqlalchemy import select
 
         from agent.v2.conversation import _compress_stale_items, _items_to_messages, _read_prior_correction
         from database import ChatItem
 
+        if self._upto is None:
+            await self._mark_history()
         async with _db(self.profile_id).async_session_maker() as session:
-            before = self._before_id
-            if before is None:
-                before = (await session.scalar(select(func.coalesce(func.max(ChatItem.id), 0))
-                                               .where(ChatItem.chat_id == self.chat_id))) + 1
-                self._before_id = before
-            items = list((await session.execute(
+            items = [item for item in (await session.execute(
                 select(ChatItem).where(ChatItem.chat_id == self.chat_id, ChatItem.parent_item_id.is_(None),
-                                       ChatItem.id < before)
-                .order_by(ChatItem.created_at.asc(), ChatItem.id.asc()))).scalars().all())
+                                       ChatItem.id <= self._upto)
+                .order_by(ChatItem.created_at.asc(), ChatItem.id.asc()))).scalars().all()
+                if item.id not in self._exclude]
             await _compress_stale_items(items, session)
             self._correction = _read_prior_correction(items)
             self._prefix = _items_to_messages(items, self._system_prompt)
@@ -654,14 +784,120 @@ class PydanticSession:
 
         budget = compute_history_budget(window, _estimate_tokens(messages[:1])["system"], overhead)
         trimmed = _apply_token_budget(messages, budget=budget, correction=self._correction)
-        trimmed = _trim_run_steps(trimmed, budget=budget, correction=self._correction)
         changed = trimmed is not messages
         trimmed = [dict(m) for m in trimmed]
+        # A long run sheds its oldest tool output first (that keeps the record of
+        # what was done), and only then whole steps.
+        if self._squeeze(trimmed, budget):
+            changed = True
+        untrimmed = trimmed
+        trimmed = _trim_run_steps(untrimmed, budget=budget, correction=self._correction)
+        changed = changed or trimmed is not untrimmed
         _repair_tool_call_pairing(trimmed)
         if changed:
             # A provider continuing from its own stored copy would keep everything just removed.
             trimmed[0]["_stimma_replay_history"] = True
         return trimmed
+
+    def _squeeze(self, messages: list[dict], budget: int) -> bool:
+        """Stimma's run compression, for a run held in memory: replace the oldest large tool results
+        (and superseded run_code source) with short placeholders, once the history passes the trigger.
+
+        What was replaced stays replaced for the rest of the turn, and more is replaced only in
+        chunks worth a cache miss, so the request's prefix rarely moves. Returns whether anything
+        in ``messages`` (copies, never the cached prefix) was replaced.
+        """
+        from agent.v2.conversation import (
+            RUN_COMPRESSION_EXEMPT_TOOLS,
+            RUN_COMPRESSION_TARGET,
+            RUN_COMPRESSION_TRIGGER,
+            RUN_KEEP_RECENT_RESULTS,
+            RUN_PRESSURE_CHUNK,
+            TRUNCATION_MIN_CHARS,
+            _stale_result_placeholder,
+            _tokens_over_budget,
+        )
+
+        names: dict[str, str] = {}
+        for message in messages:
+            for call in message.get("tool_calls") or []:
+                if isinstance(call, dict):
+                    names[call.get("id") or ""] = (call.get("function") or {}).get("name") or "tool"
+
+        def apply() -> bool:
+            applied = False
+            for index, message in enumerate(messages):
+                call_id = message.get("tool_call_id")
+                if message.get("role") == "tool" and call_id in self._squeezed and isinstance(message.get("content"), str):
+                    messages[index] = {**message, "content": self._squeezed[call_id]}
+                    applied = True
+                elif (message.get("role") == "assistant" and message.get("tool_calls")
+                      and not message.get("_stimma_provider_state")):
+                    calls = list(message["tool_calls"])
+                    hit = False
+                    for k, call in enumerate(calls):
+                        if isinstance(call, dict) and call.get("id") in self._squeezed_code:
+                            calls[k] = {**call, "function": {**(call.get("function") or {}),
+                                                             "arguments": self._squeezed_code[call["id"]]}}
+                            hit = True
+                    if hit:
+                        messages[index] = {**message, "tool_calls": calls}
+                        applied = True
+            return applied
+
+        applied = apply()
+        correction = self._correction
+        if _tokens_over_budget(messages, int(budget * RUN_COMPRESSION_TRIGGER), correction) <= 0:
+            return applied
+        target = _tokens_over_budget(messages, int(budget * RUN_COMPRESSION_TARGET), correction)
+        worth = max(budget, 0) // RUN_PRESSURE_CHUNK
+        results = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+        if len(results) <= RUN_KEEP_RECENT_RESULTS:
+            return applied
+        protected_from = results[-RUN_KEEP_RECENT_RESULTS]
+        last_code = next((c.get("id") for m in reversed(messages) for c in reversed(m.get("tool_calls") or [])
+                          if isinstance(c, dict) and (c.get("function") or {}).get("name") == "run_code"), None)
+        results_plan: dict[str, str] = {}
+        code_plan: dict[str, str] = {}
+        saved = 0
+        for message in messages[:protected_from]:
+            if saved >= target:
+                break
+            if message.get("role") == "tool":
+                call_id = message.get("tool_call_id") or ""
+                content = message.get("content")
+                name = names.get(call_id, "tool")
+                if (call_id in self._squeezed or not isinstance(content, str) or name in RUN_COMPRESSION_EXEMPT_TOOLS
+                        or len(content) <= TRUNCATION_MIN_CHARS):
+                    continue
+                saved += len(content) // 3
+                results_plan[call_id] = _stale_result_placeholder(name, content)
+            elif message.get("role") == "assistant" and not message.get("_stimma_provider_state"):
+                # (A provider's own copy replays the call as issued, so editing it would save nothing.)
+                for call in message.get("tool_calls") or []:
+                    if not isinstance(call, dict):
+                        continue
+                    function = call.get("function") or {}
+                    if function.get("name") != "run_code" or call.get("id") in (last_code, None) \
+                            or call.get("id") in self._squeezed_code:
+                        continue
+                    try:
+                        args = json.loads(function.get("arguments") or "{}")
+                    except (TypeError, ValueError):
+                        continue
+                    code = args.get("code", "") if isinstance(args, dict) else ""
+                    if code and not code.startswith("[Python"):
+                        saved += len(code) // 4
+                        args["code"] = f"[Python — {code.count(chr(10)) + 1} lines — superseded by later code]"
+                        code_plan[call["id"]] = json.dumps(args)
+        if not (results_plan or code_plan) or saved < worth:
+            return applied
+        self._squeezed.update(results_plan)
+        self._squeezed_code.update(code_plan)
+        apply()
+        log.info("run under context pressure: compressed old tool output", chat=self.chat_id,
+                 items=len(results_plan) + len(code_plan), tokens=saved)
+        return True
 
     async def complete(self, messages: list[ModelMessage]) -> ModelResponse:
         from agent.v2.conversation import max_output_tokens
@@ -672,11 +908,12 @@ class PydanticSession:
         config = await get_chat_llm_config(self.route.model_slug, role="agent", effort=self.route.effort)
         window = int(getattr(config, "max_context_tokens", None) or 128_000)
         prefix = await self._prefix_messages()
-        tail = to_wire(messages)
+        tail = to_wire(messages, self._context_texts)
         while True:
             tools = self._tool_schemas() if self.tools_enabled else None
             overhead = len(json.dumps(tools)) // 4 if tools else 0
             outgoing = self._fit([*prefix, *tail], window, overhead)
+            self._going_out()
             try:
                 resp = await llm_completion(
                     config, outgoing, tools=tools, cacheable=True,
@@ -691,44 +928,46 @@ class PydanticSession:
                 raise
             break
         self.last_config = config
-        response = await self._unique_ids(to_response(resp, self.route.model_slug))
-        state = (response.provider_details or {}).get("provider_state")
-        if state:
-            for part in response.parts:
-                if isinstance(part, ToolCallPart):
-                    self._states[part.tool_call_id] = state
-        return response
+        return await self._unique_ids(to_response(resp, self.route.model_slug))
 
     async def _unique_ids(self, response: ModelResponse) -> ModelResponse:
-        """Call ids the chat has used before get fresh ones (some servers count from zero every reply)."""
+        """Call ids the chat has used before get fresh ones (some servers count from zero every reply).
+
+        "Used" means a call the runtime has a job for (run, refused or paused),
+        or one in the chat's items. The provider's copy of the reply gets the
+        same new ids, so the batch still replays as one.
+        """
         calls = [p for p in response.parts if isinstance(p, ToolCallPart)]
         if not calls:
             return response
         from sqlalchemy import select
 
-        from database import ChatItem
+        from database import ChatItem, RuntimeJob
 
         ids = [c.tool_call_id for c in calls]
         async with _db(self.profile_id).async_session_maker() as session:
-            used = set((await session.execute(select(ChatItem.tool_call_id).where(
+            used = set((await session.execute(select(RuntimeJob.tool_use_id).where(
+                RuntimeJob.chat_id == self.chat_id, RuntimeJob.tool_use_id.in_(ids),
+                RuntimeJob.deleted_at.is_(None)))).scalars().all())
+            used |= set((await session.execute(select(ChatItem.tool_call_id).where(
                 ChatItem.chat_id == self.chat_id, ChatItem.tool_call_id.in_(ids)))).scalars().all())
         clash = (used | self._seen_ids) & set(ids)
-        duplicates = {i for i in ids if ids.count(i) > 1}
-        clash |= duplicates
+        clash |= {i for i in ids if ids.count(i) > 1}
         if not clash:
             self._seen_ids.update(ids)
             return response
-        renamed: dict[int, str] = {}
+        renamed: list[tuple[str, str]] = []
         parts = []
-        for index, part in enumerate(response.parts):
-            if isinstance(part, ToolCallPart) and (part.tool_call_id in clash):
-                fresh = f"call_{uuid.uuid4().hex[:12]}"
-                renamed[index] = fresh
+        for part in response.parts:
+            if isinstance(part, ToolCallPart):
+                fresh = f"call_{uuid.uuid4().hex[:12]}" if part.tool_call_id in clash else part.tool_call_id
+                renamed.append((part.tool_call_id, fresh))
                 part = replace(part, tool_call_id=fresh)
             parts.append(part)
-        self._seen_ids.update(p.tool_call_id for p in parts if isinstance(p, ToolCallPart))
+        self._seen_ids.update(new for _old, new in renamed)
         details = dict(response.provider_details or {})
-        details.pop("provider_state", None)  # its ids no longer match
+        if isinstance(details.get("provider_state"), dict):
+            details["provider_state"] = _renamed_state(details["provider_state"], renamed)
         return replace(response, parts=parts, provider_details=details)
 
     # -- tools ------------------------------------------------------------------------
@@ -747,17 +986,24 @@ class PydanticSession:
             return repair.CUT_OFF_TEXT
         if repair.INVALID_ARGS_KEY in args:
             return f"Error: The arguments for {name} must be a JSON object, so the call was not run."
-        from ..tool_calls import continuation_flags
+        from ..tool_calls import continuation_flags, injected_context
 
         self._emit(ToolUse(tool_use_id=tool_use_id, name=name))
         flags: list[bool] = []
+        injected: list[str] = []
         token = continuation_flags.set(flags)
+        loaded = injected_context.set(injected)
         try:
             receipt = await dispatch.call(self.grant, tool_use_id, name, args, model_slug=self.route.model_slug)
         finally:
+            injected_context.reset(loaded)
             continuation_flags.reset(token)
         if flags:
             self._unfinished = True
+        if injected:
+            self._injections.extend(injected)
+        if name == "show" and not receipt.is_error:
+            self._shown = True
         await self._stamp_state(tool_use_id)
         self._emit(ToolResultCommitted(tool_use_id=tool_use_id, is_error=receipt.is_error,
                                        text=receipt.summary(400)))
@@ -883,8 +1129,7 @@ async def attach(actor, db_session, chat, route) -> bool:
     actor.session_row_id = None  # nothing to resume: the chat items are the session
     from .. import actor as actor_module
     await actor_module._prepare_workspace(workspace, chat)
-    current.begin_turn(before_id=getattr(actor, "turn_before_id", None),
-                       system_prompt=await system_prompt(db_session, chat),
+    current.begin_turn(system_prompt=await system_prompt(db_session, chat),
                        agent_context="flow" if chat.flow_id is not None else "main")
     # The context block isn't part of the rebuilt history, so every turn carries it.
     actor.context_digest = None

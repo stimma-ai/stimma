@@ -52,12 +52,15 @@ class ToolCall:
     """A tool call the fake model makes.
 
     ``arguments`` is a dict for a well-formed call; a string is sent verbatim,
-    so a test can send arguments that aren't valid JSON.
+    so a test can send arguments that aren't valid JSON. ``extra_content`` is
+    sent with a Chat Completions call as is (what Gemini's OpenAI-compatible
+    endpoint uses for thought signatures).
     """
 
     name: str
     arguments: Union[dict, str] = field(default_factory=dict)
     id: Optional[str] = None
+    extra_content: Optional[dict] = None
 
     def raw_arguments(self) -> str:
         return self.arguments if isinstance(self.arguments, str) else json.dumps(self.arguments)
@@ -541,10 +544,11 @@ class _Handler(BaseHTTPRequestHandler):
                 "<tool_call>" + json.dumps({"name": c.name, "arguments": c.arguments}) + "</tool_call>" for c in calls)
             return (text + ("\n" if text and torn else "") + torn), [], False
         if reply.fault == "bad_args":
-            calls = [ToolCall(c.name, json.dumps(c.raw_arguments()), c.id) for c in calls]
+            calls = [ToolCall(c.name, json.dumps(c.raw_arguments()), c.id, c.extra_content) for c in calls]
         if truncated:
             text = text[: max(1, len(text) // 2)] if text else text
-            calls = [ToolCall(c.name, c.raw_arguments()[: max(1, len(c.raw_arguments()) // 2)], c.id) for c in calls]
+            calls = [ToolCall(c.name, c.raw_arguments()[: max(1, len(c.raw_arguments()) // 2)], c.id, c.extra_content)
+                     for c in calls]
         return text, calls, truncated
 
     def _usage(self, request: RecordedRequest, reply: Reply, text: str) -> tuple[int, int]:
@@ -640,7 +644,8 @@ class _Handler(BaseHTTPRequestHandler):
                 message["reasoning_content"] = reply.thinking
             if calls:
                 message["tool_calls"] = [{"id": i, "type": "function",
-                                          "function": {"name": c.name, "arguments": c.raw_arguments()}}
+                                          "function": {"name": c.name, "arguments": c.raw_arguments()},
+                                          **({"extra_content": c.extra_content} if c.extra_content else {})}
                                          for c, i in zip(calls, ids)]
             self._json(200, {"id": completion_id, "object": "chat.completion", "created": created, "model": model,
                              "choices": [{"index": 0, "message": message, "finish_reason": finish}], "usage": usage})
@@ -663,8 +668,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._drop()
             return
         for position, (call, call_id) in enumerate(zip(calls, ids)):
-            self._sse(chunk({"tool_calls": [{"index": position, "id": call_id, "type": "function",
-                                             "function": {"name": call.name, "arguments": ""}}]}), reply=reply)
+            first = {"index": position, "id": call_id, "type": "function", "function": {"name": call.name, "arguments": ""}}
+            if call.extra_content:
+                first["extra_content"] = call.extra_content
+            self._sse(chunk({"tool_calls": [first]}), reply=reply)
             for piece in _pieces(call.raw_arguments()):
                 self._sse(chunk({"tool_calls": [{"index": position, "function": {"arguments": piece}}]}), reply=reply)
         self._sse(chunk({}, finish))

@@ -7,10 +7,16 @@ this layer, the same recovery Stimma's own loop has always applied:
   (what some local servers return when their parser fails) become real calls
   when they name an offered tool and carry a JSON object. Markup that can't be
   read that way gets one nudge.
-- Arguments sent as a JSON-encoded string are decoded; anything that still
-  isn't an object reaches the tool path as an error result, never a crash.
+- Arguments are normally JSON text, which is left as it is. Arguments
+  encoded twice (a JSON string holding the JSON object) are decoded; anything
+  that still isn't an object reaches the tool path as an error result, never
+  a crash. The provider's own copy of the reply (thinking blocks, thought
+  signatures) is always kept, so the next request carries it unchanged.
 - Calls cut off at the output limit are not run; the model is told to split
   the work.
+- ``finish`` ends the turn: calls before it run, calls after it are dropped,
+  and ``finish`` itself never runs. A ``finish`` with nothing shown to the
+  user yet is asked again once for a message.
 - An empty reply (no message, no call) is asked again once with a nudge; a
   second empty reply ends the turn with a note. A reply cut off at the output
   limit, or one with tool-call markup that couldn't be read, gets one nudge
@@ -25,7 +31,7 @@ import json
 import re
 import uuid
 from dataclasses import replace
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, ThinkingPart, ToolCallPart, UserPromptPart
 from pydantic_ai.models.wrapper import WrapperModel
@@ -61,6 +67,13 @@ CONTINUATION_NUDGE = (
     "Continue with the tool call that fixes it — do not end on a narration-only message.\n"
     "</system-reminder>"
 )
+FINISH = "finish"
+FINISH_NUDGE = (
+    "<system-reminder>\n"
+    "You called `finish` but haven't sent the user any message or shown any result, "
+    "so they would see nothing. Reply with a brief message now, then finish.\n"
+    "</system-reminder>"
+)
 INCOMPLETE_TEXT = ("The model stopped responding before I could finish, so I've paused here. "
                    "Tell me to continue and I'll pick up from the work already done.")
 
@@ -80,6 +93,20 @@ def coerce_arguments(raw: Any) -> dict:
     if isinstance(value, dict):
         return value
     return {INVALID_ARGS_KEY: raw if isinstance(raw, str) else json.dumps(raw, default=str)}
+
+
+def _well_formed(raw: Any) -> bool:
+    """Arguments as models normally send them: an object, or JSON text of one (empty means none)."""
+    if isinstance(raw, dict):
+        return True
+    if not isinstance(raw, str):
+        return False
+    if not raw.strip():
+        return True
+    try:
+        return isinstance(json.loads(raw), dict)
+    except ValueError:
+        return False
 
 
 def has_markup(text: str) -> bool:
@@ -132,15 +159,23 @@ def parse_markup(text: str, offered: set[str]) -> tuple[str, list[ToolCallPart]]
 
 
 def repair_response(response: ModelResponse, offered: set[str]) -> ModelResponse:
-    """The reply with markup calls made real, arguments decoded, and cut-off calls marked."""
+    """The reply with markup calls made real, broken arguments decoded, and cut-off calls marked.
+
+    Well-formed calls are left exactly as they came. The provider's own copy
+    of the reply (``provider_state``: thinking blocks, thought signatures) is
+    kept even when a call is repaired, since replay sends it back as the
+    provider gave it; calls made from markup are added to it.
+    """
     truncated = response.finish_reason == "length"
     parts: list = []
     changed = False
+    added: list[ToolCallPart] = []
     for part in response.parts:
         if isinstance(part, TextPart) and not truncated:
             text, calls = parse_markup(part.content, offered)
             if calls:
                 changed = True
+                added.extend(calls)
                 if text:
                     parts.append(replace(part, content=text))
                 parts.extend(calls)
@@ -151,19 +186,52 @@ def repair_response(response: ModelResponse, offered: set[str]) -> ModelResponse
                 parts.append(replace(part, args={CUT_OFF_KEY: True}))
                 changed = True
                 continue
-            args = coerce_arguments(part.args)
-            if args != part.args:
+            if not _well_formed(part.args):
+                parts.append(replace(part, args=coerce_arguments(part.args)))
                 changed = True
-            parts.append(replace(part, args=args))
-            continue
+                continue
         parts.append(part)
     if not changed:
-        return replace(response, parts=parts)
+        return response
     details = dict(response.provider_details or {})
-    # The vendor's own copy of the reply no longer matches the calls we run.
-    details.pop("provider_state", None)
     details["repaired"] = True
+    if added and isinstance(details.get("provider_state"), dict):
+        details["provider_state"] = with_calls(details["provider_state"], added)
     return replace(response, parts=parts, provider_details=details)
+
+
+def with_calls(state: dict, calls: list[ToolCallPart]) -> dict:
+    """The provider's copy of a reply with calls added (calls Stimma read from the reply's text)."""
+    kind = state.get("kind")
+    if kind == "openai_chat_tool_batch" and isinstance(state.get("tool_calls"), list):
+        return {**state, "tool_calls": [*state["tool_calls"], *[
+            {"id": c.tool_call_id, "type": "function",
+             "function": {"name": c.tool_name, "arguments": c.args_as_json_str()}} for c in calls]]}
+    if kind == "anthropic_message" and isinstance(state.get("content"), list):
+        return {**state, "content": [*state["content"], *[
+            {"type": "tool_use", "id": c.tool_call_id, "name": c.tool_name, "input": c.args_as_dict()}
+            for c in calls]]}
+    return state
+
+
+def take_finish(response: ModelResponse) -> tuple[ModelResponse, bool]:
+    """The reply without ``finish`` and the calls after it; True when it asked to finish.
+
+    ``finish`` is control, never a tool: the calls before it run, the ones
+    after it are dropped. A reply cut off at the limit isn't a finish.
+    """
+    if response.finish_reason == "length":
+        return response, False
+    parts: list = []
+    found = False
+    for part in response.parts:
+        if isinstance(part, ToolCallPart) and (found or part.tool_name == FINISH):
+            found = True
+            continue
+        parts.append(part)
+    if not found:
+        return response, False
+    return replace(response, parts=parts), True
 
 
 def text_of(response: ModelResponse) -> str:
@@ -205,18 +273,38 @@ class RepairModel(WrapperModel):
     conversation (the empty reply itself is never part of it). A second empty
     reply becomes the note that the model stopped responding, so the turn ends
     with something the user can act on.
+
+    ``visible`` says whether the user has seen anything from this turn yet (a
+    message or shown media); ``on_finish`` hears that the model asked to end
+    the turn with ``finish``.
     """
+
+    def __init__(self, wrapped, *, visible: Optional[Callable[[], bool]] = None,
+                 on_finish: Optional[Callable[[], None]] = None) -> None:
+        super().__init__(wrapped)
+        self._visible = visible or (lambda: False)
+        self._on_finish = on_finish or (lambda: None)
+
+    async def _ask(self, messages, model_settings, model_request_parameters, offered: set[str]):
+        response = repair_response(
+            await self.wrapped.request(messages, model_settings, model_request_parameters), offered)
+        return take_finish(response)
 
     async def request(self, messages, model_settings, model_request_parameters) -> ModelResponse:
         offered = {tool.name for tool in model_request_parameters.function_tools}
-        response = repair_response(
-            await self.wrapped.request(messages, model_settings, model_request_parameters), offered)
-        if not is_empty(response):
+        response, finish = await self._ask(messages, model_settings, model_request_parameters, offered)
+        if finish and (not is_empty(response) or self._visible()):
+            self._on_finish()
             return response
-        nudged = [*messages, ModelRequest(parts=[UserPromptPart(content=EMPTY_NUDGE)])]
-        retry = repair_response(await self.wrapped.request(nudged, model_settings, model_request_parameters), offered)
+        if not finish and not is_empty(response):
+            return response
+        nudge = FINISH_NUDGE if finish else EMPTY_NUDGE
+        nudged = [*messages, ModelRequest(parts=[UserPromptPart(content=nudge)])]
+        retry, finish = await self._ask(nudged, model_settings, model_request_parameters, offered)
         usage = response.usage + retry.usage
         if not is_empty(retry):
+            if finish:
+                self._on_finish()
             return replace(retry, usage=usage)
         thinking = [p for p in (*response.parts, *retry.parts) if isinstance(p, ThinkingPart)]
         return replace(retry, parts=[*thinking, TextPart(content=INCOMPLETE_TEXT)], usage=usage,

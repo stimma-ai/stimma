@@ -28,6 +28,8 @@ WIRES = {
     "responses": ("openai", "fake-gpt"),
     "chatgpt": ("chatgpt", "fake-plan"),
 }
+# Connections only some tests use (not run through every test like WIRES).
+EXTRA_WIRES = {"anthropic": ("anthropic", "fake-claude")}
 SLOW_CODE = "import asyncio\nawait asyncio.sleep({seconds})\nprint('slept {seconds}')"
 
 
@@ -69,7 +71,7 @@ def fake(fake_server):
 def provider_entry(wire: str, base_url: str):
     from config import LLMProviderConfig, LLMProviderModelConfig
 
-    kind, model_id = WIRES[wire]
+    kind, model_id = {**WIRES, **EXTRA_WIRES}[wire]
     model = LLMProviderModelConfig(id=f"{wire}-test:{model_id}", model_id=model_id, name=model_id,
                                    max_context_tokens=64_000, content_policy_enabled=False,
                                    input_modalities=["text", "image"])
@@ -84,7 +86,7 @@ def providers(test_app, fake_server):
     from config import get_settings
 
     settings = get_settings()
-    entries = [provider_entry(w, fake_server.openai_base_url) for w in WIRES]
+    entries = [provider_entry(w, fake_server.openai_base_url) for w in [*WIRES, *EXTRA_WIRES]]
     ids = {e.id for e in entries}
     settings.llm_providers = [p for p in settings.llm_providers if p.id not in ids] + entries
     original = chatgpt_auth.get_access_token
@@ -212,8 +214,8 @@ async def test_plain_reply_offers_every_tool_with_its_schema(client, db_session,
 
     request = fake.main_requests()[before]
     assert request.api == wire_of(fake, wire)
-    expected = {f["function"]["name"] for f in get_tools_schema("agent")} - {"finish"}
-    assert set(request.tool_names()) == expected
+    expected = {f["function"]["name"] for f in get_tools_schema("agent")}
+    assert set(request.tool_names()) == expected and "finish" in expected
     assert "hi there" in request.user_texts()[-1]
     assert "<stimma-context v=" in request.raw
     if wire == "chatgpt":
@@ -244,17 +246,37 @@ async def test_tool_call_lands_as_items_and_its_result_reaches_the_model(client,
     assert [j.state for j in await jobs(db_session, chat_id)] == ["done"]
 
 
-async def test_parallel_calls_run_together(client, db_session, local_chat, events, fake):
-    code = SLOW_CODE.format(seconds=2)
-    fake.script(Reply(tool_calls=[ToolCall("run_code", {"code": code}), ToolCall("run_code", {"code": code})]),
+async def test_calls_that_change_things_run_one_at_a_time_in_order(client, db_session, local_chat, events, fake):
+    first, second = new_canary("first"), new_canary("second")
+    code = "import asyncio\nawait asyncio.sleep(1.5)\nprint('{}')"
+    fake.script(Reply(tool_calls=[ToolCall("run_code", {"code": code.format(first)}),
+                                  ToolCall("run_code", {"code": code.format(second)})]),
                 Reply(text="both done"))
     loop = asyncio.get_running_loop()
     started = loop.time()
-    await send(client, local_chat, "two at once")
+    await send(client, local_chat, "two in a row")
     await turn_ends(events, local_chat)
-    assert loop.time() - started < 7, "the two calls ran one after the other"
-    results = await items(db_session, local_chat, "tool_result")
-    assert sum("slept 2" in (r.tool_result or "") for r in results) == 2
+    assert loop.time() - started >= 3, "the two calls overlapped"
+    results = [r.tool_result or "" for r in await items(db_session, local_chat, "tool_result")]
+    assert [first in r for r in results[-2:]] == [True, False] and second in results[-1], results
+    # Each call's result follows its own call.
+    kinds = [(i.item_type, i.tool_call_id) for i in await items(db_session, local_chat)
+             if i.item_type in ("tool_call", "tool_result")]
+    assert [k for k, _ in kinds[-4:]] == ["tool_call", "tool_result", "tool_call", "tool_result"], kinds
+
+
+async def test_only_tools_that_read_run_side_by_side(local_chat):
+    from agent_runtime.actor import actors
+    from agent_runtime.drivers.pydantic_ai import PydanticSession
+    from agent_runtime.mcp.tools import READ_ONLY
+
+    session = PydanticSession(profile_id="default", chat_id=local_chat, grant=None, route=None, tool_scope="agent")
+    agent = session._agent_for_session()
+    tools = agent._function_toolset.tools
+    side_by_side = {name for name, tool in tools.items() if not tool.sequential}
+    assert side_by_side == READ_ONLY & set(tools), side_by_side
+    assert tools["run_code"].sequential and tools["bash"].sequential and tools["write_file"].sequential
+    await actors.forget("default", local_chat)
 
 
 async def test_image_from_a_tool_reaches_the_model(client, db_session, chat, events, fake):
@@ -430,10 +452,10 @@ async def test_gated_bash_refuses_its_sibling_and_runs_exactly_the_approved_call
     await events.wait(lambda: bool(events.created(local_chat, "hitl_request")))
     await asyncio.sleep(1.5)
     assert fake.pending() == 1, "the model was asked again while the card was up"
-    # Calls in one reply run together: the sibling was admitted before the pause
-    # (it ran and its result is kept) or refused after it; never run twice.
+    # Calls run one at a time: the sibling after the gated call never starts (or is refused).
     written = [j for j in await jobs(db_session, local_chat) if j.tool_name == "write_file"]
-    assert len(written) == 1 and written[0].state in ("done", "detached", "refused"), [(j.state) for j in written]
+    assert all(j.state == "refused" for j in written), [j.state for j in written]
+    assert not (Path(get_workspace_dir(local_chat, None)) / "sibling.txt").exists()
 
     fake.clear_script()
     fake.script(Reply(text="Shell works."))
@@ -713,7 +735,7 @@ async def test_s27_flow_chat_runs_with_flow_tools_and_a_broken_build_gets_one_nu
         await turn_ends(events, chat_id)
         first = [r for r in fake.main_requests() if "build the flow" in r.raw][0]
         offered = set(first.tool_names())
-        assert "flow_update" in offered and "run_code" not in offered and "finish" not in offered
+        assert "flow_update" in offered and "run_code" not in offered and "finish" in offered
         results = await items(db_session, chat_id, "tool_result")
         assert any("FAILED to build" in (r.tool_result or "") for r in results), [r.tool_result for r in results]
         assert replies(events, chat_id)[-1] == "Fixed now."
@@ -915,94 +937,125 @@ async def test_an_outside_cancel_stops_the_turn_and_a_takeover_does_not(db_sessi
     assert await state(second) == "cancelled"
 
 
-# -- stopping from outside the turn ---------------------------------------------------
+# -- what the model is sent ------------------------------------------------------------
 
 
-async def test_abort_before_an_edit_stops_the_turn_and_nothing_more_runs(client, db_session, local_chat, events, fake):
+async def test_valid_calls_keep_the_providers_own_state(client, db_session, providers, local_chat, events, fake):
     from agent_runtime.actor import actors
 
-    fake.script(Reply(tool_calls=[ToolCall("run_code", {"code": SLOW_CODE.format(seconds=3)})]),
-                Reply(text="after the old turn"))
-    await send(client, local_chat, "run the slow step")
-    await running_tool(db_session, local_chat, "run_code")
-    requests_before = len(fake.main_requests())
-    response = await client.post(f"/api/chats/{local_chat}/abort")
-    assert response.status_code == 200, response.text
-    # It returns only once the turn is over.
-    assert not actors.existing("default", local_chat).running
-    job = [j for j in await jobs(db_session, local_chat) if j.tool_name == "run_code"][-1]
-    assert job.state == "cancelled" and job.decision == "kill"
-    results_before = len(await items(db_session, local_chat, "tool_result"))
-    await asyncio.sleep(4)  # past the step's own end
-    assert len(fake.main_requests()) == requests_before, "the old turn asked the model again"
-    assert len(await items(db_session, local_chat, "tool_result")) == results_before
-    assert "after the old turn" not in replies(events, local_chat)
-    # The edit that follows runs as a turn of its own.
-    fake.clear_script()
-    fake.script(Reply(text="fresh turn"))
-    await send(client, local_chat, "edited message")
-    await events.wait(lambda: "fresh turn" in replies(events, local_chat), 30)
+    # Gemini through its OpenAI-compatible endpoint: each call carries a thought signature.
+    signature = {"google": {"thought_signature": "sig-abc123"}}
+    fake.script(Reply(tool_calls=[ToolCall("glob", {"pattern": "*"}, extra_content=signature)]),
+                Reply(text="Listed."))
+    await send(client, local_chat, "list files")
+    await turn_ends(events, local_chat)
+    assistant = [m for m in fake.main_requests()[-1].body["messages"] if m.get("tool_calls")][-1]
+    assert assistant["tool_calls"][0].get("extra_content") == signature, assistant
+
+    # Anthropic: the thinking block (and its signature) goes back with the call.
+    chat_id = await new_chat(db_session, providers["anthropic"].models[0].id)
+    try:
+        fake.script(Reply(thinking="plan the listing", tool_calls=[ToolCall("glob", {"pattern": "*"})]),
+                    Reply(text="Listed again."))
+        await send(client, chat_id, "list files")
+        await turn_ends(events, chat_id)
+        sent = fake.main_requests()[-1]
+        assert sent.api == "anthropic", sent.api
+        blocks = [b for m in sent.body["messages"] if m["role"] == "assistant" for b in m["content"]]
+        assert {"type": "thinking", "thinking": "plan the listing", "signature": "fake-signature"} in blocks, blocks
+        # And in the next turn, rebuilt from the chat's items.
+        fake.script(Reply(text="ok"))
+        await send(client, chat_id, "thanks")
+        await turn_ends(events, chat_id, 2)
+        blocks = [b for m in fake.main_requests()[-1].body["messages"] if m["role"] == "assistant"
+                  for b in (m["content"] if isinstance(m["content"], list) else [])]
+        assert any(b.get("type") == "thinking" and b.get("signature") == "fake-signature" for b in blocks), blocks
+    finally:
+        await actors.forget("default", chat_id)
 
 
-async def test_an_outside_cancel_stops_the_turn_and_a_takeover_does_not(db_session, local_chat, events, fake,
-                                                                         monkeypatch):
+async def test_the_next_turn_sees_a_reply_that_finished_after_its_message_was_saved(client, db_session, local_chat,
+                                                                                      events, fake):
     import threading
-    import uuid
 
-    from database import ChatItem
-    from mcp_server import jobs as mcp_jobs
-    from mcp_server.access import Caller
-    from mcp_server.models import McpOperation
-
-    monkeypatch.setattr(mcp_jobs, "check_execution", lambda: None)
-    monkeypatch.setattr(mcp_jobs.access, "resolve", lambda caller, ref, kind: ref)
-    caller = Caller(profile_id="default", client_id="outside", database_id="db", stamp="stamp")
-
-    async def start(brief: str) -> str:
-        job_id = uuid.uuid4().hex
-        async with db_session() as session:
-            session.add(ChatItem(chat_id=local_chat, item_type="user_message", message_text=brief))
-            session.add(McpOperation(id=job_id, client_id="outside", operation="agent_start", request_key=job_id,
-                                     input_hash="x", input_json=json.dumps({"brief": brief}), state="queued",
-                                     chat_id=local_chat))
-            await session.commit()
-        mcp_jobs.spawn(caller, job_id)
-        return job_id
-
-    async def state(job_id: str) -> str:
-        async with db_session() as session:
-            return (await session.get(McpOperation, job_id)).state
-
-    # The desktop takes the chat over: the job ends, the turn carries on.
     hold = threading.Event()
-    fake.script(Reply(text="Kept going.", hold=hold))
-    first = await start("outside brief")
+    first_reply, second = new_canary("first-reply"), new_canary("second")
+    fake.script(Reply(text=f"First answer {first_reply}.", hold=hold), Reply(text="Second answer."))
+    await send(client, local_chat, "first question")
 
-    async def requested():
-        return fake.pending() == 0
-    await wait_until(requested, 30)
-    await mcp_jobs.takeover("default", local_chat)
-    await asyncio.sleep(0.2)
+    async def held():
+        return fake.pending() == 1
+    await wait_until(held, 30)
+    await send(client, local_chat, f"second question {second}")  # saved while the first turn still runs
     hold.set()
-    await events.wait(lambda: "Kept going." in replies(events, local_chat), 30)
-    assert await state(first) == "control_changed"
+    await turn_ends(events, local_chat, 2)
+    messages = fake.main_requests()[-1].body["messages"]
+    text = json.dumps(messages)
+    assert first_reply in text, "the first turn's reply is missing from the next turn's history"
+    assert second in messages[-1]["content"] and text.count(second) == 1
+    assert text.index(first_reply) < text.index(second)
 
-    # The outside caller cancels its job: the turn stops, and nothing more is asked of the model.
-    fake.script(Reply(tool_calls=[ToolCall("run_code", {"code": SLOW_CODE.format(seconds=3)})]),
-                Reply(text="never sent"))
-    second = await start("second brief")
-    await running_tool(db_session, local_chat, "run_code")
-    requests_before = len(fake.main_requests())
-    await mcp_jobs.cancel(caller, second)
-    task = mcp_jobs._tasks.get(("default", second))
-    if task is not None:
-        await asyncio.wait_for(task, 30)
-    await asyncio.sleep(4)
-    assert len(fake.main_requests()) == requests_before, "the turn went on after its outside job was canceled"
-    assert "never sent" not in replies(events, local_chat)
-    job = [j for j in await jobs(db_session, local_chat) if j.tool_name == "run_code"][-1]
-    assert job.state == "cancelled"
-    assert await state(second) == "cancelled"
+
+async def test_reused_call_ids_keep_each_batch_and_all_its_results(client, db_session, local_chat, events, fake):
+    from agent.v2.workspace import get_workspace_dir
+
+    workspace = Path(get_workspace_dir(local_chat, None))
+    workspace.mkdir(parents=True, exist_ok=True)
+    for name in ("alpha.a", "beta.b", "gamma.c", "delta.d"):
+        (workspace / name).write_text(name)
+    # A local server numbers calls from zero in every reply.
+    fake.script(Reply(tool_calls=[ToolCall("glob", {"pattern": "*.a"}, id="call_0"),
+                                  ToolCall("glob", {"pattern": "*.b"}, id="call_1")]),
+                Reply(text="first batch done"))
+    await send(client, local_chat, "look for a and b")
+    await turn_ends(events, local_chat)
+    fake.script(Reply(tool_calls=[ToolCall("glob", {"pattern": "*.c"}, id="call_0"),
+                                  ToolCall("glob", {"pattern": "*.d"}, id="call_1")]),
+                Reply(text="second batch done"))
+    await send(client, local_chat, "now c and d")
+    await turn_ends(events, local_chat, 2)
+    fake.script(Reply(text="ok"))
+    await send(client, local_chat, "thanks")
+    await turn_ends(events, local_chat, 3)
+    messages = fake.main_requests()[-1].body["messages"]
+    results = {m["tool_call_id"]: m["content"] for m in messages if m["role"] == "tool"}
+    for name in ("alpha.a", "beta.b", "gamma.c", "delta.d"):
+        assert any(name in str(r) for r in results.values()), (name, results)
+    assert not any("interrupted" in str(r).lower() for r in results.values()), results
+    # Every call is answered right after the reply that made it.
+    for index, message in enumerate(messages):
+        if message["role"] == "assistant" and message.get("tool_calls"):
+            ids = [c["id"] for c in message["tool_calls"]]
+            following = [m.get("tool_call_id") for m in messages[index + 1:index + 1 + len(ids)]]
+            assert sorted(following) == sorted(ids), (ids, following)
+
+
+async def test_a_loaded_skill_is_in_the_very_next_request(client, db_session, local_chat, events, fake, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent.v2.tools import skill as skill_tool
+
+    body = new_canary("skill-body")
+
+    class Everywhere:
+        def __getattr__(self, name):
+            return True
+
+    loaded = SimpleNamespace(skill=SimpleNamespace(qualified_name="test/brand", display_name="Brand",
+                                                   environments=Everywhere()),
+                             injection_text=lambda: f"## Skill: Brand\n{body}")
+    monkeypatch.setattr(skill_tool, "load_skill", lambda name: loaded)
+    monkeypatch.setattr(skill_tool, "ensure_skill_resources", lambda workspace: None)
+    fake.script(Reply(tool_calls=[ToolCall("skill", {"action": "invoke", "name": "brand"})]),
+                Reply(text="Using the brand skill."))
+    await send(client, local_chat, "use the brand skill")
+    await turn_ends(events, local_chat)
+    messages = fake.main_requests()[-1].body["messages"]
+    injected = [m for m in messages if body in json.dumps(m)]
+    assert len(injected) == 1 and injected[0]["role"] == "user", injected
+    position = messages.index(injected[0])
+    assert messages[position - 1]["role"] == "tool", "the skill follows the call's result"
+    assert len(await items(db_session, local_chat, "stimpack_injection")) == 1
 
 
 # -- approvals -------------------------------------------------------------------------
@@ -1086,3 +1139,130 @@ async def test_approving_a_step_inside_a_delegated_task_resumes_that_task(client
                if r.tool_call_id == delegate_call.tool_call_id]
     assert results and "Task report" in results[-1].tool_result
     assert "Task report" in fake.main_requests()[-1].raw
+
+
+# -- the Stop/steer race --------------------------------------------------------------
+
+
+async def test_stop_before_a_steers_request_goes_out_leaves_it_for_the_next_turn(client, db_session, local_chat, events,
+                                                                                 fake, monkeypatch):
+    import llm_resolver
+    from database import RuntimeInput
+
+    steer = new_canary("steer")
+    original = llm_resolver.get_chat_llm_config
+    calls = {"n": 0}
+    entered = asyncio.Event()
+
+    async def slow_config(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:  # the request after the tool: the one carrying the steer
+            entered.set()
+            await asyncio.sleep(5)
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(llm_resolver, "get_chat_llm_config", slow_config)
+    fake.script(Reply(tool_calls=[ToolCall("run_code", {"code": SLOW_CODE.format(seconds=1)})]),
+                Reply(text="never sent"))
+    await send(client, local_chat, "run the step")
+    await running_tool(db_session, local_chat, "run_code")
+    response = await client.post(f"/api/chats/{local_chat}/steer", json={"steer_id": "race-1", "message_text": steer})
+    assert response.status_code == 200
+    await asyncio.wait_for(entered.wait(), 30)
+    await client.post(f"/api/chats/{local_chat}/stop", json={})
+    # Everything the stopped turn did is announced before its agent_stopped.
+    stopped_at = next(i for i, (e, d) in enumerate(events.items)
+                      if e == "agent_stopped" and d.get("chat_id") == local_chat and d.get("reason") == "cancelled")
+    shown = [d for e, d in events.items[:stopped_at] if e == "chat_item_created" and d.get("chat_id") == local_chat
+             and steer in (d["item"].get("message_text") or "")]
+    assert not shown, "the stopped turn took the steer in"
+    async with db_session() as session:
+        row = (await session.execute(select(RuntimeInput).where(
+            RuntimeInput.chat_id == local_chat, RuntimeInput.input_uid == "race-1"))).scalar_one()
+        assert row.generation != 1 or row.state != "consumed", "consumed by the stopped turn"
+    # It still reaches the model.
+    monkeypatch.setattr(llm_resolver, "get_chat_llm_config", original)
+    fake.clear_script()
+    fake.script(Reply(text="Got both."), Reply(text="Got both."))
+    await send(client, local_chat, "carry on")
+    await events.wait(lambda: "Got both." in replies(events, local_chat), 30)
+    assert fake.find(steer)
+    from agent_runtime import chats as runtime_chats
+    await asyncio.wait_for(runtime_chats.wait_idle(local_chat), 30)
+
+
+# -- parity with Stimma's own loop -------------------------------------------------------
+
+
+async def test_a_call_id_refused_before_a_restart_gets_a_fresh_run(client, db_session, providers, events, fake):
+    from agent_runtime.actor import actors
+    from agent_runtime.ledger import Ledger, Receipt
+
+    chat_id = await new_chat(db_session, providers["chat"].models[0].id)
+    try:
+        async with db_session() as session:
+            row = Ledger.new_row(chat_id, 1, "call_0", "glob", {"pattern": "*"}, state="refused")
+            row.receipt = Receipt.text("Not run: the user stopped this turn.", is_error=True).to_json()
+            session.add(row)
+            await session.commit()
+        fake.script(Reply(tool_calls=[ToolCall("glob", {"pattern": "*"}, id="call_0")]), Reply(text="Listed."))
+        await send(client, chat_id, "list files")
+        await turn_ends(events, chat_id)
+        sent = fake.main_requests()[-1].tool_results()
+        assert sent and "Not run" not in sent[-1]["text"], sent
+        assert [j.state for j in await jobs(db_session, chat_id)] == ["refused", "done"]
+    finally:
+        await actors.forget("default", chat_id)
+
+
+async def test_finish_ends_the_turn_after_the_calls_before_it(client, db_session, local_chat, events, fake):
+    fake.script(Reply(text="Here you go.", tool_calls=[ToolCall("glob", {"pattern": "*"}), ToolCall("finish"),
+                                                       ToolCall("write_file", {"file_path": "after.txt",
+                                                                               "content": "x"})]),
+                Reply(text="never asked"))
+    before = len(fake.main_requests())
+    await send(client, local_chat, "list and stop")
+    stopped = await turn_ends(events, local_chat)
+    assert stopped[-1]["reason"] == "completed"
+    assert len(fake.main_requests()) == before + 1, "the model was asked again after finish"
+    names = [c.tool_name for c in await items(db_session, local_chat, "tool_call")]
+    assert names == ["glob"], names
+    assert replies(events, local_chat) == ["Here you go."]
+
+
+async def test_a_bare_finish_with_nothing_shown_is_asked_for_a_message(client, db_session, local_chat, events, fake):
+    fake.script(Reply(tool_calls=[ToolCall("finish")]), Reply(text="All set."))
+    await send(client, local_chat, "hello")
+    await turn_ends(events, local_chat)
+    assert replies(events, local_chat) == ["All set."]
+    assert "You called `finish`" in fake.main_requests()[-1].raw
+    assert not await items(db_session, local_chat, "tool_call")
+
+
+async def test_a_long_run_sheds_old_tool_output_before_dropping_steps(client, db_session, providers, events, fake):
+    from agent.v2.workspace import get_workspace_dir
+    from agent_runtime.actor import actors
+
+    entry = providers["chat"]
+    chat_id = await new_chat(db_session, entry.models[0].id)
+    window = entry.models[0].max_context_tokens
+    entry.models[0].max_context_tokens = 48_000
+    try:
+        workspace = Path(get_workspace_dir(chat_id, None))
+        workspace.mkdir(parents=True, exist_ok=True)
+        # Each result is small next to the window, but together they outgrow it.
+        steps = 24
+        for i in range(steps):
+            (workspace / f"part{i}.txt").write_text("\n".join(f"part {i} line {n} " + "x" * 60 for n in range(50)))
+        fake.script(*[Reply(tool_calls=[ToolCall("read_file", {"file_path": f"part{i}.txt"})]) for i in range(steps)],
+                    Reply(text="Read them all."))
+        await send(client, chat_id, "read every part")
+        await turn_ends(events, chat_id, timeout=120)
+        raw = fake.main_requests()[-1].raw
+        assert "[read_file result:" in raw, "old tool output wasn't compressed"
+        assert "were removed to fit the context window" not in raw, "whole steps were dropped first"
+        assert f"part {steps - 1} line 0" in raw, "the newest result was compressed"
+        assert replies(events, chat_id)[-1] == "Read them all."
+    finally:
+        entry.models[0].max_context_tokens = window
+        await actors.forget("default", chat_id)
