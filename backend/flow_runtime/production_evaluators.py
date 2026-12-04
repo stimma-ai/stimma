@@ -218,6 +218,34 @@ async def _resolve_flow_chat_model_slug(
     )
 
 
+async def flow_chat_saved_model_slug(flow_id: int, project_id: Optional[int]) -> Optional[str]:
+    """The model the flow's chat (else its project) has saved, as saved.
+
+    Unlike ``_resolve_flow_chat_model_slug`` this keeps a choice that can't run
+    right now, so freezing a flow never turns the chat's choice into a stand-in;
+    the frozen tool falls back at run time instead. None means no saved choice.
+    """
+    from database import Chat
+    from llm_resolver import read_project_slot
+    from sqlalchemy import select
+
+    try:
+        async with _open_session() as session:
+            chat_slug = (
+                await session.execute(
+                    select(Chat.model_slug)
+                    .where(Chat.flow_id == flow_id, Chat.deleted_at.is_(None))
+                    .order_by(Chat.updated_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            project_slug, _ = await read_project_slot(session, project_id, "flow")
+    except Exception:  # noqa: BLE001 — never fail a freeze on model lookup
+        log.debug("flow %s: saved chat model lookup failed", flow_id, exc_info=True)
+        return None
+    return next((slug for slug in (chat_slug, project_slug) if slug and slug != "auto"), None)
+
+
 def make_flow_llm_resolve_config(
     flow_id: int,
     project_id: Optional[int],

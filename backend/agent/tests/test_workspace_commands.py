@@ -101,8 +101,12 @@ async def test_explicit_shell_approval_keeps_native_execution(session, test_chat
 @pytest.mark.asyncio
 async def test_explicit_denial_is_not_bypassed(session, test_chat, tmp_path, monkeypatch):
     monkeypatch.setattr(service, 'get_workspace_dir', lambda *_: tmp_path)
-    monkeypatch.setattr(service, 'get_permission_decision', AsyncMock(return_value='deny'))
-    monkeypatch.setattr(service, 'check_permission_for_call', AsyncMock(return_value=False))
+    from agent.v2 import permissions
+
+    # The permission check lives on the shared tool-call path, which reads it from
+    # the permissions module at call time.
+    monkeypatch.setattr(permissions, 'get_permission_decision', AsyncMock(return_value='deny'))
+    monkeypatch.setattr(permissions, 'check_permission_for_call', AsyncMock(return_value=False))
     assert await service._needs_permission('bash', json.dumps({'command': 'python -c "print(1)"'}), test_chat, session)
 
 
