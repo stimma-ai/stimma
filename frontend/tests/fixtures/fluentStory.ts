@@ -121,7 +121,6 @@ const App = defineComponent({
       h(FluentSlotList, {
         program,
         suggestions: editorRef.value?.suggestions,
-        onVary: (p: any) => editorRef.value?.varyPhrase(p),
         onAdd: (a: any) => editorRef.value?.addSlot(a),
         'onRemove-slot': (s: any) => editorRef.value?.removeSlot(s),
         'onVary-slot': (s: any) => editorRef.value?.varySlot(s, s.kind),

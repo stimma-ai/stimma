@@ -294,9 +294,9 @@ import type { PromptSyntaxMode } from '../../composables/useCodeMirrorPrompt'
 import WandSparklesIcon from '../icons/WandSparklesIcon.vue'
 import PromptAgentChat from './PromptAgentChat.vue'
 import { useCodeMirrorPrompt } from '../../composables/useCodeMirrorPrompt'
-import { slotEditing, wholeWords, wrapSlot, unwrapSlot, rewriteSlot, replaceDocument, replaceWithSlot, rangeRect, setVaryEffect, setAddsEffect, shownSuggestions, usableAdds, type VaryPhrase } from '../../composables/promptSlotEditing'
+import { slotEditing, wholeWords, wrapSlot, unwrapSlot, rewriteSlot, insertText, replaceWithSlot, rangeRect, setVaryEffect, setAddsEffect, shownSuggestions, usableAdds, type VaryPhrase } from '../../composables/promptSlotEditing'
 import { setSlotMarks, slotMarks as slotMarksExtension, type SlotMarks } from '../../composables/promptSlotMarks'
-import { insertAdd, NO_SUGGESTIONS, usePromptSuggestions, WAY_NAMES, type PhraseWay, type SuggestedAdd, type SuggestedPhrase, type Suggestions } from '../../composables/usePromptSuggestions'
+import { carryAdds, insertAdd, NO_SUGGESTIONS, usePromptSuggestions, WAY_NAMES, type PhraseWay, type SuggestedAdd, type SuggestedPhrase, type Suggestions } from '../../composables/usePromptSuggestions'
 import { findSlots, parseSlotInner, slotAt, slotWrapRange, usableVaryPhrases } from '../../utils/promptSyntax'
 import { useAgentModelAvailability } from '../../composables/useAgentModelAvailability'
 import { useViewport } from '../../composables/useViewport'
@@ -701,8 +701,8 @@ function showMarks() {
 }
 watch([() => props.slotMarks, fluentSlots], showMarks, { flush: 'post' })
 
-// Suggest: phrases worth changing (underlined, and chips under the text: Add Detail or Add Variety) and
-// slots it could add (chips: the camera, a face). What shows lives in the editor and moves with
+// Suggest: phrases worth changing (underlined in the text; clicking one offers Add Detail or Add
+// Variety) and slots it could add (chips under the text: a face, the setting, the camera...). What shows lives in the editor and moves with
 // the edits, so taking one chip leaves the others where they are; Suggest is told what shows
 // and keeps what still fits, and a fresh answer keeps the chips it shares in their places.
 const { answer, pending, suggestNow, kindOf } = usePromptSuggestions({
@@ -735,28 +735,20 @@ const suggestions = computed<Suggestions>(() => {
   const shown = shownSuggestions(view)
   return { phrases: shown.phrases as SuggestedPhrase[], adds: shown.adds, loading: pending.value === text }
 })
-/** Take a suggested phrase its way, as the offer's Add Detail or Add Variety does, then open it. */
-function varyPhrase(p: SuggestedPhrase, way: PhraseWay = p.way) {
-  const view = getView()
-  if (!view || view.state.doc.sliceString(p.from, p.to) !== p.text) return
-  offer.value = null
-  const at = way === 'any' && p.kind ? replaceWithSlot(view, p.from, p.to, p.kind) : wrapSlot(view, p.from, p.to)
-  if (at != null) madeSlot(at)
-}
 /** Write a suggested slot in where Suggest placed it (one undo step), then open it. */
 function addSlot(add: SuggestedAdd) {
   const view = getView()
   if (!view) return
   offer.value = null
-  const { text, slotAt: at } = insertAdd(view.state.doc.toString(), add)
-  // Another add at the same place (a face after a person who ends the prompt, and the camera)
-  // stays before the words just written, with the person.
-  const stay = shownSuggestions(view).adds.filter(a => a.key !== add.key && a.at === add.at).map(a => a.key)
-  replaceDocument(view, text)
-  if (stay.length) {
-    view.dispatch({ effects: setAddsEffect.of(shownSuggestions(view).adds.map(a => (stay.includes(a.key) ? { ...a, at: add.at } : a))) })
-    shownTick.value++
-  }
+  const doc = view.state.doc.toString()
+  const { text, slotAt: at } = insertAdd(doc, add)
+  const where = Math.max(0, Math.min(doc.length, add.at))
+  // The other adds, carried past the words: one at the same place that goes before this one (a
+  // face after a person who ends the prompt, when the camera is taken) stays before them.
+  const others = carryAdds(shownSuggestions(view).adds, add, where, add.text.length)
+  insertText(view, where, add.text)
+  view.dispatch({ effects: setAddsEffect.of(usableAdds(text, others)) })
+  shownTick.value++
   void nextTick(() => openSlotAt(at + 1))
 }
 // The tips panel in Tool View: what you can type, slots first, in the user's words. Each kind
@@ -940,7 +932,6 @@ defineExpose({
   getText: () => props.modelValue,
   // Fluent's suggestions: the host shows them on their own line under the prompt.
   suggestions,
-  varyPhrase,
   removeSlot,
   slotKind,
   varySlot,

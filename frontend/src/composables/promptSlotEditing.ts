@@ -42,7 +42,7 @@ const varyField = StateField.define<VaryPhrase[]>({
 })
 
 /** A slot Suggest would write in: `text` (holding `<words>`) goes in at `at`. */
-export interface AddAt { key: string; label: string; at: number; text: string }
+export interface AddAt { key: string; label: string; at: number; text: string; order?: number; then?: string; unless?: string[] }
 
 /** Replace the slots Suggest would write in (offsets into the current document). */
 export const setAddsEffect = StateEffect.define<AddAt[]>()
@@ -51,11 +51,12 @@ export const setAddsEffect = StateEffect.define<AddAt[]>()
 const addWords = (a: AddAt) => /<([^<>]+)>/.exec(a.text)?.[1]?.trim().toLowerCase() ?? ''
 
 /** Of `adds`, those that still fit the text: their place outside any slot, and no slot of
-    their words in it yet. */
+    their words (or of words that make them moot, `unless`) in it yet. */
 export function usableAdds<T extends AddAt>(text: string, adds: readonly T[]): T[] {
   const slots = findSlots(text)
   const have = new Set(slots.map(([a, b]) => parseSlotInner(text.slice(a + 1, b - 1)).words.toLowerCase()))
   return adds.filter(a => a.at >= 0 && a.at <= text.length && !have.has(addWords(a))
+    && !(a.unless ?? []).some(w => have.has(w.toLowerCase()))
     && !slots.some(([f, t]) => a.at > f && a.at < t))
 }
 
@@ -149,19 +150,9 @@ export function unwrapSlot(view: EditorView, from: number, to: number) {
   })
 }
 
-/** Replace the whole text with `text` as one undo step, changing only what differs. */
-export function replaceDocument(view: EditorView, text: string) {
-  const old = view.state.doc.toString()
-  if (old === text) return
-  let start = 0
-  while (start < old.length && start < text.length && old[start] === text[start]) start++
-  let end = 0
-  while (end < old.length - start && end < text.length - start && old[old.length - 1 - end] === text[text.length - 1 - end]) end++
-  view.dispatch({
-    changes: { from: start, to: old.length - end, insert: text.slice(start, text.length - end) },
-    userEvent: 'input.slot',
-    annotations: isolateHistory.of('full'),
-  })
+/** Write `text` in at `at` as one undo step, so what follows moves past it. */
+export function insertText(view: EditorView, at: number, text: string) {
+  view.dispatch({ changes: { from: at, insert: text }, userEvent: 'input.slot', annotations: isolateHistory.of('full') })
 }
 
 /** [from, to) grown to whole words: a drag rarely starts or ends right at a word's edge, and a

@@ -3,7 +3,6 @@ import '../../src/style.css'
 import AIPromptEditor from '../../src/components/generation/AIPromptEditor.vue'
 import { setWildcards } from '../../src/composables/useWildcards'
 import { usableAdds } from '../../src/composables/promptSlotEditing'
-import { phraseLabel } from '../../src/utils/promptSuggestions'
 
 // Tool View's prompt box in Fluent, cut down to the editor: the real AIPromptEditor with a
 // stand-in prompt control in its mode slot. The page answers Suggest. What the
@@ -24,13 +23,12 @@ setWildcards([{ name: 'hairstyle', values: ['bob', 'pixie'] } as any])
 }
 
 // The host shows the editor's suggestions on their own line, as Tool View's slot list
-// (FluentSlotList) does: phrase chips, + chips, and a placeholder while an answer comes.
+// (FluentSlotList) does: + chips and a placeholder while an answer comes.
 const editorRef = ref<any>(null)
 const adds = () => {
   const s = editorRef.value?.suggestions
-  if (!s || !(s.phrases.length + s.adds.length || s.loading)) return null
+  if (!s || !(s.adds.length || s.loading)) return null
   return h('div', { 'data-slot-adds': '' }, [
-    ...s.phrases.map((p: any) => h('button', { type: 'button', 'data-slot-vary': p.text, 'data-way': p.way, onClick: () => editorRef.value.varyPhrase(p) }, phraseLabel(p))),
     ...s.adds.map((a: any) => h('button', { type: 'button', 'data-slot-add': a.key, onClick: () => editorRef.value.addSlot(a) }, a.label)),
     s.loading ? h('span', { 'data-suggest-loading': '' }) : null,
   ])

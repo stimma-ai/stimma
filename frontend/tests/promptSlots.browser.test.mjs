@@ -35,17 +35,26 @@ function endOfPicture(prompt) {
 
 /** /suggest as the backend answers: "young man" while it isn't a slot (Suggest's way and mode
     as asked), a face after him (a slot or not) and a camera at the end, each while its slot
-    isn't in the prompt. `reverse` gives the adds the other way round. */
-function answer(prompt, { way = 'detail', mode = 'kind', reverse = false } = {}) {
+    isn't in the prompt. `reverse` gives the adds the other way round; `more` adds a setting after
+    him (at the end when `more` is 'end'), and the light and the time of day at the end, as
+    suggest.py orders them; the camera goes in with no comma after one. `keys` keeps only those
+    adds, as one answer of at most three. */
+function answer(prompt, { way = 'detail', mode = 'kind', reverse = false, more = false, keys = null } = {}) {
   const inNote = at => prompt.slice(prompt.lastIndexOf('\n', at) + 1).trimStart().startsWith('#')
   let i = prompt.indexOf('young man')
   while (i >= 0 && inNote(i)) i = prompt.indexOf('young man', i + 1)
   const phrases = i >= 0 && prompt[i - 1] !== '<' ? [{ from: i, to: i + 9, text: 'young man', kind: 'person', way, mode, label: 'man' }] : []
   const adds = []
-  if (i >= 0 && !prompt.includes('<face>')) adds.push({ key: 'face', label: 'Face', at: i + 9 + (prompt[i - 1] === '<' ? 1 : 0), text: ' with <face>' })
+  const after = i + 9 + (prompt[i - 1] === '<' ? 1 : 0)
+  if (i >= 0 && !prompt.includes('<face>')) adds.push({ key: 'face', label: 'Face', at: after, text: ' with <face>', order: 0 })
   const end = endOfPicture(prompt)
-  if (end != null && !prompt.includes('<camera>')) adds.push({ key: 'camera', label: 'Camera', at: end, text: ', <camera>' })
-  return { phrases, adds: reverse ? adds.reverse() : adds }
+  if (more && i >= 0 && !prompt.includes('<setting>')) adds.push({ key: 'setting', label: 'Setting', at: more === 'end' ? end : after, text: ' in <setting>', order: 1, then: ' in <setting>' })
+  const comma = end != null && prompt.slice(0, end).trimEnd().endsWith(',')
+  if (end != null && !prompt.includes('<camera>')) adds.push({ key: 'camera', label: 'Camera', at: end, text: comma ? ' <camera>' : ', <camera>', order: 2, then: ', <camera>' })
+  if (more && end != null && !prompt.includes('<lighting>') && !prompt.includes('<camera>')) adds.push({ key: 'light', label: 'Light', at: end, text: ', <lighting>', order: 3, then: ', <lighting>', unless: ['camera'] })
+  if (more && end != null && !prompt.includes('<time of day>')) adds.push({ key: 'time', label: 'Time of day', at: end, text: ' at <time of day>', order: 4, then: ' at <time of day>' })
+  const kept = keys ? adds.filter(a => keys.includes(a.key)) : adds
+  return { phrases, adds: reverse ? kept.reverse() : kept }
 }
 
 async function open(t, { start = PROMPT, theme = 'dark', suggest = {}, delay = 0, kindDelay = 0 } = {}) {
@@ -61,8 +70,9 @@ async function open(t, { start = PROMPT, theme = 'dark', suggest = {}, delay = 0
       const body = route.request().postDataJSON()
       calls.suggest.push(body)
       const how = typeof suggest === 'function' ? suggest(calls.suggest.length) : suggest
-      if (delay) await new Promise(resolve => setTimeout(resolve, delay))
-      return route.fulfill({ contentType: 'application/json', body: JSON.stringify(answer(body.prompt, how)) })
+      const wait = typeof delay === 'function' ? delay(calls.suggest.length) : delay
+      if (wait) await new Promise(resolve => setTimeout(resolve, wait))
+      return route.fulfill({ contentType: 'application/json', body: JSON.stringify(answer(body.prompt, how)) }).catch(() => {})
     }
     if (url.endsWith('/prompt-programs/suggest-kind')) {
       const body = route.request().postDataJSON()
@@ -99,7 +109,7 @@ test('a phrase Fluent underlines becomes a slot with Add Detail, and opens', asy
   const { page, editor, calls, shot } = await open(t)
   await expect(page.locator('.cm-could-vary')).toHaveText('young man', { timeout: 3000 })
   assert.deepEqual(calls.suggest, [{ project_id: 7, prompt: PROMPT, previous: { phrases: [], adds: [] } }])
-  await expect(page.locator('[data-slot-vary]')).toHaveText(['Add Detail: man'])
+  await expect(chips(page)).toHaveText(['Face', 'Camera'])
   await expect(page.locator('[data-slot-add]')).toHaveText(['Face', 'Camera'])
   await shot('underlined')
 
@@ -333,23 +343,6 @@ test('no wrapping in a comment line or inside a list', async t => {
   assert.deepEqual(await opened(page), [])
 })
 
-test('a phrase chip takes its words Suggest\'s way and opens the slot, as the offer does', async t => {
-  for (const [how, label, after] of [
-    [{ way: 'detail', mode: 'one' }, 'Add Detail: man', 'dorm room with a <young man>'],
-    [{ way: 'any' }, 'Add Variety: man', 'dorm room with a <person>'],
-  ]) {
-    const { page } = await open(t, { suggest: how })
-    const chip = page.locator('[data-slot-vary="young man"]')
-    await expect(chip).toHaveText(label)
-    await expect(chip).toHaveAttribute('data-way', how.way)
-    await chip.click()
-    await expect.poll(() => text(page)).toBe(after)
-    await expect.poll(async () => (await opened(page)).map(o => [o.n, o.words])).toEqual([[1, after.match(/<(.+)>/)[1]]])
-    assert.deepEqual(await modes(page), [], 'no mode stored from Suggest')
-    await expect(page.locator('[data-slot-vary]')).toHaveCount(0)
-  }
-})
-
 test('an add writes its slot where Suggest placed it, opens it, and undoes in one step', async t => {
   const { page, calls, shot } = await open(t)
   await page.locator('[data-slot-add="camera"]').click()
@@ -357,7 +350,7 @@ test('an add writes its slot where Suggest placed it, opens it, and undoes in on
   await expect.poll(async () => (await opened(page)).map(o => [o.n, o.words])).toEqual([[1, 'camera']])
   // Its slot is in the prompt now: its chip goes; the others stay where they were.
   await expect(page.locator('[data-slot-add]')).toHaveText(['Face'])
-  await expect(page.locator('[data-slot-vary]')).toHaveText(['Add Detail: man'])
+  await expect(page.locator('.cm-could-vary')).toHaveText('young man')
   await shot('added')
   // Once Suggest has answered for the text with the camera in it.
   await expect.poll(() => calls.suggest.map(c => c.prompt), { timeout: 4000 }).toContain(`${PROMPT}, <camera>`)
@@ -371,6 +364,38 @@ test('an add writes its slot where Suggest placed it, opens it, and undoes in on
   await expect.poll(() => text(page)).toBe(`${PROMPT}, <camera>`)
   await page.keyboard.press('Control+z')
   await expect.poll(() => text(page)).toBe(PROMPT)
+})
+
+test('adds taken one after another before Suggest answers again go in their order', async t => {
+  // Every answer after the first is slow: the chips are carried by the editor alone.
+  const { page } = await open(t, { suggest: { more: true, keys: ['face', 'setting', 'time'] }, delay: n => (n > 1 ? 20000 : 0) })
+  await expect(page.locator('[data-slot-add]')).toHaveText(['Face', 'Setting', 'Time of day'], { timeout: 3000 })
+  await page.locator('[data-slot-add="face"]').click()
+  await expect.poll(() => text(page)).toBe(`${PROMPT} with <face>`)
+  await page.locator('[data-slot-add="setting"]').click()
+  await expect.poll(() => text(page)).toBe(`${PROMPT} with <face> in <setting>`)
+  await page.locator('[data-slot-add="time"]').click()
+  await expect.poll(() => text(page)).toBe(`${PROMPT} with <face> in <setting> at <time of day>`)
+  await expect(page.locator('[data-slot-add]')).toHaveCount(0)
+})
+
+test('Light goes as soon as a camera is typed, before Suggest answers again', async t => {
+  const { page, editor } = await open(t, { suggest: { more: true, keys: ['light', 'time'] }, delay: n => (n > 1 ? 20000 : 0) })
+  await expect(page.locator('[data-slot-add]')).toHaveText(['Light', 'Time of day'], { timeout: 3000 })
+  await editor.click()
+  await page.keyboard.press('End')
+  await page.keyboard.type(', <camera>')
+  await expect.poll(() => text(page)).toBe(`${PROMPT}, <camera>`)
+  await expect(page.locator('[data-slot-add]')).toHaveText(['Time of day'])
+})
+
+test('an add after a comma takes its join once another add goes before it', async t => {
+  const { page } = await open(t, { start: `${PROMPT},`, suggest: { more: 'end', keys: ['face', 'setting', 'camera'] }, delay: n => (n > 1 ? 20000 : 0) })
+  await expect(page.locator('[data-slot-add]')).toHaveText(['Face', 'Setting', 'Camera'], { timeout: 3000 })
+  await page.locator('[data-slot-add="setting"]').click()
+  await expect.poll(() => text(page)).toBe(`${PROMPT}, in <setting>`)
+  await page.locator('[data-slot-add="camera"]').click()
+  await expect.poll(() => text(page)).toBe(`${PROMPT}, in <setting>, <camera>`)
 })
 
 test('a face goes after a person who is a slot', async t => {
