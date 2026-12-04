@@ -25,6 +25,8 @@
 
     <FirstRunTour />
 
+    <FoldersCoachmark />
+
     <BalanceCelebrationModal />
 
     <!-- In-app folder picker (global, opened via pickDirectory) -->
@@ -344,6 +346,7 @@ import ShareDialog from './components/ShareDialog.vue'
 import ElementDialogs from './components/elements/ElementDialogs.vue'
 import ReadinessPanel from './components/ReadinessPanel.vue'
 import FirstRunTour from './components/FirstRunTour.vue'
+import FoldersCoachmark from './components/FoldersCoachmark.vue'
 import ConnectionScreen from './components/ConnectionScreen.vue'
 import { hasServerOperationInProgress, startServerUpdater, stopServerUpdater } from './composables/useServerUpdater'
 import BalanceCelebrationModal from './components/BalanceCelebrationModal.vue'
