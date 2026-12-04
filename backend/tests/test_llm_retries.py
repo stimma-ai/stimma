@@ -58,8 +58,17 @@ SUCCESS = (200, {'choices': [{'message': {'content': 'Done'}, 'finish_reason': '
 
 
 async def complete(url, **kwargs):
-    return await llm_http.acompletion(model='test', api_key='dummy', api_base=url,
-                                     messages=[{'role': 'user', 'content': 'Hello'}], **kwargs)
+    import chatgpt_auth
+
+    pinned = chatgpt_auth.RESPONSES_URL
+    if kwargs.get('provider_kind') == 'chatgpt':
+        # The plan's address is fixed to OpenAI's API; the stand-in takes its place here.
+        chatgpt_auth.RESPONSES_URL = f"{url.rstrip('/')}/responses"
+    try:
+        return await llm_http.acompletion(model='test', api_key='dummy', api_base=url,
+                                         messages=[{'role': 'user', 'content': 'Hello'}], **kwargs)
+    finally:
+        chatgpt_auth.RESPONSES_URL = pinned
 
 
 @pytest.fixture
