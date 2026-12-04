@@ -639,3 +639,122 @@ async def test_the_chat_delegate_pauses_with_the_arguments_that_run(db_session, 
     assert shown["_v2_tool_name"] == "call_tool" and shown["tool_id"] == "comfyui:unapproved"
     assert shown["parameters"] == {"prompt": "a lighthouse"}
     generate.handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_card_inside_code_nobody_answers_ends_the_task(db_session, tmp_path, monkeypatch):
+    """The code stays with its turn while its task waits, so the wait has an end; the card closes."""
+    from agent.v2 import tool_permission_gate
+
+    monkeypatch.setattr(tool_permission_gate, "APPROVAL_WAIT_SECONDS", 0.4)
+    ws = MockWebSocketManager()
+    monkeypatch.setattr("utils.websocket.ws_manager", ws)
+    bash = SimpleNamespace(handler=AsyncMock(return_value="ran"))
+    _delegate_fakes(monkeypatch, {"bash": bash}, [
+        LLMResponse(tool_calls=[ToolCall(id="a", name="bash", arguments='{"command": "uname -s && echo one"}')]),
+    ])
+    async with db_session() as session:
+        chat = Chat(name="Unanswered")
+        session.add(chat)
+        await session.commit()
+    async with db_session() as session:
+        result, _ = await asyncio.wait_for(delegate._run_delegate_loop(
+            task="Check the shell", context=None, specialist=None, max_turns=3, session=session,
+            chat_id=chat.id, workspace_dir=str(tmp_path), project_workspace_dir=None,
+            interrupt_checker=lambda: False, parent_item_id=None, ws_manager=None, approvals="wait",
+        ), 10)
+    assert "didn't answer" in result and "uname -s && echo one" in result
+    bash.handler.assert_not_awaited()
+    card, _ = await _code_card(db_session, chat.id)
+    assert json.loads(card.item_metadata).get("closed") is True
+
+
+@pytest.mark.asyncio
+async def test_code_left_running_after_its_turn_cannot_start_a_task(db_session, tmp_path, monkeypatch):
+    """A task code delegates belongs to the turn the code started in, not to whatever runs at the call."""
+    from agent.v2.tools.run_code import run_code_detachable
+    from agent_runtime.actor import actors
+
+    ws = MockWebSocketManager()
+    monkeypatch.setattr("utils.websocket.ws_manager", ws)
+    bash = SimpleNamespace(handler=AsyncMock(return_value="ran"))
+    sent = _delegate_fakes(monkeypatch, {"bash": bash}, [
+        LLMResponse(tool_calls=[ToolCall(id="a", name="bash", arguments='{"command": "uname -s && echo one"}')]),
+        LLMResponse(content="Never asked for."),
+    ])
+    async with db_session() as session:
+        chat = Chat(name="Left running")
+        session.add(chat)
+        await session.commit()
+    actor = actors.get("default", chat.id)
+    actor.turn = SimpleNamespace()  # the turn the code starts in
+    try:
+        async with db_session() as session:
+            run = asyncio.create_task(run_code_detachable(
+                "import asyncio\nawait asyncio.sleep(0.3)\nprint('RESULT:', await stimma.delegate('check'))",
+                session=session, chat_id=chat.id, workspace_dir=tmp_path))
+            await asyncio.sleep(0.1)
+            actor.turn = None  # that turn ended; no other runs
+            output = await asyncio.wait_for(run, 10)
+    finally:
+        actor.turn = None
+        await actors.forget("default", chat.id)
+    assert "RESULT: Subagent was interrupted." in output
+    assert sent == [], "no model request after its turn ended"
+    assert await _code_card(db_session, chat.id) == (None, None)
+    bash.handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["stop", "delete"])
+async def test_stop_or_deleting_the_chat_ends_a_card_inside_code(db_session, tmp_path, monkeypatch, how):
+    from datetime import datetime
+
+    from routes.chats import HITLResponseRequest, _cancel_chat_work, apply_human_response, stop_agent_execution
+
+    ws = MockWebSocketManager()
+    monkeypatch.setattr("utils.websocket.ws_manager", ws)
+    monkeypatch.setattr("routes.chats.ws_manager", ws)
+    bash = SimpleNamespace(handler=AsyncMock(return_value="ran"))
+    _delegate_fakes(monkeypatch, {"bash": bash}, [
+        LLMResponse(tool_calls=[ToolCall(id="a", name="bash", arguments='{"command": "uname -s && echo one"}')]),
+        LLMResponse(content="Never asked for."),
+    ])
+    async with db_session() as session:
+        chat = Chat(name="Ended card")
+        session.add(chat)
+        await session.commit()
+    async with db_session() as session:
+        task = asyncio.create_task(delegate._run_delegate_loop(
+            task="Check the shell", context=None, specialist=None, max_turns=3, session=session,
+            chat_id=chat.id, workspace_dir=str(tmp_path), project_workspace_dir=None,
+            interrupt_checker=lambda: False, parent_item_id=None, ws_manager=None, approvals="wait",
+        ))
+        async with asyncio.timeout(10):
+            while (await _code_card(db_session, chat.id))[0] is None:
+                await asyncio.sleep(0.05)
+        card, _ = await _code_card(db_session, chat.id)
+        async with db_session() as other:
+            if how == "stop":
+                await stop_agent_execution(chat.id, None, other)
+            else:
+                row = await other.get(Chat, chat.id)
+                row.deleted_at = datetime.utcnow()
+                await _cancel_chat_work(other, [chat.id], row.deleted_at)
+                await other.commit()
+        result, _ = await asyncio.wait_for(task, 10)
+    assert result == "Subagent was interrupted."
+    bash.handler.assert_not_awaited()
+    card, _ = await _code_card(db_session, chat.id)
+    assert json.loads(card.item_metadata).get("closed") is True
+    # A late Allow answers nothing: a closed card is a no-op, a deleted chat's cards are gone.
+    async with db_session() as session:
+        late = HITLResponseRequest(approved=True, scope="once", request_item_id=card.id)
+        if how == "stop":
+            assert await apply_human_response(chat.id, late, session, wait=False) == {"success": True}
+        else:
+            with pytest.raises(HTTPException) as refused:
+                await apply_human_response(chat.id, late, session, wait=False)
+            assert refused.value.status_code == 404
+    bash.handler.assert_not_awaited()
+

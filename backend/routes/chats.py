@@ -1129,6 +1129,10 @@ async def _cancel_chat_work(
     from agent_runtime import chats as runtime_chats
 
     await runtime_chats.forget_chats(session, chat_ids)
+    # Cards inside code that nothing may answer now: their waits end.
+    from agent.v2.tool_permission_gate import close_chat_requests
+    for chat_id in chat_ids:
+        close_chat_requests(chat_id)
     current_task = asyncio.current_task()
     for chat_id in chat_ids:
         task = get_active_task(chat_id)
@@ -2784,7 +2788,8 @@ async def apply_human_response(
     )
     chat = result.scalar_one_or_none()
 
-    if not chat:
+    if not chat or chat.deleted_at is not None:
+        # A deleted chat's cards answer nothing.
         raise HTTPException(status_code=404, detail="Chat not found")
 
     async with _hitl_answer_lock(chat_id):
@@ -3106,6 +3111,9 @@ async def stop_agent_execution(
     from agent.v2.timers import end_timers, note_stop
     note_stop(chat_id)
     await end_timers(session, chat_id, reason="stopped")
+    # A delegated task inside code that waits on a card stops there.
+    from agent.v2.tool_permission_gate import close_chat_requests
+    close_chat_requests(chat_id, delegated_only=True)
 
     from agent_runtime import chats as runtime_chats
     if await runtime_chats.owns_stop(session, chat):

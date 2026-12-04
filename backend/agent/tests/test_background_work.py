@@ -560,3 +560,120 @@ async def test_run_time_reads_recent_generation_times(session, test_chat, tmp_pa
     fifteen = await tasks.run_time("gpu0:h3-i2v", duration=15, width=960)
     assert (fifteen["typical_s"], fifteen["runs"], fifteen["matched_settings"]) == (120, 3, False)
     assert "duration=15" in fifteen["note"]
+
+
+@pytest.mark.asyncio
+async def test_code_waiting_for_the_user_lends_the_cwd_to_another_workspace(tmp_path):
+    """An unanswered card never holds other chats' code: it takes the cwd back after the answer."""
+    from agent.v2.code_runtime import lend_working_directory
+
+    original = Path.cwd()
+    first, second = tmp_path / "a", tmp_path / "b"
+    first.mkdir()
+    second.mkdir()
+    waiting, answered, after_answer = asyncio.Event(), asyncio.Event(), []
+
+    async def asks_the_user():
+        async with _code_workspace(first):
+            async with lend_working_directory():
+                waiting.set()
+                await answered.wait()
+            after_answer.append(Path.cwd())
+
+    asking = asyncio.create_task(asks_the_user())
+    await waiting.wait()
+    seen = []
+
+    async def other_chat():
+        async with _code_workspace(second):
+            seen.append(Path.cwd())
+            await asyncio.sleep(0.1)
+
+    other = asyncio.create_task(other_chat())
+    await asyncio.wait_for(asyncio.shield(other), 2)  # not held up by the open card
+    assert seen == [second.resolve()]
+
+    # Answered while another workspace holds it: it waits for that code, then takes it back.
+    holding = asyncio.Event()
+    release = asyncio.Event()
+
+    async def other_again():
+        async with _code_workspace(second):
+            holding.set()
+            await release.wait()
+
+    again = asyncio.create_task(other_again())
+    await holding.wait()
+    answered.set()
+    await asyncio.sleep(0.1)
+    assert not asking.done() and after_answer == []
+    release.set()
+    await asyncio.wait_for(asyncio.gather(again, asking), 3)
+    assert after_answer == [first.resolve()]
+    assert Path.cwd() == original
+
+
+@pytest.mark.asyncio
+async def test_a_run_still_working_keeps_the_cwd(tmp_path):
+    """Lending needs every holder waiting on the user: one still working keeps it."""
+    from agent.v2.code_runtime import lend_working_directory
+
+    first, second = tmp_path / "a", tmp_path / "b"
+    first.mkdir()
+    second.mkdir()
+    lent, busy, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def asks():
+        async with _code_workspace(first):
+            async with lend_working_directory():
+                lent.set()
+                await release.wait()
+
+    async def works():
+        async with _code_workspace(first):
+            busy.set()
+            await release.wait()
+
+    runs = [asyncio.create_task(asks()), asyncio.create_task(works())]
+    await lent.wait()
+    await busy.wait()
+
+    async def other_chat():
+        async with _code_workspace(second):
+            pass
+
+    other = asyncio.create_task(other_chat())
+    await asyncio.sleep(0.2)
+    assert not other.done()
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*runs, other), 3)
+
+
+@pytest.mark.asyncio
+async def test_a_run_code_inside_another_stacks_on_it(session, test_chat, tmp_path, monkeypatch):
+    """A delegated task's run_code inside run_code never takes the outer run's place."""
+    from agent.v2.tools import run_code as run_code_module
+
+    seen = {}
+    real = run_code_module.run_code_in_sandbox
+
+    async def sandbox(*, code, control, **kwargs):
+        if code == "outer":
+            seen["outer"] = bg.get_foreground(test_chat.id)
+            inner = await run_code_detachable("inner", session=session, chat_id=test_chat.id,
+                                              workspace_dir=tmp_path)
+            seen["after_inner"] = bg.get_foreground(test_chat.id)
+            return inner, {}
+        seen["during_inner"] = bg.get_foreground(test_chat.id)
+        control.begin_user_wait()
+        seen["outer_held"] = seen["outer"].control.holds_turn(120, 0.0)
+        control.end_user_wait()
+        return "inner done", {}
+
+    monkeypatch.setattr(run_code_module, "run_code_in_sandbox", sandbox)
+    assert real is not sandbox
+    result = await run_code_detachable("outer", session=session, chat_id=test_chat.id, workspace_dir=tmp_path)
+    assert result == "inner done"
+    assert seen["during_inner"] is seen["outer"] and seen["after_inner"] is seen["outer"]
+    assert seen["outer_held"] is not None, "a card inside the nested run holds the outer run with its turn"
+    assert bg.get_foreground(test_chat.id) is None

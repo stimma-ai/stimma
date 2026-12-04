@@ -78,7 +78,13 @@ async def run_code_detachable(code: str, *, background: bool = False, **kwargs) 
     # The code runs on a session of its own, so it can outlive this turn: once
     # it moves to the background, the turn's session goes on without it.
     session_maker = async_sessionmaker(session.bind, expire_on_commit=False)
-    control = bg.RunControl(session_maker=session_maker)
+    # Started by code already running (a delegated task inside run_code): nested in that run.
+    enclosing = bg.enclosing_foreground()
+    control = bg.RunControl(session_maker=session_maker,
+                            parent=enclosing.control if enclosing is not None else None)
+    if enclosing is None:
+        from .delegate import turn_owner
+        control.turn_owner = turn_owner(chat_id)
     turn_interrupted = kwargs.get("interrupt_checker")
 
     def interrupt_checker() -> bool:
@@ -103,12 +109,17 @@ async def run_code_detachable(code: str, *, background: bool = False, **kwargs) 
 
     # No label: the app names the run from its generations.
     label = (kwargs.get("label") or "").strip()
-    fg = bg.ForegroundRun(control=control, label=label)
-    task = asyncio.create_task(execute())
+    from agent_runtime import intents
+    job = intents.current_job.get()
+    fg = bg.ForegroundRun(control=control, label=label, job_id=job.job_id if job is not None else None)
+    token = bg.enter_foreground(chat_id, fg)
+    try:
+        task = asyncio.create_task(execute())
+    finally:
+        bg.reset_enclosing(token)
     has_steer = kwargs.get("_has_pending_input")
     started = time.monotonic()
     detach_reason = None
-    bg.set_foreground(chat_id, fg)
     try:
         while True:
             done, _ = await asyncio.wait({task}, timeout=0.25)
@@ -134,11 +145,11 @@ async def run_code_detachable(code: str, *, background: bool = False, **kwargs) 
                 except BaseException:
                     if task.done():
                         break
-        bg.set_foreground(chat_id, None)
+        bg.leave_foreground(chat_id, fg)
         raise
 
     if detach_reason is None:
-        bg.set_foreground(chat_id, None)
+        bg.leave_foreground(chat_id, fg)
         fg.result_saved.set()
         result, llm_usage = task.result()
         # Stash usage on the mutable container so _execute_tool_call can read it
@@ -155,7 +166,7 @@ async def run_code_detachable(code: str, *, background: bool = False, **kwargs) 
         ws_manager=kwargs.get("_ws_manager"),
         on_finished=kwargs.get("_on_background_finished"),
     )
-    bg.set_foreground(chat_id, None)
+    bg.leave_foreground(chat_id, fg)
     # Whoever asked for the detach waits for this call's result to be saved.
     after_saved = kwargs.get("_after_result_saved")
     if isinstance(after_saved, list):

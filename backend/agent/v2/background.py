@@ -18,6 +18,7 @@ import asyncio
 import json
 import re
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import PurePath
 from typing import Any, Callable, Optional
@@ -69,11 +70,22 @@ class CallItem:
         return self.state in _FINAL_ITEM_STATES
 
 
+# A run whose turn wasn't looked up (code run outside run_code's own path).
+OWNER_UNKNOWN = object()
+
+
 class RunControl:
     """Shared by one run_code execution and whatever manages it."""
 
-    def __init__(self, session_maker=None):
+    def __init__(self, session_maker=None, parent: Optional["RunControl"] = None):
         self.items: list[CallItem] = []
+        # The run whose code started this one (run_code inside a delegated
+        # task inside run_code): a wait for the user here holds that run too.
+        self.parent = parent
+        # The chat's turn this run started in (None: no turn was running). A
+        # task its code delegates belongs to that turn, even once the run has
+        # moved to the background.
+        self.turn_owner: Any = parent.turn_owner if parent is not None else OWNER_UNKNOWN
         # Gather branches that haven't reached their generation call yet.
         self.waiting = 0
         # No new generation call may start (cancel without an item list).
@@ -103,10 +115,14 @@ class RunControl:
 
     def begin_user_wait(self) -> None:
         self.awaiting_user += 1
+        if self.parent is not None:
+            self.parent.begin_user_wait()
 
     def end_user_wait(self) -> None:
         self.awaiting_user = max(0, self.awaiting_user - 1)
         self.user_wait_ended = time.monotonic()
+        if self.parent is not None:
+            self.parent.end_user_wait()
 
     def holds_turn(self, after: float, now: float) -> Optional[float]:
         """Seconds the run stays with its turn past ``after`` seconds of running, or None to move it now.
@@ -294,6 +310,8 @@ class ForegroundRun:
     # Set once the turn has saved the detached call's tool result.
     result_saved: asyncio.Event = field(default_factory=asyncio.Event)
     detached_id: Optional[str] = None
+    # The runtime job running it (None outside the runtime's ledger).
+    job_id: Optional[int] = None
 
 
 @dataclass
@@ -333,7 +351,12 @@ class BackgroundRun:
         return snap
 
 
-_foreground: dict[tuple[str, int], ForegroundRun] = {}
+# Each chat's run_code executions its turns wait on, oldest first. A run_code
+# started inside another (by a delegated task in its code) is stacked above it,
+# never in its place.
+_foreground: dict[tuple[str, int], list[ForegroundRun]] = {}
+# The run whose code is running here: a run_code started from it is nested.
+_enclosing: ContextVar[Optional[ForegroundRun]] = ContextVar("enclosing_foreground_run", default=None)
 _runs: dict[tuple[str, int], dict[str, BackgroundRun]] = {}
 _next_id: dict[tuple[str, int], int] = {}
 # Every task id this process has started, kept after _runs prunes it. A task
@@ -350,16 +373,43 @@ def _key(chat_id: int) -> tuple[str, int]:
     return get_current_profile(), chat_id
 
 
-def set_foreground(chat_id: int, run: Optional[ForegroundRun]) -> None:
+def enclosing_foreground() -> Optional[ForegroundRun]:
+    """The run_code execution whose code is running here, if any."""
+    return _enclosing.get()
+
+
+def enter_foreground(chat_id: int, run: ForegroundRun):
+    """Stack ``run`` on the chat's runs and make it the enclosing run for a task created now.
+
+    Returns a token for :func:`reset_enclosing`, to call once the run's task
+    exists (the task keeps its own copy).
+    """
+    _foreground.setdefault(_key(chat_id), []).append(run)
+    return _enclosing.set(run)
+
+
+def reset_enclosing(token) -> None:
+    _enclosing.reset(token)
+
+
+def leave_foreground(chat_id: int, run: ForegroundRun) -> None:
+    """Take this run (and only this run) off the chat's runs."""
     key = _key(chat_id)
-    if run is None:
+    runs = _foreground.get(key)
+    if not runs:
+        return
+    if run in runs:
+        runs.remove(run)
+    if not runs:
         _foreground.pop(key, None)
-    else:
-        _foreground[key] = run
 
 
-def get_foreground(chat_id: int) -> Optional[ForegroundRun]:
-    return _foreground.get(_key(chat_id))
+def get_foreground(chat_id: int, *, job_id: Optional[int] = None) -> Optional[ForegroundRun]:
+    """The chat's outermost run its turn waits on; with ``job_id``, the one that runtime job runs (or None)."""
+    runs = _foreground.get(_key(chat_id)) or []
+    if job_id is not None:
+        return next((r for r in runs if r.job_id == job_id), None)
+    return runs[0] if runs else None
 
 
 async def request_detach(chat_id: int, *, wake: bool, timeout: float = 3.0) -> Optional[str]:

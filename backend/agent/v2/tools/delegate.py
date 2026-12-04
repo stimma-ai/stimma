@@ -283,6 +283,15 @@ def _declined_text(fn_name: str, fn_arguments: str) -> str:
     return f"The user declined a step inside the delegated task ({step}), so the task stopped there."
 
 
+def _unanswered_text(fn_name: str, fn_arguments: str) -> str:
+    from ..tool_permission_gate import APPROVAL_WAIT_SECONDS
+
+    step = _build_delegate_tool_prompt(fn_name, fn_arguments)
+    return (f"The user didn't answer the request to allow a step inside the delegated task ({step}) within "
+            f"{round(APPROVAL_WAIT_SECONDS / 60)} minutes, so the task stopped there. Ask them again if it's "
+            "still needed.")
+
+
 def _build_delegate_tool_prompt(fn_name: str, fn_arguments: str) -> str:
     """A step of the task in the user's words: what its permission card says."""
     from ..service import _build_tool_prompt
@@ -347,14 +356,27 @@ async def _pause_delegate_for_permission(
     raise HumanActionRequired(hitl_action)
 
 
-def _while_its_turn_runs(chat_id: Optional[int]):
-    """True while the chat's turn that was running when the task started still runs.
+def turn_owner(chat_id: Optional[int]):
+    """The chat's turn running now (None when none is): what a task started now belongs to."""
+    if chat_id is None:
+        return None
+    from agent_runtime.actor import current_turn
+    from core.profile_context import get_current_profile
+
+    return current_turn(get_current_profile(), chat_id)
+
+
+def _while_its_turn_runs(chat_id: Optional[int], owner=None, *, owner_known: bool = False):
+    """True while the chat's turn the task belongs to still runs.
 
     A delegated task is a model loop of its own: it must never drive the
     chat's tools beside another turn. Started inside a turn (the delegate
     tool, or run_code's delegate), it stops at its next step once that turn
     is over, even inside work moved to the background; started with no turn
-    running, it stops once one starts.
+    running, it stops once one starts. A task code delegates belongs to the
+    turn the code's run started in (``owner``, ``owner_known``), not to
+    whatever runs when the call is made: code left running in the background
+    after its turn ended can't start a task (or put up its card) then.
     """
     if chat_id is None:
         return lambda: True
@@ -362,7 +384,8 @@ def _while_its_turn_runs(chat_id: Optional[int]):
     from core.profile_context import get_current_profile
 
     profile_id = get_current_profile()
-    owner = current_turn(profile_id, chat_id)
+    if not owner_known:
+        owner = current_turn(profile_id, chat_id)
     return lambda: current_turn(profile_id, chat_id) is owner
 
 
@@ -373,8 +396,11 @@ async def _run_delegate_loop(**kwargs) -> tuple[str, dict]:
     `delegate` agent context on Stimma Cloud requests. Both call sites
     (delegate_tool and the HITL resume path) pass keyword args only.
     """
+    from ..background import OWNER_UNKNOWN
+
     interrupted = kwargs.get("interrupt_checker") or (lambda: False)
-    owned = _while_its_turn_runs(kwargs.get("chat_id"))
+    owner = kwargs.pop("turn_owner", OWNER_UNKNOWN)
+    owned = _while_its_turn_runs(kwargs.get("chat_id"), owner, owner_known=owner is not OWNER_UNKNOWN)
     kwargs["interrupt_checker"] = lambda: interrupted() or not owned()
     with llm_correlation_context("delegate", chat_id=kwargs.get("chat_id")):
         return await _run_delegate_loop_inner(**kwargs)
@@ -627,6 +653,8 @@ async def _run_delegate_loop_inner(
                                                   run_control)
                 if answer is None:
                     return (last_text or "Subagent was interrupted."), cumulative_usage
+                if answer.get("timed_out"):
+                    return _unanswered_text(fn_name, fn_arguments), cumulative_usage
                 if not answer.get("approved"):
                     return _declined_text(fn_name, fn_arguments), cumulative_usage
                 approved = True

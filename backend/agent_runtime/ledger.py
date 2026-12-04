@@ -187,7 +187,7 @@ class Ledger:
         from core.profile_context import ProfileScope
 
         with ProfileScope(run.chat_key[0]):
-            fg = bg.get_foreground(run.chat_key[1])
+            fg = bg.get_foreground(run.chat_key[1], job_id=run.job_id)
         held = fg.control.holds_turn(DETACH_AFTER_SECONDS, time.monotonic()) if fg is not None else None
         if held is not None:
             run.detach_timer = asyncio.get_running_loop().call_later(held, lambda: self._long(key))
@@ -203,7 +203,7 @@ class Ledger:
         from core.profile_context import ProfileScope
 
         with ProfileScope(run.chat_key[0]):
-            fg = bg.get_foreground(run.chat_key[1])
+            fg = bg.get_foreground(run.chat_key[1], job_id=run.job_id)
         if fg is None:
             return False
         fg.detach_wake = wake

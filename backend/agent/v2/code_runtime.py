@@ -79,32 +79,33 @@ class CodeRunStopped(Exception):
     """A run was stopped while it waited for the working directory."""
 
 
-@asynccontextmanager
-async def _code_workspace(workspace: Path, *, should_stop=None, on_wait=None):
-    """Hold the process working directory at ``workspace`` for a code run.
-
-    While another workspace holds it, the run waits; ``should_stop`` is
-    checked as it waits so a cancelled or interrupted run ends there
-    (raising ``CodeRunStopped``), and ``on_wait(waiting)`` is told when the
-    wait starts and ends so the run can say why nothing is happening.
-    """
-    workspace = workspace.resolve()
-    owner = _code_cwd_owner.get()
-    if owner is not None and owner["active"]:
-        if owner["workspace"] != workspace:
-            raise RuntimeError("Nested code execution must use the same workspace")
-        yield
-        return
+def _cwd_state() -> dict:
     loop = asyncio.get_running_loop()
     state = _code_cwd_states.get(loop)
     if state is None:
-        state = {"cond": asyncio.Condition(), "workspace": None, "count": 0, "previous": None}
+        state = {"cond": asyncio.Condition(), "workspace": None, "previous": None, "leases": []}
         _code_cwd_states[loop] = state
+    return state
+
+
+def _may_take(state: dict, workspace: Path) -> bool:
+    """Whether a run in ``workspace`` may have the working directory now.
+
+    It's free, or already there; or every run holding it is waiting for the
+    user to answer a card, and lends it out meanwhile.
+    """
+    if state["workspace"] in (None, workspace):
+        return True
+    return bool(state["leases"]) and all(lease["lent"] > 0 for lease in state["leases"])
+
+
+async def _take_cwd(state: dict, lease: dict, *, should_stop=None, on_wait=None) -> None:
     cond = state["cond"]
+    workspace = lease["workspace"]
     async with cond:
         waited = False
         try:
-            while state["workspace"] not in (None, workspace):
+            while not _may_take(state, workspace):
                 if should_stop is not None and should_stop():
                     raise CodeRunStopped()
                 if not waited:
@@ -120,10 +121,52 @@ async def _code_workspace(workspace: Path, *, should_stop=None, on_wait=None):
                 on_wait(False)
         if state["workspace"] is None:
             state["previous"] = Path.cwd()
+        elif state["workspace"] != workspace:
+            # Lent out: the runs waiting for the user take it back after the answer.
+            for other in state["leases"]:
+                other["held"] = False
+            state["leases"] = []
+        if state["workspace"] != workspace:
             os.chdir(workspace)
             state["workspace"] = workspace
-        state["count"] += 1
-    lease = {"workspace": workspace, "active": True}
+        state["leases"].append(lease)
+        lease["held"] = True
+
+
+async def _give_back_cwd(state: dict, lease: dict) -> None:
+    async with state["cond"]:
+        if not lease["held"]:
+            return  # lent out and never taken back (the run ended while it waited)
+        lease["held"] = False
+        state["leases"].remove(lease)
+        if not state["leases"]:
+            os.chdir(state["previous"])
+            state["workspace"] = None
+            state["previous"] = None
+        state["cond"].notify_all()
+
+
+@asynccontextmanager
+async def _code_workspace(workspace: Path, *, should_stop=None, on_wait=None):
+    """Hold the process working directory at ``workspace`` for a code run.
+
+    While another workspace holds it, the run waits; ``should_stop`` is
+    checked as it waits so a cancelled or interrupted run ends there
+    (raising ``CodeRunStopped``), and ``on_wait(waiting)`` is told when the
+    wait starts and ends so the run can say why nothing is happening. A run
+    waiting for the user to answer a card lends it out
+    (:func:`lend_working_directory`).
+    """
+    workspace = workspace.resolve()
+    owner = _code_cwd_owner.get()
+    if owner is not None and owner["active"]:
+        if owner["workspace"] != workspace:
+            raise RuntimeError("Nested code execution must use the same workspace")
+        yield
+        return
+    state = _cwd_state()
+    lease = {"workspace": workspace, "active": True, "held": False, "lent": 0}
+    await _take_cwd(state, lease, should_stop=should_stop, on_wait=on_wait)
     token = _code_cwd_owner.set(lease)
     try:
         yield
@@ -131,15 +174,38 @@ async def _code_workspace(workspace: Path, *, should_stop=None, on_wait=None):
         lease["active"] = False
         _code_cwd_owner.reset(token)
         # Shielded so a cancelled run still restores cwd.
-        async def _release():
-            async with cond:
-                state["count"] -= 1
-                if state["count"] == 0:
-                    os.chdir(state["previous"])
-                    state["workspace"] = None
-                    state["previous"] = None
-                    cond.notify_all()
-        await asyncio.shield(_release())
+        await asyncio.shield(_give_back_cwd(state, lease))
+
+
+@asynccontextmanager
+async def lend_working_directory():
+    """While this run's code waits for the user (a permission card), other chats' code may use the working directory.
+
+    An unanswered card would otherwise hold every other workspace's code
+    for as long as it stays open. Once every run holding the directory is
+    waiting like this, a run in another workspace takes it; after the answer
+    this run takes it back (waiting for that code like any other) before
+    its code goes on. Code in other branches of this run that keeps going
+    meanwhile (a gather beside the wait) may find the directory moved.
+    """
+    lease = _code_cwd_owner.get()
+    state = _code_cwd_states.get(asyncio.get_running_loop())
+    if lease is None or not lease["active"] or state is None:
+        yield
+        return
+    lease["lent"] += 1
+    async with state["cond"]:
+        state["cond"].notify_all()
+    unwinding = False
+    try:
+        yield
+    except asyncio.CancelledError:
+        unwinding = True
+        raise
+    finally:
+        lease["lent"] -= 1
+        if not unwinding and lease["active"] and not lease["held"]:
+            await _take_cwd(state, lease)
 
 
 def _disabled_image_show(self, *args, **kwargs):
@@ -2630,6 +2696,8 @@ class StimmaSDK:
                     # Code can't unwind: a call that needs permission waits for the card in place.
                     approvals="wait",
                     run_control=self._control,
+                    # The task belongs to the turn this code's run started in.
+                    turn_owner=self._control.turn_owner,
                 )
                 # Accumulate delegate usage into SDK totals
                 self._llm_usage["prompt_tokens"] += delegate_usage.get("prompt_tokens", 0)

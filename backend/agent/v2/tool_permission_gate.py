@@ -69,6 +69,28 @@ def is_pending_permission(request_id: str) -> bool:
     return fut is not None and not fut.done()
 
 
+def close_chat_requests(chat_id: int, *, delegated_only: bool = False) -> int:
+    """Nothing may answer this chat's cards inside code anymore: their waits end. Returns how many.
+
+    Stop ends the cards a delegated task inside code waits on
+    (``delegated_only``): the task stops there. Deleting the chat ends every
+    one, generation cards included: the code waiting on them stops. Each
+    wait closes its own card as it ends.
+    """
+    from core.profile_context import get_current_profile
+
+    prefix = f"{get_current_profile()}:{chat_id}:"
+    ended = 0
+    for request_id, fut in list(_PENDING.items()):
+        if not request_id.startswith(prefix) or fut.done():
+            continue
+        if delegated_only and not request_id.startswith(f"{prefix}call:"):
+            continue
+        fut.cancel()
+        ended += 1
+    return ended
+
+
 def resolve_pending_permission(request_id: str, result: dict) -> bool:
     """Resolve a parked permission gate. Returns True if one was waiting."""
     fut = _PENDING.get(request_id)
@@ -294,7 +316,10 @@ async def ensure_tool_permission(
                 task_type=meta["task_type"],
                 inputs=meta["inputs"],
             )
-        result = await fut
+        # Other chats' code may use the working directory while this waits on the user.
+        from .code_runtime import lend_working_directory
+        async with lend_working_directory():
+            result = await fut
     finally:
         # Cancellation (interrupt/stop) unwinds here — clean up so a later run re-asks.
         if raised_card and not fut.done():
@@ -316,6 +341,13 @@ async def ensure_tool_permission(
         raise ToolPermissionDenied(f"Tool '{tool_id}' was denied by the user.")
 
 
+# How long a delegated task inside code waits for the user to answer its card.
+# The code stays with its turn meanwhile (moving it would end the task with the
+# turn), so the wait needs an end: past it the card closes and the task stops.
+APPROVAL_WAIT_SECONDS = 1800.0
+TIMED_OUT = {"approved": False, "timed_out": True}
+
+
 async def await_call_approval(
     *,
     chat_id: int,
@@ -324,6 +356,7 @@ async def await_call_approval(
     session_maker: async_sessionmaker,
     stopped,
     poll_seconds: float = 0.25,
+    limit_seconds: float | None = None,
 ) -> dict | None:
     """Ask the user about one call a delegated task inside running code wants to make.
 
@@ -332,13 +365,19 @@ async def await_call_approval(
     place: code can't be unwound and replayed without running its earlier
     calls again. Returns the answer (``{"approved", "scope"}``; a chat or
     always grant is saved by whoever answered), or None when ``stopped()``
-    turned true first (Stop, or the turn the task belongs to ended); the card
-    is then shown as closed. Each call gets its own card: approving one never
-    answers another.
+    turned true first (Stop, or the turn the task belongs to ended), or
+    :data:`TIMED_OUT` when nobody answered within ``limit_seconds``
+    (:data:`APPROVAL_WAIT_SECONDS`); the card is then shown as closed. Each
+    call gets its own card: approving one never answers another. While it
+    waits, other chats' code may use the working directory.
     """
     from agent_runtime.admission import _permission_card
     from core.profile_context import get_current_profile
     from utils.websocket import ws_manager
+
+    from .code_runtime import lend_working_directory
+
+    limit = APPROVAL_WAIT_SECONDS if limit_seconds is None else limit_seconds
 
     request_id = f"{get_current_profile()}:{chat_id}:call:{uuid.uuid4().hex[:12]}"
     fut = asyncio.get_running_loop().create_future()
@@ -352,10 +391,17 @@ async def await_call_approval(
             await session.commit()
             item_dict = item.to_dict()
         await ws_manager.broadcast("chat_item_created", {"chat_id": chat_id, "item": item_dict})
-        while not fut.done():
-            if stopped():
-                return None
-            await asyncio.wait({fut}, timeout=poll_seconds)
+        deadline = asyncio.get_running_loop().time() + limit
+        async with lend_working_directory():
+            while not fut.done():
+                if stopped():
+                    return None
+                if asyncio.get_running_loop().time() >= deadline:
+                    log.info(f"Chat {chat_id}: a permission card inside code went unanswered for {limit:.0f}s")
+                    return dict(TIMED_OUT)
+                await asyncio.wait({fut}, timeout=poll_seconds)
+        if fut.cancelled():
+            return None  # ended from outside: Stop, or the chat was deleted
         return fut.result()
     finally:
         if not fut.done():
