@@ -151,7 +151,7 @@ async def _code_workspace(workspace: Path, *, should_stop=None, on_wait=None):
     """Hold the process working directory at ``workspace`` for a code run.
 
     While another workspace holds it, the run waits; ``should_stop`` is
-    checked as it waits so a cancelled or interrupted run ends there
+    checked as it waits so a canceled or interrupted run ends there
     (raising ``CodeRunStopped``), and ``on_wait(waiting)`` is told when the
     wait starts and ends so the run can say why nothing is happening. A run
     waiting for the user to answer a card lends it out

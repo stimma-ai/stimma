@@ -2412,7 +2412,7 @@ async def test_a_call_left_running_across_two_turn_ends_is_settled_once(db_sessi
 
 
 async def test_a_call_whose_result_lands_at_the_limit_keeps_it(db_session, monkeypatch):
-    """Its own receipt is in when the limit passes: no "stopped" card, and the call isn't cancelled."""
+    """Its own receipt is in when the limit passes: no "stopped" card, and the call isn't canceled."""
     from agent_runtime.ledger import Receipt, ledger
 
     def settles_then_lingers(job_id):
