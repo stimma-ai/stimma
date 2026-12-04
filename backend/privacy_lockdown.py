@@ -75,19 +75,19 @@ def is_local_endpoint_url(url: str | None) -> bool:
         return False
     if not host:
         return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:   # an address (IPv6 ones have no dot): its own verdict, never a name's
+        if getattr(ip, "ipv4_mapped", None):
+            ip = ip.ipv4_mapped
+        return ip.is_loopback or ip.is_private or ip.is_link_local or (ip.version == 4 and ip in _TAILNET)
     if host == "localhost" or "." not in host:
         return True  # a bare name resolves only on this machine or the local network
     if host.endswith((".localhost", ".local", ".lan", ".internal", ".home.arpa")):
         return True
-    if host == "ts.net" or host.endswith(".ts.net"):
-        return True
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    if getattr(ip, "ipv4_mapped", None):
-        ip = ip.ipv4_mapped
-    return ip.is_loopback or ip.is_private or ip.is_link_local or (ip.version == 4 and ip in _TAILNET)
+    return host == "ts.net" or host.endswith(".ts.net")
 
 
 def raise_for_stimma_url_if_enabled(url: str | None, feature: str = "Stimma services") -> None:

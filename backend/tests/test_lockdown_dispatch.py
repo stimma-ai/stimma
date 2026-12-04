@@ -241,6 +241,7 @@ def test_an_older_endpoint_on_the_persons_own_network_is_local(world, url):
 @pytest.mark.parametrize("url", [
     "https://openrouter.ai/api/v1", "https://api.openai.com/v1", "http://8.8.8.8/v1", "http://100.128.0.1/v1",
     "https://models.example.com/v1", "https://api.stimma.ai/api/llm/v1", "http://notts.net.example.com/v1", "",
+    "http://[2606:4700::1111]/v1",
 ])
 def test_an_older_endpoint_anywhere_else_is_hosted(world, url):
     with pytest.raises(LLMPrivacyLockdownError):
