@@ -77,23 +77,10 @@
       </Transition>
     </div>
 
-    <!-- Suggestions: one quiet row, gone when there's nothing to offer. Phrases first, each
-         named by Suggest's label: Add Detail keeps the words and makes each picture a specific
-         one ("Add Detail: dog"), Add Variety lets in others of their kind ("Add Variety:
-         hairstyle"); then + chips, each a slot to write in (the camera, a face). -->
+    <!-- Suggestions: one quiet row of + chips, each a slot to write in (the camera, a face),
+         gone when there's nothing to offer. Phrases worth varying are underlined in the
+         prompt itself; clicking one offers its ways there. -->
     <div v-if="chips" class="mt-1 px-1 flex flex-wrap items-center gap-x-3 gap-y-0.5" data-slot-adds>
-      <div v-if="s.phrases.length" class="flex flex-wrap items-center gap-0.5" data-suggest-group="phrases">
-        <button
-          v-for="p in s.phrases"
-          :key="`p${p.from}`"
-          type="button"
-          :class="chipClass"
-          :data-slot-vary="p.text"
-          :data-way="p.way"
-          @mousedown.prevent
-          @click="emit('vary', p)"
-        ><ArrowsPointingOutIcon v-if="p.way === 'any'" class="w-3 h-3 text-selection" /><ArrowsPointingInIcon v-else class="w-3 h-3 text-selection" />{{ phraseLabel(p) }}</button>
-      </div>
       <div v-if="s.adds.length" class="flex flex-wrap items-center gap-0.5" data-suggest-group="adds">
         <button
           v-for="a in s.adds"
@@ -108,7 +95,7 @@
       <!-- An answer on its way: placeholders the first time, one quiet pill after the chips
            that stay while it comes. -->
       <div v-if="s.loading" class="flex items-center gap-1.5 py-1 coarse:py-1.5" data-suggest-loading aria-label="Finding suggestions">
-        <span v-for="w in (s.phrases.length + s.adds.length ? [40] : [64, 56, 44])" :key="w" class="inline-block h-3 rounded-full fluent-shimmer" :style="{ width: `${w}px` }" />
+        <span v-for="w in (s.adds.length ? [40] : [64, 56, 44])" :key="w" class="inline-block h-3 rounded-full fluent-shimmer" :style="{ width: `${w}px` }" />
       </div>
     </div>
   </div>
@@ -116,13 +103,13 @@
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { ArrowsPointingInIcon, ArrowsPointingOutIcon, ChevronRightIcon, PlusIcon, XMarkIcon } from '@heroicons/vue/24/outline'
+import { ChevronRightIcon, PlusIcon, XMarkIcon } from '@heroicons/vue/24/outline'
 import FluentSlotPicker from './FluentSlotPicker.vue'
 import FluentSlotWay from './FluentSlotWay.vue'
 import { hasWayChoice, inPlayCount, optionsOf, resetState, rowValue, slotWays, type RowValue } from '../../utils/programChoices'
 import { slotFlash } from '../../composables/slotFlash'
 import type { PromptProgram } from '../../composables/usePromptProgram'
-import { phraseLabel, type SuggestedAdd, type SuggestedPhrase, type Suggestions } from '../../composables/usePromptSuggestions'
+import { type SuggestedAdd, type Suggestions } from '../../composables/usePromptSuggestions'
 
 const props = defineProps<{
   program: PromptProgram; suggestions?: Suggestions | null
@@ -131,14 +118,13 @@ const props = defineProps<{
   slotKind?: (slot: { n: number; words: string }) => Promise<string | null>
 }>()
 const emit = defineEmits<{
-  (e: 'vary', phrase: SuggestedPhrase): void
   (e: 'add', add: SuggestedAdd): void
   (e: 'remove-slot', slot: { n: number; words: string }): void
   (e: 'vary-slot', slot: { n: number; words: string; kind: string }): void
 }>()
 
 const s = computed<Suggestions>(() => props.suggestions ?? { phrases: [], adds: [] })
-const chips = computed(() => s.value.phrases.length + s.value.adds.length > 0 || !!s.value.loading)
+const chips = computed(() => s.value.adds.length > 0 || !!s.value.loading)
 const chipClass = 'shrink-0 inline-flex items-center gap-1 pl-1.5 pr-2 py-1 coarse:py-1.5 coarse:min-h-11 rounded-full text-[11px] coarse:text-xs text-content-muted hover:text-content hover:bg-overlay-subtle outline-none focus-visible:ring-1 focus-visible:ring-selection/60 transition-colors'
 
 const rootRef = ref<HTMLElement | null>(null)

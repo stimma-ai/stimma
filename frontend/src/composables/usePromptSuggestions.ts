@@ -13,7 +13,7 @@ import { getApiBase } from '../apiConfig'
 import { cleanSuggestions, type Suggestions } from '../utils/promptSuggestions'
 
 export type { PhraseWay, SuggestedAdd, SuggestedPhrase, Suggestions } from '../utils/promptSuggestions'
-export { insertAdd, phraseLabel, WAY_NAMES, NO_SUGGESTIONS } from '../utils/promptSuggestions'
+export { insertAdd, WAY_NAMES, NO_SUGGESTIONS } from '../utils/promptSuggestions'
 
 /** How long after the last keystroke Suggest runs. */
 const SUGGEST_DELAY_MS = 900

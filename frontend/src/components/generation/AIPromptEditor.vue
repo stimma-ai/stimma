@@ -701,8 +701,8 @@ function showMarks() {
 }
 watch([() => props.slotMarks, fluentSlots], showMarks, { flush: 'post' })
 
-// Suggest: phrases worth changing (underlined, and chips under the text: Add Detail or Add Variety) and
-// slots it could add (chips: the camera, a face). What shows lives in the editor and moves with
+// Suggest: phrases worth changing (underlined in the text; clicking one offers Add Detail or Add
+// Variety) and slots it could add (chips under the text: the camera, a face). What shows lives in the editor and moves with
 // the edits, so taking one chip leaves the others where they are; Suggest is told what shows
 // and keeps what still fits, and a fresh answer keeps the chips it shares in their places.
 const { answer, pending, suggestNow, kindOf } = usePromptSuggestions({
@@ -735,14 +735,6 @@ const suggestions = computed<Suggestions>(() => {
   const shown = shownSuggestions(view)
   return { phrases: shown.phrases as SuggestedPhrase[], adds: shown.adds, loading: pending.value === text }
 })
-/** Take a suggested phrase its way, as the offer's Add Detail or Add Variety does, then open it. */
-function varyPhrase(p: SuggestedPhrase, way: PhraseWay = p.way) {
-  const view = getView()
-  if (!view || view.state.doc.sliceString(p.from, p.to) !== p.text) return
-  offer.value = null
-  const at = way === 'any' && p.kind ? replaceWithSlot(view, p.from, p.to, p.kind) : wrapSlot(view, p.from, p.to)
-  if (at != null) madeSlot(at)
-}
 /** Write a suggested slot in where Suggest placed it (one undo step), then open it. */
 function addSlot(add: SuggestedAdd) {
   const view = getView()
@@ -940,7 +932,6 @@ defineExpose({
   getText: () => props.modelValue,
   // Fluent's suggestions: the host shows them on their own line under the prompt.
   suggestions,
-  varyPhrase,
   removeSlot,
   slotKind,
   varySlot,

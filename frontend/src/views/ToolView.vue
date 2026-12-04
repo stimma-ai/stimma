@@ -405,7 +405,6 @@
             class="mt-1"
             :program="promptProgram"
             :suggestions="aiPromptEditorRef?.suggestions"
-            @vary="(p) => aiPromptEditorRef?.varyPhrase(p)"
             @remove-slot="(s) => aiPromptEditorRef?.removeSlot(s)"
             @vary-slot="(s) => aiPromptEditorRef?.varySlot(s, s.kind)"
             @add="(a) => aiPromptEditorRef?.addSlot(a)"

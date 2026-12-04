@@ -6,7 +6,7 @@ phrases  up to 3 phrases the user wrote worth changing from picture to picture, 
          Variety: the words become one of their kind and the others come in: "short bob" -> a
          hairstyle). Every phrase also names its kind ("hairstyle") so the editor can offer both,
          and a label, one or two plain words naming the thing ("dog", "hairstyle"). The editor
-         underlines them and shows a chip ("Add Detail: dog", "Add Variety: hairstyle"); Add
+         underlines them; clicking one offers both ways ("Add Detail", "Add Variety"). Add
          Detail wraps the words in brackets, Add Variety writes the kind in their place, in
          brackets.
 adds     things good prompts of this kind state and this one leaves to the image model's habits,

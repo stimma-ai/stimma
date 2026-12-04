@@ -99,7 +99,7 @@ test('a phrase Fluent underlines becomes a slot with Add Detail, and opens', asy
   const { page, editor, calls, shot } = await open(t)
   await expect(page.locator('.cm-could-vary')).toHaveText('young man', { timeout: 3000 })
   assert.deepEqual(calls.suggest, [{ project_id: 7, prompt: PROMPT, previous: { phrases: [], adds: [] } }])
-  await expect(page.locator('[data-slot-vary]')).toHaveText(['Add Detail: man'])
+  await expect(page.locator('[data-slot-vary]')).toHaveCount(0)
   await expect(page.locator('[data-slot-add]')).toHaveText(['Face', 'Camera'])
   await shot('underlined')
 
@@ -333,23 +333,6 @@ test('no wrapping in a comment line or inside a list', async t => {
   assert.deepEqual(await opened(page), [])
 })
 
-test('a phrase chip takes its words Suggest\'s way and opens the slot, as the offer does', async t => {
-  for (const [how, label, after] of [
-    [{ way: 'detail', mode: 'one' }, 'Add Detail: man', 'dorm room with a <young man>'],
-    [{ way: 'any' }, 'Add Variety: man', 'dorm room with a <person>'],
-  ]) {
-    const { page } = await open(t, { suggest: how })
-    const chip = page.locator('[data-slot-vary="young man"]')
-    await expect(chip).toHaveText(label)
-    await expect(chip).toHaveAttribute('data-way', how.way)
-    await chip.click()
-    await expect.poll(() => text(page)).toBe(after)
-    await expect.poll(async () => (await opened(page)).map(o => [o.n, o.words])).toEqual([[1, after.match(/<(.+)>/)[1]]])
-    assert.deepEqual(await modes(page), [], 'no mode stored from Suggest')
-    await expect(page.locator('[data-slot-vary]')).toHaveCount(0)
-  }
-})
-
 test('an add writes its slot where Suggest placed it, opens it, and undoes in one step', async t => {
   const { page, calls, shot } = await open(t)
   await page.locator('[data-slot-add="camera"]').click()
@@ -357,7 +340,7 @@ test('an add writes its slot where Suggest placed it, opens it, and undoes in on
   await expect.poll(async () => (await opened(page)).map(o => [o.n, o.words])).toEqual([[1, 'camera']])
   // Its slot is in the prompt now: its chip goes; the others stay where they were.
   await expect(page.locator('[data-slot-add]')).toHaveText(['Face'])
-  await expect(page.locator('[data-slot-vary]')).toHaveText(['Add Detail: man'])
+  await expect(page.locator('[data-slot-vary]')).toHaveCount(0)
   await shot('added')
   // Once Suggest has answered for the text with the camera in it.
   await expect.poll(() => calls.suggest.map(c => c.prompt), { timeout: 4000 }).toContain(`${PROMPT}, <camera>`)

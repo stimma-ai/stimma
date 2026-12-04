@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { cleanSuggestions, insertAdd, NO_SUGGESTIONS, phraseLabel, WAY_NAMES } from './promptSuggestions.ts'
+import { cleanSuggestions, insertAdd, NO_SUGGESTIONS, WAY_NAMES } from './promptSuggestions.ts'
 
 test('a /suggest answer keeps well-formed phrases and adds', () => {
   const got = cleanSuggestions({
@@ -35,14 +35,7 @@ test('a /suggest answer keeps well-formed phrases and adds', () => {
     looks: [{ text: 'documentary photo', label: 'documentary' }], adds: [{ text: 'carrying a basket', label: 'basket' }] }), NO_SUGGESTIONS)
 })
 
-test('a phrase chip says Add Detail or Add Variety, then Suggest’s label', () => {
-  assert.equal(phraseLabel({ text: 'scruffy old dog', kind: 'animal', way: 'detail', label: 'dog' }), 'Add Detail: dog')
-  assert.equal(phraseLabel({ text: 'short bob', kind: 'hairstyle', way: 'any', label: 'hairstyle' }), 'Add Variety: hairstyle')
-  assert.equal(phraseLabel({ text: 'dog', kind: 'animal', way: 'detail', label: 'dog' }, 'any'), 'Add Variety: dog')
-  assert.equal(phraseLabel({ text: 'short bob', kind: 'hairstyle', way: 'any', label: 'hairstyle' }, 'detail'), 'Add Detail: hairstyle')
-  // Add Variety needs a kind; no label: the words.
-  assert.equal(phraseLabel({ text: 'dog', kind: '', way: 'any', label: 'dog' }), 'Add Detail: dog')
-  assert.equal(phraseLabel({ text: 'farmer', kind: 'person', way: 'detail' }), 'Add Detail: farmer')
+test('each way has its name', () => {
   assert.deepEqual(WAY_NAMES, { detail: 'Add Detail', any: 'Add Variety' })
 })
 

@@ -46,12 +46,6 @@ export function cleanSuggestions(data: any): Suggestions {
 /** A way's name, as every control says it. */
 export const WAY_NAMES: Record<PhraseWay, string> = { detail: 'Add Detail', any: 'Add Variety' }
 
-/** A phrase chip's words: "Add Detail: dog", "Add Variety: hairstyle". Its label is Suggest's
-    (its words when there is none). */
-export function phraseLabel(p: Pick<SuggestedPhrase, 'text' | 'kind' | 'way'> & { label?: string }, way: PhraseWay = p.way): string {
-  return `${WAY_NAMES[way === 'any' && p.kind ? 'any' : 'detail']}: ${p.label?.trim() || p.text}`
-}
-
 /** The prompt with an add written in, and where its slot's `<` lands. */
 export function insertAdd(prompt: string, add: SuggestedAdd): { text: string; slotAt: number } {
   const at = Math.max(0, Math.min(prompt.length, add.at))
