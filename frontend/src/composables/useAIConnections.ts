@@ -79,18 +79,24 @@ export function errorMessage(error: any, fallback: string): string {
   return fallback
 }
 
+// Refreshes overlap (a finished sign-in and the list coming back both ask);
+// only the newest answer is applied, so an older one can't undo a connection.
+let refreshSeq = 0
+
 async function refresh() {
+  const seq = ++refreshSeq
   store.loading = true
   try {
     const { data } = await axios.get(`${base()}/`)
+    if (seq !== refreshSeq) return
     store.headless = Boolean(data?.headless)
     store.connections = data?.connections || {}
     store.loaded = true
   } catch {
     // Plan connections are optional; the rest of the list still works.
-    store.loaded = true
+    if (seq === refreshSeq) store.loaded = true
   } finally {
-    store.loading = false
+    if (seq === refreshSeq) store.loading = false
   }
 }
 

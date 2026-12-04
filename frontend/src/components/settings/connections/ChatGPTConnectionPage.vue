@@ -5,8 +5,7 @@
 import { computed, ref, watch } from 'vue'
 import { useAIConnections, errorMessage } from '../../../composables/useAIConnections'
 import OpenSignInPage from './OpenSignInPage.vue'
-import { makeGlobalKey } from '../../../utils/storageKeys'
-import { syncedStorage } from '../../../utils/workspaceStore'
+import ChatGPTPlanNotice from './ChatGPTPlanNotice.vue'
 import Button from '../../ui/Button.vue'
 import Spinner from '../../ui/Spinner.vue'
 import SettingRow from '../SettingRow.vue'
@@ -17,7 +16,6 @@ import { PLAN_VENDORS, accountLine, formatResetTime } from './planVendors'
 
 const emit = defineEmits<{ back: [] }>()
 
-const NOTICE_KEY = makeGlobalKey('dismissed_warning', 'chatgpt_plan_notice')
 const { store, connect, cancel, submitInput, clearSession, signOut } = useAIConnections()
 const vendor = PLAN_VENDORS.chatgpt
 const status = computed(() => store.connections.chatgpt)
@@ -26,7 +24,6 @@ const session = computed(() => store.sessions.chatgpt)
 const active = computed(() => !!session.value && !['done', 'error', 'cancelled'].includes(session.value.phase))
 const busy = ref(false)
 const actionError = ref('')
-const noticeSeen = ref(syncedStorage.getItem(NOTICE_KEY) === 'true')
 
 const planRefused = computed(() => {
   const code = session.value?.phase === 'error' ? session.value.error?.code || '' : ''
@@ -73,16 +70,12 @@ async function handleSignOut() {
   }
 }
 
-function dismissNotice() {
-  syncedStorage.setItem(NOTICE_KEY, 'true')
-  noticeSeen.value = true
-}
-
+// Signed in: back to the list, which shows the connection (and OpenAI's notice
+// the first time).
 watch(() => session.value?.phase, (phase) => {
   if (phase !== 'done') return
   clearSession('chatgpt')
-  // The first connection stays here to show OpenAI's notice.
-  if (noticeSeen.value) emit('back')
+  emit('back')
 }, { immediate: true })
 </script>
 
@@ -91,10 +84,7 @@ watch(() => session.value?.phase, (phase) => {
     <ConnectionHeader title="ChatGPT" icon="chatgpt" @back="emit('back')" />
 
     <template v-if="connected && status">
-      <div v-if="!noticeSeen" class="mb-5 flex items-center gap-4 rounded-lg border border-edge px-4 py-3" data-testid="chatgpt-plan-notice">
-        <p class="min-w-0 flex-1 text-[13px] text-content">You're using your ChatGPT plan</p>
-        <Button size="sm" variant="secondary" @click="dismissNotice">Got it</Button>
-      </div>
+      <ChatGPTPlanNotice class="mb-5" />
       <div>
         <SettingRow label="Account" :description="accountLine(status)">
           <Button variant="secondary" size="sm" :loading="busy" @click="handleSignOut">Sign out</Button>

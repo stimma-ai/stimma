@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUpdated, ref, useSlots } from 'vue'
+import { nextTick, onMounted, onUpdated, ref, useSlots } from 'vue'
 // The settings list-row grammar for providers and services: icon, name and
 // description on the left; on the right the same structure in every state, a
 // quiet secondary status (when there is one) and ONE action in a fixed column
@@ -26,6 +26,8 @@ const props = withDefaults(defineProps<{
   statusClass?: string
   /** The "Add" row: a medium-weight label, tertiary in the action hierarchy (neutral, never teal text). */
   accentIcon?: boolean
+  /** Nothing to open: the row shows its status alone, with no action, and isn't a button. */
+  noAction?: boolean
 }>(), { descriptionClass: 'text-content-tertiary', statusClass: 'text-content-tertiary' })
 
 // A status shows only when the row is not wearing a verb or the sign-in CTA:
@@ -33,8 +35,11 @@ const props = withDefaults(defineProps<{
 // Configure, Sign in and Manage are one secondary action (DESIGN.md 2, action
 // roles); only the Stimma account's gradient `cta` differs.
 const actionClass = 'whitespace-nowrap rounded-md bg-surface-raised px-3 py-1.5 font-medium text-content transition-colors duration-150 group-hover:bg-surface-hover'
-const showStatus = computed(() => !!slots.status && !props.verb && !slots.cta)
-const hasTrailing = computed(() => !!(slots.cta || props.verb || slots.status))
+// Plain functions, not computeds: slots aren't reactive, so a computed that
+// first ran without a status slot would never notice one arriving later (a row
+// that mounts signed out and turns connected would keep hiding its status).
+function showStatus() { return !!slots.status && (props.noAction || (!props.verb && !slots.cta)) }
+function hasTrailing() { return !!(slots.cta || props.verb || slots.status) }
 
 // Logo normalisation: every provider mark is drawn in one 22px slot and its SVG
 // viewBox is tightened to the glyph's own bounds, so a mark with generous
@@ -62,9 +67,11 @@ onUpdated(() => nextTick(fitLogos))
 </script>
 
 <template>
-  <button
-    type="button"
-    class="group -mx-2 flex w-[calc(100%+1rem)] items-center gap-3 rounded-md px-2 py-3 text-left transition-colors hover:bg-overlay-subtle focus-visible:outline-none focus-visible:ring-2 ring-accent/60 compact:grid compact:min-h-14 compact:grid-cols-[2.25rem_minmax(0,1fr)_auto_6rem] compact:gap-x-3 compact:gap-y-0.5 compact:py-2.5"
+  <component
+    :is="noAction ? 'div' : 'button'"
+    :type="noAction ? undefined : 'button'"
+    class="group -mx-2 flex w-[calc(100%+1rem)] items-center gap-3 rounded-md px-2 py-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 ring-accent/60 compact:grid compact:min-h-14 compact:grid-cols-[2.25rem_minmax(0,1fr)_auto_6rem] compact:gap-x-3 compact:gap-y-0.5 compact:py-2.5"
+    :class="noAction ? '' : 'hover:bg-overlay-subtle'"
   >
     <span ref="iconSlot" class="flex h-9 w-9 shrink-0 items-center justify-center text-content-secondary compact:col-start-1 compact:row-start-1 [&>div]:!h-[22px] [&>div]:!w-[22px] [&>span]:!h-[22px] [&>span]:!w-[22px]">
       <slot name="icon" />
@@ -73,7 +80,7 @@ onUpdated(() => nextTick(fitLogos))
          first line with the status and the action, and the description takes
          the whole row beneath, never narrowed by the status. -->
     <span class="min-w-0 flex-1 compact:contents">
-      <span class="block truncate text-[13px] compact:col-start-2 compact:row-start-1 compact:text-[15px]" :class="[hasTrailing ? '' : 'compact:col-span-3', accentIcon ? 'font-medium text-content' : dimmed ? 'text-content-muted' : 'text-content']"><slot name="name">{{ name }}</slot></span>
+      <span class="block truncate text-[13px] compact:col-start-2 compact:row-start-1 compact:text-[15px]" :class="[hasTrailing() ? '' : 'compact:col-span-3', accentIcon ? 'font-medium text-content' : dimmed ? 'text-content-muted' : 'text-content']"><slot name="name">{{ name }}</slot></span>
       <span v-if="description || $slots.description || error" class="block min-w-0 compact:col-span-3 compact:col-start-2 compact:row-start-2">
         <span v-if="description || $slots.description" class="mt-0.5 line-clamp-2 block min-w-0 text-xs compact:mt-0 compact:line-clamp-1" :class="descriptionClass"><slot name="description">{{ description }}</slot></span>
         <span v-if="error" class="mt-1 line-clamp-2 block text-xs text-red-400">{{ error }}</span>
@@ -84,12 +91,12 @@ onUpdated(() => nextTick(fitLogos))
          column: the call to action or verb when not connected, "Manage" once
          it is. On a phone both join the name's line of the grid. -->
     <span v-if="$slots.cta || verb || $slots.status" class="flex shrink-0 items-center justify-end gap-3 text-xs compact:contents">
-      <span v-if="showStatus" class="inline-flex items-center gap-1.5 whitespace-nowrap compact:col-start-3 compact:row-start-1" :class="statusClass"><slot name="status" /></span>
-      <span class="flex w-24 items-center justify-end compact:col-start-4 compact:row-start-1 [&>*]:w-full [&>*]:text-center">
+      <span v-if="showStatus()" class="inline-flex items-center gap-1.5 whitespace-nowrap compact:col-start-3 compact:row-start-1" :class="statusClass"><slot name="status" /></span>
+      <span v-if="!noAction" class="flex w-24 items-center justify-end compact:col-start-4 compact:row-start-1 [&>*]:w-full [&>*]:text-center">
         <slot v-if="$slots.cta" name="cta" />
         <span v-else-if="verb" :class="actionClass">{{ verb }}</span>
         <span v-else :class="actionClass">Manage</span>
       </span>
     </span>
-  </button>
+  </component>
 </template>

@@ -13,6 +13,7 @@ import ChatGPTConnectionPage from './ChatGPTConnectionPage.vue'
 import LocalServerAddPage from './LocalServerAddPage.vue'
 import LocalServerPage from './LocalServerPage.vue'
 import ApiKeyProviders from './ApiKeyProviders.vue'
+import ChatGPTPlanNotice from './ChatGPTPlanNotice.vue'
 import { PLAN_VENDORS, accountLine, formatResetTime, programFound } from './planVendors'
 
 const props = withDefaults(defineProps<{
@@ -48,6 +49,16 @@ function planVerb(kind: PlanKind) {
   const status = plans.connections[kind]
   if (status?.state === 'connected') return ''
   return programFound(status) ? 'Use' : 'Connect'
+}
+function planConnected(kind: PlanKind) {
+  return plans.connections[kind]?.state === 'connected'
+}
+/** Setup only connects: a connected plan shows its state and has nothing to open. */
+function planSettled(kind: PlanKind) {
+  return props.wizard && planConnected(kind)
+}
+function openPlan(kind: PlanKind) {
+  if (!planSettled(kind)) page.value = kind
 }
 function planError(kind: PlanKind) {
   const status = plans.connections[kind]
@@ -124,23 +135,33 @@ onMounted(() => {
       </div>
 
       <div class="divide-y divide-edge-subtle">
-        <ProviderRow
-          v-for="kind in PLAN_KINDS"
-          :key="kind"
-          :data-testid="`connection-row-${kind}`"
-          :name="PLAN_VENDORS[kind].name"
-          :description="planDescription(kind)"
-          :description-class="plans.connections[kind]?.limit ? 'text-amber-400' : 'text-content-tertiary'"
-          :error="planError(kind)"
-          :verb="planVerb(kind)"
-          @click="page = kind"
-        >
-          <template #icon><ProviderBrandIcon :provider="PLAN_VENDORS[kind].icon" size="md" /></template>
-          <template v-if="plans.connections[kind]?.state === 'connected'" #status>
-            <span class="h-2 w-2 shrink-0 rounded-full" :class="plans.connections[kind]?.limit ? 'bg-amber-400' : 'bg-green-500'"></span>
-            {{ plans.connections[kind]?.limit ? 'Limit reached' : 'Connected' }}
-          </template>
-        </ProviderRow>
+        <div v-for="kind in PLAN_KINDS" :key="kind">
+          <ProviderRow
+            :data-testid="`connection-row-${kind}`"
+            :name="PLAN_VENDORS[kind].name"
+            :description="planDescription(kind)"
+            :description-class="plans.connections[kind]?.limit ? 'text-amber-400' : 'text-content-tertiary'"
+            :error="planError(kind)"
+            :verb="planVerb(kind)"
+            :no-action="planSettled(kind)"
+            :status-class="planSettled(kind) && !plans.connections[kind]?.limit ? 'text-content-secondary' : 'text-content-tertiary'"
+            @click="openPlan(kind)"
+          >
+            <template #icon><ProviderBrandIcon :provider="PLAN_VENDORS[kind].icon" size="md" /></template>
+            <template v-if="planConnected(kind)" #status>
+              <template v-if="plans.connections[kind]?.limit">
+                <span class="h-2 w-2 shrink-0 rounded-full bg-amber-400"></span>Limit reached
+              </template>
+              <template v-else-if="planSettled(kind)">
+                <svg class="h-4 w-4 shrink-0 text-green-500" fill="none" viewBox="0 0 24 24" stroke-width="2.25" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="m4.5 12.75 6 6 9-13.5" /></svg>Connected
+              </template>
+              <template v-else>
+                <span class="h-2 w-2 shrink-0 rounded-full bg-green-500"></span>Connected
+              </template>
+            </template>
+          </ProviderRow>
+          <ChatGPTPlanNotice v-if="kind === 'chatgpt' && planConnected(kind)" class="mb-3 ml-12" />
+        </div>
 
         <!-- Local models: a peer of the plans. Servers indent under it. -->
         <div>
