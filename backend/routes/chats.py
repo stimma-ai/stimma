@@ -2848,94 +2848,99 @@ async def apply_human_response(
         from agent_runtime import chats as runtime_chats
         runtime_pause = await runtime_chats.open_pause_for(
             session, chat_id, pending_action.get("tool_call_id") if isinstance(pending_action, dict) else None)
-        if runtime_pause is not None:
+        runtime_answered = runtime_pause is not None
+        if runtime_answered:
+            # The answer is durable once this commits; waiting for the turn it
+            # starts happens after the lock, so other answers aren't held up.
             await runtime_chats.answer(session, ws_manager, chat, runtime_pause,
                                        hitl_item.id if hitl_item is not None else None, response_data)
-            if wait:
-                await runtime_chats.wait_idle(chat_id)
-            return {"success": True}
-
-        # In-process permission gate (STP tool call made from inside run_code): the turn
-        # is parked on a future, NOT unwound. Resolve the future in place instead of
-        # replaying the turn (replay would re-run every tool call before the gated one).
-        v2_args = pending_action.get("v2_tool_args", {}) if isinstance(pending_action, dict) else {}
-        inprocess_id = v2_args.get("_inprocess_request_id")
-        if inprocess_id:
-            from agent.v2.tool_permission_gate import is_pending_permission, resolve_pending_permission
-            if not is_pending_permission(inprocess_id):
-                # Its call is gone. Never hand this answer to another request.
-                raise HTTPException(status_code=409, detail="This request is no longer waiting for an answer.")
-            scope = request.scope or "once"
-            approved = bool(request.approved)
-            # Persist chat/always grants using this request's session (the parked
-            # coroutine never holds a write txn across the wait).
-            tool_id = v2_args.get("tool_id")
-            tool_name = v2_args.get("_v2_tool_name") or "call_tool"
-            if tool_name == "call_tool" and tool_id and scope in ("chat", "always", "provider"):
-                from agent.v2.permissions import apply_stp_permission
-                await apply_stp_permission(tool_id, scope, approved, chat)
+        else:
+            # In-process permission gate (STP tool call made from inside run_code): the turn
+            # is parked on a future, NOT unwound. Resolve the future in place instead of
+            # replaying the turn (replay would re-run every tool call before the gated one).
+            v2_args = pending_action.get("v2_tool_args", {}) if isinstance(pending_action, dict) else {}
+            inprocess_id = v2_args.get("_inprocess_request_id")
+            if inprocess_id:
+                from agent.v2.tool_permission_gate import is_pending_permission, resolve_pending_permission
+                if not is_pending_permission(inprocess_id):
+                    # Its call is gone. Never hand this answer to another request.
+                    raise HTTPException(status_code=409, detail="This request is no longer waiting for an answer.")
+                scope = request.scope or "once"
+                approved = bool(request.approved)
+                # Persist chat/always grants using this request's session (the parked
+                # coroutine never holds a write txn across the wait).
+                tool_id = v2_args.get("tool_id")
+                tool_name = v2_args.get("_v2_tool_name") or "call_tool"
+                if tool_name == "call_tool" and tool_id and scope in ("chat", "always", "provider"):
+                    from agent.v2.permissions import apply_stp_permission
+                    await apply_stp_permission(tool_id, scope, approved, chat)
+                    await session.commit()
+                elif tool_name != "call_tool" and scope in ("chat", "always"):
+                    # A shell call inside a delegated task's code: the chat's own grant.
+                    from agent.v2.permissions import apply_permission
+                    await apply_permission(tool_name, scope, approved, chat)
+                    await session.commit()
+                # Record the response so the card renders as resolved (not still actionable).
+                resp_item = ChatItem(
+                    chat_id=chat_id,
+                    item_type="hitl_response",
+                    item_metadata=json.dumps({
+                        "approved": approved, "scope": scope, "request_item_id": hitl_item.id,
+                    }),
+                )
+                session.add(resp_item)
                 await session.commit()
-            elif tool_name != "call_tool" and scope in ("chat", "always"):
-                # A shell call inside a delegated task's code: the chat's own grant.
-                from agent.v2.permissions import apply_permission
-                await apply_permission(tool_name, scope, approved, chat)
+                await ws_manager.broadcast("chat_item_created", {
+                    "chat_id": chat_id,
+                    "item": resp_item.to_dict(),
+                })
+                # Both decisions resume the parked call. When it belongs to a turn,
+                # restore the running controls before releasing it, so a fast
+                # completion cannot be followed by a stale agent_started event that
+                # leaves the UI running forever. A call parked by background work
+                # has no turn to resume: announcing one would leave the composer
+                # running, steering every message into a turn that isn't there.
+                from agent.v2.service import is_execution_active
+                if is_execution_active(chat_id):
+                    await ws_manager.broadcast("agent_started", {"chat_id": chat_id})
+                resolve_pending_permission(inprocess_id, {"approved": approved, "scope": scope})
+                return {"success": True}
+
+            # An unwound turn keeps one saved resume point; it must belong to
+            # this request, or the answer would resume a different call.
+            action_type = pending_action.get("type")
+            slot_key = {"v2_tool_permission": "_v2_pending", "ask_user": "_v2_ask_pending"}.get(action_type)
+            if slot_key and hitl_item is not None:
+                try:
+                    slot = json.loads(chat.generation_settings or "{}").get(slot_key)
+                except (json.JSONDecodeError, AttributeError):
+                    slot = None
+                if not isinstance(slot, dict) or (
+                    pending_action.get("tool_call_id")
+                    and slot.get("tool_call_id") != pending_action.get("tool_call_id")
+                ):
+                    raise HTTPException(status_code=409, detail="This request is no longer waiting for an answer.")
+
+            # Record the answer now, so the card resolves at once and a second
+            # click finds it answered.
+            response_persisted = slot_key is not None
+            if response_persisted:
+                response_item = ChatItem(
+                    chat_id=chat_id,
+                    item_type="hitl_response",
+                    item_metadata=json.dumps(response_data),
+                )
+                session.add(response_item)
                 await session.commit()
-            # Record the response so the card renders as resolved (not still actionable).
-            resp_item = ChatItem(
-                chat_id=chat_id,
-                item_type="hitl_response",
-                item_metadata=json.dumps({
-                    "approved": approved, "scope": scope, "request_item_id": hitl_item.id,
-                }),
-            )
-            session.add(resp_item)
-            await session.commit()
-            await ws_manager.broadcast("chat_item_created", {
-                "chat_id": chat_id,
-                "item": resp_item.to_dict(),
-            })
-            # Both decisions resume the parked call. When it belongs to a turn,
-            # restore the running controls before releasing it, so a fast
-            # completion cannot be followed by a stale agent_started event that
-            # leaves the UI running forever. A call parked by background work
-            # has no turn to resume: announcing one would leave the composer
-            # running, steering every message into a turn that isn't there.
-            from agent.v2.service import is_execution_active
-            if is_execution_active(chat_id):
-                await ws_manager.broadcast("agent_started", {"chat_id": chat_id})
-            resolve_pending_permission(inprocess_id, {"approved": approved, "scope": scope})
-            return {"success": True}
+                await ws_manager.broadcast("chat_item_created", {
+                    "chat_id": chat_id,
+                    "item": response_item.to_dict(),
+                })
 
-        # An unwound turn keeps one saved resume point; it must belong to
-        # this request, or the answer would resume a different call.
-        action_type = pending_action.get("type")
-        slot_key = {"v2_tool_permission": "_v2_pending", "ask_user": "_v2_ask_pending"}.get(action_type)
-        if slot_key and hitl_item is not None:
-            try:
-                slot = json.loads(chat.generation_settings or "{}").get(slot_key)
-            except (json.JSONDecodeError, AttributeError):
-                slot = None
-            if not isinstance(slot, dict) or (
-                pending_action.get("tool_call_id")
-                and slot.get("tool_call_id") != pending_action.get("tool_call_id")
-            ):
-                raise HTTPException(status_code=409, detail="This request is no longer waiting for an answer.")
-
-        # Record the answer now, so the card resolves at once and a second
-        # click finds it answered.
-        response_persisted = slot_key is not None
-        if response_persisted:
-            response_item = ChatItem(
-                chat_id=chat_id,
-                item_type="hitl_response",
-                item_metadata=json.dumps(response_data),
-            )
-            session.add(response_item)
-            await session.commit()
-            await ws_manager.broadcast("chat_item_created", {
-                "chat_id": chat_id,
-                "item": response_item.to_dict(),
-            })
+    if runtime_answered:
+        if wait:
+            await runtime_chats.wait_idle(chat_id)
+        return {"success": True}
 
     # Resume agent with the response
     log.debug(

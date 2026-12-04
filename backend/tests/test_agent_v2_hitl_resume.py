@@ -758,3 +758,42 @@ async def test_stop_or_deleting_the_chat_ends_a_card_inside_code(db_session, tmp
             assert refused.value.status_code == 404
     bash.handler.assert_not_awaited()
 
+
+@pytest.mark.asyncio
+async def test_waiting_for_a_resumed_turn_does_not_hold_other_answers(db_session, monkeypatch):
+    """An outside job waits for the turn its answer starts; the chat's next answer isn't held behind it."""
+    from agent_runtime import chats as runtime_chats
+    from routes.chats import HITLResponseRequest, apply_human_response
+
+    ws = MockWebSocketManager()
+    monkeypatch.setattr("routes.chats.ws_manager", ws)
+    turn_done = asyncio.Event()
+    answered = []
+
+    async def open_pause_for(session, chat_id, tool_use_id):
+        return SimpleNamespace(tool_use_id=tool_use_id)
+
+    async def answer(session, ws_manager, chat, pause, request_item_id, response):
+        answered.append(pause.tool_use_id)
+
+    async def wait_idle(chat_id, profile_id=None):
+        await turn_done.wait()
+
+    monkeypatch.setattr(runtime_chats, "open_pause_for", open_pause_for)
+    monkeypatch.setattr(runtime_chats, "answer", answer)
+    monkeypatch.setattr(runtime_chats, "wait_idle", wait_idle)
+    async with db_session() as session:
+        chat = Chat(name="Two answers")
+        session.add(chat)
+        await session.commit()
+        first = await _add_request(session, chat.id, {"type": "ask_user", "prompt": "One?", "tool_call_id": "t1"})
+        second = await _add_request(session, chat.id, {"type": "ask_user", "prompt": "Two?", "tool_call_id": "t2"})
+    async with db_session() as job_session, db_session() as user_session:
+        job = asyncio.create_task(apply_human_response(chat.id, HITLResponseRequest(
+            answer="one", request_item_id=first.id), job_session, wait=True))
+        await asyncio.sleep(0.1)
+        await asyncio.wait_for(apply_human_response(chat.id, HITLResponseRequest(
+            answer="two", request_item_id=second.id), user_session, wait=False), 2)
+        assert answered == ["t1", "t2"] and not job.done()
+        turn_done.set()
+        assert await asyncio.wait_for(job, 2) == {"success": True}
