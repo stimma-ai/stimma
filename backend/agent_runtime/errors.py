@@ -7,7 +7,7 @@ shows them the same way.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -18,9 +18,10 @@ class TurnError:
     message: str
     raw: str = ""
     resets_at: Optional[str] = None
+    extra: dict = field(default_factory=dict)  # error-specific fields the chat UI reads (quota windows)
 
     def metadata(self) -> dict:
-        data = {"error_type": self.error_type, "error_summary": self.message, "raw_error": self.raw}
+        data = {**self.extra, "error_type": self.error_type, "error_summary": self.message, "raw_error": self.raw}
         if self.resets_at:
             data["resets_at"] = self.resets_at
         return data

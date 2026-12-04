@@ -110,6 +110,7 @@ class TurnEnded:
     api_error_status: Optional[int]
     terminal_reason: Optional[str]
     duration_ms: int = 0
+    error: Optional[Any] = None  # an errors.TurnError, when the driver already knows what went wrong
 
 
 DriverEvent = Any

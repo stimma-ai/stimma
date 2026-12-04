@@ -91,6 +91,7 @@ class ChatActor:
         self.tools_lost = False
         self.context_digest: Optional[str] = None
         self.context_version = 0
+        self.turn_before_id: Optional[int] = None  # the first chat item this turn's inputs carry
         self._idle_close: Optional[asyncio.TimerHandle] = None
         self.turn_done = asyncio.Event()
 
@@ -293,6 +294,7 @@ class ChatActor:
                 return
             first_source = min((r.source_item_id for r in batch if r.source_item_id), default=None)
             prior = await seeding.history(session, self.chat_id, before_id=first_source)
+            self.turn_before_id = first_source
             try:
                 seed_needed = await self._ensure_session(session, chat, route, prior)
             except ToolsNotConnected as exc:
@@ -326,6 +328,9 @@ class ChatActor:
 
     async def _ensure_session(self, session, chat, route: Route, prior: list) -> bool:
         """Attach a harness session for this turn. True when it must be seeded."""
+        if route.kind != "claude":
+            from .drivers.pydantic_ai import attach
+            return await attach(self, session, chat, route)
         from ai_connections.claude import provider as claude
         from ai_connections import claude_launch
         from config import get_settings
@@ -451,8 +456,8 @@ class ChatActor:
                     model = next(iter(event.model_usage or {}), "") if event.model_usage else ""
                     turn.projection.usage.add(event.usage, event.duration_ms, model)
                     if event.is_error and not turn.stopped and not turn.paused and event.subtype != "error_during_execution":
-                        turn.projection.error = errors.from_turn(event.result, event.api_error_status, event.subtype,
-                                                                 turn.rate_limited, turn.limit_hit)
+                        turn.projection.error = event.error or errors.from_turn(
+                            event.result, event.api_error_status, event.subtype, turn.rate_limited, turn.limit_hit)
                     # A steer the harness took in after its last answer opens one more turn.
                     pending = [u for u in turn.accepted_steers if event.taken_in is None or u not in event.taken_in]
                     if event.taken_in is not None:
