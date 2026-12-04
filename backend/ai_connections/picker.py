@@ -175,13 +175,33 @@ async def _slug_runs(role: str, slug: str) -> bool:
     if llm_resolver._get_provider_model_config(slug, role=role) is not None:
         return True
     if slug.startswith("stimma:"):
-        if not await llm_resolver._cloud_is_available():
-            return False
-        if not llm_resolver._catalog_cache:
-            return True
-        candidates = llm_resolver.auto_candidates(cloud_available=True)
-        return any(c.slug == slug for c in candidates)
+        return _cloud_pin_kept(slug)
     return False
+
+
+def _cloud_pin_kept(slug: str) -> bool:
+    """Whether a slot pinned to a Stimma Cloud model keeps its pin when slots are filled.
+
+    With Cloud chat on, the pin runs as pinned while the account can pay for it
+    (a zero balance is fixed by topping up, not by a different model), even
+    when another connection offers the same model. With Cloud chat off the pin
+    already yields at run time, and keeping it brings it back when Cloud chat
+    is turned on again.
+    """
+    import llm_resolver
+    from auth_storage import load_auth_state
+    from privacy_lockdown import is_privacy_lockdown_enabled
+
+    if not llm_resolver.cloud_chat_enabled():
+        return True
+    if is_privacy_lockdown_enabled():
+        return False
+    try:
+        if not llm_resolver.account_ever_had_credits(load_auth_state()):
+            return False
+    except Exception:  # noqa: BLE001 — unreadable auth state means signed out
+        return False
+    return not llm_resolver._catalog_cache or slug in llm_resolver.get_known_catalog_slugs()
 
 
 async def roles_without_model() -> list[str]:

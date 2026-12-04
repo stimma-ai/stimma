@@ -149,6 +149,32 @@ class TestRolesOnConnect:
         assert world.roles["agent"] == "local-box:qwen", "a working choice is never replaced"
         assert world.roles["fast"] == "claude-plan:claude-haiku-9-0", "a dead choice is"
 
+    @pytest.mark.parametrize("cloud_chat,signed_in,kept", [
+        (True, True, True),    # runs as pinned, even with the same model on an API key
+        (True, False, False),  # can't run: signed out
+        (False, False, True),  # off: yields for now, comes back when turned on
+    ])
+    async def test_a_cloud_pin_is_kept_while_it_can_run(self, world, monkeypatch, cloud_chat, signed_in, kept):
+        import llm_resolver
+
+        cloud = "stimma:claude-opus-5-5"
+        monkeypatch.setattr(llm_resolver, "cloud_chat_enabled", lambda profile_id=None: cloud_chat)
+        if signed_in:
+            monkeypatch.setattr("auth_storage.load_auth_state", lambda: {"credits": 0, "ever_had_credits": True})
+        world.settings.llm_providers.append(LLMProviderConfig(
+            id="claude-key", kind="anthropic", name="Anthropic", base_url="https://api.anthropic.com",
+            api_key="test-key", models=[LLMProviderModelConfig(
+                id="claude-key:claude-opus-5-5", model_id="claude-opus-5-5", name="Opus",
+                model_vendor="anthropic", last_test_passed=True)]))
+        llm_resolver.set_catalog_cache([{"slug": cloud, "name": "Opus", "model_vendor": "anthropic",
+                                         "canonical_model_id": "anthropic:claude-opus-5-5"}])
+        try:
+            world.roles.update({"agent": cloud})
+            await picker.plan_connected("claude", claude_models())
+        finally:
+            llm_resolver.set_catalog_cache([])
+        assert (world.roles["agent"] == cloud) is kept
+
     async def test_automatic_that_finds_a_model_counts_as_set(self, world):
         world.settings.llm_providers.append(local_provider())
         await picker.plan_connected("claude", claude_models())
