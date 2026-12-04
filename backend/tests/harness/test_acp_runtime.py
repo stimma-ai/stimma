@@ -271,7 +271,10 @@ async def test_s08_stop_cancels_the_turn_and_writes_the_stop_marker(client, db_s
     assert "never" not in texts
 
 
-async def test_s07_a_steer_waits_for_the_turn_and_goes_out_as_the_next_one(client, db_session, chat, events, fake):
+async def test_s07_a_steer_waits_for_the_turn_and_goes_out_as_the_next_one(client, db_session, chat, events, fake, monkeypatch):
+    from agent_runtime.drivers import acp
+
+    monkeypatch.setattr(acp, "STEER_TESTED_VERSIONS", ())
     fake.script([[{"text": "First."}, {"wait": 1.5}], [{"text": "Second, with your note."}]])
     await send(client, chat, "start")
     await fake.wait("prompt")
@@ -285,6 +288,27 @@ async def test_s07_a_steer_waits_for_the_turn_and_goes_out_as_the_next_one(clien
     rows = await items(db_session, chat)
     steer_rows = [r for r in rows if r.item_type == "user_message"
                   and json.loads(r.item_metadata or "{}").get("steer_id") == "steer-acp"]
+    assert len(steer_rows) == 1 and steer_rows[0].message_text == "add a cat"
+    order = [r.message_text for r in rows if r.message_text in ("First.", "add a cat", "Second, with your note.")]
+    assert order == ["First.", "add a cat", "Second, with your note."]
+
+
+async def test_a_steer_joins_the_running_turn_on_a_confirmed_version(client, db_session, chat, events, fake, monkeypatch):
+    from agent_runtime.drivers import acp
+
+    monkeypatch.setattr(acp, "STEER_TESTED_VERSIONS", ("1.5.24",))
+    fake.script([[{"text": "First."}, {"wait": 1.5}], [{"text": "Second, with your note."}]], mid_prompt="steer")
+    await send(client, chat, "start")
+    await fake.wait("prompt")
+    response = await client.post(f"/api/chats/{chat}/steer", json={"steer_id": "steer-acp-native", "message_text": "add a cat"})
+    assert response.status_code == 200, response.text
+    stopped = await turn_ends(events, chat, count=1, timeout=40)
+    assert [d["reason"] for d in stopped] == ["completed"]
+    mid = fake.log("mid_prompt")
+    assert len(mid) == 1 and mid[0]["mode"] == "steer" and "add a cat" in mid[0]["text"]
+    rows = await items(db_session, chat)
+    steer_rows = [r for r in rows if r.item_type == "user_message"
+                  and json.loads(r.item_metadata or "{}").get("steer_id") == "steer-acp-native"]
     assert len(steer_rows) == 1 and steer_rows[0].message_text == "add a cat"
     order = [r.message_text for r in rows if r.message_text in ("First.", "add a cat", "Second, with your note.")]
     assert order == ["First.", "add a cat", "Second, with your note."]

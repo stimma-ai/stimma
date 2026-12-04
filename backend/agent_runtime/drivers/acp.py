@@ -62,10 +62,10 @@ PROTOCOL_VERSION = 1
 # a client's system prompt; older versions can't run a Stimma chat.
 MIN_VERSION = (1, 5, 1)
 # Versions the live check (tests/harness/agy_live_probe.py) has passed on.
-TESTED_VERSIONS: tuple[str, ...] = ()
+TESTED_VERSIONS: tuple[str, ...] = ("1.5.24",)
 # Versions on which the live check saw a prompt sent mid-turn steer the running
 # turn (not replace it). Elsewhere a steer waits and goes out as the next turn.
-STEER_TESTED_VERSIONS: tuple[str, ...] = ()
+STEER_TESTED_VERSIONS: tuple[str, ...] = ("1.5.24",)
 # agy's docs: required for HTTP MCP servers the client supplies.
 ACP_ARGS = ("acp", "--process-per-session")
 START_SECONDS = 60.0

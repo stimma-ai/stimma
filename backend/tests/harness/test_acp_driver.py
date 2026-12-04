@@ -101,6 +101,7 @@ def of(events: list, kind) -> list:
 
 
 async def test_start_attaches_our_server_prompt_and_model_with_an_allowlisted_environment(fake, mcp_server, monkeypatch):
+    monkeypatch.setattr(acp, "STEER_TESTED_VERSIONS", ())
     monkeypatch.setenv("GEMINI_API_KEY", "inherited-key-must-not-arrive")
     monkeypatch.setenv("STIMMA_SECRET_CANARY", "nope")
     fake.script(models=["gemini-4-neon", "gemini-4-hydrogen"], efforts=["low", "medium", "high"])
@@ -213,7 +214,8 @@ async def test_stop_during_a_stimma_tool_ends_the_turn(fake, mcp_server):
         await session.close()
 
 
-async def test_a_message_mid_turn_waits_for_the_next_turn_on_an_unconfirmed_version(fake, mcp_server):
+async def test_a_message_mid_turn_waits_for_the_next_turn_on_an_unconfirmed_version(fake, mcp_server, monkeypatch):
+    monkeypatch.setattr(acp, "STEER_TESTED_VERSIONS", ())
     fake.script([[{"wait": 1.0}, {"text": "First."}], [{"text": "Second."}]])
     session = await started(fake, mcp_server)
     try:
