@@ -1122,7 +1122,7 @@ async def attach(actor, db_session, chat, route) -> bool:
     if not reuse:
         await actor.close()
         _token, grant = grants.issue_chat(profile_id=actor.profile_id, chat_id=actor.chat_id, workspace_dir=workspace,
-                                          tool_scope=scope, generation=actor.generation)
+                                          tool_scope=scope, generation=actor.generation, model_slug=route.model_slug)
         current = PydanticSession(profile_id=actor.profile_id, chat_id=actor.chat_id, grant=grant, route=route,
                                   tool_scope=scope)
         actor.session, actor.grant, actor.route, actor.tools_lost = current, grant, route, False

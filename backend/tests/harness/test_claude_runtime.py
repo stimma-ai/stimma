@@ -785,3 +785,22 @@ async def test_a_first_turn_that_stalls_leaves_nothing_behind(client, db_session
     assert response.status_code == 200
     left = sorted(p.name for p in folder.iterdir()) if folder.exists() else []
     assert left == [], left
+
+
+async def test_a_call_from_claude_runs_on_the_chats_model(client, db_session, chat, events, fake, monkeypatch):
+    """Stimma's own model work inside a call (a delegated task, stimma.llm) uses the chat's model, not Automatic."""
+    from agent_runtime import dispatch
+
+    seen = []
+    real_call = dispatch.call
+
+    async def call(grant, tool_use_id, name, args, **kwargs):
+        seen.append((name, kwargs.get("model_slug")))
+        return await real_call(grant, tool_use_id, name, args, **kwargs)
+
+    monkeypatch.setattr(dispatch, "call", call)
+    fake.script(Reply(tool_calls=[ToolCall(q("glob"), {"pattern": "*.txt"})]), Reply(text="Looked."))
+    await send(client, chat, "look around")
+    stopped = await turn_ends(events, chat)
+    assert stopped[-1]["reason"] == "completed"
+    assert seen == [("glob", SLUG)]

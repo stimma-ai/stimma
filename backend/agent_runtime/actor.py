@@ -637,7 +637,7 @@ class ChatActor:
         resume = row.vendor_session_id if why is None else None
         scope = tool_scope(chat)  # a flow chat gets the flow tools
         token, grant = grants.issue_chat(profile_id=self.profile_id, chat_id=self.chat_id, workspace_dir=workspace,
-                                         tool_scope=scope, generation=self.generation)
+                                         tool_scope=scope, generation=self.generation, model_slug=route.model_slug)
         from core.listener import port
         from .prompts import system_prompt
 

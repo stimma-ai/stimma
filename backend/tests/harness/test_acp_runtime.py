@@ -661,3 +661,21 @@ async def test_deleting_a_chat_cleans_each_session_in_its_own_store(client, db_s
         row = (await session.execute(select(RuntimeSession).where(RuntimeSession.chat_id == chat))).scalar_one()
         assert row.state == "closed"
     assert not (sandbox.home / ".gemini" / "antigravity-cli" / "conversations" / f"{session_id}.pb").exists()
+
+
+async def test_a_call_from_antigravity_runs_on_the_chats_model(client, db_session, chat, events, fake, monkeypatch):
+    """Stimma's own model work inside a call (a delegated task, stimma.llm) uses the chat's model, not Automatic."""
+    from agent_runtime import dispatch
+
+    seen = []
+    real_call = dispatch.call
+
+    async def call(grant, tool_use_id, name, args, **kwargs):
+        seen.append((name, kwargs.get("model_slug")))
+        return await real_call(grant, tool_use_id, name, args, **kwargs)
+
+    monkeypatch.setattr(dispatch, "call", call)
+    fake.script([[{"tool": "glob", "args": {"pattern": "*"}}, {"text": "Looked."}]])
+    await send(client, chat, "look around")
+    await turn_ends(events, chat)
+    assert seen == [("glob", SLUG)]

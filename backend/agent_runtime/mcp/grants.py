@@ -33,6 +33,9 @@ class ChatGrant:
     tool_scope: str  # "agent" | "flow"
     generation: int = 0
     kind: str = "chat"
+    # The chat's resolved model for this session: what its calls run Stimma's own
+    # model work on (a delegated task, stimma.llm, stimma.delegate).
+    model_slug: Optional[str] = None
 
     @property
     def chat_key(self) -> tuple[str, int]:
@@ -71,11 +74,12 @@ class GrantStore:
         self._on_stale.append(callback)
 
     def issue_chat(self, *, profile_id: str, chat_id: int, workspace_dir: str, tool_scope: str,
-                   generation: int = 0) -> tuple[str, ChatGrant]:
+                   generation: int = 0, model_slug: Optional[str] = None) -> tuple[str, ChatGrant]:
         """A fresh token for a chat's session; every earlier token for that chat stops working."""
         self.revoke_chat(profile_id, chat_id)
         grant = ChatGrant(grant_id=f"chat-{uuid.uuid4().hex}", profile_id=profile_id, chat_id=chat_id,
-                          workspace_dir=str(workspace_dir), tool_scope=tool_scope, generation=generation)
+                          workspace_dir=str(workspace_dir), tool_scope=tool_scope, generation=generation,
+                          model_slug=model_slug)
         token = secrets.token_urlsafe(32)
         with self._lock:
             self._live[_digest(token)] = grant

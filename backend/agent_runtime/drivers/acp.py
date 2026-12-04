@@ -1473,7 +1473,7 @@ async def attach(actor, db_session, chat, route, prior: list) -> bool:
     why = sessions.needs_fresh(row, bind=bind, revision=revision, persist=persist)
     resume = row.vendor_session_id if why is None and row is not None else None
     token, grant = grants.issue_chat(profile_id=actor.profile_id, chat_id=actor.chat_id, workspace_dir=workspace,
-                                     tool_scope=scope, generation=actor.generation)
+                                     tool_scope=scope, generation=actor.generation, model_slug=route.model_slug)
     spec = SessionSpec(
         program=str(located.path), declared_env=declared, cwd=workspace,
         system_prompt=await system_prompt(db_session, chat),

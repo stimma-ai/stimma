@@ -94,8 +94,9 @@ def build_server() -> Server:
         # The receipt is committed before this returns. It counts as delivered
         # only once the harness commits it (the actor hears that), not here:
         # this response can be lost, and a retry gets the same receipt.
+        # Stimma's own model work inside the call (a delegated task, stimma.llm) runs on the chat's model.
         receipt = await dispatch.call(grant, tool_use_id, name, arguments or {}, progress=progress,
-                                      model_slug=None)
+                                      model_slug=grant.model_slug)
         return CallToolResult(isError=receipt.is_error, content=_content(receipt))
 
     return server
