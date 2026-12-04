@@ -46,6 +46,8 @@ PLAN_NAMES = {
     "enterprise": "Enterprise",
 }
 AUTH_URL_HINTS = ("oauth", "authorize")
+# Variables the Agent SDK sets or removes itself when it starts Claude Code.
+SDK_SETS = {"CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_AGENT_SDK_VERSION"}
 # How long to wait for Claude Code to hand the browser its address before
 # using the one it printed.
 PRINTED_URL_GRACE = 5.0
@@ -299,7 +301,7 @@ class ClaudeConnection(ProgramConnection):
         plus these: the variables Stimma keeps from Claude Code are blanked."""
         env = self.env(located)
         for key in os.environ:
-            if key not in env and key != "CLAUDECODE":
+            if key not in env and key not in SDK_SETS:
                 env[key] = ""
         return env
 

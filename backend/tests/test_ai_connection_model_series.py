@@ -236,6 +236,7 @@ def claude_world(monkeypatch, tmp_path, data_dir):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("FAKE_PROGRAM_LOG", str(tmp_path / "runs.jsonl"))
     monkeypatch.setenv("ANTHROPIC_API_KEY", "should-not-reach-the-program")
+    monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "cli")  # as when Stimma itself runs under Claude Code
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     programs._version_cache.clear()
     CLAUDE._status_cache = None
@@ -264,6 +265,7 @@ class TestClaudeModelList:
         assert "--setting-sources=" in init["argv"] and "--no-session-persistence" in init["argv"]
         assert not init["env"]["ANTHROPIC_API_KEY"], "Claude Code runs on the user's own login"
         assert init["env"]["CLAUDE_CONFIG_DIR"] == str(CLAUDE.managed.home)
+        assert init["env"]["CLAUDE_CODE_ENTRYPOINT"] == "sdk-py"
         assert init["env"]["CLAUDE_AGENT_SDK_CLIENT_APP"].startswith("stimma")
         assert model_series.last_seen("claude") == claude_fixture()
 
