@@ -87,12 +87,20 @@ class Running:
     done: asyncio.Event = field(default_factory=asyncio.Event)
     receipt: Optional[Receipt] = None
 
+    @property
+    def key(self) -> tuple[str, int]:
+        return self.chat_key[0], self.job_id
+
 
 class Ledger:
-    """Process-wide registry of running jobs; the rows are the durable record."""
+    """Process-wide registry of running jobs; the rows are the durable record.
+
+    Job ids are per profile database, so every running job is keyed by
+    ``(profile_id, job_id)``: two profiles can each have a job 1.
+    """
 
     def __init__(self) -> None:
-        self._running: dict[int, Running] = {}
+        self._running: dict[tuple[str, int], Running] = {}
 
     # -- rows ---------------------------------------------------------------
 
@@ -136,8 +144,8 @@ class Ledger:
 
     # -- running ------------------------------------------------------------
 
-    def running(self, job_id: int) -> Optional[Running]:
-        return self._running.get(job_id)
+    def running(self, profile_id: str, job_id: int) -> Optional[Running]:
+        return self._running.get((profile_id, job_id))
 
     def running_for_chat(self, chat_key: tuple[str, int]) -> list[Running]:
         return [r for r in self._running.values() if r.chat_key == chat_key]
@@ -146,6 +154,7 @@ class Ledger:
               work: Callable[[], Awaitable[Receipt]]) -> Running:
         """Run ``work`` under the ledger. Its task is never cancelled by the caller's cancel."""
         loop = asyncio.get_running_loop()
+        key = (chat_key[0], job_id)
         run: Running
 
         async def body() -> Receipt:
@@ -154,20 +163,21 @@ class Ledger:
             finally:
                 if run.detach_timer is not None:
                     run.detach_timer.cancel()
-                self._running.pop(job_id, None)
+                if self._running.get(key) is run:
+                    del self._running[key]
                 run.done.set()
 
-        task = asyncio.create_task(body(), name=f"runtime-job-{job_id}")
+        task = asyncio.create_task(body(), name=f"runtime-job-{chat_key[0]}-{job_id}")
         run = Running(job_id=job_id, chat_key=chat_key, tool_name=tool_name, task=task, started=loop.time())
-        self._running[job_id] = run
+        self._running[key] = run
         if tool_name in DETACHABLE:
             run.detach_timer = loop.call_later(
-                DETACH_AFTER_SECONDS, lambda: asyncio.create_task(self.detach(job_id, reason="long", wake=True)))
+                DETACH_AFTER_SECONDS, lambda: asyncio.create_task(self.detach(key, reason="long", wake=True)))
         return run
 
-    async def detach(self, job_id: int, *, reason: str, wake: bool) -> bool:
-        """Move a running run_code/run_file to the background. True if it was asked to."""
-        run = self._running.get(job_id)
+    async def detach(self, key: tuple[str, int], *, reason: str, wake: bool) -> bool:
+        """Move a running run_code/run_file (``(profile_id, job_id)``) to the background. True if asked to."""
+        run = self._running.get(key)
         if run is None or run.tool_name not in DETACHABLE:
             return False
         from agent.v2 import background as bg
@@ -180,7 +190,7 @@ class Ledger:
         fg.detach_wake = wake
         fg.detach_reason = reason
         fg.detach_requested.set()
-        log.info("runtime job detaching", job=job_id, reason=reason)
+        log.info("runtime job detaching", job=run.job_id, reason=reason)
         return True
 
     async def set_decision(self, session: AsyncSession, chat_id: int, decision: str) -> list[int]:
@@ -195,15 +205,15 @@ class Ledger:
         await session.commit()
         return [row.id for row in rows]
 
-    async def cancelled_by_harness(self, session: AsyncSession, job_id: int) -> None:
+    async def cancelled_by_harness(self, session: AsyncSession, key: tuple[str, int]) -> None:
         """The harness cancelled the call (interrupt or Stop): carry out the job's decision."""
         from database import RuntimeJob
-        run = self._running.get(job_id)
+        run = self._running.get(key)
         if run is None:
             return
-        row = await session.get(RuntimeJob, job_id)
+        row = await session.get(RuntimeJob, run.job_id)
         decision = row.decision if row is not None else "kill"
-        if decision == "detach" and await self.detach(job_id, reason="stop", wake=False):
+        if decision == "detach" and await self.detach(key, reason="stop", wake=False):
             return
         if decision == "detach" and run.tool_name not in DETACHABLE:
             return  # finishes on its own; its receipt is kept for the next turn
@@ -212,7 +222,7 @@ class Ledger:
     async def cancel_chat(self, chat_key: tuple[str, int], *, keep_generating: bool) -> None:
         """Stop: detach what can keep generating (when asked), cancel the rest."""
         for run in self.running_for_chat(chat_key):
-            if keep_generating and await self.detach(run.job_id, reason="stop", wake=False):
+            if keep_generating and await self.detach(run.key, reason="stop", wake=False):
                 continue
             run.task.cancel()
 
@@ -220,8 +230,8 @@ class Ledger:
 ledger = Ledger()
 
 
-async def settle_lost_jobs(session: AsyncSession) -> list[int]:
-    """After a restart: jobs that were still running are interrupted. Returns their ids.
+async def settle_lost_jobs(session: AsyncSession, profile_id: str) -> list[int]:
+    """After a restart: the profile's jobs that were still running are interrupted. Returns their ids.
 
     Their generations are reconciled separately (``intents.reconcile``); a
     job's own receipt, if it was written, stands.
@@ -231,7 +241,7 @@ async def settle_lost_jobs(session: AsyncSession) -> list[int]:
         select(RuntimeJob).where(RuntimeJob.state.in_(("admitted", "running")), RuntimeJob.deleted_at.is_(None))
     )).scalars().all()
     for row in rows:
-        if ledger.running(row.id) is not None:
+        if ledger.running(profile_id, row.id) is not None:
             continue
         row.state = "interrupted"
         row.settled_at = datetime.utcnow()

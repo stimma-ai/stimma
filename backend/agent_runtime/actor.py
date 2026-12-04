@@ -701,7 +701,7 @@ async def recover() -> None:
         with ProfileScope(profile_id):
             db = registry.get_database(profile_id)
             async with db.async_session_maker() as session:
-                await settle_lost_jobs(session)
+                await settle_lost_jobs(session, profile_id)
                 await intents.reconcile(session)
                 await inputs.requeue_all_sent(session)
                 for chat_id in await inputs.chats_with_queued(session):

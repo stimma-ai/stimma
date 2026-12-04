@@ -146,7 +146,7 @@ async def _call(grant: ChatGrant, tool_use_id: str, name: str, args: dict,
             existing = await ledger.find(session, chat.id, tool_use_id)
             if existing is not None:
                 receipt = Receipt.from_json(existing.receipt)
-                running = ledger.running(existing.id)
+                running = ledger.running(grant.profile_id, existing.id)
                 if receipt is None and running is not None:
                     pass  # waited for below, outside the lock
                 elif receipt is not None:
@@ -182,7 +182,7 @@ async def _call(grant: ChatGrant, tool_use_id: str, name: str, args: dict,
                     # Siblings already running finish in the background and report back.
                     await ledger.set_decision(session, chat.id, "detach")
                     for sibling in ledger.running_for_chat(chat_key):
-                        await ledger.detach(sibling.job_id, reason="pause", wake=False)
+                        await ledger.detach(sibling.key, reason="pause", wake=False)
                     _notify_pause(chat_key, tool_use_id)
                     return Receipt.text(admission.ASK_TEXT if pause_kind == "ask_user"
                                         else admission.PERMISSION_TEXT)
@@ -272,7 +272,7 @@ async def _await_job(running, progress: Optional[Progress]) -> Receipt:
                 except Exception:  # noqa: BLE001 - progress is best effort
                     pass
     except asyncio.CancelledError:
-        await asyncio.shield(_carry_out_decision(running.job_id))
+        await asyncio.shield(_carry_out_decision(running.key))
         raise
     try:
         receipt = running.task.result()
@@ -284,17 +284,17 @@ async def _await_job(running, progress: Optional[Progress]) -> Receipt:
     return receipt
 
 
-async def _carry_out_decision(job_id: int) -> None:
+async def _carry_out_decision(key: tuple[str, int]) -> None:
     from core.profile_context import ProfileScope
     from database_registry import get_database_registry
 
-    run = ledger.running(job_id)
-    if run is None:
+    profile_id, job_id = key
+    if ledger.running(profile_id, job_id) is None:
         return
-    with ProfileScope(run.chat_key[0]):
-        db = get_database_registry().get_database(run.chat_key[0])
+    with ProfileScope(profile_id):
+        db = get_database_registry().get_database(profile_id)
         async with db.async_session_maker() as session:
-            await ledger.cancelled_by_harness(session, job_id)
+            await ledger.cancelled_by_harness(session, key)
 
 
 async def mark_delivered(grant: ChatGrant, tool_use_id: str) -> None:

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
+import pytest_asyncio
 from sqlalchemy import select
 
 from database import Chat, ChatItem, GenerationJob, RuntimeIntent, RuntimeJob
@@ -149,3 +150,151 @@ def test_grants_are_per_chat_and_reissue_revokes():
     second, _ = store.issue_chat(profile_id="p", chat_id=1, workspace_dir="/w", tool_scope="agent")
     assert store.lookup(first) is None and store.lookup(second) is not None
     assert store.lookup(other).chat_id == 2
+
+
+# -- several profiles: job and chat ids repeat across profile databases -----------------------
+
+
+@pytest_asyncio.fixture(loop_scope="module")
+async def two_profiles(test_app, tmp_path, monkeypatch):
+    """Two fresh profiles, so each has a chat 1 and a job 1."""
+    import uuid
+
+    from config import ProfileConfig, get_settings
+    from core.profile_context import ProfileScope
+    from database_registry import get_database_registry
+    from utils.migrations import run_all_migrations
+
+    settings = get_settings()
+    suffix = uuid.uuid4().hex[:8]
+    made = [ProfileConfig(id=f"rt-{name}-{suffix}", name=name, database=str(tmp_path / f"{name}.db"))
+            for name in ("a", "b")]
+    monkeypatch.setattr(settings, "profiles", [*settings.profiles, *made])
+    registry = get_database_registry()
+    for profile in made:
+        registry.register_profile(profile)
+    run_all_migrations()
+    for profile in made:
+        with ProfileScope(profile.id):
+            await registry.init_database(profile.id)
+    yield [p.id for p in made]
+    from agent_runtime.actor import actors
+    for profile in made:
+        await actors.forget(profile.id, 1)
+        await registry.unregister_profile(profile.id)
+
+
+class ScriptedTool:
+    """Stands in for the tool a runtime call runs: each profile's call waits until released."""
+
+    def __init__(self) -> None:
+        self.started: dict[str, asyncio.Event] = {}
+        self.release: dict[str, asyncio.Event] = {}
+        self.finished: list[str] = []
+
+    def _event(self, table, profile):
+        return table.setdefault(profile, asyncio.Event())
+
+    async def __call__(self, name, args_json, tool_use_id, chat_id, workspace_dir, project_dir, session, ws, **kwargs):
+        from core.profile_context import get_current_profile
+
+        profile = get_current_profile()
+        self._event(self.started, profile).set()
+        await self._event(self.release, profile).wait()
+        self.finished.append(profile)
+        result = f"result from {profile}"
+        if kwargs.get("on_result") is not None:
+            await kwargs["on_result"](session, result)
+        return result
+
+
+async def _profile_chat(profile_id: str) -> tuple[int, Path]:
+    from core.profile_context import ProfileScope
+    from database_registry import get_database_registry
+    from agent.v2.workspace import get_workspace_dir
+
+    with ProfileScope(profile_id):
+        async with get_database_registry().get_database(profile_id).async_session_maker() as session:
+            chat = Chat(name="Profile chat")
+            session.add(chat)
+            await session.commit()
+            workspace = Path(get_workspace_dir(chat.id, None))
+    workspace.mkdir(parents=True, exist_ok=True)
+    return chat.id, workspace
+
+
+async def _profile_jobs(profile_id: str) -> list:
+    from database_registry import get_database_registry
+
+    async with get_database_registry().get_database(profile_id).async_session_maker() as session:
+        return list((await session.execute(select(RuntimeJob).order_by(RuntimeJob.id))).scalars().all())
+
+
+async def test_stop_in_one_profile_never_reaches_the_same_job_id_in_another(two_profiles, monkeypatch):
+    from agent_runtime import dispatch, tool_calls
+    from agent_runtime.actor import actors
+    from agent_runtime.mcp.grants import grants
+
+    a, b = two_profiles
+    tool = ScriptedTool()
+    monkeypatch.setattr(tool_calls, "execute_tool", tool)
+    grant = {}
+    for profile in (a, b):
+        chat_id, workspace = await _profile_chat(profile)
+        assert chat_id == 1
+        _, grant[profile] = grants.issue_chat(profile_id=profile, chat_id=chat_id, workspace_dir=str(workspace),
+                                              tool_scope="agent")
+    calls = {}
+    for profile in (a, b):
+        calls[profile] = asyncio.create_task(dispatch.call(grant[profile], "toolu_same", "glob", {"pattern": "*"}))
+        await asyncio.wait_for(tool._event(tool.started, profile).wait(), 10)
+    try:
+        assert [j.id for j in await _profile_jobs(a)] == [1] and [j.id for j in await _profile_jobs(b)] == [1]
+        await actors.get(a, 1).stop(keep_generating=False)
+        stopped = await asyncio.wait_for(calls[a], 5)
+        assert stopped.is_error and "Stopped" in stopped.summary()
+        assert not calls[b].done(), "the other profile's job 1 keeps running"
+        tool._event(tool.release, b).set()
+        finished = await asyncio.wait_for(calls[b], 5)
+        assert finished.summary().startswith(f"result from {b}")
+        assert [j.state for j in await _profile_jobs(a)] == ["cancelled"]
+        assert [j.state for j in await _profile_jobs(b)] == ["done"]
+        assert tool.finished == [b]
+    finally:
+        for profile in (a, b):
+            tool._event(tool.release, profile).set()
+            grants.revoke_chat(profile, 1)
+        await asyncio.gather(*calls.values(), return_exceptions=True)
+
+
+async def test_a_retry_in_one_profile_never_returns_another_profiles_result(two_profiles, monkeypatch):
+    from agent_runtime import dispatch, tool_calls
+    from agent_runtime.mcp.grants import grants
+    from database_registry import get_database_registry
+
+    a, b = two_profiles
+    tool = ScriptedTool()
+    monkeypatch.setattr(tool_calls, "execute_tool", tool)
+    grant = {}
+    for profile in (a, b):
+        chat_id, workspace = await _profile_chat(profile)
+        _, grant[profile] = grants.issue_chat(profile_id=profile, chat_id=chat_id, workspace_dir=str(workspace),
+                                              tool_scope="agent")
+    # Profile A's job 1 was cut off by a restart: no receipt, nothing running here.
+    async with get_database_registry().get_database(a).async_session_maker() as session:
+        session.add(RuntimeJob(chat_id=1, tool_use_id="toolu_lost", tool_name="glob", args_hash="h",
+                               intent_id="intent-lost", state="running"))
+        await session.commit()
+    other = asyncio.create_task(dispatch.call(grant[b], "toolu_other", "glob", {"pattern": "*"}))
+    await asyncio.wait_for(tool._event(tool.started, b).wait(), 10)
+    try:
+        assert [j.id for j in await _profile_jobs(b)] == [1]
+        retried = await asyncio.wait_for(dispatch.call(grant[a], "toolu_lost", "glob", {"pattern": "*"}), 5)
+        assert retried.is_error and "interrupted before it finished" in retried.summary(), retried.summary()
+        assert b not in retried.summary()
+        assert not other.done()
+    finally:
+        tool._event(tool.release, b).set()
+        await asyncio.gather(other, return_exceptions=True)
+        for profile in (a, b):
+            grants.revoke_chat(profile, 1)
