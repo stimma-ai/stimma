@@ -395,7 +395,8 @@ async function handlePrimaryAction() {
       return await goToStep('generation')
     }
     if (step.value === 'generation') {
-      await toolProvidersSection.value?.commitWizardStep?.()
+      // An open add form connects first; a failed connection stays to say why.
+      if ((await toolProvidersSection.value?.commitWizardStep?.()) === false) return
       if (pendingToolProviderWrites.size) {
         const saved = await Promise.all([...pendingToolProviderWrites])
         if (saved.includes(false)) return

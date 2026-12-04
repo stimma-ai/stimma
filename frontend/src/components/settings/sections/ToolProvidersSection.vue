@@ -455,120 +455,24 @@
         </div>
       </template>
 
-      <template v-else-if="addMode === 'comfy'">
-        <div class="space-y-1">
-          <div class="flex gap-4 py-3">
-            <span class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent/10 text-xs font-semibold text-accent-hi">1</span>
-            <div class="min-w-0 flex-1">
-              <div class="text-[13px] text-content">Install the Stimma extension in ComfyUI</div>
-              <p class="mt-1 text-sm leading-6 text-content-tertiary">The extension lets Stimma discover and run your ComfyUI workflows.</p>
-              <a :href="comfyUiDocsUrl" target="_blank" rel="noopener noreferrer" class="mt-2 inline-flex text-sm font-medium text-accent-hi hover:text-accent" @click.prevent="openComfyUiDocs">Open the ComfyUI setup guide ↗</a>
-            </div>
-          </div>
-          <div class="flex gap-4 py-3">
-            <span class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent/10 text-xs font-semibold text-accent-hi">2</span>
-            <div class="min-w-0 flex-1">
-              <div class="text-[13px] text-content">Start ComfyUI</div>
-              <p class="mt-1 text-sm leading-6 text-content-tertiary">Leave it running while Stimma connects.</p>
-            </div>
-          </div>
-          <div class="flex gap-4 py-3">
-            <span class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent/10 text-xs font-semibold text-accent-hi">3</span>
-            <div class="min-w-0 flex-1">
-              <div class="text-[13px] text-content">Connect</div>
-              <label class="mt-4 block text-xs text-content-tertiary">ComfyUI address</label>
-              <input v-model="formData.url" type="text" class="mt-1.5 w-full border border-edge bg-surface-raised px-3 py-2.5 font-mono text-sm text-content focus:border-accent focus:outline-none" @input="comfyDirty = true" @blur="commitComfySetup()" @keydown.enter="$event.target.blur()" />
-              <p class="mt-2 text-xs text-content-muted">The default works with ComfyUI running on this computer.</p>
-              <div v-if="comfySetupProvider" class="mt-3 flex items-center gap-1.5 text-xs font-medium" :class="providerConnectionStatusClass(comfySetupProvider)">
-                <Spinner v-if="isProviderConnecting(comfySetupProvider)" size="sm" />
-                <ExclamationCircleIcon v-else-if="isProviderConnectionError(comfySetupProvider)" class="h-4 w-4" />
-                <span v-else-if="providerStatusDotClass(comfySetupProvider)" class="h-2 w-2 shrink-0 rounded-full" :class="providerStatusDotClass(comfySetupProvider)"></span>
-                {{ comfySetupStatusLabel }}
-              </div>
-              <div v-if="comfySetupProvider && isProviderConnectionError(comfySetupProvider) && comfySetupProvider.error_message" class="mt-3 flex items-start gap-3 rounded-lg bg-red-500/10 px-4 py-3.5">
-                <svg class="mt-0.5 h-icon-nav w-icon-nav shrink-0 text-red-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.75">
-                  <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m9-1.5a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-9 5.25h.008v.008H12V16.5Z" />
-                </svg>
-                <div class="min-w-0">
-                  <p class="text-sm font-medium text-red-300">{{ comfySetupError.title }}</p>
-                  <p class="mt-0.5 text-xs leading-5 text-content-secondary">{{ comfySetupError.message }}</p>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </template>
+      <ToolProviderConnectForm
+        v-else
+        :key="addFormKey"
+        ref="connectForm"
+        :mode="addMode === 'comfy' ? 'comfy' : 'custom'"
+        :providers="providers"
+        :comfy-docs-url="comfyUiDocsUrl"
+        @connected="onProviderConnected"
+        @cancel="closeModal"
+        @open-docs="openComfyUiDocs"
+      />
 
-      <template v-else>
-        <div class="space-y-5">
-          <div>
-            <label class="mb-1 block text-xs text-content-tertiary">Name</label>
-            <input v-model="formData.name" type="text" placeholder="My provider" class="w-full border border-edge bg-surface-raised px-3 py-2.5 text-sm text-content focus:border-accent focus:outline-none" />
-            <p v-if="nameError" class="mt-1 text-xs text-red-500">{{ nameError }}</p>
-          </div>
-          <div>
-            <label class="mb-1 block text-xs text-content-tertiary">Connection</label>
-            <div class="inline-flex border border-edge bg-surface-raised p-1 text-xs">
-              <button type="button" class="px-3 py-1.5" :class="formData.type === 'websocket' ? 'bg-accent/10 text-accent-hi' : 'text-content-tertiary'" @click="formData.type = 'websocket'">WebSocket</button>
-              <button type="button" class="px-3 py-1.5" :class="formData.type === 'stdio' ? 'bg-accent/10 text-accent-hi' : 'text-content-tertiary'" @click="formData.type = 'stdio'">Command</button>
-            </div>
-          </div>
-          <template v-if="formData.type === 'stdio'">
-            <div><label class="mb-1 block text-xs text-content-tertiary">Command</label><input v-model="formData.command" type="text" placeholder="/path/to/tool" class="w-full border border-edge bg-surface-raised px-3 py-2.5 text-sm text-content focus:border-accent focus:outline-none" /></div>
-            <div><label class="mb-1 block text-xs text-content-tertiary">Arguments</label><input v-model="formData.args" type="text" placeholder="--port 8080" class="w-full border border-edge bg-surface-raised px-3 py-2.5 font-mono text-sm text-content focus:border-accent focus:outline-none" /></div>
-            <div><label class="mb-1 block text-xs text-content-tertiary">Working directory</label><input v-model="formData.working_dir" type="text" placeholder="Optional" class="w-full border border-edge bg-surface-raised px-3 py-2.5 font-mono text-sm text-content focus:border-accent focus:outline-none" /></div>
-          </template>
-          <template v-else>
-            <div><label class="mb-1 block text-xs text-content-tertiary">WebSocket URL</label><input v-model="formData.url" type="text" placeholder="ws://localhost:9000/stp-v1" class="w-full border border-edge bg-surface-raised px-3 py-2.5 font-mono text-sm text-content focus:border-accent focus:outline-none" /></div>
-            <div><label class="mb-1 block text-xs text-content-tertiary">Token</label><input v-model="formData.auth_token" type="text" placeholder="Optional bearer token" class="w-full border border-edge bg-surface-raised px-3 py-2.5 font-mono text-sm text-content focus:border-accent focus:outline-none" /></div>
-          </template>
-        </div>
-      </template>
-
-      <div v-if="addMode !== 'comfy' && testResult" class="mt-5 rounded-lg px-4 py-3" :class="testResult.success ? 'bg-green-500/10' : 'bg-red-500/10'">
-            <div v-if="testResult.success" class="flex items-start gap-2">
-              <svg class="w-icon-nav h-icon-nav text-green-500 shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor">
-                <path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75 11.25 15 15 9.75M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z" />
-              </svg>
-              <div>
-                <p class="text-sm font-medium text-green-500">Connection successful</p>
-                <p class="text-xs text-content-tertiary mt-1">
-                  {{ testResult.provider_name }}
-                  <span v-if="testResult.provider_version" class="text-content-muted">v{{ testResult.provider_version }}</span>
-                  <span v-if="testResult.tool_count !== null"> · {{ testResult.tool_count }} tool{{ testResult.tool_count !== 1 ? 's' : '' }}</span>
-                </p>
-              </div>
-            </div>
-            <div v-else class="flex items-start gap-3">
-              <svg class="mt-0.5 h-icon-nav w-icon-nav shrink-0 text-red-400" fill="none" viewBox="0 0 24 24" stroke-width="1.75" stroke="currentColor">
-                <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m9-1.5a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-9 5.25h.008v.008H12V16.5Z" />
-              </svg>
-              <div class="min-w-0">
-                <p class="text-sm font-medium text-red-300">{{ formattedTestResultError.title }}</p>
-                <p class="mt-0.5 text-xs leading-5 text-content-secondary">{{ formattedTestResultError.message }}</p>
-              </div>
-            </div>
-      </div>
-
-      <div class="mt-6 flex items-center gap-3">
+      <div v-if="addMode === 'drawthings' && !wizard && drawThingsSetupProvider" class="mt-6 flex items-center gap-3">
         <button
-          v-if="addMode === 'comfy' && !wizard"
-          type="button"
-          class="bg-accent rounded-md px-4 py-2 text-sm font-medium text-accent-on hover:bg-accent/90"
-          @click="finishComfySetup"
-        >Done</button>
-        <button
-          v-else-if="addMode === 'drawthings' && !wizard && drawThingsSetupProvider"
           type="button"
           class="bg-accent rounded-md px-4 py-2 text-sm font-medium text-accent-on hover:bg-accent/90"
           @click="showModal = false"
         >Done</button>
-        <template v-else-if="addMode === 'drawthings'"></template>
-        <template v-else>
-          <button type="button" :disabled="!canTest || testing" class="bg-surface-raised px-4 py-2 text-sm font-medium text-content hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50" @click="testConnection">{{ testing ? 'Testing…' : 'Test connection' }}</button>
-          <button type="button" :disabled="!canSave || saving" class="bg-accent rounded-md px-4 py-2 text-sm font-medium text-accent-on hover:bg-accent/90 disabled:cursor-not-allowed disabled:opacity-50" @click="saveProvider">{{ saving ? 'Adding…' : 'Add provider' }}</button>
-          <button type="button" class="px-3 py-2 text-sm text-content-tertiary hover:text-content" @click="closeModal">Cancel</button>
-        </template>
       </div>
     </div>
 
@@ -884,9 +788,11 @@ import { addToast } from '../../../composables/useToasts'
 import { devModeRef } from '../../../appConfig'
 import { formatTaskTypeLabel } from '../../../utils/taskTypeIcons'
 import { STIMMA_TOOL_PROVIDER_DISPLAY_NAME } from '../../../utils/stimmaCloud'
-import { DEFAULT_COMFYUI_STP_URL, DRAWTHINGS_SIDECAR, isComfyUIProvider, isDrawThingsProvider, nextComfyUIIdentity, nextDrawThingsIdentity } from '../../../utils/toolProviderBrands'
+import { DRAWTHINGS_SIDECAR, isComfyUIProvider, isDrawThingsProvider, nextDrawThingsIdentity } from '../../../utils/toolProviderBrands'
 import { formatToolProviderConnectionError } from '../../../utils/toolProviderErrors'
 import ToolProviderBrandIcon from '../../tools/ToolProviderBrandIcon.vue'
+import ToolProviderConnectForm from './ToolProviderConnectForm.vue'
+import { parseArgs, serializeArgs } from '../../../utils/shellArgs'
 
 const props = defineProps({
   providers: {
@@ -1041,12 +947,9 @@ const selectedProviderId = ref(null)
 const detailView = ref('overview')
 const deleteConfirm = ref(null)
 const testing = ref(false)
-const testResult = ref(null)
-// ComfyUI setup screen: the provider created by this setup session. Once it
-// exists, further URL edits are updates; connection status renders live from
-// the provider itself (the backend connects and retries asynchronously).
-const comfyCreatedId = ref(null)
-const comfyDirty = ref(false)
+// The add form (ComfyUI or an STP server). A new key gives a fresh form.
+const connectForm = ref(null)
+const addFormKey = ref(0)
 // Draw Things setup screen: created on "Enable"; status and the embedded
 // manager render live from the provider itself.
 const drawThingsCreatedId = ref(null)
@@ -1141,17 +1044,6 @@ function closeProviderDetails() {
   selectedProviderId.value = null
 }
 
-const comfySetupProvider = computed(() => {
-  if (!comfyCreatedId.value) return null
-  return props.providers.find(provider => provider.id === comfyCreatedId.value) || null
-})
-
-const comfySetupStatusLabel = computed(() => {
-  const provider = comfySetupProvider.value
-  if (provider?.status === 'connected') return `Connected · ${providerStatusLabel(provider)}`
-  return providerConnectionStatus(provider)
-})
-
 const drawThingsSetupProvider = computed(() => {
   if (!drawThingsCreatedId.value) return null
   return props.providers.find(provider => provider.id === drawThingsCreatedId.value) || null
@@ -1225,11 +1117,6 @@ watch(() => [drawThingsSetupProvider.value?.id, drawThingsSetupProvider.value?.s
   drawThingsEngineTimer = setInterval(pollDrawThingsEngine, 1500)
 }, { immediate: true })
 onUnmounted(() => clearInterval(drawThingsEngineTimer))
-const comfySetupError = computed(() => formatToolProviderConnectionError(
-  comfySetupProvider.value?.error_message,
-  comfySetupProvider.value?.url,
-))
-
 function providerConnectionStatus(provider) {
   if (provider?.id === 'stimma-cloud' && !isAuthenticated.value) return 'Not signed in'
   if (provider?.enabled === false) return 'Disabled'
@@ -1415,103 +1302,6 @@ onUnmounted(() => {
 // Inline editing state - tracks pending edits per provider per field
 const inlineEdits = ref({})
 
-const formData = ref({
-  type: 'websocket',
-  name: '',
-  command: '',
-  args: '',
-  working_dir: '',
-  url: '',
-  auth_token: '',
-})
-
-const formattedTestResultError = computed(() => formatToolProviderConnectionError(
-  testResult.value?.error,
-  formData.value.url,
-))
-
-/**
- * Convert a name to a URL-safe slug ID
- */
-function nameToSlug(name) {
-  return name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
-}
-
-/**
- * Check if a name is unique among existing providers
- */
-function isNameUnique(name) {
-  const normalizedName = name.trim().toLowerCase()
-  return !props.providers.some(p => p.name.toLowerCase() === normalizedName)
-}
-
-const nameError = computed(() => {
-  if (!formData.value.name.trim()) return null
-  if (!isNameUnique(formData.value.name)) return 'A provider with this name already exists'
-  return null
-})
-
-const canSave = computed(() => {
-  if (!formData.value.name.trim()) return false
-  if (nameError.value) return false
-  if (formData.value.type === 'stdio' && !formData.value.command) return false
-  if (formData.value.type === 'websocket' && !formData.value.url) return false
-  return true
-})
-
-const canTest = computed(() => {
-  if (formData.value.type === 'stdio' && !formData.value.command) return false
-  if (formData.value.type === 'websocket' && !formData.value.url) return false
-  return true
-})
-
-async function testConnection() {
-  if (!canTest.value || testing.value) return false
-
-  testing.value = true
-  testResult.value = null
-
-  try {
-    const body = {
-      type: formData.value.type,
-    }
-
-    if (formData.value.type === 'stdio') {
-      body.command = formData.value.command
-      const parsedArgs = parseArgs(formData.value.args)
-      if (parsedArgs.length > 0) {
-        body.args = parsedArgs
-      }
-      if (formData.value.working_dir) {
-        body.working_dir = formData.value.working_dir
-      }
-    } else {
-      body.url = formData.value.url
-      if (formData.value.auth_token) {
-        body.auth_token = formData.value.auth_token
-      }
-    }
-
-    const response = await fetch('/api/tools/test-connection', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    })
-
-    testResult.value = await response.json()
-    return testResult.value.success === true
-  } catch (err) {
-    testResult.value = {
-      success: false,
-      error: `Network error: ${err.message}`,
-      error_type: 'network',
-    }
-    return false
-  } finally {
-    testing.value = false
-  }
-}
-
 async function testExistingProvider(provider) {
   if (!provider || testing.value) return
   testing.value = true
@@ -1648,77 +1438,6 @@ function getProviderTypeLabel(type) {
   }
 }
 
-/**
- * Parse a shell-style argument string into an array.
- * Supports single quotes, double quotes, and backslash escaping.
- */
-function parseArgs(argsString) {
-  if (!argsString || !argsString.trim()) return []
-
-  const args = []
-  let current = ''
-  let inSingleQuote = false
-  let inDoubleQuote = false
-  let escapeNext = false
-
-  for (let i = 0; i < argsString.length; i++) {
-    const char = argsString[i]
-
-    if (escapeNext) {
-      current += char
-      escapeNext = false
-      continue
-    }
-
-    if (char === '\\' && !inSingleQuote) {
-      escapeNext = true
-      continue
-    }
-
-    if (char === "'" && !inDoubleQuote) {
-      inSingleQuote = !inSingleQuote
-      continue
-    }
-
-    if (char === '"' && !inSingleQuote) {
-      inDoubleQuote = !inDoubleQuote
-      continue
-    }
-
-    if (char === ' ' && !inSingleQuote && !inDoubleQuote) {
-      if (current) {
-        args.push(current)
-        current = ''
-      }
-      continue
-    }
-
-    current += char
-  }
-
-  if (current) {
-    args.push(current)
-  }
-
-  return args
-}
-
-/**
- * Serialize an args array back to a shell-style string.
- * Quotes arguments that contain spaces.
- */
-function serializeArgs(argsArray) {
-  if (!argsArray || argsArray.length === 0) return ''
-
-  return argsArray.map(arg => {
-    if (arg.includes(' ') || arg.includes('"') || arg.includes("'")) {
-      // Use double quotes and escape any double quotes inside
-      return `"${arg.replace(/"/g, '\\"')}"`
-    }
-    return arg
-  }).join(' ')
-}
-
 function toggleProviderMenu(providerId) {
   if (openMenuProvider.value === providerId) {
     openMenuProvider.value = null
@@ -1774,42 +1493,20 @@ async function toggleEnabled(providerId, enabled) {
 function openAddModal() {
   closeProviderDetails()
   addMode.value = 'custom'
-  formData.value = {
-    type: 'websocket',
-    name: '',
-    command: '',
-    args: '',
-    working_dir: '',
-    url: '',
-    auth_token: '',
-  }
-  testResult.value = null
+  addFormKey.value += 1
   showModal.value = true
 }
 
 function openComfySetup() {
   closeProviderDetails()
   addMode.value = 'comfy'
-  const identity = nextComfyUIIdentity(props.providers)
-  formData.value = {
-    type: 'websocket',
-    name: identity.name,
-    command: '',
-    args: '',
-    working_dir: '',
-    url: DEFAULT_COMFYUI_STP_URL,
-    auth_token: '',
-  }
-  testResult.value = null
-  comfyCreatedId.value = null
-  comfyDirty.value = false
+  addFormKey.value += 1
   showModal.value = true
 }
 
 function openDrawThingsSetup() {
   closeProviderDetails()
   addMode.value = 'drawthings'
-  testResult.value = null
   drawThingsCreatedId.value = drawThingsProviders.value[0]?.id || null
   showModal.value = true
 }
@@ -1822,9 +1519,6 @@ function enableDrawThings() {
 }
 
 function closeModal() {
-  // Leaving the ComfyUI setup screen must never lose typed work (Escape while
-  // the URL field is still focused skips the blur commit).
-  commitComfySetup()
   showModal.value = false
 }
 
@@ -2012,75 +1706,22 @@ async function copyAllToolsJson() {
   }
 }
 
-async function saveProvider() {
-  saving.value = true
-  try {
-    const name = formData.value.name.trim()
-    const config = {
-      id: nameToSlug(name),
-      name: name,
-      type: formData.value.type,
-    }
-
-    if (formData.value.type === 'stdio') {
-      config.command = formData.value.command
-      const parsedArgs = parseArgs(formData.value.args)
-      if (parsedArgs.length > 0) {
-        config.args = parsedArgs
-      }
-      if (formData.value.working_dir) {
-        config.working_dir = formData.value.working_dir
-      }
-    } else {
-      config.url = formData.value.url
-      if (formData.value.auth_token) {
-        config.auth_token = formData.value.auth_token
-      }
-    }
-
-    emit('create', config)
-    closeModal()
-  } finally {
-    saving.value = false
-  }
-}
-
-// Save the ComfyUI setup screen's state without any test gate. First save
-// creates the provider; later saves update its URL (which makes the backend
-// reconnect). Creation requires intent — an edited URL or an explicit Done —
-// so opening the screen and backing out untouched adds nothing.
-function commitComfySetup(force = false) {
-  if (addMode.value !== 'comfy' || !showModal.value) return
-  const url = formData.value.url.trim()
-  if (!url) return
-  const existing = comfySetupProvider.value
-  if (existing) {
-    if ((existing.url ?? '') !== url) {
-      emit('update', { providerId: existing.id, data: { url } })
-    }
-    return
-  }
-  if (!force && !comfyDirty.value) return
-  const name = formData.value.name.trim()
-  const config = {
-    id: nameToSlug(name),
-    name,
-    type: 'websocket',
-    url,
-  }
+// The add form checked the connection: add the provider. Settings then shows
+// its page; the setup wizard returns to its list, where the new row reads
+// Connected and Continue moves on.
+function onProviderConnected(config) {
   emit('create', config)
-  comfyCreatedId.value = config.id
-}
-
-function finishComfySetup() {
-  commitComfySetup(true)
   showModal.value = false
+  if (!props.wizard) openProviderDetails(config.id)
 }
 
-function commitWizardStep() {
-  if (props.wizard && showModal.value && addMode.value === 'comfy') {
-    finishComfySetup()
-  }
+/**
+ * The wizard's Continue. An add form left open is connected first; when that
+ * fails, the form shows why and the wizard stays (false).
+ */
+async function commitWizardStep() {
+  if (!props.wizard || !showModal.value || addMode.value === 'drawthings') return true
+  return (await connectForm.value?.submit?.()) ?? true
 }
 
 function confirmDelete(provider) {
