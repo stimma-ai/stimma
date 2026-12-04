@@ -302,7 +302,7 @@ class AntigravityConnection(ProgramConnection):
             log.warning("agy models timed out")
         if rows:
             model_series.save_last_seen(self.kind, [list(r) for r in rows])
-            return reduce_models(rows)
+            return ModelList(reduce_models(rows), live=True)
         saved = model_series.last_seen(self.kind) or [
             [m["id"], m.get("name") or m["id"]] for m in model_series.fallback(self.kind)]
         return ModelList(reduce_models(saved), live=False)

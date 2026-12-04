@@ -118,6 +118,7 @@ def world(monkeypatch, tmp_path, downloads):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("PATH", f"{fakebin}{os.pathsep}/usr/bin{os.pathsep}/bin")
     monkeypatch.setenv("FAKE_PROGRAM_LOG", str(tmp_path / "runs.jsonl"))
+    fakes.let_controls_through(monkeypatch)
     # Nothing in these tests may open a real browser.
     for name in ("DISPLAY", "WAYLAND_DISPLAY", "BROWSER"):
         monkeypatch.delenv(name, raising=False)

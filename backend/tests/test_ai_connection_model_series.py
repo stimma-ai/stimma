@@ -235,6 +235,7 @@ def claude_world(monkeypatch, tmp_path, data_dir):
     monkeypatch.setenv("STIMMA_HARNESS_ISOLATED", "1")
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("FAKE_PROGRAM_LOG", str(tmp_path / "runs.jsonl"))
+    fakes.let_controls_through(monkeypatch)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "should-not-reach-the-program")
     monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "cli")  # as when Stimma itself runs under Claude Code
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
@@ -288,6 +289,85 @@ class TestClaudeModelList:
         monkeypatch.delenv("FAKE_CLAUDE_INIT_FAILS")
         monkeypatch.setenv("FAKE_CLAUDE_INIT", str(FIXTURES / "claude_initialize.json"))
         assert [m.id for m in await CLAUDE.list_models()][0] == "claude-opus-5-5"
+
+
+class TestClaudeEnvironment:
+    """Claude Code starts from an allowlist plus what the connection declares, never Stimma's environment."""
+
+    PLANTED = {
+        "ANTHROPIC_API_KEY": "CANARY-anthropic-key",
+        "ANTHROPIC_CUSTOM_HEADERS": "x-canary: CANARY-header",
+        "CLAUDE_CODE_OAUTH_TOKEN": "CANARY-oauth-token",
+        "SECRET": "CANARY-unrelated-secret",
+    }
+
+    async def test_planted_variables_never_reach_claude_code(self, claude_world, monkeypatch):
+        from ai_connections import claude_launch
+
+        for key, value in self.PLANTED.items():
+            monkeypatch.setenv(key, value)
+        monkeypatch.setenv("LANG", "en_US.UTF-8")
+        monkeypatch.setenv("FAKE_CLAUDE_INIT", str(FIXTURES / "claude_initialize.json"))
+        assert await CLAUDE.read_account(claude_world.located)
+        models = await CLAUDE.fetch_models(claude_world.located)
+        assert models.live is True
+
+        init = next(r for r in claude_world.runs() if r.get("initialize"))
+        assert init["planted"] == {}, "nothing planted in Stimma's environment arrives"
+        declared = CLAUDE.declared_env(claude_world.located)
+        assert declared["CLAUDE_CONFIG_DIR"] == str(CLAUDE.managed.home)
+        names = set(init["env_names"])
+        assert set(declared) <= names and {"PATH", "HOME", "LANG"} <= names
+        allowed = set(claude_launch.environment(declared)) | claude_launch.SDK_SETS
+        assert names <= allowed, f"unexpected variables: {sorted(names - allowed)}"
+        assert init["env"]["CLAUDE_CONFIG_DIR"] == str(CLAUDE.managed.home)
+        assert init["env"]["DISABLE_UPDATES"] == "1"
+        assert "--strict-mcp-config" in init["argv"] and "--setting-sources=" in init["argv"]
+        assert "--mcp-config" not in init["argv"]
+        # Commands run directly (auth status) get the same allowlist.
+        assert all(r["env"]["ANTHROPIC_API_KEY"] is None for r in claude_world.runs())
+
+    def test_environment_is_an_allowlist_plus_what_is_declared(self, monkeypatch):
+        from ai_connections import claude_launch
+
+        source = {"PATH": "/bin", "HOME": "/h", "LC_ALL": "C", "TMPDIR": "/t", "SECRET": "x",
+                  "ANTHROPIC_API_KEY": "x", "CLAUDE_CONFIG_DIR": "/elsewhere", "SYSTEMROOT": "C:\\Windows"}
+        monkeypatch.setattr(claude_launch.sys, "platform", "linux")
+        env = claude_launch.environment({"CLAUDE_CONFIG_DIR": "/mine"}, source)
+        assert env == {"PATH": "/bin", "HOME": "/h", "LC_ALL": "C", "TMPDIR": "/t", "CLAUDE_CONFIG_DIR": "/mine"}
+        monkeypatch.setattr(claude_launch.sys, "platform", "win32")
+        env = claude_launch.environment({}, {**source, "Path": "C:\\bin", "AppData": "C:\\a", "PATHEXT": ".EXE"})
+        assert {"SYSTEMROOT", "Path", "AppData", "PATHEXT"} <= set(env)
+        assert not {"SECRET", "ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR"} & set(env)
+
+    async def test_an_sdk_that_inherits_the_environment_is_refused(self, monkeypatch):
+        import anyio
+        from claude_agent_sdk import ClaudeAgentOptions
+        from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
+
+        from ai_connections import claude_launch
+
+        async def inheriting_connect(self):
+            environ = sys.modules["os"].environ  # bypasses the environment the SDK is handed
+            assert os
+            self._process = await anyio.open_process([sys.executable, "-c", ""], env=dict(environ))
+
+        monkeypatch.setenv("SECRET", "CANARY-unrelated-secret")
+        monkeypatch.setattr(SubprocessCLITransport, "connect", inheriting_connect)
+        monkeypatch.setattr(claude_launch, "_TRANSPORT", None)
+        client = claude_launch.client(ClaudeAgentOptions(cli_path=sys.executable), {})
+        with pytest.raises(claude_launch.EnvironmentNotReplaced):
+            await client._custom_transport.connect()
+        assert getattr(client._custom_transport, "_process", None) is None
+        monkeypatch.setattr(claude_launch, "_TRANSPORT", None)
+
+    def test_options_env_and_session_store_are_refused(self):
+        from claude_agent_sdk import ClaudeAgentOptions
+
+        from ai_connections import claude_launch
+
+        with pytest.raises(ValueError):
+            claude_launch.client(ClaudeAgentOptions(env={"A": "1"}), {})
 
 
 class TestAntigravityModelList:

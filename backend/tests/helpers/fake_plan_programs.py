@@ -71,7 +71,8 @@ elif args[:2] == ["auth", "logout"]:
         os.remove(state)
     print("Successfully logged out.")
 elif "--input-format" in args:
-    record({{"initialize": True}})
+    record({{"initialize": True, "env_names": sorted(os.environ),
+            "planted": {{k: v for k, v in os.environ.items() if "CANARY" in v}}}})
     if os.environ.get("FAKE_CLAUDE_INIT_FAILS"):
         print("Not logged in", file=sys.stderr)
         sys.exit(1)
@@ -179,6 +180,13 @@ else:
     print("unexpected arguments", args, file=sys.stderr)
     sys.exit(2)
 '''
+
+
+def let_controls_through(monkeypatch) -> None:
+    """Claude Code starts from an allowlist; let the fakes' own ``FAKE_*`` switches reach them."""
+    from ai_connections import claude_launch
+
+    monkeypatch.setattr(claude_launch, "PREFIXES", (*claude_launch.PREFIXES, "FAKE_"))
 
 
 def script(kind: str, version: str = "9.1.0") -> str:

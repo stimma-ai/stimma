@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import re
 import secrets
 import sys
@@ -25,7 +24,7 @@ from typing import Optional
 
 from core.logging import get_logger
 
-from . import model_series, programs, sessions
+from . import claude_launch, model_series, programs, sessions
 from .base import Model, ProgramSource
 from .connection import Account, Located, ModelList, ProgramConnection, wait_for_sign_in
 from .programs import ConnectionError_, ManagedProgram, Release
@@ -46,8 +45,6 @@ PLAN_NAMES = {
     "enterprise": "Enterprise",
 }
 AUTH_URL_HINTS = ("oauth", "authorize")
-# Variables the Agent SDK sets or removes itself when it starts Claude Code.
-SDK_SETS = {"CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_AGENT_SDK_VERSION"}
 # How long to wait for Claude Code to hand the browser its address before
 # using the one it printed.
 PRINTED_URL_GRACE = 5.0
@@ -64,16 +61,6 @@ def client_app() -> str:
     except Exception:
         pass
     return "stimma"
-
-
-def _scrubbed(key: str, isolated: bool) -> bool:
-    """Variables that would point Claude Code at another account or another app's session."""
-    keep = {"CLAUDE_CODE_GIT_BASH_PATH"}
-    if not isolated:
-        keep |= {"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"}
-    if key in keep:
-        return False
-    return key.startswith(("ANTHROPIC_", "CLAUDE_", "CLAUDECODE"))
 
 
 def parse_model_id(model_id: str) -> tuple[Optional[str], tuple[int, ...]]:
@@ -187,10 +174,10 @@ class ClaudeConnection(ProgramConnection):
 
     # -- running it ------------------------------------------------------------
 
-    def env(self, located: Located) -> dict:
-        isolated = programs.isolated()
-        env = {k: v for k, v in os.environ.items() if not _scrubbed(k, isolated)}
-        if isolated:
+    def declared_env(self, located: Located) -> dict:
+        """The variables Stimma sets for Claude Code; see ``claude_launch`` for the rest."""
+        env = {}
+        if programs.isolated():
             env["CLAUDE_CONFIG_DIR"] = str(self.managed.home)
         if located.source == "managed":
             # Stimma updates its own copy; Claude Code must not install itself elsewhere.
@@ -198,6 +185,10 @@ class ClaudeConnection(ProgramConnection):
             env["DISABLE_UPDATES"] = "1"
         env["CLAUDE_AGENT_SDK_CLIENT_APP"] = client_app()
         return env
+
+    def env(self, located: Located) -> dict:
+        """Claude Code's whole environment when Stimma runs it directly: an allowlist, never inherited."""
+        return claude_launch.environment(self.declared_env(located))
 
     def workdir(self) -> Path:
         path = programs.programs_root() / "claude-code" / "work"
@@ -289,21 +280,12 @@ class ClaudeConnection(ProgramConnection):
         raw = await self.initialize_models(located)
         if raw:
             model_series.save_last_seen(self.kind, raw)
-            return reduce_models(raw)
+            return ModelList(reduce_models(raw), live=True)
         saved = model_series.last_seen(self.kind)
         if saved is None:
             saved = [{"value": m["id"], "displayName": m.get("name") or m["id"]}
                      for m in model_series.fallback(self.kind)]
         return ModelList(reduce_models(saved), live=False)
-
-    def sdk_env(self, located: Located) -> dict:
-        """``env()`` for the Agent SDK, which starts Claude Code from this process's environment
-        plus these: the variables Stimma keeps from Claude Code are blanked."""
-        env = self.env(located)
-        for key in os.environ:
-            if key not in env and key not in SDK_SETS:
-                env[key] = ""
-        return env
 
     async def initialize_models(self, located: Located, timeout: float = 45.0) -> Optional[list[dict]]:
         """Claude Code's model list, from the Agent SDK's ``initialize`` response.
@@ -311,19 +293,20 @@ class ClaudeConnection(ProgramConnection):
         No prompt is sent, so nothing runs a model. None when Claude Code can't
         answer (for example, before it is signed in).
         """
-        from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
+        from claude_agent_sdk import ClaudeAgentOptions
 
         options = ClaudeAgentOptions(
             cli_path=str(located.path),
             cwd=str(self.workdir()),
-            env=self.sdk_env(located),
             setting_sources=[],
+            mcp_servers={},
+            strict_mcp_config=True,
             system_prompt="",
             tools=[],
             extra_args={"no-session-persistence": None},
             client_app=client_app(),
         )
-        client = ClaudeSDKClient(options)
+        client = claude_launch.client(options, self.declared_env(located))
         try:
             await asyncio.wait_for(client.connect(), timeout)
             info = await client.get_server_info() or {}
