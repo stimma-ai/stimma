@@ -210,3 +210,44 @@ class TestReadiness:
         )
         readiness = settings_route._compute_readiness(settings)
         assert readiness.has_agent_llm is True and "agent_llm" not in readiness.missing
+
+
+class TestLiveListsInPickers:
+    """Each plan's recorded live list, reduced to the newest per series, in the pickers."""
+
+    async def test_plans_show_grouped_by_connection_with_defaults_on_the_newest(self, world):
+        import routes.models as models_route
+        from ai_connections import antigravity, chatgpt, claude
+        from tests.test_ai_connection_model_series import agy_fixture, chatgpt_fixture, claude_fixture
+
+        await picker.plan_connected("claude", claude.reduce_models(claude_fixture()))
+        assert world.roles == {
+            "chat": "claude-plan:claude-opus-5-5", "flow": "claude-plan:claude-opus-5-5",
+            "quick_task": "claude-plan:claude-haiku-5-5", "tool_assistant": "claude-plan:claude-haiku-5-5",
+        }
+
+        world.roles.update({role: "auto" for role in ROLES})
+        world.settings.llm_providers.clear()
+        provider = await chatgpt.sync_model_settings(chatgpt_fixture())
+        await picker.plan_connected("chatgpt", chatgpt.to_models(chatgpt_fixture()), missing=list(ROLES))
+        assert world.roles["chat"] == f"{provider.id}:gpt-6.2-sol"
+        assert world.roles["quick_task"] == f"{provider.id}:gpt-6-luna"
+
+        world.roles.update({role: "auto" for role in ROLES})
+        world.settings.llm_providers = [p for p in world.settings.llm_providers if p.kind != "chatgpt"]
+        await picker.plan_connected("antigravity", antigravity.reduce_models(agy_fixture()))
+        assert world.roles["chat"] == "antigravity-plan:gemini-4-neon"
+        assert world.roles["tool_assistant"] == "antigravity-plan:gemini-4-hydrogen"
+
+        picker.sync_models("claude", claude.reduce_models(claude_fixture()))
+        await chatgpt.sync_model_settings(chatgpt_fixture())
+        payload = await models_route.get_available_models()
+        groups: dict[str, list[str]] = {}
+        for m in payload["models"]:
+            if m.get("provider_kind") in ("claude", "chatgpt", "antigravity"):
+                groups.setdefault(m["provider_name"], []).append(m["name"])
+        assert groups == {
+            "Claude": ["Opus 5.5", "Sonnet 5.5", "Haiku 5.5"],
+            "ChatGPT": ["GPT-6.2 Sol", "GPT-6.2 Astra", "GPT-6.1 Terra", "GPT-6 Luna"],
+            "Antigravity": ["Gemini 4 Neon", "Gemini 4 Hydrogen", "Gemini 4 Carbon"],
+        }
