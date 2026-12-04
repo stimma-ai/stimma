@@ -1103,6 +1103,44 @@ async def test_a_card_saved_by_the_earlier_loop_runs_exactly_the_approved_call(c
     assert not (Path(get_workspace(local_chat)) / "later.txt").exists()
 
 
+@pytest.mark.parametrize("card", ["approval", "question"])
+async def test_an_outside_answer_to_an_earlier_loops_card_waits_for_the_turn(db_session, local_chat, events, fake,
+                                                                              card):
+    """The outside job runner answers with wait=True and reads the turn's outcome right after."""
+    from agent.hitl import HumanActionRequest
+    from database import Chat, ChatItem
+    from routes.chats import HITLResponseRequest, apply_human_response
+
+    reply = f"Turn after the {card}."
+    async with db_session() as session:
+        chat = await session.get(Chat, local_chat)
+        settings = json.loads(chat.generation_settings or "{}")
+        if card == "approval":
+            settings["_v2_pending"] = {
+                "tool_name": "bash", "tool_call_id": "call_outside_1",
+                "fn_arguments": json.dumps({"command": "echo outside-approved", "purpose": "check"}),
+                "remaining_tool_calls": [], "turn": 1, "llm_provider_state": None,
+            }
+            request = HumanActionRequest(type="v2_tool_permission", prompt="Run a shell command?",
+                                         node_id="call_outside_1", tool_call_id="call_outside_1",
+                                         v2_tool_args={"command": "echo outside-approved", "_v2_tool_name": "bash"})
+            answer = HITLResponseRequest(approved=True, scope="once")
+        else:
+            settings["_v2_ask_pending"] = {"tool_call_id": "call_outside_2"}
+            request = HumanActionRequest(type="ask_user", prompt="Square or wide?", node_id="call_outside_2",
+                                         tool_call_id="call_outside_2")
+            answer = HITLResponseRequest(answer="square")
+        chat.generation_settings = json.dumps(settings)
+        session.add(ChatItem(chat_id=local_chat, item_type="hitl_request", item_metadata=json.dumps(request.to_dict())))
+        await session.commit()
+    answer.request_item_id = (await items(db_session, local_chat, "hitl_request"))[-1].id
+    fake.script(Reply(text=reply))
+    async with db_session() as session:
+        await asyncio.wait_for(apply_human_response(local_chat, answer, session, wait=True), 60)
+    assert reply in [i.message_text for i in await items(db_session, local_chat, "assistant_message")], \
+        "returned before the turn the answer started was over"
+
+
 def get_workspace(chat_id):
     from agent.v2.workspace import get_workspace_dir
     return get_workspace_dir(chat_id, None)

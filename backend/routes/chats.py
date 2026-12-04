@@ -2938,6 +2938,7 @@ async def apply_human_response(
             action_type=action_type,
             response_persisted=response_persisted,
             tool_call_id=pending_action.get("tool_call_id"),
+            wait=wait,
         )
         log.info("resume_agent_after_hitl completed")
     else:

@@ -39,13 +39,14 @@ async def abort_plan(chat, session, ws_manager, stop_marker=False, keep_generati
 
 
 async def resume_agent_after_hitl(chat, response_data, session, ws_manager, action_type=None,
-                                  response_persisted=False, tool_call_id=None):
+                                  response_persisted=False, tool_call_id=None, wait=False):
     """Resume the agent after a human-in-the-loop action.
 
     action_type is the answered request's type; without it, the newest
     request decides. response_persisted: the hitl_response is already saved.
     tool_call_id: the answered request's call, which the saved resume point
-    must still belong to.
+    must still belong to. wait: on a runtime chat, return once the turn the
+    answer starts is over (the earlier loop always runs it before returning).
     """
     import json
     from sqlalchemy import select
@@ -56,6 +57,9 @@ async def resume_agent_after_hitl(chat, response_data, session, ws_manager, acti
         # A pause saved by an earlier version: its answer goes to the chat's
         # actor as the next turn's input; the earlier loop never resumes.
         await _answer_legacy_pause(chat, response_data, session)
+        if wait:
+            # Like a runtime card's answer: the caller (an outside job) reads the turn's outcome next.
+            await runtime_chats.wait_idle(chat.id)
         return
 
     if action_type is None:
