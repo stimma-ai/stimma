@@ -1435,6 +1435,16 @@ async def lifespan(app: FastAPI):
                 log.exception("chat runtime recovery failed")
         background_tasks.append(asyncio.create_task(_recover_chat_runtime()))
 
+        # Antigravity's leftovers (conversations of deleted chats and PIN sessions):
+        # removed in the background, a few at a time; serving never waits for them.
+        async def _sweep_chat_runtime_leftovers():
+            try:
+                from agent_runtime.actor import sweep_after_startup
+                await sweep_after_startup()
+            except Exception:
+                log.exception("removing the chat runtime's leftovers failed")
+        background_tasks.append(asyncio.create_task(_sweep_chat_runtime_leftovers()))
+
         await ensure_delete_worker_started()
 
         from drag_snapshots import cleanup_loop as cleanup_drag_snapshots

@@ -1975,6 +1975,58 @@ async def test_a_chat_whose_actor_wont_end_is_not_deleted(client, db_session, mo
     assert response.status_code == 200
 
 
+async def test_startup_never_waits_for_agy_and_its_leftovers_go_a_few_at_a_time(db_session, monkeypatch, tmp_path):
+    from ai_connections.antigravity import provider as agy
+    from ai_connections.connection import Located
+    from agent_runtime import actor as actor_module
+    from agent_runtime.drivers import acp
+    from database import RuntimeSession
+
+    chat_id = await _chat(db_session, "Deleted on Antigravity")
+    ids = [f"conversation-left-{i}" for i in range(5)]
+    async with db_session() as session:
+        session.add_all([RuntimeSession(chat_id=chat_id, driver="antigravity", model="gemini-x", binding="b",
+                                        persist=True, state="forgetting", vendor_session_id=i) for i in ids])
+        await session.commit()
+    calls, running, most = [], 0, 0
+    release = asyncio.Event()
+
+    async def forget_session(program, store, session_id, declared, cwd=None, timeout=None):
+        nonlocal running, most
+        calls.append((session_id, timeout))
+        running += 1
+        most = max(most, running)
+        try:
+            await release.wait()  # agy is slow to answer
+        finally:
+            running -= 1
+        return True
+
+    async def locate():
+        return Located(path=tmp_path / "agy", source="own")
+
+    monkeypatch.setattr(acp, "forget_session", forget_session)
+    monkeypatch.setattr(agy, "locate", locate)
+
+    await asyncio.wait_for(actor_module.settle_at_startup(), 5)
+    assert calls == [], "startup's settlement runs no agy"
+
+    sweeping = asyncio.create_task(actor_module.sweep_after_startup())
+    async with asyncio.timeout(5):
+        while len(calls) < acp.BACKGROUND_REMOVALS:
+            await asyncio.sleep(0.01)
+    await asyncio.sleep(0.1)
+    assert len(calls) == acp.BACKGROUND_REMOVALS, "a few at a time"
+    release.set()
+    await asyncio.wait_for(sweeping, 5)
+    assert sorted(i for i, _ in calls) == ids and most == acp.BACKGROUND_REMOVALS
+    assert {t for _, t in calls} == {acp.BACKGROUND_REMOVE_SECONDS}
+    async with db_session() as session:
+        states = (await session.execute(select(RuntimeSession.state).where(
+            RuntimeSession.chat_id == chat_id))).scalars().all()
+    assert states == ["closed"] * len(ids), "each closed in its own transaction once removed"
+
+
 # -- a steer left over at the end of a turn ------------------------------------------------------------
 
 

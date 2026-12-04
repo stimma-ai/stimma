@@ -178,8 +178,23 @@ async def end_actors(chat_ids: list[int], profile_id: Optional[str] = None) -> l
     return running
 
 
+async def after_deleted(chat_ids: list[int], profile_id: Optional[str] = None) -> None:
+    """Once the deletion has committed: end any actor a message started meanwhile (its next turn sees the
+    deletion), and remove the chats' Antigravity conversations in the background."""
+    profile_id = profile_id or _profile()
+    if not chat_ids:
+        return
+    await end_actors(chat_ids, profile_id)
+    from .drivers.acp import remove_later
+    remove_later(profile_id, chat_ids)
+
+
 async def forget_chats(session, chat_ids: list[int], profile_id: Optional[str] = None) -> None:
-    """Chats deleted (their actors ended by :func:`end_actors`): revoke their tokens, remove their transcripts."""
+    """Chats deleted (their actors ended by :func:`end_actors`): revoke their tokens, remove their transcripts.
+
+    In the deletion's transaction. Antigravity's conversations are only
+    marked here; :func:`after_deleted` removes them once it commits.
+    """
     from .mcp.grants import grants
     from .sessions import remove_chat_transcripts
 

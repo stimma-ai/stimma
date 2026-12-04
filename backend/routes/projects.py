@@ -296,9 +296,9 @@ async def delete_project(project_id: int, session: AsyncSession = Depends(get_db
     project.updated_at = deleted_at
     await session.commit()
     if deleted_chat_ids:
-        from routes.chats import _end_chat_actors_started_meanwhile
+        from routes.chats import _after_chats_deleted
 
-        await _end_chat_actors_started_meanwhile(deleted_chat_ids)
+        await _after_chats_deleted(deleted_chat_ids)
 
     await _cancel_project_jobs(session, project_id)
     if deleted_flow_ids:

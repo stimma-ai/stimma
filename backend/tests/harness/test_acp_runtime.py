@@ -599,8 +599,7 @@ async def test_a_pin_session_whose_removal_fails_is_tried_again(client, db_sessi
         assert row.state != "closed"  # agy said no: kept, to try again
         session_id = row.vendor_session_id
     fake.script()
-    async with db_session() as session:
-        await acp.sweep(session)
+    await acp.sweep("default")
     async with db_session() as session:
         row = (await session.execute(select(RuntimeSession).where(RuntimeSession.chat_id == chat))).scalar_one()
         assert row.state == "closed"

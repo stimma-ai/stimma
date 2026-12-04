@@ -1066,11 +1066,25 @@ async def settle_at_startup(*, queue=None) -> list[tuple[str, int]]:
             async with db.async_session_maker() as session:
                 await settle_lost_jobs(session, profile_id)
                 await intents.reconcile(session)
-                from .drivers.acp import sweep as sweep_agy
-                await sweep_agy(session)
                 await inputs.requeue_all_sent(session)
                 pending += [(profile_id, chat_id) for chat_id in await inputs.chats_with_queued(session)]
     return pending
+
+
+async def sweep_after_startup() -> None:
+    """Antigravity's leftovers (conversations of deleted chats and PIN sessions, PIN session folders).
+
+    Run as a background task once the backend serves; startup never waits
+    for it (each removal runs agy, a few at a time, with a short timeout).
+    """
+    from database_registry import get_database_registry
+    from core.profile_context import ProfileScope
+
+    from .drivers.acp import sweep as sweep_agy
+
+    for profile in get_database_registry().list_profiles():
+        with ProfileScope(profile["id"]):
+            await sweep_agy(profile["id"])
 
 
 async def recover(*, serving=None, pending: Optional[list[tuple[str, int]]] = None) -> None:

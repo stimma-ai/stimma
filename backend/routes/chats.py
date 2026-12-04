@@ -1105,12 +1105,11 @@ async def _end_chat_actors(chat_ids: list[int]) -> None:
         raise HTTPException(status_code=409, detail="A chat is still stopping. Try again in a moment.")
 
 
-async def _end_chat_actors_started_meanwhile(chat_ids: list[int]) -> None:
-    """After the deletion commits: an actor a message started during it ends too (its next turn sees the deletion)."""
+async def _after_chats_deleted(chat_ids: list[int]) -> None:
+    """After the deletion commits: an actor a message started during it ends too, and agy's conversations go."""
     from agent_runtime import chats as runtime_chats
 
-    if chat_ids:
-        await runtime_chats.end_actors(chat_ids)
+    await runtime_chats.after_deleted(chat_ids)
 
 
 async def _cancel_chat_work(
@@ -1173,7 +1172,7 @@ async def delete_chat(
     chat.deleted_at = deleted_at
     await _cancel_chat_work(session, [chat_id], deleted_at)
     await session.commit()
-    await _end_chat_actors_started_meanwhile([chat_id])
+    await _after_chats_deleted([chat_id])
 
     # Broadcast chat deletion via WebSocket
     await ws_manager.broadcast("chat_deleted", {
@@ -1212,7 +1211,7 @@ async def batch_delete_chats(
     await _cancel_chat_work(session, chat_ids, deleted_at)
 
     await session.commit()
-    await _end_chat_actors_started_meanwhile(chat_ids)
+    await _after_chats_deleted(chat_ids)
 
     # Broadcast deletion for each chat
     from object_hash import salted_hash

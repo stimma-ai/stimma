@@ -125,6 +125,11 @@ AUTH_SECONDS = 20.0
 MCP_ATTACH_SECONDS = 20.0
 CANCEL_SECONDS = 10.0
 REQUEST_SECONDS = 60.0
+# Removing a conversation runs agy. A closing session waits up to REMOVE_SECONDS; the
+# removals left over at startup or by a chat deletion run in the background, a few at a time.
+REMOVE_SECONDS = 60.0
+BACKGROUND_REMOVE_SECONDS = 15.0
+BACKGROUND_REMOVALS = 2
 
 CAPABILITIES = Capabilities(
     steer="next_turn", cancel_reaches_tools=True, parallel_tools="all", truncate_tail=False,
@@ -1533,7 +1538,7 @@ async def _tools_attached(endpoint, grant_id: str) -> bool:
 
 
 async def forget_session(program: str, store: Store, session_id: str, declared: dict,
-                         cwd: Optional[str] = None) -> bool:
+                         cwd: Optional[str] = None, timeout: float = REMOVE_SECONDS) -> bool:
     """Remove one session's conversation from the store it was made in. True when it's gone (or already was)."""
     import sys
 
@@ -1560,7 +1565,8 @@ async def forget_session(program: str, store: Store, session_id: str, declared: 
         env_vars["DBUS_SESSION_BUS_ADDRESS"] = "disabled:"
     try:
         res = await programs.run([program, "conversations", "clean", "--yes", session_id],
-                                 env=claude_launch.environment(env_vars), cwd=Path(cwd) if cwd else None, timeout=60)
+                                 env=claude_launch.environment(env_vars), cwd=Path(cwd) if cwd else None,
+                                 timeout=timeout)
     except Exception as exc:  # noqa: BLE001 - tried again later
         log.warning("couldn't run agy to remove a conversation", error=type(exc).__name__)
         return False
@@ -1587,8 +1593,14 @@ async def _mark_closed(profile_id: str, row_id: int) -> None:
         log.warning("couldn't record a removed agy conversation", exc_info=True)
 
 
-async def _forget_rows(rows: list) -> int:
-    """Remove each row's conversation from its own store; a row is closed only once that worked."""
+async def _forget_rows(rows: list, *, timeout: float = REMOVE_SECONDS, concurrency: int = 1,
+                       profile_id: Optional[str] = None) -> int:
+    """Remove each row's conversation from its own store; a row is closed only once that worked.
+
+    With ``profile_id`` each closed row is also committed at once, in a short
+    transaction of its own (the rows are a detached snapshot); otherwise the
+    caller's session commits them.
+    """
     from ai_connections.antigravity import provider as agy
     from config import get_settings
 
@@ -1599,26 +1611,34 @@ async def _forget_rows(rows: list) -> int:
         return 0  # tried again once agy is back
     provider = next((p for p in get_settings().llm_providers if p.kind == DRIVER and not p.deleted_at), None)
     declared = agy.chat_env(located, dict(getattr(provider, "env", {}) or {}))
-    removed = 0
-    for row in rows:
-        if row.vendor_session_id in _LIVE_SESSIONS:
-            continue
-        if not row.vendor_session_id:
+    limit = asyncio.Semaphore(max(1, concurrency))
+
+    async def one(row) -> int:
+        async with limit:
+            if row.vendor_session_id in _LIVE_SESSIONS:
+                return 0
+            if row.vendor_session_id:
+                store = Store.from_json(row.transcript_files) or Store(
+                    home=declared.get("HOME") or declared.get("USERPROFILE") or str(Path.home()))
+                if not await forget_session(str(located.path), store, row.vendor_session_id, declared,
+                                            str(agy.workdir()), timeout=timeout):
+                    return 0
             row.state = "closed"
-            continue
-        store = Store.from_json(row.transcript_files) or Store(
-            home=declared.get("HOME") or declared.get("USERPROFILE") or str(Path.home()))
-        if await forget_session(str(located.path), store, row.vendor_session_id, declared, str(agy.workdir())):
-            row.state = "closed"
-            removed += 1
-    return removed
+            if profile_id is not None:
+                await _mark_closed(profile_id, row.id)
+            return 1 if row.vendor_session_id else 0
+
+    return sum(await asyncio.gather(*(one(row) for row in rows)))
 
 
 async def remove_conversations(session, chat_id: int) -> int:
-    """Chat deleted: agy's conversations for every session the chat used go too, each from its own store.
+    """Chat deleted: every session the chat used is marked for removal, in the deletion's transaction.
 
-    A removal that fails leaves its row ``forgetting``, tried again at the
-    chat runtime's next start and whenever a chat starts an agy session.
+    agy isn't run here (it would hold the deletion's write lock while it
+    runs); once the deletion commits, :func:`remove_in_background` removes
+    each conversation from its own store. A removal that fails leaves its
+    row ``forgetting``, tried again at the chat runtime's next start and
+    whenever a chat starts an agy session. Returns how many were marked.
     """
     from sqlalchemy import select
 
@@ -1629,11 +1649,10 @@ async def remove_conversations(session, chat_id: int) -> int:
         RuntimeSession.state != "closed"))).scalars().all()
     for row in rows:
         row.state = "forgetting"
-    return await _forget_rows(list(rows))  # the deletion commits it, with the chat
+    return len(rows)
 
 
-async def retry_pending(session, chat_id: Optional[int] = None) -> int:
-    """Try again the removals that didn't finish: deleted chats' sessions, and PIN sessions' conversations."""
+def _pending_query(chat_ids: Optional[list[int]] = None):
     from sqlalchemy import and_, or_, select
 
     from database import RuntimeSession
@@ -1642,14 +1661,53 @@ async def retry_pending(session, chat_id: Optional[int] = None) -> int:
         RuntimeSession.driver == DRIVER,
         or_(RuntimeSession.state == "forgetting",
             and_(RuntimeSession.persist.is_(False), RuntimeSession.state != "closed")))
-    if chat_id is not None:
-        query = query.where(RuntimeSession.chat_id == chat_id)
-    rows = (await session.execute(query)).scalars().all()
+    if chat_ids is not None:
+        query = query.where(RuntimeSession.chat_id.in_(chat_ids))
+    return query
+
+
+async def retry_pending(session, chat_id: Optional[int] = None) -> int:
+    """Try again the removals that didn't finish: deleted chats' sessions, and PIN sessions' conversations."""
+    rows = (await session.execute(_pending_query(None if chat_id is None else [chat_id]))).scalars().all()
     if not rows:
         return 0
     removed = await _forget_rows(list(rows))
     await session.commit()
     return removed
+
+
+async def remove_in_background(profile_id: str, chat_ids: Optional[list[int]] = None) -> int:
+    """The removals still pending (all of them, or these chats'), never in a transaction or on the serving path.
+
+    The rows are read in a short transaction and detached; agy runs at most
+    :data:`BACKGROUND_REMOVALS` at a time, each for at most
+    :data:`BACKGROUND_REMOVE_SECONDS`, and each row is closed in its own
+    short transaction once its removal worked. What fails stays pending.
+    """
+    from .. import actor as actor_module
+
+    async with actor_module._db(profile_id).async_session_maker() as session:
+        rows = list((await session.execute(_pending_query(chat_ids))).scalars().all())
+        session.expunge_all()
+    return await _forget_rows(rows, timeout=BACKGROUND_REMOVE_SECONDS, concurrency=BACKGROUND_REMOVALS,
+                              profile_id=profile_id)
+
+
+_background: set[asyncio.Task] = set()
+
+
+def remove_later(profile_id: str, chat_ids: Optional[list[int]] = None) -> asyncio.Task:
+    """:func:`remove_in_background` as a task of its own (after a chat deletion commits)."""
+    async def run() -> None:
+        try:
+            await remove_in_background(profile_id, chat_ids)
+        except Exception:  # noqa: BLE001 - tried again at the next start
+            log.warning("removing agy conversations failed", exc_info=True)
+
+    task = asyncio.create_task(run(), name="agy-conversation-removal")
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+    return task
 
 
 def _sweep_folders() -> int:
@@ -1669,11 +1727,15 @@ def _sweep_folders() -> int:
     return removed
 
 
-async def sweep(session) -> None:
-    """At startup: removals that didn't finish, and PIN session folders left behind."""
+async def sweep(profile_id: str) -> None:
+    """After startup, in the background: removals that didn't finish, and PIN session folders left behind.
+
+    Startup never waits for it: serving and the generation workers start
+    first, and live sessions and folders are never touched.
+    """
     global _swept_folders
     try:
-        await retry_pending(session)
+        await remove_in_background(profile_id)
     except Exception:  # noqa: BLE001 - tried again next time
         log.warning("retrying agy conversation removals failed", exc_info=True)
     if not _swept_folders:
