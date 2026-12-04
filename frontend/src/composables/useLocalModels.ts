@@ -51,8 +51,8 @@ const store = reactive({
   loaded: false,
   /** `${providerId}\n${modelId}` -> the failed check, for this session. */
   failures: {} as Record<string, ProviderModel>,
-  /** The one check running anywhere in the app. */
-  testing: null as null | { providerId: string; modelId: string; startedAt: number },
+  /** The check running on each server (one at a time per server; servers check in parallel). */
+  testing: {} as Record<string, { modelId: string; startedAt: number }>,
 })
 
 function api() { return getApiBase() }
@@ -148,8 +148,11 @@ function failureFor(providerId: string, modelId: string) {
 }
 
 function isTesting(providerId: string, modelId: string) {
-  return store.testing?.providerId === providerId && store.testing.modelId === modelId
+  return store.testing[providerId]?.modelId === modelId
 }
+
+// Each server's running check; a second check on the same server waits for it.
+const queues: Record<string, Promise<unknown>> = {}
 
 /**
  * Run the model check for one model. `turnOn` saves it switched on when it
@@ -160,8 +163,25 @@ async function check(
   served: { id: string; name: string; context_length?: number | null },
   { turnOn = false }: { turnOn?: boolean } = {},
 ): Promise<ProviderModel | null> {
-  if (store.testing) return null
-  store.testing = { providerId, modelId: served.id, startedAt: Date.now() }
+  const before = queues[providerId]
+  const run = (async () => {
+    if (before) await before.catch(() => {})
+    return runCheck(providerId, served, turnOn)
+  })()
+  queues[providerId] = run
+  try {
+    return await run
+  } finally {
+    if (queues[providerId] === run) delete queues[providerId]
+  }
+}
+
+async function runCheck(
+  providerId: string,
+  served: { id: string; name: string; context_length?: number | null },
+  turnOn: boolean,
+): Promise<ProviderModel | null> {
+  store.testing[providerId] = { modelId: served.id, startedAt: Date.now() }
   const failureKey = key(providerId, served.id)
   try {
     const saved = providerById(providerId)?.models.find(model => model.model_id === served.id)
@@ -201,7 +221,7 @@ async function check(
     await saveModel(providerId, next)
     return next
   } finally {
-    store.testing = null
+    delete store.testing[providerId]
   }
 }
 

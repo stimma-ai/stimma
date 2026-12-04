@@ -1,9 +1,11 @@
 <script setup lang="ts">
-// Setup, step 2. With AI connected it says so and leads with Start creating;
-// image and video generation is an optional "too" underneath. Without AI it's
-// just the generation choices: Stimma Credits, your own ComfyUI (one button
-// checks and adds it), or any STP server.
-import { computed, onMounted, ref } from 'vue'
+// Setup, step 2. With AI connected it says so, and image and video generation
+// is an optional "too" underneath; Start creating sits below everything, so
+// it's the way on whether or not you add generation. Without AI it's just the
+// generation choices: Stimma Credits, your own ComfyUI (one button checks and
+// adds it), or any STP server.
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { useWebSocket } from '../../composables/useWebSocket'
 import { useAuth } from '../../composables/useAuth'
 import { usePrivacyLockdown } from '../../composables/usePrivacyLockdown'
 import { useSettingsApi } from '../../composables/useSettingsApi'
@@ -22,7 +24,7 @@ const props = defineProps<{
   /** The AI connected in step 1, by name ("Claude", "OpenRouter"), "Your AI" for local models; '' when none. */
   aiName: string
 }>()
-const emit = defineEmits<{ start: []; changed: [] }>()
+const emit = defineEmits<{ changed: [] }>()
 
 const hasAI = computed(() => Boolean(props.aiName))
 const local = computed(() => props.aiName === 'Your AI')
@@ -68,6 +70,17 @@ const stpOpen = ref(false)
 const addedHere = ref<string[]>([])
 const stpError = ref('')
 
+const COMFY_GUIDE_URL = 'https://stimma.ai/link/comfyui'
+
+async function openComfyGuide() {
+  try {
+    const { desktop } = await import('../../desktop')
+    await desktop.openExternal(COMFY_GUIDE_URL)
+  } catch {
+    window.open(COMFY_GUIDE_URL, '_blank', 'noopener,noreferrer')
+  }
+}
+
 const comfy = computed(() => providers.value.find(provider => isComfyUIProvider(provider) && provider.enabled !== false) || null)
 const comfyLine = computed(() => {
   const provider = comfy.value
@@ -87,7 +100,13 @@ async function loadProviders() {
 }
 
 async function add(config: ToolProviderConfig, toolCount: number | null) {
-  await createToolProvider(config)
+  try {
+    await createToolProvider(config)
+  } catch (error: any) {
+    // Already there (an earlier add that this page lost track of): it's added.
+    await loadProviders()
+    if (!providers.value.some(provider => provider.id === config.id && provider.url === config.url)) throw error
+  }
   // Shown connected at once; the list catches up with the server's copy.
   providers.value = [...providers.value.filter(provider => provider.id !== config.id), { ...config, enabled: true, status: 'connected', tool_count: toolCount }]
   emit('changed')
@@ -98,12 +117,16 @@ async function addComfy() {
   if (comfyChecking.value) return
   comfyChecking.value = true
   comfyFailure.value = null
-  const identity = nextComfyUIIdentity(providers.value)
-  const config: ToolProviderConfig = { id: identity.id, name: identity.name, type: 'websocket', url: comfyUIStpUrl(comfyAddress.value) }
+  const url = comfyUIStpUrl(comfyAddress.value)
   try {
+    // Ask the server what's added, not this page's copy.
+    await loadProviders()
+    if (comfy.value) return
+    const identity = nextComfyUIIdentity(providers.value)
+    const config: ToolProviderConfig = { id: identity.id, name: identity.name, type: 'websocket', url }
     const result = await checkToolProvider(config)
     if (!result.ok) {
-      comfyFailure.value = result.failure
+      comfyFailure.value = comfyProblem(result.failure)
       return
     }
     await add(config, result.toolCount)
@@ -112,6 +135,12 @@ async function addComfy() {
   } finally {
     comfyChecking.value = false
   }
+}
+
+/** ComfyUI answered but has no Stimma extension: say so rather than "couldn't connect". */
+function comfyProblem(failure: ToolProviderError): ToolProviderError {
+  if (failure.title !== 'Couldn’t connect') return failure
+  return { title: 'Stimma extension not found', message: 'Install the Stimma extension in ComfyUI, restart ComfyUI, and try again.' }
 }
 
 async function stpConnected(config: ToolProviderConfig, result: { tool_count?: number | null }) {
@@ -123,7 +152,18 @@ async function stpConnected(config: ToolProviderConfig, result: { tool_count?: n
     stpError.value = error?.response?.data?.detail || error?.message || 'Could not add that server.'
   }
 }
-onMounted(loadProviders)
+// A server added or reconnecting elsewhere (or by an earlier add) shows here.
+const { on, off } = useWebSocket()
+const refresh = () => { void loadProviders() }
+onMounted(() => {
+  void loadProviders()
+  on('provider_status_changed', refresh)
+  on('tools_updated', refresh)
+})
+onUnmounted(() => {
+  off('provider_status_changed', refresh)
+  off('tools_updated', refresh)
+})
 </script>
 
 <template>
@@ -133,7 +173,6 @@ onMounted(loadProviders)
       <template v-if="hasAI">
         <h1 class="mt-4 font-brand text-[34px] font-semibold leading-[1.15] tracking-tight text-content compact:text-[28px]" data-testid="setup-ready-title">{{ aiName }} is ready</h1>
         <p class="mx-auto mt-2.5 max-w-[460px] text-[14px] leading-relaxed text-content-secondary">{{ local ? 'Tell it what you want to make.' : `Tell ${aiName} what you want to make.` }}</p>
-        <button type="button" data-testid="setup-start" class="mt-7 rounded-lg bg-accent px-6 py-2.5 text-sm font-semibold text-accent-on transition-colors duration-150 hover:bg-accent/90 focus-visible:outline-none focus-visible:ring-2 ring-accent/60 ring-offset-2 ring-offset-base" @click="emit('start')">Start creating</button>
       </template>
       <template v-else>
         <h1 class="mt-4 font-brand text-[34px] font-semibold leading-[1.15] tracking-tight text-content compact:text-[28px]">Add image and video generation</h1>
@@ -141,7 +180,7 @@ onMounted(loadProviders)
       </template>
     </div>
 
-    <div v-if="hasAI" class="mt-12 border-t border-edge-subtle pt-6 text-center">
+    <div v-if="hasAI" class="mt-10 text-center">
       <div class="text-[14px] font-medium text-content">Want image and video generation too?</div>
     </div>
 
@@ -194,7 +233,11 @@ onMounted(loadProviders)
           <span v-if="comfy" class="flex items-center gap-1.5 text-xs font-medium text-green-400"><span class="h-2 w-2 rounded-full bg-green-500" />Connected</span>
         </div>
         <template v-if="!comfy">
-          <div class="mt-3 flex items-center gap-2 pl-[52px] compact:pl-0">
+          <p class="mt-3 pl-[52px] text-xs leading-relaxed text-content-secondary compact:pl-0" data-testid="setup-comfy-extension">
+            Install the Stimma extension in ComfyUI first.
+            <a :href="COMFY_GUIDE_URL" target="_blank" rel="noopener noreferrer" class="whitespace-nowrap font-medium text-accent-hi hover:text-accent" @click.prevent="openComfyGuide">Setup guide ↗</a>
+          </p>
+          <div class="mt-2.5 flex items-center gap-2 pl-[52px] compact:pl-0">
             <input
               v-model="comfyAddress"
               :disabled="comfyChecking"

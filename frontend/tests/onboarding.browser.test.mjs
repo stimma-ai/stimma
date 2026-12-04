@@ -24,7 +24,7 @@ const session = (kind, phase, extra = {}) => ({ kind, id: `${kind}-1`, phase, pr
  * `failing` maps a model to the check it fails. Sign-in sessions step
  * through `sessionPhases`, one per poll.
  */
-async function boot(t, { served = [], failing = {}, profileDelayMs = 300, sessionPhases = [] } = {}) {
+async function boot(t, { served = [], failing = {}, profileDelayMs = 300, sessionPhases = [], comfyError = '' } = {}) {
   const browser = await chromium.launch()
   t.after(() => browser.close())
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } })
@@ -47,7 +47,8 @@ async function boot(t, { served = [], failing = {}, profileDelayMs = 300, sessio
     folderPatches: [],
     polls: 0,
   }
-  const server = { id: 'local-1', kind: 'local', name: 'box:1234', base_url: 'http://box:1234/v1', enabled: true, models: [] }
+  // Local servers, added as local-1, local-2, … in order.
+  const servers = {}
   const hasAgent = () => state.providers.some(p => p.api_key_set || p.models.some(m => m.enabled && m.last_test_passed))
     || Object.values(state.plans).some(p => p.state === 'connected')
 
@@ -72,7 +73,9 @@ async function boot(t, { served = [], failing = {}, profileDelayMs = 300, sessio
       state.folderPatches.push(state.folders.map(f => f.path))
       return route.fulfill({ json: { folders: state.folders } })
     }
-    if (path.endsWith('/tools/test-connection')) return route.fulfill({ json: { success: true, tool_count: 14 } })
+    if (path.endsWith('/tools/test-connection')) {
+      return route.fulfill({ json: comfyError ? { success: false, error: comfyError } : { success: true, tool_count: 14 } })
+    }
     if (path.endsWith('/settings/tool-providers') && method === 'POST') {
       const body = request.postDataJSON()
       state.toolCreates.push(body)
@@ -102,8 +105,11 @@ async function boot(t, { served = [], failing = {}, profileDelayMs = 300, sessio
     if (path.endsWith('/models/providers') && method === 'POST') {
       const body = request.postDataJSON()
       if (body.kind === 'local') {
-        state.providers.push(server)
-        return route.fulfill({ json: server })
+        const id = `local-${Object.keys(servers).length + 1}`
+        const host = String(body.base_url).replace(/^https?:\/\//, '').replace(/\/v1$/, '')
+        servers[id] = { id, kind: 'local', name: host, base_url: `http://${host}/v1`, enabled: true, models: [] }
+        state.providers.push(servers[id])
+        return route.fulfill({ json: servers[id] })
       }
       state.keys.push(body)
       // The backend switches on starter models when a key is saved.
@@ -112,21 +118,24 @@ async function boot(t, { served = [], failing = {}, profileDelayMs = 300, sessio
       return route.fulfill({ json: keyed })
     }
     if (path.endsWith('/models/providers')) return route.fulfill({ json: { providers: state.providers } })
-    if (path.endsWith('/models/providers/local-1/models')) return route.fulfill({ json: { models: served } })
-    if (path.endsWith('/models/providers/local-1/models/profile')) {
+    match = path.match(/\/models\/providers\/(local-\d+)(\/.*)?$/)
+    const local = match && servers[match[1]]
+    if (local && match[2] === '/models') return route.fulfill({ json: { models: served } })
+    if (local && match[2] === '/models/profile') {
       const body = request.postDataJSON()
       state.profile.push(body.model_id)
       await new Promise(resolve => setTimeout(resolve, profileDelayMs))
       const failed = failing[body.model_id]
       const results = Object.fromEntries(CHECKS.map(key => [key, { passed: key !== failed }]))
-      return route.fulfill({ json: { model: { id: `local-1:${body.model_id}`, model_id: body.model_id, name: body.name, enabled: false, max_context_tokens: 32768, reasoning: { mode: 'optional' }, last_tested_at: '2026-01-01T00:00:00Z', last_test_passed: !failed, last_test_results: results } } })
+      return route.fulfill({ json: { model: { id: `${local.id}:${body.model_id}`, model_id: body.model_id, name: body.name, enabled: false, max_context_tokens: 32768, reasoning: { mode: 'optional' }, last_tested_at: '2026-01-01T00:00:00Z', last_test_passed: !failed, last_test_results: results } } })
     }
-    if (path.endsWith('/models/providers/local-1') && method === 'PATCH') {
-      server.models = request.postDataJSON().models
-      return route.fulfill({ json: server })
+    if (local && !match[2] && method === 'PATCH') {
+      local.models = request.postDataJSON().models
+      return route.fulfill({ json: local })
     }
-    if (path.endsWith('/models/providers/local-1') && method === 'DELETE') {
-      state.providers = state.providers.filter(p => p.id !== 'local-1')
+    if (local && !match[2] && method === 'DELETE') {
+      state.providers = state.providers.filter(p => p.id !== local.id)
+      delete servers[local.id]
       return route.fulfill({ json: {} })
     }
     return route.fulfill({ json: {} })
@@ -159,14 +168,32 @@ test('a server with one model is tested at once and reads Ready; step 2 calls it
   await expect(page.getByTestId('setup-ready-title')).toHaveText('Your AI is ready')
   await expect(page.getByText('Tell it what you want to make.')).toBeVisible()
   await expect(page.getByText('Want image and video generation too?')).toBeVisible()
-  // With AI, step 2's footer is Back only.
+  // With AI, Start creating is in the footer, below the generation choices.
   await expect(page.getByTestId('setup-continue')).toHaveCount(0)
+  const cards = await page.getByTestId('setup-comfy').boundingBox()
+  const start = await page.getByTestId('setup-start').boundingBox()
+  assert.ok(start.y > cards.y + cards.height)
   await expect(page.getByText(/chat and the agent/i)).toHaveCount(0)
 })
 
 function server(state) {
   return state.providers.find(p => p.id === 'local-1')
 }
+
+test('a second server added while the first is testing is tested too', async t => {
+  const { page, state } = await boot(t, { served: [{ id: 'qwen-small', name: 'qwen-small' }], profileDelayMs: 1500 })
+  await page.getByTestId('setup-local').click()
+  await page.getByTestId('setup-local-address').fill('box:1234')
+  await page.getByTestId('setup-local-add').click()
+  await expect(page.getByTestId('setup-server-local-1')).toHaveAttribute('data-state', 'testing')
+  await page.getByTestId('setup-local').click()
+  await page.getByTestId('setup-local-address').fill('other:1234')
+  await page.getByTestId('setup-local-add').click()
+  await expect(page.getByTestId('setup-server-local-2')).toHaveAttribute('data-state', 'testing')
+  await expect(page.getByTestId('setup-server-local-1')).toHaveAttribute('data-state', 'ready')
+  await expect(page.getByTestId('setup-server-local-2')).toHaveAttribute('data-state', 'ready')
+  assert.deepEqual(state.profile, ['qwen-small', 'qwen-small'])
+})
 
 test('several models: pick one; only the pick is tested; a failure says what is missing', async t => {
   const served = [{ id: 'tiny', name: 'tiny' }, { id: 'big', name: 'big' }]
@@ -299,6 +326,29 @@ test('ComfyUI: one button checks the address and adds it', async t => {
   await expect(row).toContainText('Connected')
   await expect(row).toContainText('renderbox:8188 · 14 workflows ready')
   assert.deepEqual(state.toolCreates, [{ id: 'comfyui', name: 'ComfyUI', type: 'websocket', url: 'ws://renderbox:8188/stp-v1' }])
+})
+
+test('ComfyUI: says to install the Stimma extension, and says so again when ComfyUI answers without it', async t => {
+  const { page, state } = await boot(t, { comfyError: 'server rejected WebSocket connection: HTTP 404' })
+  await page.getByTestId('setup-skip').click()
+  await expect(page.getByTestId('setup-comfy-extension')).toContainText('Install the Stimma extension in ComfyUI first.')
+  await expect(page.getByTestId('setup-comfy-extension').getByRole('link', { name: /Setup guide/ })).toBeVisible()
+  await page.getByTestId('setup-comfy-address').fill('renderbox:8188')
+  await page.getByTestId('setup-comfy-add').click()
+  await expect(page.getByTestId('setup-comfy-failure')).toHaveText('Stimma extension not found. Install the Stimma extension in ComfyUI, restart ComfyUI, and try again.')
+  assert.deepEqual(state.toolCreates, [])
+})
+
+test('ComfyUI: one already added (by an earlier try) reads Connected instead of failing to add again', async t => {
+  const { page, state } = await boot(t)
+  await page.getByTestId('setup-skip').click()
+  await expect(page.getByTestId('setup-comfy-address')).toBeVisible()
+  state.toolProviders.push({ id: 'comfyui', name: 'ComfyUI', type: 'websocket', url: 'ws://renderbox:8188/stp-v1', enabled: true, status: 'connected', tool_count: 14 })
+  await page.getByTestId('setup-comfy-address').fill('renderbox:8188')
+  await page.getByTestId('setup-comfy-add').click()
+  await expect(page.getByTestId('setup-comfy')).toContainText('Connected')
+  await expect(page.getByTestId('setup-comfy-failure')).toHaveCount(0)
+  assert.deepEqual(state.toolCreates, [])
 })
 
 test('finishing marks setup done; the Assets coach mark adds folders through the picker, once', async t => {

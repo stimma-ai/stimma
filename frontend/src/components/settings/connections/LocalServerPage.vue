@@ -195,7 +195,7 @@ onMounted(() => {
           </button>
           <Toggle
             :model-value="isOn(row) || isTesting(providerId, row.id)"
-            :disabled="Boolean(failed(row)) || Boolean(store.testing) || (row.notServed && !isOn(row))"
+            :disabled="Boolean(failed(row)) || Boolean(store.testing[providerId]) || (row.notServed && !isOn(row))"
             :label="row.name"
             @update:model-value="toggle(row, $event)"
           />

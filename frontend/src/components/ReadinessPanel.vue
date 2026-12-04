@@ -23,7 +23,7 @@
               leave-to-class="-translate-y-1 opacity-0"
             >
               <ConnectAIStep v-if="step === 'ai'" key="ai" @changed="connectionsChanged" />
-              <GenerationStep v-else-if="step === 'generation'" key="generation" :ai-name="aiName" @start="finish" @changed="connectionsChanged" />
+              <GenerationStep v-else-if="step === 'generation'" key="generation" :ai-name="aiName" @changed="connectionsChanged" />
               <div v-else key="no-ai" class="text-center" data-testid="setup-no-ai">
                 <h1 class="font-brand text-[34px] font-semibold leading-[1.15] tracking-tight text-content compact:text-[28px]">Continue without AI?</h1>
                 <p class="mx-auto mt-2.5 max-w-[440px] text-[14px] leading-relaxed text-content-secondary">You can connect it anytime in Settings.</p>
@@ -37,7 +37,8 @@
               </template>
               <template v-else-if="step === 'generation'">
                 <button type="button" data-testid="setup-back" :class="QUIET" @click="goToStep('ai')">Back</button>
-                <button v-if="!aiName" type="button" data-testid="setup-continue" :class="PLAIN" @click="goToStep('no-ai')">Continue</button>
+                <button v-if="aiName" type="button" data-testid="setup-start" :class="VIVID" @click="finish">Start creating</button>
+                <button v-else type="button" data-testid="setup-continue" :class="PLAIN" @click="goToStep('no-ai')">Continue</button>
               </template>
               <template v-else>
                 <button type="button" data-testid="setup-without-ai" :class="QUIET" @click="finish">Continue without AI</button>

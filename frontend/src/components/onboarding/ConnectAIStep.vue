@@ -135,7 +135,7 @@ interface ServerRow { id: string; name: string; detail: string; state: 'testing'
 const serverRows = computed<ServerRow[]>(() => servers.value
   .filter(server => server.id !== choosing.value?.providerId)
   .map(server => {
-    const testing = local.store.testing?.providerId === server.id ? local.store.testing.modelId : ''
+    const testing = local.store.testing[server.id]?.modelId || ''
     const failed = testing ? null : setup.failedPick(server.id)
     const on = server.models.filter(model => model.enabled && model.last_test_passed && model.served !== false)
     const served = setup.state.served[server.id] || []
@@ -207,8 +207,8 @@ watch(open, (next, previous) => {
 })
 
 // A model test ending changes whether AI is ready.
-watch(() => local.store.testing, (now, before) => {
-  if (before && !now) emit('changed')
+watch(() => Object.keys(local.store.testing).join(), (now, before) => {
+  if (before && before !== now) emit('changed')
 })
 
 onMounted(() => {
@@ -278,7 +278,7 @@ onMounted(() => {
           <p class="text-content-secondary" data-testid="setup-server-failure">{{ row.failure }}</p>
           <div class="mt-2 flex gap-3">
             <button v-if="row.several" type="button" class="font-medium text-content hover:underline" @click="chooseOn(row.id)">Pick another model</button>
-            <button v-else type="button" class="font-medium text-content hover:underline" :disabled="!!local.store.testing" @click="retry(row.id)">Test again</button>
+            <button v-else type="button" class="font-medium text-content hover:underline" :disabled="Boolean(local.store.testing[row.id])" @click="retry(row.id)">Test again</button>
             <button type="button" class="text-content-tertiary transition-colors duration-150 hover:text-content" @click="remove(row.id)">Remove</button>
           </div>
         </div>
