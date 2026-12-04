@@ -90,6 +90,19 @@ STEER_REMINDER = (
     "and carry on with the task; don't redo finished work unless they ask.\n"
     "</system-reminder>"
 )
+# A model repeating a call whose result it already has is stuck or about to be;
+# it may be deliberate (a retry, another take), so warn first, then pause.
+REPEAT_NUDGE_AT = 5
+REPEAT_STOP_AT = 15
+REPEAT_NUDGE = (
+    "<system-reminder>\n"
+    "You've made the same tool call with the same arguments {n} times in a row. If you expect a new result each "
+    "time, carry on. Otherwise try a different approach, or tell the user what's blocking you.\n"
+    "</system-reminder>"
+)
+REPEAT_STOP_TEXT = ("I've repeated the same step {n} times in a row, so I've paused here in case I'm stuck. "
+                    "Tell me to keep going, or point me in a different direction, and I'll pick up from where "
+                    "I left off.")
 _FINISH = {"stop": "stop", "length": "length", "tool_calls": "tool_call", "content_filter": "content_filter",
            "error": "error"}
 _OVERFLOW_HINTS = ("context length", "context_length", "maximum context", "context window", "prompt is too long",
@@ -324,7 +337,24 @@ class _TurnTotals:
     seconds: float = 0.0
     model: str = ""
     steps: int = 0
+    tool_calls: int = 0
     taken_in: list[str] = field(default_factory=list)
+    last_batch: Optional[list] = None
+    repeats: int = 0
+    note: Optional[str] = None  # a reminder for the next step
+    stuck: bool = False
+    last_text: str = ""
+
+    def batch(self, calls: list[ToolCallPart]) -> None:
+        signature = [(c.tool_name, json.dumps(c.args_as_dict(), sort_keys=True, default=str)) for c in calls]
+        self.tool_calls += len(calls)
+        if signature == self.last_batch:
+            self.repeats += 1
+        else:
+            self.last_batch, self.repeats = signature, 1
+
+    def steered(self) -> None:
+        self.last_batch, self.repeats = None, 0
 
     def add(self, response: ModelResponse) -> None:
         usage = response.usage
@@ -376,6 +406,7 @@ class PydanticSession:
         self._agent: Optional[Agent] = None
         self._closed = False
         self._unfinished = False  # a tool in the last step reported work still to do
+        self.last_config = None  # the endpoint the last request resolved to (telemetry)
 
     # -- what the actor calls --------------------------------------------------
 
@@ -458,17 +489,19 @@ class PydanticSession:
             BinaryContent(data=base64.b64decode(i["data"]), media_type=i.get("media_type", "image/jpeg"))
             for i in item.images]]
         nudged = False
+        failure: Optional[BaseException] = None
         self._unfinished = False
         try:
             with llm_correlation_context(self._agent_context, chat_id=self.chat_id):
                 while True:
                     last = await self._one_run(prompt, history, totals)
-                    if self._halt:
+                    if self._halt or totals.stuck:
                         break
                     steers = self._take_steers()
                     if steers:
                         # Arrived while the model wrote its answer: one more step takes it in.
                         totals.taken_in.extend(s.uid for s in steers)
+                        totals.steered()
                         prompt = [p.content for p in self._steer_parts(steers)]
                         continue
                     nudge = repair.nudge_for(last, unfinished=self._unfinished)
@@ -487,7 +520,9 @@ class PydanticSession:
         except Exception as exc:  # noqa: BLE001 - every failure ends the turn as a typed error
             log.warning("model request failed", chat=self.chat_id, error=type(exc).__name__)
             subtype, is_error, error, result = "error", True, turn_error(exc), str(exc)[:500]
+            failure = exc
         finally:
+            _track_turn(self, subtype, totals, started, failure)
             self._turn_open = False
             for steer in self._take_steers():
                 self._steer_uids.discard(steer.uid)  # never taken in: the actor sends it again
@@ -511,18 +546,37 @@ class PydanticSession:
                 if isinstance(node, ModelRequestNode):
                     if self._halt:
                         break
+                    if totals.stuck:
+                        break
                     steers = self._take_steers()
                     if steers:
                         totals.taken_in.extend(s.uid for s in steers)
+                        totals.steered()
                         node.request.parts.extend(self._steer_parts(steers))
+                    if totals.note:
+                        node.request.parts.append(UserPromptPart(content=totals.note))
+                        totals.note = None
                 elif isinstance(node, CallToolsNode):
                     last = node.model_response
                     totals.steps += 1
                     totals.add(last)
-                    if repair.calls_of(last):
-                        self._unfinished = False  # a new batch supersedes the last one's report
                     self._project(last)
+                    text = repair.text_of(last)
+                    if text.strip():
+                        totals.last_text = text
+                    calls = repair.calls_of(last)
+                    if calls:
+                        self._unfinished = False  # a new batch supersedes the last one's report
+                        totals.batch(calls)
+                        if totals.repeats >= REPEAT_STOP_AT and not self._steers:
+                            log.warning("same tool calls repeated, pausing", chat=self.chat_id, times=totals.repeats)
+                            totals.stuck = True  # this batch still runs; nothing is asked after it
+                        elif totals.repeats == REPEAT_NUDGE_AT:
+                            totals.note = REPEAT_NUDGE.format(n=totals.repeats)
                 node = await run.next(node)
+                if totals.stuck and isinstance(node, ModelRequestNode):
+                    self._emit(Text(text=REPEAT_STOP_TEXT.format(n=totals.repeats), message_id=None, anchor=None))
+                    break
             history[:] = run.all_messages()
         return last
 
@@ -636,6 +690,7 @@ class PydanticSession:
                     continue
                 raise
             break
+        self.last_config = config
         response = await self._unique_ids(to_response(resp, self.route.model_slug))
         state = (response.provider_details or {}).get("provider_state")
         if state:
@@ -735,6 +790,58 @@ class PydanticSession:
                 await session.commit()
         except Exception:  # noqa: BLE001 - replay falls back to the call's own arguments
             log.warning("couldn't keep the reply's provider state on its call", chat=self.chat_id)
+
+
+def _track_turn(session: PydanticSession, subtype: str, totals: _TurnTotals, started: float,
+                failure: Optional[BaseException]) -> None:
+    """One agent_turn_completed per turn (and agent_error on failure), as Stimma's own loop reported them."""
+    try:
+        from object_hash import salted_hash
+        from telemetry import get_telemetry_client
+        from telemetry_props import classify_agent_error, llm_config_fields
+
+        client = get_telemetry_client()
+        chat_hash = salted_hash(f"chat:{session.chat_id}")
+        context = "flow" if session._agent_context == "flow" else "main"
+        error_type = None
+        if subtype == "interrupted":
+            status = "cancelled"
+        elif session._halt and failure is None:
+            status = "paused_for_permission"  # ended at the step boundary for a card
+        elif failure is not None:
+            error_type = classify_agent_error(failure)
+            status = "quota_exceeded" if error_type == "quota_exceeded" else "failed"
+            client.track("agent_error", {"errorType": error_type, "chatHash": chat_hash, "agentContext": context},
+                         category="chat")
+            gate = _gate_for(failure)
+            if gate:
+                client.track("gate_encountered", {"gate": gate, "surface": "agent"}, category="account")
+        else:
+            from refusal_detection import is_refusal
+            status = "completed"
+            if is_refusal(totals.last_text or None):
+                status, error_type = "failed", "refusal"
+        props = {"chatHash": chat_hash, **llm_config_fields(session.last_config),
+                 "durationMs": int((time.monotonic() - started) * 1000), "toolCallCount": totals.tool_calls,
+                 "status": status, "agentContext": context}
+        if error_type:
+            props["errorType"] = error_type
+        client.track("agent_turn_completed", props, category="chat")
+    except Exception:  # noqa: BLE001 - telemetry never affects a turn
+        pass
+
+
+def _gate_for(failure: BaseException) -> Optional[str]:
+    from llm_http import QuotaExceededError
+    from llm_resolver import LLMInsufficientBalanceError, LLMNotConfiguredError
+
+    if isinstance(failure, QuotaExceededError):
+        return "quota_exhausted"
+    if isinstance(failure, LLMInsufficientBalanceError):
+        return "tier_required"
+    if isinstance(failure, LLMNotConfiguredError):
+        return "signin_required"
+    return None
 
 
 def _tool_return(receipt) -> Any:

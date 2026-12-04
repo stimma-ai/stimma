@@ -775,3 +775,51 @@ async def test_s35_unknown_generation_outcomes_reach_the_model_and_are_not_resub
     request = fake.main_requests()[-1]
     assert "generation jobs 4242" in request.raw and "ask before retrying" in request.raw
     assert not await jobs(db_session, local_chat)
+
+
+async def test_the_same_call_repeated_is_nudged_then_paused(client, db_session, local_chat, events, fake):
+    same = ToolCall("glob", {"pattern": "*.nothing"})
+    fake.script(*[Reply(tool_calls=[same]) for _ in range(15)], Reply(text="never asked"))
+    await send(client, local_chat, "keep looking")
+    stopped = await turn_ends(events, local_chat)
+    assert stopped[-1]["reason"] == "completed"
+    assert replies(events, local_chat)[-1].startswith("I've repeated the same step 15 times in a row")
+    assert fake.pending() == 1, "the model was asked again after the pause"
+    nudged = [r for r in fake.main_requests() if "same tool call with the same arguments 5 times" in r.raw]
+    assert nudged, "the fifth repeat was nudged"
+    assert len([j for j in await jobs(db_session, local_chat) if j.tool_name == "glob"]) == 15
+
+
+async def test_turn_telemetry_is_reported(client, db_session, local_chat, events, fake, monkeypatch):
+    import telemetry
+
+    tracked = []
+
+    class Client:
+        def track(self, name, props, category=None):
+            tracked.append((name, props))
+
+    monkeypatch.setattr(telemetry, "get_telemetry_client", lambda: Client())
+    fake.script(Reply(tool_calls=[ToolCall("glob", {"pattern": "*"})]), Reply(text="Done."))
+    await send(client, local_chat, "hello")
+    await turn_ends(events, local_chat)
+    turns = [p for n, p in tracked if n == "agent_turn_completed"]
+    assert turns and turns[-1]["status"] == "completed" and turns[-1]["toolCallCount"] == 1
+    assert turns[-1]["llmSource"] == "endpoint" and turns[-1]["agentContext"] == "main"
+
+
+async def test_chatgpt_plan_limit_is_a_typed_card(client, db_session, providers, events, fake):
+    from agent_runtime.actor import actors
+
+    chat_id = await new_chat(db_session, providers["chatgpt"].models[0].id)
+    try:
+        fake.script(Reply(fault="error", status=429, error_type="subscription_sharing_usage_limit_exceeded",
+                          error_message="Usage limit reached."))
+        await send(client, chat_id, "hello")
+        stopped = await turn_ends(events, chat_id)
+        assert stopped[-1]["reason"] == "error"
+        card = events.created(chat_id, "error")[-1]
+        assert meta(card)["error_type"] == "chatgpt_rate_limited"
+        assert card["message_text"] == "ChatGPT plan limit reached."
+    finally:
+        await actors.forget("default", chat_id)
