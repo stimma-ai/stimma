@@ -165,6 +165,8 @@ async def forget_chats(session, chat_ids: list[int], profile_id: Optional[str] =
         try:
             await actors.forget(profile_id, chat_id)
             await remove_chat_transcripts(session, chat_id)
+            from .drivers.acp import remove_conversations
+            await remove_conversations(session, chat_id)
             await inputs.drop_chat(session, chat_id)
         except Exception:  # noqa: BLE001 - deletion goes on regardless
             log.exception("couldn't clear a deleted chat's runtime state")

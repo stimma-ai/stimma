@@ -6,7 +6,7 @@ from typing import Any, Literal, NamedTuple, Optional
 
 
 class Capabilities(NamedTuple):
-    steer: Literal["tool_boundary", "native", "step_boundary", "interrupt"]
+    steer: Literal["tool_boundary", "native", "step_boundary", "interrupt", "next_turn"]
     cancel_reaches_tools: bool
     parallel_tools: Literal["all", "read_only", "none"]
     truncate_tail: bool

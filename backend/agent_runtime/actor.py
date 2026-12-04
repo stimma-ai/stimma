@@ -132,6 +132,7 @@ class ChatActor:
         self.fingerprint: Optional[str] = None
         self.account: Optional[str] = None
         self.retire = False  # close the process once the running turn ends
+        self.turn_history: Optional[list] = None  # the chat history as it was when this turn started
         self._idle_close: Optional[asyncio.TimerHandle] = None
         self.turn_done = asyncio.Event()
 
@@ -497,6 +498,7 @@ class ChatActor:
                 return
             first_source = min((r.source_item_id for r in batch if r.source_item_id), default=None)
             prior = await seeding.history(session, self.chat_id, before_id=first_source)
+            self.turn_history = seeding.snapshot(await seeding.history(session, self.chat_id))
             if turn.stopped:
                 return
             self._starting = asyncio.create_task(self._ensure_session(session, chat, route, prior))
@@ -537,14 +539,19 @@ class ChatActor:
             await self._consume()
         except (SessionLost, ToolsNotConnected) as exc:
             await self.close()
-            await self._failed(turn, errors.tools_not_connected(str(exc)) if isinstance(exc, ToolsNotConnected)
-                               else errors.TurnError("harness_error", "Claude stopped unexpectedly. Try again.",
-                                                     raw=str(exc)))
+            # A harness that refused the turn says why (its card); otherwise it's lost or never got the tools.
+            harness = "Antigravity" if turn.driver == "antigravity" else "Claude"
+            await self._failed(turn, getattr(exc, "error", None) or (
+                errors.tools_not_connected(str(exc)) if isinstance(exc, ToolsNotConnected)
+                else errors.TurnError("harness_error", f"{harness} stopped unexpectedly. Try again.", raw=str(exc))))
         finally:
             await self._after_turn()
 
     async def _ensure_session(self, session, chat, route: Route, prior: list) -> bool:
         """Attach a harness session for this turn. True when it must be seeded."""
+        if route.kind == "antigravity":
+            from .drivers.acp import attach as attach_acp
+            return await attach_acp(self, session, chat, route, prior)
         if route.kind != "claude":
             from .drivers.pydantic_ai import attach
             return await attach(self, session, chat, route)
@@ -801,12 +808,14 @@ class ChatActor:
             return
         if self.session.session_id:
             row.vendor_session_id = self.session.session_id
-            if row.persist:
+            if row.persist and row.driver == "claude":
                 from ai_connections import claude_launch
                 config = sessions.config_dir(claude_launch.environment(self.session.spec.declared_env))
                 sessions.add_files(row, sessions.transcript_files(config, self.session.spec.cwd,
                                                                   self.session.session_id))
-        row.transcript_revision = seeding.revision(await seeding.history(session, self.chat_id))
+        # From the turn's start: an item deleted or edited during the turn makes the next turn start afresh.
+        row.transcript_revision = seeding.revision_after_turn(self.turn_history,
+                                                              await seeding.history(session, self.chat_id))
         await session.commit()
 
     async def _end_with_error(self, error: errors.TurnError, session=None) -> None:
@@ -1033,6 +1042,8 @@ async def settle_at_startup(*, queue=None) -> list[tuple[str, int]]:
             async with db.async_session_maker() as session:
                 await settle_lost_jobs(session, profile_id)
                 await intents.reconcile(session)
+                from .drivers.acp import sweep as sweep_agy
+                await sweep_agy(session)
                 await inputs.requeue_all_sent(session)
                 pending += [(profile_id, chat_id) for chat_id in await inputs.chats_with_queued(session)]
     return pending

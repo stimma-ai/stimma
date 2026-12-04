@@ -191,6 +191,35 @@ class AntigravityConnection(ProgramConnection):
             env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
         return env
 
+    def chat_env(self, located: Located, extras: Optional[dict] = None) -> dict:
+        """What a chat session declares on top of the allowlisted environment.
+
+        The sign-in home the connection uses (Stimma's own when isolated; the
+        user's own otherwise, with what the desktop keyring needs on Linux),
+        certificate settings when present, what the connection lists for an
+        enterprise setup, and agy's own updates off: Stimma updates its copy,
+        and a running chat must not change program under it.
+        """
+        env: dict[str, str] = {}
+        if programs.isolated():
+            home = str(self.managed.home)
+            env["HOME"] = home
+            if sys.platform == "win32":
+                env["USERPROFILE"] = home
+            elif sys.platform.startswith("linux"):
+                env["DBUS_SESSION_BUS_ADDRESS"] = "disabled:"
+        elif sys.platform.startswith("linux"):
+            for key in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"):
+                if os.environ.get(key):
+                    env[key] = os.environ[key]
+        for key in ("SSL_CERT_FILE", "SSL_CERT_DIR"):
+            if os.environ.get(key):
+                env[key] = os.environ[key]
+        for key, value in (extras or {}).items():
+            env[str(key)] = str(value)
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+        return env
+
     def workdir(self) -> Path:
         path = programs.programs_root() / "antigravity-cli" / "work"
         path.mkdir(parents=True, exist_ok=True)
