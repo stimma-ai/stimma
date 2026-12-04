@@ -633,7 +633,15 @@ def _apply_endpoint_reasoning(
         elif control == "openrouter_effort":
             if not isinstance(wire, str):
                 wire = "none" if level == "off" else level
-            params = {"reasoning": {"effort": wire}}
+            # Off uses OpenRouter's explicit switch rather than an effort.
+            params = (
+                {"reasoning": {"enabled": False}}
+                if level == "off" or wire == "none"
+                else {"reasoning": {"effort": wire}}
+            )
+        elif control == "reasoning_enabled":
+            # Only off is sent; any other level keeps the provider's default.
+            params = {"reasoning": {"enabled": False}} if level == "off" else {}
         elif control == "enable_thinking":
             params = {"chat_template_kwargs": {"enable_thinking": bool(wire)}}
         elif control == "think":

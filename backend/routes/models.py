@@ -40,17 +40,26 @@ from llm_resolver import (
 from privacy_lockdown import is_privacy_lockdown_enabled
 from llm_model_repoint import repoint_config_selections, repoint_profile_databases
 from utils.websocket import ws_manager
-from ai_connections.picker import fill_roles, is_program_kind, roles_without_model
+from ai_connections.picker import (
+    AGENT_ROLES,
+    FAST_ROLES,
+    fill_roles,
+    is_program_kind,
+    roles_without_model,
+)
 from llm_provider_catalog import (
     FIXED_MODEL_PROVIDERS,
     OAUTH_MODEL_PROVIDERS,
     PROFILED_MODEL_PROVIDERS,
     PROVIDER_DEFAULTS,
+    STARTER_MODELS,
     STIMMA_ROUTE,
     branded_models,
     canonical_model_id,
     discovered_model,
     shadowed_routes,
+    starter_models,
+    starter_role_model,
 )
 
 router = APIRouter(prefix="/api/models", tags=["models"])
@@ -72,7 +81,16 @@ TOGETHER_VISION_MODEL_IDS = {
     "moonshotai/kimi-k2.6",
     "moonshotai/kimi-k2.7-code",
     "qwen/qwen3.5-9b",
+    # Starter models.
+    "moonshotai/kimi-k3.1-pro",
+    "zai-org/glm-5.3-flash",
+    "deepseek-ai/deepseek-v4.1-flash-1017",
+    "google/gemma-4-26b-a4b-it",
 }
+
+
+class CatalogUnavailable(HTTPException):
+    """The provider's model list could not be fetched right now; the key itself was not rejected."""
 
 
 class ProviderCreateRequest(BaseModel):
@@ -320,6 +338,13 @@ def _provider_error_detail(
     return "The provider rejected this key."
 
 
+def _catalog_error(response: httpx.Response, *, models_endpoint: bool = False) -> HTTPException:
+    detail = _provider_error_detail(response, models_endpoint=models_endpoint)
+    if response.status_code == 429 or response.status_code >= 500:
+        return CatalogUnavailable(status_code=400, detail=detail)
+    return HTTPException(status_code=400, detail=detail)
+
+
 def _openrouter_capability_gaps(row: dict) -> list[str]:
     architecture = row.get("architecture") if isinstance(row.get("architecture"), dict) else {}
     input_modalities = {
@@ -529,14 +554,11 @@ async def _fetch_fireworks_catalog(
             timeout=10.0,
         )
         if response.status_code >= 400:
-            raise HTTPException(
-                status_code=400,
-                detail=_provider_error_detail(response, models_endpoint=True),
-            )
+            raise _catalog_error(response, models_endpoint=True)
         try:
             payload = response.json()
         except ValueError as exc:
-            raise HTTPException(
+            raise CatalogUnavailable(
                 status_code=400,
                 detail="The models endpoint returned invalid JSON.",
             ) from exc
@@ -545,7 +567,7 @@ async def _fetch_fireworks_catalog(
         page_token = payload.get("nextPageToken") if isinstance(payload, dict) else None
         if not page_token:
             return rows
-    raise HTTPException(status_code=400, detail="The Fireworks model catalog did not finish loading.")
+    raise CatalogUnavailable(status_code=400, detail="The Fireworks model catalog did not finish loading.")
 
 
 async def _discover_provider_models(
@@ -580,10 +602,7 @@ async def _discover_provider_models(
                     timeout=timeout,
                 )
                 if key_response.status_code >= 400:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=_provider_error_detail(key_response),
-                    )
+                    raise _catalog_error(key_response)
             if provider.kind != "fireworks":
                 response = await client.get(
                     f"{provider.base_url.rstrip('/')}/models",
@@ -591,17 +610,14 @@ async def _discover_provider_models(
                     timeout=timeout,
                 )
     except httpx.RequestError as exc:
-        raise HTTPException(status_code=400, detail=f"Could not reach {provider.name}.") from exc
+        raise CatalogUnavailable(status_code=400, detail=f"Could not reach {provider.name}.") from exc
     if response is not None and response.status_code >= 400:
-        raise HTTPException(
-            status_code=400,
-            detail=_provider_error_detail(response, models_endpoint=True),
-        )
+        raise _catalog_error(response, models_endpoint=True)
     if response is not None:
         try:
             payload = response.json()
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail="The models endpoint returned invalid JSON.") from exc
+            raise CatalogUnavailable(status_code=400, detail="The models endpoint returned invalid JSON.") from exc
         if isinstance(payload, list):
             rows = payload
         elif isinstance(payload, dict):
@@ -821,6 +837,78 @@ async def preview_llm_provider_models(request: ProviderCreateRequest):
     }
 
 
+async def _discover_for_key_save(provider: LLMProviderConfig) -> Optional[list[dict]]:
+    """The live model list, or None when a service with a starter set can't list it right now.
+
+    A rejected key still fails the save.
+    """
+    try:
+        return await _discover_provider_models(provider)
+    except CatalogUnavailable as exc:
+        if provider.kind not in STARTER_MODELS:
+            raise
+        log.warning(
+            "Model list unavailable; switching on starter models without it",
+            provider=provider.id, error=str(exc.detail),
+        )
+        return None
+
+
+def _add_starter_models(
+    provider: LLMProviderConfig, listed: Optional[dict[str, dict]],
+) -> list[LLMProviderModelConfig]:
+    """Switch on the starter models this key hasn't had yet; return the ones added.
+
+    ``listed`` is the live model list by ID; a starter it lacks is skipped (and
+    offered again on a later save). None means the list couldn't be fetched, so
+    every starter goes on.
+    """
+    offered = set(provider.starters_offered)
+    present = {model.model_id for model in provider.models}
+    added = []
+    for model in starter_models(provider.kind, provider.id):
+        if model.model_id in present:
+            offered.add(model.model_id)
+            continue
+        if model.model_id in offered:
+            continue
+        if listed is not None:
+            row = listed.get(model.model_id)
+            if row is None:
+                continue
+            if row.get("context_length"):
+                model.max_context_tokens = int(row["context_length"])
+        provider.models.append(model)
+        offered.add(model.model_id)
+        added.append(model)
+    provider.starters_offered = sorted(offered)
+    return added
+
+
+def _starter_role_picks(provider: LLMProviderConfig) -> tuple[Optional[str], Optional[str]]:
+    """The Agent and Fast models to fill empty roles with: the first usable one listed for each."""
+    usable = {model.model_id: model.id for model in provider.models if provider.model_available(model)}
+    agent = starter_role_model(provider.kind, "agent", usable)
+    fast = starter_role_model(provider.kind, "fast", usable)
+    return (usable[agent] if agent else None), (usable[fast] if fast else None)
+
+
+async def _fill_starter_roles(
+    provider: LLMProviderConfig, missing: list[str],
+) -> None:
+    agent, fast = _starter_role_picks(provider)
+    missing = [
+        role for role in missing
+        if (role in AGENT_ROLES and agent) or (role in FAST_ROLES and fast)
+    ]
+    if not missing:
+        return
+    try:
+        await fill_roles(agent=agent, fast=fast, missing=missing)
+    except Exception as exc:
+        log.warning("Could not fill model roles", error=str(exc))
+
+
 @router.post("/providers")
 async def create_llm_provider(request: ProviderCreateRequest):
     if request.kind not in PROVIDER_DEFAULTS:
@@ -846,7 +934,9 @@ async def create_llm_provider(request: ProviderCreateRequest):
     if request.kind != "local" and not provider.api_key:
         raise HTTPException(status_code=400, detail="API key is required.")
 
-    discovered = await _discover_provider_models(provider)
+    discovered = await _discover_for_key_save(provider)
+    listed = discovered is not None
+    discovered = discovered or []
     raw_discovered_by_id = {
         str(row.get("id") or row.get("name")): row for row in discovered
     }
@@ -894,13 +984,18 @@ async def create_llm_provider(request: ProviderCreateRequest):
                     _apply_openrouter_reasoning_metadata(
                         model, discovered_by_id[model.model_id]
                     )
+    starters = _add_starter_models(provider, raw_discovered_by_id if listed else None)
     provider.last_tested_at = datetime.now(timezone.utc).isoformat()
-    provider.last_test_passed = True
-    if provider.kind != "local":
+    # An unlisted save hasn't checked the key: leave it unconfirmed.
+    provider.last_test_passed = True if listed else None
+    if provider.kind != "local" and listed:
         provider.credentials_validated_at = provider.last_tested_at
+    missing = await roles_without_model() if starters else []
     providers = list(get_settings().llm_providers)
     providers.append(provider)
     _save_providers(providers)
+    if missing:
+        await _fill_starter_roles(provider, missing)
     return _provider_response(provider)
 
 
@@ -992,15 +1087,26 @@ async def update_llm_provider(provider_id: str, request: ProviderUpdateRequest):
         if field in updates:
             setattr(candidate, field, updates[field])
     connection_checked = any(field in updates for field in ("base_url", "api_key"))
+    # Saving a key switches on the starter models it hasn't had yet.
+    key_saved = (
+        "api_key" in updates and provider.kind in STARTER_MODELS
+        and request.models is None and request.model_ids is None
+    )
+    listed = True
+    advertised_by_id: dict[str, dict] = {}
     if connection_checked:
-        discovered = await _discover_provider_models(candidate)
+        discovered = await _discover_for_key_save(candidate) if key_saved else (
+            await _discover_provider_models(candidate)
+        )
+        listed = discovered is not None
         advertised_by_id = {
-            str(row.get("id") or row.get("name")): row for row in discovered
+            str(row.get("id") or row.get("name")): row for row in discovered or []
         }
         # Pointing a provider at another server may leave saved models behind;
         # the save goes through and those models read as not served.
-        _mark_served_models(candidate, set(advertised_by_id))
-        if candidate.kind in {"openrouter", "together", "fireworks"}:
+        if listed:
+            _mark_served_models(candidate, set(advertised_by_id))
+        if listed and candidate.kind in {"openrouter", "together", "fireworks"}:
             for model in candidate.models:
                 if model.enabled and model.served:
                     _require_provider_capabilities(
@@ -1013,10 +1119,14 @@ async def update_llm_provider(provider_id: str, request: ProviderUpdateRequest):
         for model, checked in zip(provider.models, candidate.models):
             model.served = checked.served
         provider.last_tested_at = datetime.now(timezone.utc).isoformat()
-        provider.last_test_passed = True
+        provider.last_test_passed = True if listed else None
         provider.last_error = None
         if provider.kind != "local":
-            provider.credentials_validated_at = provider.last_tested_at
+            provider.credentials_validated_at = provider.last_tested_at if listed else None
+    starters = (
+        _add_starter_models(provider, advertised_by_id if listed else None)
+        if key_saved else []
+    )
     if request.models is not None:
         was_on = {model.id for model in saved.models if saved.model_available(model)}
         provider.models = _validated_models(provider, request.models)
@@ -1063,9 +1173,11 @@ async def update_llm_provider(provider_id: str, request: ProviderUpdateRequest):
             if model.id not in was_on and provider.model_available(model) and model.last_test_passed
         ), None)
     # Roles with no working model, judged before this model counts.
-    missing = await roles_without_model() if turned_on is not None else []
+    missing = await roles_without_model() if turned_on is not None or starters else []
     _save_providers(providers, replaces)
-    if missing:
+    if missing and starters:
+        await _fill_starter_roles(provider, missing)
+    elif missing:
         try:
             await fill_roles(agent=turned_on.id, fast=turned_on.id, missing=missing)
         except Exception as exc:

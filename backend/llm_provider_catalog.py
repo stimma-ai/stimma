@@ -61,6 +61,13 @@ def canonical_model_id(kind: str, model_id: str) -> str:
         "accounts/fireworks/models/qwen3p8-flash-next-nvfp4": "qwen:qwen-3.8-flash-next",
         "accounts/fireworks/models/gpt-oss-120b": "openai:gpt-oss-120b",
         "accounts/fireworks/models/deepseek-v4-pro": "deepseek:deepseek-v4-pro",
+        "accounts/fireworks/models/deepseek-v4p1-flash-1017": "deepseek:deepseek-v4.1-flash-1017",
+        "accounts/fireworks/models/minimax-m3p1-flash": "minimax:minimax-m3.1-flash",
+        "accounts/fireworks/models/kimi-k3p1-pro": "moonshot:kimi-k3.1-pro",
+        "deepseek-ai/deepseek-v4.1-flash-1017": "deepseek:deepseek-v4.1-flash-1017",
+        "zai-org/glm-5.3-flash": "zai:glm-5.3-flash",
+        "moonshotai/kimi-k3.1-pro": "moonshot:kimi-k3.1-pro",
+        "google/gemma-4-26b-a4b-it": "google:gemma-4-26b-a4b-it",
     }
     normalized = model_id.lower()
     if normalized in known:
@@ -69,8 +76,8 @@ def canonical_model_id(kind: str, model_id: str) -> str:
         return f"{kind}:{model_id}"
     upstream, upstream_model = model_id.split("/", 1)
     upstream = {
-        "minimaxai": "minimax", "moonshotai": "moonshot",
-        "qwen": "qwen", "zai-org": "zai", "x-ai": "xai",
+        "minimaxai": "minimax", "moonshotai": "moonshot", "deepseek-ai": "deepseek",
+        "qwen": "qwen", "zai-org": "zai", "z-ai": "zai", "x-ai": "xai",
     }.get(upstream.lower(), upstream.lower())
     return f"{upstream}:{upstream_model}"
 
@@ -377,4 +384,145 @@ def discovered_model(
             control="none",
             wire_levels={"off": "off"},
         ),
+    )
+
+
+# Starter sets: the models switched on when a key for an open-catalog service is
+# saved, so it works without picking models. Each passed agent tasks with tools
+# and image input at its default level; each Fast model passed with thinking
+# fully off at its quick-task level. "agent" and "fast" list the models offered
+# for each kind of role, default first.
+
+def _openrouter_effort(efforts: list[str], default: str, *, off: bool) -> LLMReasoningConfig:
+    # Models without an off rung are Agent-only: a Fast role would still think.
+    levels = ["off", *efforts] if off else list(efforts)
+    return _reasoning(
+        "optional" if off else "required", levels, default, levels[0],
+        "openrouter_effort", {level: ("none" if level == "off" else level) for level in levels},
+    )
+
+
+def _fireworks_effort(*, off: bool) -> LLMReasoningConfig:
+    levels = ["off", "high"] if off else ["high"]
+    return _reasoning(
+        "optional" if off else "required", levels, "high", levels[0],
+        "fireworks_effort", {level: ("none" if level == "off" else level) for level in levels},
+    )
+
+
+def _together_thinking(*, off: bool) -> LLMReasoningConfig:
+    # "on" leaves thinking at the provider's default; "off" switches it off.
+    levels = ["off", "on"] if off else ["on"]
+    return _reasoning(
+        "optional" if off else "required", levels, "on", levels[0],
+        "reasoning_enabled", {level: level != "off" for level in levels},
+    )
+
+
+# Never thinks, so there is nothing to send.
+NO_REASONING = _reasoning("none", ["off"], "off", "off", "none", {"off": "off"})
+
+
+STARTER_MODELS: dict[str, dict[str, Any]] = {
+    "openrouter": {
+        "models": [
+            {"model_id": "z-ai/glm-5.4", "name": "GLM 5.4", "context": 1_048_576,
+             "reasoning": _openrouter_effort(["low", "high", "max"], "max", off=False)},
+            {"model_id": "moonshotai/kimi-k3.1-pro", "name": "Kimi K3.1 Pro", "context": 1_048_576,
+             "reasoning": _openrouter_effort(["low", "high", "max"], "max", off=False)},
+            {"model_id": "minimax/minimax-m4", "name": "MiniMax M4", "context": 1_000_000,
+             "reasoning": _openrouter_effort(["low", "medium", "high", "xhigh", "max"], "max", off=False)},
+            {"model_id": "deepseek/deepseek-v4.1-flash-1017", "name": "DeepSeek V4.1 Flash", "context": 1_048_576,
+             "reasoning": _openrouter_effort(["low", "high", "max"], "high", off=True)},
+            {"model_id": "z-ai/glm-5.3-flash", "name": "GLM 5.3 Flash", "context": 1_048_576,
+             "reasoning": _openrouter_effort(["low", "high", "max"], "max", off=False)},
+            {"model_id": "qwen/qwen3.8-27b", "name": "Qwen3.8 27B", "context": 1_024_000,
+             "reasoning": _openrouter_effort(["low", "medium", "xhigh"], "xhigh", off=True)},
+            {"model_id": "qwen/qwen3.8-flash", "name": "Qwen3.8 Flash", "context": 1_000_000,
+             "reasoning": _openrouter_effort(["low", "medium", "high"], "medium", off=True)},
+            {"model_id": "google/gemma-4-26b-a4b-it", "name": "Gemma 4 26B", "context": 262_144,
+             "reasoning": NO_REASONING},
+        ],
+        "agent": [
+            "z-ai/glm-5.4", "moonshotai/kimi-k3.1-pro", "minimax/minimax-m4",
+            "deepseek/deepseek-v4.1-flash-1017", "z-ai/glm-5.3-flash", "qwen/qwen3.8-27b",
+        ],
+        "fast": [
+            "deepseek/deepseek-v4.1-flash-1017", "qwen/qwen3.8-flash",
+            "qwen/qwen3.8-27b", "google/gemma-4-26b-a4b-it",
+        ],
+    },
+    "fireworks": {
+        "models": [
+            {"model_id": "accounts/fireworks/models/glm-5p3-flash", "name": "GLM 5.3 Flash",
+             "context": 1_048_576, "reasoning": _fireworks_effort(off=False)},
+            {"model_id": "accounts/fireworks/models/kimi-k3p1-pro", "name": "Kimi K3.1 Pro",
+             "context": 1_048_576, "reasoning": _fireworks_effort(off=False)},
+            {"model_id": "accounts/fireworks/models/deepseek-v4p1-flash-1017", "name": "DeepSeek V4.1 Flash",
+             "context": 1_048_576, "reasoning": _fireworks_effort(off=True)},
+            {"model_id": "accounts/fireworks/models/minimax-m3p1-flash", "name": "MiniMax M3.1 Flash",
+             "context": 1_048_576, "reasoning": _fireworks_effort(off=True)},
+        ],
+        "agent": [
+            "accounts/fireworks/models/kimi-k3p1-pro",
+            "accounts/fireworks/models/glm-5p3-flash",
+            "accounts/fireworks/models/deepseek-v4p1-flash-1017",
+        ],
+        "fast": [
+            "accounts/fireworks/models/deepseek-v4p1-flash-1017",
+            "accounts/fireworks/models/minimax-m3p1-flash",
+        ],
+    },
+    "together": {
+        "models": [
+            {"model_id": "moonshotai/Kimi-K3.1-Pro", "name": "Kimi K3.1 Pro",
+             "context": 1_048_576, "reasoning": _together_thinking(off=False)},
+            {"model_id": "zai-org/GLM-5.3-Flash", "name": "GLM 5.3 Flash",
+             "context": 1_048_576, "reasoning": _together_thinking(off=False)},
+            {"model_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "name": "DeepSeek V4.1 Flash",
+             "context": 1_048_576, "reasoning": _together_thinking(off=True)},
+            {"model_id": "google/gemma-4-26B-A4B-it", "name": "Gemma 4 26B",
+             "context": 262_144, "reasoning": NO_REASONING},
+        ],
+        "agent": [
+            "moonshotai/Kimi-K3.1-Pro", "zai-org/GLM-5.3-Flash", "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        ],
+        "fast": ["deepseek-ai/DeepSeek-V4.1-Flash-1017", "google/gemma-4-26B-A4B-it"],
+    },
+}
+STARTER_ROLES = ("agent", "fast")
+# The model checks a starter model is recorded as having passed.
+STARTER_CHECKS = ("text", "tools", "vision", "thinking", "context")
+
+
+def starter_models(kind: str, provider_id: str) -> list[LLMProviderModelConfig]:
+    """The starter set for one service, recorded as checked."""
+    from datetime import datetime, timezone
+
+    starter = STARTER_MODELS.get(kind)
+    if not starter:
+        return []
+    checked_at = datetime.now(timezone.utc).isoformat()
+    models = []
+    for row in starter["models"]:
+        model = discovered_model(provider_id, row["model_id"], name=row["name"])
+        model.max_context_tokens = row["context"]
+        model.input_modalities = ["text", "image"] if row.get("vision", True) else ["text"]
+        model.supports_tools = row.get("tools", True)
+        model.reasoning = row["reasoning"].model_copy(deep=True)
+        model.last_tested_at = checked_at
+        model.last_test_passed = True
+        model.last_test_results = {
+            check: {"passed": True, "detail": "Part of the starter set"} for check in STARTER_CHECKS
+        }
+        models.append(model)
+    return models
+
+
+def starter_role_model(kind: str, role: str, available: Iterable[str]) -> Optional[str]:
+    """The first model listed for ``role`` ("agent" or "fast") among ``available`` model IDs."""
+    offered = set(available)
+    return next(
+        (model_id for model_id in (STARTER_MODELS.get(kind) or {}).get(role, []) if model_id in offered),
+        None,
     )
