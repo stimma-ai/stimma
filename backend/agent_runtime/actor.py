@@ -64,6 +64,8 @@ IDLE_CLOSE_SECONDS = 600.0
 RETRY_BACKOFF_SECONDS = (5.0, 30.0, 120.0)
 # How often startup recovery asks again whether Stimma's tools are reachable.
 SERVING_RETRY_SECONDS = 5.0
+# How long forgetting a chat waits for its actor's loop to finish.
+END_WAIT_SECONDS = 15.0
 # A launch that declares one of these runs on its own key, not on the connection's sign-in.
 OWN_KEY_VARIABLES = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 STOP_MARKER_TEXT = "The user interrupted the current operation."
@@ -96,6 +98,7 @@ class TurnState:
     failed: bool = False  # the harness failed (start or mid-turn): its inputs are held and retried
     sent: bool = False  # the turn's prompt went out to the harness
     told: list[int] = field(default_factory=list)  # jobs whose late results this turn's prompt carries
+    driver: str = ""  # the route kind this turn runs on, once known
 
 
 class ChatActor:
@@ -112,6 +115,7 @@ class ChatActor:
         self.generation = 0
         self.turn: Optional[TurnState] = None
         self.stopped = False
+        self.ended = False  # forgotten (the chat was deleted): no further turn starts
         # Held by the loop while it reads the queue and starts a turn, and by Stop:
         # a Stop either finds the turn or holds the inputs before the loop reads them.
         self._queue_lock = asyncio.Lock()
@@ -138,6 +142,8 @@ class ChatActor:
         return self.turn is not None
 
     def signal(self) -> None:
+        if self.ended:
+            return
         self.wake.set()
         if self.task is None or self.task.done():
             self.task = asyncio.create_task(self._run(), name=f"chat-actor-{self.chat_id}")
@@ -246,6 +252,32 @@ class ChatActor:
             await _ws().broadcast("agent_stopped", {"chat_id": self.chat_id, "reason": "cancelled"})
         return was_running
 
+    async def end(self) -> None:
+        """This actor is forgotten (its chat was deleted): the running turn stops and no other one starts.
+
+        A Claude start still in progress is canceled, a pending retry and the
+        idle close are dropped, and the loop is waited for, so input still in
+        the queue never runs as one more turn on a fresh session. The inputs
+        themselves are left as they are (deleting the chat drops them).
+        """
+        self.ended = True
+        self._cancel_retry()
+        if self._idle_close is not None:
+            self._idle_close.cancel()
+            self._idle_close = None
+        if self.turn is not None:
+            await self.stop(keep_generating=False, stop_marker=False)
+        starting = self._starting
+        if starting is not None and not starting.done():
+            starting.cancel()
+        task = self.task
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            await asyncio.wait({task}, timeout=END_WAIT_SECONDS)
+            if not task.done():
+                log.warning("a forgotten chat's actor didn't end in time", chat=self.chat_id)
+                task.cancel()
+        await self.close()
+
     async def close(self) -> None:
         if self.session is not None:
             await self.session.close()
@@ -266,7 +298,11 @@ class ChatActor:
                     # Reading the queue and starting the turn are one step under the queue
                     # lock: a Stop sees either this turn or (after it) its held inputs.
                     async with self._queue_lock:
+                        if self.ended:
+                            return
                         batch = await self._next_batch()
+                        if self.ended:
+                            return  # forgotten while the queue was read: no further turn
                         turn = self._begin(batch) if batch else None
                 except Exception:
                     log.exception("actor couldn't read its inputs", chat=self.chat_id)
@@ -287,7 +323,8 @@ class ChatActor:
                     await self._turn(batch)
                 except Exception as exc:  # noqa: BLE001 - one failed turn never kills the actor
                     log.exception("runtime turn failed", chat=self.chat_id)
-                    await self._failed(turn, errors.TurnError("harness_error", "Claude stopped with an error. "
+                    who = "Claude" if turn is not None and turn.driver == "claude" else "The model"
+                    await self._failed(turn, errors.TurnError("harness_error", f"{who} stopped with an error. "
                                                               "Try again.", raw=f"{type(exc).__name__}: {exc}"))
                 finally:
                     self.turn = None
@@ -389,7 +426,7 @@ class ChatActor:
     async def _retry_held(self, ids: list[int], seq: int) -> None:
         try:
             async with self._queue_lock:
-                if self.stopped or seq != self._retry_seq:
+                if self.stopped or self.ended or seq != self._retry_seq:
                     return
                 async with _db(self.profile_id).async_session_maker() as session:
                     released = await inputs.release(session, ids)
@@ -452,6 +489,8 @@ class ChatActor:
                 await inputs.mark(session, [r.id for r in batch], "dropped")
                 return
             route = await chat_route(session, chat)
+            if route is not None:
+                turn.driver = route.kind
             if route is None:
                 await inputs.mark(session, [r.id for r in batch], "dropped")
                 await ws.broadcast("agent_stopped", {"chat_id": self.chat_id, "reason": "completed"})
@@ -952,11 +991,10 @@ class ActorRegistry:
                 await actor.close()
 
     async def forget(self, profile_id: str, chat_id: int) -> None:
+        """Drop a chat's actor for good: its turn stops, and its loop ends before this returns."""
         actor = self._actors.pop((profile_id, chat_id), None)
         if actor is not None:
-            if actor.running:
-                await actor.stop(keep_generating=False, stop_marker=False)
-            await actor.close()
+            await actor.end()
         else:
             grants.revoke_chat(profile_id, chat_id)
         admission.forget((profile_id, chat_id))

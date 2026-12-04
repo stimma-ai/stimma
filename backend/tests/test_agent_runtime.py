@@ -1718,3 +1718,202 @@ async def test_a_turn_whose_harness_keeps_failing_is_retried_on_a_backoff_then_h
         shown = (await session.execute(select(ChatItem).where(
             ChatItem.chat_id == chat_id, ChatItem.item_type == "error"))).scalars().all()
     assert len(shown) == 2
+
+
+# -- forgetting a chat ------------------------------------------------------------------------------
+
+
+async def _claude_chat(db_session, name: str) -> int:
+    async with db_session() as session:
+        chat = Chat(name=name, model_slug=CLAUDE_SLUG)
+        session.add(chat)
+        await session.commit()
+        return chat.id
+
+
+async def test_a_forgotten_actor_never_retries_a_failed_turn(db_session, claude_connection, monkeypatch):
+    from agent_runtime import actor as actor_module
+    from agent_runtime.actor import ChatActor, actors
+    from utils.websocket import ws_manager
+
+    chat_id = await _claude_chat(db_session, "Forgotten with a retry pending")
+    monkeypatch.setattr(ws_manager, "broadcast", Broadcasts().broadcast)
+    monkeypatch.setattr(actor_module, "RETRY_BACKOFF_SECONDS", (0.2,))
+    attempts = []
+
+    async def failing(self, *args, **kwargs):
+        attempts.append(self)
+        raise RuntimeError("Claude Code couldn't start")
+
+    monkeypatch.setattr(ChatActor, "_ensure_session", failing)
+    first = await _user_input(db_session, chat_id, "draw a fox")
+    actor = actors.get("default", chat_id)
+    actor.signal()
+    await asyncio.wait_for(actor.task, 10)
+    assert len(attempts) == 1 and actor._retry is not None, "the failed turn waits for its retry"
+    await asyncio.wait_for(actors.forget("default", chat_id), 10)
+    await asyncio.sleep(0.5)
+    assert len(attempts) == 1, "the forgotten actor ran no further turn"
+    assert actor.task.done()
+    assert await _input_state(db_session, first) == "held"
+
+
+async def test_forgetting_a_chat_while_its_actor_reads_the_queue_starts_no_turn(db_session, monkeypatch):
+    from agent_runtime import inputs
+    from agent_runtime.actor import ChatActor, actors
+
+    chat_id = await _chat(db_session)
+    queued_input = await _user_input(db_session, chat_id, "one more thing")
+    reading, release = asyncio.Event(), asyncio.Event()
+    real_queued = inputs.queued
+    turns = []
+
+    async def queued(session, chat, kinds=None):
+        reading.set()
+        await release.wait()
+        return await real_queued(session, chat, kinds)
+
+    async def turn(self, batch):
+        turns.append([r.id for r in batch])
+
+    monkeypatch.setattr(inputs, "queued", queued)
+    monkeypatch.setattr(ChatActor, "_turn", turn)
+    actor = actors.get("default", chat_id)
+    actor.signal()
+    await asyncio.wait_for(reading.wait(), 5)
+    forgetting = asyncio.create_task(actors.forget("default", chat_id))
+    await asyncio.sleep(0.05)
+    release.set()
+    await asyncio.wait_for(forgetting, 10)
+    assert actor.task.done() and not turns, "the queued input never ran on the forgotten actor"
+    actor.signal()  # a late signal through an old reference starts nothing either
+    assert actor.task.done() and not turns
+    assert await _input_state(db_session, queued_input) == "queued", "left for whoever owns the chat next"
+
+
+async def test_forgetting_a_chat_cancels_a_claude_start_in_progress(db_session, claude_connection, monkeypatch):
+    from agent_runtime.actor import ChatActor, actors
+    from utils.websocket import ws_manager
+
+    chat_id = await _claude_chat(db_session, "Forgotten while starting")
+    monkeypatch.setattr(ws_manager, "broadcast", Broadcasts().broadcast)
+    entered, canceled, starts = asyncio.Event(), [], []
+
+    async def slow_start(self, *args, **kwargs):
+        starts.append(self)
+        entered.set()
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            canceled.append(self)
+            raise
+
+    monkeypatch.setattr(ChatActor, "_ensure_session", slow_start)
+    await _user_input(db_session, chat_id, "draw a fox")
+    actor = actors.get("default", chat_id)
+    actor.signal()
+    await asyncio.wait_for(entered.wait(), 10)
+    await _user_input(db_session, chat_id, "queued behind the start")
+    actor.signal()
+    await asyncio.wait_for(actors.forget("default", chat_id), 10)
+    assert canceled == [actor] and len(starts) == 1, "the start was canceled and nothing else started"
+    assert actor.task.done() and actor.session is None
+
+
+# -- a steer left over at the end of a turn ------------------------------------------------------------
+
+
+async def test_a_steer_left_over_at_turn_end_opens_the_next_turn_with_one_chat_item(
+        db_session, claude_connection, monkeypatch, tmp_path):
+    from ai_connections.claude import provider as claude
+    from ai_connections.connection import Located
+    from agent_runtime import actor as actor_module
+    from agent_runtime.actor import ChatActor
+    from agent_runtime.drivers.base import Accepted, Text
+    from agent_runtime.drivers.claude import ClaudeSession
+    from agent_runtime.mcp.endpoint import endpoint
+    from database import RuntimeInput
+    from utils.websocket import ws_manager
+
+    chat_id = await _claude_chat(db_session, "Steer left over")
+    sent = []
+    actor = ChatActor("default", chat_id)
+
+    async def locate():
+        return Located(path=tmp_path / "claude", source="own")
+
+    async def start(self):
+        self.client = object()
+
+    async def send(self, item):
+        sent.append(item)
+
+    async def close(self):
+        self.client = None
+
+    def events(self):
+        async def stream():
+            opening = [i for i in sent if i.opens_turn]
+            yield Accepted(uid=opening[-1].uid)
+            if len(opening) == 1:
+                # The user steers while the reply is written; the harness never takes it in.
+                assert await actor.steer("steer-left", {"message_text": "make it orange"})
+                yield Text(text="Here is the fox.", message_id="m1", anchor="a1")
+                yield ended(taken_in=[opening[-1].uid])
+            else:
+                # The next turn carries it; the harness also takes in the copy sent mid-turn.
+                yield Accepted(uid="steer-left")
+                yield Text(text="Orange it is.", message_id="m2", anchor="a2")
+                yield ended(taken_in=[opening[-1].uid, "steer-left"])
+        return stream()
+
+    async def nothing(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(ws_manager, "broadcast", Broadcasts().broadcast)
+    monkeypatch.setattr(claude, "locate", locate)
+    monkeypatch.setattr(ClaudeSession, "start", start)
+    monkeypatch.setattr(ClaudeSession, "send", send)
+    monkeypatch.setattr(ClaudeSession, "close", close)
+    monkeypatch.setattr(ClaudeSession, "events", events)
+    monkeypatch.setattr(endpoint, "attached", lambda grant_id: {"initialize", "tools/list"})
+    monkeypatch.setattr(actor_module, "_prepare_workspace", nothing)
+    monkeypatch.setattr(actor_module, "STEER_GRACE_SECONDS", 0.1)
+    await _user_input(db_session, chat_id, "draw a fox")
+    actor.signal()
+    await asyncio.wait_for(actor.task, 20)
+    opening = [i for i in sent if i.opens_turn]
+    assert len(opening) == 2, "the left-over steer opened one more turn"
+    assert "make it orange" in opening[1].text and "make it orange" not in opening[0].text
+    assert [i.uid for i in sent if not i.opens_turn] == ["steer-left"], "sent mid-turn once"
+    assert [i.message_text for i in await _steer_items(db_session, chat_id, "steer-left")] == ["make it orange"]
+    async with db_session() as session:
+        row = (await session.execute(select(RuntimeInput).where(
+            RuntimeInput.chat_id == chat_id, RuntimeInput.input_uid == "steer-left"))).scalar_one()
+        replies = (await session.execute(select(ChatItem.message_text).where(
+            ChatItem.chat_id == chat_id, ChatItem.item_type == "assistant_message"))).scalars().all()
+    assert row.state == "consumed"
+    assert replies == ["Here is the fox.", "Orange it is."]
+    await actor.close()
+
+
+async def test_a_failed_in_process_turn_does_not_blame_claude(db_session, monkeypatch):
+    from agent_runtime.actor import ChatActor, actors
+    from utils.websocket import ws_manager
+
+    chat_id = await _chat(db_session)  # no Claude model: runs in process
+    monkeypatch.setattr(ws_manager, "broadcast", Broadcasts().broadcast)
+
+    async def failing(self, *args, **kwargs):
+        raise RuntimeError("the model's session couldn't start")
+
+    monkeypatch.setattr(ChatActor, "_ensure_session", failing)
+    await _user_input(db_session, chat_id, "hello")
+    actor = actors.get("default", chat_id)
+    actor.signal()
+    await asyncio.wait_for(actor.task, 10)
+    await actors.forget("default", chat_id)
+    async with db_session() as session:
+        shown = (await session.execute(select(ChatItem.message_text).where(
+            ChatItem.chat_id == chat_id, ChatItem.item_type == "error"))).scalars().all()
+    assert shown == ["The model stopped with an error. Try again."]
