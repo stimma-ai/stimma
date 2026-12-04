@@ -50,11 +50,19 @@ class CloudStandIn:
         self.body: bytes | None = None
         self.status = 200
         self.hits = 0
+        self.headers: list[dict] = []
+        self.redirect_to: str | None = None
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):  # noqa: N802
                 outer.hits += 1
+                outer.headers.append({k.lower(): v for k, v in self.headers.items()})
+                if outer.redirect_to:
+                    self.send_response(302)
+                    self.send_header("Location", outer.redirect_to)
+                    self.end_headers()
+                    return
                 if outer.body is None or outer.status != 200:
                     self.send_response(outer.status if outer.status != 200 else 404)
                     self.end_headers()
@@ -69,7 +77,8 @@ class CloudStandIn:
                 pass
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/api/models/series.json"
+        self.origin = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.url = f"{self.origin}/api/models/series.json"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def serve(self, manifest: dict) -> None:
@@ -202,6 +211,36 @@ class TestSeriesList:
         cloud.serve(bundled_with("chatgpt", retired=["gpt-6-luna"]))
         await model_series.refresh()
         assert cloud.hits == 0
+
+    @pytest.fixture
+    def access(self, monkeypatch):
+        monkeypatch.setenv("STIMMA_CLOUD_ACCESS_CLIENT_ID", "access-id")
+        monkeypatch.setenv("STIMMA_CLOUD_ACCESS_CLIENT_SECRET", "access-secret")
+
+    async def test_cloud_access_headers_go_only_to_stimma_cloud(self, cloud, access, monkeypatch):
+        cloud.serve(model_series.load_bundled())
+        monkeypatch.setenv("STIMMA_CLOUD_BASE_URL", "https://cloud.example")
+        await model_series.store.refresh(force=True)
+        assert cloud.hits == 1
+        assert "cf-access-client-secret" not in cloud.headers[-1], "an overridden address is another host"
+
+        monkeypatch.delenv(model_series.URL_ENV)
+        monkeypatch.setenv("STIMMA_CLOUD_BASE_URL", cloud.origin)
+        await model_series.store.refresh(force=True)
+        assert cloud.headers[-1]["cf-access-client-secret"] == "access-secret"
+
+    async def test_a_redirect_elsewhere_is_not_followed(self, cloud, access, monkeypatch):
+        elsewhere = CloudStandIn()
+        try:
+            elsewhere.serve(bundled_with("chatgpt", retired=["gpt-6-luna"]))
+            monkeypatch.delenv(model_series.URL_ENV)
+            monkeypatch.setenv("STIMMA_CLOUD_BASE_URL", cloud.origin)
+            cloud.redirect_to = elsewhere.url
+            assert await model_series.store.refresh(force=True) is False
+            assert cloud.hits == 1 and elsewhere.hits == 0
+            assert model_series.classify("chatgpt", "gpt-6-luna") is not None
+        finally:
+            elsewhere.close()
 
     def test_address_follows_the_cloud_setting_unless_overridden(self, monkeypatch):
         monkeypatch.delenv(model_series.URL_ENV, raising=False)

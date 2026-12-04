@@ -128,10 +128,8 @@ def load_bundled() -> dict:
     return data if _valid(data) else {"schema": SCHEMA, "plans": {}}
 
 
-def manifest_url() -> Optional[str]:
-    override = (os.environ.get(URL_ENV) or "").strip()
-    if override:
-        return None if override.lower() in ("off", "none", "0") else override
+def cloud_base_url() -> str:
+    """The Stimma Cloud address in use (environment, then settings, then the default)."""
     from cloud_runtime import effective_cloud_base_url
 
     try:
@@ -140,7 +138,32 @@ def manifest_url() -> Optional[str]:
         configured = get_settings().cloud.base_url
     except Exception:
         configured = None
-    return f"{effective_cloud_base_url(configured)}{URL_PATH}"
+    return effective_cloud_base_url(configured)
+
+
+def manifest_url() -> Optional[str]:
+    override = (os.environ.get(URL_ENV) or "").strip()
+    if override:
+        return None if override.lower() in ("off", "none", "0") else override
+    return f"{cloud_base_url()}{URL_PATH}"
+
+
+def _origin(url: str) -> Optional[tuple[str, str, int]]:
+    import httpx
+
+    try:
+        parsed = httpx.URL(url)
+    except Exception:
+        return None
+    if parsed.scheme not in ("http", "https") or not parsed.host:
+        return None
+    return parsed.scheme, parsed.host.lower(), parsed.port or (443 if parsed.scheme == "https" else 80)
+
+
+def _is_cloud(url: str) -> bool:
+    """True only for Stimma Cloud's own origin: its access headers go nowhere else."""
+    origin = _origin(url)
+    return origin is not None and origin == _origin(cloud_base_url())
 
 
 def cache_path() -> Path:
@@ -225,12 +248,17 @@ def _offline() -> bool:
 
 
 async def _fetch_json(url: str) -> Any:
+    """GET the manifest. Cloud access headers go only to Stimma Cloud's origin; redirects aren't followed."""
+    import httpx
     from cloud_runtime import with_cloud_access_headers
 
     from . import programs
 
+    headers = with_cloud_access_headers() if _is_cloud(url) else {}
     async with programs.http_client(FETCH_TIMEOUT) as client:
-        resp = await client.get(url, headers=with_cloud_access_headers())
+        resp = await client.get(url, headers=headers, follow_redirects=False)
+        if resp.is_redirect:
+            raise httpx.HTTPStatusError("the series list address redirects", request=resp.request, response=resp)
         resp.raise_for_status()
         return resp.json()
 
