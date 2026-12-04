@@ -171,6 +171,7 @@ const controlOptions = [
   { value: 'none', label: 'Always on / no control' },
   { value: 'openai_effort', label: 'reasoning_effort' },
   { value: 'openrouter_effort', label: 'OpenRouter reasoning' },
+  { value: 'reasoning_enabled', label: 'Together reasoning' },
   { value: 'enable_thinking', label: 'enable_thinking' },
   { value: 'think', label: 'think (Ollama)' },
   { value: 'reasoning_budget', label: 'reasoning_budget (llama.cpp)' },
@@ -237,7 +238,7 @@ function ensureReasoning() {
 }
 function wireLevelsFor(reasoning) {
   return Object.fromEntries(reasoning.levels.map((level, index) => {
-    if (['enable_thinking', 'think'].includes(reasoning.control)) return [level, level !== 'off']
+    if (['enable_thinking', 'think', 'reasoning_enabled'].includes(reasoning.control)) return [level, level !== 'off']
     if (reasoning.control === 'reasoning_budget') return [level, level === 'off' ? 0 : [1024, 4096, 16384, 32768][Math.min(index, 3)]]
     if (['openai_effort', 'fireworks_effort', 'openrouter_effort'].includes(reasoning.control)) return [level, level === 'off' ? 'none' : level]
     return [level, level]

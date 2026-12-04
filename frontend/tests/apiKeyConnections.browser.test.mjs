@@ -104,7 +104,7 @@ test('an OpenRouter model turned on is saved, stays on, and shows on the way bac
   await page.getByTestId('connection-back').click()
   const listRow = page.getByTestId('api-key-row-openrouter')
   await expect(listRow).toContainText('Model 7')
-  await expect(listRow).toContainText('1 in menu')
+  await expect(listRow).toContainText('Connected')
 
   // Reopening shows it on, first, without searching.
   await listRow.click()
@@ -150,5 +150,5 @@ test('a curated service is on once its key is saved, and a switch turns a model 
 
   await page.getByTestId('connection-back').click()
   await page.getByTestId('connection-back').click()
-  await expect(page.getByTestId('api-key-row-openai')).toContainText('1 in menu')
+  await expect(page.getByTestId('api-key-row-openai')).toContainText('Connected')
 })

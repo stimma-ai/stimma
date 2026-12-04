@@ -13,14 +13,14 @@
           :name="kind.name"
           :description="rowDescription(kind.id)"
           :error="providerFor(kind.id)?.last_error || ''"
-          :verb="providerFor(kind.id) ? '' : 'Connect'"
+          :verb="isKeyConnected(providerFor(kind.id)) ? '' : 'Connect'"
           @click="openKind = kind.id"
         >
           <template #icon><ProviderBrandIcon :provider="kind.id" size="md" /></template>
-          <template v-if="providerFor(kind.id)" #status>
-            <span class="h-2 w-2 shrink-0 rounded-full" :class="providerFor(kind.id)?.last_test_passed === false ? 'bg-red-500' : modelsInMenu(providerFor(kind.id)).length ? 'bg-green-500' : 'bg-content-muted'"></span>
+          <template v-if="isKeyConnected(providerFor(kind.id))" #status>
+            <span class="h-2 w-2 shrink-0 rounded-full" :class="providerFor(kind.id)?.last_test_passed === false ? 'bg-red-500' : 'bg-green-500'"></span>
             <template v-if="providerFor(kind.id)?.last_test_passed === false">Check failed</template>
-            <template v-else><span class="font-mono tabular-nums">{{ modelsInMenu(providerFor(kind.id)).length }}</span> in menu</template>
+            <template v-else>Connected</template>
           </template>
         </ProviderRow>
 
@@ -199,7 +199,7 @@ import ProviderBrandIcon from '../../models/ProviderBrandIcon.vue'
 import ProviderRow from '../ProviderRow.vue'
 import ConnectionHeader from './ConnectionHeader.vue'
 import ApiKeyProviderPage from './ApiKeyProviderPage.vue'
-import { API_KEY_KINDS, modelsInMenu, useApiKeyModels } from '../../../composables/useApiKeyModels'
+import { API_KEY_KINDS, isKeyConnected, modelsInMenu, useApiKeyModels } from '../../../composables/useApiKeyModels'
 
 const TrashIcon = defineComponent({
   setup() {
@@ -210,7 +210,6 @@ const TrashIcon = defineComponent({
 // custom OpenAI-compatible server (which then opens as a local server).
 const props = defineProps({
   llmSettings: { type: Array, default: () => [] },
-  wizard: { type: Boolean, default: false },
 })
 const emit = defineEmits(['back', 'open-local'])
 
@@ -285,10 +284,7 @@ function handleEscape() {
   }
   return false
 }
-// Every change on these pages is saved as it happens; nothing waits for the
-// wizard's Continue.
-async function commitWizardStep() { return true }
-defineExpose({ handleEscape, commitWizardStep })
+defineExpose({ handleEscape })
 
 // Custom server: an address and an optional key. Once it's added, it opens
 // as a local server, where its models are turned on one at a time.

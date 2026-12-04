@@ -1,11 +1,10 @@
 <script setup lang="ts">
-// Settings → AI connections, and step 1 of the setup wizard (wizard mode).
-// Four first-class choices at one level: Claude, ChatGPT, Antigravity and
-// local models. Per-use API keys sit behind one row.
+// Settings → AI connections. Four first-class choices at one level: Claude,
+// ChatGPT, Antigravity and local models. Per-use API keys sit behind one row.
 import { computed, onMounted, ref, watch } from 'vue'
 import { useAIConnections, PLAN_KINDS, type PlanKind } from '../../../composables/useAIConnections'
 import { useLocalModels, serverHost, type LocalProvider } from '../../../composables/useLocalModels'
-import { useApiKeyModels, apiKeyKind, modelsInMenu } from '../../../composables/useApiKeyModels'
+import { useApiKeyModels, apiKeyKind, isKeyConnected } from '../../../composables/useApiKeyModels'
 import ProviderRow from '../ProviderRow.vue'
 import ProviderBrandIcon from '../../models/ProviderBrandIcon.vue'
 import Tag from '../../ui/Tag.vue'
@@ -18,13 +17,12 @@ import ChatGPTPlanNotice from './ChatGPTPlanNotice.vue'
 import { PLAN_VENDORS, accountLine, formatResetTime, programFound } from './planVendors'
 
 const props = withDefaults(defineProps<{
-  wizard?: boolean
   llmSettings?: any[]
   setupRequired?: boolean
   /** Stimma Cloud chat models kept on (legacy); shown only then. */
   cloudChatEnabled?: boolean
   initialPage?: string
-}>(), { wizard: false, llmSettings: () => [], setupRequired: false, cloudChatEnabled: false, initialPage: '' })
+}>(), { llmSettings: () => [], setupRequired: false, cloudChatEnabled: false, initialPage: '' })
 const emit = defineEmits<{ navigate: [section: string] }>()
 
 const page = ref(props.initialPage)
@@ -38,7 +36,7 @@ const servers = computed<LocalProvider[]>(() => local.providers.filter(provider 
 
 // Services connected with an API key, named on their row.
 const { store: keyed, loadProviders: loadKeyed } = useApiKeyModels()
-const keyedOn = computed(() => keyed.providers.reduce((count, provider) => count + modelsInMenu(provider).length, 0))
+const keyedConnected = computed(() => keyed.providers.some(isKeyConnected))
 const apiKeyDescription = computed(() => keyed.providers.length
   ? keyed.providers.map(provider => (apiKeyKind(provider.kind)?.name || provider.name).replace(/ API key$/, '')).join(', ')
   : 'OpenRouter, OpenAI, Anthropic, and more.')
@@ -61,12 +59,8 @@ function planVerb(kind: PlanKind) {
 function planConnected(kind: PlanKind) {
   return plans.connections[kind]?.state === 'connected'
 }
-/** Setup only connects: a connected plan shows its state and has nothing to open. */
-function planSettled(kind: PlanKind) {
-  return props.wizard && planConnected(kind)
-}
 function openPlan(kind: PlanKind) {
-  if (!planSettled(kind)) page.value = kind
+  page.value = kind
 }
 function planError(kind: PlanKind) {
   const status = plans.connections[kind]
@@ -97,12 +91,7 @@ function handleEscape() {
   return true
 }
 
-async function commitWizardStep() {
-  if (page.value === 'api-keys') return (await apiKeys.value?.commitWizardStep?.()) ?? true
-  return true
-}
-
-defineExpose({ page, back, handleEscape, commitWizardStep })
+defineExpose({ page, back, handleEscape })
 
 watch(page, (next) => {
   if (!next) {
@@ -127,18 +116,17 @@ onMounted(() => {
       v-else-if="page === 'api-keys'"
       ref="apiKeys"
       :llm-settings="llmSettings"
-      :wizard="wizard"
       @back="page = ''"
       @open-local="page = `local:${$event}`"
     />
 
     <section v-else>
-      <div v-if="!wizard" class="mb-4">
+      <div class="mb-4">
         <h3 class="font-brand text-xl font-semibold leading-tight text-content compact:hidden">AI connections</h3>
         <p class="mt-1 text-xs text-content-tertiary">Runs chat, the agent, and prompt enhancement.</p>
       </div>
 
-      <div v-if="!wizard && setupRequired" class="mb-5 flex w-full items-center gap-3 border-b border-edge-subtle px-1 py-2">
+      <div v-if="setupRequired" class="mb-5 flex w-full items-center gap-3 border-b border-edge-subtle px-1 py-2">
         <span class="h-2 w-2 shrink-0 rounded-full bg-amber-400"></span>
         <p class="text-[13px] text-content-secondary">Connect one to use chat and the agent.</p>
       </div>
@@ -152,17 +140,13 @@ onMounted(() => {
             :description-class="plans.connections[kind]?.limit ? 'text-amber-400' : 'text-content-tertiary'"
             :error="planError(kind)"
             :verb="planVerb(kind)"
-            :no-action="planSettled(kind)"
-            :status-class="planSettled(kind) && !plans.connections[kind]?.limit ? 'text-content-secondary' : 'text-content-tertiary'"
+            status-class="text-content-tertiary"
             @click="openPlan(kind)"
           >
             <template #icon><ProviderBrandIcon :provider="PLAN_VENDORS[kind].icon" size="md" /></template>
             <template v-if="planConnected(kind)" #status>
               <template v-if="plans.connections[kind]?.limit">
                 <span class="h-2 w-2 shrink-0 rounded-full bg-amber-400"></span>Limit reached
-              </template>
-              <template v-else-if="planSettled(kind)">
-                <svg class="h-4 w-4 shrink-0 text-green-500" fill="none" viewBox="0 0 24 24" stroke-width="2.25" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="m4.5 12.75 6 6 9-13.5" /></svg>Connected
               </template>
               <template v-else>
                 <span class="h-2 w-2 shrink-0 rounded-full bg-green-500"></span>Connected
@@ -198,7 +182,7 @@ onMounted(() => {
               </span>
               <span class="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs text-content-tertiary">
                 <span class="h-2 w-2 rounded-full" :class="server.last_test_passed === false ? 'bg-red-500' : onModels(server).length ? 'bg-green-500' : 'bg-content-muted'" />
-                <span class="font-mono tabular-nums">{{ onModels(server).length }}</span> in menu
+                {{ server.last_test_passed === false ? 'Unavailable' : 'Connected' }}
               </span>
               <span class="w-24 shrink-0 rounded-md bg-surface-raised px-3 py-1.5 text-center text-xs font-medium text-content">Manage</span>
             </button>
@@ -222,12 +206,11 @@ onMounted(() => {
           data-testid="connection-row-api-keys"
           name="Use an API key"
           :description="apiKeyDescription"
-          :verb="keyed.providers.length ? '' : 'Open'"
+          :verb="keyedConnected ? '' : 'Open'"
           @click="page = 'api-keys'"
         >
-          <template v-if="keyed.providers.length" #status>
-            <span class="h-2 w-2 shrink-0 rounded-full" :class="keyedOn ? 'bg-green-500' : 'bg-content-muted'"></span>
-            <span class="font-mono tabular-nums">{{ keyedOn }}</span> in menu
+          <template v-if="keyedConnected" #status>
+            <span class="h-2 w-2 shrink-0 rounded-full bg-green-500"></span>Connected
           </template>
           <template #icon>
             <svg class="h-icon-nav w-icon-nav" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path stroke-linecap="round" d="M12 5v14M5 12h14" /></svg>

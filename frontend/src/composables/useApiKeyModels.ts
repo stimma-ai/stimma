@@ -102,6 +102,14 @@ export function isInMenu(provider: KeyedProvider, model: KeyedModel): boolean {
   return apiKeyKind(provider.kind)?.openCatalog ? model.last_test_passed === true : true
 }
 
+/**
+ * The service is connected: its key is saved. A key saved while the service's
+ * model list couldn't be fetched still counts; its starter models are on.
+ */
+export function isKeyConnected(provider: KeyedProvider | null | undefined): boolean {
+  return Boolean(provider && (provider.api_key_set || provider.models.length))
+}
+
 export function modelsInMenu(provider: KeyedProvider | null): KeyedModel[] {
   return provider ? provider.models.filter(model => isInMenu(provider, model)) : []
 }

@@ -17,7 +17,7 @@ const connected = kind => ({ ...signedOut(kind), state: 'connected', account: 'p
 const session = (kind, phase) => ({ kind, id: `${kind}-1`, phase, progress: null, message: null, auth_url: 'https://sign-in.example/', input: null, terminal: false, error: null })
 
 /** A backend where sign-in finishes on the first poll and the plan then reads as connected. */
-async function boot(t, { wizard = false, served = [], profileDelayMs = 0 } = {}) {
+async function boot(t, { served = [], profileDelayMs = 0 } = {}) {
   const browser = await chromium.launch()
   t.after(() => browser.close())
   const page = await browser.newPage()
@@ -60,7 +60,7 @@ async function boot(t, { wizard = false, served = [], profileDelayMs = 0 } = {})
   await page.goto('http://ai-connections.test/')
   for (const asset of output.filter(item => item.type === 'asset' && item.fileName.endsWith('.css'))) await page.addStyleTag({ content: String(asset.source) })
   await page.addScriptTag({ content: output.find(item => item.type === 'chunk').code })
-  await page.evaluate(wizard => { window.connectionsTest.wizard = wizard; window.connectionsTest.mounted = true }, wizard)
+  await page.evaluate(() => { window.connectionsTest.mounted = true })
   return { page, calls }
 }
 
@@ -77,23 +77,6 @@ for (const kind of ['claude', 'antigravity', 'chatgpt']) {
   })
 }
 
-test('setup: a connected plan shows a check and the account, with nothing to manage', async t => {
-  const { page } = await boot(t, { wizard: true })
-  await page.getByTestId('connection-row-chatgpt').click()
-  await page.getByTestId('plan-sign-in').click()
-  const row = page.getByTestId('connection-row-chatgpt')
-  await expect(row).toContainText('Connected')
-  await expect(row).toContainText('person@example.com · Pro plan')
-  await expect(row).not.toContainText('Manage')
-  await expect(row.locator('svg path[d^="m4.5 12.75"]')).toHaveCount(1)
-  // OpenAI's first-connection notice shows on the list.
-  await expect(page.getByTestId('chatgpt-plan-notice')).toBeVisible()
-  await row.click()
-  await expect(page.getByTestId('connection-page-chatgpt')).toHaveCount(0)
-  // Plans not yet connected still open their page.
-  await expect(page.getByTestId('connection-row-claude')).toContainText('Connect')
-})
-
 test('a new server with one model turns it on and checks it, with a plain status on the row', async t => {
   const { page, calls } = await boot(t, { served: [{ id: 'qwen-small', name: 'qwen-small' }], profileDelayMs: 800 })
   await page.getByTestId('connection-row-local').click()
@@ -107,12 +90,30 @@ test('a new server with one model turns it on and checks it, with a plain status
   expect(calls.profile).toEqual(['qwen-small'])
 })
 
-test('a new server with several models checks none of them', async t => {
-  const { page, calls } = await boot(t, { served: [{ id: 'a', name: 'a' }, { id: 'b', name: 'b' }] })
+test('a new server with several models asks for one, and tests only that one', async t => {
+  const { page, calls } = await boot(t, { served: [{ id: 'a', name: 'a' }, { id: 'b', name: 'b' }], profileDelayMs: 800 })
   await page.getByTestId('connection-row-local').click()
   await page.getByTestId('local-address').fill('box:1234')
   await page.getByTestId('local-connect').click()
-  await expect(page.getByTestId('local-model-a').getByTestId('local-model-status')).toHaveText('Not tested')
-  await expect(page.getByTestId('local-model-b').getByTestId('local-model-status')).toHaveText('Not tested')
+  await expect(page.getByText('Which model do you want to use?')).toBeVisible()
   expect(calls.profile).toEqual([])
+  await page.getByTestId('local-choice-b').click()
+  // The server's page, with the pick being tested and the other left off.
+  const status = page.getByTestId('local-model-b').getByTestId('local-model-status')
+  await expect(status).toHaveText('Testing…')
+  await expect(status).toHaveText('Ready')
+  await expect(page.getByTestId('local-model-a').getByTestId('local-model-status')).toHaveText('Not tested')
+  expect(calls.profile).toEqual(['b'])
+})
+
+test('the list says Connected for a server, never a count', async t => {
+  const { page } = await boot(t, { served: [{ id: 'qwen-small', name: 'qwen-small' }] })
+  await page.getByTestId('connection-row-local').click()
+  await page.getByTestId('local-address').fill('box:1234')
+  await page.getByTestId('local-connect').click()
+  await expect(page.getByTestId('local-model-qwen-small').getByTestId('local-model-status')).toHaveText('Ready')
+  await page.getByTestId('connection-back').click()
+  const row = page.getByTestId('local-server-row-local-1')
+  await expect(row).toContainText('Connected')
+  await expect(row).not.toContainText('menu')
 })
