@@ -61,10 +61,7 @@ async def chat_route(session, chat) -> Optional[Route]:
 
 
 async def is_runtime_chat(session, chat) -> bool:
+    """Every chat with a route runs through the runtime, flow chats included (each driver serves the flow tools)."""
     if chat is None:
         return False
-    route = await chat_route(session, chat)
-    if route is None:
-        return False
-    # Claude Code serves the chat tool surface only; flow chats on a Claude model aren't routed yet.
-    return chat.flow_id is None or route.kind not in HARNESS_KINDS
+    return await chat_route(session, chat) is not None

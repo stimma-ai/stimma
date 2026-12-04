@@ -336,7 +336,7 @@ class ChatActor:
         from config import get_settings
 
         from .mcp.tools import chat_tool_names
-        from .tool_calls import execution_workspace_dir
+        from .tool_calls import execution_workspace_dir, tool_scope
 
         located = await claude.locate()
         if located is None:
@@ -361,8 +361,9 @@ class ChatActor:
         await self.close()
         why = sessions.needs_fresh(row, bind=bind, revision=revision, persist=persist)
         resume = row.vendor_session_id if why is None else None
+        scope = tool_scope(chat)  # a flow chat gets the flow tools
         token, grant = grants.issue_chat(profile_id=self.profile_id, chat_id=self.chat_id, workspace_dir=workspace,
-                                         tool_scope="agent", generation=self.generation)
+                                         tool_scope=scope, generation=self.generation)
         from core.listener import port
         from .prompts import system_prompt
 
@@ -370,7 +371,7 @@ class ChatActor:
             program=str(located.path), declared_env=declared, cwd=workspace,
             system_prompt=await system_prompt(session, chat),
             mcp_url=f"http://127.0.0.1:{port()}/agent-mcp/", mcp_token=token,
-            tool_names=chat_tool_names("agent"), model=route.model_id, effort=route.effort,
+            tool_names=chat_tool_names(scope), model=route.model_id, effort=route.effort,
             resume=resume, persist=persist,
         )
         harness = ClaudeSession(spec)
