@@ -646,6 +646,11 @@ _CHATGPT_UNAVAILABLE_CODES = {
     "subscription_sharing_usage_unavailable",
     "subscription_sharing_user_unavailable",
 }
+# Transient server-side failures: OpenAI's own capacity, not the request.
+_CHATGPT_OVERLOADED_CODES = {
+    "server_is_overloaded", "slow_down", "server_error", "internal_server_error",
+    "service_unavailable", "overloaded",
+}
 
 
 def chatgpt_plan_error(status: int | None, code: str | None) -> tuple[str, str] | None:
@@ -665,6 +670,8 @@ def chatgpt_plan_error(status: int | None, code: str | None) -> tuple[str, str] 
         return "chatgpt_unavailable", "ChatGPT is busy. Try again in a moment."
     if code == "subscription_sharing_unsupported_capability":
         return "chatgpt_unsupported", "Your ChatGPT plan can't run this request."
+    if code in _CHATGPT_OVERLOADED_CODES or (code is None and status in {500, 502, 504, 529}):
+        return "chatgpt_overloaded", "ChatGPT is overloaded right now. Try again in a moment."
     if status == 401:
         return "chatgpt_not_signed_in", "ChatGPT sign-in expired. Sign in again in Settings."
     if status == 429:
@@ -683,12 +690,34 @@ class ChatGPTPlanHTTPError(LLMProviderHTTPError):
 
 
 class ChatGPTPlanStreamError(LLMStreamError):
-    """A ChatGPT-plan turn that failed after the stream opened."""
+    """A ChatGPT-plan turn that failed after the stream opened.
+
+    ``transient`` marks a server-side failure (overload, internal error) that
+    says nothing about the request, so the same request can be sent again.
+    """
 
     def __init__(self, message: str, code: str | None):
         super().__init__(message)
         self.plan_code = code
-        self.chatgpt_plan_error = chatgpt_plan_error(None, code) if code else None
+        self.transient = _transient_stream_failure(message, code)
+        if code:
+            self.chatgpt_plan_error = chatgpt_plan_error(None, code)
+        else:
+            self.chatgpt_plan_error = None
+        if self.chatgpt_plan_error is None and self.transient:
+            self.chatgpt_plan_error = (
+                "chatgpt_overloaded", "ChatGPT is overloaded right now. Try again in a moment.",
+            )
+
+
+def _transient_stream_failure(message: str, code: str | None) -> bool:
+    if code in _CHATGPT_OVERLOADED_CODES or code in _CHATGPT_UNAVAILABLE_CODES:
+        return True
+    if code:
+        return False
+    # Some failures arrive with a message and no code.
+    text = (message or "").lower()
+    return "overloaded" in text or "try again later" in text
 
 
 def _stream_error_code(payload: dict) -> str | None:
@@ -810,6 +839,13 @@ async def _acompletion_chatgpt(*, model, messages, api_key, api_base=None, **kwa
 
                     if event_type in ("error", "response.failed"):
                         code = _stream_error_code(payload)
+                        log.warning(
+                            "ChatGPT stream failed",
+                            code=code,
+                            event_type=event_type,
+                            input_items=len(body.get("input") or []),
+                            output_items=len(items),
+                        )
                         if code == "subscription_sharing_usage_limit_exceeded":
                             error = payload.get("error") or (payload.get("response") or {}).get("error") or {}
                             _note_chatgpt_limit(_limit_resets_at(
@@ -1124,6 +1160,13 @@ async def acompletion(**kwargs) -> _Obj:
             delay = _retry_delay(attempt, response)
             if delay is None:
                 raise
+        except LLMStreamError as error:
+            # A stream that failed server-side (overload) is resent whole:
+            # nothing from the failed attempt was returned or acted on.
+            if not getattr(error, "transient", False) or attempt == 2:
+                raise
+            log.warning("Retrying after a transient stream failure", attempt=attempt + 1, reason=str(error)[:200])
+            delay = _retry_delay(attempt, None)
         except (httpx.TransportError, LLMConnectionError) as error:
             cause = error.__cause__ if isinstance(error, LLMConnectionError) else error
             # A read timeout may already have spent minutes generating output.

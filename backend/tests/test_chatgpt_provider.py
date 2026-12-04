@@ -362,6 +362,7 @@ class TestRequestShape:
 
     @pytest.mark.asyncio
     async def test_stream_error_event_surfaces_its_message(self, monkeypatch):
+        monkeypatch.setattr(llm_http.asyncio, "sleep", _no_sleep)
         _stream_patch(monkeypatch, events=[
             {"type": "error", "error": {"message": "model overloaded"}},
         ])
@@ -535,6 +536,101 @@ class TestToolCallIdEncoding:
     def test_response_id_roundtrips(self):
         encoded = llm_http._encode_responses_tool_call_id("resp_9", "call_7")
         assert llm_http._decode_responses_tool_call_id(encoded) == ("resp_9", "call_7")
+
+
+async def _no_sleep(seconds):
+    return None
+
+
+def _sequenced_stream(monkeypatch, bodies: list[bytes]):
+    """Each request gets the next body; the last one repeats."""
+    calls = []
+
+    def fake_stream(self, method, url, json=None, headers=None, **kwargs):
+        calls.append(json)
+        return _FakeStream(200, bodies[min(len(calls) - 1, len(bodies) - 1)], url)
+
+    monkeypatch.setattr(httpx.AsyncClient, "stream", fake_stream)
+    return calls
+
+
+_OVERLOADED = {"type": "response.failed", "response": {"error": {
+    "code": "server_is_overloaded",
+    "message": "Our servers are currently overloaded. Please try again later.",
+}}}
+
+
+class TestOverload:
+    """OpenAI's own capacity failures are retried, then named plainly."""
+
+    async def test_overload_mid_stream_is_retried_and_recovers(self, monkeypatch):
+        sleeps = []
+
+        async def record_sleep(seconds):
+            sleeps.append(seconds)
+
+        monkeypatch.setattr(llm_http.asyncio, "sleep", record_sleep)
+        calls = _sequenced_stream(monkeypatch, [
+            _sse([{"type": "response.output_text.delta", "delta": "par"}, _OVERLOADED]),
+            _sse([_text_reply("done")]),
+        ])
+        result = await llm_http.acompletion(
+            model="gpt-6-luna", messages=[{"role": "user", "content": "hi"}],
+            api_key="access-token", api_base=chatgpt_auth.API_BASE_URL,
+            provider_kind="chatgpt",
+        )
+        assert result.choices[0].message.content == "done"
+        assert len(calls) == 2
+        # The retry resends the same request, not a partial continuation.
+        assert calls[0] == calls[1]
+        assert len(sleeps) == 1 and sleeps[0] > 0
+
+    async def test_persistent_overload_is_bounded_and_named(self, monkeypatch):
+        monkeypatch.setattr(llm_http.asyncio, "sleep", _no_sleep)
+        calls = _sequenced_stream(monkeypatch, [_sse([_OVERLOADED])])
+        with pytest.raises(llm_http.LLMStreamError) as exc:
+            await llm_http.acompletion(
+                model="gpt-6-luna", messages=[{"role": "user", "content": "hi"}],
+                api_key="access-token", api_base=chatgpt_auth.API_BASE_URL,
+                provider_kind="chatgpt",
+            )
+        assert len(calls) == 3
+        code, message = llm_http.classify_provider_http_error(exc.value)
+        assert code == "chatgpt_overloaded"
+        assert message == "ChatGPT is overloaded right now. Try again in a moment."
+
+    async def test_overload_message_without_a_code_counts(self, monkeypatch):
+        monkeypatch.setattr(llm_http.asyncio, "sleep", _no_sleep)
+        calls = _sequenced_stream(monkeypatch, [_sse([{"type": "error", "error": {
+            "message": "Our servers are currently overloaded. Please try again later."}}])])
+        with pytest.raises(llm_http.LLMStreamError) as exc:
+            await llm_http.acompletion(
+                model="gpt-6-luna", messages=[{"role": "user", "content": "hi"}],
+                api_key="access-token", api_base=chatgpt_auth.API_BASE_URL,
+                provider_kind="chatgpt",
+            )
+        assert len(calls) == 3
+        assert llm_http.classify_provider_http_error(exc.value)[0] == "chatgpt_overloaded"
+
+    async def test_request_faults_are_not_retried(self, monkeypatch):
+        monkeypatch.setattr(llm_http.asyncio, "sleep", _no_sleep)
+        calls = _sequenced_stream(monkeypatch, [_sse([{"type": "response.failed", "response": {
+            "error": {"code": "invalid_prompt", "message": "Invalid prompt."}}}])])
+        with pytest.raises(llm_http.LLMStreamError):
+            await llm_http.acompletion(
+                model="gpt-6-luna", messages=[{"role": "user", "content": "hi"}],
+                api_key="access-token", api_base=chatgpt_auth.API_BASE_URL,
+                provider_kind="chatgpt",
+            )
+        assert len(calls) == 1
+
+    async def test_agent_shows_the_overload_message(self):
+        error = llm_http.ChatGPTPlanStreamError(
+            "Our servers are currently overloaded. Please try again later.", "server_is_overloaded",
+        )
+        assert llm_http.classify_provider_http_error(error) == (
+            "chatgpt_overloaded", "ChatGPT is overloaded right now. Try again in a moment.",
+        )
 
 
 class TestErrorCopy:
