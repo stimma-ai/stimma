@@ -103,6 +103,12 @@ class Probe:
         self.args = args
         self.server = ProbeMcpServer(tokens=())
         self.work = Path(tempfile.mkdtemp(prefix="agy-probe-work-"))
+        # agy never opens a browser here: stand-ins that open nothing, in a folder of the probe's own.
+        self.shim = Path(tempfile.mkdtemp(prefix="agy-probe-shim-"))
+        for name in ("xdg-open", "open", "sensible-browser", "x-www-browser", "www-browser", "gnome-open",
+                     "kde-open", "wslview"):
+            (self.shim / name).write_text("#!/bin/sh\nexit 0\n")
+            (self.shim / name).chmod(0o755)
         self.report: dict[str, Any] = {}
         self.n = 0
 
@@ -123,11 +129,12 @@ class Probe:
         self.n += 1
         token = f"{TOKEN_PREFIX}{self.n}-{os.urandom(8).hex()}"
         self.server.issue(token)
-        spec = ev.SessionSpec(program=self.args.agy, declared_env=self.declared(), cwd=str(self.work),
+        declared = {**self.declared(), "PATH": f"{self.shim}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
+                    "BROWSER": str(self.shim / "xdg-open")}
+        spec = ev.SessionSpec(program=self.args.agy, declared_env=declared, cwd=str(self.work),
                               system_prompt=SYSTEM, mcp_url=self.server.url, mcp_token=token, tool_names=TOOLS,
                               model=self.args.model, effort=self.args.effort, **kwargs)
-        shim = Path(tempfile.mkdtemp(prefix="agy-probe-url-"))
-        session = RecordingSession(spec, auth_url_file=str(shim / "sign-in.url"))
+        session = RecordingSession(spec)
         began = time.monotonic()
         await session.start()
         session.token = token  # type: ignore[attr-defined]
@@ -160,6 +167,7 @@ class Probe:
         finally:
             self.server.stop()
             shutil.rmtree(self.work, ignore_errors=True)
+            shutil.rmtree(self.shim, ignore_errors=True)
         return self.report
 
     async def handshake(self) -> None:
