@@ -3302,7 +3302,7 @@ requires-dist = [
     { name = "aiosqlite", specifier = "==0.19.0" },
     { name = "alembic" },
     { name = "bcrypt", specifier = ">=4.0.0" },
-    { name = "claude-agent-sdk", specifier = ">=0.2.189" },
+    { name = "claude-agent-sdk", specifier = ">=0.2.189,<0.3" },
     { name = "cryptography", specifier = ">=50.0.0" },
     { name = "ddgs", specifier = ">=8.0" },
     { name = "fastapi", specifier = ">=0.115,<1" },
