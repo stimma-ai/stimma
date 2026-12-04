@@ -1,7 +1,7 @@
 """Capability tiers for LLM models, and the `auto` selection heuristic.
 
-Stimma's four LLM role settings (quick tasks, tool assistant, chats, flows)
-default to ``auto``. No model is guaranteed to exist on any given install —
+Stimma's four LLM roles (quick tasks, tool assistant, chats, flows) run on a
+profile's two model slots, Agent and Fast, which default to ``auto``. No model is guaranteed to exist on any given install —
 a profile might have Stimma Cloud, a bring-your-own Anthropic key, a rack of
 OpenRouter models, or one llama.cpp endpoint — so ``auto`` cannot resolve to a
 hardcoded slug. It resolves to whatever is actually available right now, sorted

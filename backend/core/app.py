@@ -908,6 +908,13 @@ async def lifespan(app: FastAPI):
         log.info("running migrations")
         run_all_migrations()
 
+        # Keep Stimma Cloud chat models on for the profiles using them today.
+        try:
+            from ai_connections.cloud_chat import migrate_cloud_chat_models
+            migrate_cloud_chat_models()
+        except Exception as e:
+            log.warning("cloud chat models upgrade failed", error=str(e))
+
         # Initialize database registry with profiles
         log.info("initializing database registry")
         settings = get_settings()

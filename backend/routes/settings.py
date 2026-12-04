@@ -827,15 +827,18 @@ def _has_local_generation_provider_configured(settings) -> bool:
 def _compute_readiness(settings) -> ReadinessResponse:
     """App-entry readiness gate.
 
-    Agent LLM = cloud balance > 0 OR a connected AI (plan, local model, API
-    key) OR the older local endpoint configured.
+    Agent LLM = a connected AI (plan, local model, API key) OR the older local
+    endpoint configured OR, for a profile that kept Stimma Cloud chat models,
+    cloud balance > 0.
     Way to generate = cloud balance > 0 OR any non-cloud STP/ComfyUI
     provider configured.
     """
+    from llm_resolver import cloud_chat_enabled
+
     has_cloud_balance = _has_cloud_balance()
 
     has_agent_llm = (
-        has_cloud_balance
+        (has_cloud_balance and cloud_chat_enabled())
         or _has_connected_ai(settings)
         or _has_local_agent_llm_configured(settings)
     )
@@ -2673,11 +2676,9 @@ class RoleSelectionResponse(BaseModel):
 
 
 class AgentModelsResponse(BaseModel):
-    """Per-profile model selection for each LLM role."""
-    quick_task: RoleSelectionResponse = RoleSelectionResponse()
-    tool_assistant: RoleSelectionResponse = RoleSelectionResponse()
-    chat: RoleSelectionResponse = RoleSelectionResponse()
-    flow: RoleSelectionResponse = RoleSelectionResponse()
+    """Per-profile model selection: the Agent slot and the Fast slot."""
+    agent: RoleSelectionResponse = RoleSelectionResponse()
+    fast: RoleSelectionResponse = RoleSelectionResponse()
 
 
 class AgentSettingsResponse(BaseModel):
@@ -2693,9 +2694,33 @@ class AgentSettingsUpdate(BaseModel):
     additional_instructions: Optional[str] = None
     memory: Optional[str] = None
     tool_config: Optional[AgentToolConfigResponse] = None
-    # Partial by design: only the roles present are touched. Sending the whole
-    # map would let a stale tab reset roles the user never opened.
+    # Partial by design: only the slots present are touched. Sending the whole
+    # map would let a stale tab reset a slot the user never opened. A role name
+    # ("chat", "quick_task", ...) is accepted and sets that role's slot.
     models: Optional[Dict[str, RoleSelectionResponse]] = None
+
+
+class CloudChatModelsSetting(BaseModel):
+    """Whether this profile keeps Stimma Cloud chat models."""
+    enabled: bool
+
+
+@router.get("/cloud-chat-models", response_model=CloudChatModelsSetting)
+async def get_cloud_chat_models():
+    from llm_resolver import cloud_chat_enabled
+
+    return CloudChatModelsSetting(enabled=cloud_chat_enabled())
+
+
+@router.put("/cloud-chat-models", response_model=CloudChatModelsSetting)
+async def put_cloud_chat_models(request: CloudChatModelsSetting):
+    from ai_connections.cloud_chat import set_cloud_chat_models
+
+    try:
+        set_cloud_chat_models(get_current_profile(), request.enabled)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    return CloudChatModelsSetting(enabled=request.enabled)
 
 
 @router.get("/agent", response_model=AgentSettingsResponse)
@@ -2748,12 +2773,13 @@ async def update_agent_settings(request: AgentSettingsUpdate):
             "v2_permissions": request.tool_config.v2_permissions,
         }
     if request.models is not None:
+        from config import MODEL_SLOTS, slot_for_role
         from llm_resolver import SETTINGS_ROLES, normalize_model_slug
         merged = dict(agent_data["models"])
         for role, selection in request.models.items():
-            if role not in SETTINGS_ROLES:
-                raise HTTPException(status_code=400, detail=f"Unknown role: {role}")
-            merged[role] = {
+            if role not in SETTINGS_ROLES and role not in MODEL_SLOTS:
+                raise HTTPException(status_code=400, detail=f"Unknown model slot: {role}")
+            merged[slot_for_role(role)] = {
                 "model": normalize_model_slug(selection.model) or "auto",
                 # "" from a picker means "no pin" — store it as absent, not as a
                 # level name no model has.

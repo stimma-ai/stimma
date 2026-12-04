@@ -45,8 +45,13 @@ async def test_agent_writes_preserve_local_models(tmp_path, monkeypatch, operati
     monkeypatch.setattr(config, "settings", None)
     monkeypatch.setattr(config_writer, "_app_initiated_write", False)
     expected = deepcopy(agent)
-    # The model writes its full shape back, including the (empty) provider grants.
+    # The model writes its full shape back, including the (empty) provider grants,
+    # with the four older role choices folded into the Agent and Fast slots.
     expected["tool_config"]["allowed_providers"] = []
+    expected["models"] = {
+        "agent": {"model": "local:test-chat", "effort": "high"},
+        "fast": {"model": "local:test-quick_task", "effort": "high"},
+    }
 
     with ProfileScope("test-profile"):
         config.reload_settings()

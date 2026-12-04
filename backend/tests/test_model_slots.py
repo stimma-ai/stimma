@@ -1,0 +1,251 @@
+"""The Agent and Fast model slots, and the upgrade that keeps Stimma Cloud chat where it is used."""
+from __future__ import annotations
+
+import pytest
+import yaml
+
+import app_dirs
+import config
+import config_writer
+from config import LLMProviderConfig, LLMProviderModelConfig, ProfileAgentModels, slot_for_role
+from core.profile_context import ProfileScope
+
+LOCAL = "local-box:qwen"
+CLOUD = "stimma:minimax-m3"
+
+
+def _local_provider() -> dict:
+    return LLMProviderConfig(
+        id="local-box", kind="local", name="box", base_url="http://llmbox.local:8080/v1",
+        models=[LLMProviderModelConfig(id=LOCAL, model_id="qwen", name="Qwen",
+                                       max_context_tokens=32_000, last_test_passed=True)],
+    ).model_dump(mode="json")
+
+
+def _profile(profile_id: str, models: dict | None = None, **extra) -> dict:
+    return {"id": profile_id, "name": profile_id.title(), "agent": {"models": models or {}}, **extra}
+
+
+@pytest.fixture
+def install(tmp_path, monkeypatch):
+    """A config.yaml on disk, read and written through the real settings code."""
+    path = tmp_path / "config.yaml"
+    monkeypatch.setattr(app_dirs, "get_config_path", lambda: path)
+    monkeypatch.setattr(app_dirs, "get_profile_dir",
+                        lambda profile_id=None: tmp_path / (profile_id or "default"))
+    monkeypatch.setattr(config, "settings", None)
+    monkeypatch.setattr(config_writer, "_app_initiated_write", False)
+    monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: False)
+    signed_in = {"value": None}
+    monkeypatch.setattr("auth_storage.load_auth_state", lambda: signed_in["value"])
+
+    class Install:
+        def write(self, profiles, *, providers=(), **top):
+            path.write_text(yaml.safe_dump({
+                "profiles": profiles,
+                "llm_providers": list(providers),
+                "llms": {},
+                "clip": {"model": "ViT-g-14", "pretrained": "laion2b_s12b_b42k"},
+                "face_detection": {"enabled": False},
+                "server": {"port": 0},
+                **top,
+            }))
+            return config.reload_settings()
+
+        def sign_in(self, credits=10, ever_had_credits=True):
+            signed_in["value"] = {"credits": credits, "ever_had_credits": ever_had_credits}
+
+        def saved(self):
+            return yaml.safe_load(path.read_text())
+
+    return Install()
+
+
+class TestSlots:
+    def test_older_role_choices_fold_into_two_slots(self):
+        models = ProfileAgentModels.model_validate({
+            "chat": {"model": "a:chat", "effort": "high"},
+            "flow": "a:flow",
+            "quick_task": "auto",
+            "tool_assistant": {"model": "a:tool", "effort": "low"},
+        })
+        assert models.agent.model == "a:chat" and models.agent.effort == "high"
+        # The tool screen's own choice is used only when quick tasks had none.
+        assert models.fast.model == "a:tool" and models.fast.effort == "low"
+
+        models = ProfileAgentModels.model_validate({"flow": "a:flow", "quick_task": "a:quick",
+                                                    "tool_assistant": "a:tool"})
+        assert (models.agent.model, models.fast.model) == ("a:flow", "a:quick")
+        assert ProfileAgentModels.model_validate({}).model_dump() == {
+            "agent": {"model": "auto", "effort": None}, "fast": {"model": "auto", "effort": None}}
+
+    def test_slots_win_over_leftover_role_keys(self):
+        models = ProfileAgentModels.model_validate({"agent": "a:new", "chat": "a:old"})
+        assert models.agent.model == "a:new" and models.fast.model == "auto"
+
+    def test_every_role_reads_its_slot(self, install):
+        settings = install.write([_profile("default", {"agent": "a:agent", "fast": "a:fast"})])
+        with ProfileScope("default"):
+            assert settings.get_role_model_slug("chat") == "a:agent"
+            assert settings.get_role_model_slug("flow") == "a:agent"
+            assert settings.get_role_model_slug("quick_task") == "a:fast"
+            assert settings.get_role_model_slug("tool_assistant") == "a:fast"
+        assert [slot_for_role(r) for r in ("agent", "fast", "chat", "tool_assistant")] == [
+            "agent", "fast", "agent", "fast"]
+
+    def test_older_config_on_disk_reads_as_slots(self, install):
+        settings = install.write([_profile("default", {
+            "chat": {"model": "a:chat"}, "flow": {"model": "a:flow"},
+            "quick_task": {"model": "auto"}, "tool_assistant": {"model": "a:tool"},
+        })])
+        models = settings.get_agent_for_profile("default").models
+        assert (models.agent.model, models.fast.model) == ("a:chat", "a:tool")
+
+    async def test_patching_a_role_or_a_slot_sets_the_slot(self, install):
+        from routes import settings as settings_route
+
+        install.write([_profile("default")])
+        with ProfileScope("default"):
+            update = settings_route.AgentSettingsUpdate(models={
+                "agent": settings_route.RoleSelectionResponse(model="a:agent", effort="high"),
+                "tool_assistant": settings_route.RoleSelectionResponse(model="a:fast"),
+            })
+            response = await settings_route.update_agent_settings(update)
+        assert response.models.agent.model == "a:agent" and response.models.agent.effort == "high"
+        assert response.models.fast.model == "a:fast"
+        saved = install.saved()["profiles"][0]["agent"]["models"]
+        assert set(saved) == {"agent", "fast"}
+
+    def test_projects_override_a_slot(self):
+        from llm_resolver import PROJECT_ROLE_COLUMNS, project_slot_columns
+
+        assert project_slot_columns("flow", PROJECT_ROLE_COLUMNS) == ("chat_model_slug", "flow_model_slug")
+        assert project_slot_columns("tool_assistant", PROJECT_ROLE_COLUMNS) == (
+            "quick_task_model_slug", "tool_assistant_model_slug")
+
+
+class TestCloudChatUpgrade:
+    def _run(self):
+        from ai_connections.cloud_chat import migrate_cloud_chat_models
+
+        return migrate_cloud_chat_models()
+
+    def test_turns_on_where_a_slot_names_a_cloud_model(self, install):
+        install.write([
+            _profile("cloud-agent", {"agent": CLOUD}),
+            _profile("cloud-fast", {"agent": LOCAL, "fast": CLOUD}),
+            _profile("local", {"agent": LOCAL, "fast": LOCAL}),
+        ], providers=[_local_provider()])
+        assert self._run() == ["cloud-agent", "cloud-fast"]
+        settings = config.get_settings()
+        assert [p.cloud_chat_models for p in settings.profiles] == [True, True, False]
+        assert settings.cloud_chat_models_migrated is True
+
+    def test_turns_on_where_automatic_picks_cloud_today(self, install):
+        install.sign_in()
+        install.write([_profile("auto")])
+        assert self._run() == ["auto"]
+
+    def test_automatic_that_picks_a_connected_model_is_not_cloud(self, install):
+        import llm_resolver
+
+        install.sign_in()
+        install.write([_profile("auto")], providers=[_local_provider()])
+        candidates = llm_resolver.auto_candidates(cloud_available=True)
+        assert llm_resolver.select_auto_model(candidates, "chat") == LOCAL
+        assert self._run() == []
+
+    def test_a_saved_model_that_no_longer_runs_counts_as_automatic(self, install):
+        install.sign_in()
+        install.write([_profile("gone", {"agent": "gone-box:old", "fast": "gone-box:old"})])
+        assert self._run() == ["gone"]
+
+    def test_stays_off_when_automatic_cannot_reach_cloud(self, install):
+        install.write([_profile("auto"), _profile("gone", {"agent": "gone-box:old"})])
+        assert self._run() == []
+        assert [p.cloud_chat_models for p in config.get_settings().profiles] == [False, False]
+
+    def test_an_account_that_never_had_credits_is_not_using_cloud(self, install):
+        install.sign_in(credits=0, ever_had_credits=False)
+        install.write([_profile("auto")])
+        assert self._run() == []
+
+    def test_older_role_choices_count(self, install):
+        install.write([_profile("old", {"chat": LOCAL, "tool_assistant": CLOUD})],
+                      providers=[_local_provider()])
+        assert self._run() == ["old"]
+
+    def test_runs_once(self, install):
+        install.write([_profile("cloud", {"agent": CLOUD}), _profile("later")])
+        assert self._run() == ["cloud"]
+        # The person turns it off; a later start must not turn it back on.
+        from ai_connections.cloud_chat import set_cloud_chat_models
+        set_cloud_chat_models("cloud", False)
+        assert self._run() == []
+        assert config.get_settings().get_profile("cloud").cloud_chat_models is False
+        assert install.saved()["cloud_chat_models_migrated"] is True
+
+    def test_an_install_already_decided_is_left_alone(self, install):
+        install.write([_profile("cloud", {"agent": CLOUD})], cloud_chat_models_migrated=True)
+        assert self._run() == []
+        assert config.get_settings().get_profile("cloud").cloud_chat_models is False
+
+
+class TestCloudChatSetting:
+    def test_off_skips_a_cloud_choice_for_the_next_one_down(self, install):
+        import llm_resolver
+
+        install.write([_profile("default", {"agent": LOCAL})], providers=[_local_provider()])
+        with ProfileScope("default"):
+            assert llm_resolver.cloud_chat_enabled() is False
+            assert llm_resolver.resolve_chat_model_slug(CLOUD, None) == LOCAL
+            assert llm_resolver.resolve_chat_model_slug(None, CLOUD) == LOCAL
+
+    def test_on_keeps_a_cloud_choice(self, install):
+        import llm_resolver
+
+        install.write([_profile("default", {"agent": LOCAL}, cloud_chat_models=True)],
+                      providers=[_local_provider()])
+        with ProfileScope("default"):
+            assert llm_resolver.cloud_chat_enabled() is True
+            assert llm_resolver.resolve_chat_model_slug(CLOUD, None) == CLOUD
+
+    async def test_off_means_automatic_never_reaches_cloud(self, install, monkeypatch):
+        import firebase_auth
+        import llm_resolver
+
+        async def token():
+            return "token"
+
+        monkeypatch.setattr(firebase_auth, "get_valid_id_token", token)
+        install.sign_in()
+        install.write([_profile("off"), _profile("on", cloud_chat_models=True)])
+        with ProfileScope("off"):
+            assert await llm_resolver._cloud_is_available() is False
+            with pytest.raises(llm_resolver.LLMUnavailableError) as raised:
+                await llm_resolver.get_chat_llm_config(CLOUD, role="agent")
+            assert raised.value.code == "llm_cloud_chat_off"
+        with ProfileScope("on"):
+            assert await llm_resolver._cloud_is_available() is True
+
+    async def test_the_setting_is_per_profile_and_saved(self, install):
+        from routes import settings as settings_route
+
+        install.write([_profile("one"), _profile("two")])
+        with ProfileScope("one"):
+            assert (await settings_route.get_cloud_chat_models()).enabled is False
+            await settings_route.put_cloud_chat_models(settings_route.CloudChatModelsSetting(enabled=True))
+            assert (await settings_route.get_cloud_chat_models()).enabled is True
+        with ProfileScope("two"):
+            assert (await settings_route.get_cloud_chat_models()).enabled is False
+        assert [p.get("cloud_chat_models") for p in install.saved()["profiles"]] == [True, None]
+
+    def test_readiness_counts_cloud_balance_only_where_cloud_chat_is_kept(self, install, monkeypatch):
+        from routes import settings as settings_route
+
+        monkeypatch.setattr(settings_route, "_has_cloud_balance", lambda: True)
+        settings = install.write([_profile("off"), _profile("on", cloud_chat_models=True)])
+        with ProfileScope("off"):
+            assert settings_route._compute_readiness(settings).has_agent_llm is False
+        with ProfileScope("on"):
+            assert settings_route._compute_readiness(settings).has_agent_llm is True

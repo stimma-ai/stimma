@@ -29,9 +29,11 @@ from model_tiers import seed_effort
 from llm_resolver import (
     PROJECT_EFFORT_COLUMNS,
     PROJECT_ROLE_COLUMNS,
+    PROJECT_SLOT_ROLES,
     SETTINGS_ROLES,
     get_max_context_tokens,
     normalize_model_slug,
+    project_slot_columns,
     resolve_auto_slug,
     resolve_role_effort,
     resolve_role_model_slug,
@@ -41,8 +43,6 @@ from privacy_lockdown import is_privacy_lockdown_enabled
 from llm_model_repoint import repoint_config_selections, repoint_profile_databases
 from utils.websocket import ws_manager
 from ai_connections.picker import (
-    AGENT_ROLES,
-    FAST_ROLES,
     fill_roles,
     is_program_kind,
     roles_without_model,
@@ -899,7 +899,7 @@ async def _fill_starter_roles(
     agent, fast = _starter_role_picks(provider)
     missing = [
         role for role in missing
-        if (role in AGENT_ROLES and agent) or (role in FAST_ROLES and fast)
+        if (role == "agent" and agent) or (role == "fast" and fast)
     ]
     if not missing:
         return
@@ -1283,6 +1283,10 @@ async def get_available_models(project_id: Optional[int] = Query(None)):
     cloud_message = "" if lockdown else "Sign in to your Stimma account to use hosted models."
     cloud_entries = []
     cloud_authenticated = False
+    # Stimma Cloud chat models are listed only for profiles that kept them,
+    # and tagged Legacy there.
+    import llm_resolver
+    cloud_chat = llm_resolver.cloud_chat_enabled()
 
     # 1. Fetch cloud catalog if authenticated
     try:
@@ -1307,7 +1311,7 @@ async def get_available_models(project_id: Optional[int] = Query(None)):
                     cloud_message = ""
                     # Update resolver cache
                     set_catalog_cache(cloud_entries)
-                    for entry in cloud_entries:
+                    for entry in cloud_entries if cloud_chat else []:
                         models.append({
                             "slug": entry["slug"],
                             "source": "stimma_cloud",
@@ -1327,6 +1331,7 @@ async def get_available_models(project_id: Optional[int] = Query(None)):
                             "supports_tools": entry.get("supports_tools", True),
                             "input_modalities": entry.get("input_modalities", ["text"]),
                             "is_default": entry.get("is_default", False),
+                            "legacy": True,
                         })
                 elif response.status_code in (401, 403):
                     cloud_status = "subscription_required"
@@ -1337,7 +1342,7 @@ async def get_available_models(project_id: Optional[int] = Query(None)):
     # The fallback names are compiled into the app; they do not come from a
     # network request. Even so, Cloud models should be absent—not advertised as
     # unavailable—while Privacy Lockdown is active.
-    if cloud_authenticated and not cloud_entries and not lockdown:
+    if cloud_authenticated and cloud_chat and not cloud_entries and not lockdown:
         for slug in PUBLIC_CLOUD_FALLBACK_MODELS:
             models.append({
                 "slug": slug,
@@ -1347,6 +1352,7 @@ async def get_available_models(project_id: Optional[int] = Query(None)):
                 "available": False,
                 "status": cloud_status,
                 "max_context_tokens": get_max_context_tokens(slug),
+                "legacy": True,
             })
 
     # 2. Add user-owned providers. Provider-qualified model IDs avoid actual
@@ -1526,6 +1532,7 @@ async def get_available_models(project_id: Optional[int] = Query(None)):
     )
     cloud_opted_in = (
         cloud_authenticated
+        and cloud_chat
         and not lockdown
         and account_ever_had_credits(load_auth_state())
     )
@@ -1561,8 +1568,19 @@ async def get_available_models(project_id: Optional[int] = Query(None)):
                 row = result.first()
                 if row:
                     n = len(SETTINGS_ROLES)
-                    project_overrides = dict(zip(SETTINGS_ROLES, row[:n]))
-                    project_efforts = dict(zip(SETTINGS_ROLES, row[n:]))
+                    by_column = dict(zip(
+                        [PROJECT_ROLE_COLUMNS[r] for r in SETTINGS_ROLES]
+                        + [PROJECT_EFFORT_COLUMNS[r] for r in SETTINGS_ROLES],
+                        row,
+                    ))
+                    # A project overrides a slot; read it the way the resolver does.
+                    first = lambda columns: next((by_column[c] for c in columns if by_column[c]), None)  # noqa: E731
+                    project_overrides = {
+                        r: first(project_slot_columns(r, PROJECT_ROLE_COLUMNS)) for r in SETTINGS_ROLES
+                    }
+                    project_efforts = {
+                        r: first(project_slot_columns(r, PROJECT_EFFORT_COLUMNS)) for r in SETTINGS_ROLES
+                    }
         except Exception as e:
             log.warning("failed to fetch project model overrides", error=str(e))
 
@@ -1570,6 +1588,9 @@ async def get_available_models(project_id: Optional[int] = Query(None)):
         # A saved cloud slug can't be honored during lockdown; show it as auto,
         # matching what resolve_chat_model_slug will actually do.
         if lockdown and slug not in {None, "auto", "local"}:
+            return "auto"
+        # Likewise a Cloud chat model once they are turned off.
+        if not cloud_chat and slug and slug.startswith("stimma:"):
             return "auto"
         return slug
 
@@ -1618,6 +1639,11 @@ async def get_available_models(project_id: Optional[int] = Query(None)):
                 role, await resolve_role_model_slug(role), profile_effort
             ),
         }
+
+    # The two slots, as the settings screens show them: each reads as the role
+    # that leads it.
+    for slot, roles in PROJECT_SLOT_ROLES.items():
+        role_defaults[slot] = role_defaults[roles[0]]
 
     # The chat role keeps its own top-level keys — the model picker and several
     # older consumers read them by name.

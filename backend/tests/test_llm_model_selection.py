@@ -5,6 +5,14 @@ import pytest
 from config import LLMEndpointConfig, LLMRoleConfig
 
 
+@pytest.fixture(autouse=True)
+def _cloud_chat_kept(monkeypatch):
+    """These tests describe a profile that kept Stimma Cloud chat models."""
+    import llm_resolver
+
+    monkeypatch.setattr(llm_resolver, "cloud_chat_enabled", lambda profile_id=None: True)
+
+
 def _stub_settings(*, role_models=None, role_efforts=None, **overrides):
     """A settings stub with the per-role model accessor the resolver needs.
 
