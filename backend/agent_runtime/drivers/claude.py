@@ -112,7 +112,8 @@ class ClaudeSession:
         from claude_agent_sdk import ClaudeAgentOptions
 
         spec = self.spec
-        extra: dict[str, Optional[str]] = {"replay-user-messages": None}
+        # A name of its own: otherwise Claude Code spends a model request naming the session.
+        extra: dict[str, Optional[str]] = {"replay-user-messages": None, "name": "Stimma"}
         if not spec.persist:
             extra["no-session-persistence"] = None
         kwargs = dict(

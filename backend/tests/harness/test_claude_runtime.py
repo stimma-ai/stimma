@@ -235,6 +235,20 @@ async def test_plain_reply_and_every_tool_with_its_schema(client, db_session, ch
     assert "<stimma-context v=1>" in request.raw
 
 
+async def test_a_chat_session_start_spends_no_request_naming_itself(client, db_session, chat, events, fake):
+    """A new chat session makes only the turn's own model request: it has a name, so Claude Code doesn't ask for one."""
+    before = len(fake.model_requests())
+    fake.script(Reply(text="Named already."))
+    await send(client, chat, "a first message in a new session")
+    stopped = await turn_ends(events, chat)
+    assert stopped[-1]["reason"] == "completed", stopped
+    # Claude Code names an unnamed session with a model request of its own, during or right after the turn.
+    fake.wait_for(lambda f: len(f.model_requests()) > before + 1, timeout=3.0)
+    made = fake.model_requests()[before:]
+    assert [r.main for r in made] == [True], [r.raw[:160] for r in made]
+    assert not fake.find("naming a coding session")
+
+
 async def test_tool_call_lands_as_items(client, db_session, chat, events, fake):
     from agent.v2.workspace import get_workspace_dir
 
