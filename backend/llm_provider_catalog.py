@@ -244,7 +244,6 @@ BRANDED_MODELS: dict[str, list[dict[str, Any]]] = {
 # route, newest version of each. A plan may also list older or Codex-only
 # families, but each is another effort ladder to keep verified, and they are
 # superseded for every role Stimma uses.
-CHATGPT_SERIES = ("astra", "sol", "terra", "luna")
 
 # Supported effort ladders from the official model contracts. The plan catalog
 # may narrow these per account. Astra and Sol require thinking; Terra and Luna permit off.
@@ -270,18 +269,18 @@ _CHATGPT_WIRE_TO_LEVEL = {wire: level for level, wire in CHATGPT_REASONING_WIRE.
 
 
 def chatgpt_series(model_id: str) -> Optional[str]:
-    """The family of a ``gpt-<version>-<series>`` slug Stimma supports, else None."""
-    parts = str(model_id).lower().split("-")
-    if len(parts) != 3 or parts[0] != "gpt" or parts[2] not in CHATGPT_SERIES:
-        return None
-    if not all(piece.isdigit() for piece in parts[1].split(".")):
-        return None
-    return parts[2]
+    """The series of a ``gpt-<version>-<series>`` slug, else None."""
+    from ai_connections.model_series import parse_chatgpt
+
+    found = parse_chatgpt(str(model_id))
+    return found.series if found else None
 
 
 def is_supported_chatgpt_model(model_id: str) -> bool:
-    """Whether a slug from the plan's catalog is one Stimma exposes."""
-    return chatgpt_series(model_id) is not None
+    """Whether a slug from the plan's catalog is one Stimma shows (not retired)."""
+    from ai_connections.model_series import classify
+
+    return classify("chatgpt", str(model_id)) is not None
 
 
 def chatgpt_model(

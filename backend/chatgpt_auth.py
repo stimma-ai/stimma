@@ -1060,27 +1060,20 @@ async def sign_out() -> bool:
 # --- models -----------------------------------------------------------------
 
 def parse_model_id(slug: str) -> Optional[tuple[str, tuple[int, ...]]]:
-    """(series, version) for a supported ``gpt-<version>-<series>`` slug, else None."""
-    from llm_provider_catalog import chatgpt_series
+    """(series, version) for a plan model Stimma shows, else None (see ``ai_connections.model_series``)."""
+    from ai_connections import model_series
 
-    series = chatgpt_series(slug)
-    if series is None:
-        return None
-    return series, tuple(int(p) for p in slug.split("-")[1].split("."))
+    found = model_series.classify("chatgpt", slug)
+    return (found.series, found.version) if found else None
 
 
 def newest_per_series(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Keep the newest model of each supported family, in the server's order."""
-    best: dict[str, tuple[tuple[int, ...], str]] = {}
-    for entry in entries:
-        parsed = parse_model_id(str(entry.get("id") or ""))
-        if parsed is None:
-            continue
-        series, version = parsed
-        if series not in best or version > best[series][0]:
-            best[series] = (version, entry["id"])
-    keep = {model_id for _, model_id in best.values()}
-    return [entry for entry in entries if entry.get("id") in keep]
+    """Keep the newest model of each series, in the server's order."""
+    from ai_connections import model_series
+
+    keep = {id(entry) for entry, _ in model_series.newest(
+        "chatgpt", [e for e in entries if isinstance(e, dict)], lambda e: str(e.get("id") or ""))}
+    return [entry for entry in entries if id(entry) in keep]
 
 
 def _efforts(item: dict[str, Any]) -> list[str]:

@@ -13,7 +13,7 @@ from pathlib import Path
 LOGGED_ENV = (
     "CLAUDE_CONFIG_DIR", "DISABLE_UPDATES", "DISABLE_AUTOUPDATER", "CLAUDE_AGENT_SDK_CLIENT_APP",
     "ANTHROPIC_API_KEY", "BROWSER", "HOME", "DBUS_SESSION_BUS_ADDRESS", "AGY_CLI_DISABLE_AUTO_UPDATE",
-    "GEMINI_API_KEY", "PATH",
+    "GEMINI_API_KEY", "PATH", "CLAUDE_CODE_ENTRYPOINT",
 )
 
 _COMMON = '''
@@ -22,7 +22,9 @@ LOGGED_ENV = {logged_env!r}
 def record(extra=None):
     path = os.environ.get("FAKE_PROGRAM_LOG")
     if path:
-        entry = {{"argv": sys.argv[1:], "env": {{k: os.environ.get(k) for k in LOGGED_ENV}}}}
+        entry = {{"argv": sys.argv[1:], "env": {{k: os.environ.get(k) for k in LOGGED_ENV}},
+                 "env_names": sorted(os.environ),
+                 "planted": {{k: v for k, v in os.environ.items() if "CANARY" in v}}}}
         entry.update(extra or {{}})
         with open(path, "a") as f:
             f.write(json.dumps(entry) + "\\n")
@@ -71,9 +73,20 @@ elif args[:2] == ["auth", "logout"]:
         os.remove(state)
     print("Successfully logged out.")
 elif "--input-format" in args:
+    record({{"initialize": True}})
+    if os.environ.get("FAKE_CLAUDE_INIT_FAILS"):
+        print("Not logged in", file=sys.stderr)
+        sys.exit(1)
     for line in sys.stdin:
         msg = json.loads(line)
-        if msg.get("type") == "control_request" and msg["request"].get("subtype") == "initialize":
+        if msg.get("type") != "control_request" or msg["request"].get("subtype") != "initialize":
+            continue
+        if os.environ.get("FAKE_CLAUDE_INIT"):
+            with open(os.environ["FAKE_CLAUDE_INIT"]) as f:
+                body = json.load(f)
+            print(json.dumps({{"type": "control_response", "response": {{"subtype": "success",
+                  "request_id": msg["request_id"], "response": body}}}}), flush=True)
+        else:
             efforts = ["low", "medium", "high", "max"]
             models = [
                 {{"value": "default", "resolvedModel": "claude-opus-9-1", "displayName": "Default (recommended)",
@@ -168,6 +181,13 @@ else:
     print("unexpected arguments", args, file=sys.stderr)
     sys.exit(2)
 '''
+
+
+def let_controls_through(monkeypatch) -> None:
+    """Claude Code starts from an allowlist; let the fakes' own ``FAKE_*`` switches reach them."""
+    from ai_connections import claude_launch
+
+    monkeypatch.setattr(claude_launch, "PREFIXES", (*claude_launch.PREFIXES, "FAKE_"))
 
 
 def script(kind: str, version: str = "9.1.0") -> str:

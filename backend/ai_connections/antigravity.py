@@ -22,7 +22,7 @@ from typing import Optional
 
 from core.logging import get_logger
 
-from . import programs, sessions
+from . import model_series, programs, sessions
 from .base import Limit, Model, ProgramSource, SessionInput
 from .connection import Account, Located, ProgramConnection, wait_for_sign_in
 from .programs import ConnectionError_, ManagedProgram, Release
@@ -31,8 +31,7 @@ log = get_logger(__name__)
 
 MANIFEST_BASE = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests"
 DOWNLOAD_PREFIX = "https://storage.googleapis.com/antigravity-public/antigravity-cli/"
-EFFORT_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max")
-DEFAULT_SERIES = {"agent": "neon", "fast": "hydrogen"}
+EFFORT_ORDER = model_series.EFFORTS
 SIGN_IN_URL_HINTS = ("accounts.google.com",)
 CODE_PROMPT = "Paste the code from the Google sign-in page."
 WINDOWS = {"weekly": "weekly", "5h": "5-hour"}
@@ -58,13 +57,9 @@ def parse_models_text(text: str) -> list[tuple[str, str]]:
 
 def split_model_id(model_id: str) -> tuple[str, Optional[str], Optional[str], tuple[int, ...]]:
     """("gemini-4-neon", "high", "neon", (4,)) from "gemini-4-neon-high"."""
-    tokens = model_id.lower().split("-")
-    effort = tokens[-1] if tokens and tokens[-1] in EFFORT_ORDER else None
-    base_tokens = tokens[:-1] if effort else tokens
-    words = [t for t in base_tokens if t.isalpha() and t != "gemini"]
-    series = words[-1] if words else None
-    version = tuple(int(t) for t in base_tokens if t.isdigit())
-    return "-".join(base_tokens), effort, series, version
+    base, effort = model_series.split_antigravity(model_id)
+    found = model_series.parse_antigravity(base)
+    return base, effort, (found.series if found else None), (found.version if found else ())
 
 
 def reduce_models(rows: list[tuple[str, str]]) -> list[Model]:
@@ -73,32 +68,23 @@ def reduce_models(rows: list[tuple[str, str]]) -> list[Model]:
     The ``id`` is the model without its effort suffix; agy's own ids append
     ``-<effort>`` (e.g. ``gemini-4-neon-high``).
     """
-    groups: dict[str, dict] = {}
-    order: list[str] = []
-    for model_id, name in rows:
-        if not model_id.startswith("gemini-") or "orchestrator" in model_id:
-            continue
-        base, effort, series, version = split_model_id(model_id)
-        if not series:
-            continue
-        group = groups.get(series)
-        if group is None or version > group["version"]:
-            if group is None:
-                order.append(series)
-            group = {"version": version, "base": base, "name": re.sub(r"\s*\([^)]*\)\s*$", "", name).strip(),
-                     "efforts": set()}
-            groups[series] = group
-        if base == group["base"] and effort:
-            group["efforts"].add(effort)
+    rows = [(str(r[0]), str(r[1])) for r in rows if isinstance(r, (list, tuple)) and len(r) == 2]
+    efforts: dict[str, set[str]] = {}
+    for model_id, _ in rows:
+        base, effort = model_series.split_antigravity(model_id)
+        if effort:
+            efforts.setdefault(base, set()).add(effort)
     models = []
-    for series in order:
-        g = groups[series]
-        efforts = [e for e in EFFORT_ORDER if e in g["efforts"]]
-        model = Model(id=g["base"], name=g["name"] or series.capitalize(), series=series, efforts=efforts)
-        for role, wanted in DEFAULT_SERIES.items():
-            if series == wanted:
-                model.default_for.append(role)  # type: ignore[arg-type]
-        models.append(model)
+    seen_bases: set[str] = set()
+    for (model_id, name), found in model_series.newest("antigravity", rows, lambda r: r[0]):
+        base, _ = model_series.split_antigravity(model_id)
+        if base in seen_bases:
+            continue
+        seen_bases.add(base)
+        label = re.sub(r"\s*\([^)]*\)\s*$", "", name).strip()
+        models.append(Model(id=base, name=label or found.series.capitalize(), series=found.series,
+                            efforts=[e for e in EFFORT_ORDER if e in efforts.get(base, ())]))
+    model_series.mark_defaults("antigravity", models)
     return models
 
 
@@ -304,14 +290,21 @@ class AntigravityConnection(ProgramConnection):
             programs.kill_tree(proc)
             await proc.wait()
 
-    async def fetch_models(self, located: Located) -> list[Model]:
+    async def fetch_raw(self, located: Located) -> Optional[list]:
+        """``agy models`` as ``[id, name]`` rows."""
         try:
             res = await programs.run([str(located.path), "models"], env=self.env(located),
                                      cwd=self.workdir(), timeout=45)
         except asyncio.TimeoutError:
             log.warning("agy models timed out")
-            return []
-        return reduce_models(parse_models_text(res.stdout))
+            return None
+        return [list(r) for r in parse_models_text(res.stdout)] or None
+
+    def reduce_raw(self, raw: list) -> list[Model]:
+        return reduce_models(raw)
+
+    def fallback_raw(self) -> list:
+        return [[m["id"], m.get("name") or m["id"]] for m in model_series.fallback(self.kind)]
 
 
 async def _acp_logout(proc) -> None:

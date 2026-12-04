@@ -1,0 +1,81 @@
+{
+  "schema": 1,
+  "plans": {
+    "claude": {
+      "defaults": {
+        "agent": [
+          "opus",
+          "sonnet"
+        ],
+        "fast": [
+          "haiku",
+          "sonnet"
+        ]
+      },
+      "models": {},
+      "retired": [],
+      "fallback": [
+        {
+          "id": "opus",
+          "name": "Opus",
+          "series": "opus"
+        },
+        {
+          "id": "sonnet",
+          "name": "Sonnet",
+          "series": "sonnet"
+        },
+        {
+          "id": "haiku",
+          "name": "Haiku",
+          "series": "haiku"
+        }
+      ]
+    },
+    "chatgpt": {
+      "defaults": {
+        "agent": [
+          "sol",
+          "astra",
+          "terra",
+          "luna"
+        ],
+        "fast": [
+          "luna",
+          "terra",
+          "sol",
+          "astra"
+        ]
+      },
+      "models": {},
+      "retired": [
+        "gpt-3*",
+        "gpt-4*",
+        "gpt-5*",
+        "o1*",
+        "o3*",
+        "o4*",
+        "*codex*"
+      ]
+    },
+    "antigravity": {
+      "include": [
+        "gemini-*"
+      ],
+      "exclude": [
+        "*orchestrator*"
+      ],
+      "defaults": {
+        "agent": [
+          "neon"
+        ],
+        "fast": [
+          "hydrogen",
+          "neon"
+        ]
+      },
+      "models": {},
+      "retired": []
+    }
+  }
+}

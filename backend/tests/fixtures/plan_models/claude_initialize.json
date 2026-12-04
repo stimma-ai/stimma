@@ -1,0 +1,25 @@
+{
+  "commands": [],
+  "output_style": "default",
+  "available_output_styles": ["default"],
+  "models": [
+    {"value": "default", "resolvedModel": "claude-opus-5-5", "displayName": "Default (recommended)",
+     "description": "Use the default model (currently Opus 5.5)", "supportsEffort": true,
+     "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]},
+    {"value": "opus", "resolvedModel": "claude-opus-5-5", "displayName": "Opus",
+     "description": "Opus 5.5 · Most capable for complex work", "supportsEffort": true,
+     "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]},
+    {"value": "opus[1m]", "resolvedModel": "claude-opus-5-5[1m]", "displayName": "Opus (1M context)",
+     "description": "Opus 5.5 with 1M context · For long sessions", "supportsEffort": true,
+     "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]},
+    {"value": "claude-opus-4-8", "displayName": "Opus 4.8",
+     "description": "Opus 4.8 · Previous version", "supportsEffort": true,
+     "supportedEffortLevels": ["low", "medium", "high", "max"]},
+    {"value": "sonnet", "resolvedModel": "claude-sonnet-5-5", "displayName": "Sonnet",
+     "description": "Sonnet 5.5 · Best for everyday tasks", "supportsEffort": true,
+     "supportedEffortLevels": ["low", "medium", "high"]},
+    {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku",
+     "description": "Haiku 5.5 · Fastest for quick answers", "supportsEffort": false}
+  ],
+  "account": {}
+}

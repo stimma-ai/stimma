@@ -60,7 +60,9 @@ uv export --locked --no-hashes --no-dev --no-emit-project > "$OUTPUT_DIR/require
 
 echo "Installing backend dependencies into portable Python..."
 # Sync the resolved pins so pyproject dependency overrides survive packaging.
-uv pip sync --python "$PYTHON_BIN" "$OUTPUT_DIR/requirements.txt"
+# The Claude Agent SDK's wheels bundle a Claude Code binary; Stimma uses the
+# user's own copy or its managed one, so build the SDK from source without it.
+uv pip sync --python "$PYTHON_BIN" --no-binary claude-agent-sdk "$OUTPUT_DIR/requirements.txt"
 
 # opencv-python-headless is pulled transitively today, but the packaged app
 # deliberately does not ship cv2/codec dylibs. The runtime-surface guard below
@@ -68,6 +70,7 @@ uv pip sync --python "$PYTHON_BIN" "$OUTPUT_DIR/requirements.txt"
 SITE_PACKAGES="$OUTPUT_DIR/python/lib/python3.11/site-packages"
 echo "Pruning cv2 and bundled codec libraries from portable Python..."
 rm -rf "$SITE_PACKAGES/cv2"
+rm -f "$SITE_PACKAGES"/claude_agent_sdk/_bundled/claude "$SITE_PACKAGES"/claude_agent_sdk/_bundled/claude.exe
 rm -rf "$SITE_PACKAGES"/opencv_python_headless*.dist-info
 rm -rf "$SITE_PACKAGES"/opencv_python_headless.libs
 rm -rf "$SITE_PACKAGES"/opencv_python.libs

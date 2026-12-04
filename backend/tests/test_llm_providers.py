@@ -1357,12 +1357,17 @@ async def test_saved_chatgpt_catalog_follows_the_account(monkeypatch, saved, bas
     monkeypatch.setattr(chatgpt_auth, "get_access_token", token)
     monkeypatch.setattr(chatgpt_auth, "fetch_models", models)
     monkeypatch.setattr(chatgpt_connection, "sync_model_settings", sync)
-    monkeypatch.setattr(models_route, "_chatgpt_catalog_refreshed", set())
+    refreshed = {}
+    monkeypatch.setattr(models_route, "_chatgpt_catalog_refreshed", refreshed)
     await models_route._refresh_stale_chatgpt_catalog()
     assert bool(calls) is expect_sync
-    # Once per run either way.
+    # Once per interval either way, and again after it.
     await models_route._refresh_stale_chatgpt_catalog()
     assert len(calls) == (1 if expect_sync else 0)
+    for key in refreshed:
+        refreshed[key] -= models_route.PLAN_REFRESH_SECONDS
+    await models_route._refresh_stale_chatgpt_catalog()
+    assert len(calls) == (2 if expect_sync else 0)
 
 
 def test_llm_complete_text_supports_enable_thinking():

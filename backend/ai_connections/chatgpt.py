@@ -14,8 +14,9 @@ from uuid import uuid4
 import chatgpt_auth
 from core.logging import get_logger
 
-from . import sessions
+from . import model_series, sessions
 from .base import Limit, Model, Session, SessionError, SessionInput, Status
+from .connection import ModelList
 
 log = get_logger(__name__)
 
@@ -23,13 +24,6 @@ log = get_logger(__name__)
 SUBMIT_WAIT_SECONDS = 20
 
 _PASTE_PROMPT = "Paste the address of the page you land on."
-
-# Preferred model per role, by series, first present wins.
-_DEFAULTS = {
-    "agent": ("sol", "astra", "terra", "luna"),
-    "fast": ("luna", "terra", "sol", "astra"),
-}
-
 
 def _session_error(error: chatgpt_auth.ChatGPTAuthError) -> SessionError:
     return SessionError(code=error.code, message=error.message)
@@ -54,31 +48,75 @@ def to_models(entries: list[dict[str, Any]]) -> list[Model]:
             series=series,
             efforts=list(config.reasoning.levels),
         ))
-    for role, order in _DEFAULTS.items():
-        chosen = next((m for s in order for m in models if m.series == s), None)
-        if chosen is not None:
-            chosen.default_for.append(role)  # type: ignore[arg-type]
+    model_series.mark_defaults("chatgpt", models)
     return models
 
 
-async def sync_model_settings(entries: list[dict[str, Any]]):
+def remember_live_list(entries: list[dict[str, Any]]) -> None:
+    """Save the list the plan just gave as the account's model list.
+
+    The saved list is what the pickers are rebuilt from when the series list
+    changes, so it is kept the same as the list the pickers were last built
+    from.
+    """
+    try:
+        account = chatgpt_auth.load_account()
+        if account is not None and account.models != entries:
+            account.models = list(entries)
+            chatgpt_auth.save_account(account)
+    except Exception as e:
+        log.warning("Could not save the ChatGPT model list", reason=str(e))
+
+
+def _older_than(entries: list[dict[str, Any]], models) -> bool:
+    """True when ``entries`` predates ``models``: one of them is newer than anything in its series there."""
+    ids = set()
+    newest: dict[str, tuple] = {}
+    for entry in entries:
+        model_id = str(entry.get("id") or "")
+        ids.add(model_id)
+        found = model_series.series_of("chatgpt", model_id)
+        if found and (found.series not in newest or found.version > newest[found.series]):
+            newest[found.series] = found.version
+    for model in models:
+        if model.model_id in ids:
+            continue
+        found = model_series.series_of("chatgpt", model.model_id)
+        if found and (found.series not in newest or found.version > newest[found.series]):
+            return True
+    return False
+
+
+async def sync_model_settings(entries: list[dict[str, Any]], *, follow: bool = True):
     """Put the account's models into Stimma's model pickers.
 
-    Rebuilds the provider entry of kind "chatgpt" from the live list. Per-model
+    Rebuilds the provider entry of kind "chatgpt" from ``entries``. Per-model
     settings (enabled, prompt overrides) carry over by id, or from the older
-    model of the same series when a newer one replaces it. Raises
-    ``ValueError`` when the plan has no model Stimma can run.
+    model of the same series when a newer one replaces it.
+
+    With ``follow``, ``entries`` is a list the plan just gave: it also becomes
+    the account's saved list, and model roles move to newer versions.
+    Without it, ``entries`` is the saved list: roles stay, and a saved list
+    older than the models shown now changes nothing.
+
+    When the plan has no model Stimma can run, a connected plan's models are
+    cleared (it stays connected); with nothing to clear, ``ValueError``.
     """
     import routes.models as models_route
     from config import LLMProviderConfig
     from llm_provider_catalog import PROVIDER_DEFAULTS, chatgpt_model
 
-    entries = chatgpt_auth.newest_per_series(entries)
-    if not entries:
-        raise ValueError("This plan includes no models Stimma can use.")
-
     providers = list(models_route.get_settings().llm_providers)
     provider = next((p for p in providers if p.kind == "chatgpt" and not p.deleted_at), None)
+    if follow:
+        remember_live_list(entries)
+    elif provider is not None and _older_than(entries, provider.models):
+        log.info("Saved ChatGPT model list is older than the one shown; keeping it")
+        return provider
+    entries = chatgpt_auth.newest_per_series(entries)
+    if not entries and provider is None:
+        raise ValueError("This plan includes no models Stimma can use.")
+
     if provider is None:
         provider = next((p for p in providers if p.kind == "chatgpt"), None)
     if provider is None:
@@ -121,6 +159,10 @@ async def sync_model_settings(entries: list[dict[str, Any]]):
     provider.credentials_validated_at = now
     provider.deleted_at = None
     models_route._save_providers(providers)
+    if follow:
+        from .picker import follow_newer
+
+        follow_newer("chatgpt", provider.id, refreshed)
     return provider
 
 
@@ -159,16 +201,14 @@ class ChatGPTProvider:
         account = chatgpt_auth.load_account()
         if account is None:
             return []
+        model_series.refresh_soon()
         try:
             entries = await chatgpt_auth.fetch_models(await chatgpt_auth.get_access_token())
         except chatgpt_auth.ChatGPTAuthError as e:
             log.warning("ChatGPT model list unavailable; using the saved one", code=e.code)
-            entries = account.models
-        else:
-            account = chatgpt_auth.load_account() or account
-            account.models = entries
-            chatgpt_auth.save_account(account)
-        return to_models(entries)
+            return ModelList(to_models(account.models), live=False)
+        remember_live_list(entries)
+        return ModelList(to_models(entries), live=True)
 
     async def connect(self, *, headless: bool) -> Session:
         existing = sessions.active("chatgpt")
@@ -202,10 +242,16 @@ class ChatGPTProvider:
             pass
         except Exception:
             pass
-        try:
-            session.input = None
+        def cancelled() -> bool:
             if session.phase == "cancelled" or sign_in.cancelled:
                 session.phase = "cancelled"
+                session.message = None
+                return True
+            return False
+
+        try:
+            session.input = None
+            if cancelled():
                 return
             if sign_in.account is None:
                 session.phase = "error"
@@ -217,14 +263,24 @@ class ChatGPTProvider:
             if sign_in.account.models:
                 from .picker import plan_connected, roles_without_model
 
+                # Each wait below may end after the person cancelled; nothing is saved then.
                 try:
+                    await model_series.refresh()
+                    if cancelled():
+                        return
                     # Judged before the plan's models count, since automatic may pick them.
                     missing = await roles_without_model()
+                    if cancelled():
+                        return
                     await sync_model_settings(sign_in.account.models)
                 except Exception as e:
                     log.warning("Could not add ChatGPT models to the pickers", reason=str(e))
                 else:
+                    if cancelled():
+                        return
                     await plan_connected("chatgpt", to_models(sign_in.account.models), missing=missing)
+            if cancelled():
+                return
             session.phase = "done"
             session.message = None
         finally:
@@ -291,4 +347,5 @@ def manage_usage_url() -> str:
     return chatgpt_auth.MANAGE_USAGE_URL
 
 
-__all__ = ["provider", "ChatGPTProvider", "to_models", "sync_model_settings", "manage_usage_url"]
+__all__ = ["provider", "ChatGPTProvider", "to_models", "sync_model_settings", "remember_live_list",
+           "manage_usage_url"]
