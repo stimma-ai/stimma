@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
+import anyio
 import pytest
 
 from ai_connections import antigravity as agy_mod
@@ -437,25 +438,93 @@ class TestClaudeEnvironment:
         assert not {"SECRET", "ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR"} & set(env)
 
     async def test_an_sdk_that_inherits_the_environment_is_refused(self, monkeypatch):
-        import anyio
         from claude_agent_sdk import ClaudeAgentOptions
         from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
 
         from ai_connections import claude_launch
 
-        async def inheriting_connect(self):
-            environ = sys.modules["os"].environ  # bypasses the environment the SDK is handed
-            assert os
-            self._process = await anyio.open_process([sys.executable, "-c", ""], env=dict(environ))
-
         monkeypatch.setenv("SECRET", "CANARY-unrelated-secret")
-        monkeypatch.setattr(SubprocessCLITransport, "connect", inheriting_connect)
+        monkeypatch.setattr(SubprocessCLITransport, "connect", _inheriting_connect)
         monkeypatch.setattr(claude_launch, "_TRANSPORT", None)
         client = claude_launch.client(ClaudeAgentOptions(cli_path=sys.executable), {})
-        with pytest.raises(claude_launch.EnvironmentNotReplaced):
+        with pytest.raises(claude_launch.EnvironmentNotReplaced, match="SECRET"):
             await client._custom_transport.connect()
         assert getattr(client._custom_transport, "_process", None) is None
         monkeypatch.setattr(claude_launch, "_TRANSPORT", None)
+
+    async def test_the_sdks_own_start_up_passes_only_allowlisted_names(self, monkeypatch, tmp_path):
+        """Runs on every platform: the SDK's real start-up code, stopped just before the program starts."""
+        import anyio
+        from claude_agent_sdk import ClaudeAgentOptions
+
+        from ai_connections import claude_launch
+
+        for key, value in self.PLANTED.items():
+            monkeypatch.setenv(key, value)
+        monkeypatch.setenv("ALL_PROXY", "socks5://CANARY-proxy")
+        monkeypatch.setenv("SSL_CERT_FILE", "/CANARY/cert.pem")
+        monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:3128")
+        seen = {}
+
+        class Stop(Exception):
+            pass
+
+        async def capture(*args, env=None, **kwargs):
+            seen.update(env)
+            raise Stop
+
+        monkeypatch.setattr(anyio, "open_process", capture)
+        monkeypatch.setattr(claude_launch, "_TRANSPORT", None)
+        declared = {"CLAUDE_CONFIG_DIR": str(tmp_path), "DISABLE_UPDATES": "1"}
+        options = ClaudeAgentOptions(cli_path=sys.executable, cwd=str(tmp_path), client_app="stimma")
+        client = claude_launch.client(options, declared)
+        with pytest.raises(Exception):
+            await client._custom_transport.connect()
+        assert seen, "the SDK reached the start of the program"
+        assert not [v for v in seen.values() if "CANARY" in v]
+        assert set(seen) <= set(claude_launch.environment(declared)) | claude_launch.SDK_SETS
+        assert seen["CLAUDE_CONFIG_DIR"] == str(tmp_path) and seen["HTTPS_PROXY"] == "http://proxy.example:3128"
+        assert seen["CLAUDE_CODE_ENTRYPOINT"] == "sdk-py"
+        monkeypatch.setattr(claude_launch, "_TRANSPORT", None)
+
+    async def test_an_sdk_adding_a_variable_of_its_own_is_refused(self, monkeypatch):
+        from claude_agent_sdk import ClaudeAgentOptions
+        from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
+
+        from ai_connections import claude_launch
+
+        monkeypatch.setattr(SubprocessCLITransport, "connect", _adding_connect)
+        monkeypatch.setattr(claude_launch, "_TRANSPORT", None)
+        client = claude_launch.client(ClaudeAgentOptions(cli_path=sys.executable), {})
+        with pytest.raises(claude_launch.EnvironmentNotReplaced, match="SOMETHING_NEW"):
+            await client._custom_transport.connect()
+        assert getattr(client._custom_transport, "_process", None) is None
+        monkeypatch.setattr(claude_launch, "_TRANSPORT", None)
+
+    async def test_an_sdk_that_starts_the_program_another_way_is_refused_before_it_starts(self, monkeypatch,
+                                                                                           tmp_path):
+
+        from claude_agent_sdk import ClaudeAgentOptions
+        from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
+
+        from ai_connections import claude_launch
+
+        marker = tmp_path / "started"
+        monkeypatch.setitem(_STARTED, "marker", str(marker))
+        monkeypatch.setattr(SubprocessCLITransport, "connect", _other_way_connect)
+        monkeypatch.setattr(claude_launch, "_TRANSPORT", None)
+        client = claude_launch.client(ClaudeAgentOptions(cli_path=sys.executable), {})
+        with pytest.raises(claude_launch.EnvironmentNotReplaced, match="create_subprocess_exec"):
+            await client._custom_transport.connect()
+        assert not marker.exists(), "refused before anything started"
+        monkeypatch.setattr(claude_launch, "_TRANSPORT", None)
+
+    def test_the_installed_sdk_passes_the_start_up_check(self):
+        from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
+
+        from ai_connections import claude_launch
+
+        claude_launch._check_start_up_code(SubprocessCLITransport.connect.__code__)
 
     def test_options_env_and_session_store_are_refused(self):
         from claude_agent_sdk import ClaudeAgentOptions
@@ -464,6 +533,30 @@ class TestClaudeEnvironment:
 
         with pytest.raises(ValueError):
             claude_launch.client(ClaudeAgentOptions(env={"A": "1"}), {})
+
+
+# Stand-ins for the SDK's start-up code. Module functions, like the SDK's own:
+# their globals are what the transport replaces.
+_STARTED: dict[str, str] = {}
+
+
+async def _inheriting_connect(self):
+    environ = sys.modules["os"].environ  # bypasses the environment the SDK is handed
+    assert os
+    self._process = await anyio.open_process([sys.executable, "-c", ""], env=dict(environ))
+
+
+async def _adding_connect(self):
+    env = {**os.environ, "SOMETHING_NEW": "1"}
+    self._process = await anyio.open_process([sys.executable, "-c", ""], env=env)
+
+
+async def _other_way_connect(self):
+    env = dict(os.environ)
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", f"open({_STARTED['marker']!r}, 'w').close()", env=env)
+    await proc.wait()
+    self._process = await anyio.open_process([sys.executable, "-c", ""], env=env)
 
 
 class TestAntigravityModelList:
