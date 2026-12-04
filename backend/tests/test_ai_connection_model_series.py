@@ -586,6 +586,43 @@ class TestOnlyFreshListsMoveRoles:
         await chatgpt_conn.sync_model_settings(chatgpt_fixture(), follow=False)
         assert settings.saved == {}
 
+    async def test_a_cached_list_never_moves_roles_after_a_series_list_change(self, settings, claude_world,
+                                                                              cloud, monkeypatch):
+        monkeypatch.setenv("FAKE_CLAUDE_INIT", str(FIXTURES / "claude_initialize.json"))
+        monkeypatch.setattr(picker, "series_list_changed", _no_resync)
+        programs.set_enabled("claude", True)
+        await CLAUDE.refresh_picker()
+        settings.profiles = [_profile({"chat": "claude-plan:claude-opus-5-5"})]
+        # The new series list counts Sonnet 5.5 as a newer Opus.
+        cloud.serve(bundled_with("claude", models={"claude-sonnet-5-5": {"series": "opus", "version": "9"}}))
+        assert await model_series.refresh(force=True) is True
+        await CLAUDE.refresh_picker()
+        assert len([r for r in claude_world.runs() if r.get("initialize")]) == 1, "served from the cache"
+        assert [m.model_id for m in settings.llm_providers[0].models] == ["claude-sonnet-5-5", "claude-haiku-5-5"]
+        assert settings.saved == {}, "a cached list never moves roles"
+        CLAUDE._models_cache.clear()
+        await CLAUDE.refresh_picker()
+        assert settings.saved["default"]["models"]["chat"]["model"] == "claude-plan:claude-sonnet-5-5"
+
+    async def test_a_plan_whose_every_model_is_retired_shows_none(self, settings, claude_world, cloud,
+                                                                  monkeypatch):
+        monkeypatch.setenv("FAKE_CLAUDE_INIT", str(FIXTURES / "claude_initialize.json"))
+        monkeypatch.setattr(picker, "series_list_changed", _no_resync)
+        programs.set_enabled("claude", True)
+        await CLAUDE.refresh_picker()
+        assert len(settings.llm_providers[0].models) == 3
+        cloud.serve(bundled_with("claude", retired=["claude-*"]))
+        assert await model_series.refresh(force=True) is True
+        await CLAUDE.refresh_picker()
+        provider = settings.llm_providers[0]
+        assert provider.models == [] and provider.enabled and not provider.deleted_at
+        assert (await CLAUDE.status()).state == "connected"
+        # A built-in list shown when the plan can't answer doesn't bring them back.
+        CLAUDE._models_cache.clear()
+        monkeypatch.setenv("FAKE_CLAUDE_INIT_FAILS", "1")
+        await CLAUDE.refresh_picker()
+        assert settings.llm_providers[0].models == []
+
     async def test_a_failed_claude_discovery_is_not_a_fresh_list(self, claude_world, monkeypatch):
         monkeypatch.setenv("FAKE_CLAUDE_INIT_FAILS", "1")
         programs.set_enabled("claude", True)
@@ -605,7 +642,8 @@ class TestSeriesListReachesThePicker:
         monkeypatch.setattr(picker, "series_list_changed", _no_resync)
         assert await model_series.refresh(force=True) is True
         models = await CLAUDE.list_models()
-        assert [m.id for m in models] == ["claude-opus-5-5", "claude-sonnet-5-5"] and models.live is True
+        assert [m.id for m in models] == ["claude-opus-5-5", "claude-sonnet-5-5"]
+        assert models.live is False and models.current is True, "a cached list isn't one the plan just gave"
         assert len([r for r in claude_world.runs() if r.get("initialize")]) == 1, "the plan was asked once"
 
     async def test_the_picker_refresh_fetches_a_due_series_list_in_the_background(self, cloud, monkeypatch):

@@ -45,11 +45,19 @@ class Account:
 
 
 class ModelList(list):
-    """A model list; ``live`` is False for a saved or built-in list shown when the plan can't give one."""
+    """A model list and where it came from.
 
-    def __init__(self, models=(), *, live: bool = True):
+    ``live``: the plan gave this list in this call; only such a list moves
+    model roles. ``current``: the plan's own list from this run of Stimma
+    (just fetched, or cached), reduced with the series list in use now; it may
+    replace the models the pickers show, even when it is empty. A saved or
+    built-in list shown because the plan can't give one is neither.
+    """
+
+    def __init__(self, models=(), *, live: bool = True, current: Optional[bool] = None):
         super().__init__(models)
         self.live = live
+        self.current = live if current is None else current
 
 
 @dataclass
@@ -195,7 +203,8 @@ class ProgramConnection:
         async with self._models_lock:
             hit = self._models_cache.get(key)
             if hit and time.monotonic() - hit.at < MODELS_FRESH_SECONDS:
-                return ModelList(self.reduce_raw(hit.raw), live=True)
+                # Not asked again: the plan's own list, but not one it just gave.
+                return ModelList(self.reduce_raw(hit.raw), live=False, current=True)
             raw = await self.fetch_raw(located)
             if raw:
                 model_series.save_last_seen(self.kind, raw)
@@ -203,7 +212,7 @@ class ProgramConnection:
                 return ModelList(self.reduce_raw(raw), live=True)
             if hit:
                 # The plan didn't answer this time; show what it gave earlier, but not as a fresh list.
-                return ModelList(self.reduce_raw(hit.raw), live=False)
+                return ModelList(self.reduce_raw(hit.raw), live=False, current=True)
             saved = model_series.last_seen(self.kind) or self.fallback_raw()
             return ModelList(self.reduce_raw(saved), live=False)
 

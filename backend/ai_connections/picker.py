@@ -79,21 +79,26 @@ def sync_models(kind: str, models: list[Model], *, live: Optional[bool] = None):
     """Save a program plan's model list as its provider entry. Returns the entry, or None.
 
     ``live`` (default: the list's own ``live`` flag) says the plan just gave
-    this list. Only a live list moves model roles to newer versions. A saved
-    or built-in list is shown only while the plan has nothing saved; it never
-    replaces the models the roles name.
+    this list; only a live list moves model roles to newer versions. The
+    plan's own list (live, or cached: ``current``) replaces the saved models,
+    and an empty one leaves the plan connected with no models to pick. A
+    saved or built-in list is shown only while the plan has nothing saved; it
+    never replaces the models the roles name.
     """
     import routes.models as models_route
     from config import LLMProviderConfig
 
-    if not is_program_kind(kind) or not models:
+    if not is_program_kind(kind):
         return None
     if live is None:
         live = bool(getattr(models, "live", True))
+    current = live or bool(getattr(models, "current", False))
     providers = list(models_route.get_settings().llm_providers)
     provider = next((p for p in providers if p.kind == kind and not p.deleted_at), None) \
         or next((p for p in providers if p.kind == kind), None)
-    if provider is not None and not live and not provider.deleted_at and provider.models:
+    if not models and (not current or provider is None or provider.deleted_at):
+        return None
+    if provider is not None and not current and not provider.deleted_at and provider.models:
         return provider
     if provider is None:
         provider = LLMProviderConfig(id=f"{kind}-plan", kind=kind, name=PLAN_NAMES[kind],
