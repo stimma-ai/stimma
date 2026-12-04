@@ -355,3 +355,22 @@ async def test_s37_deleting_the_chat_removes_agys_conversation(client, db_sessio
     assert response.status_code == 200, response.text
     cleaned = await fake.wait("clean")
     assert cleaned[-1]["ids"] == [session_id]
+
+
+async def test_s10_ask_user_pauses_the_turn_and_the_answer_starts_the_next(client, db_session, chat, events, fake):
+    fake.script([[{"tool": "ask_user", "args": {"question": "Square or wide?"}}, {"text": "Waiting on you."},
+                  {"wait_cancel": True}],
+                 [{"text": "Square it is."}]])
+    await send(client, chat, "make a banner")
+    await events.wait(lambda: any(d["item"].get("item_type") == "hitl_request"
+                                  for d in events.of("chat_item_created", chat)))
+    # The pause ends agy's turn through session/cancel once the call's result is in.
+    await fake.wait("cancel", timeout=10)
+    await fake.wait("turn_end")
+    request = [d["item"] for d in events.of("chat_item_created", chat) if d["item"]["item_type"] == "hitl_request"][-1]
+    response = await client.post(f"/api/chats/{chat}/human-response",
+                                 json={"answer": "square", "request_item_id": request["id"]})
+    assert response.status_code == 200, response.text
+    await events.wait(lambda: any(d["item"].get("message_text") == "Square it is."
+                                  for d in events.of("chat_item_created", chat)), 30)
+    assert "square" in fake.log("prompt")[1]["text"]
