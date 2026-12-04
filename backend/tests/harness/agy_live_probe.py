@@ -104,7 +104,7 @@ class RecordingSession(acp.AcpSession):
     def _prompt_done(self, request_id: int, future: asyncio.Future) -> None:
         entry: dict[str, Any] = {"request": request_id, "at": round(time.monotonic() - self.began, 2)}
         if future.cancelled():
-            entry["outcome"] = "cancelled future"
+            entry["outcome"] = "canceled future"
         elif future.exception() is not None:
             entry["error"] = str(future.exception())[:300]
         else:
