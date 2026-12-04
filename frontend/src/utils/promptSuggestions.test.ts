@@ -51,3 +51,12 @@ test('an add goes in where Suggest placed it, and says where its slot starts', (
   assert.equal(insertAdd('a cat', { key: 'camera', label: 'Camera', at: 99, text: ', <camera>' }).text, 'a cat, <camera>')
   assert.equal(insertAdd('a cat', { key: 'x', label: 'X', at: -3, text: '<x> ' }).text, '<x> a cat')
 })
+
+test('an add keeps its order when Suggest gives one', () => {
+  const got = cleanSuggestions({ phrases: [], adds: [
+    { key: 'setting', label: 'Setting', at: 5, text: ' in <setting>', order: 1 },
+    { key: 'time', label: 'Time of day', at: 5, text: ' at <time of day>', order: 'x' },
+  ] })
+  assert.equal(got.adds[0].order, 1)
+  assert.ok(!('order' in got.adds[1]))
+})

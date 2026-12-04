@@ -208,7 +208,7 @@ class TestAdds:
         got = await sg.suggest(FARMER, Fake(reply(people=["farmer", "rural Vietnam"], camera_stated=False, face_described=False)))
         assert [(a["key"], a["label"]) for a in got["adds"]] == [("face", "Face"), ("camera", "Camera")]
         face, camera = got["adds"]
-        assert set(face) == {"key", "label", "at", "text"}
+        assert set(face) == {"key", "label", "at", "text", "order"}
         assert put(FARMER, face) == "a farmer with <face> in rural Vietnam"
         assert put(FARMER, camera) == "a farmer in rural Vietnam, <camera>"
 
@@ -271,8 +271,8 @@ class TestAdds:
 
     def test_the_adds_are_a_fixed_list(self):
         assert [(a["key"], a["slot"], a["place"]) for a in sg.ADDS] == [
-            ("face", "face", "after_person"), ("camera", "camera", "end"), ("light", "lighting", "end"),
-            ("setting", "setting", "after_words"), ("time", "time of day", "end")]
+            ("face", "face", "after_person"), ("setting", "setting", "after_words"), ("camera", "camera", "end"),
+            ("light", "lighting", "end"), ("time", "time of day", "end")]
         for a in sg.ADDS:
             assert f'"{a["stated"]}"' in sg.SUGGEST_SYSTEM
         for gone in ("looks", "vary", "shot_stated"):
@@ -428,8 +428,8 @@ class TestRoutes:
             assert r.json() == {
                 "phrases": [{"from": 2, "to": 8, "text": "farmer", "kind": "person", "way": "detail", "mode": "kind",
                              "label": "farmer"}],
-                "adds": [{"key": "face", "label": "Face", "at": 8, "text": " with <face>"},
-                         {"key": "camera", "label": "Camera", "at": 25, "text": ", <camera>"}]}
+                "adds": [{"key": "face", "label": "Face", "at": 8, "text": " with <face>", "order": 0},
+                         {"key": "camera", "label": "Camera", "at": 25, "text": ", <camera>", "order": 2}]}
             again = await c.post("/api/prompt-programs/suggest", json={"prompt": FARMER})
             assert again.json() == r.json() and len(ask.calls) == 1
             assert (await c.post("/api/prompt-programs/suggest", json={"prompt": FARMER, "raw": True})).json() == EMPTY
@@ -515,9 +515,9 @@ class TestMoreAdds:
         got = await sg.suggest(FOX, Fake(reply(medium="watercolor", camera_stated=False, light_stated=False,
                                                setting_stated=False, setting_after="fox curled up asleep",
                                                time_stated=False)))
-        assert [(a["key"], a["label"]) for a in got["adds"]] == [("light", "Light"), ("setting", "Setting"),
-                                                                 ("time", "Time of day")]
-        light, setting, time = got["adds"]
+        assert [(a["key"], a["label"], a["order"]) for a in got["adds"]] == [
+            ("setting", "Setting", 1), ("light", "Light", 3), ("time", "Time of day", 4)]
+        setting, light, time = got["adds"]
         assert put(FOX, light) == "a fox curled up asleep, <lighting>"
         assert put(FOX, setting) == "a fox curled up asleep in <setting>"
         assert put(FOX, time) == "a fox curled up asleep at <time of day>"
@@ -537,7 +537,8 @@ class TestMoreAdds:
         ("a fox asleep.", "nowhere here", "a fox asleep in <setting>."),
         ("a fox asleep", "", "a fox asleep in <setting>"),
         ("1girl, solo,", "", "1girl, solo, in <setting>"),
-        ("a fox, <camera>", "", "a fox, <camera>, in <setting>"),
+        ("a fox, <camera>", "", "a fox, <camera> in <setting>"),
+        ("A fox sleeps.", "fox sleeps.", "A fox sleeps in <setting>."),
         # Words cutting into a slot, a note or a word aren't where it goes: the end is.
         ("a <sleepy fox> dozing", "sleepy", "a <sleepy fox> dozing in <setting>"),
         ("a foxglove", "fox", "a foxglove in <setting>"),
@@ -552,7 +553,7 @@ class TestMoreAdds:
         ("a fox asleep", "a fox asleep at <time of day>"),
         ("A fox sleeps.", "A fox sleeps at <time of day>."),
         ("a fox, ", "a fox, at <time of day> "),
-        ("a fox, <camera>", "a fox, <camera>, at <time of day>"),
+        ("a <fox>", "a <fox> at <time of day>"),
         ("a fox...", "a fox... at <time of day>"),
     ])
     async def test_the_time_of_day_goes_at_the_end(self, prompt, time):
@@ -568,15 +569,15 @@ class TestMoreAdds:
         everything = reply(medium="photo", camera_stated=False, people=["fox"], face_described=False,
                            light_stated=False, setting_stated=False, time_stated=False)
         got = await sg.suggest(FOX, Fake(everything))
-        assert [a["key"] for a in got["adds"]] == ["face", "camera", "setting"]
-        got = await sg.suggest(FOX, Fake(everything), previous={"phrases": [], "adds": ["time", "setting"]})
-        assert [a["key"] for a in got["adds"]] == ["face", "setting", "time"]
+        assert [a["key"] for a in got["adds"]] == ["face", "setting", "camera"]
+        got = await sg.suggest(FOX, Fake(everything), previous={"phrases": [], "adds": ["time", "camera"]})
+        assert [a["key"] for a in got["adds"]] == ["face", "camera", "time"]
 
     async def test_the_cap_applies_to_a_cached_answer_too(self, tmp_path):
         cache = NarrowCache(tmp_path)
         everything = reply(camera_stated=False, people=["fox"], face_described=False,
                            setting_stated=False, time_stated=False)
         first = await sg.suggest(FOX, Fake(everything), cache=cache)
-        assert [a["key"] for a in first["adds"]] == ["face", "camera", "setting"]
+        assert [a["key"] for a in first["adds"]] == ["face", "setting", "camera"]
         again = await sg.suggest(FOX, Fake(), cache=cache, previous={"phrases": [], "adds": ["time"]})
-        assert [a["key"] for a in again["adds"]] == ["face", "camera", "time"]
+        assert [a["key"] for a in again["adds"]] == ["face", "setting", "time"]

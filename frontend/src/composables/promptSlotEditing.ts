@@ -42,7 +42,7 @@ const varyField = StateField.define<VaryPhrase[]>({
 })
 
 /** A slot Suggest would write in: `text` (holding `<words>`) goes in at `at`. */
-export interface AddAt { key: string; label: string; at: number; text: string }
+export interface AddAt { key: string; label: string; at: number; text: string; order?: number }
 
 /** Replace the slots Suggest would write in (offsets into the current document). */
 export const setAddsEffect = StateEffect.define<AddAt[]>()

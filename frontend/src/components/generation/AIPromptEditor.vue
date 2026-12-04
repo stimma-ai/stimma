@@ -702,7 +702,7 @@ function showMarks() {
 watch([() => props.slotMarks, fluentSlots], showMarks, { flush: 'post' })
 
 // Suggest: phrases worth changing (underlined in the text; clicking one offers Add Detail or Add
-// Variety) and slots it could add (chips under the text: the camera, a face). What shows lives in the editor and moves with
+// Variety) and slots it could add (chips under the text: a face, the setting, the camera...). What shows lives in the editor and moves with
 // the edits, so taking one chip leaves the others where they are; Suggest is told what shows
 // and keeps what still fits, and a fresh answer keeps the chips it shares in their places.
 const { answer, pending, suggestNow, kindOf } = usePromptSuggestions({
@@ -741,9 +741,11 @@ function addSlot(add: SuggestedAdd) {
   if (!view) return
   offer.value = null
   const { text, slotAt: at } = insertAdd(view.state.doc.toString(), add)
-  // Another add at the same place (a face after a person who ends the prompt, and the camera)
-  // stays before the words just written, with the person.
-  const stay = shownSuggestions(view).adds.filter(a => a.key !== add.key && a.at === add.at).map(a => a.key)
+  // Another add at the same place that goes before this one (a face after a person who ends the
+  // prompt, when the camera is taken) stays before the words just written; later ones (the time
+  // of day, when the setting is taken) move after them.
+  const stay = shownSuggestions(view).adds
+    .filter(a => a.key !== add.key && a.at === add.at && (a.order ?? 0) < (add.order ?? 0)).map(a => a.key)
   replaceDocument(view, text)
   if (stay.length) {
     view.dispatch({ effects: setAddsEffect.of(shownSuggestions(view).adds.map(a => (stay.includes(a.key) ? { ...a, at: add.at } : a))) })

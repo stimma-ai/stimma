@@ -189,17 +189,17 @@ def _kind(value: Any) -> str:
 # last picture line, before a closing period), "after_person" (right after the person the reply
 # names) or "after_words" (right after the words the reply names for it, else the end). `stated`
 # is the reply's field that says the prompt already has it. `after_list` is the join after a
-# comma or semicolon; `after_slot` the join after a slot ("<camera>, at <time of day>").
+# comma or semicolon. Each add says its `order` here: adds placed at the same point go in this
+# order, so the editor keeps the earlier ones before an add the user takes.
 ADDS: List[Dict[str, str]] = [
     {"key": "face", "label": "Face", "slot": "face", "join": " with ", "place": "after_person", "stated": "face_described"},
+    {"key": "setting", "label": "Setting", "slot": "setting", "join": " in ", "place": "after_words",
+     "stated": "setting_stated", "words": "setting_after"},
     {"key": "camera", "label": "Camera", "slot": "camera", "join": ", ", "place": "end", "stated": "camera_stated",
      "after_list": " "},
     {"key": "light", "label": "Light", "slot": "lighting", "join": ", ", "place": "end", "stated": "light_stated",
      "after_list": " "},
-    {"key": "setting", "label": "Setting", "slot": "setting", "join": " in ", "place": "after_words",
-     "stated": "setting_stated", "words": "setting_after", "after_list": " in ", "after_slot": ", in "},
-    {"key": "time", "label": "Time of day", "slot": "time of day", "join": " at ", "place": "end",
-     "stated": "time_stated", "after_list": " at ", "after_slot": ", at "},
+    {"key": "time", "label": "Time of day", "slot": "time of day", "join": " at ", "place": "end", "stated": "time_stated"},
 ]
 
 
@@ -221,8 +221,9 @@ def _end_before_period(prompt: str, at: int) -> int:
 
 
 def _find_words(prompt: str, text: str, blocked: List[Span], slots: List[Span]) -> Optional[int]:
-    """Where the first stretch of the prompt that is `text` ends, when it stands as whole words
-    and crosses no comment line, exact text, list or name; it may hold whole slots."""
+    """Where the first stretch of the prompt that is `text` ends (before any punctuation it ends
+    with), when it stands as whole words and crosses no comment line, exact text, list or name;
+    it may hold whole slots."""
     at = prompt.find(text)
     while at >= 0:
         b = at + len(text)
@@ -231,6 +232,8 @@ def _find_words(prompt: str, text: str, blocked: List[Span], slots: List[Span]) 
         whole = not (at > 0 and prompt[at - 1].isalnum() and prompt[at].isalnum()) and \
             not (b < len(prompt) and prompt[b].isalnum() and prompt[b - 1].isalnum())
         if whole and not cut and not _overlaps(at, b, inner):
+            while b > at + 1 and prompt[b - 1] in ".,;:!?":   # words, not the punctuation after them
+                b -= 1
             return b
         at = prompt.find(text, at + 1)
     return None
@@ -344,9 +347,7 @@ def check_suggestions(prompt: str, got: Dict[str, Any], previous: Optional[Dict[
             head = prompt[:at].rstrip()
             if head.endswith((",", ";")) and "after_list" in add:
                 text = f"{add['after_list']}<{add['slot']}>"
-            elif head.endswith(">") and "after_slot" in add:
-                text = f"{add['after_slot']}<{add['slot']}>"
-        adds.append({"key": add["key"], "label": add["label"], "at": at, "text": text})
+        adds.append({"key": add["key"], "label": add["label"], "at": at, "text": text, "order": ADDS.index(add)})
     return {"phrases": phrases, "adds": adds}
 
 

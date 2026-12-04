@@ -21,7 +21,8 @@ export type PhraseWay = 'detail' | 'any'
 export interface SuggestedPhrase { from: number; to: number; text: string; kind: string; way: PhraseWay; mode: 'one' | 'kind'; label: string }
 /** A slot to write in: `text` (holding the slot) goes in at `at`, an offset into the prompt the
     answer is for. */
-export interface SuggestedAdd { key: string; label: string; at: number; text: string }
+/** `order`: adds placed at the same point go in this order (a face before the camera). */
+export interface SuggestedAdd { key: string; label: string; at: number; text: string; order?: number }
 /** `loading`: an answer is on its way for the text as it stands. */
 export interface Suggestions { phrases: SuggestedPhrase[]; adds: SuggestedAdd[]; loading?: boolean }
 
@@ -40,7 +41,8 @@ export function cleanSuggestions(data: any): Suggestions {
     }) : []
   const adds = Array.isArray(data?.adds) ? data.adds
     .filter((a: any) => typeof a?.key === 'string' && typeof a?.text === 'string' && a.text.includes('<') && Number.isInteger(a?.at))
-    .map((a: any): SuggestedAdd => ({ key: a.key, label: typeof a.label === 'string' && a.label.trim() ? a.label : a.key, at: a.at, text: a.text })) : []
+    .map((a: any): SuggestedAdd => ({ key: a.key, label: typeof a.label === 'string' && a.label.trim() ? a.label : a.key, at: a.at, text: a.text,
+      ...(Number.isInteger(a?.order) ? { order: a.order } : {}) })) : []
   return { phrases, adds }
 }
 
