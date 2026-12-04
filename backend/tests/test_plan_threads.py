@@ -232,3 +232,112 @@ class TestRetries:
         assert await suggest.suggest("a <blue> fox in snow") == suggest.EMPTY
         await small_calls.drain()
         assert len(_prompts(world)) == 3, "the lost retry sent nothing"
+
+
+# ---------------------------------------------------------------------------
+# The tool screen's prompt assistant: one thread per editor conversation
+# ---------------------------------------------------------------------------
+
+FOX = '<tool_call>{"name": "set_prompt", "arguments": {"text": "a fox"}}</tool_call>'
+
+
+def _assistant(result) -> dict:
+    calls = [{"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}
+             for c in result.tool_calls]
+    return {"role": "assistant", "content": result.message or None, **({"tool_calls": calls} if calls else {})}
+
+
+async def _step(history, session_id="editor-1"):
+    from routes.prompt_enhancement import AgentStepRequest, agent_step
+
+    return await agent_step(AgentStepRequest(conversation_history=history, session_id=session_id,
+                                             state_context={"prompt": "a dog"}))
+
+
+@pytest.fixture
+def editor_threads():
+    from routes import prompt_enhancement
+
+    prompt_enhancement._PROMPT_AGENT_THREADS.clear()
+    yield prompt_enhancement._PROMPT_AGENT_THREADS
+    prompt_enhancement._PROMPT_AGENT_THREADS.clear()
+
+
+class TestPromptAssistant:
+    async def test_each_step_sends_only_whats_new(self, world, editor_threads):
+        world.reply(text=[FOX, "Done.", "Made it red."])
+        history = [{"role": "user", "content": "make it a fox"}]
+        first = await _step(history)
+        assert [c.name for c in first.tool_calls] == ["set_prompt"]
+        history += [_assistant(first), {"role": "tool", "tool_call_id": first.tool_calls[0].id, "content": "ok"}]
+        second = await _step(history)
+        assert second.message == "Done." and not second.tool_calls
+        history += [_assistant(second), {"role": "user", "content": "now red"}]
+        third = await _step(history)
+        assert third.message == "Made it red."
+        await small_calls.drain()
+        prompts = _prompts(world)
+        assert [p["resumed"] for p in prompts] == [False, True, True]
+        assert len({p["session"] for p in prompts}) == 1
+        assert "make it a fox" in prompts[0]["prompt"] and '"prompt": "a dog"' in prompts[0]["prompt"]
+        assert prompts[1]["prompt"] == '<tool_result name="set_prompt">\nok\n</tool_result>'
+        assert prompts[2]["prompt"].endswith("now red") and "make it a fox" not in prompts[2]["prompt"]
+        assert "<tool_call>" not in prompts[2]["prompt"] and "Done." not in prompts[2]["prompt"]
+
+    async def test_a_lost_session_goes_on_with_one_self_contained_message(self, world, editor_threads):
+        world.reply(text=["Hi.", "Made it red."])
+        history = [{"role": "user", "content": "make it a fox"}]
+        first = await _step(history)
+        (world.root / "claude-config" / "fake-sessions.json").write_text("[]")   # gone from Claude Code's store
+        history += [_assistant(first), {"role": "user", "content": "now red"}]
+        again = await _step(history)
+        assert again.message == "Made it red."
+        await small_calls.drain()
+        prompts = _prompts(world)
+        assert [p["resumed"] for p in prompts] == [False, False] and prompts[0]["session"] != prompts[1]["session"]
+        summary = prompts[1]["prompt"]
+        assert summary.endswith("now red") and "We've been working on this prompt together" in summary
+        assert "make it a fox" not in summary and "Hi." not in summary and "<assistant>" not in summary
+        assert '"prompt": "a dog"' in summary, "the editor's current state goes along"
+
+    async def test_a_conversation_the_session_doesnt_match_starts_a_new_thread(self, world, editor_threads):
+        world.reply(text=[FOX, "Done.", "Sure."])
+        history = [{"role": "user", "content": "make it a fox"}]
+        first = await _step(history)
+        history += [_assistant(first), {"role": "tool", "tool_call_id": first.tool_calls[0].id, "content": "ok"}]
+        await _step(history)
+        # The editor dropped that turn (its next step failed) and asks something else.
+        retry = [{"role": "user", "content": "make it a fox"}, _assistant(first),
+                 {"role": "tool", "tool_call_id": first.tool_calls[0].id, "content": "ok"}]
+        await _step(retry)
+        await small_calls.drain()
+        prompts = _prompts(world)
+        assert [p["resumed"] for p in prompts] == [False, True, False]
+        assert "What you already did for this request:\n- set_prompt: ok" in prompts[2]["prompt"]
+
+    async def test_a_step_without_a_conversation_id_ends_its_thread(self, world, editor_threads, monkeypatch):
+        ended = []
+        monkeypatch.setattr(small_calls, "end_thread", lambda state: ended.append(state["session_id"]))
+        await _step([{"role": "user", "content": "make it a fox"}], session_id=None)
+        assert len(ended) == 1 and not editor_threads
+
+    async def test_on_an_api_model_the_history_goes_as_before(self, world, editor_threads, monkeypatch):
+        import llm as llm_module
+        from llm import FinishReason, LLMResponse
+
+        api = type("Config", (), {"provider_kind": "openai", "model": "gpt", "max_context_tokens": 128000,
+                                  "get_model": lambda self: "gpt", "get_api_base": lambda self: "http://x"})()
+        seen = []
+
+        async def completion(config, messages, **kw):
+            seen.append(([m["role"] for m in messages], llm_threads.current().held))
+            return LLMResponse(content="ok", finish_reason=FinishReason.STOP)
+
+        async def resolve(role, project_id=None):
+            return api
+
+        monkeypatch.setattr(llm_module, "llm_completion", completion)
+        monkeypatch.setattr("llm_resolver.get_effective_llm_config", resolve)
+        await _step([{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"},
+                     {"role": "user", "content": "c"}])
+        assert seen == [(["system", "user", "assistant", "user"], False)]

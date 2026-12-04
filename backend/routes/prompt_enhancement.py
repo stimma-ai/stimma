@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 import asyncio
 import json
 import re
+from collections import OrderedDict
 
 from core.dependencies import get_db_session
 
@@ -1994,6 +1995,58 @@ def _prepare_prompt_agent_request(
     return messages, max_tokens
 
 
+# The assistant's conversations on a plan that keeps them (Claude, Antigravity): one thread per
+# conversation the editor names (its session_id), so each step sends the plan only what is new.
+PROMPT_AGENT_THREADS_MAX = 64
+_PROMPT_AGENT_THREADS: "OrderedDict[tuple[str, str], _AgentThread]" = OrderedDict()
+
+
+class _AgentThread:
+    def __init__(self) -> None:
+        import llm_threads
+
+        self.thread = llm_threads.Thread()
+        self.replies = 0   # the editor's assistant messages this thread's session holds replies for
+
+
+def _agent_thread(session_id: Optional[str]) -> tuple[Optional[tuple[str, str]], "_AgentThread"]:
+    """The conversation's thread (a new one for a step with no session id: it ends with the step)."""
+    if not session_id:
+        return None, _AgentThread()
+    from core.profile_context import get_current_profile
+
+    key = (str(get_current_profile() or ""), str(session_id))
+    entry = _PROMPT_AGENT_THREADS.get(key)
+    if entry is None:
+        entry = _PROMPT_AGENT_THREADS[key] = _AgentThread()
+        while len(_PROMPT_AGENT_THREADS) > PROMPT_AGENT_THREADS_MAX:
+            _, old = _PROMPT_AGENT_THREADS.popitem(last=False)
+            old.thread.end()
+    _PROMPT_AGENT_THREADS.move_to_end(key)
+    return key, entry
+
+
+def _summary_request(conversation_history: List[dict], system_prompt: str, reminders: List[str]) -> List[dict]:
+    """One self-contained message in place of a conversation a plan's session no longer holds: the
+    latest request and what was already done for it; the editor's state rides along as usual."""
+    from agent.v2.conversation import _inject_last_user_context
+
+    last = max((i for i, m in enumerate(conversation_history) if m.get("role") == "user"), default=-1)
+    request = _render_screen_edits(conversation_history[last]) if last >= 0 else {"content": ""}
+    names = {str(c.get("id") or ""): str((c.get("function") or {}).get("name") or "")
+             for m in conversation_history[last + 1:] if m.get("role") == "assistant"
+             for c in m.get("tool_calls") or []}
+    done = [f"- {names.get(str(m.get('tool_call_id') or ''), 'tool')}: {m.get('content') or ''}"
+            for m in conversation_history[last + 1:] if m.get("role") == "tool"]
+    text = ("We've been working on this prompt together; the editor's current state is above, so pick up "
+            "from it.\n\n" + str(request.get("content") or ""))
+    if done:
+        text += "\n\nWhat you already did for this request:\n" + "\n".join(done)
+    messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": text}]
+    _inject_last_user_context(messages, reminders)
+    return messages
+
+
 @router.post("/agent/step", response_model=AgentStepResponse)
 async def agent_step(request: AgentStepRequest):
     """One step of the prompt-editor mini-agent.
@@ -2124,121 +2177,155 @@ async def agent_step(request: AgentStepRequest):
         except Exception:
             pass
 
-    with llm_correlation_context("prompt-agent"):
-        try:
-            async def _complete():
-                return await llm_completion(
-                    config=llm_config,
-                    messages=messages,
-                    tools=TOOL_SCHEMAS,
-                    max_tokens=max_tokens,
-                    # Stable system/tool prefix + state on the final user message
-                    # preserves vLLM prefix caching across turns.
-                    cacheable=True,
-                    session_id=request.session_id,
-                    **agent_llm_options(enable_thinking=request.thinking),
-                )
+    # On a plan that keeps conversations, the step goes on in the conversation's thread and sends
+    # only what's new. When that session is gone (or holds other turns than the editor's), one
+    # self-contained message takes the conversation's place: never the conversation replayed.
+    import llm_threads
 
+    thread_key, agent_thread = _agent_thread(request.session_id)
+    thread = agent_thread.thread
+    replies = sum(1 for m in request.conversation_history if m.get("role") == "assistant")
+    goes_on = thread.continues(llm_config) and (not thread.held or agent_thread.replies == replies)
+    if not goes_on:
+        thread.end()
+        if any(m.get("role") in ("assistant", "tool") for m in request.conversation_history):
+            messages = _summary_request(request.conversation_history, system_prompt, reminders)
+            if debug_info is not None:
+                debug_info["messages"] = [dict(m) for m in messages]
+
+    try:
+        with llm_correlation_context("prompt-agent"):
             try:
-                resp = await _complete()
-            except Exception as first_error:
-                reported_cap = _reported_provider_context_limit(first_error)
-                if not reported_cap or reported_cap >= max_ctx:
-                    raise
+                async def _complete():
+                    with llm_threads.using(thread):
+                        return await _send()
 
-                # A local runtime can enforce a smaller --max-model-len than its
-                # Stimma setting advertises. Learn the supplier's explicit cap,
-                # rebuild from the original history, and retry once. Nothing is
-                # inserted before the stable prompt/tool prefix.
-                _PROMPT_AGENT_CONTEXT_CAPS[context_key] = reported_cap
-                max_ctx = reported_cap
-                messages, max_tokens = _prepare_prompt_agent_request(
-                    conversation_history=request.conversation_history,
-                    system_prompt=system_prompt,
-                    reminders=reminders,
-                    tools=TOOL_SCHEMAS,
-                    max_context_tokens=max_ctx,
-                )
-                if debug_info is not None:
-                    debug_info["messages"] = [dict(message) for message in messages]
-                log.warning(
-                    "Prompt-agent learned a smaller provider context window; "
-                    "compacted and retrying",
-                    configured_context=configured_max_ctx,
-                    provider_context=reported_cap,
-                )
-                resp = await _complete()
-            tool_calls = [AgentToolCall(id=tc.id, name=tc.name, arguments=tc.arguments) for tc in resp.tool_calls]
-            if debug_info:
-                debug_info["raw_response"] = resp.content
+                async def _send():
+                    return await llm_completion(
+                        config=llm_config,
+                        messages=messages,
+                        tools=TOOL_SCHEMAS,
+                        max_tokens=max_tokens,
+                        # Stable system/tool prefix + state on the final user message
+                        # preserves vLLM prefix caching across turns.
+                        cacheable=True,
+                        session_id=request.session_id,
+                        **agent_llm_options(enable_thinking=request.thinking),
+                    )
 
-            # Shared refusal classifier: only the categorical label egresses.
-            from refusal_detection import is_refusal
-            refused = not tool_calls and is_refusal(resp.content)
-            if refused:
-                _track_step("failed", error_type="refusal")
+                try:
+                    try:
+                        resp = await _complete()
+                    except llm_threads.ThreadLost:
+                        # The plan lost the conversation's session: once more, self-contained.
+                        log.info("Prompt-agent: the plan's session ended; continuing in a new one")
+                        messages = _summary_request(request.conversation_history, system_prompt, reminders)
+                        if debug_info is not None:
+                            debug_info["messages"] = [dict(m) for m in messages]
+                        resp = await _complete()
+                    if thread.held:
+                        agent_thread.replies = replies + 1
+                except Exception as first_error:
+                    reported_cap = _reported_provider_context_limit(first_error)
+                    if not reported_cap or reported_cap >= max_ctx:
+                        raise
+
+                    # A local runtime can enforce a smaller --max-model-len than its
+                    # Stimma setting advertises. Learn the supplier's explicit cap,
+                    # rebuild from the original history, and retry once. Nothing is
+                    # inserted before the stable prompt/tool prefix.
+                    _PROMPT_AGENT_CONTEXT_CAPS[context_key] = reported_cap
+                    max_ctx = reported_cap
+                    messages, max_tokens = _prepare_prompt_agent_request(
+                        conversation_history=request.conversation_history,
+                        system_prompt=system_prompt,
+                        reminders=reminders,
+                        tools=TOOL_SCHEMAS,
+                        max_context_tokens=max_ctx,
+                    )
+                    if debug_info is not None:
+                        debug_info["messages"] = [dict(message) for message in messages]
+                    log.warning(
+                        "Prompt-agent learned a smaller provider context window; "
+                        "compacted and retrying",
+                        configured_context=configured_max_ctx,
+                        provider_context=reported_cap,
+                    )
+                    resp = await _complete()
+                tool_calls = [AgentToolCall(id=tc.id, name=tc.name, arguments=tc.arguments) for tc in resp.tool_calls]
                 if debug_info:
-                    debug_info["error_type"] = "refusal"
-            else:
-                _track_step("completed")
-            return AgentStepResponse(
-                message=resp.content or "",
-                tool_calls=tool_calls,
-                thinking=resp.thinking,
-                refused=refused,
-                debug=debug_info,
-            )
-        except asyncio.TimeoutError:
-            log.error("Prompt-agent step timed out")
-            _track_step("timeout")
-            if debug_info:
-                debug_info["error_type"] = "timeout"
-                raise HTTPException(
-                    status_code=504,
-                    detail={"message": "The request timed out. Try again.", "debug": debug_info},
+                    debug_info["raw_response"] = resp.content
+
+                # Shared refusal classifier: only the categorical label egresses.
+                from refusal_detection import is_refusal
+                refused = not tool_calls and is_refusal(resp.content)
+                if refused:
+                    _track_step("failed", error_type="refusal")
+                    if debug_info:
+                        debug_info["error_type"] = "refusal"
+                else:
+                    _track_step("completed")
+                return AgentStepResponse(
+                    message=resp.content or "",
+                    tool_calls=tool_calls,
+                    thinking=resp.thinking,
+                    refused=refused,
+                    debug=debug_info,
                 )
-            raise HTTPException(status_code=504, detail="The request timed out. Try again.")
-        except ContentFilteredError as e:
-            log.warning("Prompt-agent step content-filtered")
-            _track_step("failed", error_type="content_filtered")
-            message = "The model declined this request (content filter). Try rephrasing."
-            if debug_info:
-                debug_info["error_type"] = "content_filtered"
-                debug_info["raw_response"] = getattr(e, "upstream_message", None)
-                raise HTTPException(status_code=422, detail={"message": message, "debug": debug_info})
-            raise HTTPException(status_code=422, detail=message)
-        except QuotaExceededError as e:
-            log.warning("Prompt-agent step quota exceeded")
-            _track_step("failed", error_type="quota_exceeded")
-            message = str(e) or "LLM quota exceeded. Check your plan or usage and try again."
-            if debug_info:
-                debug_info["error_type"] = "quota_exceeded"
-                debug_info["raw_response"] = getattr(e, "upstream_message", None)
-                raise HTTPException(status_code=429, detail={"message": message, "debug": debug_info})
-            raise HTTPException(status_code=429, detail=message)
-        except LLMProviderHTTPError as e:
-            _track_step("failed", error_type=classify_agent_error(e))
-            raise _provider_http_exception(e) from e
-        except LLMUnavailableError as e:
-            # A plan that couldn't answer (limit, signed out, not installed): its typed error.
-            _track_step("failed", error_type=e.code)
-            raise HTTPException(status_code=e.status_code, detail={"code": e.code, "message": str(e)})
-        except EntitlementError as e:
-            log.warning("Prompt-agent step: no active subscription")
-            _track_step("failed", error_type="subscription_required")
-            message = str(e) or "No active Stimma subscription."
-            if debug_info:
-                debug_info["error_type"] = "subscription_required"
-                raise HTTPException(status_code=402, detail={"code": "subscription_required", "message": message, "debug": debug_info})
-            raise HTTPException(status_code=402, detail={"code": "subscription_required", "message": message})
-        except Exception as e:
-            log.error(
-                "Prompt-agent step error",
-                error_type=type(e).__name__,
-            )
-            error_type = classify_agent_error(e)
-            _track_step("failed", error_type=error_type)
-            if debug_info:
-                debug_info["error_type"] = error_type
-                raise HTTPException(status_code=500, detail={"message": str(e), "debug": debug_info})
-            raise HTTPException(status_code=500, detail=str(e))
+            except asyncio.TimeoutError:
+                log.error("Prompt-agent step timed out")
+                _track_step("timeout")
+                if debug_info:
+                    debug_info["error_type"] = "timeout"
+                    raise HTTPException(
+                        status_code=504,
+                        detail={"message": "The request timed out. Try again.", "debug": debug_info},
+                    )
+                raise HTTPException(status_code=504, detail="The request timed out. Try again.")
+            except ContentFilteredError as e:
+                log.warning("Prompt-agent step content-filtered")
+                _track_step("failed", error_type="content_filtered")
+                message = "The model declined this request (content filter). Try rephrasing."
+                if debug_info:
+                    debug_info["error_type"] = "content_filtered"
+                    debug_info["raw_response"] = getattr(e, "upstream_message", None)
+                    raise HTTPException(status_code=422, detail={"message": message, "debug": debug_info})
+                raise HTTPException(status_code=422, detail=message)
+            except QuotaExceededError as e:
+                log.warning("Prompt-agent step quota exceeded")
+                _track_step("failed", error_type="quota_exceeded")
+                message = str(e) or "LLM quota exceeded. Check your plan or usage and try again."
+                if debug_info:
+                    debug_info["error_type"] = "quota_exceeded"
+                    debug_info["raw_response"] = getattr(e, "upstream_message", None)
+                    raise HTTPException(status_code=429, detail={"message": message, "debug": debug_info})
+                raise HTTPException(status_code=429, detail=message)
+            except LLMProviderHTTPError as e:
+                _track_step("failed", error_type=classify_agent_error(e))
+                raise _provider_http_exception(e) from e
+            except LLMUnavailableError as e:
+                # A plan that couldn't answer (limit, signed out, not installed): its typed error.
+                _track_step("failed", error_type=e.code)
+                raise HTTPException(status_code=e.status_code, detail={"code": e.code, "message": str(e)})
+            except EntitlementError as e:
+                log.warning("Prompt-agent step: no active subscription")
+                _track_step("failed", error_type="subscription_required")
+                message = str(e) or "No active Stimma subscription."
+                if debug_info:
+                    debug_info["error_type"] = "subscription_required"
+                    raise HTTPException(status_code=402, detail={"code": "subscription_required", "message": message, "debug": debug_info})
+                raise HTTPException(status_code=402, detail={"code": "subscription_required", "message": message})
+            except Exception as e:
+                log.error(
+                    "Prompt-agent step error",
+                    error_type=type(e).__name__,
+                )
+                error_type = classify_agent_error(e)
+                _track_step("failed", error_type=error_type)
+                if debug_info:
+                    debug_info["error_type"] = error_type
+                    raise HTTPException(status_code=500, detail={"message": str(e), "debug": debug_info})
+                raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        if thread_key is None:
+            thread.end()   # a step with no conversation id: its thread ends with it
