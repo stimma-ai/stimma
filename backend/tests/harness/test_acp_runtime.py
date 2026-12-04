@@ -515,6 +515,29 @@ async def test_a_prompt_agy_refuses_shows_its_card_once_and_is_retried_after_a_p
         assert [r.state for r in rows] == ["consumed"]
 
 
+async def test_s33_agy_going_silent_ends_the_turn_and_its_message_is_retried(client, db_session, chat, events, fake,
+                                                                              monkeypatch):
+    from agent_runtime import actor as actor_module
+    from database import RuntimeInput
+
+    monkeypatch.setattr(actor_module, "SILENT_TURN_SECONDS", 1.0)
+    monkeypatch.setattr(actor_module, "WATCH_SECONDS", 0.2)
+    monkeypatch.setattr(actor_module, "RETRY_BACKOFF_SECONDS", (1.5,))
+    fake.script([[{"wait": 30}, {"text": "never"}], [{"text": "Back after the silence."}]])
+    await send(client, chat, "hi")
+    stopped = await turn_ends(events, chat, timeout=15)
+    assert stopped[-1]["reason"] == "error"
+    assert [e["error_type"] for e in error_items_sync(events, chat)] == ["harness_stalled"]
+    assert "Antigravity stopped responding" in error_items_sync(events, chat)[0]["error_summary"]
+    async with db_session() as session:
+        rows = (await session.execute(select(RuntimeInput).where(RuntimeInput.chat_id == chat))).scalars().all()
+        assert [r.state for r in rows] == ["held"]  # kept for the retry, never left "running"
+    await turn_ends(events, chat, count=2, timeout=20)
+    replies = [r.message_text for r in await items(db_session, chat, "assistant_message") if r.message_text]
+    assert replies == ["Back after the silence."]
+    assert len(fake.log("prompt")) == 2 and len(error_items_sync(events, chat)) == 1
+
+
 async def test_resume_needs_the_history_as_it_was_when_the_last_turn_started(client, db_session, chat, events, fake):
     from agent_runtime.actor import actors
     from database import ChatItem

@@ -2058,6 +2058,98 @@ async def test_a_delegated_task_still_running_ends_with_its_turn(db_session, mon
         await asyncio.wait([shell.task], timeout=5)
 
 
+async def test_s33_calls_the_harness_left_running_are_settled_and_the_chat_is_told(db_session, monkeypatch):
+    """The harness ended the turn without a cancel (Claude's idle timeout): no call stays "running" for good."""
+    from agent_runtime import actor as actor_module
+    from agent_runtime.actor import ChatActor
+    from agent_runtime.ledger import Ledger, Receipt, ledger
+    from database import ChatItem, RuntimeInput, RuntimeJob
+    from utils.websocket import ws_manager
+
+    broadcasts = Broadcasts()
+    monkeypatch.setattr(ws_manager, "broadcast", broadcasts.broadcast)
+    monkeypatch.setattr(actor_module, "ORPHAN_LIMIT_SECONDS", 1.0)
+    chat_id = await _chat(db_session, "Calls left running")
+    actor = ChatActor("default", chat_id)
+    signals = []
+    monkeypatch.setattr(actor, "signal", lambda: signals.append(True))
+    actor.turn = _turn_for(chat_id)
+    release = asyncio.Event()
+    async with db_session() as session:
+        rows = [Ledger.new_row(chat_id, 1, f"toolu_{n}", "bash", {"command": n}, state="running")
+                for n in ("quick", "hung")]
+        session.add_all(rows)
+        await session.commit()
+        quick_id, hung_id = rows[0].id, rows[1].id
+
+    async def finishes() -> Receipt:
+        await release.wait()
+        async with db_session() as session:
+            await ledger.write_receipt(session, quick_id, Receipt.text("done late"), "done")
+            await session.commit()
+        return Receipt.text("done late")
+
+    async def hangs() -> Receipt:
+        await asyncio.sleep(3600)
+        return Receipt.text("never")
+
+    quick = ledger.start(quick_id, actor.key, "bash", finishes)
+    hung = ledger.start(hung_id, actor.key, "bash", hangs)
+    try:
+        await asyncio.wait_for(actor._after_turn(), 10)
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*actor._settling), 10)
+    finally:
+        release.set()
+        hung.task.cancel()
+    assert quick.task.done() and hung.task.cancelled()
+    async with db_session() as session:
+        hung_row = await session.get(RuntimeJob, hung_id)
+        assert hung_row.state == "failed" and "still running" in Receipt.from_json(hung_row.receipt).summary()
+        notes = (await session.execute(select(RuntimeInput).where(RuntimeInput.chat_id == chat_id)
+                                       .order_by(RuntimeInput.id))).scalars().all()
+        assert sorted(n.input_uid for n in notes) == sorted([f"job-{quick_id}", f"job-{hung_id}"])
+        assert all(n.kind == "notification" and n.state == "queued" and n.source_item_id for n in notes)
+        errors_shown = (await session.execute(select(ChatItem).where(
+            ChatItem.chat_id == chat_id, ChatItem.item_type == "error"))).scalars().all()
+        assert [json.loads(e.item_metadata)["error_type"] for e in errors_shown] == ["call_stalled"]
+    assert signals, "the chat is told, so the results reach the model"
+    # Settling again (a second turn end) tells nothing twice.
+    await actor._settle_left_running(quick)
+    async with db_session() as session:
+        assert len((await session.execute(select(RuntimeInput).where(RuntimeInput.chat_id == chat_id))).scalars().all()) == 2
+
+
+async def test_code_left_running_by_its_turn_moves_to_the_background(db_session, monkeypatch):
+    from agent_runtime.actor import ChatActor
+    from agent_runtime.ledger import Receipt, ledger
+
+    chat_id = await _chat(db_session, "Code left running")
+    actor = ChatActor("default", chat_id)
+    actor.turn = _turn_for(chat_id)
+    asked = []
+
+    async def detach(key, *, reason, wake):
+        asked.append((key, reason, wake))
+        return True
+
+    monkeypatch.setattr(ledger, "detach", detach)
+    release = asyncio.Event()
+
+    async def code() -> Receipt:
+        await release.wait()
+        return Receipt.text("bg-1 is running")
+
+    run = ledger.start(920001, actor.key, "run_code", code)
+    try:
+        await asyncio.wait_for(actor._after_turn(), 10)
+        await asyncio.wait_for(asyncio.gather(*actor._settling), 10)
+    finally:
+        release.set()
+        await asyncio.wait([run.task], timeout=5)
+    assert asked == [(run.key, "long", True)], "it reports back from the background when done"
+
+
 # -- a steer left over at the end of a turn ------------------------------------------------------------
 
 

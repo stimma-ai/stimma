@@ -111,13 +111,16 @@ async def requeue_unconsumed(session, chat_id: int, *, to: str = "queued") -> in
     return result.rowcount or 0
 
 
-async def hold(session, chat_id: int, ids: Optional[Iterable[int]] = None) -> None:
+async def hold(session, chat_id: int, ids: Optional[Iterable[int]] = None, *, retake: bool = False) -> None:
     """Hold the chat's queued and sent inputs (or just ``ids``) until the next message, answer or retry.
 
-    The caller commits: a Stop holds them in the transaction that records it.
+    ``retake``: consumed ones too (a turn that ended before doing anything
+    with them). The caller commits: a Stop holds them in the transaction that
+    records it.
     """
     from database import RuntimeInput
-    query = update(RuntimeInput).where(RuntimeInput.chat_id == chat_id, RuntimeInput.state.in_(("queued", "sent")),
+    states = ("queued", "sent", "consumed") if retake else ("queued", "sent")
+    query = update(RuntimeInput).where(RuntimeInput.chat_id == chat_id, RuntimeInput.state.in_(states),
                                        RuntimeInput.deleted_at.is_(None))
     if ids is not None:
         ids = list(ids)

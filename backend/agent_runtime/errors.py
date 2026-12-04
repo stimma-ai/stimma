@@ -33,6 +33,18 @@ def tools_not_connected(detail: str = "") -> TurnError:
                      "happening, check Claude in Settings > AI connections.", raw=detail)
 
 
+def stalled(who: str, seconds: float) -> TurnError:
+    """The harness went silent mid-turn (no reply, nothing running): the turn was ended."""
+    return TurnError("harness_stalled", f"{who} stopped responding, so this turn was ended. Try again.",
+                     raw=f"no activity for {int(seconds)} s")
+
+
+def call_stalled(tool_name: str, seconds: float) -> TurnError:
+    """A call still running after its turn ended made no progress within its limit, so it was stopped."""
+    return TurnError("call_stalled", f"A {tool_name} call was still running {int(seconds // 60)} minutes after "
+                     "its turn ended, so it was stopped.", raw=f"{tool_name} running {int(seconds)} s after its turn")
+
+
 def signed_out(detail: str = "") -> TurnError:
     return TurnError("signed_out", "Claude is signed out. Sign in again in Settings > AI connections.", raw=detail)
 

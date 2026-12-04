@@ -34,6 +34,14 @@ ends.
 - A turn whose harness fails (it can't start, or dies mid-turn) holds its
   inputs and retries them on a backoff (:data:`RETRY_BACKOFF_SECONDS`); after
   the last retry they wait for the next message. Never a tight retry loop.
+- Watchdog: a turn whose harness goes silent (nothing from it, none of the
+  chat's calls running) for :data:`SILENT_TURN_SECONDS` is ended the same way
+  (``harness_stalled`` card, inputs held on the backoff; a turn that did
+  nothing yet is retaken whole on a fresh session). A call still running when
+  its turn ended (the harness gave up on it without a cancel) is settled:
+  run_code moves to the background, anything else gets
+  :data:`ORPHAN_LIMIT_SECONDS` and is then stopped (``call_stalled`` card),
+  and the chat is told once it settles. Nothing stays "running" for good.
 """
 from __future__ import annotations
 
@@ -50,7 +58,7 @@ from core.logging import get_logger
 from . import admission, answers, context_block, dispatch, errors, inputs, intents, seeding, sessions
 from .drivers import base as ev
 from .drivers.claude import ClaudeSession, SessionLost, ToolsNotConnected
-from .ledger import ledger
+from .ledger import DETACHABLE, OWN_LOOP, Receipt, ledger
 from .mcp.grants import ChatGrant, grants
 from .projection import Projection
 from .routing import Route, chat_route
@@ -62,6 +70,15 @@ STEER_GRACE_SECONDS = 3.0
 IDLE_CLOSE_SECONDS = 600.0
 # A failed turn's inputs are retried after these delays, then wait for the next message.
 RETRY_BACKOFF_SECONDS = (5.0, 30.0, 120.0)
+# Watchdog: a turn whose harness sends nothing for this long while none of the chat's calls
+# runs is ended (typed error card, inputs held on the backoff above). Long enough for the
+# slowest whole reply a model sends without streaming.
+SILENT_TURN_SECONDS = 900.0
+# How often the watchdog looks while it waits for the harness.
+WATCH_SECONDS = 30.0
+# A call still running when its turn ended (the harness gave up on it without a cancel) is
+# stopped after this long; one that finishes before tells the chat.
+ORPHAN_LIMIT_SECONDS = 1800.0
 # How often startup recovery asks again whether Stimma's tools are reachable.
 SERVING_RETRY_SECONDS = 5.0
 # How long forgetting a chat waits for its actor's loop to finish, and then for it to end once canceled.
@@ -136,6 +153,7 @@ class ChatActor:
         self.turn_history: Optional[list] = None  # the chat history as it was when this turn started
         self._idle_close: Optional[asyncio.TimerHandle] = None
         self.turn_done = asyncio.Event()
+        self._settling: set[asyncio.Task] = set()  # calls left running by their turn, being settled
 
     # -- outside entry points ---------------------------------------------------
 
@@ -404,13 +422,18 @@ class ChatActor:
         await inputs.hold(session, self.chat_id, [r.id for r in batch])
         await session.commit()
 
-    async def _failed(self, turn: Optional[TurnState], error: errors.TurnError) -> None:
-        """The harness failed this turn: its inputs are held (retried on a backoff) and the error shown once."""
+    async def _failed(self, turn: Optional[TurnState], error: errors.TurnError, *, retake: bool = False) -> None:
+        """The harness failed this turn: its inputs are held (retried on a backoff) and the error shown once.
+
+        ``retake``: the turn did nothing with its inputs, so even those the
+        harness took in go out again.
+        """
         if turn is not None:
             turn.failed = True
         async with _db(self.profile_id).async_session_maker() as session:
             if turn is not None:
-                await inputs.hold(session, self.chat_id, [*turn.input_ids, *turn.sent_steers.values()])
+                await inputs.hold(session, self.chat_id, [*turn.input_ids, *turn.sent_steers.values()],
+                                  retake=retake)
                 await session.commit()
             if self._failures == 0:
                 await errors.write(session, _ws(), self.chat_id, error)
@@ -544,6 +567,14 @@ class ChatActor:
             turn.sent = True
             await self.session.send(ev.TurnInput(uid=turn.uid, text=text, opens_turn=True))
             await self._consume()
+        except TurnStalled as exc:
+            # The watchdog: nothing from the harness and nothing running. The session
+            # is closed (a hung process is no use) and the inputs wait on the backoff;
+            # a turn that did nothing at all is retaken whole, on a fresh session.
+            await self.close()
+            if not exc.worked:
+                await self._start_afresh(turn.driver)
+            await self._failed(turn, errors.stalled(_who(turn.driver), exc.seconds), retake=not exc.worked)
         except (SessionLost, ToolsNotConnected) as exc:
             await self.close()
             # A harness that refused the turn says why (its card); otherwise it's lost or never got the tools.
@@ -691,25 +722,61 @@ class ChatActor:
         """
         turn = self.turn
         assert turn is not None and self.session is not None
-        loop = asyncio.get_running_loop()
-        grace_until: Optional[float] = None
         async with _db(self.profile_id).async_session_maker() as session:
-            events = self.session.events()
-            while True:
+            await self._read_events(session, turn, self.session.events())
+
+    async def _next_event(self, turn: TurnState, events, state: dict, grace_until: Optional[float]):
+        """The harness's next event, or None once a steer's grace ran out.
+
+        Watchdog: while the harness sends nothing and none of the chat's calls
+        runs (a running call has its own limits, a card waits for the user),
+        the turn gets :data:`SILENT_TURN_SECONDS`; then it is ended
+        (:class:`TurnStalled`). The pending read survives each look, so the
+        harness's stream is never cut mid-event.
+        """
+        loop = asyncio.get_running_loop()
+        while True:
+            if state["pending"] is None:
+                state["pending"] = asyncio.ensure_future(events.__anext__())
+            now = loop.time()
+            if grace_until is not None:
+                timeout = max(0.0, grace_until - now)
+            else:
+                timeout = max(0.0, min(WATCH_SECONDS, state["seen"] + SILENT_TURN_SECONDS - now))
+            done, _ = await asyncio.wait({state["pending"]}, timeout=timeout)
+            if done:
+                future, state["pending"] = state["pending"], None
                 try:
-                    if grace_until is None:
-                        event = await asyncio.wait_for(events.__anext__(), timeout=3600)
-                    else:
-                        event = await asyncio.wait_for(events.__anext__(),
-                                                       timeout=max(0.0, grace_until - loop.time()))
+                    event = future.result()
                 except StopAsyncIteration:
                     if grace_until is not None:
-                        break
+                        return None
                     raise SessionLost("Claude Code ended")
-                except asyncio.TimeoutError:
-                    if grace_until is not None:
-                        break  # no echo in time: the steer goes out again with the next turn
-                    raise
+                state["seen"] = loop.time()
+                return event
+            now = loop.time()
+            if grace_until is not None:
+                if now >= grace_until:
+                    return None  # no echo in time: the steer goes out again with the next turn
+                continue
+            if ledger.running_for_chat(self.key):
+                state["seen"] = now  # a call of the chat is running: that's activity
+                continue
+            if now - state["seen"] >= SILENT_TURN_SECONDS:
+                log.warning("runtime turn stalled", chat=self.chat_id, driver=turn.driver)
+                raise TurnStalled(now - state["seen"], worked=state["worked"])
+
+    async def _read_events(self, session, turn: TurnState, events) -> None:
+        loop = asyncio.get_running_loop()
+        grace_until: Optional[float] = None
+        state: dict = {"pending": None, "seen": loop.time(), "worked": False}
+        try:
+            while True:
+                event = await self._next_event(turn, events, state, grace_until)
+                if event is None:
+                    break
+                if isinstance(event, (ev.Text, ev.Reasoning, ev.ToolUse, ev.ToolResultCommitted)):
+                    state["worked"] = True
                 if isinstance(event, (ev.Text, ev.Reasoning, ev.ToolUse, ev.ToolResultCommitted)) or (
                         isinstance(event, ev.Accepted) and (event.uid == turn.uid or event.uid in turn.sent_steers)):
                     grace_until = None
@@ -752,6 +819,9 @@ class ChatActor:
                         grace_until = loop.time() + STEER_GRACE_SECONDS
                         continue
                     break
+        finally:
+            if state["pending"] is not None and not state["pending"].done():
+                state["pending"].cancel()
 
     async def _accepted(self, session, turn: TurnState, uid: str) -> None:
         """The harness echoed one of our inputs: the only evidence it was taken in."""
@@ -787,6 +857,14 @@ class ChatActor:
             return
         # A delegated task the harness gave up on (or never saw finish) doesn't run on past its turn.
         await ledger.end_own_loops(self.key)
+        if not turn.stopped and not turn.paused:
+            # Calls the harness gave up on without a cancel (Claude's idle timeout) are settled.
+            # After a failed turn the retry carries their results, so nothing else is told.
+            for run in ledger.running_for_chat(self.key):
+                if run.tool_name not in OWN_LOOP:
+                    task = asyncio.create_task(self._settle_left_running(run, notify=not turn.failed))
+                    self._settling.add(task)
+                    task.add_done_callback(self._settling.discard)
         ws = _ws()
         async with _db(self.profile_id).async_session_maker() as session:
             # Sent but never echoed: back in the queue, delivered once with the next turn
@@ -808,6 +886,74 @@ class ChatActor:
             await ws.broadcast("agent_stopped", {"chat_id": self.chat_id, "reason": "completed"})
         if requeued and not self.stopped:
             self.wake.set()
+
+    async def _start_afresh(self, driver: str) -> None:
+        """The next turn starts a new vendor session (seeded from the chat), not a resume of this one."""
+        from .drivers.acp import DRIVER as ACP_DRIVER
+
+        name = {"claude": "claude", "antigravity": ACP_DRIVER}.get(driver)
+        if name is None:
+            return  # an in-process model rebuilds its history every turn
+        async with _db(self.profile_id).async_session_maker() as session:
+            row = await sessions.current(session, self.chat_id, driver=name)
+            if row is not None:
+                row.transcript_revision = "stalled"
+                await session.commit()
+
+    async def _settle_left_running(self, run, *, notify: bool = True) -> None:
+        """A call still running when its turn ended: it never stays "running" for good.
+
+        run_code/run_file move to the background now (and report back when
+        done, as always). Any other call gets :data:`ORPHAN_LIMIT_SECONDS`
+        to finish; past that it is stopped, with an error receipt and card.
+        Either way the chat is told once it settles, so the result reaches
+        the model as a notification turn (deduped by job).
+        """
+        from database import RuntimeJob
+
+        if run.tool_name in DETACHABLE and await ledger.detach(run.key, reason="long", wake=True):
+            return
+        try:
+            await asyncio.wait_for(asyncio.shield(run.done.wait()), ORPHAN_LIMIT_SECONDS)
+            stopped = False
+        except asyncio.TimeoutError:
+            stopped = True
+        error = errors.call_stalled(run.tool_name, ORPHAN_LIMIT_SECONDS) if stopped else None
+        if stopped:
+            async with _db(self.profile_id).async_session_maker() as session:
+                row = await session.get(RuntimeJob, run.job_id)
+                if row is not None and row.receipt is None:
+                    await ledger.write_receipt(session, run.job_id, Receipt.text(
+                        f"Error: {error.message}", is_error=True), "failed")
+                    await session.commit()
+            run.task.cancel()
+            await asyncio.wait({run.task}, timeout=CANCEL_WAIT_SECONDS)
+        if self.ended or (not notify and error is None):
+            return
+        from database import ChatItem
+
+        uid = f"job-{run.job_id}"
+        async with _db(self.profile_id).async_session_maker() as session:
+            row = await session.get(RuntimeJob, run.job_id)
+            if row is None or row.deleted_at is not None or await inputs.exists(session, self.chat_id, uid):
+                return
+            if error is not None:
+                await errors.write(session, _ws(), self.chat_id, error)
+            if not notify:
+                await session.commit()
+                return
+            # The result itself goes with the turn (as a late result); this says why that turn runs.
+            text = (f"The {run.tool_name} call {row.tool_use_id}, still running when your turn ended, has "
+                    f"{'been stopped' if stopped else 'finished'}.")
+            item = ChatItem(chat_id=self.chat_id, item_type="user_message", message_text=text,
+                            item_metadata=json.dumps({"runtime_job": run.job_id}))
+            session.add(item)
+            await session.flush()
+            session.add(inputs.new(self.chat_id, "notification", uid, {"text": text}, source_item_id=item.id))
+            await session.commit()
+            await _ws().broadcast("chat_item_created", {"chat_id": self.chat_id, "item": item.to_dict()})
+        if not self.stopped:
+            self.signal()
 
     async def _save_session(self, session) -> None:
         from database import RuntimeSession
@@ -861,6 +1007,19 @@ class ChatActor:
         await session.commit()
         for item in created:
             await _ws().broadcast("chat_item_created", {"chat_id": self.chat_id, "item": item.to_dict()})
+
+
+class TurnStalled(Exception):
+    """The watchdog ended a turn: the harness sent nothing for too long while nothing of the chat ran."""
+
+    def __init__(self, seconds: float, *, worked: bool = False) -> None:
+        super().__init__(f"no activity for {int(seconds)} s")
+        self.seconds = seconds
+        self.worked = worked  # the turn had replied or called tools before it went silent
+
+
+def _who(driver: str) -> str:
+    return {"claude": "Claude", "antigravity": "Antigravity"}.get(driver, "The model")
 
 
 class _NotReady(Exception):

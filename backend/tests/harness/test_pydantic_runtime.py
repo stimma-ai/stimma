@@ -1279,6 +1279,47 @@ async def test_stop_while_a_delegated_task_in_code_waits_closes_its_card(client,
     assert not (Path(get_workspace(local_chat)) / f"{marker}.txt").exists(), "ran after Stop"
 
 
+# -- the watchdog ------------------------------------------------------------------------
+
+
+async def test_s33_a_model_that_goes_silent_ends_the_turn_and_its_message_is_retried(
+        client, db_session, local_chat, events, fake, monkeypatch):
+    from agent_runtime import actor as actor_module
+    from database import RuntimeInput
+
+    monkeypatch.setattr(actor_module, "SILENT_TURN_SECONDS", 1.0)
+    monkeypatch.setattr(actor_module, "WATCH_SECONDS", 0.2)
+    monkeypatch.setattr(actor_module, "RETRY_BACKOFF_SECONDS", (1.5,))
+    question = new_canary("silent")
+    fake.script(Reply(text="Too late.", delay=6), Reply(text="Answered on the retry."))
+    stops = len(events.of("agent_stopped", local_chat))
+    await send(client, local_chat, question)
+    stopped = await turn_ends(events, local_chat, stops + 1, timeout=15)
+    assert stopped[-1]["reason"] == "error"
+    errors_shown = [meta(i) for i in events.created(local_chat, "error")]
+    assert [e["error_type"] for e in errors_shown] == ["harness_stalled"]
+    async with db_session() as session:
+        row = (await session.execute(select(RuntimeInput).where(RuntimeInput.chat_id == local_chat)
+                                     .order_by(RuntimeInput.id.desc()).limit(1))).scalar_one()
+        assert row.state == "held"  # kept for the retry, never left "running"
+    await events.wait(lambda: "Answered on the retry." in replies(events, local_chat), 30)
+    assert "Too late." not in replies(events, local_chat)
+    assert len(fake.find(question)) == 2, "sent once, then once more on the retry"
+    assert len(events.created(local_chat, "error")) == 1
+
+
+async def test_a_running_call_keeps_a_quiet_turn_alive(client, db_session, local_chat, events, fake, monkeypatch):
+    from agent_runtime import actor as actor_module
+
+    monkeypatch.setattr(actor_module, "SILENT_TURN_SECONDS", 1.0)
+    monkeypatch.setattr(actor_module, "WATCH_SECONDS", 0.2)
+    fake.script(Reply(tool_calls=[ToolCall("run_code", {"code": SLOW_CODE.format(seconds=3)})]),
+                Reply(text="Slept well."))
+    await send(client, local_chat, "sleep for a bit")
+    await events.wait(lambda: "Slept well." in replies(events, local_chat), 30)
+    assert not events.created(local_chat, "error")
+
+
 # -- the Stop/steer race --------------------------------------------------------------
 
 
