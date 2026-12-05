@@ -268,7 +268,6 @@ class TestCloudChatUpgrade:
 
         for row in (Project(name="p", tool_assistant_model_slug=CLOUD),
                     Chat(name="Untitled", model_slug=CLOUD),
-                    UserTool(name="t", program_text="x = 1", model_slug=CLOUD),
                     UserTool(name="t", program_text=f'r = llm("hi", model="{CLOUD}")')):
             (row_id,) = await _add(profile_db, row)
             install.write([_older("default", local)], providers=[_local_provider()])

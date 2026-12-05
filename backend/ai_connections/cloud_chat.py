@@ -182,11 +182,7 @@ async def _database_choices(profile_id: str, usage: _Usage) -> None:
                 select(Chat.model_slug).distinct().where(
                     Chat.deleted_at.is_(None), Chat.model_slug.is_not(None)))).all():
             usage.see(slug, "chat")
-        tools = (await session.execute(
-            select(UserTool.model_slug, UserTool.program_text))).all()
-        for slug, program in tools:
-            if slug:
-                usage.see(slug, "flow")
+        for (program,) in (await session.execute(select(UserTool.program_text))).all():
             if program and _QUOTED_CLOUD_SLUG.search(program):
                 usage.cloud_pin = True
 

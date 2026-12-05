@@ -1387,10 +1387,6 @@ class UserTool(Base):
     hitl_policies = Column(Text, nullable=True)       # JSON: {equation_key: {"policy": "first"|...}}
     output_map = Column(Text, nullable=True)          # JSON: {task_output: flow_output_name}
 
-    # Written by older versions, when a flow could ask a model for text: the
-    # model its steps ran on. Nothing reads or writes it now.
-    model_slug = Column(String, nullable=True)
-
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
     updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
     deleted_at = Column(DateTime, nullable=True, index=True)
