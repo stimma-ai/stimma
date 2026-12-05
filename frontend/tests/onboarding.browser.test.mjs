@@ -24,7 +24,7 @@ const session = (kind, phase, extra = {}) => ({ kind, id: `${kind}-1`, phase, pr
  * `failing` maps a model to the check it fails. Sign-in sessions step
  * through `sessionPhases`, one per poll.
  */
-async function boot(t, { served = [], failing = {}, profileDelayMs = 300, sessionPhases = [], comfyError = '', headless = false, holdLast = false, terminal = null } = {}) {
+async function boot(t, { served = [], failing = {}, profileDelayMs = 300, sessionPhases = [], comfyError = '', headless = false, holdLast = false, terminal = null, plans = {} } = {}) {
   const browser = await chromium.launch()
   t.after(() => browser.close())
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } })
@@ -35,7 +35,7 @@ async function boot(t, { served = [], failing = {}, profileDelayMs = 300, sessio
 
   const state = {
     seen: 0,
-    plans: { claude: signedOut('claude'), chatgpt: signedOut('chatgpt'), antigravity: signedOut('antigravity') },
+    plans: { claude: signedOut('claude'), chatgpt: signedOut('chatgpt'), antigravity: signedOut('antigravity'), ...plans },
     providers: [],
     toolProviders: [],
     folders: [],
@@ -86,6 +86,8 @@ async function boot(t, { served = [], failing = {}, profileDelayMs = 300, sessio
     let match = path.match(/\/ai\/connections\/(\w+)\/connect$/)
     if (match) {
       state.polls = 0
+      // A program already on this computer goes straight to signing in.
+      if (state.plans[match[1]]?.program) return route.fulfill({ json: session(match[1], 'signing_in') })
       return route.fulfill({ json: session(match[1], 'installing', { progress: 40 }) })
     }
     match = path.match(/\/ai\/connections\/sessions\/(\w+)-1\/input$/)
@@ -285,6 +287,19 @@ test('Claude: the tile installs, signs in and closes into a connected tile; clic
   await page.getByTestId('setup-continue').click()
   await expect(page.getByTestId('setup-ready-title')).toHaveText('Claude is ready')
   await expect(page.getByText('Tell Claude what you want to make.')).toBeVisible()
+})
+
+test('Claude Code already on this computer: the tile goes straight to signing in to Claude', async t => {
+  const found = { ...signedOut('claude'), program: { name: 'Claude Code', source: 'own', version: '2.1.0', update_available: false } }
+  const { page } = await boot(t, { plans: { claude: found }, sessionPhases: ['signing_in', 'signing_in', 'done'] })
+  const tile = page.getByTestId('plan-tile-claude')
+  await expect(tile).toContainText('On this computer')
+  await tile.click()
+  const steps = page.getByTestId('plan-setup-claude')
+  await expect(steps.getByTestId('plan-step-0')).toHaveAttribute('data-state', 'done')
+  await expect(steps.getByTestId('plan-step-1')).toHaveAttribute('data-state', 'now')
+  await expect(steps.getByTestId('plan-step-1')).toContainText('Sign in to Claude in your browser')
+  await expect(tile).toContainText('Connected · Pro')
 })
 
 test('Antigravity: the code Google shows is pasted in place', async t => {

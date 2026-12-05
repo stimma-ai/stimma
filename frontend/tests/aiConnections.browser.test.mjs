@@ -17,11 +17,13 @@ const connected = kind => ({ ...signedOut(kind), state: 'connected', account: 'p
 const session = (kind, phase) => ({ kind, id: `${kind}-1`, phase, progress: null, message: null, auth_url: 'https://sign-in.example/', input: null, terminal: false, error: null })
 
 /** A backend where sign-in finishes on the first poll and the plan then reads as connected. */
-async function boot(t, { served = [], profileDelayMs = 0 } = {}) {
+async function boot(t, { served = [], profileDelayMs = 0, found = [] } = {}) {
   const browser = await chromium.launch()
   t.after(() => browser.close())
   const page = await browser.newPage()
   const plans = { claude: signedOut('claude'), chatgpt: signedOut('chatgpt'), antigravity: signedOut('antigravity') }
+  // Programs already on this computer, not signed in for Stimma.
+  for (const kind of found) plans[kind] = { ...plans[kind], program: { name: kind, source: 'own', version: '1.0.0', update_available: false } }
   const server = { id: 'local-1', kind: 'local', name: 'box:1234', base_url: 'http://box:1234/v1', enabled: true, models: [] }
   const providers = []
   const calls = { profile: [] }
@@ -76,6 +78,17 @@ for (const kind of ['claude', 'antigravity', 'chatgpt']) {
     await expect(row).toContainText('Manage')
   })
 }
+
+test('Claude Code on this computer still needs its own sign-in: the row offers Connect', async t => {
+  const { page } = await boot(t, { found: ['claude', 'antigravity'] })
+  const claude = page.getByTestId('connection-row-claude')
+  await expect(claude).toContainText('Claude Code found on this computer.')
+  await expect(claude).toContainText('Connect')
+  await expect(claude).not.toContainText('Use')
+  await expect(page.getByTestId('connection-row-antigravity')).toContainText('Use')
+  await claude.click()
+  await expect(page.getByTestId('plan-sign-in')).toBeVisible()
+})
 
 test('a new server with one model turns it on and checks it, with a plain status on the row', async t => {
   const { page, calls } = await boot(t, { served: [{ id: 'qwen-small', name: 'qwen-small' }], profileDelayMs: 800 })

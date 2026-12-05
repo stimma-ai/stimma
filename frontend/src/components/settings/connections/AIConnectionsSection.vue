@@ -54,7 +54,7 @@ function planDescription(kind: PlanKind) {
 function planVerb(kind: PlanKind) {
   const status = plans.connections[kind]
   if (status?.state === 'connected') return ''
-  return programFound(status) ? 'Use' : 'Connect'
+  return programFound(status) && !PLAN_VENDORS[kind].ownSignIn ? 'Use' : 'Connect'
 }
 function planConnected(kind: PlanKind) {
   return plans.connections[kind]?.state === 'connected'

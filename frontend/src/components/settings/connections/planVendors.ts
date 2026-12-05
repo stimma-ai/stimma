@@ -14,6 +14,8 @@ export interface PlanVendor {
   description: string
   /** Which of the vendor's plans work, on the setup tile. */
   tiers: string
+  /** Stimma signs in on its own, even when the program on this computer is already signed in. */
+  ownSignIn?: boolean
 }
 
 export const PLAN_VENDORS: Record<PlanKind, PlanVendor> = {
@@ -25,6 +27,7 @@ export const PLAN_VENDORS: Record<PlanKind, PlanVendor> = {
     signIn: 'Sign in with Claude',
     description: 'Uses your Claude plan via Claude Code.',
     tiers: 'Pro or Max plan',
+    ownSignIn: true,
   },
   chatgpt: {
     name: 'ChatGPT',
