@@ -4,7 +4,7 @@ Layout under the programs root (the app data dir, or the headless volume)::
 
     programs/<name>/versions/<version>/<binary>   one folder per downloaded version
     programs/<name>/current                       the version new launches use
-    programs/<name>/home/                         the program's sign-in home in isolated mode
+    programs/<name>/home/                         the program's own sign-in home (Claude Code's always)
 
 Switching versions rewrites ``current`` atomically. A running process keeps
 the binary it started from, so an update never disturbs a session in flight.

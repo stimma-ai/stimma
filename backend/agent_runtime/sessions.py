@@ -45,11 +45,12 @@ def fingerprint(*, binding: str, program: str, declared: dict[str, str],
 
 
 def config_dir(env: dict[str, str]) -> str:
-    """Where Claude Code keeps its sessions for this environment."""
+    """Where Claude Code keeps its sessions for this environment: the folder it declares, Stimma's own."""
     if env.get("CLAUDE_CONFIG_DIR"):
         return env["CLAUDE_CONFIG_DIR"]
-    home = env.get("HOME") or env.get("USERPROFILE") or str(Path.home())
-    return str(Path(home) / ".claude")
+    from ai_connections.claude import provider as claude
+
+    return str(claude.config_dir())
 
 
 def transcript_files(config: str, cwd: str, session_id: str) -> list[str]:
@@ -98,24 +99,32 @@ async def remove_chat_transcripts(session, chat_id: int) -> int:
             listed = json.loads(row.transcript_files or "[]")
         except ValueError:
             listed = []
-        for raw in listed if isinstance(listed, list) else []:
-            if not isinstance(raw, str):
-                continue
-            path = Path(raw)
-            if not _safe_to_remove(path):
-                log.warning("not removing an unexpected transcript path")
-                continue
-            try:
-                if path.is_dir() and not path.is_symlink():
-                    shutil.rmtree(path)
-                    removed += 1
-                elif path.exists() or path.is_symlink():
-                    os.unlink(path)
-                    removed += 1
-            except OSError as exc:
-                log.warning("couldn't remove a transcript file", error=type(exc).__name__)
+        removed += remove_files(raw for raw in (listed if isinstance(listed, list) else []) if isinstance(raw, str))
         row.state = "closed"
         row.transcript_files = json.dumps([])
+    return removed
+
+
+def remove_files(paths: Iterable[str]) -> int:
+    """Delete exactly these session files and folders (see ``transcript_files``). Returns how many went.
+
+    Raises nothing: a path that can't go is logged and left.
+    """
+    removed = 0
+    for raw in paths:
+        path = Path(raw)
+        if not _safe_to_remove(path):
+            log.warning("not removing an unexpected transcript path")
+            continue
+        try:
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+                removed += 1
+            elif path.exists() or path.is_symlink():
+                os.unlink(path)
+                removed += 1
+        except OSError as exc:
+            log.warning("couldn't remove a transcript file", error=type(exc).__name__)
     return removed
 
 

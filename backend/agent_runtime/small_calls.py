@@ -548,7 +548,7 @@ async def _claude_call(config: Any, rendered: Rendered, *, resume: Optional[str]
     if keep or resume:
         from .sessions import config_dir
 
-        # Where Claude Code keeps it: Stimma's own config dir when isolated, else the user's.
+        # Where Claude Code keeps it: Stimma's own folder.
         reply.store = config_dir(claude_launch.environment(declared))
     if fresh:
         # Listed before anything is sent: a first turn that fails, times out or is cancelled
@@ -715,29 +715,18 @@ def _forget_failed_first_turn(kind: str, reply: Reply, keep: bool, resume: Optio
 # ---------------------------------------------------------------------------
 #
 # A thread's session stays in the plan's own store until the thread ends:
-# Claude Code's config dir (Stimma's own when isolated, else the user's), or
-# agy's store (always Stimma's own folder). Each one kept is listed in a small
-# file, so one whose thread never ended (Stimma stopped, its pool was let go)
-# is removed at the next start.
+# Claude Code's folder (Stimma's own) or agy's store (also Stimma's own). Each
+# one kept is listed in a small file, so one whose thread never ended (Stimma
+# stopped, its pool was let go) is removed at the next start.
 #
-# Claude Code: removed with the Agent SDK's documented ``delete_session``. It
-# finds sessions under the calling process's own CLAUDE_CONFIG_DIR (or
-# ~/.claude). A session there (the desktop case) is removed in this process; one
-# in another config dir (isolated, or set by the connection) by a short child
-# Python given that dir, and not at all in a packaged build, which has no
-# Python to run; its record stays, so it is tried again at each start (noted once
-# per session). Stimma's own environment is never changed.
+# Claude Code: its session file and folder are removed from the folder it was
+# written to, the record's ``store`` (exactly the files ``sessions.transcript_files``
+# names, as deleting a chat removes them). A record from an earlier build may
+# name another folder; its files are removed the same way and nothing else there
+# is touched.
 
 _threads_lock = threading.Lock()
 _BOOT = uuid.uuid4().hex   # this process: its own threads are never swept
-DELETE_CLAUDE_SESSION = """\
-import sys
-from claude_agent_sdk import delete_session
-try:
-    delete_session(sys.argv[1], directory=sys.argv[2])
-except FileNotFoundError:
-    pass
-"""
 
 
 def _threads_file() -> Path:
@@ -747,7 +736,7 @@ def _threads_file() -> Path:
 
 
 def _kept_threads() -> dict[str, dict]:
-    """session id -> {"kind", "store", "boot" (the process that kept it), "deferred" (can't be removed here)}."""
+    """session id -> {"kind", "store", "boot" (the process that kept it)}."""
     try:
         data = json.loads(_threads_file().read_text())
     except (OSError, ValueError):
@@ -755,7 +744,7 @@ def _kept_threads() -> dict[str, dict]:
     if not isinstance(data, dict):
         return {}
     return {str(k): {"kind": str(v.get("kind") or "antigravity"), "store": str(v.get("store") or ""),
-                     "boot": str(v.get("boot") or ""), **({"deferred": True} if v.get("deferred") else {})}
+                     "boot": str(v.get("boot") or "")}
             for k, v in data.items() if isinstance(v, dict)}
 
 
@@ -781,18 +770,6 @@ def remember_thread(session_id: str, store: str, kind: str) -> None:
             _save_threads(kept)
 
 
-def _defer(session_id: str) -> bool:
-    """Mark a kept session as one this build can't remove. True the first time."""
-    with _threads_lock:
-        kept = _kept_threads()
-        entry = kept.get(session_id)
-        if entry is None or entry.get("deferred"):
-            return False
-        entry["deferred"] = True
-        _save_threads(kept)
-        return True
-
-
 def _let_go(session_id: str) -> None:
     with _threads_lock:
         kept = _kept_threads()
@@ -812,63 +789,25 @@ async def _forget_thread(kind: str, session_id: str, store: str) -> bool:
     return gone
 
 
-def _own_claude_config_dir() -> str:
-    """The config dir the Agent SDK's session functions use in this process (never changed by Stimma)."""
-    import os
-
-    return os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")
-
-
-def _same_dir(a: str, b: str) -> bool:
-    import os
-
-    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
-
-
 async def _forget_claude(session_id: str, config_dir: str) -> bool:
-    """Remove a kept Claude Code session from the config dir it was written to. True when it's gone
-    (or never could be: no config dir, an id that isn't one)."""
-    import sys
+    """Remove a kept Claude Code session from the folder it was written to. True when it's gone
+    (or never could be: no folder, an id that isn't one)."""
+    import os
 
     from ai_connections.claude import provider as claude
 
+    from . import sessions
+
+    try:
+        uuid.UUID(session_id)
+    except ValueError:
+        log.warning("not removing a Claude Code session with an unexpected id")
+        return True
     if not config_dir:
         return True
-    workdir = str(claude.workdir())
-    if _same_dir(config_dir, _own_claude_config_dir()):
-        # The SDK finds it on its own (the desktop case: the user's ~/.claude).
-        from claude_agent_sdk import delete_session
-
-        try:
-            await asyncio.to_thread(delete_session, session_id, workdir)
-        except FileNotFoundError:
-            pass
-        except ValueError:
-            log.warning("not removing a Claude Code session with an unexpected id")
-        return True
-    if getattr(sys, "frozen", False):
-        # Another config dir (isolated, or set by the connection). In a packaged build there is no
-        # Python to run the SDK in for it, and Stimma's own environment is never changed: left as is,
-        # its record kept so it is tried again (and stays visible).
-        if _defer(session_id):
-            log.info("a kept Claude Code session in another config dir isn't removed in this build")
-        return False
-    from ai_connections import claude_launch
-
-    env = claude_launch.environment({"CLAUDE_CONFIG_DIR": config_dir})
-    proc = await asyncio.create_subprocess_exec(
-        sys.executable, "-I", "-c", DELETE_CLAUDE_SESSION, session_id, workdir,
-        env=env, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
-    try:
-        _, err = await asyncio.wait_for(proc.communicate(), CLEANUP_SECONDS)
-    except asyncio.TimeoutError:
-        with suppress(ProcessLookupError):
-            proc.kill()
-        return False
-    if proc.returncode != 0:
-        log.warning("couldn't remove a Claude Code session", detail=err.decode(errors="replace")[-300:])
-        return False
-    return True
+    paths = sessions.transcript_files(config_dir, str(claude.workdir()), session_id)
+    await asyncio.to_thread(sessions.remove_files, paths)
+    return not any(os.path.lexists(p) for p in paths)
 
 
 async def _forget_agy(session_id: str, store_json: str) -> bool:

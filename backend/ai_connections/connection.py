@@ -125,6 +125,14 @@ class ProgramConnection:
         """The program's whole environment for every run, its version check included."""
         raise NotImplementedError
 
+    def owns_sign_in(self) -> bool:
+        """True when the program's sign-in is Stimma's alone, so signing out of Stimma signs the program out.
+
+        Isolated, every program signs in in its own managed home; otherwise a
+        connection says whether its sign-in is shared with the user's own use.
+        """
+        return programs.isolated()
+
     def models_cache_key(self, located: Located, account: Account) -> tuple:
         return (str(located.path), located.version, account.account)
 
@@ -350,7 +358,7 @@ class ProgramConnection:
 
     async def sign_out(self) -> Status:
         located = await self.locate()
-        if located is not None and programs.isolated():
+        if located is not None and self.owns_sign_in():
             try:
                 await self.program_sign_out(located)
             except Exception:

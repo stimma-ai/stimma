@@ -13,7 +13,6 @@ from pathlib import Path
 import pytest
 
 import llm_threads
-from structlog.testing import capture_logs
 from agent_runtime import small_calls
 from tests.test_plan_small_calls import HAIKU, HYDROGEN, NEON, OPUS, fast_config, world  # noqa: F401
 
@@ -28,7 +27,7 @@ def _prompts(world) -> list[dict]:
 
 def _claude_sessions(world) -> list[Path]:
     """The session files Claude Code (the stand-in) keeps, where it keeps them."""
-    return sorted((world.root / "claude-config" / "projects").glob("*/*.jsonl"))
+    return sorted((world.claude_config / "projects").glob("*/*.jsonl"))
 
 
 async def _ask(config, thread, messages) -> str:
@@ -230,66 +229,68 @@ class TestRetries:
 
 
 class TestClaudeSessionRemoval:
-    async def test_a_kept_session_is_removed_with_the_sdk_when_its_thread_ends(self, world):
+    async def test_a_kept_session_is_removed_when_its_thread_ends(self, world):
         config = await fast_config()
         thread = llm_threads.Thread()
         await _ask(config, thread, [SYSTEM, {"role": "user", "content": "first"}])
         await small_calls.drain()
         kept = _claude_sessions(world)
         assert [k.stem for k in kept] == [thread.session_id]
-        assert thread.store == str(world.root / "claude-config"), "where this launch keeps it (the connection's dir)"
+        assert thread.store == str(world.claude_config), "kept in Stimma's own Claude Code folder"
         assert small_calls._kept_threads()[thread.session_id]["kind"] == "claude"
         thread.end()
         await small_calls.drain()
         assert _claude_sessions(world) == [] and small_calls._kept_threads() == {}
 
-    @staticmethod
-    def _children(monkeypatch) -> list:
-        """Child processes started to remove a Claude Code session."""
+    async def test_a_packaged_build_removes_it_too_without_a_child_process(self, world, monkeypatch):
         import asyncio
 
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
         started = []
         real = asyncio.create_subprocess_exec
 
         async def spy(*args, **kw):
-            if small_calls.DELETE_CLAUDE_SESSION in args:
+            if args and args[0] == sys.executable:
                 started.append(args)
             return await real(*args, **kw)
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", spy)
-        return started
-
-    async def test_in_this_processs_own_config_dir_it_is_removed_in_process(self, world, monkeypatch):
-        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(world.root / "claude-config"))   # what the SDK resolves here
-        children = self._children(monkeypatch)
         config = await fast_config()
         thread = llm_threads.Thread()
         await _ask(config, thread, [SYSTEM, {"role": "user", "content": "first"}])
         await small_calls.drain()
-        assert len(_claude_sessions(world)) == 1
+        folder = _claude_sessions(world)[0].with_suffix("")
+        folder.mkdir()   # its tool-result copies
         thread.end()
         await small_calls.drain()
-        assert _claude_sessions(world) == [] and children == [], "the SDK's delete_session, in this process"
+        assert started == [] and _claude_sessions(world) == [] and small_calls._kept_threads() == {}
+        assert not folder.exists(), "its folder went too"
 
-    async def test_a_packaged_build_starts_no_child_process_for_another_config_dir(self, world, monkeypatch):
-        monkeypatch.setattr(sys, "frozen", True, raising=False)
-        children = self._children(monkeypatch)
-        config = await fast_config()
-        thread = llm_threads.Thread()
-        await _ask(config, thread, [SYSTEM, {"role": "user", "content": "first"}])
-        await small_calls.drain()
-        thread_id = thread.session_id
-        thread.end()
-        await small_calls.drain()
-        assert children == [], "no second backend started"
-        assert len(_claude_sessions(world)) == 1, "left as is"
-        kept = small_calls._kept_threads()
-        assert kept[thread_id]["deferred"], "still listed, so it stays visible and is tried again"
-        monkeypatch.setattr(small_calls, "_BOOT", "a later run")
-        with capture_logs() as logs:
-            assert await small_calls.sweep_threads() == 0
-        assert small_calls._kept_threads() == kept and len(_claude_sessions(world)) == 1
-        assert not [e for e in logs if "isn't removed" in e["event"]], "noted once, not at every start"
+    async def test_an_earlier_builds_record_in_another_folder_is_swept_file_by_file(self, world, monkeypatch):
+        """A session an earlier build kept in another Claude Code folder: only its own files go."""
+        import json
+
+        from ai_connections.claude import provider as claude
+        from agent_runtime import sessions
+
+        old = world.root / "older-folder"
+        gone = str(uuid.uuid4())
+        paths = sessions.transcript_files(str(old), str(claude.workdir()), gone)
+        Path(paths[0]).parent.mkdir(parents=True)
+        Path(paths[0]).write_text("{}\n")
+        Path(paths[1]).mkdir()
+        neighbor = Path(paths[0]).parent / f"{uuid.uuid4()}.jsonl"
+        neighbor.write_text("{}\n")
+        (old / "settings.json").write_text("{}")
+        small_calls._threads_file().parent.mkdir(parents=True, exist_ok=True)
+        small_calls._threads_file().write_text(json.dumps({
+            gone: {"kind": "claude", "store": str(old), "boot": "an earlier run", "deferred": True},
+            "not-a-session-id": {"kind": "claude", "store": str(old), "boot": "an earlier run"},
+        }))
+        assert await small_calls.sweep_threads() == 2
+        assert small_calls._kept_threads() == {}
+        assert not any(Path(p).exists() for p in paths)
+        assert neighbor.exists() and (old / "settings.json").exists(), "nothing else in that folder is touched"
 
     async def test_a_kept_session_is_named_and_listed_before_its_first_turn_is_sent(self, world, monkeypatch):
         listed = []

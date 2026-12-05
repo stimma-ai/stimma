@@ -1043,7 +1043,7 @@ def _sign_in(connection, located, declared: dict) -> Optional[str]:
     A launch that declares its own key runs as that key, which the session
     fingerprint covers. Otherwise it runs on the connection's sign-in, as the
     connection last reported it. Never asked here (that would run the program
-    on the user's login from a chat turn); the connection forgets its answer
+    on the plan's sign-in from a chat turn); the connection forgets its answer
     whenever a sign-in starts or ends, so a reconnect is unknown until the
     connection reads it again, and unknown is never reused.
     """

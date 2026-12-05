@@ -1655,6 +1655,69 @@ async def test_a_cold_claude_resume_needs_the_same_known_sign_in(db_session, cla
         await actor.close()
 
 
+async def test_a_session_kept_in_another_claude_code_folder_is_seeded_afresh_in_stimmas_own(
+        db_session, claude_connection, monkeypatch, tmp_path):
+    """A chat whose saved session an earlier build kept elsewhere carries on in Stimma's own folder."""
+    from ai_connections.claude import provider as claude
+    from ai_connections.connection import Located
+    from agent_runtime import actor as actor_module
+    from agent_runtime import sessions
+    from agent_runtime.actor import ChatActor
+    from agent_runtime.drivers.claude import ClaudeSession
+    from agent_runtime.mcp.endpoint import endpoint
+    from agent_runtime.routing import chat_route
+
+    async with db_session() as session:
+        chat = Chat(name="Earlier folder", model_slug=CLAUDE_SLUG)
+        session.add(chat)
+        await session.commit()
+    started = []
+    path = tmp_path / "claude"
+    own = claude.config_dir()
+
+    async def locate():
+        return Located(path=path, source="own")
+
+    async def start(self):
+        started.append(self.spec)
+        self.client = object()
+
+    async def nothing(*args, **kwargs):
+        return None
+
+    async def close(self):
+        self.client = None
+
+    monkeypatch.setattr(claude, "locate", locate)
+    monkeypatch.setattr(ClaudeSession, "start", start)
+    monkeypatch.setattr(ClaudeSession, "close", close)
+    monkeypatch.setattr(endpoint, "attached", lambda grant_id: {"initialize", "tools/list"})
+    monkeypatch.setattr(actor_module, "_prepare_workspace", nothing)
+    actor = ChatActor("default", chat.id)
+
+    async def cold_turn():
+        await actor.close()
+        _signed_in(monkeypatch, claude, path, "one@example.com")
+        async with db_session() as session:
+            await actor._ensure_session(session, chat, await chat_route(session, chat), [])
+            row = await sessions.current(session, chat.id)
+            if not row.vendor_session_id:
+                row.vendor_session_id = f"session-{len(started)}"
+                await session.commit()
+        return started[-1]
+
+    try:
+        monkeypatch.setattr(claude, "config_dir", lambda: tmp_path / "home" / ".claude")
+        assert (await cold_turn()).declared_env["CLAUDE_CONFIG_DIR"] == str(tmp_path / "home" / ".claude")
+        monkeypatch.setattr(claude, "config_dir", lambda: own)
+        spec = await cold_turn()
+        assert spec.resume is None, "seeded afresh"
+        assert spec.declared_env["CLAUDE_CONFIG_DIR"] == str(own)
+        assert (await cold_turn()).resume == "session-2", "and resumed there from then on"
+    finally:
+        await actor.close()
+
+
 # -- Stop and the queue -----------------------------------------------------------------------------
 
 

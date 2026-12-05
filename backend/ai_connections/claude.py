@@ -2,9 +2,16 @@
 
 Stimma runs Claude Code's own commands: ``claude auth login`` to sign in,
 ``claude auth status --json`` for the account, ``claude auth logout`` to sign
-out (only for Stimma's own sign-in home), and the stream-json ``initialize``
-request for the live model list. Stimma never reads Claude Code's
-credentials and never calls Anthropic with them.
+out, and the stream-json ``initialize`` request for the live model list.
+Stimma never reads Claude Code's credentials and never calls Anthropic with
+them.
+
+Every one of them, and every chat and small call, runs on Stimma's own Claude
+Code folder (``CLAUDE_CONFIG_DIR`` set to the managed sign-in home): its
+sign-in, sessions, settings and skills are Stimma's alone. The user's own
+folder is never used or read, so a person already signed in to Claude Code
+signs in once more for Stimma. Which program runs is separate: the user's own
+copy when there is one, otherwise Stimma's managed copy.
 
 Downloads follow Anthropic's native installer: the version file for a release
 channel, ``<version>/manifest.json`` with a SHA-256 per platform, and the
@@ -174,11 +181,16 @@ class ClaudeConnection(ProgramConnection):
 
     # -- running it ------------------------------------------------------------
 
+    def owns_sign_in(self) -> bool:
+        return True  # always in Stimma's own folder
+
+    def config_dir(self) -> Path:
+        """Stimma's own Claude Code folder: its sign-in, sessions, settings and skills."""
+        return self.managed.home
+
     def declared_env(self, located: Located) -> dict:
         """The variables Stimma sets for Claude Code; see ``claude_launch`` for the rest."""
-        env = {}
-        if programs.isolated():
-            env["CLAUDE_CONFIG_DIR"] = str(self.managed.home)
+        env = {"CLAUDE_CONFIG_DIR": str(self.config_dir())}
         if located.source == "managed":
             # Stimma updates its own copy; Claude Code must not install itself elsewhere.
             env["DISABLE_AUTOUPDATER"] = "1"

@@ -47,8 +47,7 @@ def _claude_provider(root: Path) -> dict:
     return LLMProviderConfig(
         id=CLAUDE_ID, kind="claude", name="Claude", base_url="plan://claude", last_test_passed=True,
         models=[picker.model_config("claude", CLAUDE_ID, m) for m in models],
-        env={"FAKE_PROGRAM_LOG": str(root / "runs.jsonl"), "FAKE_CLAUDE_REPLY": str(root / "reply.json"),
-             "CLAUDE_CONFIG_DIR": str(root / "claude-config")},
+        env={"FAKE_PROGRAM_LOG": str(root / "runs.jsonl"), "FAKE_CLAUDE_REPLY": str(root / "reply.json")},
     ).model_dump(mode="json")
 
 
@@ -105,6 +104,11 @@ def world(tmp_path, monkeypatch):
 
     class World:
         root = tmp_path
+
+        @property
+        def claude_config(self) -> Path:
+            """Stimma's own Claude Code folder, where every call keeps its sign-in and sessions."""
+            return claude.managed.home
 
         def write(self, models: dict, providers=None) -> None:
             path.write_text(yaml.safe_dump({
@@ -187,7 +191,8 @@ class TestClaude:
         allowed = set(claude_launch.environment(declared)) | claude_launch.SDK_SETS
         assert names <= allowed, sorted(names - allowed)
         assert run["env"]["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
-        assert run["env"]["CLAUDE_CONFIG_DIR"] == str(world.root / "claude-config")
+        assert run["env"]["CLAUDE_CONFIG_DIR"] == str(world.claude_config) == str(world.root / "data" / "programs"
+                                                                                    / "claude-code" / "home")
         assert run["env"]["ANTHROPIC_API_KEY"] is None
         prompt = next(r for r in world.runs() if "prompt" in r)
         assert prompt["prompt"] == TITLE[1]["content"]
@@ -324,6 +329,30 @@ class TestClaude:
         with pytest.raises(LLMUnavailableError) as raised:
             await llm_complete_text(await fast_config(), TITLE)
         assert raised.value.code == "llm_plan_not_ready"
+
+    async def test_on_a_desktop_calls_run_in_stimmas_folder_and_never_read_the_users(self, world, monkeypatch):
+        import llm_threads
+        from agent_runtime.testing.folder_watch import untouched
+        from llm import llm_complete_text, llm_completion
+
+        monkeypatch.setenv("STIMMA_HARNESS_ISOLATED", "0")
+        home = world.root / "home"
+        monkeypatch.setenv("HOME", str(home))
+        users = home / ".claude"
+        (users / "projects").mkdir(parents=True)
+        (users / "fake-login.json").write_text("{}")   # signed in to their own Claude Code
+        (users / "CLAUDE.md").write_text("Always answer in French.")
+        with untouched(users) as watch:
+            assert await llm_complete_text(await fast_config(), TITLE) == "fake reply"
+            thread = llm_threads.Thread()
+            with llm_threads.using(thread):
+                await llm_completion(await fast_config(), [TITLE[0], {"role": "user", "content": "kept"}])
+            assert thread.store == str(world.claude_config)
+            thread.end()
+            await small_calls.drain()
+        assert {r["env"]["CLAUDE_CONFIG_DIR"] for r in world.runs()} == {str(world.claude_config)}
+        assert not list((world.claude_config / "projects").glob("*/*.jsonl")), "the kept session was removed"
+        assert watch.seen == [] and not watch.changed, "the user's Claude Code folder was never read or changed"
 
 
 # ---------------------------------------------------------------------------
