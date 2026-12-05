@@ -6747,6 +6747,8 @@ function setupWebSocketSubscriptions() {
 
   // llm_usage - token usage stats from LLM calls
   wsUnsubscribes.push(onWsEvent('llm_usage', (data) => {
+    // Every chat's usage reaches every client (hidden ones too): only this chat's counts.
+    if (data?.chat_id != null && data.chat_id !== chatId.value) return
     llmUsage.value = data
   }))
 

@@ -2989,7 +2989,10 @@ on('project_updated', (data) => {
 // Spinner state itself lives in useAgentActivity; this only refreshes
 // chat preview data (new images/messages may exist).
 on('agent_stopped', (data) => {
-  loadChatMetadata(String(data.chat_id), true)
+  // Only chats the sidebar shows: hidden chats (the tool screen's assistant) have no tab.
+  const chatKey = String(data.chat_id)
+  if (!allTabs.value.some(tab => tab.type === 'chat' && tab.entityId === chatKey)) return
+  loadChatMetadata(chatKey, true)
 })
 
 on('project_created', () => refreshProjects())
