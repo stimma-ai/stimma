@@ -53,6 +53,7 @@ async def _serialize_project(project: Project, session: AsyncSession) -> Project
         select(func.count()).select_from(Chat).where(
             Chat.project_id == project.id,
             Chat.deleted_at.is_(None),
+            Chat.scope_kind.is_(None),  # scoped chats (the tool screen's assistant) aren't the user's chats
         )
     )
     collection_count = await session.scalar(

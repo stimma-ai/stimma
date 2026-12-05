@@ -51,10 +51,12 @@ def q(name: str) -> str:
 class Events:
     def __init__(self) -> None:
         self.items: list[tuple[str, dict]] = []
+        self.profiles: list[tuple[str, str | None]] = []  # the profile a broadcast named explicitly
         self.changed = asyncio.Event()
 
     async def broadcast(self, event, data, *args, **kwargs):
         self.items.append((event, data))
+        self.profiles.append((event, kwargs.get("profile_id")))
         self.changed.set()
 
     def of(self, event: str, chat_id: int | None = None) -> list[dict]:
@@ -391,6 +393,92 @@ async def test_a_steer_joins_the_running_turn_through_the_chat_route(client, db_
     assert "and red" in fake.main_requests()[-1].user_texts()[-1]
 
 
+async def test_the_editor_letting_go_of_its_tab_ends_the_turn(client, db_session, events, screen, tab, fake,
+                                                              monkeypatch):
+    """An editor unmounting releases its key while the socket stays open: like a closed socket, for that key."""
+    from agent_runtime import scoped
+    from routes.realtime import _handle_scoped_claim
+    from utils.websocket import ws_manager
+
+    class Client:
+        scope = None
+
+        def authorized_for(self, profile_id, pin_hash):
+            return True
+
+    monkeypatch.setattr(ws_manager, "client_for", lambda websocket: Client())
+    screen.hold.add("set_prompt")
+    fake.script(Reply(tool_calls=[ToolCall("set_prompt", {"text": "x"})]), Reply(text="should never be asked"))
+    chat = await send(client, tab, "change it")
+    async with asyncio.timeout(30):
+        while not screen.calls:
+            await asyncio.sleep(0.02)
+    before = len(fake.main_requests())
+    started = time.monotonic()
+    await _handle_scoped_claim(screen.socket, {"event": "release_scoped_chat", "data": {
+        "kind": KIND, "scope_key": tab, "profile_id": "default"}})
+    ended = await turn_ends(events, chat, timeout=10)
+    assert time.monotonic() - started < 10, "the call didn't wait out its timeout"
+    assert ended[-1]["outcome"] == "canceled" and ended[-1]["error_code"] == "owner_gone"
+    assert "The editor was closed" in (await items(db_session, chat, "tool_result"))[-1].tool_result
+    assert len(fake.main_requests()) == before and scoped.owner("default", KIND, tab) is None
+
+
+async def test_a_failed_turn_drops_what_queued_behind_it_and_keeps_it_out_of_history(client, db_session, events,
+                                                                                    screen, tab, fake):
+    from agent_runtime import scoped
+
+    fake.script(Reply(fault="error", status=400, error_type="invalid_request_error",
+                      error_message="Rejected on purpose.", delay=0.5))
+    chat = await send(client, tab, "the failing request")
+    await events.wait(lambda: events.of("agent_started", chat))
+    owner = asyncio.create_task(scoped.run_turn("default", chat, "owner work queued behind"))
+    with pytest.raises(scoped.TurnFailed):
+        await asyncio.wait_for(owner, 30)
+    ended = await turn_ends(events, chat)
+    assert ended[-1]["outcome"] == "error"
+    await asyncio.sleep(0.5)
+    assert len(events.of("agent_started", chat)) == 1, "the queued owner work never ran on its own"
+
+    before = len(fake.main_requests())
+    fake.script(Reply(text="Fresh answer."))
+    await send(client, tab, "a new request")
+    await turn_ends(events, chat, 2)
+    request = fake.main_requests()[before]
+    assert request.user_texts()[-1].endswith("a new request")
+    # The request the model saw (and failed on) is history; the work that never ran isn't.
+    assert "owner work queued behind" not in request.raw
+
+
+async def test_an_owner_turn_behind_another_returns_only_its_own_calls(client, db_session, events, screen, tab, fake):
+    from agent_runtime import scoped
+
+    fake.script(Reply(tool_calls=[ToolCall("set_seed", {"value": 7})], delay=0.5), Reply(text="Person done."),
+                Reply(tool_calls=[ToolCall("set_prompt", {"text": "owner's"})]), Reply(text="Owner done."))
+    chat = await send(client, tab, "person's request")
+    await events.wait(lambda: events.of("agent_started", chat))
+    result = await scoped.run_turn("default", chat, "owner's work")
+    assert result.text == "Owner done."
+    assert [c.name for c in result.tool_calls] == ["set_prompt"]
+
+
+async def test_a_message_from_code_is_told_to_its_own_profile(client, db_session, events, screen, tab):
+    from agent_runtime import scoped
+    from core.profile_context import ProfileScope
+
+    chat = await scoped.open_chat("default", KIND, tab)
+    with ProfileScope("someone-else"):
+        await scoped.post_message("default", chat, "from code")
+    assert [p for e, p in events.profiles if e == "chat_item_created"][-1] == "default"
+
+
+async def test_two_first_messages_open_one_chat(client, db_session, events, screen, tab):
+    from agent_runtime import scoped
+
+    opened = await asyncio.gather(*(scoped.open_chat("default", KIND, tab) for _ in range(5)))
+    assert len(set(opened)) == 1
+
+
 async def test_each_kind_of_chat_sees_only_its_own_tools(db_session, events, screen, tab, fake, client):
     from agent_runtime import dispatch
     from agent_runtime.actor import actors
@@ -456,6 +544,21 @@ async def test_scoped_chats_are_never_listed_titled_or_messaged_like_chats(clien
     assert response.status_code == 409 and response.json()["detail"]["code"] == "scoped_chat"
     await chats_route.auto_name_chat(chat, "a castle", "default")
     assert (await chat_row(db_session, chat)).name == "Castle tab"
+
+
+async def test_a_projects_counts_leave_scoped_chats_out(client, db_session, screen, tab):
+    from agent_runtime import scoped
+
+    response = await client.post("/api/projects", json={"name": "Counted"})
+    assert response.status_code == 200, response.text
+    project_id = response.json()["id"]
+    chat = await scoped.open_chat("default", KIND, tab, project_id=project_id)
+    try:
+        assert (await client.get(f"/api/projects/{project_id}")).json()["chat_count"] == 0
+        listed = {p["id"]: p for p in (await client.get("/api/projects")).json()}
+        assert listed[project_id]["chat_count"] == 0
+    finally:
+        await scoped.end("default", chat)
 
 
 async def test_ending_the_tab_deletes_its_chat_and_a_new_message_starts_another(client, db_session, events, screen,

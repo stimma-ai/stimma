@@ -336,10 +336,13 @@ def client_result(profile_id: str, chat_id: int, tool_use_id: str, result: Any, 
     return True
 
 
-def socket_gone(websocket) -> list[tuple[str, int]]:
-    """A screen's connection closed: every call waiting on it fails. Returns the chats it was running calls for."""
+def socket_gone(websocket, only: Optional[set] = None) -> list[tuple[str, int]]:
+    """A screen's connection closed (or let go of ``only`` these (profile, chat) pairs): every call waiting on
+    it fails. Returns the chats it was running calls for."""
     hit = []
     for (profile_id, chat_id, _tool_use_id), pending in list(_pending.items()):
+        if only is not None and (profile_id, chat_id) not in only:
+            continue
         if pending.websocket is websocket and not pending.future.done():
             pending.future.set_result(CLOSED)
             hit.append((profile_id, chat_id))

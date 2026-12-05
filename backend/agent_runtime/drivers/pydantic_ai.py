@@ -797,9 +797,10 @@ class PydanticSession:
         async with _db(self.profile_id).async_session_maker() as session:
             self._upto = int(await session.scalar(select(func.coalesce(func.max(ChatItem.id), 0))
                                                   .where(ChatItem.chat_id == self.chat_id)) or 0)
+            # Waiting to go out, or dropped (a scoped chat's request that never ran): not history.
             self._exclude = set((await session.execute(select(RuntimeInput.source_item_id).where(
-                RuntimeInput.chat_id == self.chat_id, RuntimeInput.state.in_(("queued", "sent")),
-                RuntimeInput.source_item_id.is_not(None), RuntimeInput.deleted_at.is_(None)))).scalars().all())
+                RuntimeInput.chat_id == self.chat_id, RuntimeInput.state.in_(("queued", "sent", "dropped")),
+                RuntimeInput.source_item_id.is_not(None)))).scalars().all())
 
     async def _prefix_messages(self) -> list[dict]:
         """The conversation before this turn, rebuilt from chat items the way Stimma's own loop did."""

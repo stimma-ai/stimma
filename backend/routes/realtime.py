@@ -126,7 +126,7 @@ async def _handle_scoped_claim(websocket: WebSocket, message: dict) -> None:
                                  profile_scoped=False)
         return
     if message.get("event") == "release_scoped_chat":
-        scoped.release(profile_id, kind, scope_key, websocket)
+        await scoped.release_owner(profile_id, kind, scope_key, websocket)
         await ws_manager.send_to(websocket, "scoped_chat_released", {**reply, "profile_id": profile_id})
         return
     replaced = scoped.claim(profile_id, kind, scope_key, websocket)

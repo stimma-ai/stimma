@@ -117,6 +117,7 @@ class TurnState:
     driver: str = ""  # the route kind this turn runs on, once known
     error: Optional[errors.TurnError] = None  # what ended it, when its harness failed or couldn't start
     blocked: Optional[str] = None  # a scoped chat's turn that couldn't start (why)
+    item_floor: Optional[int] = None  # a scoped chat's last item when this turn started (its output comes after)
     started: float = field(default_factory=time.monotonic)
 
 
@@ -525,8 +526,14 @@ class ChatActor:
                 return
             owner_seed = None
             if chat.scope_kind is not None:
+                from sqlalchemy import func, select
+
+                from database import ChatItem
+
                 from . import scoped
                 self.scope_kind = chat.scope_kind
+                turn.item_floor = int(await session.scalar(select(func.coalesce(func.max(ChatItem.id), 0))
+                                                           .where(ChatItem.chat_id == self.chat_id)) or 0)
                 why = scoped.blocked(self.profile_id, chat)
                 if why is not None:
                     # A scoped chat whose tools run in a screen that isn't open: no turn.

@@ -1185,8 +1185,10 @@ IMPORTANT: The user's edits are INTENTIONAL. If they removed something, do NOT a
             )
             raise HTTPException(status_code=500, detail=str(e))
         finally:
-            if thread_key is None:
-                thread.end()   # a request with no conversation id: its thread ends with it
+            if thread_key is None or agent_thread.ended:
+                # A request with no conversation id: its thread ends with it. A conversation ended
+                # (or let go) while this request ran: the session it may just have kept goes too.
+                thread.end()
 
 
 _FEEDBACK_RE = re.compile(r"<feedback>(.*?)</feedback>", re.DOTALL)
@@ -1886,6 +1888,9 @@ class _AgentThread:
         self.replies = 0   # the editor's assistant messages this thread's session holds replies for
         self.last_reply: Optional[tuple] = None   # the session's own latest reply, as the editor sends it back
         self.route: Optional[tuple] = None   # where the conversation's last step ran
+        # The editor ended this conversation (or it was let go): a request still in flight ends the
+        # thread when it finishes, since the session it opens is only kept once it answers.
+        self.ended = False
 
 
 def _route_of(config) -> tuple:
@@ -1938,6 +1943,7 @@ def end_agent_conversation(session_id: str) -> bool:
     entry = _PROMPT_AGENT_THREADS.pop((str(get_current_profile() or ""), str(session_id)), None)
     if entry is None:
         return False
+    entry.ended = True
     entry.thread.end()
     return True
 
@@ -1954,6 +1960,7 @@ def _agent_thread(session_id: Optional[str]) -> tuple[Optional[tuple[str, str]],
         entry = _PROMPT_AGENT_THREADS[key] = _AgentThread()
         while len(_PROMPT_AGENT_THREADS) > PROMPT_AGENT_THREADS_MAX:
             _, old = _PROMPT_AGENT_THREADS.popitem(last=False)
+            old.ended = True
             old.thread.end()
     _PROMPT_AGENT_THREADS.move_to_end(key)
     return key, entry

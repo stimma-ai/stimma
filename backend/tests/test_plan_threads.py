@@ -431,6 +431,28 @@ class TestPromptOnlyAssistant:
         await small_calls.drain()
         assert _claude_sessions(world) == []
 
+    async def test_ending_a_conversation_while_its_first_request_runs_removes_its_session(self, world,
+                                                                                          editor_threads,
+                                                                                          monkeypatch):
+        """/clear racing the first request: the session that request keeps is removed when it finishes."""
+        import asyncio
+
+        from ai_connections import claude_launch
+        from routes.prompt_enhancement import AgentEndRequest, end_prompt_agent_conversation
+
+        monkeypatch.setenv("FAKE_CLAUDE_DELAY", "1")
+        monkeypatch.setattr(claude_launch, "PREFIXES", (*claude_launch.PREFIXES, "FAKE_CLAUDE_DELAY"))
+        world.reply(text=["A fox in the snow."])
+        running = asyncio.create_task(_enhance([], "a dog in the snow", "make it a fox", session_id="enhance-race"))
+        async with asyncio.timeout(20):
+            while not _prompts(world):
+                await asyncio.sleep(0.05)
+        assert await end_prompt_agent_conversation(AgentEndRequest(session_id="enhance-race")) == {"ended": True}
+        fox, _history = await running
+        assert fox == "A fox in the snow."
+        await small_calls.drain()
+        assert _claude_sessions(world) == [], "the session the request kept was removed"
+
     async def test_on_an_api_model_the_history_goes_as_before(self, world, editor_threads, monkeypatch):
         import llm as llm_module
         from llm import FinishReason, LLMResponse

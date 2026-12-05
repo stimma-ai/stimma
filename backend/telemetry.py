@@ -355,7 +355,8 @@ class TelemetryClient:
                     total_collections += result.scalar() or 0
 
                     result = await session.execute(
-                        select(func.count()).select_from(Chat).where(Chat.deleted_at.is_(None))
+                        select(func.count()).select_from(Chat).where(Chat.deleted_at.is_(None),
+                                                                     Chat.scope_kind.is_(None))
                     )
                     total_chats += result.scalar() or 0
 

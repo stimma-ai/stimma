@@ -118,14 +118,13 @@ class NoOwner(Exception):
 @dataclass
 class Owner:
     websocket: Any
-    seq: int
 
 
 _kinds: dict[str, Kind] = {}
 _owners: dict[tuple[str, str, str], Owner] = {}
-_seq = 0
 _waiters: dict[tuple[str, int], asyncio.Future] = {}  # (profile, input id) -> the owner's awaited turn
-_owner_gone: set[tuple[str, int]] = set()  # chats whose turn stopped because the screen went away
+_owner_gone: set[tuple[str, int]] = set()
+_open_locks: dict[tuple[str, str, str], asyncio.Lock] = {}  # chats whose turn stopped because the screen went away
 _builtins_loaded = False
 
 
@@ -180,11 +179,9 @@ def history_floor(chat) -> int:
 
 def claim(profile_id: str, kind_name: str, scope_key: str, websocket) -> Optional[Owner]:
     """This connection owns the key from now on. Returns the owner it replaced, if another one."""
-    global _seq
-    _seq += 1
     key = (profile_id, kind_name, scope_key)
     previous = _owners.get(key)
-    _owners[key] = Owner(websocket=websocket, seq=_seq)
+    _owners[key] = Owner(websocket=websocket)
     return previous if previous is not None and previous.websocket is not websocket else None
 
 
@@ -233,17 +230,42 @@ async def connection_closed(websocket) -> None:
     for key in released:
         del _owners[key]
     hit = set(socket_gone(websocket))
-    for profile_id, kind_name, scope_key in released:
-        try:
-            async with _db(profile_id).async_session_maker() as session:
-                chat = await find(session, kind_name, scope_key)
-            if chat is not None and kind(kind_name) is not None and kind(kind_name).needs_owner:
-                hit.add((profile_id, chat.id))
-        except Exception:  # noqa: BLE001 - the profile may be gone
-            log.warning("couldn't look up a scoped chat for a closed connection")
+    for key in released:
+        chat_id = await _owned_chat(*key)
+        if chat_id is not None:
+            hit.add((key[0], chat_id))
     for profile_id, chat_id in hit:
         _owner_gone.add((profile_id, chat_id))
         await _stop(profile_id, chat_id)
+
+
+async def release_owner(profile_id: str, kind_name: str, scope_key: str, websocket) -> bool:
+    """The screen let go of this key (its editor unmounted) while its socket stays open: as if it closed,
+    for this key only. Calls waiting on it fail and the chat's turn stops."""
+    from .hosts import socket_gone
+
+    if not release(profile_id, kind_name, scope_key, websocket):
+        return False
+    chat_id = await _owned_chat(profile_id, kind_name, scope_key)
+    if chat_id is not None:
+        socket_gone(websocket, only={(profile_id, chat_id)})
+        _owner_gone.add((profile_id, chat_id))
+        await _stop(profile_id, chat_id)
+    return True
+
+
+async def _owned_chat(profile_id: str, kind_name: str, scope_key: str) -> Optional[int]:
+    """The live chat of a key whose kind runs tools in its screen, or None."""
+    spec = kind(kind_name)
+    if spec is None or not spec.needs_owner:
+        return None
+    try:
+        async with _db(profile_id).async_session_maker() as session:
+            chat = await find(session, kind_name, scope_key)
+    except Exception:  # noqa: BLE001 - the profile may be gone
+        log.warning("couldn't look up a scoped chat for a released screen")
+        return None
+    return chat.id if chat is not None else None
 
 
 # -- lifecycle ---------------------------------------------------------------------------------
@@ -272,6 +294,21 @@ async def open_chat(profile_id: str, kind_name: str, scope_key: str, *, project_
     spec = kind(kind_name)
     if spec is None:
         raise ValueError(f"unknown scoped chat kind {kind_name!r}")
+    key = (profile_id, kind_name, scope_key)
+    lock = _open_locks.setdefault(key, asyncio.Lock())
+    try:
+        # One get-or-create per key at a time: two first messages never open two chats.
+        async with lock:
+            return await _open_chat(profile_id, kind_name, scope_key, project_id, caller_tools)
+    finally:
+        if not lock.locked() and _open_locks.get(key) is lock:
+            del _open_locks[key]
+
+
+async def _open_chat(profile_id: str, kind_name: str, scope_key: str, project_id: Optional[int],
+                     caller_tools: Optional[list]) -> int:
+    from database import Chat
+
     async with _db(profile_id).async_session_maker() as session:
         chat = await find(session, kind_name, scope_key)
         stale = chat.id if chat is not None and chat.project_id != project_id else None
@@ -447,7 +484,7 @@ async def post_message(profile_id: str, chat_id: int, text: str, *, model_text: 
         await session.refresh(item)
         input_id = row.id
         chat_kind = chat.scope_kind
-    await _ws().broadcast("chat_item_created", {"chat_id": chat_id, "item": item.to_dict()})
+    await _ws().broadcast("chat_item_created", {"chat_id": chat_id, "item": item.to_dict()}, profile_id=profile_id)
     found = actors.get(profile_id, chat_id)
     found.scope_kind = chat_kind
     return item, input_id
@@ -529,14 +566,18 @@ async def turn_over(actor, turn) -> None:
         first = min((r.source_item_id for r in rows if r.source_item_id), default=None)
         result = TurnResult(chat_id=chat_id, outcome=outcome, error=message, error_code=code)
         if first is not None:
+            # What this turn wrote: after its own message, and after the chat's last item when it started
+            # (a turn queued behind another must not collect that one's later calls or reply).
+            after = max(first, turn.item_floor or 0)
             items = (await session.execute(select(ChatItem).where(
-                ChatItem.chat_id == chat_id, ChatItem.id > first).order_by(ChatItem.id))).scalars().all()
+                ChatItem.chat_id == chat_id, ChatItem.id > after).order_by(ChatItem.id))).scalars().all()
             _collect(result, items)
         dropped: list[int] = []
         if outcome != "completed":
-            # Nothing of a stopped or failed turn runs later by itself: the owner decides.
+            # Nothing of a stopped or failed turn runs later by itself (what it held, and what queued
+            # behind it): the owner decides. A dropped message stays out of the history too.
             dropped = list((await session.execute(select(RuntimeInput.id).where(
-                RuntimeInput.chat_id == chat_id, RuntimeInput.state == "held",
+                RuntimeInput.chat_id == chat_id, RuntimeInput.state.in_(("held", "queued")),
                 RuntimeInput.deleted_at.is_(None)))).scalars().all())
             if dropped:
                 await session.execute(update(RuntimeInput).where(RuntimeInput.id.in_(dropped))
@@ -668,5 +709,6 @@ def reset() -> None:
 
     _owners.clear()
     _waiters.clear()
+    _open_locks.clear()
     _owner_gone.clear()
     reset_hosts()
