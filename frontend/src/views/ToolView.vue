@@ -3768,7 +3768,7 @@ function handleRemixUseSeed() {
 // is the only copy of the old text the agent can read, and a model that fails an
 // edit rewrites the prompt from it. Asking it not to isn't reliable, so don't send it.
 function startAgentConversationOver() {
-  promptMiniAgent.clearHistory()
+  void promptMiniAgent.clearHistory()
 }
 
 // Use the remix source's original prompt. The intent is to reproduce the source,

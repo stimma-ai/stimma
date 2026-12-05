@@ -48,6 +48,8 @@ function fakeServer() {
     // Holds the next message POST until called.
     gate: null as Promise<void> | null,
     endFails: false,
+    // Holds the next stop POST until called.
+    stopGate: null as Promise<void> | null,
   }
   const realPost = axios.post
   const realGet = axios.get
@@ -67,8 +69,18 @@ function fakeServer() {
       return { data: { chat_id: state.nextChat, item_id: posts.length } }
     }
     if (url.endsWith('/assistant/end')) {
-      if (state.endFails) throw Object.assign(new Error('Request failed with status code 500'), { response: { status: 500 } })
+      // The server couldn't end the chat (its turn didn't stop).
+      if (state.endFails) {
+        throw Object.assign(new Error('Request failed with status code 409'), {
+          response: { status: 409, data: { detail: { code: 'still_running' } } },
+        })
+      }
       return { data: { ended: true } }
+    }
+    if (url.endsWith('/stop') && state.stopGate) {
+      const gate = state.stopGate
+      state.stopGate = null
+      await gate
     }
     return { data: { accepted: true } }
   }
@@ -530,7 +542,8 @@ test('Stop during the first message stops its chat before anything runs', async 
     assert.deepEqual(ed.ran, [])
     const urls = server.urls()
     assert.ok(urls.includes('/api/chats/7/stop'))
-    assert.ok(!urls.some((u) => u.includes('client-tool-result')))
+    // The stopped calls aren't run; they're answered as not done.
+    assert.ok(server.posts.filter((p) => p.url.includes('client-tool-result')).every((p) => p.body.is_error))
     assert.equal(agent.running.value, false)
     scope.stop()
   } finally {
@@ -550,6 +563,8 @@ test('a failed end keeps following the old chat and says so', async () => {
     await agent.send('/clear')
     await settle()
     assert.equal(agent.error.value, "Couldn't start over. Try again.")
+    assert.equal(agent.lastReply.value, '', "a start-over that didn't happen isn't announced")
+    server.state.endFails = false
 
     // The server still has chat 7: the next message goes there and its end is heard.
     const next = agent.send('make it a cat')
@@ -578,6 +593,84 @@ test('a failed end before an emptied-prompt message holds the message back', asy
     const messages = server.posts.filter((p) => p.url.endsWith('/assistant/messages'))
     assert.equal(messages.length, 1, 'the old conversation never gets this message')
     assert.equal(agent.error.value, "Couldn't start over. Try again.")
+    scope.stop()
+  } finally {
+    server.restore()
+  }
+})
+
+test('/clear says the conversation was cleared once the server has ended it', async () => {
+  const { server, socket, scope, agent } = setup()
+  try {
+    const first = agent.send('hello')
+    await settle()
+    socket.emit('scoped_turn_ended', ended(7))
+    await first
+    let release!: () => void
+    const realPost = axios.post
+    ;(axios as any).post = async (url: string, body: any) => {
+      if (url.endsWith('/assistant/end')) await new Promise<void>((resolve) => { release = resolve })
+      return realPost(url, body)
+    }
+    const clearing = agent.send('/clear')
+    await settle()
+    assert.equal(agent.lastReply.value, '', 'not before the end lands')
+    release()
+    await clearing
+    assert.match(agent.lastReply.value, /conversation cleared/)
+    scope.stop()
+  } finally {
+    server.restore()
+  }
+})
+
+test('a message answered with a chat that ended on the way fails instead of waiting forever', async () => {
+  const { server, socket, ed, scope, agent } = setup({ chatId: 5 })
+  try {
+    await settle()
+    server.state.nextChat = 5
+    const release = holdNextMessage(server)
+    const sending = agent.send('a fox in snow')
+    await settle()
+    socket.emit('scoped_chat_ended', { chat_id: 5, kind: 'tool_screen', scope_key: KEY, profile_id: 'p1' })
+    release()
+    await sending
+    assert.equal(agent.running.value, false)
+    assert.equal(agent.error.value, "Couldn't send that. Try again.")
+    // Whatever that chat still sends does nothing.
+    socket.emit('client_tool_call', call(5, 'late', 'set_prompt', { text: 'late' }))
+    await settle()
+    assert.equal(ed.screen.prompt, 'a dog')
+    scope.stop()
+  } finally {
+    server.restore()
+  }
+})
+
+test("Stop holds even when the turn's end lands before the stop request answers", async () => {
+  const { server, socket, ed, scope, agent } = setup()
+  try {
+    const releaseMessage = holdNextMessage(server)
+    let releaseStop!: () => void
+    server.state.stopGate = new Promise<void>((resolve) => { releaseStop = resolve })
+    const sending = agent.send('a fox in snow')
+    await settle()
+    agent.stop()
+    socket.emit('client_tool_call', call(7, 'c1', 'set_prompt', { text: 'should not run' }))
+    await settle()
+    releaseMessage()
+    await settle()
+    assert.ok(server.urls().includes('/api/chats/7/stop'), 'the stop request is out')
+    socket.emit('scoped_turn_ended', ended(7, { outcome: 'canceled', text: '' }))
+    await settle()
+    releaseStop()
+    await sending
+    await settle()
+    assert.deepEqual(ed.ran, [])
+    assert.equal(ed.screen.prompt, 'a dog')
+    const answered = server.posts.filter((p) => p.url.includes('client-tool-result'))
+    assert.deepEqual(answered.map((p) => [p.body.tool_use_id, p.body.is_error]), [['c1', true]])
+    assert.equal(agent.running.value, false)
     scope.stop()
   } finally {
     server.restore()
