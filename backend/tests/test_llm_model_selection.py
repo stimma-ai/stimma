@@ -55,10 +55,7 @@ def _stub_settings(*, role_models=None, role_efforts=None, **overrides):
 def test_retired_model_aliases_normalize_to_minimax(monkeypatch):
     import llm_resolver
 
-    monkeypatch.setattr(
-        "privacy_lockdown.is_privacy_lockdown_enabled",
-        lambda: False,
-    )
+    monkeypatch.delenv("STIMMA_PRIVACY_LOCKDOWN", raising=False)
 
     assert llm_resolver.normalize_model_slug("agent-max") == "stimma:minimax-m3"
     assert llm_resolver.normalize_model_slug("default") == "stimma:minimax-m3"
@@ -179,10 +176,7 @@ def test_retired_global_model_keys_are_dropped_not_migrated(tmp_path):
 def test_chat_cloud_default_becomes_auto_in_privacy_lockdown(monkeypatch):
     import llm_resolver
 
-    monkeypatch.setattr(
-        "privacy_lockdown.is_privacy_lockdown_enabled",
-        lambda: True,
-    )
+    monkeypatch.setenv("STIMMA_PRIVACY_LOCKDOWN", "1")
 
     assert llm_resolver.resolve_chat_model_slug(None, None, "agent-max") == "auto"
     # A chat's Cloud model can't run here, so the chat runs the profile's.
@@ -205,10 +199,7 @@ async def test_chat_lockdown_cloud_default_resolves_to_local_endpoint(monkeypatc
         ),
     )
 
-    monkeypatch.setattr(
-        "privacy_lockdown.is_privacy_lockdown_enabled",
-        lambda: True,
-    )
+    monkeypatch.setenv("STIMMA_PRIVACY_LOCKDOWN", "1")
     monkeypatch.setattr(llm_resolver, "get_settings", lambda: settings)
 
     slug = llm_resolver.resolve_chat_model_slug(None, None, "agent-max")
@@ -243,7 +234,7 @@ async def test_chat_auto_uses_builtin_catalog_before_cloud_fetch(monkeypatch):
     monkeypatch.setattr(llm_resolver, "get_settings", lambda: _stub_settings())
     monkeypatch.setattr(llm_resolver, "_get_stimma_cloud_config", fake_cloud_config)
     monkeypatch.setattr(llm_resolver, "_cloud_is_available", cloud_available)
-    monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: False)
+    monkeypatch.delenv("STIMMA_PRIVACY_LOCKDOWN", raising=False)
 
     cfg = await llm_resolver.get_chat_llm_config("auto", role="chat")
 
@@ -261,7 +252,7 @@ async def test_auto_draws_the_whole_lineup_from_one_family(monkeypatch):
     import llm_resolver
 
     monkeypatch.setattr(llm_resolver, "get_settings", lambda: _stub_settings())
-    monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: False)
+    monkeypatch.delenv("STIMMA_PRIVACY_LOCKDOWN", raising=False)
     llm_resolver.set_catalog_cache([
         {"slug": "stimma:claude-opus-5-5", "name": "Claude Opus 5.5", "model_vendor": "anthropic"},
         {"slug": "stimma:claude-sonnet-5-5", "name": "Claude Sonnet 5.5", "model_vendor": "anthropic"},
@@ -290,7 +281,7 @@ async def test_auto_excludes_cloud_models_when_signed_out(monkeypatch):
         llm_resolver, "get_settings",
         lambda: _stub_settings(llm_providers=[_local_provider()]),
     )
-    monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: False)
+    monkeypatch.delenv("STIMMA_PRIVACY_LOCKDOWN", raising=False)
 
     candidates = llm_resolver.auto_candidates(cloud_available=False)
 
@@ -563,7 +554,7 @@ async def test_quick_task_falls_back_to_only_provider_model(monkeypatch):
 
     monkeypatch.setattr(llm_resolver, "get_settings", lambda: settings)
     monkeypatch.setattr(llm_resolver, "_get_stimma_cloud_config", no_cloud)
-    monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: False)
+    monkeypatch.delenv("STIMMA_PRIVACY_LOCKDOWN", raising=False)
     monkeypatch.setattr("auth_storage.load_auth_state", lambda: None)
     monkeypatch.setattr("firebase_auth.get_valid_id_token", no_token)
 
@@ -595,7 +586,7 @@ async def test_quick_task_fallback_skips_unusable_providers(monkeypatch):
 
     monkeypatch.setattr(llm_resolver, "get_settings", lambda: settings)
     monkeypatch.setattr(llm_resolver, "_get_stimma_cloud_config", no_cloud)
-    monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: False)
+    monkeypatch.delenv("STIMMA_PRIVACY_LOCKDOWN", raising=False)
     monkeypatch.setattr("auth_storage.load_auth_state", lambda: None)
     monkeypatch.setattr("firebase_auth.get_valid_id_token", no_token)
 
@@ -616,7 +607,7 @@ async def test_chat_auto_falls_back_to_provider_model(monkeypatch):
 
     monkeypatch.setattr(llm_resolver, "get_settings", lambda: settings)
     monkeypatch.setattr(llm_resolver, "_get_stimma_cloud_config", no_cloud)
-    monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: False)
+    monkeypatch.delenv("STIMMA_PRIVACY_LOCKDOWN", raising=False)
 
     cfg = await llm_resolver.get_chat_llm_config("auto", role="agent")
 
@@ -675,7 +666,7 @@ async def test_project_override_beats_the_profile_setting(monkeypatch):
             llm_providers=[_local_provider()],
         ),
     )
-    monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: False)
+    monkeypatch.delenv("STIMMA_PRIVACY_LOCKDOWN", raising=False)
 
     async def project_says(role, project_id):
         return "local-abc123:qwen3-vl" if role == "tool_assistant" else None
@@ -705,7 +696,7 @@ async def test_unreachable_saved_slug_resolves_to_an_available_model(monkeypatch
             llm_providers=[_local_provider()],
         ),
     )
-    monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: False)
+    monkeypatch.delenv("STIMMA_PRIVACY_LOCKDOWN", raising=False)
 
     async def no_cloud():
         return False
@@ -725,7 +716,7 @@ async def test_saved_slug_survives_when_there_is_nothing_to_switch_to(monkeypatc
         llm_resolver, "get_settings",
         lambda: _stub_settings(role_models={"chat": "stimma:claude-opus-5-5"}),
     )
-    monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: False)
+    monkeypatch.delenv("STIMMA_PRIVACY_LOCKDOWN", raising=False)
 
     async def no_cloud():
         return False
@@ -745,7 +736,7 @@ async def test_privacy_lockdown_keeps_auto_off_the_cloud(monkeypatch):
         llm_resolver, "get_settings",
         lambda: _stub_settings(llm_providers=[_local_provider()]),
     )
-    monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: True)
+    monkeypatch.setenv("STIMMA_PRIVACY_LOCKDOWN", "1")
 
     llm_resolver.set_catalog_cache([
         {"slug": "stimma:claude-opus-5-5", "name": "Claude Opus 5.5",
@@ -779,7 +770,7 @@ async def test_remote_providers_are_dropped_in_lockdown(monkeypatch):
         llm_resolver, "get_settings",
         lambda: _stub_settings(llm_providers=[remote, _local_provider()]),
     )
-    monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: True)
+    monkeypatch.setenv("STIMMA_PRIVACY_LOCKDOWN", "1")
 
     candidates = llm_resolver.auto_candidates(cloud_available=False)
 
@@ -840,7 +831,7 @@ async def test_cold_catalog_does_not_downgrade_a_saved_cloud_model(monkeypatch):
             llm_providers=[_local_provider()],
         ),
     )
-    monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: False)
+    monkeypatch.delenv("STIMMA_PRIVACY_LOCKDOWN", raising=False)
 
     async def cloud_up():
         return True
@@ -1067,7 +1058,7 @@ async def test_auto_row_names_the_model_the_resolver_picks(monkeypatch):
     monkeypatch.setattr("llm_resolver.get_settings", lambda: settings)
     monkeypatch.setattr(firebase_auth, "get_valid_id_token", a_token)
     monkeypatch.setattr(models_route.httpx, "AsyncClient", _Client)
-    monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: False)
+    monkeypatch.delenv("STIMMA_PRIVACY_LOCKDOWN", raising=False)
     monkeypatch.setattr("auth_storage.load_auth_state", lambda: {"credits": 100})
 
     try:
@@ -1128,7 +1119,7 @@ async def test_auto_warms_the_catalog_before_choosing(monkeypatch):
     monkeypatch.setattr(llm_resolver, "_cloud_is_available", cloud_up)
     monkeypatch.setattr("firebase_auth.get_valid_id_token", a_token)
     monkeypatch.setattr(_httpx, "AsyncClient", _Client)
-    monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: False)
+    monkeypatch.delenv("STIMMA_PRIVACY_LOCKDOWN", raising=False)
 
     llm_resolver.set_catalog_cache([])  # cold
     try:
@@ -1217,7 +1208,7 @@ async def test_models_available_reports_llm_configured(monkeypatch):
     monkeypatch.setattr(models_route, "get_settings", lambda: settings)
     monkeypatch.setattr("llm_resolver.get_settings", lambda: settings)
     monkeypatch.setattr(firebase_auth, "get_valid_id_token", no_token)
-    monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: False)
+    monkeypatch.delenv("STIMMA_PRIVACY_LOCKDOWN", raising=False)
     monkeypatch.setattr("auth_storage.load_auth_state", lambda: None)
 
     payload = await models_route.get_available_models()
@@ -1294,7 +1285,7 @@ async def test_known_output_caps_survive_cloud_catalog_and_provider_config(monke
     monkeypatch.setattr(llm_resolver, '_catalog_cache', {})
     monkeypatch.setattr(llm_resolver, '_model_prompt_fields', lambda *a: {})
     monkeypatch.setattr(llm_resolver, '_cloud_reasoning_fields', lambda *a, **kw: {})
-    monkeypatch.setattr('privacy_lockdown.is_privacy_lockdown_enabled', lambda: False)
+    monkeypatch.delenv("STIMMA_PRIVACY_LOCKDOWN", raising=False)
     monkeypatch.setattr('firebase_auth.get_valid_id_token', AsyncMock(return_value='test'))
     monkeypatch.setattr('auth_storage.load_auth_state', lambda: None)
     llm_resolver.set_catalog_cache([{'slug': 'stimma:capped', 'max_output_tokens': 8192}])
@@ -1357,7 +1348,7 @@ async def _available_models_with_cloud(monkeypatch, providers):
     monkeypatch.setattr("llm_resolver.get_settings", lambda: settings)
     monkeypatch.setattr(firebase_auth, "get_valid_id_token", a_token)
     monkeypatch.setattr(models_route.httpx, "AsyncClient", _Client)
-    monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: False)
+    monkeypatch.delenv("STIMMA_PRIVACY_LOCKDOWN", raising=False)
     monkeypatch.setattr("auth_storage.load_auth_state", lambda: {"credits": 100})
     try:
         payload = await models_route.get_available_models()

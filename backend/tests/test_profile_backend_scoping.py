@@ -461,9 +461,9 @@ async def test_crash_reports_isolated_per_profile(tmp_path: Path, monkeypatch):
     )
 
     monkeypatch.setattr(crash_reports, "get_pending_dir", lambda: tmp_path / "pending")
-    monkeypatch.setattr("distribution.is_official", lambda: True)
+    monkeypatch.setenv("STIMMA_DISTRIBUTION", "official")
     monkeypatch.setattr("routes.feedback.is_official", lambda: True)
-    monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: False)
+    monkeypatch.delenv("STIMMA_PRIVACY_LOCKDOWN", raising=False)
     monkeypatch.setattr(
         "routes.feedback.is_privacy_lockdown_enabled", lambda: False
     )
@@ -850,9 +850,9 @@ async def test_asgi_unhandled_exception_tags_crash_with_request_profile(
 
     pending_dir = tmp_path / "pending"
     monkeypatch.setattr(crash_reports, "get_pending_dir", lambda: pending_dir)
-    monkeypatch.setattr("distribution.is_official", lambda: True)
+    monkeypatch.setenv("STIMMA_DISTRIBUTION", "official")
     monkeypatch.setattr("routes.feedback.is_official", lambda: True)
-    monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: False)
+    monkeypatch.delenv("STIMMA_PRIVACY_LOCKDOWN", raising=False)
     monkeypatch.setattr("routes.feedback.is_privacy_lockdown_enabled", lambda: False)
 
     fake_settings = SimpleNamespace(

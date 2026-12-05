@@ -110,7 +110,7 @@ def data_dir(monkeypatch, tmp_path):
 def cloud(monkeypatch, data_dir):
     server = CloudStandIn()
     monkeypatch.setenv(model_series.URL_ENV, server.url)
-    monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: False)
+    monkeypatch.delenv("STIMMA_PRIVACY_LOCKDOWN", raising=False)
     yield server
     server.close()
 
@@ -217,7 +217,7 @@ class TestSeriesList:
         assert cloud.hits == 1
 
     async def test_privacy_lockdown_never_fetches(self, cloud, monkeypatch):
-        monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: True)
+        monkeypatch.setenv("STIMMA_PRIVACY_LOCKDOWN", "1")
         cloud.serve(bundled_with("chatgpt", retired=["gpt-6-luna"]))
         await model_series.refresh()
         assert cloud.hits == 0

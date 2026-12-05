@@ -67,7 +67,7 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(models_route, "get_settings", lambda: w.settings)
     monkeypatch.setattr(models_route, "_save_providers", w.save_providers)
     monkeypatch.setattr(picker, "set_roles", lambda assignments: w.roles.update(assignments))
-    monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: False)
+    monkeypatch.delenv("STIMMA_PRIVACY_LOCKDOWN", raising=False)
     monkeypatch.setattr("auth_storage.load_auth_state", lambda: None)
 
     async def no_token():
@@ -159,7 +159,7 @@ class TestRolesOnConnect:
 
         cloud = "stimma:claude-opus-5-5"
         monkeypatch.setattr(llm_resolver, "cloud_chat_enabled", lambda profile_id=None: cloud_chat)
-        monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: lockdown)
+        monkeypatch.setenv("STIMMA_PRIVACY_LOCKDOWN", "1" if lockdown else "")
         if signed_in:
             monkeypatch.setattr("auth_storage.load_auth_state", lambda: {"credits": 0, "ever_had_credits": True})
         world.settings.llm_providers.append(local_provider())

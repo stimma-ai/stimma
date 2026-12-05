@@ -80,7 +80,7 @@ def install(tmp_path, monkeypatch):
                         lambda profile_id=None: tmp_path / (profile_id or "default"))
     monkeypatch.setattr(config, "settings", None)
     monkeypatch.setattr(config_writer, "_app_initiated_write", False)
-    monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: False)
+    monkeypatch.delenv("STIMMA_PRIVACY_LOCKDOWN", raising=False)
     signed_in = {"value": None}
     monkeypatch.setattr("auth_storage.load_auth_state", lambda: signed_in["value"])
 
@@ -442,7 +442,7 @@ class TestCloudChatSetting:
         if why != "signed out":
             install.sign_in()
         if why == "lockdown":
-            monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: True)
+            monkeypatch.setenv("STIMMA_PRIVACY_LOCKDOWN", "1")
         if why == "not offered":
             llm_resolver.set_catalog_cache([e for e in CLOUD_CATALOG if e["slug"] != CLOUD])
         install.write([_profile("default", cloud_chat_models=True)], providers=[_local_provider()])

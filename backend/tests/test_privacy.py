@@ -16,6 +16,7 @@ import asyncio
 import re
 import types
 import uuid
+from pathlib import Path
 
 import pytest
 
@@ -103,6 +104,20 @@ async def test_dev_distribution_telemetry_is_permanent_noop(fresh_env, patch_set
     client.on_consent_changed(True)
     await asyncio.sleep(0)
     assert sent == []
+
+
+def test_tests_set_the_lockdown_and_distribution_env_instead_of_patching_their_source():
+    """Patching ``privacy_lockdown.is_privacy_lockdown_enabled`` (or ``distribution.is_official``)
+    leaks: a module first imported while the patch is on (``user_agent``, ``telemetry``) binds
+    the fake with ``from ... import`` and keeps it for the rest of the run, so later tests see a
+    lockdown or distribution their environment doesn't have. Tests set ``STIMMA_PRIVACY_LOCKDOWN``
+    and ``STIMMA_DISTRIBUTION`` with ``monkeypatch.setenv``/``delenv`` instead."""
+    source = re.compile(r"""setattr\(\s*(?:["'](?:privacy_lockdown|distribution)\.|(?:privacy_lockdown|distribution)"""
+                        r"""\s*,\s*["'])(?:is_privacy_lockdown_enabled|is_official|get_distribution|is_privacy_lockdown)["']""")
+    offenders = [f"{path.name}:{text.count(chr(10), 0, match.start()) + 1}"
+                 for path in sorted(Path(__file__).parent.rglob("*.py"))
+                 for text in [path.read_text()] for match in source.finditer(text)]
+    assert offenders == []
 
 
 # ── Official-build consent gates (D14) ──────────────────────────────────

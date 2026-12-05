@@ -82,7 +82,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(app_dirs, "get_profile_dir", lambda profile_id=None: tmp_path / (profile_id or "default"))
     monkeypatch.setattr(config, "settings", None)
     monkeypatch.setattr(config_writer, "_app_initiated_write", False)
-    monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: False)
+    monkeypatch.delenv("STIMMA_PRIVACY_LOCKDOWN", raising=False)
     monkeypatch.setattr("auth_storage.load_auth_state", lambda: None)
     monkeypatch.setenv("STIMMA_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("STIMMA_HARNESS_ISOLATED", "1")

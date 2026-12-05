@@ -1476,7 +1476,7 @@ def provider_runtime(monkeypatch):
     # Profiling sends real chat requests; its scenarios are covered above.
     monkeypatch.setattr(models_route, "_profile_provider_model", profile)
     monkeypatch.setattr(models_route, "is_privacy_lockdown_enabled", lambda: False)
-    monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: False)
+    monkeypatch.delenv("STIMMA_PRIVACY_LOCKDOWN", raising=False)
     monkeypatch.setattr(firebase_auth, "get_valid_id_token", no_cloud_token)
     monkeypatch.setattr(llm_resolver, "_cloud_is_available", cloud_unavailable)
     return SimpleNamespace(settings=runtime, served=served, saved=saved)
@@ -1958,7 +1958,7 @@ async def swap_app(test_app, client, monkeypatch):
         return False
 
     monkeypatch.setattr(models_route, "is_privacy_lockdown_enabled", lambda: False)
-    monkeypatch.setattr("privacy_lockdown.is_privacy_lockdown_enabled", lambda: False)
+    monkeypatch.delenv("STIMMA_PRIVACY_LOCKDOWN", raising=False)
     monkeypatch.setattr(firebase_auth, "get_valid_id_token", no_cloud_token)
     monkeypatch.setattr(llm_resolver, "_cloud_is_available", cloud_unavailable)
 
