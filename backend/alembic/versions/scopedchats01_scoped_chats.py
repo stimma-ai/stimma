@@ -1,7 +1,7 @@
 """Scoped chats: chats opened and ended by the code that owns them.
 
 Revision ID: scopedchats01
-Revises: runtime01
+Revises: dropflowslug01
 
 A scoped chat is an ordinary runtime chat that a screen (the tool screen's
 assistant) or backend code opens for a key of its own, and ends when it is
@@ -11,7 +11,7 @@ from alembic import op
 import sqlalchemy as sa
 
 revision = "scopedchats01"
-down_revision = "runtime01"
+down_revision = "dropflowslug01"
 branch_labels = None
 depends_on = None
 
