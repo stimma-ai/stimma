@@ -60,6 +60,7 @@ const KIND = 'tool_screen'
 const CLEAR_COMMANDS = new Set(['/clear', '/reset'])
 const NOT_CONNECTED = "Can't reach Stimma right now. Try again in a moment."
 const LOST_TURN = 'The connection dropped before the assistant finished. Try again.'
+const NOT_ENDED = "Couldn't start over. Try again."
 
 export function newSessionId(): string {
   const rand = (globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2))
@@ -76,6 +77,10 @@ interface TurnEnd {
 
 interface Turn {
   chatId: number | null
+  /** The message POST has answered, so `chatId` is the turn's chat. */
+  posted: boolean
+  /** The user pressed Stop: none of this turn's tools run any more. */
+  stopped: boolean
   toolsRun: number
   finish: (end: TurnEnd) => void
 }
@@ -155,8 +160,10 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
   // work begun for an earlier conversation stops at its next step.
   let turn: Turn | null = null
   let epoch = 0
-  // Events for a chat id this screen can't place yet (a first message's turn
-  // can start before its POST answers); replayed once the POST does.
+  // Events for a chat id this screen can't place yet: while a message is on
+  // its way, its turn may already run in a chat this screen doesn't know (the
+  // first message, or the tab's chat was replaced meanwhile: idle sweep,
+  // another device, a project change). Replayed once the POST answers.
   let posting = false
   let held: { event: string; data: any }[] = []
 
@@ -206,8 +213,7 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
   function forThisChat(event: string, data: any): boolean {
     const id = data?.chat_id
     if (typeof id !== 'number' || endedChats.has(id)) return false
-    if (chatId !== null) return id === chatId
-    // Not placed yet: a first message is on its way and its turn may already run.
+    if (id === chatId) return true
     if (posting) held.push({ event, data })
     return false
   }
@@ -230,7 +236,8 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
     const callChat = data.chat_id as number
     const callEpoch = epoch
     toolChain = toolChain.then(async () => {
-      const stale = () => callEpoch !== epoch || endedChats.has(callChat) || canceledCalls.has(id)
+      const stopped = turn !== null && turn.stopped && (turn.chatId === callChat || !turn.posted)
+      const stale = () => callEpoch !== epoch || endedChats.has(callChat) || canceledCalls.has(id) || stopped
       if (stale()) return
       const name = String(data.name ?? '')
       const args = data.arguments && typeof data.arguments === 'object' ? data.arguments : {}
@@ -276,8 +283,9 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
         return
       case 'scoped_chat_ended':
         // Ended elsewhere (another window's /clear, the idle sweep): the next message opens a new one.
+        // A message already on its way goes to that new chat: its turn goes on.
         if (chatId === data.chat_id) forgetChat()
-        turn?.finish({ outcome: 'canceled' })
+        if (turn?.posted && turn.chatId === data.chat_id) turn.finish({ outcome: 'canceled' })
         return
     }
   }
@@ -294,8 +302,14 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
     if (!ours(data)) return
     claimed = true
     claimError = null
-    if (typeof data.chat_id === 'number' && !endedChats.has(data.chat_id) && chatId === null && !posting) {
-      chatId = data.chat_id
+    // The server's word on the tab's live chat (it may have been replaced or ended meanwhile).
+    // A message on its way settles it from its own answer instead.
+    const live = typeof data.chat_id === 'number' && !endedChats.has(data.chat_id) ? data.chat_id : null
+    if (!posting && live !== chatId) {
+      forgetChat()
+      chatId = live
+      // The turn's chat is gone: nothing more comes from it.
+      if (turn?.posted && turn.chatId !== live) turn.finish({ outcome: 'canceled' })
     }
     settleClaim(true)
   }))
@@ -350,21 +364,36 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
   // before the end of the old one lands.
   let ending: Promise<void> = Promise.resolve()
 
-  function postEnd(): Promise<void> {
-    const request = axios.post('/api/prompt/assistant/end', { scope_key: scopeKey() }).then(() => {}, () => {})
-    ending = ending.then(() => request)
-    return ending
+  /** Ask the server to end the tab's chat. True once it has (or there was none to end). */
+  function postEnd(): Promise<boolean> {
+    const request = axios.post('/api/prompt/assistant/end', { scope_key: scopeKey() })
+      .then(() => true, (e: any) => e?.response?.status === 404)
+    ending = ending.then(() => request.then(() => {}))
+    return request
+  }
+
+  /** The end of `id` didn't go through: it is still the tab's chat, so keep following it. */
+  function keepChat(id: number) {
+    endedChats.delete(id)
+    if (chatId === null) chatId = id
+    error.value = NOT_ENDED
+    errorCode.value = null
   }
 
   /** The conversation is over: its chat ends on the server, and late events are ignored.
-   *  `always` asks the server even when this screen doesn't know of a chat (closing the tab). */
-  async function endConversation(always = false): Promise<void> {
-    const hadChat = always || chatId !== null || posting
+   *  `always` asks the server even when this screen doesn't know of a chat (closing the tab).
+   *  False when the server couldn't end it: the chat goes on and the error says so. */
+  async function endConversation(always = false): Promise<boolean> {
+    const old = chatId
+    const hadChat = always || old !== null || posting
     forgetChat()
     epoch += 1
     held = []
     turn?.finish({ outcome: 'abandoned' })
-    if (hadChat) await postEnd()
+    if (!hadChat) return true
+    const ok = await postEnd()
+    if (!ok && old !== null) keepChat(old)
+    return ok
   }
 
   function clearHistory(): void {
@@ -379,8 +408,11 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
   /** Stop the turn in flight (what was queued behind it is dropped too). */
   function stop(): void {
     pending.length = 0
-    if (turn && chatId !== null) {
-      void axios.post(`/api/chats/${chatId}/stop`, {}).catch(() => {})
+    if (!turn) return
+    turn.stopped = true
+    // A message still on its way: its chat is stopped as soon as the POST names it.
+    if (turn.posted && turn.chatId !== null) {
+      void axios.post(`/api/chats/${turn.chatId}/stop`, {}).catch(() => {})
     }
   }
 
@@ -445,7 +477,10 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
     // reliable, so the conversation ends. The message still carries the edit:
     // without it, a bare description in an empty conversation reads as a request
     // to generate.
-    if (screenEdits.some(isPromptCleared)) await endConversation()
+    if (screenEdits.some(isPromptCleared) && !(await endConversation())) {
+      seenText = seenBeforeTurn
+      return
+    }
 
     const turnEpoch = epoch
     if (!(await ensureClaimed())) {
@@ -459,7 +494,7 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
     await ending
     if (turnEpoch !== epoch) return
 
-    const current: Turn = { chatId, toolsRun: 0, finish: () => {} }
+    const current: Turn = { chatId, posted: false, stopped: false, toolsRun: 0, finish: () => {} }
     const ended = new Promise<TurnEnd>((resolve) => {
       current.finish = (end) => {
         if (turn === current) turn = null
@@ -475,7 +510,7 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
       state_context: stateForTurn,
       screen_edits: screenEdits,
     }
-    posting = chatId === null
+    posting = true
     let resp: any
     try {
       try {
@@ -506,13 +541,21 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
       // Started over while this was on its way: the chat it opened is over too.
       endedChats.add(sentTo)
       held = []
-      await postEnd()
+      if (!(await postEnd())) keepChat(sentTo)
       return
     }
+    // The answer names the tab's chat: a different one means the old one was replaced.
+    if (chatId !== null && chatId !== sentTo) forgetChat()
+    endedChats.delete(sentTo)
     chatId = sentTo
     current.chatId = sentTo
+    current.posted = true
     const replay = held
     held = []
+    if (current.stopped) {
+      // Stopped while the message was on its way: stop the chat before anything it sent runs.
+      await axios.post(`/api/chats/${sentTo}/stop`, {}).catch(() => {})
+    }
     for (const { event, data } of replay) {
       if (data.chat_id === sentTo) handle(event, data)
     }
