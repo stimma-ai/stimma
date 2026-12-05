@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import case, delete, event, exists, func, or_, select, text, update
+from sqlalchemy import case, delete, event, exists, func, insert, or_, select, text, update
 
 from core.logging import get_logger
 from core.profile_context import ProfileScope, get_current_profile
@@ -529,24 +529,35 @@ async def enqueue_asset_delete_operations(
         operation.asset_id: operation for operation in existing_operations
     }
     now = _utcnow()
-    operations = [
-        DeleteOperation(
-            kind="asset",
-            profile_id=profile_id,
-            asset_id=asset_id,
-            status="queued",
-            current_phase="identity_queued",
-            total_items=0,
-            claimed_items=0,
-            processed_items=0,
-            deleted_items=0,
-            failed_items=0,
-            updated_at=now,
-        )
+    new_rows = [
+        {
+            "kind": "asset",
+            "profile_id": profile_id,
+            "asset_id": asset_id,
+            "status": "queued",
+            "current_phase": "identity_queued",
+            "total_items": 0,
+            "claimed_items": 0,
+            "processed_items": 0,
+            "deleted_items": 0,
+            "failed_items": 0,
+            "updated_at": now,
+        }
         for asset_id in ordered_ids
         if asset_id not in operation_by_asset
     ]
-    session.add_all(operations)
+    # A bulk INSERT ... RETURNING runs in a few batched statements. Adding ORM
+    # objects instead makes the flush insert one row per statement on SQLite,
+    # which turns a large Empty Trash into thousands of round trips.
+    operations = (
+        list(
+            await session.scalars(
+                insert(DeleteOperation).returning(DeleteOperation), new_rows
+            )
+        )
+        if new_rows
+        else []
+    )
     for chunk in sql_in_chunks(ordered_ids):
         await session.execute(
             update(Asset)
