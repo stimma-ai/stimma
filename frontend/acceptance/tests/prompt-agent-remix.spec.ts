@@ -10,40 +10,47 @@ async function openAgent(page: Page) {
   if (await capsule.isVisible()) await capsule.click();
 }
 
+// The assistant's conversation is the tab's chat on the server. These tests
+// stand in for the server's side of it: messages are recorded (their turns
+// never run), ends are recorded. What runs in a turn, and that a turn's late
+// tool calls do nothing after a start-over, is covered by the composable's
+// unit tests.
+async function recordAssistant(page: Page) {
+  const calls: { url: string; body: any }[] = [];
+  await page.route('**/api/prompt/assistant/messages', async (route) => {
+    calls.push({ url: 'messages', body: route.request().postDataJSON() });
+    await route.fulfill({ json: { chat_id: 900001, item_id: calls.length } });
+  });
+  await page.route('**/api/prompt/assistant/end', async (route) => {
+    calls.push({ url: 'end', body: route.request().postDataJSON() });
+    await route.fulfill({ json: { ended: true } });
+  });
+  const messages = () => calls.filter((c) => c.url === 'messages');
+  const ends = () => calls.filter((c) => c.url === 'end');
+  return { calls, messages, ends };
+}
+
 test.describe('tool agent after a remix', () => {
   test('Use Exact Prompt leaves the agent nothing but the text on screen', async ({ page }) => {
-    const requests: any[] = [];
-    let reply: (body: any) => any = () => ({ message: 'done', tool_calls: [] });
-    await page.route('**/api/prompt/agent/step', async (route) => {
-      const body = route.request().postDataJSON();
-      requests.push(body);
-      await route.fulfill({ json: reply(body) });
-    });
+    const { calls, messages, ends } = await recordAssistant(page);
     const agentInput = page.locator('#agent-dock textarea').last();
-    const ask = async (text: string, steps: number) => {
-      const before = requests.length;
+    const ask = async (text: string) => {
+      const before = messages().length;
       await openAgent(page);
       await agentInput.fill(text);
       await agentInput.press('Enter');
-      await expect.poll(() => requests.length).toBe(before + steps);
-    };
-    const callOnce = (name: string, args: (body: any) => object) => {
-      reply = (body) => {
-        reply = () => ({ message: 'done', tool_calls: [] });
-        return { message: '', tool_calls: [{ id: `call-${requests.length}`, name, arguments: JSON.stringify(args(body)) }] };
-      };
+      await expect.poll(() => messages().length).toBe(before + 1);
     };
 
     await openPromptToolById(page, TEST_T2I_TOOL_ID);
 
-    // The agent writes the short prompt, so its conversation spells it out.
-    await promptInput(page).fill('a fox');
-    await expect(promptInput(page)).toHaveText('a fox');
-    callOnce('set_prompt', () => ({ text: ORIGINAL }));
-    await ask('write the prompt', 2);
+    // The conversation so far is about the short prompt.
+    await promptInput(page).fill(ORIGINAL);
     await expect(promptInput(page)).toHaveText(ORIGINAL);
+    await ask('write the prompt');
+    expect(messages()[0].body.state_context.prompt).toBe(ORIGINAL);
     // Fluent writes the prompt by default, so the run renders something other than what was typed.
-    expect(requests[0].state_context.prompt_options.mode).toBe('vary');
+    expect(messages()[0].body.state_context.prompt_options.mode).toBe('vary');
 
     await toolRunButton(page).click();
     await waitForGeneratedMedia(page, {});
@@ -52,29 +59,24 @@ test.describe('tool agent after a remix', () => {
     await expect(promptInput(page)).not.toHaveText(ORIGINAL);
     const rendered = await promptInput(page).innerText();
 
-    // The agent's edit lands on what's on screen, and what it was sent can't
-    // bring the short prompt back.
-    const firstRequest = requests.length;
-    callOnce('edit_prompt', (body) => ({ old_string: body.state_context.prompt.slice(0, 10), new_string: 'EDITED' }));
-    await ask('change the fox to a lynx', 2);
+    // The remix ends the conversation that spelled out the short prompt...
+    await expect.poll(() => ends().length).toBe(1);
+    const scopeKey = messages()[0].body.scope_key;
+    expect(ends()[0].body).toEqual({ scope_key: scopeKey });
 
-    const sent = JSON.stringify(requests.slice(firstRequest));
-    expect(sent).not.toContain(ORIGINAL);
-    expect(requests[firstRequest].state_context.prompt).toBe(rendered);
-    expect(requests[firstRequest].state_context.prompt_options.mode).toBe('direct');
-    await expect(promptInput(page)).toHaveText(`EDITED${rendered.slice(10)}`);
+    // ...so the next message opens a new one that carries only what's on screen.
+    const firstAfter = calls.length;
+    await ask('change the fox to a lynx');
+    const after = calls.slice(firstAfter);
+    expect(JSON.stringify(after)).not.toContain(ORIGINAL);
+    const next = messages().at(-1)!.body;
+    expect(next.scope_key).toBe(scopeKey);
+    expect(next.state_context.prompt).toBe(rendered);
+    expect(next.state_context.prompt_options.mode).toBe('direct');
   });
 
-  test('a remix during an agent run drops what the run was about to do', async ({ page }) => {
-    let answer: (() => void) | undefined;
-    let requests = 0;
-    await page.route('**/api/prompt/agent/step', async (route) => {
-      requests += 1;
-      await new Promise<void>((resolve) => { answer = resolve; });
-      await route.fulfill({
-        json: { message: '', tool_calls: [{ id: 'stale', name: 'set_prompt', arguments: JSON.stringify({ text: 'stale edit' }) }] },
-      });
-    });
+  test('a remix during an agent run ends that run', async ({ page }) => {
+    const { messages, ends } = await recordAssistant(page);
 
     await openPromptToolById(page, TEST_T2I_TOOL_ID);
     await promptInput(page).fill(ORIGINAL);
@@ -88,17 +90,16 @@ test.describe('tool agent after a remix', () => {
     await openAgent(page);
     await agentInput.fill('change the fox to a lynx');
     await agentInput.press('Enter');
-    await expect.poll(() => requests).toBe(1);
+    await expect.poll(() => messages().length).toBe(1);
+    // The turn is running (nothing ends it here): the send button offers Stop.
+    await expect(page.locator('#agent-dock').getByTitle('Stop')).toBeVisible();
 
     await page.getByRole('button', { name: 'Use Exact Prompt' }).click();
     await expect(promptInput(page)).not.toHaveText(ORIGINAL);
     const rendered = await promptInput(page).innerText();
-    const settled = page.waitForResponse('**/api/prompt/agent/step');
-    answer!();
-    await settled;
-    await page.waitForTimeout(500);
-
+    await expect.poll(() => ends().length).toBe(1);
+    await expect(page.locator('#agent-dock').getByTitle('Stop')).toHaveCount(0);
     await expect(promptInput(page)).toHaveText(rendered);
-    expect(requests).toBe(1);
+    expect(messages().length).toBe(1);
   });
 });
