@@ -91,13 +91,18 @@ def script() -> dict:
 
 
 def next_turn() -> list:
+    import fcntl
+
     pos_file = Path(SCRIPT + ".pos")
-    try:
-        pos = int(pos_file.read_text())
-    except (OSError, ValueError):
-        pos = 0
+    # Several fake agents can start at once: take the turn under a lock so no two play the same one.
+    with open(SCRIPT + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            pos = int(pos_file.read_text())
+        except (OSError, ValueError):
+            pos = 0
+        pos_file.write_text(str(pos + 1))
     turns = script().get("turns") or []
-    pos_file.write_text(str(pos + 1))
     return turns[pos] if pos < len(turns) else [{"text": "(no more script)"}]
 
 
