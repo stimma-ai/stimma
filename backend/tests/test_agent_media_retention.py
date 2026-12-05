@@ -172,7 +172,7 @@ async def test_unshown_drafts_and_promoted_member_survive_correctly(generation_d
 
 def test_upgrade_reconciles_only_evidenced_owners(tmp_path):
     from alembic import command
-    from sqlalchemy import create_engine
+    from sqlalchemy import create_engine, text as sa_text
     from sqlalchemy.orm import Session
     from database import ChatItem, GenerationJob
     from utils.migrations import get_alembic_config
@@ -182,9 +182,12 @@ def test_upgrade_reconciles_only_evidenced_owners(tmp_path):
     command.upgrade(config, "retirestp01")
     engine = create_engine(f"sqlite:///{dbfile}")
     with Session(engine) as s:
-        chat = Chat(name="Historical")
-        s.add(chat)
-        s.flush()
+        # Chats go in as plain rows: the model may have columns added after this revision.
+        def add_chat(name):
+            return s.execute(sa_text("INSERT INTO chats (name, created_at, updated_at) "
+                                     "VALUES (:name, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"),
+                             {"name": name}).lastrowid
+        chat_id = add_chat("Historical")
         def media(name, source, **meta):
             item = MediaItem(file_path=str(tmp_path / name), file_hash=name, file_size=1, file_format="png",
                              width=1, height=1, megapixels=0.000001,
@@ -200,16 +203,13 @@ def test_upgrade_reconciles_only_evidenced_owners(tmp_path):
         job = GenerationJob(status="failed", generator_type="test", generator_name="test",
                             model_name="test", folder_path=str(tmp_path),
                             parameters=json.dumps({"input_media_ids": [source], "input_videos": ["media:²", "media:" + "9" * 5000]}))
-        s.add_all([job, ChatItem(chat_id=chat.id, item_type="tool_call", tool_call_id="one", tool_name="create_layout"),
-                   ChatItem(chat_id=chat.id, item_type="tool_result", tool_call_id="one",
+        s.add_all([job, ChatItem(chat_id=chat_id, item_type="tool_call", tool_call_id="one", tool_name="create_layout"),
+                   ChatItem(chat_id=chat_id, item_type="tool_result", tool_call_id="one",
                             tool_result=json.dumps({"media_id": draft}))])
         s.flush()
-        other = Chat(name="Also shown here")
-        s.add(other)
-        s.flush()
-        other_id = other.id
+        other_id = add_chat("Also shown here")
         s.add(MediaOwner(media_id=draft, root_kind="chat", root_id=str(other_id), role="intermediate"))
-        chat_id, job_id = chat.id, job.id
+        job_id = job.id
         s.commit()
     command.upgrade(config, "head")
     with Session(engine) as s:
