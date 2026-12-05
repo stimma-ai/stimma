@@ -743,3 +743,35 @@ test('Stop while the start-over is retried sends nothing and keeps the text out'
     server.restore()
   }
 })
+
+test('Stop while a start-over is still on its way sends nothing', async () => {
+  const { server, socket, scope, agent } = setup()
+  try {
+    const first = agent.send('hello')
+    await settle()
+    socket.emit('scoped_turn_ended', ended(7))
+    await first
+
+    let release!: () => void
+    const realPost = axios.post
+    ;(axios as any).post = async (url: string, body: any) => {
+      if (url.endsWith('/assistant/end')) await new Promise<void>((resolve) => { release = resolve })
+      return realPost(url, body)
+    }
+    const clearing = agent.send('/clear')
+    await settle()
+    const sending = agent.send('make it a cat')
+    await settle()
+    agent.stop()
+    release()
+    await clearing
+    await sending
+    await settle()
+    assert.deepEqual(server.posts.filter((p) => p.url.endsWith('/assistant/messages')).map((p) => p.body.text), ['hello'])
+    assert.equal(agent.unsent.value, '')
+    assert.equal(agent.running.value, false)
+    scope.stop()
+  } finally {
+    server.restore()
+  }
+})

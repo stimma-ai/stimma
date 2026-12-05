@@ -554,6 +554,11 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
         return 'unsent'
       }
     }
+    // Stop can also land while an end that was already on its way settles.
+    if (stopBeforeChat) {
+      seenText = seenBeforeTurn
+      return 'stopped'
+    }
 
     const current: Turn = { chatId, posted: false, toolsRun: 0, finish: () => {} }
     const ended = new Promise<TurnEnd>((resolve) => {
