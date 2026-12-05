@@ -1,6 +1,6 @@
 """Model calls outside a chat turn ("small calls") on the Claude and Antigravity plans.
 
-Chat titles, quick tasks, the tool screen's assistant, Fluent, Improve and the
+Chat titles, quick tasks, Fluent, Improve and the
 rest go through ``llm.llm_completion``. On a ChatGPT plan, an API key, a local
 server or Stimma Cloud that is one HTTP request. A Claude or Antigravity plan
 has no API Stimma may call: each small call is a session of the plan's own
@@ -30,11 +30,10 @@ plan's session:
 
 Outside a thread, a message list with an assistant or tool turn is refused
 (``ReplayRefused``), whoever sends it. Images in the messages go along as
-images. A caller that offers tools (the tool screen's assistant)
-gets them described in the system prompt; the model writes each call as a
-``<tool_call>`` block, read back into ordinary tool calls (one more try when a
-block can't be read). Structured output stays what it is for every model: the
-caller's prompt asks for JSON and the caller parses the text.
+images. No tools are offered here (a call offering them is refused): the tool
+screen's assistant is a scoped chat, whose plan agent gets its tools over MCP.
+Structured output stays what it is for every model: the caller's prompt asks
+for JSON and the caller parses the text.
 
 Every call (each turn of a thread, too) takes its turn from ``plan_pacing`` (a few at once per plan, a
 modest start rate, people ahead of background work, a pause after a plan
@@ -60,7 +59,7 @@ from typing import Any, Awaitable, Callable, Optional
 
 from core.logging import get_logger
 import llm_threads
-from llm import FinishReason, LLMResponse, ToolCall, Usage
+from llm import FinishReason, LLMResponse, Usage
 from llm_resolver import LLMUnavailableError
 from llm_threads import Thread, ThreadLost
 
@@ -98,25 +97,6 @@ def handles(config: Any) -> bool:
 # ---------------------------------------------------------------------------
 # One prompt from a caller's messages
 # ---------------------------------------------------------------------------
-
-TOOLS_SECTION = """\
-# Tools
-
-You can use the tools listed below. To call one, write a block like this in your reply, \
-one block per call, with the arguments as a JSON object:
-
-<tool_call>{"name": "tool_name", "arguments": {"argument": "value"}}</tool_call>
-
-The calls run after your reply ends and their results come back to you. Call only the \
-tools listed here, and only when the request needs them.
-
-<tools>
-{tools}
-</tools>"""
-
-RETRY_NOTE = ("Your last reply had a <tool_call> block that couldn't be read. Reply again, writing each call "
-              "as <tool_call>{\"name\": ..., \"arguments\": {...}}</tool_call> with valid JSON and a tool name "
-              "from the list.")
 
 _DATA_URL = re.compile(r"^data:(?P<type>image/[A-Za-z0-9.+-]+);base64,(?P<data>.+)$", re.S)
 
@@ -167,26 +147,6 @@ def _text_and_images(content: Any, images: list[dict]) -> str:
     return "\n".join(p for p in parts if p)
 
 
-def _tool_specs(tools: list[dict]) -> str:
-    specs = []
-    for tool in tools:
-        function = tool.get("function") if isinstance(tool, dict) and "function" in tool else tool
-        if not isinstance(function, dict) or not function.get("name"):
-            continue
-        specs.append({"name": function["name"], "description": function.get("description") or "",
-                      "parameters": function.get("parameters") or {"type": "object", "properties": {}}})
-    return json.dumps(specs, ensure_ascii=False, indent=2)
-
-
-def tool_names(tools: Optional[list[dict]]) -> set[str]:
-    names = set()
-    for tool in tools or []:
-        function = tool.get("function") if isinstance(tool, dict) and "function" in tool else tool
-        if isinstance(function, dict) and function.get("name"):
-            names.add(str(function["name"]))
-    return names
-
-
 class ReplayRefused(RuntimeError):
     """A caller sent a conversation to a plan outside a thread: a programming error, never sent."""
 
@@ -195,11 +155,11 @@ def _replays(turns: list[dict]) -> bool:
     return any(m.get("role") not in ("user", None) for m in turns)
 
 
-def render(messages: list[dict], tools: Optional[list[dict]] = None, *, new_only: bool = False) -> Rendered:
+def render(messages: list[dict], *, new_only: bool = False) -> Rendered:
     """One system prompt and one prompt from a caller's chat messages.
 
     ``new_only``: the next turn of a thread, only what follows the last assistant
-    turn (a user message, or the results of the tool calls it made). Otherwise
+    turn. Otherwise
     the messages are one self-contained request; one with an assistant or tool
     turn is refused (``ReplayRefused``)."""
     images: list[dict] = []
@@ -213,15 +173,10 @@ def render(messages: list[dict], tools: Optional[list[dict]] = None, *, new_only
                 system_parts.append(text.strip())
         else:
             turns.append(message)
-    if tools:
-        system_parts.append(TOOLS_SECTION.replace("{tools}", _tool_specs(tools)))
     system = "\n\n".join(system_parts)
 
-    names: dict[str, str] = {}
     if new_only:
         last = max((i for i, m in enumerate(turns) if m.get("role") == "assistant"), default=-1)
-        for call in (turns[last].get("tool_calls") or []) if last >= 0 else []:
-            names[str(call.get("id") or "")] = str((call.get("function") or {}).get("name") or "")
         turns = turns[last + 1:]
         if not turns:
             raise ReplayRefused("a thread's next turn has nothing new to send")
@@ -231,30 +186,9 @@ def render(messages: list[dict], tools: Optional[list[dict]] = None, *, new_only
 
     if len(turns) == 1 and turns[0].get("role") in ("user", None):
         return Rendered(system=system, text=_text_and_images(turns[0].get("content"), images), images=images)
-    # Several user messages, or a thread's tool results: in order, one after another.
-    blocks = []
-    for message in turns:
-        text = _text_and_images(message.get("content"), images).strip()
-        if message.get("role") == "tool":
-            name = message.get("name") or names.get(str(message.get("tool_call_id") or ""), "")
-            blocks.append(f'<tool_result name="{name}">\n{text}\n</tool_result>')
-        elif text:
-            blocks.append(text)
+    # Several user messages: in order, one after another.
+    blocks = [text for message in turns if (text := _text_and_images(message.get("content"), images).strip())]
     return Rendered(system=system, text="\n\n".join(blocks), images=images)
-
-
-def read_reply(text: str, offered: set[str]) -> tuple[str, list[ToolCall], bool]:
-    """(content, tool calls, unreadable) from the model's text: ``<tool_call>`` blocks become calls."""
-    from .drivers.repair import has_markup, parse_markup
-
-    if not offered or not has_markup(text):
-        return text, [], False
-    content, parts = parse_markup(text, offered)
-    if not parts:
-        return text, [], True
-    calls = [ToolCall(id=part.tool_call_id, name=part.tool_name, arguments=json.dumps(part.args, ensure_ascii=False))
-             for part in parts]
-    return content, calls, False
 
 
 # ---------------------------------------------------------------------------
@@ -302,30 +236,22 @@ async def complete(config: Any, messages: list[dict], *, tools: Optional[list[di
     In a thread (``thread``, else ``llm_threads.current()``) that goes on, only
     what follows the last assistant turn is sent, resuming the thread's session;
     otherwise the messages must be one self-contained request, and in a thread
-    the session they open is kept for its next turn."""
+    the session they open is kept for its next turn. Tools are never offered
+    to a plan here: a chat (scoped chats included) gives the plan's own agent
+    Stimma's tools over MCP."""
+    if tools:
+        raise PlanCallError(errors.TurnError(
+            "harness_error", "This model can't use tools outside a chat. Choose another model for this.",
+            raw="tools offered to a plan small call"))
     kind = str(getattr(config, "provider_kind", ""))
     thread = thread if thread is not None else llm_threads.current()
     resuming = thread is not None and thread.continues(config)
     if thread is not None and not resuming and thread.held:
         thread.end()   # another model, or started over: that conversation is done
-    rendered = render(messages, tools, new_only=resuming)
-    offered = tool_names(tools)
+    rendered = render(messages, new_only=resuming)
     began = time.monotonic()
     reply = await _call(kind, config, rendered, thread=thread)
-    content, calls, unreadable = read_reply(reply.text, offered)
-    if unreadable:
-        log.info("small call: a tool call couldn't be read; asking once more", kind=kind)
-        if thread is not None:   # the thread's next turn: the note alone
-            again = Rendered(system=rendered.system, text=RETRY_NOTE)
-        else:
-            again = Rendered(system=rendered.system, text=f"{rendered.text}\n\n{RETRY_NOTE}", images=rendered.images)
-        retry = await _call(kind, config, again, thread=thread)
-        content, calls, unreadable = read_reply(retry.text, offered)
-        if unreadable:
-            content = retry.text  # the model's words, as they are
-        retry.start_ms += reply.start_ms
-        retry.model_ms += reply.model_ms
-        reply = retry
+    content = reply.text
     elapsed = time.monotonic() - began
     usage = Usage(
         prompt_tokens=int(reply.usage.get("input_tokens") or 0),
@@ -336,8 +262,8 @@ async def complete(config: Any, messages: list[dict], *, tools: Optional[list[di
     )
     usage.total_tokens = usage.prompt_tokens + usage.completion_tokens
     response = LLMResponse(
-        content=content.strip(), thinking=reply.thinking.strip() or None, tool_calls=calls,
-        finish_reason=FinishReason.TOOL_CALLS if calls else FinishReason.STOP, usage=usage,
+        content=content.strip(), thinking=reply.thinking.strip() or None, tool_calls=[],
+        finish_reason=FinishReason.STOP, usage=usage,
         model=reply.model or str(getattr(config, "model", "") or ""), elapsed_seconds=elapsed,
     )
     if usage.completion_tokens and elapsed > 0:

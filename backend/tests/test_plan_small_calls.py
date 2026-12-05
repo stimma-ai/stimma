@@ -222,50 +222,17 @@ class TestClaude:
         prompt = next(r for r in world.runs() if "prompt" in r)
         assert prompt["images"] == ["image/jpeg"] and prompt["prompt"].startswith("Describe this.")
 
-    async def test_the_tool_screen_assistant_gets_tool_calls_back(self, world):
-        import llm_threads
-        from llm import FinishReason, llm_completion
-
-        tools = [{"type": "function", "function": {"name": "set_prompt", "description": "Replace the prompt.",
-                                                    "parameters": {"type": "object",
-                                                                   "properties": {"text": {"type": "string"}}}}}]
-        world.reply(text=['<tool_call>{"name": "set_prompt", "arguments": {"text": "a fox"}}</tool_call>',
-                          'Done.\n<tool_call>{"name": "set_prompt", "arguments": {"text": "a red fox"}}</tool_call>'])
-        config = await fast_config()
-        history = [{"role": "system", "content": "You edit prompts."},
-                   {"role": "user", "content": "make it a fox"}]
-        thread = llm_threads.Thread()
-        with llm_threads.using(thread):
-            first = await llm_completion(config, history, tools=tools)
-            history += [{"role": "assistant", "content": "", "tool_calls": [
-                            {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}
-                            for c in first.tool_calls]},
-                        {"role": "tool", "tool_call_id": first.tool_calls[0].id, "content": "ok"},
-                        {"role": "assistant", "content": "Set."},
-                        {"role": "user", "content": "now red"}]
-            response = await llm_completion(config, history, tools=tools)
-        assert response.finish_reason == FinishReason.TOOL_CALLS
-        assert [(c.name, json.loads(c.arguments)) for c in response.tool_calls] == [("set_prompt", {"text": "a red fox"})]
-        assert response.content == "Done."
-        await small_calls.drain()
-        run = next(r for r in world.runs() if r.get("initialize"))
-        system = run["argv"][run["argv"].index("--system-prompt") + 1]
-        assert system.startswith("You edit prompts.") and '"name": "set_prompt"' in system
-        prompts = [r for r in world.runs() if "prompt" in r]
-        assert [p["prompt"] for p in prompts] == ["make it a fox", "now red"], "only what's new travels"
-        assert prompts[1]["resumed"] and prompts[1]["session"] == prompts[0]["session"] == thread.session_id
-
-    async def test_an_unreadable_tool_call_is_asked_for_once_more(self, world):
+    async def test_tools_are_never_offered_to_a_plan_here(self, world):
+        """The tool screen's assistant is a scoped chat now (its plan agent gets the tools over MCP);
+        a small call that offers tools is refused before any program starts."""
         from llm import llm_completion
 
         tools = [{"type": "function", "function": {"name": "set_prompt", "parameters": {"type": "object"}}}]
-        world.reply(text=['<tool_call>{"name": "set_prompt", "arguments": {broken</tool_call>',
-                          '<tool_call>{"name": "set_prompt", "arguments": {"text": "x"}}</tool_call>'])
         config = await fast_config()
-        response = await llm_completion(config, [{"role": "user", "content": "go"}], tools=tools)
-        assert [c.name for c in response.tool_calls] == ["set_prompt"]
-        prompts = [r["prompt"] for r in world.runs() if "prompt" in r]
-        assert len(prompts) == 2 and small_calls.RETRY_NOTE in prompts[1]
+        with pytest.raises(small_calls.PlanCallError) as raised:
+            await llm_completion(config, [{"role": "user", "content": "go"}], tools=tools)
+        assert raised.value.error.error_type == "harness_error"
+        assert world.runs() == []
 
     async def test_streaming_callers_get_whole_replies(self, world):
         from llm import llm_stream_text
@@ -607,25 +574,11 @@ def test_several_user_messages_are_one_request():
 def test_a_threads_next_turn_is_only_what_follows_the_last_reply():
     history = [{"role": "system", "content": "You edit prompts."},
                {"role": "user", "content": "make it a fox"},
-               {"role": "assistant", "content": "", "tool_calls": [
-                   {"id": "c1", "type": "function", "function": {"name": "set_prompt", "arguments": "{}"}}]},
-               {"role": "tool", "tool_call_id": "c1", "content": "ok"}]
+               {"role": "assistant", "content": "Done."},
+               {"role": "user", "content": "now red"}]
     rendered = small_calls.render(history, new_only=True)
     assert rendered.system == "You edit prompts."
-    assert rendered.text == '<tool_result name="set_prompt">\nok\n</tool_result>'
-    assert small_calls.render([*history, {"role": "assistant", "content": "Done."},
-                               {"role": "user", "content": "now red"}], new_only=True).text == "now red"
-
-
-def test_tool_markup_inside_code_is_not_a_call():
-    content, calls, unreadable = small_calls.read_reply(
-        'Use `<tool_call>{"name": "set_prompt", "arguments": {}}</tool_call>` like this.', {"set_prompt"})
-    assert calls == [] and not unreadable and content.startswith("Use")
-
-
-def test_without_tools_markup_is_just_text():
-    text = '<tool_call>{"name": "x"}</tool_call>'
-    assert small_calls.read_reply(text, set()) == (text, [], False)
+    assert rendered.text == "now red"
 
 
 async def test_the_cap_is_per_plan():

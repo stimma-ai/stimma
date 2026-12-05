@@ -104,21 +104,6 @@ class TestClaudeThreads:
         api = type("Config", (), {"provider_kind": "openai", "model": "m"})()
         assert llm_threads.Thread().continues(api) and llm_threads.Thread().continues(api, restart=True)
 
-    async def test_an_unreadable_tool_call_is_asked_again_in_the_same_session(self, world):
-        from llm import llm_completion
-
-        tools = [{"type": "function", "function": {"name": "set_prompt", "parameters": {"type": "object"}}}]
-        world.reply(text=['<tool_call>{"name": "set_prompt", "arguments": {broken</tool_call>',
-                          '<tool_call>{"name": "set_prompt", "arguments": {"text": "x"}}</tool_call>'])
-        config = await fast_config()
-        thread = llm_threads.Thread()
-        with llm_threads.using(thread):
-            response = await llm_completion(config, [{"role": "user", "content": "go"}], tools=tools)
-        assert [c.name for c in response.tool_calls] == ["set_prompt"]
-        prompts = _prompts(world)
-        assert [p["prompt"] for p in prompts] == ["go", small_calls.RETRY_NOTE]
-        assert prompts[1]["resumed"] and prompts[1]["session"] == prompts[0]["session"]
-
     async def test_each_turn_takes_its_own_pacing_turn(self, world, monkeypatch):
         from agent_runtime import plan_pacing
 
@@ -350,38 +335,18 @@ class TestClaudeSessionRemoval:
         monkeypatch.setattr(small_calls, "_BOOT", "a later run")
         assert await small_calls.sweep_threads() == 1 and _claude_sessions(world) == []
 
-    async def test_a_prompt_assistant_thread_let_go_removes_its_session(self, world, editor_threads, monkeypatch):
+    async def test_an_editor_thread_let_go_removes_its_session(self, world, editor_threads, monkeypatch):
         from routes import prompt_enhancement
 
         monkeypatch.setattr(prompt_enhancement, "PROMPT_AGENT_THREADS_MAX", 1)
-        world.reply(text=["Hi.", "Hello."])
-        await _step([{"role": "user", "content": "a"}], session_id="editor-1")
-        await _step([{"role": "user", "content": "b"}], session_id="editor-2")
+        world.reply(text=["A fox.", "A cat.", "A bird."])
+        await _enhance([], "a dog", "a fox", session_id="editor-1")
+        await _enhance([], "a dog", "a cat", session_id="editor-2")
         await small_calls.drain()
         assert len(_claude_sessions(world)) == 1, "the first conversation's session went with it"
-        await _step([{"role": "user", "content": "c"}], session_id=None)
+        await _enhance([], "a dog", "a bird", session_id=None)
         await small_calls.drain()
-        assert len(_claude_sessions(world)) == 1, "a step without a conversation id keeps nothing"
-
-
-# ---------------------------------------------------------------------------
-# The tool screen's prompt assistant: one thread per editor conversation
-# ---------------------------------------------------------------------------
-
-FOX = '<tool_call>{"name": "set_prompt", "arguments": {"text": "a fox"}}</tool_call>'
-
-
-def _assistant(result) -> dict:
-    calls = [{"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}
-             for c in result.tool_calls]
-    return {"role": "assistant", "content": result.message or None, **({"tool_calls": calls} if calls else {})}
-
-
-async def _step(history, session_id="editor-1"):
-    from routes.prompt_enhancement import AgentStepRequest, agent_step
-
-    return await agent_step(AgentStepRequest(conversation_history=history, session_id=session_id,
-                                             state_context={"prompt": "a dog"}))
+        assert len(_claude_sessions(world)) == 1, "a request without a conversation id keeps nothing"
 
 
 @pytest.fixture
@@ -391,151 +356,6 @@ def editor_threads():
     prompt_enhancement._PROMPT_AGENT_THREADS.clear()
     yield prompt_enhancement._PROMPT_AGENT_THREADS
     prompt_enhancement._PROMPT_AGENT_THREADS.clear()
-
-
-class TestPromptAssistant:
-    async def test_each_step_sends_only_whats_new(self, world, editor_threads):
-        world.reply(text=[FOX, "Done.", "Made it red."])
-        history = [{"role": "user", "content": "make it a fox"}]
-        first = await _step(history)
-        assert [c.name for c in first.tool_calls] == ["set_prompt"]
-        history += [_assistant(first), {"role": "tool", "tool_call_id": first.tool_calls[0].id, "content": "ok"}]
-        second = await _step(history)
-        assert second.message == "Done." and not second.tool_calls
-        history += [_assistant(second), {"role": "user", "content": "now red"}]
-        third = await _step(history)
-        assert third.message == "Made it red."
-        await small_calls.drain()
-        prompts = _prompts(world)
-        assert [p["resumed"] for p in prompts] == [False, True, True]
-        assert len({p["session"] for p in prompts}) == 1
-        assert "make it a fox" in prompts[0]["prompt"] and '"prompt": "a dog"' in prompts[0]["prompt"]
-        assert prompts[1]["prompt"] == '<tool_result name="set_prompt">\nok\n</tool_result>'
-        assert prompts[2]["prompt"].endswith("now red") and "make it a fox" not in prompts[2]["prompt"]
-        assert "<tool_call>" not in prompts[2]["prompt"] and "Done." not in prompts[2]["prompt"]
-
-    async def test_a_lost_session_goes_on_with_one_self_contained_message(self, world, editor_threads):
-        world.reply(text=["Hi.", "Made it red."])
-        history = [{"role": "user", "content": "make it a fox"}]
-        first = await _step(history)
-        for kept in _claude_sessions(world):   # gone from Claude Code's store
-            kept.unlink()
-        history += [_assistant(first), {"role": "user", "content": "now red"}]
-        again = await _step(history)
-        assert again.message == "Made it red."
-        await small_calls.drain()
-        prompts = _prompts(world)
-        assert [p["resumed"] for p in prompts] == [False, False] and prompts[0]["session"] != prompts[1]["session"]
-        summary = prompts[1]["prompt"]
-        assert summary.endswith("now red") and "We've been working on this prompt together" in summary
-        assert "make it a fox" not in summary and "Hi." not in summary and "<assistant>" not in summary
-        assert '"prompt": "a dog"' in summary, "the editor's current state goes along"
-
-    async def test_a_conversation_the_session_doesnt_match_starts_a_new_thread(self, world, editor_threads):
-        world.reply(text=[FOX, "Done.", "Sure."])
-        history = [{"role": "user", "content": "make it a fox"}]
-        first = await _step(history)
-        history += [_assistant(first), {"role": "tool", "tool_call_id": first.tool_calls[0].id, "content": "ok"}]
-        await _step(history)
-        # The editor dropped that turn (its next step failed) and asks something else.
-        retry = [{"role": "user", "content": "make it a fox"}, _assistant(first),
-                 {"role": "tool", "tool_call_id": first.tool_calls[0].id, "content": "ok"}]
-        await _step(retry)
-        await small_calls.drain()
-        prompts = _prompts(world)
-        assert [p["resumed"] for p in prompts] == [False, True, False]
-        assert "What you already did for this request:\n- set_prompt: ok" in prompts[2]["prompt"]
-
-    async def test_a_step_without_a_conversation_id_ends_its_thread(self, world, editor_threads, monkeypatch):
-        ended = []
-        monkeypatch.setattr(small_calls, "end_thread", lambda state: ended.append(state["session_id"]))
-        await _step([{"role": "user", "content": "make it a fox"}], session_id=None)
-        assert len(ended) == 1 and not editor_threads
-
-    async def test_on_an_api_model_the_history_goes_as_before(self, world, editor_threads, monkeypatch):
-        import llm as llm_module
-        from llm import FinishReason, LLMResponse
-
-        api = type("Config", (), {"provider_kind": "openai", "model": "gpt", "max_context_tokens": 128000,
-                                  "get_model": lambda self: "gpt", "get_api_base": lambda self: "http://x"})()
-        seen = []
-
-        async def completion(config, messages, **kw):
-            seen.append(([m["role"] for m in messages], llm_threads.current().held))
-            return LLMResponse(content="ok", finish_reason=FinishReason.STOP)
-
-        async def resolve(role, project_id=None):
-            return api
-
-        monkeypatch.setattr(llm_module, "llm_completion", completion)
-        monkeypatch.setattr("llm_resolver.get_effective_llm_config", resolve)
-        await _step([{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"},
-                     {"role": "user", "content": "c"}])
-        assert seen == [(["system", "user", "assistant", "user"], False)]
-
-
-class TestPromptAssistantSwitches:
-    async def test_a_step_on_another_model_ends_the_kept_session(self, world, editor_threads, monkeypatch):
-        """Claude, then a local model, then Claude again: the old Claude session is never resumed."""
-        import llm as llm_module
-        import llm_resolver
-        from llm import FinishReason, LLMResponse
-
-        world.reply(text=["Made it a fox.", "Made it red."])
-        history = [{"role": "user", "content": "make it a fox"}]
-        first = await _step(history)
-        await small_calls.drain()
-        [opened] = _claude_sessions(world)
-
-        local = type("Config", (), {"provider_kind": "local", "model": "qwen", "model_route_id": "local-1:qwen",
-                                    "max_context_tokens": 32000, "get_model": lambda self: "qwen",
-                                    "get_api_base": lambda self: "http://127.0.0.1:8000/v1"})()
-        real_resolve, real_completion = llm_resolver.get_effective_llm_config, llm_module.llm_completion
-
-        async def resolve(role, project_id=None):
-            return local
-
-        async def completion(config, messages, **kw):
-            return LLMResponse(content="Made it blue.", finish_reason=FinishReason.STOP)
-
-        monkeypatch.setattr(llm_resolver, "get_effective_llm_config", resolve)
-        monkeypatch.setattr(llm_module, "llm_completion", completion)
-        history += [_assistant(first), {"role": "user", "content": "now blue"}]
-        second = await _step(history)
-        await small_calls.drain()
-        assert not opened.exists(), "the Claude session ended when another model took the step"
-
-        monkeypatch.setattr(llm_resolver, "get_effective_llm_config", real_resolve)
-        monkeypatch.setattr(llm_module, "llm_completion", real_completion)
-        history += [_assistant(second), {"role": "user", "content": "now red"}]
-        third = await _step(history)
-        assert third.message == "Made it red."
-        await small_calls.drain()
-        prompts = _prompts(world)
-        assert [p["resumed"] for p in prompts] == [False, False]
-        assert "We've been working on this prompt together" in prompts[1]["prompt"]
-
-    async def test_a_conversation_whose_latest_reply_isnt_the_sessions_starts_over(self, world, editor_threads):
-        world.reply(text=["Hi.", "Sure."])
-        history = [{"role": "user", "content": "make it a fox"}]
-        first = await _step(history)
-        # Same number of replies, but the latest isn't the one this session gave.
-        history += [{"role": "assistant", "content": "Something else said this."}, {"role": "user", "content": "ok"}]
-        await _step(history)
-        await small_calls.drain()
-        assert first.message == "Hi." and [p["resumed"] for p in _prompts(world)] == [False, False]
-
-    async def test_the_editor_starting_over_ends_its_thread(self, world, editor_threads):
-        from routes.prompt_enhancement import AgentEndRequest, end_prompt_agent_conversation
-
-        world.reply(text=["Hi."])
-        await _step([{"role": "user", "content": "make it a fox"}])
-        await small_calls.drain()
-        assert len(_claude_sessions(world)) == 1
-        assert await end_prompt_agent_conversation(AgentEndRequest(session_id="editor-1")) == {"ended": True}
-        await small_calls.drain()
-        assert _claude_sessions(world) == [] and not editor_threads
-        assert await end_prompt_agent_conversation(AgentEndRequest(session_id="editor-1")) == {"ended": False}
 
 
 # ---------------------------------------------------------------------------

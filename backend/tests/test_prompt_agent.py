@@ -1,10 +1,6 @@
-"""Tests for the prompt-editor mini-agent endpoint and tool schemas."""
+"""The tool screen's assistant: its tool schemas, its kind and what its messages carry."""
 import json
-from dataclasses import dataclass, field
-from typing import List
-from unittest.mock import patch, AsyncMock
-
-import httpx
+from unittest.mock import patch
 
 from prompt_agent_tools import TOOL_SCHEMAS, TOOL_NAMES
 
@@ -130,278 +126,69 @@ def test_agent_system_prompt_has_notes_principle():
     assert "set_instructions" in sp
 
 
-# --- Endpoint wiring (LLM mocked) ------------------------------------------
+# --- The tool screen's chat: what goes to the model ---------------------------
 
-@dataclass
-class _FakeToolCall:
-    id: str
-    name: str
-    arguments: str
+def test_tool_screen_kind_runs_on_the_fast_slot_with_its_own_tools():
+    from agent_runtime import scoped
+    from prompt_agent_tools import READ_ONLY_TOOLS
 
-
-@dataclass
-class _FakeResponse:
-    content: str = ""
-    tool_calls: List[_FakeToolCall] = field(default_factory=list)
-    thinking: str | None = None
+    kind = scoped.kind("tool_screen")
+    assert kind.role == "tool_assistant" and kind.thinking is False
+    assert {t["function"]["name"] for t in kind.client_tools} == TOOL_NAMES
+    assert kind.read_only == READ_ONLY_TOOLS == {"search_loras", "read_editor"}
+    assert kind.system_prompt() and kind.needs_owner
 
 
-class _FakeConfig:
-    max_context_tokens = 200_000
-
-    def get_model(self):
-        return "fake-model"
-
-    def get_api_base(self):
-        return "http://fake-endpoint/v1"
-
-
-async def test_agent_step_returns_tool_calls():
-    from routes.prompt_enhancement import agent_step, AgentStepRequest
-    fake = _FakeResponse(content="", tool_calls=[_FakeToolCall("c1", "set_parameter",
-                                                               '{"name": "guidance", "value": 2.0}')])
-    with patch("llm_resolver.get_effective_llm_config", new=AsyncMock(return_value=_FakeConfig())), \
-         patch("agent.v2.llm_options.agent_llm_options", return_value={}), \
-         patch("llm.llm_completion", new=AsyncMock(return_value=fake)) as mock_llm:
-        result = await agent_step(AgentStepRequest(
-            conversation_history=[{"role": "user", "content": "set guidance to 2.0"}],
-            state_context={"parameters": {"guidance": 3.5},
-                           "parameter_schema": {"guidance": {"type": "number", "min": 1, "max": 10}}},
-        ))
-    assert [(tc.id, tc.name, tc.arguments) for tc in result.tool_calls] == [
-        ("c1", "set_parameter", '{"name": "guidance", "value": 2.0}')]
-    # Tools were advertised to the model.
-    assert mock_llm.call_args.kwargs["tools"] is TOOL_SCHEMAS
-    sent = mock_llm.call_args.kwargs["messages"]
-    # Exactly one system message (the stable prompt) — endpoints reject a second.
-    assert sent[0]["role"] == "system"
-    assert sum(1 for m in sent if m.get("role") == "system") == 1
-    # Live state rides as a <system-reminder> on the last user message (cache-stable).
-    last_user = [m for m in sent if m.get("role") == "user"][-1]
-    assert "<system-reminder>" in last_user["content"]
-    assert "guidance" in last_user["content"]
-
-
-async def test_agent_step_returns_text_reply():
-    from routes.prompt_enhancement import agent_step, AgentStepRequest
-    fake = _FakeResponse(content="Done — made the lighting more dramatic.", tool_calls=[])
-    with patch("llm_resolver.get_effective_llm_config", new=AsyncMock(return_value=_FakeConfig())), \
-         patch("agent.v2.llm_options.agent_llm_options", return_value={}), \
-         patch("llm.llm_completion", new=AsyncMock(return_value=fake)):
-        result = await agent_step(AgentStepRequest(
-            conversation_history=[{"role": "user", "content": "make it more cinematic"}],
-            state_context={"prompt": "a cabin"},
-        ))
-    assert result.tool_calls == []
-    assert "dramatic" in result.message
-
-
-def test_prompt_agent_budget_counts_tools_and_compacts_short_window():
-    from agent.v2.conversation import _estimate_tokens
+def test_model_facing_text_names_no_internal_fields():
     from prompts import get_prompt
-    from routes.prompt_enhancement import _prepare_prompt_agent_request
 
-    history = []
-    for turn in range(8):
-        history.extend([
-            {"role": "user", "content": f"turn-{turn} " + "u" * 4000},
-            {"role": "assistant", "content": "a" * 2000},
-        ])
-
-    messages, max_tokens = _prepare_prompt_agent_request(
-        conversation_history=history,
-        system_prompt=get_prompt("prompt_enhancement", "agent_system_prompt"),
-        reminders=["<system-reminder>{\"seed\": 1}</system-reminder>"],
-        tools=TOOL_SCHEMAS,
-        max_context_tokens=32_768,
-    )
-
-    estimated = _estimate_tokens(messages)["total"]
-    tools_overhead = len(json.dumps(TOOL_SCHEMAS)) // 4
-    # Allow a small margin for the timestamp injected after budgeting.
-    assert estimated + tools_overhead + max_tokens <= int(32_768 * 0.80) + 100
-    assert max_tokens == 8_192
-    assert any("Earlier turns were omitted" in str(m.get("content")) for m in messages)
-    assert "turn-7" in messages[-2]["content"] or "turn-7" in messages[-1]["content"]
+    texts = [get_prompt("prompt_enhancement", "agent_system_prompt"), json.dumps(TOOL_SCHEMAS)]
+    for text in texts:
+        for internal in ("state_context", "STP ", "/api/", "agent/step"):
+            assert internal not in text, internal
 
 
-def test_prompt_agent_volatile_state_stays_on_final_user_message():
-    from prompts import get_prompt
-    from routes.prompt_enhancement import _prepare_prompt_agent_request
+def test_editor_state_goes_out_with_its_guidance_taken_apart():
+    from prompt_assistant import editor_context
 
-    history = [
-        {"role": "user", "content": "first"},
-        {"role": "assistant", "content": "done"},
-        {"role": "user", "content": "second"},
-    ]
-    common = {
-        "conversation_history": history,
-        "system_prompt": get_prompt("prompt_enhancement", "agent_system_prompt"),
-        "tools": TOOL_SCHEMAS,
-        "max_context_tokens": 128_000,
-    }
-    first, first_max = _prepare_prompt_agent_request(
-        **common,
-        reminders=["<system-reminder>{\"seed\": 1}</system-reminder>"],
-    )
-    second, second_max = _prepare_prompt_agent_request(
-        **common,
-        reminders=["<system-reminder>{\"seed\": 2}</system-reminder>"],
-    )
-
-    assert first_max == second_max
-    assert first[:-1] == second[:-1]
-    assert '"seed": 1' in first[-1]["content"]
-    assert '"seed": 2' in second[-1]["content"]
+    text = editor_context({
+        "parameters": {"guidance": 3.5},
+        "notes": {"instructions": "keep it warm", "skill_guidance": "Always use film grain."},
+        "active_elements": {"elements": [{"name": "Red hat", "instructions": "Put a red hat on them."}]},
+    })
+    assert '"guidance": 3.5' in text and "keep it warm" in text
+    # Guidance reads as instructions, not as data in the state.
+    assert "Skill guidance for this tool" in text and "Always use film grain." in text
+    state = text.split("```json\n", 1)[1].split("\n```", 1)[0]
+    assert "skill_guidance" not in state and "Put a red hat on them." not in state
+    assert "read_editor" in text
 
 
-def _prepared_history(history):
-    from prompts import get_prompt
-    from routes.prompt_enhancement import _prepare_prompt_agent_request
+def test_hand_edit_is_written_before_the_message():
+    from prompt_assistant import render_screen_edits
 
-    messages, _ = _prepare_prompt_agent_request(
-        conversation_history=history,
-        system_prompt=get_prompt("prompt_enhancement", "agent_system_prompt"),
-        reminders=["<system-reminder>{}</system-reminder>"],
-        tools=TOOL_SCHEMAS,
-        max_context_tokens=128_000,
-    )
-    return messages[1:]
-
-
-def test_hand_edit_is_written_into_the_turn_it_preceded():
-    sent = _prepared_history([
-        {"role": "user", "content": "write a lighthouse"},
-        {"role": "assistant", "content": "wrote prompt"},
-        {
-            "role": "user",
-            "content": "make it dramatic",
-            "screen_edits": [{"field": "prompt", "before": "a lighthouse", "after": "a cat"}],
-        },
-    ])
-
-    last = sent[-1]["content"]
-    assert 'Before: "a lighthouse"' in last
-    assert 'Now: "a cat"' in last
-    assert last.endswith("make it dramatic")
-    # Providers reject unknown message fields.
-    assert all("screen_edits" not in message for message in sent)
+    text = render_screen_edits("make it dramatic", [{"field": "prompt", "before": "a lighthouse", "after": "a cat"}])
+    assert 'Before: "a lighthouse"' in text and 'Now: "a cat"' in text
+    assert text.endswith("make it dramatic")
+    assert render_screen_edits("plain", []) == "plain"
+    assert render_screen_edits("plain", [{"field": "mystery", "before": "a", "after": "b"}]) == "plain"
 
 
 def test_clearing_the_prompt_tells_the_model_not_to_restore_it():
-    sent = _prepared_history([
-        {
-            "role": "user",
-            "content": "use soft morning light",
-            "screen_edits": [{"field": "prompt", "before": "a lighthouse", "after": ""}],
-        },
-    ])
+    from prompt_assistant import render_screen_edits
 
-    note = sent[-1]["content"]
+    note = render_screen_edits("use soft morning light", [{"field": "prompt", "before": "a lighthouse", "after": ""}])
     assert "emptied the prompt" in note
     assert "Write only what this message asks for" in note
     # Quoting the old text back would hand the model what it must not restore.
     assert "a lighthouse" not in note
 
 
-def test_hand_edit_note_stays_on_its_turn_and_keeps_the_prefix_stable():
-    edited_turn = {
-        "role": "user",
-        "content": "second",
-        "screen_edits": [{"field": "instructions", "before": "warm", "after": "cold"}],
-    }
-    # The note was rendered under the live state on its own turn, so compare
-    # the two requests after that turn stops being the last one.
-    later = _prepared_history([
-        {"role": "user", "content": "first"},
-        {"role": "assistant", "content": "done"},
-        edited_turn,
-        {"role": "assistant", "content": "done"},
-        {"role": "user", "content": "third"},
-    ])
-    latest = _prepared_history([
-        {"role": "user", "content": "first"},
-        {"role": "assistant", "content": "done"},
-        edited_turn,
-        {"role": "assistant", "content": "done"},
-        {"role": "user", "content": "third"},
-        {"role": "assistant", "content": "done"},
-        {"role": "user", "content": "fourth"},
-    ])
+def test_instructions_edits_are_named_for_the_user():
+    from prompt_assistant import render_screen_edits
 
-    assert later[:-1] == latest[:4]
-    assert 'Now: "cold"' in later[2]["content"]
-    assert "the Instructions" in later[2]["content"]
-    assert "<system-reminder>{}" not in later[2]["content"]
-
-
-async def test_agent_step_learns_provider_context_limit_and_retries():
-    from routes.prompt_enhancement import (
-        AgentStepRequest,
-        _PROMPT_AGENT_CONTEXT_CAPS,
-        agent_step,
-    )
-
-    config = _FakeConfig()
-    config.max_context_tokens = 128_000
-    request = httpx.Request("POST", "http://fake-endpoint/v1/chat/completions")
-    response = httpx.Response(
-        400,
-        request=request,
-        json={
-            "error": {
-                "message": (
-                    "This model's maximum context length is 32768 tokens. "
-                    "However, the request is larger."
-                )
-            }
-        },
-    )
-    overflow = httpx.HTTPStatusError("rejected", request=request, response=response)
-    payload = AgentStepRequest(
-        conversation_history=[{"role": "user", "content": "set seed to 7"}],
-        state_context={"seed": 0},
-        session_id="context-retry-test",
-    )
-
-    _PROMPT_AGENT_CONTEXT_CAPS.clear()
-    try:
-        with patch(
-            "llm_resolver.get_effective_llm_config",
-            new=AsyncMock(return_value=config),
-        ), patch(
-            "agent.v2.llm_options.agent_llm_options", return_value={}
-        ), patch(
-            "llm.llm_completion",
-            new=AsyncMock(side_effect=[overflow, _FakeResponse(content="Done")]),
-        ) as mock_llm:
-            result = await agent_step(payload)
-
-        assert result.message == "Done"
-        assert mock_llm.await_count == 2
-        assert mock_llm.await_args_list[0].kwargs["max_tokens"] == 16_384
-        assert mock_llm.await_args_list[1].kwargs["max_tokens"] == 8_192
-        assert _PROMPT_AGENT_CONTEXT_CAPS[
-            (config.get_api_base(), config.get_model())
-        ] == 32_768
-
-        # The learned cap applies before the next request, avoiding another 400.
-        with patch(
-            "llm_resolver.get_effective_llm_config",
-            new=AsyncMock(return_value=config),
-        ), patch(
-            "agent.v2.llm_options.agent_llm_options", return_value={}
-        ), patch(
-            "llm.llm_completion",
-            new=AsyncMock(return_value=_FakeResponse(content="Again")),
-        ) as learned_llm:
-            result = await agent_step(payload)
-
-        assert result.message == "Again"
-        assert learned_llm.await_count == 1
-        assert learned_llm.await_args.kwargs["max_tokens"] == 8_192
-    finally:
-        _PROMPT_AGENT_CONTEXT_CAPS.clear()
+    note = render_screen_edits("second", [{"field": "instructions", "before": "warm", "after": "cold"}])
+    assert 'Now: "cold"' in note and "the Instructions" in note
 
 
 def test_tool_schemas_match_frontend_command_surface():
@@ -426,41 +213,6 @@ def test_tool_schemas_match_frontend_command_surface():
     assert not missing_handlers, (
         f"prompt_agent_tools.py advertises tools with no ToolView.vue handler: {sorted(missing_handlers)}"
     )
-
-
-async def test_agent_step_dispatches_fluent_slot_tools():
-    from routes.prompt_enhancement import agent_step, AgentStepRequest
-
-    fake = _FakeResponse(
-        content="",
-        tool_calls=[
-            _FakeToolCall("c1", "set_slot", '{"slot": "person", "gender": ["woman"], "age": "30-39"}'),
-            _FakeToolCall("c2", "remove_slot_variant", '{"slot": "outfit", "variants": ["neon suit"]}'),
-            _FakeToolCall("c3", "set_prompting", '{"mode": "vary", "detail": "high"}'),
-        ],
-    )
-    state_context = {
-        "prompt": "A photo of a <person> in an <outfit>",
-        "prompt_options": {"mode": "vary", "detail": "medium"},
-        "prompt_choices": [
-            {"id": "person", "label": "Person", "type": "slot", "words": "person", "kind": "person",
-             "mode": "kind", "options": ["34-year-old woman"], "total_options": 1},
-            {"id": "outfit", "label": "Outfit", "type": "slot", "words": "outfit", "kind": "free",
-             "mode": "kind", "options": ["neon suit", "linen blazer"], "total_options": 2},
-        ],
-    }
-    with patch("llm_resolver.get_effective_llm_config", new=AsyncMock(return_value=_FakeConfig())), \
-         patch("agent.v2.llm_options.agent_llm_options", return_value={}), \
-         patch("llm.llm_completion", new=AsyncMock(return_value=fake)) as mock_llm:
-        result = await agent_step(AgentStepRequest(
-            conversation_history=[{"role": "user", "content": "women in their 30s, drop neon suit, more detail"}],
-            state_context=state_context,
-        ))
-    assert [tc.name for tc in result.tool_calls] == ["set_slot", "remove_slot_variant", "set_prompting"]
-    assert all(tc.name in TOOL_NAMES for tc in result.tool_calls)
-    last_user = [m for m in mock_llm.call_args.kwargs["messages"] if m.get("role") == "user"][-1]
-    assert '"detail": "medium"' in last_user["content"]
-    assert '"type": "slot"' in last_user["content"]
 
 
 def test_pool_view_exposes_removed_count(tmp_path):
