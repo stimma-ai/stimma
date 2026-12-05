@@ -36,7 +36,7 @@ class ChatGrant:
     generation: int = 0
     kind: str = "chat"
     # The chat's resolved model for this session: what its calls run Stimma's own
-    # model work on (a delegated task, stimma.delegate).
+    # model work on (a delegated task).
     model_slug: Optional[str] = None
     # Tools this session isn't offered (and can't call).
     hidden: frozenset = frozenset()

@@ -189,7 +189,6 @@ async def execute_tool(
     from agent.v2.tools_registry import get_tool
     from database import ChatItem
 
-    tool_llm_usage = None
     injected_messages: list[dict] = []
     after_result_saved: list = []
     # A flow chat must never run an agent-only tool, even one that reached the
@@ -217,8 +216,6 @@ async def execute_tool(
                 kwargs["_after_result_saved"] = after_result_saved
             if enabled_stimpacks:
                 kwargs["_enabled_stimpacks"] = enabled_stimpacks
-            usage_out: dict = {}
-            kwargs["_llm_usage_out"] = usage_out
             kwargs["_injected_messages"] = injected_messages
             if needs_continuation_out is None:
                 needs_continuation_out = continuation_flags.get()
@@ -236,7 +233,6 @@ async def execute_tool(
                 interrupt_checker=interrupt_checker or (lambda: False),
                 **kwargs,
             )
-            tool_llm_usage = usage_out.get("llm_usage")
             if before_result_saved:
                 before_result_saved()
         except asyncio.CancelledError:
@@ -266,8 +262,6 @@ async def execute_tool(
             "context": delegate_args.get("context"),
             "parent_item_id": call_item_id,
         }
-    if tool_llm_usage:
-        result_metadata["llm_usage"] = tool_llm_usage
 
     result_item = ChatItem(
         chat_id=chat_id,
@@ -302,19 +296,5 @@ async def execute_tool(
         session.add(inj_item)
         await session.commit()
         await ws_manager.broadcast("chat_item_created", {"chat_id": chat_id, "item": inj_item.to_dict()})
-
-    if tool_llm_usage and tool_llm_usage.get("calls", 0) > 0:
-        tool_elapsed = tool_llm_usage.get("elapsed_seconds", 0.0)
-        tool_comp = tool_llm_usage.get("completion_tokens", 0)
-        await ws_manager.broadcast("llm_usage", {
-            "chat_id": chat_id,
-            "prompt_tokens": tool_llm_usage["prompt_tokens"],
-            "completion_tokens": tool_comp,
-            "total_tokens": tool_llm_usage["total_tokens"],
-            "reasoning_tokens": tool_llm_usage["reasoning_tokens"],
-            "tokens_per_second": round(tool_comp / tool_elapsed, 1) if tool_elapsed > 0 else 0,
-            "cumulative_llm_seconds": round(tool_elapsed, 2),
-            "source": "run_code",
-        })
 
     return result_str

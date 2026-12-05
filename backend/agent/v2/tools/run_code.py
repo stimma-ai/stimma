@@ -78,13 +78,7 @@ async def run_code_detachable(code: str, *, background: bool = False, **kwargs) 
     # The code runs on a session of its own, so it can outlive this turn: once
     # it moves to the background, the turn's session goes on without it.
     session_maker = async_sessionmaker(session.bind, expire_on_commit=False)
-    # Started by code already running (a delegated task inside run_code): nested in that run.
-    enclosing = bg.enclosing_foreground()
-    control = bg.RunControl(session_maker=session_maker,
-                            parent=enclosing.control if enclosing is not None else None)
-    if enclosing is None:
-        from .delegate import turn_owner
-        control.turn_owner = turn_owner(chat_id)
+    control = bg.RunControl(session_maker=session_maker)
     turn_interrupted = kwargs.get("interrupt_checker")
 
     def interrupt_checker() -> bool:
@@ -112,11 +106,8 @@ async def run_code_detachable(code: str, *, background: bool = False, **kwargs) 
     from agent_runtime import intents
     job = intents.current_job.get()
     fg = bg.ForegroundRun(control=control, label=label, job_id=job.job_id if job is not None else None)
-    token = bg.enter_foreground(chat_id, fg)
-    try:
-        task = asyncio.create_task(execute())
-    finally:
-        bg.reset_enclosing(token)
+    bg.enter_foreground(chat_id, fg)
+    task = asyncio.create_task(execute())
     has_steer = kwargs.get("_has_pending_input")
     started = time.monotonic()
     detach_reason = None
@@ -151,12 +142,7 @@ async def run_code_detachable(code: str, *, background: bool = False, **kwargs) 
     if detach_reason is None:
         bg.leave_foreground(chat_id, fg)
         fg.result_saved.set()
-        result, llm_usage = task.result()
-        # Stash usage on the mutable container so _execute_tool_call can read it
-        usage_out = kwargs.get("_llm_usage_out")
-        if usage_out is not None and llm_usage and llm_usage.get("calls", 0) > 0:
-            usage_out["llm_usage"] = llm_usage
-        return result
+        return task.result()
 
     wake = fg.detach_wake if fg.detach_requested.is_set() else True
     run = bg.detach(

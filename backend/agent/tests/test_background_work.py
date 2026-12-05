@@ -647,33 +647,3 @@ async def test_a_run_still_working_keeps_the_cwd(tmp_path):
     assert not other.done()
     release.set()
     await asyncio.wait_for(asyncio.gather(*runs, other), 3)
-
-
-@pytest.mark.asyncio
-async def test_a_run_code_inside_another_stacks_on_it(session, test_chat, tmp_path, monkeypatch):
-    """A delegated task's run_code inside run_code never takes the outer run's place."""
-    from agent.v2.tools import run_code as run_code_module
-
-    seen = {}
-    real = run_code_module.run_code_in_sandbox
-
-    async def sandbox(*, code, control, **kwargs):
-        if code == "outer":
-            seen["outer"] = bg.get_foreground(test_chat.id)
-            inner = await run_code_detachable("inner", session=session, chat_id=test_chat.id,
-                                              workspace_dir=tmp_path)
-            seen["after_inner"] = bg.get_foreground(test_chat.id)
-            return inner, {}
-        seen["during_inner"] = bg.get_foreground(test_chat.id)
-        control.begin_user_wait()
-        seen["outer_held"] = seen["outer"].control.holds_turn(120, 0.0)
-        control.end_user_wait()
-        return "inner done", {}
-
-    monkeypatch.setattr(run_code_module, "run_code_in_sandbox", sandbox)
-    assert real is not sandbox
-    result = await run_code_detachable("outer", session=session, chat_id=test_chat.id, workspace_dir=tmp_path)
-    assert result == "inner done"
-    assert seen["during_inner"] is seen["outer"] and seen["after_inner"] is seen["outer"]
-    assert seen["outer_held"] is not None, "a card inside the nested run holds the outer run with its turn"
-    assert bg.get_foreground(test_chat.id) is None

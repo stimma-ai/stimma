@@ -15,7 +15,6 @@ vendor's own agent does the work instead:
   a new agy session on the same plan and model, with Stimma's tools under a
   grant of its own and the chat's permission checks, given the task as its
   one message. Its final reply is the result.
-- ``stimma.delegate`` in code on either plan runs the same child session.
 
 A delegated task can't ask the user anything, show results or delegate
 again; a call of its that needs permission puts the chat's own card up and
@@ -26,7 +25,6 @@ time; others wait their turn.
 from __future__ import annotations
 
 import asyncio
-import contextvars
 import shutil
 import tempfile
 import uuid
@@ -100,35 +98,16 @@ def claude_subagents(base_prompt: str, tool_names: list[str]) -> dict[str, Subag
 @dataclass
 class _Task:
     stopped: Callable[[], bool]
-    run_control: Any = None
     asking: int = 0  # the task's calls waiting on the chat's permission card
 
 
 _TASKS: dict[str, _Task] = {}
 _PLAN_LOCKS: dict[str, asyncio.Lock] = {}
-# The grant of the delegated task whose call is running here (set while one of its calls runs).
-_in_task: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("delegated_task", default=None)
-NESTED_TEXT = ("A delegated task can't hand work on to another task. Do this part yourself, or say in your "
-               "reply what's left for the main agent.")
 
 
 def task_for_grant(grant_id: str) -> Optional[_Task]:
     """The running child session a grant belongs to (how its calls ask, and when they stop asking)."""
     return _TASKS.get(grant_id)
-
-
-def in_task() -> bool:
-    """True inside a call made by a delegated task (its run_code included)."""
-    return _in_task.get() is not None
-
-
-def enter_task(grant_id: str) -> contextvars.Token:
-    """Mark what runs from here as part of the delegated task ``grant_id``; undo with :func:`leave_task`."""
-    return _in_task.set(grant_id)
-
-
-def leave_task(token: contextvars.Token) -> None:
-    _in_task.reset(token)
 
 
 async def plan_route(profile_id: str, chat_id: int) -> Optional[Route]:
@@ -180,23 +159,20 @@ def _note(kind: str, error: Any) -> None:
 
 async def run_task(*, profile_id: str, chat_id: int, route: Route, task: str, context: Optional[str] = None,
                    specialist: Optional[str] = None, max_turns: Optional[int] = None,
-                   stopped: Callable[[], bool] = lambda: False, run_control: Any = None) -> str:
+                   stopped: Callable[[], bool] = lambda: False) -> str:
     """Do ``task`` in a child session of the vendor's own agent on the chat's plan; its final reply.
 
     The session gets Stimma's tools (minus :data:`TASK_HIDDEN`) under a grant
     of its own and isn't kept afterwards. ``stopped`` ends it early (the
-    reply so far is returned). Raises :class:`TaskFailed` when it can't run, or when asked from inside a
-    delegated task (it would wait for the plan's turn its own parent holds).
+    reply so far is returned). Raises :class:`TaskFailed` when it can't run.
     """
-    if in_task():
-        raise TaskFailed(NESTED_TEXT)
     _held(route.kind)
     lock = _PLAN_LOCKS.setdefault(route.kind, asyncio.Lock())
     async with lock:
         if stopped():
             return "The delegated task was stopped before it started."
         _held(route.kind)   # a limit noted while it waited its turn
-        return await _run(profile_id, chat_id, route, task, context, specialist, max_turns, stopped, run_control)
+        return await _run(profile_id, chat_id, route, task, context, specialist, max_turns, stopped)
 
 
 async def _prompt(profile_id: str, chat_id: int, context: Optional[str], specialist: Optional[str]):
@@ -228,7 +204,7 @@ async def _prompt(profile_id: str, chat_id: int, context: Optional[str], special
             return "\n\n".join(parts), workspace, tool_scope(chat)
 
 
-async def _run(profile_id, chat_id, route, task, context, specialist, max_turns, stopped, run_control) -> str:
+async def _run(profile_id, chat_id, route, task, context, specialist, max_turns, stopped) -> str:
     from core.listener import port
 
     from .mcp.grants import grants
@@ -241,7 +217,7 @@ async def _run(profile_id, chat_id, route, task, context, specialist, max_turns,
     token, grant = grants.issue_child(profile_id=profile_id, chat_id=chat_id, workspace_dir=workspace,
                                       tool_scope=scope, generation=getattr(turn, "generation", 0),
                                       model_slug=route.model_slug, hidden=TASK_HIDDEN)
-    task_state = _TASKS[grant.grant_id] = _Task(stopped=stopped, run_control=run_control)
+    task_state = _TASKS[grant.grant_id] = _Task(stopped=stopped)
     harness = None
     scratch: Optional[Path] = None
     try:

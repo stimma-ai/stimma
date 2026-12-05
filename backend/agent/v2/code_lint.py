@@ -125,6 +125,20 @@ def _llm_removed(line: int) -> LintWarning:
     )
 
 
+def _delegate_removed(line: int) -> LintWarning:
+    return LintWarning(
+        line=line,
+        message="stimma.delegate() is gone: code can't hand work to a subagent.",
+        suggestion=(
+            "Do the work in the code itself, or finish this run and hand the work to a subagent "
+            "from the chat."
+        ),
+    )
+
+
+_REMOVED = {"llm": _llm_removed, "delegate": _delegate_removed}
+
+
 def lint_code(code: str) -> list[LintWarning]:
     """Lint agent-generated code and return warnings.
 
@@ -179,8 +193,8 @@ class _LintVisitor(ast.NodeVisitor):
             for alias in node.names:
                 local = alias.asname or alias.name
                 self.bare_imports[local] = alias.name
-                if alias.name == "llm":
-                    self.warnings.append(_llm_removed(node.lineno))
+                if alias.name in _REMOVED:
+                    self.warnings.append(_REMOVED[alias.name](node.lineno))
         elif node.module and node.module.startswith("stimma.tools") and node.names:
             for alias in node.names:
                 self.tool_imports.add(alias.asname or alias.name)
@@ -209,8 +223,8 @@ class _LintVisitor(ast.NodeVisitor):
         # stimma.X (direct attribute)
         elif isinstance(node.value, ast.Name) and node.value.id == "stimma":
             attr = node.attr
-            if attr == "llm":
-                self.warnings.append(_llm_removed(node.lineno))
+            if attr in _REMOVED:
+                self.warnings.append(_REMOVED[attr](node.lineno))
             elif attr == "call_tool":
                 self.warnings.append(LintWarning(
                     line=node.lineno,

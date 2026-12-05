@@ -814,10 +814,8 @@ async def test_a_child_sessions_call_that_needs_permission_waits_for_the_chats_c
         "Reported back."
 
 
-async def test_code_in_a_child_session_cant_delegate_again(client, db_session, chat, events, fake):
-    """The parent holds the plan's turn for its task: a nested task is refused in plain words, never waited on."""
-    from agent_runtime.delegation import NESTED_TEXT
-
+async def test_code_in_a_child_session_cant_delegate(client, db_session, chat, events, fake):
+    """Code can't hand work on: run_code refuses it in plain words, and no other session starts."""
     fake.script([
         [{"tool": "delegate", "args": {"task": "Split this up."}}, {"text": "Reported back."}],
         [{"tool": "run_code", "args": {"code": "print(await stimma.delegate('a smaller piece'))"}},
@@ -830,5 +828,5 @@ async def test_code_in_a_child_session_cant_delegate_again(client, db_session, c
     calls = await items(db_session, chat, "tool_call")
     results = {r.tool_call_id: r.tool_result for r in await items(db_session, chat, "tool_result")}
     assert [c.tool_name for c in calls] == ["delegate", "run_code"]
-    assert NESTED_TEXT in results[calls[1].tool_call_id]
+    assert "stimma.delegate() is gone" in results[calls[1].tool_call_id]
     assert "I couldn't hand it on." in results[calls[0].tool_call_id]

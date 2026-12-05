@@ -94,7 +94,7 @@ def test_unpack_target_does_not_count_as_consumption():
 # ── unawaited async stimma SDK methods get the same treatment ────────
 
 def test_stimma_async_method_unused_warns():
-    code = 'r = stimma.delegate("hello")\n'
+    code = 'r = stimma.detect_faces("hello")\n'
     msgs = _messages(code)
     assert any("is async" in m and "await" in m for m in msgs)
 
@@ -102,8 +102,8 @@ def test_stimma_async_method_unused_warns():
 def test_stimma_async_method_gathered_is_clean():
     code = (
         "import asyncio\n"
-        'a = stimma.delegate("hello")\n'
-        'b = stimma.delegate("world")\n'
+        'a = stimma.detect_faces("hello")\n'
+        'b = stimma.detect_faces("world")\n'
         "results = await asyncio.gather(a, b)\n"
     )
     assert not any("is async" in m for m in _messages(code))
