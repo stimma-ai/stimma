@@ -133,7 +133,11 @@ async def _handle_scoped_claim(websocket: WebSocket, message: dict) -> None:
     if replaced is not None:
         await ws_manager.send_to(replaced.websocket, "scoped_chat_released",
                                  {**reply, "profile_id": profile_id, "reason": "claimed_elsewhere"})
-    chat_id = await scoped.chat_for(profile_id, kind, scope_key)
+    try:
+        chat_id = await scoped.chat_for(profile_id, kind, scope_key)
+    except Exception as e:  # an unknown profile: nothing is open for it
+        log.warning(f"Couldn't look up a scoped chat for a claim: {type(e).__name__}")
+        chat_id = None
     await ws_manager.send_to(websocket, "scoped_chat_claimed", {**reply, "chat_id": chat_id, "profile_id": profile_id})
 
 

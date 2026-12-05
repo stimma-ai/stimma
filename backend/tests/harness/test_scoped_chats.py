@@ -374,6 +374,23 @@ async def test_the_editor_closing_mid_call_ends_the_turn(client, db_session, eve
     assert scoped.owner("default", KIND, tab) is None
 
 
+async def test_a_steer_joins_the_running_turn_through_the_chat_route(client, db_session, events, screen, tab, fake):
+    screen.hold.add("set_prompt")
+    fake.script(Reply(tool_calls=[ToolCall("set_prompt", {"text": "a fox"})]), Reply(text="Made it red too."))
+    chat = await send(client, tab, "a fox")
+    async with asyncio.timeout(30):
+        while not screen.calls:
+            await asyncio.sleep(0.02)
+    response = await client.post(f"/api/chats/{chat}/steer", json={"steer_id": "steer-1", "message_text": "and red"})
+    assert response.status_code == 200, response.text
+    call = screen.calls[-1]
+    await client.post(f"/api/chats/{chat}/client-tool-result",
+                      json={"tool_use_id": call["tool_use_id"], "result": "set_prompt done"})
+    ended = await turn_ends(events, chat)
+    assert ended[-1]["outcome"] == "completed" and ended[-1]["text"] == "Made it red too."
+    assert "and red" in fake.main_requests()[-1].user_texts()[-1]
+
+
 async def test_each_kind_of_chat_sees_only_its_own_tools(db_session, events, screen, tab, fake, client):
     from agent_runtime import dispatch
     from agent_runtime.actor import actors
