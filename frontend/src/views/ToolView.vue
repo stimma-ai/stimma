@@ -6376,7 +6376,13 @@ function clearForeverLimitToast() {
   if (foreverLimitToastId != null) removeToast(foreverLimitToastId)
   foreverLimitToastId = null
 }
-watch(ownTabClosed, closed => { if (closed) clearForeverLimitToast() })
+watch(ownTabClosed, closed => {
+  if (!closed) return
+  clearForeverLimitToast()
+  // Closing the tab ends its assistant conversation (not a profile switch,
+  // which swaps the whole tab list out from under this view).
+  if (getCurrentProfileId() === promptAgentProfileId) void promptMiniAgent.endConversation(true)
+})
 onBeforeUnmount(() => {
   toolViewUnmounted = true
   clearForeverLimitToast()
@@ -7601,10 +7607,18 @@ const AGENT_NON_MUTATING_TOOLS = new Set([
 ])
 let agentRunSnapshotTaken = false
 
+// The assistant's conversation is this tab's own chat on the server, so a
+// reload or another device picks it up again. The tab's storage id is already
+// unique per tool tab and kept with the tab, so it names the chat too.
+const promptAgentScopeKey = toolIdForStorage.slice(-200)
+const promptAgentProfileId = getCurrentProfileId()
 const promptMiniAgent = usePromptMiniAgent({
   getStateContext,
   runTool,
   getProjectId: () => projectScopeId.value,
+  getScopeKey: () => promptAgentScopeKey,
+  getProfileId: () => promptAgentProfileId,
+  socket: useWebSocket(),
   onRunStart: () => { agentRunSnapshotTaken = false },
   onBeforeTool: (name: string) => {
     if (!agentRunSnapshotTaken && !AGENT_NON_MUTATING_TOOLS.has(name)) {
@@ -7619,9 +7633,10 @@ provide(PROMPT_EDITOR_AGENT_KEY, {
   running: promptMiniAgent.running,
   error: promptMiniAgent.error,
   lastReply: promptMiniAgent.lastReply,
-  lastDebugTrace: promptMiniAgent.lastDebugTrace,
+  errorCode: promptMiniAgent.errorCode,
   messages: promptMiniAgent.messages,
   clearHistory: promptMiniAgent.clearHistory,
+  stop: promptMiniAgent.stop,
   snapshot: undo.snapshot,
   undo: undo.undo,
   redo: undo.redo,

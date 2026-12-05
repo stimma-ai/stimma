@@ -28,14 +28,6 @@
           ]">
             {{ entry.role === 'user' ? '→ You' : entry.role === 'tool' ? '⚙ Tool result' : '✦ Assistant' }}
           </div>
-          <!-- Thinking trace (collapsed by default) -->
-          <details v-if="entry.thinking" class="mb-1.5 group/think">
-            <summary class="cursor-pointer select-none text-[10px] font-medium text-content-muted hover:text-content-secondary flex items-center gap-1">
-              <LightBulbIcon class="w-3 h-3" />
-              <span>Thinking</span>
-            </summary>
-            <div class="mt-1 pl-3 border-l-2 border-edge-subtle text-content-muted whitespace-pre-wrap font-mono text-[10px] leading-relaxed break-words italic">{{ entry.thinking }}</div>
-          </details>
           <!-- Tool calls the assistant made -->
           <div v-if="entry.toolCalls.length" class="mb-1.5 space-y-1">
             <div
@@ -209,16 +201,6 @@
           >
             Connect AI
           </button>
-          <!-- Dev mode: copy the failed step's full LLM trace for a bug report -->
-          <button
-            v-if="f.kind === 'error' && devModeRef && agentDebugTrace"
-            @click.stop="copyAgentTrace"
-            class="p-0.5 rounded flex-shrink-0 text-content-muted hover:text-purple-500 hover:bg-purple-500/10 transition-colors"
-            :title="agentTraceCopied ? 'Copied!' : 'Copy LLM trace for bug report'"
-          >
-            <CheckIcon v-if="agentTraceCopied" class="w-3.5 h-3.5 text-green-500" />
-            <BugAntIcon v-else class="w-3.5 h-3.5" />
-          </button>
         </div>
       </TransitionGroup>
       </div>
@@ -333,9 +315,9 @@
       <SendButton
         class="[grid-area:send] mr-2.5 mb-2 mt-2 @[480px]:my-1 @[480px]:mr-1.5"
         :icon="feedbackBusy() ? 'stop' : 'send'"
-        :disabled="feedbackBusy() || !feedbackText.trim()"
-        :title="feedbackBusy() ? 'Working…' : 'Send'"
-        @click="enhance"
+        :disabled="feedbackBusy() ? !agent : !feedbackText.trim()"
+        :title="feedbackBusy() ? (agent ? 'Stop' : 'Working…') : 'Send'"
+        @click="onSendButton"
       />
     </div>
     </div>
@@ -368,10 +350,9 @@ import { ref, watch, nextTick, onMounted, onUnmounted, inject, computed } from '
 import type { PromptEditorAgent } from '../../composables/promptEditorAgentKey'
 import { PROMPT_EDITOR_AGENT_KEY } from '../../composables/promptEditorAgentKey'
 import type { PromptEditorHandle } from '../../composables/promptEditorHandle'
-import { SparklesIcon, ArrowUturnLeftIcon, ArrowUturnRightIcon, BugAntIcon, LightBulbIcon } from '@heroicons/vue/24/solid'
-import { WrenchIcon, ChevronUpIcon, CheckIcon } from '@heroicons/vue/24/outline'
+import { SparklesIcon, ArrowUturnLeftIcon, ArrowUturnRightIcon, BugAntIcon } from '@heroicons/vue/24/solid'
+import { WrenchIcon, ChevronUpIcon } from '@heroicons/vue/24/outline'
 import AgentIcon from '../icons/AgentIcon.vue'
-import { copyToClipboard } from '../../utils/clipboard'
 import { insertNewlineAtCaret } from '../../utils/textInput'
 import axios from 'axios'
 import { newSessionId } from '../../composables/usePromptMiniAgent'
@@ -567,7 +548,6 @@ interface AgentDebugEntry {
   id: number
   role: 'user' | 'assistant' | 'tool'
   text: string
-  thinking: string
   toolCalls: { name: string; args: string }[]
 }
 const agentDebugEntries = computed<AgentDebugEntry[]>(() => {
@@ -576,7 +556,6 @@ const agentDebugEntries = computed<AgentDebugEntry[]>(() => {
     id: i,
     role: m.role,
     text: m.content || '',
-    thinking: m.thinking || '',
     toolCalls: (m.tool_calls || []).map(tc => ({ name: tc.function.name, args: tc.function.arguments })),
   }))
 })
@@ -657,45 +636,6 @@ let isProcessingQueue = false
 const feedbackHistory = ref<string[]>([])
 const historyIndex = ref(-1)
 const tempFeedback = ref('')
-
-const agentTraceCopied = ref(false)
-// The mini-agent loop captures its own trace on refused/failed steps.
-const agentDebugTrace = computed(() => agent?.lastDebugTrace?.value ?? null)
-
-function stringifyTraceContent(content: any): string {
-  if (typeof content === 'string') return content
-  if (content == null) return '(none)'
-  try { return JSON.stringify(content, null, 2) } catch { return String(content) }
-}
-
-// Readable markdown trace — clear section headers so it pastes well into a chat.
-function formatDebugTrace(title: string, trace: Record<string, any>): string {
-  const lines: string[] = [`# ${title}`, '']
-  if (trace.model) lines.push(`- model: ${trace.model}`)
-  if (trace.api_base) lines.push(`- api_base: ${trace.api_base}`)
-  if (trace.error_type) lines.push(`- error_type: ${trace.error_type}`)
-  if (trace.message) lines.push(`- message: ${trace.message}`)
-  lines.push('')
-  if (Array.isArray(trace.messages)) {
-    for (const m of trace.messages) {
-      lines.push(`## ${m.role}`, '', stringifyTraceContent(m.content), '')
-    }
-  } else {
-    if (trace.system_prompt) lines.push('## system', '', trace.system_prompt, '')
-    if (trace.user_prompt) lines.push('## user', '', trace.user_prompt, '')
-  }
-  lines.push('## raw_response', '', stringifyTraceContent(trace.raw_response), '')
-  return lines.join('\n')
-}
-
-async function copyAgentTrace() {
-  const trace = agentDebugTrace.value
-  if (!trace) return
-  if (await copyToClipboard(formatDebugTrace('Tool assistant trace', trace))) {
-    agentTraceCopied.value = true
-    setTimeout(() => { agentTraceCopied.value = false }, 2000)
-  }
-}
 
 // Reset conversation history
 function resetConversation() {
@@ -836,6 +776,15 @@ function enhance() {
   historyIndex.value = -1
   tempFeedback.value = ''
   processEnhanceQueue()
+}
+
+// While the assistant works the button stops it; Enter still queues what's typed.
+function onSendButton() {
+  if (agent && agent.running.value) {
+    agent.stop()
+    return
+  }
+  enhance()
 }
 
 // Process queued enhancements one at a time
