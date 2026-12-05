@@ -93,7 +93,7 @@ async def list_projects(session: AsyncSession = Depends(get_db_session)):
     # one query multiplies their rows before COUNT(DISTINCT) can collapse them.
     chat_count = (
         select(func.count(Chat.id))
-        .where(Chat.project_id == Project.id, Chat.deleted_at.is_(None))
+        .where(Chat.project_id == Project.id, Chat.deleted_at.is_(None), Chat.scope_kind.is_(None))
         .correlate(Project)
         .scalar_subquery()
     )

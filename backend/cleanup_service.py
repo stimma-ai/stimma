@@ -271,6 +271,7 @@ class CleanupService:
                 select(Chat).where(
                     Chat.deleted_at.is_(None),
                     Chat.flow_id.is_(None),
+                    Chat.scope_kind.is_(None),  # scoped chats end through their owner or idle sweep
                     Chat.created_at <= cutoff,
                     or_(
                         Chat.name == "",

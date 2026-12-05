@@ -97,6 +97,46 @@ async def _handle_scope_message(websocket: WebSocket, message: dict) -> None:
         )
 
 
+async def _handle_scoped_claim(websocket: WebSocket, message: dict) -> None:
+    """``claim_scoped_chat`` / ``release_scoped_chat`` ``{kind, scope_key, profile_id?}``.
+
+    The profile is the one named, else the socket's realtime profile; the
+    socket must be allowed that profile's events. Answers
+    ``scoped_chat_claimed {kind, scope_key, chat_id}`` (``chat_id`` null until
+    the first message opens it) or ``scoped_chat_released``; an owner replaced
+    by another socket's claim is told ``scoped_chat_released`` with
+    ``reason: "claimed_elsewhere"``. ``scoped_chat_error {kind, scope_key, code}``
+    when the claim can't be taken.
+    """
+    from agent_runtime import scoped
+
+    data = message.get("data") or {}
+    kind, scope_key = data.get("kind"), data.get("scope_key")
+    client = ws_manager.client_for(websocket)
+    profile_id = data.get("profile_id") or (
+        client.scope.profile_id if client is not None and client.scope is not None else None)
+    reply = {"kind": kind, "scope_key": scope_key}
+    if not isinstance(kind, str) or not isinstance(scope_key, str) or not scope_key or len(scope_key) > 200 \
+            or scoped.kind(kind) is None:
+        await ws_manager.send_to(websocket, "scoped_chat_error", {**reply, "code": "unknown"}, profile_scoped=False)
+        return
+    if not isinstance(profile_id, str) or client is None or not client.authorized_for(
+            profile_id, ws_manager.required_pin_hash(profile_id)):
+        await ws_manager.send_to(websocket, "scoped_chat_error", {**reply, "code": "not_allowed"},
+                                 profile_scoped=False)
+        return
+    if message.get("event") == "release_scoped_chat":
+        scoped.release(profile_id, kind, scope_key, websocket)
+        await ws_manager.send_to(websocket, "scoped_chat_released", {**reply, "profile_id": profile_id})
+        return
+    replaced = scoped.claim(profile_id, kind, scope_key, websocket)
+    if replaced is not None:
+        await ws_manager.send_to(replaced.websocket, "scoped_chat_released",
+                                 {**reply, "profile_id": profile_id, "reason": "claimed_elsewhere"})
+    chat_id = await scoped.chat_for(profile_id, kind, scope_key)
+    await ws_manager.send_to(websocket, "scoped_chat_claimed", {**reply, "chat_id": chat_id, "profile_id": profile_id})
+
+
 @router.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     """
@@ -196,6 +236,11 @@ async def websocket_endpoint(websocket: WebSocket):
                             generator_instance_id
                         )
 
+                # A screen claims (or lets go of) a scoped chat's key: it runs that chat's
+                # screen tools from now on (agent_runtime.scoped).
+                elif message.get("event") in ("claim_scoped_chat", "release_scoped_chat"):
+                    await _handle_scoped_claim(websocket, message)
+
                 # Handle agent control messages. These only set flags that no
                 # agent run reads, and a chat id alone does not name a profile
                 # (ids are per-profile), so they carry no PIN check.
@@ -244,4 +289,9 @@ async def websocket_endpoint(websocket: WebSocket):
     except Exception as e:
         log.error(f"WebSocket error: {e}")
     finally:
+        try:
+            from agent_runtime.scoped import connection_closed
+            await connection_closed(websocket)
+        except Exception as e:
+            log.error(f"Error releasing scoped chats of a closed WebSocket: {e}")
         await ws_manager.disconnect(websocket)

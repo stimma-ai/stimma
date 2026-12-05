@@ -1,8 +1,9 @@
 """The one tool-call path for runtime chats: admission → ledger → tool → items → receipt.
 
 Harness drivers reach it over MCP (the endpoint calls :func:`call`); an
-in-process driver calls :func:`call` directly with the same arguments. Every
-call:
+in-process driver calls :func:`call` directly with the same arguments. A tool
+the app screen or the chat's caller runs (``hosts``) goes there instead, with
+its own items and no ledger job. Every server call:
 
 1. A call the harness retries with a tool_use_id already seen gets that
    call's receipt back (or waits for the running one); it never runs twice.
@@ -143,6 +144,14 @@ async def _call(grant: ChatGrant, tool_use_id: str, name: str, args: dict,
                             is_error=True)
     if name in grant.hidden:
         return Receipt.text(f"Error: {name} isn't available here, so the call was not run.", is_error=True)
+    from . import hosts
+
+    host = hosts.host_of(grant, name)
+    if host is None:
+        return Receipt.text(f"Error: There's no tool named {name} here, so the call was not run.", is_error=True)
+    if host != "server":
+        # Run by the app screen that owns the chat, or by the code that opened it: no ledger job.
+        return await hosts.call(grant, tool_use_id, name, args, host=host, progress=progress)
     # Read once as the tool runs them: the permission check, its card, the job
     # row and the call itself all use these.
     args = normalize_tool_args(name, args)

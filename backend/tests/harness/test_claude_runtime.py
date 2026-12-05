@@ -564,7 +564,7 @@ async def test_a_session_without_exactly_our_tools_fails_with_a_card(client, db_
 
     real = mcp_tools.chat_tool_names
     monkeypatch.setattr(mcp_tools, "chat_tool_names",
-                        lambda scope, hidden=frozenset(): real(scope, hidden) + ["a_tool_that_isnt_there"])
+                        lambda scope, hidden=frozenset(), **kw: real(scope, hidden, **kw) + ["a_tool_that_isnt_there"])
     fake.script(Reply(text="answered without the expected tools"))
     await send(client, chat, "hello")
     stopped = await turn_ends(events, chat)

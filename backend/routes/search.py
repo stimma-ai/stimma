@@ -187,7 +187,8 @@ async def global_search(
         return [or_(model.project_id.is_(None), model.project_id.in_(list(project_names) or [0]))]
 
     # Flow-backed chats surface through their flow, not as standalone chats.
-    chats = await fetch(Chat, Chat.flow_id.is_(None), *scoped(Chat))
+    # Scoped chats (the tool screen's assistant) are never shown as chats.
+    chats = await fetch(Chat, Chat.flow_id.is_(None), Chat.scope_kind.is_(None), *scoped(Chat))
     flows = await fetch(Flow, *scoped(Flow))
     collections = await fetch(Collection, *scoped(Collection))
     # Searching projects makes no sense inside a project scope.

@@ -7565,6 +7565,10 @@ async function runTool(name: string, args: any): Promise<string> {
       return 'Reset all settings to tool defaults.'
     }
 
+    // ── Reading the editor again mid-turn (changes nothing) ──
+    case 'read_editor':
+      return JSON.stringify(getStateContext())
+
     // ── History (clicks the Undo/Redo buttons) ──
     case 'undo': {
       if (!undo.canUndo.value) return 'Nothing to undo.'
@@ -7589,7 +7593,7 @@ async function runTool(name: string, args: any): Promise<string> {
 // like the LoRA pool — so writing them shouldn't create an undo entry or clear
 // the redo stack.
 const AGENT_NON_MUTATING_TOOLS = new Set([
-  'undo', 'redo', 'search_loras', 'generate', 'start_forever_mode', 'stop_forever_mode',
+  'undo', 'redo', 'search_loras', 'read_editor', 'generate', 'start_forever_mode', 'stop_forever_mode',
   'set_instructions', 'edit_instructions',
   // Batch size lives in uiState, outside the undo snapshot — like forever mode
   // and the LoRA pool — so writing it shouldn't create an undo entry.

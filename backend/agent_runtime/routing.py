@@ -23,10 +23,48 @@ class Route:
     model_id: str
     model_slug: str
     effort: Optional[str]
+    # The settings role whose slot this runs on: "agent" for chats (the chat's own model); a scoped
+    # chat's kind names its own (the tool screen: "tool_assistant", the Fast slot).
+    role: str = "agent"
+    project_id: Optional[int] = None
+
+
+async def scoped_route(session, chat, role: str) -> Route:
+    """A scoped chat's route: its kind's slot (project override honored), resolved the way the slot's
+    other callers resolve it."""
+    from llm_resolver import (
+        _get_provider_model_config,
+        _provider_for_model_slug,
+        resolve_role_effort,
+        resolve_role_model_slug,
+    )
+    from privacy_lockdown import is_privacy_lockdown_enabled
+
+    project_id = chat.project_id
+    slug = await resolve_role_model_slug(role, project_id)
+    effort = await resolve_role_effort(role, project_id)
+    provider = _provider_for_model_slug(slug)
+    if provider is not None and provider.kind in HARNESS_KINDS and not is_privacy_lockdown_enabled():
+        config = _get_provider_model_config(slug, role=role, effort=effort)
+        model = next((m for m in provider.models if m.id == slug), None)
+        model_id = getattr(config, "model", None) or (model.model_id if model else None)
+        if model_id:
+            return Route(kind=provider.kind, provider_id=provider.id, model_id=model_id, model_slug=slug,
+                         effort=getattr(config, "reasoning_level", None) if config else effort,
+                         role=role, project_id=project_id)
+    # In process, each request resolves the slot again (as the slot's other callers do), so its
+    # fallbacks and errors are theirs.
+    return Route(kind=IN_PROCESS, provider_id=getattr(provider, "id", "") or "", model_id=slug, model_slug=slug,
+                 effort=effort, role=role, project_id=project_id)
 
 
 async def chat_route(session, chat) -> Optional[Route]:
-    """The runtime route for this chat's Agent model."""
+    """The runtime route for this chat's Agent model (a scoped chat: its kind's slot)."""
+    if getattr(chat, "scope_kind", None):
+        from .scoped import kind_of
+
+        spec = kind_of(chat)
+        return await scoped_route(session, chat, spec.role) if spec is not None else None
     from llm_resolver import (
         _get_provider_model_config,
         _provider_for_model_slug,

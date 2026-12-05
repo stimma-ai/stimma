@@ -381,6 +381,8 @@ async def test_app(temp_appdata_dir: Path):
         from routes import home as home_routes
         app.include_router(home_routes.router)
         app.include_router(chats.router)
+        from routes import prompt_assistant as prompt_assistant_routes
+        app.include_router(prompt_assistant_routes.router)
         app.include_router(generation.router)
         app.include_router(image_stack.router)
         app.include_router(markers.router)
@@ -460,6 +462,8 @@ async def _end_chat_work() -> None:
         await asyncio.wait(tasks, timeout=10)
     for registry in (background._runs, background._foreground, background._next_id, background._started_here):
         registry.clear()
+    from agent_runtime import scoped
+    scoped.reset()
 
 
 @pytest.fixture(scope="module")

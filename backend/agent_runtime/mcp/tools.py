@@ -1,28 +1,30 @@
-"""The chat agent's tools as MCP tools: same registry, same schemas.
+"""A chat's tools as MCP tools: the same list, with the same schemas, the in-process driver offers.
 
-``inputSchema`` is the parameters object of the tool's function schema
-(``to_openai_schema``), so a harness sees exactly what Stimma's own loop
-offers. Tools that only read are marked ``readOnlyHint``, which lets Claude
-Code run them in parallel; it runs every other MCP tool one at a time.
-``finish`` isn't offered: harnesses end turns on their own.
+``inputSchema`` is the parameters object of the tool's function schema, so a
+harness sees exactly what Stimma's own loop offers. The list comes from
+``hosts.tools_for``: the registry's agent or flow tools for ordinary chats, and
+a scoped chat's own tools (run by its screen or its caller) for scoped chats.
+Tools that only read are marked ``readOnlyHint``, which lets Claude Code run
+them in parallel; it runs every other MCP tool one at a time. ``finish`` isn't
+offered: harnesses end turns on their own.
 """
 from __future__ import annotations
 
+from typing import Optional
+
 from mcp.types import Tool, ToolAnnotations
 
+from ..hosts import NOT_OFFERED, READ_ONLY, tools_for
 from .grants import ChatGrant, Grant
 
-READ_ONLY = frozenset({"read_file", "glob", "grep", "view_image", "media_info", "sdk_help"})
-NOT_OFFERED = frozenset({"finish"})
+__all__ = ["NOT_OFFERED", "READ_ONLY", "SERVER_NAME", "chat_tool_names", "for_grant", "qualified"]
+
 SERVER_NAME = "stimma"
 
 
-def chat_tool_names(tool_scope: str, hidden: frozenset = frozenset()) -> list[str]:
-    from agent.v2 import tools as _registered  # noqa: F401 - registers the tools
-    from agent.v2.tools_registry import get_tools_schema
-
-    return [s["function"]["name"] for s in get_tools_schema(tool_scope)
-            if s["function"]["name"] not in NOT_OFFERED and s["function"]["name"] not in hidden]
+def chat_tool_names(tool_scope: str, hidden: frozenset = frozenset(), *, profile_id: Optional[str] = None,
+                    chat_id: Optional[int] = None) -> list[str]:
+    return [t.name for t in tools_for(profile_id, chat_id, tool_scope, hidden)]
 
 
 def qualified(name: str) -> str:
@@ -33,15 +35,8 @@ def qualified(name: str) -> str:
 def for_grant(grant: Grant) -> list[Tool]:
     if not isinstance(grant, ChatGrant):
         return []
-    from agent.v2 import tools as _registered  # noqa: F401
-    from agent.v2.tools_registry import get_tools_schema
+    from ..hosts import for_grant as hosted
 
-    tools = []
-    for schema in get_tools_schema(grant.tool_scope):
-        function = schema["function"]
-        if function["name"] in NOT_OFFERED or function["name"] in grant.hidden:
-            continue
-        annotations = ToolAnnotations(readOnlyHint=True) if function["name"] in READ_ONLY else None
-        tools.append(Tool(name=function["name"], description=function.get("description") or "",
-                          inputSchema=function["parameters"], annotations=annotations))
-    return tools
+    return [Tool(name=t.name, description=t.description, inputSchema=t.parameters,
+                 annotations=ToolAnnotations(readOnlyHint=True) if t.read_only else None)
+            for t in hosted(grant)]

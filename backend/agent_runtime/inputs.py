@@ -1,7 +1,7 @@
 """The durable input queue for each chat's actor.
 
 Every input (a user message, a steer, an answer, a background notification,
-a timer wake, a continuation) is a ``runtime_inputs`` row, written in the
+a timer wake, a continuation, or a scoped chat owner's own message) is a ``runtime_inputs`` row, written in the
 same transaction as whatever it came with (the user's chat item, the timer's
 message...). The actor is signaled after the commit and recovers anything
 still queued after a restart.
@@ -31,7 +31,7 @@ from typing import Any, Iterable, Optional
 
 from sqlalchemy import select, update
 
-KINDS = frozenset({"user", "steer", "answer", "notification", "wake", "continuation"})
+KINDS = frozenset({"user", "steer", "answer", "notification", "wake", "continuation", "owner"})
 
 
 def new(chat_id: int, kind: str, input_uid: str, payload: dict[str, Any], *,

@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import uuid
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -114,6 +115,9 @@ class TurnState:
     sent: bool = False  # the turn's prompt went out to the harness
     told: list[int] = field(default_factory=list)  # jobs whose late results this turn's prompt carries
     driver: str = ""  # the route kind this turn runs on, once known
+    error: Optional[errors.TurnError] = None  # what ended it, when its harness failed or couldn't start
+    blocked: Optional[str] = None  # a scoped chat's turn that couldn't start (why)
+    started: float = field(default_factory=time.monotonic)
 
 
 class ChatActor:
@@ -150,6 +154,7 @@ class ChatActor:
         self._idle_close: Optional[asyncio.TimerHandle] = None
         self.turn_done = asyncio.Event()
         self._settling: set[asyncio.Task] = set()  # calls left running by their turn, being settled
+        self.scope_kind: Optional[str] = None  # a scoped chat's kind (``scoped``): hidden, owner-driven
 
     # -- outside entry points ---------------------------------------------------
 
@@ -343,6 +348,12 @@ class ChatActor:
                     self.turn = None
                     self.turn_done.set()
                 self._after_outcome(turn)
+                if self.scope_kind is not None and turn is not None:
+                    from . import scoped
+                    try:
+                        await scoped.turn_over(self, turn)
+                    except Exception:  # noqa: BLE001 - the owner's bookkeeping never kills the actor
+                        log.exception("a scoped chat's turn couldn't be reported", chat=self.chat_id)
 
     def _schedule_idle_close(self) -> None:
         if self.session is None:
@@ -364,7 +375,7 @@ class ChatActor:
             held = await inputs.held(session, self.chat_id)
             pause = await admission.open_pause(session, self.chat_id)
             answers_ = [i for i in fresh if i.kind == "answer"]
-            users = [i for i in fresh if i.kind in ("user", "steer")]
+            users = [i for i in fresh if i.kind in ("user", "steer", "owner")]
             if pause is not None:
                 if answers_:
                     self.stopped = False
@@ -372,15 +383,15 @@ class ChatActor:
                 if users:
                     await self._resolve_pauses(session, approved=False, interrupted=True)
                     self.stopped = False
-                    return _in_order(held + fresh)
+                    return _owner_apart(_in_order(held + fresh))
                 return []
             if held or self.stopped:
                 # A Stop or a failed start holds inputs until the next message, answer or retry.
                 if not users and not answers_ and not [i for i in fresh if i.kind == "continuation"]:
                     return []
                 self.stopped = False
-                return _in_order(held + fresh)
-            return fresh
+                return _owner_apart(_in_order(held + fresh))
+            return _owner_apart(fresh)
 
     def _begin(self, batch: list) -> TurnState:
         """The turn exists (and admission opens for it) before anyone hears it started.
@@ -388,7 +399,8 @@ class ChatActor:
         Called under the queue lock, so a Stop from here on finds it, cancels
         its start and keeps its prompt back.
         """
-        if any(r.kind in ("user", "steer", "answer", "continuation") and r.id not in self._retried for r in batch):
+        if any(r.kind in ("user", "steer", "answer", "continuation", "owner") and r.id not in self._retried
+               for r in batch):
             # The user's own message (or retry) starts afresh: its error shows, the backoff restarts.
             self._failures = 0
             self._cancel_retry()
@@ -413,6 +425,7 @@ class ChatActor:
         """
         if turn is not None:
             turn.failed = True
+            turn.error = error
         async with _db(self.profile_id).async_session_maker() as session:
             if turn is not None:
                 await inputs.hold(session, self.chat_id, [*turn.input_ids, *turn.sent_steers.values()],
@@ -425,7 +438,8 @@ class ChatActor:
     def _after_outcome(self, turn: Optional[TurnState]) -> None:
         if turn is None or turn.stopped:
             return
-        if not turn.failed:
+        if not turn.failed or self.scope_kind is not None:
+            # A scoped chat's owner decides whether to try again: nothing retries on its own.
             self._failures = 0
             return
         self._failures += 1
@@ -465,7 +479,7 @@ class ChatActor:
         parts = []
         for row in rows:
             data = inputs.payload(row)
-            if row.kind in ("user", "steer"):
+            if row.kind in ("user", "steer", "owner"):
                 item = await session.get(ChatItem, row.source_item_id) if row.source_item_id else None
                 if item is None:
                     item = ChatItem(chat_id=self.chat_id, item_type="user_message",
@@ -509,6 +523,19 @@ class ChatActor:
                 await inputs.mark(session, [r.id for r in batch], "dropped")
                 await ws.broadcast("agent_stopped", {"chat_id": self.chat_id, "reason": "completed"})
                 return
+            owner_seed = None
+            if chat.scope_kind is not None:
+                from . import scoped
+                self.scope_kind = chat.scope_kind
+                why = scoped.blocked(self.profile_id, chat)
+                if why is not None:
+                    # A scoped chat whose tools run in a screen that isn't open: no turn.
+                    turn.blocked = why
+                    await inputs.mark(session, [r.id for r in batch], "dropped")
+                    await ws.broadcast("agent_stopped", {"chat_id": self.chat_id, "reason": "error", "error": why,
+                                                         "error_code": "no_owner"})
+                    return
+                owner_seed = await scoped.before_session(self, session, chat, route, batch)
             first_source = min((r.source_item_id for r in batch if r.source_item_id), default=None)
             prior = await seeding.history(session, self.chat_id, before_id=first_source)
             self.turn_history = seeding.snapshot(await seeding.history(session, self.chat_id))
@@ -534,7 +561,8 @@ class ChatActor:
                 self._starting = None
             if turn.stopped:
                 return await self._unsent()
-            text = await self._compose(session, chat, route, batch, prior if seed_needed else None)
+            text = await self._compose(session, chat, route, batch, prior if seed_needed else None,
+                                       owner_seed=owner_seed)
             if turn.stopped:
                 return await self._unsent()
             await inputs.mark(session, [r.id for r in batch], "sent", generation=self.generation)
@@ -617,27 +645,32 @@ class ChatActor:
         await self.close()
         why = sessions.needs_fresh(row, bind=bind, revision=revision)
         resume = row.vendor_session_id if why is None else None
-        scope = tool_scope(chat)  # a flow chat gets the flow tools
+        scope = tool_scope(chat)  # a flow chat gets the flow tools; a scoped chat its kind's
+        from . import scoped
         from .delegation import CLAUDE_CHAT_HIDDEN, claude_subagents
 
-        # Claude Code's own subagents take the place of delegate.
+        kind = scoped.kind_of(chat)
+        # Claude Code's own subagents take the place of delegate (a scoped chat has neither).
+        hidden = CLAUDE_CHAT_HIDDEN if kind is None else frozenset()
         token, grant = grants.issue_chat(profile_id=self.profile_id, chat_id=self.chat_id, workspace_dir=workspace,
                                          tool_scope=scope, generation=self.generation, model_slug=route.model_slug,
-                                         hidden=CLAUDE_CHAT_HIDDEN)
+                                         hidden=hidden)
         from core.listener import port
         from .prompts import system_prompt
 
         prompt = await system_prompt(session, chat)
-        tool_names = chat_tool_names(scope, CLAUDE_CHAT_HIDDEN)
+        tool_names = chat_tool_names(scope, hidden, profile_id=self.profile_id, chat_id=self.chat_id)
         spec = ev.SessionSpec(
             program=str(located.path), declared_env=declared, cwd=workspace,
             system_prompt=prompt,
             mcp_url=f"http://127.0.0.1:{port()}/agent-mcp/", mcp_token=token,
             tool_names=tool_names, model=route.model_id, effort=route.effort,
-            resume=resume, subagents=claude_subagents(prompt, tool_names),
+            resume=resume, subagents=claude_subagents(prompt, tool_names) if kind is None else {},
+            max_turns=kind.max_steps if kind is not None else None,
         )
         harness = ClaudeSession(spec)
-        await _prepare_workspace(workspace, chat)
+        if kind is None:
+            await _prepare_workspace(workspace, chat)
         await harness.start()
         from .mcp.endpoint import endpoint
         if not {"initialize", "tools/list"} <= endpoint.attached(grant.grant_id):
@@ -668,9 +701,13 @@ class ChatActor:
         """
         await self.close()
 
-    async def _compose(self, session, chat, route: Route, batch: list, seed_items: Optional[list]) -> str:
+    async def _compose(self, session, chat, route: Route, batch: list, seed_items: Optional[list],
+                       owner_seed: Optional[str] = None) -> str:
+        from . import scoped
+
+        kind = scoped.kind_of(chat)
         parts = []
-        if seed_items:
+        if kind is None and seed_items:
             parts.append(seeding.seed_text(seed_items))
         extra = []
         unknown = await intents.outcome_unknown(session, self.chat_id)
@@ -688,16 +725,22 @@ class ChatActor:
             listed = await _refused_note(session, self.chat_id)
             if listed:
                 extra.append(listed)
-        artifact = next((inputs.payload(r).get("artifact_context") for r in batch
-                         if inputs.payload(r).get("artifact_context")), None)
-        from .tool_calls import execution_workspace_dir
-        body = await context_block.body(session, chat, str(execution_workspace_dir(chat)), route.model_slug,
-                                        artifact_context=artifact, extra=extra)
+        if kind is not None:
+            body = "\n".join(p for p in (scoped.context_text(kind, batch), *extra) if p)
+        else:
+            artifact = next((inputs.payload(r).get("artifact_context") for r in batch
+                             if inputs.payload(r).get("artifact_context")), None)
+            from .tool_calls import execution_workspace_dir
+            body = await context_block.body(session, chat, str(execution_workspace_dir(chat)), route.model_slug,
+                                            artifact_context=artifact, extra=extra)
         digest = context_block.digest(body)
-        if digest != self.context_digest:
+        if digest != self.context_digest and (body or kind is None):
             self.context_version += 1
             parts.append(context_block.wrap(body, self.context_version))
             self.context_digest = digest
+        if kind is not None and (owner_seed or seed_items):
+            # Never the conversation: a new session gets the owner's state (above) and one short line.
+            parts.append(owner_seed or kind.seed)
         parts.append(await self._render(session, batch))
         return "\n\n".join(p for p in parts if p)
 
@@ -986,6 +1029,8 @@ class ChatActor:
 
     async def _end_with_error(self, error: errors.TurnError, session=None) -> None:
         ws = _ws()
+        if self.turn is not None:
+            self.turn.error = error
         if session is None:
             async with _db(self.profile_id).async_session_maker() as fresh:
                 await errors.write(fresh, ws, self.chat_id, error)
@@ -1065,6 +1110,14 @@ def _known_account(connection, located) -> Optional[str]:
 
 def _in_order(rows: list) -> list:
     return sorted({r.id: r for r in rows}.values(), key=lambda r: r.id)
+
+
+def _owner_apart(rows: list) -> list:
+    """Owner work (a scoped chat's caller) is a turn of its own, after whatever was queued before it."""
+    for index, row in enumerate(rows):
+        if row.kind == "owner":
+            return rows[:index] if index else rows[:1]
+    return rows
 
 
 async def _prepare_workspace(workspace: str, chat) -> None:
@@ -1149,7 +1202,9 @@ class ActorRegistry:
         return self._actors.get((profile_id, chat_id))
 
     def running_chat_ids(self, profile_id: str) -> list[int]:
-        return sorted(c for (p, c), a in self._actors.items() if p == profile_id and a.running)
+        # A scoped chat isn't one of the user's chats: it never shows as running.
+        return sorted(c for (p, c), a in self._actors.items()
+                      if p == profile_id and a.running and a.scope_kind is None)
 
     def _on_pause(self, chat_key: tuple[str, int], tool_use_id: str) -> None:
         actor = self._actors.get(chat_key)
@@ -1216,6 +1271,9 @@ async def settle_at_startup(*, queue=None) -> list[tuple[str, int]]:
             db = registry.get_database(profile_id)
             async with db.async_session_maker() as session:
                 await intents.cancel_stopped(session, profile_id, queue=queue)
+            async with db.async_session_maker() as session:
+                from .scoped import settle_at_startup as settle_scoped
+                await settle_scoped(session)
             async with db.async_session_maker() as session:
                 await settle_lost_jobs(session, profile_id)
                 await intents.reconcile(session)

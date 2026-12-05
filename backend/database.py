@@ -1693,6 +1693,13 @@ class Chat(Base):
     # Mirrors model_slug: the picker writes here, not to a global per-model map.
     reasoning_effort = Column(String, nullable=True)
 
+    # A scoped chat (agent_runtime.scoped): opened and ended by the code that owns it (the tool
+    # screen's assistant, one per tool tab), never shown in chat lists. NULL for ordinary chats.
+    scope_kind = Column(String, nullable=True, index=True)
+    scope_key = Column(String, nullable=True, index=True)
+    scope_touched_at = Column(DateTime, nullable=True)  # idle expiry counts from here
+    scope_state = Column(Text, nullable=True)  # JSON: a pending fresh start, the history floor
+
     __table_args__ = {'sqlite_autoincrement': True}  # Prevent ID reuse after deletion
 
     def to_dict(self):

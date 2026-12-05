@@ -1436,10 +1436,11 @@ async def attach(actor, db_session, chat, route, prior: list) -> bool:
         program=str(located.path), declared_env=declared, cwd=workspace,
         system_prompt=await system_prompt(db_session, chat),
         mcp_url=f"http://127.0.0.1:{port()}/agent-mcp/", mcp_token=token,
-        tool_names=chat_tool_names(scope), model=route.model_id, effort=route.effort,
-        resume=resume,
+        tool_names=chat_tool_names(scope, profile_id=actor.profile_id, chat_id=actor.chat_id),
+        model=route.model_id, effort=route.effort, resume=resume,
     )
-    await actor_module._prepare_workspace(workspace, chat)
+    if getattr(chat, "scope_kind", None) is None:
+        await actor_module._prepare_workspace(workspace, chat)
     harness = AcpSession(spec, sign_in_guard=True, store=store)
     harness.account = account
     try:

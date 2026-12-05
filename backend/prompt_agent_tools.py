@@ -1,14 +1,13 @@
-"""Tool schemas for the prompt-editor mini-agent.
+"""Tool schemas for the tool screen's assistant (a scoped chat of kind ``tool_screen``).
 
-These are the OpenAI function-calling schemas advertised to the LLM by the
-`/api/prompt/agent/step` endpoint. The frontend `commandSurface` (ToolView.vue)
-must expose a handler under each tool's exact `name` — the agent operates the
-frontend with parity to the user, so every tool maps to the same handler a click
-triggers.
+The screen that owns the chat runs every one of these (``agent_runtime.hosts``,
+host "client"): the frontend's command surface (ToolView.vue) must handle each
+tool's exact ``name`` with the same handler a click triggers, so the assistant
+operates the editor with parity to the user. Model-facing text: descriptions
+refer to the editor state the model is given with each message.
 
-Tiers (see docs/plan): A–G = Tier 1 (content edits, undoable), H = Tier 2
-(actions with side effects). Tier 3 (model switch / presets / tool hop) is
-deliberately NOT advertised here yet.
+Tiers: A–G content edits (undoable), H actions with side effects. Model switch,
+presets beyond apply/save and tool hops are not offered.
 """
 from typing import Any, Dict, List
 
@@ -68,12 +67,12 @@ _PROMPT_TOOLS = [
 _PARAM_TOOLS = [
     _fn(
         "set_parameter",
-        "Set any generation parameter that appears in state_context.parameter_schema. This covers "
+        "Set any generation parameter that appears in the editor state's parameter_schema. This covers "
         "negative_prompt, width, height, megapixels, aspect_ratio, guidance, cfg, steps, denoise, "
         "sampler, scheduler, and any other parameter the current tool/model exposes. The value must "
         "respect that parameter's type and its range/enum from parameter_schema.",
         {
-            "name": {"type": "string", "description": "A key present in state_context.parameter_schema."},
+            "name": {"type": "string", "description": "A key present in the editor state's parameter_schema."},
             "value": {
                 "type": "string",
                 "description": "The value as a string. Numbers are parsed (e.g. \"2.0\"); for "
@@ -112,9 +111,9 @@ _PARAM_TOOLS = [
         "parameter_schema — use THIS tool for anything about image size, aspect ratio, or "
         "megapixels. Provide whatever the user expressed: width+height in pixels, and/or "
         "megapixels, and/or aspect_ratio (e.g. '1:1', '16:9'), and/or image_size. For upscalers "
-        "(state_context.resolution.mode == 'upscale') use scale_factor (e.g. 2 for 2×) or "
+        "(when the editor state's resolution.mode is 'upscale') use scale_factor (e.g. 2 for 2×) or "
         "target_resolution (short edge in px) instead. The tool's current mode and allowed values "
-        "are in state_context.resolution; your values are converted/snapped to what this tool "
+        "are in the editor state's resolution; your values are converted/snapped to what this tool "
         "actually supports.",
         {
             "width": {"type": "integer"},
@@ -211,7 +210,7 @@ _IMAGE_TOOLS = [
 ]
 
 # --- D2. Inpaint mask -------------------------------------------------------
-# Only meaningful on inpaint tools — state_context.mask is present when the
+# Only meaningful on inpaint tools — the editor state's mask is present when the
 # screen has a mask editor. Segmentation-backed tools run SAM3 on the source
 # image; the rest are the mask editor's own operations.
 _MASK_TOOLS = [
@@ -220,7 +219,7 @@ _MASK_TOOLS = [
         "Mask a subject in the inpaint source image by describing it (runs segmentation). "
         "mode 'replace' starts a fresh mask; 'add' unions with the existing one. Set plural=true "
         "for 'the lights' / 'all windows' style requests so every match is masked. "
-        "Only available when state_context.mask exists.",
+        "Only available when the editor state's mask exists.",
         {
             "subject": {
                 "type": "string",
@@ -258,14 +257,14 @@ _LORA_TOOLS = [
     _fn(
         "search_loras",
         "Find available LoRAs by colloquial name or keywords. There may be thousands of LoRAs and "
-        "they are NOT all listed in state_context, so use this to resolve what the user means before "
+        "they are NOT all listed in the editor state, so use this to resolve what the user means before "
         "setting weight/enabled. Returns matching { name, path }.",
         {"query": {"type": "string"}},
         ["query"],
     ),
     _fn(
         "set_lora_weight",
-        "Set a LoRA's weight, identified by name or path (from search_loras or state_context.loras). "
+        "Set a LoRA's weight, identified by name or path (from search_loras or the editor state's loras). "
         "Adds the LoRA if it is not already applied.",
         {"lora": {"type": "string", "description": "name or path"}, "weight": {"type": "number"}},
         ["lora", "weight"],
@@ -282,7 +281,7 @@ _LORA_TOOLS = [
 # --- E2. Post-processing chain ------------------------------------------------
 # A linear list of media→media steps that auto-runs after each generation
 # ("after you generate, always upscale 2× and fix the face"). Current steps and
-# the built-in filter ids are in state_context.post_processing; steps are
+# the built-in filter ids are in the editor state's post_processing; steps are
 # addressed by id, 1-based position, or name.
 _CHAIN_TOOLS = [
     _fn(
@@ -295,12 +294,12 @@ _CHAIN_TOOLS = [
     _fn(
         "add_chain_step",
         "Append (or insert) a step in the post-processing chain. kind 'filter' = a built-in "
-        "filter from state_context.post_processing.available_filters; kind 'tool' = an STP "
-        "image→image tool resolved by name (e.g. 'upscale', 'face restore'). Steps ship with "
+        "filter from the editor state's post_processing.available_filters; kind 'tool' = an "
+        "image-to-image tool resolved by name (e.g. 'upscale', 'face restore'). Steps ship with "
         "sensible defaults — pass settings only for explicit requests.",
         {
             "kind": {"type": "string", "enum": ["tool", "filter"]},
-            "ref": {"type": "string", "description": "Filter id, or STP tool name/id."},
+            "ref": {"type": "string", "description": "Filter id, or a tool's name or id."},
             "position": {"type": "integer", "description": "1-based insert position; appends if omitted."},
             "settings": {"type": "object", "description": "Initial setting overrides."},
         },
@@ -325,7 +324,7 @@ _CHAIN_TOOLS = [
     _fn(
         "configure_chain_step",
         "Update a chain step's settings (merged into its current settings). Filter params are in "
-        "state_context.post_processing.available_filters; tool steps accept that tool's schema params.",
+        "the editor state's post_processing.available_filters; tool steps accept that tool's schema params.",
         {
             "step": {"type": "string", "description": "Step id, 1-based position, or name."},
             "settings": {"type": "object"},
@@ -350,7 +349,7 @@ _MARKER_TOOLS = [
         "Choose which markers are AUTO-APPLIED to the images this page GENERATES from now on — like "
         "auto-attaching a label/tag to each new generation. This does NOT tag the current settings "
         "or any existing media, and it does NOT generate anything. Declarative: REPLACES the current "
-        "auto-marker selection. Match names against state_context.markers.available; pass [] to stop "
+        "auto-marker selection. Match names against the editor state's markers.available; pass [] to stop "
         "auto-marking.",
         {"markers": {"type": "array", "items": {"type": "string"},
                      "description": "marker names to auto-apply to future generations"}},
@@ -360,7 +359,7 @@ _MARKER_TOOLS = [
 
 # --- G. Prompting (the prompt menu) and choices -----------------------------
 # The person's own controls: how the prompt is read, how much is added, and the ticks
-# on a choice's card. No feature name here: state_context.prompt_options carries the
+# on a choice's card. No feature name here: the editor state's prompt_options carries the
 # names the user sees.
 _OPTION_TOOLS = [
     _fn(
@@ -368,10 +367,10 @@ _OPTION_TOOLS = [
         "Set how the prompt is read when generating, like the prompt menu. Pass mode, detail, variety, "
         "or any combination. "
         "mode: 'vary' reads the prompt once and gives each image its own choices (listed in "
-        "state_context.prompt_choices): one independent variant per <angle-bracketed> slot, keeping its "
+        "the editor state's prompt_choices): one independent variant per <angle-bracketed> slot, keeping its "
         "words, and one option from each {a|b} list. 'direct' sends the words as written (<words> as "
         "their words, {a|b} picks one, saved wildcards fill, [brackets] unwrap, # lines drop) with no "
-        "chat model; 'raw' sends the text exactly as typed. state_context.prompt_options.mode_names "
+        "chat model; 'raw' sends the text exactly as typed. The editor state's prompt_options.mode_names "
         "gives the name the user sees for each mode. "
         "detail (Increase Detail in the menu): how much is added when the prompt is read: 'off' nothing, "
         "'medium' what this model needs to read them well, 'high' a full, rich prompt that may add "
@@ -393,13 +392,13 @@ _OPTION_TOOLS = [
         "Pin or limit one of the prompt's choices (either a {a|b|c} list or an <angle-bracketed> slot), "
         "like ticking options on its card: one value pins it for every image, several limit each image "
         "to those, and [] lets it vary freely again (keeping any active slot filters). choice is an id "
-        "or unique label from state_context.prompt_choices; values come from that choice's options "
+        "or unique label from the editor state's prompt_choices; values come from that choice's options "
         "(for slots, exact option text or an unambiguous substring match). To permanently drop unwanted "
         "slot options, use remove_slot_variant; to change a slot's mode or person filters, use set_slot; "
         "to add an option to a {a|b|c} list, edit the list; to change what a slot is about, edit its "
         "<words>.",
         {
-            "choice": {"type": "string", "description": "A choice id or unique label from state_context.prompt_choices."},
+            "choice": {"type": "string", "description": "A choice id or unique label from the editor state's prompt_choices."},
             "values": {
                 "type": "array",
                 "items": {"type": "string"},
@@ -410,7 +409,7 @@ _OPTION_TOOLS = [
     ),
     _fn(
         "set_slot",
-        "Configure an <angle-bracketed> slot from state_context.prompt_choices (type 'slot'). "
+        "Configure an <angle-bracketed> slot from the editor state's prompt_choices (type 'slot'). "
         "Set mode ('one' = Add Detail, keeping the specific thing and varying its details; "
         "'kind' = Add Variety, drawing different members of its kind or broadening specific words like "
         "<woman> to <person>; to keep literal words with no variation, remove the angle brackets with "
@@ -421,7 +420,7 @@ _OPTION_TOOLS = [
         "ready, or returns the refreshed slot id if it is still loading. Pass [] for gender/descent "
         "or '' / 'any' for age to clear a filter back to Any.",
         {
-            "slot": {"type": "string", "description": "A slot id or unique label from state_context.prompt_choices."},
+            "slot": {"type": "string", "description": "A slot id or unique label from the editor state's prompt_choices."},
             "mode": {
                 "type": "string",
                 "enum": ["one", "kind"],
@@ -448,10 +447,10 @@ _OPTION_TOOLS = [
         "remove_slot_variant",
         "Permanently remove one or more unwanted options from an <angle-bracketed> slot's pool so they "
         "are never drawn or listed again (same as clicking the trash icon on a variant). slot is an id "
-        "or label from state_context.prompt_choices (type 'slot'). Each entry in variants may be exact "
+        "or label from the editor state's prompt_choices (type 'slot'). Each entry in variants may be exact "
         "option text or an unambiguous substring matching one option in that slot's pool.",
         {
-            "slot": {"type": "string", "description": "A slot id or label from state_context.prompt_choices."},
+            "slot": {"type": "string", "description": "A slot id or label from the editor state's prompt_choices."},
             "variants": {
                 "type": "array",
                 "items": {"type": "string"},
@@ -464,7 +463,7 @@ _OPTION_TOOLS = [
 
 # --- G2. Per-tool Instructions ----------------------------------------------
 # A single per-tool/preset note (Instructions), co-edited by the user and the
-# agent. It rides the state_context every turn, so the agent always sees the
+# agent. It rides the editor state on every message, so the agent always sees the
 # current text and can target surgical edits. Edits mirror the set_prompt /
 # edit_prompt pair (whole-blob set + exact search/replace) so notes edit the
 # same way the prompt does.
@@ -484,7 +483,7 @@ _NOTES_TOOLS = [
         "edit_instructions",
         "Surgically edit the Instructions by exact string replacement — the right tool for ADDING one "
         "note or rule, including anything the user asks you to 'remember'. old_string must match the "
-        "current Instructions exactly (see state_context.notes); an empty old_string appends. Replaces "
+        "current Instructions exactly (see the editor state's notes); an empty old_string appends. Replaces "
         "the first occurrence unless replace_all is true.",
         {
             "old_string": {"type": "string"},
@@ -507,7 +506,7 @@ _ACTION_TOOLS = [
         {"count": {"type": "integer", "description": "Images to queue for this run only, 1-8. "
                                                      "Default 1. Does not change batch size.",
                    "minimum": 1, "maximum": 8},
-         "draw_seed": {"type": "integer", "description": "Only when the prompt has choices (state_context.prompt_choices). "
+         "draw_seed": {"type": "integer", "description": "Only when the prompt has choices (the editor state's prompt_choices). "
                                                          "Each image draws its choices fresh unless you pass a draw_seed: "
                                                          "the same draw_seed gives the same choices. It is separate from "
                                                          "the image seed, so a fixed image seed with no draw_seed varies "
@@ -521,6 +520,19 @@ _ACTION_TOOLS = [
         {"concurrency": {"type": "integer", "description": "Optional; defaults to the current setting."}},
     ),
     _fn("stop_forever_mode", "Stop generate-forever mode.", {}),
+]
+
+# --- Reading the editor -------------------------------------------------------
+# Each message carries the editor's state as it was when the user sent it; this
+# reads it again mid-task (after the assistant's own changes).
+_READ_TOOLS = [
+    _fn(
+        "read_editor",
+        "Read the editor's current state again (the same JSON you're given with each message: prompt, "
+        "parameters, images, LoRAs, choices, Instructions). Use it when you need to see the result of "
+        "your own changes before going on; it changes nothing.",
+        {},
+    ),
 ]
 
 # --- Undo / redo ------------------------------------------------------------
@@ -544,9 +556,9 @@ _PRESET_TOOLS = [
     _fn(
         "apply_preset",
         "Load a saved preset by name or id. This REPLACES the current settings (prompt, "
-        "parameters, images, etc.). Match against state_context.presets.available. Only on "
+        "parameters, images, etc.). Match against the editor state's presets.available. Only on "
         "explicit user request.",
-        {"preset": {"type": "string", "description": "preset name or id from state_context.presets"}},
+        {"preset": {"type": "string", "description": "preset name or id from the editor state's presets"}},
         ["preset"],
     ),
     _fn(
@@ -577,7 +589,11 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
     *_ACTION_TOOLS,
     *_HISTORY_TOOLS,
     *_PRESET_TOOLS,
+    *_READ_TOOLS,
 ]
+
+# Tools that only read: they change nothing and may run side by side.
+READ_ONLY_TOOLS = frozenset({"search_loras", "read_editor"})
 
 # Strict function-calling endpoints (e.g. vLLM guided decoding) reject enum
 # properties that lack a concrete "type". Ensure every enum is typed as string —

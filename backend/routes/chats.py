@@ -382,6 +382,8 @@ async def auto_name_chat(
             if not chat:
                 log.warning(f"Chat {chat_id}: Chat not found in database")
                 return
+            if chat.scope_kind is not None:
+                return  # a scoped chat is never titled
 
             # If caller told us there's a current name from a prior auto-name pass,
             # allow re-evaluation. Otherwise only auto-name if still Untitled.
@@ -695,7 +697,8 @@ async def list_chats(
     """
     project_filter = parse_project_filter(project_id)
     # Build query
-    query = select(Chat)
+    # Scoped chats (the tool screen's assistant) are never listed.
+    query = select(Chat).where(Chat.scope_kind.is_(None))
     if not include_deleted:
         query = query.where(Chat.deleted_at.is_(None))
     if flow_id is None:
@@ -707,7 +710,7 @@ async def list_chats(
     query = query.order_by(desc(Chat.updated_at))
 
     # Get total count
-    count_query = select(func.count()).select_from(Chat)
+    count_query = select(func.count()).select_from(Chat).where(Chat.scope_kind.is_(None))
     if not include_deleted:
         count_query = count_query.where(Chat.deleted_at.is_(None))
     if flow_id is None:
@@ -835,8 +838,8 @@ async def list_chat_previews(
     """List chats with message counts and recent generated media for the landing page."""
     project_filter = parse_project_filter(project_id)
     # Get paginated chats
-    query = select(Chat).where(Chat.deleted_at.is_(None))
-    count_query = select(func.count()).select_from(Chat).where(Chat.deleted_at.is_(None))
+    query = select(Chat).where(Chat.deleted_at.is_(None), Chat.scope_kind.is_(None))
+    count_query = select(func.count()).select_from(Chat).where(Chat.deleted_at.is_(None), Chat.scope_kind.is_(None))
     if flow_id is None:
         query = query.where(Chat.flow_id.is_(None))
         count_query = count_query.where(Chat.flow_id.is_(None))
@@ -2136,6 +2139,26 @@ class SteerRequest(PydanticBaseModel):
     attachments: Optional[List[AttachmentInfo]] = None
 
 
+class ClientToolResultRequest(PydanticBaseModel):
+    tool_use_id: str
+    result: Any = None
+    is_error: bool = False
+
+
+@router.post("/{chat_id}/client-tool-result")
+async def post_client_tool_result(chat_id: int, request: ClientToolResultRequest):
+    """The result of a tool the app screen ran for this chat (a ``client_tool_call`` it was sent).
+
+    404 when no call waits for it: it was canceled, timed out or already answered.
+    """
+    from agent_runtime.hosts import client_result
+    from core.profile_context import get_current_profile
+
+    if not client_result(get_current_profile(), chat_id, request.tool_use_id, request.result, request.is_error):
+        raise HTTPException(status_code=404, detail={"code": "no_call", "message": "No call is waiting for this result."})
+    return {"accepted": True}
+
+
 @router.post("/{chat_id}/steer")
 async def steer_agent(
     chat_id: int,
@@ -2196,6 +2219,10 @@ async def create_chat_item(
 
     if not chat:
         raise HTTPException(status_code=404, detail="Chat not found")
+    if chat.scope_kind is not None:
+        # A scoped chat takes messages only through its owner (the tool screen's own route).
+        raise HTTPException(status_code=409, detail={"code": "scoped_chat",
+                                                     "message": "This conversation takes messages from its screen."})
 
     if request.item_type == 'user_message':
         from mcp_server.jobs import takeover, execution_caller

@@ -1445,6 +1445,11 @@ async def lifespan(app: FastAPI):
                 log.exception("removing the chat runtime's leftovers failed")
         background_tasks.append(asyncio.create_task(_sweep_chat_runtime_leftovers()))
 
+        # Scoped chats (the tool screen's assistant) idle past their time end; ended ones'
+        # session files are removed. At startup, then hourly.
+        from agent_runtime.scoped import run_sweeper as run_scoped_chat_sweeper
+        background_tasks.append(asyncio.create_task(run_scoped_chat_sweeper()))
+
         await ensure_delete_worker_started()
 
         from drag_snapshots import cleanup_loop as cleanup_drag_snapshots

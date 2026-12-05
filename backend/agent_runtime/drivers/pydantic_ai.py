@@ -36,6 +36,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import time
 import uuid
 from dataclasses import dataclass, field, replace
@@ -111,6 +112,14 @@ REPEAT_STOP_TEXT = ("I've repeated the same step {n} times in a row, so I've pau
                     "I left off.")
 _FINISH = {"stop": "stop", "length": "length", "tool_calls": "tool_call", "content_filter": "content_filter",
            "error": "error"}
+# Context windows a provider reported enforcing (a local server started with a smaller
+# --max-model-len than its Stimma setting says), by (endpoint, model), for this process's
+# lifetime: one rejected request, then every request fits.
+CONTEXT_CAPS: dict[tuple[str, str], int] = {}
+_CONTEXT_LIMIT_PATTERNS = (
+    re.compile(r"maximum context length is\s*([\d,]+)\s*tokens", re.IGNORECASE),
+    re.compile(r"max(?:imum)?[_ -]?model[_ -]?len(?:gth)?[^\d]{0,20}([\d,]+)", re.IGNORECASE),
+)
 _OVERFLOW_HINTS = ("context length", "context_length", "maximum context", "context window", "prompt is too long",
                    "too many tokens", "maximum number of tokens", "reduce the length", "input is too long")
 
@@ -118,6 +127,32 @@ _OVERFLOW_HINTS = ("context length", "context_length", "maximum context", "conte
 def _db(profile_id: str):
     from database_registry import get_database_registry
     return get_database_registry().get_database(profile_id)
+
+
+def _context_key(config) -> tuple[str, str]:
+    return str(config.get_api_base() or "").rstrip("/"), str(config.get_model() or "")
+
+
+def reported_context_limit(exc: BaseException) -> Optional[int]:
+    """The context window a provider says it enforces, from its rejection of a request (None if it didn't say)."""
+    response = getattr(exc, "response", None)
+    if response is None or getattr(response, "status_code", None) not in {400, 413, 422}:
+        return None
+    try:
+        body = response.text or ""
+    except Exception:  # noqa: BLE001
+        return None
+    for pattern in _CONTEXT_LIMIT_PATTERNS:
+        match = pattern.search(body)
+        if not match:
+            continue
+        try:
+            limit = int(match.group(1).replace(",", ""))
+        except (TypeError, ValueError):
+            continue
+        if limit >= 1024:
+            return limit
+    return None
 
 
 # -- typed errors ---------------------------------------------------------------
@@ -452,6 +487,7 @@ class PydanticSession:
         self._states: dict[str, Any] = {}
         self._seen_ids: set[str] = set()
         self._schemas: Optional[list[dict]] = None
+        self._read_only: set[str] = set()
         self._agent: Optional[Agent] = None
         self._closed = False
         self._unfinished = False  # a tool in the last step reported work still to do
@@ -464,12 +500,17 @@ class PydanticSession:
         self._squeezed: dict[str, str] = {}
         self._squeezed_code: dict[str, str] = {}
         self.last_config = None  # the endpoint the last request resolved to (telemetry)
+        self.thinking = True  # a scoped chat's kind may turn it off (the tool screen: off, as it always ran)
+        self.scoped = False  # a scoped chat's session (no chat telemetry)
+        self.max_steps = MAX_STEPS
+        self._floor = 0  # chat items at or before this id are left out (a scoped chat's fresh start)
 
     # -- what the actor calls --------------------------------------------------
 
-    def begin_turn(self, *, system_prompt: str, agent_context: str) -> None:
+    def begin_turn(self, *, system_prompt: str, agent_context: str, floor: int = 0) -> None:
         self._system_prompt = system_prompt
         self._agent_context = agent_context
+        self._floor = floor
         self._prefix = None
         self._upto = None
         self._exclude = set()
@@ -627,7 +668,7 @@ class PydanticSession:
         from pydantic_ai._agent_graph import CallToolsNode, ModelRequestNode
 
         agent = self._agent_for_session()
-        limits = UsageLimits(request_limit=max(1, MAX_STEPS - totals.steps), tool_calls_limit=None)
+        limits = UsageLimits(request_limit=max(1, self.max_steps - totals.steps), tool_calls_limit=None)
         last: Optional[ModelResponse] = None
         unsent: Optional[ModelRequest] = None
         async with agent.iter(prompt, message_history=list(history), usage_limits=limits) as run:
@@ -709,14 +750,24 @@ class PydanticSession:
 
     def _tool_schemas(self) -> list[dict]:
         if self._schemas is None:
-            from agent.v2 import tools as _registered  # noqa: F401 - registers the tools
-            from agent.v2.tools_registry import get_tools_schema
+            from ..hosts import READ_ONLY, SERVER_SCOPES, for_grant
 
-            from ..mcp.tools import NOT_OFFERED
+            if self.tool_scope in SERVER_SCOPES:
+                from agent.v2 import tools as _registered  # noqa: F401 - registers the tools
+                from agent.v2.tools_registry import get_tools_schema
 
-            # finish ends a turn here, as it did in Stimma's own loop (harnesses end turns on their own).
-            hidden = NOT_OFFERED - {repair.FINISH}
-            self._schemas = [s for s in get_tools_schema(self.tool_scope) if s["function"]["name"] not in hidden]
+                from ..hosts import NOT_OFFERED
+
+                # finish ends a turn here, as it did in Stimma's own loop (harnesses end turns on their own).
+                hidden = NOT_OFFERED - {repair.FINISH}
+                self._schemas = [s for s in get_tools_schema(self.tool_scope)
+                                 if s["function"]["name"] not in hidden]
+                self._read_only = set(READ_ONLY)
+            else:
+                # A scoped chat's own tools (its screen's, its caller's): the list the MCP endpoint serves.
+                hosted = for_grant(self.grant)
+                self._schemas = [t.schema() for t in hosted]
+                self._read_only = {t.name for t in hosted if t.read_only}
         return self._schemas
 
     def _tool_names(self) -> list[str]:
@@ -724,15 +775,14 @@ class PydanticSession:
 
     def _agent_for_session(self) -> Agent:
         if self._agent is None:
-            from ..mcp.tools import READ_ONLY
-
             # Tools that change something run one at a time, in the model's order;
             # tools that only read may run side by side.
+            schemas = self._tool_schemas()
             tools = [Tool.from_schema(self._tool_function(s["function"]["name"]), name=s["function"]["name"],
                                       description=s["function"].get("description") or "",
                                       json_schema=s["function"]["parameters"], takes_ctx=True,
-                                      sequential=s["function"]["name"] not in READ_ONLY)
-                     for s in self._tool_schemas()]
+                                      sequential=s["function"]["name"] not in self._read_only)
+                     for s in schemas]
             model = repair.RepairModel(StimmaModel(self), visible=self._visible, on_finish=self._finish_requested)
             self._agent = Agent(model, tools=tools, output_type=str, retries=1)
         return self._agent
@@ -765,7 +815,7 @@ class PydanticSession:
         async with _db(self.profile_id).async_session_maker() as session:
             items = [item for item in (await session.execute(
                 select(ChatItem).where(ChatItem.chat_id == self.chat_id, ChatItem.parent_item_id.is_(None),
-                                       ChatItem.id <= self._upto)
+                                       ChatItem.id <= self._upto, ChatItem.id > self._floor)
                 .order_by(ChatItem.created_at.asc(), ChatItem.id.asc()))).scalars().all()
                 if item.id not in self._exclude]
             await _compress_stale_items(items, session)
@@ -905,10 +955,19 @@ class PydanticSession:
         from llm import is_auto_tool_choice_unsupported_error, llm_completion
         from llm_resolver import get_chat_llm_config
 
-        config = await get_chat_llm_config(self.route.model_slug, role="agent", effort=self.route.effort)
+        if self.route.role == "agent":
+            config = await get_chat_llm_config(self.route.model_slug, role="agent", effort=self.route.effort)
+        else:
+            # A scoped chat runs on its kind's slot, resolved as that slot's other callers resolve it.
+            from llm_resolver import get_effective_llm_config
+            config = await get_effective_llm_config(self.route.role, self.route.project_id)
         window = int(getattr(config, "max_context_tokens", None) or 128_000)
+        key = _context_key(config)
+        if CONTEXT_CAPS.get(key):
+            window = min(window, CONTEXT_CAPS[key])
         prefix = await self._prefix_messages()
         tail = to_wire(messages, self._context_texts)
+        learned = False
         while True:
             tools = self._tool_schemas() if self.tools_enabled else None
             overhead = len(json.dumps(tools)) // 4 if tools else 0
@@ -919,12 +978,21 @@ class PydanticSession:
                     config, outgoing, tools=tools, cacheable=True,
                     max_tokens=max_output_tokens(window, getattr(config, "max_output_tokens", None)),
                     session_id=f"chat-{self.chat_id}", small_call=False,
-                    **agent_llm_options(enable_thinking=True))
+                    **agent_llm_options(enable_thinking=self.thinking))
             except Exception as exc:
                 if tools and is_auto_tool_choice_unsupported_error(exc):
                     log.error("the local server rejected tool calling (it needs --enable-auto-tool-choice and "
                               "--tool-call-parser); continuing without tools", chat=self.chat_id)
                     self.tools_enabled = False
+                    continue
+                reported = reported_context_limit(exc)
+                if reported and reported < window and not learned:
+                    # The server enforces a smaller window than its setting says: remember it, fit the
+                    # request to it and ask once more.
+                    CONTEXT_CAPS[key] = reported
+                    log.warning("the model's server enforces a smaller context window; fitting to it",
+                                chat=self.chat_id, configured=window, enforced=reported)
+                    window, learned = reported, True
                     continue
                 raise
             break
@@ -1042,6 +1110,8 @@ class PydanticSession:
 def _track_turn(session: PydanticSession, subtype: str, totals: _TurnTotals, started: float,
                 failure: Optional[BaseException]) -> None:
     """One agent_turn_completed per turn (and agent_error on failure), as Stimma's own loop reported them."""
+    if session.scoped:
+        return  # a scoped chat isn't one of the user's chats; its kind reports its own turns
     try:
         from object_hash import salted_hash
         from telemetry import get_telemetry_client
@@ -1115,8 +1185,11 @@ async def attach(actor, db_session, chat, route) -> bool:
     from ..prompts import system_prompt
     from ..tool_calls import execution_workspace_dir, tool_scope
 
+    from .. import scoped
+
     workspace = str(execution_workspace_dir(chat))
     scope = tool_scope(chat)
+    kind = scoped.kind_of(chat)
     current = actor.session
     reuse = (isinstance(current, PydanticSession) and not current._closed and actor.route == route
              and current.tool_scope == scope and grants.is_live(actor.grant) and not actor.tools_lost)
@@ -1126,12 +1199,20 @@ async def attach(actor, db_session, chat, route) -> bool:
                                           tool_scope=scope, generation=actor.generation, model_slug=route.model_slug)
         current = PydanticSession(profile_id=actor.profile_id, chat_id=actor.chat_id, grant=grant, route=route,
                                   tool_scope=scope)
+        if kind is not None:
+            current.scoped = True
+            current.thinking = kind.thinking
+            current.max_steps = kind.max_steps or MAX_STEPS
         actor.session, actor.grant, actor.route, actor.tools_lost = current, grant, route, False
     actor.session_row_id = None  # nothing to resume: the chat items are the session
     from .. import actor as actor_module
-    await actor_module._prepare_workspace(workspace, chat)
-    current.begin_turn(system_prompt=await system_prompt(db_session, chat),
-                       agent_context="flow" if chat.flow_id is not None else "main")
+    if kind is None:
+        await actor_module._prepare_workspace(workspace, chat)
+        context = "flow" if chat.flow_id is not None else "main"
+    else:
+        context = kind.correlation
+    current.begin_turn(system_prompt=await system_prompt(db_session, chat), agent_context=context,
+                       floor=scoped.history_floor(chat))
     # The context block isn't part of the rebuilt history, so every turn carries it.
     actor.context_digest = None
     return False

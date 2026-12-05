@@ -63,9 +63,13 @@ def fake_server():
 
 @pytest.fixture
 def fake(fake_server):
+    from agent_runtime.drivers import pydantic_ai
+
     fake_server.clear_script()
+    pydantic_ai.CONTEXT_CAPS.clear()  # a window one test's server reported never shrinks another's
     yield fake_server
     fake_server.clear_script()
+    pydantic_ai.CONTEXT_CAPS.clear()
 
 
 def provider_entry(wire: str, base_url: str):
@@ -570,12 +574,20 @@ async def test_s32_dropped_stream_retries_or_fails_cleanly(client, db_session, p
 
 
 async def test_context_overflow_is_a_typed_card(client, db_session, local_chat, events, fake):
-    fake.script(Reply(fault="error", status=400, error_type="invalid_request_error",
-                      error_message="This model's maximum context length is 8192 tokens."))
+    from agent_runtime.drivers import pydantic_ai
+
+    # A smaller window than the connection's setting is learned and the request fitted to it once;
+    # overflowing the learned window too is the card.
+    overflow = Reply(fault="error", status=400, error_type="invalid_request_error",
+                     error_message="This model's maximum context length is 8192 tokens.")
+    before = len(fake.main_requests())
+    fake.script(overflow, overflow)
     await send(client, local_chat, "hello")
     await turn_ends(events, local_chat)
     card = events.created(local_chat, "error")[-1]
     assert meta(card)["error_type"] == "context_overflow"
+    assert len(fake.main_requests()) - before == 2
+    assert 8192 in pydantic_ai.CONTEXT_CAPS.values()
 
 
 # -- runtime scenarios on the in-process driver -----------------------------------------

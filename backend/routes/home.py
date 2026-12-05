@@ -143,6 +143,7 @@ async def _chat_candidates(session, project_filter, limit):
         .where(
             Chat.deleted_at.is_(None),
             Chat.flow_id.is_(None),
+            Chat.scope_kind.is_(None),
             or_(func.coalesce(Chat.name, "") != "", _chat_has_messages()),
         )
         .order_by(desc(Chat.updated_at), desc(Chat.id))
@@ -195,7 +196,7 @@ async def _scope_has_entities(session, project_filter, include_flows=True) -> bo
     for model, extra in (
         (Collection, ()),
         (Flow, ()),
-        (Chat, (Chat.flow_id.is_(None),)),
+        (Chat, (Chat.flow_id.is_(None), Chat.scope_kind.is_(None))),
     ):
         if model is Flow and not include_flows:
             continue

@@ -30,6 +30,9 @@ injected_context: ContextVar[Optional[list[str]]] = ContextVar("injected_context
 
 
 def tool_scope(chat) -> str:
+    """Which tools a chat offers: the agent's, a flow chat's, or a scoped chat's kind (``hosts``)."""
+    if chat is not None and getattr(chat, "scope_kind", None):
+        return chat.scope_kind
     return "flow" if (chat is not None and chat.flow_id is not None) else "agent"
 
 

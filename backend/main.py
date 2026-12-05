@@ -153,6 +153,7 @@ from routes import (
     preferences,
     projects,
     processing,
+    prompt_assistant,
     prompt_enhancement,
     prompt_programs,
     profiles,
@@ -233,6 +234,7 @@ app.include_router(admin.router)
 app.include_router(realtime.router)
 app.include_router(chats.router)
 app.include_router(prompt_enhancement.router)
+app.include_router(prompt_assistant.router)
 app.include_router(prompt_programs.router)
 app.include_router(profiles.router)
 app.include_router(saved_views.router)
