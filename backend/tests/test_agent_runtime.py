@@ -198,6 +198,81 @@ async def test_a_hidden_tool_is_refused_and_a_task_cant_ask_the_user(db_session)
         grants.revoke_chat("default", chat_id)
 
 
+@pytest.mark.parametrize("answer", ["allow", "deny", "stop"])
+async def test_a_task_call_resent_while_its_card_is_up_waits_on_that_card_and_runs_once(
+        db_session, monkeypatch, answer):
+    """A delegated task's session resends a call (same tool_use_id) its client gave up waiting on."""
+    from agent.v2.tool_permission_gate import close_chat_requests
+    from agent_runtime import admission, dispatch, tool_calls
+    from agent_runtime.mcp.grants import grants
+    from agent.v2.workspace import get_workspace_dir
+    from routes.chats import HITLResponseRequest, apply_human_response
+
+    chat_id = await _chat(db_session)
+    workspace = Path(get_workspace_dir(chat_id, None))
+    workspace.mkdir(parents=True, exist_ok=True)
+    _, grant = grants.issue_child(profile_id="default", chat_id=chat_id, workspace_dir=str(workspace),
+                                  tool_scope="agent", hidden=frozenset({"delegate", "show"}))
+    runs = []
+    real_execute = tool_calls.execute_tool
+
+    async def asks_first(name, *args, **kwargs):
+        return name == "write_file"
+
+    async def counted(name, *args, **kwargs):
+        runs.append(name)
+        return await real_execute(name, *args, **kwargs)
+
+    monkeypatch.setattr(tool_calls, "needs_permission", asks_first)
+    monkeypatch.setattr(tool_calls, "execute_tool", counted)
+
+    async def cards():
+        async with db_session() as session:
+            return (await session.execute(select(ChatItem).where(
+                ChatItem.chat_id == chat_id, ChatItem.item_type == "hitl_request"))).scalars().all()
+
+    args = {"file_path": "once.txt", "content": "one"}
+    try:
+        first = asyncio.create_task(dispatch.call(grant, "toolu_resent", "write_file", args))
+        async with asyncio.timeout(10):
+            while not await cards():
+                await asyncio.sleep(0.05)
+        # A resend that somehow carries other arguments still runs only what the card showed.
+        second = asyncio.create_task(dispatch.call(grant, "toolu_resent", "write_file", {**args, "content": "two"}))
+        third = asyncio.create_task(dispatch.call(grant, "toolu_resent", "write_file", args))
+        await asyncio.sleep(0.3)
+        # The client that gave up goes away; the card stays up for the resent calls.
+        third.cancel()
+        await asyncio.gather(third, return_exceptions=True)
+        await asyncio.sleep(0.3)
+        assert not first.done() and not second.done(), "both wait on the card"
+        [card] = await cards()
+        assert not json.loads(card.item_metadata).get("closed"), "one card, still open"
+        if answer == "stop":
+            assert close_chat_requests(chat_id, delegated_only=True) == 1  # what Stop does to these cards
+        else:
+            async with db_session() as session:
+                response = HITLResponseRequest(approved=answer == "allow", scope="once", request_item_id=card.id)
+                await apply_human_response(chat_id, response, session, wait=False)
+        one, two = await asyncio.wait_for(asyncio.gather(first, second), 10)
+        assert one == two, "both requests get the same receipt"
+        assert len(await cards()) == 1
+        job, results = await _job_and_result(db_session, chat_id, "toolu_resent")
+        if answer == "allow":
+            assert not one.is_error and runs == ["write_file"] and len(results) == 1
+            assert (workspace / "once.txt").read_text() == "one"
+            # A later retry is an ordinary one: the call's receipt, not a third card or run.
+            again = await dispatch.call(grant, "toolu_resent", "write_file", args)
+            assert again == one and runs == ["write_file"] and len(await cards()) == 1
+        else:
+            text = dispatch.DECLINED_TEXT if answer == "deny" else dispatch.STOPPED_ASKING_TEXT
+            assert one.is_error and one.summary() == text
+            assert runs == [] and job is None and not (workspace / "once.txt").exists()
+        assert "toolu_resent" not in admission.gate(grant.chat_key).asking
+    finally:
+        grants.revoke_chat("default", chat_id)
+
+
 # -- several profiles: job and chat ids repeat across profile databases -----------------------
 
 

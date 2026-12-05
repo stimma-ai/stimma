@@ -46,6 +46,9 @@ class Gate:
     reason: str = ""
     # Pauses recorded this turn, by tool_use_id: the actor interrupts once each has committed.
     paused: set[str] = field(default_factory=set)
+    # A delegated task's calls waiting on their card in place, by tool_use_id: a retry of
+    # the same call joins the wait (see ``dispatch``) instead of putting up a second card.
+    asking: dict = field(default_factory=dict)
 
 
 _gates: dict[tuple[str, int], Gate] = {}

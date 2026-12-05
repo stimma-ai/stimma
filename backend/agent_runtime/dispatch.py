@@ -10,7 +10,8 @@ call:
    refuses it; ``ask_user`` or a call that needs permission records the
    pause and its card, fences the chat and returns at once. A delegated
    task's own session (a grant with ``approvals="wait"``) can't pause the
-   chat: its call puts the same card up and waits in place for the answer.
+   chat: its call puts the same card up and waits in place for the answer;
+   a retry of it while the card is up waits on that same card.
 3. Gets a job row and a tool_call item, then runs under the ledger in a task
    of its own (with the job set as the context for generation intents).
 4. Its tool_result item and receipt are committed before the result is
@@ -147,87 +148,155 @@ async def _call(grant: ChatGrant, tool_use_id: str, name: str, args: dict,
     args = normalize_tool_args(name, args)
     args_json = json.dumps(args)
 
-    async with db.async_session_maker() as session:
-        chat = await session.get(Chat, grant.chat_id)
-        if chat is None or chat.deleted_at is not None:
-            return Receipt.text(NO_CHAT_TEXT, is_error=True)
+    # A resend of a call whose card is up joins it here, before any await could let that card go.
+    asking = g.asking.get(tool_use_id)
+    if asking is not None:
+        asking.waiters += 1
+    try:
+        async with db.async_session_maker() as session:
+            chat = await session.get(Chat, grant.chat_id)
+            if chat is None or chat.deleted_at is not None:
+                return Receipt.text(NO_CHAT_TEXT, is_error=True)
 
-        ask_in_place = False
-        async with g.lock:
-            existing = await ledger.find(session, chat.id, tool_use_id)
-            if existing is not None:
-                receipt = Receipt.from_json(existing.receipt)
-                running = ledger.running(grant.profile_id, existing.id)
-                if receipt is None and running is not None:
-                    pass  # waited for below, outside the lock
-                elif receipt is not None:
-                    return receipt
-                else:
-                    return Receipt.text("Error: This call was interrupted before it finished; check its effects "
-                                        "before issuing it again.", is_error=True)
-            else:
-                running = None
-                if g.fenced:
-                    text = admission.STOPPED_TEXT if g.reason == "stop" else admission.PAUSED_TEXT
-                    await admission.record_refusal(session, chat.id, generation=grant.generation,
-                                                   tool_use_id=tool_use_id, name=name, args=args, text=text)
-                    return Receipt.text(text, is_error=True)
-                if await admission.open_pause(session, chat.id) is not None:
-                    await admission.record_refusal(session, chat.id, generation=grant.generation,
-                                                   tool_use_id=tool_use_id, name=name, args=args,
-                                                   text=admission.PAUSED_TEXT)
-                    return Receipt.text(admission.PAUSED_TEXT, is_error=True)
-
-                workspace_dir = str(execution_workspace_dir(chat))
-                pause_kind = None
-                if name == "ask_user":
-                    pause_kind = "ask_user"
-                elif await needs_permission(name, args_json, chat, session, workspace_dir):
-                    pause_kind = "permission"
-                if pause_kind == "ask_user" and grant.approvals == "wait":
-                    return Receipt.text(NO_ASKING_TEXT, is_error=True)
-                if pause_kind is not None and grant.approvals == "wait":
-                    ask_in_place = True  # the card goes up below, outside the lock
-                elif pause_kind is not None:
-                    await admission.record_pause(session, _ws(), chat, kind=pause_kind, tool_use_id=tool_use_id,
-                                                 name=name, args=args, workspace_dir=workspace_dir,
-                                                 generation=grant.generation)
-                    admission.fence(chat_key, "pause")
-                    g.paused.add(tool_use_id)
-                    # Siblings already running finish in the background and report back.
-                    await ledger.set_decision(session, chat.id, "detach")
-                    await session.commit()
-                    for sibling in ledger.running_for_chat(chat_key):
-                        await ledger.detach(sibling.key, reason="pause", wake=False)
-                    _notify_pause(chat_key, tool_use_id)
-                    return Receipt.text(admission.ASK_TEXT if pause_kind == "ask_user"
-                                        else admission.PERMISSION_TEXT)
-
-                else:
-                    running = await _start_job(session, chat, grant, tool_use_id, name, args, args_json,
-                                               workspace_dir, tool_scope(chat), model_slug)
-
-        if ask_in_place:
-            answer = await _ask_in_place(grant, chat.id, name, args)
-            if answer is None:
-                return Receipt.text(STOPPED_ASKING_TEXT, is_error=True)
-            if answer.get("timed_out"):
-                from agent.v2.tool_permission_gate import APPROVAL_WAIT_SECONDS
-                return Receipt.text(f"The user didn't answer the request to allow this call within "
-                                    f"{round(APPROVAL_WAIT_SECONDS / 60)} minutes, so it was not run.",
-                                    is_error=True)
-            if not answer.get("approved"):
-                return Receipt.text(DECLINED_TEXT, is_error=True)
             async with g.lock:
-                if g.fenced:
-                    return Receipt.text(admission.STOPPED_TEXT if g.reason == "stop" else admission.PAUSED_TEXT,
-                                        is_error=True)
-                await session.refresh(chat)
-                running = await _start_job(session, chat, grant, tool_use_id, name, args, args_json,
-                                           str(execution_workspace_dir(chat)), tool_scope(chat), model_slug,
-                                           approved=True)
+                if asking is not None or tool_use_id in g.asking:
+                    # The same call again while its card is up (the session's client gave up
+                    # waiting and resent it): it waits on that card, and runs at most once.
+                    running = None
+                    if asking is None:
+                        asking = g.asking[tool_use_id]
+                        asking.waiters += 1
+                elif (existing := await ledger.find(session, chat.id, tool_use_id)) is not None:
+                    receipt = Receipt.from_json(existing.receipt)
+                    running = ledger.running(grant.profile_id, existing.id)
+                    if receipt is None and running is not None:
+                        pass  # waited for below, outside the lock
+                    elif receipt is not None:
+                        return receipt
+                    else:
+                        return Receipt.text("Error: This call was interrupted before it finished; check its effects "
+                                            "before issuing it again.", is_error=True)
+                else:
+                    running = None
+                    if g.fenced:
+                        text = admission.STOPPED_TEXT if g.reason == "stop" else admission.PAUSED_TEXT
+                        await admission.record_refusal(session, chat.id, generation=grant.generation,
+                                                       tool_use_id=tool_use_id, name=name, args=args, text=text)
+                        return Receipt.text(text, is_error=True)
+                    if await admission.open_pause(session, chat.id) is not None:
+                        await admission.record_refusal(session, chat.id, generation=grant.generation,
+                                                       tool_use_id=tool_use_id, name=name, args=args,
+                                                       text=admission.PAUSED_TEXT)
+                        return Receipt.text(admission.PAUSED_TEXT, is_error=True)
 
+                    workspace_dir = str(execution_workspace_dir(chat))
+                    pause_kind = None
+                    if name == "ask_user":
+                        pause_kind = "ask_user"
+                    elif await needs_permission(name, args_json, chat, session, workspace_dir):
+                        pause_kind = "permission"
+                    if pause_kind == "ask_user" and grant.approvals == "wait":
+                        return Receipt.text(NO_ASKING_TEXT, is_error=True)
+                    if pause_kind is not None and grant.approvals == "wait":
+                        # The card goes up and is waited on outside the lock; recorded here
+                        # first, so a retry of this call finds it.
+                        asking = _AskInPlace(g, grant, tool_use_id, name, args, args_json, model_slug)
+                    elif pause_kind is not None:
+                        await admission.record_pause(session, _ws(), chat, kind=pause_kind, tool_use_id=tool_use_id,
+                                                     name=name, args=args, workspace_dir=workspace_dir,
+                                                     generation=grant.generation)
+                        admission.fence(chat_key, "pause")
+                        g.paused.add(tool_use_id)
+                        # Siblings already running finish in the background and report back.
+                        await ledger.set_decision(session, chat.id, "detach")
+                        await session.commit()
+                        for sibling in ledger.running_for_chat(chat_key):
+                            await ledger.detach(sibling.key, reason="pause", wake=False)
+                        _notify_pause(chat_key, tool_use_id)
+                        return Receipt.text(admission.ASK_TEXT if pause_kind == "ask_user"
+                                            else admission.PERMISSION_TEXT)
+
+                    else:
+                        running = await _start_job(session, chat, grant, tool_use_id, name, args, args_json,
+                                                   workspace_dir, tool_scope(chat), model_slug)
+
+        if asking is not None:
+            refused = await asyncio.shield(asking.task)
+            if refused is not None:
+                return refused
+            running = await asking.start()
+            if isinstance(running, Receipt):
+                return running
+    finally:
+        if asking is not None:
+            asking.release()
     return await _await_job(running, progress)
+
+
+class _AskInPlace:
+    """One call's card waited on in place, shared by every request for that call.
+
+    Requests are counted under the gate's lock. A request that goes away (its
+    client gave up) leaves the card up for the others; when the last one goes,
+    the call is forgotten and a card still up closes, as it did for one. What
+    runs, once allowed, is the call the card showed.
+    """
+
+    def __init__(self, g: admission.Gate, grant: ChatGrant, tool_use_id: str, name: str, args: dict,
+                 args_json: str, model_slug: Optional[str]) -> None:
+        self.g, self.grant, self.tool_use_id = g, grant, tool_use_id
+        self.name, self.args, self.args_json, self.model_slug = name, args, args_json, model_slug
+        self.running = None
+        self.waiters = 1
+        self.task = asyncio.create_task(_answer_in_place(grant, name, args))
+        g.asking[tool_use_id] = self
+
+    def release(self) -> None:
+        self.waiters -= 1
+        if self.waiters > 0:
+            return
+        if self.g.asking.get(self.tool_use_id) is self:
+            del self.g.asking[self.tool_use_id]
+        if not self.task.done():
+            self.task.cancel()
+
+    async def start(self):
+        """The allowed call's job, started once: every request gets that one, or a receipt saying why not."""
+        from database import Chat
+        from database_registry import get_database_registry
+
+        from .tool_calls import execution_workspace_dir, tool_scope
+
+        async with self.g.lock:
+            if self.running is not None:
+                return self.running
+            if self.g.fenced:
+                return Receipt.text(admission.STOPPED_TEXT if self.g.reason == "stop" else admission.PAUSED_TEXT,
+                                    is_error=True)
+            db = get_database_registry().get_database(self.grant.profile_id)
+            async with db.async_session_maker() as session:
+                chat = await session.get(Chat, self.grant.chat_id)
+                if chat is None or chat.deleted_at is not None:
+                    return Receipt.text(NO_CHAT_TEXT, is_error=True)
+                self.running = await _start_job(
+                    session, chat, self.grant, self.tool_use_id, self.name, self.args, self.args_json,
+                    str(execution_workspace_dir(chat)), tool_scope(chat), self.model_slug, approved=True)
+            return self.running
+
+
+async def _answer_in_place(grant: ChatGrant, name: str, args: dict) -> Optional[Receipt]:
+    """The user's answer to a delegated task's call: None when allowed, else the call's receipt."""
+    answer = await _ask_in_place(grant, grant.chat_id, name, args)
+    if answer is None:
+        return Receipt.text(STOPPED_ASKING_TEXT, is_error=True)
+    if answer.get("timed_out"):
+        from agent.v2.tool_permission_gate import APPROVAL_WAIT_SECONDS
+        return Receipt.text(f"The user didn't answer the request to allow this call within "
+                            f"{round(APPROVAL_WAIT_SECONDS / 60)} minutes, so it was not run.",
+                            is_error=True)
+    if not answer.get("approved"):
+        return Receipt.text(DECLINED_TEXT, is_error=True)
+    return None
 
 
 async def _start_job(session, chat, grant: ChatGrant, tool_use_id: str, name: str, args: dict, args_json: str,
