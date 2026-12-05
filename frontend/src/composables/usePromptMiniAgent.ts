@@ -431,7 +431,11 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
   /** Stop the turn in flight (what was queued behind it is dropped too). */
   function stop(): void {
     pending.length = 0
-    if (!turn) return
+    if (!turn) {
+      // A send still getting ready (claiming, starting over): it sends nothing.
+      if (draining) stopBeforeChat = true
+      return
+    }
     if (turn.posted && turn.chatId !== null) {
       stoppedChats.add(turn.chatId)
       void axios.post(`/api/chats/${turn.chatId}/stop`, {}).catch(() => {})
@@ -474,7 +478,9 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
     running.value = true
     try {
       while (pending.length) {
-        await runOne(pending.shift() as string)
+        const next = pending.shift() as string
+        // Not sent (and not stopped): the text and whatever was queued behind it go back to the composer.
+        if ((await runOne(next)) === 'unsent') keepUnsent(next)
       }
     } finally {
       running.value = false
@@ -488,10 +494,16 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
     pending.length = 0
   }
 
-  async function runOne(text: string): Promise<void> {
+  /** How a send went: `unsent` = it failed before the server took it, so its text comes back. */
+  type SendResult = 'sent' | 'unsent' | 'stopped' | 'dropped'
+
+  async function runOne(text: string): Promise<SendResult> {
     error.value = null
     errorCode.value = null
     lastReply.value = ''
+    // A new send: an earlier Stop doesn't reach it.
+    stoppedChats.clear()
+    stopBeforeChat = false
 
     // Reset per-turn state (the host snapshots lazily via onBeforeTool).
     ctx.onRunStart?.()
@@ -509,37 +521,40 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
     // to generate.
     if (screenEdits.some(isPromptCleared) && !(await endConversation())) {
       seenText = seenBeforeTurn
-      keepUnsent(text)
-      return
+      return stopBeforeChat ? 'stopped' : 'unsent'
     }
 
     const turnEpoch = epoch
-    if (!(await ensureClaimed())) {
-      if (turnEpoch !== epoch) return
+    const claimedOk = await ensureClaimed()
+    if (turnEpoch !== epoch) return 'dropped'
+    if (stopBeforeChat) {
+      seenText = seenBeforeTurn
+      return 'stopped'
+    }
+    if (!claimedOk) {
       seenText = seenBeforeTurn
       error.value = claimError || NOT_CONNECTED
-      return
+      return 'unsent'
     }
-    if (turnEpoch !== epoch) return
 
     await ending
-    if (turnEpoch !== epoch) return
+    if (turnEpoch !== epoch) return 'dropped'
     if (endOwed) {
-      if (!(await postEnd())) {
-        if (turnEpoch !== epoch) return
+      const endedOk = await postEnd()
+      if (turnEpoch !== epoch) return 'dropped'
+      if (endedOk) forgetChat()
+      if (stopBeforeChat) {
+        seenText = seenBeforeTurn
+        return 'stopped'
+      }
+      if (!endedOk) {
         seenText = seenBeforeTurn
         error.value = NOT_ENDED
         errorCode.value = null
-        keepUnsent(text)
-        return
+        return 'unsent'
       }
-      if (turnEpoch !== epoch) return
-      forgetChat()
     }
 
-    // A new send: an earlier Stop doesn't reach it.
-    stoppedChats.clear()
-    stopBeforeChat = false
     const current: Turn = { chatId, posted: false, toolsRun: 0, finish: () => {} }
     const ended = new Promise<TurnEnd>((resolve) => {
       current.finish = (end) => {
@@ -571,14 +586,16 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
     } catch (e: any) {
       posting = false
       held = []
+      const stopped = stopBeforeChat
       stopBeforeChat = false
       current.finish({ outcome: 'abandoned' })
-      if (turnEpoch !== epoch) return
+      if (turnEpoch !== epoch) return 'dropped'
       seenText = seenBeforeTurn
+      if (stopped) return 'stopped'
       const { message, code } = errorDetail(e)
       error.value = message
       errorCode.value = code
-      return
+      return 'unsent'
     } finally {
       posting = false
     }
@@ -589,7 +606,7 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
       endedChats.add(sentTo)
       held = []
       if (!(await postEnd())) keepChat(sentTo)
-      return
+      return 'dropped'
     }
     if (goneChats.has(sentTo)) {
       // The chat ended while the message was on its way: nothing will come of it.
@@ -599,8 +616,10 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
       if (chatId === sentTo) forgetChat()
       current.finish({ outcome: 'abandoned' })
       seenText = seenBeforeTurn
-      error.value = NOT_SENT
-      return
+      const stopped = stopBeforeChat
+      stopBeforeChat = false
+      error.value = stopped ? null : NOT_SENT
+      return stopped ? 'stopped' : 'unsent'
     }
     // The answer names the tab's chat: a different one means the old one was replaced.
     if (chatId !== null && chatId !== sentTo) forgetChat()
@@ -623,20 +642,20 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
     const end = await ended
     // Let tool calls that arrived before the end finish their bookkeeping.
     await toolChain
-    if (turnEpoch !== epoch || end.outcome === 'abandoned') return
+    if (turnEpoch !== epoch || end.outcome === 'abandoned') return 'sent'
     if (end.outcome === 'completed') {
       if (end.refused) {
         error.value = end.text || 'The assistant declined this request.'
-        return
+        return 'sent'
       }
       lastReply.value = end.text || ''
-      return
+      return 'sent'
     }
     if (end.outcome === 'canceled') {
       pending.length = 0
       if (end.error) error.value = end.error
       if (end.error_code === 'owner_gone') claimed = false
-      return
+      return 'sent'
     }
     // A failed turn that changed nothing on screen didn't read the hand edits
     // either: report them again with the next message.
@@ -645,6 +664,7 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
     pending.length = 0
     error.value = end.error || 'Something went wrong. Try again.'
     errorCode.value = end.error_code || null
+    return 'sent'
   }
 
   return { messages, running, error, errorCode, lastReply, unsent, send, stop, clearHistory, endConversation }

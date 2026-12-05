@@ -23,6 +23,7 @@ function fakeSocket({ autoClaim = true, chatId = null as number | null } = {}) {
       return () => handlers.get(event)!.delete(handler)
     },
     send(event: string, data: any) {
+      if (!socket.connected.value) return false
       sent.push({ event, data })
       if (autoClaim && event === 'claim_scoped_chat') {
         queueMicrotask(() => socket.emit('scoped_chat_claimed', { ...data, chat_id: chatId }))
@@ -124,9 +125,10 @@ function editor(prompt = 'a dog') {
   return { screen, ran, blockers, context, snapshots: () => snapshots }
 }
 
-function setup(options: { chatId?: number | null; prompt?: string } = {}) {
+function setup(options: { chatId?: number | null; prompt?: string; socketDown?: boolean } = {}) {
   const server = fakeServer()
   const socket = fakeSocket({ chatId: options.chatId ?? null })
+  if (options.socketDown) socket.connected.value = false
   const ed = editor(options.prompt)
   const scope = effectScope()
   const agent = scope.run(() => usePromptMiniAgent({ ...ed.context, socket, claimTimeoutMs: 200 }))!
@@ -686,6 +688,55 @@ test("Stop holds even when the turn's end lands before the stop request answers"
     assert.equal(ed.screen.prompt, 'a dog')
     const answered = server.posts.filter((p) => p.url.includes('client-tool-result'))
     assert.deepEqual(answered.map((p) => [p.body.tool_use_id, p.body.is_error]), [['c1', true]])
+    assert.equal(agent.running.value, false)
+    scope.stop()
+  } finally {
+    server.restore()
+  }
+})
+
+test("a send that can't reach the server gives its text back, with what was queued behind it", async () => {
+  const { server, scope, agent } = setup({ socketDown: true })
+  try {
+    const first = agent.send('a fox in snow')
+    void agent.send('make it a watercolor')
+    await first
+    await settle()
+    assert.equal(agent.error.value, "Can't reach Stimma right now. Try again in a moment.")
+    assert.equal(agent.unsent.value, 'a fox in snow\nmake it a watercolor')
+    assert.ok(!server.urls().some((u) => u.endsWith('/assistant/messages')))
+    assert.equal(agent.running.value, false)
+    scope.stop()
+  } finally {
+    server.restore()
+  }
+})
+
+test('Stop while the start-over is retried sends nothing and keeps the text out', async () => {
+  const { server, socket, scope, agent } = setup()
+  try {
+    const first = agent.send('hello')
+    await settle()
+    socket.emit('scoped_turn_ended', ended(7))
+    await first
+    server.state.endFails = true
+    await agent.send('/clear')
+    server.state.endFails = false
+
+    let release!: () => void
+    const realPost = axios.post
+    ;(axios as any).post = async (url: string, body: any) => {
+      if (url.endsWith('/assistant/end')) await new Promise<void>((resolve) => { release = resolve })
+      return realPost(url, body)
+    }
+    const sending = agent.send('make it a cat')
+    await settle()
+    assert.equal(agent.running.value, true)
+    agent.stop()
+    release()
+    await sending
+    assert.deepEqual(server.posts.filter((p) => p.url.endsWith('/assistant/messages')).map((p) => p.body.text), ['hello'])
+    assert.equal(agent.unsent.value, '')
     assert.equal(agent.running.value, false)
     scope.stop()
   } finally {
