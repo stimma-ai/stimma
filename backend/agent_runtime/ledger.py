@@ -22,7 +22,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -186,18 +185,8 @@ class Ledger:
         return run
 
     def _long(self, key: tuple[str, int]) -> None:
-        """The call passed its time: move it to the background, unless a task inside waits for the user."""
-        run = self._running.get(key)
-        if run is None:
-            return
-        from agent.v2 import background as bg
-        from core.profile_context import ProfileScope
-
-        with ProfileScope(run.chat_key[0]):
-            fg = bg.get_foreground(run.chat_key[1], job_id=run.job_id)
-        held = fg.control.holds_turn(DETACH_AFTER_SECONDS, time.monotonic()) if fg is not None else None
-        if held is not None:
-            run.detach_timer = asyncio.get_running_loop().call_later(held, lambda: self._long(key))
+        """The call passed its time: move it to the background."""
+        if key not in self._running:
             return
         asyncio.create_task(self.detach(key, reason="long", wake=True))
 

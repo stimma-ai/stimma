@@ -259,57 +259,6 @@ _MAY_NEED_PERMISSION = {"bash", "call_tool"}
 NO_CHAT_TO_ASK_TEXT = "Error: This call needs the user's permission, and there is no chat to ask in, so it was not run."
 
 
-async def _wait_for_approval(
-    fn_name: str,
-    fn_arguments: str,
-    chat_id: int,
-    session: AsyncSession,
-    stopped,
-    run_control=None,
-) -> dict | None:
-    """The chat's permission card for one call, waited on in place (code running the task can't unwind)."""
-    from sqlalchemy.ext.asyncio import async_sessionmaker
-
-    from ..tool_permission_gate import await_call_approval
-
-    try:
-        args = json.loads(fn_arguments) if fn_arguments else {}
-    except (json.JSONDecodeError, TypeError):
-        args = {}
-    if run_control is not None:
-        run_control.begin_user_wait()
-    try:
-        return await await_call_approval(
-            chat_id=chat_id, name=fn_name, args=args if isinstance(args, dict) else {},
-            session_maker=async_sessionmaker(session.bind, expire_on_commit=False), stopped=stopped,
-        )
-    finally:
-        if run_control is not None:
-            run_control.end_user_wait()
-
-
-def _declined_text(fn_name: str, fn_arguments: str) -> str:
-    step = _build_delegate_tool_prompt(fn_name, fn_arguments)
-    return f"The user declined a step inside the delegated task ({step}), so the task stopped there."
-
-
-def _unanswered_text(fn_name: str, fn_arguments: str) -> str:
-    from ..tool_permission_gate import APPROVAL_WAIT_SECONDS
-
-    step = _build_delegate_tool_prompt(fn_name, fn_arguments)
-    return (f"The user didn't answer the request to allow a step inside the delegated task ({step}) within "
-            f"{round(APPROVAL_WAIT_SECONDS / 60)} minutes, so the task stopped there. Ask them again if it's "
-            "still needed.")
-
-
-def _build_delegate_tool_prompt(fn_name: str, fn_arguments: str) -> str:
-    """A step of the task in the user's words: what its permission card says."""
-    from ..service import _build_tool_prompt
-    from agent_runtime.tool_calls import parse_tool_args
-
-    return _build_tool_prompt(fn_name, parse_tool_args(fn_arguments))
-
-
 async def _pause_delegate_for_permission(
     fn_name: str,
     fn_arguments: str,
@@ -366,27 +315,13 @@ async def _pause_delegate_for_permission(
     raise HumanActionRequired(hitl_action)
 
 
-def turn_owner(chat_id: Optional[int]):
-    """The chat's turn running now (None when none is): what a task started now belongs to."""
-    if chat_id is None:
-        return None
-    from agent_runtime.actor import current_turn
-    from core.profile_context import get_current_profile
-
-    return current_turn(get_current_profile(), chat_id)
-
-
-def _while_its_turn_runs(chat_id: Optional[int], owner=None, *, owner_known: bool = False):
-    """True while the chat's turn the task belongs to still runs.
+def _while_its_turn_runs(chat_id: Optional[int]):
+    """True while the chat's turn running now still runs.
 
     A delegated task is a model loop of its own: it must never drive the
-    chat's tools beside another turn. Started inside a turn (the delegate
-    tool, or run_code's delegate), it stops at its next step once that turn
-    is over, even inside work moved to the background; started with no turn
-    running, it stops once one starts. A task code delegates belongs to the
-    turn the code's run started in (``owner``, ``owner_known``), not to
-    whatever runs when the call is made: code left running in the background
-    after its turn ended can't start a task (or put up its card) then.
+    chat's tools beside another turn. Started inside a turn, it stops at its
+    next step once that turn is over; started with no turn running, it stops
+    once one starts.
     """
     if chat_id is None:
         return lambda: True
@@ -394,8 +329,7 @@ def _while_its_turn_runs(chat_id: Optional[int], owner=None, *, owner_known: boo
     from core.profile_context import get_current_profile
 
     profile_id = get_current_profile()
-    if not owner_known:
-        owner = current_turn(profile_id, chat_id)
+    owner = current_turn(profile_id, chat_id)
     return lambda: current_turn(profile_id, chat_id) is owner
 
 
@@ -411,7 +345,7 @@ async def plan_route_for(chat_id: Optional[int]):
 
 async def run_plan_task(route, chat_id: int, task: str, *, context: str | None = None,
                         specialist: str | None = None, max_turns: int | None = None, stopped=None,
-                        interrupted=None, run_control=None) -> str:
+                        interrupted=None) -> str:
     """A delegated task on a plan: a child session of the vendor's own agent; its reply or what stopped it."""
     from agent_runtime.delegation import TaskFailed, run_task
     from core.profile_context import get_current_profile
@@ -421,7 +355,7 @@ async def run_plan_task(route, chat_id: int, task: str, *, context: str | None =
     try:
         return await run_task(profile_id=get_current_profile(), chat_id=chat_id, route=route, task=task,
                               context=context, specialist=specialist, max_turns=max_turns,
-                              stopped=lambda: halted() or not owned(), run_control=run_control)
+                              stopped=lambda: halted() or not owned())
     except TaskFailed as exc:
         return f"Subagent error: {exc}"
 
@@ -436,11 +370,8 @@ async def _run_delegate_loop(**kwargs) -> tuple[str, dict]:
     `delegate` agent context on Stimma Cloud requests. Both call sites
     (delegate_tool and the HITL resume path) pass keyword args only.
     """
-    from ..background import OWNER_UNKNOWN
-
     interrupted = kwargs.get("interrupt_checker") or (lambda: False)
-    owner = kwargs.pop("turn_owner", OWNER_UNKNOWN)
-    owned = _while_its_turn_runs(kwargs.get("chat_id"), owner, owner_known=owner is not OWNER_UNKNOWN)
+    owned = _while_its_turn_runs(kwargs.get("chat_id"))
     kwargs["interrupt_checker"] = lambda: interrupted() or not owned()
     try:
         plan = getattr(await get_chat_llm_config(kwargs.get("effective_model_slug"), role="agent"),
@@ -477,21 +408,13 @@ async def _run_delegate_loop_inner(
     resume_remaining_tools: list | None = None,
     resume_created_media_ids: list[int] | None = None,
     resume_invoked_skills: list[str] | None = None,
-    approvals: str = "pause",
-    run_control=None,
 ) -> tuple[str, dict]:
     """Run an ephemeral agentic loop with DB-persisted child items for UI visibility.
 
-    Every call inside goes through the chat's own permission check, whoever
-    started the task. A call that needs the user's permission:
-
-    - ``approvals="pause"`` (the chat's delegate call): saves the task's
-      state and raises ``HumanActionRequired``; the chat pauses for the card
-      and approving resumes the task from that call.
-    - ``approvals="wait"`` (code running the task, which can't unwind): the
-      same card goes up and the task waits for the answer in place
-      (``run_control`` keeps the code with its turn meanwhile). Approving runs
-      exactly that call; declining stops the task.
+    Every call inside goes through the chat's own permission check. A call
+    that needs the user's permission saves the task's state and raises
+    ``HumanActionRequired``; the chat pauses for the card and approving
+    resumes the task from that call.
 
     Returns (result_text, cumulative_usage_dict).
     """
@@ -696,17 +619,7 @@ async def _run_delegate_loop_inner(
                     refused = NO_CHAT_TO_ASK_TEXT if fn_name in _MAY_NEED_PERMISSION else None
                 else:
                     needs = await _delegate_needs_permission(fn_name, fn_arguments, chat, session, workspace_dir)
-            if needs and approvals == "wait":
-                answer = await _wait_for_approval(fn_name, fn_arguments, chat_id, session, interrupt_checker,
-                                                  run_control)
-                if answer is None:
-                    return (last_text or "Subagent was interrupted."), cumulative_usage
-                if answer.get("timed_out"):
-                    return _unanswered_text(fn_name, fn_arguments), cumulative_usage
-                if not answer.get("approved"):
-                    return _declined_text(fn_name, fn_arguments), cumulative_usage
-                approved = True
-            elif needs:
+            if needs:
                 remaining_tools = tool_calls_data[i + 1:]
                 delegate_state = {
                     "messages": messages,

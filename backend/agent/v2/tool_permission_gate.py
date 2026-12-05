@@ -70,12 +70,12 @@ def is_pending_permission(request_id: str) -> bool:
 
 
 def close_chat_requests(chat_id: int, *, delegated_only: bool = False) -> int:
-    """Nothing may answer this chat's cards inside code anymore: their waits end. Returns how many.
+    """Nothing may answer this chat's cards waited on in place anymore: their waits end. Returns how many.
 
-    Stop ends the cards a delegated task inside code waits on
-    (``delegated_only``): the task stops there. Deleting the chat ends every
-    one, generation cards included: the code waiting on them stops. Each
-    wait closes its own card as it ends.
+    Stop ends the cards a delegated task's calls wait on (``delegated_only``):
+    the task stops there. Deleting the chat ends every one, generation cards
+    inside code included: the code waiting on them stops. Each wait closes
+    its own card as it ends.
     """
     from core.profile_context import get_current_profile
 
@@ -341,9 +341,8 @@ async def ensure_tool_permission(
         raise ToolPermissionDenied(f"Tool '{tool_id}' was denied by the user.")
 
 
-# How long a delegated task inside code waits for the user to answer its card.
-# The code stays with its turn meanwhile (moving it would end the task with the
-# turn), so the wait needs an end: past it the card closes and the task stops.
+# How long a delegated task's call waits for the user to answer its card. The
+# wait needs an end: past it the card closes and the call is not run.
 APPROVAL_WAIT_SECONDS = 1800.0
 TIMED_OUT = {"approved": False, "timed_out": True}
 
@@ -358,12 +357,12 @@ async def await_call_approval(
     poll_seconds: float = 0.25,
     limit_seconds: float | None = None,
 ) -> dict | None:
-    """Ask the user about one call a delegated task inside running code wants to make.
+    """Ask the user about one call a delegated task wants to make.
 
     The chat's own permission card for the call (``name`` + ``args``, exactly
     as a call of the chat would show it) goes up, and the task waits on it in
-    place: code can't be unwound and replayed without running its earlier
-    calls again. Returns the answer (``{"approved", "scope"}``; a chat or
+    place: its session can't be paused and resumed the way the chat's own
+    turn is. Returns the answer (``{"approved", "scope"}``; a chat or
     always grant is saved by whoever answered), or None when ``stopped()``
     turned true first (Stop, or the turn the task belongs to ended), or
     :data:`TIMED_OUT` when nobody answered within ``limit_seconds``

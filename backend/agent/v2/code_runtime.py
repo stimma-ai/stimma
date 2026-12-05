@@ -229,7 +229,6 @@ from core.logging import get_logger
 from project_service import infer_project_id_from_workspace_path
 from .code_lint import lint_code, format_lint_errors
 from .tools.call_tool import execute_call_tool, _json_safe_pathlikes
-from .tools.delegate import _run_delegate_loop
 from .tools.library import get_media_for_workspace, save_workspace_file
 from .tools.show import show as show_tool
 
@@ -1958,8 +1957,6 @@ class StimmaSDK:
         # Per-run STP tool permission decisions (tool_id -> allowed). Populated by
         # the in-run permission gate so repeat calls in this run don't re-prompt.
         self._tool_perm_cache: dict[str, bool] = {}
-        # Accumulated LLM token usage from stimma.delegate() calls
-        self._llm_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "reasoning_tokens": 0, "calls": 0, "elapsed_seconds": 0.0}
 
     @property
     def has_project_workspace(self) -> bool:
@@ -1970,10 +1967,6 @@ class StimmaSDK:
         if self.project_workspace_dir is None:
             raise RuntimeError("No shared project workspace is available for this chat")
         return self.project_workspace_dir.joinpath(*parts)
-
-    def get_llm_usage(self) -> dict:
-        """Return accumulated LLM usage from this SDK session."""
-        return dict(self._llm_usage)
 
     def adjust(self, image, **kwargs) -> Image.Image:
         """Apply image adjustments, filters, and effects. Sync — no await needed."""
@@ -2419,8 +2412,7 @@ class StimmaSDK:
         if params_from is not None:
             from .tools.library import resolve_params_from
             # Every gather() branch reaches this at t=0, so use a fresh,
-            # short-lived session rather than the shared SDK session — see
-            # delegate()'s db session below for the same pattern.
+            # short-lived session rather than the shared SDK session.
             from database_registry import get_database_registry
             params_db = get_database_registry().get_database(get_current_profile())
             async with params_db.async_session_maker() as params_session:
@@ -2651,84 +2643,6 @@ class StimmaSDK:
                 f"[gather] {len(results) - len(kept)} cancelled call(s) are left out of the results."
             )
         return kept
-
-    async def delegate(
-        self,
-        task: str,
-        context: str | None = None,
-        specialist: str | None = None,
-        max_turns: int = 20,
-    ) -> str:
-        """Spawn a headless subagent that can use tools and LLM reasoning.
-
-        Args:
-            task: Instruction for the subagent — what it should accomplish.
-            context: Extra context appended to the subagent's system prompt.
-            specialist: Name of a specialist profile (e.g. 'layout-design').
-            max_turns: Maximum LLM turns (default 20, max 30).
-
-        Returns:
-            The subagent's final text response.
-        """
-        effective_max_turns = min(max_turns, 30)
-
-        from agent_runtime import delegation
-        if delegation.in_task():
-            # The task's parent holds the plan's turn for it: a nested task would wait on it for good.
-            return f"Subagent error: {delegation.NESTED_TEXT}"
-
-        # On a Claude or Antigravity plan the vendor's own agent does the task, in a session of its own.
-        from .background import OWNER_UNKNOWN
-        from .tools.delegate import _while_its_turn_runs, plan_route_for, run_plan_task
-        route = await plan_route_for(self.chat_id)
-        if route is not None:
-            try:
-                return await run_plan_task(
-                    route, self.chat_id, task, context=context, specialist=specialist,
-                    max_turns=effective_max_turns,
-                    stopped=_while_its_turn_runs(self.chat_id, self._control.turn_owner,
-                                                 owner_known=self._control.turn_owner is not OWNER_UNKNOWN),
-                    interrupted=self.interrupt_checker, run_control=self._control)
-            except asyncio.CancelledError:
-                return "Subagent was interrupted."
-
-        # Each subagent gets its own DB session so gather() can run many concurrently
-        from database_registry import get_database_registry
-        db = get_database_registry().get_database(get_current_profile())
-        async with db.async_session_maker() as delegate_session:
-            try:
-                result, delegate_usage = await _run_delegate_loop(
-                    task=task,
-                    context=context,
-                    specialist=specialist,
-                    max_turns=effective_max_turns,
-                    session=delegate_session,
-                    chat_id=self.chat_id,
-                    workspace_dir=str(self.workspace_dir),
-                    project_workspace_dir=str(self.project_workspace_dir) if self.project_workspace_dir else None,
-                    interrupt_checker=self.interrupt_checker,
-                    parent_item_id=None,
-                    ws_manager=None,
-                    effective_model_slug=self._effective_model_slug,
-                    # Code can't unwind: a call that needs permission waits for the card in place.
-                    approvals="wait",
-                    run_control=self._control,
-                    # The task belongs to the turn this code's run started in.
-                    turn_owner=self._control.turn_owner,
-                )
-                # Accumulate delegate usage into SDK totals
-                self._llm_usage["prompt_tokens"] += delegate_usage.get("prompt_tokens", 0)
-                self._llm_usage["completion_tokens"] += delegate_usage.get("completion_tokens", 0)
-                self._llm_usage["total_tokens"] += delegate_usage.get("total_tokens", 0)
-                self._llm_usage["reasoning_tokens"] += delegate_usage.get("reasoning_tokens", 0)
-                self._llm_usage["elapsed_seconds"] += delegate_usage.get("elapsed_seconds", 0.0)
-                self._llm_usage["calls"] += 1
-                return result
-            except asyncio.CancelledError:
-                return "Subagent was interrupted."
-            except Exception as e:
-                log.error(f"SDK delegate error: {type(e).__name__}: {e}")
-                return f"Subagent error: {type(e).__name__}: {e}"
 
     def show(
         self,
@@ -3840,7 +3754,7 @@ async def run_code_in_sandbox(
     project_id: int | None = None,
     effective_model_slug: str | None = None,
     control=None,
-) -> tuple[str, dict]:
+) -> str:
     stdout = io.StringIO()
     owner_task = asyncio.current_task()
     initial_cancels = owner_task.cancelling()
@@ -3959,14 +3873,14 @@ async def run_code_in_sandbox(
     lint_warnings = lint_code(code)
     if lint_warnings:
         from .sdk_help import get_sdk_quick_ref
-        return format_lint_errors(lint_warnings) + "\n\n" + get_sdk_quick_ref(), {}
+        return format_lint_errors(lint_warnings) + "\n\n" + get_sdk_quick_ref()
 
     # Pre-flight validation — check hardcoded tool IDs and media IDs exist
     from .code_lint import validate_hardcoded_refs
     preflight_warnings = await validate_hardcoded_refs(code, session)
     if preflight_warnings:
         from .sdk_help import get_sdk_quick_ref
-        return format_lint_errors(preflight_warnings) + "\n\n" + get_sdk_quick_ref(), {}
+        return format_lint_errors(preflight_warnings) + "\n\n" + get_sdk_quick_ref()
 
     wrapper = _wrap_run_code(code)
 
@@ -4040,7 +3954,7 @@ async def run_code_in_sandbox(
                     receipt = _format_run_code_receipt(sdk._tool_results, sdk._tool_failures, workspace_dir=sdk.workspace_dir, cancelled=sdk._tool_cancellations)
                     if receipt:
                         msg = f"{msg}\n\n{receipt}"
-                    return msg, sdk.get_llm_usage()
+                    return msg
                 result = task.result()
 
             except BaseException:
@@ -4065,7 +3979,7 @@ async def run_code_in_sandbox(
         return (
             "Stopped: the task was canceled before its code started."
             if sdk._control.stop_requested else "Error: execution interrupted by user"
-        ), sdk.get_llm_usage()
+        )
     except asyncio.CancelledError:
         # Propagate cancellation — the agent loop handles cleanup
         try:
@@ -4089,7 +4003,7 @@ async def run_code_in_sandbox(
             receipt = _format_run_code_receipt(sdk_ref._tool_results, sdk_ref._tool_failures, workspace_dir=sdk_ref.workspace_dir, cancelled=sdk_ref._tool_cancellations)
             if receipt:
                 msg = f"{msg}\n\n{receipt}"
-            return msg, sdk_ref.get_llm_usage()
+            return msg
         # Finalize any active progress trackers so they don't stay stuck
         try:
             if sdk_ref is not None:
@@ -4147,18 +4061,15 @@ async def run_code_in_sandbox(
         if not has_specific_hint:
             from .sdk_help import get_sdk_quick_ref
             error_msg += "\n\n" + get_sdk_quick_ref()
-        # Extract usage even on error — LLM calls may have happened before the crash
-        err_usage = {}
         try:
             sdk_ref2 = sdk_instance
             if sdk_ref2 is not None:
-                err_usage = sdk_ref2.get_llm_usage()
                 receipt = _format_run_code_receipt(sdk_ref2._tool_results, sdk_ref2._tool_failures, workspace_dir=sdk_ref2.workspace_dir, cancelled=sdk_ref2._tool_cancellations)
                 if receipt:
                     error_msg = f"{error_msg}\n\n{receipt}"
         except Exception:
             pass
-        return error_msg, err_usage
+        return error_msg
 
     output = stdout.getvalue().strip()
     if result is not None:
@@ -4179,7 +4090,7 @@ async def run_code_in_sandbox(
     receipt = _format_run_code_receipt(sdk._tool_results, sdk._tool_failures, workspace_dir=sdk.workspace_dir, cancelled=sdk._tool_cancellations)
     if receipt:
         output = f"{output}\n\n{receipt}"
-    return output, sdk_instance.get_llm_usage()
+    return output
 
 
 def compute_file_hash(path: Path) -> str:

@@ -75,7 +75,7 @@ class TestAwaitLinting:
         assert "sync" in warnings[0].message
 
     def test_missing_await_on_async_method(self):
-        warnings = lint_code("result = stimma.delegate('describe a cat')")
+        warnings = lint_code("result = stimma.detect_faces('cat.png')")
         assert len(warnings) == 1
         assert "async" in warnings[0].message
         assert "must await" in warnings[0].message
@@ -86,11 +86,11 @@ class TestAwaitLinting:
         assert "must await" in warnings[0].message
 
     def test_proper_await_no_warning(self):
-        warnings = lint_code("result = await stimma.delegate('describe a cat')")
+        warnings = lint_code("result = await stimma.detect_faces('cat.png')")
         assert warnings == []
 
     def test_unawaited_expression_statement(self):
-        warnings = lint_code("stimma.delegate('describe a cat')")
+        warnings = lint_code("stimma.detect_faces('cat.png')")
         assert len(warnings) == 1
         assert "must await" in warnings[0].message
 
@@ -104,7 +104,7 @@ class TestAntiPatterns:
     def test_async_def_main(self):
         code = """
 async def main():
-    result = await stimma.delegate("describe a cat")
+    result = await stimma.detect_faces("cat.png")
     stimma.show(result, role="final")
 """
         warnings = lint_code(code)
@@ -114,7 +114,7 @@ async def main():
     def test_regular_async_def_is_fine(self):
         code = """
 async def process_item(item):
-    return await stimma.delegate(item)
+    return await stimma.detect_faces(item)
 """
         warnings = lint_code(code)
         assert warnings == []
@@ -177,8 +177,8 @@ await show(results, role="final")
 
     def test_missing_await_on_async_bare_import(self):
         code = """
-from stimma import delegate
-result = delegate("describe a cat")
+from stimma import detect_faces
+result = detect_faces("cat.png")
 """
         warnings = lint_code(code)
         assert len(warnings) == 1
@@ -187,8 +187,8 @@ result = delegate("describe a cat")
 
     def test_bare_import_correct_usage_no_warnings(self):
         code = """
-from stimma import delegate, show
-result = await delegate("describe a cat")
+from stimma import detect_faces, show
+result = await detect_faces("cat.png")
 show(result, role="final")
 """
         warnings = lint_code(code)
@@ -216,8 +216,8 @@ result = await gen(prompt="cat")
         """Coroutines passed as args to asyncio.gather should not warn must-await."""
         code = """
 results = await asyncio.gather(
-    stimma.delegate("a"),
-    stimma.delegate("b"),
+    stimma.detect_faces("a"),
+    stimma.detect_faces("b"),
 )
 """
         warnings = lint_code(code)
@@ -225,8 +225,8 @@ results = await asyncio.gather(
 
     def test_bare_import_aliased(self):
         code = """
-from stimma import delegate as describe
-result = describe("a cat")
+from stimma import detect_faces as describe
+result = describe("cat.png")
 """
         warnings = lint_code(code)
         assert len(warnings) == 1
@@ -269,14 +269,14 @@ class TestAwaitNonAwaitable:
         assert "asyncio.gather" in warnings[0].suggestion
 
     def test_await_list_comprehension(self):
-        code = 'results = await [stimma.delegate(p) for p in prompts]'
+        code = 'results = await [stimma.detect_faces(p) for p in prompts]'
         warnings = lint_code(code)
         assert len(warnings) == 1
         assert "Cannot await a list" in warnings[0].message
         assert "asyncio.gather" in warnings[0].suggestion
 
     def test_await_generator_expression(self):
-        code = 'results = await (stimma.delegate(p) for p in prompts)'
+        code = 'results = await (stimma.detect_faces(p) for p in prompts)'
         warnings = lint_code(code)
         assert len(warnings) == 1
         assert "Cannot await a generator" in warnings[0].message
@@ -365,8 +365,8 @@ stimma.show(saved, role="intermediate")
 
     def test_unawaited_coroutine_gathered_later_still_fine(self):
         code = """
-a = stimma.delegate("one")
-b = stimma.delegate("two")
+a = stimma.detect_faces("one")
+b = stimma.detect_faces("two")
 results = await asyncio.gather(a, b)
 """
         warnings = lint_code(code)
@@ -376,7 +376,7 @@ results = await asyncio.gather(a, b)
         code = """
 coros = []
 for p in prompts:
-    c = stimma.delegate(p)
+    c = stimma.detect_faces(p)
     coros.append(c)
 results = await asyncio.gather(*coros)
 """
@@ -433,3 +433,14 @@ class TestRemovedLlm:
     def test_imported_llm_is_refused(self):
         warnings = lint_code("from stimma import llm\nreply = await llm('describe a cat')")
         assert any("stimma.llm() is gone" in w.message for w in warnings)
+
+
+class TestRemovedDelegate:
+    def test_stimma_delegate_is_refused(self):
+        warnings = lint_code("reply = await stimma.delegate('make three variations')")
+        assert len(warnings) == 1
+        assert warnings[0].message == "stimma.delegate() is gone: code can't hand work to a subagent."
+
+    def test_imported_delegate_is_refused(self):
+        warnings = lint_code("from stimma import delegate\nreply = await delegate('make three variations')")
+        assert any("stimma.delegate() is gone" in w.message for w in warnings)

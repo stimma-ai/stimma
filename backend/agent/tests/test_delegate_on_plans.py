@@ -38,16 +38,12 @@ def _route(monkeypatch, route):
 
 
 @pytest.mark.asyncio
-async def test_code_delegate_on_a_plan_runs_a_child_session(session, test_chat, tmp_path, monkeypatch, recorded):
+async def test_code_cant_delegate(session, test_chat, tmp_path, monkeypatch, recorded):
     _route(monkeypatch, PLAN)
-    result = await run_code(code="print(await stimma.delegate('List the workspace.', specialist='layout-design'))",
+    result = await run_code(code="print(await stimma.delegate('List the workspace.'))",
                             session=session, chat_id=test_chat.id, workspace_dir=tmp_path)
-    assert result == "The child session did it."
-    assert recorded["loop"] == 0
-    [call] = recorded["task"]
-    assert call["route"] == PLAN and call["task"] == "List the workspace."
-    assert call["specialist"] == "layout-design" and call["chat_id"] == test_chat.id
-    assert call["run_control"] is not None  # a card inside keeps the code with its turn
+    assert "stimma.delegate() is gone" in result
+    assert recorded["task"] == [] and recorded["loop"] == 0
 
 
 @pytest.mark.asyncio
@@ -150,7 +146,7 @@ async def _job(grant_id):
 
 @pytest.mark.asyncio
 async def test_the_parents_own_call_doesnt_keep_a_silent_task_alive(quick_watchdog):
-    """The parent's run_code is what waits on the task, so it can't count as the task working."""
+    """The parent's delegate call is what waits on the task, so it can't count as the task working."""
     running, release = await _job("parent-grant")
     harness = _Silent()
     try:
@@ -178,21 +174,6 @@ async def test_a_task_is_kept_while_its_own_call_runs_or_waits_for_the_user(quic
     state.asking = 0
     with pytest.raises(delegation.TaskFailed, match="stopped responding"):
         await asyncio.wait_for(converse, 5)
-
-
-@pytest.mark.asyncio
-async def test_inside_a_task_delegation_is_refused_plainly(session, test_chat, tmp_path, monkeypatch, recorded):
-    _route(monkeypatch, PLAN)
-    token = delegation.enter_task("task-own")
-    try:
-        result = await run_code(code="print(await stimma.delegate('a smaller piece'))",
-                                session=session, chat_id=test_chat.id, workspace_dir=tmp_path)
-        with pytest.raises(delegation.TaskFailed, match="can't hand work on"):
-            await REAL_RUN_TASK(profile_id="default", chat_id=test_chat.id, route=PLAN, task="x")
-    finally:
-        delegation.leave_task(token)
-    assert delegation.NESTED_TEXT in result
-    assert recorded["task"] == [] and recorded["loop"] == 0
 
 
 @pytest.fixture

@@ -90,7 +90,7 @@ async def edit_file(
     # Build structured patch for metadata
     structured_patch = _build_structured_patch(original, new_content)
 
-    # Stash structured data via kwargs (same pattern as run_code's _llm_usage_out)
+    # Stash structured data via kwargs for the caller to read.
     metadata_out = kwargs.get("_metadata_out")
     if metadata_out is not None:
         metadata_out["edit_data"] = {
