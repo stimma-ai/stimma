@@ -7634,6 +7634,7 @@ provide(PROMPT_EDITOR_AGENT_KEY, {
   error: promptMiniAgent.error,
   lastReply: promptMiniAgent.lastReply,
   errorCode: promptMiniAgent.errorCode,
+  unsent: promptMiniAgent.unsent,
   messages: promptMiniAgent.messages,
   clearHistory: promptMiniAgent.clearHistory,
   stop: promptMiniAgent.stop,

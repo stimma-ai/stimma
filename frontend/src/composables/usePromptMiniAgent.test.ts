@@ -551,7 +551,7 @@ test('Stop during the first message stops its chat before anything runs', async 
   }
 })
 
-test('a failed end keeps following the old chat and says so', async () => {
+test('after a failed end the next message asks again and never reaches the old chat', async () => {
   const { server, socket, scope, agent } = setup()
   try {
     const first = agent.send('hello')
@@ -564,14 +564,29 @@ test('a failed end keeps following the old chat and says so', async () => {
     await settle()
     assert.equal(agent.error.value, "Couldn't start over. Try again.")
     assert.equal(agent.lastReply.value, '', "a start-over that didn't happen isn't announced")
-    server.state.endFails = false
 
-    // The server still has chat 7: the next message goes there and its end is heard.
+    // Still failing: the message isn't sent anywhere, and its text comes back.
+    await agent.send('make it a cat')
+    const sentTexts = () => server.posts.filter((p) => p.url.endsWith('/assistant/messages')).map((p) => p.body.text)
+    assert.deepEqual(sentTexts(), ['hello'])
+    assert.equal(agent.error.value, "Couldn't start over. Try again.")
+    assert.equal(agent.unsent.value, 'make it a cat')
+    assert.equal(agent.running.value, false)
+
+    // The end goes through on the retry: the message opens a new chat.
+    server.state.endFails = false
+    server.state.nextChat = 8
+    const ends = () => server.urls().filter((u) => u.endsWith('/assistant/end')).length
+    const endsBefore = ends()
     const next = agent.send('make it a cat')
     await settle()
-    socket.emit('scoped_turn_ended', ended(7, { text: 'A cat.' }))
+    assert.equal(ends(), endsBefore + 1)
+    assert.deepEqual(sentTexts(), ['hello', 'make it a cat'])
+    socket.emit('scoped_turn_ended', ended(7, { text: 'old chat' }))
+    socket.emit('scoped_turn_ended', ended(8, { text: 'A cat.' }))
     await next
     assert.equal(agent.lastReply.value, 'A cat.')
+    assert.equal(agent.error.value, null)
     assert.equal(agent.running.value, false)
     scope.stop()
   } finally {
@@ -593,6 +608,7 @@ test('a failed end before an emptied-prompt message holds the message back', asy
     const messages = server.posts.filter((p) => p.url.endsWith('/assistant/messages'))
     assert.equal(messages.length, 1, 'the old conversation never gets this message')
     assert.equal(agent.error.value, "Couldn't start over. Try again.")
+    assert.equal(agent.unsent.value, 'an owl')
     scope.stop()
   } finally {
     server.restore()

@@ -134,6 +134,8 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
   // error string itself. Null for anything not specifically classified.
   const errorCode = ref<string | null>(null)
   const lastReply = ref<string>('')
+  // Text that couldn't be sent, for the panel to put back in the composer.
+  const unsent = ref<string>('')
 
   const socket = ctx.socket
   const claimTimeoutMs = ctx.claimTimeoutMs ?? 10_000
@@ -381,9 +383,14 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
   function postEnd(): Promise<boolean> {
     const request = axios.post('/api/prompt/assistant/end', { scope_key: scopeKey() })
       .then(() => true, (e: any) => e?.response?.status === 404)
+      .then((ok) => { endOwed = !ok; return ok })
     ending = ending.then(() => request.then(() => {}))
     return request
   }
+
+  // The last end asked for didn't go through: the next message asks again
+  // first, and never goes into the old conversation.
+  let endOwed = false
 
   /** The end didn't go through: the chat (if this tab knew it) is still the tab's, so keep following it. */
   function keepChat(id: number | null) {
@@ -475,6 +482,12 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
     }
   }
 
+  /** A message that wasn't sent goes back to the panel (with anything queued behind it). */
+  function keepUnsent(text: string) {
+    unsent.value = [text, ...pending].join('\n')
+    pending.length = 0
+  }
+
   async function runOne(text: string): Promise<void> {
     error.value = null
     errorCode.value = null
@@ -496,6 +509,7 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
     // to generate.
     if (screenEdits.some(isPromptCleared) && !(await endConversation())) {
       seenText = seenBeforeTurn
+      keepUnsent(text)
       return
     }
 
@@ -510,6 +524,18 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
 
     await ending
     if (turnEpoch !== epoch) return
+    if (endOwed) {
+      if (!(await postEnd())) {
+        if (turnEpoch !== epoch) return
+        seenText = seenBeforeTurn
+        error.value = NOT_ENDED
+        errorCode.value = null
+        keepUnsent(text)
+        return
+      }
+      if (turnEpoch !== epoch) return
+      forgetChat()
+    }
 
     // A new send: an earlier Stop doesn't reach it.
     stoppedChats.clear()
@@ -621,5 +647,5 @@ export function usePromptMiniAgent(ctx: MiniAgentContext) {
     errorCode.value = end.error_code || null
   }
 
-  return { messages, running, error, errorCode, lastReply, send, stop, clearHistory, endConversation }
+  return { messages, running, error, errorCode, lastReply, unsent, send, stop, clearHistory, endConversation }
 }

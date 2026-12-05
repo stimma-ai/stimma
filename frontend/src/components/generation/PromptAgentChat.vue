@@ -532,6 +532,12 @@ function pushAgentFlash(kind: 'reply' | 'error', text: string, ms: number, code:
 
 if (agent) {
   watch(agent.lastReply, (v) => { if (v) pushAgentFlash('reply', v, 6000) })
+  // A message that couldn't be sent comes back to the composer, so nothing typed is lost.
+  watch(agent.unsent, (v) => {
+    if (!v) return
+    feedbackText.value = feedbackText.value.trim() ? `${v}\n${feedbackText.value}` : v
+    agent.unsent.value = ''
+  })
   watch(agent.error, (v) => {
     if (!v) return
     // Entitlement errors carry a remedy (add balance) — give them longer to

@@ -17,6 +17,8 @@ export interface PromptEditorAgent {
   /** What kind of error the last one was (drives the remedy shown beside it). */
   errorCode: Ref<string | null>
   lastReply: Ref<string>
+  /** A message that couldn't be sent, to put back in the composer (the panel empties it after). */
+  unsent: Ref<string>
   messages: Ref<AgentMessage[]>
   clearHistory: () => void
   /** Stop the turn in flight. */
