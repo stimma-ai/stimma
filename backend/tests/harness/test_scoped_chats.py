@@ -472,11 +472,78 @@ async def test_a_message_from_code_is_told_to_its_own_profile(client, db_session
     assert [p for e, p in events.profiles if e == "chat_item_created"][-1] == "default"
 
 
-async def test_two_first_messages_open_one_chat(client, db_session, events, screen, tab):
+async def test_first_messages_open_one_chat_one_at_a_time(client, db_session, events, screen, tab, monkeypatch):
+    """Three callers: the third arrives just as the first lets go, while the second is about to go in."""
     from agent_runtime import scoped
 
-    opened = await asyncio.gather(*(scoped.open_chat("default", KIND, tab) for _ in range(5)))
+    real = scoped._open_chat
+    loop = asyncio.get_running_loop()
+    inside, peak, late = 0, 0, []
+
+    async def tracked(*args):
+        nonlocal inside, peak
+        inside += 1
+        peak = max(peak, inside)
+        try:
+            await asyncio.sleep(0.05)
+            result = await real(*args)
+            if not late:  # the third caller starts right as the first one returns
+                loop.call_soon(lambda: late.append(asyncio.ensure_future(scoped.open_chat("default", KIND, tab))))
+            return result
+        finally:
+            inside -= 1
+
+    monkeypatch.setattr(scoped, "_open_chat", tracked)
+    first = asyncio.ensure_future(scoped.open_chat("default", KIND, tab))
+    await asyncio.sleep(0.01)
+    second = asyncio.ensure_future(scoped.open_chat("default", KIND, tab))
+    opened = [await first, await second]
+    opened.append(await late[0])
+    assert peak == 1, "two callers were inside get-or-create at once"
     assert len(set(opened)) == 1
+
+
+async def test_ending_a_chat_whose_turn_wont_stop_is_an_error(client, db_session, events, screen, tab, fake,
+                                                              monkeypatch):
+    from agent_runtime import chats as runtime_chats
+
+    assert (await client.post("/api/prompt/assistant/end", json={"scope_key": tab})).json() == {"ended": False}
+    fake.script(Reply(text="hi"))
+    chat = await send(client, tab, "hello")
+    await turn_ends(events, chat)
+
+    async def stuck(chat_ids, profile_id=None):
+        return list(chat_ids)  # none of them stopped
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime_chats, "end_actors", stuck)
+        response = await client.post("/api/prompt/assistant/end", json={"scope_key": tab})
+        assert response.status_code == 409 and response.json()["detail"]["code"] == "still_running"
+        assert (await chat_row(db_session, chat)).deleted_at is None
+        response = await client.post("/api/prompt/assistant/messages", json={
+            "scope_key": tab, "text": "x", "project_id": 12345})  # another project: the old chat must end first
+        assert response.status_code == 409 and response.json()["detail"]["code"] == "still_running"
+
+
+async def test_letting_go_of_an_idle_tab_leaves_no_mark_on_a_later_stop(client, db_session, events, screen, tab,
+                                                                       fake):
+    from agent_runtime import scoped
+
+    fake.script(Reply(text="hi"))
+    chat = await send(client, tab, "hello")
+    await turn_ends(events, chat)
+    assert await scoped.release_owner("default", KIND, tab, screen.socket)  # the editor unmounts, idle
+    scoped.claim("default", KIND, tab, screen.socket)  # and comes back
+
+    screen.hold.add("set_prompt")
+    fake.script(Reply(tool_calls=[ToolCall("set_prompt", {"text": "x"})]), Reply(text="never"))
+    assert await send(client, tab, "change it") == chat
+    async with asyncio.timeout(30):
+        while not screen.calls:
+            await asyncio.sleep(0.02)
+    assert (await client.post(f"/api/chats/{chat}/stop", json={})).status_code == 200
+    ended = await turn_ends(events, chat, 2)
+    assert ended[-1]["outcome"] == "canceled" and ended[-1]["error_code"] is None
 
 
 async def test_each_kind_of_chat_sees_only_its_own_tools(db_session, events, screen, tab, fake, client):

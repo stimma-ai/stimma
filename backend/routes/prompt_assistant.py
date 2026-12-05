@@ -36,6 +36,10 @@ class AssistantKeyRequest(BaseModel):
     scope_key: str = Field(min_length=1, max_length=200)
 
 
+STILL_RUNNING = {"code": "still_running",
+                 "message": "The assistant is still stopping. Try again in a moment."}
+
+
 def _profile() -> str:
     from core.profile_context import get_current_profile
     return get_current_profile()
@@ -58,7 +62,10 @@ async def send_message(request: AssistantMessageRequest) -> AssistantMessageResp
     profile_id = _profile()
     if scoped.owner(profile_id, KIND, request.scope_key) is None:
         raise HTTPException(status_code=409, detail={"code": "no_owner", "message": scoped.NO_OWNER_TEXT})
-    chat_id = await scoped.open_chat(profile_id, KIND, request.scope_key, project_id=request.project_id)
+    try:
+        chat_id = await scoped.open_chat(profile_id, KIND, request.scope_key, project_id=request.project_id)
+    except scoped.StillRunning:
+        raise HTTPException(status_code=409, detail=STILL_RUNNING) from None
     item, _input_id = await scoped.post_message(
         profile_id, chat_id, text, model_text=render_screen_edits(text, request.screen_edits),
         context=request.state_context)
@@ -81,8 +88,15 @@ async def get_chat(scope_key: str) -> dict:
 
 @router.post("/end")
 async def end_chat(request: AssistantKeyRequest) -> dict:
-    """The tab's conversation is over (/clear, the prompt emptied by hand, the tab closed): its chat ends."""
+    """The tab's conversation is over (/clear, the prompt emptied by hand, the tab closed): its chat ends.
+
+    ``{"ended": false}`` when the tab had no live chat (nothing to end). 409 ``still_running`` when its
+    turn didn't stop, so the chat is still live: don't send the next message as a new conversation yet.
+    """
     from agent_runtime import scoped
     from prompt_assistant import KIND
 
-    return {"ended": await scoped.end_key(_profile(), KIND, request.scope_key)}
+    try:
+        return {"ended": await scoped.end_key(_profile(), KIND, request.scope_key)}
+    except scoped.StillRunning:
+        raise HTTPException(status_code=409, detail=STILL_RUNNING) from None

@@ -111,6 +111,10 @@ class TurnFailed(Exception):
         self.result = result
 
 
+class StillRunning(Exception):
+    """The chat's turn didn't stop, so it couldn't end (it stays live; the sweep tries again)."""
+
+
 class NoOwner(Exception):
     """A kind with screen tools has no screen open for this key."""
 
@@ -123,8 +127,10 @@ class Owner:
 _kinds: dict[str, Kind] = {}
 _owners: dict[tuple[str, str, str], Owner] = {}
 _waiters: dict[tuple[str, int], asyncio.Future] = {}  # (profile, input id) -> the owner's awaited turn
-_owner_gone: set[tuple[str, int]] = set()
-_open_locks: dict[tuple[str, str, str], asyncio.Lock] = {}  # chats whose turn stopped because the screen went away
+_owner_gone: set[tuple[str, int]] = set()  # chats whose running turn stopped because the screen went away
+# One lock per scope key, never pruned (keys are few): pruning on release let a third caller take a
+# fresh lock while a waiter on the old one resumed.
+_open_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
 _builtins_loaded = False
 
 
@@ -206,16 +212,18 @@ def has_owner(profile_id: str, chat) -> bool:
 
 def owner_lost(profile_id: str, chat_id: int) -> None:
     """A screen tool found no screen: the turn stops (in the background, not inside the call)."""
-    _owner_gone.add((profile_id, chat_id))
     asyncio.get_running_loop().create_task(_stop(profile_id, chat_id))
 
 
 async def _stop(profile_id: str, chat_id: int) -> None:
+    """The screen went away: a running turn stops and is reported as owner loss. An idle chat is left as it is
+    (no marker waits to mislabel a later Stop)."""
     from .actor import actors
 
     found = actors.existing(profile_id, chat_id)
     if found is None or not found.running:
         return
+    _owner_gone.add((profile_id, chat_id))
     try:
         await found.stop(keep_generating=False, stop_marker=False)
     except Exception:  # noqa: BLE001 - logged; the turn ends on its own otherwise
@@ -235,7 +243,6 @@ async def connection_closed(websocket) -> None:
         if chat_id is not None:
             hit.add((key[0], chat_id))
     for profile_id, chat_id in hit:
-        _owner_gone.add((profile_id, chat_id))
         await _stop(profile_id, chat_id)
 
 
@@ -249,7 +256,6 @@ async def release_owner(profile_id: str, kind_name: str, scope_key: str, websock
     chat_id = await _owned_chat(profile_id, kind_name, scope_key)
     if chat_id is not None:
         socket_gone(websocket, only={(profile_id, chat_id)})
-        _owner_gone.add((profile_id, chat_id))
         await _stop(profile_id, chat_id)
     return True
 
@@ -296,13 +302,9 @@ async def open_chat(profile_id: str, kind_name: str, scope_key: str, *, project_
         raise ValueError(f"unknown scoped chat kind {kind_name!r}")
     key = (profile_id, kind_name, scope_key)
     lock = _open_locks.setdefault(key, asyncio.Lock())
-    try:
-        # One get-or-create per key at a time: two first messages never open two chats.
-        async with lock:
-            return await _open_chat(profile_id, kind_name, scope_key, project_id, caller_tools)
-    finally:
-        if not lock.locked() and _open_locks.get(key) is lock:
-            del _open_locks[key]
+    # One get-or-create per key at a time: concurrent first messages never open two chats.
+    async with lock:
+        return await _open_chat(profile_id, kind_name, scope_key, project_id, caller_tools)
 
 
 async def _open_chat(profile_id: str, kind_name: str, scope_key: str, project_id: Optional[int],
@@ -341,6 +343,8 @@ async def chat_for(profile_id: str, kind_name: str, scope_key: str) -> Optional[
 async def end(profile_id: str, chat_id: int) -> bool:
     """The owner is done with the chat (or it went idle): it ends like a deleted chat. False if it wasn't live.
 
+    Raises :class:`StillRunning` when its turn didn't stop: the chat is still live.
+
     The actor stops and ends, the chat is soft-deleted, its vendor session
     files are removed (Antigravity's conversations once this commits) and its
     tokens revoked. Calls still waiting on the screen fail; owner turns still
@@ -355,7 +359,7 @@ async def end(profile_id: str, chat_id: int) -> bool:
     with ProfileScope(profile_id):
         if await end_actors([chat_id], profile_id):
             log.warning("a scoped chat's turn didn't stop; it ends at the next sweep", chat=chat_id)
-            return False
+            raise StillRunning(chat_id)
         async with _db(profile_id).async_session_maker() as session:
             chat = await session.get(Chat, chat_id)
             if chat is None or chat.scope_kind is None:
