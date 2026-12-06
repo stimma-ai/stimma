@@ -155,26 +155,6 @@ jobs:
         timeout-minutes: 6
         uses: ./.github/actions/setup-ffmpeg
 
-      # Scalable Image worker tests require Bubblewrap on Linux.
-      - name: Install Bubblewrap
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          if ! command -v bwrap >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends bubblewrap
-          fi
-          probe() {
-            bwrap --unshare-net --unshare-ipc --unshare-pid --unshare-uts \
-              --ro-bind / / --proc /proc --dev /dev /bin/true
-          }
-          if ! probe 2>/dev/null; then
-            if command -v sudo >/dev/null 2>&1 && sudo test -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns; then
-              sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-            fi
-            probe
-          fi
-
       - name: Prepare test scratch
         run: python3 scripts/ci-test-scratch.py
 

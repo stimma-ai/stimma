@@ -25,6 +25,8 @@ from scalable_image_bundle import (
 from scalable_image_worker import (
     DEFAULT_PREVIEW_TIMEOUT,
     DEFAULT_RENDER_TIMEOUT,
+    ConfinedRoot,
+    close_confined_root,
     open_confined_root_fd,
     open_confined_write_fd,
     read_confined_bytes,
@@ -66,15 +68,15 @@ def _resolve_write_path(sdk, path: str | os.PathLike[str]) -> Path:
     return resolved
 
 
-def _write_bytes_confined(root_fd: int, rel_path: Path, data: bytes, *, exclusive: bool = False) -> None:
-    """Write ``data`` to ``rel_path`` relative to a pinned ``root_fd`` with dir_fd no-follow traversal."""
+def _write_bytes_confined(root_fd: ConfinedRoot, rel_path: Path, data: bytes, *, exclusive: bool = False) -> None:
+    """Write ``data`` to ``rel_path`` relative to a pinned ``root_fd`` without following symlinks."""
     fd = open_confined_write_fd(None, rel_path, mode=0o600, root_fd=root_fd, exclusive=exclusive)
     with os.fdopen(fd, "wb") as fh:
         fh.write(data)
 
 
-def _write_text_confined(root_fd: int, rel_path: Path, text: str, *, exclusive: bool = False) -> None:
-    """Write UTF-8 ``text`` to ``rel_path`` relative to a pinned ``root_fd`` with dir_fd no-follow traversal."""
+def _write_text_confined(root_fd: ConfinedRoot, rel_path: Path, text: str, *, exclusive: bool = False) -> None:
+    """Write UTF-8 ``text`` to ``rel_path`` relative to a pinned ``root_fd`` without following symlinks."""
     _write_bytes_confined(root_fd, rel_path, text.encode("utf-8"), exclusive=exclusive)
 
 
@@ -393,7 +395,7 @@ async def _prepare_props(
 
 
 def _reserve_unique_workspace_png(
-    root_fd: int,
+    root_fd: ConfinedRoot,
     workspace_root: Path,
     stem: str,
     subdir: str | None = None,
@@ -499,7 +501,7 @@ class StimmaDrawAPI:
                     unlink_confined_path(root_fd, rel_out)
                 raise
         finally:
-            os.close(root_fd)
+            close_confined_root(root_fd)
 
         return DrawResult(
             path=rel_out,
@@ -724,7 +726,7 @@ class StimmaDrawAPI:
                 await _to_thread_with_dup_fd(_write_bytes_confined, root_fd, rel_font, font_bytes)
                 extracted_fonts.append(rel_font.as_posix())
         finally:
-            os.close(root_fd)
+            close_confined_root(root_fd)
 
         pinned_media = dict(bundle.get("pinned_media") or {})
         merged_props = {**(bundle.get("props") or {}), **pinned_media}
@@ -889,7 +891,7 @@ class StimmaDrawAPI:
                     unlink_confined_path(root_fd, rel_path)
                 raise
         finally:
-            os.close(root_fd)
+            close_confined_root(root_fd)
 
         draw_result = DrawResult(
             path=rel_path,
