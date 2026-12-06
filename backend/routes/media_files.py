@@ -2014,7 +2014,8 @@ async def _video_playback_manifest(file_hash: str, session: AsyncSession):
         (video_playback.cache_dir(file_hash) / "cancelled").unlink(missing_ok=True)
         await video_playback.register_cache(session, item.id, file_hash, manifest)
         await session.commit()
-        init = await video_playback.part(source, file_hash, manifest["renditions"][0]["id"], "init.mp4")
+        # Players start at full quality; asking for its init also starts that encode.
+        init = await video_playback.part(source, file_hash, manifest["renditions"][-1]["id"], "init.mp4")
         manifest = {**manifest, "mime_type": video_playback.mime_type(init.read_bytes(), manifest["has_audio"])}
         return await _manifest_with_face_position(manifest, item, session)
     except (ValueError, RuntimeError, OSError) as exc:
@@ -2036,10 +2037,11 @@ async def _video_playback_part(file_hash: str, rendition: str, part_name: str, r
                 query = urlencode({key: request.query_params[key] for key in ("profile", "pin", "cv") if key in request.query_params})
                 suffix = f"?{query}" if query else ""
                 lines = ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-INDEPENDENT-SEGMENTS"]
-                init = await video_playback.part(source, file_hash, manifest["renditions"][0]["id"], "init.mp4")
+                init = await video_playback.part(source, file_hash, manifest["renditions"][-1]["id"], "init.mp4")
                 codecs = video_playback.mime_type(init.read_bytes(), manifest["has_audio"]).split('"')[1]
                 fps = float(Fraction(manifest["fps"]))
-                for variant in manifest["renditions"]:
+                # HLS clients start on the first listed variant: list full quality first.
+                for variant in reversed(manifest["renditions"]):
                     average = variant["video_bitrate"] + (128_000 if manifest["has_audio"] else 0)
                     lines += [f'#EXT-X-STREAM-INF:BANDWIDTH={variant["bandwidth"]},AVERAGE-BANDWIDTH={average},RESOLUTION={variant["width"]}x{variant["height"]},FRAME-RATE={fps:.3f},CODECS="{codecs}"', f'../{variant["id"]}/index.m3u8{suffix}']
                 return PlainTextResponse("\n".join(lines) + "\n", media_type="application/vnd.apple.mpegurl", headers={"Cache-Control": "no-store"})

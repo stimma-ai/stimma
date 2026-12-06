@@ -14,8 +14,8 @@ from utils import video_playback
 pytestmark = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg required")
 
 
-def make_video(path, *, fps="25", audio=True):
-    command = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc2=duration=16.4:size=320x180:rate={fps}"]
+def make_video(path, *, fps="25", audio=True, size="320x180"):
+    command = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc2=duration=16.4:size={size}:rate={fps}"]
     if audio:
         command += ["-f", "lavfi", "-i", "sine=duration=16.4:sample_rate=48000"]
     command += ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"]
@@ -75,6 +75,31 @@ async def test_serves_segmented_video_and_native_hls(client, db_session, tmp_pat
     before = (root / "small" / "segment-0.m4s").stat().st_mtime_ns
     assert (await client.get(base, params={"profile": "default"})).status_code == 200
     assert (root / "small" / "segment-0.m4s").stat().st_mtime_ns == before
+
+
+async def test_full_quality_is_prepared_and_offered_first(client, db_session, tmp_path):
+    source = tmp_path / "wide.mp4"
+    file_hash = await asyncio.to_thread(make_video, source, size="1280x720")
+    async with db_session() as session:
+        await create_media_item(session, file_path=source, file_hash=file_hash, file_format="mp4", duration=16.4)
+    base = f"/api/media/by-hash/{file_hash}/playback"
+    manifest = (await client.get(base, params={"profile": "default"})).json()
+    assert [r["id"] for r in manifest["renditions"]] == ["small", "medium"]
+    root = video_playback.cache_dir(file_hash)
+    # The manifest starts the encode players begin with, not the smallest one.
+    assert (root / "medium" / "init.mp4").exists()
+    assert not (root / "small").exists()
+    master = await client.get(f"{base}/v1/auto/index.m3u8", params={"profile": "default"})
+    variants = [line for line in master.text.splitlines() if line.endswith("?profile=default")]
+    assert variants == ["../medium/index.m3u8?profile=default", "../small/index.m3u8?profile=default"]
+
+
+def test_prewarm_prepares_full_quality(tmp_path, monkeypatch):
+    monkeypatch.setattr(video_playback, "_jobs", {})
+    submitted = []
+    monkeypatch.setattr(video_playback, "_submit", lambda key, fn, *args: submitted.append(key) or video_playback._pool.submit(lambda: None))
+    video_playback.warm(tmp_path / "source.mp4", "a" * 64, {"renditions": [{"id": "small"}, {"id": "medium"}, {"id": "large"}]})
+    assert submitted == [f"{'a' * 64}:large"]
 
 
 @pytest.mark.parametrize("fps", ["30000/1001", "24"])

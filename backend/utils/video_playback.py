@@ -239,7 +239,8 @@ def warm(source: Path, file_hash: str, manifest: dict) -> None:
     with _jobs_lock:
         if any(not job.done() for job in _jobs.values()):
             return
-    rendition = manifest["renditions"][0]
+    # Players start at full quality, so that is the rendition worth preparing.
+    rendition = manifest["renditions"][-1]
     job = _submit(f"{file_hash}:{rendition['id']}", _encode, source, cache_dir(file_hash), manifest, rendition)
     def finished(future):
         if not future.cancelled() and future.exception():
