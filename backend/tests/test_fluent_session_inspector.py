@@ -7,7 +7,7 @@ import json
 import time
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import pytest
 from fastapi import FastAPI
