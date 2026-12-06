@@ -1242,22 +1242,22 @@ async def test_a_running_call_keeps_a_quiet_turn_alive(client, db_session, local
 
 async def test_stop_before_a_steers_request_goes_out_leaves_it_for_the_next_turn(client, db_session, local_chat, events,
                                                                                  fake, monkeypatch):
-    import llm_resolver
+    from agent_runtime.drivers.pydantic_ai import PydanticSession
     from database import RuntimeInput
 
     steer = new_canary("steer")
-    original = llm_resolver.get_chat_llm_config
+    original = PydanticSession._prefix_messages
     calls = {"n": 0}
     entered = asyncio.Event()
 
-    async def slow_config(*args, **kwargs):
+    async def slow_prefix(self):
         calls["n"] += 1
         if calls["n"] == 2:  # the request after the tool: the one carrying the steer
             entered.set()
             await asyncio.sleep(5)
-        return await original(*args, **kwargs)
+        return await original(self)
 
-    monkeypatch.setattr(llm_resolver, "get_chat_llm_config", slow_config)
+    monkeypatch.setattr(PydanticSession, "_prefix_messages", slow_prefix)
     fake.script(Reply(tool_calls=[ToolCall("run_code", {"code": SLOW_CODE.format(seconds=1)})]),
                 Reply(text="never sent"))
     await send(client, local_chat, "run the step")
@@ -1277,7 +1277,7 @@ async def test_stop_before_a_steers_request_goes_out_leaves_it_for_the_next_turn
             RuntimeInput.chat_id == local_chat, RuntimeInput.input_uid == "race-1"))).scalar_one()
         assert row.generation != 1 or row.state != "consumed", "consumed by the stopped turn"
     # It still reaches the model.
-    monkeypatch.setattr(llm_resolver, "get_chat_llm_config", original)
+    monkeypatch.setattr(PydanticSession, "_prefix_messages", original)
     fake.clear_script()
     fake.script(Reply(text="Got both."), Reply(text="Got both."))
     await send(client, local_chat, "carry on")

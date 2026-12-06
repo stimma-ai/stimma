@@ -93,6 +93,7 @@ class TurnResult:
     error: Optional[str] = None
     error_code: Optional[str] = None
     refused: bool = False
+    forked: bool = False
 
 
 @dataclass
@@ -521,6 +522,30 @@ async def run_turn(profile_id: str, chat_id: int, text: str, *, context: Optiona
         return await asyncio.wait_for(asyncio.shield(waiter), timeout)
     finally:
         _waiters.pop((profile_id, input_id), None)
+
+
+async def run_forked_turn(
+    profile_id: str,
+    parent_chat_id: int,
+    text: str,
+    *,
+    context: Optional[Any] = None,
+    images: Optional[list[dict]] = None,
+    caller_tools: Optional[list] = None,
+    system_prompt: Optional[str] = None,
+    max_steps: Optional[int] = None,
+    thinking: Optional[bool] = None,
+    timeout: float = RUN_TURN_SECONDS,
+) -> TurnResult:
+    """Run an ephemeral, isolated single-turn fork off ``parent_chat_id`` without mutating parent history."""
+    from . import forks
+
+    return await forks.run_forked_turn(
+        profile_id, parent_chat_id, text,
+        context=context, images=images, caller_tools=caller_tools,
+        system_prompt=system_prompt, max_steps=max_steps, thinking=thinking,
+        timeout=timeout,
+    )
 
 
 def blocked(profile_id: str, chat) -> Optional[str]:

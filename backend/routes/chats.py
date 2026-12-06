@@ -1280,53 +1280,11 @@ async def restore_chat(
 @router.post("/{chat_id}/fork", response_model=ChatResponse)
 async def fork_chat(
     chat_id: int,
-    from_chatitem_id: int,
+    from_chatitem_id: Optional[int] = None,
     session: AsyncSession = Depends(get_db_session)
 ):
-    """Fork a chat from a specific chat item."""
-    # Verify source chat exists
-    result = await session.execute(
-        select(Chat).where(Chat.id == chat_id)
-    )
-    source_chat = result.scalar_one_or_none()
-
-    if not source_chat:
-        raise HTTPException(status_code=404, detail="Source chat not found")
-
-    # Verify chat item exists and belongs to this chat
-    result = await session.execute(
-        select(ChatItem).where(
-            and_(
-                ChatItem.id == from_chatitem_id,
-                ChatItem.chat_id == chat_id
-            )
-        )
-    )
-    chat_item = result.scalar_one_or_none()
-
-    if not chat_item:
-        raise HTTPException(status_code=404, detail="Chat item not found")
-
-    # Generate name for forked chat
-    result = await session.execute(
-        select(Chat.name).where(Chat.deleted_at.is_(None))
-    )
-    existing_names = [row[0] for row in result]
-    name = generate_unique_chat_name(existing_names)
-
-    # Create forked chat with same settings as source
-    forked_chat = Chat(
-        name=name,
-        original_chatitem_id=from_chatitem_id,
-        throttle=source_chat.throttle,
-        generation_settings=source_chat.generation_settings
-    )
-
-    session.add(forked_chat)
-    await session.commit()
-    await session.refresh(forked_chat)
-
-    return ChatResponse(**forked_chat.to_dict())
+    """Fork a chat from its head or a specific chat item (delegates to branch_chat)."""
+    return await branch_chat(chat_id=chat_id, from_chatitem_id=from_chatitem_id, session=session)
 
 
 def generate_clone_name(base_name: str, existing_names: List[str]) -> str:
@@ -1435,53 +1393,86 @@ def generate_branch_name(base_name: str, existing_names: List[str]) -> str:
 @router.post("/{chat_id}/branch", response_model=ChatResponse)
 async def branch_chat(
     chat_id: int,
-    from_chatitem_id: int,
+    from_chatitem_id: Optional[int] = None,
     session: AsyncSession = Depends(get_db_session)
 ):
-    """Create a new chat that's a copy of this chat's items up to and including from_chatitem_id."""
+    """Create a new chat forked from this chat (all items when from_chatitem_id is omitted, else up to and including it)."""
+    from agent_runtime import forks, seeding
+    from project_service import is_live_project
+
     result = await session.execute(select(Chat).where(Chat.id == chat_id))
     source_chat = result.scalar_one_or_none()
 
-    if not source_chat:
+    if not source_chat or source_chat.deleted_at is not None:
         raise HTTPException(status_code=404, detail="Source chat not found")
-
-    result = await session.execute(
-        select(ChatItem).where(
-            and_(ChatItem.id == from_chatitem_id, ChatItem.chat_id == chat_id)
+    if source_chat.scope_kind is not None:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "scoped_chat", "message": "Scoped chats cannot be branched."},
         )
-    )
-    anchor_item = result.scalar_one_or_none()
 
-    if not anchor_item:
-        raise HTTPException(status_code=404, detail="Chat item not found")
+    if from_chatitem_id is not None:
+        result = await session.execute(
+            select(ChatItem).where(
+                and_(ChatItem.id == from_chatitem_id, ChatItem.chat_id == chat_id)
+            )
+        )
+        anchor_item = result.scalar_one_or_none()
+        if not anchor_item:
+            raise HTTPException(status_code=404, detail="Chat item not found")
+
+        result = await session.execute(
+            select(ChatItem)
+            .where(and_(ChatItem.chat_id == chat_id, ChatItem.id <= from_chatitem_id))
+            .order_by(ChatItem.id)
+        )
+        source_items = list(result.scalars().all())
+        later_history = (await session.execute(
+            select(ChatItem.id).where(
+                ChatItem.chat_id == chat_id,
+                ChatItem.id > from_chatitem_id,
+                ChatItem.item_type.in_(seeding.HISTORY_TYPES),
+            ).limit(1)
+        )).scalar_one_or_none()
+        at_head = later_history is None
+        effective_from_id = from_chatitem_id
+    else:
+        result = await session.execute(
+            select(ChatItem)
+            .where(ChatItem.chat_id == chat_id)
+            .order_by(ChatItem.id)
+        )
+        source_items = list(result.scalars().all())
+        at_head = True
+        effective_from_id = source_items[-1].id if source_items else None
 
     result = await session.execute(
-        select(ChatItem)
-        .where(and_(ChatItem.chat_id == chat_id, ChatItem.id <= from_chatitem_id))
-        .order_by(ChatItem.id)
-    )
-    source_items = result.scalars().all()
-
-    result = await session.execute(
-        select(Chat.name).where(Chat.deleted_at.is_(None))
+        select(Chat.name).where(Chat.deleted_at.is_(None), Chat.scope_kind.is_(None))
     )
     existing_names = [row[0] for row in result]
     name = generate_branch_name(source_chat.name, existing_names)
 
+    project_id = source_chat.project_id
+    if project_id is not None and not await is_live_project(session, project_id):
+        project_id = None
+
     branched_chat = Chat(
         name=name,
-        project_id=source_chat.project_id,
+        original_chatitem_id=effective_from_id,
+        project_id=project_id,
         flow_id=source_chat.flow_id,
         throttle=source_chat.throttle,
         generation_settings=source_chat.generation_settings,
         additional_instructions=source_chat.additional_instructions,
         agent_tool_config=source_chat.agent_tool_config,
         model_slug=source_chat.model_slug,
+        reasoning_effort=source_chat.reasoning_effort,
     )
     session.add(branched_chat)
     await session.flush()
 
     id_map = {}
+    copied_items = []
     for old_item in source_items:
         new_item = ChatItem(
             chat_id=branched_chat.id,
@@ -1502,6 +1493,16 @@ async def branch_chat(
         session.add(new_item)
         await session.flush()
         id_map[old_item.id] = new_item.id
+        copied_items.append(new_item)
+
+    await forks.prepare_branch_fork(
+        session,
+        source_chat=source_chat,
+        branched_chat=branched_chat,
+        source_items=source_items,
+        copied_items=copied_items,
+        at_head=at_head,
+    )
 
     await session.commit()
     await session.refresh(branched_chat)
@@ -1515,8 +1516,9 @@ async def branch_chat(
         chat_id=branched_chat.id,
         name_chars=len(branched_chat.name or ""),
         source_chat_id=chat_id,
-        source_item_id=from_chatitem_id,
+        source_item_id=effective_from_id,
         item_count=len(source_items),
+        at_head=at_head,
     )
     return ChatResponse(**branched_chat.to_dict())
 

@@ -500,20 +500,28 @@ class PydanticSession:
         self._squeezed: dict[str, str] = {}
         self._squeezed_code: dict[str, str] = {}
         self.last_config = None  # the endpoint the last request resolved to (telemetry)
+        self._turn_config = None  # pinned LLM config for the duration of a single turn (S5)
         self.thinking = True  # a scoped chat's kind may turn it off (the tool screen: off, as it always ran)
         self.scoped = False  # a scoped chat's session (no chat telemetry)
+        self.ephemeral = bool(getattr(grant, "ephemeral", False))  # read-only snapshot fork: never mutates DB items
         self.max_steps = MAX_STEPS
         self._floor = 0  # chat items at or before this id are left out (a scoped chat's fresh start)
+        self._snapshot_upto: Optional[int] = None
+        self._snapshot_exclude: Optional[set[int]] = None
 
     # -- what the actor calls --------------------------------------------------
 
-    def begin_turn(self, *, system_prompt: str, agent_context: str, floor: int = 0) -> None:
+    def begin_turn(self, *, system_prompt: str, agent_context: str, floor: int = 0,
+                   upto: Optional[int] = None, exclude: Optional[set[int]] = None) -> None:
         self._system_prompt = system_prompt
         self._agent_context = agent_context
         self._floor = floor
+        self._turn_config = None
         self._prefix = None
         self._upto = None
         self._exclude = set()
+        self._snapshot_upto = upto
+        self._snapshot_exclude = set(exclude) if exclude is not None else None
         self._states.clear()
         self._squeezed.clear()
         self._squeezed_code.clear()
@@ -582,7 +590,7 @@ class PydanticSession:
         the steers it carries are taken in only now, with no wait in between."""
         from .. import admission
 
-        if self._halt or admission.gate(self.grant.chat_key).fenced:
+        if self._halt or (not self.ephemeral and admission.gate(self.grant.chat_key).fenced):
             raise _Halted()
         for steer in self._unsent:
             self._emit(Accepted(uid=steer.uid))
@@ -653,6 +661,7 @@ class PydanticSession:
         finally:
             _track_turn(self, subtype, totals, started, failure)
             self._turn_open = False
+            self._turn_config = None
             for steer in [*self._unsent, *self._take_steers()]:
                 self._steer_uids.discard(steer.uid)  # never sent: the actor sends it again
             self._unsent.clear()
@@ -752,7 +761,7 @@ class PydanticSession:
         if self._schemas is None:
             from ..hosts import READ_ONLY, SERVER_SCOPES, for_grant
 
-            if self.tool_scope in SERVER_SCOPES:
+            if not self.ephemeral and self.tool_scope in SERVER_SCOPES:
                 from agent.v2 import tools as _registered  # noqa: F401 - registers the tools
                 from agent.v2.tools_registry import get_tools_schema
 
@@ -764,7 +773,7 @@ class PydanticSession:
                                  if s["function"]["name"] not in hidden]
                 self._read_only = set(READ_ONLY)
             else:
-                # A scoped chat's own tools (its screen's, its caller's): the list the MCP endpoint serves.
+                # A scoped chat's or ephemeral fork's own tools: the list the MCP endpoint serves.
                 hosted = for_grant(self.grant)
                 self._schemas = [t.schema() for t in hosted]
                 self._read_only = {t.name for t in hosted if t.read_only}
@@ -790,6 +799,10 @@ class PydanticSession:
     async def _mark_history(self) -> None:
         """Fix what this turn's history is, before it starts: every chat item so far, except the
         ones still waiting to go out as input (this turn's own go out as its prompt)."""
+        if self._snapshot_upto is not None:
+            self._upto = self._snapshot_upto
+            self._exclude = set(self._snapshot_exclude or ())
+            return
         from sqlalchemy import func, select
 
         from database import ChatItem, RuntimeInput
@@ -819,7 +832,8 @@ class PydanticSession:
                                        ChatItem.id <= self._upto, ChatItem.id > self._floor)
                 .order_by(ChatItem.created_at.asc(), ChatItem.id.asc()))).scalars().all()
                 if item.id not in self._exclude]
-            await _compress_stale_items(items, session)
+            if not self.ephemeral:
+                await _compress_stale_items(items, session)
             self._correction = _read_prior_correction(items)
             self._prefix = _items_to_messages(items, self._system_prompt)
         return self._prefix
@@ -951,54 +965,77 @@ class PydanticSession:
         return True
 
     async def complete(self, messages: list[ModelMessage]) -> ModelResponse:
+        from contextlib import nullcontext
+
         from agent.v2.conversation import max_output_tokens
         from agent.v2.llm_options import agent_llm_options
         from llm import is_auto_tool_choice_unsupported_error, llm_completion
-        from llm_resolver import get_chat_llm_config
+        from llm_resolver import ephemeral_plan_pacing, get_chat_llm_config
 
-        if self.route.role == "agent":
-            config = await get_chat_llm_config(self.route.model_slug, role="agent", effort=self.route.effort)
-        else:
-            # A scoped chat runs on its kind's slot, resolved as that slot's other callers resolve it.
-            from llm_resolver import get_effective_llm_config
-            config = await get_effective_llm_config(self.route.role, self.route.project_id)
-        window = int(getattr(config, "max_context_tokens", None) or 128_000)
-        key = _context_key(config)
-        if CONTEXT_CAPS.get(key):
-            window = min(window, CONTEXT_CAPS[key])
-        prefix = await self._prefix_messages()
-        tail = to_wire(messages, self._context_texts)
-        learned = False
-        while True:
-            tools = self._tool_schemas() if self.tools_enabled else None
-            overhead = len(json.dumps(tools)) // 4 if tools else 0
-            outgoing = self._fit([*prefix, *tail], window, overhead)
-            self._going_out()
-            try:
-                resp = await llm_completion(
-                    config, outgoing, tools=tools, cacheable=True,
-                    max_tokens=max_output_tokens(window, getattr(config, "max_output_tokens", None)),
-                    session_id=f"chat-{self.chat_id}", small_call=False,
-                    **agent_llm_options(enable_thinking=self.thinking))
-            except Exception as exc:
-                if tools and is_auto_tool_choice_unsupported_error(exc):
-                    log.error("the local server rejected tool calling (it needs --enable-auto-tool-choice and "
-                              "--tool-call-parser); continuing without tools", chat=self.chat_id)
-                    self.tools_enabled = False
-                    continue
-                reported = reported_context_limit(exc)
-                if reported and reported < window and not learned:
-                    # The server enforces a smaller window than its setting says: remember it, fit the
-                    # request to it and ask once more.
-                    CONTEXT_CAPS[key] = reported
-                    log.warning("the model's server enforces a smaller context window; fitting to it",
-                                chat=self.chat_id, configured=window, enforced=reported)
-                    window, learned = reported, True
-                    continue
-                raise
-            break
-        self.last_config = config
-        return await self._unique_ids(to_response(resp, self.route.model_slug))
+        pacing_ctx = ephemeral_plan_pacing() if self.ephemeral else nullcontext()
+        with pacing_ctx:
+            if self._turn_config is None:
+                try:
+                    if self.route.role == "agent":
+                        self._turn_config = await get_chat_llm_config(
+                            self.route.model_slug, role="agent", effort=self.route.effort)
+                    else:
+                        # A scoped chat runs on its kind's slot, resolved as that slot's other callers resolve it.
+                        from llm_resolver import get_effective_llm_config
+                        self._turn_config = await get_effective_llm_config(self.route.role, self.route.project_id)
+                except Exception as exc:
+                    if self.ephemeral and (
+                        getattr(exc, "chatgpt_plan_error", None)
+                        or getattr(exc, "code", None) in ("chatgpt_rate_limited", "chatgpt_not_signed_in")
+                    ):
+                        from .. import plan_pacing
+                        plan_pacing.note("chatgpt", exc)
+                    raise
+            config = self._turn_config
+            provider_kind = getattr(config, "provider_kind", None)
+            if self.ephemeral and provider_kind == "chatgpt":
+                from .. import plan_pacing
+                plan_pacing.check("chatgpt")
+            window = int(getattr(config, "max_context_tokens", None) or 128_000)
+            key = _context_key(config)
+            if CONTEXT_CAPS.get(key):
+                window = min(window, CONTEXT_CAPS[key])
+            prefix = await self._prefix_messages()
+            tail = to_wire(messages, self._context_texts)
+            learned = False
+            while True:
+                tools = (self._tool_schemas() or None) if self.tools_enabled else None
+                overhead = len(json.dumps(tools)) // 4 if tools else 0
+                outgoing = self._fit([*prefix, *tail], window, overhead)
+                self._going_out()
+                try:
+                    resp = await llm_completion(
+                        config, outgoing, tools=tools, cacheable=True,
+                        max_tokens=max_output_tokens(window, getattr(config, "max_output_tokens", None)),
+                        session_id=f"chat-{self.chat_id}", small_call=False,
+                        **agent_llm_options(enable_thinking=self.thinking))
+                except Exception as exc:
+                    if self.ephemeral and provider_kind == "chatgpt":
+                        from .. import plan_pacing
+                        plan_pacing.note("chatgpt", exc)
+                    if tools and is_auto_tool_choice_unsupported_error(exc):
+                        log.error("the local server rejected tool calling (it needs --enable-auto-tool-choice and "
+                                  "--tool-call-parser); continuing without tools", chat=self.chat_id)
+                        self.tools_enabled = False
+                        continue
+                    reported = reported_context_limit(exc)
+                    if reported and reported < window and not learned:
+                        # The server enforces a smaller window than its setting says: remember it, fit the
+                        # request to it and ask once more.
+                        CONTEXT_CAPS[key] = reported
+                        log.warning("the model's server enforces a smaller context window; fitting to it",
+                                    chat=self.chat_id, configured=window, enforced=reported)
+                        window, learned = reported, True
+                        continue
+                    raise
+                break
+            self.last_config = config
+            return await self._unique_ids(to_response(resp, self.route.model_slug))
 
     async def _unique_ids(self, response: ModelResponse) -> ModelResponse:
         """Call ids the chat has used before get fresh ones (some servers count from zero every reply).
@@ -1010,17 +1047,20 @@ class PydanticSession:
         calls = [p for p in response.parts if isinstance(p, ToolCallPart)]
         if not calls:
             return response
-        from sqlalchemy import select
-
-        from database import ChatItem, RuntimeJob
-
         ids = [c.tool_call_id for c in calls]
-        async with _db(self.profile_id).async_session_maker() as session:
-            used = set((await session.execute(select(RuntimeJob.tool_use_id).where(
-                RuntimeJob.chat_id == self.chat_id, RuntimeJob.tool_use_id.in_(ids),
-                RuntimeJob.deleted_at.is_(None)))).scalars().all())
-            used |= set((await session.execute(select(ChatItem.tool_call_id).where(
-                ChatItem.chat_id == self.chat_id, ChatItem.tool_call_id.in_(ids)))).scalars().all())
+        if self.ephemeral:
+            used: set[str] = set()
+        else:
+            from sqlalchemy import select
+
+            from database import ChatItem, RuntimeJob
+
+            async with _db(self.profile_id).async_session_maker() as session:
+                used = set((await session.execute(select(RuntimeJob.tool_use_id).where(
+                    RuntimeJob.chat_id == self.chat_id, RuntimeJob.tool_use_id.in_(ids),
+                    RuntimeJob.deleted_at.is_(None)))).scalars().all())
+                used |= set((await session.execute(select(ChatItem.tool_call_id).where(
+                    ChatItem.chat_id == self.chat_id, ChatItem.tool_call_id.in_(ids)))).scalars().all())
         clash = (used | self._seen_ids) & set(ids)
         clash |= {i for i in ids if ids.count(i) > 1}
         if not clash:
@@ -1077,12 +1117,14 @@ class PydanticSession:
         await self._stamp_state(tool_use_id)
         self._emit(ToolResultCommitted(tool_use_id=tool_use_id, is_error=receipt.is_error,
                                        text=receipt.summary(400)))
-        if admission.gate(self.grant.chat_key).fenced:
+        if not self.ephemeral and admission.gate(self.grant.chat_key).fenced:
             self._halt = True  # a pause or Stop: the model is asked nothing more this turn
         return _tool_return(receipt)
 
     async def _stamp_state(self, tool_use_id: str) -> None:
         """The vendor's own copy of the reply, kept on the call's item so later turns replay it whole."""
+        if self.ephemeral:
+            return
         state = self._states.get(tool_use_id)
         if not state:
             return
@@ -1111,8 +1153,8 @@ class PydanticSession:
 def _track_turn(session: PydanticSession, subtype: str, totals: _TurnTotals, started: float,
                 failure: Optional[BaseException]) -> None:
     """One agent_turn_completed per turn (and agent_error on failure), as Stimma's own loop reported them."""
-    if session.scoped:
-        return  # a scoped chat isn't one of the user's chats; its kind reports its own turns
+    if session.scoped or session.ephemeral:
+        return  # a scoped chat or ephemeral fork reports its own turns
     try:
         from object_hash import salted_hash
         from telemetry import get_telemetry_client
@@ -1186,7 +1228,7 @@ async def attach(actor, db_session, chat, route) -> bool:
     from ..prompts import system_prompt
     from ..tool_calls import execution_workspace_dir, tool_scope
 
-    from .. import scoped
+    from .. import forks, scoped
 
     workspace = str(execution_workspace_dir(chat))
     scope = tool_scope(chat)
@@ -1206,6 +1248,8 @@ async def attach(actor, db_session, chat, route) -> bool:
             current.max_steps = kind.max_steps or MAX_STEPS
         actor.session, actor.grant, actor.route, actor.tools_lost = current, grant, route, False
     actor.session_row_id = None  # nothing to resume: the chat items are the session
+    if await forks.expire_pending(db_session, actor.chat_id):
+        await db_session.commit()
     from .. import actor as actor_module
     if kind is None:
         await actor_module._prepare_workspace(workspace, chat)

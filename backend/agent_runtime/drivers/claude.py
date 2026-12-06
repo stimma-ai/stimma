@@ -132,8 +132,8 @@ class ClaudeSession:
             tools=[],
             skills=[],
             strict_mcp_config=True,
-            mcp_servers=self._write_mcp_config(),
-            allowed_tools=[qualified(n) for n in spec.tool_names],
+            mcp_servers=self._write_mcp_config() if spec.mcp_url else {},
+            allowed_tools=[qualified(n) for n in spec.tool_names] if spec.mcp_url else [],
             system_prompt=spec.system_prompt,
             extra_args=extra,
             stderr=self._stderr_line,
@@ -176,6 +176,12 @@ class ClaudeSession:
             raise
 
     async def _check_servers(self) -> None:
+        if not self.spec.mcp_url:
+            status = await self.client.get_mcp_status()
+            servers = status.get("mcpServers") or []
+            if servers:
+                raise ToolsNotConnected(f"unexpected MCP servers: {[s.get('name') for s in servers]}")
+            return
         loop = asyncio.get_running_loop()
         deadline = loop.time() + MCP_CONNECT_SECONDS
         while True:
@@ -194,9 +200,14 @@ class ClaudeSession:
     def check_init(self, data: dict) -> None:
         """The session's own inventory: our server only, connected, our tools only (plus Agent, given subagents)."""
         servers = data.get("mcp_servers") or []
-        if [(s.get("name"), s.get("status")) for s in servers] != [(SERVER_NAME, "connected")]:
-            raise ToolsNotConnected(f"servers {servers}")
-        expected = {qualified(n) for n in self.spec.tool_names}
+        if self.spec.mcp_url:
+            if [(s.get("name"), s.get("status")) for s in servers] != [(SERVER_NAME, "connected")]:
+                raise ToolsNotConnected(f"servers {servers}")
+            expected = {qualified(n) for n in self.spec.tool_names}
+        else:
+            if servers:
+                raise ToolsNotConnected(f"servers {servers}")
+            expected = set()
         tools = set(data.get("tools") or [])
         built_in = tools - expected
         if self.spec.subagents and len(built_in) == 1 and built_in <= AGENT_TOOL_NAMES:
@@ -229,6 +240,12 @@ class ClaudeSession:
         if self._config_dir is not None:
             shutil.rmtree(self._config_dir, ignore_errors=True)
             self._config_dir = None
+        if not self.spec.persist and self.session_id and self.session_id != self.spec.resume:
+            with suppress(Exception):
+                from ai_connections import claude_launch
+                from .. import sessions
+                config = sessions.config_dir(claude_launch.environment(self.spec.declared_env))
+                sessions.remove_files(sessions.transcript_files(config, self.spec.cwd, self.session_id))
 
     def stderr_tail(self) -> str:
         return "\n".join(self._stderr[-10:])

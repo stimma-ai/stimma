@@ -114,7 +114,11 @@ def known_sessions() -> set[str]:
 
 
 def remember_session(session_id: str) -> None:
-    Path(SCRIPT + ".sessions").write_text(json.dumps(sorted(known_sessions() | {session_id})))
+    import fcntl
+
+    with open(SCRIPT + ".sessions.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        Path(SCRIPT + ".sessions").write_text(json.dumps(sorted(known_sessions() | {session_id})))
 
 
 def store_dir() -> Path:
@@ -244,12 +248,14 @@ class Agent:
         if method == "initialize":
             log("initialize", params=params)
             meta = {"antigravity": {"tier": True, "systemPrompt": {"append": conf.get("append_prompt", True)}}}
+            session_caps: dict[str, dict] = {"resume": {}, "close": {}, "load": {}, "list": {}}
+            if conf.get("fork_supported", True):
+                session_caps["fork"] = {}
             await self.reply(request_id, {
                 "protocolVersion": 1,
                 "agentCapabilities": {"loadSession": True, "promptCapabilities": {"image": True, "audio": False,
                                                                                   "embeddedContext": True},
-                                      "sessionCapabilities": {"resume": {}, "close": {}, "load": {}, "list": {},
-                                                              "fork": {}},
+                                      "sessionCapabilities": session_caps,
                                       "auth": {"logout": {}}, "_meta": meta},
                 "agentInfo": {"name": "Antigravity ACP Server", "version": conf.get("version", "1.5.24")},
                 "authMethods": [{"id": "oauth-personal", "name": "Log in with Google"}],
@@ -262,24 +268,37 @@ class Agent:
             else:
                 await self.reply(request_id, error={"code": -32603, "message": "No browser is available here "
                                                     "(no graphical display is available to open a browser)."})
-        elif method in ("session/new", "session/resume"):
+        elif method in ("session/new", "session/resume", "session/fork"):
             safe = {k: v for k, v in params.items() if k != "mcpServers"}
             servers = [{"name": s.get("name"), "type": s.get("type"), "url": s.get("url"),
                         "header_names": [h.get("name") for h in s.get("headers") or []]}
                        for s in params.get("mcpServers") or []]
-            log(method, params=safe, servers=servers, flags=FLAGS)
             signed = conf.get("signed_in", True)
             if signed is False or not signed_in_here() or (signed == "after_auth" and not self.authenticated):
+                log(method, params=safe, servers=servers, flags=FLAGS)
                 await self.reply(request_id, error={"code": -32000, "message": "Authentication required"})
                 return
             if method == "session/resume":
+                log(method, params=safe, servers=servers, flags=FLAGS)
                 # A conversation removed from the store (conversations clean) can't be resumed either.
                 if params.get("sessionId") not in known_sessions() or \
                         not (store_dir() / f"{params.get('sessionId')}.pb").exists():
                     await self.reply(request_id, error={"code": -32002, "message": "Resource not found"})
                     return
                 self.session_id = params["sessionId"]
+            elif method == "session/fork":
+                source_id = params.get("sessionId")
+                if conf.get("fail_fork") or source_id not in known_sessions() or \
+                        not (store_dir() / f"{source_id}.pb").exists():
+                    log(method, params=safe, servers=servers, flags=FLAGS, source_session_id=source_id, failed=True)
+                    await self.reply(request_id, error={"code": -32002, "message": "Resource not found"})
+                    return
+                self.session_id = uuid.uuid4().hex
+                remember_session(self.session_id)
+                log(method, params=safe, servers=servers, flags=FLAGS,
+                    source_session_id=source_id, forked_session_id=self.session_id)
             else:
+                log(method, params=safe, servers=servers, flags=FLAGS)
                 self.session_id = uuid.uuid4().hex
                 remember_session(self.session_id)
             save_conversation(self.session_id)
