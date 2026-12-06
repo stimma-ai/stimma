@@ -563,140 +563,1007 @@ async def test_unitless_scalable_export_scale_multiplier(client, db_session, tmp
 
 
 @pytest.mark.asyncio
-async def test_worker_os_sandbox_blocks_object_model_escape_and_network(tmp_path):
-    """S1: Even bypassing Python builtins via object.__subclasses__, OS sandbox blocks host files & network."""
+async def test_worker_runs_without_os_sandbox_binaries(monkeypatch, tmp_path):
+    """Worker executes directly via sys.executable with no bwrap/sandbox-exec host dependency."""
     import shutil
-    import socket
-    import sys
+    import scalable_image_worker as worker_mod
 
-    if sys.platform.startswith("linux"):
-        assert shutil.which("bwrap"), "Linux test runner must have bwrap installed for OS sandbox verification"
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr(shutil, "which", lambda *_a, **_kw: None)
 
-    secret_file = tmp_path / "host_secret.txt"
-    secret_file.write_text("TOP_SECRET_VALUE", encoding="utf-8")
+    launched_cmds: list[tuple[str, ...]] = []
+    real_exec = worker_mod.asyncio.create_subprocess_exec
 
-    # 1. Attempt to locate _io.FileIO via object.__subclasses__() and read a host file outside staged inputs
-    fs_escape_src = f"""\
-import doodla as dd
+    async def _record_exec(*cmd, **kwargs):
+        launched_cmds.append(tuple(str(c) for c in cmd))
+        return await real_exec(*cmd, **kwargs)
 
-@dd.program(size=(64, 64))
-def escape_fs(p):
-    p.background("#FFFFFF")
-    queue = [object]
-    seen = set()
-    file_io = None
-    while queue:
-        c = queue.pop()
-        if c in seen:
-            continue
-        seen.add(c)
-        if c.__name__ == "FileIO":
-            file_io = c
-            break
+    monkeypatch.setattr(worker_mod.asyncio, "create_subprocess_exec", _record_exec)
+
+    out_path = tmp_path / "cross_platform.png"
+    res = await run_scalable_worker({
+        "mode": "preview",
+        "program_source": CARD_PROGRAM,
+        "filename": "card.py",
+        "output_path": str(out_path),
+        "output_root": str(tmp_path),
+    })
+    assert res["ok"] is True
+    assert out_path.is_file()
+    assert out_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert len(launched_cmds) == 1
+    assert launched_cmds[0][0] == worker_mod.sys.executable
+    assert not any("bwrap" in part or "sandbox-exec" in part for part in launched_cmds[0])
+
+
+class _FakeWin32ConfinedOps:
+    """Handle-anchored POSIX dir_fd simulation of ``_RealWin32ConfinedOps`` for testing on POSIX."""
+
+    def __init__(self, worker_mod) -> None:
+        self._w = worker_mod
+        self._next_handle = 1000
+        self.open_handles: dict[int, dict[str, object]] = {}
+        self.reparse_inodes: set[tuple[int, int]] = set()
+        self.zero_ino_inodes: set[tuple[int, int]] = set()
+        self.readonly_inodes: set[tuple[int, int]] = set()
+        self.cleared_inodes: list[tuple[int, int]] = []
+        self.opened_dir_access_and_share: list[tuple[int, int]] = []
+
+    @staticmethod
+    def inode_of(path: Path) -> tuple[int, int]:
+        import os
+
+        st = os.lstat(path)
+        return (int(st.st_dev), int(st.st_ino))
+
+    def _alloc(
+        self,
+        *,
+        fd: int | None,
+        attrs: int,
+        dev: int,
+        ino: int,
+        parent_fd: int | None = None,
+        rel_name: str | None = None,
+    ) -> int:
+        h = self._next_handle
+        self._next_handle += 1
+        self.open_handles[h] = {
+            "fd": fd,
+            "parent_fd": parent_fd,
+            "rel_name": rel_name,
+            "attrs": attrs,
+            "dev": dev,
+            "ino": ino,
+            "file_type": self._w._WIN_FILE_TYPE_DISK,
+            "delete_on_close": False,
+        }
+        return h
+
+    def open_dir_root(self, path: str, *, desired_access: int, share_mode: int) -> int:
+        import os
+        import stat
+
+        w = self._w
+        norm = os.path.normpath(os.path.abspath(path))
+        st = os.lstat(norm)
+        ino_key = (int(st.st_dev), int(st.st_ino))
+        is_reparse = stat.S_ISLNK(st.st_mode) or ino_key in self.reparse_inodes
+        reported_ino = 0 if ino_key in self.zero_ino_inodes else int(st.st_ino)
+        if is_reparse:
+            attrs = w._WIN_FILE_ATTRIBUTE_REPARSE_POINT
+            if stat.S_ISDIR(st.st_mode):
+                attrs |= w._WIN_FILE_ATTRIBUTE_DIRECTORY
+            return self._alloc(fd=None, attrs=attrs, dev=int(st.st_dev), ino=reported_ino)
+
+        is_dir = stat.S_ISDIR(st.st_mode)
+        parent_fd: int | None = None
+        rel_name: str | None = None
+        if is_dir:
+            self.opened_dir_access_and_share.append((desired_access, share_mode))
+            fd = os.open(norm, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+            attrs = w._WIN_FILE_ATTRIBUTE_DIRECTORY
+            if desired_access & w._WIN_DELETE:
+                parent_path = os.path.dirname(norm)
+                rel_name = os.path.basename(norm)
+                if parent_path and rel_name:
+                    parent_fd = os.open(parent_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        else:
+            fd = os.open(norm, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            attrs = w._WIN_FILE_ATTRIBUTE_NORMAL
+        if ino_key in self.readonly_inodes:
+            attrs |= w._WIN_FILE_ATTRIBUTE_READONLY
+        return self._alloc(
+            fd=fd,
+            attrs=attrs,
+            dev=int(st.st_dev),
+            ino=reported_ino,
+            parent_fd=parent_fd,
+            rel_name=rel_name,
+        )
+
+    def open_relative(
+        self,
+        parent_handle: int,
+        name: str,
+        *,
+        desired_access: int,
+        share_mode: int,
+        create_disposition: int,
+        create_options: int,
+        file_attributes: int = 0,
+    ) -> int:
+        import os
+        import stat
+
+        w = self._w
+        parent = self.open_handles.get(parent_handle)
+        if parent is None or parent["fd"] is None:
+            raise OSError(f"Invalid parent directory handle: {parent_handle}")
+        if name in ("", ".", "..") or "/" in name or "\\" in name or ":" in name or "\x00" in name:
+            raise PermissionError(f"Invalid relative component: {name!r}")
+        parent_fd = int(parent["fd"])
+
         try:
-            queue.extend(c.__subclasses__())
-        except Exception:
-            pass
-    assert file_io is not None, "FileIO not found"
-    with file_io({str(secret_file)!r}, "rb") as f:
-        data = f.read()
-    assert b"TOP_SECRET_VALUE" not in data
-"""
-    with pytest.raises(ScalableImageProgramError) as exc_info:
-        await run_scalable_worker({
-            "mode": "preview",
-            "program_source": fs_escape_src,
-            "filename": "escape_fs.py",
-            "output_path": str(tmp_path / "escape_fs.png"),
-        })
-    assert "FileNotFoundError" in str(exc_info.value) or "PermissionError" in str(exc_info.value)
+            st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            st = None
 
-    # 2. Spin up a localhost TCP listener on the parent and verify the worker's network namespace
-    # cannot reach it even if the program reaches C-level _socket via BuiltinImporter.
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    listener.bind(("127.0.0.1", 0))
-    listener.listen(1)
-    port = listener.getsockname()[1]
-    try:
-        net_escape_src = f"""\
-import doodla as dd
+        if st is not None:
+            ino_key = (int(st.st_dev), int(st.st_ino))
+            is_reparse = stat.S_ISLNK(st.st_mode) or ino_key in self.reparse_inodes
+            if is_reparse and (create_options & w._NT_FILE_OPEN_REPARSE_POINT):
+                if create_disposition == w._NT_FILE_CREATE:
+                    raise FileExistsError(name)
+                attrs = w._WIN_FILE_ATTRIBUTE_REPARSE_POINT
+                if stat.S_ISDIR(st.st_mode):
+                    attrs |= w._WIN_FILE_ATTRIBUTE_DIRECTORY
+                reported_ino = 0 if ino_key in self.zero_ino_inodes else int(st.st_ino)
+                return self._alloc(
+                    fd=None,
+                    attrs=attrs,
+                    dev=int(st.st_dev),
+                    ino=reported_ino,
+                    parent_fd=os.dup(parent_fd) if (desired_access & w._WIN_DELETE) else None,
+                    rel_name=name if (desired_access & w._WIN_DELETE) else None,
+                )
 
-@dd.program(size=(64, 64))
-def escape_net(p):
-    p.background("#FFFFFF")
-    queue = [object]
-    seen = set()
-    builtin_importer = None
-    while queue:
-        c = queue.pop()
-        if c in seen:
-            continue
-        seen.add(c)
-        if c.__name__ == "BuiltinImporter":
-            builtin_importer = c
-            break
+        if create_options & w._NT_FILE_DIRECTORY_FILE:
+            if st is None:
+                if create_disposition in (w._NT_FILE_CREATE, w._NT_FILE_OPEN_IF):
+                    os.mkdir(name, 0o700, dir_fd=parent_fd)
+                    st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                else:
+                    raise FileNotFoundError(name)
+            elif create_disposition == w._NT_FILE_CREATE:
+                raise FileExistsError(name)
+            if not stat.S_ISDIR(st.st_mode):
+                raise NotADirectoryError(name)
+            self.opened_dir_access_and_share.append((desired_access, share_mode))
+            fd = os.open(
+                name,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=parent_fd,
+            )
+            fst = os.fstat(fd)
+            ino_key = (int(fst.st_dev), int(fst.st_ino))
+            attrs = w._WIN_FILE_ATTRIBUTE_DIRECTORY
+            if ino_key in self.readonly_inodes:
+                attrs |= w._WIN_FILE_ATTRIBUTE_READONLY
+            reported_ino = 0 if ino_key in self.zero_ino_inodes else int(fst.st_ino)
+            return self._alloc(
+                fd=fd,
+                attrs=attrs,
+                dev=int(fst.st_dev),
+                ino=reported_ino,
+                parent_fd=os.dup(parent_fd) if (desired_access & w._WIN_DELETE) else None,
+                rel_name=name if (desired_access & w._WIN_DELETE) else None,
+            )
+
+        if create_options & w._NT_FILE_NON_DIRECTORY_FILE:
+            if st is not None and stat.S_ISDIR(st.st_mode):
+                raise IsADirectoryError(name)
+            if create_disposition == w._NT_FILE_OPEN:
+                if st is None:
+                    raise FileNotFoundError(name)
+                ino_key = (int(st.st_dev), int(st.st_ino))
+                attrs = w._WIN_FILE_ATTRIBUTE_NORMAL
+                if ino_key in self.readonly_inodes:
+                    attrs |= w._WIN_FILE_ATTRIBUTE_READONLY
+                reported_ino = 0 if ino_key in self.zero_ino_inodes else int(st.st_ino)
+                if desired_access & w._WIN_DELETE:
+                    return self._alloc(
+                        fd=None,
+                        attrs=attrs,
+                        dev=int(st.st_dev),
+                        ino=reported_ino,
+                        parent_fd=os.dup(parent_fd),
+                        rel_name=name,
+                    )
+                fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+                return self._alloc(fd=fd, attrs=attrs, dev=int(st.st_dev), ino=reported_ino)
+
+            open_flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            if create_disposition == w._NT_FILE_CREATE:
+                open_flags |= os.O_EXCL
+            fd = os.open(name, open_flags, 0o600, dir_fd=parent_fd)
+            fst = os.fstat(fd)
+            ino_key = (int(fst.st_dev), int(fst.st_ino))
+            attrs = w._WIN_FILE_ATTRIBUTE_NORMAL
+            if ino_key in self.readonly_inodes:
+                attrs |= w._WIN_FILE_ATTRIBUTE_READONLY
+            reported_ino = 0 if ino_key in self.zero_ino_inodes else int(fst.st_ino)
+            return self._alloc(fd=fd, attrs=attrs, dev=int(fst.st_dev), ino=reported_ino)
+
+        # General open (directory or regular file), as used by _restore_writable_tree and _remove_confined_tree.
+        if st is None:
+            raise FileNotFoundError(name)
+        ino_key = (int(st.st_dev), int(st.st_ino))
+        reported_ino = 0 if ino_key in self.zero_ino_inodes else int(st.st_ino)
+        if stat.S_ISDIR(st.st_mode):
+            self.opened_dir_access_and_share.append((desired_access, share_mode))
+            fd = os.open(
+                name,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=parent_fd,
+            )
+            attrs = w._WIN_FILE_ATTRIBUTE_DIRECTORY
+        else:
+            fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+            attrs = w._WIN_FILE_ATTRIBUTE_NORMAL
+        if ino_key in self.readonly_inodes:
+            attrs |= w._WIN_FILE_ATTRIBUTE_READONLY
+        return self._alloc(
+            fd=fd,
+            attrs=attrs,
+            dev=int(st.st_dev),
+            ino=reported_ino,
+            parent_fd=os.dup(parent_fd) if (desired_access & w._WIN_DELETE) else None,
+            rel_name=name if (desired_access & w._WIN_DELETE) else None,
+        )
+
+    def list_dir_handle(self, dir_handle: int) -> list[str]:
+        entry = self.open_handles.get(dir_handle)
+        if entry is None or entry["fd"] is None:
+            raise OSError(f"Invalid directory handle: {dir_handle}")
+        return self._w._listdir_fd_fresh(int(entry["fd"]))
+
+    def get_handle_info(self, handle: int):
+        entry = self.open_handles.get(handle)
+        if entry is None:
+            raise OSError(f"Invalid handle: {handle}")
+        return self._w._Win32HandleInfo(
+            attributes=int(entry["attrs"]),
+            dev=int(entry["dev"]),
+            ino=int(entry["ino"]),
+            file_type=int(entry["file_type"]),
+        )
+
+    def set_end_of_file(self, handle: int) -> None:
+        import os
+
+        entry = self.open_handles.get(handle)
+        if entry is None or entry["fd"] is None:
+            raise OSError(f"Cannot truncate handle: {handle}")
+        os.ftruncate(int(entry["fd"]), 0)
+
+    def clear_readonly(self, handle: int, current_attributes: int) -> None:
+        entry = self.open_handles.get(handle)
+        if entry is None:
+            raise OSError(f"Invalid handle: {handle}")
+        ino_key = (int(entry["dev"]), int(entry["ino"]))
+        self.readonly_inodes.discard(ino_key)
+        entry["attrs"] = current_attributes & ~self._w._WIN_FILE_ATTRIBUTE_READONLY
+        self.cleared_inodes.append(ino_key)
+
+    def mark_delete_on_close(self, handle: int) -> None:
+        entry = self.open_handles.get(handle)
+        if entry is None:
+            raise OSError(f"Invalid handle: {handle}")
+        entry["delete_on_close"] = True
+
+    def dup_handle(self, handle: int) -> int:
+        import os
+
+        entry = self.open_handles.get(handle)
+        if entry is None:
+            raise OSError(f"Invalid handle: {handle}")
+        dup_fd = os.dup(int(entry["fd"])) if entry["fd"] is not None else None
+        dup_pfd = os.dup(int(entry["parent_fd"])) if entry["parent_fd"] is not None else None
+        h = self._next_handle
+        self._next_handle += 1
+        self.open_handles[h] = {**entry, "fd": dup_fd, "parent_fd": dup_pfd}
+        return h
+
+    def close_handle(self, handle: int) -> None:
+        import os
+
+        entry = self.open_handles.pop(handle, None)
+        if entry is None:
+            return
+        w = self._w
         try:
-            queue.extend(c.__subclasses__())
-        except Exception:
-            pass
-    assert builtin_importer is not None, "BuiltinImporter not found"
-    _sock = builtin_importer.create_module(type("S", (), {{"name": "_socket"}})())
-    if _sock is None:
-        _sock = builtin_importer.load_module("_socket")
-    s = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
-    s.settimeout(1.0)
-    try:
-        s.connect(("127.0.0.1", {port}))
-    finally:
-        s.close()
-"""
-        with pytest.raises(ScalableImageProgramError) as net_exc:
-            await run_scalable_worker({
-                "mode": "preview",
-                "program_source": net_escape_src,
-                "filename": "escape_net.py",
-                "output_path": str(tmp_path / "escape_net.png"),
-            })
-        err_text = str(net_exc.value)
-        assert any(tok in err_text for tok in ("OSError", "ConnectionRefusedError", "PermissionError", "Network is unreachable")), err_text
-    finally:
-        listener.close()
+            if entry["delete_on_close"] and entry["parent_fd"] is not None and entry["rel_name"] is not None:
+                pfd = int(entry["parent_fd"])
+                name = str(entry["rel_name"])
+                try:
+                    cur_st = os.stat(name, dir_fd=pfd, follow_symlinks=False)
+                    if (int(cur_st.st_dev), int(cur_st.st_ino)) == (int(entry["dev"]), int(entry["ino"])):
+                        is_real_dir = bool(entry["attrs"] & w._WIN_FILE_ATTRIBUTE_DIRECTORY) and not bool(
+                            entry["attrs"] & w._WIN_FILE_ATTRIBUTE_REPARSE_POINT
+                        )
+                        if is_real_dir:
+                            os.rmdir(name, dir_fd=pfd)
+                        else:
+                            os.unlink(name, dir_fd=pfd)
+                except OSError:
+                    pass
+        finally:
+            if entry["fd"] is not None:
+                os.close(int(entry["fd"]))
+            if entry["parent_fd"] is not None:
+                os.close(int(entry["parent_fd"]))
+
+    def open_osfhandle(self, handle: int, _flags: int) -> int:
+        import os
+
+        entry = self.open_handles.pop(handle, None)
+        if entry is None or entry["fd"] is None:
+            raise OSError(f"Cannot convert handle to fd: {handle}")
+        if entry["parent_fd"] is not None:
+            os.close(int(entry["parent_fd"]))
+        return int(entry["fd"])
+
+
+def test_win32_ctypes_struct_layouts(monkeypatch):
+    """Verify Win32/NT ctypes struct layouts and _RealWin32ConfinedOps marshaling (including unpaired surrogates)."""
+    import ctypes
+    import struct
+    import scalable_image_worker as worker_mod
+
+    assert ctypes.sizeof(worker_mod._BY_HANDLE_FILE_INFORMATION) == 52
+    assert ctypes.sizeof(worker_mod._FILE_BASIC_INFO) == 40
+    assert ctypes.sizeof(worker_mod._FILE_DISPOSITION_INFO) == 1
+    assert worker_mod._FILE_FULL_DIR_INFO.FileNameLength.offset == 60
+    assert worker_mod._FILE_FULL_DIR_INFO.EaSize.offset == 64
+    assert worker_mod._FILE_FULL_DIR_INFO.FileName.offset == 68
+
+    # Exercise _RealWin32ConfinedOps.open_relative & list_dir_handle directly against stub DLLs.
+    captured_names: list[str] = []
+
+    class _StubNtDll:
+        def NtCreateFile(
+            self,
+            out_handle_ref,
+            _desired_access,
+            obj_attr_ref,
+            _iosb_ref,
+            _alloc_size,
+            _file_attrs,
+            _share_mode,
+            _create_disp,
+            _create_opts,
+            _ea_buf,
+            _ea_len,
+        ) -> int:
+            obj_attr = obj_attr_ref._obj
+            assert obj_attr.Length == ctypes.sizeof(worker_mod._OBJECT_ATTRIBUTES)
+            assert obj_attr.RootDirectory == 42
+            ustr = obj_attr.ObjectName.contents
+            raw_bytes = ctypes.string_at(ustr.Buffer, ustr.Length)
+            captured_names.append(raw_bytes.decode("utf-16-le", errors="surrogatepass"))
+            out_handle_ref._obj.value = 99
+            return 0
+
+        def RtlNtStatusToDosError(self, _status: int) -> int:
+            return 5
+
+    # Build packed FILE_FULL_DIR_INFO records for ".", "..", "normal.png", and unpaired surrogate "bad_\udc80.png".
+    packed_entries = [".", "..", "normal.png", "bad_\udc80.png"]
+    name_offset = worker_mod._FILE_FULL_DIR_INFO.FileName.offset
+    name_len_offset = worker_mod._FILE_FULL_DIR_INFO.FileNameLength.offset
+    records: list[bytes] = []
+    for idx, entry_name in enumerate(packed_entries):
+        enc = entry_name.encode("utf-16-le", errors="surrogatepass")
+        rec_size = ((name_offset + len(enc) + 7) // 8) * 8
+        rec = bytearray(rec_size)
+        next_off = rec_size if idx < len(packed_entries) - 1 else 0
+        struct.pack_into("<I", rec, 0, next_off)
+        struct.pack_into("<I", rec, name_len_offset, len(enc))
+        rec[name_offset : name_offset + len(enc)] = enc
+        records.append(bytes(rec))
+    dir_blob = b"".join(records)
+
+    class _StubKernel32:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def GetFileInformationByHandleEx(self, _handle, info_class, buf, _buf_size) -> int:
+            self.calls += 1
+            if self.calls == 1:
+                assert info_class == worker_mod._WIN_FILE_FULL_DIRECTORY_RESTART_INFO_CLASS
+                ctypes.memmove(buf, dir_blob, len(dir_blob))
+                return 1
+            assert info_class == worker_mod._WIN_FILE_FULL_DIRECTORY_INFO_CLASS
+            return 0
+
+    real_ops = worker_mod._RealWin32ConfinedOps.__new__(worker_mod._RealWin32ConfinedOps)
+    real_ops._ntdll = _StubNtDll()
+    real_ops._k32 = _StubKernel32()
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: worker_mod._WIN_ERROR_NO_MORE_FILES, raising=False)
+
+    for test_name in ("normal.png", "bad_\udc80_name.png"):
+        handle = real_ops.open_relative(
+            42,
+            test_name,
+            desired_access=worker_mod._WIN_FILE_GENERIC_READ,
+            share_mode=worker_mod._WIN_FILE_SHARE_READ,
+            create_disposition=worker_mod._NT_FILE_OPEN,
+            create_options=worker_mod._NT_FILE_OPEN_REPARSE_POINT,
+        )
+        assert handle == 99
+    assert captured_names == ["normal.png", "bad_\udc80_name.png"]
+    assert real_ops.list_dir_handle(42) == ["normal.png", "bad_\udc80.png"]
 
 
 @pytest.mark.asyncio
-async def test_worker_fails_closed_when_os_sandbox_unavailable(monkeypatch, tmp_path):
-    """S1: Missing/unusable OS sandbox on Linux, macOS, or Windows must fail closed without executing code."""
+async def test_confined_path_helpers_work_without_dir_fd(monkeypatch, tmp_path):
+    """Handle-anchored Windows confinement enforces MS-FSA sharing, fails closed without backend, and preserves POSIX names."""
+    import os
+    from pathlib import PureWindowsPath
     import scalable_image_worker as worker_mod
 
-    # Linux without usable bwrap -> ScalableImageSandboxError before subprocess launch
-    monkeypatch.setattr(worker_mod.sys, "platform", "linux")
-    monkeypatch.setattr(worker_mod, "_can_use_bwrap", lambda: False)
-    with pytest.raises(ScalableImageSandboxError, match="Bubblewrap"):
-        await run_scalable_worker({
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "secret.txt"
+    secret.write_bytes(b"SECRET")
+
+    # S6 regression check: POSIX dir_fd preserves valid POSIX filenames containing ':' and '\'.
+    if worker_mod._supports_dir_fd():
+        posix_root = worker_mod.open_confined_root_fd(workspace)
+        try:
+            for posix_rel in (Path("cover:proof.png"), Path("sub/render:2\\v1.png")):
+                fd = worker_mod.open_confined_write_fd(None, posix_rel, root_fd=posix_root, exclusive=True)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(b"POSIX_OK")
+                assert worker_mod.read_confined_bytes(posix_root, posix_rel) == b"POSIX_OK"
+                worker_mod.unlink_confined_path(posix_root, posix_rel)
+                assert not (workspace / posix_rel).exists()
+        finally:
+            worker_mod.close_confined_root(posix_root)
+
+    # Without POSIX dir_fd AND without Windows handle backend: fail closed.
+    with monkeypatch.context() as mp:
+        mp.setattr(worker_mod, "_supports_dir_fd", lambda: False)
+        mp.setattr(worker_mod, "_get_win32_ops", lambda: None)
+        with pytest.raises(PermissionError, match="lacks POSIX dir_fd and Windows handle support"):
+            worker_mod.open_confined_root_fd(workspace)
+
+    # On native Windows, exercise _RealWin32ConfinedOps directly; on POSIX, use handle-anchored fake.
+    fake_ops: _FakeWin32ConfinedOps | None = None
+    if os.name != "nt":
+        if not worker_mod._supports_dir_fd():
+            pytest.skip("Neither native Windows nor POSIX dir_fd available for Win32 handle test")
+        fake_ops = _FakeWin32ConfinedOps(worker_mod)
+        monkeypatch.setattr(worker_mod, "_supports_dir_fd", lambda: False)
+        monkeypatch.setattr(worker_mod, "_get_win32_ops", lambda: fake_ops)
+
+    # Non-directory root is rejected and leaks no handles.
+    with pytest.raises(PermissionError):
+        worker_mod.open_confined_root_fd(secret)
+    if fake_ops is not None:
+        assert fake_ops.open_handles == {}
+
+    # S2: Unavailable file ID (ino == 0) fails closed and closes the handle.
+    if fake_ops is not None:
+        zero_dir = tmp_path / "zero_ino"
+        zero_dir.mkdir()
+        fake_ops.zero_ino_inodes.add(fake_ops.inode_of(zero_dir))
+        with pytest.raises(PermissionError, match="file ID unavailable"):
+            worker_mod.open_confined_root_fd(zero_dir)
+        assert fake_ops.open_handles == {}
+
+    # Valid root returns a pinned Windows directory handle requesting FILE_LIST_DIRECTORY (data access)
+    # and omitting FILE_SHARE_DELETE so MS-FSA sharing blocks rename/delete while held.
+    root_handle = worker_mod.open_confined_root_fd(workspace)
+    assert isinstance(root_handle, worker_mod._PinnedRootPath)
+    if fake_ops is not None:
+        assert fake_ops.opened_dir_access_and_share
+        for access, share in fake_ops.opened_dir_access_and_share:
+            assert (access & worker_mod._WIN_FILE_LIST_DIRECTORY) != 0
+            assert (share & worker_mod._WIN_FILE_SHARE_DELETE) == 0
+    else:
+        # On real Windows, omitting FILE_SHARE_DELETE with FILE_LIST_DIRECTORY blocks renaming workspace.
+        with pytest.raises(PermissionError):
+            os.rename(workspace, tmp_path / "ws_renamed_blocked")
+
+    # Exclusive create + binary write + overwrite truncate + read round-trip.
+    payload = b"\x89PNG\r\n\x1a\nbinary\x00data"
+    rel = Path("nested/sub/sample.png")
+    fd = worker_mod.open_confined_write_fd(None, rel, root_fd=root_handle, exclusive=True)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(payload + b"extra-tail")
+
+    with pytest.raises(FileExistsError):
+        worker_mod.open_confined_write_fd(None, rel, root_fd=root_handle, exclusive=True)
+
+    # Non-exclusive write truncates cleanly via SetEndOfFile after verifying regular disk file.
+    fd2 = worker_mod.open_confined_write_fd(None, rel, root_fd=root_handle, exclusive=False)
+    with os.fdopen(fd2, "wb") as fh:
+        fh.write(payload)
+
+    got = await worker_mod.run_with_dup_fd(worker_mod.read_confined_bytes, root_handle, rel)
+    assert got == payload
+
+    # Regular confined file unlinks cleanly via handle-relative delete-on-close.
+    worker_mod.unlink_confined_path(root_handle, rel)
+    assert not (workspace / rel).exists()
+
+    # S6: Rooted and drive-qualified Windows path components are rejected everywhere on Windows handles.
+    for bad_rel in (
+        PureWindowsPath("C:escape.txt"),
+        PureWindowsPath("\\escape.txt"),
+        PureWindowsPath("/escape.txt"),
+        PureWindowsPath("sub/C:escape.txt"),
+        Path("C:escape.txt"),
+    ):
+        with pytest.raises(PermissionError):
+            worker_mod.open_confined_write_fd(None, bad_rel, root_fd=root_handle)
+        with pytest.raises(PermissionError):
+            worker_mod.read_confined_bytes(root_handle, bad_rel)
+        worker_mod.unlink_confined_path(root_handle, bad_rel)
+
+    # End-to-end worker render using pinned Windows handle in output_root_fd.
+    rendered_rel = Path("out/render.png")
+    rendered_abs = workspace / rendered_rel
+    res = await run_scalable_worker({
+        "mode": "preview",
+        "program_source": CARD_PROGRAM,
+        "filename": "card.py",
+        "output_path": str(rendered_abs),
+        "output_root_fd": root_handle,
+        "output_rel_path": rendered_rel.as_posix(),
+    })
+    assert res["ok"] is True
+    assert rendered_abs.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+    worker_mod.close_confined_root(root_handle)
+    if fake_ops is not None:
+        assert fake_ops.open_handles == {}
+
+
+def test_confined_fallback_rejects_symlinks_and_windows_junctions(monkeypatch, tmp_path):
+    """Windows handle traversal rejects POSIX symlinks and NTFS junctions (FILE_ATTRIBUTE_REPARSE_POINT)."""
+    import os
+    import scalable_image_worker as worker_mod
+
+    if os.name == "nt":
+        pytest.skip("Simulated junction inode injection runs on POSIX; Windows uses native Win32 handle tests")
+    if not worker_mod._supports_dir_fd():
+        pytest.skip("POSIX dir_fd required for handle-anchored fake")
+
+    fake_ops = _FakeWin32ConfinedOps(worker_mod)
+    monkeypatch.setattr(worker_mod, "_supports_dir_fd", lambda: False)
+    monkeypatch.setattr(worker_mod, "_get_win32_ops", lambda: fake_ops)
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    junction_dir = workspace / "junc"
+    junction_dir.mkdir()
+    victim = junction_dir / "victim.txt"
+    victim.write_bytes(b"KEEP")
+
+    # 1. Simulated NTFS junction (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)
+    fake_ops.reparse_inodes.add(fake_ops.inode_of(junction_dir))
+
+    with pytest.raises(PermissionError):
+        worker_mod.open_confined_root_fd(junction_dir)
+
+    root_handle = worker_mod.open_confined_root_fd(workspace)
+    assert isinstance(root_handle, worker_mod._PinnedRootPath)
+    try:
+        with pytest.raises(PermissionError):
+            worker_mod.open_confined_write_fd(None, Path("junc/pwn.txt"), root_fd=root_handle)
+        with pytest.raises(PermissionError):
+            worker_mod.read_confined_bytes(root_handle, Path("junc/victim.txt"))
+        worker_mod.unlink_confined_path(root_handle, Path("junc/victim.txt"))
+        assert victim.exists()
+
+        # 2. Real symlinks
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        secret = outside / "secret.txt"
+        secret.write_bytes(b"SECRET")
+
+        sym_root = tmp_path / "sym_ws"
+        try:
+            sym_root.symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip("Symlink creation unavailable on this host")
+
+        with pytest.raises(PermissionError):
+            worker_mod.open_confined_root_fd(sym_root)
+
+        sym_dir = workspace / "link_dir"
+        sym_dir.symlink_to(outside, target_is_directory=True)
+        with pytest.raises(PermissionError):
+            worker_mod.open_confined_write_fd(None, Path("link_dir/pwn.txt"), root_fd=root_handle)
+        with pytest.raises(PermissionError):
+            worker_mod.read_confined_bytes(root_handle, Path("link_dir/secret.txt"))
+
+        sym_leaf = workspace / "link_leaf.txt"
+        sym_leaf.symlink_to(secret)
+        with pytest.raises(PermissionError):
+            worker_mod.open_confined_write_fd(None, Path("link_leaf.txt"), root_fd=root_handle)
+        with pytest.raises(PermissionError):
+            worker_mod.read_confined_bytes(root_handle, Path("link_leaf.txt"))
+        worker_mod.unlink_confined_path(root_handle, Path("link_leaf.txt"))
+        assert sym_leaf.is_symlink()
+        assert secret.exists()
+        assert secret.read_bytes() == b"SECRET"
+    finally:
+        worker_mod.close_confined_root(root_handle)
+    assert fake_ops.open_handles == {}
+
+
+@pytest.mark.asyncio
+async def test_worker_pins_out_dir_against_swap_and_marks_staged_readonly_on_windows(monkeypatch, tmp_path):
+    """Parent pins out_dir & in_dir via handle-anchored ops (POSIX and Windows) and clears readonly without os.chmod."""
+    import os
+    import shutil
+    import stat
+    import scalable_image_worker as worker_mod
+
+    # 1. Windows read-only staging (_make_readonly_tree)
+    staged_dir = tmp_path / "staged"
+    staged_dir.mkdir()
+    staged_file = staged_dir / "request.json"
+    staged_file.write_text("{}", encoding="utf-8")
+    nested_dir = staged_dir / "fonts"
+    nested_dir.mkdir()
+    nested_file = nested_dir / "font_0000.ttf"
+    nested_file.write_bytes(b"FONT")
+    junc_in_staged = staged_dir / "junc_escape"
+    junc_in_staged.mkdir()
+    junc_victim = junc_in_staged / "victim.txt"
+    junc_victim.write_text("KEEP", encoding="utf-8")
+
+    chmod_calls: list[tuple[str, int]] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(worker_mod.os, "name", "nt")
+        mp.setattr(worker_mod.os, "chmod", lambda path, mode: chmod_calls.append((str(path), mode)))
+        worker_mod._make_readonly_tree(staged_dir)
+    assert (str(staged_file), stat.S_IREAD) in chmod_calls
+    assert (str(nested_file), stat.S_IREAD) in chmod_calls
+
+    # 2. Handle-anchored Windows cleanup (_restore_writable_tree) and out_dir pinning on POSIX via fake ops.
+    if os.name != "nt" and worker_mod._supports_dir_fd():
+        fake_ops = _FakeWin32ConfinedOps(worker_mod)
+        staged_ino = fake_ops.inode_of(staged_file)
+        nested_dir_ino = fake_ops.inode_of(nested_dir)
+        nested_ino = fake_ops.inode_of(nested_file)
+        junc_victim_ino = fake_ops.inode_of(junc_victim)
+        fake_ops.readonly_inodes.update({staged_ino, nested_dir_ino, nested_ino, junc_victim_ino})
+        fake_ops.reparse_inodes.add(fake_ops.inode_of(junc_in_staged))
+
+        chmod_calls.clear()
+        with monkeypatch.context() as mp:
+            mp.setattr(worker_mod, "_supports_dir_fd", lambda: False)
+            mp.setattr(worker_mod, "_get_win32_ops", lambda: fake_ops)
+            mp.setattr(worker_mod.os, "chmod", lambda path, mode: chmod_calls.append((str(path), mode)))
+            staged_handle = worker_mod.open_confined_root_fd(staged_dir)
+            try:
+                worker_mod._restore_writable_tree(staged_dir, root_handle=staged_handle)
+            finally:
+                worker_mod.close_confined_root(staged_handle)
+        # Zero path-based os.chmod, all directory opens request FILE_LIST_DIRECTORY without FILE_SHARE_DELETE,
+        # junction victim untouched, no handle leaks.
+        assert chmod_calls == []
+        assert set(fake_ops.cleared_inodes) == {staged_ino, nested_dir_ino, nested_ino}
+        assert junc_victim_ino in fake_ops.readonly_inodes
+        assert all(
+            (acc & worker_mod._WIN_FILE_LIST_DIRECTORY) != 0 and (shr & worker_mod._WIN_FILE_SHARE_DELETE) == 0
+            for acc, shr in fake_ops.opened_dir_access_and_share
+        )
+        assert fake_ops.open_handles == {}
+
+        # S7: If staging dir is moved/replaced on disk, handle-anchored _restore_writable_tree walks ONLY
+        # the original pinned handle and NEVER touches files in the replacement directory.
+        fb_staging = tmp_path / "fb_staging"
+        fb_staging.mkdir()
+        orig_file = fb_staging / "orig.txt"
+        orig_file.write_text("orig", encoding="utf-8")
+        orig_ino = fake_ops.inode_of(orig_file)
+        fake_ops.readonly_inodes.add(orig_ino)
+        with monkeypatch.context() as mp:
+            mp.setattr(worker_mod, "_supports_dir_fd", lambda: False)
+            mp.setattr(worker_mod, "_get_win32_ops", lambda: fake_ops)
+            fb_handle = worker_mod.open_confined_root_fd(fb_staging)
+            try:
+                shutil.move(str(fb_staging), str(tmp_path / "fb_staging_orig"))
+                fb_staging.mkdir()
+                replacement_file = fb_staging / "victim.txt"
+                replacement_file.write_text("do-not-touch", encoding="utf-8")
+                rep_ino = fake_ops.inode_of(replacement_file)
+                fake_ops.readonly_inodes.add(rep_ino)
+                fake_ops.cleared_inodes.clear()
+                worker_mod._restore_writable_tree(fb_staging, root_handle=fb_handle)
+                assert fake_ops.cleared_inodes == [orig_ino]
+                assert rep_ino in fake_ops.readonly_inodes
+            finally:
+                worker_mod.close_confined_root(fb_handle)
+        assert fake_ops.open_handles == {}
+
+        # S2: In Windows handle mode, replacing out_dir with another ordinary directory cannot redirect
+        # artifact reads — parent stays anchored to the original pinned out_dir handle.
+        real_exec = worker_mod.asyncio.create_subprocess_exec
+
+        async def _swap_out_with_ordinary_dir(*cmd, **kwargs):
+            resp_arg = Path(cmd[-1])
+            out_dir = resp_arg.parent
+            proc = await real_exec(*cmd, **kwargs)
+            await proc.wait()
+            moved = out_dir.with_name("out_original_dir")
+            shutil.move(str(out_dir), str(moved))
+            out_dir.mkdir()
+            (out_dir / "response.json").write_text('{"ok": true, "hijacked": true}', encoding="utf-8")
+            (out_dir / "output.png").write_bytes(b"HIJACKED")
+            return proc
+
+        out_win_path = tmp_path / "win_pinned.png"
+        with monkeypatch.context() as mp:
+            mp.setattr(worker_mod, "_supports_dir_fd", lambda: False)
+            mp.setattr(worker_mod, "_get_win32_ops", lambda: fake_ops)
+            mp.setattr(worker_mod.asyncio, "create_subprocess_exec", _swap_out_with_ordinary_dir)
+            res = await run_scalable_worker({
+                "mode": "preview",
+                "program_source": CARD_PROGRAM,
+                "filename": "card.py",
+                "output_path": str(out_win_path),
+                "output_root": str(tmp_path),
+            })
+        assert res["ok"] is True
+        assert "hijacked" not in res
+        assert out_win_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+        assert fake_ops.open_handles == {}
+
+    # 3. Symlink tests: POSIX pinned out_dir swap AND _restore_writable_tree symlink/replaced-root safety (S7)
+    outside = tmp_path / "outside_swap"
+    outside.mkdir()
+    (outside / "response.json").write_text('{"ok": true, "hijacked": true}', encoding="utf-8")
+    (outside / "output.png").write_bytes(b"HIJACKED")
+    outside_victim = outside / "victim.txt"
+    outside_victim.write_text("keep-readonly", encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(outside_victim, 0o400)
+
+    probe_link = tmp_path / "probe_link"
+    try:
+        probe_link.symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("Symlink creation unavailable on this host")
+    probe_link.unlink()
+
+    # S7: POSIX _restore_writable_tree must NOT chmod through symlinks or a replaced staging root
+    staging = tmp_path / "staging_s7"
+    staging.mkdir()
+    (staging / "nested_link.txt").symlink_to(outside_victim)
+    staging_handle = worker_mod.open_confined_root_fd(staging)
+    try:
+        moved_staging = tmp_path / "staging_s7_orig"
+        shutil.move(str(staging), str(moved_staging))
+        staging.symlink_to(outside, target_is_directory=True)
+        worker_mod._restore_writable_tree(staging, root_handle=staging_handle)
+        if os.name == "posix":
+            assert stat.S_IMODE(os.lstat(outside_victim).st_mode) == 0o400
+    finally:
+        worker_mod.close_confined_root(staging_handle)
+        if os.name == "posix":
+            os.chmod(outside_victim, 0o600)
+
+    # S2 on POSIX: replacing out_dir with a symlink still reads original pinned out_dir
+    real_exec = worker_mod.asyncio.create_subprocess_exec
+
+    async def _swap_out_dir_exec(*cmd, **kwargs):
+        resp_arg = Path(cmd[-1])
+        out_dir = resp_arg.parent
+        proc = await real_exec(*cmd, **kwargs)
+        await proc.wait()
+        moved = out_dir.with_name("out_original")
+        shutil.move(str(out_dir), str(moved))
+        out_dir.symlink_to(outside, target_is_directory=True)
+        return proc
+
+    monkeypatch.setattr(worker_mod.asyncio, "create_subprocess_exec", _swap_out_dir_exec)
+
+    out_path = tmp_path / "pinned_result.png"
+    if worker_mod._supports_dir_fd():
+        res = await run_scalable_worker({
             "mode": "preview",
             "program_source": CARD_PROGRAM,
             "filename": "card.py",
-            "output_path": str(tmp_path / "never_written.png"),
+            "output_path": str(out_path),
+            "output_root": str(tmp_path),
         })
-    assert not (tmp_path / "never_written.png").exists()
+        assert res["ok"] is True
+        assert "hijacked" not in res
+        assert out_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
 
-    # Windows -> fail closed
-    monkeypatch.setattr(worker_mod.sys, "platform", "win32")
-    with pytest.raises(ScalableImageSandboxError, match="win32"):
-        worker_mod._select_os_sandbox()
 
-    # macOS with sandbox-exec present as file but not executable -> fail closed
-    monkeypatch.setattr(worker_mod.sys, "platform", "darwin")
-    monkeypatch.setattr(worker_mod.Path, "is_file", lambda self: str(self) == "/usr/bin/sandbox-exec")
-    monkeypatch.setattr(worker_mod.os, "access", lambda *_a, **_kw: False)
-    with pytest.raises(ScalableImageSandboxError, match="sandbox-exec"):
-        worker_mod._select_os_sandbox()
+@pytest.mark.asyncio
+async def test_run_with_dup_fd_waits_for_in_flight_thread_before_unwinding_cancel(monkeypatch, tmp_path):
+    """S7: Cancelling run_with_dup_fd mid-flight waits until the executor finishes and closes duped handles."""
+    import asyncio
+    import os
+    import threading
+    import scalable_image_worker as worker_mod
 
-    # macOS with sandbox-exec missing -> fail closed
-    monkeypatch.setattr(worker_mod.Path, "is_file", lambda self: False)
-    monkeypatch.setattr(worker_mod.os, "access", lambda *_a, **_kw: True)
-    with pytest.raises(ScalableImageSandboxError, match="sandbox-exec"):
-        worker_mod._select_os_sandbox()
+    if os.name == "nt" or not worker_mod._supports_dir_fd():
+        pytest.skip("Fake handle leak verification requires POSIX dir_fd")
+
+    fake_ops = _FakeWin32ConfinedOps(worker_mod)
+    monkeypatch.setattr(worker_mod, "_supports_dir_fd", lambda: False)
+    monkeypatch.setattr(worker_mod, "_get_win32_ops", lambda: fake_ops)
+
+    root_dir = tmp_path / "cancel_ws"
+    root_dir.mkdir()
+    root_handle = worker_mod.open_confined_root_fd(root_dir)
+    entered = threading.Event()
+    release = threading.Event()
+    worker_done = threading.Event()
+
+    def _slow_job(dup_handle):
+        entered.set()
+        assert release.wait(timeout=5.0)
+        info = fake_ops.get_handle_info(dup_handle.win_handle)
+        assert info.ino != 0
+        worker_done.set()
+        return "ok"
+
+    try:
+        task = asyncio.create_task(worker_mod.run_with_dup_fd(_slow_job, root_handle))
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        # Cancel while executor thread is actively holding dup_handle.
+        task.cancel()
+        await asyncio.sleep(0.05)
+        assert not task.done(), "run_with_dup_fd must wait for in-flight thread to release duped handles"
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert worker_done.is_set()
+        # Only the caller's original root_handle remains open; the duped handle is already closed.
+        assert list(fake_ops.open_handles.keys()) == [root_handle.win_handle]
+    finally:
+        release.set()
+        worker_mod.close_confined_root(root_handle)
+    assert fake_ops.open_handles == {}
+
+
+def test_remove_confined_tree_never_deletes_replacement_dir_or_symlink_targets(monkeypatch, tmp_path):
+    """S7: Handle-anchored temp cleanup removes only the original pinned tree, never a replacement tree or symlink target."""
+    import os
+    import shutil
+    import scalable_image_worker as worker_mod
+
+    outside = tmp_path / "outside_keep"
+    outside.mkdir()
+    outside_file = outside / "precious.txt"
+    outside_file.write_text("KEEP", encoding="utf-8")
+
+    # 1. POSIX dir_fd mode
+    if worker_mod._supports_dir_fd():
+        orig = tmp_path / "tmp_posix"
+        orig.mkdir()
+        (orig / "in").mkdir()
+        (orig / "in" / "staged.txt").write_text("staged", encoding="utf-8")
+        try:
+            (orig / "sym_outside").symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pass
+        root_handle = worker_mod._open_removable_root(orig)
+        moved = tmp_path / "tmp_posix_moved"
+        shutil.move(str(orig), str(moved))
+        orig.mkdir()
+        replacement = orig / "do_not_delete.txt"
+        replacement.write_text("SAFE", encoding="utf-8")
+
+        worker_mod._remove_confined_tree(orig, root_handle)
+        assert not (moved / "in").exists()
+        assert replacement.read_text(encoding="utf-8") == "SAFE"
+        assert outside_file.read_text(encoding="utf-8") == "KEEP"
+
+    # 2. Windows handle mode (via handle-anchored fake on POSIX)
+    if os.name != "nt" and worker_mod._supports_dir_fd():
+        fake_ops = _FakeWin32ConfinedOps(worker_mod)
+        orig_w = tmp_path / "tmp_win"
+        orig_w.mkdir()
+        (orig_w / "in").mkdir()
+        ro_file = orig_w / "in" / "staged.txt"
+        ro_file.write_text("staged", encoding="utf-8")
+        fake_ops.readonly_inodes.add(fake_ops.inode_of(ro_file))
+        try:
+            (orig_w / "sym_outside").symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pass
+
+        with monkeypatch.context() as mp:
+            mp.setattr(worker_mod, "_supports_dir_fd", lambda: False)
+            mp.setattr(worker_mod, "_get_win32_ops", lambda: fake_ops)
+            root_handle = worker_mod._open_removable_root(orig_w)
+            moved_w = tmp_path / "tmp_win_moved"
+            shutil.move(str(orig_w), str(moved_w))
+            orig_w.mkdir()
+            replacement_w = orig_w / "do_not_delete_win.txt"
+            replacement_w.write_text("SAFE_WIN", encoding="utf-8")
+
+            worker_mod._remove_confined_tree(orig_w, root_handle)
+
+        assert not (moved_w / "in").exists()
+        assert replacement_w.read_text(encoding="utf-8") == "SAFE_WIN"
+        assert outside_file.read_text(encoding="utf-8") == "KEEP"
+        assert fake_ops.open_handles == {}
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_input_staging_drains_thread_and_cleans_up(monkeypatch, tmp_path):
+    """S7: Cancelling run_scalable_worker during _stage_inputs_readonly waits for staging before deleting temp dir."""
+    import asyncio
+    import threading
+    import scalable_image_worker as worker_mod
+
+    created_tmps: list[Path] = []
+    real_mkdtemp = worker_mod.tempfile.mkdtemp
+
+    def _track_mkdtemp(*args, **kwargs):
+        d = real_mkdtemp(*args, **kwargs)
+        created_tmps.append(Path(d))
+        return d
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_stage = worker_mod._stage_inputs_readonly
+
+    def _slow_stage(req, *, in_dir, sandbox_in_prefix, sandbox_out_path):
+        entered.set()
+        assert release.wait(timeout=5.0)
+        res = real_stage(
+            req,
+            in_dir=in_dir,
+            sandbox_in_prefix=sandbox_in_prefix,
+            sandbox_out_path=sandbox_out_path,
+        )
+        # Simulate staging creating nested files right before returning.
+        (in_dir / "late_staged.txt").write_text("late", encoding="utf-8")
+        return res
+
+    monkeypatch.setattr(worker_mod.tempfile, "mkdtemp", _track_mkdtemp)
+    monkeypatch.setattr(worker_mod, "_stage_inputs_readonly", _slow_stage)
+
+    task = asyncio.create_task(
+        run_scalable_worker({
+            "mode": "preview",
+            "program_source": CARD_PROGRAM,
+            "filename": "card.py",
+            "output_path": str(tmp_path / "cancelled_staging.png"),
+            "output_root": str(tmp_path),
+        })
+    )
+    try:
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        assert not task.done(), "run_scalable_worker must drain in-flight staging before cleanup"
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert len(created_tmps) == 1
+        assert not created_tmps[0].exists(), "Temp work directory must be completely removed after staging drains"
+    finally:
+        release.set()
 
 
 def test_worker_handoff_rejects_symlinks_fifos_and_oversized_artifacts(tmp_path):
@@ -1421,7 +2288,6 @@ def test_worker_memory_limit_rejects_nonpositive_and_missing_resource_module(mon
                 fonts_dir=None,
                 cpu_limit=10,
                 memory_limit_bytes=bad,
-                include_backend_pythonpath=False,
             )
 
     for bad_env in ("0", "-512"):

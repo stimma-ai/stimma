@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins as py_builtins
+import ctypes
 import inspect
 import json
 import linecache
@@ -20,14 +21,15 @@ import shutil
 import signal
 import socket
 import stat
-import subprocess
+import struct
 import sys
 import tempfile
 import threading
 import traceback
 import types
 import typing
-from pathlib import Path
+from dataclasses import dataclass
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 log = logging.getLogger(__name__)
@@ -54,8 +56,6 @@ def max_edge_for_format(fmt: str | None) -> int:
         return MAX_WEBP_EDGE
     return MAX_OUTPUT_EDGE
 
-
-_BWRAP_AVAILABLE: bool | None = None
 
 ALLOWED_PROGRAM_MODULES = frozenset({
     "doodla",
@@ -114,151 +114,12 @@ class ScalableImageTimeoutError(ScalableImageWorkerError):
     """Drawing program exceeded its wall-clock render timeout and was killed."""
 
 
-def _bwrap_path() -> str | None:
-    if sys.platform != "linux":
-        return None
-    return shutil.which("bwrap")
-
-
-def _can_use_bwrap() -> bool:
-    global _BWRAP_AVAILABLE
-    if _BWRAP_AVAILABLE is not None:
-        return _BWRAP_AVAILABLE
-    bwrap = _bwrap_path()
-    if not bwrap:
-        _BWRAP_AVAILABLE = False
-        return False
-    try:
-        probe = subprocess.run(
-            [
-                bwrap,
-                "--unshare-net",
-                "--unshare-ipc",
-                "--unshare-pid",
-                "--unshare-uts",
-                "--ro-bind", "/", "/",
-                "--proc", "/proc",
-                "--dev", "/dev",
-                "/bin/true",
-            ],
-            capture_output=True,
-            timeout=5,
-            check=False,
-        )
-        _BWRAP_AVAILABLE = probe.returncode == 0
-    except Exception:
-        _BWRAP_AVAILABLE = False
-    if not _BWRAP_AVAILABLE:
-        log.warning("bwrap unavailable or restricted in this environment; refusing to run without OS sandbox")
-    return _BWRAP_AVAILABLE
-
-
-def _python_package_ro_dirs() -> list[Path]:
-    """Read-only Python stdlib / site-packages directories (including overlay venvs, never BACKEND_DIR)."""
-    dirs: list[Path] = []
-    backend_resolved = BACKEND_DIR.resolve()
-    for raw in (
-        sys.base_prefix,
-        sys.prefix,
-        sys.base_exec_prefix,
-        sys.exec_prefix,
-        str(Path(sys.executable).parent),
-        str(Path(sys.executable).resolve().parent),
-        getattr(sys, "_MEIPASS", None),
-    ):
-        if not raw:
-            continue
-        for p in (Path(raw), Path(raw).resolve()):
-            if p.exists() and p != backend_resolved:
-                dirs.append(p)
-    for entry in sys.path:
-        if not entry:
-            continue
-        try:
-            p = Path(entry).resolve()
-        except OSError:
-            continue
-        if not p.is_dir() or p == backend_resolved:
-            continue
-        if p.name in ("site-packages", "dist-packages") or "/lib/python" in p.as_posix():
-            dirs.append(p)
-    return dirs
-
-
-def _runtime_ro_binds() -> list[str]:
-    """Read-only host directories needed for the Python interpreter and doodla wheel."""
-    candidates: list[Path] = []
-    for p in (
-        "/usr",
-        "/lib",
-        "/lib64",
-        "/bin",
-        "/etc/fonts",
-        "/etc/ld.so.cache",
-        "/etc/ld.so.conf",
-        "/etc/ld.so.conf.d",
-        "/var/cache/fontconfig",
-    ):
-        path = Path(p)
-        if path.exists():
-            candidates.append(path)
-    candidates.extend(_python_package_ro_dirs())
-    seen: set[str] = set()
-    ordered: list[str] = []
-    for path in candidates:
-        s = str(path)
-        if s not in seen:
-            seen.add(s)
-            ordered.append(s)
-    return ordered
-
-
-def _macos_seatbelt_profile(
-    *,
-    in_dir: Path,
-    out_dir: Path,
-    work_dir: Path,
-    worker_file: Path,
-    fonts_dir: Path | None,
-) -> str:
-    def _esc(p: Path) -> str:
-        return str(p.resolve()).replace("\\", "\\\\").replace('"', '\\"')
-
-    ro_subpaths = [
-        "/usr",
-        "/System",
-        "/Library",
-        "/private/var/db",
-        "/dev",
-        *(str(p) for p in _python_package_ro_dirs()),
-        str(in_dir.resolve()),
-    ]
-    if fonts_dir is not None and fonts_dir.is_dir():
-        ro_subpaths.append(str(fonts_dir.resolve()))
-
-    ro_clauses = " ".join(f'(subpath "{_esc(Path(p))}")' for p in dict.fromkeys(ro_subpaths))
-    return (
-        "(version 1)\n"
-        "(deny default)\n"
-        "(deny network*)\n"
-        "(allow process-exec)\n"
-        "(allow process-fork)\n"
-        "(allow signal (target self))\n"
-        "(allow sysctl-read)\n"
-        "(allow mach-lookup)\n"
-        f'(allow file-read* (literal "/") (literal "{_esc(worker_file)}") {ro_clauses})\n'
-        f'(allow file-read* file-write* (subpath "{_esc(out_dir)}") (subpath "{_esc(work_dir)}"))\n'
-        '(allow file-write* (literal "/dev/null") (literal "/dev/zero"))\n'
-    )
-
-
 def _clean_worker_env(
     work_dir: str,
     *,
     fonts_dir: str | None,
     cpu_limit: int,
     memory_limit_bytes: int,
-    include_backend_pythonpath: bool,
 ) -> dict[str, str]:
     try:
         mem_limit = int(memory_limit_bytes)
@@ -278,6 +139,7 @@ def _clean_worker_env(
         "TEMP": work_dir,
         "TMP": work_dir,
         "PYTHONUNBUFFERED": "1",
+        "PYTHONUTF8": "1",
         "RAYON_NUM_THREADS": str(min(4, max(1, os.cpu_count() or 2))),
         "OPENBLAS_NUM_THREADS": "1",
         "OMP_NUM_THREADS": "1",
@@ -286,9 +148,19 @@ def _clean_worker_env(
     }
     if fonts_dir:
         env["STIMMA_SCALABLE_FONTS_DIR"] = fonts_dir
-    if include_backend_pythonpath:
-        env["PYTHONPATH"] = str(BACKEND_DIR)
-    for key in ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "SYSTEMROOT", "COMSPEC"):
+    for key in (
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "PYTHONNOUSERSITE",
+        "PYTHONDONTWRITEBYTECODE",
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "WINDIR",
+        "COMSPEC",
+        "LOCALAPPDATA",
+    ):
         val = os.environ.get(key)
         if val:
             env[key] = val
@@ -310,6 +182,7 @@ def _stage_inputs_readonly(
     rewritten_images: dict[str, Any] = {}
     img_dir = in_dir / "images"
     img_counter = 0
+    ro_file_mode = 0o444 if os.name == "posix" else stat.S_IREAD
 
     def _copy_image(raw_path: str) -> str:
         nonlocal img_counter
@@ -322,8 +195,7 @@ def _stage_inputs_readonly(
         img_counter += 1
         dest = img_dir / name
         shutil.copyfile(src, dest)
-        if os.name == "posix":
-            os.chmod(dest, 0o444)
+        os.chmod(dest, ro_file_mode)
         return str(sandbox_in_prefix / "images" / name)
 
     for key, val in staged_images_in.items():
@@ -353,8 +225,7 @@ def _stage_inputs_readonly(
             name = f"font_{idx:04d}{suffix}"
             dest = font_dir / name
             shutil.copyfile(src, dest)
-        if os.name == "posix":
-            os.chmod(dest, 0o444)
+        os.chmod(dest, ro_file_mode)
         sanitized_entry = {k: v for k, v in entry.items() if k != "data"}
         sanitized_entry["path"] = str(sandbox_in_prefix / "fonts" / name)
         rewritten_fonts.append(sanitized_entry)
@@ -363,33 +234,870 @@ def _stage_inputs_readonly(
 
 
 def _make_readonly_tree(root: Path) -> None:
-    if os.name != "posix" or not root.exists():
+    if not root.exists():
         return
+    file_mode = 0o444 if os.name == "posix" else stat.S_IREAD
     for dirpath, _dirnames, filenames in os.walk(root, topdown=False):
         for fname in filenames:
             try:
-                os.chmod(os.path.join(dirpath, fname), 0o444)
+                os.chmod(os.path.join(dirpath, fname), file_mode)
             except OSError:
                 pass
-        try:
-            os.chmod(dirpath, 0o555)
-        except OSError:
-            pass
-
-
-def _restore_writable_tree(root: Path) -> None:
-    if os.name != "posix" or not root.exists():
-        return
-    for dirpath, _dirnames, filenames in os.walk(root):
-        try:
-            os.chmod(dirpath, 0o700)
-        except OSError:
-            pass
-        for fname in filenames:
+        if os.name == "posix":
             try:
-                os.chmod(os.path.join(dirpath, fname), 0o600)
+                os.chmod(dirpath, 0o555)
             except OSError:
                 pass
+
+
+# Windows FILE_ATTRIBUTE_REPARSE_POINT name-surrogate bit (symlinks, NTFS junctions, mount points).
+_REPARSE_TAG_NAME_SURROGATE_BIT = 0x20000000
+
+# Win32 / NT constants for handle-pinned confined filesystem operations on Windows.
+_WIN_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+_WIN_FILE_LIST_DIRECTORY = 0x00000001
+_WIN_FILE_READ_ATTRIBUTES = 0x00000080
+_WIN_FILE_WRITE_ATTRIBUTES = 0x00000100
+_WIN_DELETE = 0x00010000
+_WIN_SYNCHRONIZE = 0x00100000
+_WIN_FILE_GENERIC_READ = 0x00120089
+_WIN_FILE_GENERIC_WRITE = 0x00120116
+_WIN_FILE_SHARE_READ = 0x00000001
+_WIN_FILE_SHARE_WRITE = 0x00000002
+_WIN_FILE_SHARE_DELETE = 0x00000004
+_WIN_OPEN_EXISTING = 3
+_WIN_FILE_ATTRIBUTE_READONLY = 0x00000001
+_WIN_FILE_ATTRIBUTE_DIRECTORY = 0x00000010
+_WIN_FILE_ATTRIBUTE_NORMAL = 0x00000080
+_WIN_FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+_WIN_FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+_WIN_FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+_WIN_FILE_TYPE_DISK = 0x0001
+_WIN_FILE_BASIC_INFO_CLASS = 0
+_WIN_FILE_DISPOSITION_INFO_CLASS = 4
+_WIN_FILE_FULL_DIRECTORY_INFO_CLASS = 14
+_WIN_FILE_FULL_DIRECTORY_RESTART_INFO_CLASS = 15
+_WIN_DUPLICATE_SAME_ACCESS = 0x00000002
+_WIN_ERROR_NO_MORE_FILES = 18
+_WIN_ERROR_HANDLE_EOF = 38
+_NT_OBJ_CASE_INSENSITIVE = 0x00000040
+_NT_FILE_OPEN = 1
+_NT_FILE_CREATE = 2
+_NT_FILE_OPEN_IF = 3
+_NT_FILE_DIRECTORY_FILE = 0x00000001
+_NT_FILE_SYNCHRONOUS_IO_NONALERT = 0x00000020
+_NT_FILE_NON_DIRECTORY_FILE = 0x00000040
+_NT_FILE_OPEN_FOR_BACKUP_INTENT = 0x00004000
+_NT_FILE_OPEN_REPARSE_POINT = 0x00200000
+
+
+class _FILETIME(ctypes.Structure):
+    _fields_ = [
+        ("dwLowDateTime", ctypes.c_uint32),
+        ("dwHighDateTime", ctypes.c_uint32),
+    ]
+
+
+class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("dwFileAttributes", ctypes.c_uint32),
+        ("ftCreationTime", _FILETIME),
+        ("ftLastAccessTime", _FILETIME),
+        ("ftLastWriteTime", _FILETIME),
+        ("dwVolumeSerialNumber", ctypes.c_uint32),
+        ("nFileSizeHigh", ctypes.c_uint32),
+        ("nFileSizeLow", ctypes.c_uint32),
+        ("nNumberOfLinks", ctypes.c_uint32),
+        ("nFileIndexHigh", ctypes.c_uint32),
+        ("nFileIndexLow", ctypes.c_uint32),
+    ]
+
+
+class _FILE_BASIC_INFO(ctypes.Structure):
+    _fields_ = [
+        ("CreationTime", ctypes.c_int64),
+        ("LastAccessTime", ctypes.c_int64),
+        ("LastWriteTime", ctypes.c_int64),
+        ("ChangeTime", ctypes.c_int64),
+        ("FileAttributes", ctypes.c_uint32),
+    ]
+
+
+class _FILE_DISPOSITION_INFO(ctypes.Structure):
+    _fields_ = [
+        ("DeleteFile", ctypes.c_ubyte),
+    ]
+
+
+class _FILE_FULL_DIR_INFO(ctypes.Structure):
+    _fields_ = [
+        ("NextEntryOffset", ctypes.c_uint32),
+        ("FileIndex", ctypes.c_uint32),
+        ("CreationTime", ctypes.c_int64),
+        ("LastAccessTime", ctypes.c_int64),
+        ("LastWriteTime", ctypes.c_int64),
+        ("ChangeTime", ctypes.c_int64),
+        ("EndOfFile", ctypes.c_int64),
+        ("AllocationSize", ctypes.c_int64),
+        ("FileAttributes", ctypes.c_uint32),
+        ("FileNameLength", ctypes.c_uint32),
+        ("EaSize", ctypes.c_uint32),
+        ("FileName", ctypes.c_uint16 * 1),
+    ]
+
+
+class _UNICODE_STRING(ctypes.Structure):
+    _fields_ = [
+        ("Length", ctypes.c_uint16),
+        ("MaximumLength", ctypes.c_uint16),
+        ("Buffer", ctypes.c_void_p),
+    ]
+
+
+class _OBJECT_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [
+        ("Length", ctypes.c_uint32),
+        ("RootDirectory", ctypes.c_void_p),
+        ("ObjectName", ctypes.POINTER(_UNICODE_STRING)),
+        ("Attributes", ctypes.c_uint32),
+        ("SecurityDescriptor", ctypes.c_void_p),
+        ("SecurityQualityOfService", ctypes.c_void_p),
+    ]
+
+
+class _IO_STATUS_BLOCK(ctypes.Structure):
+    _fields_ = [
+        ("Status", ctypes.c_void_p),
+        ("Information", ctypes.c_size_t),
+    ]
+
+
+@dataclass(frozen=True)
+class _Win32HandleInfo:
+    attributes: int
+    dev: int
+    ino: int
+    file_type: int
+
+
+class _RealWin32ConfinedOps:
+    """Native Win32/NT handle operations for confined I/O and cleanup on Windows."""
+
+    def __init__(self) -> None:
+        import msvcrt
+
+        self._msvcrt = msvcrt
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        ntdll = ctypes.WinDLL("ntdll")
+
+        kernel32.CreateFileW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ]
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+
+        kernel32.GetFileInformationByHandle.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION),
+        ]
+        kernel32.GetFileInformationByHandle.restype = ctypes.c_int
+
+        kernel32.GetFileInformationByHandleEx.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+        kernel32.GetFileInformationByHandleEx.restype = ctypes.c_int
+
+        kernel32.GetFileType.argtypes = [ctypes.c_void_p]
+        kernel32.GetFileType.restype = ctypes.c_uint32
+
+        kernel32.SetFileInformationByHandle.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+        kernel32.SetFileInformationByHandle.restype = ctypes.c_int
+
+        kernel32.SetEndOfFile.argtypes = [ctypes.c_void_p]
+        kernel32.SetEndOfFile.restype = ctypes.c_int
+
+        kernel32.GetCurrentProcess.argtypes = []
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+
+        kernel32.DuplicateHandle.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_uint32,
+            ctypes.c_int,
+            ctypes.c_uint32,
+        ]
+        kernel32.DuplicateHandle.restype = ctypes.c_int
+
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+
+        ntdll.NtCreateFile.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_uint32,
+            ctypes.POINTER(_OBJECT_ATTRIBUTES),
+            ctypes.POINTER(_IO_STATUS_BLOCK),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+        ntdll.NtCreateFile.restype = ctypes.c_int32
+
+        ntdll.RtlNtStatusToDosError.argtypes = [ctypes.c_int32]
+        ntdll.RtlNtStatusToDosError.restype = ctypes.c_uint32
+
+        self._k32 = kernel32
+        self._ntdll = ntdll
+
+    def open_dir_root(self, path: str, *, desired_access: int, share_mode: int) -> int:
+        handle = self._k32.CreateFileW(
+            path,
+            desired_access,
+            share_mode,
+            None,
+            _WIN_OPEN_EXISTING,
+            _WIN_FILE_FLAG_BACKUP_SEMANTICS | _WIN_FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+        if handle is None or handle == _WIN_INVALID_HANDLE_VALUE:
+            raise ctypes.WinError(ctypes.get_last_error())
+        return int(handle)
+
+    def open_relative(
+        self,
+        parent_handle: int,
+        name: str,
+        *,
+        desired_access: int,
+        share_mode: int,
+        create_disposition: int,
+        create_options: int,
+        file_attributes: int = 0,
+    ) -> int:
+        encoded = name.encode("utf-16-le", errors="surrogatepass")
+        byte_len = len(encoded)
+        if byte_len > 0xFFFE:
+            raise OSError("Path component too long for UNICODE_STRING")
+        buf = ctypes.create_string_buffer(encoded + b"\x00\x00")
+        ustr = _UNICODE_STRING(
+            Length=byte_len,
+            MaximumLength=byte_len + 2,
+            Buffer=ctypes.addressof(buf),
+        )
+        obj_attr = _OBJECT_ATTRIBUTES(
+            Length=ctypes.sizeof(_OBJECT_ATTRIBUTES),
+            RootDirectory=ctypes.c_void_p(parent_handle),
+            ObjectName=ctypes.pointer(ustr),
+            Attributes=_NT_OBJ_CASE_INSENSITIVE,
+            SecurityDescriptor=None,
+            SecurityQualityOfService=None,
+        )
+        iosb = _IO_STATUS_BLOCK()
+        out_handle = ctypes.c_void_p()
+        status = self._ntdll.NtCreateFile(
+            ctypes.byref(out_handle),
+            desired_access,
+            ctypes.byref(obj_attr),
+            ctypes.byref(iosb),
+            None,
+            file_attributes,
+            share_mode,
+            create_disposition,
+            create_options,
+            None,
+            0,
+        )
+        if status < 0:
+            dos_err = int(self._ntdll.RtlNtStatusToDosError(status))
+            raise ctypes.WinError(dos_err)
+        return int(out_handle.value)
+
+    def list_dir_handle(self, dir_handle: int) -> list[str]:
+        buf_size = 65536
+        buf = ctypes.create_string_buffer(buf_size)
+        name_offset = _FILE_FULL_DIR_INFO.FileName.offset
+        name_len_offset = _FILE_FULL_DIR_INFO.FileNameLength.offset
+        names: list[str] = []
+        info_class = _WIN_FILE_FULL_DIRECTORY_RESTART_INFO_CLASS
+        while True:
+            ok = self._k32.GetFileInformationByHandleEx(
+                ctypes.c_void_p(dir_handle),
+                info_class,
+                buf,
+                buf_size,
+            )
+            info_class = _WIN_FILE_FULL_DIRECTORY_INFO_CLASS
+            if not ok:
+                err = ctypes.get_last_error()
+                if err in (_WIN_ERROR_NO_MORE_FILES, _WIN_ERROR_HANDLE_EOF):
+                    break
+                raise ctypes.WinError(err)
+            raw = buf.raw
+            offset = 0
+            while True:
+                (next_offset,) = struct.unpack_from("<I", raw, offset)
+                (name_len,) = struct.unpack_from("<I", raw, offset + name_len_offset)
+                name_start = offset + name_offset
+                name = raw[name_start : name_start + name_len].decode("utf-16-le", errors="surrogatepass")
+                if name not in (".", ".."):
+                    names.append(name)
+                if next_offset == 0:
+                    break
+                offset += next_offset
+        return names
+
+    def get_handle_info(self, handle: int) -> _Win32HandleInfo:
+        info = _BY_HANDLE_FILE_INFORMATION()
+        if not self._k32.GetFileInformationByHandle(ctypes.c_void_p(handle), ctypes.byref(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        file_type = int(self._k32.GetFileType(ctypes.c_void_p(handle)))
+        ino = (int(info.nFileIndexHigh) << 32) | int(info.nFileIndexLow)
+        return _Win32HandleInfo(
+            attributes=int(info.dwFileAttributes),
+            dev=int(info.dwVolumeSerialNumber),
+            ino=ino,
+            file_type=file_type,
+        )
+
+    def set_end_of_file(self, handle: int) -> None:
+        if not self._k32.SetEndOfFile(ctypes.c_void_p(handle)):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def clear_readonly(self, handle: int, current_attributes: int) -> None:
+        new_attrs = current_attributes & ~_WIN_FILE_ATTRIBUTE_READONLY
+        if new_attrs == 0:
+            new_attrs = _WIN_FILE_ATTRIBUTE_NORMAL
+        basic = _FILE_BASIC_INFO(0, 0, 0, 0, new_attrs)
+        if not self._k32.SetFileInformationByHandle(
+            ctypes.c_void_p(handle),
+            _WIN_FILE_BASIC_INFO_CLASS,
+            ctypes.byref(basic),
+            ctypes.sizeof(basic),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def mark_delete_on_close(self, handle: int) -> None:
+        disp = _FILE_DISPOSITION_INFO(1)
+        if not self._k32.SetFileInformationByHandle(
+            ctypes.c_void_p(handle),
+            _WIN_FILE_DISPOSITION_INFO_CLASS,
+            ctypes.byref(disp),
+            ctypes.sizeof(disp),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def dup_handle(self, handle: int) -> int:
+        proc = self._k32.GetCurrentProcess()
+        dup = ctypes.c_void_p()
+        if not self._k32.DuplicateHandle(
+            proc,
+            ctypes.c_void_p(handle),
+            proc,
+            ctypes.byref(dup),
+            0,
+            0,
+            _WIN_DUPLICATE_SAME_ACCESS,
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return int(dup.value)
+
+    def close_handle(self, handle: int) -> None:
+        self._k32.CloseHandle(ctypes.c_void_p(handle))
+
+    def open_osfhandle(self, handle: int, flags: int) -> int:
+        return int(self._msvcrt.open_osfhandle(handle, flags))
+
+
+_WIN32_OPS_SINGLETON: _RealWin32ConfinedOps | None = None
+
+
+def _get_win32_ops() -> Any | None:
+    """Return the native Win32 handle ops backend on Windows, or ``None`` on other OSes."""
+    global _WIN32_OPS_SINGLETON
+    if os.name != "nt":
+        return None
+    if _WIN32_OPS_SINGLETON is None:
+        _WIN32_OPS_SINGLETON = _RealWin32ConfinedOps()
+    return _WIN32_OPS_SINGLETON
+
+
+def _require_win32_ops() -> Any:
+    ops = _get_win32_ops()
+    if ops is None:
+        raise PermissionError("Windows handle backend is unavailable on this platform")
+    return ops
+
+
+@dataclass(frozen=True)
+class _PinnedRootPath:
+    """Pinned native Windows directory root for platforms without POSIX ``dir_fd``."""
+
+    path: Path
+    dev: int
+    ino: int
+    win_handle: int
+
+
+ConfinedRoot = int | _PinnedRootPath
+
+
+def _supports_dir_fd() -> bool:
+    """Return True when the platform supports ``dir_fd`` for open/mkdir/unlink."""
+    return (
+        os.open in os.supports_dir_fd
+        and os.mkdir in os.supports_dir_fd
+        and os.unlink in os.supports_dir_fd
+    )
+
+
+def _is_link_or_reparse(st: os.stat_result) -> bool:
+    """Return True for POSIX symlinks and Windows name-surrogate reparse points (symlinks/junctions)."""
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_tag = getattr(st, "st_reparse_tag", 0)
+    return bool(reparse_tag & _REPARSE_TAG_NAME_SURROGATE_BIT)
+
+
+def _validate_confined_rel_path(rel_path: Path, *, action: str, windows_rules: bool = False) -> None:
+    """Reject absolute, rooted, drive-qualified, or traversal components in ``rel_path``.
+
+    On POSIX ``dir_fd`` paths, filenames containing ``:`` or ``\\`` remain valid.
+    On Windows (or whenever ``windows_rules`` is True or ``rel_path`` is a
+    ``PureWindowsPath``), drive qualifiers, rooted paths, and ``:``/``\\`` within
+    components are rejected.
+    """
+    enforce_win = windows_rules or os.name == "nt" or isinstance(rel_path, PureWindowsPath)
+    if (
+        rel_path.is_absolute()
+        or rel_path.drive
+        or rel_path.root
+        or rel_path.anchor
+        or not rel_path.parts
+        or any(
+            p in ("", ".", "..") or "/" in p or "\x00" in p or (enforce_win and ("\\" in p or ":" in p))
+            for p in rel_path.parts
+        )
+    ):
+        raise PermissionError(f"Refusing non-relative confined {action} path: {rel_path}")
+    if enforce_win:
+        win_probe = PureWindowsPath(os.fspath(rel_path))
+        if win_probe.is_absolute() or win_probe.drive or win_probe.root or win_probe.anchor:
+            raise PermissionError(f"Refusing non-relative confined {action} path: {rel_path}")
+
+
+def _reject_if_symlink(path: Path, *, context: str) -> None:
+    """Raise ``PermissionError`` if ``path`` exists and is a symlink or name-surrogate reparse point."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise PermissionError(f"{context}: {exc}") from exc
+    if _is_link_or_reparse(st):
+        raise PermissionError(f"{context}: symlink or reparse point is not allowed")
+
+
+def _win_open_pinned_dir(
+    ops: Any,
+    path_str: str,
+    *,
+    context: str,
+    extra_access: int = 0,
+) -> _PinnedRootPath:
+    """Open a native Windows directory handle with data-level sharing enforcement and non-zero file ID."""
+    try:
+        # Request FILE_LIST_DIRECTORY (data access) so Windows enforces ShareMode (MS-FSA 2.1.5.1.2)
+        # and omitting FILE_SHARE_DELETE blocks concurrent rename/delete while held.
+        handle = ops.open_dir_root(
+            path_str,
+            desired_access=_WIN_FILE_LIST_DIRECTORY | _WIN_FILE_READ_ATTRIBUTES | _WIN_SYNCHRONIZE | extra_access,
+            share_mode=_WIN_FILE_SHARE_READ | _WIN_FILE_SHARE_WRITE,
+        )
+    except OSError as exc:
+        raise PermissionError(f"{context}: {exc}") from exc
+    try:
+        info = ops.get_handle_info(handle)
+        if info.attributes & _WIN_FILE_ATTRIBUTE_REPARSE_POINT:
+            raise PermissionError(f"{context}: symlink or reparse point is not allowed")
+        if not (info.attributes & _WIN_FILE_ATTRIBUTE_DIRECTORY):
+            raise PermissionError(f"{context}: path is not a real directory")
+        if info.ino == 0:
+            raise PermissionError(f"{context}: cannot verify directory identity (file ID unavailable)")
+        return _PinnedRootPath(path=Path(path_str), dev=info.dev, ino=info.ino, win_handle=handle)
+    except BaseException:
+        ops.close_handle(handle)
+        raise
+
+
+def _win_verify_pinned_dir(ops: Any, pinned: _PinnedRootPath, *, context: str) -> int:
+    """Verify an open pinned Windows directory handle and return its native handle."""
+    if pinned.ino == 0:
+        raise PermissionError(f"{context}: cannot verify directory identity (file ID unavailable)")
+    try:
+        info = ops.get_handle_info(pinned.win_handle)
+    except OSError as exc:
+        raise PermissionError(f"{context}: {exc}") from exc
+    if (info.attributes & _WIN_FILE_ATTRIBUTE_REPARSE_POINT) or not (info.attributes & _WIN_FILE_ATTRIBUTE_DIRECTORY):
+        raise PermissionError(f"{context}: root is not a real directory")
+    if info.ino == 0 or info.dev != pinned.dev or info.ino != pinned.ino:
+        raise PermissionError(f"{context}: root directory identity changed")
+    return pinned.win_handle
+
+
+def _win_traverse_parent_dirs(
+    ops: Any,
+    root: _PinnedRootPath,
+    rel_path: Path,
+    *,
+    create_dirs: bool,
+    context: str,
+) -> tuple[int, list[int]]:
+    """Walk intermediate directories directly relative to ``root.win_handle`` via ``NtCreateFile``."""
+    cur_handle = _win_verify_pinned_dir(ops, root, context=context)
+    owned_handles: list[int] = []
+    disposition = _NT_FILE_OPEN_IF if create_dirs else _NT_FILE_OPEN
+    options = (
+        _NT_FILE_DIRECTORY_FILE
+        | _NT_FILE_OPEN_REPARSE_POINT
+        | _NT_FILE_OPEN_FOR_BACKUP_INTENT
+        | _NT_FILE_SYNCHRONOUS_IO_NONALERT
+    )
+    try:
+        for part in rel_path.parts[:-1]:
+            try:
+                child_handle = ops.open_relative(
+                    cur_handle,
+                    part,
+                    desired_access=_WIN_FILE_LIST_DIRECTORY | _WIN_FILE_READ_ATTRIBUTES | _WIN_SYNCHRONIZE,
+                    share_mode=_WIN_FILE_SHARE_READ | _WIN_FILE_SHARE_WRITE,
+                    create_disposition=disposition,
+                    create_options=options,
+                    file_attributes=_WIN_FILE_ATTRIBUTE_DIRECTORY,
+                )
+            except OSError as exc:
+                raise PermissionError(f"{context} '{part}': {exc}") from exc
+            try:
+                info = ops.get_handle_info(child_handle)
+                if info.attributes & _WIN_FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise PermissionError(f"{context} '{part}': symlink or reparse point is not allowed")
+                if not (info.attributes & _WIN_FILE_ATTRIBUTE_DIRECTORY):
+                    raise PermissionError(f"{context} '{part}': not a real directory")
+                if info.ino == 0:
+                    raise PermissionError(f"{context} '{part}': cannot verify directory identity (file ID unavailable)")
+            except BaseException:
+                ops.close_handle(child_handle)
+                raise
+            owned_handles.append(child_handle)
+            cur_handle = child_handle
+        return cur_handle, owned_handles
+    except BaseException:
+        for handle in reversed(owned_handles):
+            ops.close_handle(handle)
+        raise
+
+
+def _listdir_fd_fresh(dir_fd: int) -> list[str]:
+    """List ``dir_fd`` through a fresh open of ``'.'`` relative to ``dir_fd``.
+
+    Opening ``'.'`` relative to an existing directory fd stays pinned to the same
+    directory inode while obtaining a fresh directory stream (required on filesystems
+    such as Btrfs where an fd opened before child creation otherwise hides new entries).
+    """
+    fresh_fd = os.open(".", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0), dir_fd=dir_fd)
+    try:
+        return os.listdir(fresh_fd)
+    finally:
+        os.close(fresh_fd)
+
+
+def _restore_writable_tree(root: Path, *, root_handle: ConfinedRoot | None = None) -> None:
+    """Restore write permissions on staged input files using verified handles without following links."""
+    if root_handle is None:
+        try:
+            temp_handle = open_confined_root_fd(root)
+        except PermissionError:
+            return
+        try:
+            _restore_writable_tree(root, root_handle=temp_handle)
+        finally:
+            close_confined_root(temp_handle)
+        return
+
+    if isinstance(root_handle, int) and not isinstance(root_handle, bool):
+        if os.listdir in os.supports_fd and os.stat in os.supports_dir_fd and hasattr(os, "fchmod"):
+            step_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+
+            def _walk_fd(dir_fd: int) -> None:
+                try:
+                    os.fchmod(dir_fd, 0o700)
+                except OSError:
+                    pass
+                try:
+                    entries = _listdir_fd_fresh(dir_fd)
+                except OSError:
+                    return
+                for name in entries:
+                    try:
+                        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISLNK(st.st_mode):
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        try:
+                            child_fd = os.open(name, step_flags, dir_fd=dir_fd)
+                        except OSError:
+                            continue
+                        try:
+                            _walk_fd(child_fd)
+                        finally:
+                            os.close(child_fd)
+                    elif stat.S_ISREG(st.st_mode):
+                        try:
+                            file_fd = os.open(name, file_flags, dir_fd=dir_fd)
+                        except OSError:
+                            continue
+                        try:
+                            if stat.S_ISREG(os.fstat(file_fd).st_mode):
+                                os.fchmod(file_fd, 0o600)
+                        except OSError:
+                            pass
+                        finally:
+                            os.close(file_fd)
+
+            _walk_fd(root_handle)
+        return
+
+    ops = _get_win32_ops()
+    if ops is None:
+        return
+    try:
+        root_win_handle = _win_verify_pinned_dir(ops, root_handle, context="Cannot restore staging directory")
+    except PermissionError:
+        return
+
+    child_options = _NT_FILE_OPEN_REPARSE_POINT | _NT_FILE_OPEN_FOR_BACKUP_INTENT | _NT_FILE_SYNCHRONOUS_IO_NONALERT
+
+    def _walk_win(dir_handle: int) -> None:
+        try:
+            names = ops.list_dir_handle(dir_handle)
+        except OSError:
+            return
+        for name in names:
+            if name in ("", ".", "..") or "/" in name or "\\" in name or ":" in name or "\x00" in name:
+                continue
+            try:
+                child_handle = ops.open_relative(
+                    dir_handle,
+                    name,
+                    desired_access=(
+                        _WIN_FILE_LIST_DIRECTORY
+                        | _WIN_FILE_READ_ATTRIBUTES
+                        | _WIN_FILE_WRITE_ATTRIBUTES
+                        | _WIN_SYNCHRONIZE
+                    ),
+                    share_mode=_WIN_FILE_SHARE_READ | _WIN_FILE_SHARE_WRITE,
+                    create_disposition=_NT_FILE_OPEN,
+                    create_options=child_options,
+                )
+            except OSError:
+                continue
+            try:
+                info = ops.get_handle_info(child_handle)
+                if info.attributes & _WIN_FILE_ATTRIBUTE_REPARSE_POINT:
+                    continue
+                if info.attributes & _WIN_FILE_ATTRIBUTE_DIRECTORY:
+                    if info.ino == 0:
+                        continue
+                    if info.attributes & _WIN_FILE_ATTRIBUTE_READONLY:
+                        try:
+                            ops.clear_readonly(child_handle, info.attributes)
+                        except OSError:
+                            pass
+                    _walk_win(child_handle)
+                elif info.file_type == _WIN_FILE_TYPE_DISK and (info.attributes & _WIN_FILE_ATTRIBUTE_READONLY):
+                    try:
+                        ops.clear_readonly(child_handle, info.attributes)
+                    except OSError:
+                        pass
+            except OSError:
+                continue
+            finally:
+                ops.close_handle(child_handle)
+
+    _walk_win(root_win_handle)
+
+
+def _open_removable_root(root_dir: Path) -> ConfinedRoot:
+    """Open a pinned handle to a private temporary directory with delete permission for safe cleanup."""
+    if _supports_dir_fd():
+        return open_confined_root_fd(root_dir)
+    ops = _require_win32_ops()
+    normalized = os.path.normpath(os.path.abspath(os.fspath(root_dir)))
+    return _win_open_pinned_dir(
+        ops,
+        normalized,
+        context="Cannot pin temporary workspace root safely",
+        extra_access=_WIN_DELETE | _WIN_FILE_WRITE_ATTRIBUTES,
+    )
+
+
+def _remove_confined_tree(root_dir: Path, root_handle: ConfinedRoot) -> None:
+    """Remove a private temporary directory and its descendants strictly through its pinned handle."""
+    if isinstance(root_handle, int) and not isinstance(root_handle, bool):
+        orig_id: tuple[int, int] | None = None
+        try:
+            try:
+                orig_st = os.fstat(root_handle)
+                orig_id = (int(orig_st.st_dev), int(orig_st.st_ino))
+            except OSError:
+                orig_id = None
+            if (
+                os.listdir in os.supports_fd
+                and os.stat in os.supports_dir_fd
+                and os.unlink in os.supports_dir_fd
+                and os.rmdir in os.supports_dir_fd
+            ):
+                step_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+                def _walk_remove_fd(dir_fd: int) -> None:
+                    if hasattr(os, "fchmod"):
+                        try:
+                            os.fchmod(dir_fd, 0o700)
+                        except OSError:
+                            pass
+                    try:
+                        entries = _listdir_fd_fresh(dir_fd)
+                    except OSError:
+                        return
+                    for name in entries:
+                        try:
+                            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if stat.S_ISDIR(st.st_mode):
+                            try:
+                                child_fd = os.open(name, step_flags, dir_fd=dir_fd)
+                            except OSError:
+                                continue
+                            try:
+                                _walk_remove_fd(child_fd)
+                            finally:
+                                os.close(child_fd)
+                            try:
+                                os.rmdir(name, dir_fd=dir_fd)
+                            except OSError:
+                                pass
+                        else:
+                            try:
+                                os.unlink(name, dir_fd=dir_fd)
+                            except OSError:
+                                pass
+
+                _walk_remove_fd(root_handle)
+        finally:
+            try:
+                os.close(root_handle)
+            except OSError:
+                pass
+        if orig_id is not None:
+            try:
+                cur_st = os.lstat(root_dir)
+                if stat.S_ISDIR(cur_st.st_mode) and (int(cur_st.st_dev), int(cur_st.st_ino)) == orig_id:
+                    os.rmdir(root_dir)
+            except OSError:
+                pass
+        return
+
+    ops = _get_win32_ops()
+    if ops is None:
+        return
+    child_options = _NT_FILE_OPEN_REPARSE_POINT | _NT_FILE_OPEN_FOR_BACKUP_INTENT | _NT_FILE_SYNCHRONOUS_IO_NONALERT
+    child_access = (
+        _WIN_FILE_LIST_DIRECTORY
+        | _WIN_FILE_READ_ATTRIBUTES
+        | _WIN_FILE_WRITE_ATTRIBUTES
+        | _WIN_DELETE
+        | _WIN_SYNCHRONIZE
+    )
+    try:
+        try:
+            root_win_handle = _win_verify_pinned_dir(ops, root_handle, context="Cannot remove temporary root")
+        except PermissionError:
+            return
+
+        def _walk_remove_win(dir_handle: int) -> None:
+            try:
+                names = ops.list_dir_handle(dir_handle)
+            except OSError:
+                return
+            for name in names:
+                if name in ("", ".", "..") or "/" in name or "\\" in name or ":" in name or "\x00" in name:
+                    continue
+                try:
+                    child_handle = ops.open_relative(
+                        dir_handle,
+                        name,
+                        desired_access=child_access,
+                        share_mode=_WIN_FILE_SHARE_READ | _WIN_FILE_SHARE_WRITE,
+                        create_disposition=_NT_FILE_OPEN,
+                        create_options=child_options,
+                    )
+                except OSError:
+                    continue
+                try:
+                    info = ops.get_handle_info(child_handle)
+                    if info.attributes & _WIN_FILE_ATTRIBUTE_READONLY:
+                        try:
+                            ops.clear_readonly(child_handle, info.attributes)
+                        except OSError:
+                            pass
+                    if not (info.attributes & _WIN_FILE_ATTRIBUTE_REPARSE_POINT) and (
+                        info.attributes & _WIN_FILE_ATTRIBUTE_DIRECTORY
+                    ):
+                        if info.ino != 0:
+                            _walk_remove_win(child_handle)
+                    try:
+                        ops.mark_delete_on_close(child_handle)
+                    except OSError:
+                        pass
+                except OSError:
+                    continue
+                finally:
+                    ops.close_handle(child_handle)
+
+        _walk_remove_win(root_win_handle)
+        try:
+            root_info = ops.get_handle_info(root_win_handle)
+            if root_info.attributes & _WIN_FILE_ATTRIBUTE_READONLY:
+                ops.clear_readonly(root_win_handle, root_info.attributes)
+        except OSError:
+            pass
+        try:
+            ops.mark_delete_on_close(root_win_handle)
+        except OSError:
+            pass
+    finally:
+        ops.close_handle(root_handle.win_handle)
 
 
 def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
@@ -408,18 +1116,56 @@ def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
             pass
 
 
-def open_confined_root_fd(root_dir: Path) -> int:
-    """Open ``root_dir`` with ``O_DIRECTORY | O_NOFOLLOW`` and return a pinned directory fd.
+def close_confined_root(handle: ConfinedRoot | None) -> None:
+    """Close a root handle returned by :func:`open_confined_root_fd`."""
+    if handle is None:
+        return
+    if isinstance(handle, int) and not isinstance(handle, bool):
+        os.close(handle)
+    elif isinstance(handle, _PinnedRootPath):
+        ops = _get_win32_ops()
+        if ops is not None:
+            ops.close_handle(handle.win_handle)
 
-    Avoids ``Path.resolve()`` so the final path component is never followed if swapped to a symlink
-    between check and open.
+
+def _dup_confined_root(handle: ConfinedRoot) -> ConfinedRoot:
+    """Duplicate a confined root handle for safe cross-thread lifecycle management."""
+    if isinstance(handle, int) and not isinstance(handle, bool):
+        return os.dup(handle)
+    ops = _require_win32_ops()
+    return _PinnedRootPath(
+        path=handle.path,
+        dev=handle.dev,
+        ino=handle.ino,
+        win_handle=ops.dup_handle(handle.win_handle),
+    )
+
+
+def open_confined_root_fd(root_dir: Path) -> ConfinedRoot:
+    """Pin ``root_dir`` without following a symlink or reparse point at the final component.
+
+    On POSIX platforms with ``dir_fd`` support this opens ``root_dir`` with
+    ``O_DIRECTORY | O_NOFOLLOW`` and returns a pinned directory file descriptor.
+    On Windows this opens a native Win32 directory handle with
+    ``FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE`` (enforcing
+    sharing checks) and without ``FILE_SHARE_DELETE`` (blocking rename/delete),
+    verifies a non-zero file ID via ``GetFileInformationByHandle``, and fails
+    closed if identity cannot be verified.
     """
     normalized = os.path.normpath(os.path.abspath(os.fspath(root_dir)))
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        return os.open(normalized, flags)
-    except OSError as exc:
-        raise PermissionError(f"Cannot open output root directory safely: {exc}") from exc
+    if _supports_dir_fd():
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            return os.open(normalized, flags)
+        except OSError as exc:
+            raise PermissionError(f"Cannot open output root directory safely: {exc}") from exc
+
+    ops = _get_win32_ops()
+    if ops is None:
+        raise PermissionError(
+            "Cannot open output root directory safely: platform lacks POSIX dir_fd and Windows handle support"
+        )
+    return _win_open_pinned_dir(ops, normalized, context="Cannot open output root directory safely")
 
 
 def open_confined_write_fd(
@@ -427,19 +1173,26 @@ def open_confined_write_fd(
     rel_path: Path,
     *,
     mode: int = 0o600,
-    root_fd: int | None = None,
+    root_fd: ConfinedRoot | None = None,
     exclusive: bool = False,
 ) -> int:
     """Open ``rel_path`` under ``root_dir`` (or an already-pinned ``root_fd``) without following symlinks.
 
-    Walks each parent directory relative to a pinned descriptor on the root using
-    ``O_DIRECTORY | O_NOFOLLOW`` so neither root replacement nor mid-flight parent
-    symlink swaps can escape the confined directory, then opens the leaf with
-    ``O_NOFOLLOW | O_NONBLOCK`` and verifies it is a regular file.
+    On POSIX platforms with ``dir_fd`` support, walks each parent directory relative
+    to a pinned descriptor on the root using ``O_DIRECTORY | O_NOFOLLOW`` so neither
+    root replacement nor mid-flight parent symlink swaps can escape the confined
+    directory, then opens the leaf with ``O_NOFOLLOW | O_NONBLOCK`` and verifies it
+    is a regular file. On Windows, anchors every parent and leaf open directly to
+    verified directory handles via ``NtCreateFile(RootDirectory=...)`` with
+    ``FILE_OPEN_REPARSE_POINT``, verifies the leaf is a regular disk file before
+    truncating with ``SetEndOfFile``, and returns a CRT fd.
     """
-    if rel_path.is_absolute() or not rel_path.parts or any(p in ("", ".", "..") for p in rel_path.parts):
-        raise PermissionError(f"Refusing non-relative confined write path: {rel_path}")
+    windows_rules = (
+        isinstance(root_fd, _PinnedRootPath) if root_fd is not None else not _supports_dir_fd()
+    )
+    _validate_confined_rel_path(rel_path, action="write", windows_rules=windows_rules)
 
+    bin_flag = getattr(os, "O_BINARY", 0)
     step_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     leaf_flags = (
         os.O_WRONLY
@@ -447,17 +1200,72 @@ def open_confined_write_fd(
         | (os.O_EXCL if exclusive else os.O_TRUNC)
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_NONBLOCK", 0)
+        | bin_flag
     )
 
     if root_fd is not None:
-        cur_fd = root_fd
+        root_handle: ConfinedRoot = root_fd
         caller_owned_root = True
     else:
         if root_dir is None:
             raise PermissionError("Confined write requires either root_dir or root_fd")
-        cur_fd = open_confined_root_fd(root_dir)
+        root_handle = open_confined_root_fd(root_dir)
         caller_owned_root = False
 
+    if isinstance(root_handle, _PinnedRootPath):
+        ops = _require_win32_ops()
+        owned_handles: list[int] = []
+        try:
+            parent_handle, owned_handles = _win_traverse_parent_dirs(
+                ops,
+                root_handle,
+                rel_path,
+                create_dirs=True,
+                context="Refusing to traverse unsafe output directory component",
+            )
+            creation = _NT_FILE_CREATE if exclusive else _NT_FILE_OPEN_IF
+            try:
+                file_handle: int | None = ops.open_relative(
+                    parent_handle,
+                    rel_path.parts[-1],
+                    desired_access=_WIN_FILE_GENERIC_WRITE | _WIN_FILE_READ_ATTRIBUTES,
+                    share_mode=_WIN_FILE_SHARE_READ,
+                    create_disposition=creation,
+                    create_options=(
+                        _NT_FILE_NON_DIRECTORY_FILE
+                        | _NT_FILE_OPEN_REPARSE_POINT
+                        | _NT_FILE_SYNCHRONOUS_IO_NONALERT
+                    ),
+                    file_attributes=_WIN_FILE_ATTRIBUTE_NORMAL,
+                )
+            except FileExistsError:
+                if exclusive:
+                    raise
+                raise PermissionError(f"Refusing to overwrite output path safely: {rel_path}")
+            except OSError as exc:
+                raise PermissionError(f"Refusing to write output path safely: {exc}") from exc
+            try:
+                info = ops.get_handle_info(file_handle)
+                if info.attributes & _WIN_FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise PermissionError("Refusing to write output path safely: symlink or reparse point is not allowed")
+                if info.attributes & _WIN_FILE_ATTRIBUTE_DIRECTORY or info.file_type != _WIN_FILE_TYPE_DISK:
+                    raise PermissionError("Output destination is not a regular file")
+                if not exclusive:
+                    ops.set_end_of_file(file_handle)
+                leaf_fd = ops.open_osfhandle(file_handle, os.O_WRONLY | bin_flag)
+                file_handle = None
+                return leaf_fd
+            except BaseException:
+                if file_handle is not None:
+                    ops.close_handle(file_handle)
+                raise
+        finally:
+            for handle in reversed(owned_handles):
+                ops.close_handle(handle)
+            if not caller_owned_root:
+                close_confined_root(root_handle)
+
+    cur_fd = root_handle
     try:
         for part in rel_path.parts[:-1]:
             try:
@@ -470,7 +1278,7 @@ def open_confined_write_fd(
                 next_fd = os.open(part, step_flags, dir_fd=cur_fd)
             except OSError as exc:
                 raise PermissionError(f"Refusing to traverse unsafe output directory component '{part}': {exc}") from exc
-            if not (caller_owned_root and cur_fd == root_fd):
+            if not (caller_owned_root and cur_fd == root_handle):
                 os.close(cur_fd)
             cur_fd = next_fd
 
@@ -492,14 +1300,62 @@ def open_confined_write_fd(
             os.close(leaf_fd)
             raise
     finally:
-        if not (caller_owned_root and cur_fd == root_fd):
+        if not (caller_owned_root and cur_fd == root_handle):
             os.close(cur_fd)
 
 
-def unlink_confined_path(root_fd: int, rel_path: Path) -> None:
-    """Best-effort unlink of a confined file relative to an open ``root_fd`` without following symlinks."""
-    if rel_path.is_absolute() or not rel_path.parts or any(p in ("", ".", "..") for p in rel_path.parts):
+def unlink_confined_path(root_fd: ConfinedRoot, rel_path: Path) -> None:
+    """Best-effort unlink of a confined file relative to ``root_fd`` without following symlinks."""
+    try:
+        _validate_confined_rel_path(rel_path, action="unlink", windows_rules=isinstance(root_fd, _PinnedRootPath))
+    except PermissionError:
         return
+    if isinstance(root_fd, _PinnedRootPath):
+        ops = _get_win32_ops()
+        if ops is None:
+            return
+        try:
+            parent_handle, owned_handles = _win_traverse_parent_dirs(
+                ops,
+                root_fd,
+                rel_path,
+                create_dirs=False,
+                context="Cannot access confined root for unlink",
+            )
+        except (OSError, PermissionError):
+            return
+        try:
+            try:
+                file_handle = ops.open_relative(
+                    parent_handle,
+                    rel_path.parts[-1],
+                    desired_access=_WIN_DELETE | _WIN_FILE_READ_ATTRIBUTES | _WIN_SYNCHRONIZE,
+                    share_mode=_WIN_FILE_SHARE_READ | _WIN_FILE_SHARE_WRITE | _WIN_FILE_SHARE_DELETE,
+                    create_disposition=_NT_FILE_OPEN,
+                    create_options=(
+                        _NT_FILE_NON_DIRECTORY_FILE
+                        | _NT_FILE_OPEN_REPARSE_POINT
+                        | _NT_FILE_SYNCHRONOUS_IO_NONALERT
+                    ),
+                )
+            except OSError:
+                return
+            try:
+                info = ops.get_handle_info(file_handle)
+                if (info.attributes & _WIN_FILE_ATTRIBUTE_REPARSE_POINT) or (
+                    info.attributes & _WIN_FILE_ATTRIBUTE_DIRECTORY
+                ):
+                    return
+                ops.mark_delete_on_close(file_handle)
+            except OSError:
+                pass
+            finally:
+                ops.close_handle(file_handle)
+        finally:
+            for handle in reversed(owned_handles):
+                ops.close_handle(handle)
+        return
+
     step_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     cur_fd = root_fd
     try:
@@ -516,17 +1372,64 @@ def unlink_confined_path(root_fd: int, rel_path: Path) -> None:
             os.close(cur_fd)
 
 
-def read_confined_bytes(
-    root_fd: int,
+def _open_confined_read_fd(
+    root_fd: ConfinedRoot,
     rel_path: Path,
     *,
-    max_bytes: int = MAX_OUTPUT_FILE_BYTES,
-) -> bytes:
-    """Read a regular file relative to an open ``root_fd`` without following symlinks."""
-    if rel_path.is_absolute() or not rel_path.parts or any(p in ("", ".", "..") for p in rel_path.parts):
-        raise PermissionError(f"Refusing non-relative confined read path: {rel_path}")
+    allow_missing: bool = False,
+) -> int | None:
+    """Open ``rel_path`` relative to ``root_fd`` for reading without following symlinks/reparse points."""
+    _validate_confined_rel_path(rel_path, action="read", windows_rules=isinstance(root_fd, _PinnedRootPath))
+    bin_flag = getattr(os, "O_BINARY", 0)
     step_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    leaf_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    leaf_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | bin_flag
+
+    if isinstance(root_fd, _PinnedRootPath):
+        ops = _require_win32_ops()
+        parent_handle, owned_handles = _win_traverse_parent_dirs(
+            ops,
+            root_fd,
+            rel_path,
+            create_dirs=False,
+            context="Refusing to traverse unsafe directory component",
+        )
+        try:
+            try:
+                file_handle: int | None = ops.open_relative(
+                    parent_handle,
+                    rel_path.parts[-1],
+                    desired_access=_WIN_FILE_GENERIC_READ,
+                    share_mode=_WIN_FILE_SHARE_READ | _WIN_FILE_SHARE_WRITE | _WIN_FILE_SHARE_DELETE,
+                    create_disposition=_NT_FILE_OPEN,
+                    create_options=(
+                        _NT_FILE_NON_DIRECTORY_FILE
+                        | _NT_FILE_OPEN_REPARSE_POINT
+                        | _NT_FILE_SYNCHRONOUS_IO_NONALERT
+                    ),
+                )
+            except FileNotFoundError:
+                if allow_missing:
+                    return None
+                raise PermissionError(f"Refusing to read output path safely: {rel_path} not found")
+            except OSError as exc:
+                raise PermissionError(f"Refusing to read output path safely: {exc}") from exc
+            try:
+                info = ops.get_handle_info(file_handle)
+                if info.attributes & _WIN_FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise PermissionError("Refusing to read output path safely: symlink or reparse point is not allowed")
+                if info.attributes & _WIN_FILE_ATTRIBUTE_DIRECTORY or info.file_type != _WIN_FILE_TYPE_DISK:
+                    raise PermissionError("Confined read target is not a regular file")
+                leaf_fd = ops.open_osfhandle(file_handle, os.O_RDONLY | bin_flag)
+                file_handle = None
+                return leaf_fd
+            except BaseException:
+                if file_handle is not None:
+                    ops.close_handle(file_handle)
+                raise
+        finally:
+            for handle in reversed(owned_handles):
+                ops.close_handle(handle)
+
     cur_fd = root_fd
     try:
         for part in rel_path.parts[:-1]:
@@ -538,44 +1441,112 @@ def read_confined_bytes(
                 os.close(cur_fd)
             cur_fd = next_fd
         try:
-            leaf_fd = os.open(rel_path.parts[-1], leaf_flags, dir_fd=cur_fd)
+            return os.open(rel_path.parts[-1], leaf_flags, dir_fd=cur_fd)
+        except FileNotFoundError:
+            if allow_missing:
+                return None
+            raise PermissionError(f"Refusing to read output path safely: {rel_path} not found")
         except OSError as exc:
             raise PermissionError(f"Refusing to read output path safely: {exc}") from exc
-        try:
-            st = os.fstat(leaf_fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise PermissionError("Confined read target is not a regular file")
-            if st.st_size > max_bytes:
-                raise ScalableImageWorkerError(f"Confined read exceeds maximum size ({max_bytes:,} bytes)")
-            chunks: list[bytes] = []
-            total = 0
-            while True:
-                chunk = os.read(leaf_fd, 65536)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > max_bytes:
-                    raise ScalableImageWorkerError(f"Confined read exceeds maximum size ({max_bytes:,} bytes)")
-                chunks.append(chunk)
-            return b"".join(chunks)
-        finally:
-            os.close(leaf_fd)
     finally:
         if cur_fd != root_fd:
             os.close(cur_fd)
 
 
-async def run_with_dup_fd(fn, root_fd: int, *args, **kwargs):
-    """Run ``fn(dup_fd, *args, **kwargs)`` in a worker thread owning a dup'd fd.
+def _read_fd_bounded(
+    fd: int,
+    *,
+    max_bytes: int,
+    non_regular_exc: type[Exception],
+    non_regular_msg: str,
+    size_msg: str,
+) -> bytes:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise non_regular_exc(non_regular_msg)
+    if st.st_size > max_bytes:
+        raise ScalableImageWorkerError(size_msg)
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ScalableImageWorkerError(size_msg)
+        chunks.append(chunk)
+    return b"".join(chunks)
 
-    Handles both in-flight cancellation (worker thread closes ``dup_fd`` in its own
-    ``finally``) and queued cancellation before execution starts (done-callback closes
-    ``dup_fd`` once under a lock so the fd is neither leaked nor double-closed).
-    """
-    dup_fd = os.dup(root_fd)
+
+def read_confined_bytes(
+    root_fd: ConfinedRoot,
+    rel_path: Path,
+    *,
+    max_bytes: int = MAX_OUTPUT_FILE_BYTES,
+) -> bytes:
+    """Read a regular file relative to ``root_fd`` without following symlinks."""
+    leaf_fd = _open_confined_read_fd(root_fd, rel_path, allow_missing=False)
+    assert leaf_fd is not None
+    try:
+        return _read_fd_bounded(
+            leaf_fd,
+            max_bytes=max_bytes,
+            non_regular_exc=PermissionError,
+            non_regular_msg="Confined read target is not a regular file",
+            size_msg=f"Confined read exceeds maximum size ({max_bytes:,} bytes)",
+        )
+    finally:
+        os.close(leaf_fd)
+
+
+def _read_confined_optional_bytes(
+    root_fd: ConfinedRoot,
+    rel_path: Path,
+    *,
+    max_bytes: int,
+    label: str,
+) -> bytes | None:
+    """Read an optional worker artifact relative to pinned ``root_fd``; return ``None`` if absent."""
+    try:
+        leaf_fd = _open_confined_read_fd(root_fd, rel_path, allow_missing=True)
+    except PermissionError as exc:
+        raise ScalableImageWorkerError(f"Worker {label} cannot be opened safely: {exc}") from exc
+    if leaf_fd is None:
+        return None
+    try:
+        return _read_fd_bounded(
+            leaf_fd,
+            max_bytes=max_bytes,
+            non_regular_exc=ScalableImageWorkerError,
+            non_regular_msg=f"Worker {label} is not a regular file",
+            size_msg=f"Worker {label} exceeds maximum size ({max_bytes:,} bytes)",
+        )
+    finally:
+        os.close(leaf_fd)
+
+
+async def _run_with_dup_roots(fn, roots: tuple[ConfinedRoot, ...]):
+    """Run ``fn(*duped_roots)`` in a worker thread with safe lifecycle management for pinned handles."""
+    duped: list[ConfinedRoot] = []
+    try:
+        for handle in roots:
+            duped.append(_dup_confined_root(handle))
+    except BaseException:
+        for dup_handle in duped:
+            close_confined_root(dup_handle)
+        raise
+
+    loop = asyncio.get_running_loop()
     lock = threading.Lock()
     started = False
     closed = False
+    finished_flag = False
+    finished_event = asyncio.Event()
+
+    def _close_all() -> None:
+        for dup_handle in duped:
+            close_confined_root(dup_handle)
 
     def _close_once() -> None:
         nonlocal closed
@@ -583,18 +1554,25 @@ async def run_with_dup_fd(fn, root_fd: int, *args, **kwargs):
             if closed:
                 return
             closed = True
-        os.close(dup_fd)
+        _close_all()
 
     def _run():
-        nonlocal started
+        nonlocal started, finished_flag
         with lock:
             if closed:
+                finished_flag = True
                 return None
             started = True
         try:
-            return fn(dup_fd, *args, **kwargs)
+            return fn(*duped)
         finally:
             _close_once()
+            with lock:
+                finished_flag = True
+            try:
+                loop.call_soon_threadsafe(finished_event.set)
+            except RuntimeError:
+                pass
 
     def _on_done(_fut) -> None:
         nonlocal closed
@@ -603,42 +1581,69 @@ async def run_with_dup_fd(fn, root_fd: int, *args, **kwargs):
             if should_close:
                 closed = True
         if should_close:
-            os.close(dup_fd)
+            _close_all()
 
-    loop = asyncio.get_running_loop()
     try:
         fut = loop.run_in_executor(None, _run)
     except BaseException:
         _close_once()
         raise
     fut.add_done_callback(_on_done)
-    return await fut
+    try:
+        return await fut
+    except asyncio.CancelledError:
+        with lock:
+            if not started:
+                should_close = not closed
+                closed = True
+                wait_for_thread = False
+            else:
+                should_close = False
+                wait_for_thread = not finished_flag
+        if should_close:
+            _close_all()
+        if wait_for_thread:
+            waiter = asyncio.ensure_future(finished_event.wait())
+            while not waiter.done():
+                try:
+                    await asyncio.shield(waiter)
+                except asyncio.CancelledError:
+                    pass
+        raise
+
+
+async def run_with_dup_fd(fn, root_fd: ConfinedRoot, *args, **kwargs):
+    """Run ``fn(root_handle, *args, **kwargs)`` in a worker thread safely.
+
+    Duplicates the pinned root handle (POSIX ``os.dup`` or Windows
+    ``DuplicateHandle``) for the worker thread and handles both in-flight
+    cancellation (waits for the worker thread to finish and close its handles
+    before unwinding) and queued cancellation before execution starts
+    (closes duplicates immediately under a lock without leaking or double-closing).
+    """
+    return await _run_with_dup_roots(lambda handle: fn(handle, *args, **kwargs), (root_fd,))
 
 
 def _read_regular_file_bounded(path: Path, *, max_bytes: int, label: str) -> bytes:
     """Open ``path`` non-blocking without following symlinks, verify regular file, and cap read size."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    if not hasattr(os, "O_NOFOLLOW"):
+        try:
+            _reject_if_symlink(path, context=f"Worker {label} cannot be opened safely")
+        except PermissionError as exc:
+            raise ScalableImageWorkerError(str(exc)) from exc
     try:
         fd = os.open(path, flags)
     except OSError as exc:
         raise ScalableImageWorkerError(f"Worker {label} cannot be opened safely: {exc}") from exc
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ScalableImageWorkerError(f"Worker {label} is not a regular file")
-        if st.st_size > max_bytes:
-            raise ScalableImageWorkerError(f"Worker {label} exceeds maximum size ({max_bytes:,} bytes)")
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                raise ScalableImageWorkerError(f"Worker {label} exceeds maximum size ({max_bytes:,} bytes)")
-            chunks.append(chunk)
-        return b"".join(chunks)
+        return _read_fd_bounded(
+            fd,
+            max_bytes=max_bytes,
+            non_regular_exc=ScalableImageWorkerError,
+            non_regular_msg=f"Worker {label} is not a regular file",
+            size_msg=f"Worker {label} exceeds maximum size ({max_bytes:,} bytes)",
+        )
     finally:
         os.close(fd)
 
@@ -648,23 +1653,43 @@ def _copy_regular_file_nofollow(
     dst: Path,
     *,
     max_bytes: int,
+    src_root_fd: ConfinedRoot | None = None,
+    src_rel_path: Path | None = None,
     dst_root: Path | None = None,
-    dst_root_fd: int | None = None,
+    dst_root_fd: ConfinedRoot | None = None,
     dst_rel_path: Path | None = None,
 ) -> None:
     """Copy a regular file from ``src`` to ``dst`` without blocking on FIFOs or following symlinks."""
-    src_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    bin_flag = getattr(os, "O_BINARY", 0)
+    src_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | bin_flag
     dst_flags = (
         os.O_WRONLY
         | os.O_CREAT
         | os.O_TRUNC
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_NONBLOCK", 0)
+        | bin_flag
     )
-    try:
-        src_fd = os.open(src, src_flags)
-    except OSError as exc:
-        raise ScalableImageWorkerError(f"Worker output file cannot be opened safely: {exc}") from exc
+    if src_root_fd is not None:
+        if src_rel_path is None:
+            raise ScalableImageWorkerError("Confined copy with src_root_fd requires src_rel_path")
+        try:
+            opened_src = _open_confined_read_fd(src_root_fd, src_rel_path, allow_missing=True)
+        except PermissionError as exc:
+            raise ScalableImageWorkerError(f"Worker output file cannot be opened safely: {exc}") from exc
+        if opened_src is None:
+            raise ScalableImageWorkerError("Scalable image worker did not produce an output file")
+        src_fd = opened_src
+    else:
+        if not hasattr(os, "O_NOFOLLOW"):
+            try:
+                _reject_if_symlink(src, context="Worker output file cannot be opened safely")
+            except PermissionError as exc:
+                raise ScalableImageWorkerError(str(exc)) from exc
+        try:
+            src_fd = os.open(src, src_flags)
+        except OSError as exc:
+            raise ScalableImageWorkerError(f"Worker output file cannot be opened safely: {exc}") from exc
     try:
         src_st = os.fstat(src_fd)
         if not stat.S_ISREG(src_st.st_mode):
@@ -685,6 +1710,8 @@ def _copy_regular_file_nofollow(
             dst_fd = open_confined_write_fd(dst_root, rel_dst, mode=0o600)
         else:
             dst.parent.mkdir(parents=True, exist_ok=True)
+            if not hasattr(os, "O_NOFOLLOW"):
+                _reject_if_symlink(dst, context="Refusing to write output path safely")
             try:
                 dst_fd = os.open(dst, dst_flags, 0o600)
             except OSError as exc:
@@ -734,55 +1761,36 @@ async def _read_stream_capped(stream: asyncio.StreamReader | None, max_bytes: in
     return bytes(buf)
 
 
-def _select_os_sandbox() -> str:
-    """Return ``'bwrap'`` or ``'seatbelt'``, or raise ``ScalableImageSandboxError`` (fail closed)."""
-    if sys.platform == "linux":
-        if _can_use_bwrap():
-            return "bwrap"
-        raise ScalableImageSandboxError(
-            "Scalable Image rendering requires Bubblewrap (bwrap) on Linux, which is unavailable or restricted.",
-            error_type="SandboxError",
-        )
-    if sys.platform == "darwin":
-        seatbelt = Path("/usr/bin/sandbox-exec")
-        if seatbelt.is_file() and os.access(seatbelt, os.X_OK):
-            return "seatbelt"
-        raise ScalableImageSandboxError(
-            "Scalable Image rendering requires macOS sandbox-exec, which is unavailable.",
-            error_type="SandboxError",
-        )
-    raise ScalableImageSandboxError(
-        f"Scalable Image rendering requires OS-level sandboxing, which is not yet supported on {sys.platform}.",
-        error_type="SandboxError",
-    )
-
-
 async def run_scalable_worker(
     request: dict[str, Any],
     *,
     timeout: float = DEFAULT_RENDER_TIMEOUT,
     memory_limit_bytes: int = DEFAULT_WORKER_MEMORY_BYTES,
 ) -> dict[str, Any]:
-    """Execute a render request in an OS-isolated subprocess and return its JSON payload.
+    """Execute a render request in an isolated subprocess and return its JSON payload.
 
-    Caller-approved inputs are staged read-only into an isolated ``in/`` directory
-    and the worker writes only to a dedicated ``out/`` directory. Filesystem,
-    network, memory, and process isolation are enforced outside the Python
-    interpreter via Bubblewrap (Linux) or Seatbelt (macOS); unsupported
-    environments fail closed.
+    Caller-approved inputs are staged read-only into a temporary ``in/`` directory
+    and the worker writes only to a dedicated ``out/`` directory. The subprocess
+    runs with a stripped environment, disabled networking, restricted builtins and
+    imports, POSIX resource limits (CPU, memory, file size, file descriptors),
+    pixel caps, and a hard wall-clock process-group timeout — working consistently
+    across Linux desktop, headless containers, macOS, and Windows with no external
+    OS-sandbox dependencies.
     """
-    sandbox_kind = _select_os_sandbox()
-    use_bwrap = sandbox_kind == "bwrap"
-
     caller_output_path = Path(request["output_path"])
     caller_output_root = Path(request["output_root"]) if request.get("output_root") else None
     caller_root_fd = request.get("output_root_fd")
     caller_rel_path = Path(request["output_rel_path"]) if request.get("output_rel_path") else None
-    owned_root_fd: int | None = None
-    effective_root_fd: int | None = None
+    owned_root_fd: ConfinedRoot | None = None
+    effective_root_fd: ConfinedRoot | None = None
     effective_rel_path: Path | None = None
     if caller_root_fd is not None:
-        effective_root_fd = int(caller_root_fd)
+        if isinstance(caller_root_fd, _PinnedRootPath):
+            effective_root_fd = caller_root_fd
+        elif isinstance(caller_root_fd, int) and not isinstance(caller_root_fd, bool):
+            effective_root_fd = caller_root_fd
+        else:
+            raise PermissionError(f"Invalid output_root_fd type: {type(caller_root_fd).__name__}")
         if caller_rel_path is not None:
             effective_rel_path = caller_rel_path
         elif caller_output_root is not None:
@@ -798,213 +1806,184 @@ async def run_scalable_worker(
         try:
             effective_rel_path = caller_output_path.relative_to(caller_output_root.resolve())
         except ValueError as exc:
-            os.close(owned_root_fd)
+            close_confined_root(owned_root_fd)
             raise PermissionError(f"Output path escapes confined root: {caller_output_path}") from exc
 
     out_ext = caller_output_path.suffix.lower() or ".png"
+    out_rel_name = Path(f"output{out_ext}")
     worker_file = Path(__file__).resolve()
 
+    tmp = tempfile.mkdtemp(prefix="stimma-scalable-work-")
+    tmp_root_fd: ConfinedRoot | None = None
+    root_dir = Path(tmp)
     try:
-        with tempfile.TemporaryDirectory(prefix="stimma-scalable-work-") as tmp:
-            root_dir = Path(tmp)
-            in_dir = root_dir / "in"
-            out_dir = root_dir / "out"
-            work_dir = root_dir / "work"
-            in_dir.mkdir(mode=0o700)
-            out_dir.mkdir(mode=0o700)
-            work_dir.mkdir(mode=0o700)
+        tmp_root_fd = _open_removable_root(root_dir)
+        in_dir = root_dir / "in"
+        out_dir = root_dir / "out"
+        work_dir = root_dir / "work"
+        in_dir.mkdir(mode=0o700)
+        out_dir.mkdir(mode=0o700)
+        work_dir.mkdir(mode=0o700)
 
-            sandbox_in = Path("/sandbox/in") if use_bwrap else in_dir
-            sandbox_out = Path("/sandbox/out") if use_bwrap else out_dir
-            sandbox_work = Path("/sandbox/work") if use_bwrap else work_dir
-            host_out_file = out_dir / f"output{out_ext}"
-            sandbox_out_file = sandbox_out / f"output{out_ext}"
-            host_resp_path = out_dir / "response.json"
-            sandbox_resp_path = sandbox_out / "response.json"
-            host_req_path = in_dir / "request.json"
-            sandbox_req_path = sandbox_in / "request.json"
+        in_root_fd: ConfinedRoot | None = None
+        out_root_fd: ConfinedRoot | None = None
+        host_out_file = out_dir / out_rel_name
+        host_resp_path = out_dir / "response.json"
+        host_req_path = in_dir / "request.json"
 
-            try:
-                staged_req = {
-                    k: v
-                    for k, v in request.items()
-                    if k not in ("output_root", "output_root_fd", "output_rel_path")
-                }
-                worker_request = await asyncio.to_thread(
-                    _stage_inputs_readonly,
+        try:
+            in_root_fd = open_confined_root_fd(in_dir)
+            out_root_fd = open_confined_root_fd(out_dir)
+            staged_req = {
+                k: v
+                for k, v in request.items()
+                if k not in ("output_root", "output_root_fd", "output_rel_path")
+            }
+            worker_request = await _run_with_dup_roots(
+                lambda: _stage_inputs_readonly(
                     staged_req,
                     in_dir=in_dir,
-                    sandbox_in_prefix=sandbox_in,
-                    sandbox_out_path=sandbox_out_file,
-                )
-                host_req_path.write_text(json.dumps(worker_request), encoding="utf-8")
-                _make_readonly_tree(in_dir)
+                    sandbox_in_prefix=in_dir,
+                    sandbox_out_path=host_out_file,
+                ),
+                (),
+            )
+            host_req_path.write_text(json.dumps(worker_request), encoding="utf-8")
+            _make_readonly_tree(in_dir)
 
-                cpu_limit = max(5, int(math.ceil(timeout)) + 5)
-                if use_bwrap:
-                    bwrap = _bwrap_path()
-                    assert bwrap is not None
-                    cmd: list[str] = [
-                        bwrap,
-                        "--unshare-net",
-                        "--unshare-ipc",
-                        "--unshare-pid",
-                        "--unshare-uts",
-                        "--die-with-parent",
-                        "--new-session",
-                        "--proc", "/proc",
-                        "--dev", "/dev",
-                        "--tmpfs", "/tmp",
-                    ]
-                    for ro_path in _runtime_ro_binds():
-                        cmd += ["--ro-bind", ro_path, ro_path]
-                    fonts_env: str | None = None
-                    if RENDER_FONTS_DIR.is_dir():
-                        cmd += ["--ro-bind", str(RENDER_FONTS_DIR.resolve()), "/sandbox/render_fonts"]
-                        fonts_env = "/sandbox/render_fonts"
-                    cmd += [
-                        "--ro-bind", str(worker_file), "/sandbox/worker/scalable_image_worker.py",
-                        "--ro-bind", str(in_dir), "/sandbox/in",
-                        "--bind", str(out_dir), "/sandbox/out",
-                        "--bind", str(work_dir), "/sandbox/work",
-                        "--chdir", "/sandbox/work",
-                        sys.executable,
-                        "/sandbox/worker/scalable_image_worker.py",
-                        str(sandbox_req_path),
-                        str(sandbox_resp_path),
-                    ]
-                    env = _clean_worker_env(
-                        str(sandbox_work),
-                        fonts_dir=fonts_env,
-                        cpu_limit=cpu_limit,
-                        memory_limit_bytes=memory_limit_bytes,
-                        include_backend_pythonpath=False,
-                    )
-                else:
-                    # macOS Seatbelt
-                    profile_text = _macos_seatbelt_profile(
-                        in_dir=in_dir,
-                        out_dir=out_dir,
-                        work_dir=work_dir,
-                        worker_file=worker_file,
-                        fonts_dir=RENDER_FONTS_DIR if RENDER_FONTS_DIR.is_dir() else None,
-                    )
-                    cmd = [
-                        "/usr/bin/sandbox-exec",
-                        "-p",
-                        profile_text,
-                        sys.executable,
-                        str(worker_file),
-                        str(sandbox_req_path),
-                        str(sandbox_resp_path),
-                    ]
-                    env = _clean_worker_env(
-                        str(work_dir),
-                        fonts_dir=str(RENDER_FONTS_DIR.resolve()) if RENDER_FONTS_DIR.is_dir() else None,
-                        cpu_limit=cpu_limit,
-                        memory_limit_bytes=memory_limit_bytes,
-                        include_backend_pythonpath=False,
-                    )
+            cpu_limit = max(5, int(math.ceil(timeout)) + 5)
+            cmd = [
+                sys.executable,
+                str(worker_file),
+                str(host_req_path),
+                str(host_resp_path),
+            ]
+            env = _clean_worker_env(
+                str(work_dir),
+                fonts_dir=str(RENDER_FONTS_DIR.resolve()) if RENDER_FONTS_DIR.is_dir() else None,
+                cpu_limit=cpu_limit,
+                memory_limit_bytes=memory_limit_bytes,
+            )
 
-                popen_kwargs: dict[str, Any] = {
-                    "cwd": str(work_dir),
-                    "env": env,
-                    "stdout": asyncio.subprocess.DEVNULL,
-                    "stderr": asyncio.subprocess.PIPE,
-                }
-                if os.name == "posix":
-                    popen_kwargs["start_new_session"] = True
+            popen_kwargs: dict[str, Any] = {
+                "cwd": str(work_dir),
+                "env": env,
+                "stdout": asyncio.subprocess.DEVNULL,
+                "stderr": asyncio.subprocess.PIPE,
+            }
+            if os.name == "posix":
+                popen_kwargs["start_new_session"] = True
 
-                proc = await asyncio.create_subprocess_exec(*cmd, **popen_kwargs)
+            proc = await asyncio.create_subprocess_exec(*cmd, **popen_kwargs)
 
-                async def _wait_and_capture() -> bytes:
-                    stderr_task = asyncio.create_task(_read_stream_capped(proc.stderr, MAX_STDERR_CAPTURE_BYTES))
-                    try:
-                        await proc.wait()
-                        return await stderr_task
-                    except BaseException:
-                        stderr_task.cancel()
-                        try:
-                            await stderr_task
-                        except BaseException:
-                            pass
-                        raise
-
+            async def _wait_and_capture() -> bytes:
+                stderr_task = asyncio.create_task(_read_stream_capped(proc.stderr, MAX_STDERR_CAPTURE_BYTES))
                 try:
-                    stderr_bytes = await asyncio.wait_for(_wait_and_capture(), timeout=timeout)
-                except asyncio.TimeoutError:
-                    _kill_process_group(proc)
                     await proc.wait()
-                    raise ScalableImageTimeoutError(
-                        f"Drawing program timed out after {timeout:g}s and was terminated.",
-                        error_type="TimeoutError",
-                    ) from None
-                except asyncio.CancelledError:
-                    _kill_process_group(proc)
+                    return await stderr_task
+                except BaseException:
+                    stderr_task.cancel()
                     try:
-                        await proc.wait()
-                    except Exception:
+                        await stderr_task
+                    except BaseException:
                         pass
                     raise
-                finally:
-                    _kill_process_group(proc)
 
-                if host_resp_path.exists() or host_resp_path.is_symlink():
-                    raw_resp = await asyncio.to_thread(
-                        _read_regular_file_bounded,
-                        host_resp_path,
-                        max_bytes=MAX_RESPONSE_JSON_BYTES,
-                        label="response",
-                    )
-                    try:
-                        payload = json.loads(raw_resp.decode("utf-8"))
-                    except (UnicodeDecodeError, ValueError) as exc:
-                        raise ScalableImageWorkerError(f"Worker returned unreadable response: {exc}") from exc
-                else:
-                    stderr_text = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
-                    tail = stderr_text[-800:] if stderr_text else f"exit code {proc.returncode}"
-                    raise ScalableImageWorkerError(f"Scalable image worker exited unexpectedly: {tail}")
+            try:
+                stderr_bytes = await asyncio.wait_for(_wait_and_capture(), timeout=timeout)
+            except asyncio.TimeoutError:
+                _kill_process_group(proc)
+                await proc.wait()
+                raise ScalableImageTimeoutError(
+                    f"Drawing program timed out after {timeout:g}s and was terminated.",
+                    error_type="TimeoutError",
+                ) from None
+            except asyncio.CancelledError:
+                _kill_process_group(proc)
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+                raise
+            finally:
+                _kill_process_group(proc)
 
-                if not payload.get("ok"):
-                    err_type = str(payload.get("error_type") or "WorkerError")
-                    msg = str(payload.get("message") or "Drawing program failed")
-                    err_file = payload.get("file")
-                    err_line = payload.get("line")
-                    if err_type == "SandboxError":
-                        raise ScalableImageSandboxError(msg, error_type=err_type, file=err_file, line=err_line)
-                    if err_type in {"ProgramError", "SyntaxError"}:
-                        raise ScalableImageProgramError(msg, error_type=err_type, file=err_file, line=err_line)
-                    raise ScalableImageWorkerError(msg, error_type=err_type, file=err_file, line=err_line)
+            raw_resp = await run_with_dup_fd(
+                _read_confined_optional_bytes,
+                out_root_fd,
+                Path("response.json"),
+                max_bytes=MAX_RESPONSE_JSON_BYTES,
+                label="response",
+            )
+            if raw_resp is not None:
+                try:
+                    payload = json.loads(raw_resp.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError) as exc:
+                    raise ScalableImageWorkerError(f"Worker returned unreadable response: {exc}") from exc
+            else:
+                stderr_text = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
+                tail = stderr_text[-800:] if stderr_text else f"exit code {proc.returncode}"
+                raise ScalableImageWorkerError(f"Scalable image worker exited unexpectedly: {tail}")
 
-                if not (host_out_file.exists() or host_out_file.is_symlink()):
-                    raise ScalableImageWorkerError("Scalable image worker did not produce an output file")
-                if effective_root_fd is not None:
-                    await run_with_dup_fd(
-                        lambda dup_fd: _copy_regular_file_nofollow(
-                            host_out_file,
-                            caller_output_path,
-                            max_bytes=MAX_OUTPUT_FILE_BYTES,
-                            dst_root_fd=dup_fd,
-                            dst_rel_path=effective_rel_path,
-                        ),
-                        effective_root_fd,
-                    )
-                else:
-                    await asyncio.to_thread(
-                        _copy_regular_file_nofollow,
+            if not payload.get("ok"):
+                err_type = str(payload.get("error_type") or "WorkerError")
+                msg = str(payload.get("message") or "Drawing program failed")
+                err_file = payload.get("file")
+                err_line = payload.get("line")
+                if err_type == "SandboxError":
+                    raise ScalableImageSandboxError(msg, error_type=err_type, file=err_file, line=err_line)
+                if err_type in {"ProgramError", "SyntaxError"}:
+                    raise ScalableImageProgramError(msg, error_type=err_type, file=err_file, line=err_line)
+                raise ScalableImageWorkerError(msg, error_type=err_type, file=err_file, line=err_line)
+
+            if effective_root_fd is not None:
+                await _run_with_dup_roots(
+                    lambda src_dup, dst_dup: _copy_regular_file_nofollow(
                         host_out_file,
                         caller_output_path,
                         max_bytes=MAX_OUTPUT_FILE_BYTES,
+                        src_root_fd=src_dup,
+                        src_rel_path=out_rel_name,
+                        dst_root_fd=dst_dup,
+                        dst_rel_path=effective_rel_path,
+                    ),
+                    (out_root_fd, effective_root_fd),
+                )
+            else:
+                await run_with_dup_fd(
+                    lambda src_dup: _copy_regular_file_nofollow(
+                        host_out_file,
+                        caller_output_path,
+                        max_bytes=MAX_OUTPUT_FILE_BYTES,
+                        src_root_fd=src_dup,
+                        src_rel_path=out_rel_name,
                         dst_root_fd=None,
                         dst_rel_path=effective_rel_path,
-                    )
-                payload["output_path"] = str(caller_output_path)
-                return payload
+                    ),
+                    out_root_fd,
+                )
+            payload["output_path"] = str(caller_output_path)
+            return payload
+        finally:
+            try:
+                close_confined_root(out_root_fd)
             finally:
-                _restore_writable_tree(in_dir)
+                if in_root_fd is not None:
+                    try:
+                        _restore_writable_tree(in_dir, root_handle=in_root_fd)
+                    finally:
+                        close_confined_root(in_root_fd)
     finally:
-        if owned_root_fd is not None:
-            os.close(owned_root_fd)
+        try:
+            if tmp_root_fd is not None:
+                _remove_confined_tree(root_dir, tmp_root_fd)
+            else:
+                try:
+                    os.rmdir(tmp)
+                except OSError:
+                    pass
+        finally:
+            close_confined_root(owned_root_fd)
 
 
 # ---------------------------------------------------------------------------
