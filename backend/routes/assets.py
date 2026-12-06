@@ -2344,12 +2344,19 @@ async def list_asset_revisions(
             .order_by(AssetRevision.revision_number.desc())
         )
     ).all()
+    from media_sidecars import summaries_by_media
+
+    media_ids = [media.id for _, media in rows]
+    sidecars_map = await summaries_by_media(session, media_ids) if media_ids else {}
     return {
         # Legacy shape (descending, nested media) — kept for existing consumers
         # (ImageEditorView, SlideshowInfoPanel version pickers).
         "current_revision_id": asset.current_revision_id,
         "items": [
-            {**revision.to_dict(), "media": media.to_dict()}
+            {
+                **revision.to_dict(),
+                "media": {**media.to_dict(), "sidecars": sidecars_map.get(media.id, [])},
+            }
             for revision, media in rows
         ],
         # Artifact-revisions shape: ascending, flattened.
@@ -2359,7 +2366,7 @@ async def list_asset_revisions(
             "current_revision_id": asset.current_revision_id,
         },
         "revisions": [
-            _revision_entry(revision, media)
+            {**_revision_entry(revision, media), "sidecars": sidecars_map.get(media.id, [])}
             for revision, media in sorted(rows, key=lambda pair: pair[0].revision_number)
         ],
     }

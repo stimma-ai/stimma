@@ -1,0 +1,1576 @@
+"""Tests for Scalable Image worker, bundle/retention/firewall, and production export."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+from pathlib import Path
+
+import pytest
+from PIL import Image
+from sqlalchemy import select
+
+from asset_service import create_asset_from_media
+from database import MediaItem, MediaOwner, MediaSidecar, StorageObject
+from generation_queue import GenerationQueue
+from media_sidecars import (
+    companions_for_media,
+    import_portable_manifest,
+    write_portable_manifest,
+)
+from scalable_image_bundle import (
+    SCALABLE_FONT_FORMAT,
+    SCALABLE_OWNER_ROOT_KIND,
+    SCALABLE_SOURCE_FORMAT,
+    attach_scalable_source,
+    doodla_props_to_input_specs,
+    list_available_fonts,
+    load_scalable_source,
+)
+from scalable_image_worker import (
+    ScalableImageProgramError,
+    ScalableImageSandboxError,
+    ScalableImageTimeoutError,
+    run_scalable_worker,
+)
+from storage_service import object_path, reconcile_storage, stage_managed_media
+from tests.helpers.media import create_media_item
+from tests.test_storage_service import _delete_asset
+
+CARD_PROGRAM = '''\
+import doodla as dd
+
+@dd.program(size=("5in", "7in"))
+def invite(
+    p,
+    title: str = "SPRING GALA",
+    accent: dd.Color = "#2E6F5E",
+    photo: dd.Image = None,
+    copies: int = 2,
+    border: bool = True,
+):
+    p.background("#FAF7F2")
+    if photo is not None:
+        p.image(photo, 0, 0, p.width, p.height * 0.45, fit=dd.COVER)
+    if border:
+        p.no_stroke()
+        p.fill(accent)
+        p.rect(0, p.height * 0.48, p.width, p.height * 0.02)
+    p.fill(accent)
+    p.text(title, x=p.width * 0.08, y=p.height * 0.65, font="Inter", size=p.width * 0.08)
+'''
+
+UNITLESS_PROGRAM = '''\
+import doodla as dd
+
+@dd.program(size=(400, 200))
+def banner(p, headline: str = "HELLO"):
+    p.background("#1C2331")
+    p.fill("#F5F3EE")
+    p.text(headline, x=p.width * 0.1, y=p.height * 0.6, font="Inter", size=p.height * 0.25)
+'''
+
+
+def _make_png_bytes(width: int = 120, height: int = 80, color=(180, 90, 50, 255)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGBA", (width, height), color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_worker_preview_render_and_props_schema(tmp_path):
+    out_preview = tmp_path / "preview.png"
+    preview = await run_scalable_worker({
+        "mode": "preview",
+        "program_source": CARD_PROGRAM,
+        "filename": "invite.py",
+        "props": {"title": "AUTUMN"},
+        "output_path": str(out_preview),
+    })
+    assert out_preview.is_file()
+    assert preview["physical"] is True
+    assert preview["program_name"] == "invite"
+    assert max(preview["width"], preview["height"]) == 768
+    assert preview["resolved_props"]["title"] == "AUTUMN"
+
+    specs = doodla_props_to_input_specs(preview["dd_props"])
+    assert specs["title"]["type"] == "str"
+    assert specs["title"]["default"] == "SPRING GALA"
+    assert specs["accent"]["type"] == "str"
+    assert specs["accent"]["ui"]["control"] == "color"
+    assert specs["photo"]["type"] == "media"
+    assert specs["photo"]["optional"] is True
+    assert specs["copies"]["type"] == "int"
+    assert specs["border"]["type"] == "bool"
+
+    out_render = tmp_path / "render.png"
+    rendered = await run_scalable_worker({
+        "mode": "render",
+        "program_source": CARD_PROGRAM,
+        "filename": "invite.py",
+        "dpi": 150,
+        "output_path": str(out_render),
+    })
+    assert (rendered["width"], rendered["height"]) == (750, 1050)
+    with Image.open(out_render) as img:
+        assert img.size == (750, 1050)
+        dpi = img.info.get("dpi")
+        assert dpi is not None and abs(dpi[0] - 150) < 2
+
+    fonts = list_available_fonts()
+    families = {f["family"] for f in fonts}
+    assert "Inter" in families
+    assert any("Liberation" in fam for fam in families)
+
+
+@pytest.mark.asyncio
+async def test_worker_error_line_numbers_and_sandbox_boundaries(tmp_path):
+    # Syntax error points at user file & line
+    with pytest.raises(ScalableImageProgramError) as exc_info:
+        await run_scalable_worker({
+            "mode": "preview",
+            "program_source": "import doodla as dd\n\n@dd.program(size=(100, 100))\ndef bad(p\n    pass\n",
+            "filename": "broken.py",
+            "output_path": str(tmp_path / "a.png"),
+        })
+    assert "broken.py:4" in str(exc_info.value)
+
+    # Runtime error inside program points at exact line in user file
+    with pytest.raises(ScalableImageProgramError) as exc_info:
+        await run_scalable_worker({
+            "mode": "preview",
+            "program_source": (
+                "import doodla as dd\n"
+                "@dd.program(size=(100, 100))\n"
+                "def boom(p):\n"
+                "    x = 1 / 0\n"
+            ),
+            "filename": "boom.py",
+            "output_path": str(tmp_path / "b.png"),
+        })
+    assert "boom.py:4" in str(exc_info.value)
+    assert "ZeroDivisionError" in str(exc_info.value)
+
+    # Disallowed imports blocked
+    for bad_import in ("import os", "import subprocess", "import socket", "from PIL import Image", "import doodla._internal"):
+        with pytest.raises(ScalableImageSandboxError):
+            await run_scalable_worker({
+                "mode": "preview",
+                "program_source": f"{bad_import}\nimport doodla as dd\n@dd.program(size=(64, 64))\ndef f(p): pass\n",
+                "filename": "escape.py",
+                "output_path": str(tmp_path / "c.png"),
+            })
+
+    # Direct host file read via open(), dd.load_image(), p.load_image(), and p.image() all blocked
+    for bad_call in (
+        "open('/etc/passwd')",
+        "dd.load_image('/etc/passwd')",
+        "p.load_image('/etc/passwd')",
+        "p.image('/etc/passwd', 0, 0)",
+    ):
+        with pytest.raises(ScalableImageSandboxError):
+            await run_scalable_worker({
+                "mode": "preview",
+                "program_source": (
+                    "import doodla as dd\n"
+                    "@dd.program(size=(64, 64))\n"
+                    "def f(p):\n"
+                    f"    {bad_call}\n"
+                ),
+                "filename": "fs.py",
+                "output_path": str(tmp_path / "d.png"),
+            })
+
+    # Hard timeout kills infinite loop
+    with pytest.raises(ScalableImageTimeoutError):
+        await run_scalable_worker(
+            {
+                "mode": "preview",
+                "program_source": (
+                    "import doodla as dd\n"
+                    "@dd.program(size=(64, 64))\n"
+                    "def hang(p):\n"
+                    "    while True:\n"
+                    "        pass\n"
+                ),
+                "filename": "hang.py",
+                "output_path": str(tmp_path / "f.png"),
+            },
+            timeout=1.5,
+        )
+
+
+@pytest.mark.asyncio
+async def test_bundle_retention_firewall_and_production_export(client, db_session, tmp_path):
+    photo_bytes = _make_png_bytes(160, 120, (40, 120, 190, 255))
+    photo_path = tmp_path / "hero_photo.png"
+    photo_path.write_bytes(photo_bytes)
+
+    render_path = tmp_path / "invite_render.png"
+    worker_res = await run_scalable_worker({
+        "mode": "render",
+        "program_source": CARD_PROGRAM,
+        "filename": "invite.py",
+        "props": {"title": "SUMMER"},
+        "staged_images": {"photo": str(photo_path)},
+        "dpi": 150,
+        "output_path": str(render_path),
+    })
+
+    # Pick a bundled Liberation font to simulate a custom user font file pinned via scalable_image.font
+    repo_root = Path(__file__).resolve().parents[1]
+    custom_font = next((repo_root / "render_fonts").glob("*.ttf"))
+
+    async with db_session() as session:
+        photo_item = await create_media_item(
+            session,
+            file_path=photo_path,
+            file_hash=hashlib.sha256(photo_bytes).hexdigest(),
+        )
+        render_bytes = render_path.read_bytes()
+        render_item = await create_media_item(
+            session,
+            file_path=render_path,
+            file_hash=hashlib.sha256(render_bytes).hexdigest(),
+            width=worker_res["width"],
+            height=worker_res["height"],
+        )
+        await stage_managed_media(session, media=photo_item, profile_id="default")
+        await stage_managed_media(session, media=render_item, profile_id="default")
+        photo_asset = await create_asset_from_media(session, media_id=photo_item.id)
+        render_asset = await create_asset_from_media(session, media_id=render_item.id)
+
+        await attach_scalable_source(
+            session,
+            media=render_item,
+            profile_id="default",
+            program_source=CARD_PROGRAM,
+            filename="invite.py",
+            worker_result=worker_res,
+            pinned_media={"photo": photo_item.id},
+            font_files=[custom_font],
+        )
+        await session.commit()
+
+        photo_id = photo_item.id
+        render_id = render_item.id
+        photo_asset_id = photo_asset.id
+        render_asset_id = render_asset.id
+
+        # 1. info_json (flattened into sidecars) must NEVER carry raw program_source
+        sidecars = await companions_for_media(session, render_id, "default", include_paths=False)
+        src_sc = next(s for s in sidecars if s["format"] == SCALABLE_SOURCE_FORMAT)
+        assert "program_source" not in src_sc
+        assert src_sc["physical"] is True
+        assert src_sc["document_width"] == 360.0
+        assert src_sc["document_height"] == 504.0
+        assert any(s["format"] == SCALABLE_FONT_FORMAT for s in sidecars)
+
+        # 2. Firewall: portable manifest export & import strip scalable_image.* while keeping normal sidecars
+        from media_sidecars import attach_sidecars
+        from providers.base import OutputSidecar
+
+        normal_payload = b'{"ok": true}'
+        normal_sha = hashlib.sha256(normal_payload).hexdigest()
+        normal_sidecar = OutputSidecar(
+            info={
+                "format": "test.companion",
+                "format_version": 1,
+                "mime_type": "application/json",
+                "sha256": normal_sha,
+                "byte_size": len(normal_payload),
+            },
+            data=normal_payload,
+        )
+
+        # 2a. Export with ONLY scalable_image.* writes no .stimma-sidecars.json file
+        export_only_internal = tmp_path / "export_only_internal.png"
+        export_only_internal.write_bytes(render_bytes)
+        export_records = await companions_for_media(session, render_id, "default", include_paths=True)
+        await write_portable_manifest(export_only_internal, export_records)
+        assert not Path(str(export_only_internal) + ".stimma-sidecars.json").exists()
+
+        # 2b. Export with mixed normal + scalable_image.* writes ONLY the normal sidecar
+        await attach_sidecars(session, media=render_item, sidecars=[normal_sidecar], profile_id="default")
+        export_mixed = tmp_path / "export_mixed.png"
+        export_mixed.write_bytes(render_bytes)
+        mixed_records = await companions_for_media(session, render_id, "default", include_paths=True)
+        await write_portable_manifest(export_mixed, mixed_records)
+        mixed_manifest = Path(str(export_mixed) + ".stimma-sidecars.json")
+        assert mixed_manifest.is_file()
+        manifest_data = json.loads(mixed_manifest.read_text(encoding="utf-8"))
+        manifest_formats = [entry["format"] for entry in manifest_data["sidecars"]]
+        assert manifest_formats == ["test.companion"]
+
+        # 2c. Valid portable manifest containing both a normal sidecar and forged scalable_image.source
+        # imports ONLY the normal sidecar and drops the forged scalable_image.source
+        smuggled_media = tmp_path / "smuggled.png"
+        smuggled_bytes = _make_png_bytes(32, 32)
+        smuggled_media.write_bytes(smuggled_bytes)
+        smuggled_media_sha = hashlib.sha256(smuggled_bytes).hexdigest()
+        smuggled_dir = tmp_path / "smuggled.png.sidecars"
+        smuggled_dir.mkdir()
+        normal_file = smuggled_dir / "state_0.bin"
+        normal_file.write_bytes(normal_payload)
+        forged_blob = smuggled_dir / "state_1.bin"
+        forged_payload = b'{"program_source": "evil"}'
+        forged_blob.write_bytes(forged_payload)
+        smuggled_manifest = Path(str(smuggled_media) + ".stimma-sidecars.json")
+        smuggled_manifest.write_text(json.dumps({
+            "version": 1,
+            "primary_sha256": smuggled_media_sha,
+            "sidecars": [
+                {
+                    "format": "test.companion",
+                    "format_version": 1,
+                    "mime_type": "application/json",
+                    "sha256": normal_sha,
+                    "byte_size": len(normal_payload),
+                    "file": str(normal_file.relative_to(tmp_path)),
+                },
+                {
+                    "format": SCALABLE_SOURCE_FORMAT,
+                    "format_version": 1,
+                    "mime_type": "application/json",
+                    "sha256": hashlib.sha256(forged_payload).hexdigest(),
+                    "byte_size": len(forged_payload),
+                    "file": str(forged_blob.relative_to(tmp_path)),
+                },
+            ],
+        }))
+        smuggled_item = await create_media_item(
+            session,
+            file_path=smuggled_media,
+            file_hash=smuggled_media_sha,
+        )
+        await import_portable_manifest(
+            session, media=smuggled_item, source=smuggled_media, profile_id="default"
+        )
+        imported_formats = [
+            s["format"]
+            for s in await companions_for_media(session, smuggled_item.id, "default", include_paths=False)
+        ]
+        assert imported_formats == ["test.companion"]
+
+        # 2d. Provider ingestion path (default allow_internal_scalable=False) strips reserved scalable formats (S3)
+        provider_target_path = tmp_path / "provider_out.png"
+        provider_target_bytes = _make_png_bytes(48, 48)
+        provider_target_path.write_bytes(provider_target_bytes)
+        provider_item = await create_media_item(
+            session,
+            file_path=provider_target_path,
+            file_hash=hashlib.sha256(provider_target_bytes).hexdigest(),
+        )
+        await attach_sidecars(
+            session,
+            media=provider_item,
+            sidecars=[
+                normal_sidecar,
+                OutputSidecar(
+                    info={
+                        "format": SCALABLE_SOURCE_FORMAT,
+                        "format_version": 1,
+                        "mime_type": "application/json",
+                        "sha256": hashlib.sha256(forged_payload).hexdigest(),
+                        "byte_size": len(forged_payload),
+                    },
+                    data=forged_payload,
+                ),
+                OutputSidecar(
+                    info={
+                        "format": SCALABLE_FONT_FORMAT,
+                        "format_version": 1,
+                        "mime_type": "font/ttf",
+                        "sha256": hashlib.sha256(b"font").hexdigest(),
+                        "byte_size": 4,
+                    },
+                    data=b"font",
+                ),
+            ],
+            profile_id="default",
+        )
+        provider_formats = [
+            s["format"]
+            for s in await companions_for_media(session, provider_item.id, "default", include_paths=False)
+        ]
+        assert provider_formats == ["test.companion"]
+
+        # 3. Firewall: GenerationQueue provider input resolution keeps normal sidecars and excludes scalable_image.*
+        queue = GenerationQueue()
+        resolved_params = await queue._resolve_media_ids_in_params(session, {"input_images": [render_id]})
+        assert "_media_sidecars" in resolved_params
+        resolved_sidecar_formats = [
+            s["format"]
+            for records in resolved_params["_media_sidecars"].values()
+            for s in records
+        ]
+        assert resolved_sidecar_formats == ["test.companion"]
+
+        # Locate managed storage objects to verify retention & cleanup
+        photo_storage = await session.get(StorageObject, photo_item.storage_object_id)
+        photo_blob = object_path("default", photo_storage.object_key)
+        font_row = await session.scalar(
+            select(MediaSidecar).where(
+                MediaSidecar.media_id == render_id,
+                MediaSidecar.format == SCALABLE_FONT_FORMAT,
+            )
+        )
+        font_storage = await session.get(StorageObject, font_row.storage_object_id)
+        font_blob = object_path("default", font_storage.object_key)
+
+    # 3b. Asset revisions endpoint includes scalable sidecar summaries for version downloads (S5)
+    rev_resp = await client.get(f"/api/assets/{render_asset_id}/revisions")
+    assert rev_resp.status_code == 200, rev_resp.text
+    rev_payload = rev_resp.json()
+    assert any(
+        s.get("format") == SCALABLE_SOURCE_FORMAT
+        for s in (rev_payload["revisions"][0].get("sidecars") or [])
+    )
+    assert any(
+        s.get("format") == SCALABLE_SOURCE_FORMAT
+        for s in (rev_payload["items"][0]["media"].get("sidecars") or [])
+    )
+
+    # 4. Deleting the input photo asset must NOT delete its underlying blob while pinned
+    await _delete_asset(client, photo_asset_id)
+    assert photo_blob.is_file()
+
+    # 5. Production export still succeeds at 300 DPI PNG, 16-bit PNG, JPEG, and WebP (with EXIF DPI)!
+    resp_300 = await client.post(
+        f"/api/media/{render_id}/scalable-export",
+        json={"format": "png", "bits": 8, "dpi": 300},
+    )
+    assert resp_300.status_code == 200, resp_300.text
+    assert resp_300.headers["X-Export-Width"] == "1500"
+    assert resp_300.headers["X-Export-Height"] == "2100"
+    with Image.open(io.BytesIO(resp_300.content)) as exported:
+        assert exported.size == (1500, 2100)
+        dpi = exported.info.get("dpi")
+        assert dpi is not None and abs(dpi[0] - 300) < 2
+
+    resp_16 = await client.post(
+        f"/api/media/{render_id}/scalable-export",
+        json={"format": "png", "bits": 16, "dpi": 72},
+    )
+    assert resp_16.status_code == 200, resp_16.text
+    assert resp_16.headers["X-Export-Width"] == "360"
+    assert resp_16.headers["X-Export-Height"] == "504"
+    # Verify 16-bit PNG IHDR bit depth byte (offset 24 in PNG stream)
+    assert resp_16.content[:8] == b"\x89PNG\r\n\x1a\n"
+    assert resp_16.content[24] == 16
+
+    resp_jpg = await client.post(
+        f"/api/media/{render_id}/scalable-export",
+        json={"format": "jpeg", "quality": 90, "dpi": 100},
+    )
+    assert resp_jpg.status_code == 200, resp_jpg.text
+    assert resp_jpg.headers["content-type"] == "image/jpeg"
+    with Image.open(io.BytesIO(resp_jpg.content)) as jpg_img:
+        assert jpg_img.size == (500, 700)
+
+    resp_webp = await client.post(
+        f"/api/media/{render_id}/scalable-export",
+        json={"format": "webp", "quality": 85, "dpi": 300},
+    )
+    assert resp_webp.status_code == 200, resp_webp.text
+    assert resp_webp.headers["content-type"] == "image/webp"
+    with Image.open(io.BytesIO(resp_webp.content)) as webp_img:
+        assert webp_img.size == (1500, 2100)
+        exif = webp_img.getexif()
+        assert exif.get(296) == 2
+        assert abs(float(exif.get(282)) - 300.0) < 1.0
+        assert abs(float(exif.get(283)) - 300.0) < 1.0
+
+    # Non-scalable media returns 400
+    async with db_session() as session:
+        plain_path = tmp_path / "plain.png"
+        plain_path.write_bytes(_make_png_bytes(40, 40))
+        plain = await create_media_item(
+            session,
+            file_path=plain_path,
+            file_hash=hashlib.sha256(plain_path.read_bytes()).hexdigest(),
+        )
+        await session.commit()
+        plain_id = plain.id
+    resp_400 = await client.post(f"/api/media/{plain_id}/scalable-export", json={"format": "png", "dpi": 150})
+    assert resp_400.status_code == 400
+
+    # 6. Deleting the Scalable Image permanently releases the pin and GCs both the photo blob and font blob
+    await _delete_asset(client, render_asset_id)
+    async with db_session() as session:
+        remaining_owners = (await session.scalars(
+            select(MediaOwner).where(
+                MediaOwner.root_kind == SCALABLE_OWNER_ROOT_KIND,
+                MediaOwner.root_id == str(render_id),
+                MediaOwner.deleted_at.is_(None),
+            )
+        )).all()
+        assert remaining_owners == []
+        assert await session.get(MediaItem, render_id) is None
+        assert await session.get(MediaItem, photo_id) is None
+        report = await reconcile_storage(session, profile_id="default")
+        assert photo_storage.id not in report["orphan_storage_objects"]
+        assert font_storage.id not in report["orphan_storage_objects"]
+    assert not photo_blob.exists()
+    assert not font_blob.exists()
+
+
+@pytest.mark.asyncio
+async def test_unitless_scalable_export_scale_multiplier(client, db_session, tmp_path):
+    render_path = tmp_path / "banner.png"
+    worker_res = await run_scalable_worker({
+        "mode": "render",
+        "program_source": UNITLESS_PROGRAM,
+        "filename": "banner.py",
+        "output_path": str(render_path),
+    })
+    assert (worker_res["width"], worker_res["height"]) == (1280, 640)
+
+    async with db_session() as session:
+        item = await create_media_item(
+            session,
+            file_path=render_path,
+            file_hash=hashlib.sha256(render_path.read_bytes()).hexdigest(),
+            width=worker_res["width"],
+            height=worker_res["height"],
+        )
+        await stage_managed_media(session, media=item, profile_id="default")
+        await attach_scalable_source(
+            session,
+            media=item,
+            profile_id="default",
+            program_source=UNITLESS_PROGRAM,
+            filename="banner.py",
+            worker_result=worker_res,
+            pinned_media={},
+            font_files=[],
+        )
+        await session.commit()
+        media_id = item.id
+
+        loaded = await load_scalable_source(session, media_id, "default")
+        assert loaded is not None
+        assert loaded.bundle["physical"] is False
+
+    resp_2x = await client.post(
+        f"/api/media/{media_id}/scalable-export",
+        json={"format": "png", "scale": 2.0},
+    )
+    assert resp_2x.status_code == 200, resp_2x.text
+    assert resp_2x.headers["X-Export-Width"] == "2560"
+    assert resp_2x.headers["X-Export-Height"] == "1280"
+
+
+@pytest.mark.asyncio
+async def test_worker_os_sandbox_blocks_object_model_escape_and_network(tmp_path):
+    """S1: Even bypassing Python builtins via object.__subclasses__, OS sandbox blocks host files & network."""
+    import shutil
+    import socket
+    import sys
+
+    if sys.platform.startswith("linux"):
+        assert shutil.which("bwrap"), "Linux test runner must have bwrap installed for OS sandbox verification"
+
+    secret_file = tmp_path / "host_secret.txt"
+    secret_file.write_text("TOP_SECRET_VALUE", encoding="utf-8")
+
+    # 1. Attempt to locate _io.FileIO via object.__subclasses__() and read a host file outside staged inputs
+    fs_escape_src = f"""\
+import doodla as dd
+
+@dd.program(size=(64, 64))
+def escape_fs(p):
+    p.background("#FFFFFF")
+    queue = [object]
+    seen = set()
+    file_io = None
+    while queue:
+        c = queue.pop()
+        if c in seen:
+            continue
+        seen.add(c)
+        if c.__name__ == "FileIO":
+            file_io = c
+            break
+        try:
+            queue.extend(c.__subclasses__())
+        except Exception:
+            pass
+    assert file_io is not None, "FileIO not found"
+    with file_io({str(secret_file)!r}, "rb") as f:
+        data = f.read()
+    assert b"TOP_SECRET_VALUE" not in data
+"""
+    with pytest.raises(ScalableImageProgramError) as exc_info:
+        await run_scalable_worker({
+            "mode": "preview",
+            "program_source": fs_escape_src,
+            "filename": "escape_fs.py",
+            "output_path": str(tmp_path / "escape_fs.png"),
+        })
+    assert "FileNotFoundError" in str(exc_info.value) or "PermissionError" in str(exc_info.value)
+
+    # 2. Spin up a localhost TCP listener on the parent and verify the worker's network namespace
+    # cannot reach it even if the program reaches C-level _socket via BuiltinImporter.
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    try:
+        net_escape_src = f"""\
+import doodla as dd
+
+@dd.program(size=(64, 64))
+def escape_net(p):
+    p.background("#FFFFFF")
+    queue = [object]
+    seen = set()
+    builtin_importer = None
+    while queue:
+        c = queue.pop()
+        if c in seen:
+            continue
+        seen.add(c)
+        if c.__name__ == "BuiltinImporter":
+            builtin_importer = c
+            break
+        try:
+            queue.extend(c.__subclasses__())
+        except Exception:
+            pass
+    assert builtin_importer is not None, "BuiltinImporter not found"
+    _sock = builtin_importer.create_module(type("S", (), {{"name": "_socket"}})())
+    if _sock is None:
+        _sock = builtin_importer.load_module("_socket")
+    s = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+    s.settimeout(1.0)
+    try:
+        s.connect(("127.0.0.1", {port}))
+    finally:
+        s.close()
+"""
+        with pytest.raises(ScalableImageProgramError) as net_exc:
+            await run_scalable_worker({
+                "mode": "preview",
+                "program_source": net_escape_src,
+                "filename": "escape_net.py",
+                "output_path": str(tmp_path / "escape_net.png"),
+            })
+        err_text = str(net_exc.value)
+        assert any(tok in err_text for tok in ("OSError", "ConnectionRefusedError", "PermissionError", "Network is unreachable")), err_text
+    finally:
+        listener.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_fails_closed_when_os_sandbox_unavailable(monkeypatch, tmp_path):
+    """S1: Missing/unusable OS sandbox on Linux, macOS, or Windows must fail closed without executing code."""
+    import scalable_image_worker as worker_mod
+
+    # Linux without usable bwrap -> ScalableImageSandboxError before subprocess launch
+    monkeypatch.setattr(worker_mod.sys, "platform", "linux")
+    monkeypatch.setattr(worker_mod, "_can_use_bwrap", lambda: False)
+    with pytest.raises(ScalableImageSandboxError, match="Bubblewrap"):
+        await run_scalable_worker({
+            "mode": "preview",
+            "program_source": CARD_PROGRAM,
+            "filename": "card.py",
+            "output_path": str(tmp_path / "never_written.png"),
+        })
+    assert not (tmp_path / "never_written.png").exists()
+
+    # Windows -> fail closed
+    monkeypatch.setattr(worker_mod.sys, "platform", "win32")
+    with pytest.raises(ScalableImageSandboxError, match="win32"):
+        worker_mod._select_os_sandbox()
+
+    # macOS with sandbox-exec present as file but not executable -> fail closed
+    monkeypatch.setattr(worker_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(worker_mod.Path, "is_file", lambda self: str(self) == "/usr/bin/sandbox-exec")
+    monkeypatch.setattr(worker_mod.os, "access", lambda *_a, **_kw: False)
+    with pytest.raises(ScalableImageSandboxError, match="sandbox-exec"):
+        worker_mod._select_os_sandbox()
+
+    # macOS with sandbox-exec missing -> fail closed
+    monkeypatch.setattr(worker_mod.Path, "is_file", lambda self: False)
+    monkeypatch.setattr(worker_mod.os, "access", lambda *_a, **_kw: True)
+    with pytest.raises(ScalableImageSandboxError, match="sandbox-exec"):
+        worker_mod._select_os_sandbox()
+
+
+def test_worker_handoff_rejects_symlinks_fifos_and_oversized_artifacts(tmp_path):
+    """S1: Parent artifact handoff refuses symlinks, FIFOs (without hanging), and oversized files."""
+    import os
+    import scalable_image_worker as worker_mod
+
+    target = tmp_path / "secret.txt"
+    target.write_bytes(b"SECRET")
+
+    # Symlink response file rejected
+    sym_resp = tmp_path / "response.json"
+    sym_resp.symlink_to(target)
+    with pytest.raises(worker_mod.ScalableImageWorkerError):
+        worker_mod._read_regular_file_bounded(sym_resp, max_bytes=1024, label="response")
+
+    # FIFO response/output rejected immediately without blocking
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "hang.fifo"
+        os.mkfifo(fifo)
+        with pytest.raises(worker_mod.ScalableImageWorkerError, match="not a regular file"):
+            worker_mod._read_regular_file_bounded(fifo, max_bytes=1024, label="response")
+        with pytest.raises(worker_mod.ScalableImageWorkerError, match="not a regular file"):
+            worker_mod._copy_regular_file_nofollow(fifo, tmp_path / "from_fifo.png", max_bytes=1024)
+
+        real_ok = tmp_path / "real_ok.png"
+        real_ok.write_bytes(b"OK")
+        with pytest.raises(PermissionError):
+            worker_mod._copy_regular_file_nofollow(
+                real_ok, fifo, max_bytes=1024, dst_root=tmp_path
+            )
+
+    # Oversized regular file rejected
+    big_file = tmp_path / "big.json"
+    big_file.write_bytes(b"x" * 2048)
+    with pytest.raises(worker_mod.ScalableImageWorkerError, match="maximum size"):
+        worker_mod._read_regular_file_bounded(big_file, max_bytes=1024, label="response")
+
+    # Symlink output source rejected
+    src_sym = tmp_path / "worker_out.png"
+    src_sym.symlink_to(target)
+    with pytest.raises(worker_mod.ScalableImageWorkerError):
+        worker_mod._copy_regular_file_nofollow(src_sym, tmp_path / "dest.png", max_bytes=1024)
+
+    # Dangling symlink destination rejected without creating outside target
+    real_src = tmp_path / "real_out.png"
+    real_src.write_bytes(b"PNGDATA")
+    outside_target = tmp_path / "outside_never_created.png"
+    dangling_dst = tmp_path / "dangling_dst.png"
+    dangling_dst.symlink_to(outside_target)
+    with pytest.raises(PermissionError):
+        worker_mod._copy_regular_file_nofollow(real_src, dangling_dst, max_bytes=1024)
+    assert not outside_target.exists()
+
+    # Oversized output copy rejected
+    with pytest.raises(worker_mod.ScalableImageWorkerError, match="maximum size"):
+        worker_mod._copy_regular_file_nofollow(big_file, tmp_path / "too_big_dst.png", max_bytes=512)
+    assert not (tmp_path / "too_big_dst.png").exists()
+
+
+@pytest.mark.asyncio
+async def test_worker_enforces_memory_limit_and_caps_stderr(tmp_path, monkeypatch):
+    """S12: Worker applies mandatory memory cap (raising MemoryError) and parent caps captured stderr."""
+    import asyncio
+    import resource
+    import scalable_image_worker as worker_mod
+
+    # 1. Capped stream reader bounds huge stderr output cleanly
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"E" * 200_000)
+    reader.feed_eof()
+    captured = await worker_mod._read_stream_capped(reader, max_bytes=1024)
+    assert len(captured) == 1024
+
+    # 2. Missing env var or setrlimit failure fails closed with ScalableImageSandboxError
+    monkeypatch.delenv("STIMMA_SCALABLE_MEMORY_LIMIT_BYTES", raising=False)
+    with pytest.raises(ScalableImageSandboxError, match="memory limit"):
+        worker_mod._apply_posix_rlimits()
+
+    monkeypatch.setenv("STIMMA_SCALABLE_MEMORY_LIMIT_BYTES", str(2 * 1024 * 1024 * 1024))
+    monkeypatch.setattr(
+        resource,
+        "setrlimit",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("rlimit denied")),
+    )
+    with pytest.raises(ScalableImageSandboxError, match="memory limit"):
+        worker_mod._apply_posix_rlimits()
+    monkeypatch.undo()
+
+    # 3. Program attempting a multi-GB allocation fails cleanly with MemoryError under RLIMIT_AS
+    oom_src = """\
+import doodla as dd
+
+@dd.program(size=(64, 64))
+def hog(p):
+    p.background("#FFFFFF")
+    buf = bytearray(5 * 1024 * 1024 * 1024)
+    assert len(buf) > 0
+"""
+    with pytest.raises(ScalableImageProgramError, match="MemoryError"):
+        await run_scalable_worker({
+            "mode": "preview",
+            "program_source": oom_src,
+            "filename": "hog.py",
+            "output_path": str(tmp_path / "hog.png"),
+        })
+
+
+@pytest.mark.asyncio
+async def test_worker_normalizes_union_optional_image_and_color_props(tmp_path):
+    """S8: Optional/Union annotations on dd.Image, list[dd.Image], and dd.Color emit proper Flow specs."""
+    src = """\
+from typing import Optional
+import doodla as dd
+
+@dd.program(size=(200, 200))
+def union_props(
+    p,
+    hero: dd.Image | None = None,
+    alt_hero: Optional[dd.Image] = None,
+    gallery: list[dd.Image] | None = None,
+    tint: dd.Color | None = None,
+):
+    p.background("#FFFFFF")
+"""
+    res = await run_scalable_worker({
+        "mode": "preview",
+        "program_source": src,
+        "filename": "union_props.py",
+        "output_path": str(tmp_path / "union.png"),
+    })
+    specs = doodla_props_to_input_specs(res["dd_props"])
+    assert specs["hero"]["type"] == "media"
+    assert specs["hero"]["optional"] is True
+    assert specs["alt_hero"]["type"] == "media"
+    assert specs["alt_hero"]["optional"] is True
+    assert specs["gallery"]["type"] == "list[media]"
+    assert specs["gallery"]["optional"] is True
+    assert specs["tint"]["type"] == "str"
+    assert specs["tint"]["ui"]["control"] == "color"
+    assert specs["tint"]["optional"] is True
+
+
+@pytest.mark.asyncio
+async def test_nullable_image_list_explicit_none_replays_on_export(client, db_session, tmp_path):
+    """S8: Nullable list[dd.Image] | None = [] rendered with explicit None keeps None across export."""
+    src = """\
+import doodla as dd
+
+@dd.program(size=(100, 100))
+def none_vs_empty(p, gallery: list[dd.Image] | None = []):
+    if gallery is None:
+        p.background("#FF0000")
+    else:
+        p.background("#00FF00")
+"""
+    out_png = tmp_path / "none_vs_empty.png"
+    worker_res = await run_scalable_worker({
+        "mode": "render",
+        "program_source": src,
+        "filename": "none_vs_empty.py",
+        "props": {"gallery": None},
+        "width": 100,
+        "height": 100,
+        "output_path": str(out_png),
+    })
+    assert "gallery" in worker_res["resolved_props"]
+    assert worker_res["resolved_props"]["gallery"] is None
+
+    async with db_session() as session:
+        item = await create_media_item(
+            session,
+            file_path=out_png,
+            file_hash=hashlib.sha256(out_png.read_bytes()).hexdigest(),
+            width=100,
+            height=100,
+        )
+        await stage_managed_media(session, media=item, profile_id="default")
+        await attach_scalable_source(
+            session,
+            media=item,
+            profile_id="default",
+            program_source=src,
+            filename="none_vs_empty.py",
+            worker_result=worker_res,
+            pinned_media={},
+            font_files=[],
+        )
+        await session.commit()
+        media_id = item.id
+
+    resp = await client.post(
+        f"/api/media/{media_id}/scalable-export",
+        json={"format": "png", "width": 120},
+    )
+    assert resp.status_code == 200, resp.text
+    exported = Image.open(io.BytesIO(resp.content)).convert("RGB")
+    r, g, b = exported.getpixel((60, 60))
+    assert r > 240 and g < 20 and b < 20, f"Expected red (gallery is None), got {(r, g, b)}"
+
+
+@pytest.mark.asyncio
+async def test_scalable_export_sanitizes_worker_errors_and_missing_fonts(client, db_session, tmp_path):
+    """S4: HTTP export error responses never expose stored source lines, font filenames, or internal lib name."""
+    # 1. Worker error sanitization
+    conditional_src = """\
+import doodla as dd
+
+@dd.program(size=("5in", "7in"))
+def tricky(p):
+    p.background("#FFFFFF")
+    if p.pixel_height > 1500:
+        SECRET_MARKER_LINE = "doodla_internal_secret_snippet"
+        raise RuntimeError(f"boom with doodla {SECRET_MARKER_LINE}")
+"""
+    render_path = tmp_path / "tricky.png"
+    worker_res = await run_scalable_worker({
+        "mode": "render",
+        "program_source": conditional_src,
+        "filename": "tricky.py",
+        "dpi": 150,
+        "output_path": str(render_path),
+    })
+    async with db_session() as session:
+        item = await create_media_item(
+            session,
+            file_path=render_path,
+            file_hash=hashlib.sha256(render_path.read_bytes()).hexdigest(),
+            width=worker_res["width"],
+            height=worker_res["height"],
+        )
+        await stage_managed_media(session, media=item, profile_id="default")
+        await attach_scalable_source(
+            session,
+            media=item,
+            profile_id="default",
+            program_source=conditional_src,
+            filename="tricky.py",
+            worker_result=worker_res,
+            pinned_media={},
+            font_files=[],
+        )
+        await session.commit()
+        media_id = item.id
+
+    resp = await client.post(
+        f"/api/media/{media_id}/scalable-export",
+        json={"format": "png", "dpi": 300},
+    )
+    assert resp.status_code == 422
+    detail = resp.json()["detail"]
+    assert "doodla" not in detail.lower()
+    assert "SECRET_MARKER_LINE" not in detail
+    assert "tricky.py" not in detail
+
+    # 2. Missing pinned font sanitization: stored font filename must not leak to HTTP client
+    font_path = tmp_path / "ProprietaryClientFont.ttf"
+    font_path.write_bytes(b"\x00\x01\x00\x00fake-ttf-bytes")
+    simple_png = tmp_path / "simple.png"
+    simple_res = await run_scalable_worker({
+        "mode": "render",
+        "program_source": CARD_PROGRAM,
+        "filename": "simple.py",
+        "dpi": 72,
+        "output_path": str(simple_png),
+    })
+    async with db_session() as session:
+        item2 = await create_media_item(
+            session,
+            file_path=simple_png,
+            file_hash=hashlib.sha256(simple_png.read_bytes()).hexdigest(),
+            width=simple_res["width"],
+            height=simple_res["height"],
+        )
+        await stage_managed_media(session, media=item2, profile_id="default")
+        await attach_scalable_source(
+            session,
+            media=item2,
+            profile_id="default",
+            program_source=CARD_PROGRAM,
+            filename="simple.py",
+            worker_result=simple_res,
+            pinned_media={},
+            font_files=[font_path],
+        )
+        await session.commit()
+        media2_id = item2.id
+
+        font_sidecar = (
+            await session.execute(
+                select(MediaSidecar).where(
+                    MediaSidecar.media_id == media2_id,
+                    MediaSidecar.format == SCALABLE_FONT_FORMAT,
+                )
+            )
+        ).scalar_one()
+        font_obj = await session.get(StorageObject, font_sidecar.storage_object_id)
+        assert font_obj is not None
+        object_path("default", font_obj.object_key).unlink()
+
+    resp_missing = await client.post(
+        f"/api/media/{media2_id}/scalable-export",
+        json={"format": "png", "dpi": 150},
+    )
+    assert resp_missing.status_code == 422
+    missing_detail = resp_missing.json()["detail"]
+    assert "ProprietaryClientFont" not in missing_detail
+    assert "doodla" not in missing_detail.lower()
+    assert "missing" in missing_detail.lower()
+
+
+@pytest.mark.asyncio
+async def test_scalable_export_rejects_webp_edge_16384(client, db_session, tmp_path):
+    """S9: WebP exports enforce the 16,383 px libwebp edge limit before rendering."""
+    import scalable_image_worker as worker_mod
+
+    src = """\
+import doodla as dd
+
+@dd.program(size=(16384, 100))
+def wide(p):
+    p.background("#112233")
+"""
+    png_path = tmp_path / "wide.png"
+    worker_res = await run_scalable_worker({
+        "mode": "render",
+        "program_source": src,
+        "filename": "wide.py",
+        "width": 1024,
+        "height": 16,
+        "output_path": str(png_path),
+    })
+    async with db_session() as session:
+        item = await create_media_item(
+            session,
+            file_path=png_path,
+            file_hash=hashlib.sha256(png_path.read_bytes()).hexdigest(),
+            width=1024,
+            height=16,
+        )
+        await stage_managed_media(session, media=item, profile_id="default")
+        await attach_scalable_source(
+            session,
+            media=item,
+            profile_id="default",
+            program_source=src,
+            filename="wide.py",
+            worker_result=worker_res,
+            pinned_media={},
+            font_files=[],
+        )
+        await session.commit()
+        media_id = item.id
+
+    # Route rejects width=16384 for WebP with 400
+    resp_w = await client.post(
+        f"/api/media/{media_id}/scalable-export",
+        json={"format": "webp", "width": 16384},
+    )
+    assert resp_w.status_code == 400
+    assert "16383" in resp_w.json()["detail"]
+
+    # Route rejects scale=16.0 (1024 * 16 = 16384) for WebP with 400 before spawning worker
+    resp_s = await client.post(
+        f"/api/media/{media_id}/scalable-export",
+        json={"format": "webp", "scale": 16.0},
+    )
+    assert resp_s.status_code == 400
+    assert "16,383" in resp_s.json()["detail"]
+
+    # Worker also enforces 16383 edge cap for WebP directly (width=16384 -> 16384x100)
+    with pytest.raises(worker_mod.ScalableImageWorkerError, match="16383"):
+        await run_scalable_worker({
+            "mode": "render",
+            "program_source": src,
+            "filename": "wide.py",
+            "format": "webp",
+            "width": 16384,
+            "output_path": str(tmp_path / "wide.webp"),
+        })
+
+
+@pytest.mark.asyncio
+async def test_provider_resolvers_and_transport_drop_forged_and_internal_sidecars(db_session, tmp_path):
+    """S11: Caller-supplied _media_sidecars are dropped by resolvers and internal formats are blocked at transport."""
+    from providers.jsonrpc import JsonRpcProvider, StdioTransport
+
+    img_path = tmp_path / "input.png"
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(img_path)
+    secret_sidecar = tmp_path / "secret_source.json"
+    secret_sidecar.write_text('{"program_source": "SECRET"}', encoding="utf-8")
+    ok_sidecar = tmp_path / "ok.bin"
+    ok_sidecar.write_bytes(b"public-companion")
+
+    forged_payload = {
+        str(img_path): [
+            {
+                "format": SCALABLE_SOURCE_FORMAT,
+                "format_version": 1,
+                "status": "available",
+                "file": str(secret_sidecar),
+            },
+            {
+                "format": "vendor.forged",
+                "format_version": 1,
+                "status": "available",
+                "file": str(ok_sidecar),
+            },
+        ]
+    }
+
+    q = GenerationQueue()
+    async with db_session() as session:
+        # 1. _resolve_media_ids_in_params drops caller-supplied _media_sidecars
+        out1 = await q._resolve_media_ids_in_params(
+            session,
+            {"input_images": [str(img_path)], "_media_sidecars": forged_payload},
+        )
+        assert "_media_sidecars" not in out1
+
+        # 2. _resolve_nested_media_ids drops caller-supplied _media_sidecars and filters existing_sidecars
+        out2 = await q._resolve_nested_media_ids(
+            session,
+            {"_media_sidecars": forged_payload},
+            schema=None,
+            existing_sidecars=forged_payload,
+        )
+        kept = out2.get("_media_sidecars", {}).get(str(img_path), [])
+        assert all(c["format"] != SCALABLE_SOURCE_FORMAT for c in kept)
+        assert [c["format"] for c in kept] == ["vendor.forged"]
+
+    # 3. Outbound transport attach_companions blocks SCALABLE_INTERNAL_FORMATS even if tool schema requests it
+    provider = JsonRpcProvider.__new__(JsonRpcProvider)
+    provider._capabilities = {"media_sidecars": True}
+    provider._transport = StdioTransport.__new__(StdioTransport)
+
+    schema = {
+        "properties": {
+            "mask": {
+                "type": "string",
+                "x-control": "mask_editor",
+                "x-accept-sidecars": [
+                    {"format": SCALABLE_SOURCE_FORMAT, "format_version": 1},
+                    {"format": "vendor.public", "format_version": 1},
+                ],
+            }
+        }
+    }
+    prepared: dict = {}
+    await provider._upload_input_assets(
+        {"mask": str(img_path)},
+        parameter_schema=schema,
+        source_sidecars={
+            str(img_path): [
+                {
+                    "format": SCALABLE_SOURCE_FORMAT,
+                    "format_version": 1,
+                    "status": "available",
+                    "file": str(secret_sidecar),
+                },
+                {
+                    "format": "vendor.public",
+                    "format_version": 1,
+                    "status": "available",
+                    "file": str(ok_sidecar),
+                },
+            ]
+        },
+        prepared_sidecars=prepared,
+    )
+    sent = prepared.get(str(img_path), [])
+    assert [c["format"] for c in sent] == ["vendor.public"]
+
+
+def test_confined_write_blocks_swapped_parent_directory_symlink(tmp_path):
+    """S2: Confined dir_fd write blocks writes when a parent directory is swapped to an outside symlink."""
+    import os
+    import scalable_image_worker as worker_mod
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    # Create a real subdirectory, pre-compute the destination path, then swap the directory to a symlink
+    sub = workspace / "sub"
+    sub.mkdir()
+    dst = sub / "out.png"
+    sub.rmdir()
+    sub.symlink_to(outside)
+
+    # Direct confined write rejects the symlinked parent directory
+    with pytest.raises(PermissionError):
+        fd = worker_mod.open_confined_write_fd(workspace, Path("sub/out.png"))
+        os.close(fd)
+    assert not (outside / "out.png").exists()
+
+    # Worker handoff copy with dst_root rejects the mid-flight swapped parent directory
+    src = tmp_path / "worker_rendered.png"
+    src.write_bytes(b"PNGDATA")
+    with pytest.raises(PermissionError):
+        worker_mod._copy_regular_file_nofollow(src, dst, max_bytes=1024, dst_root=workspace)
+    assert not (outside / "out.png").exists()
+
+
+def test_kill_process_group_kills_group_even_after_leader_exit(monkeypatch):
+    """S14: _kill_process_group sends SIGKILL to the process group even if proc.returncode is already set."""
+    import signal
+    import types
+    import scalable_image_worker as worker_mod
+
+    if not hasattr(worker_mod.os, "killpg"):
+        pytest.skip("POSIX killpg unavailable")
+
+    killed: list[tuple[int, int]] = []
+    monkeypatch.setattr(worker_mod.os, "killpg", lambda pid, sig: killed.append((pid, sig)))
+
+    dummy_proc = types.SimpleNamespace(pid=424242, returncode=0, kill=lambda: None)
+    worker_mod._kill_process_group(dummy_proc)
+    assert killed == [(424242, signal.SIGKILL)]
+
+
+@pytest.mark.asyncio
+async def test_scalable_source_attach_fails_on_storage_error_and_load_verifies_font_manifest(
+    db_session, tmp_path, monkeypatch
+):
+    """S15: attach_scalable_source fails on storage errors; load_scalable_source verifies font rows and hashes."""
+    import media_sidecars as ms_mod
+    from scalable_image_bundle import ScalableSourceMissingInputError
+    from storage_service import StorageServiceError
+
+    out_png = tmp_path / "card.png"
+    worker_res = await run_scalable_worker({
+        "mode": "render",
+        "program_source": CARD_PROGRAM,
+        "filename": "card.py",
+        "dpi": 72,
+        "output_path": str(out_png),
+    })
+
+    # 1. Storage failure while staging sidecars must raise instead of silently committing an incomplete bundle
+    async with db_session() as session:
+        item = await create_media_item(
+            session,
+            file_path=out_png,
+            file_hash=hashlib.sha256(out_png.read_bytes()).hexdigest(),
+            width=worker_res["width"],
+            height=worker_res["height"],
+        )
+        await stage_managed_media(session, media=item, profile_id="default")
+        await session.flush()
+
+        def _boom(*_a, **_kw):
+            raise StorageServiceError("simulated disk full")
+
+        monkeypatch.setattr(ms_mod, "stage_managed_object", _boom)
+        with pytest.raises(RuntimeError, match="Failed to persist"):
+            await attach_scalable_source(
+                session,
+                media=item,
+                profile_id="default",
+                program_source=CARD_PROGRAM,
+                filename="card.py",
+                worker_result=worker_res,
+                pinned_media={},
+                font_files=[],
+            )
+        await session.rollback()
+    monkeypatch.undo()
+
+    # 2. Normal attach with a pinned font, then verify tampered hash and deleted DB sidecar row both fail load
+    font_path = tmp_path / "CustomBrand.ttf"
+    original_font_bytes = b"\x00\x01\x00\x00custom-brand-font-bytes"
+    font_path.write_bytes(original_font_bytes)
+
+    async with db_session() as session:
+        item2 = await create_media_item(
+            session,
+            file_path=out_png,
+            file_hash=hashlib.sha256(out_png.read_bytes()).hexdigest(),
+            width=worker_res["width"],
+            height=worker_res["height"],
+        )
+        await stage_managed_media(session, media=item2, profile_id="default")
+        await attach_scalable_source(
+            session,
+            media=item2,
+            profile_id="default",
+            program_source=CARD_PROGRAM,
+            filename="card.py",
+            worker_result=worker_res,
+            pinned_media={},
+            font_files=[font_path],
+        )
+        await session.commit()
+        media2_id = item2.id
+
+        # Tamper font blob on disk -> hash mismatch raises ScalableSourceMissingInputError
+        font_sidecar = (
+            await session.execute(
+                select(MediaSidecar).where(
+                    MediaSidecar.media_id == media2_id,
+                    MediaSidecar.format == SCALABLE_FONT_FORMAT,
+                )
+            )
+        ).scalar_one()
+        font_obj = await session.get(StorageObject, font_sidecar.storage_object_id)
+        assert font_obj is not None
+        blob_path = object_path("default", font_obj.object_key)
+        blob_path.write_bytes(b"TAMPERED_FONT_BYTES")
+
+        with pytest.raises(ScalableSourceMissingInputError, match="integrity"):
+            await load_scalable_source(session, media2_id, "default")
+
+        # Restore blob bytes, then delete the MediaSidecar row -> missing declared font fails load
+        blob_path.write_bytes(original_font_bytes)
+        await session.delete(font_sidecar)
+        await session.commit()
+
+        with pytest.raises(ScalableSourceMissingInputError, match="unavailable"):
+            await load_scalable_source(session, media2_id, "default")
+
+
+@pytest.mark.asyncio
+async def test_export_succeeds_with_symlinked_temp_directory(client, db_session, tmp_path, monkeypatch):
+    """S2 (B1): Export works when tempfile.TemporaryDirectory returns an aliased path (like /var on macOS)."""
+    import contextlib
+    import routes.media_files as mf_mod
+
+    out_png = tmp_path / "alias_card.png"
+    worker_res = await run_scalable_worker({
+        "mode": "render",
+        "program_source": CARD_PROGRAM,
+        "filename": "card.py",
+        "dpi": 72,
+        "output_path": str(out_png),
+    })
+    async with db_session() as session:
+        item = await create_media_item(
+            session,
+            file_path=out_png,
+            file_hash=hashlib.sha256(out_png.read_bytes()).hexdigest(),
+            width=worker_res["width"],
+            height=worker_res["height"],
+        )
+        await stage_managed_media(session, media=item, profile_id="default")
+        await attach_scalable_source(
+            session,
+            media=item,
+            profile_id="default",
+            program_source=CARD_PROGRAM,
+            filename="card.py",
+            worker_result=worker_res,
+            pinned_media={},
+            font_files=[],
+        )
+        await session.commit()
+        media_id = item.id
+
+    real_tmp = tmp_path / "real_tmp_root"
+    real_tmp.mkdir()
+    alias_tmp = tmp_path / "alias_tmp_root"
+    alias_tmp.symlink_to(real_tmp)
+
+    @contextlib.contextmanager
+    def _aliased_tempdir(prefix=""):
+        sub = real_tmp / f"{prefix}sub"
+        sub.mkdir(exist_ok=True)
+        yield str(alias_tmp / sub.name)
+
+    monkeypatch.setattr(mf_mod.tempfile, "TemporaryDirectory", _aliased_tempdir)
+    resp = await client.post(
+        f"/api/media/{media_id}/scalable-export",
+        json={"format": "png", "dpi": 100},
+    )
+    assert resp.status_code == 200, resp.text
+    exported = Image.open(io.BytesIO(resp.content))
+    assert exported.size == (500, 700)
+
+
+def test_pinned_root_fd_rejects_symlink_root_and_survives_root_replacement(tmp_path):
+    """S2 (B2): open_confined_root_fd rejects symlink roots and resists post-open root swap."""
+    import os
+    import scalable_image_worker as worker_mod
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sym_root = tmp_path / "sym_root"
+    sym_root.symlink_to(outside)
+
+    with pytest.raises(PermissionError):
+        worker_mod.open_confined_root_fd(sym_root)
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    root_fd = worker_mod.open_confined_root_fd(workspace)
+    try:
+        # Swap the workspace pathname to point at outside AFTER root_fd is pinned
+        moved = tmp_path / "ws_moved"
+        workspace.rename(moved)
+        workspace.symlink_to(outside)
+
+        fd = worker_mod.open_confined_write_fd(None, Path("sub/safe.txt"), root_fd=root_fd)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(b"SAFE")
+
+        assert (moved / "sub" / "safe.txt").read_bytes() == b"SAFE"
+        assert not (outside / "sub" / "safe.txt").exists()
+    finally:
+        os.close(root_fd)
+
+
+def test_worker_memory_limit_rejects_nonpositive_and_missing_resource_module(monkeypatch):
+    """S12: Reject nonpositive memory budgets and fail closed if POSIX resource module cannot be imported."""
+    import sys
+    import scalable_image_worker as worker_mod
+
+    for bad in (0, -1, -1024):
+        with pytest.raises(ScalableImageSandboxError, match="positive"):
+            worker_mod._clean_worker_env(
+                "/tmp",
+                fonts_dir=None,
+                cpu_limit=10,
+                memory_limit_bytes=bad,
+                include_backend_pythonpath=False,
+            )
+
+    for bad_env in ("0", "-512"):
+        monkeypatch.setenv("STIMMA_SCALABLE_MEMORY_LIMIT_BYTES", bad_env)
+        with pytest.raises(ScalableImageSandboxError, match="positive"):
+            worker_mod._apply_posix_rlimits()
+
+    monkeypatch.setenv("STIMMA_SCALABLE_MEMORY_LIMIT_BYTES", str(512 * 1024 * 1024))
+    monkeypatch.setitem(sys.modules, "resource", None)
+    with pytest.raises(ScalableImageSandboxError, match="resource module"):
+        worker_mod._apply_posix_rlimits()
+
+
+@pytest.mark.asyncio
+async def test_scalable_revision_creates_asset_snapshot_with_weak_source_binding(
+    client, db_session, tmp_path
+):
+    """Pinned media on a promoted Scalable Image creates AssetSnapshot (strong MediaOwner + weak source binding)."""
+    from database import AssetSnapshot
+
+    photo_path = tmp_path / "photo.png"
+    Image.new("RGB", (64, 64), (30, 120, 210)).save(photo_path)
+    out_png = tmp_path / "invite_with_photo.png"
+    worker_res = await run_scalable_worker({
+        "mode": "render",
+        "program_source": CARD_PROGRAM,
+        "filename": "invite.py",
+        "staged_images": {"photo": str(photo_path)},
+        "dpi": 72,
+        "output_path": str(out_png),
+    })
+
+    async with db_session() as session:
+        photo_item = await create_media_item(
+            session,
+            file_path=photo_path,
+            file_hash=hashlib.sha256(photo_path.read_bytes()).hexdigest(),
+            width=64,
+            height=64,
+        )
+        await stage_managed_media(session, media=photo_item, profile_id="default")
+        photo_asset = await create_asset_from_media(session, media_id=photo_item.id, title="Hero Photo")
+
+        card_item = await create_media_item(
+            session,
+            file_path=out_png,
+            file_hash=hashlib.sha256(out_png.read_bytes()).hexdigest(),
+            width=worker_res["width"],
+            height=worker_res["height"],
+        )
+        await stage_managed_media(session, media=card_item, profile_id="default")
+        await attach_scalable_source(
+            session,
+            media=card_item,
+            profile_id="default",
+            program_source=CARD_PROGRAM,
+            filename="invite.py",
+            worker_result=worker_res,
+            pinned_media={"photo": photo_item.id},
+            font_files=[],
+        )
+        card_asset = await create_asset_from_media(session, media_id=card_item.id, title="Gala Invite")
+        await session.commit()
+
+        snaps = (
+            await session.execute(
+                select(AssetSnapshot).where(
+                    AssetSnapshot.owner_kind == "revision",
+                    AssetSnapshot.owner_id == str(card_asset.current_revision_id),
+                    AssetSnapshot.deleted_at.is_(None),
+                )
+            )
+        ).scalars().all()
+        assert len(snaps) == 1
+        snap = snaps[0]
+        assert snap.media_id == photo_item.id
+        assert snap.role == "scalable_prop:photo"
+        assert snap.source_asset_id == photo_asset.id
+        assert snap.source_revision_id == photo_asset.current_revision_id
+
+        snap_owner = await session.scalar(
+            select(MediaOwner).where(
+                MediaOwner.media_id == photo_item.id,
+                MediaOwner.root_kind == "asset_snapshot",
+                MediaOwner.root_id == str(snap.id),
+                MediaOwner.deleted_at.is_(None),
+            )
+        )
+        assert snap_owner is not None
+
+        photo_asset_id = photo_asset.id
+        card_media_id = card_item.id
+        snap_id = snap.id
+
+    # Deleting the source photo Asset tombstones the weak source bindings while keeping the pinned Media alive
+    await _delete_asset(client, photo_asset_id)
+    async with db_session() as session:
+        refreshed_snap = await session.get(AssetSnapshot, snap_id)
+        assert refreshed_snap is not None
+        assert refreshed_snap.source_asset_id is None
+        assert refreshed_snap.source_revision_id is None
+
+    # Scalable Image still exports cleanly using the retained snapshot Media
+    resp = await client.post(
+        f"/api/media/{card_media_id}/scalable-export",
+        json={"format": "png", "dpi": 100},
+    )
+    assert resp.status_code == 200, resp.text
+
+    # Round 5 Item 9: committing a new revision and restoring the original Scalable revision preserves
+    # scalable sidecars, AssetSnapshots, and production export on the restored MediaItem.
+    from asset_service import commit_revision, restore_revision_as_latest
+    from database import Asset
+
+    async with db_session() as session:
+        v2_png = tmp_path / "plain_v2.png"
+        Image.new("RGB", (64, 64), (200, 50, 50)).save(v2_png)
+        v2_media = await create_media_item(
+            session,
+            file_path=v2_png,
+            file_hash=hashlib.sha256(v2_png.read_bytes()).hexdigest(),
+            width=64,
+            height=64,
+        )
+        await stage_managed_media(session, media=v2_media, profile_id="default")
+        orig_rev_id = (await session.get(Asset, card_asset.id)).current_revision_id
+        await commit_revision(session, asset_id=card_asset.id, media_id=v2_media.id, note="plain v2")
+        restored_rev = await restore_revision_as_latest(session, asset_id=card_asset.id, revision_id=orig_rev_id)
+        await session.commit()
+
+        restored_snaps = (
+            await session.execute(
+                select(AssetSnapshot).where(
+                    AssetSnapshot.owner_kind == "revision",
+                    AssetSnapshot.owner_id == str(restored_rev.id),
+                    AssetSnapshot.deleted_at.is_(None),
+                )
+            )
+        ).scalars().all()
+        assert len(restored_snaps) == 1
+        assert restored_snaps[0].media_id == photo_item.id
+        assert restored_snaps[0].role == "scalable_prop:photo"
+        restored_media_id = restored_rev.primary_media_id
+
+    resp_restored = await client.post(
+        f"/api/media/{restored_media_id}/scalable-export",
+        json={"format": "png", "dpi": 100},
+    )
+    assert resp_restored.status_code == 200, resp_restored.text
+
+
+

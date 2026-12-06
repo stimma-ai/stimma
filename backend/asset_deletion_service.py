@@ -534,6 +534,21 @@ async def permanently_delete_asset(
     await session.flush()
 
     collectible = await unowned_media(session, candidate_media_ids)
+    from scalable_image_bundle import release_scalable_owners_for_media
+    seen_collectible_ids = {media.id for media in collectible}
+    frontier = list(seen_collectible_ids)
+    while frontier:
+        released_inputs = await release_scalable_owners_for_media(session, frontier)
+        newly_candidate = [mid for mid in released_inputs if mid not in seen_collectible_ids]
+        if not newly_candidate:
+            break
+        candidate_media_ids.update(newly_candidate)
+        more_collectible = await unowned_media(session, newly_candidate)
+        frontier = [media.id for media in more_collectible if media.id not in seen_collectible_ids]
+        for media in more_collectible:
+            if media.id not in seen_collectible_ids:
+                seen_collectible_ids.add(media.id)
+                collectible.append(media)
     collectible_ids = {media.id for media in collectible}
     retained_media_ids = sorted(candidate_media_ids - collectible_ids)
     if existing_operation is None:

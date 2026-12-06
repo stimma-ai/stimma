@@ -1707,11 +1707,16 @@ class GenerationQueue:
         array_keys = {'input_images', 'input_videos', 'input_audios'}
 
         processed = dict(parameters)
-        bindings = dict(parameters.get("_media_sidecars") or {})
+        processed.pop("_media_sidecars", None)
+        bindings: Dict[str, Any] = {}
         from media_sidecars import companions_for_media
+        from scalable_image_bundle import SCALABLE_INTERNAL_FORMATS
 
         async def bind(path, media_id):
-            companions = await companions_for_media(session, media_id, get_current_profile())
+            companions = [
+                c for c in await companions_for_media(session, media_id, get_current_profile())
+                if c.get("format") not in SCALABLE_INTERNAL_FORMATS
+            ]
             if companions:
                 bindings[path] = companions
 
@@ -1753,13 +1758,30 @@ class GenerationQueue:
         return processed
 
     async def _resolve_nested_media_ids(
-        self, session: AsyncSession, parameters: Dict[str, Any], schema: Optional[Dict[str, Any]],
+        self,
+        session: AsyncSession,
+        parameters: Dict[str, Any],
+        schema: Optional[Dict[str, Any]],
+        *,
+        existing_sidecars: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Keep companion ownership while resolving library references to transport paths."""
         from utils.schema_media import map_media_leaves
         from media_sidecars import companions_for_media
+        from scalable_image_bundle import SCALABLE_INTERNAL_FORMATS
 
-        bindings = dict(parameters.get("_media_sidecars") or {})
+        sanitized_params = {k: v for k, v in parameters.items() if k != "_media_sidecars"}
+        bindings: Dict[str, Any] = {}
+        for path_key, records in (existing_sidecars or {}).items():
+            if not isinstance(records, list):
+                continue
+            filtered = [
+                c for c in records
+                if isinstance(c, dict) and c.get("format") not in SCALABLE_INTERNAL_FORMATS
+            ]
+            if filtered:
+                bindings[path_key] = filtered
+
         async def resolve(value, _leaf, path):
             media_id = coerce_media_ref(value)
             if media_id is None:
@@ -1768,12 +1790,15 @@ class GenerationQueue:
             if not resolved:
                 raise ValueError(f"Media {media_id} is unavailable")
             if resolved:
-                companions = await companions_for_media(session, media_id, get_current_profile())
+                companions = [
+                    c for c in await companions_for_media(session, media_id, get_current_profile())
+                    if c.get("format") not in SCALABLE_INTERNAL_FORMATS
+                ]
                 if companions:
                     bindings[resolved] = companions
             return resolved or value
 
-        processed = await map_media_leaves(parameters, schema, resolve)
+        processed = await map_media_leaves(sanitized_params, schema, resolve)
         # Top-level media pickers (any name: the schema's `x-control` says it's
         # media) take library ids the same way, as ints or digit strings.
         from utils.schema_media import PICKER_KINDS
@@ -3948,8 +3973,14 @@ class GenerationQueue:
                         raise ValueError(f"Start frame {first} is no longer available")
                     exec_params['input_images'] = [source, *others]
                 exec_params = await self._resolve_media_ids_in_params(resolve_session, exec_params)
+                resolved_sidecars = exec_params.pop("_media_sidecars", None)
                 tool_schema = getattr(tool, "parameter_schema", None) if tool else None
-                exec_params = await self._resolve_nested_media_ids(resolve_session, exec_params, tool_schema)
+                exec_params = await self._resolve_nested_media_ids(
+                    resolve_session,
+                    exec_params,
+                    tool_schema,
+                    existing_sidecars=resolved_sidecars,
+                )
 
             if crop_shape:
                 source, *other_images = exec_params['input_images']

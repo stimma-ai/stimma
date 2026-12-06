@@ -227,6 +227,10 @@ async def _stage_sidecar_objects(session, media_ids, items):
         if media_id in by_media:
             by_media[media_id].sidecar_objects = json.dumps(entries)
     await session.execute(delete(MediaSidecar).where(MediaSidecar.media_id.in_(media_ids)))
+    from scalable_image_bundle import release_scalable_owners_for_media
+    released_inputs = await release_scalable_owners_for_media(session, media_ids)
+    if released_inputs:
+        await queue_released_media(session, released_inputs)
 
 
 async def _retained_storage_ids(session, storage_ids: set[int]) -> set[int]:

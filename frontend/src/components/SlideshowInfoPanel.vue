@@ -577,6 +577,7 @@ import ActionRow from './ui/ActionRow.vue'
 import Tooltip from './ui/Tooltip.vue'
 import { getApiBase, isDesktop } from '../apiConfig'
 import { formatRelativeTime, getRemainingTimeColor } from '../utils/timeFormat'
+import { formatPhysicalSize, getScalableSource, isScalableInternalSidecar } from '../utils/scalableImage'
 import { useExpirationClock } from '../composables/useExpirationClock'
 import { useMediaContextMenu } from '../composables/useMediaContextMenu'
 import { useProvenanceBuilder } from '../composables/useMediaProvenance'
@@ -1005,7 +1006,19 @@ const fileInfoRows = computed(() => {
   const rows = factRows(provenance.value.fileFacts).map(row => (
     row.key === 'name' ? { ...row, actions: true } : row
   ))
-  const companions = m.sidecars || []
+  const scalable = getScalableSource(m)
+  if (scalable) {
+    const physical = formatPhysicalSize(scalable)
+    const value = physical ? `Scalable · ${physical}` : 'Scalable'
+    const resIdx = rows.findIndex((r) => r.key === 'resolution')
+    const scalableRow = { key: 'resolution', label: 'Resolution', value, mono: false, valueClass: 'text-content-secondary' }
+    if (resIdx >= 0) {
+      rows.splice(resIdx, 1, scalableRow)
+    } else {
+      rows.push(scalableRow)
+    }
+  }
+  const companions = (m.sidecars || []).filter((c) => !isScalableInternalSidecar(c))
   if (companions.length) {
     const labels = [...new Set(companions.map((c) => c.display_label || c.format))].join(', ')
     const status = companions.every((c) => c.status === 'available') ? 'available' : 'some unavailable'

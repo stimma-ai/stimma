@@ -8,7 +8,14 @@ import type { Component } from 'vue'
 // labels truncate. An option's `count` reads after its label, quieter.
 defineProps<{
   modelValue: string | number
-  options: Array<{ label: string; value: string | number; icon?: Component; count?: number | string }>
+  options: Array<{
+    label: string
+    value: string | number
+    icon?: Component
+    count?: number | string
+    disabled?: boolean
+    title?: string
+  }>
   ariaLabel?: string
   block?: boolean
 }>()
@@ -28,15 +35,20 @@ const emit = defineEmits<{ 'update:modelValue': [value: string | number] }>()
       type="button"
       role="radio"
       :aria-checked="modelValue === option.value"
+      :aria-disabled="option.disabled || undefined"
+      :disabled="option.disabled"
+      :title="option.title"
       :data-segment="option.value"
       :class="[
         'inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium tabular-nums transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60',
         block ? 'flex-1 min-w-0 justify-center whitespace-nowrap px-2 coarse:py-2 coarse:text-[13px]' : '',
-        modelValue === option.value
-          ? 'bg-overlay-medium text-content'
-          : 'text-content-secondary hover:bg-overlay-subtle hover:text-content'
+        option.disabled
+          ? 'opacity-40 cursor-not-allowed text-content-muted'
+          : modelValue === option.value
+            ? 'bg-overlay-medium text-content'
+            : 'text-content-secondary hover:bg-overlay-subtle hover:text-content'
       ]"
-      @click="emit('update:modelValue', option.value)"
+      @click="!option.disabled && emit('update:modelValue', option.value)"
     >
       <component :is="option.icon" v-if="option.icon" class="h-icon-inline w-icon-inline flex-shrink-0" />
       <span v-if="block" class="truncate">{{ option.label }}</span>

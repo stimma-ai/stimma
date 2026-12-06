@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import mimetypes
 import os
@@ -20,6 +21,10 @@ from database import ManagedArtifact, MediaItem, MediaSidecar, StorageObject
 from trash_service import TrashService
 
 log = get_logger(__name__)
+
+_staged_object_keys_var: contextvars.ContextVar[set[str] | None] = contextvars.ContextVar(
+    "stimma_staged_object_keys", default=None
+)
 
 
 class StorageServiceError(RuntimeError):
@@ -163,6 +168,30 @@ def _install_editor_sidecar(source: Path, compatibility_path: Path) -> None:
         temp.unlink(missing_ok=True)
 
 
+async def _run_shielded_to_thread(fn, *args):
+    """Run a disk-install step in the thread pool and wait for completion on cancellation.
+
+    Calling ``fut.cancel()`` on a ``run_in_executor`` asyncio Future returns ``True``
+    even when the worker thread is already executing, which lets caller rollback run
+    before the thread publishes its file. Shielding and awaiting until ``fut.done()``
+    guarantees the thread has finished writing before ``CancelledError`` propagates.
+    """
+    fut = asyncio.get_running_loop().run_in_executor(None, fn, *args)
+    try:
+        return await asyncio.shield(fut)
+    except asyncio.CancelledError:
+        while not fut.done():
+            try:
+                await asyncio.shield(fut)
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                break
+        if not fut.cancelled():
+            fut.exception()
+        raise
+
+
 async def stage_managed_object(session, *, source, profile_id, mime_type=None, expected_hash=None):
     """Install arbitrary bytes in managed CAS; callers own the retention edge."""
     source = Path(source)
@@ -174,7 +203,10 @@ async def stage_managed_object(session, *, source, profile_id, mime_type=None, e
     if storage is not None and storage.state == "deleting":
         raise StorageServiceError("Managed object deletion is in progress")
     destination = object_path(profile_id, key)
-    await asyncio.to_thread(_install_verified, source, destination, actual_hash)
+    tracker = _staged_object_keys_var.get()
+    if tracker is not None:
+        tracker.add(key)
+    await _run_shielded_to_thread(_install_verified, source, destination, actual_hash)
     if storage is None:
         storage = StorageObject(kind="managed", object_key=key, expected_hash=actual_hash,
                                 file_size=await asyncio.to_thread(_payload_size, source), mime_type=mime_type,
@@ -258,8 +290,8 @@ async def stage_managed_media(
     compatibility_path = media_compatibility_path(
         profile_id, media.id, media.original_filename
     )
-    await asyncio.to_thread(_install_media_link, destination, compatibility_path)
-    await asyncio.to_thread(_install_editor_sidecar, source, compatibility_path)
+    await _run_shielded_to_thread(_install_media_link, destination, compatibility_path)
+    await _run_shielded_to_thread(_install_editor_sidecar, source, compatibility_path)
     media.storage_object_id = storage.id
     # PortableProfilePath contracts this runtime path when it is persisted.
     media.file_path = str(compatibility_path)

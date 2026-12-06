@@ -3,14 +3,14 @@ revision = 3
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.15' and sys_platform == 'darwin'",
-    "python_full_version == '3.14.*' and sys_platform == 'darwin'",
     "python_full_version >= '3.15' and platform_machine == 'aarch64' and sys_platform == 'linux'",
-    "python_full_version == '3.14.*' and platform_machine == 'aarch64' and sys_platform == 'linux'",
     "python_full_version >= '3.15' and platform_machine != 'aarch64' and sys_platform == 'linux'",
-    "python_full_version == '3.14.*' and platform_machine != 'aarch64' and sys_platform == 'linux'",
     "python_full_version >= '3.15' and sys_platform == 'win32'",
-    "python_full_version == '3.14.*' and sys_platform == 'win32'",
     "python_full_version >= '3.15' and sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32'",
+    "python_full_version == '3.14.*' and sys_platform == 'darwin'",
+    "python_full_version == '3.14.*' and platform_machine == 'aarch64' and sys_platform == 'linux'",
+    "python_full_version == '3.14.*' and platform_machine != 'aarch64' and sys_platform == 'linux'",
+    "python_full_version == '3.14.*' and sys_platform == 'win32'",
     "python_full_version == '3.14.*' and sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32'",
     "python_full_version == '3.13.*' and sys_platform == 'darwin'",
     "python_full_version == '3.13.*' and platform_machine == 'aarch64' and sys_platform == 'linux'",
@@ -820,6 +820,22 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/06/9e/d89f0c24d78812bad0b4150d9a432925aa756b4bfeb4ef4815fe6ff8f2a6/ddgs-9.11.3.tar.gz", hash = "sha256:6098c030d6806217260071d85e38d9b94b99fe326a3c40ebf5de25f620528ae2", size = 34776, upload-time = "2026-03-11T07:12:02.041Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/0b/9d/018d745128a9a33aff3e6b8f0260f7b970784d4b31573d36ee233b2e4db1/ddgs-9.11.3-py3-none-any.whl", hash = "sha256:596d656d00219b4748d839de1fa9a9c3eb5dd36db07365331f7526201115f18a", size = 43691, upload-time = "2026-03-11T07:12:00.21Z" },
+]
+
+[[package]]
+name = "doodla"
+version = "0.1.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/68/e2/a2b453840d3ca964aebb2d6f0ee59aa0d0cfb355cfe2058afa5296a21e3e/doodla-0.1.0.tar.gz", hash = "sha256:a84ffdc5dcc92d9f90738b182439d189eef6b17f24bc9c25425e58b026a3275e", size = 4559777, upload-time = "2026-12-06T02:03:37.7Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/34/07/74779db560d6c594ba33bf9dad8ae0f417e4c47935ee21ca25e36b5d7c49/doodla-0.1.0-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:37eaf69c37099b3da2f8f7ed5b3371fd220dba6ca5c5e9996e374a61579c837d", size = 9060585, upload-time = "2026-12-06T02:03:26.789Z" },
+    { url = "https://files.pythonhosted.org/packages/d7/af/c7f2a26691a687e112fc2c4b641435c2506487adf1acfc483b58b70e7415/doodla-0.1.0-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:cf8a44cdef05daaee4d43a47569c37422964b6f42a99c03c686ae769c547f849", size = 8455637, upload-time = "2026-12-06T02:03:29.254Z" },
+    { url = "https://files.pythonhosted.org/packages/87/70/f5044b8794b0427bc8c65454a148dbb45ff1d26c9396aac3ab23c2f4e7df/doodla-0.1.0-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:6a32bc8e05b7a683783034191674de91388893621b4c1a3ad765caf74155c8f7", size = 8567961, upload-time = "2026-12-06T02:03:31.547Z" },
+    { url = "https://files.pythonhosted.org/packages/62/6d/a1bb7b16e1744482c39e40bdfd37d0b3887e1fd2e49ac7a9d890793e0ec6/doodla-0.1.0-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:59f57ea493ef63f3c8e78e558a5c9c95d454100e62859e42087845239438985b", size = 9364466, upload-time = "2026-12-06T02:03:33.559Z" },
+    { url = "https://files.pythonhosted.org/packages/ab/70/7117de78af07b8922710ccf571efa2ccca89eaa0a05fc39fe3aad27792cb/doodla-0.1.0-cp310-abi3-win_amd64.whl", hash = "sha256:0e7b415a8b87eb33ac38bf357f3a981d9c4cf9e1bd0509ef785a55e49ecebdff", size = 10054653, upload-time = "2026-12-06T02:03:35.664Z" },
 ]
 
 [[package]]
@@ -1997,14 +2013,14 @@ version = "1.18.0"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
     "python_full_version >= '3.15' and sys_platform == 'darwin'",
-    "python_full_version == '3.14.*' and sys_platform == 'darwin'",
     "python_full_version >= '3.15' and platform_machine == 'aarch64' and sys_platform == 'linux'",
-    "python_full_version == '3.14.*' and platform_machine == 'aarch64' and sys_platform == 'linux'",
     "python_full_version >= '3.15' and platform_machine != 'aarch64' and sys_platform == 'linux'",
-    "python_full_version == '3.14.*' and platform_machine != 'aarch64' and sys_platform == 'linux'",
     "python_full_version >= '3.15' and sys_platform == 'win32'",
-    "python_full_version == '3.14.*' and sys_platform == 'win32'",
     "python_full_version >= '3.15' and sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32'",
+    "python_full_version == '3.14.*' and sys_platform == 'darwin'",
+    "python_full_version == '3.14.*' and platform_machine == 'aarch64' and sys_platform == 'linux'",
+    "python_full_version == '3.14.*' and platform_machine != 'aarch64' and sys_platform == 'linux'",
+    "python_full_version == '3.14.*' and sys_platform == 'win32'",
     "python_full_version == '3.14.*' and sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32'",
     "python_full_version == '3.13.*' and sys_platform == 'darwin'",
     "python_full_version == '3.13.*' and platform_machine == 'aarch64' and sys_platform == 'linux'",
@@ -3602,6 +3618,7 @@ dependencies = [
     { name = "claude-agent-sdk" },
     { name = "cryptography" },
     { name = "ddgs" },
+    { name = "doodla" },
     { name = "fastapi" },
     { name = "ffmpeg-python" },
     { name = "filelock" },
@@ -3662,6 +3679,7 @@ requires-dist = [
     { name = "claude-agent-sdk", specifier = ">=0.2.189,<0.3" },
     { name = "cryptography", specifier = ">=50.0.0" },
     { name = "ddgs", specifier = ">=8.0" },
+    { name = "doodla", specifier = ">=0.1.0,<0.2" },
     { name = "fastapi", specifier = ">=0.115,<1" },
     { name = "ffmpeg-python", specifier = "==0.2.0" },
     { name = "filelock", specifier = ">=4.2.1,<5" },

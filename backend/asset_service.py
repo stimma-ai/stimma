@@ -245,6 +245,10 @@ async def create_asset_from_media(
         await mirror_media_associations_to_asset(
             session, media_id=media.id, asset_id=asset.id
         )
+    if not assume_new:
+        from scalable_image_bundle import attach_scalable_revision_snapshots
+
+        await attach_scalable_revision_snapshots(session, revision=revision)
     await session.flush()
     return asset
 
@@ -315,6 +319,9 @@ async def commit_revision(
         role="primary",
         idempotency_key=idempotency_key,
     )
+    from scalable_image_bundle import attach_scalable_revision_snapshots
+
+    await attach_scalable_revision_snapshots(session, revision=revision)
     asset.current_revision_id = revision.id
     asset.updated_at = datetime.utcnow()
     await session.flush()
@@ -510,6 +517,13 @@ async def restore_revision_as_latest(
     restored_media = MediaItem(**values)
     session.add(restored_media)
     await session.flush()
+    from scalable_image_bundle import carry_scalable_media_bundle
+
+    await carry_scalable_media_bundle(
+        session,
+        source_media_id=source_media.id,
+        target_media_id=restored_media.id,
+    )
     revision = await commit_revision(
         session,
         asset_id=asset_id,
