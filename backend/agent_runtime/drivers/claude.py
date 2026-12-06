@@ -107,6 +107,7 @@ class ClaudeSession:
         # The latest top-level request's prompt size: what the conversation fills of the window now.
         # (The result's usage sums every request in the turn, so it can't say this.)
         self._context: Optional[int] = None
+        self._window = 0  # the model's window, as Claude Code last reported it
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -328,9 +329,9 @@ class ClaudeSession:
                 usage = dict(message.usage or {})
                 if self._context:
                     usage["context_tokens"] = self._context
-                window = _context_window(message.model_usage)
-                if window:
-                    usage["context_window"] = window
+                self._window = _context_window(message.model_usage) or self._window
+                if self._window:
+                    usage["context_window"] = self._window
                 yield TurnEnded(
                     session_id=message.session_id, subtype=message.subtype, is_error=bool(message.is_error),
                     result=message.result, taken_in=getattr(message, "user_message_uuids", None),

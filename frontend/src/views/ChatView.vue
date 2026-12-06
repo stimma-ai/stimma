@@ -223,7 +223,7 @@
               <button @click="fetchDebugMessages" class="text-[10px] text-content-muted hover:text-content-secondary">refresh</button>
             </div>
             <!-- Token usage from last LLM call -->
-            <div v-if="llmUsage" class="flex items-center gap-3">
+            <div v-if="llmUsage?.context_tokens" class="flex items-center gap-3">
               <div class="flex-1 h-1.5 bg-surface-raised rounded-full overflow-hidden">
                 <div
                   class="h-full rounded-full transition-all duration-300"
