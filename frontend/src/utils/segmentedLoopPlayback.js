@@ -170,7 +170,6 @@ export class SegmentedLoopPlayback {
         if (variant.bandwidth * 1.7 < this.bandwidth) selected = variant
       }
     }
-    if (selected === renditions[renditions.length - 1]) slowConnection = false
     return selected
   }
 
