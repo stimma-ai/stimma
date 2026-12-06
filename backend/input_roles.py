@@ -156,20 +156,72 @@ def _all_change(count: int) -> List[InputRole]:
     return [InputRole(n, CHANGE, "the picture being changed") for n in range(1, count + 1)]
 
 
+def _role_messages(prompt: str, instructions: Optional[str], count: int) -> List[Dict[str, str]]:
+    listing = ", ".join(f"image {n}" for n in range(1, count + 1))
+    request = prompt.strip()
+    if instructions and instructions.strip():
+        request += f"\n\nThe user's notes on how to write it: {instructions.strip()}"
+    return [
+        {"role": "system", "content": _SYSTEM_PROMPT},
+        {"role": "user", "content": f"The model receives {count} input image{'s' if count != 1 else ''}: "
+                                    f"{listing}.\n\nRequest:\n{request}"},
+    ]
+
+
 async def classify_input_roles(
     *,
     prompt: str,
     instructions: Optional[str],
     count: int,
-    llm_config: Any,
+    llm_config: Any = None,
+    scope_key: Optional[str] = None,
+    profile_id: Optional[str] = None,
+    project_id: Optional[int] = None,
+    session_id: Optional[str] = None,
 ) -> List[InputRole]:
     """The role of each of the `count` input images (1-based, in order), from the
-    prompt as the user typed it. Asked once per prompt, notes, count and chat
-    model. A failed or unreadable answer degrades to every image being changed
-    (an edit) and is not kept, so the next submit asks again. Callers asking the
-    same question at once (a batch's children) share one call and one answer."""
+    prompt as the user typed it. When ``scope_key`` is given, reuses any roles
+    already determined by the Fluent parent session or asks the parent session
+    directly (bypassing global disk/memory caches so context stays in the session).
+    A failed or unreadable answer degrades to every image being changed (an edit)
+    and is not kept, so the next submit asks again."""
     if count <= 0:
         return []
+    from prompt_programs import session as fluent_session
+    sk = fluent_session.normalize_scope_key(scope_key)
+    if sk:
+        from core.profile_context import get_current_profile
+        effective_profile = profile_id or get_current_profile()
+        if session_id:
+            if not await fluent_session.is_session_live(sk, session_id, profile_id=effective_profile):
+                return _all_change(count)
+            sid = session_id
+        else:
+            sid = await fluent_session.live_session_id(
+                sk, profile_id=effective_profile, project_id=project_id, create=True,
+            )
+        hit = fluent_session.get_input_roles(
+            sk, prompt, count, profile_id=effective_profile, instructions=instructions, session_id=sid,
+        )
+        if hit is not None:
+            return hit
+        flight_key = f"session:{effective_profile}:{sk}:{sid}:{_cache_key(prompt, instructions, count, None)}"
+        pending = _asking.get(flight_key)
+        if pending is None:
+            pending = asyncio.ensure_future(
+                _ask_in_session(
+                    sk,
+                    prompt,
+                    instructions,
+                    count,
+                    profile_id=effective_profile,
+                    project_id=project_id,
+                    session_id=sid,
+                )
+            )
+            _asking[flight_key] = pending
+            pending.add_done_callback(lambda _f, k=flight_key: _asking.pop(k, None))
+        return list(await asyncio.shield(pending))
     try:
         writer = llm_config.get_model() if hasattr(llm_config, "get_model") else None
     except Exception:
@@ -187,18 +239,54 @@ async def classify_input_roles(
     return list(await asyncio.shield(pending))
 
 
+async def _ask_in_session(
+    scope_key: str,
+    prompt: str,
+    instructions: Optional[str],
+    count: int,
+    *,
+    profile_id: Optional[str] = None,
+    project_id: Optional[int] = None,
+    session_id: Optional[str] = None,
+) -> List[InputRole]:
+    from prompt_programs import session as fluent_session
+
+    messages = _role_messages(prompt, instructions, count)
+    try:
+        label = f"Input image roles ({count} image{'s' if count != 1 else ''})"
+        with fluent_session.trace_call("input_roles", label):
+            answer = await fluent_session.ask_parent(
+                scope_key,
+                messages,
+                profile_id=profile_id,
+                project_id=project_id,
+                expected_session_id=session_id,
+            )
+    except Exception as e:
+        log.warning(f"input roles: parent session call failed ({type(e).__name__}); treating inputs as edits")
+        return _all_change(count)
+    roles = parse_roles(answer, count)
+    if roles is None:
+        log.warning("input roles: unreadable parent session answer; treating inputs as edits")
+        return _all_change(count)
+    log.info("input roles (session): " + ", ".join(f"{r.image}={r.role}" for r in roles))
+    if not session_id or await fluent_session.is_session_live(scope_key, session_id, profile_id=profile_id):
+        fluent_session.record_input_roles(
+            scope_key,
+            prompt,
+            count,
+            roles,
+            profile_id=profile_id,
+            instructions=instructions,
+            session_id=session_id,
+        )
+    return roles
+
+
 async def _ask(key: str, prompt: str, instructions: Optional[str], count: int, llm_config: Any) -> List[InputRole]:
     from llm import llm_complete_text
 
-    listing = ", ".join(f"image {n}" for n in range(1, count + 1))
-    request = prompt.strip()
-    if instructions and instructions.strip():
-        request += f"\n\nThe user's notes on how to write it: {instructions.strip()}"
-    messages = [
-        {"role": "system", "content": _SYSTEM_PROMPT},
-        {"role": "user", "content": f"The model receives {count} input image{'s' if count != 1 else ''}: "
-                                    f"{listing}.\n\nRequest:\n{request}"},
-    ]
+    messages = _role_messages(prompt, instructions, count)
     try:
         answer = await llm_complete_text(config=llm_config, messages=messages, max_tokens=400, temperature=0.0)
     except Exception as e:
@@ -214,13 +302,86 @@ async def _ask(key: str, prompt: str, instructions: Optional[str], count: int, l
     return roles
 
 
-async def roles_for_submit(*, prompt: str, instructions: Optional[str], count: int,
-                           project_id: Optional[int]) -> Optional[List[InputRole]]:
+async def read_in_session(
+    *,
+    prompt: str,
+    count: int,
+    scope_key: str,
+    profile_id: Optional[str] = None,
+    project_id: Optional[int] = None,
+    instructions: Optional[str] = None,
+    session_id: Optional[str] = None,
+) -> List[InputRole]:
+    """Determine input-image roles inside the Fluent parent session during prepare."""
+    if count <= 0 or not (prompt or "").strip():
+        return []
+    return await classify_input_roles(
+        prompt=prompt,
+        instructions=instructions,
+        count=count,
+        scope_key=scope_key,
+        profile_id=profile_id,
+        project_id=project_id,
+        session_id=session_id,
+    )
+
+
+async def roles_for_submit(
+    *,
+    prompt: str,
+    instructions: Optional[str],
+    count: int,
+    project_id: Optional[int],
+    scope_key: Optional[str] = None,
+    profile_id: Optional[str] = None,
+    session_id: Optional[str] = None,
+) -> Optional[List[InputRole]]:
     """What a submit's input images are for, asked once about the prompt as typed,
-    before anything is drawn or filled. None when there is nothing to ask or no chat
-    model to ask (the improver then fails or falls back as it always has)."""
+    before anything is drawn or filled. Reuses roles already determined during the
+    Fluent parent read when ``scope_key`` is set. None when there is nothing to ask
+    or no chat model to ask (the improver then fails or falls back as it always has)."""
     if count <= 0 or not prompt.strip():
         return None
+    from prompt_programs import session as fluent_session
+    sk = fluent_session.normalize_scope_key(scope_key)
+    if sk:
+        if session_id:
+            if not await fluent_session.is_session_live(sk, session_id, profile_id=profile_id):
+                return None
+            sid = session_id
+        else:
+            sid = await fluent_session.live_session_id(
+                sk, profile_id=profile_id, project_id=project_id, create=False,
+            )
+        if sid.startswith(("chat:", "mem:")):
+            hit = fluent_session.get_input_roles(
+                sk, prompt, count, profile_id=profile_id, instructions=instructions, session_id=sid,
+            )
+            if hit is not None:
+                return hit
+            # Also reuse baseline roles read by the parent during prepare when no custom instructions
+            # alter the intent, or verify the model is configured before asking the parent session.
+            if not (instructions or "").strip():
+                base = fluent_session.get_input_roles(
+                    sk, prompt, count, profile_id=profile_id, instructions=None, session_id=sid,
+                )
+                if base is not None:
+                    return base
+        from llm_resolver import get_effective_llm_config
+        try:
+            await get_effective_llm_config("tool_assistant", project_id)
+        except Exception as e:
+            log.info(f"input roles: no chat model to ask ({type(e).__name__})")
+            return None
+        return await classify_input_roles(
+            prompt=prompt,
+            instructions=instructions,
+            count=count,
+            scope_key=sk,
+            profile_id=profile_id,
+            project_id=project_id,
+            session_id=session_id,
+        )
     from llm_resolver import get_effective_llm_config
     try:
         llm_config = await get_effective_llm_config("tool_assistant", project_id)

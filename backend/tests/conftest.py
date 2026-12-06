@@ -462,8 +462,11 @@ async def _end_chat_work() -> None:
         await asyncio.wait(tasks, timeout=10)
     for registry in (background._runs, background._foreground, background._next_id, background._started_here):
         registry.clear()
-    from agent_runtime import scoped
+    from agent_runtime import admission, scoped
+    from prompt_programs import session as fluent_session
+    admission._gates.clear()
     scoped.reset()
+    fluent_session.reset()
 
 
 @pytest.fixture(scope="module")

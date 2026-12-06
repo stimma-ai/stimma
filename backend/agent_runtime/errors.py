@@ -85,17 +85,20 @@ def from_turn(result_text: Optional[str], api_status: Optional[int], subtype: st
     return TurnError("harness_error", "Claude stopped with an error. Try again.", raw=text or subtype)
 
 
-def add(session, chat_id: int, error: TurnError):
+def add(session, chat_id: int, error: TurnError, *, source_item_id: Optional[int] = None):
     """The error card, added to the caller's transaction (the caller commits and broadcasts it)."""
     from database import ChatItem
 
+    meta = error.metadata()
+    if isinstance(source_item_id, int):
+        meta["source_item_id"] = source_item_id
     item = ChatItem(chat_id=chat_id, item_type="error", message_text=error.message,
-                    item_metadata=json.dumps(error.metadata()))
+                    item_metadata=json.dumps(meta))
     session.add(item)
     return item
 
 
-async def write(session, ws_manager, chat_id: int, error: TurnError) -> None:
-    item = add(session, chat_id, error)
+async def write(session, ws_manager, chat_id: int, error: TurnError, *, source_item_id: Optional[int] = None) -> None:
+    item = add(session, chat_id, error, source_item_id=source_item_id)
     await session.commit()
     await ws_manager.broadcast("chat_item_created", {"chat_id": chat_id, "item": item.to_dict()})

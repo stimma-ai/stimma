@@ -76,6 +76,9 @@ export interface ProgramChoice {
     `{key: null, unsupported: mode}`. */
 export interface PreparedProgram {
   key: string | null
+  /** Stable program identity (excluding tab scope and Fluent chat session), used for
+      replay compatibility ("Same draws, new seed") across sessions and pre-upgrade images. */
+  replay_key?: string | null
   slots: ProgramSlot[]
   choices: ProgramChoice[]
   /** Some slot is still being read or written. */

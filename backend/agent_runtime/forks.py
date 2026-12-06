@@ -647,6 +647,9 @@ async def run_forked_turn(
         ctx_block = _format_context_block(kind, context)
         parent_actor = actors.existing(profile_id, parent_chat_id)
         parent_busy = bool(parent_actor is not None and parent_actor.running)
+        included_user_ids = [i.id for i in prior_items if i.item_type == "user_message"]
+        parent_turn_count = len(included_user_ids)
+        parent_anchor_item_id = included_user_ids[-1] if included_user_ids else None
 
         if route.kind == "claude":
             _check_plan_hold("claude", parent_chat_id)
@@ -656,7 +659,9 @@ async def run_forked_turn(
                 text=text, ctx_block=ctx_block, images=list(images or ()),
                 caller_tools=list(caller_tools or ()), max_turns=eff_max_steps,
                 parent_row=claude_row, parent_revision=parent_revision,
-                parent_busy=parent_busy, prior_items=prior_items, timeout=timeout,
+                parent_busy=parent_busy, prior_items=prior_items,
+                parent_turn_count=parent_turn_count,
+                parent_anchor_item_id=parent_anchor_item_id, timeout=timeout,
             )
 
         if route.kind == "antigravity":
@@ -667,7 +672,9 @@ async def run_forked_turn(
                 text=text, ctx_block=ctx_block, images=list(images or ()),
                 caller_tools=list(caller_tools or ()),
                 parent_row=acp_row, parent_revision=parent_revision,
-                parent_busy=parent_busy, prior_items=prior_items, timeout=timeout,
+                parent_busy=parent_busy, prior_items=prior_items,
+                parent_turn_count=parent_turn_count,
+                parent_anchor_item_id=parent_anchor_item_id, timeout=timeout,
             )
 
         return await _run_pydantic_fork(
@@ -676,19 +683,37 @@ async def run_forked_turn(
             agent_context=(kind.correlation if kind is not None else "main"),
             text=text, ctx_block=ctx_block, images=list(images or ()),
             caller_tools=list(caller_tools or ()), floor=floor, upto=upto,
-            exclude=exclude, prior_items=prior_items, thinking=eff_thinking,
+            exclude=exclude, prior_items=prior_items,
+            parent_turn_count=parent_turn_count,
+            parent_anchor_item_id=parent_anchor_item_id, thinking=eff_thinking,
             max_steps=eff_max_steps, timeout=timeout,
         )
 
 
-def _finish_fork_result(chat_id: int, last_text: str, turn_error: Optional[errors.TurnError],
-                        tool_calls: list, *, forked: bool):
+def _finish_fork_result(
+    chat_id: int,
+    last_text: str,
+    turn_error: Optional[errors.TurnError],
+    tool_calls: list,
+    *,
+    forked: bool,
+    driver: Optional[str] = None,
+    model: Optional[str] = None,
+    fork_mode: Optional[str] = None,
+    fork_reason: Optional[str] = None,
+    parent_turn_count: Optional[int] = None,
+    parent_anchor_item_id: Optional[int] = None,
+    vendor_session_id: Optional[str] = None,
+):
     from .scoped import TurnFailed, TurnResult
 
     if turn_error is not None:
         raise TurnFailed(TurnResult(
             chat_id=chat_id, outcome="error", text=last_text, tool_calls=tool_calls,
             error=turn_error.message, error_code=turn_error.error_type, forked=forked,
+            driver=driver, model=model, fork_mode=fork_mode, fork_reason=fork_reason,
+            parent_turn_count=parent_turn_count, parent_anchor_item_id=parent_anchor_item_id,
+            vendor_session_id=vendor_session_id,
         ))
     refused = False
     if not tool_calls and last_text:
@@ -697,6 +722,9 @@ def _finish_fork_result(chat_id: int, last_text: str, turn_error: Optional[error
     return TurnResult(
         chat_id=chat_id, outcome="completed", text=last_text,
         tool_calls=tool_calls, refused=refused, forked=forked,
+        driver=driver, model=model, fork_mode=fork_mode, fork_reason=fork_reason,
+        parent_turn_count=parent_turn_count, parent_anchor_item_id=parent_anchor_item_id,
+        vendor_session_id=vendor_session_id,
     )
 
 
@@ -717,12 +745,19 @@ async def _run_pydantic_fork(
     upto: int,
     exclude: set[int],
     prior_items: list,
+    parent_turn_count: int = 0,
+    parent_anchor_item_id: Optional[int] = None,
     thinking: bool,
     max_steps: Optional[int],
     timeout: float,
 ):
     from .drivers.pydantic_ai import MAX_STEPS, PydanticSession
     from .scoped import TurnFailed, TurnResult
+
+    driver_name = getattr(route, "kind", None) or "pydantic_ai"
+    model_name = getattr(route, "model_slug", None) or getattr(route, "model_id", None)
+    fork_mode = "prefix_snapshot" if prior_items else "fresh"
+    fork_reason = None if prior_items else "no_parent_history"
 
     _token, grant = grants.issue_fork(
         profile_id=profile_id, chat_id=parent_chat_id, workspace_dir=workspace,
@@ -756,6 +791,8 @@ async def _run_pydantic_fork(
             error="The forked turn timed out.", error_code="timeout",
             tool_calls=hosts.grant_tool_calls(grant.grant_id),
             forked=bool(prior_items),
+            driver=driver_name, model=model_name, fork_mode=fork_mode, fork_reason=fork_reason,
+            parent_turn_count=parent_turn_count, parent_anchor_item_id=parent_anchor_item_id,
         )) from None
     finally:
         try:
@@ -763,7 +800,12 @@ async def _run_pydantic_fork(
         finally:
             hosts.forget_grant(grant.grant_id)
             grants.revoke_grant(grant.grant_id)
-    return _finish_fork_result(parent_chat_id, last_text, turn_error, tool_calls, forked=bool(prior_items))
+    return _finish_fork_result(
+        parent_chat_id, last_text, turn_error, tool_calls,
+        forked=bool(prior_items), driver=driver_name, model=model_name,
+        fork_mode=fork_mode, fork_reason=fork_reason, parent_turn_count=parent_turn_count,
+        parent_anchor_item_id=parent_anchor_item_id,
+    )
 
 
 async def _run_claude_fork(
@@ -783,6 +825,8 @@ async def _run_claude_fork(
     parent_revision: str,
     parent_busy: bool,
     prior_items: list,
+    parent_turn_count: int = 0,
+    parent_anchor_item_id: Optional[int] = None,
     timeout: float,
 ):
     from ai_connections import claude_launch
@@ -795,10 +839,17 @@ async def _run_claude_fork(
     from .mcp.endpoint import endpoint
     from .scoped import TurnFailed, TurnResult
 
+    driver_name = getattr(route, "kind", None) or "claude"
+    model_name = getattr(route, "model_slug", None) or getattr(route, "model_id", None)
+
     located = await claude.locate()
     if located is None:
         err = errors.not_installed()
-        raise TurnFailed(TurnResult(chat_id=parent_chat_id, outcome="error", error=err.message, error_code=err.error_type))
+        raise TurnFailed(TurnResult(
+            chat_id=parent_chat_id, outcome="error", error=err.message, error_code=err.error_type,
+            driver=driver_name, model=model_name, parent_turn_count=parent_turn_count,
+            parent_anchor_item_id=parent_anchor_item_id,
+        ))
 
     provider = next((p for p in get_settings().llm_providers if p.id == route.provider_id), None)
     declared = claude.chat_env(located, dict(getattr(provider, "env", {}) or {}))
@@ -806,12 +857,18 @@ async def _run_claude_fork(
     account = _sign_in(claude, located, declared)
     bind = sessions.binding(profile_id, route.provider_id, f"{config}|{account or 'unknown-' + uuid.uuid4().hex}")
 
-    can_fork = (
-        not parent_busy
-        and parent_row is not None
-        and sessions.needs_fresh(parent_row, bind=bind, revision=parent_revision) is None
-        and Path(sessions.transcript_files(config, workspace, parent_row.vendor_session_id)[0]).is_file()
-    )
+    fallback_reason: Optional[str] = None
+    if parent_busy:
+        fallback_reason = "parent_busy"
+    elif parent_row is None:
+        fallback_reason = "no_parent_session"
+    else:
+        stale_reason = sessions.needs_fresh(parent_row, bind=bind, revision=parent_revision)
+        if stale_reason is not None:
+            fallback_reason = f"stale:{stale_reason}"
+        elif not Path(sessions.transcript_files(config, workspace, parent_row.vendor_session_id)[0]).is_file():
+            fallback_reason = "missing_transcript"
+    can_fork = fallback_reason is None
 
     token, grant = grants.issue_fork(
         profile_id=profile_id, chat_id=parent_chat_id, workspace_dir=workspace,
@@ -839,8 +896,24 @@ async def _run_claude_fork(
             max_turns=max_turns,
         )
 
+    def _fork_meta(used_native: bool) -> tuple[str, Optional[str]]:
+        if used_native:
+            return "native_fork", None
+        if prior_items:
+            return "seeded_fallback", fallback_reason or "seeded_fallback"
+        return "fresh", "no_parent_history"
+
     harness: Optional[ClaudeSession] = None
     used_native_fork = False
+
+    def _fork_vendor_session_id() -> Optional[str]:
+        sid = getattr(harness, "session_id", None) if harness is not None else None
+        if not sid:
+            return None
+        if used_native_fork and parent_row is not None and sid == parent_row.vendor_session_id:
+            return None
+        return sid
+
     try:
         if can_fork:
             attempt = ClaudeSession(build_spec(native_fork=True))
@@ -852,6 +925,7 @@ async def _run_claude_fork(
                 await asyncio.shield(attempt.close())
                 raise
             except Exception as exc:  # noqa: BLE001 - SDK connection/process errors fall back to seeded session
+                fallback_reason = f"native_fork_failed:{type(exc).__name__}"
                 log.info("ephemeral claude fork couldn't start; falling back to seeded session",
                          chat=parent_chat_id, error=type(exc).__name__)
                 await asyncio.shield(attempt.close())
@@ -873,27 +947,40 @@ async def _run_claude_fork(
         last_text, turn_error = await _consume_ephemeral(harness, timeout=timeout, driver_kind="claude")
         tool_calls = hosts.grant_tool_calls(grant.grant_id)
     except asyncio.TimeoutError:
+        fork_mode, fork_reason = _fork_meta(used_native_fork)
         raise TurnFailed(TurnResult(
             chat_id=parent_chat_id, outcome="error",
             error="The forked turn timed out.", error_code="timeout",
             tool_calls=hosts.grant_tool_calls(grant.grant_id),
             forked=used_native_fork,
+            driver=driver_name, model=model_name, fork_mode=fork_mode, fork_reason=fork_reason,
+            parent_turn_count=parent_turn_count, parent_anchor_item_id=parent_anchor_item_id,
+            vendor_session_id=_fork_vendor_session_id(),
         )) from None
     except ToolsNotConnected as exc:
+        fork_mode, fork_reason = _fork_meta(used_native_fork)
         err = errors.tools_not_connected(str(exc))
         raise TurnFailed(TurnResult(
             chat_id=parent_chat_id, outcome="error", error=err.message, error_code=err.error_type,
             tool_calls=hosts.grant_tool_calls(grant.grant_id), forked=used_native_fork,
+            driver=driver_name, model=model_name, fork_mode=fork_mode, fork_reason=fork_reason,
+            parent_turn_count=parent_turn_count, parent_anchor_item_id=parent_anchor_item_id,
+            vendor_session_id=_fork_vendor_session_id(),
         )) from None
     except (TurnFailed, asyncio.CancelledError):
         raise
     except Exception as exc:  # noqa: BLE001 - wrap SDK/process failures as TurnFailed
+        fork_mode, fork_reason = _fork_meta(used_native_fork)
         raise TurnFailed(TurnResult(
             chat_id=parent_chat_id, outcome="error",
             error=f"Claude stopped unexpectedly: {exc}", error_code="harness_error",
             tool_calls=hosts.grant_tool_calls(grant.grant_id), forked=used_native_fork,
+            driver=driver_name, model=model_name, fork_mode=fork_mode, fork_reason=fork_reason,
+            parent_turn_count=parent_turn_count, parent_anchor_item_id=parent_anchor_item_id,
+            vendor_session_id=_fork_vendor_session_id(),
         )) from None
     finally:
+        fork_vendor_sid = _fork_vendor_session_id()
         try:
             if harness is not None:
                 await asyncio.shield(harness.close())
@@ -901,7 +988,13 @@ async def _run_claude_fork(
             hosts.forget_grant(grant.grant_id)
             grants.revoke_grant(grant.grant_id)
 
-    return _finish_fork_result(parent_chat_id, last_text, turn_error, tool_calls, forked=used_native_fork)
+    fork_mode, fork_reason = _fork_meta(used_native_fork)
+    return _finish_fork_result(
+        parent_chat_id, last_text, turn_error, tool_calls,
+        forked=used_native_fork, driver=driver_name, model=model_name,
+        fork_mode=fork_mode, fork_reason=fork_reason, parent_turn_count=parent_turn_count,
+        parent_anchor_item_id=parent_anchor_item_id, vendor_session_id=fork_vendor_sid,
+    )
 
 
 async def _run_acp_fork(
@@ -920,6 +1013,8 @@ async def _run_acp_fork(
     parent_revision: str,
     parent_busy: bool,
     prior_items: list,
+    parent_turn_count: int = 0,
+    parent_anchor_item_id: Optional[int] = None,
     timeout: float,
 ):
     from ai_connections.antigravity import provider as agy
@@ -942,13 +1037,24 @@ async def _run_acp_fork(
     from .mcp.endpoint import endpoint
     from .scoped import TurnFailed, TurnResult
 
+    driver_name = getattr(route, "kind", None) or "antigravity"
+    model_name = getattr(route, "model_slug", None) or getattr(route, "model_id", None)
+
     if not GEMINI_MODEL.fullmatch(route.model_id or ""):
         err = not_gemini(route.model_id)
-        raise TurnFailed(TurnResult(chat_id=parent_chat_id, outcome="error", error=err.message, error_code=err.error_type))
+        raise TurnFailed(TurnResult(
+            chat_id=parent_chat_id, outcome="error", error=err.message, error_code=err.error_type,
+            driver=driver_name, model=model_name, parent_turn_count=parent_turn_count,
+            parent_anchor_item_id=parent_anchor_item_id,
+        ))
     located = await agy.locate()
     if located is None:
         err = not_installed()
-        raise TurnFailed(TurnResult(chat_id=parent_chat_id, outcome="error", error=err.message, error_code=err.error_type))
+        raise TurnFailed(TurnResult(
+            chat_id=parent_chat_id, outcome="error", error=err.message, error_code=err.error_type,
+            driver=driver_name, model=model_name, parent_turn_count=parent_turn_count,
+            parent_anchor_item_id=parent_anchor_item_id,
+        ))
 
     provider = next((p for p in get_settings().llm_providers if p.id == route.provider_id), None)
     declared = agy.chat_env(located, dict(getattr(provider, "env", {}) or {}))
@@ -962,12 +1068,25 @@ async def _run_acp_fork(
         src_store = Store.from_json(parent_row.transcript_files)
         same_store = src_store is not None and src_store.key() == store.key()
 
-    can_fork = (
-        not parent_busy
-        and parent_row is not None
-        and same_store
-        and sessions.needs_fresh(parent_row, bind=bind, revision=parent_revision) is None
-    )
+    fallback_reason: Optional[str] = None
+    if parent_busy:
+        fallback_reason = "parent_busy"
+    elif parent_row is None:
+        fallback_reason = "no_parent_session"
+    elif not same_store:
+        fallback_reason = "different_store"
+    else:
+        stale_reason = sessions.needs_fresh(parent_row, bind=bind, revision=parent_revision)
+        if stale_reason is not None:
+            fallback_reason = f"stale:{stale_reason}"
+    can_fork = fallback_reason is None
+
+    def _fork_meta(used_native: bool) -> tuple[str, Optional[str]]:
+        if used_native:
+            return "native_fork", None
+        if prior_items:
+            return "seeded_fallback", fallback_reason or "seeded_fallback"
+        return "fresh", "no_parent_history"
 
     token, grant = grants.issue_fork(
         profile_id=profile_id, chat_id=parent_chat_id, workspace_dir=workspace,
@@ -995,14 +1114,29 @@ async def _run_acp_fork(
     harness = AcpSession(spec, sign_in_guard=True, store=store)
     harness.account = account
     used_native_fork = False
+
+    def _fork_vendor_session_id() -> Optional[str]:
+        sid = getattr(harness, "session_id", None) or None
+        if not sid:
+            return None
+        if parent_row is not None and sid == parent_row.vendor_session_id:
+            return None
+        return sid
+
     try:
         await harness.start()
         used_native_fork = bool(harness.forked)
+        if can_fork and not used_native_fork:
+            fallback_reason = "acp_fork_unsupported"
         if mcp_url and not await _tools_attached(endpoint, grant.grant_id):
+            fork_mode, fork_reason = _fork_meta(used_native_fork)
             err = errors.tools_not_connected("agy never listed Stimma's tools")
             raise TurnFailed(TurnResult(
                 chat_id=parent_chat_id, outcome="error", error=err.message, error_code=err.error_type,
                 forked=used_native_fork,
+                driver=driver_name, model=model_name, fork_mode=fork_mode, fork_reason=fork_reason,
+                parent_turn_count=parent_turn_count, parent_anchor_item_id=parent_anchor_item_id,
+                vendor_session_id=_fork_vendor_session_id(),
             ))
 
         prompt_text = _compose_fork_prompt(
@@ -1018,35 +1152,57 @@ async def _run_acp_fork(
     except TurnFailed:
         raise
     except NotReady as exc:
+        fork_mode, fork_reason = _fork_meta(used_native_fork)
         _note_plan_error("antigravity", exc.error)
         raise TurnFailed(TurnResult(
             chat_id=parent_chat_id, outcome="error", error=exc.error.message, error_code=exc.error.error_type,
             tool_calls=hosts.grant_tool_calls(grant.grant_id), forked=used_native_fork,
+            driver=driver_name, model=model_name, fork_mode=fork_mode, fork_reason=fork_reason,
+            parent_turn_count=parent_turn_count, parent_anchor_item_id=parent_anchor_item_id,
+            vendor_session_id=_fork_vendor_session_id(),
         )) from None
     except asyncio.TimeoutError:
+        fork_mode, fork_reason = _fork_meta(used_native_fork)
         raise TurnFailed(TurnResult(
             chat_id=parent_chat_id, outcome="error",
             error="The forked turn timed out.", error_code="timeout",
             tool_calls=hosts.grant_tool_calls(grant.grant_id), forked=used_native_fork,
+            driver=driver_name, model=model_name, fork_mode=fork_mode, fork_reason=fork_reason,
+            parent_turn_count=parent_turn_count, parent_anchor_item_id=parent_anchor_item_id,
+            vendor_session_id=_fork_vendor_session_id(),
         )) from None
     except (SessionLost, OSError) as exc:
+        fork_mode, fork_reason = _fork_meta(used_native_fork)
         err = getattr(exc, "error", None)
         if err is not None:
             _note_plan_error("antigravity", err)
             raise TurnFailed(TurnResult(
                 chat_id=parent_chat_id, outcome="error", error=err.message, error_code=err.error_type,
                 tool_calls=hosts.grant_tool_calls(grant.grant_id), forked=used_native_fork,
+                driver=driver_name, model=model_name, fork_mode=fork_mode, fork_reason=fork_reason,
+                parent_turn_count=parent_turn_count, parent_anchor_item_id=parent_anchor_item_id,
+                vendor_session_id=_fork_vendor_session_id(),
             )) from None
         raise TurnFailed(TurnResult(
             chat_id=parent_chat_id, outcome="error",
             error=f"Antigravity stopped unexpectedly: {exc}", error_code="harness_error",
             tool_calls=hosts.grant_tool_calls(grant.grant_id), forked=used_native_fork,
+            driver=driver_name, model=model_name, fork_mode=fork_mode, fork_reason=fork_reason,
+            parent_turn_count=parent_turn_count, parent_anchor_item_id=parent_anchor_item_id,
+            vendor_session_id=_fork_vendor_session_id(),
         )) from None
     finally:
+        fork_vendor_sid = _fork_vendor_session_id()
         try:
             await _await_uninterruptible(harness.close())
         finally:
             hosts.forget_grant(grant.grant_id)
             grants.revoke_grant(grant.grant_id)
 
-    return _finish_fork_result(parent_chat_id, last_text, turn_error, tool_calls, forked=used_native_fork)
+    fork_mode, fork_reason = _fork_meta(used_native_fork)
+    return _finish_fork_result(
+        parent_chat_id, last_text, turn_error, tool_calls,
+        forked=used_native_fork, driver=driver_name, model=model_name,
+        fork_mode=fork_mode, fork_reason=fork_reason, parent_turn_count=parent_turn_count,
+        parent_anchor_item_id=parent_anchor_item_id, vendor_session_id=fork_vendor_sid,
+    )

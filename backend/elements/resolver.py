@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
 
@@ -789,8 +790,20 @@ async def resolve(
     store: Optional[ProgramStore] = None,
     use_store: bool = True,
     timeout: float = LLM_TIMEOUT_SECONDS,
+    scope_key: Optional[str] = None,
 ) -> dict[str, Any]:
     """The resolution plan. Never raises for model trouble: that is a fallback plan."""
+    from prompt_programs import session as fluent_session
+
+    cleaned_scope = fluent_session.normalize_scope_key(scope_key)
+    initial_gen: Optional[tuple[int, int]] = None
+    initial_sid: Optional[str] = None
+    if cleaned_scope:
+        initial_gen = fluent_session.scope_generation(cleaned_scope, profile_id=profile_id)
+        initial_sid = await fluent_session.live_session_id(
+            cleaned_scope, profile_id=profile_id, create=False,
+        )
+
     parameters = parameters or {}
     ov = Overrides.parse(overrides)
     info = info or await tool_info(tool_id, task_type)
@@ -813,32 +826,69 @@ async def resolve(
         result = _finish(plan, loaded, info, parameters, ov, warnings, enhance_enabled)
         return await _with_paths(session, {**result, "mode": "deterministic", "key": program_key(base_key)})
 
+    effective_use_store = use_store and not cleaned_scope
     model = await model_fingerprint(project_id) if ask_model is None else "injected"
     key = program_key({**base_key, "prompt": " ".join((prompt or "").split()), "model": model})
-    if use_store and store is None:
+    if effective_use_store and store is None:
         try:
             store = store_for(profile_id)
         except Exception:
             store = None
     scope = _scope(session, profile_id)
-    hit = _cached(store if use_store else None, key, scope) if use_store else None
+    hit = _cached(store if effective_use_store else None, key, scope) if effective_use_store else None
     if hit is not None:
         hit = _rehydrate(hit, loaded, remaining, cap)
         result = _finish(hit, loaded, info, parameters, ov, list(warnings), enhance_enabled)
         return await _with_paths(session, {**result, "mode": "cached", "key": key})
 
-    # One model call per key: a debounced re-resolve and Run's wait share it.
-    flight = (scope, key)
+    sid: Optional[str] = None
+    if cleaned_scope:
+        current_sid = await fluent_session.live_session_id(
+            cleaned_scope, profile_id=profile_id, create=False,
+        )
+        current_gen = fluent_session.scope_generation(cleaned_scope, profile_id=profile_id)
+        rolled_over = (
+            fluent_session.is_ending(cleaned_scope, profile_id=profile_id)
+            or current_gen != initial_gen
+            or bool(initial_sid and initial_sid.startswith("chat:") and current_sid != initial_sid)
+        )
+        if rolled_over:
+            plan = deterministic_plan(loaded, remaining, fallback=True, pinned=pinned)
+            warnings = [*warnings, "Picked each element's main image; the assistant wasn't available."]
+            result = _finish(plan, loaded, info, parameters, ov, warnings, enhance_enabled)
+            return await _with_paths(session, {**result, "mode": "fallback", "key": key})
+        if ask_model is None:
+            sid = await fluent_session.live_session_id(
+                cleaned_scope, profile_id=profile_id, project_id=project_id, create=True,
+            )
+            post_gen = fluent_session.scope_generation(cleaned_scope, profile_id=profile_id)
+            post_sid = await fluent_session.live_session_id(
+                cleaned_scope, profile_id=profile_id, create=False,
+            )
+            if post_gen != initial_gen or post_sid != sid or not sid.startswith(("chat:", "mem:")):
+                plan = deterministic_plan(loaded, remaining, fallback=True, pinned=pinned)
+                warnings = [*warnings, "Picked each element's main image; the assistant wasn't available."]
+                result = _finish(plan, loaded, info, parameters, ov, warnings, enhance_enabled)
+                return await _with_paths(session, {**result, "mode": "fallback", "key": key})
+        else:
+            sid = current_sid
+
+    # One model call per key within the live Fluent session: a debounced re-resolve and Run's wait
+    # share it, while a new session after rollover runs its own turn instead of awaiting the old one.
+    flight_scope = f"{scope}|{cleaned_scope}|{sid}" if cleaned_scope else scope
+    flight = (flight_scope, key)
     pending = _inflight.get(flight)
     if pending is None:
         pending = asyncio.ensure_future(_judge(loaded, info, prompt, remaining, parameters, ov, project_id,
-                                               ask_model, timeout, pinned))
+                                               ask_model, timeout, pinned,
+                                               scope_key=cleaned_scope, profile_id=profile_id,
+                                               session_id=sid))
         _inflight[flight] = pending
         pending.add_done_callback(lambda _f, k=flight: _inflight.pop(k, None))
     plan, judged = await asyncio.shield(pending)
     if judged:
-        if use_store:
-            _remember(flight, plan)
+        if effective_use_store:
+            _remember((scope, key), plan)
             if store is not None:
                 try:
                     store.put(key, plan)
@@ -855,11 +905,39 @@ async def resolve(
 async def _judge(elements: list[Element], info: ToolInfo, prompt: str, remaining: int,
                  parameters: dict[str, Any], ov: Overrides, project_id: Optional[int],
                  ask_model: Optional[AskModel], timeout: float,
-                 pinned: Optional[list[dict[str, Any]]] = None) -> tuple[dict[str, Any], bool]:
+                 pinned: Optional[list[dict[str, Any]]] = None, *,
+                 scope_key: Optional[str] = None, profile_id: Optional[str] = None,
+                 session_id: Optional[str] = None) -> tuple[dict[str, Any], bool]:
     messages = build_messages(elements, info, prompt, remaining, parameters, ov, pinned)
     try:
         if ask_model is not None:
             reply = await asyncio.wait_for(ask_model(messages), timeout)
+        elif scope_key:
+            from prompt_programs import session as fluent_session
+            deadline = time.monotonic() + timeout
+            if session_id:
+                sid = session_id
+            else:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise asyncio.TimeoutError()
+                sid = await asyncio.wait_for(
+                    fluent_session.live_session_id(
+                        scope_key, profile_id=profile_id, project_id=project_id, create=True,
+                    ),
+                    left,
+                )
+            if not sid:
+                return deterministic_plan(elements, remaining, fallback=True, pinned=pinned), False
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise asyncio.TimeoutError()
+            label = f"Resolve elements ({len(elements)})"
+            with fluent_session.trace_call("element_resolve", label):
+                reply = await fluent_session.ask_parent(
+                    scope_key, messages, profile_id=profile_id, project_id=project_id,
+                    timeout=left, expected_session_id=sid,
+                )
         else:
             reply = await asyncio.wait_for(default_ask_model(messages, project_id), timeout)
         plan, _w = parse_reply(reply, elements, remaining, pinned)

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { DEFAULT_VARIETY, clampVariety, varietyBucket, effectiveWay, firstStage, promptVaries, promptWrites, stageTile, isPrepareFailureCode, pollDelay, prepareBody, fallbackNotice, prepareErrorCode, prepareSettingsSig, readPending, shownKey, WORDS_AS_WRITTEN, programRunActions, shapePromptOptions, type PrepareInputs, type PromptOptionsContext } from './fluentSubmit.ts'
+import { DEFAULT_VARIETY, clampVariety, varietyBucket, effectiveWay, firstStage, promptVaries, promptWrites, stageTile, isPrepareFailureCode, isSubmissionCurrent, pollDelay, prepareBody, fallbackNotice, prepareErrorCode, prepareSettingsSig, readPending, shownKey, WORDS_AS_WRITTEN, programRunActions, shapePromptOptions, type PrepareInputs, type PromptOptionsContext } from './fluentSubmit.ts'
 
 const saved = (extra: Record<string, any> = {}) => ({
   autoImprove: { enabled: true, instructions: '' },  // a new tool: Detail level High
@@ -120,6 +120,15 @@ test('Same draws, new seed only against the program the image used', () => {
   assert.equal(programRunActions(run, { key: 'k1', status: 'stale', world }).replay, false)
   assert.equal(programRunActions(run, { key: null, status: 'off', world }).replay, false)
   assert.equal(programRunActions({ draws: run.draws }, { key: 'k1', status: 'ready', world }).replay, false)
+  // Pre-upgrade image (key = stable program key) replays in a scoped Fluent session with replayKey.
+  assert.equal(programRunActions(run, { key: 'session-cache-1', replayKey: 'k1', status: 'ready', world }).replay, true)
+  // Image from an earlier Fluent session replays in a later Fluent session when replay_key matches.
+  const prevSessionRun = { ...run, key: 'session-cache-1', replay_key: 'k1' }
+  assert.equal(programRunActions(prevSessionRun, { key: 'session-cache-2', replayKey: 'k1', status: 'ready', world }).replay, true)
+  // Changed prompt/settings still reject replay even when both carry replay keys.
+  const changed = programRunActions(prevSessionRun, { key: 'session-cache-2', replayKey: 'k2', status: 'ready', world })
+  assert.equal(changed.replay, false)
+  assert.equal(changed.reason, 'Your prompt has changed since this image was made.')
 })
 
 test('Use only for images made from slots, and only while the prompt is read and has a part', () => {
@@ -261,4 +270,48 @@ test('variety clamps to [0, 1], quantizes prepareSettingsSig by bucket, and send
   assert.notEqual(prepareSettingsSig({ ...plain, variety: 0.0 }), prepareSettingsSig(plain))
   assert.notEqual(prepareSettingsSig({ ...plain, variety: 1.0 }), prepareSettingsSig(plain))
   assert.equal(prepareSettingsSig({ ...plain, variety: 0.9 }), prepareSettingsSig({ ...plain, variety: 1.0 }))
+})
+
+test('Fluent session scopeKey and inputImageCount flow into prepareBody, prepareSettingsSig, and shapePromptOptions', () => {
+  const plain: PrepareInputs = { toolId: 't', prompt: 'a <cat>', projectId: 3 }
+  const scoped: PrepareInputs = { ...plain, scopeKey: 'tab-1', inputImageCount: 2 }
+
+  assert.equal(prepareBody(plain).scope_key, undefined)
+  assert.equal(prepareBody(plain).input_image_count, undefined)
+  assert.equal(prepareBody(scoped).scope_key, 'tab-1')
+  assert.equal(prepareBody(scoped).input_image_count, 2)
+
+  // Changing scopeKey or adding/removing input images changes prepareSettingsSig
+  assert.notEqual(prepareSettingsSig(scoped), prepareSettingsSig(plain))
+  assert.notEqual(prepareSettingsSig({ ...scoped, scopeKey: 'tab-2' }), prepareSettingsSig(scoped))
+  assert.notEqual(prepareSettingsSig({ ...scoped, inputImageCount: 1 }), prepareSettingsSig(scoped))
+  assert.equal(prepareSettingsSig({ ...plain, inputImageCount: 0 }), prepareSettingsSig(plain))
+
+  // shapePromptOptions carries fluentScopeKey on non-raw runs (including Direct) and omits it on Raw
+  const fluentOut = shapePromptOptions(saved(), ctx({ fluentScopeKey: 'tab-1' }))
+  assert.equal(fluentOut.fluentScopeKey, 'tab-1')
+  const directOut = shapePromptOptions(saved({ direct: true }), ctx({ fluentScopeKey: 'tab-1' }))
+  assert.equal(directOut.fluentScopeKey, 'tab-1')
+  const rawOut = shapePromptOptions(saved({ raw: true }), ctx({ fluentScopeKey: 'tab-1' }))
+  assert.equal(rawOut.fluentScopeKey, undefined)
+})
+
+test('R15-3: isSubmissionCurrent blocks manual and forever submits after tab close, unmount, or profile switch', () => {
+  const live = {
+    unmounted: false,
+    tabClosed: false,
+    currentProfileId: 'default',
+    ownerProfileId: 'default',
+  }
+  // Manual runs (foreverSessionId omitted)
+  assert.equal(isSubmissionCurrent(live), true)
+  assert.equal(isSubmissionCurrent({ ...live, tabClosed: true }), false)
+  assert.equal(isSubmissionCurrent({ ...live, unmounted: true }), false)
+  assert.equal(isSubmissionCurrent({ ...live, currentProfileId: 'other' }), false)
+
+  // Forever runs must additionally match an active forever session
+  assert.equal(isSubmissionCurrent({ ...live, foreverSessionId: 7, activeForeverMode: true, activeForeverSessionId: 7 }), true)
+  assert.equal(isSubmissionCurrent({ ...live, foreverSessionId: 7, activeForeverMode: false, activeForeverSessionId: 7 }), false)
+  assert.equal(isSubmissionCurrent({ ...live, foreverSessionId: 7, activeForeverMode: true, activeForeverSessionId: 8 }), false)
+  assert.equal(isSubmissionCurrent({ ...live, tabClosed: true, foreverSessionId: 7, activeForeverMode: true, activeForeverSessionId: 7 }), false)
 })

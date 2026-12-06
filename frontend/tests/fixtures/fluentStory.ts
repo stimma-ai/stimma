@@ -103,7 +103,6 @@ const App = defineComponent({
         programs: program.status.value !== 'off',
         suggestContext: { project_id: 7 },
         promptControl: true,
-        externalChat: true,
         rows: 5,
         slotMarks: program.marks.value,
         'onOpen-slot': (e: { n: number; words: string; rect: DOMRect }) => { if (program.status.value !== 'off') program.openEditorSlot(e) },

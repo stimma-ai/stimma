@@ -355,9 +355,7 @@
 
         <!-- Compact: the card's controls render inside ToolDrawer's body. -->
         <Teleport to="#tool-drawer-panels" :disabled="!drawerMode" defer>
-        <!-- Prompt (for task types that need it). external-chat: the editor is a
-             plain editor here — the page-level chat lives in the dock below and
-             is owned by this view, not the prompt field. -->
+        <!-- Prompt (for task types that need it). -->
         <Teleport to="#tool-drawer-prompt" :disabled="!drawerMode" defer>
         <div v-if="hasPrompt" class="mb-6 compact:mb-0 roomy:mb-3">
           <AIPromptEditor
@@ -369,12 +367,13 @@
             @left-slot="promptProgram.leftSlot()"
             @open-list="promptProgram.status.value !== 'off' && promptProgram.openEditorList($event)"
             :rows="drawerMode ? 2 : roomyTool ? 6 : (isFromScratch ? 19 : 10)"
-            external-chat
             :promptOptions="globalPrefs.promptOptions"
             @update:promptOptions="globalPrefs.promptOptions = $event"
             :placeholder="promptPlaceholder"
             :programs="promptProgram.status.value !== 'off'"
             :suggest-context="promptSuggestContext"
+            :suggest-suspended="promptProgram.sessionSuspended.value"
+            :suggest-session="promptProgram.sessionGeneration.value"
             prompt-control
             :slot-marks="promptProgram.marks.value"
           >
@@ -2840,6 +2839,11 @@ const ownProjectScopeId = projectScopeId.value
 const projectSuffix = ownProjectScopeId ? `__project_${ownProjectScopeId}` : ''
 const instanceSuffix = instanceScopeId ? `__i_${instanceScopeId}` : ''
 const toolIdForStorage = fullToolIdFromProps.replace(/:/g, '_') + projectSuffix + instanceSuffix
+// Each tool tab owns two separate server-side scoped chats under this key:
+// `tool_screen` (the user-facing prompt-assistant chat) and `fluent` (the
+// headless Fluent + generation pipeline session).
+const promptAgentScopeKey = toolIdForStorage.slice(-200)
+const promptAgentProfileId = getCurrentProfileId()
 
 // True when the CURRENT route addresses this exact component (tool + project
 // + instance). KeepAlive keeps deactivated ToolViews' watchers live, and two
@@ -3579,7 +3583,7 @@ import ToolElements from '../components/generation/ToolElements.vue'
 import { useToolElements, provideToolElements, withoutElementInputs } from '../composables/useToolElements'
 import FluentControl from '../components/generation/FluentControl.vue'
 import { PROMPT_BRAND } from '../components/generation/promptBrand'
-import { firstStage, promptVaries, promptWrites, stageTile, type PromptStage, fallbackNotice, isPrepareFailureCode, programRunActions, shapePromptOptions } from '../utils/fluentSubmit'
+import { firstStage, promptVaries, promptWrites, stageTile, type PromptStage, fallbackNotice, isPrepareFailureCode, isSubmissionCurrent, programRunActions, shapePromptOptions } from '../utils/fluentSubmit'
 import { serializePromptOptions, serializePromptChoices, runSetPrompting, runSetChoice, runSetSlot, runRemoveSlotVariant } from '../utils/promptAgentFluent'
 import { useWildcards, useSegments } from '../composables/useWildcards'
 import UseFromImage from '../components/generation/UseFromImage.vue'
@@ -3767,8 +3771,14 @@ function handleRemixUseSeed() {
 // A remix replaces the prompt the agent's conversation was about. That conversation
 // is the only copy of the old text the agent can read, and a model that fails an
 // edit rewrites the prompt from it. Asking it not to isn't reliable, so don't send it.
-function startAgentConversationOver() {
+function startAgentConversationOver(): Promise<void> {
   void promptMiniAgent.clearHistory()
+  const resetHold = toolElements.holdForHandoff()
+  const done = promptProgram.resetSession()
+  void done.finally(() => {
+    toolElements.endRestore(resetHold)
+  })
+  return done
 }
 
 // Use the remix source's original prompt. The intent is to reproduce the source,
@@ -4146,10 +4156,25 @@ const toolElements = useToolElements({
     width: modelParams.value.width, height: modelParams.value.height, aspect_ratio: modelParams.value.aspect_ratio,
   }),
   projectId: () => projectScopeId.value ?? null,
+  scopeKey: () => promptAgentScopeKey,
+  profileId: () => promptAgentProfileId,
 })
 provideToolElements(toolElements)
 // The hold a tool opened for a hop puts on its elements until loadPendingGeneration runs.
 let startupHold: number | null = null
+
+// Image edit → edit-style enhancement. Input images on a non-video tool mean the
+// prompt is an instruction over those images, not a fresh scene to describe. The
+// count drives backend routing (>0 → edit style) and "first/second image" phrasing.
+// In batch mode inputImages is the batch list (one item PER job), so the per-job
+// edit count is 1 — not the list length.
+const enhanceInputImageCount = computed(() => {
+  if (outputsVideo.value) return 0
+  if (globalPrefs.value.batchMode) {
+    return globalPrefs.value.batchField === 'input_images' ? 1 : 0
+  }
+  return (globalPrefs.value.inputImages?.length ?? 0) + toolElements.elementImageCount.value
+})
 
 // Prompt programs ----------------------------------------------------------------
 // In Fluent the prompt is prepared once into a program and each run draws from it (no
@@ -4174,13 +4199,17 @@ const promptProgram = usePromptProgram({
   projectId: projectScopeId,
   promptOptions: computed(() => globalPrefs.value.promptOptions),
   setPromptOptions: (next: any) => { globalPrefs.value.promptOptions = next },
-  // Only in the window being used: one left open elsewhere doesn't read what another
-  // device is still typing (it looks again when it's focused).
+  // Only in the window being used, and not while the caret is actively in the prompt box
+  // (chatting in PromptAgentChat does NOT count as typing in the prompt box, so assistant
+  // edits trigger Fluent prepare immediately after settle).
   prepareWhenFound: () => !isInitialLoading.value && stageViewActive.value && document.hasFocus()
-    && !aiPromptEditorRef.value?.$el?.contains?.(document.activeElement),
-  // Typing there is read once it pauses, or the caret leaves the slot or the box.
-  inPrompt: () => !!aiPromptEditorRef.value?.$el?.contains?.(document.activeElement),
+    && !aiPromptEditorRef.value?.hasEditorFocus?.(),
+  // Typing in the prompt box is read once it pauses, or the caret leaves the slot or the box.
+  inPrompt: () => !!aiPromptEditorRef.value?.hasEditorFocus?.(),
   elements: () => toolElements.fluentContext(),
+  scopeKey: () => promptAgentScopeKey,
+  profileId: () => promptAgentProfileId,
+  inputImageCount: enhanceInputImageCount,
 })
 // The newest image made in Fluent: the prompt it was sent with and its record (the prompt
 // menu's developer view).
@@ -4193,8 +4222,11 @@ const lastFluentParams = computed<any | null>(() => {
 })
 const lastFluentPrompt = computed<string | null>(() => lastFluentParams.value?.prompt ?? null)
 const lastFluentRun = computed<any | null>(() => lastFluentParams.value?.prompt_program ?? null)
-// Suggest asks the project's chat model, as Prepare does.
-const promptSuggestContext = computed(() => ({ project_id: projectScopeId.value ?? null }))
+// Suggest asks the project's chat model in this tab's Fluent session, as Prepare does.
+const promptSuggestContext = computed(() => ({
+  project_id: projectScopeId.value ?? null,
+  scope_key: promptAgentScopeKey,
+}))
 // The tool finished loading: what's in the prompt box now is what to look up (and read).
 watch(isInitialLoading, (loading) => { if (!loading) void promptProgram.lookup() })
 // Fluent's "nothing was run" is about the prompt as it was: once the prompt, its mode or
@@ -4206,6 +4238,7 @@ watch(() => [globalPrefs.value.prompt, globalPrefs.value.promptOptions?.raw, glo
 function programRunActionsFor(run: any) {
   return programRunActions(run, {
     key: promptProgram.program.value?.key ?? null,
+    replayKey: promptProgram.program.value?.replay_key ?? promptProgram.program.value?.key ?? null,
     status: promptProgram.status.value,
     world: {
       slots: promptProgram.slots.value,
@@ -4299,19 +4332,6 @@ const enhanceIsVideo = computed(() => !!outputsVideo.value)
 // an audio prompt into a visual scene.
 const enhanceIsAudio = computed(() => !!outputsAudio.value)
 
-// Image edit → edit-style enhancement. Input images on a non-video tool mean the
-// prompt is an instruction over those images, not a fresh scene to describe. The
-// count drives backend routing (>0 → edit style) and "first/second image" phrasing.
-// In batch mode inputImages is the batch list (one item PER job), so the per-job
-// edit count is 1 — not the list length.
-const enhanceInputImageCount = computed(() => {
-  if (outputsVideo.value) return 0
-  if (globalPrefs.value.batchMode) {
-    return globalPrefs.value.batchField === 'input_images' ? 1 : 0
-  }
-  return (globalPrefs.value.inputImages?.length ?? 0) + toolElements.elementImageCount.value
-})
-
 // Audio-conditioned video (LTX image+audio-to-video, lip-sync, avatar): the tool
 // reproduces the supplied track rather than scoring the clip, so the enhancer must
 // stop writing sound design and write the visible performance instead.
@@ -4360,8 +4380,11 @@ const { clear: clearPromptWarmPool } = usePromptWarmPool({
   prompt: computed(() => globalPrefs.value.prompt),
   // Only the text-rewrite path with no source image can be pre-enhanced from
   // prompt text alone. Ideogram converts post-resolve, and i2v depends on the
-  // frame, so neither is eligible.
+  // frame, so neither is eligible. ToolView submits also carry a Fluent session
+  // scope key (which bypasses the unscoped classic warm pool), so skip classic
+  // warming whenever a scope key is present.
   autoImproveEnabled: computed(() =>
+    !promptAgentScopeKey &&
     (globalPrefs.value.promptOptions?.autoImprove?.enabled ?? false) &&
     !llmUnconfigured.value &&
     enhanceMode.value === 'text' &&
@@ -4381,7 +4404,7 @@ const { clear: clearPromptWarmPool } = usePromptWarmPool({
   inputImageCount: enhanceInputImageCount,
   audioConditioned: enhanceAudioConditioned,
   loras: computed(() => getToolEnabledLoras()),
-  active: computed(() => uiState.value.generateForeverMode ?? false),
+  active: computed(() => !promptAgentScopeKey && (uiState.value.generateForeverMode ?? false)),
   concurrency: computed(() => uiState.value.generateForeverConcurrency ?? 1),
   projectId: projectScopeId,
 })
@@ -5823,8 +5846,15 @@ type SubmitJobResult = {
 }
 
 function isForeverSubmissionCurrent(options: ForeverSubmitOptions): boolean {
-  if (options.foreverSessionId == null) return true
-  return uiState.value.generateForeverMode && options.foreverSessionId === foreverModeSessionId.value
+  return isSubmissionCurrent({
+    unmounted: toolViewUnmounted,
+    tabClosed: ownTabClosed.value,
+    currentProfileId: getCurrentProfileId(),
+    ownerProfileId: promptAgentProfileId,
+    foreverSessionId: options.foreverSessionId,
+    activeForeverMode: uiState.value.generateForeverMode,
+    activeForeverSessionId: foreverModeSessionId.value,
+  })
 }
 
 function noSubmit(options: ForeverSubmitOptions, declineReservation = true): SubmitJobResult {
@@ -5893,6 +5923,10 @@ async function submitJob(options: ForeverSubmitOptions = {}): Promise<SubmitJobR
   let submitted = false
   let declineReservation = noSubmit(options).declineReservation
   for (let i = 0; i < count; i++) {
+    if (!isForeverSubmissionCurrent(options)) {
+      closeTiles()
+      break
+    }
     const tile = tiles[i]
     // This image's tile was cancelled while the prompt was read: it isn't made.
     if (tile && jobsManager.wasPendingJobCancelled(tile.id)) {
@@ -5971,9 +6005,11 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
   const preUploadTasks = getPreUploadTasks(builderConfig, builderState)
 
   for (const task of preUploadTasks) {
+    if (!isForeverSubmissionCurrent(options)) return noSubmit(options, false)
     try {
       Object.assign(uploadResults, await task())
     } catch (err: any) {
+      if (!isForeverSubmissionCurrent(options)) return noSubmit(options, false)
       console.error('Pre-upload task failed:', err)
       submissionError.value = err.response?.data?.detail || 'Upload failed'
       return noSubmit(options)
@@ -6035,6 +6071,7 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
       mediaId: enhanceSourceMediaId.value,
     },
     program: promptProgram.payload(options.programFixed, options.programDrawSeed),
+    fluentScopeKey: promptAgentScopeKey,
   })
   const enhanceOn = !!promptOptions?.autoImprove?.enabled
   // What the elements tell the prompt writers, and which elements the output was made with.
@@ -6379,9 +6416,13 @@ function clearForeverLimitToast() {
 watch(ownTabClosed, closed => {
   if (!closed) return
   clearForeverLimitToast()
-  // Closing the tab ends its assistant conversation (not a profile switch,
-  // which swaps the whole tab list out from under this view).
-  if (getCurrentProfileId() === promptAgentProfileId) void promptMiniAgent.endConversation(true)
+  // Closing the tab ends both its assistant conversation and its Fluent prompt session
+  // (not a profile switch, which swaps the whole tab list out from under this view).
+  if (getCurrentProfileId() === promptAgentProfileId) {
+    toolElements.closeSession()
+    void promptMiniAgent.endConversation(true)
+    void promptProgram.endSession()
+  }
 })
 onBeforeUnmount(() => {
   toolViewUnmounted = true
@@ -6411,7 +6452,7 @@ async function stopForeverMode() {
   // warm pool server-side, but that call can fail (caught/logged, not
   // retried) - clearing directly against the pool's own endpoint means the
   // pool doesn't outlive forever mode even if unregister doesn't land.
-  clearPromptWarmPool()
+  if (!promptAgentScopeKey) clearPromptWarmPool()
   try {
     await axios.post(`${API_BASE}/generate/forever/unregister`, null, {
       params: {
@@ -7607,11 +7648,8 @@ const AGENT_NON_MUTATING_TOOLS = new Set([
 ])
 let agentRunSnapshotTaken = false
 
-// The assistant's conversation is this tab's own chat on the server, so a
-// reload or another device picks it up again. The tab's storage id is already
-// unique per tool tab and kept with the tab, so it names the chat too.
-const promptAgentScopeKey = toolIdForStorage.slice(-200)
-const promptAgentProfileId = getCurrentProfileId()
+// The assistant's conversation is this tab's own chat on the server (kind `tool_screen`),
+// separate from the tab's headless `fluent` prompt-session chat, both keyed by promptAgentScopeKey.
 const promptMiniAgent = usePromptMiniAgent({
   getStateContext,
   runTool,

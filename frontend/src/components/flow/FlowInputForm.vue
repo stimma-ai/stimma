@@ -322,11 +322,9 @@
           v-else-if="field.kind === 'prompt'"
           v-model="values[field.name]"
           :rows="field.lines"
-          :expanded="promptExpanded[field.name] || false"
           :prompt-options="promptOptions[field.name] || defaultPromptOptions()"
           :placeholder="field.description || 'Describe what you want...'"
           :hide-auto-improve="true"
-          @update:expanded="promptExpanded[field.name] = $event"
           @update:prompt-options="promptOptions[field.name] = $event"
         />
 
@@ -515,7 +513,6 @@ interface Field {
 
 const values = reactive<Record<string, any>>({})
 const dragHover = reactive<Record<string, boolean>>({})
-const promptExpanded = reactive<Record<string, boolean>>({})
 const promptOptions = reactive<Record<string, any>>({})
 let savedSnapshot = '{}'
 
@@ -746,7 +743,6 @@ function applyInitial() {
       values[f.name] = []
     }
     if (f.kind === 'prompt') {
-      promptExpanded[f.name] = false
       promptOptions[f.name] = defaultPromptOptions()
     }
   }

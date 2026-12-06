@@ -1,0 +1,1839 @@
+"""The Fluent prompt session: a scoped chat of kind ``fluent``, one per tool tab.
+
+Unlike ``tool_screen`` (the user-facing prompt-assistant chat with editor tools),
+``fluent`` is a headless, tool-free scoped chat owned by the Fluent and
+ToolView generation pipeline:
+
+- **Parent session** (``ask_parent``): sequential, context-bearing turns for one
+  tool tab — prompt/slot reading, edit checks, minors age reading, input-image
+  role classification, non-deterministic element resolution, and editor
+  suggestions. Each turn runs in the same scoped chat so the model sees the
+  tab's prompt edits and context continuously.
+- **Throwaway forks** (``ask_forked``): parallel, isolated single-turn forks off
+  the parent chat (``scoped.run_forked_turn``) for slot variant writers and
+  per-image prompt finalize (improve / translate / Ideogram JSON). Forks inherit
+  the parent's system prompt and conversation prefix (preserving provider KV
+  caches) without mutating the parent history, and are discarded when done.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import contextvars
+import itertools
+import json
+import re
+import time
+import uuid
+from collections import OrderedDict
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+
+from agent_runtime import scoped
+from core.logging import get_logger
+
+log = get_logger(__name__)
+
+KIND = "fluent"
+PARENT_TIMEOUT_SECONDS = 120.0
+FORK_TIMEOUT_SECONDS = 180.0
+_MAX_TRACE_SCOPES = 100
+_MAX_TRACE_CALLS_PER_SCOPE = 300
+_MAX_TRACE_TEXT_CHARS = 64_000
+
+SYSTEM_PROMPT = (
+    "You are Stimma's Fluent prompt-session assistant for one tool tab. "
+    "Across turns in this session, you read prompts and their variable <slot> parts, "
+    "check how edits affect slots, classify input-image roles (change vs reference), "
+    "resolve attached elements, suggest prompt improvements, and spawn isolated forks "
+    "to write slot variants or finalize individual generation prompts. "
+    "Always follow the specific task instructions and exact output format given in each message. "
+    "Return ONLY the requested output (JSON, JSONL, or prompt text) with no extra commentary."
+)
+
+SEED = (
+    "We've been working on this tool tab's prompt in this Fluent session. "
+    "That earlier session isn't available anymore, so follow the task instructions in the message below."
+)
+
+
+def system_prompt() -> str:
+    return SYSTEM_PROMPT
+
+
+scoped.register(scoped.Kind(
+    name=KIND,
+    role="tool_assistant",
+    system_prompt=system_prompt,
+    client_tools=(),
+    read_only=frozenset(),
+    context=None,
+    seed=SEED,
+    thinking=False,
+    max_steps=1,
+    correlation="prompt-program",
+    abort_on_end=True,
+))
+
+
+# Per-(profile_id, scope_key) serialization lock for parent turns (forked turns run in parallel).
+_parent_locks: Dict[Tuple[str, str], asyncio.Lock] = {}
+
+# Per-(profile_id, scope_key, session_id) in-memory session caches (cleared on end_session / chat rollover / reset):
+# - input roles classified by the parent chat for (norm_prompt, norm_instructions, count)
+# - session-local reader & ages caches so polls never re-ask inside the same session while
+#   still bypassing cross-session global disk caches and isolating rolled-over chats.
+_input_roles: Dict[Tuple[str, str, str], Dict[Tuple[str, str, int], List[Any]]] = {}
+_reader_cache: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+_ages_cache: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+_session_epochs: Dict[Tuple[str, str], int] = {}
+_teardown_epochs: Dict[Tuple[str, str], int] = {}
+_state_version: Dict[Tuple[str, str], int] = {}
+_ending_count: Dict[Tuple[str, str], int] = {}
+_last_chat_id: Dict[Tuple[str, str], Any] = {}
+_fenced_chat_ids: Dict[Tuple[str, str], set] = {}
+_recovery_locks: Dict[Tuple[str, str], asyncio.Lock] = {}
+
+# Bounded per-(profile_id, scope_key) in-memory call trace for Developer Mode inspection.
+# Deliberately NOT cleared by end_session / clear_scope_state so ended sessions and their
+# ephemeral forks remain visible alongside the new live session. Cleared by reset() in tests.
+_trace_store: "OrderedDict[Tuple[str, str], List[Dict[str, Any]]]" = OrderedDict()
+_trace_seq = itertools.count(1)
+_current_trace_meta: contextvars.ContextVar[Optional[Tuple[str, Optional[str]]]] = contextvars.ContextVar(
+    "fluent_session_trace_meta", default=None,
+)
+
+
+class StaleSessionError(Exception):
+    """Raised when background work bound to an earlier Fluent chat runs after rollover."""
+
+
+@contextlib.contextmanager
+def trace_call(op: str, label: Optional[str] = None) -> Iterator[None]:
+    """Attach an operation name and human label to Fluent session calls in this async context."""
+    token = _current_trace_meta.set((op, label))
+    try:
+        yield
+    finally:
+        _current_trace_meta.reset(token)
+
+
+def _is_fenced(key: Tuple[str, str], chat_id: Any) -> bool:
+    if chat_id is None:
+        return False
+    fenced = _fenced_chat_ids.get(key)
+    return bool(fenced and chat_id in fenced)
+
+
+def _fence_chat_id(key: Tuple[str, str], chat_id: Any) -> None:
+    if chat_id is not None:
+        _fenced_chat_ids.setdefault(key, set()).add(chat_id)
+
+
+def _profile(profile_id: Optional[str]) -> str:
+    if profile_id:
+        return profile_id
+    from core.profile_context import get_current_profile
+    return get_current_profile()
+
+
+def _norm(text: Optional[str]) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def normalize_scope_key(scope_key: Optional[str]) -> Optional[str]:
+    if not isinstance(scope_key, str):
+        return None
+    cleaned = scope_key.strip()
+    return cleaned or None
+
+
+def _scope_lock(profile_id: str, scope_key: str) -> asyncio.Lock:
+    key = (profile_id, scope_key)
+    lock = _parent_locks.get(key)
+    if lock is None:
+        lock = _parent_locks[key] = asyncio.Lock()
+    return lock
+
+
+def _observe_chat_id(pid: str, scope_key: str, chat_id: Any) -> None:
+    """Clear in-memory caches if the live scoped chat rolled over or disappeared (e.g. idle sweep)."""
+    key = (pid, scope_key)
+    if _is_fenced(key, chat_id):
+        return
+    prev = _last_chat_id.get(key)
+    if chat_id is None:
+        if prev is not None:
+            clear_scope_state(scope_key, profile_id=pid)
+        return
+    if prev is not None and prev != chat_id:
+        clear_scope_state(scope_key, profile_id=pid)
+    if prev != chat_id:
+        _state_version[key] = _state_version.get(key, 0) + 1
+    _last_chat_id[key] = chat_id
+
+
+def _is_session_current_sync(pid: str, scope_key: str, session_id: Optional[str]) -> bool:
+    if not session_id:
+        return True
+    if session_id.startswith("ended:"):
+        return False
+    key = (pid, scope_key)
+    if _ending_count.get(key, 0) > 0:
+        return False
+    if session_id.startswith("chat:"):
+        fenced = _fenced_chat_ids.get(key)
+        if fenced and any(f"chat:{cid}" == session_id for cid in fenced):
+            return False
+        last = _last_chat_id.get(key)
+        return last is not None and f"chat:{last}" == session_id
+    if session_id.startswith(("mem:", "none:")):
+        epoch = _session_epochs.get(key, 0)
+        return session_id.endswith(f":{epoch}")
+    return True
+
+
+def is_session_live_sync(
+    scope_key: str,
+    session_id: Optional[str],
+    *,
+    profile_id: Optional[str] = None,
+) -> bool:
+    """Synchronous in-memory check that ``session_id`` has not ended or rolled over."""
+    if not session_id:
+        return True
+    return _is_session_current_sync(_profile(profile_id), scope_key, session_id)
+
+
+def scope_epoch(scope_key: str, *, profile_id: Optional[str] = None) -> int:
+    """Monotonic counter incremented whenever ``scope_key`` is ended or rolls over."""
+    return _session_epochs.get((_profile(profile_id), scope_key), 0)
+
+
+def scope_generation(scope_key: str, *, profile_id: Optional[str] = None) -> Tuple[int, int]:
+    """Synchronous generation tuple that advances on any Fluent teardown (``end_session`` or idle sweep)."""
+    pid = _profile(profile_id)
+    cleaned = normalize_scope_key(scope_key)
+    if not cleaned:
+        return (0, 0)
+    return (
+        _teardown_epochs.get((pid, cleaned), 0),
+        scoped._scope_end_revs.get((pid, KIND, cleaned), 0),
+    )
+
+
+def is_ending(scope_key: str, *, profile_id: Optional[str] = None) -> bool:
+    """Return True while ``end_session`` teardown is actively running for ``scope_key``."""
+    cleaned = normalize_scope_key(scope_key)
+    if not cleaned:
+        return False
+    return _ending_count.get((_profile(profile_id), cleaned), 0) > 0
+
+
+async def _open_unfenced_chat(
+    pid: str,
+    scope_key: str,
+    project_id: Optional[int],
+) -> Optional[int]:
+    """Open or reuse a live Fluent chat, never returning a chat ID fenced by an earlier ``/end``.
+
+    If a previous ``end_session`` hit ``scoped.StillRunning``, retry ``scoped.end`` on that
+    fenced chat before opening a replacement. Returns ``None`` while the fenced chat still
+    refuses to stop, and raises :class:`scoped.ScopeEnded` if teardown overlaps the fence
+    lookup or recovery so no orphaned replacement chat is created.
+    """
+    key = (pid, scope_key)
+    rev_key = (pid, KIND, scope_key)
+    if _ending_count.get(key, 0) > 0:
+        raise scoped.ScopeEnded(f"fluent scope {scope_key!r} is ending before open")
+    start_teardown = _teardown_epochs.get(key, 0)
+    start_end_rev = scoped._scope_end_revs.get(rev_key, 0)
+    fenced = _fenced_chat_ids.get(key)
+    if fenced:
+        recovery_lock = _recovery_locks.setdefault(key, asyncio.Lock())
+        async with recovery_lock:
+            if (
+                _ending_count.get(key, 0) > 0
+                or _teardown_epochs.get(key, 0) != start_teardown
+                or scoped._scope_end_revs.get(rev_key, 0) != start_end_rev
+            ):
+                raise scoped.ScopeEnded(f"fluent scope {scope_key!r} ended waiting for recovery")
+            existing = await scoped.chat_for(pid, KIND, scope_key)
+            if (
+                _ending_count.get(key, 0) > 0
+                or _teardown_epochs.get(key, 0) != start_teardown
+                or scoped._scope_end_revs.get(rev_key, 0) != start_end_rev
+            ):
+                raise scoped.ScopeEnded(f"fluent scope {scope_key!r} ended during fence lookup")
+            if existing is not None and existing in fenced:
+                token = (pid, existing)
+                scoped._recovering_chats.add(token)
+                try:
+                    await scoped.end(pid, existing)
+                except scoped.StillRunning:
+                    return None
+                finally:
+                    scoped._recovering_chats.discard(token)
+                if (
+                    _ending_count.get(key, 0) > 0
+                    or _teardown_epochs.get(key, 0) != start_teardown
+                    or scoped._scope_end_revs.get(rev_key, 0) != start_end_rev
+                ):
+                    raise scoped.ScopeEnded(f"fluent scope {scope_key!r} ended during fence recovery")
+    chat_id = await scoped.open_chat(pid, KIND, scope_key, project_id=project_id)
+    if _is_fenced(key, chat_id):
+        return None
+    if (
+        _ending_count.get(key, 0) > 0
+        or _teardown_epochs.get(key, 0) != start_teardown
+        or scoped._scope_end_revs.get(rev_key, 0) != start_end_rev
+    ):
+        raise scoped.ScopeEnded(f"fluent scope {scope_key!r} ended while opening")
+    return chat_id
+
+
+async def live_session_id(
+    scope_key: str,
+    *,
+    profile_id: Optional[str] = None,
+    project_id: Optional[int] = None,
+    create: bool = False,
+) -> str:
+    """Stable identity of the current live ``fluent`` scoped chat for ``scope_key``.
+
+    Backed by the live DB ``Chat.id`` so ending/reopening a tab scope (or an idle
+    sweep) produces a new identity and never carries disk-cached slot readings from
+    an ended session into a fresh one. Falls back to an in-memory epoch counter
+    when no database is attached (unit tests).
+    """
+    pid = _profile(profile_id)
+    key = (pid, scope_key)
+    rev_key = (pid, KIND, scope_key)
+    if create:
+        if _ending_count.get(key, 0) > 0:
+            return f"none:{_session_epochs.get(key, 0)}"
+        pre_teardown = _teardown_epochs.get(key, 0)
+        pre_end_rev = scoped._scope_end_revs.get(rev_key, 0)
+        try:
+            chat_id = await _open_unfenced_chat(pid, scope_key, project_id)
+        except scoped.ScopeEnded:
+            return f"none:{_session_epochs.get(key, 0)}"
+        except Exception:
+            epoch = _session_epochs.get(key, 0)
+            return f"mem:{epoch}"
+        if (
+            _ending_count.get(key, 0) > 0
+            or _teardown_epochs.get(key, 0) != pre_teardown
+            or scoped._scope_end_revs.get(rev_key, 0) != pre_end_rev
+        ):
+            return f"none:{_session_epochs.get(key, 0)}"
+        if chat_id is not None and not _is_fenced(key, chat_id):
+            _observe_chat_id(pid, scope_key, chat_id)
+            return f"chat:{chat_id}"
+        return f"none:{_session_epochs.get(key, 0)}"
+
+    while True:
+        if _ending_count.get(key, 0) > 0:
+            return f"none:{_session_epochs.get(key, 0)}"
+        pre_epoch = _session_epochs.get(key, 0)
+        pre_ver = _state_version.get(key, 0)
+        try:
+            chat_id = await scoped.chat_for(pid, KIND, scope_key)
+        except Exception:
+            epoch = _session_epochs.get(key, 0)
+            return f"mem:{epoch}"
+        if _ending_count.get(key, 0) > 0:
+            return f"none:{_session_epochs.get(key, 0)}"
+        if chat_id is None or _is_fenced(key, chat_id):
+            if chat_id is None and _state_version.get(key, 0) == pre_ver:
+                _observe_chat_id(pid, scope_key, None)
+            return f"none:{_session_epochs.get(key, 0)}"
+        if _session_epochs.get(key, 0) != pre_epoch:
+            continue
+        _observe_chat_id(pid, scope_key, chat_id)
+        return f"chat:{chat_id}"
+
+
+async def is_session_live(
+    scope_key: str,
+    session_id: Optional[str],
+    *,
+    profile_id: Optional[str] = None,
+) -> bool:
+    """Return True when ``session_id`` still matches the current live Fluent chat."""
+    if not session_id:
+        return True
+    if session_id.startswith("ended:"):
+        return False
+    return (await live_session_id(scope_key, profile_id=profile_id, create=False)) == session_id
+
+
+class SessionCache:
+    """In-memory NarrowCache-compatible store scoped to a single Fluent session.
+
+    Avoids cross-session global disk caches for context-dependent parent steps
+    while keeping repeated polls inside the same session instant.
+    """
+
+    def __init__(
+        self,
+        bucket: Dict[str, Any],
+        tag: str,
+        *,
+        is_writable: Optional[Callable[[], bool]] = None,
+    ):
+        self._bucket = bucket
+        self.root = tag
+        self._is_writable = is_writable
+
+    def get_raw(self, key: str) -> Any:
+        return self._bucket.get(key)
+
+    def put_raw(self, key: str, value: Any) -> None:
+        if self._is_writable is not None and not self._is_writable():
+            return
+        self._bucket[key] = value
+
+
+def reader_cache(
+    scope_key: str,
+    *,
+    profile_id: Optional[str] = None,
+    session_id: Optional[str] = None,
+) -> SessionCache:
+    pid = _profile(profile_id)
+    sid = session_id or ""
+    if session_id and not _is_session_current_sync(pid, scope_key, session_id):
+        return SessionCache({}, f"fluent-reader:{pid}:{scope_key}:{sid}", is_writable=lambda: False)
+    bucket = _reader_cache.setdefault((pid, scope_key, sid), {})
+    writable = (lambda: _is_session_current_sync(pid, scope_key, session_id)) if session_id else None
+    return SessionCache(bucket, f"fluent-reader:{pid}:{scope_key}:{sid}", is_writable=writable)
+
+
+def ages_cache(
+    scope_key: str,
+    *,
+    profile_id: Optional[str] = None,
+    session_id: Optional[str] = None,
+) -> SessionCache:
+    pid = _profile(profile_id)
+    sid = session_id or ""
+    if session_id and not _is_session_current_sync(pid, scope_key, session_id):
+        return SessionCache({}, f"fluent-ages:{pid}:{scope_key}:{sid}", is_writable=lambda: False)
+    bucket = _ages_cache.setdefault((pid, scope_key, sid), {})
+    writable = (lambda: _is_session_current_sync(pid, scope_key, session_id)) if session_id else None
+    return SessionCache(bucket, f"fluent-ages:{pid}:{scope_key}:{sid}", is_writable=writable)
+
+
+def record_input_roles(
+    scope_key: str,
+    prompt: str,
+    count: int,
+    roles: Sequence[Any],
+    *,
+    profile_id: Optional[str] = None,
+    instructions: Optional[str] = None,
+    session_id: Optional[str] = None,
+) -> None:
+    if count <= 0 or not roles:
+        return
+    pid = _profile(profile_id)
+    if session_id and not _is_session_current_sync(pid, scope_key, session_id):
+        return
+    bucket = _input_roles.setdefault((pid, scope_key, session_id or ""), {})
+    key = (_norm(prompt), _norm(instructions), int(count))
+    bucket[key] = list(roles)
+
+
+def get_input_roles(
+    scope_key: str,
+    prompt: str,
+    count: int,
+    *,
+    profile_id: Optional[str] = None,
+    instructions: Optional[str] = None,
+    session_id: Optional[str] = None,
+) -> Optional[List[Any]]:
+    if count <= 0:
+        return None
+    pid = _profile(profile_id)
+    if session_id and not _is_session_current_sync(pid, scope_key, session_id):
+        return None
+    bucket = _input_roles.get((pid, scope_key, session_id or ""))
+    if not bucket:
+        return None
+    hit = bucket.get((_norm(prompt), _norm(instructions), int(count)))
+    if hit is not None:
+        return list(hit)
+    if instructions:
+        return None
+    return None
+
+
+def clear_scope_state(scope_key: str, *, profile_id: Optional[str] = None) -> None:
+    pid = _profile(profile_id)
+    key = (pid, scope_key)
+    for store in (_input_roles, _reader_cache, _ages_cache):
+        for k in [entry for entry in store if entry[:2] == key]:
+            store.pop(k, None)
+    _last_chat_id.pop(key, None)
+    _parent_locks.pop(key, None)
+    _session_epochs[key] = _session_epochs.get(key, 0) + 1
+    _state_version[key] = _state_version.get(key, 0) + 1
+
+
+_STD_B64_SET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_DATA_IMAGE_URI_PREFIX_RE = re.compile(
+    r"data:image\\{0,8}/[a-zA-Z0-9.+-]+(?:;[a-zA-Z0-9=._-]+)*;base64,",
+    re.IGNORECASE,
+)
+_DATA_FIELD_PREFIX_RE = re.compile(r"""(\\{0,8}["'])data\1\s*:\s*(\\{0,8}["'])""")
+_IMAGE_MARKER_BEFORE_RE = re.compile(
+    r"""(\\{0,8}["'])(?:type|media_type|mimeType|mime_type|inlineData|inline_data)\1\s*:\s*(?:(\\{0,8}["'])(?:base64|image(?:\\{0,8}/[a-zA-Z0-9.+-]+)?)\2|\{)""",
+    re.IGNORECASE,
+)
+_IMAGE_MARKER_AFTER_RE = re.compile(
+    r"""(\\{0,8}["'])(?:type|media_type|mimeType|mime_type)\1\s*:\s*(\\{0,8}["'])(?:base64|image(?:\\{0,8}/[a-zA-Z0-9.+-]*)?)""",
+    re.IGNORECASE,
+)
+_IMAGE_B64_MAGIC_RE = re.compile(
+    r"^(?:iVBORw0KGgo|/9j/|R0lGOD|UklGR|PHN2Zy|PD94bWwg|Qk0|SUkq|TU0A)"
+)
+
+
+def _consume_b64_token(text: str, pos: int) -> Tuple[int, Optional[str], str]:
+    """Consume one base64 or wrapped-whitespace token in O(1) without regex backtracking."""
+    n = len(text)
+    ch = text[pos]
+    if ch in _STD_B64_SET:
+        return pos + 1, "std", ch
+    if ch == "_" or ch == "-":
+        return pos + 1, "url", ch
+    if ch == "\r" or ch == "\n":
+        return pos + 1, "nl", ""
+    if ch == " " or ch == "\t":
+        return pos + 1, "hws", ""
+    if ch == "%" and pos + 3 <= n and text[pos + 1] in _HEX_DIGITS and text[pos + 2] in _HEX_DIGITS:
+        hex2 = text[pos + 1 : pos + 3].lower()
+        if hex2 in ("0a", "0d"):
+            return pos + 3, "nl", ""
+        if hex2 in ("09", "20"):
+            return pos + 3, "hws", ""
+        norm = {"2b": "+", "2f": "/", "3d": "="}.get(hex2, "")
+        return pos + 3, "std", norm
+    if ch == "\\":
+        bs_end = pos + 1
+        while bs_end < n and text[bs_end] == "\\":
+            bs_end += 1
+        if bs_end < n:
+            esc = text[bs_end]
+            if esc == "/":
+                return bs_end + 1, "std", "/"
+            if esc == "r" or esc == "n":
+                return bs_end + 1, "nl", ""
+            if esc == "t":
+                return bs_end + 1, "hws", ""
+            if (esc == "u" or esc == "U") and bs_end + 5 <= n:
+                hex4 = text[bs_end + 1 : bs_end + 5].lower()
+                if hex4 in ("000a", "000d"):
+                    return bs_end + 5, "nl", ""
+                if hex4 in ("0009", "0020"):
+                    return bs_end + 5, "hws", ""
+                if hex4 == "002b":
+                    return bs_end + 5, "std", "+"
+                if hex4 == "002f":
+                    return bs_end + 5, "std", "/"
+                if hex4 == "003d":
+                    return bs_end + 5, "std", "="
+    return pos, None, ""
+
+
+def _only_whitespace_to_end(text: str, pos: int) -> bool:
+    n = len(text)
+    while pos < n and text[pos].isspace():
+        pos += 1
+    return pos == n
+
+
+def _redact_data_image_uris(text: str) -> str:
+    n = len(text)
+    out: List[str] = []
+    out_pos = 0
+    search_pos = 0
+    while search_pos < n:
+        match = _DATA_IMAGE_URI_PREFIX_RE.search(text, search_pos)
+        if match is None:
+            break
+        val_start = match.end()
+        if text.startswith("[redacted-base64]", val_start):
+            search_pos = val_start + len("[redacted-base64]")
+            continue
+        i = val_start
+        last_b64_end = val_start
+        saw_b64 = False
+        saw_padding = False
+        while i < n:
+            ws_start = i
+            ws_has_nl = False
+            while i < n:
+                nxt, kind, _ = _consume_b64_token(text, i)
+                if kind == "nl":
+                    ws_has_nl = True
+                    i = nxt
+                elif kind == "hws":
+                    i = nxt
+                else:
+                    break
+            if i > ws_start and saw_b64 and (not ws_has_nl or saw_padding):
+                break
+            if i >= n:
+                break
+            if _DATA_IMAGE_URI_PREFIX_RE.match(text, i) is not None:
+                break
+            nxt, kind, norm = _consume_b64_token(text, i)
+            if kind not in ("std", "url"):
+                break
+            if saw_padding and norm != "=":
+                break
+            saw_b64 = True
+            while kind in ("std", "url"):
+                if saw_padding and norm != "=":
+                    break
+                if norm == "=":
+                    saw_padding = True
+                i = nxt
+                last_b64_end = i
+                if i >= n:
+                    break
+                nxt, kind, norm = _consume_b64_token(text, i)
+        if saw_b64:
+            out.append(text[out_pos:val_start])
+            out.append("[redacted-base64]")
+            out_pos = last_b64_end
+            search_pos = last_b64_end
+        else:
+            search_pos = val_start
+    if not out:
+        return text
+    out.append(text[out_pos:])
+    return "".join(out)
+
+
+def _has_nearby_image_marker(text: str, field_start: int, value_end: int, delim_len: int, closed: bool) -> bool:
+    before = text[max(0, field_start - 256) : field_start]
+    last_close = before.rfind("}")
+    if last_close != -1:
+        before = before[last_close + 1 :]
+    if _IMAGE_MARKER_BEFORE_RE.search(before):
+        return True
+    if closed:
+        after_start = value_end + delim_len
+        after = text[after_start : after_start + 256]
+        for sep in ("}", "{"):
+            sep_idx = after.find(sep)
+            if sep_idx != -1:
+                after = after[:sep_idx]
+        if _IMAGE_MARKER_AFTER_RE.search(after):
+            return True
+    return False
+
+
+def _redact_json_image_data_fields(text: str) -> str:
+    n = len(text)
+    out: List[str] = []
+    out_pos = 0
+    search_pos = 0
+    while search_pos < n:
+        match = _DATA_FIELD_PREFIX_RE.search(text, search_pos)
+        if match is None:
+            break
+        val_start = match.end()
+        if text.startswith("[redacted-base64]", val_start):
+            search_pos = val_start + len("[redacted-base64]")
+            continue
+        delim = match.group(2)
+        i = val_start
+        b64_count = 0
+        std_b64_count = 0
+        prefix_chars: List[str] = []
+        closed = False
+        at_eof_trunc = False
+        clean_stop = False
+        has_inline_space = False
+        pending_hws = False
+        pending_nl = False
+        last_b64_end = val_start
+
+        while i < n:
+            if text.startswith(delim, i):
+                closed = True
+                clean_stop = True
+                break
+            nxt, kind, norm = _consume_b64_token(text, i)
+            if kind in ("std", "url"):
+                if b64_count > 0 and pending_hws and not pending_nl:
+                    has_inline_space = True
+                pending_hws = False
+                pending_nl = False
+                b64_count += 1
+                if kind == "std":
+                    std_b64_count += 1
+                if len(prefix_chars) < 16 and norm:
+                    prefix_chars.append(norm)
+                i = nxt
+                last_b64_end = i
+            elif kind == "nl":
+                pending_nl = True
+                i = nxt
+            elif kind == "hws":
+                pending_hws = True
+                i = nxt
+            else:
+                if text.startswith("...", i):
+                    j = i + 3
+                    while j < n and text[j] == ".":
+                        j += 1
+                    if _only_whitespace_to_end(text, j):
+                        at_eof_trunc = True
+                        clean_stop = True
+                elif text.startswith("…", i) and _only_whitespace_to_end(text, i + 1):
+                    at_eof_trunc = True
+                    clean_stop = True
+                break
+        else:
+            at_eof_trunc = True
+            clean_stop = True
+
+        should_redact = False
+        if b64_count > 0:
+            has_marker = _has_nearby_image_marker(text, match.start(), i, len(delim), closed)
+            if has_marker:
+                should_redact = True
+            elif not has_inline_space and (clean_stop or text.startswith("...", i) or text.startswith("…", i)):
+                if (
+                    _IMAGE_B64_MAGIC_RE.match("".join(prefix_chars))
+                    or std_b64_count >= 24
+                    or b64_count >= 48
+                    or (at_eof_trunc and b64_count >= 8)
+                ):
+                    should_redact = True
+
+        if should_redact:
+            replace_end = i if closed else last_b64_end
+            out.append(text[out_pos:val_start])
+            out.append("[redacted-base64]")
+            out_pos = replace_end
+            search_pos = replace_end + (len(delim) if closed else 0)
+        else:
+            search_pos = val_start
+
+    if not out:
+        return text
+    out.append(text[out_pos:])
+    return "".join(out)
+
+
+def _clip_trace_text(text: Optional[str]) -> Optional[str]:
+    if text is None:
+        return None
+    cleaned = _redact_data_image_uris(text)
+    cleaned = _redact_json_image_data_fields(cleaned)
+    if len(cleaned) <= _MAX_TRACE_TEXT_CHARS:
+        return cleaned
+    return cleaned[:_MAX_TRACE_TEXT_CHARS] + "\n… [truncated]"
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def _iso_utc(dt: Optional[datetime]) -> Optional[str]:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    return dt.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def _parse_chat_id_from_session(session_id: Optional[str]) -> Optional[int]:
+    if not session_id or not session_id.startswith("chat:"):
+        return None
+    try:
+        return int(session_id.split(":", 1)[1])
+    except (TypeError, ValueError):
+        return None
+
+
+def _infer_call_meta(
+    kind: str,
+    system_text: Optional[str],
+    user_text: Optional[str],
+) -> Tuple[str, str]:
+    blob = f"{system_text or ''}\n{user_text or ''}".lower()
+    if kind == "parent":
+        if "same_intent" in blob or "preserved" in blob or "prompt edit" in blob or "edit check" in blob:
+            return ("edit_check", "Edit check")
+        if "subject_ages" in blob or "minors" in blob or "depicts people" in blob or "age" in blob and "under 18" in blob:
+            return ("ages_check", "Ages check")
+        if "input_roles" in blob or ("change" in blob and "reference" in blob and "image" in blob):
+            return ("input_roles", "Input image roles")
+        if "attached element" in blob or ("element" in blob and "resolve" in blob):
+            return ("element_resolve", "Resolve elements")
+        if "suggest" in blob and ("slot" in blob or "variable" in blob or "bracket" in blob):
+            return ("suggest_slots", "Suggest slots")
+        if "enumerated" in blob or "list_read" in blob or "alternatives" in blob and "slot" in blob:
+            return ("list_read", "Read list slot")
+        if "<slot" in blob or "slot" in blob:
+            return ("slot_read", "Read prompt & slots")
+        return ("parent_turn", "Parent turn")
+    # fork
+    if "ideogram" in blob or "text_on_image" in blob or "quoted_text" in blob:
+        return ("finalize_ideogram_json", "Finalize Ideogram JSON")
+    if "translate" in blob and ("improve" in blob or "expand" in blob or "rewrite" in blob):
+        return ("finalize_improve_translate", "Improve & translate")
+    if "translate" in blob:
+        return ("finalize_translate", "Translate prompt")
+    if "jsonl" in blob or "variant" in blob or "replacement" in blob:
+        return ("variant_write", "Write slot variants")
+    if "improve" in blob or "rewrite" in blob or "enhance" in blob:
+        return ("finalize_improve", "Improve prompt")
+    return ("fork_turn", "Fork turn")
+
+
+def _resolve_call_meta(
+    kind: str,
+    system_text: Optional[str],
+    user_text: Optional[str],
+) -> Tuple[str, str]:
+    tagged = _current_trace_meta.get()
+    if tagged is not None:
+        op, label = tagged
+        if op:
+            return (op, label or op.replace("_", " ").title())
+    return _infer_call_meta(kind, system_text, user_text)
+
+
+def _append_trace_entry(pid: str, scope_key: str, entry: Dict[str, Any]) -> Dict[str, Any]:
+    cleaned = normalize_scope_key(scope_key) or scope_key
+    key = (pid, cleaned)
+    bucket = _trace_store.get(key)
+    if bucket is None:
+        bucket = []
+        _trace_store[key] = bucket
+    else:
+        _trace_store.move_to_end(key)
+    bucket.append(entry)
+    if len(bucket) > _MAX_TRACE_CALLS_PER_SCOPE:
+        del bucket[:-_MAX_TRACE_CALLS_PER_SCOPE]
+    while len(_trace_store) > _MAX_TRACE_SCOPES:
+        _trace_store.popitem(last=False)
+    return entry
+
+
+def _mem_parent_turn_high_water(pid: str, scope_key: str, chat_id: int) -> int:
+    cleaned = normalize_scope_key(scope_key) or scope_key
+    bucket = _trace_store.get((pid, cleaned))
+    if not bucket:
+        return 0
+    high = 0
+    for entry in bucket:
+        if entry.get("chat_id") == chat_id and entry.get("kind") == "parent":
+            idx = entry.get("turn_index")
+            if isinstance(idx, int) and idx > high:
+                high = idx
+    return high
+
+
+def _make_trace_entry(
+    *,
+    kind: str,
+    chat_id: Optional[int],
+    op: str,
+    label: str,
+    request_system: Optional[str],
+    request_text: str,
+    image_count: int,
+    turn_index: Optional[int] = None,
+    parent_turn_index: Optional[int] = None,
+    system_prompt_override: Optional[str] = None,
+    status: str = "running",
+    error: Optional[str] = None,
+    error_code: Optional[str] = None,
+) -> Dict[str, Any]:
+    seq = next(_trace_seq)
+    now = _now_iso()
+    return {
+        "call_id": f"call-{seq}-{uuid.uuid4().hex[:8]}",
+        "seq": seq,
+        "chat_id": chat_id,
+        "kind": kind,
+        "op": op,
+        "label": label,
+        "status": status,
+        "turn_index": turn_index,
+        "parent_turn_index": parent_turn_index,
+        "parent_anchor_item_id": None,
+        "user_item_id": None,
+        "forked": False,
+        "fork_mode": None,
+        "fork_reason": None,
+        "driver": None,
+        "model": None,
+        "vendor_session_id": None,
+        "request_system": _clip_trace_text(request_system),
+        "request_text": _clip_trace_text(request_text),
+        "system_prompt_override": _clip_trace_text(system_prompt_override),
+        "image_count": image_count,
+        "response_text": None,
+        "error": _clip_trace_text(error),
+        "error_code": error_code,
+        "started_at": now,
+        "ended_at": now if status != "running" else None,
+        "duration_ms": 0 if status != "running" else None,
+        "source": "memory",
+    }
+
+
+def _finish_trace_entry(
+    entry: Dict[str, Any],
+    started_mono: float,
+    *,
+    status: str,
+    response_text: Optional[str] = None,
+    error: Optional[str] = None,
+    error_code: Optional[str] = None,
+    result: Any = None,
+) -> None:
+    entry["status"] = status
+    entry["ended_at"] = _now_iso()
+    entry["duration_ms"] = max(0, int((time.monotonic() - started_mono) * 1000))
+    if response_text is not None:
+        entry["response_text"] = _clip_trace_text(response_text)
+    if error is not None:
+        entry["error"] = _clip_trace_text(error)
+    if error_code is not None:
+        entry["error_code"] = error_code
+    if result is not None:
+        if getattr(result, "driver", None):
+            entry["driver"] = result.driver
+        if getattr(result, "model", None):
+            entry["model"] = result.model
+        if getattr(result, "vendor_session_id", None):
+            entry["vendor_session_id"] = result.vendor_session_id
+        uid = getattr(result, "user_item_id", None)
+        if isinstance(uid, int):
+            entry["user_item_id"] = uid
+        if entry["kind"] == "fork":
+            entry["forked"] = bool(getattr(result, "forked", False))
+            if getattr(result, "fork_mode", None) is not None:
+                entry["fork_mode"] = result.fork_mode
+            if getattr(result, "fork_reason", None) is not None:
+                entry["fork_reason"] = result.fork_reason
+            ptc = getattr(result, "parent_turn_count", None)
+            if isinstance(ptc, int):
+                entry["parent_turn_index"] = ptc
+            anchor_id = getattr(result, "parent_anchor_item_id", None)
+            if isinstance(anchor_id, int):
+                entry["parent_anchor_item_id"] = anchor_id
+
+
+def _render_turn_parts(messages: Sequence[Dict[str, Any]]) -> Tuple[str, Optional[str], str, List[dict]]:
+    from agent_runtime.small_calls import render
+
+    rendered = render(list(messages))
+    system_part = rendered.system or None
+    if rendered.system:
+        text = f"[Task Instructions]\n{rendered.system}\n\n{rendered.text}".strip()
+    else:
+        text = rendered.text
+    return text, system_part, rendered.text, list(rendered.images)
+
+
+def _raise_turn_error(exc: scoped.TurnFailed) -> None:
+    from agent_runtime import errors
+    from agent_runtime.small_calls import PlanCallError
+    from llm_resolver import LLMNotConfiguredError, LLMUnavailableError
+
+    res = exc.result
+    code = res.error_code or "llm_unavailable"
+    msg = res.error or f"Fluent session turn failed ({res.outcome})."
+    if code in ("timeout", "timed_out") or res.outcome == "timeout":
+        raise asyncio.TimeoutError(msg) from None
+    if code in ("llm_not_configured", "not_configured"):
+        raise LLMNotConfiguredError(msg) from None
+    if code in ("plan_limit", "signed_out", "llm_plan_not_ready", "model_unavailable",
+                "harness_unsafe", "harness_outdated", "chatgpt_rate_limited", "harness_error"):
+        raise PlanCallError(errors.TurnError(error_type=code, message=msg)) from None
+    raise LLMUnavailableError(msg, code=code) from None
+
+
+async def ask_parent(
+    scope_key: str,
+    messages: Sequence[Dict[str, Any]],
+    *,
+    profile_id: Optional[str] = None,
+    project_id: Optional[int] = None,
+    timeout: float = PARENT_TIMEOUT_SECONDS,
+    expected_session_id: Optional[str] = None,
+) -> str:
+    """Run one sequential turn in the tab's parent ``fluent`` scoped chat."""
+    pid = _profile(profile_id)
+    key = (pid, scope_key)
+    text, req_system, req_user, images = _render_turn_parts(messages)
+    op, label = _resolve_call_meta("parent", req_system, req_user)
+    expected_cid = _parse_chat_id_from_session(expected_session_id)
+    deadline = time.monotonic() + max(0.0, float(timeout))
+
+    def _remaining() -> float:
+        return deadline - time.monotonic()
+
+    def _record_stale(msg: str, cid: Optional[int] = None) -> None:
+        _append_trace_entry(pid, scope_key, _make_trace_entry(
+            kind="parent",
+            chat_id=cid if cid is not None else expected_cid,
+            op=op, label=label,
+            request_system=req_system, request_text=req_user, image_count=len(images),
+            status="stale", error=msg, error_code="stale_session",
+        ))
+
+    def _record_timeout(msg: str, cid: Optional[int] = None) -> None:
+        _append_trace_entry(pid, scope_key, _make_trace_entry(
+            kind="parent",
+            chat_id=cid if cid is not None else expected_cid,
+            op=op, label=label,
+            request_system=req_system, request_text=req_user, image_count=len(images),
+            status="timeout", error=msg, error_code="timeout",
+        ))
+
+    lock = _scope_lock(pid, scope_key)
+    wait_lock = _remaining()
+    if wait_lock <= 0:
+        msg = f"Fluent parent turn timed out before acquiring session lock ({timeout:g}s)."
+        _record_timeout(msg)
+        raise asyncio.TimeoutError(msg)
+    try:
+        await asyncio.wait_for(lock.acquire(), timeout=wait_lock)
+    except asyncio.TimeoutError:
+        msg = f"Fluent parent turn timed out waiting for session lock after {timeout:g}s."
+        _record_timeout(msg)
+        raise asyncio.TimeoutError(msg) from None
+
+    try:
+        if expected_session_id:
+            left = _remaining()
+            if left <= 0:
+                msg = f"Fluent parent turn timed out during session setup after {timeout:g}s."
+                _record_timeout(msg)
+                raise asyncio.TimeoutError(msg)
+            try:
+                live = await asyncio.wait_for(live_session_id(scope_key, profile_id=pid, create=False), timeout=left)
+            except asyncio.TimeoutError:
+                msg = f"Fluent parent turn timed out during session setup after {timeout:g}s."
+                _record_timeout(msg)
+                raise asyncio.TimeoutError(msg) from None
+            if live != expected_session_id:
+                msg = f"Fluent session {scope_key!r} rolled over ({expected_session_id} -> {live})"
+                _record_stale(msg)
+                raise StaleSessionError(msg)
+        if expected_session_id:
+            if not _is_session_current_sync(pid, scope_key, expected_session_id):
+                msg = f"Fluent session {scope_key!r} is no longer {expected_session_id}"
+                _record_stale(msg)
+                raise StaleSessionError(msg)
+            pre_ver = _state_version.get(key, 0)
+            left = _remaining()
+            if left <= 0:
+                msg = f"Fluent parent turn timed out during session lookup after {timeout:g}s."
+                _record_timeout(msg)
+                raise asyncio.TimeoutError(msg)
+            try:
+                chat_id = await asyncio.wait_for(scoped.chat_for(pid, KIND, scope_key), timeout=left)
+            except asyncio.TimeoutError:
+                msg = f"Fluent parent turn timed out during session lookup after {timeout:g}s."
+                _record_timeout(msg)
+                raise asyncio.TimeoutError(msg) from None
+            if (
+                _ending_count.get(key, 0) > 0
+                or _state_version.get(key, 0) != pre_ver
+                or chat_id is None
+                or _is_fenced(key, chat_id)
+                or (expected_session_id.startswith("chat:") and f"chat:{chat_id}" != expected_session_id)
+            ):
+                msg = f"Fluent session {scope_key!r} chat ended or changed ({expected_session_id} -> {chat_id!r})"
+                # Attribute the stale call to the expected session, not a replacement chat.
+                _record_stale(msg)
+                raise StaleSessionError(msg)
+            _observe_chat_id(pid, scope_key, chat_id)
+        else:
+            left = _remaining()
+            if left <= 0:
+                msg = f"Fluent parent turn timed out before opening session ({timeout:g}s)."
+                _record_timeout(msg)
+                raise asyncio.TimeoutError(msg)
+            try:
+                chat_id = await asyncio.wait_for(_open_unfenced_chat(pid, scope_key, project_id), timeout=left)
+            except asyncio.TimeoutError:
+                msg = f"Fluent parent turn timed out while opening session after {timeout:g}s."
+                _record_timeout(msg)
+                raise asyncio.TimeoutError(msg) from None
+            except scoped.ScopeEnded as exc:
+                msg = f"Fluent session {scope_key!r} ended before parent turn could open"
+                _record_stale(msg)
+                raise StaleSessionError(msg) from exc
+            if chat_id is None or _ending_count.get(key, 0) > 0 or _is_fenced(key, chat_id):
+                msg = f"Fluent session {scope_key!r} is ending before parent turn"
+                _record_stale(msg, cid=chat_id if isinstance(chat_id, int) else None)
+                raise StaleSessionError(msg)
+            _observe_chat_id(pid, scope_key, chat_id)
+
+        turn_index = _mem_parent_turn_high_water(pid, scope_key, chat_id) + 1
+        turn_timeout = _remaining()
+        if turn_timeout <= 0:
+            msg = f"Fluent parent turn timed out before execution after {timeout:g}s."
+            _record_timeout(msg, cid=chat_id)
+            raise asyncio.TimeoutError(msg)
+
+        started_mono = time.monotonic()
+        entry = _append_trace_entry(pid, scope_key, _make_trace_entry(
+            kind="parent", chat_id=chat_id, op=op, label=label,
+            request_system=req_system, request_text=req_user, image_count=len(images),
+            turn_index=turn_index, status="running",
+        ))
+
+        try:
+            with scoped.with_turn_trace_id(entry["call_id"]):
+                result = await asyncio.wait_for(
+                    scoped.run_turn(pid, chat_id, text, timeout=turn_timeout),
+                    timeout=turn_timeout,
+                )
+        except LookupError as exc:
+            msg = f"Fluent session {scope_key!r} parent chat {chat_id} ended before turn execution"
+            if entry.get("user_item_id") is None:
+                entry["turn_index"] = None
+            _finish_trace_entry(entry, started_mono, status="stale", error=msg, error_code="stale_session")
+            raise StaleSessionError(msg) from exc
+        except scoped.TurnFailed as exc:
+            res = exc.result
+            code = res.error_code or "llm_unavailable"
+            status = "timeout" if (code in ("timeout", "timed_out") or res.outcome == "timeout") else "error"
+            _finish_trace_entry(
+                entry, started_mono, status=status,
+                response_text=res.text or None,
+                error=res.error or f"Fluent session turn failed ({res.outcome}).",
+                error_code=code, result=res,
+            )
+            _raise_turn_error(exc)
+        except asyncio.CancelledError:
+            if entry.get("user_item_id") is None:
+                entry["turn_index"] = None
+            _finish_trace_entry(entry, started_mono, status="canceled", error="Cancelled", error_code="canceled")
+            raise
+        except asyncio.TimeoutError as exc:
+            if entry.get("user_item_id") is None:
+                entry["turn_index"] = None
+            msg = str(exc) or f"Fluent parent turn timed out after {timeout:g}s."
+            _finish_trace_entry(entry, started_mono, status="timeout", error=msg, error_code="timeout")
+            raise
+        except Exception as exc:
+            if entry.get("user_item_id") is None:
+                entry["turn_index"] = None
+            _finish_trace_entry(
+                entry, started_mono, status="error",
+                error=str(exc) or type(exc).__name__, error_code=type(exc).__name__,
+            )
+            raise
+        _finish_trace_entry(entry, started_mono, status="completed", response_text=result.text, result=result)
+        return result.text
+    finally:
+        lock.release()
+
+
+async def ask_forked(
+    scope_key: str,
+    messages: Sequence[Dict[str, Any]],
+    *,
+    profile_id: Optional[str] = None,
+    project_id: Optional[int] = None,
+    timeout: float = FORK_TIMEOUT_SECONDS,
+    system_prompt_override: Optional[str] = None,
+    expected_session_id: Optional[str] = None,
+) -> str:
+    """Run an isolated, ephemeral single-turn fork off the tab's ``fluent`` parent chat.
+
+    By default ``system_prompt_override`` is ``None`` so the fork inherits the
+    parent chat's system prompt and KV cache prefix while receiving the
+    task-specific instructions in its turn prompt.
+    """
+    pid = _profile(profile_id)
+    key = (pid, scope_key)
+    text, req_system, req_user, images = _render_turn_parts(messages)
+    op, label = _resolve_call_meta("fork", req_system, req_user)
+    expected_cid = _parse_chat_id_from_session(expected_session_id)
+    deadline = time.monotonic() + max(0.0, float(timeout))
+
+    def _remaining() -> float:
+        return deadline - time.monotonic()
+
+    def _record_stale(msg: str, cid: Optional[int] = None) -> None:
+        _append_trace_entry(pid, scope_key, _make_trace_entry(
+            kind="fork",
+            chat_id=cid if cid is not None else expected_cid,
+            op=op, label=label,
+            request_system=req_system, request_text=req_user, image_count=len(images),
+            system_prompt_override=system_prompt_override,
+            status="stale", error=msg, error_code="stale_session",
+        ))
+
+    def _record_timeout(msg: str, cid: Optional[int] = None) -> None:
+        _append_trace_entry(pid, scope_key, _make_trace_entry(
+            kind="fork",
+            chat_id=cid if cid is not None else expected_cid,
+            op=op, label=label,
+            request_system=req_system, request_text=req_user, image_count=len(images),
+            system_prompt_override=system_prompt_override,
+            status="timeout", error=msg, error_code="timeout",
+        ))
+
+    if expected_session_id:
+        if not _is_session_current_sync(pid, scope_key, expected_session_id):
+            msg = f"Fluent session {scope_key!r} is no longer {expected_session_id}"
+            _record_stale(msg)
+            raise StaleSessionError(msg)
+        pre_ver = _state_version.get(key, 0)
+        left = _remaining()
+        if left <= 0:
+            msg = f"Fluent fork turn timed out during session lookup after {timeout:g}s."
+            _record_timeout(msg)
+            raise asyncio.TimeoutError(msg)
+        try:
+            chat_id = await asyncio.wait_for(scoped.chat_for(pid, KIND, scope_key), timeout=left)
+        except asyncio.TimeoutError:
+            msg = f"Fluent fork turn timed out during session lookup after {timeout:g}s."
+            _record_timeout(msg)
+            raise asyncio.TimeoutError(msg) from None
+        if (
+            _ending_count.get(key, 0) > 0
+            or _state_version.get(key, 0) != pre_ver
+            or chat_id is None
+            or _is_fenced(key, chat_id)
+            or (expected_session_id.startswith("chat:") and f"chat:{chat_id}" != expected_session_id)
+        ):
+            msg = f"Fluent session {scope_key!r} chat ended or changed ({expected_session_id} -> {chat_id!r})"
+            # Attribute the stale call to the expected session, not a replacement chat.
+            _record_stale(msg)
+            raise StaleSessionError(msg)
+        _observe_chat_id(pid, scope_key, chat_id)
+    else:
+        left = _remaining()
+        if left <= 0:
+            msg = f"Fluent fork turn timed out before opening session ({timeout:g}s)."
+            _record_timeout(msg)
+            raise asyncio.TimeoutError(msg)
+        try:
+            chat_id = await asyncio.wait_for(_open_unfenced_chat(pid, scope_key, project_id), timeout=left)
+        except asyncio.TimeoutError:
+            msg = f"Fluent fork turn timed out while opening session after {timeout:g}s."
+            _record_timeout(msg)
+            raise asyncio.TimeoutError(msg) from None
+        except scoped.ScopeEnded as exc:
+            msg = f"Fluent session {scope_key!r} ended before fork turn could open"
+            _record_stale(msg)
+            raise StaleSessionError(msg) from exc
+        if chat_id is None or _ending_count.get(key, 0) > 0 or _is_fenced(key, chat_id):
+            msg = f"Fluent session {scope_key!r} is ending before fork turn"
+            _record_stale(msg, cid=chat_id if isinstance(chat_id, int) else None)
+            raise StaleSessionError(msg)
+        _observe_chat_id(pid, scope_key, chat_id)
+
+    fork_timeout = _remaining()
+    if fork_timeout <= 0:
+        msg = f"Fluent fork turn timed out before execution after {timeout:g}s."
+        _record_timeout(msg, cid=chat_id)
+        raise asyncio.TimeoutError(msg)
+    started_mono = time.monotonic()
+    entry = _append_trace_entry(pid, scope_key, _make_trace_entry(
+        kind="fork", chat_id=chat_id, op=op, label=label,
+        request_system=req_system, request_text=req_user, image_count=len(images),
+        parent_turn_index=None,
+        system_prompt_override=system_prompt_override,
+        status="running",
+    ))
+    try:
+        result = await asyncio.wait_for(
+            scoped.run_forked_turn(
+                pid,
+                chat_id,
+                text,
+                images=images or None,
+                system_prompt=system_prompt_override,
+                thinking=False,
+                max_steps=1,
+                timeout=fork_timeout,
+            ),
+            timeout=fork_timeout,
+        )
+    except LookupError as exc:
+        msg = f"Fluent session {scope_key!r} parent chat {chat_id} ended before fork execution"
+        _finish_trace_entry(entry, started_mono, status="stale", error=msg, error_code="stale_session")
+        raise StaleSessionError(msg) from exc
+    except scoped.TurnFailed as exc:
+        res = exc.result
+        code = res.error_code or "llm_unavailable"
+        status = "timeout" if (code in ("timeout", "timed_out") or res.outcome == "timeout") else "error"
+        _finish_trace_entry(
+            entry, started_mono, status=status,
+            response_text=res.text or None,
+            error=res.error or f"Fluent fork turn failed ({res.outcome}).",
+            error_code=code, result=res,
+        )
+        _raise_turn_error(exc)
+    except asyncio.CancelledError:
+        _finish_trace_entry(entry, started_mono, status="canceled", error="Cancelled", error_code="canceled")
+        raise
+    except asyncio.TimeoutError as exc:
+        msg = str(exc) or f"Fluent fork turn timed out after {timeout:g}s."
+        _finish_trace_entry(entry, started_mono, status="timeout", error=msg, error_code="timeout")
+        raise
+    except Exception as exc:
+        _finish_trace_entry(
+            entry, started_mono, status="error",
+            error=str(exc) or type(exc).__name__, error_code=type(exc).__name__,
+        )
+        raise
+    _finish_trace_entry(entry, started_mono, status="completed", response_text=result.text, result=result)
+    return result.text
+
+
+def parent_ask(
+    scope_key: str,
+    *,
+    profile_id: Optional[str] = None,
+    session_id: Optional[str] = None,
+    op: Optional[str] = None,
+    label: Optional[str] = None,
+) -> Callable[..., Any]:
+    """Return an ``Ask``-compatible callable routed to ``ask_parent``."""
+    async def _ask(messages: Sequence[Dict[str, Any]], project_id: Optional[int] = None,
+                   max_tokens: int = 1500, **_kwargs: Any) -> str:
+        kwargs: Dict[str, Any] = {
+            "profile_id": profile_id,
+            "project_id": project_id,
+        }
+        if session_id is not None:
+            kwargs["expected_session_id"] = session_id
+        if op is not None:
+            with trace_call(op, label):
+                return await ask_parent(scope_key, messages, **kwargs)
+        return await ask_parent(scope_key, messages, **kwargs)
+    return _ask
+
+
+def forked_ask(
+    scope_key: str,
+    *,
+    profile_id: Optional[str] = None,
+    session_id: Optional[str] = None,
+    op: Optional[str] = None,
+    label: Optional[str] = None,
+) -> Callable[..., Any]:
+    """Return an ``Ask``-compatible callable routed to ``ask_forked``."""
+    async def _ask(messages: Sequence[Dict[str, Any]], project_id: Optional[int] = None,
+                   max_tokens: int = 1500, **_kwargs: Any) -> str:
+        kwargs: Dict[str, Any] = {
+            "profile_id": profile_id,
+            "project_id": project_id,
+        }
+        if session_id is not None:
+            kwargs["expected_session_id"] = session_id
+        if op is not None:
+            with trace_call(op, label):
+                return await ask_forked(scope_key, messages, **kwargs)
+        return await ask_forked(scope_key, messages, **kwargs)
+    return _ask
+
+
+def _parse_item_metadata(item: Any) -> Dict[str, Any]:
+    raw = getattr(item, "item_metadata", None)
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except (TypeError, ValueError):
+            pass
+    return {}
+
+
+def _resolve_turn_item_id(
+    item: Any,
+    meta: Dict[str, Any],
+) -> Tuple[bool, Optional[int]]:
+    """Return ``(has_explicit_identity, user_item_id)`` for a persisted reply/error item."""
+    for key in ("source_item_id", "user_item_id"):
+        val = meta.get(key)
+        if isinstance(val, int):
+            return True, val
+    parent_id = getattr(item, "parent_item_id", None)
+    if isinstance(parent_id, int):
+        return True, parent_id
+    return False, None
+
+
+def _reconstruct_db_turns(
+    chat_id: int,
+    items: Sequence[Any],
+) -> List[Dict[str, Any]]:
+    """Pair persisted user_message / assistant_message / error ChatItems into parent turn dicts."""
+    turns: List[Dict[str, Any]] = []
+    turns_by_item_id: Dict[int, Dict[str, Any]] = {}
+    open_turns: List[Dict[str, Any]] = []
+    last_unambiguous_turn: Optional[Dict[str, Any]] = None
+    turn_idx = 0
+
+    def _pick_target(item: Any, meta: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        nonlocal last_unambiguous_turn
+        has_explicit, target_item_id = _resolve_turn_item_id(item, meta)
+        if has_explicit:
+            target = turns_by_item_id.get(target_item_id) if isinstance(target_item_id, int) else None
+            if target is None:
+                return None
+            if target in open_turns:
+                open_turns.remove(target)
+            if not open_turns and turns and target is turns[-1]:
+                last_unambiguous_turn = target
+            elif open_turns:
+                last_unambiguous_turn = None
+            return target
+        if len(open_turns) == 1 and turns and open_turns[0] is turns[-1]:
+            target = open_turns.pop(0)
+            last_unambiguous_turn = target
+            return target
+        if not open_turns and last_unambiguous_turn is not None and turns and last_unambiguous_turn is turns[-1]:
+            return last_unambiguous_turn
+        last_unambiguous_turn = None
+        return None
+
+    for item in items:
+        itype = getattr(item, "item_type", None)
+        if itype == "user_message":
+            turn_idx += 1
+            item_id = getattr(item, "id", None)
+            meta = _parse_item_metadata(item)
+            trace_call_id = meta.get("trace_call_id")
+            req_text = getattr(item, "message_text", None) or ""
+            op, label = _infer_call_meta("parent", None, req_text)
+            started_iso = _iso_utc(getattr(item, "created_at", None))
+            turn: Dict[str, Any] = {
+                "call_id": f"db-{chat_id}-{item_id if item_id is not None else turn_idx}",
+                "seq": None,
+                "chat_id": chat_id,
+                "kind": "parent",
+                "op": op,
+                "label": label,
+                "status": "unknown",
+                "turn_index": turn_idx,
+                "parent_turn_index": None,
+                "parent_anchor_item_id": None,
+                "user_item_id": item_id,
+                "trace_call_id": trace_call_id if isinstance(trace_call_id, str) and trace_call_id else None,
+                "forked": False,
+                "fork_mode": None,
+                "fork_reason": None,
+                "driver": None,
+                "model": None,
+                "vendor_session_id": None,
+                "request_system": None,
+                "request_text": _clip_trace_text(req_text),
+                "system_prompt_override": None,
+                "image_count": 0,
+                "response_text": None,
+                "error": None,
+                "error_code": None,
+                "started_at": started_iso,
+                "ended_at": None,
+                "duration_ms": None,
+                "source": "db",
+            }
+            turns.append(turn)
+            if isinstance(item_id, int):
+                turns_by_item_id[item_id] = turn
+            open_turns.append(turn)
+            last_unambiguous_turn = None
+        elif itype == "assistant_message":
+            meta = _parse_item_metadata(item)
+            reply = getattr(item, "message_text", None) or ""
+            if meta.get("thinking_status") and not reply.strip():
+                continue
+            target = _pick_target(item, meta)
+            if target is None:
+                continue
+            target["status"] = "completed"
+            if reply:
+                target["response_text"] = _clip_trace_text(reply)
+            ended_dt = getattr(item, "created_at", None)
+            if ended_dt is not None:
+                target["ended_at"] = _iso_utc(ended_dt)
+                if target["started_at"] and target["ended_at"]:
+                    try:
+                        s_dt = datetime.fromisoformat(target["started_at"].replace("Z", "+00:00"))
+                        e_dt = datetime.fromisoformat(target["ended_at"].replace("Z", "+00:00"))
+                        target["duration_ms"] = max(0, int((e_dt - s_dt).total_seconds() * 1000))
+                    except ValueError:
+                        pass
+        elif itype == "error":
+            meta = _parse_item_metadata(item)
+            target = _pick_target(item, meta)
+            if target is None:
+                continue
+            target["status"] = "error"
+            target["error"] = _clip_trace_text(getattr(item, "message_text", None) or "Turn error")
+            ended_dt = getattr(item, "created_at", None)
+            if ended_dt is not None:
+                target["ended_at"] = _iso_utc(ended_dt)
+    return turns
+
+
+def _summarize_session(
+    *,
+    chat_id: Optional[int],
+    status: str,
+    created_at: Optional[str],
+    updated_at: Optional[str],
+    touched_at: Optional[str],
+    ended_at: Optional[str],
+    project_id: Optional[int],
+    model_slug: Optional[str],
+    runtime_sessions: List[Dict[str, Any]],
+    calls: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    parent_count = sum(1 for c in calls if c.get("kind") == "parent")
+    fork_count = sum(1 for c in calls if c.get("kind") == "fork")
+    error_count = sum(1 for c in calls if c.get("status") in ("error", "timeout", "stale"))
+    running_count = sum(1 for c in calls if c.get("status") == "running")
+    has_reconstructed = any(c.get("source") == "db" for c in calls)
+
+    driver: Optional[str] = None
+    model: Optional[str] = model_slug
+    for rs in reversed(runtime_sessions):
+        if not driver and rs.get("driver"):
+            driver = rs["driver"]
+        if not model and rs.get("model"):
+            model = rs["model"]
+    for c in reversed(calls):
+        if not driver and c.get("driver"):
+            driver = c["driver"]
+        if not model and c.get("model"):
+            model = c["model"]
+
+    return {
+        "chat_id": chat_id,
+        "session_id": f"chat:{chat_id}" if chat_id is not None else "unassigned",
+        "status": status,
+        "created_at": created_at,
+        "updated_at": updated_at,
+        "touched_at": touched_at,
+        "ended_at": ended_at,
+        "project_id": project_id,
+        "driver": driver,
+        "model": model,
+        "parent_count": parent_count,
+        "fork_count": fork_count,
+        "error_count": error_count,
+        "running_count": running_count,
+        "has_reconstructed_turns": has_reconstructed,
+        "runtime_sessions": runtime_sessions,
+        "calls": calls,
+    }
+
+
+async def inspect_scope(
+    scope_key: str,
+    *,
+    profile_id: Optional[str] = None,
+    limit_sessions: int = 20,
+) -> Dict[str, Any]:
+    """Strictly read-only inspection of a Fluent tab scope's sessions, parent turns, and forks.
+
+    Never opens or creates a scoped chat and never mutates in-memory session caches.
+    """
+    cleaned = normalize_scope_key(scope_key)
+    pid = _profile(profile_id)
+    if not cleaned:
+        return {
+            "scope_key": "",
+            "profile_id": pid,
+            "system_prompt": SYSTEM_PROMPT,
+            "live_session_id": None,
+            "live_chat_id": None,
+            "sessions": [],
+        }
+
+    key = (pid, cleaned)
+    limit = max(1, int(limit_sessions))
+    chats: List[Any] = []
+    rs_by_chat: Dict[int, List[Dict[str, Any]]] = {}
+    items_by_chat: Dict[int, List[Any]] = {}
+    db_available = False
+
+    try:
+        from sqlalchemy import select
+        from database import Chat, ChatItem, RuntimeSession
+        from database_registry import get_database_registry
+
+        db = get_database_registry().get_database(pid)
+        async with db.async_session_maker() as db_session:
+            db_available = True
+            chats = list((await db_session.execute(
+                select(Chat)
+                .where(Chat.scope_kind == KIND, Chat.scope_key == cleaned)
+                .order_by(Chat.id.desc())
+                .limit(limit)
+            )).scalars().all())
+            chat_ids = [c.id for c in chats]
+            if chat_ids:
+                rs_rows = (await db_session.execute(
+                    select(RuntimeSession)
+                    .where(RuntimeSession.chat_id.in_(chat_ids))
+                    .order_by(RuntimeSession.id.asc())
+                )).scalars().all()
+                for rs in rs_rows:
+                    rs_by_chat.setdefault(rs.chat_id, []).append({
+                        "id": rs.id,
+                        "driver": rs.driver,
+                        "model": rs.model,
+                        "vendor_session_id": rs.vendor_session_id,
+                        "state": rs.state,
+                        "created_at": _iso_utc(rs.created_at),
+                        "updated_at": _iso_utc(rs.updated_at),
+                    })
+                item_rows = (await db_session.execute(
+                    select(ChatItem)
+                    .where(
+                        ChatItem.chat_id.in_(chat_ids),
+                        ChatItem.item_type.in_(("user_message", "assistant_message", "error")),
+                    )
+                    .order_by(ChatItem.id.asc())
+                )).scalars().all()
+                floors = {c.id: scoped.history_floor(c) for c in chats}
+                for item in item_rows:
+                    if item.id > floors.get(item.chat_id, 0):
+                        items_by_chat.setdefault(item.chat_id, []).append(item)
+    except Exception:  # noqa: BLE001 - fallback cleanly to memory-only in unit tests without DB
+        db_available = False
+
+    # Snapshot in-memory trace entries AFTER DB reads so any parent turn committed
+    # during the DB query already carries its user_item_id and merges without duplicates.
+    mem_entries = [dict(e) for e in _trace_store.get(key, ())]
+    mem_by_chat: Dict[Optional[int], List[Dict[str, Any]]] = {}
+    for entry in mem_entries:
+        mem_by_chat.setdefault(entry.get("chat_id"), []).append(entry)
+
+    sessions_out: List[Dict[str, Any]] = []
+    seen_chat_ids: set[Optional[int]] = set()
+    live_chat_id: Optional[int] = None
+
+    for chat in chats:
+        cid = chat.id
+        seen_chat_ids.add(cid)
+        is_live = chat.deleted_at is None and not _is_fenced(key, cid)
+        if is_live and live_chat_id is None:
+            live_chat_id = cid
+
+        db_turns = _reconstruct_db_turns(cid, items_by_chat.get(cid, ()))
+        item_id_to_turn_index: Dict[int, int] = {}
+
+        mem_calls = mem_by_chat.get(cid, [])
+        mem_parent_by_call_id: Dict[str, Dict[str, Any]] = {}
+        mem_parent_by_item_id: Dict[int, Dict[str, Any]] = {}
+        for entry in mem_calls:
+            if entry.get("kind") == "parent":
+                cid_str = entry.get("call_id")
+                if isinstance(cid_str, str) and cid_str:
+                    mem_parent_by_call_id[cid_str] = entry
+                uid = entry.get("user_item_id")
+                if isinstance(uid, int):
+                    mem_parent_by_item_id[uid] = entry
+
+        merged_calls: List[Dict[str, Any]] = []
+        matched_mem_ids: set[int] = set()
+        for db_turn in db_turns:
+            uid = db_turn.pop("user_item_id", None)
+            trace_cid = db_turn.pop("trace_call_id", None)
+            if isinstance(uid, int):
+                item_id_to_turn_index[uid] = db_turn["turn_index"]
+            mem_match = None
+            if isinstance(trace_cid, str) and trace_cid:
+                mem_match = mem_parent_by_call_id.get(trace_cid)
+            if mem_match is None and isinstance(uid, int):
+                mem_match = mem_parent_by_item_id.get(uid)
+            if mem_match is not None and id(mem_match) not in matched_mem_ids:
+                matched_mem_ids.add(id(mem_match))
+                combined = dict(mem_match)
+                combined["turn_index"] = db_turn["turn_index"]
+                if isinstance(uid, int) and combined.get("user_item_id") is None:
+                    combined["user_item_id"] = uid
+                combined["source"] = "memory+db"
+                if combined.get("response_text") is None and db_turn.get("response_text") is not None:
+                    combined["response_text"] = db_turn["response_text"]
+                merged_calls.append(combined)
+            else:
+                merged_calls.append(db_turn)
+
+        for entry in mem_calls:
+            if id(entry) in matched_mem_ids:
+                continue
+            copied = dict(entry)
+            if copied.get("kind") == "parent" and copied.get("user_item_id") is None and copied.get("status") != "running":
+                copied["turn_index"] = None
+            anchor_id = copied.get("parent_anchor_item_id")
+            if copied.get("kind") == "fork" and isinstance(anchor_id, int) and anchor_id in item_id_to_turn_index:
+                copied["parent_turn_index"] = item_id_to_turn_index[anchor_id]
+            merged_calls.append(copied)
+
+        merged_calls.sort(key=lambda c: (
+            c.get("started_at") or "",
+            c.get("seq") if isinstance(c.get("seq"), int) else 0,
+            c.get("turn_index") if isinstance(c.get("turn_index"), int) else 0,
+        ))
+
+        sessions_out.append(_summarize_session(
+            chat_id=cid,
+            status="live" if is_live else "ended",
+            created_at=_iso_utc(chat.created_at),
+            updated_at=_iso_utc(chat.updated_at),
+            touched_at=_iso_utc(chat.scope_touched_at),
+            ended_at=_iso_utc(chat.deleted_at),
+            project_id=chat.project_id,
+            model_slug=chat.model_slug,
+            runtime_sessions=rs_by_chat.get(cid, []),
+            calls=merged_calls,
+        ))
+
+    # Include any in-memory-only calls (e.g. unit tests without DB or pre-open stale calls),
+    # skipping older chats already excluded by the DB session limit.
+    oldest_db_chat_id = min((c.id for c in chats), default=None) if (db_available and len(chats) >= limit) else None
+    for cid, mem_calls in sorted(
+        ((k, v) for k, v in mem_by_chat.items() if k not in seen_chat_ids),
+        key=lambda kv: (kv[0] is None, -(kv[0] or 0)),
+    ):
+        if oldest_db_chat_id is not None and cid is not None and cid < oldest_db_chat_id:
+            continue
+        sorted_calls = sorted(mem_calls, key=lambda c: (c.get("started_at") or "", c.get("seq") or 0))
+        is_live = (
+            not db_available
+            and cid is not None
+            and _last_chat_id.get(key) == cid
+            and not _is_fenced(key, cid)
+        )
+        if is_live and live_chat_id is None:
+            live_chat_id = cid
+        sessions_out.append(_summarize_session(
+            chat_id=cid,
+            status="live" if is_live else ("unassigned" if cid is None else "ended"),
+            created_at=sorted_calls[0].get("started_at") if sorted_calls else None,
+            updated_at=sorted_calls[-1].get("ended_at") or sorted_calls[-1].get("started_at") if sorted_calls else None,
+            touched_at=None,
+            ended_at=None,
+            project_id=None,
+            model_slug=None,
+            runtime_sessions=[],
+            calls=sorted_calls,
+        ))
+
+    # Live session first, then newest chat_id first; apply limit_sessions to chat sessions
+    # and keep the pre-session/unassigned bucket (chat_id is None) explicitly after them.
+    chat_sessions = [s for s in sessions_out if s["chat_id"] is not None]
+    unassigned_sessions = [s for s in sessions_out if s["chat_id"] is None]
+    chat_sessions.sort(key=lambda s: (
+        0 if s["status"] == "live" else 1,
+        -(s["chat_id"] if isinstance(s["chat_id"], int) else -1),
+    ))
+    sessions_out = chat_sessions[:limit] + unassigned_sessions
+
+    return {
+        "scope_key": cleaned,
+        "profile_id": pid,
+        "system_prompt": SYSTEM_PROMPT,
+        "live_session_id": f"chat:{live_chat_id}" if live_chat_id is not None else None,
+        "live_chat_id": live_chat_id,
+        "sessions": sessions_out,
+    }
+
+
+async def end_session(scope_key: str, *, profile_id: Optional[str] = None) -> bool:
+    """End the tab's ``fluent`` scoped chat and clear its in-memory session state."""
+    cleaned = normalize_scope_key(scope_key)
+    if not cleaned:
+        return False
+    pid = _profile(profile_id)
+    key = (pid, cleaned)
+    _ending_count[key] = _ending_count.get(key, 0) + 1
+    _teardown_epochs[key] = _teardown_epochs.get(key, 0) + 1
+    _fence_chat_id(key, _last_chat_id.get(key))
+    clear_scope_state(cleaned, profile_id=pid)
+    try:
+        return await scoped.end_key(pid, KIND, cleaned)
+    except scoped.StillRunning as exc:
+        if exc.args:
+            _fence_chat_id(key, exc.args[0])
+        log.warning("fluent scoped chat still running on end; sweep will clean up", scope_key=cleaned)
+        return False
+    finally:
+        _teardown_epochs[key] = _teardown_epochs.get(key, 0) + 1
+        remaining = _ending_count.get(key, 0) - 1
+        if remaining <= 0:
+            _ending_count.pop(key, None)
+        else:
+            _ending_count[key] = remaining
+        if _last_chat_id.get(key) is None:
+            _session_epochs[key] = _session_epochs.get(key, 0) + 1
+            _state_version[key] = _state_version.get(key, 0) + 1
+
+
+def reset() -> None:
+    """Tests: forget in-memory session state, traces, and locks."""
+    _parent_locks.clear()
+    _input_roles.clear()
+    _reader_cache.clear()
+    _ages_cache.clear()
+    _session_epochs.clear()
+    _teardown_epochs.clear()
+    _state_version.clear()
+    _ending_count.clear()
+    _last_chat_id.clear()
+    _fenced_chat_ids.clear()
+    _recovery_locks.clear()
+    _trace_store.clear()
+
+
+__all__ = [
+    "KIND",
+    "SEED",
+    "SYSTEM_PROMPT",
+    "SessionCache",
+    "StaleSessionError",
+    "ages_cache",
+    "ask_forked",
+    "ask_parent",
+    "clear_scope_state",
+    "end_session",
+    "forked_ask",
+    "get_input_roles",
+    "inspect_scope",
+    "is_ending",
+    "is_session_live",
+    "is_session_live_sync",
+    "live_session_id",
+    "normalize_scope_key",
+    "parent_ask",
+    "reader_cache",
+    "record_input_roles",
+    "reset",
+    "scope_epoch",
+    "scope_generation",
+    "system_prompt",
+    "trace_call",
+]

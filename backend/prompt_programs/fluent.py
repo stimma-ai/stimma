@@ -80,7 +80,8 @@ class Variants:
     def note(self, entry: Dict[str, Any], result: Any) -> None:
         """Count a batch's draw in memory, so the next draw of the batch takes another variant
         (generate-forever's buffer draws several at once, before any is counted on disk)."""
-        pools = {s["id"]: s.get("pool") for s in entry.get("slots") or []}
+        from prompt_programs.seeding import age_pending
+        pools = {s["id"]: s.get("pool") for s in entry.get("slots") or [] if not age_pending(entry, s["id"])}
         for d in getattr(result, "draws", []) or []:
             key = pools.get(d.id)
             if key and d.value and d.source in ("variant", "own", "pinned"):
@@ -158,8 +159,8 @@ def slot_template(entry: Dict[str, Any], slot_id: str) -> str:
     return ""
 
 
-def slot_job(entry: Dict[str, Any], slot: Dict[str, Any], *, model: str = "", project_id: Optional[int] = None
-             ) -> Optional[Job]:
+def slot_job(entry: Dict[str, Any], slot: Dict[str, Any], *, model: str = "", project_id: Optional[int] = None,
+             profile_id: Optional[str] = None, scope_key: Optional[str] = None) -> Optional[Job]:
     """The write a slot's pool needs, or None while its seeds aren't narrowed yet (or it has no pool)."""
     from prompt_programs.seeding import seeds_of
     record = (entry.get("seeds") or {}).get(slot["id"])
@@ -171,9 +172,14 @@ def slot_job(entry: Dict[str, Any], slot: Dict[str, Any], *, model: str = "", pr
               one=bool(slot.get("one")), kind_of=str(slot.get("kind_of") or ""), brief=bool(slot.get("brief")),
               elements=str(entry.get("elements") or ""))
     label = str(slot.get("label") or slot["words"])
+    effective_scope = scope_key if scope_key is not None else entry.get("scope_key")
+    effective_session = str(entry.get("session_id")) if entry.get("session_id") else None
     return Job(key=str(slot["pool"]), slot=sl, seeds=seeds_of(record), project_id=project_id, model=model,
                variety=clamp_variety(entry.get("variety")), label=label,
-               template=slot_template(entry, str(slot["id"])))
+               template=slot_template(entry, str(slot["id"])),
+               scope_key=str(effective_scope) if effective_scope else None,
+               profile_id=profile_id,
+               session_id=effective_session)
 
 
 OPENING_NO_OUTFIT_NOTE = (
@@ -213,8 +219,8 @@ def _opening_person_seeds(record: Dict[str, Any]) -> Any:
     return seeds
 
 
-def early_job(entry: Dict[str, Any], slot: Dict[str, Any], *, model: str = "", project_id: Optional[int] = None
-              ) -> Optional[Job]:
+def early_job(entry: Dict[str, Any], slot: Dict[str, Any], *, model: str = "", project_id: Optional[int] = None,
+              profile_id: Optional[str] = None, scope_key: Optional[str] = None) -> Optional[Job]:
     """While a slot's seeds are still narrowed, one opening turn, so it shows variants without
     waiting: it opens the pool's session, and the seeded first write continues it
     (variant_pools.PoolWriter.run); None when it must wait. Only once the prompt's ages are in
@@ -224,9 +230,9 @@ def early_job(entry: Dict[str, Any], slot: Dict[str, Any], *, model: str = "", p
     once their heritage, who and age are narrowed (seeding: the record's `opening`), seeded with
     those while omitting pending/unnarrowed outfit banks and outfit aspects so wrong outfits never
     anchor the session, and only an adult in a prompt with no one young. Structure only."""
-    from prompt_programs.seeding import _people_like
+    from prompt_programs.seeding import _people_like, age_pending
     from prompt_programs.variants import Seeds
-    if not slot.get("pool") or slot["id"] not in (entry.get("seeds_pending") or []):
+    if not slot.get("pool") or slot["id"] not in (entry.get("seeds_pending") or []) or age_pending(entry, slot["id"]):
         return None
     record = (entry.get("seeds") or {}).get(slot["id"])
     if not isinstance(entry.get("ages"), dict) or not isinstance(record, dict) or record.get("minor"):
@@ -246,9 +252,14 @@ def early_job(entry: Dict[str, Any], slot: Dict[str, Any], *, model: str = "", p
               one=bool(slot.get("one")), kind_of=str(slot.get("kind_of") or ""), brief=bool(slot.get("brief")),
               elements=str(entry.get("elements") or ""))
     label = str(slot.get("label") or slot["words"])
+    effective_scope = scope_key if scope_key is not None else entry.get("scope_key")
+    effective_session = str(entry.get("session_id")) if entry.get("session_id") else None
     return Job(key=str(slot["pool"]), slot=sl, seeds=seeds, role="early", project_id=project_id, model=model,
                variety=clamp_variety(entry.get("variety")), label=label,
-               template=slot_template(entry, str(slot["id"])))
+               template=slot_template(entry, str(slot["id"])),
+               scope_key=str(effective_scope) if effective_scope else None,
+               profile_id=profile_id,
+               session_id=effective_session)
 
 
 def _model(entry: Dict[str, Any]) -> str:
@@ -270,16 +281,16 @@ def start_pools(entry: Dict[str, Any], *, profile_id: Optional[str] = None, proj
         for s in entry.get("slots") or []:
             if s.get("state") != "ready" or s.get("degraded"):
                 continue
-            job = slot_job(entry, s, model=_model(entry), project_id=project_id)
+            job = slot_job(entry, s, model=_model(entry), project_id=project_id, profile_id=profile_id)
             if job is None:
-                early = early_job(entry, s, model=_model(entry), project_id=project_id)
+                early = early_job(entry, s, model=_model(entry), project_id=project_id, profile_id=profile_id)
                 if early is not None and w.submit(early):
                     out.append(early.key)
                 continue
             if w.submit(job, retry=retry):
                 out.append(job.key)
             c = (chosen or {}).get(s["id"])
-            if c is not None and w.picked(slot_job(entry, s, model=_model(entry), project_id=project_id), c):
+            if c is not None and w.picked(slot_job(entry, s, model=_model(entry), project_id=project_id, profile_id=profile_id), c):
                 out.append(job.key)
     except Exception as e:
         log.warning(f"[fluent] couldn't start the pools of {entry.get('key')}: {e}")
@@ -321,7 +332,7 @@ def count_draw(entry: Dict[str, Any], result: Any, *, profile_id: Optional[str] 
             s = slots.get(d.id)
             if s is None or not s.get("pool"):
                 continue
-            job = slot_job(entry, s, model=_model(entry), project_id=project_id)
+            job = slot_job(entry, s, model=_model(entry), project_id=project_id, profile_id=profile_id)
             if job is None:
                 continue
             choice = (chosen or {}).get(d.id)
@@ -363,11 +374,12 @@ def uncount(counted: List[Tuple[str, str]], *, profile_id: Optional[str] = None)
 
 def slot_state(entry: Dict[str, Any], slot: Dict[str, Any], writer: Optional[PoolWriter]) -> str:
     """reading | writing | ready | as_written (stimma-plans VARIANTS_IMPL.md section 1)."""
+    from prompt_programs.seeding import age_pending
     if slot.get("state") != "ready":
         return "reading"
     if slot.get("degraded"):
         return "as_written"
-    if writer is None or not slot.get("pool"):
+    if writer is None or not slot.get("pool") or age_pending(entry, str(slot.get("id") or "")):
         return "writing"
     return writer.state(str(slot["pool"]), slot.get("stand_in"))
 
@@ -378,7 +390,7 @@ async def more_like_these(entry: Dict[str, Any], slot_id: str, *, profile_id: Op
     s = next((x for x in entry.get("slots") or [] if x.get("id") == slot_id), None)
     if s is None:
         raise ProgramError("That part of the prompt isn't there any more.")
-    job = slot_job(entry, s, model=_model(entry), project_id=project_id)
+    job = slot_job(entry, s, model=_model(entry), project_id=project_id, profile_id=profile_id)
     w = _writer(profile_id)
     if job is None or w is None:
         return []
@@ -404,21 +416,31 @@ def pool_view(entry: Dict[str, Any], chosen: Optional[Dict[str, Choice]] = None,
     for s in entry.get("slots") or []:
         sid = s["id"]
         c = chosen.get(sid) or Choice()
-        variants, uses = rt.pool(s) if s.get("state") == "ready" and not s.get("degraded") else ([], {})
+        from prompt_programs.seeding import age_pending
+        pending_age = age_pending(entry, sid)
+        variants, uses = (
+            rt.pool(s)
+            if s.get("state") == "ready" and not s.get("degraded") and not pending_age
+            else ([], {})
+        )
         have = {" ".join(v["text"].split()).lower() for v in variants}
         listed = [{"text": v["text"], "seeds": dict(v.get("seeds") or {}),
                    "uses": uses.get(" ".join(v["text"].split()).lower(), 0), "own": False} for v in variants]
         listed += [{"text": t, "seeds": {}, "uses": uses.get(" ".join(t.split()).lower(), 0), "own": True}
                    for t in c.add if " ".join(t.split()).lower() not in have]
         # (an unseeded opening turn shown while its seeds are narrowed: the rest is coming)
-        more = bool(writer is not None and s.get("pool") and (writer.busy(str(s["pool"])) or (
+        more = bool(not pending_age and writer is not None and s.get("pool") and (writer.busy(str(s["pool"])) or (
             variants and sid in (entry.get("seeds_pending") or []) and not writer.first_written(str(s["pool"])))))
         if more:
             busy.append(sid)
         from prompt_programs.variants import slot_keep
         keep = slot_keep(s["words"], category=str(s.get("category") or ""), kind=str(s.get("kind") or ""),
                          one=bool(s.get("one")), kind_of=str(s.get("kind_of") or ""), brief=bool(s.get("brief")))
-        removed_count = len(store.removed(str(s["pool"]))) if store is not None and s.get("pool") else 0
+        removed_count = (
+            0
+            if pending_age
+            else (len(store.removed(str(s["pool"]))) if store is not None and s.get("pool") else 0)
+        )
         view: Dict[str, Any] = {"kind": "variants", "state": slot_state(entry, s, writer), "more": more, "keep": keep,
                                 "variants": listed, "options": [v["text"] for v in listed], "chosen": c.to_dict(),
                                 **({"removed_count": removed_count} if removed_count else {})}

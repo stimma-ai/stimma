@@ -61,11 +61,13 @@ class Projection:
         self.thinking_item = None
 
     async def text(self, session, text: str, *, anchor: Optional[str], session_id: Optional[str],
-                   user_uid: Optional[str]) -> None:
+                   user_uid: Optional[str], source_item_id: Optional[int] = None) -> None:
         from database import ChatItem
 
         await self._close_thinking(session)
-        metadata = {"driver_anchor": {"session": session_id, "assistant_uuid": anchor, "user_uuid": user_uid}}
+        metadata: dict = {"driver_anchor": {"session": session_id, "assistant_uuid": anchor, "user_uuid": user_uid}}
+        if isinstance(source_item_id, int):
+            metadata["source_item_id"] = source_item_id
         self.last_text_item = await self._add(session, ChatItem(
             chat_id=self.chat_id, item_type="assistant_message", message_text=text,
             item_metadata=json.dumps(metadata)))

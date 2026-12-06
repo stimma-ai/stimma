@@ -15,7 +15,7 @@ import logging
 import numpy as np
 import pytest
 
-from prompt_programs import fix, fluent, llm_judge, pick_judge, program as prep, variant_pools as P
+from prompt_programs import fix, fluent, pick_judge, program as prep, variant_pools as P
 from prompt_programs.fix import (
     AUTO_QUARANTINE_REJECTIONS,
     DEFAULT_VARIETY,
@@ -561,22 +561,12 @@ class TestSingleSlotPrescoreAndQuarantine:
         assert out_pin.prompt == "Portrait of a young woman."
         assert rec_pin == {"judge": j.version, "skipped": SKIPPED_ALONE}
 
-    async def test_background_prescore_only_runs_when_local_onnx_is_ready_and_never_uses_llm(self, tmp_path, monkeypatch):
+    async def test_background_prescore_only_runs_when_local_onnx_is_ready(self, tmp_path, monkeypatch):
         store = VariantStore(tmp_path / "pools")
         kicked = []
-        llm_called = []
-
-        class SpyLlm(llm_judge.LlmJudge):
-            def __init__(self):
-                pass
-
-            def p_wrong(self, items):
-                llm_called.append(items)
-                return [0.0] * len(items)
 
         monkeypatch.setattr(pick_judge, "kick", lambda *a, **kw: kicked.append(True))
         monkeypatch.setattr(pick_judge, "loaded_judge", lambda *a, **kw: None)
-        monkeypatch.setattr(llm_judge, "current", lambda project_id=None: SpyLlm())
         monkeypatch.setattr(P, "TURN", 4)
 
         async def fake_ask(messages, project_id, max_tokens, temperature=0.8):
@@ -603,7 +593,6 @@ class TestSingleSlotPrescoreAndQuarantine:
         await writer.drain()
         assert len(store.variants(job.key)) == 4
         assert not kicked
-        assert not llm_called
         assert store.judge_scores(job.key) == {}
         assert store.quarantined(job.key) == {}
 

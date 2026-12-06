@@ -240,40 +240,8 @@
               </div>
             </Teleport>
           </div>
-
-          <!-- AI Sparkle Button — toggles the inline prompt-only chat. Hidden when
-               externalChat is set (ToolView renders a page-level chat in its dock,
-               so a per-prompt sparkle would be redundant + visually awkward).
-               The sparkle is the one colored (accent) glyph in this bar. -->
-          <button
-            v-if="!externalChat && !llmUnconfigured"
-            @click="toggleExpanded"
-            :class="[
-              'p-1 rounded-md transition-colors',
-              expanded
-                ? 'text-accent bg-accent/15 hover:bg-accent/20'
-                : 'text-content-muted hover:text-accent hover:bg-overlay-subtle'
-            ]"
-            title="AI Prompt Enhancement"
-          >
-            <SparklesIcon class="w-3.5 h-3.5" />
-          </button>
         </div>
       </div>
-    </div>
-
-    <!-- Inline prompt-only chat (flow / image-edit). Toggled by the sparkle.
-         ToolView sets external-chat and mounts its own page-level PromptAgentChat
-         in the dock instead, so this branch never renders there. -->
-    <div
-      v-if="!externalChat && expanded"
-      class="mt-2 p-3 bg-surface-overlay border border-edge-subtle rounded-md"
-    >
-      <PromptAgentChat
-        :editor="selfHandle"
-        :prompt="modelValue"
-        :has-prompt="true"
-      />
     </div>
   </div>
 </template>
@@ -282,8 +250,7 @@
 import { ref, computed, watch, nextTick, onMounted, onUnmounted, useSlots } from 'vue'
 import { EditorView } from '@codemirror/view'
 import { ArrowsPointingInIcon, ArrowsPointingOutIcon } from '@heroicons/vue/24/outline'
-import type { PromptEditorHandle } from '../../composables/promptEditorHandle'
-import { SparklesIcon, LanguageIcon, CheckIcon } from '@heroicons/vue/24/solid'
+import { LanguageIcon, CheckIcon } from '@heroicons/vue/24/solid'
 import Caret from '../ui/Caret.vue'
 import OverflowButton from '../ui/OverflowButton.vue'
 import { useWildcards, useSegments } from '../../composables/useWildcards'
@@ -292,7 +259,6 @@ import PromptTipSections from './PromptTipSections.vue'
 import { classicTips, fluentIntro, fluentTips } from './promptTips'
 import type { PromptSyntaxMode } from '../../composables/useCodeMirrorPrompt'
 import WandSparklesIcon from '../icons/WandSparklesIcon.vue'
-import PromptAgentChat from './PromptAgentChat.vue'
 import { useCodeMirrorPrompt } from '../../composables/useCodeMirrorPrompt'
 import { slotEditing, wholeWords, wrapSlot, unwrapSlot, rewriteSlot, insertText, replaceWithSlot, rangeRect, setVaryEffect, setAddsEffect, shownSuggestions, usableAdds, type VaryPhrase } from '../../composables/promptSlotEditing'
 import { setSlotMarks, slotMarks as slotMarksExtension, type SlotMarks } from '../../composables/promptSlotMarks'
@@ -328,7 +294,6 @@ interface Props {
   modelValue: string
   rows?: number
   placeholder?: string
-  expanded?: boolean
   promptOptions?: PromptOptions
   // Flow inputs run the literal prompt through the declared graph, so the
   // generate-time pipeline (which silently rewrites the prompt at submit time)
@@ -339,34 +304,31 @@ interface Props {
   programs?: boolean
   /** Extra fields for Fluent's Suggest requests (the project, whose chat model answers). */
   suggestContext?: Record<string, unknown>
+  /** True while the tab's Fluent session is tearing down or closed: pause Suggest & kind lookups. */
+  suggestSuspended?: boolean
+  /** Monotonic Fluent session generation: changing it invalidates cached suggestions and kinds. */
+  suggestSession?: number
   /** The host fills the `mode` slot with its own prompt control (Tool View's Fluent),
       replacing Enhance, Raw and the … help entry. A prop, not a slot check: slots
       aren't reactive, and the host can switch this at runtime. */
   promptControl?: boolean
   /** How each slot shows what is chosen for it (Fluent's marks); null: the plain slot look. */
   slotMarks?: SlotMarks | null
-  // When set, this editor renders no chat affordance of its own (no sparkle, no
-  // inline panel). The embedder (ToolView) owns a page-level PromptAgentChat and
-  // drives this editor through the exposed handle.
-  externalChat?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
   rows: 19,
   placeholder: 'Describe the image you want to generate...',
-  expanded: false,
   promptOptions: () => ({
     autoImprove: { enabled: false, instructions: '' },
     varyPrompt: { enabled: false, instructions: '' },
     translate: { enabled: false, language: DEFAULT_TRANSLATE_LANGUAGE },
   }),
   hideAutoImprove: false,
-  externalChat: false,
 })
 
 const emit = defineEmits<{
   (e: 'update:modelValue', value: string): void
-  (e: 'update:expanded', value: boolean): void
   (e: 'update:promptOptions', value: PromptOptions): void
   /** Vim :w / :wq / :x: the prompt is done. */
   (e: 'save'): void
@@ -707,16 +669,17 @@ watch([() => props.slotMarks, fluentSlots], showMarks, { flush: 'post' })
 // and keeps what still fits, and a fresh answer keeps the chips it shares in their places.
 const { answer, pending, suggestNow, kindOf } = usePromptSuggestions({
   prompt: () => props.modelValue,
-  active: () => fluentSlots.value,
+  active: () => fluentSlots.value && !props.suggestSuspended,
+  session: () => props.suggestSession ?? 0,
   context: () => props.suggestContext,
   previous: () => suggestions.value,
 })
 const shownTick = ref(0)
-watch([answer, fluentSlots, () => props.modelValue], () => {
+watch([answer, fluentSlots, () => props.suggestSuspended, () => props.modelValue], () => {
   const view = getView()
   if (!view) return
   const text = view.state.doc.toString()
-  if (!fluentSlots.value || !text.trim()) {
+  if (!fluentSlots.value || props.suggestSuspended || !text.trim() || answer.value === null) {
     view.dispatch({ effects: [setVaryEffect.of([]), setAddsEffect.of([])] })
   } else if (answer.value?.text === text) {
     const before = shownSuggestions(view).adds.map(x => x.key)
@@ -780,11 +743,6 @@ interface DiffSegment {
 // Update prompt options helpers
 function updatePromptOption<K extends keyof PromptOptions>(key: K, value: PromptOptions[K]) {
   emit('update:promptOptions', { ...props.promptOptions, [key]: value })
-}
-
-// Toggle the inline AI chat panel.
-function toggleExpanded() {
-  emit('update:expanded', !props.expanded)
 }
 
 /**
@@ -872,19 +830,10 @@ function animateDiff(oldText: string, newText: string) {
   }, 3200)
 }
 
-// Replace the entire prompt text (used by set_prompt / undo restore and the
-// inline chat's prompt-only edits).
+// Replace the entire prompt text (used by set_prompt / undo restore).
 function setPromptText(text: string) {
   emit('update:modelValue', text)
   setContent(text)
-}
-
-// Handle the inline chat's prompt-only edits + diff animation through one stable
-// object so PromptAgentChat doesn't depend on this component's internals.
-const selfHandle: PromptEditorHandle = {
-  getText: () => props.modelValue,
-  setText: setPromptText,
-  animateDiff,
 }
 
 // Click-outside handler for the popover menus
@@ -930,6 +879,7 @@ onUnmounted(() => {
 
 defineExpose({
   getText: () => props.modelValue,
+  hasEditorFocus: () => !!getView()?.hasFocus,
   // Fluent's suggestions: the host shows them on their own line under the prompt.
   suggestions,
   removeSlot,

@@ -49,6 +49,10 @@
               @click="menuOpen = false; showProgram()">
               <CodeBracketIcon class="w-4 h-4" />
             </button>
+            <button v-if="devModeRef && hasSessionInspector" type="button" data-fluent-session-debug class="p-1 rounded-md text-amber-500 hover:text-amber-400 hover:bg-overlay-subtle" title="Session history (dev)" aria-label="Session history"
+              @click="menuOpen = false; sessionInspectorOpen = true">
+              <BugAntIcon class="w-4 h-4" />
+            </button>
             <button v-if="devModeRef" type="button" class="p-1 rounded-md text-amber-500 hover:text-amber-400 hover:bg-overlay-subtle" title="Vocabulary (dev)" aria-label="Show vocabulary"
               @click="menuOpen = false; vocabOpen = true">
               <BookOpenIcon class="w-4 h-4" />
@@ -272,13 +276,20 @@
     </Teleport>
     <!-- Dev: the vocabulary lists picks can draw from. -->
     <FluentVocabularyBrowser v-if="devModeRef" :show="vocabOpen" @close="vocabOpen = false" />
+    <!-- Dev: inspect the tab's Fluent sessions, parent turns, and ephemeral forks. -->
+    <FluentSessionInspector
+      v-if="devModeRef && hasSessionInspector"
+      :show="sessionInspectorOpen"
+      :program="program"
+      @close="sessionInspectorOpen = false"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { CheckIcon, LanguageIcon } from '@heroicons/vue/24/solid'
-import { Bars3BottomLeftIcon, BookOpenIcon, CodeBracketIcon, CodeBracketSquareIcon, QuestionMarkCircleIcon } from '@heroicons/vue/24/outline'
+import { Bars3BottomLeftIcon, BookOpenIcon, BugAntIcon, CodeBracketIcon, CodeBracketSquareIcon, QuestionMarkCircleIcon } from '@heroicons/vue/24/outline'
 import SegmentedControl from '../ui/SegmentedControl.vue'
 import SettingsDropdown from '../ui/SettingsDropdown.vue'
 import { usePeopleFrom } from '../../composables/usePeopleFrom'
@@ -291,6 +302,7 @@ import FluentIcon from '../icons/FluentIcon.vue'
 import Spinner from '../ui/Spinner.vue'
 import Caret from '../ui/Caret.vue'
 import FluentVocabularyBrowser from './FluentVocabularyBrowser.vue'
+import FluentSessionInspector from './FluentSessionInspector.vue'
 import { PROMPT_BRAND as BRAND } from './promptBrand'
 import { PROMPT_LANGUAGES, promptLanguageByCode, DEFAULT_TRANSLATE_LANGUAGE } from './promptLanguages'
 import { DEFAULT_VARIETY, clampVariety, effectiveWay, fallbackNotice, type PromptWay } from '../../utils/fluentSubmit'
@@ -353,6 +365,11 @@ const lastRunFacts = computed(() => {
   return [r.level && `level ${r.level}`, how, target, imp.reason].filter(Boolean).join(' · ')
 })
 const vocabOpen = ref(false)
+const sessionInspectorOpen = ref(false)
+const hasSessionInspector = computed(
+  () => typeof props.program?.fetchSessionTrace === 'function' && !!props.program?.scopeKey?.value,
+)
+watch(devModeRef, (on) => { if (!on) sessionInspectorOpen.value = false })
 const languagesOpen = ref(false)
 watch(menuOpen, (open) => { if (!open) languagesOpen.value = false })
 const translateRow = ref<HTMLElement | null>(null)

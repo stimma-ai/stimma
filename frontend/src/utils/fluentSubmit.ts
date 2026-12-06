@@ -30,6 +30,8 @@ export interface PromptOptionsContext {
   enhance: Record<string, any>
   /** What the prepared program carries, or undefined when no program runs. */
   program: any
+  /** Tab's Fluent session scope key for parent input-role lookup and throwaway finalize forks. */
+  fluentScopeKey?: string | null
 }
 
 /** The prompt menu's LoRA choices as Fluent sends them: on unless switched off. */
@@ -73,6 +75,10 @@ export interface PrepareInputs {
   /** Continuous 0.0–1.0 Fluent variety dial. Fine tweaks within a write bucket react at draw
       time without re-preparing; crossing a bucket prepares the matching pool. */
   variety?: number
+  /** Tab's Fluent session scope key (separate from tool_screen chat). */
+  scopeKey?: string | null
+  /** Attached input images on the tab (triggers parent input-role classification when > 0). */
+  inputImageCount?: number
 }
 
 /** The body of a prepare (and options, pools, preview) request. */
@@ -84,6 +90,8 @@ export function prepareBody(i: PrepareInputs, extra: Record<string, any> = {}): 
     ...(i.modes && Object.keys(i.modes).length ? { choices: Object.fromEntries(Object.entries(i.modes).map(([id, mode]) => [id, { mode }])) } : {}),
     ...(i.elements?.elements?.length ? { element_context: i.elements } : {}),
     ...(i.variety != null ? { variety: clampVariety(i.variety) } : {}),
+    ...(i.scopeKey ? { scope_key: i.scopeKey } : {}),
+    ...(i.inputImageCount != null ? { input_image_count: i.inputImageCount } : {}),
     ...extra,
   }
 }
@@ -98,6 +106,8 @@ export function prepareSettingsSig(i: PrepareInputs): string {
     ...(modes ? { modes } : {}),
     ...(elements ? { elements } : {}),
     ...(vb !== DEFAULT_VARIETY ? { variety: vb } : {}),
+    ...(i.scopeKey ? { scopeKey: i.scopeKey } : {}),
+    ...(i.inputImageCount ? { inputImageCount: i.inputImageCount } : {}),
   })
 }
 
@@ -146,6 +156,7 @@ export function shapePromptOptions(saved: any, c: PromptOptionsContext): any {
     autoImprove: { ...base.autoImprove, enabled: enhanceOn, ...c.enhance },
     translate: { ...base.translate, enabled: c.toolHasPrompt && !c.llmUnconfigured && !!base.translate?.enabled },
     program: way === 'direct' ? undefined : c.program,
+    ...(c.fluentScopeKey ? { fluentScopeKey: c.fluentScopeKey } : {}),
   }
 }
 
@@ -241,12 +252,32 @@ export interface RunActions {
 
 export function programRunActions(
   run: any,
-  current: { key: string | null; status: ProgramStatus; world: ImageWorld | null },
+  current: { key: string | null; replayKey?: string | null; status: ProgramStatus; world: ImageWorld | null },
 ): RunActions {
   const use = current.status === 'ready' && !!current.world && imageParts(run, current.world).some(p => p.here)
   if (current.status === 'off') return { replay: false, reason: 'Not available with your current prompt settings.', use }
-  if (!run?.key || current.status !== 'ready' || run.key !== current.key) {
+  const runReplayKey = run?.replay_key ?? run?.key ?? null
+  const currentReplayKey = current.replayKey ?? current.key ?? null
+  if (!runReplayKey || current.status !== 'ready' || runReplayKey !== currentReplayKey) {
     return { replay: false, reason: 'Your prompt has changed since this image was made.', use }
   }
   return { replay: true, use }
+}
+
+export interface SubmissionLiveness {
+  unmounted: boolean
+  tabClosed: boolean
+  currentProfileId: string | null | undefined
+  ownerProfileId: string | null | undefined
+  foreverSessionId?: number | null
+  activeForeverMode?: boolean
+  activeForeverSessionId?: number | null
+}
+
+/** Whether an in-flight submit (manual or Forever) still belongs to a live tab/profile. */
+export function isSubmissionCurrent(state: SubmissionLiveness): boolean {
+  if (state.unmounted || state.tabClosed) return false
+  if (state.ownerProfileId && state.currentProfileId !== state.ownerProfileId) return false
+  if (state.foreverSessionId == null) return true
+  return !!state.activeForeverMode && state.foreverSessionId === state.activeForeverSessionId
 }

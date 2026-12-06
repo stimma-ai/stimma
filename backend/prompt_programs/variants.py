@@ -470,6 +470,8 @@ class Seeds:
     room: int = 0                         # words a variant may add (0: MAX_ADDED_WORDS)
     second: float = 0.0                   # the share of variants whose second person gets a heritage of their own
     one: bool = False                     # the part names one specific thing: no member of its kind is seeded
+    gender_pinned: bool = False           # the genders are the user's picks: each must appear
+    folded: bool = False                  # seed narrowing folded into writer: writer may reject contradicting seeds
 
     @property
     def person(self) -> bool:
@@ -500,7 +502,8 @@ class Seeds:
             # A pick is an ask: every value picked is drawn, opt-in ones too ("woman" and "non-binary
             # person" both, though the words' bank holds woman alone).
             fits = self.gender.only(pins.gender) if self.gender is not None else None
-            out = replace(out, gender=bank(self.who_list or self.gender.list_id, pins.gender) or fits)
+            out = replace(out, gender=bank(self.who_list or self.gender.list_id, pins.gender) or fits,
+                          gender_pinned=True)
         if (pins.age or pins.years) and self.person:
             # Within what their words allow and the minors rules (age_stages), even where the words
             # state an age and no age is seeded unpinned: a picked age always shows in the variants.
@@ -518,7 +521,8 @@ def kind_seeds(kind: Any, *, heritage: Optional[Tuple[str, Optional[Sequence[str
                each: Sequence[Tuple[Dict[str, Any], Optional[Sequence[str]]]] = (),
                stated: Optional[Dict[str, Sequence[str]]] = None, minor: Sequence[str] = (),
                answers: Optional[Dict[str, Any]] = None, place: Optional[Dict[str, str]] = None,
-               young: str = "", one: bool = False) -> Seeds:
+               young: str = "", one: bool = False, folded: bool = False,
+               gender_pinned: bool = False) -> Seeds:
     """A slot's seeds by its kind (kinds.Kind) from its narrowed lists, role by role:
     `heritage`: (list, the values its words allow, None for the whole list), one per variant drawn
     by its context mix (places.py, `place`); `stated_descent`: the words state it, so a single
@@ -621,7 +625,7 @@ def kind_seeds(kind: Any, *, heritage: Optional[Tuple[str, Optional[Sequence[str
                  core=core, spread=spread, ideas=tuple(idea_banks), each=each_banks,
                  aspects=asp, dropped=tuple(dropped), drop_if_none=tuple(drop_if_none), typical=typical,
                  typical_share=share,
-                 notes=tuple(notes), room=room, second=second, one=one)
+                 notes=tuple(notes), room=room, second=second, one=one, gender_pinned=gender_pinned, folded=folded)
 
 
 def _answered(v: Any) -> bool:
@@ -665,7 +669,7 @@ def _open_age(ages: Sequence[str]) -> bool:
 
 def list_seeds(lists: Sequence[Tuple[str, Optional[Sequence[str]]]], *, single: bool = False,
                minor: Sequence[str] = (), stated: Optional[Dict[str, Sequence[str]]] = None,
-               n: int = N_OTHER, young: str = "") -> Seeds:
+               n: int = N_OTHER, young: str = "", folded: bool = False) -> Seeds:
     """The seeds of a slot that isn't a person: (list, narrowed or None) per list it draws on.
     `single`: the slot is bound to that one list, which gives each variant its core when it holds
     at least `n` values (the pool's first write); a list with fewer is shown whole instead, with
@@ -676,9 +680,9 @@ def list_seeds(lists: Sequence[Tuple[str, Optional[Sequence[str]]]], *, single: 
     banks = [b for b in (bank(lid, nar, minor=bool(m) or bool(young), stated=stated) for lid, nar in lists) if b is not None]
     if single and len(lists) == 1 and banks:
         if len(banks[0].values) >= n:
-            return Seeds(core=banks[0], minor=m, young=young)
-        return Seeds(spread=banks[0], minor=m, young=young)
-    return Seeds(ideas=tuple(banks), minor=m, young=young)
+            return Seeds(core=banks[0], minor=m, young=young, folded=folded)
+        return Seeds(spread=banks[0], minor=m, young=young, folded=folded)
+    return Seeds(ideas=tuple(banks), minor=m, young=young, folded=folded)
 
 
 @dataclass
@@ -690,7 +694,9 @@ class Spec:
     core: str = ""
     develop: Tuple[str, ...] = ()   # the aspects this variant describes in particular
     gender_needs: Tuple[str, ...] = ()   # the words of its who value the variant must state (none: the slot's words do)
+    gender_required: bool = True    # False when seed narrowing was folded into the writer and gender wasn't user-pinned
     descent_required: bool = False  # a heritage the user picked: the variant must carry it
+    folded: bool = False            # seed narrowing folded into writer: writer may reject contradicting seeds
     ideas: Tuple[Tuple[str, str], ...] = ()   # this variant's own ideas: (text, list id)
     descent2: str = ""              # a second person's own heritage (Seeds.second of them)
     pair: bool = False              # the who value is shown whole (a couple's "who"), not its short form
@@ -966,7 +972,7 @@ def draw_seeds(rng: random.Random, seeds: Seeds, n: int, words: str = "", used_c
     descents = _in_proportion(rng, seeds.descent.values, n) if seeds.descent is not None else []
     room = seeds.room
     for i in range(n):
-        s = Spec(who_label=seeds.who_label, room=room, several=room > MAX_ADDED_WORDS)
+        s = Spec(who_label=seeds.who_label, room=room, several=room > MAX_ADDED_WORDS, folded=seeds.folded)
         raw: List[Tuple[str, str]] = []
         if seeds.descent is not None:
             s.descent = descents[i]
@@ -979,6 +985,7 @@ def draw_seeds(rng: random.Random, seeds: Seeds, n: int, words: str = "", used_c
         if seeds.gender is not None:
             s.gender = _weighted(rng, seeds.gender.values)
             s.gender_needs = gender_needs(s.gender, words, seeds.gender_fits, seeds.gender.list_id)
+            s.gender_required = seeds.gender_pinned or not seeds.folded
             s.pair = seeds.who_say == "value"
         if seeds.person and combos:
             s.develop = combos[i % len(combos)]
@@ -1195,6 +1202,12 @@ CORE_NOTE = ("The cores are random values of a list, and some won't fit this pro
              "selfie), or a thing this place wouldn't have, doesn't fit: put it under \"rejected\" and write that "
              "variant with another value of the same kind that fits.")
 
+FOLDED_NARROWING_NOTE = (
+    "Seed lists were not pre-narrowed for this slot. If any drawn seed (descent, gender/who, age, core, or idea) "
+    "contradicts the slot's words or the prompt, list the exact contradicting seed value under \"rejected\" and "
+    "substitute a fitting choice instead."
+)
+
 
 ELEMENTS_LINE = ("The user attached these elements to the picture. What they fix holds in every variant: "
                  "never write a trait, look or detail that contradicts them, and vary only what they leave open.")
@@ -1345,6 +1358,8 @@ def messages(slot: Slot, drawn: Drawn, seeds: Seeds, have: Sequence[str] = (), *
         lines += [f"{i}. {s.line()}" for i, s in enumerate(drawn.specs, 1)]
     if any(s.core for s in drawn.specs):
         lines += ["", CORE_NOTE]
+    if seeds.folded and any(s.line() for s in drawn.specs):
+        lines += ["", FOLDED_NARROWING_NOTE]
     lines += ["", f"Write {n} variants."]
     return [{"role": "system", "content": system_text(n, variety=variety)}, {"role": "user", "content": "\n".join(lines)}]
 
@@ -1463,7 +1478,18 @@ def _cased_run(text: str, run: str) -> bool:
     return not n
 
 
-def check(text: str, words: str, keep: Sequence[str], spec: Spec, *, cut: bool = False, exact: bool = False) -> str:
+def _seed_rejected(value: str, rejected: Sequence[str], list_id: str = "") -> bool:
+    if not value or not rejected:
+        return False
+    rej = {_norm(x).lower() for x in rejected if isinstance(x, str) and x.strip()}
+    if not rej:
+        return False
+    candidates = {_norm(value).lower(), _norm(gender_mark(value, list_id)).lower()}
+    return bool(candidates & rej)
+
+
+def check(text: str, words: str, keep: Sequence[str], spec: Spec, *, cut: bool = False, exact: bool = False,
+          rejected: Sequence[str] = ()) -> str:
     """"" when a repaired variant passes, else why not. `cut`: repair cut it at another slot's
     markup (a reply that copied the prompt), so what is left may be a fragment ("a", "fighting
     a"): it must still end on more than a grammar word. A variant of grammar words alone is never
@@ -1477,7 +1503,8 @@ def check(text: str, words: str, keep: Sequence[str], spec: Spec, *, cut: bool =
         return "fragment"
     if cut and (not tt or tt[-1] in _DETERMINERS):
         return "fragment"
-    if spec.gender_needs and not all(t in tt for t in spec.gender_needs):
+    gender_waived = bool(not spec.gender_required and spec.gender and _seed_rejected(spec.gender, rejected))
+    if spec.gender_needs and not gender_waived and not all(t in tt for t in spec.gender_needs):
         return "gender missing"
     # The words of a gender may stand inside the user's own run ("young trans woman"), and so may
     # the variant's own descent seed ("dominant young Maori woman"): both are its seeds' words,
@@ -1507,7 +1534,7 @@ def check(text: str, words: str, keep: Sequence[str], spec: Spec, *, cut: bool =
     if spec.descent and spec.descent_required and not has_run(text, spec.descent):
         return "descent missing"   # a descent the user picked must appear; a seeded one may be left out
     for label, value, must in spec.each:
-        if must and not has_run(text, value):
+        if must and not (spec.folded and _seed_rejected(value, rejected)) and not has_run(text, value):
             return f"{label} missing"
     return ""
 
@@ -1945,7 +1972,7 @@ async def write_turn(slot: Slot, drawn: Drawn, sent: List[Dict[str, Any]], *, as
         fixed, did = repair(obj["text"], left, right, words=slot.words, article=article, before=before)
         fixed = fix_articles(fixed)   # "a off-center selfie" is stored as "an off-center selfie"
         out.repairs += bool(did)
-        why = check(fixed, slot.words, keep, spec, cut="markup" in did, exact=slot.one)
+        why = check(fixed, slot.words, keep, spec, cut="markup" in did, exact=slot.one, rejected=out.rejected)
         if not why and slot.kind_of and not slot.one and has_run(fixed, slot.words):
             why = "names it itself"   # Vary on a named thing: another one, never it (its own words, as a run)
         if not why and slot.brief and not slot.one and has_run(fixed, slot.words):
@@ -1962,6 +1989,16 @@ async def write_turn(slot: Slot, drawn: Drawn, sent: List[Dict[str, Any]], *, as
                 out.descents["written"] += 1
             else:   # left out where it couldn't be true: the picker's matches stay real
                 got.pop("descent", None)
+        if spec.gender and not spec.gender_required and _seed_rejected(spec.gender, out.rejected):
+            got.pop("gender", None)
+        if spec.folded:
+            if spec.age and _seed_rejected(spec.age, out.rejected):
+                got.pop("age", None)
+            if spec.core and _seed_rejected(spec.core, out.rejected):
+                got.pop("core", None)
+            for label, value, _ in spec.each:
+                if _seed_rejected(value, out.rejected):
+                    got.pop(label, None)
         idea = _norm(obj.get("idea") or "") if isinstance(obj.get("idea"), str) else ""
         if idea and idea.lower() != spec.core.lower():
             got["idea"] = idea

@@ -636,46 +636,8 @@ async def test_ws_activity_trigger_passes_explicit_profile_id():
 
 
 # ---------------------------------------------------------------------------
-# 7. Prompt-programs _judges and _pools isolation
+# 7. Prompt-programs _pools isolation
 # ---------------------------------------------------------------------------
-
-
-async def test_llm_judge_cache_is_keyed_by_profile_and_project(monkeypatch):
-    from prompt_programs import llm_judge
-
-    llm_judge.reset()
-
-    async def fake_effective_cfg(role, project_id):
-        pid = get_current_profile()
-        return SimpleNamespace(
-            model=f"model-{pid}-p{project_id}",
-            url=f"http://{pid}.local",
-            provider_kind="local",
-        )
-
-    monkeypatch.setattr("llm_resolver.get_effective_llm_config", fake_effective_cfg)
-
-    with ProfileScope("profile_a"):
-        j_a1 = await llm_judge.ready(project_id=1)
-        j_a_none = await llm_judge.ready(project_id=None)
-
-    with ProfileScope("profile_b"):
-        j_b1 = await llm_judge.ready(project_id=1)
-        j_b_none = await llm_judge.ready(project_id=None)
-
-    assert j_a1 is not None and j_b1 is not None and j_a1 is not j_b1
-    assert j_a_none is not None and j_b_none is not None and j_a_none is not j_b_none
-    assert j_a1.cfg.model == "model-profile_a-p1"
-    assert j_b1.cfg.model == "model-profile_b-p1"
-
-    with ProfileScope("profile_a"):
-        assert llm_judge.current(project_id=1) is j_a1
-        assert llm_judge.current(project_id=None) is j_a_none
-    with ProfileScope("profile_b"):
-        assert llm_judge.current(project_id=1) is j_b1
-        assert llm_judge.current(project_id=None) is j_b_none
-
-    llm_judge.reset()
 
 
 async def test_prompt_program_events_pools_isolated_by_profile(tmp_path: Path, monkeypatch):

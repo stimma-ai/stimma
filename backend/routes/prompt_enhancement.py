@@ -7,7 +7,6 @@ from pydantic import BaseModel, Field
 import asyncio
 import json
 import re
-from collections import OrderedDict
 
 from core.dependencies import get_db_session
 
@@ -671,6 +670,7 @@ _DIALOGUE_QUOTE_RE = re.compile(r'["“][^"“”]+["”]')
 def _protected_text_guidance(
     prompt: str, *, keyword_mode: bool = False, cinematography: bool = False,
     audio_conditioned: bool = False, audio_disabled: bool = False, marked: bool = False,
+    translate: bool = False,
 ) -> str:
     """Build the 'PRESERVING PROTECTED TEXT' block for the spans actually present.
 
@@ -686,24 +686,38 @@ def _protected_text_guidance(
     the lip movement. ``audio_conditioned`` keeps that bullet but drops the claim
     that the model voices the line: with a supplied track it doesn't, and the words
     are there to align the visible performance. ``marked``: the prompt carries
-    ⟦marked⟧ values, the user's choices, to be copied exactly.
+    ⟦marked⟧ values, the user's choices, to be copied exactly (or translated
+    naturally when ``translate`` is True).
     """
     bullets: List[str] = []
     if marked:
-        bullet = (
-            "- Text inside ⟦ ⟧ marks: each is the user's choice. Copy the words inside the marks character for "
-            "character, with their capitals and lower case as given, and keep the marks around them. Change "
-            "the sentence around a value, never the value: one that starts in lower case goes inside a "
-            "sentence (\"A cat sleeps beside ⟦a red vase⟧\"), not at its start with a capital added. "
-            "Never restate a value in other words, split it up or contradict it elsewhere."
-        )
-        # What each kind of marked value is (vocab/kinds/*.json improve): a camera value is how the
-        # picture is taken, a light value is the light itself.
-        from prompt_programs.vocab import vocabulary
-        bullet += "".join(" " + x for k in vocabulary().ordered_kinds() for x in k.improve)
-        if keyword_mode:
-            bullet += (" Each marked value is one tag, kept whole however long it is, with its marks: never break "
-                       "it into smaller tags or retag its parts. Add your tags around it.")
+        if translate:
+            bullet = (
+                "- Text inside ⟦ ⟧ marks: each is the user's choice. Preserve its exact meaning translated "
+                "naturally into the target language (unless it is a proper noun, LoRA trigger word, or input "
+                "reference like <image1>/<Picture 1>), and omit the ⟦ ⟧ marks from the final prompt. "
+                "Never drop, split up, or contradict a marked choice elsewhere."
+            )
+            from prompt_programs.vocab import vocabulary
+            bullet += "".join(" " + x for k in vocabulary().ordered_kinds() for x in k.improve)
+            if keyword_mode:
+                bullet += (" Keep each translated marked choice as one concise tag; never break "
+                           "it into smaller tags or retag its parts. Add your tags around it.")
+        else:
+            bullet = (
+                "- Text inside ⟦ ⟧ marks: each is the user's choice. Copy the words inside the marks character for "
+                "character, with their capitals and lower case as given, and keep the marks around them. Change "
+                "the sentence around a value, never the value: one that starts in lower case goes inside a "
+                "sentence (\"A cat sleeps beside ⟦a red vase⟧\"), not at its start with a capital added. "
+                "Never restate a value in other words, split it up or contradict it elsewhere."
+            )
+            # What each kind of marked value is (vocab/kinds/*.json improve): a camera value is how the
+            # picture is taken, a light value is the light itself.
+            from prompt_programs.vocab import vocabulary
+            bullet += "".join(" " + x for k in vocabulary().ordered_kinds() for x in k.improve)
+            if keyword_mode:
+                bullet += (" Each marked value is one tag, kept whole however long it is, with its marks: never break "
+                           "it into smaller tags or retag its parts. Add your tags around it.")
         bullets.append(bullet)
     if cinematography and _DIALOGUE_QUOTE_RE.search(prompt):
         if audio_disabled:
@@ -879,29 +893,6 @@ async def _load_source_image_b64(
         return None
 
 
-class Message(BaseModel):
-    role: str  # "user" or "assistant"
-    content: str
-
-
-class EnhancePromptRequest(BaseModel):
-    prompt: str
-    feedback: str
-    conversation_history: List[Message] = []
-    human_edited: bool = False  # True if user manually edited the prompt since last AI response
-    previous_prompt: Optional[str] = None  # The prompt before human edits (for diff context)
-    # Project whose model override should apply, when the editor is scoped
-    # to one. Absent -> the profile's Tool Assistant setting.
-    project_id: Optional[int] = None
-    # The editor's conversation: on a plan that keeps conversations, its thread
-    # (ended with POST /api/prompt/agent/end). Absent -> nothing is kept.
-    session_id: Optional[str] = None
-
-
-class EnhancePromptResponse(BaseModel):
-    enhanced_prompt: str
-
-
 class ImprovePromptRequest(BaseModel):
     prompt: str
     instructions: Optional[str] = None
@@ -969,6 +960,17 @@ class ImprovePromptRequest(BaseModel):
     level: Optional[Literal["off", "fill", "expand"]] = None
     # Whether the prompt carries ⟦marked⟧ values to be copied exactly.
     marked: bool = False
+    # Tab's Fluent session scope key: when set, runs as a throwaway fork off the
+    # tab's `fluent` scoped chat instead of a cold standalone completion.
+    scope_key: Optional[str] = Field(default=None, max_length=256)
+    # Optional target language (English name, e.g. "Japanese") for a combined
+    # improve + translate pass in one throwaway fork.
+    target_language: Optional[str] = None
+    # Drawn Fluent/Direct fixed values (post-verbatim extraction) that must be
+    # returned individually verifiable in JSON during combined improve + translate.
+    drawn_values: List[str] = Field(default_factory=list)
+    # Optional Fluent session ID bound before retries so a retry never reopens an ended session.
+    session_id: Optional[str] = Field(default=None, max_length=128)
 
 
 class ImprovePromptResponse(BaseModel):
@@ -1000,6 +1002,10 @@ class TranslatePromptRequest(BaseModel):
     # Project whose model override should apply, when the editor is scoped
     # to one. Absent -> the profile's Tool Assistant setting.
     project_id: Optional[int] = None
+    # Tab's Fluent session scope key (runs as a throwaway fork off the Fluent chat).
+    scope_key: Optional[str] = Field(default=None, max_length=256)
+    # Optional Fluent session ID bound before retries so a retry never reopens an ended session.
+    session_id: Optional[str] = Field(default=None, max_length=128)
 
 
 class TranslatePromptResponse(BaseModel):
@@ -1015,200 +1021,16 @@ class IdeogramJsonRequest(BaseModel):
     # Project whose model override should apply, when the editor is scoped
     # to one. Absent -> the profile's Tool Assistant setting.
     project_id: Optional[int] = None
+    # Tab's Fluent session scope key (runs as a throwaway fork off the Fluent chat).
+    scope_key: Optional[str] = Field(default=None, max_length=256)
+    # Optional target language (English name) for combined translate + Ideogram JSON.
+    target_language: Optional[str] = None
+    # Optional Fluent session ID bound before retries so a retry never reopens an ended session.
+    session_id: Optional[str] = Field(default=None, max_length=128)
 
 
 class IdeogramJsonResponse(BaseModel):
     json_prompt: str
-
-
-# --- 2-Phase Auto-Improve Models ---
-
-MAX_CONTEXT_TOKENS = 3000  # Model has 4096, leave ~1000 for response
-CHARS_PER_TOKEN = 4  # Rough estimate
-
-
-def trim_messages_to_fit(messages: list, max_tokens: int = MAX_CONTEXT_TOKENS) -> list:
-    """Trim conversation history to fit within context window, keeping system + recent messages."""
-    if not messages:
-        return messages
-
-    max_chars = max_tokens * CHARS_PER_TOKEN
-
-    # Always keep system message (first) and current user message (last)
-    if len(messages) <= 2:
-        return messages
-
-    system_msg = messages[0]
-    current_msg = messages[-1]
-    history = messages[1:-1]
-
-    # Calculate space used by required messages
-    required_chars = len(system_msg.get('content', '')) + len(current_msg.get('content', ''))
-
-    # Add history from most recent, working backwards
-    available_chars = max_chars - required_chars
-    kept_history = []
-
-    for msg in reversed(history):
-        msg_chars = len(msg.get('content', ''))
-        if available_chars >= msg_chars:
-            kept_history.insert(0, msg)
-            available_chars -= msg_chars
-        else:
-            break
-
-    return [system_msg] + kept_history + [current_msg]
-
-
-@router.post("/enhance", response_model=EnhancePromptResponse)
-async def enhance_prompt(request: EnhancePromptRequest):
-    """
-    Enhance or modify an image generation prompt using AI.
-
-    Takes the current prompt, user feedback, and conversation history
-    to generate an improved prompt.
-    """
-    from llm_resolver import LLMUnavailableError, get_effective_llm_config
-
-    try:
-        llm_config = await get_effective_llm_config('tool_assistant', request.project_id)
-    except LLMUnavailableError as e:
-        raise HTTPException(
-            status_code=e.status_code,
-            detail={"code": e.code, "message": str(e)},
-        )
-
-    # Build messages array for the LLM
-    messages = [
-        {"role": "system", "content": get_prompt("prompt_enhancement", "system_prompt")}
-    ]
-
-    # Add conversation history
-    history = [{"role": msg.role, "content": msg.content} for msg in request.conversation_history]
-    messages += history
-
-    # Build the current user message with clear delimiters
-    # Use XML-style tags to clearly delineate the prompt boundaries
-    if request.feedback.strip():
-        if request.human_edited and request.previous_prompt:
-            # Show before/after so model doesn't resurrect deleted content
-            user_content = f"""The user manually edited the prompt. Here is the before/after:
-
-<previous_prompt>
-{request.previous_prompt}
-</previous_prompt>
-
-<prompt>
-{request.prompt}
-</prompt>
-
-IMPORTANT: The user's edits are INTENTIONAL. If they removed something, do NOT add it back. Work from <prompt>, not <previous_prompt>.
-
-<feedback>{request.feedback}</feedback>"""
-        else:
-            user_content = f"""<prompt>
-{request.prompt}
-</prompt>
-
-<feedback>{request.feedback}</feedback>"""
-    else:
-        # No feedback - just improve the prompt
-        user_content = f"""Please improve this prompt:
-
-<prompt>
-{request.prompt}
-</prompt>"""
-
-    messages.append({"role": "user", "content": user_content})
-
-    # Trim to fit context window
-    messages = trim_messages_to_fit(messages)
-
-    # On a plan that keeps conversations, the request goes on in the conversation's thread and sends
-    # only the new message; when that session is gone, the model or connection changed, or it holds
-    # other turns than the editor's, one self-contained message takes the conversation's place.
-    import llm_threads
-
-    system_prompt = messages[0]["content"]
-    thread_key, agent_thread = _agent_thread(request.session_id)
-    thread = agent_thread.thread
-    if not _thread_goes_on(agent_thread, llm_config, history) and history:
-        messages = _enhance_summary_request(history, system_prompt, user_content)
-
-    async def _complete(messages: list) -> str:
-        with llm_threads.using(thread):
-            return await llm_complete_text(
-                config=llm_config,
-                messages=messages,
-                max_tokens=8192,
-                temperature=0.7,
-            )
-
-    with llm_correlation_context("prompt-agent"):
-        try:
-            # Calculate approximate input size for logging
-            total_input_chars = sum(len(m.get('content', '')) for m in messages)
-            log.info(f"Starting enhancement - {len(messages)} messages, ~{total_input_chars} input chars")
-
-            try:
-                enhanced_prompt = await _complete(messages)
-            except llm_threads.ThreadLost:
-                # The plan lost the conversation's session: once more, self-contained.
-                log.info("Prompt enhancement: the plan's session ended; continuing in a new one")
-                enhanced_prompt = await _complete(_enhance_summary_request(history, system_prompt, user_content))
-
-            if not (enhanced_prompt or "").strip():
-                # A reply with no prompt in it: keep the user's prompt; the next request starts afresh.
-                log.warning("Prompt enhancement: the model returned no prompt; keeping the current one")
-                thread.end()
-                return EnhancePromptResponse(enhanced_prompt=request.prompt)
-
-            _note_reply(agent_thread, history, enhanced_prompt)
-            log.info(f"Enhancement complete - output: {len(enhanced_prompt)} chars")
-
-            return EnhancePromptResponse(enhanced_prompt=enhanced_prompt)
-
-        except asyncio.TimeoutError:
-            log.error("Prompt enhancement request timed out")
-            raise HTTPException(status_code=504, detail="Request timed out")
-        except LLMProviderHTTPError as e:
-            raise _provider_http_exception(e) from e
-        except EntitlementError as e:
-            raise _entitlement_http_exception(e)
-        except LLMUnavailableError as e:
-            # A plan that couldn't answer (limit, signed out, not installed): its typed error.
-            raise HTTPException(status_code=e.status_code, detail={"code": e.code, "message": str(e)})
-        except Exception as e:
-            log.error(
-                "Prompt enhancement error",
-                error_type=type(e).__name__,
-            )
-            raise HTTPException(status_code=500, detail=str(e))
-        finally:
-            if thread_key is None or agent_thread.ended:
-                # A request with no conversation id: its thread ends with it. A conversation ended
-                # (or let go) while this request ran: the session it may just have kept goes too.
-                thread.end()
-
-
-_FEEDBACK_RE = re.compile(r"<feedback>(.*?)</feedback>", re.DOTALL)
-
-
-def _enhance_summary_request(history: List[dict], system_prompt: str, user_content: str) -> List[dict]:
-    """One self-contained message in place of an /enhance conversation a plan's session no longer
-    holds: the changes asked for so far, then the latest request with the current prompt."""
-    asked = []
-    for m in history:
-        if m.get("role") != "user":
-            continue
-        found = _FEEDBACK_RE.search(str(m.get("content") or ""))
-        asked.append(found.group(1).strip() if found else "Improve the prompt")
-    text = "We've been refining this prompt together."
-    if asked:
-        text += (" Changes asked for so far, oldest first (the current prompt already reflects them):\n"
-                 + "\n".join(f"- {a}" for a in asked if a))
-    text += "\n\n" + user_content
-    return [{"role": "system", "content": system_prompt}, {"role": "user", "content": text}]
 
 
 # Default system prompts (used if not configured in config.yaml)
@@ -1346,10 +1168,11 @@ async def style_guide(request: "ImprovePromptRequest", session,
         _protected_text_guidance(
             request.prompt,
             keyword_mode=(mode == "keyword"),
-            marked=request.marked,
+            marked=request.marked and not (request.target_language and request.drawn_values),
             cinematography=(mode in {"cinematography", "minimax-h3", "ltx-2.5"}),
             audio_conditioned=request.audio_conditioned,
             audio_disabled=(mode == "minimax-h3" and not request.h3_generate_audio),
+            translate=bool(request.target_language and request.target_language.strip()),
         ),
     )
     target = length_target(mode, request.level, family)
@@ -1368,6 +1191,201 @@ async def style_guide(request: "ImprovePromptRequest", session,
                      + element_guidance_text(request.element_context, "enhance"))
     system_prompt = re.sub(r"\n{3,}", "\n\n", system_prompt)
     return system_prompt, source_images_b64, mode
+
+
+def _adapt_style_guide_for_target_language(
+    system_prompt: str,
+    target_language: str,
+    *,
+    drawn_json: bool = False,
+) -> str:
+    """Adapt model style guides for a target language and (when ``drawn_json`` is True)
+    the single JSON response contract so guide instructions govern the ``"prompt"`` field
+    without contradicting the target language or JSON format."""
+    lang = target_language.strip()
+    prompt_field = 'the JSON "prompt" field as ' if drawn_json else ""
+    text = system_prompt
+    # Override hardcoded English-only prose directives across model guides
+    text = re.sub(
+        r"(?i)\bOutput one flowing paragraph in English\b",
+        f"Write {prompt_field}one flowing paragraph in {lang}",
+        text,
+    )
+    text = re.sub(
+        r"(?i)\bWrite the core fields in English\.",
+        f"Write the core fields in {lang}.",
+        text,
+    )
+    text = re.sub(
+        r"(?i)\bWrite the fields in English\.",
+        f"Write the fields in {lang}.",
+        text,
+    )
+    text = re.sub(
+        r"(?i)\bas a finished-image description in English\.",
+        f"as a finished-image description in {lang}.",
+        text,
+    )
+    text = re.sub(
+        r"(?i)\bas one English paragraph:",
+        f"as {prompt_field}one paragraph in {lang}:",
+        text,
+    )
+    text = re.sub(
+        r"(?i)\bTurn the request into one long English paragraph\b",
+        f"Turn the request into {prompt_field}one long paragraph in {lang}",
+        text,
+    )
+    text = re.sub(
+        r"(?i)\b(1-[34])\s+English\s+sentences\b",
+        rf"\1 {lang} sentences",
+        text,
+    )
+    text = re.sub(
+        r"(?i)\bWrite the description in English whatever language the request arrives in;",
+        f"Write the description in {lang};",
+        text,
+    )
+    text = re.sub(
+        r"(?i)\bLanguage:\s*write the instruction in Chinese if the user wrote in Chinese, otherwise in English\.",
+        f"Language: write the instruction in {lang}.",
+        text,
+    )
+    text = re.sub(
+        r"(?i)\bAll prose is English,\s*ALWAYS\s*[—-]\s*even when the user's request is written in another language;",
+        f"Write all prose in {lang};",
+        text,
+    )
+    text = re.sub(
+        r"(?i)\bAll prose is English;",
+        f"Write all prose in {lang};",
+        text,
+    )
+    # Override verbatim/marked-copy instructions across prose, Krea 2, and keyword/SDXL guides when translating
+    text = re.sub(
+        r'(?i)keeping any trigger word and ⟦marked⟧ value exactly:[^\n.]*\.',
+        f"keeping any trigger word unchanged and translating any ⟦marked⟧ value naturally into {lang} without ⟦ ⟧ marks.",
+        text,
+    )
+    text = re.sub(
+        r'(?i)a marked one is copied as it is,\s*"⟦sunrise⟧",\s*never "morning light"',
+        f"a marked one keeps its exact meaning translated into {lang} without ⟦ ⟧ marks",
+        text,
+    )
+    text = re.sub(
+        r"(?i)\bwith\s+its\s+marks\b",
+        f"translated into {lang} without ⟦ ⟧ marks",
+        text,
+    )
+    if drawn_json:
+        text = re.sub(
+            r"(?im)^([ \t]*-\s*)Output one line of comma-separated tags,",
+            r'\1Write the JSON "prompt" field as one line of comma-separated tags,',
+            text,
+        )
+        text = re.sub(
+            r"(?im)^[ \t]*(?:-\s*)?(?:output|return)\s+only\b[^\n]*$",
+            "",
+            text,
+        )
+        text = re.sub(
+            r"(?i)\b(?:output|return)\s+only\s+the\s+(?:caption|prompt|description|editing instruction|tag list|final model prompt|motion prompt|rewritten prompt|final caption|final H3 prompt|instruction)[^.\n]*\.?",
+            "",
+            text,
+        )
+        text = re.sub(
+            r"(?i)\boutput\s+the\s+(?:caption|instruction)\s+and\s+nothing\s+else\.?",
+            'write the text for the JSON "prompt" field.',
+            text,
+        )
+        text = re.sub(r"(?i),?\s*\bno\s+JSON\b,?", "", text)
+        text = re.sub(r"(?i)\bJSON\s+or\s+", "", text)
+        text = re.sub(r"(?i),\s*JSON\b", "", text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _target_language_guidance(
+    target_language: Optional[str],
+    *,
+    json_mode: bool = False,
+    drawn_values: Optional[List[str]] = None,
+) -> str:
+    """Closing language instruction for combined improve+translate or translate+Ideogram-JSON forks."""
+    lang = (target_language or "").strip()
+    if not lang:
+        return ""
+    if json_mode:
+        return (
+            f"\n\nTarget language: write every natural-language description field in {lang} "
+            "(high_level_description, style_description values, background, and element desc). "
+            "Keep all JSON key names in English snake_case as specified, keep color_palette hex codes unchanged, "
+            "and keep rendered verbatim copy in 'text' fields and any __VERBATIM_X__ placeholders unchanged. "
+            'When a __VERBATIM_X__ placeholder represents rendered lettering or sign text, place that exact '
+            '__VERBATIM_X__ placeholder directly inside the corresponding {"type": "text"} element\'s "text" field '
+            "without translating it."
+        )
+    if drawn_values:
+        items = "\n".join(f'- "{i}": {val}' for i, val in enumerate(drawn_values, 1))
+        return (
+            f"\n\nTarget language & response format: all style, content, and formatting rules above apply "
+            f'specifically to the string value of the JSON "prompt" field. Write that "prompt" field in {lang} '
+            "as a natural, fluent speaker would write it. "
+            "Preserve every visual detail and every ⟦marked⟧ drawn value's exact meaning (translated naturally into "
+            f"{lang} unless it is a proper noun, LoRA trigger word, or input reference like <image1>/<Picture 1>). "
+            "Keep all <imageN>/<Picture N> input references, __VERBATIM_X__ placeholders, LoRA trigger words, and "
+            "model-required syntax verbatim. "
+            'Return ONLY one JSON object (no markdown fences, no commentary): '
+            '{"prompt": "<final rewritten prompt in target language without ⟦ ⟧ marks>", '
+            '"values": {"1": "<exact translated phrase for drawn value 1 as it appears verbatim in prompt>", ...}}. '
+            "Include every numbered drawn value below under its exact number key in \"values\" and use that exact "
+            f"phrase verbatim inside \"prompt\":\n{items}"
+        )
+    return (
+        f"\n\nTarget language: write the final rewritten prompt in {lang} as a natural, fluent speaker would write it. "
+        "Preserve every visual detail and every ⟦marked⟧ value's exact meaning (translated naturally into the target "
+        "language unless it is a proper noun, LoRA trigger word, or input reference like <image1>/<Picture 1>). "
+        "Keep all <imageN>/<Picture N> input references, __VERBATIM_X__ placeholders, LoRA trigger words, and "
+        "model-required syntax verbatim. "
+        "Output ONLY the final prompt in the target language."
+    )
+
+
+async def _complete_enhancement_text(
+    messages: List[Dict[str, Any]],
+    *,
+    scope_key: Optional[str],
+    llm_config: Any,
+    project_id: Optional[int],
+    max_tokens: int,
+    temperature: float,
+    expected_session_id: Optional[str] = None,
+    trace_op: Optional[str] = None,
+    trace_label: Optional[str] = None,
+) -> str:
+    """Run an enhancement completion either as a throwaway fork off the tab's Fluent
+    scoped chat (when ``scope_key`` is set) or via standalone ``llm_complete_text``."""
+    if scope_key:
+        from prompt_programs import session as fluent_session
+        if trace_op:
+            with fluent_session.trace_call(trace_op, trace_label):
+                return await fluent_session.ask_forked(
+                    scope_key,
+                    messages,
+                    project_id=project_id,
+                    expected_session_id=expected_session_id,
+                )
+        return await fluent_session.ask_forked(
+            scope_key,
+            messages,
+            project_id=project_id,
+            expected_session_id=expected_session_id,
+        )
+    return await llm_complete_text(
+        config=llm_config,
+        messages=messages,
+        max_tokens=max_tokens,
+        temperature=temperature,
+    )
 
 
 @router.post("/improve", response_model=ImprovePromptResponse)
@@ -1390,15 +1408,25 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
     if not improve_needed(request.prompt, request_mode, request.level, family):
         return ImprovePromptResponse(improved_prompt=request.prompt)
 
+    from agent_runtime.small_calls import PlanCallError
     from llm_resolver import LLMUnavailableError, get_effective_llm_config
+    from prompt_programs import session as fluent_session
 
-    try:
-        llm_config = await get_effective_llm_config('tool_assistant', request.project_id)
-    except LLMUnavailableError as e:
-        raise HTTPException(
-            status_code=e.status_code,
-            detail={"code": e.code, "message": str(e)},
+    scope_key = fluent_session.normalize_scope_key(request.scope_key)
+    bound_session_id: Optional[str] = None
+    llm_config = None
+    if scope_key:
+        bound_session_id = request.session_id or await fluent_session.live_session_id(
+            scope_key, project_id=request.project_id, create=True,
         )
+    else:
+        try:
+            llm_config = await get_effective_llm_config('tool_assistant', request.project_id)
+        except LLMUnavailableError as e:
+            raise HTTPException(
+                status_code=e.status_code,
+                detail={"code": e.code, "message": str(e)},
+            )
 
     # "off" reaches the model only where it needs its format, and keeps the user's words.
     # Edits: what each input image is for. A submit asks once about the prompt as
@@ -1409,12 +1437,27 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
     if request_mode in _EDIT_MODES and request.input_image_count > 0:
         roles = from_json(request.input_roles)
         if roles is None or len(roles) != request.input_image_count:
+            from core.profile_context import get_current_profile
             with llm_correlation_context("prompt-agent"):
                 roles = await classify_input_roles(
                     prompt=request.prompt, instructions=request.instructions,
-                    count=request.input_image_count, llm_config=llm_config)
+                    count=request.input_image_count, llm_config=llm_config,
+                    scope_key=scope_key, profile_id=get_current_profile(),
+                    project_id=request.project_id, session_id=bound_session_id)
     system_prompt, source_images_b64, mode = await style_guide(
         request, session, fill=request.level == "off", roles=roles)
+    translated_drawn_json = bool(request.target_language and request.target_language.strip() and request.drawn_values)
+    if request.target_language and request.target_language.strip():
+        system_prompt = _adapt_style_guide_for_target_language(
+            system_prompt,
+            request.target_language,
+            drawn_json=translated_drawn_json,
+        )
+        system_prompt = system_prompt.rstrip() + _target_language_guidance(
+            request.target_language,
+            json_mode=False,
+            drawn_values=request.drawn_values or None,
+        )
     references = request_mode in _EDIT_MODES and mode not in _EDIT_MODES
     # Said in the request to a text-to-image guide that is drawing from references.
     t2i = "reference-guided" if references else "text-to-image"
@@ -1427,6 +1470,11 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
         f"audio_conditioned={request.audio_conditioned}"
     )
 
+    json_reply_clause = 'Return ONLY the JSON object {"prompt": "...", "values": {"1": "...", ...}}:'
+
+    def _reply_clause(default_clause: str) -> str:
+        return json_reply_clause if translated_drawn_json else default_clause
+
     # Build the user message
     if mode == "minimax-h3":
         instr = (f"\n\nAdditional instructions: {request.instructions.strip()}"
@@ -1434,7 +1482,7 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
         user_content = (
             f"Rewrite this request as MiniMax H3 {str(request.h3_task or 't2va').upper()} "
             f"Context-IR for a {float(request.h3_duration or 0):.2f}-second target video. "
-            "Return only the final model prompt:\n\n"
+            f"{_reply_clause('Return only the final model prompt:')}\n\n"
             f"{request.prompt}{instr}"
         )
     elif mode in ("minimax-h3-image", "minimax-h3-image-edit"):
@@ -1443,7 +1491,7 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
         task = "reference-image edit" if mode.endswith("-edit") else "text-to-image"
         user_content = (
             f"Rewrite this MiniMax H3 Image {task if not references else 'reference-guided'} request.{refs_note} "
-            f"Return only the finished-image caption:\n\n{request.prompt}{instr}{roles_line}"
+            f"{_reply_clause('Return only the finished-image caption:')}\n\n{request.prompt}{instr}{roles_line}"
         )
     elif mode == "qwen-image-2.1-edit":
         instr = (f"\n\nAdditional instructions: {request.instructions.strip()}"
@@ -1452,7 +1500,7 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
             f"Rewrite this Qwen-Image-2.1 edit request. The model receives "
             f"{_qwen_image_refs_phrase(request.input_image_count)}"
             + (" (attached below, labeled)" if source_images_b64 else "")
-            + ". Return only the final model prompt:\n\n"
+            + f". {_reply_clause('Return only the final model prompt:')}\n\n"
             f"{request.prompt}{instr}{roles_line}"
         )
     elif mode == "qwen-image-2.1":
@@ -1460,7 +1508,7 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
                  if request.instructions and request.instructions.strip() else "")
         user_content = (
             f"Rewrite this request as a Qwen-Image-2.1 {t2i} prompt.{refs_note} "
-            f"Return only the final model prompt:\n\n{request.prompt}{instr}"
+            f"{_reply_clause('Return only the final model prompt:')}\n\n{request.prompt}{instr}"
         )
     elif mode == "flux3-klein-edit":
         instr = (f"\n\nAdditional instructions: {request.instructions.strip()}"
@@ -1469,7 +1517,7 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
             f"Rewrite this FLUX.3 Klein edit request. The model receives "
             f"{_flux3_image_refs_phrase(request.input_image_count)}"
             + (" (attached below, labeled)" if source_images_b64 else "")
-            + ". Return only the final model prompt:\n\n"
+            + f". {_reply_clause('Return only the final model prompt:')}\n\n"
             f"{request.prompt}{instr}{roles_line}"
         )
     elif mode == "flux3-klein":
@@ -1477,7 +1525,7 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
                  if request.instructions and request.instructions.strip() else "")
         user_content = (
             f"Rewrite this request as a FLUX.3 Klein {t2i} caption.{refs_note} "
-            f"Return only the final model prompt:\n\n{request.prompt}{instr}"
+            f"{_reply_clause('Return only the final model prompt:')}\n\n{request.prompt}{instr}"
         )
     elif mode == "ltx-2.5":
         instr = (f"\n\nAdditional instructions: {request.instructions.strip()}"
@@ -1488,23 +1536,25 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
         )
         user_content = (
             "Rewrite this request as an LTX-2.5 audiovisual caption."
-            f"{frame_context} Return only the final model prompt:\n\n{request.prompt}{instr}"
+            f"{frame_context} {_reply_clause('Return only the final model prompt:')}\n\n{request.prompt}{instr}"
         )
     elif source_images_b64:
         # i2v: the attached frame is reference; the user's text is direction for
         # the clip, to be turned into motion/camera — not a prompt to "improve".
         instr = (f"\n\nAdditional instructions: {request.instructions.strip()}"
                  if request.instructions and request.instructions.strip() else "")
+        tail = f" {json_reply_clause}" if translated_drawn_json else ""
         user_content = (
             "The image is the first frame. Here is the user's direction for the clip — "
-            f"turn it into shot direction (motion and camera):\n\n{request.prompt}{instr}"
+            f"turn it into shot direction (motion and camera):{tail}\n\n{request.prompt}{instr}"
         )
     elif mode == "edit":
         # The user's text is an instruction applied to the input image(s) the model
         # already sees — refine it as an edit instruction, not a scene description.
         instr = (f"\n\nAdditional instructions: {request.instructions.strip()}"
                  if request.instructions and request.instructions.strip() else "")
-        user_content = f"Refine this image-edit instruction:\n\n{request.prompt}{instr}{roles_line}"
+        tail = f" {json_reply_clause}" if translated_drawn_json else ""
+        user_content = f"Refine this image-edit instruction:{tail}\n\n{request.prompt}{instr}{roles_line}"
     elif mode in ("prose", "krea-2"):
         instr = (f"\n\nAdditional instructions: {request.instructions.strip()}"
                  if request.instructions and request.instructions.strip() else "")
@@ -1513,22 +1563,29 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
             "things the picture is missing, and keep the original intent. Keep its people exactly as they "
             "are: add no one, and never write that someone is absent. Write about light only if the request "
             "names where it comes from. " + _medium_line(request.model, tags=False) + refs_note + " "
-            "Return only the rewritten prompt:\n\n"
+            f"{_reply_clause('Return only the rewritten prompt:')}\n\n"
             f"{request.prompt}{instr}"
         )
     elif mode == "keyword":
         instr = (f"\n\nAdditional instructions: {request.instructions.strip()}"
                  if request.instructions and request.instructions.strip() else "")
+        marked_clause = (
+            "and translate every marked value naturally into the target language"
+            if translated_drawn_json
+            else "and every marked value"
+        )
         user_content = (
-            "Rewrite this image request as a tag list for a tag-based image model. Keep every stated detail "
-            "and every marked value, and add the concrete tags the picture is missing. Keep its people exactly "
+            f"Rewrite this image request as a tag list for a tag-based image model. Keep every stated detail "
+            f"{marked_clause}, and add the concrete tags the picture is missing. Keep its people exactly "
             "as they are and add no one. " + _medium_line(request.model, tags=True) + " "
-            f"Return only the tag list:\n\n{request.prompt}{instr}"
+            f"{_reply_clause('Return only the tag list:')}\n\n{request.prompt}{instr}"
         )
     elif request.instructions and request.instructions.strip():
-        user_content = f"Please improve this prompt according to these instructions:\n\nInstructions: {request.instructions}\n\nPrompt:\n{request.prompt}"
+        tail = f" {json_reply_clause}" if translated_drawn_json else ""
+        user_content = f"Please improve this prompt according to these instructions:{tail}\n\nInstructions: {request.instructions}\n\nPrompt:\n{request.prompt}"
     else:
-        user_content = f"Please improve this prompt with a light touch:\n\n{request.prompt}"
+        tail = f" {json_reply_clause}" if translated_drawn_json else ""
+        user_content = f"Please improve this prompt with a light touch:{tail}\n\n{request.prompt}"
 
     if source_images_b64:
         # Multimodal: H3 may carry first and last frames; generic I2V carries one.
@@ -1568,12 +1625,25 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
             log.info(f"Sending prompt improve request")
             original_messages = messages
 
+            has_lang = bool(request.target_language and request.target_language.strip())
+            trace_op = "finalize_improve_translate" if has_lang else "finalize_improve"
+            base_label = (
+                f"Improve & translate ({request.target_language.strip()})"
+                if has_lang
+                else (f"Improve prompt ({request.level})" if request.level else "Improve prompt")
+            )
             for attempt in range(3):
-                improved_prompt = await llm_complete_text(
-                    config=llm_config,
-                    messages=messages,
+                trace_label = f"{base_label} (retry {attempt + 1})" if attempt > 0 else base_label
+                improved_prompt = await _complete_enhancement_text(
+                    messages,
+                    scope_key=scope_key,
+                    llm_config=llm_config,
+                    project_id=request.project_id,
                     max_tokens=max_tokens,
                     temperature=0.7,
+                    expected_session_id=bound_session_id,
+                    trace_op=trace_op,
+                    trace_label=trace_label,
                 )
 
                 # Strip placeholder tokens the input never supplied.
@@ -1603,7 +1673,8 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
                     "add concrete visual or sensory details appropriate to the requested medium. "
                     "For a detailed prompt, rephrase its sentences while retaining every specific "
                     "subject, color, material, number, action, and spatial relationship. "
-                    "Preserve protected text and required model formatting. Return only the rewritten prompt."
+                    f"Preserve protected text and required model formatting. "
+                    f"{_reply_clause('Return only the rewritten prompt.')}"
                 )
                 original_user = original_messages[-1]["content"]
                 retry_user = (
@@ -1618,9 +1689,24 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
 
         except HTTPException:
             raise
+        except fluent_session.StaleSessionError as e:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "fluent_session_ended", "message": str(e)},
+            )
         except asyncio.TimeoutError:
             log.error("Prompt improve request timed out")
             raise HTTPException(status_code=504, detail="Request timed out")
+        except LLMUnavailableError as e:
+            raise HTTPException(
+                status_code=e.status_code,
+                detail={"code": e.code, "message": str(e)},
+            )
+        except PlanCallError as e:
+            raise HTTPException(
+                status_code=502,
+                detail={"code": e.error.error_type, "message": e.error.message},
+            )
         except LLMProviderHTTPError as e:
             raise _provider_http_exception(e) from e
         except EntitlementError as e:
@@ -1643,7 +1729,9 @@ async def translate_prompt(request: TranslatePromptRequest):
     a non-destructive generate-time step (after auto-improve), so the editor text
     is untouched.
     """
+    from agent_runtime.small_calls import PlanCallError
     from llm_resolver import LLMUnavailableError, get_effective_llm_config
+    from prompt_programs import session as fluent_session
 
     if not request.target_language.strip():
         raise HTTPException(status_code=400, detail="target_language is required")
@@ -1652,13 +1740,21 @@ async def translate_prompt(request: TranslatePromptRequest):
         # Nothing to translate (e.g. a tool with no prompt input).
         return TranslatePromptResponse(translated_prompt=request.prompt)
 
-    try:
-        llm_config = await get_effective_llm_config('tool_assistant', request.project_id)
-    except LLMUnavailableError as e:
-        raise HTTPException(
-            status_code=e.status_code,
-            detail={"code": e.code, "message": str(e)},
+    scope_key = fluent_session.normalize_scope_key(request.scope_key)
+    bound_session_id: Optional[str] = None
+    llm_config = None
+    if scope_key:
+        bound_session_id = request.session_id or await fluent_session.live_session_id(
+            scope_key, project_id=request.project_id, create=True,
         )
+    else:
+        try:
+            llm_config = await get_effective_llm_config('tool_assistant', request.project_id)
+        except LLMUnavailableError as e:
+            raise HTTPException(
+                status_code=e.status_code,
+                detail={"code": e.code, "message": str(e)},
+            )
 
     system_prompt_template = get_prompt("prompt_enhancement", "translate_system_prompt")
     if not system_prompt_template:
@@ -1674,20 +1770,42 @@ async def translate_prompt(request: TranslatePromptRequest):
         try:
             log.info(f"Translating prompt -> {request.target_language}")
 
-            translated_prompt = await llm_complete_text(
-                config=llm_config,
-                messages=messages,
+            translated_prompt = await _complete_enhancement_text(
+                messages,
+                scope_key=scope_key,
+                llm_config=llm_config,
+                project_id=request.project_id,
                 max_tokens=8192,
                 temperature=0.3,
+                expected_session_id=bound_session_id,
+                trace_op="finalize_translate",
+                trace_label=f"Translate prompt ({request.target_language})",
             )
 
             log.info(f"Prompt translate successful ({len(translated_prompt)} chars)")
 
             return TranslatePromptResponse(translated_prompt=translated_prompt.strip())
 
+        except HTTPException:
+            raise
+        except fluent_session.StaleSessionError as e:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "fluent_session_ended", "message": str(e)},
+            )
         except asyncio.TimeoutError:
             log.error("Prompt translate request timed out")
             raise HTTPException(status_code=504, detail="Request timed out")
+        except LLMUnavailableError as e:
+            raise HTTPException(
+                status_code=e.status_code,
+                detail={"code": e.code, "message": str(e)},
+            )
+        except PlanCallError as e:
+            raise HTTPException(
+                status_code=502,
+                detail={"code": e.error.error_type, "message": e.error.message},
+            )
         except LLMProviderHTTPError as e:
             raise _provider_http_exception(e) from e
         except EntitlementError as e:
@@ -1796,15 +1914,25 @@ async def prompt_to_ideogram_json(request: IdeogramJsonRequest):
     tool; runs as the final non-destructive generate-time step.
     """
     import json
+    from agent_runtime.small_calls import PlanCallError
     from llm_resolver import LLMUnavailableError, get_effective_llm_config
+    from prompt_programs import session as fluent_session
 
-    try:
-        llm_config = await get_effective_llm_config('tool_assistant', request.project_id)
-    except LLMUnavailableError as e:
-        raise HTTPException(
-            status_code=e.status_code,
-            detail={"code": e.code, "message": str(e)},
+    scope_key = fluent_session.normalize_scope_key(request.scope_key)
+    bound_session_id: Optional[str] = None
+    llm_config = None
+    if scope_key:
+        bound_session_id = request.session_id or await fluent_session.live_session_id(
+            scope_key, project_id=request.project_id, create=True,
         )
+    else:
+        try:
+            llm_config = await get_effective_llm_config('tool_assistant', request.project_id)
+        except LLMUnavailableError as e:
+            raise HTTPException(
+                status_code=e.status_code,
+                detail={"code": e.code, "message": str(e)},
+            )
 
     # If the prompt is ALREADY an Ideogram JSON object, take a lighter touch:
     # enhance the wording but keep the user's structure, layout, and bboxes.
@@ -1817,6 +1945,8 @@ async def prompt_to_ideogram_json(request: IdeogramJsonRequest):
     system_prompt = system_prompt_template.replace(
         "{canvas}", _canvas_description(request.width, request.height)
     )
+    if request.target_language and request.target_language.strip():
+        system_prompt = system_prompt.rstrip() + _target_language_guidance(request.target_language, json_mode=True)
     log.info(f"Ideogram JSON mode={'refine' if already_json else 'convert'}")
 
     messages = [
@@ -1828,11 +1958,16 @@ async def prompt_to_ideogram_json(request: IdeogramJsonRequest):
         try:
             log.info("Converting prompt to Ideogram 4 JSON")
 
-            raw = await llm_complete_text(
-                config=llm_config,
-                messages=messages,
+            raw = await _complete_enhancement_text(
+                messages,
+                scope_key=scope_key,
+                llm_config=llm_config,
+                project_id=request.project_id,
                 max_tokens=8192,
                 temperature=0.4,
+                expected_session_id=bound_session_id,
+                trace_op="finalize_ideogram_json",
+                trace_label="Refine Ideogram JSON" if already_json else "Convert to Ideogram JSON",
             )
 
             try:
@@ -1854,9 +1989,24 @@ async def prompt_to_ideogram_json(request: IdeogramJsonRequest):
 
         except HTTPException:
             raise
+        except fluent_session.StaleSessionError as e:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "fluent_session_ended", "message": str(e)},
+            )
         except asyncio.TimeoutError:
             log.error("Ideogram JSON request timed out")
             raise HTTPException(status_code=504, detail="Request timed out")
+        except LLMUnavailableError as e:
+            raise HTTPException(
+                status_code=e.status_code,
+                detail={"code": e.code, "message": str(e)},
+            )
+        except PlanCallError as e:
+            raise HTTPException(
+                status_code=502,
+                detail={"code": e.error.error_type, "message": e.error.message},
+            )
         except LLMProviderHTTPError as e:
             raise _provider_http_exception(e) from e
         except EntitlementError as e:
@@ -1867,111 +2017,3 @@ async def prompt_to_ideogram_json(request: IdeogramJsonRequest):
                 error_type=type(e).__name__,
             )
             raise HTTPException(status_code=500, detail=str(e))
-
-
-# ---------------------------------------------------------------------------
-# The prompt-only editor's conversation threads (/enhance)
-# ---------------------------------------------------------------------------
-
-# The prompt-only editor's (/enhance) conversations on a plan that keeps them (Claude, Antigravity):
-# one thread per conversation the editor names (its session_id), so each request sends the plan only
-# what is new.
-PROMPT_AGENT_THREADS_MAX = 64
-_PROMPT_AGENT_THREADS: "OrderedDict[tuple[str, str], _AgentThread]" = OrderedDict()
-
-
-class _AgentThread:
-    def __init__(self) -> None:
-        import llm_threads
-
-        self.thread = llm_threads.Thread()
-        self.replies = 0   # the editor's assistant messages this thread's session holds replies for
-        self.last_reply: Optional[tuple] = None   # the session's own latest reply, as the editor sends it back
-        self.route: Optional[tuple] = None   # where the conversation's last step ran
-        # The editor ended this conversation (or it was let go): a request still in flight ends the
-        # thread when it finishes, since the session it opens is only kept once it answers.
-        self.ended = False
-
-
-def _route_of(config) -> tuple:
-    """Where a step runs: its kind of connection, the connection and the model."""
-    return (str(getattr(config, "provider_kind", "") or ""), str(getattr(config, "model_route_id", "") or "")
-            or str(getattr(config, "url", "") or ""), str(getattr(config, "model", "") or ""))
-
-
-def _reply_mark(content: Optional[str], call_ids: list) -> tuple:
-    return ((content or "").strip(), tuple(str(i) for i in call_ids))
-
-
-def _last_reply_mark(history: List[dict]) -> Optional[tuple]:
-    last = next((m for m in reversed(history) if m.get("role") == "assistant"), None)
-    if last is None:
-        return None
-    return _reply_mark(last.get("content"), [c.get("id") for c in (last.get("tool_calls") or [])])
-
-
-def _thread_goes_on(agent_thread: "_AgentThread", config, history: List[dict]) -> bool:
-    """Whether this step goes on in the conversation's kept session. When it doesn't, the thread
-    ends, and the caller sends one self-contained message in place of the conversation."""
-    thread = agent_thread.thread
-    route = _route_of(config)
-    if agent_thread.route is not None and agent_thread.route != route:
-        # Another model or connection took a step: what the kept session holds is no longer the conversation.
-        thread.end()
-    agent_thread.route = route
-    replies = sum(1 for m in history if m.get("role") == "assistant")
-    # Go on only when every reply in the editor's conversation came from this session, the latest one last.
-    goes_on = thread.continues(config) and (not thread.held or (
-        agent_thread.replies == replies and agent_thread.last_reply == _last_reply_mark(history)))
-    if not goes_on:
-        thread.end()
-    return goes_on
-
-
-def _note_reply(agent_thread: "_AgentThread", history: List[dict], content: Optional[str],
-                call_ids: Sequence = ()) -> None:
-    """The session's reply to this step, as the editor will send it back next time."""
-    if agent_thread.thread.held:
-        agent_thread.replies = sum(1 for m in history if m.get("role") == "assistant") + 1
-        agent_thread.last_reply = _reply_mark(content, list(call_ids))
-
-
-def end_agent_conversation(session_id: str) -> bool:
-    """The editor started over or went away: its conversation's thread ends (its kept session is removed)."""
-    from core.profile_context import get_current_profile
-
-    entry = _PROMPT_AGENT_THREADS.pop((str(get_current_profile() or ""), str(session_id)), None)
-    if entry is None:
-        return False
-    entry.ended = True
-    entry.thread.end()
-    return True
-
-
-def _agent_thread(session_id: Optional[str]) -> tuple[Optional[tuple[str, str]], "_AgentThread"]:
-    """The conversation's thread (a new one for a step with no session id: it ends with the step)."""
-    if not session_id:
-        return None, _AgentThread()
-    from core.profile_context import get_current_profile
-
-    key = (str(get_current_profile() or ""), str(session_id))
-    entry = _PROMPT_AGENT_THREADS.get(key)
-    if entry is None:
-        entry = _PROMPT_AGENT_THREADS[key] = _AgentThread()
-        while len(_PROMPT_AGENT_THREADS) > PROMPT_AGENT_THREADS_MAX:
-            _, old = _PROMPT_AGENT_THREADS.popitem(last=False)
-            old.ended = True
-            old.thread.end()
-    _PROMPT_AGENT_THREADS.move_to_end(key)
-    return key, entry
-
-
-class AgentEndRequest(BaseModel):
-    session_id: str
-
-
-@router.post("/agent/end")
-async def end_prompt_agent_conversation(request: AgentEndRequest) -> dict:
-    """The prompt-only editor's (/enhance) conversation is over (/clear, a new prompt, the screen closed): its
-    thread ends. The tool screen's assistant ends its chat with ``/api/prompt/assistant/end`` instead."""
-    return {"ended": end_agent_conversation(request.session_id)}

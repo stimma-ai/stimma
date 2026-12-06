@@ -1032,6 +1032,9 @@ class Job:
     variety: float = DEFAULT_VARIETY
     label: str = ""
     template: str = ""
+    scope_key: Optional[str] = None
+    profile_id: Optional[str] = None
+    session_id: Optional[str] = None
 
     @property
     def high(self) -> bool:
@@ -1332,8 +1335,43 @@ class PoolWriter:
         more = 0
         asked = 0
         i = 0
+        use_fork = bool(job.scope_key) and ((self.ask is _ask and ASK is ask_writer) or self.ask is ask_writer)
+        turn_ask: Ask = self.ask
+        stale_session = False
+        if use_fork:
+            from prompt_programs import session as fluent_session
+            slot_words = str(getattr(job.slot, "words", "") or "").strip()
+            slot_preview = (slot_words[:32] + "…") if len(slot_words) > 32 else slot_words
+            fork_label = f"Write variants ({job.role}): {slot_preview}" if slot_preview else f"Write variants ({job.role})"
+            raw_fork_ask = fluent_session.forked_ask(
+                str(job.scope_key),
+                profile_id=job.profile_id or self.store.profile_id,
+                session_id=job.session_id,
+                op="variant_write",
+                label=fork_label,
+            )
+
+            async def _checked_fork_ask(messages: Any, project_id: Optional[int] = None,
+                                        max_tokens: int = 1500, **kwargs: Any) -> str:
+                nonlocal stale_session
+                try:
+                    return await raw_fork_ask(messages, project_id=project_id, max_tokens=max_tokens, **kwargs)
+                except fluent_session.StaleSessionError:
+                    stale_session = True
+                    raise
+
+            turn_ask = _checked_fork_ask
         while i < len(parts) or (job.role == "first" and more < MORE_TURNS
                                  and len(self.store.variants(job.key)) < MIN_POOL):
+            if use_fork and job.session_id:
+                from prompt_programs import session as fluent_session
+                if not await fluent_session.is_session_live(
+                    str(job.scope_key),
+                    job.session_id,
+                    profile_id=job.profile_id or self.store.profile_id,
+                ):
+                    stale_session = True
+                    break
             if i == len(parts):
                 # Short of MIN_POOL after its planned turns (repeats, drops): one more turn, a few times.
                 more += 1
@@ -1348,35 +1386,18 @@ class PoolWriter:
                 if job.role == "top_up" and not job.pins and i > 0 and \
                         len(self.store.variants(job.key)) - len(have) - len(out) >= n - len(out):
                     break   # More like these went ahead and wrote at least what this top-up had left
-                stored = Session.of(self.store.session(job.key))
-                session = Session() if fresh else stored
-                thread = llm_threads.Thread.of(session.thread)
-                if fresh and stored.thread:
-                    llm_threads.end_data(stored.thread)   # the session starts again: so does its plan thread
-                    stored.thread = {}
-                    self.store.save_session(job.key, stored.to_dict())
-                cfg = await self._config(job)
-                if session.open and cfg is not None and \
-                        not thread.continues(cfg, restart=session.long):
-                    # On a plan whose session for this log ended (lost, another model, or long enough
-                    # that a message list would be compacted): a fresh first turn over the pool, as
-                    # after a restart, never the log replayed.
-                    thread.end()
-                    session = Session()
-                resumed = thread.held
+                if use_fork and job.session_id:
+                    from prompt_programs import session as fluent_session
+                    if not await fluent_session.is_session_live(
+                        str(job.scope_key),
+                        job.session_id,
+                        profile_id=job.profile_id or self.store.profile_id,
+                    ):
+                        stale_session = True
+                        break
                 removed = list(self.store.removed(job.key))
                 pool = self.store.variants(job.key)
                 seen = {_norm(v["text"]) for v in pool} | set(removed)
-                a = len(session.texts) + 1
-                if session.open:
-                    user = {"role": "user", "content": more_turn(part, a, seeds, unseeded_start=not session.seeded,
-                                                                     fixed=session.fixed, variety=v_write)}
-                    sent = session.sent(user["content"], removed)
-                else:   # a session's opening, or a fresh one over a pool that has variants already
-                    a = 1
-                    sent = first_turn(job.slot, part, seeds, have=[v["text"] for v in pool][-HAVE_SHOWN:],
-                                      again=again_note if restarted else "", variety=v_write)
-                    user = sent[1]
                 batch = base + asked   # one label per turn asked, restarts and extra turns too
                 asked += 1
                 turn_written: List[str] = []
@@ -1394,35 +1415,79 @@ class PoolWriter:
                 if cut is not None:
                     self._cuts[job.key] = cut
                 lost = False
-                try:
-                    with llm_threads.using(thread):
-                        turn = await write_turn(job.slot, part, sent, ask=self.ask, a=a, project_id=job.project_id,
+                if use_fork:
+                    a = 1
+                    sent = first_turn(job.slot, part, seeds, have=[v["text"] for v in pool][-HAVE_SHOWN:],
+                                      again=again_note if restarted else "", variety=v_write)
+                    try:
+                        turn = await write_turn(job.slot, part, sent, ask=turn_ask, a=a, project_id=job.project_id,
                                                 seen=seen, landed=landed, cut=cut, variety=v_write)
-                    lost = resumed and not thread.held   # the plan couldn't resume the pool's session
-                finally:
-                    if cut is not None and self._cuts.get(job.key) is cut:
-                        del self._cuts[job.key]
-                self.calls += 1
-                kept = turn.variants
-                logged = turn.passed
-                if logged:
-                    if not session.open:
-                        session = Session(messages=[dict(sent[0])], seeded=opened_seeded,
-                                          restarts=session.restarts + int(restarted))
-                    session.log(dict(user), reply_text(kept, a, turn.rejected), [v["text"] for v in kept])
-                    session.fixed = session.fixed or turn.fixed   # the writer's own first "fixed" line, quoted back later
-                    if opened_seeded:
-                        session.seeded = True   # what an unseeded opening lacked has been shown now
-                    session.thread = thread.to_dict()
-                    self.store.save_session(job.key, session.to_dict())
-                    fresh = False
-                elif thread.held or resumed:
-                    # The plan's session holds a reply the log leaves out: it ends, and the log's next
-                    # turn on that plan opens a fresh one over the pool.
-                    thread.end()
-                    if stored.open and stored.thread:
+                    finally:
+                        if cut is not None and self._cuts.get(job.key) is cut:
+                            del self._cuts[job.key]
+                    if stale_session:
+                        log.info(f"[variants] pool {job.key}: originating Fluent session ended; stopping writer job")
+                        break
+                    self.calls += 1
+                    logged = turn.passed
+                    if logged:
+                        fresh = False
+                else:
+                    stored = Session.of(self.store.session(job.key))
+                    session = Session() if fresh else stored
+                    thread = llm_threads.Thread.of(session.thread)
+                    if fresh and stored.thread:
+                        llm_threads.end_data(stored.thread)   # the session starts again: so does its plan thread
                         stored.thread = {}
                         self.store.save_session(job.key, stored.to_dict())
+                    cfg = await self._config(job)
+                    if session.open and cfg is not None and \
+                            not thread.continues(cfg, restart=session.long):
+                        # On a plan whose session for this log ended (lost, another model, or long enough
+                        # that a message list would be compacted): a fresh first turn over the pool, as
+                        # after a restart, never the log replayed.
+                        thread.end()
+                        session = Session()
+                    resumed = thread.held
+                    a = len(session.texts) + 1
+                    if session.open:
+                        user = {"role": "user", "content": more_turn(part, a, seeds, unseeded_start=not session.seeded,
+                                                                         fixed=session.fixed, variety=v_write)}
+                        sent = session.sent(user["content"], removed)
+                    else:   # a session's opening, or a fresh one over a pool that has variants already
+                        a = 1
+                        sent = first_turn(job.slot, part, seeds, have=[v["text"] for v in pool][-HAVE_SHOWN:],
+                                          again=again_note if restarted else "", variety=v_write)
+                        user = sent[1]
+                    try:
+                        with llm_threads.using(thread):
+                            turn = await write_turn(job.slot, part, sent, ask=self.ask, a=a, project_id=job.project_id,
+                                                    seen=seen, landed=landed, cut=cut, variety=v_write)
+                        lost = resumed and not thread.held   # the plan couldn't resume the pool's session
+                    finally:
+                        if cut is not None and self._cuts.get(job.key) is cut:
+                            del self._cuts[job.key]
+                    self.calls += 1
+                    kept = turn.variants
+                    logged = turn.passed
+                    if logged:
+                        if not session.open:
+                            session = Session(messages=[dict(sent[0])], seeded=opened_seeded,
+                                              restarts=session.restarts + int(restarted))
+                        session.log(dict(user), reply_text(kept, a, turn.rejected), [v["text"] for v in kept])
+                        session.fixed = session.fixed or turn.fixed   # the writer's own first "fixed" line, quoted back later
+                        if opened_seeded:
+                            session.seeded = True   # what an unseeded opening lacked has been shown now
+                        session.thread = thread.to_dict()
+                        self.store.save_session(job.key, session.to_dict())
+                        fresh = False
+                    elif thread.held or resumed:
+                        # The plan's session holds a reply the log leaves out: it ends, and the log's next
+                        # turn on that plan opens a fresh one over the pool.
+                        thread.end()
+                        if stored.open and stored.thread:
+                            stored.thread = {}
+                            self.store.save_session(job.key, stored.to_dict())
                 self.store.append(job.key, self._tally(job, batch, turn, logged=logged, restarted=restarted))
             if turn_written:
                 self._schedule_prescore(job, turn_written)
@@ -1455,7 +1520,7 @@ class PoolWriter:
                          f"({turn.error or dict(turn.dropped)}); starting its session again")
                 continue
             i += 1
-        if job.role == "first" and not self.first_written(job.key):
+        if not stale_session and job.role == "first" and not self.first_written(job.key):
             why = "nothing usable"
             last = [b for b in self.store.batches(job.key) if "asked" in b][-2:]
             if last:
