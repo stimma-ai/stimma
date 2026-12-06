@@ -25,6 +25,7 @@
       @toggle-view="toggleView"
       @toggle-settings-panel="toggleSettingsPanel"
       @delete="confirmDelete"
+      @fork="forkChat"
       @clone="cloneChat"
       @clear="clearChat"
       @copy-raw-messages="copyAllRawMessages"
@@ -5658,6 +5659,25 @@ async function cloneChat() {
   }
 }
 
+async function forkChat() {
+  try {
+    const response = await fetch(`/api/chats/${chatId.value}/branch`, {
+      method: 'POST'
+    })
+
+    if (response.ok) {
+      const newChat = await response.json()
+      if (props.docked) chatDock.dock(newChat.id, { open: true })
+      else router.push({ name: 'chat', params: { id: newChat.id } })
+    } else {
+      const errorText = await response.text()
+      reportActionError("Couldn't fork chat.", errorText)
+    }
+  } catch (error) {
+    reportActionError("Couldn't fork chat.", error)
+  }
+}
+
 async function branchFromHere(itemId) {
   try {
     const response = await fetch(`/api/chats/${chatId.value}/branch?from_chatitem_id=${itemId}`, {
@@ -6994,6 +7014,7 @@ function updateCompactHeader() {
   setCompactMenu([
     { label: 'Rename', run: () => { renameOpen.value = true } },
     { label: 'Move to project', run: () => { moveProjectOpen.value = true } },
+    { label: 'Fork chat', run: forkChat },
     { label: 'Make a copy', run: cloneChat },
     { label: 'Settings', run: toggleSettingsPanel },
     { label: 'Switch view', run: toggleView },

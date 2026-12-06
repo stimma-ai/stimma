@@ -620,6 +620,24 @@ class PromptRejected(SessionLost):
         self.error = error
 
 
+async def _await_uninterruptible(coro):
+    """Run ``coro`` to completion even if canceled, then propagate any cancellation."""
+    task = asyncio.ensure_future(coro)
+    cancelled: Optional[asyncio.CancelledError] = None
+    while True:
+        try:
+            result = await asyncio.shield(task)
+            if cancelled is not None:
+                raise cancelled
+            return result
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+            if task.done():
+                if not task.cancelled():
+                    task.exception()
+                raise
+
+
 class AcpSession:
     """One chat's agy process and ACP session; the actor talks to it as it talks to any harness."""
 
@@ -630,6 +648,7 @@ class AcpSession:
         self.spec = spec
         self.session_id: Optional[str] = None
         self.resumed = False
+        self.forked = False
         self.version: Optional[str] = None
         self.init: dict = {}
         self.setup: dict = {}
@@ -712,10 +731,15 @@ class AcpSession:
             await self.close()
             raise
         self.client = _Rpc(self.proc, self._notification, self._client_request, self._exited)
+        open_task = asyncio.create_task(self._open())
         try:
-            await asyncio.wait_for(self._open(), START_SECONDS)
+            await asyncio.wait_for(asyncio.shield(open_task), START_SECONDS)
         except BaseException:
-            await self.close()
+            if not open_task.done():
+                open_task.cancel()
+                with suppress(BaseException):
+                    await _await_uninterruptible(open_task)
+            await _await_uninterruptible(self.close())
             raise
         _LIVE_SESSIONS.add(self.session_id or "")
 
@@ -771,10 +795,45 @@ class AcpSession:
             fields["disableBuiltInTools"] = True
         return fields
 
+    async def _request_session(self, method: str, params: dict, *, forked: bool) -> dict:
+        assert self.client is not None
+        _, future = self.client.start_request(method, params)
+        try:
+            return await asyncio.wait_for(asyncio.shield(future), REQUEST_SECONDS)
+        except asyncio.CancelledError:
+            # If ACP already created or forked a conversation on disk, wait briefly for
+            # its reply before tearing down so cleanup knows the sessionId to remove, even
+            # if a second Stop cancels the startup task while recovery is in flight.
+            async def _recover_reply() -> None:
+                with suppress(Exception):
+                    reply = await asyncio.wait_for(asyncio.shield(future), 2.0)
+                    sid = str((reply or {}).get("sessionId") or "")
+                    if sid and (not forked or sid != self.spec.resume):
+                        self.session_id = sid
+                        self.resumed = forked
+                        self.forked = forked
+
+            await _await_uninterruptible(_recover_reply())
+            raise
+
     async def _open_session(self) -> None:
         assert self.client is not None
         caps = (self.init.get("agentCapabilities") or {}).get("sessionCapabilities") or {}
-        if self.spec.resume and "resume" in caps:
+        if self.spec.resume and self.spec.fork and "fork" in caps:
+            try:
+                self.setup = await self._request_session(
+                    "session/fork", {"sessionId": self.spec.resume, **self._session_fields()}, forked=True,
+                )
+                forked_id = str(self.setup.get("sessionId") or "")
+                if forked_id and forked_id != self.spec.resume:
+                    self.session_id, self.resumed, self.forked = forked_id, True, True
+                    return
+                log.info("agy session/fork returned no distinct session id; starting a new one")
+            except AcpError as exc:
+                if exc.code == -32000:
+                    raise
+                log.info("agy couldn't fork the session; starting a new one", code=exc.code)
+        elif self.spec.resume and not self.spec.fork and "resume" in caps:
             try:
                 self.setup = await self.client.request("session/resume", {"sessionId": self.spec.resume,
                                                                            **self._session_fields()})
@@ -784,8 +843,8 @@ class AcpSession:
                 if exc.code == -32000:
                     raise
                 log.info("agy couldn't resume the session; starting a new one", code=exc.code)
-        self.setup = await self.client.request("session/new", self._session_fields())
-        self.session_id, self.resumed = str(self.setup.get("sessionId") or ""), False
+        self.setup = await self._request_session("session/new", self._session_fields(), forked=False)
+        self.session_id, self.resumed, self.forked = str(self.setup.get("sessionId") or ""), False, False
         if not self.session_id:
             raise NotReady(harness_error("no session id", "The Antigravity CLI didn't start a session. Try again."))
 
@@ -926,7 +985,7 @@ class AcpSession:
         if self._scratch is not None:
             shutil.rmtree(self._scratch, ignore_errors=True)
             self._scratch = None
-        if not self.spec.persist and self.session_id:
+        if not self.spec.persist and self.session_id and self.session_id != self.spec.resume:
             self.forgotten = await forget_session(self.spec.program, self.store, self.session_id,
                                                   self.spec.declared_env, self.spec.cwd)
         _LIVE_SESSIONS.discard(self.session_id or "")
@@ -981,10 +1040,25 @@ class AcpSession:
         content: list[dict] = [{"type": "text", "text": item.text}]
         for image in item.images:
             content.append({"type": "image", "mimeType": image.get("media_type", "image/jpeg"), "data": image["data"]})
+        sid = self.session_id
+        if sid:
+            _session_prompt_seq[sid] = _session_prompt_seq.get(sid, 0) + 1
+            _session_prompt_inflight[sid] = _session_prompt_inflight.get(sid, 0) + 1
         request_id, future = self.client.start_request("session/prompt", {"sessionId": self.session_id,
                                                                            "prompt": content})
         self._prompts.append(_Prompt(request_id, item.uid, opening))
-        future.add_done_callback(lambda f, rid=request_id: self._prompt_done(rid, f))
+
+        def _finish(f, rid=request_id, prompt_sid=sid):
+            if prompt_sid:
+                remaining = _session_prompt_inflight.get(prompt_sid, 0) - 1
+                if remaining <= 0:
+                    _session_prompt_inflight.pop(prompt_sid, None)
+                else:
+                    _session_prompt_inflight[prompt_sid] = remaining
+                _session_prompt_seq[prompt_sid] = _session_prompt_seq.get(prompt_sid, 0) + 1
+            self._prompt_done(rid, f)
+
+        future.add_done_callback(_finish)
 
     async def events(self) -> AsyncIterator:
         while True:
@@ -1386,6 +1460,18 @@ def known_account(connection, located) -> Optional[str]:
     return None
 
 
+_PROCESS_EPOCH = uuid.uuid4().hex[:12]
+_session_prompt_seq: dict[str, int] = {}
+_session_prompt_inflight: dict[str, int] = {}
+
+
+def session_prompt_marker(session_id: Optional[str]) -> tuple[str, bool]:
+    """Return ``(epoch-scoped monotonic prompt marker, prompt currently in flight)`` for an ACP session."""
+    seq = _session_prompt_seq.get(session_id, 0) if session_id else 0
+    inflight = _session_prompt_inflight.get(session_id, 0) > 0 if session_id else False
+    return f"{_PROCESS_EPOCH}:{seq}", inflight
+
+
 async def attach(actor, db_session, chat, route, prior: list) -> bool:
     """Make sure the actor has a live agy session for this turn. True when it must be seeded."""
     from ai_connections.antigravity import provider as agy
@@ -1428,46 +1514,132 @@ async def attach(actor, db_session, chat, route, prior: list) -> bool:
         return False
 
     await actor.close()
+    from .. import forks
+
     why = sessions.needs_fresh(row, bind=bind, revision=revision)
     resume = row.vendor_session_id if why is None and row is not None else None
-    token, grant = grants.issue_chat(profile_id=actor.profile_id, chat_id=actor.chat_id, workspace_dir=workspace,
-                                     tool_scope=scope, generation=actor.generation, model_slug=route.model_slug)
-    spec = SessionSpec(
-        program=str(located.path), declared_env=declared, cwd=workspace,
-        system_prompt=await system_prompt(db_session, chat),
-        mcp_url=f"http://127.0.0.1:{port()}/agent-mcp/", mcp_token=token,
-        tool_names=chat_tool_names(scope, profile_id=actor.profile_id, chat_id=actor.chat_id),
-        model=route.model_id, effort=route.effort, resume=resume,
-    )
+    fork_mode = False
+    pending_row = None
+    expected_source_rev = None
+    expected_prompt_marker = None
+    if resume is None and row is None:
+        pending_row = await forks.pending(db_session, actor.chat_id, driver=DRIVER)
+        if pending_row is not None:
+            source_rev = await forks.current_source_revision(db_session, pending_row)
+            src = forks.ForkSource.from_json(pending_row.fork_source)
+            cur_marker, cur_active = session_prompt_marker(src.source_session_id if src is not None else None)
+            decision = forks.decide_pending(
+                pending_row, driver=DRIVER, bind=bind, revision=revision,
+                profile_id=actor.profile_id, store=store, source_current_revision=source_rev,
+                source_current_prompt_marker=cur_marker, source_prompt_active=cur_active,
+            )
+            if decision.mode == "native_fork" and decision.source_session_id:
+                resume = decision.source_session_id
+                fork_mode = True
+                if src is not None:
+                    expected_source_rev = src.source_revision
+                    expected_prompt_marker = src.source_prompt_marker
+
+    sys_prompt = await system_prompt(db_session, chat)
+    tool_names = chat_tool_names(scope, profile_id=actor.profile_id, chat_id=actor.chat_id)
     if getattr(chat, "scope_kind", None) is None:
         await actor_module._prepare_workspace(workspace, chat)
-    harness = AcpSession(spec, sign_in_guard=True, store=store)
-    harness.account = account
+
+    async def _start_acp(resume_id: Optional[str], use_fork: bool):
+        tok, gr = grants.issue_chat(
+            profile_id=actor.profile_id, chat_id=actor.chat_id, workspace_dir=workspace,
+            tool_scope=scope, generation=actor.generation, model_slug=route.model_slug,
+        )
+        sp = SessionSpec(
+            program=str(located.path), declared_env=declared, cwd=workspace,
+            system_prompt=sys_prompt,
+            mcp_url=f"http://127.0.0.1:{port()}/agent-mcp/", mcp_token=tok,
+            tool_names=tool_names,
+            model=route.model_id, effort=route.effort, resume=resume_id, fork=use_fork,
+        )
+        h = AcpSession(sp, sign_in_guard=True, store=store)
+        h.account = account
+        async def _cleanup_start() -> None:
+            unclaimed = h.session_id if (h.forked or not h.resumed) else None
+            try:
+                await h.close()
+            finally:
+                if unclaimed:
+                    with suppress(Exception):
+                        await forget_session(str(located.path), store, unclaimed, declared, cwd=workspace)
+                grants.revoke_chat(actor.profile_id, actor.chat_id)
+
+        try:
+            await h.start()
+            attached = await _tools_attached(endpoint, gr.grant_id)
+        except NotReady as exc:
+            await _await_uninterruptible(_cleanup_start())
+            raise actor_module._NotReady(exc.error) from None
+        except (asyncio.TimeoutError, SessionLost, OSError) as exc:
+            await _await_uninterruptible(_cleanup_start())
+            raise actor_module._NotReady(harness_error(f"{type(exc).__name__}: {exc}",
+                                                       "The Antigravity CLI didn't start. Try again.")) from None
+        except BaseException:
+            # Canceled while starting (Stop, or the chat deleted): nothing of it keeps running.
+            await _await_uninterruptible(_cleanup_start())
+            raise
+        if not attached:
+            await _await_uninterruptible(_cleanup_start())
+            raise actor_module._NotReady(tools_not_connected("agy never listed Stimma's tools"))
+        return h, gr
+
+    harness, grant = await _start_acp(resume, fork_mode)
     try:
-        await harness.start()
-        attached = await _tools_attached(endpoint, grant.grant_id)
-    except NotReady as exc:
-        grants.revoke_chat(actor.profile_id, actor.chat_id)
-        raise actor_module._NotReady(exc.error) from None
-    except (asyncio.TimeoutError, SessionLost, OSError) as exc:
-        await harness.close()
-        grants.revoke_chat(actor.profile_id, actor.chat_id)
-        raise actor_module._NotReady(harness_error(f"{type(exc).__name__}: {exc}",
-                                                   "The Antigravity CLI didn't start. Try again.")) from None
+        if fork_mode and harness.forked and pending_row is not None:
+            # Revalidate both the persisted source revision and ACP's epoch-scoped prompt
+            # marker after the fork RPC: if the parent sent any prompt (including a silent
+            # continuation with no visible ChatItem) while ACP was starting, discard the
+            # forked session and seed from the branch's copied history instead.
+            async with actor_module._db(actor.profile_id).async_session_maker() as fresh_db:
+                latest_source_rev = await forks.current_source_revision(fresh_db, pending_row)
+            latest_marker, latest_active = session_prompt_marker(resume)
+            rev_changed = expected_source_rev is not None and latest_source_rev != expected_source_rev
+            prompt_changed = latest_active or (
+                expected_prompt_marker is not None and latest_marker != expected_prompt_marker
+            )
+            if rev_changed or prompt_changed:
+                stale_id = harness.session_id
+                log.info("acp fork source advanced during startup; discarding fork and seeding",
+                         chat=actor.chat_id, forked_session=stale_id,
+                         rev_changed=rev_changed, prompt_changed=prompt_changed)
+                stale_harness = harness
+                harness = None
+
+                async def _discard_stale() -> None:
+                    try:
+                        await stale_harness.close()
+                    finally:
+                        if stale_id:
+                            with suppress(Exception):
+                                await forget_session(str(located.path), store, stale_id, declared, cwd=workspace)
+
+                await _await_uninterruptible(_discard_stale())
+                harness, grant = await _start_acp(None, False)
     except BaseException:
-        # Canceled while starting (Stop, or the chat deleted): nothing of it keeps running.
-        await asyncio.shield(harness.close())
-        grants.revoke_chat(actor.profile_id, actor.chat_id)
+        async def _cleanup_attached() -> None:
+            unclaimed = harness.session_id if (harness is not None and (harness.forked or not harness.resumed)) else None
+            try:
+                if harness is not None:
+                    await harness.close()
+            finally:
+                if unclaimed:
+                    with suppress(Exception):
+                        await forget_session(str(located.path), store, unclaimed, declared, cwd=workspace)
+                grants.revoke_chat(actor.profile_id, actor.chat_id)
+
+        await _await_uninterruptible(_cleanup_attached())
         raise
-    if not attached:
-        await harness.close()
-        grants.revoke_chat(actor.profile_id, actor.chat_id)
-        raise actor_module._NotReady(tools_not_connected("agy never listed Stimma's tools"))
     actor.session, actor.grant, actor.route, actor.tools_lost = harness, grant, route, False
     actor.context_digest = None
     from database import RuntimeSession
 
-    if not harness.resumed:
+    await forks.expire_pending(db_session, actor.chat_id)
+    if not harness.resumed or harness.forked:
         if row is not None:
             row.state = "stale"
         row = RuntimeSession(chat_id=actor.chat_id, driver=DRIVER, model=route.model_id, binding=bind,
@@ -1603,9 +1775,15 @@ async def remove_conversations(session, chat_id: int) -> int:
     rows = (await session.execute(select(RuntimeSession).where(
         RuntimeSession.chat_id == chat_id, RuntimeSession.driver == DRIVER,
         RuntimeSession.state != "closed"))).scalars().all()
+    marked = 0
     for row in rows:
-        row.state = "forgetting"
-    return len(rows)
+        if row.state == "pending_fork" or not row.vendor_session_id:
+            row.state = "closed"
+            row.fork_source = None
+        else:
+            row.state = "forgetting"
+            marked += 1
+    return marked
 
 
 def _pending_query(chat_ids: Optional[list[int]] = None):

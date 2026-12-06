@@ -84,6 +84,8 @@ class _Pending:
 
 
 _callers: dict[tuple[str, int], dict[str, CallerTool]] = {}
+_grant_callers: dict[str, dict[str, CallerTool]] = {}
+_grant_calls: dict[str, list] = {}
 _pending: dict[tuple[str, int, str], _Pending] = {}
 _inflight: dict[tuple[str, int, str], asyncio.Future] = {}
 
@@ -104,6 +106,23 @@ def _db(profile_id: str):
 def attach_caller_tools(profile_id: str, chat_id: int, tools: list[CallerTool]) -> None:
     """The caller's own tools for this chat (replacing any attached before)."""
     _callers[(profile_id, chat_id)] = {t.name: t for t in tools}
+
+
+def attach_grant_tools(grant_id: str, tools: list[CallerTool]) -> None:
+    """Caller tools scoped to one ephemeral forked-turn grant."""
+    _grant_callers[grant_id] = {t.name: t for t in tools}
+    _grant_calls[grant_id] = []
+
+
+def grant_tool_calls(grant_id: str) -> list:
+    """Tool calls recorded in memory for an ephemeral grant."""
+    return list(_grant_calls.get(grant_id) or ())
+
+
+def forget_grant(grant_id: str) -> None:
+    """Drop per-grant caller tools and recorded calls when an ephemeral fork ends."""
+    _grant_callers.pop(grant_id, None)
+    _grant_calls.pop(grant_id, None)
 
 
 def server_tools(scope: str) -> list[HostedTool]:
@@ -139,12 +158,17 @@ def tools_for(profile_id: Optional[str], chat_id: Optional[int], scope: str,
 
 
 def for_grant(grant) -> list[HostedTool]:
+    if getattr(grant, "ephemeral", False):
+        found = [HostedTool(name=tool.name, description=tool.description, parameters=tool.parameters,
+                            host="caller", read_only=tool.read_only)
+                 for tool in _grant_callers.get(grant.grant_id, {}).values()]
+        return [t for t in found if t.name not in grant.hidden]
     return tools_for(grant.profile_id, grant.chat_id, grant.tool_scope, grant.hidden)
 
 
 def host_of(grant, name: str) -> Optional[str]:
     """Who runs ``name`` for this grant's chat; None when the chat offers no such tool."""
-    if grant.tool_scope in SERVER_SCOPES:
+    if not getattr(grant, "ephemeral", False) and grant.tool_scope in SERVER_SCOPES:
         return "server"  # the registry and dispatch answer for unknown names, as always
     return next((t.host for t in for_grant(grant) if t.name == name), None)
 
@@ -157,9 +181,14 @@ async def call(grant, tool_use_id: str, name: str, args: dict, *, host: str,
     """Run one client or caller call: its tool_call item, the call, its tool_result item.
 
     A harness retrying the same call id while it runs waits for it; once it
-    has a result, a retry gets that result.
+    has a result, a retry gets that result. Ephemeral fork grants execute
+    caller tools purely in memory without writing to the parent chat's items.
     """
     from core.profile_context import ProfileScope
+
+    if getattr(grant, "ephemeral", False):
+        with ProfileScope(grant.profile_id):
+            return await _call_ephemeral(grant, tool_use_id, name, args)
 
     key = (grant.profile_id, grant.chat_id, tool_use_id)
     running = _inflight.get(key)
@@ -178,6 +207,32 @@ async def call(grant, tool_use_id: str, name: str, args: dict, *, host: str,
         raise
     finally:
         _inflight.pop(key, None)
+
+
+async def _call_ephemeral(grant, tool_use_id: str, name: str, args: dict) -> Receipt:
+    from .scoped import ToolCallRecord
+
+    tool = _grant_callers.get(grant.grant_id, {}).get(name)
+    if tool is None:
+        text = NOT_ATTACHED_TEXT
+    else:
+        try:
+            result = await tool.handler(args)
+            text = _as_text(result)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a handler's failure is the call's result
+            log.warning("an ephemeral caller tool failed", tool=name, error=type(exc).__name__)
+            text = f"Error: {exc}"
+    receipt = _receipt(text)
+    records = _grant_calls.get(grant.grant_id)
+    if records is not None:
+        records.append(ToolCallRecord(
+            tool_use_id=tool_use_id, name=name,
+            arguments=args if isinstance(args, dict) else {},
+            result=text, is_error=receipt.is_error,
+        ))
+    return receipt
 
 
 async def _call(grant, tool_use_id: str, name: str, args: dict, host: str, progress) -> Receipt:
@@ -360,5 +415,7 @@ def forget_chat(profile_id: str, chat_id: int) -> None:
 def reset() -> None:
     """Tests: forget everything held in memory."""
     _callers.clear()
+    _grant_callers.clear()
+    _grant_calls.clear()
     _pending.clear()
     _inflight.clear()

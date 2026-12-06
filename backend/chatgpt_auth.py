@@ -995,7 +995,19 @@ async def get_access_token(*, force_refresh: bool = False) -> str:
         # Another waiter may have refreshed while this one queued.
         if _fresh() and (not force_refresh or _access_token != stale):
             return _access_token  # type: ignore[return-value]
-        return await _refresh(account)
+        from llm_resolver import is_ephemeral_plan_pacing
+
+        pacing = is_ephemeral_plan_pacing()
+        if pacing:
+            from agent_runtime import plan_pacing
+            plan_pacing.check("chatgpt")
+        try:
+            return await _refresh(account)
+        except ChatGPTAuthError as exc:
+            if pacing:
+                from agent_runtime import plan_pacing
+                plan_pacing.note("chatgpt", exc)
+            raise
 
 
 # --- sign-out ---------------------------------------------------------------

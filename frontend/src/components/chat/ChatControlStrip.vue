@@ -116,6 +116,18 @@
           class="absolute right-0 mt-1 w-44 bg-surface border border-edge rounded-lg shadow-xl z-menu py-1"
         >
           <button
+            @click="handleFork"
+            class="w-full px-3 py-1.5 text-left text-xs text-content-secondary hover:bg-surface-raised transition-colors flex items-center gap-2"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="w-3.5 h-3.5">
+              <line x1="6" y1="3" x2="6" y2="15" />
+              <circle cx="18" cy="6" r="3" />
+              <circle cx="6" cy="18" r="3" />
+              <path d="M18 9a9 9 0 0 1-9 9" />
+            </svg>
+            Fork chat
+          </button>
+          <button
             @click="handleClone"
             class="w-full px-3 py-1.5 text-left text-xs text-content-secondary hover:bg-surface-raised transition-colors flex items-center gap-2"
           >
@@ -192,6 +204,7 @@ const emit = defineEmits<{
   (e: 'toggle-settings-panel'): void
   (e: 'toggle-artifact'): void
   (e: 'delete'): void
+  (e: 'fork'): void
   (e: 'clone'): void
   (e: 'clear'): void
   (e: 'copy-raw-messages'): void
@@ -246,6 +259,11 @@ const menuContainerRef = ref<HTMLElement | null>(null)
 
 function toggleMenu() {
   showMenu.value = !showMenu.value
+}
+
+function handleFork() {
+  showMenu.value = false
+  emit('fork')
 }
 
 function handleClone() {

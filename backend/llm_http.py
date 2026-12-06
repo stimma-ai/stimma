@@ -907,7 +907,14 @@ async def _acompletion_chatgpt(*, model, messages, api_key, api_base=None, **kwa
         # one and retry once before telling the user to sign in.
         try:
             refreshed = await chatgpt_auth.get_access_token(force_refresh=True)
-        except chatgpt_auth.ChatGPTAuthError:
+        except chatgpt_auth.ChatGPTAuthError as refresh_err:
+            if refresh_err.code == "chatgpt_rate_limited":
+                from llm_resolver import LLMUnavailableError
+
+                err = LLMUnavailableError(refresh_err.message, code=refresh_err.code, status_code=429)
+                err.chatgpt_plan_error = (refresh_err.code, refresh_err.message)
+                err.retry_after = refresh_err.retry_after
+                raise err from refresh_err
             raise e
         return await _call(refreshed)
 

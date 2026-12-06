@@ -45,6 +45,7 @@ class ChatGrant:
     # in place (a delegated task's session, whose caller can't unwind).
     approvals: str = "pause"
     child: bool = False  # a delegated task's own session, beside the chat's
+    ephemeral: bool = False  # a throwaway forked turn: tools run in memory without mutating parent chat items
 
     @property
     def chat_key(self) -> tuple[str, int]:
@@ -105,6 +106,19 @@ class GrantStore:
                           model_slug=model_slug, hidden=frozenset(hidden), approvals="wait", child=True)
         return self._add(grant), grant
 
+    def issue_fork(self, *, profile_id: str, chat_id: int, workspace_dir: str, tool_scope: str = "ephemeral",
+                   generation: int = 0, model_slug: Optional[str] = None,
+                   hidden: frozenset = frozenset()) -> tuple[str, ChatGrant]:
+        """A token for an ephemeral forked turn off a parent chat; parent tokens keep working.
+
+        Revoke with :meth:`revoke_grant` when the forked turn ends.
+        """
+        grant = ChatGrant(grant_id=f"fork-{uuid.uuid4().hex}", profile_id=profile_id, chat_id=chat_id,
+                          workspace_dir=str(workspace_dir), tool_scope=tool_scope, generation=generation,
+                          model_slug=model_slug, hidden=frozenset(hidden), approvals="wait", child=True,
+                          ephemeral=True)
+        return self._add(grant), grant
+
     def _add(self, grant: ChatGrant) -> str:
         token = secrets.token_urlsafe(32)
         with self._lock:
@@ -121,13 +135,14 @@ class GrantStore:
                 callback(stale)
         return grant
 
-    def revoke_chat(self, profile_id: str, chat_id: int) -> list[str]:
+    def revoke_chat(self, profile_id: str, chat_id: int, *, include_ephemeral: bool = False) -> list[str]:
         with self._lock:
             gone = [(d, g) for d, g in self._live.items()
-                    if isinstance(g, ChatGrant) and g.profile_id == profile_id and g.chat_id == chat_id]
+                    if isinstance(g, ChatGrant) and g.profile_id == profile_id and g.chat_id == chat_id
+                    and (include_ephemeral or not g.ephemeral)]
             for digest, grant in gone:
                 del self._live[digest]
-                if not grant.child:
+                if not grant.child and not grant.ephemeral:
                     self._revoked[digest] = grant
         ids = [g.grant_id for _, g in gone]
         for grant_id in ids:
@@ -140,8 +155,8 @@ class GrantStore:
             gone = [(d, g) for d, g in self._live.items() if g.grant_id == grant_id]
             for digest, grant in gone:
                 del self._live[digest]
-                # A delegated task's late request after it ended says nothing about the chat's own session.
-                if isinstance(grant, ChatGrant) and not grant.child:
+                # A delegated task's or ephemeral fork's late request says nothing about the chat's own session.
+                if isinstance(grant, ChatGrant) and not grant.child and not grant.ephemeral:
                     self._revoked[digest] = grant
         if gone:
             for callback in list(self._on_revoke):

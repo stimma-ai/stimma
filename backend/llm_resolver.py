@@ -17,6 +17,8 @@ Two vocabularies meet here and are easy to confuse:
 Every settings role maps onto one wire role (``WIRE_ROLE``), which decides only
 the cloud alias and which reasoning level the model's catalog entry supplies.
 """
+from contextlib import contextmanager
+import contextvars
 import os
 from typing import Optional
 
@@ -1216,6 +1218,26 @@ async def _get_chat_llm_config_inner(
     await _raise_cloud_llm_error(model_slug=model_slug)
 
 
+_ephemeral_plan_pacing: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "ephemeral_plan_pacing", default=False,
+)
+
+
+def is_ephemeral_plan_pacing() -> bool:
+    """Whether the current task is resolving credentials for an ephemeral fork."""
+    return _ephemeral_plan_pacing.get()
+
+
+@contextmanager
+def ephemeral_plan_pacing():
+    """Enforce plan_pacing holds on the resolved provider immediately before credential hydration."""
+    token = _ephemeral_plan_pacing.set(True)
+    try:
+        yield
+    finally:
+        _ephemeral_plan_pacing.reset(token)
+
+
 async def _apply_runtime_credentials(
     config: LLMEffectiveConfig,
 ) -> LLMEffectiveConfig:
@@ -1231,6 +1253,11 @@ async def _apply_runtime_credentials(
     # No sign-in token is minted for a plan that can't run under Privacy Lockdown.
     refuse_under_lockdown(config)
 
+    check_pacing = _ephemeral_plan_pacing.get()
+    if check_pacing:
+        from agent_runtime import plan_pacing
+        plan_pacing.check("chatgpt")
+
     import chatgpt_auth
 
     # The sign-in token is only ever for OpenAI's public API.
@@ -1241,6 +1268,9 @@ async def _apply_runtime_credentials(
         # Surface the typed reason. Collapsing "plan limit reached" into a
         # generic auth failure would tell the user to sign in again when
         # re-authenticating cannot possibly help.
+        if check_pacing:
+            from agent_runtime import plan_pacing
+            plan_pacing.note("chatgpt", e)
         raise LLMUnavailableError(e.message, code=e.code) from e
     return config
 

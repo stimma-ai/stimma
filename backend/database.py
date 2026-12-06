@@ -711,7 +711,9 @@ class RuntimeSession(Base):
     token_hash = Column(String, nullable=True)
     context_version_sent = Column(Integer, nullable=False, default=0)
     last_anchor = Column(String, nullable=True)  # the vendor's id of the last assistant message
-    state = Column(String, nullable=False, default="active")  # active | stale | closed
+    # Deferred fork metadata (JSON) when state == "pending_fork", cleared once materialized or abandoned.
+    fork_source = Column(Text, nullable=True)
+    state = Column(String, nullable=False, default="active")  # active | pending_fork | stale | forgetting | closed
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
     updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
     deleted_at = Column(DateTime, nullable=True, index=True)

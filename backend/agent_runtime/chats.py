@@ -201,7 +201,7 @@ async def forget_chats(session, chat_ids: list[int], profile_id: Optional[str] =
     profile_id = profile_id or _profile()
     for chat_id in chat_ids:
         try:
-            grants.revoke_chat(profile_id, chat_id)
+            grants.revoke_chat(profile_id, chat_id, include_ephemeral=True)
             await remove_chat_transcripts(session, chat_id)
             from .drivers.acp import remove_conversations
             await remove_conversations(session, chat_id)

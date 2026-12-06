@@ -650,12 +650,37 @@ class ChatActor:
             return False
 
         await self.close()
-        why = sessions.needs_fresh(row, bind=bind, revision=revision)
-        resume = row.vendor_session_id if why is None else None
-        scope = tool_scope(chat)  # a flow chat gets the flow tools; a scoped chat its kind's
-        from . import scoped
+        from . import forks, scoped
         from .delegation import CLAUDE_CHAT_HIDDEN, claude_subagents
 
+        why = sessions.needs_fresh(row, bind=bind, revision=revision)
+        resume = row.vendor_session_id if why is None else None
+        materialized_files: list[str] = []
+        forked_session_id: Optional[str] = None
+        if resume is None and row is None:
+            pending_row = await forks.pending(session, self.chat_id, driver="claude")
+            if pending_row is not None:
+                source_rev = await forks.current_source_revision(session, pending_row)
+                decision = forks.decide_pending(
+                    pending_row, driver="claude", bind=bind, revision=revision,
+                    profile_id=self.profile_id, source_current_revision=source_rev,
+                )
+                if decision.mode == "native_fork" and decision.source_session_id:
+                    try:
+                        forked_session_id, materialized_files = forks.materialize_claude_fork(
+                            config_dir=config,
+                            source_session_id=decision.source_session_id,
+                            source_cwd=decision.source_cwd or workspace,
+                            target_cwd=workspace,
+                            up_to_message_id=decision.up_to_message_id,
+                            source_transcript_path=decision.source_transcript_path,
+                            title=chat.name or None,
+                        )
+                        resume = forked_session_id
+                    except Exception as exc:  # noqa: BLE001 - fall back cleanly to portable seeding
+                        log.info("couldn't materialize claude fork; seeding instead",
+                                 chat=self.chat_id, error=type(exc).__name__)
+        scope = tool_scope(chat)  # a flow chat gets the flow tools; a scoped chat its kind's
         kind = scoped.kind_of(chat)
         # Claude Code's own subagents take the place of delegate (a scoped chat has neither).
         hidden = CLAUDE_CHAT_HIDDEN if kind is None else frozenset()
@@ -678,20 +703,30 @@ class ChatActor:
         harness = ClaudeSession(spec)
         if kind is None:
             await _prepare_workspace(workspace, chat)
-        await harness.start()
-        from .mcp.endpoint import endpoint
-        if not {"initialize", "tools/list"} <= endpoint.attached(grant.grant_id):
-            await harness.close()
-            raise ToolsNotConnected("the session never listed Stimma's tools")
+        try:
+            await harness.start()
+            from .mcp.endpoint import endpoint
+            if not {"initialize", "tools/list"} <= endpoint.attached(grant.grant_id):
+                await harness.close()
+                raise ToolsNotConnected("the session never listed Stimma's tools")
+        except BaseException:
+            if materialized_files:
+                sessions.remove_files(materialized_files)
+            grants.revoke_chat(self.profile_id, self.chat_id)
+            raise
         self.session, self.grant, self.route, self.tools_lost = harness, grant, route, False
         self.fingerprint, self.account = fingerprint, account
         self.context_digest = None
-        if resume is None:
+        await forks.expire_pending(session, self.chat_id)
+        if resume is None or forked_session_id is not None:
             if row is not None:
                 row.state = "stale"
             from database import RuntimeSession
             row = RuntimeSession(chat_id=self.chat_id, driver="claude", model=route.model_id, binding=bind,
-                                 persist=True, transcript_revision=revision, state="active")
+                                 vendor_session_id=forked_session_id, persist=True,
+                                 transcript_revision=revision, state="active")
+            if materialized_files:
+                sessions.add_files(row, materialized_files)
             session.add(row)
         row.token_hash = None
         row.model = route.model_id

@@ -104,7 +104,12 @@ def _background() -> bool:
 def _check_hold(plan: _Plan) -> None:
     """Raise the plan's last limit or sign-in error while it holds."""
     if plan.held is not None and time.monotonic() < plan.held_until:
-        raise plan.held()
+        exc = plan.held()
+        try:
+            exc._plan_pacing_held = True  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001
+            pass
+        raise exc
 
 
 def check(kind: str) -> None:
@@ -262,6 +267,8 @@ def _hold(kind: str, seconds: float, error: Callable[[], BaseException], why: st
 
 def note(kind: str, exc: BaseException) -> None:
     """Look at a small call's failure: a plan limit or a sign-out holds new calls for a while."""
+    if getattr(exc, "_plan_pacing_held", False):
+        return
     from .small_calls import PlanCallError
 
     if isinstance(exc, PlanCallError):
@@ -273,12 +280,22 @@ def note(kind: str, exc: BaseException) -> None:
             _hold(kind, HOLD_SIGNED_OUT, lambda: PlanCallError(error), "signed out")
         return
     typed = getattr(exc, "chatgpt_plan_error", None)
+    if not typed and kind == "chatgpt":
+        code = getattr(exc, "code", None)
+        if code in ("chatgpt_rate_limited", "chatgpt_not_signed_in"):
+            typed = (code, getattr(exc, "message", None) or str(exc))
     if kind != "chatgpt" or not typed:
         return
     code, message = typed
     if code == "chatgpt_rate_limited":
-        # The reset this very response gave; else the one remembered for the account.
+        # The reset this very response gave; else retry_after from refresh; else the one remembered for the account.
         left = _seconds_until(getattr(exc, "resets_at", None))
+        if left is None:
+            retry_after = getattr(exc, "retry_after", None)
+            if retry_after is None and exc.__cause__ is not None:
+                retry_after = getattr(exc.__cause__, "retry_after", None)
+            if isinstance(retry_after, (int, float)) and retry_after > 0:
+                left = float(retry_after)
         if left is None:
             try:
                 import chatgpt_auth

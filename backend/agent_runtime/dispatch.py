@@ -145,6 +145,10 @@ async def _call(grant: ChatGrant, tool_use_id: str, name: str, args: dict,
     if name in grant.hidden:
         return Receipt.text(f"Error: {name} isn't available here, so the call was not run.", is_error=True)
     from . import hosts
+    from .mcp.grants import grants
+
+    if getattr(grant, "ephemeral", False) and not grants.is_live(grant):
+        return Receipt.text(NO_CHAT_TEXT, is_error=True)
 
     host = hosts.host_of(grant, name)
     if host is None:
