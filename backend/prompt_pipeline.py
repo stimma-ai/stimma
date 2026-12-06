@@ -358,6 +358,107 @@ def is_ideogram4(model_vendor: Optional[str], model: Optional[str]) -> bool:
 
 # --- LLM steps (mirror improveViaApi / translateViaApi) -------------------------
 
+_VERBATIM_TOKEN_RE = re.compile(r"__VERBATIM_[A-Z]+__")
+
+
+def _prepare_marked_prompt(
+    prompt: str,
+    fixed_spans: Optional[Sequence[Sequence[Any]]],
+    ref_spans: Sequence[Tuple[int, int]],
+    *,
+    preserve_h3_structure: bool,
+) -> Tuple[str, List[Dict[str, str]], List[str], List[str], List[str]]:
+    """Mark fixed spans and standalone input references, extract [verbatim] placeholders,
+    and return ``(prompt_with_placeholders, segments, all_values, drawn_values, all_refs)``."""
+    from prompt_programs.slots import REFERENCE_RE
+
+    tagged: List[Tuple[int, int, str]] = [
+        (int(s[0]), int(s[1]), "fixed") for s in (fixed_spans or [])
+    ] + [
+        (int(s), int(e), "ref") for s, e in ref_spans
+    ]
+    out: List[str] = []
+    accepted_kinds: List[str] = []
+    pos = 0
+    for start, end, kind in sorted(tagged, key=lambda item: (item[0], item[1])):
+        if start < pos or end <= start or end > len(prompt) or not prompt[start:end].strip():
+            log.warning(f"[prompt-pipeline] Skipped a fixed span that does not fit the prompt ({start}, {end})")
+            continue
+        out += [prompt[pos:start], _MARK_OPEN, prompt[start:end], _MARK_CLOSE]
+        accepted_kinds.append(kind)
+        pos = end
+    out.append(prompt[pos:])
+    source = "".join(out) if accepted_kinds else prompt
+
+    prompt_with_placeholders, segments = extract_verbatim(
+        source,
+        preserve_h3_structure=preserve_h3_structure,
+    )
+    values = marked_values(prompt_with_placeholders)
+    ref_values = [prompt[s:e] for s, e in ref_spans]
+    if len(values) == len(accepted_kinds):
+        drawn_values = [v for v, kind in zip(values, accepted_kinds) if kind == "fixed"]
+    else:
+        ref_set = set(ref_values)
+        drawn_values = [v for v in values if v not in ref_set]
+    all_refs = list(ref_values)
+    for dv in drawn_values:
+        all_refs.extend(m.group(0) for m in REFERENCE_RE.finditer(dv))
+    return prompt_with_placeholders, segments, values, drawn_values, all_refs
+
+
+def _refs_preserved(text: str, refs: Sequence[str]) -> bool:
+    """True when every protected reference tag survives verbatim (CJK-safe substring multiplicity)."""
+    return all(text.count(ref) >= count for ref, count in Counter(refs).items())
+
+
+def _verify_translated_drawn_values(
+    candidate: str,
+    drawn_values: Sequence[str],
+    all_refs: Sequence[str],
+) -> Optional[str]:
+    """Validate JSON ``{"prompt": "...", "values": {"1": "...", ...}}`` from a combined
+    improve+translate fork with drawn values. Returns the unmarked prompt or None."""
+    from prompt_programs.slots import REFERENCE_RE
+    from routes.prompt_enhancement import _extract_json_object
+
+    try:
+        data = json.loads(_extract_json_object(candidate))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw_prompt = data.get("prompt")
+    raw_values = data.get("values")
+    if not isinstance(raw_prompt, str) or not isinstance(raw_values, dict):
+        return None
+    out_prompt = raw_prompt.replace(_MARK_OPEN, "").replace(_MARK_CLOSE, "").strip()
+    if not out_prompt:
+        return None
+
+    translated_values: List[str] = []
+    for idx, src in enumerate(drawn_values, 1):
+        val = raw_values.get(str(idx))
+        if not isinstance(val, str):
+            return None
+        cleaned = val.replace(_MARK_OPEN, "").replace(_MARK_CLOSE, "").strip()
+        if not cleaned:
+            return None
+        src_refs = [m.group(0) for m in REFERENCE_RE.finditer(src)]
+        if src_refs and not _refs_preserved(cleaned, src_refs):
+            return None
+        src_verbatim = _VERBATIM_TOKEN_RE.findall(src)
+        if src_verbatim and not _refs_preserved(cleaned, src_verbatim):
+            return None
+        translated_values.append(cleaned)
+
+    if any(out_prompt.count(tv) < count for tv, count in Counter(translated_values).items()):
+        return None
+    if all_refs and not _refs_preserved(out_prompt, all_refs):
+        return None
+    return out_prompt
+
+
 async def _improve_with_verbatim_protection(
     db,
     prompt: str,
@@ -385,6 +486,9 @@ async def _improve_with_verbatim_protection(
     outcome: Optional[Dict[str, Any]] = None,
     input_roles: Optional[List[Dict[str, Any]]] = None,
     element_context: Optional[Dict[str, Any]] = None,
+    scope_key: Optional[str] = None,
+    target_language: Optional[str] = None,
+    session_id: Optional[str] = None,
 ) -> str:
     """Improve one prompt, keeping [verbatim] text and the values at `fixed_spans`
     ((start, end, ...) in `prompt`) exactly. `level` makes this the per-image
@@ -416,21 +520,38 @@ async def _improve_with_verbatim_protection(
 
     # Input references (<Picture 1>, <image2>) name the model's inputs: kept exactly, like
     # a drawn value. H3 video checks its own tags in the Context-IR.
-    spans = list(fixed_spans or []) + ([] if h3_task is not None else _reference_spans(prompt, fixed_spans))
-    source = mark_values(prompt, spans) if spans else prompt
-    prompt_with_placeholders, segments = extract_verbatim(
-        source,
+    ref_spans = [] if h3_task is not None else _reference_spans(prompt, fixed_spans)
+    prompt_with_placeholders, segments, values, drawn_values, all_refs = _prepare_marked_prompt(
+        prompt,
+        fixed_spans,
+        ref_spans,
         preserve_h3_structure=(
-            h3_task is not None and "integrated_multimodal_description:" in source
+            h3_task is not None and "integrated_multimodal_description:" in prompt
         ),
     )
-    values = marked_values(prompt_with_placeholders)
+    translated_drawn_json = bool(target_language) and bool(drawn_values)
+
+    from prompt_programs import session as fluent_session
+    cleaned_scope = fluent_session.normalize_scope_key(scope_key)
+    bound_session_id = (
+        session_id
+        or (
+            await fluent_session.live_session_id(cleaned_scope, project_id=project_id, create=True)
+            if cleaned_scope
+            else None
+        )
+    )
 
     failure_reason = "the rewrite did not preserve protected text"
     failure_advice = _DEFAULT_FAILURE_ADVICE
     retry_hint: Optional[str] = None
     span_failures = 0
     for attempt in range(_MAX_LLM_RETRIES):
+        if (attempt > 0 or session_id is not None) and cleaned_scope and bound_session_id:
+            if not await fluent_session.is_session_live(cleaned_scope, bound_session_id):
+                log.info("[prompt-pipeline] Improve retry skipped: Fluent session ended")
+                report.update(improved="fallback", reason="the session ended")
+                return prompt
         request = ImprovePromptRequest(
             prompt=prompt_with_placeholders,
             instructions=_with_retry_hint(instructions, retry_hint),
@@ -456,13 +577,59 @@ async def _improve_with_verbatim_protection(
             level=level,
             marked=bool(values),
             input_roles=input_roles,
+            scope_key=cleaned_scope,
+            target_language=target_language,
+            drawn_values=drawn_values if translated_drawn_json else [],
+            session_id=bound_session_id,
         )
-        async with db.async_session_maker() as session:
-            candidate = (await improve_prompt(request, session)).improved_prompt
+        from fastapi import HTTPException
+        try:
+            async with db.async_session_maker() as session:
+                candidate = (await improve_prompt(request, session)).improved_prompt
+        except fluent_session.StaleSessionError:
+            log.info("[prompt-pipeline] Improve aborted: Fluent session ended")
+            report.update(improved="fallback", reason="the session ended")
+            return prompt
+        except HTTPException as exc:
+            detail = exc.detail if isinstance(exc.detail, dict) else {}
+            if exc.status_code == 409 and detail.get("code") == "fluent_session_ended":
+                log.info("[prompt-pipeline] Improve aborted: Fluent session ended")
+                report.update(improved="fallback", reason="the session ended")
+                return prompt
+            if (
+                exc.status_code == 502
+                and detail.get("code") == "prompt_enhancement_failed"
+                and "empty" in str(detail.get("message") or "").lower()
+            ):
+                candidate = ""
+            else:
+                raise
+        json_retry_reminder = (
+            'Return ONLY one JSON object {"prompt": "...", "values": {"1": "...", ...}} with every numbered drawn '
+            'value translated and included verbatim inside "prompt", keeping all <imageN>/<Picture N> tags and '
+            '__VERBATIM_X__ placeholders unchanged.'
+        )
         if not candidate.strip():
             failure_reason = "the assistant returned an empty prompt"
-            failure_advice, retry_hint = _DEFAULT_FAILURE_ADVICE, None
+            failure_advice = _DEFAULT_FAILURE_ADVICE
+            retry_hint = json_retry_reminder if translated_drawn_json else None
             continue
+        if values and translated_drawn_json:
+            unmarked = _verify_translated_drawn_values(candidate, drawn_values, all_refs)
+            if unmarked is None:
+                span_failures += 1
+                if span_failures > 1 or attempt == _MAX_LLM_RETRIES - 1:
+                    reason = "the rewrite changed or dropped a fixed value"
+                    log.warning(f"[prompt-pipeline] Improve fallback: {reason}; sending the prompt unimproved")
+                    report.update(improved="fallback", reason=reason)
+                    return prompt
+                log.warning(f"[prompt-pipeline] Improve attempt {attempt + 1}: a fixed value was changed, retrying...")
+                retry_hint = (
+                    "Your previous reply was not valid JSON or dropped a drawn value or reference tag. "
+                    + json_retry_reminder
+                )
+                continue
+            candidate = unmarked
         problem = (
             _h3_context_ir_problem(
                 candidate,
@@ -484,6 +651,8 @@ async def _improve_with_verbatim_protection(
             failure_reason, failure_advice, retry_hint = _H3_PROBLEM_FEEDBACK.get(
                 problem, _H3_PROBLEM_FEEDBACK["format"]
             )
+            if translated_drawn_json:
+                retry_hint = f"{retry_hint} {json_retry_reminder}"
             if problem == "dialogue_missing" and not _h3_source_has_spoken_words(prompt_with_placeholders):
                 # Speech asked for with no words given: no rewrite can quote lines that
                 # don't exist, so retrying only costs time. Fail now; callers send the
@@ -491,15 +660,12 @@ async def _improve_with_verbatim_protection(
                 failure_reason, failure_advice = _H3_NO_WORDS_FEEDBACK
                 break
             continue
-        if not _image_tags_in_range(candidate, input_image_count, prompt_with_placeholders):
-            failure_reason = "the rewrite referenced an image that was not supplied"
-            failure_advice, retry_hint = _DEFAULT_FAILURE_ADVICE, None
-            log.warning(
-                f"[prompt-pipeline] Improve attempt {attempt + 1}: referenced a missing <imageN>, retrying..."
-            )
-            continue
-        if values:
-            unmarked = verify_and_unmark(candidate, values)
+        if values and not translated_drawn_json:
+            if target_language:
+                plain = candidate.replace(_MARK_OPEN, "").replace(_MARK_CLOSE, "")
+                unmarked = plain if (not all_refs or _refs_preserved(plain, all_refs)) else None
+            else:
+                unmarked = verify_and_unmark(candidate, values)
             if unmarked is None:
                 span_failures += 1
                 # One retry; then the prompt goes as given, its values intact, only
@@ -510,9 +676,17 @@ async def _improve_with_verbatim_protection(
                     report.update(improved="fallback", reason=reason)
                     return prompt
                 log.warning(f"[prompt-pipeline] Improve attempt {attempt + 1}: a fixed value was changed, retrying...")
-                retry_hint = _SPAN_RETRY_HINT + ", ".join(f"{_MARK_OPEN}{v}{_MARK_CLOSE}" for v in values)
+                retry_values = all_refs if target_language else values
+                retry_hint = _SPAN_RETRY_HINT + ", ".join(f"{_MARK_OPEN}{v}{_MARK_CLOSE}" for v in retry_values)
                 continue
             candidate = unmarked
+        if not _image_tags_in_range(candidate, input_image_count, prompt_with_placeholders):
+            failure_reason = "the rewrite referenced an image that was not supplied"
+            failure_advice, retry_hint = _DEFAULT_FAILURE_ADVICE, None
+            log.warning(
+                f"[prompt-pipeline] Improve attempt {attempt + 1}: referenced a missing <imageN>, retrying..."
+            )
+            continue
         if not segments:
             return candidate
         if verify_verbatim_preserved(candidate, segments):
@@ -761,8 +935,15 @@ def _h3_dialogue_problem(
 
 
 async def _translate_with_verbatim_protection(
-    prompt: str, language_code: str, project_id: Optional[int] = None
+    prompt: str,
+    language_code: str,
+    project_id: Optional[int] = None,
+    *,
+    scope_key: Optional[str] = None,
+    session_id: Optional[str] = None,
 ) -> str:
+    from fastapi import HTTPException
+    from prompt_programs import session as fluent_session
     from routes.prompt_enhancement import (
         PROMPT_LANGUAGE_ENGLISH_BY_CODE,
         TranslatePromptRequest,
@@ -774,14 +955,39 @@ async def _translate_with_verbatim_protection(
         return prompt  # unknown code — nothing to do
 
     prompt_with_placeholders, segments = extract_verbatim(prompt)
+    cleaned_scope = fluent_session.normalize_scope_key(scope_key)
+    bound_session_id = (
+        session_id
+        or (
+            await fluent_session.live_session_id(cleaned_scope, project_id=project_id, create=True)
+            if cleaned_scope
+            else None
+        )
+    )
 
     for attempt in range(_MAX_LLM_RETRIES):
+        if (attempt > 0 or session_id is not None) and cleaned_scope and bound_session_id:
+            if not await fluent_session.is_session_live(cleaned_scope, bound_session_id):
+                log.info("[prompt-pipeline] Translate retry skipped: Fluent session ended")
+                return prompt
         request = TranslatePromptRequest(
             prompt=prompt_with_placeholders,
             target_language=target,
             project_id=project_id,
+            scope_key=cleaned_scope,
+            session_id=bound_session_id,
         )
-        candidate = (await translate_prompt(request)).translated_prompt
+        try:
+            candidate = (await translate_prompt(request)).translated_prompt
+        except fluent_session.StaleSessionError:
+            log.info("[prompt-pipeline] Translate aborted: Fluent session ended")
+            return prompt
+        except HTTPException as exc:
+            detail = exc.detail if isinstance(exc.detail, dict) else {}
+            if exc.status_code == 409 and detail.get("code") == "fluent_session_ended":
+                log.info("[prompt-pipeline] Translate aborted: Fluent session ended")
+                return prompt
+            raise
         if not (candidate or "").strip():
             log.warning(f"[prompt-pipeline] Translate attempt {attempt + 1}: empty reply, retrying...")
             continue
@@ -795,18 +1001,441 @@ async def _translate_with_verbatim_protection(
     return prompt
 
 
+def _restore_verbatim_in_json(obj: Any, segments: List[Dict[str, str]]) -> Any:
+    if isinstance(obj, str):
+        out = obj
+        for segment in segments:
+            out = out.replace(segment["placeholder"], segment["original"])
+        return out
+    if isinstance(obj, list):
+        return [_restore_verbatim_in_json(item, segments) for item in obj]
+    if isinstance(obj, dict):
+        return {
+            (_restore_verbatim_in_json(k, segments) if isinstance(k, str) else k): _restore_verbatim_in_json(v, segments)
+            for k, v in obj.items()
+        }
+    return obj
+
+
+def _collect_json_strings(obj: Any, out: List[str]) -> None:
+    if isinstance(obj, str):
+        out.append(obj)
+    elif isinstance(obj, list):
+        for item in obj:
+            _collect_json_strings(item, out)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _collect_json_strings(v, out)
+
+
+def _collect_text_element_values(parsed: Any, out: List[str]) -> None:
+    """Collect rendered ``text`` strings strictly from Ideogram's ``elements`` list."""
+    if not isinstance(parsed, dict):
+        return
+    comp = parsed.get("compositional_deconstruction")
+    elements = comp.get("elements") if isinstance(comp, dict) else parsed.get("elements")
+    if not isinstance(elements, list):
+        return
+    for item in elements:
+        if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+            out.append(item["text"])
+
+
+_LETTERING_QUOTE_PAIRS: Dict[str, str] = {
+    '"': '"',
+    "'": "'",
+    "“": "”",
+    "‘": "’",
+    "«": "»",
+    "‹": "›",
+    "「": "」",
+    "『": "』",
+    "„": "“",
+}
+_OPEN_QUOTES_RE = re.escape("".join(_LETTERING_QUOTE_PAIRS.keys()))
+_CLOSE_QUOTES_RE = re.escape("".join(dict.fromkeys(_LETTERING_QUOTE_PAIRS.values())))
+_ALL_QUOTES_RE = re.escape(
+    "".join(dict.fromkeys("".join(_LETTERING_QUOTE_PAIRS.keys()) + "".join(_LETTERING_QUOTE_PAIRS.values())))
+)
+
+_LETTERING_TEXT_NOUNS = r"(?:words?|text|phrase|title|slogan|headline|caption|lettering|message|copy)"
+_LETTERING_VERB_CUE_RE = re.compile(
+    r"(?i)(?:\b(?:saying|says|reads?|reading|titled|labeled|labelled|written|printed|inscribed|"
+    r"engraved|stenciled|spelled|spells|spelling|"
+    r"indique|indiquant|affiche|affichant|dit|disant|porte|portant|inscrit|"
+    r"dice|diciendo|muestra|mostrando|indica|indicando|zeigt|sagt|steht)\b"
+    rf"(?:\s+(?:out|as|with|in|(?:(?:the|an?)\s+)?{_LETTERING_TEXT_NOUNS}))?"
+    r"|(?:写着|寫著|写有|寫有|写道|寫道|显示着?|顯示著?|标着|標著|标有|標有|印着|印著|印有|刻着|刻著|刻有|"
+    r"文字为|文字為|字样为|字樣為|書かれた|書いてある|書かれている|記された|表示された|表示されている|"
+    r"적힌|쓰인|적혀\s*있는|쓰여\s*있는|표시된|표시하는))"
+    rf"\s*[:：=\-–—]?\s*[{_OPEN_QUOTES_RE}]?\s*$"
+)
+_LETTERING_NOUN_CUE_RE = re.compile(
+    r"(?i)(?:\b(?:sign|neon(?:\s+sign)?|banner|poster|headline|caption|slogan|logo|billboard|"
+    r"marqu(?:ee|e)s?|plaque|chalkboard|blackboard|menu|badge|wording|lettering|subtitle|"
+    r"title|text|words?|phrase|message|copy|panneau|pancarte|enseigne|écriteau|letrero|cartel|"
+    r"rótulo|schild|plakat|insegna|cartello|placa)\b|(?:看板|標識|標示|招牌|标牌|표지판|간판)(?:上(?:面)?(?:的)?)?)"
+    r"(?:\s+(?:(?:that|which)\s+)?(?:with|reading|reads?|saying|says|displays?|displaying|"
+    r"shows?|showing|bears?|bearing|features?|featuring|indique|affiche|dit|dice|muestra|zeigt|steht)"
+    rf"(?:\s+(?:(?:the|an?)\s+)?{_LETTERING_TEXT_NOUNS}\b)?)?"
+    rf"\s*[:：=\-–—]?\s*[{_OPEN_QUOTES_RE}]?\s*$"
+)
+_LETTERING_AFTER_NOUN_CUE = (
+    rf"\s*(?:[:：=]|[{_OPEN_QUOTES_RE}]"
+    r"|(?:(?:that|which|qui|que|das|der|die|che)\s+)?"
+    r"(?:saying|says|reads?|reading|displays?|displaying|shows?|showing|bears?|bearing|"
+    r"features?|featuring|titled|labeled|labelled|written|printed|inscribed|engraved|"
+    r"stenciled|spelled|spells|spelling|indique|indiquant|affiche|affichant|dit|disant|"
+    r"porte|portant|inscrit|dice|diciendo|muestra|mostrando|indica|indicando|zeigt|sagt|steht)\b"
+    rf"|with\s+(?:(?:(?:the|an?)\s+)?{_LETTERING_TEXT_NOUNS}\b|__VERBATIM_|[{_OPEN_QUOTES_RE}])"
+    r")"
+)
+_LETTERING_SUFFIX_RE = re.compile(
+    rf"^\s*(?:[{_CLOSE_QUOTES_RE}]\s*)?(?:"
+    rf"(?:neon\s+sign|neon(?!\s+sign\b)|sign|banner|poster|headline|caption|slogan|logo|billboard|"
+    rf"marqu(?:ee|e)s?|plaque|label|badge|wording|lettering|subtitle|title|text)\b(?!{_LETTERING_AFTER_NOUN_CUE})"
+    r"|(?:など)?と(?:書かれた|書いてある|書かれている|書かれ|書いて|記された|記してある|記されている|記され|"
+    r"表示された|表示されている|表示され|印刷された|印刷されている|刻まれた|刻まれている|入った|入っている)"
+    r"|という(?:文字|字|看板|標識|標示|サイン|ポスター|ロゴ|見出し|テキスト)"
+    r"|(?:이라고|라고|으로|로)?\s*(?:적힌|적혀\s*있는|적혀\s*있다|쓰인|쓰여\s*있는|쓰여\s*있다|"
+    r"써\s*있는|써\s*있다|표시된|표시되어\s*있는|표시되어\s*있다|새겨진|인쇄된)"
+    r"|(?:표지판|간판|배너|포스터)(?!에\s)|(?:문구|글자|글씨|로고|제목)"
+    r"|的(?:字样|字樣|文字|标语|標語)"
+    r")",
+    re.I,
+)
+
+
+_LETTERING_WORD_CONJ = (
+    r"\b(?:and|or|et|ou|y|e|o|u|und|oder|en|of|och|eller|og|ja|tai|i|lub|albo|ve|veya|и|или)\b"
+    r"|(?:および|及び|または|或いは|或者|또는|と|や|和|与|及|或|과|와|및)"
+)
+_LETTERING_CHAIN_SEP_RE = re.compile(
+    rf"\s*[{_ALL_QUOTES_RE}]*\s*(?:[,、，]?\s*(?:{_LETTERING_WORD_CONJ})|/|・|&|\+)\s*[{_ALL_QUOTES_RE}]*\s*",
+    re.I,
+)
+_LETTERING_COMMA_SEP_RE = re.compile(rf"\s*[{_ALL_QUOTES_RE}]*\s*[,、，]\s*[{_ALL_QUOTES_RE}]*\s*")
+
+
+_INCH_DIM_FOLLOW_RE = re.compile(r"[xX×]\s*\d")
+_QUOTE_CLOSE_AFTER_S_RE = re.compile(
+    r"\s+(?:with|without|above|below|over|under|near|beside|behind|between|"
+    r"in|on|at|by|from|into|onto|against|around|through|outside|inside|"
+    r"across|along|beneath|beyond|toward|towards|upon|during|before|after|"
+    r"that|which|where|while|when|featuring|hanging|mounted|painted|carved|"
+    r"printed|glowing|lit|set|placed|standing|resting|surrounded)(?=\s|$|[.,;!?])",
+    re.I,
+)
+
+
+def _is_numeric_unit_char(ch: str) -> bool:
+    return ch.isnumeric() and not ch.isalpha()
+
+
+def _is_inline_apostrophe(text: str, pos: int) -> bool:
+    """Whether ``text[pos]`` is an intra-word contraction/possessive apostrophe (e.g. ``Joe's``)."""
+    return (
+        pos > 0
+        and pos + 1 < len(text)
+        and text[pos - 1].isalnum()
+        and text[pos + 1].isalnum()
+    )
+
+
+def _is_inline_dimension_inch(text: str, pos: int) -> bool:
+    """Whether ``text[pos]`` is a mid-dimension inch mark like the first quote in ``8"x10"``."""
+    return (
+        pos > 0
+        and _is_numeric_unit_char(text[pos - 1])
+        and bool(_INCH_DIM_FOLLOW_RE.match(text, pos + 1))
+    )
+
+
+def _is_ambiguous_embedded_mark(text: str, pos: int, close_q: str) -> bool:
+    """Whether ``text[pos]`` could be either a closing quote or an embedded plural possessive
+    (``teachers' lounge``) / inch mark (``10" plaque``, ``measuring 10"``)."""
+    if pos <= 0:
+        return False
+    if close_q == '"':
+        return _is_numeric_unit_char(text[pos - 1])
+    if close_q in {"'", "’"}:
+        if pos + 1 >= len(text) or not text[pos + 1].isspace():
+            return False
+        if text[pos - 1].lower() != "s":
+            return False
+        return not _QUOTE_CLOSE_AFTER_S_RE.match(text, pos + 1)
+    return False
+
+
+def _looks_like_opening_quote(text: str, pos: int) -> bool:
+    """Whether ``text[pos]`` looks like the start of a new quoted span rather than a closing quote."""
+    n = len(text)
+    if pos + 1 >= n or text[pos + 1].isspace():
+        return False
+    return pos == 0 or text[pos - 1].isspace() or text[pos - 1] in "([{:=—–-/"
+
+
+def _has_later_unambiguous_close(text: str, pos: int, open_q: str, close_q: str) -> bool:
+    """Whether a later *unambiguous* closing ``close_q`` exists on the same line before any new
+    opening quote. Later ambiguous marks (another ``s' `` or ``10" ``) do not count as proof."""
+    n = len(text)
+    k = pos + 1
+    while k < n and text[k] != "\n":
+        if open_q != close_q and text[k] == open_q:
+            return False
+        if text[k] == close_q:
+            if close_q in {"'", "’"} and _is_inline_apostrophe(text, k):
+                k += 1
+                continue
+            if close_q == '"' and _is_inline_dimension_inch(text, k):
+                k += 1
+                continue
+            if _looks_like_opening_quote(text, k):
+                return False
+            if _is_ambiguous_embedded_mark(text, k, close_q):
+                k += 1
+                continue
+            return True
+        k += 1
+    return False
+
+
+def _quoted_spans(text: str) -> List[Tuple[int, int]]:
+    """Return ``(inner_start, inner_end)`` spans enclosed by matched quote pairs on one line,
+    ignoring apostrophes, plural possessives (e.g. ``teachers' lounge``), and numeric foot/inch
+    marks (e.g. ``6'``, ``8"``, ``8"x10"``)."""
+    spans: List[Tuple[int, int]] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        close_q = _LETTERING_QUOTE_PAIRS.get(ch)
+        if close_q is None:
+            i += 1
+            continue
+        if ch in {"'", "‘", "’"} and i > 0 and text[i - 1].isalnum():
+            i += 1
+            continue
+        if ch == '"' and i > 0 and _is_numeric_unit_char(text[i - 1]):
+            i += 1
+            continue
+        j = i + 1
+        found = -1
+        while j < n and text[j] != "\n":
+            if text[j] == close_q:
+                if close_q in {"'", "’"} and _is_inline_apostrophe(text, j):
+                    j += 1
+                    continue
+                if close_q == '"' and _is_inline_dimension_inch(text, j):
+                    j += 1
+                    continue
+                if (
+                    _is_ambiguous_embedded_mark(text, j, close_q)
+                    and _has_later_unambiguous_close(text, j, ch, close_q)
+                ):
+                    j += 1
+                    continue
+                found = j
+                break
+            j += 1
+        if found >= 0:
+            spans.append((i + 1, found))
+            i = found + 1
+        else:
+            i += 1
+    return spans
+
+
+def _lettering_placeholders(source_prompt: str, segments: List[Dict[str, str]]) -> List[str]:
+    """Identify verbatim placeholders that represent rendered lettering/sign copy in ``source_prompt``.
+
+    A placeholder counts as lettering when it sits inside a quoted span (e.g. ``"Welcome [PARIS]!"``),
+    directly preceded (since the previous placeholder or clause boundary) by a lettering verb/noun
+    cue (e.g. 'sign saying ...', 'sign that displays ...'), immediately followed by a lettering noun
+    or verb-final cue (e.g. 'a red [STOP] sign', '看板に[入口]と書いてある'), or part of a coordinated
+    list connected to a lettering placeholder (e.g. 'saying [OPEN] and [CLOSED]', 'displays [OPEN],
+    [CLOSED], and [EXIT]', or '看板に[入口]、[出口]および[閉鎖]と書いてある'). Bare comma-separated
+    clauses without a closing conjunction (e.g. 'displays [OPEN], [a blue doorway] behind it') and
+    spatial prepositions ('above'/'below') do not chain lettering onto nearby physical objects.
+    """
+    if not source_prompt:
+        return []
+    positions: List[Tuple[int, int, str]] = []
+    for seg in segments:
+        ph = seg["placeholder"]
+        idx = source_prompt.find(ph)
+        if idx >= 0:
+            positions.append((idx, idx + len(ph), ph))
+    positions.sort()
+    quoted_spans = _quoted_spans(source_prompt)
+    is_lettering = [False] * len(positions)
+    prev_end = 0
+    for idx, (start, end, _ph) in enumerate(positions):
+        local_prefix = re.split(r"[.!?\n,;、，；。！？]", source_prompt[prev_end:start])[-1]
+        suffix = source_prompt[end:]
+        is_quoted = any(q_start <= start and end <= q_end for q_start, q_end in quoted_spans)
+        if (
+            is_quoted
+            or _LETTERING_VERB_CUE_RE.search(local_prefix)
+            or _LETTERING_NOUN_CUE_RE.search(local_prefix)
+            or _LETTERING_SUFFIX_RE.search(suffix)
+        ):
+            is_lettering[idx] = True
+        prev_end = end
+
+    # Forward pass: extend each lettering item across coordinated lists (direct conjunctions
+    # or comma-separated serial lists closed by an explicit conjunction like ", and" / ", or").
+    comma_bridge: List[int] = []
+    in_lettering_run = False
+    for idx in range(len(positions)):
+        if is_lettering[idx]:
+            if in_lettering_run and comma_bridge:
+                between = source_prompt[positions[idx - 1][1]:positions[idx][0]]
+                if _LETTERING_CHAIN_SEP_RE.fullmatch(between):
+                    for bridged in comma_bridge:
+                        is_lettering[bridged] = True
+                    comma_bridge.clear()
+                elif not _LETTERING_COMMA_SEP_RE.fullmatch(between):
+                    comma_bridge.clear()
+            else:
+                comma_bridge.clear()
+            in_lettering_run = True
+            continue
+        if not in_lettering_run:
+            continue
+        between = source_prompt[positions[idx - 1][1]:positions[idx][0]]
+        if _LETTERING_CHAIN_SEP_RE.fullmatch(between):
+            for bridged in comma_bridge:
+                is_lettering[bridged] = True
+            is_lettering[idx] = True
+            comma_bridge.clear()
+        elif _LETTERING_COMMA_SEP_RE.fullmatch(between):
+            comma_bridge.append(idx)
+        else:
+            in_lettering_run = False
+            comma_bridge.clear()
+
+    # Backward pass: extend suffix-cued lettering items (e.g. SOV Japanese/Korean
+    # '看板に[入口]、[出口]および[閉鎖]と書いてある。' or '[OPEN], [CLOSED], and [EXIT] sign')
+    # back across their coordinated list. Only crosses commas once anchored by an explicit
+    # conjunction so bare comma-separated clauses never falsely chain.
+    in_lettering_run = False
+    conj_anchored = False
+    for idx in range(len(positions) - 1, -1, -1):
+        if is_lettering[idx]:
+            if in_lettering_run:
+                between = source_prompt[positions[idx][1]:positions[idx + 1][0]]
+                if _LETTERING_CHAIN_SEP_RE.fullmatch(between):
+                    conj_anchored = True
+                elif not _LETTERING_COMMA_SEP_RE.fullmatch(between):
+                    conj_anchored = False
+            else:
+                conj_anchored = False
+            in_lettering_run = True
+            continue
+        if not in_lettering_run:
+            continue
+        between = source_prompt[positions[idx][1]:positions[idx + 1][0]]
+        if _LETTERING_CHAIN_SEP_RE.fullmatch(between):
+            is_lettering[idx] = True
+            conj_anchored = True
+        elif conj_anchored and _LETTERING_COMMA_SEP_RE.fullmatch(between):
+            is_lettering[idx] = True
+        else:
+            in_lettering_run = False
+            conj_anchored = False
+
+    return [positions[i][2] for i in range(len(positions)) if is_lettering[i]]
+
+
+def _ideogram_json_preserves_verbatim(
+    parsed: Any,
+    segments: List[Dict[str, str]],
+    source_prompt: str = "",
+) -> bool:
+    """Verify verbatim placeholders survived inside parsed Ideogram JSON string values:
+    1. Every verbatim placeholder must survive inside the parsed JSON string values.
+    2. Every identified lettering placeholder from ``source_prompt`` must appear in a rendered
+       ``type == 'text'`` element's ``text`` field (rejecting outputs with zero text elements or
+       lettering tucked only into object descriptions).
+    """
+    if not isinstance(parsed, dict):
+        return False
+    all_strings: List[str] = []
+    _collect_json_strings(parsed, all_strings)
+    if not all(any(seg["placeholder"] in s for s in all_strings) for seg in segments):
+        return False
+    text_fields: List[str] = []
+    _collect_text_element_values(parsed, text_fields)
+    lettering = _lettering_placeholders(source_prompt, segments)
+    if lettering and not all(any(ph in tf for tf in text_fields) for ph in lettering):
+        return False
+    return True
+
+
 async def _to_ideogram_json(
     prompt: str,
     width: Optional[int],
     height: Optional[int],
     project_id: Optional[int] = None,
+    *,
+    scope_key: Optional[str] = None,
+    target_language: Optional[str] = None,
+    session_id: Optional[str] = None,
 ) -> str:
-    from routes.prompt_enhancement import IdeogramJsonRequest, prompt_to_ideogram_json
-
-    request = IdeogramJsonRequest(
-        prompt=prompt, width=width or None, height=height or None, project_id=project_id
+    from fastapi import HTTPException
+    from prompt_programs import session as fluent_session
+    from routes.prompt_enhancement import (
+        IdeogramJsonRequest,
+        _looks_like_ideogram_json,
+        prompt_to_ideogram_json,
     )
-    return (await prompt_to_ideogram_json(request)).json_prompt
+
+    protect_verbatim = bool(target_language) and not _looks_like_ideogram_json(prompt)
+    prompt_to_send, segments = extract_verbatim(prompt) if protect_verbatim else (prompt, [])
+    cleaned_scope = fluent_session.normalize_scope_key(scope_key)
+    bound_session_id = (
+        session_id
+        or (
+            await fluent_session.live_session_id(cleaned_scope, project_id=project_id, create=True)
+            if cleaned_scope
+            else None
+        )
+    )
+    attempts = _MAX_LLM_RETRIES if segments else 1
+    for attempt in range(attempts):
+        if (attempt > 0 or session_id is not None) and cleaned_scope and bound_session_id:
+            if not await fluent_session.is_session_live(cleaned_scope, bound_session_id):
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "fluent_session_ended", "message": "Fluent session ended before Ideogram JSON retry."},
+                )
+        request = IdeogramJsonRequest(
+            prompt=prompt_to_send,
+            width=width or None,
+            height=height or None,
+            project_id=project_id,
+            scope_key=cleaned_scope,
+            target_language=target_language,
+            session_id=bound_session_id,
+        )
+        candidate = (await prompt_to_ideogram_json(request)).json_prompt
+        if not segments:
+            return candidate
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            parsed = None
+        if _ideogram_json_preserves_verbatim(parsed, segments, source_prompt=prompt_to_send):
+            restored = _restore_verbatim_in_json(parsed, segments)
+            return json.dumps(restored, ensure_ascii=False, indent=2)
+        log.warning(
+            f"[prompt-pipeline] Ideogram JSON attempt {attempt + 1}: verbatim placeholders missing from rendered text, retrying..."
+        )
+    raise HTTPException(
+        status_code=502,
+        detail="Ideogram JSON dropped protected verbatim text.",
+    )
 
 
 # --- Orchestration (mirrors submitJobAsync steps 1-3 + applyJsonMode) -----------
@@ -954,6 +1583,19 @@ def _is_model_reply_failure(exc: Exception) -> bool:
     return isinstance(exc, HTTPException) and exc.status_code in (502, 504)
 
 
+def _is_fluent_session_ended(exc: Exception) -> bool:
+    """True when a scoped Fluent fork aborted because its bound tab session ended."""
+    from fastapi import HTTPException
+    from prompt_programs import session as fluent_session
+
+    if isinstance(exc, fluent_session.StaleSessionError):
+        return True
+    if isinstance(exc, HTTPException) and exc.status_code == 409:
+        detail = exc.detail if isinstance(exc.detail, dict) else {}
+        return detail.get("code") == "fluent_session_ended"
+    return False
+
+
 def _unusable_reply_reason(exc: Exception) -> Optional[str]:
     """Why the assistant's reply couldn't be used, or None when the failure was not a
     reply at all (no model set up, provider down, out of credit)."""
@@ -1016,6 +1658,8 @@ async def run_prompt_pipeline(
     outcome: Optional[Dict[str, Any]] = None,
     input_roles: Optional[List[Dict[str, Any]]] = None,
     element_context: Optional[Dict[str, Any]] = None,
+    scope_key: Optional[str] = None,
+    session_id: Optional[str] = None,
 ) -> str:
     """Run the full generate-time pipeline on a prompt, server-side.
 
@@ -1032,6 +1676,10 @@ async def run_prompt_pipeline(
     `fixed_spans`, `level` and `outcome` are for the per-image improver; see
     _improve_with_verbatim_protection. The spans index `prompt` as given. The
     per-image improver never fails the run (_improve_or_as_filled).
+    When `scope_key` (or `prompt_options["fluentScopeKey"]`) is set, generation-time
+    improve, translate, and Ideogram JSON stages run as ephemeral throwaway forks off
+    the tab's Fluent scoped chat, and improve+translate or translate+Ideogram-JSON
+    combine into a single fork.
     """
     if not prompt:
         return prompt
@@ -1043,12 +1691,21 @@ async def run_prompt_pipeline(
         return prompt
     auto_improve = options.get("autoImprove") or {}
     translate = options.get("translate") or {}
+    from prompt_programs.session import normalize_scope_key
+    from routes.prompt_enhancement import PROMPT_LANGUAGE_ENGLISH_BY_CODE
+
+    effective_scope_key = normalize_scope_key(
+        scope_key if scope_key is not None else options.get("fluentScopeKey")
+    )
 
     enhance_on = bool(auto_improve.get("enabled"))
     ideogram_json_mode = enhance_on and (
         auto_improve.get("mode") == "ideogram-json"
         or is_ideogram4(model_vendor, model)
     )
+    translate_lang = translate.get("language") if translate.get("enabled") else None
+    translate_target = PROMPT_LANGUAGE_ENGLISH_BY_CODE.get(translate_lang) if translate_lang else None
+    wants_translate = bool(translate_target) and h3_task is None
 
     wildcards, segments = _profile_wildcards_and_segments(profile_id)
     source_signature = prompt_sources_signature(wildcards, segments)
@@ -1058,8 +1715,8 @@ async def run_prompt_pipeline(
     # A preload was enhanced without seeing the inputs, so it can't stand in for
     # a pass that is shown them (H3 frames, Qwen-Image-2.1 references).
     sees_inputs = h3_task is not None or any(m is not None for m in (input_media_ids or []))
-    # A preload never saw the attached elements' instructions.
-    if enhance_on and not ideogram_json_mode and not sees_inputs and not element_context:
+    # A preload never saw the attached elements' instructions or a scoped Fluent session.
+    if enhance_on and not ideogram_json_mode and not sees_inputs and not element_context and not effective_scope_key:
         preloaded_improved = _validated_prompt_preload(
             prompt_preload,
             prompt=prompt,
@@ -1087,10 +1744,33 @@ async def run_prompt_pipeline(
         processed = resolve_wildcards_for_llm(prompt, wildcards, segments)
 
     # 2) Enhance (text styles only; Ideogram JSON runs post-resolve).
+    # When scoped to a Fluent session and translation is also requested, combine
+    # improve + translate into ONE throwaway fork off the parent chat.
+    combine_improve_translate = bool(effective_scope_key) and wants_translate
+    translated_already = False
+    enhance_step_active = enhance_on and not ideogram_json_mode and preloaded_improved is None
+    if enhance_step_active and level == "off":
+        from model_family import model_family
+        from routes.prompt_enhancement import enhancement_mode, improve_needed
+        _fam = model_family(model)
+        _mode = enhancement_mode(_fam, is_video=is_video, is_image_edit=input_image_count > 0, is_audio=is_audio)
+        enhance_step_active = improve_needed(processed, _mode, level, _fam)
+
+    pipeline_session_id: Optional[str] = session_id if effective_scope_key else None
+    if not pipeline_session_id and effective_scope_key and (enhance_step_active or wants_translate or ideogram_json_mode):
+        from prompt_programs import session as fluent_session
+        pipeline_session_id = await fluent_session.live_session_id(
+            effective_scope_key, project_id=project_id, create=True
+        )
+
     if enhance_on and not ideogram_json_mode and preloaded_improved is None:
+        improve_state = outcome if outcome is not None else {}
+        improve_session_kwargs: Dict[str, Any] = {}
+        if pipeline_session_id:
+            improve_session_kwargs["session_id"] = pipeline_session_id
         processed = await _improve_or_as_filled(
             level,
-            outcome,
+            improve_state,
             db,
             processed,
             instructions=instructions,
@@ -1115,31 +1795,47 @@ async def run_prompt_pipeline(
             fixed_spans=spans,
             input_roles=input_roles,
             element_context=element_context,
+            scope_key=effective_scope_key,
+            target_language=translate_target if combine_improve_translate else None,
+            **improve_session_kwargs,
         )
+        if combine_improve_translate and improve_state.get("improved") == "true":
+            translated_already = True
 
     # 3) Translate.
     # H3 Base's Context-IR field names and prose must remain English; the H3
     # enhancer itself preserves dialogue/lyrics and visible text in their source
     # language. A generic translation pass would corrupt that required schema.
-    if translate.get("enabled") and translate.get("language") and h3_task is None:
+    # When scoped to a Fluent session with Ideogram JSON, translation is folded
+    # into the Ideogram JSON throwaway fork in step 5 instead of running twice.
+    combine_json_translate = bool(effective_scope_key) and ideogram_json_mode and wants_translate
+    if wants_translate and not translated_already and not combine_json_translate:
         try:
             from prompt_stage import say
             await say("writing")
+            translate_kwargs: Dict[str, Any] = {"scope_key": effective_scope_key} if effective_scope_key else {}
+            if pipeline_session_id:
+                translate_kwargs["session_id"] = pipeline_session_id
             processed = await _translate_with_verbatim_protection(
-                processed, translate["language"], project_id
+                processed, translate_lang, project_id, **translate_kwargs
             )
         except Exception as e:
             if _is_llm_unconfigured_error(e):
                 log.info("[prompt-pipeline] No LLM configured; skipping translation")
-            elif _is_model_reply_failure(e):
+            elif _is_model_reply_failure(e) or _is_fluent_session_ended(e):
                 log.warning(f"[prompt-pipeline] Translation failed; sending the untranslated prompt: {str(e)[:200]}")
             else:
                 raise
 
     # 4) Final cleanup: comments, verbatim, and any wildcard syntax introduced
-    # by the LLM.
+    # by the LLM. Keep [verbatim] boundaries intact when Step 5 runs a combined
+    # translate + Ideogram JSON pass (so both conversion and its fallback
+    # translator protect exact lettering).
     processed = process_final_prompt(
-        processed, wildcards, segments, preserve_brackets=(h3_task is not None)
+        processed,
+        wildcards,
+        segments,
+        preserve_brackets=(h3_task is not None or combine_json_translate),
     )
 
     # A LoRA may do little without its trigger, and the rewrite or translation
@@ -1152,10 +1848,43 @@ async def run_prompt_pipeline(
         from prompt_stage import say
         await say("writing")
         try:
-            processed = await _to_ideogram_json(processed, width, height, project_id)
+            json_kwargs: Dict[str, Any] = {}
+            if effective_scope_key:
+                json_kwargs["scope_key"] = effective_scope_key
+            if combine_json_translate:
+                json_kwargs["target_language"] = translate_target
+            if pipeline_session_id:
+                json_kwargs["session_id"] = pipeline_session_id
+            processed = await _to_ideogram_json(
+                processed,
+                width,
+                height,
+                project_id,
+                **json_kwargs,
+            )
         except Exception as e:
-            if not _is_model_reply_failure(e):
+            if _is_fluent_session_ended(e):
+                log.info("[prompt-pipeline] Ideogram JSON aborted: Fluent session ended; sending prompt as text")
+                if combine_json_translate:
+                    processed = unwrap_verbatim(processed)
+            elif not _is_model_reply_failure(e):
                 raise
-            log.warning(f"[prompt-pipeline] Ideogram JSON failed; sending the prompt as text: {str(e)[:200]}")
+            else:
+                log.warning(f"[prompt-pipeline] Ideogram JSON failed; sending the prompt as text: {str(e)[:200]}")
+                if combine_json_translate:
+                    try:
+                        translate_kwargs = {"scope_key": effective_scope_key} if effective_scope_key else {}
+                        if pipeline_session_id:
+                            translate_kwargs["session_id"] = pipeline_session_id
+                        processed = await _translate_with_verbatim_protection(
+                            processed, translate_lang, project_id, **translate_kwargs
+                        )
+                    except Exception as te:
+                        if not (_is_llm_unconfigured_error(te) or _is_model_reply_failure(te) or _is_fluent_session_ended(te)):
+                            raise
+                        log.warning(f"[prompt-pipeline] Fallback translation after Ideogram JSON failure failed: {str(te)[:200]}")
+                    from routes.prompt_enhancement import _looks_like_ideogram_json
+                    if not _looks_like_ideogram_json(processed):
+                        processed = unwrap_verbatim(processed)
 
     return processed

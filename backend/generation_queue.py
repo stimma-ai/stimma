@@ -958,9 +958,21 @@ class GenerationQueue:
                 return  # nothing draws (a pin nothing satisfies): submits say why inline
             for hot in good:
                 if spec.get('improve') is not None:
-                    await self._improve_fluent_draw(generator_instance_id, hot, spec)
+                    if not await self._improve_fluent_draw(generator_instance_id, hot, spec):
+                        return  # bound Fluent session ended: stop without buffering stale draws
                 if self._prompt_warm_intent.get(generator_instance_id) is not intent:
                     return  # moved on while this one was being improved: drop it
+                if spec.get('improve') is not None:
+                    from prompt_programs import session as fluent_session
+                    imp = spec['improve']
+                    b_scope = fluent_session.normalize_scope_key(
+                        imp.get('scope_key') or (imp.get('prompt_options') or {}).get('fluentScopeKey')
+                    )
+                    b_sid = imp.get('session_id')
+                    if b_scope and b_sid and not fluent_session.is_session_live_sync(
+                        b_scope, b_sid, profile_id=spec.get('profile_id')
+                    ):
+                        return
                 if not direct:
                     # A buffered draw counts toward its pools as it joins the buffer, so top-ups run
                     # ahead; a buffer dropped unshipped takes its counts back (_drop_prompt_warm_ready).
@@ -971,29 +983,52 @@ class GenerationQueue:
                 self._prompt_warm_ready.setdefault(generator_instance_id, []).append(hot)
 
     async def _improve_fluent_draw(self, generator_instance_id: str, hot: Dict[str, Any],
-                                   spec: Dict[str, Any]) -> None:
+                                   spec: Dict[str, Any]) -> bool:
         """The per-image improver on one pooled draw, as a submit would run it: sets the
         draw's "sent" prompt and "improve" record. A failure leaves the draw unimproved,
-        and the submit that takes it improves it inline."""
+        and the submit that takes it improves it inline. Returns False only when the bound
+        Fluent session has ended so the refill loop stops without buffering stale draws."""
         from prompt_pipeline import run_prompt_pipeline
+        from prompt_programs import session as fluent_session
         from prompt_programs.program import spans_of
 
+        improve_spec = spec['improve']
+        prompt_options = improve_spec.get('prompt_options')
+        settings = {k: v for k, v in improve_spec.items() if k != 'prompt_options'}
+        bound_scope = fluent_session.normalize_scope_key(
+            settings.get('scope_key') or (prompt_options or {}).get('fluentScopeKey')
+        )
+        bound_session_id = settings.get('session_id')
+        if bound_scope and bound_session_id:
+            if not await fluent_session.is_session_live(
+                bound_scope, bound_session_id, profile_id=spec.get('profile_id')
+            ):
+                return False
+
         outcome: Dict[str, Any] = {}
-        settings = {k: v for k, v in spec['improve'].items() if k != 'prompt_options'}
         if 'filled' in hot:  # a Direct fill
             prompt, spans = hot['filled'], hot['spans']
         else:
             prompt, spans = hot['result'].prompt, spans_of(hot['result'])
+        improved_ok = False
+        sent = prompt
         try:
             sent = await run_prompt_pipeline(
-                self._get_db(spec.get('profile_id')), prompt, spec['improve'].get('prompt_options'),
+                self._get_db(spec.get('profile_id')), prompt, prompt_options,
                 fixed_spans=spans, outcome=outcome, **settings)
+            improved_ok = True
         except asyncio.CancelledError:
             raise
         except Exception as e:
             log.warning(f"Fluent hot draws: improving ahead failed for {generator_instance_id}: {e}")
-            return
-        hot['sent'], hot['improve'] = sent, outcome
+        if bound_scope and bound_session_id:
+            if outcome.get('reason') == 'the session ended' or not await fluent_session.is_session_live(
+                bound_scope, bound_session_id, profile_id=spec.get('profile_id')
+            ):
+                return False
+        if improved_ok:
+            hot['sent'], hot['improve'] = sent, outcome
+        return True
 
     def _drop_prompt_warm_ready(self, generator_instance_id: str) -> None:
         """Empty this instance's ready pool. A Fluent draw dropped there never ships, so the

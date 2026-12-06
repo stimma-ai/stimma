@@ -1,6 +1,6 @@
 """The pinned pick judge: on by default, downloaded in the background; a draw never waits
-for it. Until it's loaded, or when it can't be had, the Tool View model stands in, and a draw
-ships unjudged only when neither is there. Recorded by version in every judged draw."""
+for it. Until it's loaded, or when it can't be had, draws pass unjudged. Recorded by version
+in every judged draw."""
 
 import argparse
 import json
@@ -10,7 +10,7 @@ import time
 import pytest
 
 import model_cache
-from prompt_programs import llm_judge, pick_judge
+from prompt_programs import pick_judge
 from prompt_programs.fix import await_judge, fix_mode, judge_identity, realize_and_fix
 from prompt_programs.judge import FluentSettings
 from tests.test_models_release import mr
@@ -39,7 +39,7 @@ def build_release(tmp_path, version=VERSION, **manifest_overrides):
 
 @pytest.fixture
 def release(tmp_path, local_model_mirror, monkeypatch):
-    """The tiny judge published to the loopback mirror and pinned; no stand-in judge."""
+    """The tiny judge published to the loopback mirror and pinned."""
     out = build_release(tmp_path)
     dest = local_model_mirror.root / "pick-judge" / VERSION
     dest.mkdir(parents=True)
@@ -49,33 +49,11 @@ def release(tmp_path, local_model_mirror, monkeypatch):
     pin.write_bytes((out / "manifest.json").read_bytes())
     monkeypatch.setattr(pick_judge, "MANIFEST_PATH", pin)
     monkeypatch.setattr(pick_judge, "ENABLED", True)
-    monkeypatch.setattr(llm_judge, "_judges", {})
     pick_judge.reset()
     local_model_mirror.manifest = json.loads(pin.read_text())
     local_model_mirror.pin = pin
     yield local_model_mirror
     pick_judge.reset()
-
-
-class StandIn:
-    """The Tool View model as llm_judge gives it: every pick fits; counts what it was asked."""
-    version = "llm:stand-in/r2"
-    cut = 0.5
-    reroll_all = True
-
-    def __init__(self):
-        self.asked = []
-
-    def p_wrong(self, items):
-        self.asked.append(list(items))
-        return [0.0] * len(items)
-
-
-@pytest.fixture
-def stand_in(monkeypatch):
-    j = StandIn()
-    monkeypatch.setitem(llm_judge._judges, (PROFILE, None), j)
-    return j
 
 
 def judged(entry, seed, cfg=DEFAULT):
@@ -147,7 +125,7 @@ def test_preload_judge_kicks_on_all_branches(branch, monkeypatch):
 
 # --------------------------------------------------------------------------- first use never waits
 
-def test_while_it_downloads_the_stand_in_judges_and_then_the_pinned_judge_does(release, stand_in):
+def test_while_it_downloads_draws_pass_unjudged_and_then_the_pinned_judge_judges(release):
     entry = entry_for()
     s = moonlit(entry)
     gate = threading.Event()
@@ -155,9 +133,9 @@ def test_while_it_downloads_the_stand_in_judges_and_then_the_pinned_judge_does(r
     started = time.monotonic()
     r, rec = judged(entry, s)
     assert time.monotonic() - started < 3   # the draw didn't wait for the download
-    assert rec["judge"] == stand_in.version and stand_in.asked and values(r)["light"] == "moonlight"
+    assert rec == {"judge": f"pick-judge/{VERSION}", "skipped": "unavailable"} and values(r)["light"] == "moonlight"
     assert pick_judge.status()["status"] == "downloading"
-    assert judge_identity(DEFAULT).startswith(f"pick-judge/{VERSION}:downloading|")
+    assert judge_identity(DEFAULT) == f"pick-judge/{VERSION}:downloading"
     gate.set()
     assert pick_judge.wait(20)
     r, rec = judged(entry, s)
@@ -167,7 +145,7 @@ def test_while_it_downloads_the_stand_in_judges_and_then_the_pinned_judge_does(r
     assert len(model_hits(release)) == 1
 
 
-def test_without_either_judge_the_draw_ships_unjudged_and_says_so(release):
+def test_without_the_local_judge_the_draw_ships_unjudged_and_says_so(release):
     gate = threading.Event()
     release.handler = hold_file(".onnx", gate)
     entry = entry_for()
@@ -178,21 +156,14 @@ def test_without_either_judge_the_draw_ships_unjudged_and_says_so(release):
     assert pick_judge.wait(20)
 
 
-async def test_await_judge_readies_the_stand_in_only_while_the_judge_isnt_loaded(release, monkeypatch):
-    readied = []
-
-    async def ready(project_id=None):
-        readied.append(project_id)
-    monkeypatch.setattr(llm_judge, "ready", ready)
+async def test_await_judge_kicks_the_pinned_judge_download(release):
     entry = entry_for()
     await await_judge(entry, DEFAULT, project_id=3)
-    assert readied == [3]   # and the download started
     assert pick_judge.wait(20)
-    await await_judge(entry, DEFAULT, project_id=3)
-    assert readied == [3]
+    assert pick_judge.status()["status"] == "ready"
 
 
-def test_a_cached_judge_loads_with_zero_network(release, stand_in):
+def test_a_cached_judge_loads_with_zero_network(release):
     pick_judge.kick()
     assert pick_judge.wait(20)
     hits = list(release.hits)
@@ -200,7 +171,7 @@ def test_a_cached_judge_loads_with_zero_network(release, stand_in):
     entry = entry_for()
     out, rec = judged(entry, moonlit(entry))   # the first draw after a restart: the pinned judge
     assert rec["judge"].startswith(f"pick-judge/{VERSION}@") and rec["rerolls"] >= 1
-    assert release.hits == hits and not stand_in.asked
+    assert release.hits == hits
 
 
 def test_other_versions_are_removed_once_the_pin_verifies(release):
@@ -214,13 +185,13 @@ def test_other_versions_are_removed_once_the_pin_verifies(release):
 
 # --------------------------------------------------------------------------- degrade, don't fail
 
-def test_offline_falls_back_logs_once_and_retries_in_the_background(release, stand_in, monkeypatch, caplog):
+def test_offline_passes_unjudged_logs_once_and_retries_in_the_background(release, monkeypatch, caplog):
     monkeypatch.setattr(pick_judge, "FIRST_RETRY_SECONDS", 0.3)
     release.handler = lambda h, path: (h.send_error(503), True)[1]
     entry = entry_for()
     for s in range(1, 5):
         _, rec = judged(entry, s)
-        assert rec["judge"] == stand_in.version
+        assert rec == {"judge": f"pick-judge/{VERSION}", "skipped": "unavailable"}
     assert until(lambda: len(model_hits(release)) >= 2 * model_cache.BUNDLE_TRIES)   # retried by itself
     warnings = [r for r in caplog.records if "isn't available" in r.getMessage() and r.levelname == "WARNING"]
     assert len(warnings) == 1
@@ -230,14 +201,14 @@ def test_offline_falls_back_logs_once_and_retries_in_the_background(release, sta
     assert rec["judge"].startswith(f"pick-judge/{VERSION}@") and rec["rerolls"] >= 1
 
 
-def test_lockdown_with_nothing_cached_fetches_nothing(release, stand_in, monkeypatch):
+def test_lockdown_with_nothing_cached_fetches_nothing(release, monkeypatch):
     monkeypatch.setenv("STIMMA_PRIVACY_LOCKDOWN", "1")
     monkeypatch.setenv("STIMMA_MODELS_BASE_URL", "https://models.stimma.ai")
     entry = entry_for()
     _, rec = judged(entry, 1)
     assert until(lambda: pick_judge.status()["status"] == "lockdown")
     _, rec = judged(entry, 2)
-    assert rec["judge"] == stand_in.version and release.hits == []
+    assert rec == {"judge": f"pick-judge/{VERSION}", "skipped": "unavailable"} and release.hits == []
 
 
 def test_a_lockdown_with_the_judge_cached_judges(release, monkeypatch):
@@ -251,7 +222,7 @@ def test_a_lockdown_with_the_judge_cached_judges(release, monkeypatch):
     assert rec["rerolls"] >= 1 and rec["judge"].startswith("pick-judge/")
 
 
-def test_a_hash_mismatch_falls_back(release, stand_in):
+def test_a_hash_mismatch_passes_unjudged(release):
     f = release.root / "pick-judge" / VERSION / "tokenizer.json"
     data = bytearray(f.read_bytes())
     data[5] ^= 1
@@ -260,11 +231,11 @@ def test_a_hash_mismatch_falls_back(release, stand_in):
     assert until(lambda: pick_judge.status()["status"] == "unavailable")
     assert "sha256" in pick_judge.status()["error"]
     _, rec = judged(entry_for(), 1)
-    assert rec["judge"] == stand_in.version
+    assert rec == {"judge": f"pick-judge/{VERSION}", "skipped": "unavailable"}
     assert not (model_cache.models_root() / "pick-judge" / VERSION / ".verified").exists()
 
 
-def test_a_model_onnxruntime_cant_load_is_an_error_for_the_session(release, stand_in, monkeypatch):
+def test_a_model_onnxruntime_cant_load_is_an_error_for_the_session(release, monkeypatch):
     bad = b"not an onnx model"
     (release.root / "pick-judge" / VERSION / "model.int8.onnx").write_bytes(bad)
     m = dict(release.manifest)
@@ -277,7 +248,7 @@ def test_a_model_onnxruntime_cant_load_is_an_error_for_the_session(release, stan
     assert "didn't load" in pick_judge.status()["error"]
     entry = entry_for()
     r, rec = judged(entry, 1)
-    assert rec["judge"] == stand_in.version
+    assert rec == {"judge": f"pick-judge/{VERSION}", "skipped": "unavailable"}
     monkeypatch.setattr(pick_judge, "RETRY_SECONDS", 0.0)
     hits = len(release.hits)
     pick_judge.kick(retry=True)
@@ -285,12 +256,13 @@ def test_a_model_onnxruntime_cant_load_is_an_error_for_the_session(release, stan
     assert len(release.hits) == hits  # not retried: an app update fixes it
 
 
-def test_an_unknown_contract_downloads_nothing(release, stand_in):
+def test_an_unknown_contract_downloads_nothing(release):
     release.pin.write_text(json.dumps(dict(release.manifest, contract=99)))
     pick_judge.reset()
     _, rec = judged(entry_for(), 1)
     assert until(lambda: pick_judge.status()["status"] == "error")
-    assert "contract 99" in pick_judge.status()["error"] and release.hits == [] and rec["judge"] == stand_in.version
+    assert ("contract 99" in pick_judge.status()["error"] and release.hits == []
+            and rec == {"judge": f"pick-judge/{VERSION}", "skipped": "unavailable"})
 
 
 def test_off_and_a_local_directory_still_work(release, tmp_path):

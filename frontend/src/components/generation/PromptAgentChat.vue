@@ -7,7 +7,7 @@
     <!-- Conversation panel (agent) — shows the real exchange + tool calls -->
     <div v-if="showDebug && agent" class="mb-3 bg-surface-overlay border border-surface-raised rounded-lg overflow-hidden">
       <div class="max-h-80 overflow-y-auto p-3 space-y-2 select-text">
-        <div v-if="agentDebugEntries.length === 0 && debugHistory.length === 0" class="text-xs text-content-muted italic py-4 text-center">
+        <div v-if="agentDebugEntries.length === 0" class="text-xs text-content-muted italic py-4 text-center">
           Send a message to see the conversation
         </div>
         <div
@@ -40,110 +40,14 @@
           </div>
           <div v-if="entry.text" class="text-content-secondary whitespace-pre-wrap font-mono text-[11px] leading-relaxed break-words">{{ entry.text }}</div>
         </div>
-
-        <!-- Prompt-only edits (no page agent) use the single-shot /enhance
-             path, not the agent loop, so they're logged separately. -->
-        <template v-if="debugHistory.length">
-          <div class="pt-1 text-ctl font-semibold text-content-secondary">Quick edits</div>
-          <div
-            v-for="entry in debugHistory"
-            :key="'legacy-' + entry.id"
-            :class="[
-              'p-2.5 rounded-lg text-xs',
-              entry.type === 'request'
-                ? 'bg-blue-500/10 border border-blue-500/20'
-                : 'bg-green-500/10 border border-green-500/20'
-            ]"
-          >
-            <div :class="[
-              'text-[10px] font-medium mb-1.5',
-              entry.type === 'request' ? 'text-blue-500' : 'text-green-600 dark:text-green-500'
-            ]">
-              {{ entry.type === 'request' ? '→ Request' : '← Response' }}
-            </div>
-            <div v-if="entry.status" :class="[
-              'mb-1.5 px-2 py-1 rounded text-[10px] font-medium',
-              entry.status.startsWith('✓') ? 'bg-green-500/10 text-green-600 dark:text-green-500' : 'bg-red-500/10 text-red-500'
-            ]">{{ entry.status }}</div>
-            <div class="text-content-secondary whitespace-pre-wrap font-mono text-[11px] leading-relaxed break-words">{{ entry.content }}</div>
-          </div>
-        </template>
       </div>
       <div class="px-3 py-2 border-t border-surface-raised flex justify-end gap-3">
-        <button
-          v-if="debugHistory.length"
-          @click="debugHistory = []"
-          class="text-[10px] text-content-muted hover:text-red-500 transition-colors"
-        >
-          Clear quick edits
-        </button>
         <button
           v-if="agent"
           @click="agent.clearHistory()"
           class="text-[10px] text-content-muted hover:text-red-500 transition-colors"
         >
           Clear conversation
-        </button>
-      </div>
-    </div>
-
-    <!-- Debug Panel (standalone, prompt-only) - shows actual requests/responses -->
-    <div v-else-if="showDebug" class="mb-3 bg-surface-overlay border border-surface-raised rounded-lg overflow-hidden">
-      <div class="max-h-80 overflow-y-auto p-3 space-y-3 select-text">
-        <div v-if="debugHistory.length === 0" class="text-xs text-content-muted italic py-4 text-center">
-          Start enhancing to see requests/responses
-        </div>
-        <div
-          v-for="entry in debugHistory"
-          :key="entry.id"
-          :class="[
-            'p-2.5 rounded-lg text-xs relative group',
-            entry.type === 'request'
-              ? 'bg-blue-500/10 border border-blue-500/20'
-              : 'bg-green-500/10 border border-green-500/20'
-          ]"
-        >
-          <div class="flex items-center justify-between mb-1.5">
-            <span :class="[
-              'text-[10px] font-medium',
-              entry.type === 'request' ? 'text-blue-500' : 'text-green-500'
-            ]">
-              {{ entry.type === 'request' ? '→ Request' : '← Response' }}
-            </span>
-            <button
-              @click="deleteDebugEntry(entry.id)"
-              class="opacity-0 group-hover:opacity-100 text-content-muted hover:text-red-500 transition-all p-0.5"
-              title="Delete this entry"
-            >
-              <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
-              </svg>
-            </button>
-          </div>
-
-          <div v-if="entry.verbatimSegments && entry.verbatimSegments.length > 0" class="mb-2 p-1.5 bg-purple-500/10 rounded border border-purple-500/20">
-            <div class="text-[10px] text-purple-500 font-medium mb-1">Verbatim substitutions:</div>
-            <div v-for="seg in entry.verbatimSegments" :key="seg.placeholder" class="text-[10px] text-purple-500 font-mono">
-              {{ seg.placeholder }} ← [{{ seg.original }}]
-            </div>
-          </div>
-
-          <div v-if="entry.status" :class="[
-            'mb-2 px-2 py-1 rounded text-[10px] font-medium',
-            entry.status.startsWith('✓') ? 'bg-green-500/10 text-green-500 border border-green-500/20' : 'bg-red-500/10 text-red-500 border border-red-500/20'
-          ]">
-            {{ entry.status }}
-          </div>
-
-          <div class="text-content-secondary whitespace-pre-wrap font-mono text-[11px] leading-relaxed">{{ entry.content }}</div>
-        </div>
-      </div>
-      <div class="px-3 py-2 border-t border-surface-raised flex justify-end">
-        <button
-          @click="resetConversation"
-          class="text-[10px] text-content-muted hover:text-red-500 transition-colors"
-        >
-          Clear all
         </button>
       </div>
     </div>
@@ -345,19 +249,14 @@
 </template>
 
 <script setup lang="ts">
-import { useViewport } from '../../composables/useViewport'
-import { ref, watch, nextTick, onMounted, onUnmounted, inject, computed } from 'vue'
+import { ref, watch, nextTick, onUnmounted, inject, computed } from 'vue'
 import type { PromptEditorAgent } from '../../composables/promptEditorAgentKey'
 import { PROMPT_EDITOR_AGENT_KEY } from '../../composables/promptEditorAgentKey'
-import type { PromptEditorHandle } from '../../composables/promptEditorHandle'
 import { SparklesIcon, ArrowUturnLeftIcon, ArrowUturnRightIcon, BugAntIcon } from '@heroicons/vue/24/solid'
 import { WrenchIcon, ChevronUpIcon } from '@heroicons/vue/24/outline'
 import AgentIcon from '../icons/AgentIcon.vue'
 import { insertNewlineAtCaret } from '../../utils/textInput'
-import axios from 'axios'
-import { newSessionId } from '../../composables/usePromptMiniAgent'
 import { useTelemetry } from '../../composables/useTelemetry'
-import { extractVerbatim, restoreVerbatim, verifyVerbatimPreserved } from '../../utils/promptProcessor'
 import VoiceInputButton from '../voice/VoiceInputButton.vue'
 import SkillsMenuButton from '../chat/SkillsMenuButton.vue'
 import SendButton from '../ui/SendButton.vue'
@@ -369,29 +268,7 @@ import { useCloudAccount } from '../../composables/useCloudAccount'
 import { useAgentModelAvailability } from '../../composables/useAgentModelAvailability'
 import { isDesktop } from '../../apiConfig'
 
-const { allowsAutofocus } = useViewport()
-
-interface Message {
-  role: 'user' | 'assistant'
-  content: string
-}
-
-// Debug history entry - shows exactly what was sent/received
-interface DebugEntry {
-  id: number
-  type: 'request' | 'response'
-  content: string
-  verbatimSegments?: { placeholder: string; original: string }[]
-  status?: string
-  timestamp: Date
-}
-
 interface Props {
-  /**
-   * Handle to the prompt editor this chat drives in prompt-only mode. Absent
-   * (null) for a tools-only chat (e.g. a ToolView tool with no prompt input).
-   */
-  editor?: PromptEditorHandle | null
   /** Current prompt text. */
   prompt?: string
   /** Whether a prompt editor is wired in (enables prompt edits). */
@@ -407,7 +284,6 @@ interface Props {
 }
 
 const props = withDefaults(defineProps<Props>(), {
-  editor: null,
   prompt: '',
   hasPrompt: false,
   placeholder: '',
@@ -417,7 +293,6 @@ const props = withDefaults(defineProps<Props>(), {
 })
 
 const emit = defineEmits<{
-  (e: 'update:prompt', value: string): void
   (e: 'update:instructions', value: string): void
 }>()
 
@@ -436,8 +311,7 @@ const { isAuthenticated } = useAuth()
 const { cloudBaseUrl, ensureCloudBaseUrl } = useCloudAccount()
 void checkAgentModels()
 
-// Injected page-wide mini-agent. Present → full-agent mode (drives the whole
-// screen via tool calls); absent → prompt-only mode (single-shot /enhance).
+// Injected page-wide mini-agent that drives the ToolView screen via tool calls.
 const agent = inject<PromptEditorAgent | null>(PROMPT_EDITOR_AGENT_KEY, null)
 
 // Telemetry: prompt_agent_action — UI clicks only, closed enum pinned to the
@@ -448,17 +322,14 @@ function trackAction(action: string) {
 }
 
 function collectPromptAgentConversation() {
-  let messages: { role: string; text: string }[]
-  if (agent) {
-    messages = agent.messages.value.map((m: any) => ({
-      role: m.role,
-      text: m.content || (m.tool_calls?.length
-        ? m.tool_calls.map((tc: any) => `${tc.function.name}(${tc.function.arguments})`).join('\n')
-        : ''),
-    }))
-  } else {
-    messages = conversationHistory.value.map((m) => ({ role: m.role, text: m.content }))
-  }
+  const messages = agent
+    ? agent.messages.value.map((m: any) => ({
+        role: m.role,
+        text: m.content || (m.tool_calls?.length
+          ? m.tool_calls.map((tc: any) => `${tc.function.name}(${tc.function.arguments})`).join('\n')
+          : ''),
+      }))
+    : []
   return {
     messages: messages.filter((m) => m.text),
     prompt: props.prompt || '',
@@ -470,14 +341,6 @@ const inputPlaceholder = computed(() => {
   if (props.placeholder) return props.placeholder
   return 'Ask for a change'
 })
-
-// --- Prompt write helpers (prompt-only mode) -------------------------------
-// In full-agent mode the chat never writes the prompt itself — the agent does
-// it through tool calls — so these only fire in prompt-only mode.
-function applyPrompt(text: string) {
-  emit('update:prompt', text)
-  props.editor?.setText(text)
-}
 
 // Transient toasts for agent replies/errors. New ones are inserted at the TOP
 // and each evaporates on its own timer, so quick back-to-back commands let the
@@ -547,9 +410,8 @@ if (agent) {
   })
 }
 
-// The debug/conversation panel shows the agent's real exchange when injected
-// (user turns, assistant text + tool calls, tool results), falling back to the
-// legacy single-shot request/response log when standalone.
+// The debug/conversation panel shows the agent's real exchange (user turns,
+// assistant text + tool calls, tool results).
 interface AgentDebugEntry {
   id: number
   role: 'user' | 'assistant' | 'tool'
@@ -588,22 +450,6 @@ function setFeedbackText(text: string) {
 function focusFeedback() {
   feedbackInput.value?.focus()
 }
-const conversationHistory = ref<Message[]>([])  // Sent to API for context
-// Stable id for the prompt-only conversation: on a plan that keeps conversations,
-// the server holds one for it until we say it's over (reset or unmount).
-let enhanceSessionId = newSessionId()
-let enhanceStarted = false
-function endEnhanceConversation() {
-  if (!enhanceStarted) return
-  enhanceStarted = false
-  void axios.post('/api/prompt/agent/end', { session_id: enhanceSessionId }).catch(() => {})
-}
-const debugHistory = ref<DebugEntry[]>([])  // Debug panel - shows actual requests/responses
-let debugEntryId = 0
-const lastAIPrompt = ref<string | null>(null)  // Track what AI last returned to detect human edits
-const undoStack = ref<string[]>([])
-const redoStack = ref<string[]>([])
-const isLoading = ref(false)
 const error = ref<string | null>(null)
 // Discriminator for the last error, e.g. 'llm_insufficient_balance' — drives
 // the CTA shown beside the error text; never folded into the error string.
@@ -636,30 +482,9 @@ async function connectStimmaCloud() {
   }
 }
 
-// Queue for sequential enhancement operations
-const enhanceQueue = ref<string[]>([])
-let isProcessingQueue = false
 const feedbackHistory = ref<string[]>([])
 const historyIndex = ref(-1)
 const tempFeedback = ref('')
-
-// Reset conversation history
-function resetConversation() {
-  endEnhanceConversation()
-  enhanceSessionId = newSessionId()
-  conversationHistory.value = []
-  debugHistory.value = []
-  debugEntryId = 0
-  lastAIPrompt.value = null
-  feedbackText.value = ''
-  error.value = null
-  errorCode.value = null
-}
-
-// Delete a single debug entry
-function deleteDebugEntry(id: number) {
-  debugHistory.value = debugHistory.value.filter(e => e.id !== id)
-}
 
 // Shift+Enter breaks the line (plain Enter sends).
 function insertFeedbackNewline() {
@@ -707,49 +532,24 @@ function historyDown() {
   }
 }
 
-// Undo last change. With the agent injected, drive the shared full-content undo
-// (reverts the whole last agent run / pill edit atomically). Prompt-only mode
-// uses the local prompt stack written back through the editor handle.
+// Undo/redo drive the shared full-content undo (reverts the whole last agent run / pill edit atomically).
 function undo() {
   trackAction('undo')
-  if (agent) {
-    agent.undo()
-    return
-  }
-  if (undoStack.value.length === 0) return
-  const previousPrompt = undoStack.value.pop()!
-  redoStack.value.push(props.prompt)
-  applyPrompt(previousPrompt)
+  agent?.undo()
 }
 
 function redo() {
   trackAction('redo')
-  if (agent) {
-    agent.redo()
-    return
-  }
-  if (redoStack.value.length === 0) return
-  const nextPrompt = redoStack.value.pop()!
-  undoStack.value.push(props.prompt)
-  applyPrompt(nextPrompt)
+  agent?.redo()
 }
 
-// Button enable/loading state — agent when injected, legacy stacks otherwise.
-const canUndo = () => (agent ? agent.canUndo.value : undoStack.value.length > 0)
-const canRedo = () => (agent ? agent.canRedo.value : redoStack.value.length > 0)
-const feedbackBusy = () => (agent ? agent.running.value : isLoading.value)
+const canUndo = () => Boolean(agent?.canUndo.value)
+const canRedo = () => Boolean(agent?.canRedo.value)
+const feedbackBusy = () => Boolean(agent?.running.value)
 
-// Push current prompt to undo stack before making changes
-function pushToUndoStack() {
-  undoStack.value.push(props.prompt)
-  redoStack.value = []
-}
-
-// Feedback box submit. When the mini-agent is provided (ToolView), the feedback
-// box drives the tool-calling agent that operates the whole screen. Otherwise
-// (prompt-only), fall back to the single-shot /enhance queue.
+// Feedback box submit — drives the tool-calling agent that operates the whole screen.
 function enhance() {
-  if (llmUnconfigured.value) return
+  if (llmUnconfigured.value || !agent) return
   const text = feedbackText.value.trim()
   if (!text) {
     error.value = 'Enter what you want to change'
@@ -757,31 +557,14 @@ function enhance() {
   }
 
   trackAction('send')
-
-  if (agent) {
-    error.value = null
-    errorCode.value = null
-    feedbackHistory.value.push(text)
-    feedbackText.value = ''
-    historyIndex.value = -1
-    tempFeedback.value = ''
-    // Agent owns the run (undo snapshot, loop, state). Slash commands handled internally.
-    agent.send(text)
-    return
-  }
-
-  // --- Legacy single-shot path (prompt-only mode) ---
-  if (!props.prompt.trim()) {
-    error.value = 'Enter a prompt first'
-    return
-  }
-
-  enhanceQueue.value.push(text)
+  error.value = null
+  errorCode.value = null
   feedbackHistory.value.push(text)
   feedbackText.value = ''
   historyIndex.value = -1
   tempFeedback.value = ''
-  processEnhanceQueue()
+  // Agent owns the run (undo snapshot, loop, state). Slash commands handled internally.
+  agent.send(text)
 }
 
 // While the assistant works the button stops it; Enter still queues what's typed.
@@ -793,144 +576,7 @@ function onSendButton() {
   enhance()
 }
 
-// Process queued enhancements one at a time
-async function processEnhanceQueue() {
-  if (isProcessingQueue) return
-  if (enhanceQueue.value.length === 0) return
-
-  isProcessingQueue = true
-  isLoading.value = true
-  error.value = null
-  errorCode.value = null
-
-  while (enhanceQueue.value.length > 0) {
-    const feedback = enhanceQueue.value.shift()!
-    await doEnhance(feedback)
-  }
-
-  isProcessingQueue = false
-  isLoading.value = false
-  if (allowsAutofocus.value) feedbackInput.value?.focus()
-}
-
-// Actually perform the enhancement (prompt-only mode).
-async function doEnhance(feedback: string) {
-  try {
-    const { processed: promptWithPlaceholders, segments } = extractVerbatim(props.prompt)
-
-    const humanEdited = lastAIPrompt.value !== null &&
-                        lastAIPrompt.value !== props.prompt &&
-                        conversationHistory.value.length > 0
-
-    let previousPromptWithPlaceholders: string | null = null
-    if (humanEdited && lastAIPrompt.value) {
-      const { processed } = extractVerbatim(lastAIPrompt.value)
-      previousPromptWithPlaceholders = processed
-    }
-
-    let userMessageContent: string
-    if (feedback) {
-      if (humanEdited && previousPromptWithPlaceholders) {
-        userMessageContent = `The user manually edited the prompt. Here is the before/after:
-
-<previous_prompt>
-${previousPromptWithPlaceholders}
-</previous_prompt>
-
-<prompt>
-${promptWithPlaceholders}
-</prompt>
-
-IMPORTANT: The user's edits are INTENTIONAL. If they removed something, do NOT add it back. Work from <prompt>, not <previous_prompt>.
-
-<feedback>${feedback}</feedback>`
-      } else {
-        userMessageContent = `<prompt>\n${promptWithPlaceholders}\n</prompt>\n\n<feedback>${feedback}</feedback>`
-      }
-    } else {
-      userMessageContent = `Please improve this prompt:\n\n<prompt>\n${promptWithPlaceholders}\n</prompt>`
-    }
-
-    debugHistory.value.push({
-      id: debugEntryId++,
-      type: 'request',
-      content: userMessageContent,
-      verbatimSegments: segments.length > 0 ? segments : undefined,
-      timestamp: new Date()
-    })
-
-    let enhancedPrompt: string | null = null
-    const MAX_RETRIES = 3
-
-    for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
-      enhanceStarted = true
-      const response = await axios.post('/api/prompt/enhance', {
-        project_id: props.projectId,
-        prompt: promptWithPlaceholders,
-        feedback: feedback,
-        conversation_history: conversationHistory.value,
-        human_edited: humanEdited,
-        previous_prompt: previousPromptWithPlaceholders,
-        session_id: enhanceSessionId,
-      })
-
-      const candidatePrompt = response.data.enhanced_prompt
-      const placeholdersPreserved = segments.length === 0 || verifyVerbatimPreserved(candidatePrompt, segments)
-
-      debugHistory.value.push({
-        id: debugEntryId++,
-        type: 'response',
-        content: candidatePrompt,
-        status: segments.length > 0
-          ? (placeholdersPreserved ? '✓ Placeholders preserved' : `✗ Attempt ${attempt + 1}/${MAX_RETRIES} - placeholders missing`)
-          : undefined,
-        timestamp: new Date()
-      })
-
-      if (segments.length === 0) {
-        enhancedPrompt = candidatePrompt
-        break
-      }
-      if (placeholdersPreserved) {
-        enhancedPrompt = candidatePrompt
-        break
-      }
-      console.warn(`Attempt ${attempt + 1}: AI removed verbatim placeholders, retrying...`)
-    }
-
-    if (enhancedPrompt === null) {
-      console.warn('All retries failed to preserve verbatim text, skipping enhancement')
-      error.value = 'Enhancement failed to preserve verbatim text'
-      return
-    }
-
-    const finalPrompt = restoreVerbatim(enhancedPrompt, segments)
-    const oldPrompt = props.prompt
-
-    pushToUndoStack()
-    lastAIPrompt.value = finalPrompt
-
-    conversationHistory.value.push({ role: 'user', content: userMessageContent })
-    conversationHistory.value.push({ role: 'assistant', content: enhancedPrompt })
-
-    applyPrompt(finalPrompt)
-    props.editor?.animateDiff(oldPrompt, finalPrompt)
-
-  } catch (err: any) {
-    console.error('Failed to enhance prompt', {
-      errorType: err?.name || 'Error',
-      status: err?.response?.status || null
-    })
-    const detail = err.response?.data?.detail
-    errorCode.value = typeof detail === 'object' ? detail?.code || null : null
-    error.value = typeof detail === 'string'
-      ? detail
-      : detail?.message || 'Failed to enhance prompt'
-  }
-}
-
 onUnmounted(() => {
-  endEnhanceConversation()
   agentFlashTimers.forEach(clearTimeout)
   agentFlashTimers.clear()
 })

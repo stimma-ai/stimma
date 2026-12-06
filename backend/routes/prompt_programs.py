@@ -46,6 +46,10 @@ class PrepareRequest(BaseModel):
     element_context: Optional[Dict[str, Any]] = None
     # Continuous 0.0-1.0 Fluent variety dial (quantized into coarse pool write buckets; exact float used at draw time).
     variety: Optional[float] = None
+    # Tab's Fluent session scope key (separate from tool_screen chat).
+    scope_key: Optional[str] = Field(default=None, max_length=256)
+    # Number of attached input images on the tab (triggers parent input-role classification when > 0).
+    input_image_count: Optional[int] = Field(default=None, ge=0)
 
 
 class PreviewRequest(PrepareRequest):
@@ -77,15 +81,38 @@ async def _prepare(req: PrepareRequest) -> Optional[Dict[str, Any]]:
     from elements.resolver import fluent_element_text
     from prompt_programs.choices import modes
     from routes.generation import prompt_enhance_context
+    from routes.prompt_enhancement import _EDIT_MODES
 
-    ctx = prompt_enhance_context(req.parameters, req.tool_id, req.task_type, None)
+    ctx = prompt_enhance_context(
+        req.parameters,
+        req.tool_id,
+        req.task_type,
+        None,
+        input_image_count=req.input_image_count,
+    )
+    img_count = int((ctx.get("enhance") or {}).get("input_image_count") or 0)
     if not ctx["program_supported"]:
+        if (
+            req.scope_key
+            and not req.cache_only
+            and img_count > 0
+            and ctx["mode"] in _EDIT_MODES
+            and (req.prompt or "").strip()
+        ):
+            await slots._schedule_input_roles(
+                req.scope_key,
+                req.prompt,
+                img_count,
+                profile_id=get_current_profile(),
+                project_id=req.project_id,
+            )
         return {"unsupported": ctx["mode"]}
     try:
         return await slots.prepare(req.prompt, profile_id=get_current_profile(), project_id=req.project_id,
                                    start=not req.cache_only, force=req.force, shown=req.key,
                                    modes=modes(req.choices), elements=fluent_element_text(req.element_context),
-                                   variety=req.variety)
+                                   variety=req.variety, scope_key=req.scope_key,
+                                   input_image_count=img_count)
     except Exception as e:
         http = program_http_error(e)
         if http is None:
@@ -127,8 +154,10 @@ def public(entry: Dict[str, Any], prompt: str) -> Dict[str, Any]:
         if c["id"] in ids:
             out["was"] = ids[c["id"]]
         choices.append(out)
+    replay_key = entry.get("replay_key")
     return {"key": entry.get("key"), "slots": slots, "choices": choices,
             "reading": bool(entry.get("reading")), "working": bool(entry.get("working")),
+            **({"replay_key": replay_key} if replay_key and replay_key != entry.get("key") else {}),
             **({"from": was["from"]} if was.get("from") else {})}
 
 
@@ -169,13 +198,39 @@ class OptionsRequest(PrepareRequest):
 
 async def _shown(req: PrepareRequest) -> Optional[Dict[str, Any]]:
     """The prompt the cards are showing: the one in the request as it stands now, else (the
-    prompt moved on since the cards were made) the entry stored under req.key."""
+    prompt moved on since the cards were made) the entry stored under req.key — never crossing
+    Fluent tab scopes or ended sessions."""
+    from prompt_programs import session as fluent_session
+    profile_id = get_current_profile()
+    cleaned_scope = fluent_session.normalize_scope_key(req.scope_key)
+    initial_epoch = fluent_session.scope_epoch(cleaned_scope, profile_id=profile_id) if cleaned_scope else None
+    initial_sid = (
+        await fluent_session.live_session_id(cleaned_scope, profile_id=profile_id, create=False)
+        if cleaned_scope
+        else None
+    )
     entry = await _prepare(req.model_copy(update={"cache_only": True}))
+    live_sid: Optional[str] = None
+    if cleaned_scope:
+        live_sid = await fluent_session.live_session_id(cleaned_scope, profile_id=profile_id, create=False)
+        live_epoch = fluent_session.scope_epoch(cleaned_scope, profile_id=profile_id)
+        if live_epoch != initial_epoch or (
+            initial_sid and initial_sid.startswith("chat:") and live_sid != initial_sid
+        ):
+            return None
+        if entry.get("session_id") and entry.get("session_id") != live_sid:
+            return None
     if req.key and entry.get("key") != req.key:
         from prompt_programs.program import store_for
-        stored = store_for(get_current_profile()).get(req.key)
+        stored = store_for(profile_id).get(req.key)
         if stored:
-            return stored
+            if cleaned_scope:
+                stored_scope = fluent_session.normalize_scope_key(stored.get("scope_key"))
+                stored_sid = stored.get("session_id")
+                if stored_scope == cleaned_scope and stored_sid and stored_sid == live_sid:
+                    return stored
+            elif not stored.get("scope_key"):
+                return stored
     return entry if entry.get("key") or entry.get("unsupported") else None
 
 
@@ -225,12 +280,51 @@ class RemoveVariantRequest(PrepareRequest):
 
 
 async def _variant_pools_for(req: RemoveVariantRequest) -> Tuple[Optional[Dict[str, Any]], List[str]]:
-    """Resolve the pool key(s) for a remove/unremove request: the slot's pool and stand-in, plus
-    any valid fallback `pool_key` from a draw record."""
+    """Resolve the pool key(s) for a remove/unremove request: the slot's pool and stand-in
+    (omitted while age classification is pending), plus any valid fallback `pool_key` from a
+    draw record. When scoped to a Fluent tab session, never mutate pools after the session
+    ends or rolls over — even when `req.pool_key` is supplied."""
+    from prompt_programs import session as fluent_session
+    from prompt_programs.program import store_for as program_store_for
+    from prompt_programs.seeding import age_pending
     from prompt_programs.store import valid_key
+
+    profile_id = get_current_profile()
+    cleaned_scope = fluent_session.normalize_scope_key(req.scope_key)
+    initial_epoch = fluent_session.scope_epoch(cleaned_scope, profile_id=profile_id) if cleaned_scope else None
+    initial_sid = (
+        await fluent_session.live_session_id(cleaned_scope, profile_id=profile_id, create=False)
+        if cleaned_scope
+        else None
+    )
     entry = await _shown(req)
+    if cleaned_scope:
+        live_sid = await fluent_session.live_session_id(cleaned_scope, profile_id=profile_id, create=False)
+        live_epoch = fluent_session.scope_epoch(cleaned_scope, profile_id=profile_id)
+        stale = (
+            live_epoch != initial_epoch
+            or live_sid != initial_sid
+            or not live_sid.startswith(("chat:", "mem:"))
+            or entry is None
+        )
+        if not stale and req.key and entry.get("key") != req.key:
+            stored = program_store_for(profile_id).get(req.key)
+            if stored is not None:
+                stored_scope = fluent_session.normalize_scope_key(stored.get("scope_key"))
+                if stored_scope != cleaned_scope or stored.get("session_id") != live_sid:
+                    stale = True
+        if stale:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "not_prepared", "message": "That part of the prompt isn't there any more."},
+            )
     s = next((x for x in (entry or {}).get("slots") or [] if x.get("id") == req.choice_id), None)
-    raw = [s.get("pool") if s else None, s.get("stand_in") if s else None]
+    pending_age = bool(entry and s and age_pending(entry, req.choice_id))
+    raw: List[Optional[str]] = (
+        []
+        if pending_age
+        else [s.get("pool") if s else None, s.get("stand_in") if s else None]
+    )
     if req.pool_key and valid_key(req.pool_key):
         raw.append(req.pool_key)
     pools = list(dict.fromkeys(str(k) for k in raw if k))
@@ -299,7 +393,10 @@ async def preview(req: PreviewRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=422, detail=e.to_dict()) from None
     except ProgramError as e:
         raise HTTPException(status_code=422, detail={"code": "program_failed", "message": str(e)}) from None
-    return {"key": entry["key"], **result.to_dict(), **({"fix": fix} if fix is not None else {})}
+    replay_key = entry.get("replay_key")
+    return {"key": entry["key"], **result.to_dict(),
+            **({"replay_key": replay_key} if replay_key and replay_key != entry["key"] else {}),
+            **({"fix": fix} if fix is not None else {})}
 
 
 # --------------------------------------------------------------------------- the fix judge
@@ -404,16 +501,26 @@ class SuggestRequest(BaseModel):
     # What the editor shows now ({phrases: [{text, way, kind, mode, label}], adds: [key]}): kept where it
     # still fits, so chips stay put from one answer to the next.
     previous: Optional[Dict[str, Any]] = None
+    scope_key: Optional[str] = Field(default=None, max_length=256)
 
 
 @router.post("/suggest")
 async def suggest_slots(req: SuggestRequest) -> Dict[str, Any]:
     """Phrases in the prompt worth varying (Add Detail or Add Variety, with their kind and label) and slots to add."""
+    from prompt_programs import session as fluent_session
     from prompt_programs.suggest import cache_for, model_name, suggest
     try:
+        profile_id = get_current_profile()
+        cleaned_scope = fluent_session.normalize_scope_key(req.scope_key)
+        sid = None
+        if cleaned_scope and req.prompt.strip() and not req.raw:
+            sid = await fluent_session.live_session_id(
+                cleaned_scope, profile_id=profile_id, project_id=req.project_id, create=True,
+            )
         model = await model_name(req.project_id) if req.prompt.strip() and not req.raw else ""
-        return await suggest(req.prompt, cache=cache_for(get_current_profile()), project_id=req.project_id,
-                             model=model, raw=req.raw, previous=req.previous)
+        return await suggest(req.prompt, cache=cache_for(profile_id), project_id=req.project_id,
+                             model=model, raw=req.raw, previous=req.previous,
+                             scope_key=cleaned_scope, profile_id=profile_id, session_id=sid)
     except Exception as e:
         http = program_http_error(e, failed="suggest_failed")
         if http is None:
@@ -426,18 +533,41 @@ class SuggestKindRequest(BaseModel):
     start: int
     end: int
     project_id: Optional[int] = None
+    scope_key: Optional[str] = Field(default=None, max_length=256)
 
 
 @router.post("/suggest-kind")
 async def suggest_kind(req: SuggestKindRequest) -> Dict[str, Any]:
     """The kind of the words at [start, end) of the prompt, for "Any <kind>"."""
-    from prompt_programs.suggest import cache_for, kind_of, model_name
+    from prompt_programs import session as fluent_session
+    from prompt_programs.suggest import _MARKS, cache_for, kind_of, model_name
     try:
+        profile_id = get_current_profile()
+        cleaned_scope = fluent_session.normalize_scope_key(req.scope_key)
+        words = req.prompt[req.start:req.end].strip() if 0 <= req.start < req.end <= len(req.prompt) else ""
+        sid = None
+        if cleaned_scope and words and not _MARKS.search(words):
+            sid = await fluent_session.live_session_id(
+                cleaned_scope, profile_id=profile_id, project_id=req.project_id, create=True,
+            )
         model = await model_name(req.project_id)
-        return {"kind": await kind_of(req.prompt, req.start, req.end, cache=cache_for(get_current_profile()),
-                                      project_id=req.project_id, model=model)}
+        return {"kind": await kind_of(req.prompt, req.start, req.end, cache=cache_for(profile_id),
+                                      project_id=req.project_id, model=model,
+                                      scope_key=cleaned_scope, profile_id=profile_id, session_id=sid)}
     except Exception as e:
         http = program_http_error(e, failed="suggest_failed")
         if http is None:
             raise
         raise http from None
+
+
+class EndSessionRequest(BaseModel):
+    scope_key: str = Field(min_length=1, max_length=256)
+
+
+@router.post("/end")
+async def end_fluent_session(req: EndSessionRequest) -> Dict[str, Any]:
+    """End the tab's Fluent scoped chat and clear its in-memory session state."""
+    from prompt_programs import session as fluent_session
+    ended = await fluent_session.end_session(req.scope_key, profile_id=get_current_profile())
+    return {"ended": ended}

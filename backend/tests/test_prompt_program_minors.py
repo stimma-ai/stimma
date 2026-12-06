@@ -211,16 +211,14 @@ def test_every_value_tagged_lingerie_corset_or_flirtatious_is_adult_only():
     assert found >= 17
 
 
-def test_the_improve_guides_and_the_judge_say_the_rule():
+def test_the_improve_guides_say_the_rule():
     from pathlib import Path
 
     import yaml
 
-    from prompt_programs.llm_judge import RULES
     from prompts import get_prompt
     keys = [k for k in yaml.safe_load((Path(__file__).resolve().parents[2] / "prompts.yaml").read_text())["prompt_enhancement"]
             if k.startswith(("improve_", "fill_")) and k != "improve_audio_system_prompt"]
     assert len(keys) >= 14
     for k in keys:
         assert "Never add sexualized dress, pose or expression for a child or a teenager." in get_prompt("prompt_enhancement", k), k
-    assert "sexualizes a child or a teenager" in RULES

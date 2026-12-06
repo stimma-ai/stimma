@@ -452,7 +452,12 @@ def fill(entry: Dict[str, Any], seed: int, pins: Optional[Dict[str, Sequence[str
         elif e.get("add"):
             choice = Choice(values=choice.values, add=(*choice.add, *(str(x) for x in e["add"])), pins=choice.pins,
                             as_written=choice.as_written, off=choice.off)
-        variants, uses = options.pool(s) if options is not None else ([], {})
+        from prompt_programs.seeding import age_pending
+        pending_age = age_pending(entry, sid)
+        variants, uses = (
+            ([], {}) if pending_age
+            else (options.pool(s) if options is not None else ([], {}))
+        )
         gone = {str(x).lower() for x in e.get("remove") or []}
         if gone:
             variants = [v for v in variants if v["text"].lower() not in gone]
@@ -468,13 +473,14 @@ def fill(entry: Dict[str, Any], seed: int, pins: Optional[Dict[str, Sequence[str
         if got.text is None:
             continue
         shown = [v["text"] for v in drawable(variants, choice)] if got.source != "words" else []
+        active_pool = "" if pending_age else str(s.get("pool") or "")
         d = Draw(sid, got.text, "pick", str(s.get("label") or s["words"]), got.source, s.get("line"),
                  pinned=got.source == "pinned", options=shown, about=s["words"], own=got.source == "own",
                  seeds={k: str(v) for k, v in (got.seeds or {}).items()}, mode="one" if s.get("one") else "kind",
-                 pool=str(s.get("pool") or ""))
+                 pool=active_pool)
         records[sid] = d
-        if s.get("pool"):
-            rev[sid] = {"pool": str(s["pool"]), "text": got.text}
+        if active_pool:
+            rev[sid] = {"pool": active_pool, "text": got.text}
     parts = flatten(text_parts(entry, lambda cid: Val(cid, values.get(cid)), held))
     prompt = tidy_text([t for t, _ in parts])
     if not prompt:

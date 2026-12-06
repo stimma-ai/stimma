@@ -9,6 +9,7 @@ import {
 import type { ChoicePool, ChoiceState, PoolsResponse, PreparedProgram, PrepareResponse, ProgramChoice, ProgramChoices, ProgramSlot, SlotMode } from '../utils/programWire'
 import { findLists, findSlots } from '../utils/promptSyntax'
 import { useWebSocket } from './useWebSocket'
+import { getCurrentProfileId, useProfile } from './useProfile'
 import type { ListLook, SlotLook, SlotMarks } from './promptSlotMarks'
 
 export type { ChoicePool, ChoiceState, PreparedProgram, ProgramChoice, ProgramChoices, ProgramSlot } from '../utils/programWire'
@@ -52,6 +53,12 @@ interface Options {
   inPrompt?: () => boolean
   /** The tool's attached elements, as Fluent's variant writer keeps to them (useToolElements.fluentContext). */
   elements?: () => PrepareInputs['elements']
+  /** Tab's Fluent session scope key (separate from tool_screen chat). */
+  scopeKey?: () => string | null | undefined
+  /** Owning profile ID for this tab so delayed teardowns never target a newly switched profile. */
+  profileId?: () => string | null | undefined
+  /** Number of attached input images on the tab (for parent input-role classification). */
+  inputImageCount?: Ref<number> | (() => number)
 }
 
 /** How long typing in the prompt pauses before it is read: long enough to ride over a breath
@@ -71,6 +78,11 @@ export function usePromptProgram(o: Options) {
   // Formats that are still enhanced per image (MiniMax H3, Ideogram JSON) have no program.
   const unsupportedSig = ref<string | null>(null)
 
+  const readInputImageCount = () => {
+    const src = o.inputImageCount
+    if (src == null) return undefined
+    return typeof src === 'function' ? src() : src.value
+  }
   const inputs = (): PrepareInputs => ({
     toolId: o.toolId.value,
     prompt: o.prompt.value || '',
@@ -78,6 +90,8 @@ export function usePromptProgram(o: Options) {
     modes: chosenModes(states.value),
     elements: o.elements?.() ?? null,
     variety: o.promptOptions.value?.variety,
+    scopeKey: o.scopeKey?.() ?? null,
+    inputImageCount: readInputImageCount(),
   })
   /** Everything but the prompt text: a prompt prepared under the same settings can still run. */
   const settingsSig = computed(() => prepareSettingsSig(inputs()))
@@ -189,6 +203,22 @@ export function usePromptProgram(o: Options) {
       with nothing that varies. A cache-only miss is `{key: null}` alone. */
   const holdsProgram = (data: PrepareResponse | null | undefined) => !!data && (!!data.key || Array.isArray(data.slots))
 
+  // Set when this tab's Fluent session ends permanently (tab close / unmount) so queued prepares,
+  // in-flight continuations, timers, and focus/WS callbacks cannot reopen a closed scope.
+  let sessionEnded = false
+  let prepareEpoch = 0
+  // Active Remix reset teardown: new lookups/prepares wait for /end to finish before starting.
+  let resetting: Promise<void> | null = null
+
+  const { currentProfileId } = useProfile()
+  const initialProfileId = getCurrentProfileId() ?? null
+  const currentOwnerProfileId = (): string | null =>
+    (o.profileId !== undefined ? (o.profileId() ?? null) : initialProfileId)
+  const profileConfig = (profileId: string | null | undefined = currentOwnerProfileId()) =>
+    ({ profileId: profileId ?? '' } as any)
+  const profileMatches = computed(() => (currentProfileId.value ?? null) === currentOwnerProfileId())
+  const isInactive = () => sessionEnded || !profileMatches.value
+
   // Typing in the prompt box: nothing is looked up or read while it lasts, and the slot at the
   // caret doesn't show as being written. A pause, leaving the slot or the box ends it.
   const typing = ref(false)
@@ -200,7 +230,7 @@ export function usePromptProgram(o: Options) {
   }
   // Sync, so the look-up below already knows an edit is typing.
   watch(() => o.prompt.value, () => {
-    if (!o.inPrompt?.()) { stopTyping(); return }
+    if (isInactive() || !o.inPrompt?.()) { stopTyping(); return }
     if (typingTimer) clearTimeout(typingTimer)
     typing.value = true
     typingTimer = setTimeout(doneTyping, TYPING_IDLE_MS)
@@ -211,10 +241,14 @@ export function usePromptProgram(o: Options) {
       for an edit. */
   function doneTyping() {
     stopTyping()
-    if (status.value === 'busy' || needsRead()) void prepare()
+    if (isInactive()) return
+    const editRolesPending = unsupported.value && (readInputImageCount() ?? 0) > 0
+      && o.enabled.value && !!(o.prompt.value || '').trim() && startedSig !== signature.value
+    if (status.value === 'busy' || needsRead() || editRolesPending) void prepare()
   }
   /** The caret left the slot just typed in, still typing elsewhere: that slot is done, read it. */
   function leftSlot() {
+    if (isInactive()) return
     if (status.value === 'busy' || needsRead()) void prepare()
   }
 
@@ -228,14 +262,25 @@ export function usePromptProgram(o: Options) {
   }
   /** Load the prepared program for the current inputs if the server has one. Never calls a model. */
   async function lookup() {
-    if (status.value === 'off' || busy.value) return
+    if (isInactive() || status.value === 'off' || busy.value) return
     const sig = signature.value
     const id = ++lookupId
+    if (resetting) {
+      await resetting
+      if (isInactive() || id !== lookupId || sig !== signature.value || status.value === 'off' || busy.value) return
+    }
     try {
       const { data } = await axios.post<PrepareResponse>(`${getApiBase()}/prompt-programs/prepare`,
-        request({ cache_only: true, key: shownKey(program.value, preparedSig.value, settingsSig.value) }))
-      if (id !== lookupId || sig !== signature.value) return
-      if (data?.unsupported) { unsupportedSig.value = sig; return }
+        request({ cache_only: true, key: shownKey(program.value, preparedSig.value, settingsSig.value) }),
+        profileConfig())
+      if (isInactive() || id !== lookupId || sig !== signature.value) return
+      if (data?.unsupported) {
+        unsupportedSig.value = sig
+        // Edit tools don't have slots, but with input images and a Fluent session we still
+        // run one non-cache-only prepare so the parent chat classifies input-image roles ahead of submit.
+        if ((readInputImageCount() ?? 0) > 0 && startedSig !== sig && o.prepareWhenFound?.()) void prepare()
+        return
+      }
       if (!holdsProgram(data)) {
         forget(sig)
         // Nothing prepared for what's here (a tool just opened, a preset, a remix): read it
@@ -263,8 +308,8 @@ export function usePromptProgram(o: Options) {
   let startedSig: string | null = null
   function pollReading(data: PrepareResponse) {
     if (readingTimer) { clearTimeout(readingTimer); readingTimer = null }
-    if (!data.working) { readingPolls = 0; return }
-    readingTimer = setTimeout(() => { readingTimer = null; void lookup() }, pollDelay('reading', readingPolls++))
+    if (isInactive() || !data.working) { readingPolls = 0; return }
+    readingTimer = setTimeout(() => { readingTimer = null; if (!isInactive()) void lookup() }, pollDelay('reading', readingPolls++))
   }
   onUnmounted(() => { if (readingTimer) clearTimeout(readingTimer) })
 
@@ -275,11 +320,17 @@ export function usePromptProgram(o: Options) {
 
   /** Prepare for the current inputs (the model call happens here, if needed). */
   function prepare(force = false): Promise<boolean> {
+    if (isInactive()) return Promise.resolve(false)
     const sig = signature.value
     if (inFlight && inFlight.sig === sig && (inFlight.force || !force)) return inFlight.done
     if (inFlight) {
       if (!queued) {
-        const done = inFlight.done.catch(() => false).then(() => { queued = null; return prepare(force) })
+        const epoch = prepareEpoch
+        const done = inFlight.done.catch(() => false).then(() => {
+          if (queued?.done === done) queued = null
+          if (isInactive() || epoch !== prepareEpoch) return false
+          return prepare(force)
+        })
         queued = { done }
       }
       return queued.done
@@ -290,20 +341,28 @@ export function usePromptProgram(o: Options) {
   }
 
   async function prepareNow(sig: string, force: boolean): Promise<boolean> {
+    if (isInactive()) return false
+    const epoch = prepareEpoch
     busy.value = true
     startedSig = sig
     readingPolls = 0
     lookupId++  // a look-up sent before this answers from before the read started: drop it
     try {
+      if (resetting) {
+        await resetting
+        if (isInactive() || epoch !== prepareEpoch) return false
+      }
       const { data } = await axios.post<PrepareResponse>(`${getApiBase()}/prompt-programs/prepare`,
-        request({ force, key: shownKey(program.value, preparedSig.value, settingsSig.value) }))
+        request({ force, key: shownKey(program.value, preparedSig.value, settingsSig.value) }),
+        profileConfig())
+      if (isInactive() || epoch !== prepareEpoch) return false
       if (data?.unsupported) {
         unsupportedSig.value = sig
         return true
       }
       if (sig !== signature.value) {
         // The inputs moved on while this ran, and their lookup was skipped (busy): look now.
-        setTimeout(() => { void lookup() }, 0)
+        setTimeout(() => { if (!isInactive() && epoch === prepareEpoch) void lookup() }, 0)
         return true
       }
       landed(data, sig)
@@ -311,13 +370,14 @@ export function usePromptProgram(o: Options) {
       pollReading(data)
       return true
     } catch (e: any) {
+      if (isInactive() || epoch !== prepareEpoch) return false
       const detail = e?.response?.data?.detail
       const code = prepareErrorCode(e)
       error.value = { sig, code, message: (typeof detail === 'string' ? detail : detail?.message) || 'Couldn’t read this prompt.' }
-      if (sig !== signature.value) setTimeout(() => { void lookup() }, 0)
+      if (sig !== signature.value) setTimeout(() => { if (!isInactive() && epoch === prepareEpoch) void lookup() }, 0)
       return false
     } finally {
-      if (!inFlight || inFlight.sig === sig) busy.value = false
+      if (epoch === prepareEpoch && (!inFlight || inFlight.sig === sig)) busy.value = false
     }
   }
 
@@ -331,14 +391,21 @@ export function usePromptProgram(o: Options) {
       server draws from whatever of the prompt is read by then (a slot not read yet goes in as
       its words). */
   function ensureReady() {
+    if (isInactive()) return
     if (needsRead()) void prepare()
   }
 
   /** Dev: what each part was read as, the seeds each slot's variants are written from, and
       one draw. */
   async function fetchProgramText(): Promise<{ program: string; reading: unknown }> {
+    if (isInactive()) return { program: '', reading: null }
     const sig = signature.value
-    const { data } = await axios.post<PrepareResponse>(`${getApiBase()}/prompt-programs/prepare`, request({ cache_only: true, include_program: true }))
+    const { data } = await axios.post<PrepareResponse>(
+      `${getApiBase()}/prompt-programs/prepare`,
+      request({ cache_only: true, include_program: true }),
+      profileConfig(),
+    )
+    if (isInactive()) return { program: '', reading: null }
     if (!holdsProgram(data)) forget(sig)
     const program = data?.seeds || data?.example ? JSON.stringify({ seeds: data.seeds ?? null, example: data.example ?? null }, null, 2) : ''
     return { program, reading: data?.readings ?? null }
@@ -346,11 +413,13 @@ export function usePromptProgram(o: Options) {
 
   /** Dev debugging: a few runs with what is chosen, no model call. */
   async function previewRuns(n = 5): Promise<Array<{ prompt: string; draws: any[] }>> {
+    if (isInactive()) return []
     const out = []
     for (let i = 0; i < n; i++) {
+      if (isInactive()) break
       const { data } = await axios.post(`${getApiBase()}/prompt-programs/preview`, request({
         cache_only: true, choices: wireChoices.value, seed: Math.floor(Math.random() * 2 ** 31),
-      }))
+      }), profileConfig())
       out.push(data)
     }
     return out
@@ -393,15 +462,16 @@ export function usePromptProgram(o: Options) {
   async function fetchPools(rounds = 0) {
     if (poolsTimer) { clearTimeout(poolsTimer); poolsTimer = null }
     // A prompt with nothing that varies has no pools.
-    if (status.value !== 'ready' || !program.value?.key) return
+    if (isInactive() || status.value !== 'ready' || !program.value?.key) return
     const sig = signature.value
     const id = ++poolsId
     try {
       const { data } = await axios.post<PoolsResponse>(`${getApiBase()}/prompt-programs/pools`,
-        request({ key: program.value?.key, choices: wireChoices.value }))
-      if (id !== poolsId || sig !== signature.value) return
+        request({ key: program.value?.key, choices: wireChoices.value }),
+        profileConfig())
+      if (isInactive() || id !== poolsId || sig !== signature.value) return
       pools.value = data?.choices || {}
-      if (writingNow(data)) poolsTimer = setTimeout(() => { void fetchPools(rounds + 1) }, pollDelay('pools', rounds))
+      if (writingNow(data)) poolsTimer = setTimeout(() => { if (!isInactive()) void fetchPools(rounds + 1) }, pollDelay('pools', rounds))
     } catch { /* the variants shown still show */ }
   }
   // A slot's state moving on (read, then written) is news for its pool too.
@@ -423,12 +493,14 @@ export function usePromptProgram(o: Options) {
       (awaited: about 10 to 20 seconds). The new variants join its pool and are marked new.
       Resolves to how many came back; a chat model that can't be reached rejects. */
   async function moreLikeThese(id: string): Promise<number> {
+    if (isInactive()) return 0
     // The prompt may be edited while the batch is written: the answer follows its slot (followId),
     // and is dropped when that slot is gone, never shown on another.
     const start = program.value
     const { data } = await axios.post(`${getApiBase()}/prompt-programs/options`, request({
       cache_only: true, choice_id: id, choices: wireChoices.value, key: start?.key,
-    }))
+    }), profileConfig())
+    if (isInactive()) return 0
     const got: string[] = (Array.isArray(data?.options) ? data.options : []).filter((x: unknown) => typeof x === 'string' && x.trim())
     const here = followId(id, start, program.value)
     if (here === null) return 0
@@ -476,6 +548,7 @@ export function usePromptProgram(o: Options) {
   /** Remove a variant from a slot's pool for good (never drawn or listed again); one the user
       added only leaves their own. Unpinned either way. Rejects when the server couldn't. */
   async function removeVariant(id: string, text: string, poolKey?: string): Promise<void> {
+    if (isInactive()) return
     const startKey = program.value?.key ?? null
     const startSig = signature.value
     const pool = pools.value[id]
@@ -483,9 +556,10 @@ export function usePromptProgram(o: Options) {
     const own = !!entry?.own || (!!states.value[id]?.add?.includes(text) && !entry)
     if (!own) {
       await axios.post(`${getApiBase()}/prompt-programs/remove-variant`,
-        request({ key: startKey, choice_id: id, text, ...(poolKey ? { pool_key: poolKey } : {}) }))
+        request({ key: startKey, choice_id: id, text, ...(poolKey ? { pool_key: poolKey } : {}) }),
+        profileConfig())
     }
-    if (startKey !== (program.value?.key ?? null) || startSig !== signature.value) return
+    if (isInactive() || startKey !== (program.value?.key ?? null) || startSig !== signature.value) return
     const now = pools.value[id]
     if (now) pools.value = { ...pools.value, [id]: poolWithout(now, text) }
     if (fresh.value[id]?.includes(text)) fresh.value = { ...fresh.value, [id]: fresh.value[id].filter(t => t !== text) }
@@ -494,28 +568,36 @@ export function usePromptProgram(o: Options) {
 
   /** Restore a previously removed variant to a slot's pool (inverse of removeVariant). */
   async function unremoveVariant(id: string, text: string, poolKey?: string): Promise<void> {
+    if (isInactive()) return
     await axios.post(`${getApiBase()}/prompt-programs/unremove-variant`,
-      request({ key: program.value?.key, choice_id: id, text, ...(poolKey ? { pool_key: poolKey } : {}) }))
-    await fetchPools()
+      request({ key: program.value?.key, choice_id: id, text, ...(poolKey ? { pool_key: poolKey } : {}) }),
+      profileConfig())
+    if (!isInactive()) await fetchPools()
   }
 
   /** Try again: the parts standing as their words because their reading or their variants
       failed are read and written again at once. */
   const retrying = ref(false)
   async function retrySlots(): Promise<void> {
-    if (retrying.value) return
+    if (isInactive() || retrying.value) return
+    const epoch = prepareEpoch
     const sig = signature.value
     retrying.value = true
     try {
+      if (resetting) {
+        await resetting
+        if (isInactive() || epoch !== prepareEpoch || sig !== signature.value) return
+      }
       const { data } = await axios.post<PrepareResponse>(`${getApiBase()}/prompt-programs/prepare`,
-        request({ retry: true, key: shownKey(program.value, preparedSig.value, settingsSig.value) }))
-      if (sig !== signature.value || !holdsProgram(data)) return
+        request({ retry: true, key: shownKey(program.value, preparedSig.value, settingsSig.value) }),
+        profileConfig())
+      if (isInactive() || epoch !== prepareEpoch || sig !== signature.value || !holdsProgram(data)) return
       landed(data, sig)
       error.value = null
       pollReading(data)
       void fetchPools()
     } catch (e: any) {
-      if (sig === signature.value) {
+      if (!isInactive() && epoch === prepareEpoch && sig === signature.value) {
         const detail = e?.response?.data?.detail
         error.value = { sig, code: prepareErrorCode(e), message: (typeof detail === 'string' ? detail : detail?.message) || 'Couldn’t read this prompt.' }
       }
@@ -587,7 +669,7 @@ export function usePromptProgram(o: Options) {
   function openEditorList(e: { n: number }) {
     const c = listChoiceAt(listsInText.value, choices.value, e.n)
     if (c) toggleRow(c.id)
-    else if (needsRead()) void prepare()
+    else if (!isInactive() && needsRead()) void prepare()
   }
   function close() { openCard.value = null }
   // A row waiting on a slot that isn't read yet reads the prompt as soon as the prompt with
@@ -595,8 +677,8 @@ export function usePromptProgram(o: Options) {
   // Not while typing: the slot may be half typed (done typing reads it).
   watch([openCard, status, typing], () => {
     const t = openCard.value?.target
-    if (typing.value) return
-    if (t && 'slot' in t && needsRead() && slotFor(t.slot)?.state !== 'ready') void nextTick(() => { if (needsRead()) void prepare() })
+    if (isInactive() || typing.value) return
+    if (t && 'slot' in t && needsRead() && slotFor(t.slot)?.state !== 'ready') void nextTick(() => { if (!isInactive() && needsRead()) void prepare() })
   })
   // A list's row closes itself when its choice goes (a prepare without it).
   watch(() => {
@@ -610,11 +692,11 @@ export function usePromptProgram(o: Options) {
   // Not while typing: done typing reads what's there.
   watch([signature, () => o.enabled.value], () => {
     if (t) clearTimeout(t)
-    if (typing.value) return
-    t = setTimeout(lookup, 400)
+    if (isInactive() || typing.value) return
+    t = setTimeout(() => { t = null; if (!isInactive()) void lookup() }, 400)
   }, { immediate: true })
   // Coming back to the window: the server may have changed under us.
-  const onFocus = () => { void lookup() }
+  const onFocus = () => { if (!isInactive()) void lookup() }
   window.addEventListener('focus', onFocus)
   onUnmounted(() => window.removeEventListener('focus', onFocus))
   // The server says this prompt changed (a reading landed, variants were stored, a write
@@ -623,14 +705,14 @@ export function usePromptProgram(o: Options) {
   const ws = useWebSocket()
   let changedTimer: ReturnType<typeof setTimeout> | null = null
   let changedAgain = false
-  const lookAgain = () => { void lookup(); void fetchPools() }
+  const lookAgain = () => { if (isInactive()) return; void lookup(); void fetchPools() }
   const onChanged = (data: { key?: string } | null) => {
-    if (!data?.key || data.key !== program.value?.key) return
+    if (isInactive() || !data?.key || data.key !== program.value?.key) return
     if (changedTimer) { changedAgain = true; return }
     lookAgain()
     const settle = () => {
       changedTimer = null
-      if (!changedAgain) return
+      if (isInactive() || !changedAgain) return
       changedAgain = false
       lookAgain()
       changedTimer = setTimeout(settle, CHANGED_GATHER_MS)
@@ -642,15 +724,105 @@ export function usePromptProgram(o: Options) {
   // While this prompt runs on its words as written, the server keeps trying to read it in
   // the background: look now and then, so the editor (and the next run) pick it up.
   let errorPoll: ReturnType<typeof setInterval> | null = null
-  watch(status, (s) => {
-    if (s === 'error' && !errorPoll) errorPoll = setInterval(() => { void lookup() }, ERROR_POLL_MS)
-    if (s !== 'error' && errorPoll) { clearInterval(errorPoll); errorPoll = null }
+  watch([status, profileMatches], ([s, matches]) => {
+    if (!sessionEnded && matches && s === 'error' && !errorPoll) errorPoll = setInterval(() => { if (!isInactive()) void lookup() }, ERROR_POLL_MS)
+    if ((sessionEnded || !matches || s !== 'error') && errorPoll) { clearInterval(errorPoll); errorPoll = null }
   })
-  onUnmounted(() => { if (errorPoll) clearInterval(errorPoll) })
+
+  const sessionGeneration = ref(0)
+  const sessionBusyResetting = ref(false)
+  const sessionClosed = ref(false)
+  const sessionSuspended = computed(() => sessionClosed.value || sessionBusyResetting.value || !profileMatches.value)
+
+  function cancelPendingWork(permanent: boolean) {
+    if (permanent) {
+      sessionEnded = true
+      sessionClosed.value = true
+      sessionGeneration.value++
+    }
+    prepareEpoch++
+    lookupId++
+    poolsId++
+    inFlight = null
+    queued = null
+    busy.value = false
+    startedSig = null
+    stopTyping()
+    if (readingTimer) { clearTimeout(readingTimer); readingTimer = null }
+    if (poolsTimer) { clearTimeout(poolsTimer); poolsTimer = null }
+    if (t) { clearTimeout(t); t = null }
+    if (changedTimer) { clearTimeout(changedTimer); changedTimer = null }
+    changedAgain = false
+    if (errorPoll) { clearInterval(errorPoll); errorPoll = null }
+  }
+  watch(profileMatches, (matches) => {
+    if (!matches) cancelPendingWork(false)
+  }, { flush: 'sync' })
+  onUnmounted(() => cancelPendingWork(true))
+
+  /** Start the tab's Fluent session over (e.g. Remix): invalidate in-flight work, tear down
+      the old scoped chat, then resume preparing the replacement prompt in this live tab. */
+  async function resetSession(): Promise<void> {
+    if (isInactive()) return
+    sessionGeneration.value++
+    cancelPendingWork(false)
+    program.value = null
+    preparedSig.value = null
+    unsupportedSig.value = null
+    error.value = null
+    pools.value = {}
+    fresh.value = {}
+    const scopeKey = o.scopeKey?.()
+    if (!scopeKey) return
+    const profileId = currentOwnerProfileId()
+    sessionBusyResetting.value = true
+    const epoch = prepareEpoch
+    const prev = resetting
+    const run = (async () => {
+      if (prev) await prev.catch(() => {})
+      if (sessionEnded) return
+      try {
+        await axios.post(`${getApiBase()}/prompt-programs/end`, { scope_key: scopeKey }, profileConfig(profileId))
+      } catch {
+        // Best-effort teardown; idle sweep cleans up any remaining scoped chat.
+      }
+    })()
+    resetting = run
+    try {
+      await run
+    } finally {
+      if (resetting === run) {
+        resetting = null
+        sessionBusyResetting.value = false
+      }
+      if (!isInactive() && epoch === prepareEpoch) {
+        if (t) { clearTimeout(t); t = null }
+        void lookup()
+      }
+    }
+  }
+
+  /** Permanently end this tab's Fluent scoped chat and clear its server-side session state. */
+  async function endSession(): Promise<void> {
+    cancelPendingWork(true)
+    const scopeKey = o.scopeKey?.()
+    if (!scopeKey) return
+    const profileId = currentOwnerProfileId()
+    const pendingReset = resetting
+    if (pendingReset) {
+      try { await pendingReset } catch { /* ignore */ }
+    }
+    try {
+      await axios.post(`${getApiBase()}/prompt-programs/end`, { scope_key: scopeKey }, profileConfig(profileId))
+    } catch {
+      // Best-effort teardown; idle sweep cleans up any remaining scoped chat.
+    }
+  }
 
   return {
     program, status, error, unsupported, typing, doneTyping, leftSlot, slots, choices, byId, slotById, pools, fresh, states, openCard, openId, marks,
-    lookup, prepare, fetchPools, needsRead, ensureReady, payload, fetchProgramText, previewRuns,
+    sessionGeneration, sessionSuspended,
+    lookup, prepare, resetSession, endSession, fetchPools, needsRead, ensureReady, payload, fetchProgramText, previewRuns,
     poolOf, optionsOf, moreLikeThese, addOwn, removeVariant, unremoveVariant, modeOf, setMode, clearMode, retrySlots, retrying, unreachable, setState, setStates, setValues, reset, resetAll, lookOfSlot,
     slotFor, toggleRow, openEditorList, openEditorSlot, close,
   }

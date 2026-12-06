@@ -44,7 +44,6 @@ createApp({
       'onUpdate:promptOptions': (v: any) => { promptOptions.value = v },
       programs: !promptOptions.value.raw && !promptOptions.value.direct && !!prompt.value.trim(),
       promptControl: true,
-      externalChat: true,
       rows: 5,
       suggestContext: { project_id: 7 },
       'onSlot-mode': (e: { n: number; mode: string }) => { modes.push([e.n, e.mode]) },

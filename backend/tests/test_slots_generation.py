@@ -82,9 +82,8 @@ async def _read(monkeypatch, profile, prompt=PORCH_PROMPT, *replies):
 
 
 class FakeJudge:
-    """The judge as llm_judge gives it: every pick fits; counts what it was asked."""
+    """A fake local pick judge: every pick fits; counts what it was asked."""
     version = "fake-judge"
-    reroll_all = True
 
     def __init__(self):
         self.asked = []
@@ -112,14 +111,14 @@ async def test_a_submit_waits_on_nothing_but_the_judge_and_improve(tool, monkeyp
     its unread slots as their words, judged and improved; once the readings land the slots
     still stand as their words while their pools are written, and draw variants after."""
     import asyncio
-    from prompt_programs import llm_judge
+    from prompt_programs import pick_judge
 
     model = _use(monkeypatch, Hang(_reply(PORCH_READING)))
     writer = HangWriter()
     monkeypatch.setattr(P, "ASK", writer)
     judge = FakeJudge()
     monkeypatch.setenv("STIMMA_FLUENT_FIX_MODEL", "default")
-    monkeypatch.setattr(llm_judge, "current", lambda project_id=None: judge)
+    monkeypatch.setattr(pick_judge, "ready", lambda threads=0, **kw: judge)
     out = await asyncio.wait_for(_submit(), 3.0)
     assert model.calls == 3 and model.asked == []   # its reading started, never waited for
     assert len(tool) == 1                            # the one model call in line: Improve

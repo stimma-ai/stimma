@@ -8,9 +8,7 @@
     <!-- Tall blocks (prompt, pickers) separate by whitespace; only the run of
          single-line value rows below keeps per-row hairlines (§1.3b budget). -->
     <div v-else>
-      <!-- Prompt (img2img refine steps care about it) — the full AIPromptEditor,
-           including its inline sparkle chat (no page-level chat dock exists in
-           the step config panel, so external-chat stays off). -->
+      <!-- Prompt (img2img refine steps care about it) — the shared AIPromptEditor. -->
       <div v-if="hasPrompt" class="px-0 py-1.5">
         <div class="text-[13px] text-content-secondary mb-1.5">Prompt</div>
         <AIPromptEditor

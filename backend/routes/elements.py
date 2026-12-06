@@ -122,6 +122,7 @@ class ResolveRequest(BaseModel):
     enhance_enabled: bool = True
     overrides: ResolveOverrides = ResolveOverrides()
     project_id: Optional[int] = None
+    scope_key: Optional[str] = None
 
 
 @router.post("/elements/resolve")
@@ -143,6 +144,7 @@ async def resolve_elements(body: ResolveRequest, session: AsyncSession = Depends
         overrides=body.overrides.model_dump(),
         project_id=body.project_id,
         profile_id=get_current_profile(),
+        scope_key=body.scope_key,
     )
 
 

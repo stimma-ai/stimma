@@ -131,6 +131,9 @@ async def ask_model(messages: List[Dict[str, Any]], project_id: Optional[int], m
                                        enable_thinking=False, retry_reasoning=False)
 
 
+_DEFAULT_ASK_MODEL = ask_model
+
+
 # Whether an endpoint's model makes tool calls, learned on first contact: (api base, model) →
 # "tools" or "text". The option writer offers its tool only to endpoints that take one.
 PROTOCOL: Dict[Tuple[str, str], str] = {}

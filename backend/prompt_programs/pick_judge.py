@@ -8,8 +8,7 @@ immutable, so a cached, verified version is used with no network at all.
 
 A draw never waits for the download. The download starts at launch (`kick()`, from
 the app's startup) and again at the first draw that needs a judge; until the judge is loaded,
-or when it can't be had, `ready()` returns None and the fix pass asks the Tool View model
-instead (prompt_programs.llm_judge).
+or when it can't be had, `ready()` returns None and draws pass unjudged.
 The judge can't be had when:
 
     offline / server error / hash mismatch   "unavailable": retried in the background,
@@ -66,7 +65,6 @@ class _State:
         self.handle: Optional[IdleModelHandle] = None
         self.stop = threading.Event()   # shutdown: the worker stops at its next byte
         self.wake = threading.Event()   # retry now, not at the end of the pause
-        self.stand_in_noted = ""        # the status a stand-in judgment was last logged for
 
 
 _state = _State()
@@ -301,17 +299,6 @@ def loaded_judge(threads: int = 0) -> Any:
     return judge
 
 
-def note_stand_in() -> None:
-    """Log, once per state, that a draw is judged by the stand-in because this judge
-    isn't loaded."""
-    with _state.lock:
-        st = _state.status
-        if _state.stand_in_noted == st:
-            return
-        _state.stand_in_noted = st
-    log.info(f"[fluent-fix] {label()} is {st}: the Tool View model judges draws until it's loaded")
-
-
 def ready(threads: int = 0, *, start: bool = True) -> Any:
     """The loaded pinned judge, or None when it isn't ready (yet). Never waits on the
     network: a call starts the background download (`start`) when it isn't running.
@@ -457,5 +444,5 @@ def reset() -> None:
 
 
 __all__ = ["CONTRACTS", "MANIFEST_PATH", "NAME", "SELFTEST_TOLERANCE", "identity", "kick", "label", "loaded",
-           "loaded_judge", "manifest", "note_stand_in", "ready", "reset", "shutdown", "status", "verify_selftest",
+           "loaded_judge", "manifest", "ready", "reset", "shutdown", "status", "verify_selftest",
            "version_of", "wait"]

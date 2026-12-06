@@ -32,6 +32,7 @@ live chat for (profile, kind, key) or creates it.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import time
 import uuid
@@ -67,6 +68,7 @@ class Kind:
     max_steps: Optional[int] = None  # model requests per turn (in process) / turns (Claude)
     correlation: str = "main"  # the agent context its model requests carry (llm_correlation.AGENT_CONTEXTS)
     on_turn: Optional[Callable[["TurnOutcome"], None]] = None  # telemetry for a finished turn
+    abort_on_end: bool = False  # abort in-flight open_chat if end_key/end fires before completion
 
     @property
     def needs_owner(self) -> bool:
@@ -132,6 +134,8 @@ _owner_gone: set[tuple[str, int]] = set()  # chats whose running turn stopped be
 # One lock per scope key, never pruned (keys are few): pruning on release let a third caller take a
 # fresh lock while a waiter on the old one resumed.
 _open_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
+_scope_end_revs: dict[tuple[str, str, str], int] = {}
+_recovering_chats: set[tuple[str, int]] = set()
 _builtins_loaded = False
 
 
@@ -161,6 +165,7 @@ def kind(name: Optional[str]) -> Optional[Kind]:
     if not _builtins_loaded:
         _builtins_loaded = True
         import prompt_assistant  # noqa: F401 - registers the tool screen's kind
+        import prompt_programs.session  # noqa: F401 - registers the fluent session kind
     return _kinds.get(name) if name else None
 
 
@@ -288,45 +293,91 @@ async def find(session, kind_name: str, scope_key: str):
         .order_by(Chat.id.desc()).limit(1))).scalar_one_or_none()
 
 
+class ScopeEnded(LookupError):
+    """Raised by ``open_chat`` for ``abort_on_end=True`` kinds when the scope ended while opening."""
+
+
+_open_start_rev: contextvars.ContextVar[Optional[int]] = contextvars.ContextVar(
+    "_scoped_open_start_rev", default=None,
+)
+
+
 async def open_chat(profile_id: str, kind_name: str, scope_key: str, *, project_id: Optional[int] = None,
                caller_tools: Optional[list] = None) -> int:
     """The live chat for (profile, kind, key), created when there's none. Returns its id.
 
     A chat opened for another project than the one asked for ends, and a new
     one starts (the key's project changed). ``caller_tools`` are this caller's
-    own tools for the chat (``hosts.CallerTool``), kept in memory.
+    own tools for the chat (``hosts.CallerTool``), kept in memory. For kinds
+    with ``abort_on_end=True``, an ``end_key``/``end`` teardown observed after
+    this call began aborts opening (cleaning up any newly committed row) and
+    raises :class:`ScopeEnded` rather than leaving a live chat behind.
     """
-    from database import Chat
-
     spec = kind(kind_name)
     if spec is None:
         raise ValueError(f"unknown scoped chat kind {kind_name!r}")
     key = (profile_id, kind_name, scope_key)
+    start_rev = _scope_end_revs.get(key, 0)
     lock = _open_locks.setdefault(key, asyncio.Lock())
     # One get-or-create per key at a time: concurrent first messages never open two chats.
     async with lock:
-        return await _open_chat(profile_id, kind_name, scope_key, project_id, caller_tools)
+        token = _open_start_rev.set(start_rev)
+        try:
+            return await _open_chat(profile_id, kind_name, scope_key, project_id, caller_tools)
+        finally:
+            _open_start_rev.reset(token)
 
 
 async def _open_chat(profile_id: str, kind_name: str, scope_key: str, project_id: Optional[int],
                      caller_tools: Optional[list]) -> int:
     from database import Chat
 
-    async with _db(profile_id).async_session_maker() as session:
-        chat = await find(session, kind_name, scope_key)
-        stale = chat.id if chat is not None and chat.project_id != project_id else None
-    if stale is not None:
-        await end(profile_id, stale)
-        chat = None
-    if chat is None:
+    spec = kind(kind_name)
+    abort_on_end = bool(spec and spec.abort_on_end)
+    rev_key = (profile_id, kind_name, scope_key)
+    start_rev = _open_start_rev.get()
+    if start_rev is None:
+        start_rev = _scope_end_revs.get(rev_key, 0)
+    if abort_on_end and _scope_end_revs.get(rev_key, 0) != start_rev:
+        raise ScopeEnded(f"scoped chat {kind_name}:{scope_key} ended before open")
+    while True:
+        rev = _scope_end_revs.get(rev_key, 0)
+        async with _db(profile_id).async_session_maker() as session:
+            chat = await find(session, kind_name, scope_key)
+            stale = chat.id if chat is not None and chat.project_id != project_id else None
+            found_id = chat.id if chat is not None else None
+        if abort_on_end and _scope_end_revs.get(rev_key, 0) != start_rev:
+            raise ScopeEnded(f"scoped chat {kind_name}:{scope_key} ended during lookup")
+        if stale is not None:
+            token = (profile_id, stale)
+            _recovering_chats.add(token)
+            try:
+                await end(profile_id, stale)
+            finally:
+                _recovering_chats.discard(token)
+            if abort_on_end and _scope_end_revs.get(rev_key, 0) != start_rev:
+                raise ScopeEnded(f"scoped chat {kind_name}:{scope_key} ended during rollover")
+            found_id = None
+            break
+        if _scope_end_revs.get(rev_key, 0) == rev:
+            break
+    if found_id is None:
+        if abort_on_end and _scope_end_revs.get(rev_key, 0) != start_rev:
+            raise ScopeEnded(f"scoped chat {kind_name}:{scope_key} ended before create")
         async with _db(profile_id).async_session_maker() as session:
             chat = Chat(name="", scope_kind=kind_name, scope_key=scope_key, project_id=project_id,
                         scope_touched_at=datetime.utcnow())
             session.add(chat)
             await session.commit()
             chat_id = chat.id
+        if abort_on_end and _scope_end_revs.get(rev_key, 0) != start_rev:
+            try:
+                await end(profile_id, chat_id)
+            except StillRunning:
+                pass
+            raise ScopeEnded(f"scoped chat {kind_name}:{scope_key} ended during create")
     else:
-        chat_id = chat.id
+        chat_id = found_id
     if caller_tools is not None:
         from .hosts import attach_caller_tools
         attach_caller_tools(profile_id, chat_id, list(caller_tools))
@@ -336,9 +387,14 @@ async def _open_chat(profile_id: str, kind_name: str, scope_key: str, project_id
 
 
 async def chat_for(profile_id: str, kind_name: str, scope_key: str) -> Optional[int]:
-    async with _db(profile_id).async_session_maker() as session:
-        chat = await find(session, kind_name, scope_key)
-        return chat.id if chat is not None else None
+    rev_key = (profile_id, kind_name, scope_key)
+    while True:
+        rev = _scope_end_revs.get(rev_key, 0)
+        async with _db(profile_id).async_session_maker() as session:
+            chat = await find(session, kind_name, scope_key)
+            chat_id = chat.id if chat is not None else None
+        if _scope_end_revs.get(rev_key, 0) == rev:
+            return chat_id
 
 
 async def end(profile_id: str, chat_id: int) -> bool:
@@ -371,6 +427,9 @@ async def end(profile_id: str, chat_id: int) -> bool:
                 chat.deleted_at = datetime.utcnow()
             await forget_chats(session, [chat_id], profile_id)
             await session.commit()
+        if live and scope_key is not None and (profile_id, chat_id) not in _recovering_chats:
+            rev_key = (profile_id, kind_name, scope_key)
+            _scope_end_revs[rev_key] = _scope_end_revs.get(rev_key, 0) + 1
         await after_deleted([chat_id], profile_id)
         forget_chat(profile_id, chat_id)
         _owner_gone.discard((profile_id, chat_id))
@@ -385,6 +444,8 @@ async def end(profile_id: str, chat_id: int) -> bool:
 
 
 async def end_key(profile_id: str, kind_name: str, scope_key: str) -> bool:
+    rev_key = (profile_id, kind_name, scope_key)
+    _scope_end_revs[rev_key] = _scope_end_revs.get(rev_key, 0) + 1
     chat_id = await chat_for(profile_id, kind_name, scope_key)
     return await end(profile_id, chat_id) if chat_id is not None else False
 
@@ -739,5 +800,7 @@ def reset() -> None:
     _owners.clear()
     _waiters.clear()
     _open_locks.clear()
+    _scope_end_revs.clear()
+    _recovering_chats.clear()
     _owner_gone.clear()
     reset_hosts()

@@ -14,8 +14,6 @@
       <AIPromptEditor
         v-model="localParams.prompt"
         :rows="8"
-        :expanded="props.aiPromptExpanded"
-        @update:expanded="emit('update:aiPromptExpanded', $event)"
         placeholder="Describe the edit you want to apply to the reference image(s)..."
       />
     </div>
@@ -200,7 +198,6 @@ interface Props {
   showImagePicker?: boolean
   showPrompt?: boolean
   parameterSchema?: any
-  aiPromptExpanded?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -211,13 +208,11 @@ const props = withDefaults(defineProps<Props>(), {
   showImagePicker: true,
   showPrompt: true,
   parameterSchema: null,
-  aiPromptExpanded: true
 })
 
 const emit = defineEmits<{
   (e: 'update:modelValue', value: ImageEditParameters): void
   (e: 'update:selected-folder', value: string): void
-  (e: 'update:aiPromptExpanded', value: boolean): void
 }>()
 
 const loraInputRefs = ref<HTMLInputElement[]>([])

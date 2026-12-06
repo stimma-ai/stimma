@@ -490,22 +490,96 @@ def _prompt_preload_for_batch_index(request, idx: int) -> Optional[Dict[str, Any
 _BATCH_PROMPT_CONCURRENCY = 4
 
 
-async def _batch_prompt_preflight(parameters: Dict[str, Any], request) -> None:
+def _capture_fluent_generation(
+    prompt_options: Optional[Dict[str, Any]],
+    profile_id: Optional[str] = None,
+) -> Optional[Tuple[int, int]]:
+    """Capture the tab scope's Fluent teardown generation at request entry (before any awaits)."""
+    from prompt_programs import session as fluent_session
+
+    cleaned = fluent_session.normalize_scope_key((prompt_options or {}).get("fluentScopeKey"))
+    if not cleaned:
+        return None
+    return fluent_session.scope_generation(cleaned, profile_id=profile_id or get_current_profile())
+
+
+async def _bind_submit_fluent_session(
+    cleaned_scope: str,
+    *,
+    profile_id: str,
+    project_id: Optional[int],
+    initial_fluent_gen: Optional[Tuple[int, int]],
+) -> str:
+    """Bind the live Fluent session for a submit without reopening after teardown.
+
+    If the tab's Fluent session ended or started tearing down after request entry
+    (``initial_fluent_gen``), return a guaranteed-stale ``ended:...`` sentinel so
+    the submit finishes gracefully without creating a replacement chat.
+    """
+    from prompt_programs import session as fluent_session
+
+    if initial_fluent_gen is not None and (
+        fluent_session.is_ending(cleaned_scope, profile_id=profile_id)
+        or fluent_session.scope_generation(cleaned_scope, profile_id=profile_id) != initial_fluent_gen
+    ):
+        return f"ended:{initial_fluent_gen[0]}:{initial_fluent_gen[1]}"
+    return await fluent_session.live_session_id(
+        cleaned_scope, profile_id=profile_id, project_id=project_id, create=True,
+    )
+
+
+async def _batch_prompt_preflight(
+    parameters: Dict[str, Any],
+    request,
+    *,
+    initial_fluent_gen: Optional[Tuple[int, int]] = None,
+) -> Optional[str]:
     """What a batch's children share, checked once before any of them: a Fluent prompt too
-    long to read fails the submit before anything is queued. Nothing here waits on a model:
-    each child draws from whatever of its slots is read by then."""
+    long to read fails the submit before anything is queued, and a scoped batch binds one
+    Fluent session ID up front so children queued behind the concurrency gate never reopen
+    an ended session. Nothing here waits on a model: each child draws from whatever of its
+    slots is read by then."""
     prompt = parameters.get("prompt")
     options = request.prompt_options or {}
     if not isinstance(prompt, str) or not prompt or options.get("raw"):
-        return
+        return None
+    from prompt_programs import session as fluent_session
+    profile_id = get_current_profile()
+    cleaned_scope = fluent_session.normalize_scope_key(options.get("fluentScopeKey"))
+    if initial_fluent_gen is None and cleaned_scope:
+        initial_fluent_gen = fluent_session.scope_generation(cleaned_scope, profile_id=profile_id)
     program_opts = options.get("program")
-    if not (isinstance(program_opts, dict) and program_opts.get("enabled")
-            and prompt_enhance_context(parameters, request.tool_id, request.task_type, options)["program_supported"]):
-        return
+    slots_enabled = (
+        isinstance(program_opts, dict)
+        and bool(program_opts.get("enabled"))
+        and prompt_enhance_context(parameters, request.tool_id, request.task_type, options)["program_supported"]
+    )
+    auto_improve = options.get("autoImprove") or {}
+    translate_opts = options.get("translate") or {}
+    wants_llm = bool(auto_improve.get("enabled")) or bool(
+        translate_opts.get("enabled") and translate_opts.get("language")
+    )
+    bound_session_id = (
+        await _bind_submit_fluent_session(
+            cleaned_scope,
+            profile_id=profile_id,
+            project_id=request.project_id,
+            initial_fluent_gen=initial_fluent_gen,
+        )
+        if cleaned_scope and (slots_enabled or wants_llm)
+        else None
+    )
+    if not slots_enabled:
+        return bound_session_id
     from prompt_programs.choices import modes
-    await _read_slots(prompt, profile_id=get_current_profile(), project_id=request.project_id,
+    read_kwargs: Dict[str, Any] = {}
+    if bound_session_id:
+        read_kwargs["session_id"] = bound_session_id
+    await _read_slots(prompt, profile_id=profile_id, project_id=request.project_id,
                       modes=modes(program_opts.get("choices")), elements=_fluent_elements(options),
-                      variety=_fluent_variety(options, program_opts))
+                      variety=_fluent_variety(options, program_opts),
+                      scope_key=cleaned_scope, **read_kwargs)
+    return bound_session_id
 
 
 def _child_failure_message(e: BaseException) -> str:
@@ -528,6 +602,8 @@ async def _queue_children_as_ready(
     request,
     create: _CreateChild,
     before_first: Callable[[], Awaitable[None]],
+    *,
+    initial_fluent_gen: Optional[Tuple[int, int]] = None,
 ) -> Tuple[List[int], bool]:
     """Every child through the generate-time prompt pipeline, each queued as soon as its
     own prompt is ready (in order among those ready together), so the first image starts
@@ -540,12 +616,22 @@ async def _queue_children_as_ready(
     prompt has succeeded nothing is queued, and if none does (the chat model is missing or
     unreachable, say) the submit fails with the first child's error.
     `before_first` runs once, just before the first job is made."""
+    if initial_fluent_gen is None:
+        initial_fluent_gen = _capture_fluent_generation(request.prompt_options)
+    batch_session_id: Optional[str] = None
     if children:
-        await _batch_prompt_preflight(children[0], request)
+        batch_session_id = await _batch_prompt_preflight(
+            children[0], request, initial_fluent_gen=initial_fluent_gen,
+        )
     gate = asyncio.Semaphore(_BATCH_PROMPT_CONCURRENCY)
 
     async def one(idx: int, parameters: Dict[str, Any]) -> Dict[str, Any]:
         async with gate:
+            pipeline_extra: Dict[str, Any] = {}
+            if batch_session_id:
+                pipeline_extra["fluent_session_id"] = batch_session_id
+            if initial_fluent_gen is not None:
+                pipeline_extra["initial_fluent_gen"] = initial_fluent_gen
             return await _apply_generation_prompt_pipeline(
                 parameters,
                 tool_id=request.tool_id,
@@ -554,6 +640,7 @@ async def _queue_children_as_ready(
                 prompt_preload=_prompt_preload_for_batch_index(request, idx),
                 generator_instance_id=request.generator_instance_id,
                 project_id=request.project_id,
+                **pipeline_extra,
             )
 
     # The batch's one tile hears which prompt step is running (prompt_stage); each child's
@@ -637,6 +724,8 @@ def prompt_enhance_context(
     task_type: Optional[str],
     prompt_options: Optional[Dict[str, Any]],
     audio_media_ids: frozenset = frozenset(),
+    *,
+    input_image_count: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Everything the enhancer needs to know about this generation, in one place:
     the model and its style, video/audio, the input images, the canvas. Used by the
@@ -656,8 +745,11 @@ def prompt_enhance_context(
         input_media_ids = _prompt_input_media_ids(parameters)
     is_video = "video" in effective_task
     is_audio = effective_task in _AUDIO_TASK_TYPES
-    input_image_count = _prompt_input_image_count(parameters, schema_props, effective_task)
-    mode = enhancement_mode(family, is_video=is_video, is_image_edit=input_image_count > 0 and not is_video, is_audio=is_audio)
+    if input_image_count is not None:
+        resolved_image_count = 0 if is_video else max(0, int(input_image_count))
+    else:
+        resolved_image_count = _prompt_input_image_count(parameters, schema_props, effective_task)
+    mode = enhancement_mode(family, is_video=is_video, is_image_edit=resolved_image_count > 0 and not is_video, is_audio=is_audio)
     if is_ideogram4(model_vendor, model):
         mode = "ideogram"
     return {
@@ -673,7 +765,7 @@ def prompt_enhance_context(
         "enhance": {
             "is_video": is_video,
             "is_audio": is_audio,
-            "input_image_count": input_image_count,
+            "input_image_count": resolved_image_count,
             "audio_conditioned": _prompt_audio_conditioned(parameters, schema_props),
             "media_id": _prompt_media_id(parameters, effective_task),
             "h3_task": h3[0],
@@ -701,6 +793,8 @@ async def _apply_generation_prompt_pipeline(
     project_id: Optional[int] = None,
     forever: bool = False,
     improve_outcome: Optional[Dict[str, Any]] = None,
+    fluent_session_id: Optional[str] = None,
+    initial_fluent_gen: Optional[Tuple[int, int]] = None,
 ) -> Dict[str, Any]:
     """`improve_outcome`, when passed, receives what classic Improve did (see
     run_prompt_pipeline's `outcome`), e.g. a fallback to the prompt as given."""
@@ -708,15 +802,23 @@ async def _apply_generation_prompt_pipeline(
     if not isinstance(prompt, str):
         return parameters
 
+    profile_id = get_current_profile()
+    if initial_fluent_gen is None:
+        initial_fluent_gen = _capture_fluent_generation(prompt_options, profile_id)
+
     from prompt_pipeline import run_prompt_pipeline
+
+    from prompt_programs import session as fluent_session
+    fluent_scope_key = fluent_session.normalize_scope_key((prompt_options or {}).get("fluentScopeKey"))
 
     # A client-supplied preload wins if present (manual/legacy submits). Forever
     # mode no longer sends one - it registers intent via the prompt warm pool
     # instead, so fall back to whatever the server has kept warm for this
     # generator instance. Either way, a miss just means the synchronous
     # enhance-at-submit path below runs, exactly like today with no preload.
-    effective_preload = prompt_preload
-    if effective_preload is None and generator_instance_id:
+    # A preload never saw a scoped Fluent session (same rule as run_prompt_pipeline).
+    effective_preload = None if fluent_scope_key else prompt_preload
+    if effective_preload is None and generator_instance_id and not fluent_scope_key:
         from generation_queue import get_generation_queue
         try:
             effective_preload = get_generation_queue().consume_prompt_warm_pool(generator_instance_id)
@@ -727,7 +829,6 @@ async def _apply_generation_prompt_pipeline(
             log.warning(f"Prompt warm pool consume failed for {generator_instance_id}: {e}")
             effective_preload = None
 
-    profile_id = get_current_profile()
     db = get_database_registry().get_database(profile_id)
     ctx = prompt_enhance_context(parameters, tool_id, task_type, prompt_options,
                                  await keyframe_audio_media_ids(parameters, profile_id))
@@ -785,12 +886,41 @@ async def _apply_generation_prompt_pipeline(
     # That is the user's intent: asked once, about the prompt as typed (before any draw
     # or fill), and handed to every improve this submit makes.
     from routes.prompt_enhancement import _EDIT_MODES
+    needs_roles = enhance_on and level != "off" and ctx["mode"] in _EDIT_MODES and not ideogram_json
+    translate_opts = (prompt_options or {}).get("translate") or {}
+    wants_translate = (
+        not raw
+        and bool(translate_opts.get("enabled") and translate_opts.get("language"))
+        and ctx["enhance"].get("h3_task") is None
+    )
+    needs_pipeline_llm = (
+        (
+            enhance_on
+            and not ideogram_json
+            and effective_preload is None
+            and (level != "off" or ctx["enhance"].get("h3_task") is not None or ctx["mode"] == "minimax-h3")
+        )
+        or wants_translate
+        or (enhance_on and ideogram_json)
+    )
+    submit_session_id: Optional[str] = fluent_session_id if fluent_scope_key else None
+    if fluent_scope_key and not submit_session_id and (needs_roles or fluent or needs_pipeline_llm):
+        submit_session_id = await _bind_submit_fluent_session(
+            fluent_scope_key,
+            profile_id=profile_id,
+            project_id=project_id,
+            initial_fluent_gen=initial_fluent_gen,
+        )
     input_roles = None
-    if enhance_on and level != "off" and ctx["mode"] in _EDIT_MODES and not ideogram_json:
+    if needs_roles:
         from input_roles import roles_for_submit, to_json
+        role_kwargs: Dict[str, Any] = {}
+        if submit_session_id:
+            role_kwargs["session_id"] = submit_session_id
         input_roles = to_json(await roles_for_submit(
             prompt=parameters["prompt"], instructions=(auto_improve.get("instructions") or "").strip() or None,
-            count=ctx["enhance"].get("input_image_count", 0), project_id=project_id))
+            count=ctx["enhance"].get("input_image_count", 0), project_id=project_id,
+            scope_key=fluent_scope_key, profile_id=profile_id, **role_kwargs))
     # The elements attached on the tool (elements/resolver.py): what Enhance and Fluent's
     # per-image writer must keep. Enhance off sends the prompt as typed; the elements'
     # references and LoRAs are already in the parameters either way.
@@ -807,6 +937,8 @@ async def _apply_generation_prompt_pipeline(
         level=level,
         input_roles=input_roles,
     )
+    if submit_session_id:
+        pipeline["session_id"] = submit_session_id
     ahead: Dict[str, Any] = {}
     if fluent:
         # Generate forever: the pool's draws come improved ahead, under a signature of
@@ -814,23 +946,44 @@ async def _apply_generation_prompt_pipeline(
         improve_ahead = None
         if forever and generator_instance_id:
             improve_ahead = {"signature": await improve_signature(pipeline, ctx["mode"]), "pipeline": pipeline}
+        slot_kwargs: Dict[str, Any] = {}
+        if submit_session_id:
+            slot_kwargs["session_id"] = submit_session_id
         program_run, prompt, fixed_spans = await _run_slots(
             prompt, program_opts, project_id=project_id, profile_id=profile_id,
             hot_draws_for=generator_instance_id if forever else None,
             improve_ahead=improve_ahead, ahead=ahead,
             elements=_fluent_elements(prompt_options),
             variety=_fluent_variety(prompt_options, program_opts),
+            scope_key=fluent_scope_key,
+            **slot_kwargs,
         )
     filled: Optional[str] = None
     if direct_improve:
+        direct_session_live = True
+        if fluent_scope_key and submit_session_id:
+            direct_session_live = await fluent_session.is_session_live(
+                fluent_scope_key, submit_session_id, profile_id=profile_id
+            )
         improve_ahead = None
-        if forever and generator_instance_id:
+        if forever and generator_instance_id and direct_session_live:
             improve_ahead = {"signature": await improve_signature(pipeline, ctx["mode"]), "pipeline": pipeline}
+            if fluent_scope_key and submit_session_id:
+                direct_session_live = await fluent_session.is_session_live(
+                    fluent_scope_key, submit_session_id, profile_id=profile_id
+                )
+                if not direct_session_live:
+                    improve_ahead = None
         prompt, fixed_spans = _direct_fill(prompt, profile_id=profile_id, project_id=project_id,
-                                           hot_fills_for=generator_instance_id if forever else None,
+                                           hot_fills_for=generator_instance_id if (forever and direct_session_live) else None,
                                            improve_ahead=improve_ahead, ahead=ahead)
         filled = prompt
     settings = {k: v for k, v in pipeline.items() if k != "prompt_options"}
+    if ahead and fluent_scope_key and submit_session_id:
+        if not await fluent_session.is_session_live(
+            fluent_scope_key, submit_session_id, profile_id=profile_id
+        ):
+            ahead.clear()
     if ahead:
         log.info("[prompt-program] hot draw, improved ahead: no model call at submit")
         processed_prompt = ahead["sent"]
@@ -935,7 +1088,9 @@ def _slots_failed(e: Exception) -> HTTPException:
 
 async def _read_slots(prompt: str, *, profile_id: Optional[str], project_id: Optional[int],
                       modes: Optional[Dict[str, str]] = None, elements: str = "",
-                      variety: Optional[float] = None) -> Optional[Dict[str, Any]]:
+                      variety: Optional[float] = None,
+                      scope_key: Optional[str] = None,
+                      session_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """The prompt's slots as they stand now (prompt_programs.slots.current): never waits on the
     slot reader or narrowing, and starts reading whatever isn't read yet for later images. Only
     a prompt too long to read fails, as _slots_failed. `modes`: the slots the user chose to flesh
@@ -943,9 +1098,12 @@ async def _read_slots(prompt: str, *, profile_id: Optional[str], project_id: Opt
     from prompt_programs import slots
     from prompt_programs.program import ProgramError
 
+    extra: Dict[str, Any] = {}
+    if session_id:
+        extra["session_id"] = session_id
     try:
         return await slots.current(prompt, profile_id=profile_id, project_id=project_id, modes=modes, elements=elements,
-                                   variety=variety)
+                                   variety=variety, scope_key=scope_key, **extra)
     except ProgramError as e:
         raise _slots_failed(e) from None
 
@@ -961,6 +1119,8 @@ async def _run_slots(
     ahead: Optional[Dict[str, Any]] = None,
     elements: str = "",
     variety: Optional[float] = None,
+    scope_key: Optional[str] = None,
+    session_id: Optional[str] = None,
 ) -> Tuple[Optional[Dict[str, Any]], str, Optional[List[Tuple[int, int, str]]]]:
     """One image's draw of its prompt's slots and lists: (the record stored with the image,
     the filled prompt, where each drawn value stands in it). The filled prompt is the
@@ -980,8 +1140,11 @@ async def _run_slots(
 
     choices = dict(program_opts.get("choices") or {})
     eff_variety = variety if variety is not None else program_opts.get("variety")
+    read_extra: Dict[str, Any] = {}
+    if session_id:
+        read_extra["session_id"] = session_id
     entry = await _read_slots(prompt, profile_id=profile_id, project_id=project_id, modes=modes(choices),
-                              elements=elements, variety=eff_variety)
+                              elements=elements, variety=eff_variety, scope_key=scope_key, **read_extra)
     if not entry or not entry.get("key"):
         return None, prompt, None
     attach_writer(entry, profile_id)
@@ -995,11 +1158,12 @@ async def _run_slots(
     # seed, not recomputed.
     seeded = program_opts.get("draw_seed") is not None
     seed = draw_seed(program_opts.get("draw_seed"))
+    replay_key = entry.get("replay_key") or entry["key"]
     from prompt_programs.fluent import _store
     store = _store(profile_id)
     if store is not None and seeded:
         try:
-            fixed = {**store.seeded(entry["key"], seed), **(fixed or {})} or None
+            fixed = {**store.seeded(replay_key, seed), **(fixed or {})} or None
         except ValueError:
             pass
     try:
@@ -1011,9 +1175,16 @@ async def _run_slots(
         await await_judge(entry, project_id=project_id)
         hot = None
         if hot_draws_for and program_opts.get("draw_seed") is None and not fixed:
-            hot = _take_hot_draw(hot_draws_for, entry, pins=pins, edits=edits, chosen=chosen,
-                                 profile_id=profile_id, project_id=project_id, improve_ahead=improve_ahead,
-                                 variety=eff_variety)
+            warm_live = True
+            if scope_key and session_id:
+                from prompt_programs import session as fluent_session
+                warm_live = await fluent_session.is_session_live(
+                    scope_key, session_id, profile_id=profile_id
+                )
+            if warm_live:
+                hot = _take_hot_draw(hot_draws_for, entry, pins=pins, edits=edits, chosen=chosen,
+                                     profile_id=profile_id, project_id=project_id, improve_ahead=improve_ahead,
+                                     variety=eff_variety)
         if hot is not None:
             result, fix = hot["result"], hot["fix"]
             if ahead is not None and isinstance(hot.get("sent"), str):
@@ -1030,8 +1201,8 @@ async def _run_slots(
             if store is not None:
                 slots_of = {s["id"] for s in entry.get("slots") or []} | {p["id"] for p in entry.get("picks") or []}
                 try:
-                    store.remember(entry["key"], seed, {d.id: str(d.value) for d in result.draws
-                                                         if d.id in slots_of and d.value is not None})
+                    store.remember(replay_key, seed, {d.id: str(d.value) for d in result.draws
+                                                      if d.id in slots_of and d.value is not None})
                 except (OSError, ValueError) as e:
                     log.warning(f"[prompt-program] remembering draw seed {seed} failed: {e}")
     except Exception as e:
@@ -1040,7 +1211,8 @@ async def _run_slots(
             raise
         raise _slots_failed(failure) from None
     spans = spans_of(result)
-    record = {"key": entry["key"], "version": entry.get("version"), **result.to_dict(),
+    record = {"key": entry["key"], "replay_key": entry.get("replay_key") or entry["key"],
+              "version": entry.get("version"), **result.to_dict(),
               "choices": choices, "filled": result.prompt, "spans": [list(s) for s in spans]}
     if fix is not None:
         record["fix"] = fix
@@ -2450,6 +2622,7 @@ async def submit_generation_job(
 ):
     """Submit a new generation job to the queue."""
     from generation_queue import get_generation_queue
+    initial_fluent_gen = _capture_fluent_generation(request.prompt_options)
     generation_queue = get_generation_queue()
     provider_id = _provider_id_for_tool(request.tool_id)
     reservation_handed_to_queue = False
@@ -2476,6 +2649,7 @@ async def submit_generation_job(
                 generator_instance_id=request.generator_instance_id,
                 project_id=request.project_id,
                 forever=_should_consume_forever_reservation(request),
+                initial_fluent_gen=initial_fluent_gen,
             )
         if request.prompt_metadata:
             parameters["prompt_metadata"] = request.prompt_metadata.model_dump()
@@ -2550,6 +2724,7 @@ async def submit_batch_jobs(
     from structured_media import get_set_item_ids
     import itertools
 
+    initial_fluent_gen = _capture_fluent_generation(request.prompt_options)
     generation_queue = get_generation_queue()
     provider_id = _provider_id_for_tool(request.tool_id)
     reservation_handed_to_queue = False
@@ -2706,7 +2881,9 @@ async def submit_batch_jobs(
                 return await generation_queue.submit_batch_job(**fields)
             return await generation_queue.submit_failed_batch_job(**fields, error=error)
 
-        job_ids, any_failed = await _queue_children_as_ready(prepared_jobs, request, create, before_first)
+        job_ids, any_failed = await _queue_children_as_ready(
+            prepared_jobs, request, create, before_first, initial_fluent_gen=initial_fluent_gen,
+        )
         if any_failed:
             background_tasks.add_task(_settle_batch, generation_queue, batch_id, get_current_profile())
 
@@ -2821,6 +2998,7 @@ async def submit_media_batch_jobs(
     """
     from generation_queue import get_generation_queue
 
+    initial_fluent_gen = _capture_fluent_generation(request.prompt_options)
     generation_queue = get_generation_queue()
 
     field = request.batch_input.field
@@ -3007,7 +3185,9 @@ async def submit_media_batch_jobs(
                 return await generation_queue.submit_batch_job(**fields)
             return await generation_queue.submit_failed_batch_job(**fields, error=error)
 
-        job_ids, any_failed = await _queue_children_as_ready(prepared_jobs, request, create, before_first)
+        job_ids, any_failed = await _queue_children_as_ready(
+            prepared_jobs, request, create, before_first, initial_fluent_gen=initial_fluent_gen,
+        )
         if any_failed:
             background_tasks.add_task(_settle_batch, generation_queue, batch_id, get_current_profile())
 

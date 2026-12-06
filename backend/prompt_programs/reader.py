@@ -735,6 +735,8 @@ async def read_part(parsed: Parsed, kind: str, n: int, *, ask: Ask, project_id: 
             why = _unusable(parsed, n, slots[n]) or ""
             if not why:
                 if cache is not None:
+                    if not isinstance(slots[n].get("seen"), dict):
+                        slots[n] = {**slots[n], "seen": seen_in(parsed, seg)}
                     cache.put_raw(key, {k: v for k, v in slots[n].items() if k != "n"})
                 return slots[n]
         elif kind == "list" and n in lists:

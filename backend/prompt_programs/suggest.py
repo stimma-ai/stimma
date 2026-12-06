@@ -416,13 +416,26 @@ EMPTY: Dict[str, List[Dict[str, Any]]] = {"phrases": [], "adds": []}
 
 async def suggest(prompt: str, ask: Optional[Ask] = None, cache: Optional[NarrowCache] = None,
                   project_id: Optional[int] = None, model: str = "", raw: bool = False,
-                  previous: Optional[Dict[str, Any]] = None) -> Dict[str, List[Dict[str, Any]]]:
+                  previous: Optional[Dict[str, Any]] = None, *,
+                  scope_key: Optional[str] = None, profile_id: Optional[str] = None,
+                  session_id: Optional[str] = None) -> Dict[str, List[Dict[str, Any]]]:
     """{"phrases": [{from, to, text, kind, way, mode, label}], "adds": [{key, label, at, text}]} for the
     prompt as sent. No call for an empty prompt (or only comment lines) or Raw mode.
-    The checked reply is cached by the exact prompt; a reply that can't be read twice gives
-    nothing and isn't cached."""
+    When `scope_key` is set, runs as a turn in the tab's Fluent parent session and bypasses the
+    cross-session disk cache so session context is never hidden."""
     if raw or not _body(prompt):
         return {k: [] for k in EMPTY}
+    from prompt_programs import session
+    cleaned_scope = session.normalize_scope_key(scope_key)
+    if cleaned_scope:
+        cache = None
+        if ask is None:
+            sid = session_id or await session.live_session_id(
+                cleaned_scope, profile_id=profile_id, project_id=project_id, create=True
+            )
+            if not sid:
+                return {k: [] for k in EMPTY}
+            ask = session.parent_ask(cleaned_scope, profile_id=profile_id, session_id=sid)
     ask = ask or ask_model
     key = suggest_key(prompt, model, previous)
     if cache is not None:
@@ -432,7 +445,10 @@ async def suggest(prompt: str, ask: Optional[Ask] = None, cache: Optional[Narrow
     messages: List[Dict[str, Any]] = [{"role": "system", "content": SUGGEST_SYSTEM},
                                       {"role": "user", "content": _turn(prompt, previous)}]
     for attempt in range(2):
-        reply = await ask(messages, project_id, SUGGEST_TOKENS)
+        try:
+            reply = await ask(messages, project_id, SUGGEST_TOKENS)
+        except session.StaleSessionError:
+            return {k: [] for k in EMPTY}
         got = _json_object(reply)
         if got is not None:
             checked = check_suggestions(prompt, got, previous)
@@ -448,14 +464,27 @@ async def suggest(prompt: str, ask: Optional[Ask] = None, cache: Optional[Narrow
 
 
 async def kind_of(prompt: str, start: int, end: int, ask: Optional[Ask] = None, cache: Optional[NarrowCache] = None,
-                  project_id: Optional[int] = None, model: str = "") -> str:
+                  project_id: Optional[int] = None, model: str = "", *,
+                  scope_key: Optional[str] = None, profile_id: Optional[str] = None,
+                  session_id: Optional[str] = None) -> str:
     """The wider kind of the words at prompt[start:end] ("hairstyle" for "short bob"), for Add
     Variety; "" when there is nothing wider (the model says "none", or gives the words back) or it
-    can't be said. Every answer the model gives is cached by the prompt and the span, the empty
-    ones too, so words with nothing wider aren't asked about again."""
+    can't be said. When `scope_key` is set, runs in the tab's Fluent parent session and bypasses
+    the cross-session disk cache."""
     words = prompt[start:end].strip() if 0 <= start < end <= len(prompt) else ""
     if not words or _MARKS.search(words):
         return ""
+    from prompt_programs import session
+    cleaned_scope = session.normalize_scope_key(scope_key)
+    if cleaned_scope:
+        cache = None
+        if ask is None:
+            sid = session_id or await session.live_session_id(
+                cleaned_scope, profile_id=profile_id, project_id=project_id, create=True
+            )
+            if not sid:
+                return ""
+            ask = session.parent_ask(cleaned_scope, profile_id=profile_id, session_id=sid)
     ask = ask or ask_model
     key = hashlib.sha256(json.dumps([SUGGEST_VERSION, "kind", model, prompt, start, end],
                                     ensure_ascii=False).encode("utf-8")).hexdigest()[:32]
@@ -464,8 +493,11 @@ async def kind_of(prompt: str, start: int, end: int, ask: Optional[Ask] = None, 
         if isinstance(hit, dict) and isinstance(hit.get("kind"), str):
             return hit["kind"]
     turn = f"The prompt:\n{hidden(prompt)}\n\nThe phrase: {words}"
-    reply = await ask([{"role": "system", "content": KIND_SYSTEM}, {"role": "user", "content": turn}],
-                      project_id, KIND_TOKENS)
+    try:
+        reply = await ask([{"role": "system", "content": KIND_SYSTEM}, {"role": "user", "content": turn}],
+                          project_id, KIND_TOKENS)
+    except session.StaleSessionError:
+        return ""
     first = str(reply or "").strip().splitlines()[0] if str(reply or "").strip() else ""
     kind = _kind(first.strip().strip('"\'').strip(".").strip('"\''))
     # "none" is the answer that there is nothing wider; so is the words given back.

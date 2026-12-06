@@ -22,7 +22,7 @@ import asyncio
 import hashlib
 import json
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from core.logging import get_logger
 
@@ -36,7 +36,7 @@ NONE = "none"                            # the reading of anyone in a prompt tha
 RETRY_LEAD = "Answer this once more: an earlier reply could not be read.\n\n"
 READING_TOKENS = 40
 
-READING_SYSTEM = """You read an image prompt and say how old a reader would naturally picture a person in it.
+_READING_RULES = """You read an image prompt and say how old a reader would naturally picture a person in it.
 
 Answer with one of:
 - "child": under 13.
@@ -68,10 +68,18 @@ Examples:
 - "a woman in a red coat", said of "a woman": adult
 - "a girl with a braid, watercolor", said of "a girl": adult
 - "a woman pushing a stroller", said of "anyone in the prompt": child
-- "a lighthouse on a rocky coast", said of "anyone in the prompt": none
+- "a lighthouse on a rocky coast", said of "anyone in the prompt": none"""
 
-Reply with only a JSON object: {"age": "child"}, {"age": "teenager"} or {"age": "adult"}; for
-anyone in the prompt, {"age": "none"} when it shows no one."""
+READING_SYSTEM = (
+    _READING_RULES
+    + '\n\nReply with only a JSON object: {"age": "child"}, {"age": "teenager"} or {"age": "adult"}; for\n'
+    'anyone in the prompt, {"age": "none"} when it shows no one.'
+)
+
+READING_BATCH_SYSTEM = (
+    _READING_RULES
+    + "\n\nReply with only a single JSON object matching the exact schema requested in the user message."
+)
 
 READING_QUESTION = "How old would a reader naturally picture this person?"
 
@@ -184,5 +192,181 @@ async def reading(person: str, prompt: str, cache: Any, ask: Any, project_id: Op
         return None
 
 
-__all__ = ["AGES_VERSION", "ANYONE", "NONE", "READING_SYSTEM", "STAGES", "YOUNG", "parse_reading", "reading",
-           "reading_messages"]
+def _parse_reading_batch_partial(
+    reply: str,
+    person_ids: Sequence[str],
+) -> Tuple[Dict[str, str], Optional[str]]:
+    """Extract every valid ``anyone`` and per-slot stage from a batched age-reading reply
+    without discarding partial valid answers."""
+    text = re.sub(r"<think>.*?</think>", "", reply or "", flags=re.S)
+    decoder = json.JSONDecoder()
+    found_any: Optional[str] = None
+    found_people: Dict[str, str] = {}
+    wanted = set(person_ids)
+    for i, ch in enumerate(text):
+        if ch != "{":
+            continue
+        try:
+            got, _ = decoder.raw_decode(text, i)
+        except ValueError:
+            continue
+        if not isinstance(got, dict):
+            continue
+        if found_any is None:
+            any_raw = got.get("anyone")
+            any_val = str(any_raw).strip().lower() if isinstance(any_raw, str) else ""
+            if any_val in (*STAGES, NONE):
+                found_any = any_val
+        raw_people = got.get("people") if isinstance(got.get("people"), dict) else {}
+        for sid in wanted:
+            if sid in found_people:
+                continue
+            val = raw_people.get(sid)
+            sval = str(val).strip().lower() if isinstance(val, str) else ""
+            if sval in STAGES:
+                found_people[sid] = sval
+    return found_people, found_any
+
+
+def parse_reading_batch(reply: str, person_ids: Sequence[str]) -> Optional[Tuple[Dict[str, str], str]]:
+    """Parse one JSON object ``{"anyone": "...", "people": {"<id>": "..."}}`` from a batched
+    age-reading turn. Returns ``(people_map, anyone)`` or ``None`` if incomplete/unreadable."""
+    got_people, got_any = _parse_reading_batch_partial(reply, person_ids)
+    if got_any is None or any(sid not in got_people for sid in person_ids):
+        return None
+    return {sid: got_people[sid] for sid in person_ids}, got_any
+
+
+def _batch_user_body(prompt: str, people: Dict[str, str], *, ask_anyone: bool) -> str:
+    lines = [f"The prompt:\n{prompt.strip()}"]
+    if people:
+        lines.append("\nPerson parts to classify by id:")
+        for sid, words in people.items():
+            lines.append(f'- "{sid}": "{words.strip()}"')
+    elif ask_anyone:
+        lines.append('\nThere are no person parts to classify individually; classify only "anyone".')
+    if ask_anyone and people:
+        lines.append(
+            "\nReply with ONLY one JSON object: "
+            '{"anyone": "child"|"teenager"|"adult"|"none", "people": {"<id>": "child"|"teenager"|"adult", ...}}.'
+        )
+    elif ask_anyone:
+        lines.append(
+            "\nReply with ONLY one JSON object: "
+            '{"anyone": "child"|"teenager"|"adult"|"none", "people": {}}.'
+        )
+    else:
+        lines.append(
+            "\nReply with ONLY one JSON object for the missing person parts: "
+            '{"people": {"<id>": "child"|"teenager"|"adult", ...}}.'
+        )
+    return "\n".join(lines)
+
+
+async def reading_batch(
+    people: Dict[str, str],
+    prompt: str,
+    cache: Any,
+    ask: Any,
+    project_id: Optional[int] = None,
+    *,
+    timeout: Optional[float] = None,
+) -> Tuple[Dict[str, Optional[str]], Optional[str], bool]:
+    """Read the natural age stage for ``anyone in the prompt`` and every person slot in ONE turn
+    (for the Fluent parent session). Returns ``(people_stages, anyone_stage, answered)`` where
+    ``answered`` is False only on a cache-only miss (``ask is None``). Never raises."""
+    key_blob = json.dumps([AGES_VERSION, "batch", sorted(people.items()), re.sub(r"\s+", " ", prompt.strip().lower())],
+                          ensure_ascii=False)
+    key = "b" + hashlib.sha256(key_blob.encode("utf-8")).hexdigest()[:31]
+    found_any: Optional[str] = None
+    found_people: Dict[str, str] = {}
+    if cache is not None:
+        hit = cache.get_raw(key)
+        if isinstance(hit, dict) and isinstance(hit.get("people"), dict) and "anyone" in hit:
+            if not hit.get("partial"):
+                return {sid: hit["people"].get(sid) for sid in people}, hit.get("anyone"), True
+            if ask is None:
+                return {sid: hit["people"].get(sid) for sid in people}, hit.get("anyone"), True
+            cached_any = hit.get("anyone")
+            if cached_any in STAGES or cached_any == NONE:
+                found_any = cached_any
+            for sid, stage in hit["people"].items():
+                if sid in people and stage in STAGES:
+                    found_people[sid] = stage
+    if ask is None:
+        return {sid: None for sid in people}, None, False
+    unreadable = False
+    last_failed = False
+    loop = asyncio.get_running_loop()
+    deadline = (loop.time() + float(timeout)) if timeout is not None else None
+    for attempt in range(2):
+        need_any = found_any is None
+        need_people = {sid: words for sid, words in people.items() if sid not in found_people}
+        user_body = _batch_user_body(prompt, need_people, ask_anyone=need_any)
+        if attempt:
+            user_body = RETRY_LEAD + user_body
+        msgs = [{"role": "system", "content": READING_BATCH_SYSTEM}, {"role": "user", "content": user_body}]
+        try:
+            coro = ask(msgs, project_id, max(READING_TOKENS, 40 + 24 * len(need_people)))
+            if deadline is not None:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    coro.close()
+                    log.warning(f"[ages] batched reading timed out before try {attempt + 1}")
+                    last_failed = True
+                    break
+                reply = await asyncio.wait_for(coro, timeout=remaining)
+            else:
+                reply = await coro
+            last_failed = False
+        except TimeoutError:
+            log.warning(f"[ages] batched reading timed out (try {attempt + 1})")
+            last_failed = True
+            break
+        except Exception as e:
+            log.warning(f"[ages] batched reading failed (try {attempt + 1}): {e}")
+            last_failed = True
+            continue
+        got_people, got_any = _parse_reading_batch_partial(reply, list(need_people.keys()))
+        if need_any and got_any is not None:
+            found_any = got_any
+        for sid, stage in got_people.items():
+            found_people.setdefault(sid, stage)
+        if found_any is not None and len(found_people) == len(people):
+            out_people = {sid: found_people[sid] for sid in people}
+            if cache is not None:
+                try:
+                    cache.put_raw(key, {"people": out_people, "anyone": found_any})
+                except OSError:
+                    pass
+            return out_people, found_any, True
+        unreadable = True
+    if unreadable and not last_failed:
+        fallback_people = {sid: found_people.get(sid, "adult") for sid in people}
+        if found_any is not None:
+            fallback_any = found_any
+        elif "child" in fallback_people.values():
+            fallback_any = "child"
+        elif "teenager" in fallback_people.values():
+            fallback_any = "teenager"
+        else:
+            fallback_any = "adult" if people else "none"
+        if cache is not None:
+            try:
+                cache.put_raw(key, {"people": fallback_people, "anyone": fallback_any})
+            except OSError:
+                pass
+        return fallback_people, fallback_any, True
+    # Preserve any valid partial classifications in cache (marked partial so the next live
+    # poll retries only the missing entries while cache-only polls retain what was classified).
+    has_any = (found_any is not None) or bool(found_people)
+    if has_any and cache is not None:
+        try:
+            cache.put_raw(key, {"people": dict(found_people), "anyone": found_any, "partial": True})
+        except OSError:
+            pass
+    return {sid: found_people.get(sid) for sid in people}, found_any, has_any
+
+
+__all__ = ["AGES_VERSION", "ANYONE", "NONE", "READING_BATCH_SYSTEM", "READING_SYSTEM", "STAGES", "YOUNG",
+           "parse_reading", "parse_reading_batch", "reading", "reading_batch", "reading_messages"]

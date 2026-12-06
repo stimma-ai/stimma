@@ -674,9 +674,8 @@ OFF = ("", "off", "none")
 
 
 def fix_mode(model: Optional[str]) -> str:
-    """fix_model's meaning: "off" ("", off, none), "default" (the pinned pick judge, with the
-    Tool View model standing in until it's loaded: the default), or "dir" (a local
-    classifier's directory: evals)."""
+    """fix_model's meaning: "off" ("", off, none), "default" (the pinned local pick judge),
+    or "dir" (a local classifier's directory: evals)."""
     m = (model or "").strip().lower()
     if m in OFF:
         return "off"
@@ -704,15 +703,11 @@ def preload_judge() -> None:
 
 
 def default_judge(cfg: Any, project_id: Optional[int] = None) -> Any:
-    """The judge `fix_model: default` gives a draw now: the pinned pick judge once it's
-    loaded, else the Tool View model standing in (readied by await_judge), else None.
+    """The judge `fix_model: default` gives a draw now: the pinned local pick judge once it's
+    loaded, else None (draws pass unjudged while the local judge downloads).
     Never waits on the network; a verified copy on disk loads here (about a second)."""
-    from prompt_programs import llm_judge, pick_judge
-    j = pick_judge.ready(cfg.fix_threads)
-    if j is not None:
-        return j
-    pick_judge.note_stand_in()
-    return llm_judge.current(project_id)
+    from prompt_programs import pick_judge
+    return pick_judge.ready(cfg.fix_threads)
 
 
 def needs_judge(entry: Dict[str, Any], cfg: Any = None) -> bool:
@@ -728,11 +723,9 @@ def needs_judge(entry: Dict[str, Any], cfg: Any = None) -> bool:
 
 
 async def await_judge(entry: Dict[str, Any], cfg: Any = None, project_id: Optional[int] = None) -> None:
-    """Before drawing `entry` in a worker thread: start the pinned judge's download if it
-    isn't under way, and, while it isn't loaded, make the stand-in judge for the Tool View
-    model on this event loop, so the worker's fix pass can hand its calls back here. Never
-    waits on the download, never raises: without a judge the draw ships unjudged and its
-    record says so."""
+    """Before drawing `entry` in a worker thread: start the pinned local pick judge's download
+    if it isn't under way. Never waits on the download, never raises: while the local judge
+    isn't loaded yet, the draw ships unjudged and its record says so."""
     import asyncio
     try:
         if cfg is None:
@@ -740,11 +733,8 @@ async def await_judge(entry: Dict[str, Any], cfg: Any = None, project_id: Option
             cfg = settings()
         if not needs_judge(entry, cfg):
             return
-        from prompt_programs import llm_judge, pick_judge
+        from prompt_programs import pick_judge
         pick_judge.kick(cfg.fix_threads)
-        if pick_judge.loaded(cfg.fix_threads):
-            return
-        await llm_judge.ready(project_id)
     except asyncio.CancelledError:
         raise
     except Exception as e:
@@ -752,17 +742,12 @@ async def await_judge(entry: Dict[str, Any], cfg: Any = None, project_id: Option
 
 
 def judge_identity(cfg: Any, project_id: Optional[int] = None) -> str:
-    """The configured judge as a draw depends on it: off, the pinned judge's version and
-    readiness (or the Tool View model standing in), or a model directory. Part of the
-    hot-draw signature."""
+    """The configured judge as a draw depends on it: off, the pinned local pick judge's
+    version and readiness, or a model directory. Part of the hot-draw signature."""
     mode = fix_mode(cfg.fix_model)
     if mode == "default":
-        from prompt_programs import llm_judge, pick_judge
-        pinned = pick_judge.identity()
-        if pinned.endswith(":ready"):
-            return pinned
-        j = llm_judge.current(project_id)
-        return f"{pinned}|{j.version if j is not None else 'llm'}"
+        from prompt_programs import pick_judge
+        return pick_judge.identity()
     return "off" if mode == "off" else f"dir:{cfg.fix_model}"
 
 
@@ -851,13 +836,12 @@ def prescore_pool(
     min_pool: int = QUARANTINE_MIN_POOL,
 ) -> Dict[str, Score]:
     """Score candidate variants of a pool against the prompt template using a local ONNX
-    judge only (never triggers downloads and never falls back to the LLM stand-in).
+    judge only (never triggers downloads).
     Persists (broken, weirdness) metadata and soft-quarantines clearly broken variants
     (p_broken > quarantine_cut) while preserving a minimum pool floor."""
-    from prompt_programs.llm_judge import LlmJudge
     if judge is None:
         judge = ready_onnx_judge(cfg)
-    if judge is None or isinstance(judge, LlmJudge):
+    if judge is None:
         return {}
     variants = store.variants(pool_key)
     if not variants:
@@ -936,9 +920,10 @@ def _record_broken_rejections(entry: Dict[str, Any], store: Any, fix: Any) -> No
     if not vetoed:
         return
     slots = {s["id"]: s for s in entry.get("slots") or [] if isinstance(s, dict) and s.get("id")}
+    from prompt_programs.seeding import age_pending
     for sid, vals in vetoed.items():
         s = slots.get(sid)
-        if not s:
+        if not s or age_pending(entry, sid):
             continue
         pool_key = str(s.get("pool") or "")
         if pool_key and not store.has(pool_key) and s.get("stand_in"):
@@ -1024,8 +1009,7 @@ def _fixer(result: Any, *, judge: Any, redraw: Redraw, seed: int, user_prompt: s
             best = (key, rnd, cur)
         if not flagged or rnd == rounds:
             break
-        # A judge that answers in words (llm_judge) rerolls everything it refused at once: each
-        # round is a model call. A classifier's scores reroll the worst pick, one a round.
+        # A classifier's scores reroll the worst pick, one a round (custom judges can opt into reroll_all).
         target_ids = [cid for _, _, cid in flagged] if getattr(judge, "reroll_all", False) else [flagged[0][2]]
         targets = [next(d for d in cur.draws if d.id == cid) for cid in target_ids]
         for t in targets:

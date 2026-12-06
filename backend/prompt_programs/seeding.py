@@ -246,8 +246,9 @@ def seeds_of(record: Dict[str, Any]) -> V.Seeds:
         n = b.get("narrowed")
         return list(n) if isinstance(n, list) else None
     kind = vocabulary().kind(record.get("kind"))
+    folded = bool(record.get("folded"))
     if record.get("kind_of"):
-        return V.Seeds(minor=minor, young=young)   # other members of its kind, named by the writer
+        return V.Seeds(minor=minor, young=young, folded=folded)   # other members of its kind, named by the writer
     if kind is not None:
         by = {b["role"]: b for b in banks if b["role"] in ("descent", "gender", "age")}
         age = by.get("age")
@@ -263,12 +264,13 @@ def seeds_of(record: Dict[str, Any]) -> V.Seeds:
             stated=stated, minor=minor,
             answers=record.get("answers") or ({"people": record["people"]} if record.get("people") else {}),
             place=record.get("place") if isinstance(record.get("place"), dict) else None, young=young,
-            one=bool(record.get("one")))
+            one=bool(record.get("one")), folded=folded,
+            gender_pinned=bool(who and any(str(v).lower() != "any" for v in (who.get("where") or {}).values())))
     cores = [b for b in banks if b["role"] == "core"]
     lists = [(b["list"], narrowed(b)) for b in (cores or banks)]
     if record.get("one"):
-        return V.Seeds(minor=minor, young=young, one=True)
-    return V.list_seeds(lists, single=bool(cores) and len(lists) == 1, minor=minor, stated=stated, young=young)
+        return V.Seeds(minor=minor, young=young, one=True, folded=folded)
+    return V.list_seeds(lists, single=bool(cores) and len(lists) == 1, minor=minor, stated=stated, young=young, folded=folded)
 
 
 def age_basis(record: Optional[Dict[str, Any]]) -> Tuple[Optional[List[str]], Tuple[str, ...]]:
@@ -399,13 +401,18 @@ def young_marks(record: Optional[Dict[str, Any]]) -> Tuple[str, ...]:
 
 
 async def narrow_seeds(entry: Dict[str, Any], cache: Any, ask: Any, project_id: Optional[int] = None,
-                       seconds: float = 180.0, early: Any = None) -> None:
+                       seconds: float = 180.0, early: Any = None, *, fold_narrowing: bool = False) -> None:
     """Narrow every ready slot's seed lists (plan) into entry["seeds"], read how old the prompt's
     people are (entry["ages"]), and list the slots whose answers
     aren't all in yet in entry["seeds_pending"]. `ask=None` reads the cache only. A question asked
     and failed, or past `seconds`, drops that list's seeds (an age: no age seeds), never the slot.
     `early(seeds, pending, ages)`: called once the ages are in while narrowing still runs, with
     what is known then (the early unseeded writes wait for the ages: fluent.early_job). Never raises.
+
+    When `fold_narrowing=True` (the Fluent session path), per-list `narrow.subset` and scene-giver
+    LLM calls are skipped and folded into the forked variant writer; deterministic `where` filters,
+    minors policy (`ages.reading_batch` in one parent turn), adult open-age seeding, stated-descent
+    omission, and `places` heritage weighting all still run.
 
     The minors rules (stimma-plans MINORS_POLICY.md), from the reading of ages.py, asked beside the
     narrowing: each person part's and anyone in the prompt's, read in the whole prompt, so a person
@@ -447,18 +454,28 @@ async def narrow_seeds(entry: Dict[str, Any], cache: Any, ask: Any, project_id: 
             log.info(f"[seeds] {s['words']!r} has nothing to seed from: {e}")
             continue
         plans[s["id"]], words[s["id"]] = p, s["words"]
-        ctx = contexts.get(s["id"], s["words"])
-        asks[s["id"]] = [(b, job(b["list"], b["phrase"], b["about"], ctx if b.get("age") or b.get("scene") else ""))
-                         for b in p["banks"] if b["phrase"]]
-        givers = _scene_givers([vocab.leaves[b["list"]] for b in p["banks"]])
-        scene[s["id"]] = [(g, job(g.id, ctx, f"the {g.label.lower()} of the scene")) for g in givers]
+        if not fold_narrowing:
+            ctx = contexts.get(s["id"], s["words"])
+            asks[s["id"]] = [(b, job(b["list"], b["phrase"], b["about"], ctx if b.get("age") or b.get("scene") else ""))
+                             for b in p["banks"] if b["phrase"]]
+            givers = _scene_givers([vocab.leaves[b["list"]] for b in p["banks"]])
+            scene[s["id"]] = [(g, job(g.id, ctx, f"the {g.label.lower()} of the scene")) for g in givers]
     if not plans:
         entry["seeds"], entry["seeds_pending"], entry["ages"] = {}, [], None
         return
-    # The age reading, beside the narrowing (never after it): each person's and anyone in the
-    # prompt's at once.
     text = reading_text(entry)
     people = {sid: words[sid] for sid, p in plans.items() if _people_like(p["kind"])}
+    if fold_narrowing:
+        if ask is not None:
+            rd, any_, known = await A.reading_batch(people, text, cache, ask, project_id, timeout=seconds)
+        else:
+            rd, any_, known = await A.reading_batch(people, text, cache, None, project_id)
+        entry["seeds"], entry["seeds_pending"], entry["ages"] = _folded_records(
+            plans, people, rd, any_, known, home
+        )
+        return
+    # The age reading, beside the narrowing (never after it): each person's and anyone in the
+    # prompt's at once.
     stage_f = {sid: asyncio.ensure_future(A.reading(w, text, cache, ask, project_id)) for sid, w in people.items()}
     anyone_f = asyncio.ensure_future(A.reading(A.ANYONE, text, cache, ask, project_id))
     age_fs = [*stage_f.values(), anyone_f]
@@ -492,6 +509,103 @@ async def narrow_seeds(entry: Dict[str, Any], cache: Any, ask: Any, project_id: 
             f.cancel()
     entry["seeds"], entry["seeds_pending"], entry["ages"] = _records(entry, plans, asks, scene, stage_f, anyone_f,
                                                                       ask, home, final=True)
+
+
+def age_pending(entry: Dict[str, Any], sid: str) -> bool:
+    """True when ``sid`` is still waiting on age classification (prompt-wide ``anyone`` or its own
+    person stage), so its minors context is not yet known and automatic pool draws must wait."""
+    if sid not in (entry.get("seeds_pending") or []):
+        return False
+    ages = entry.get("ages")
+    if not isinstance(ages, dict):
+        return True
+    if "anyone" in ages and ages.get("anyone") is None:
+        return True
+    people = ages.get("people")
+    if isinstance(people, dict) and sid in people and people[sid] is None:
+        return True
+    return False
+
+
+def _folded_records(
+    plans: Dict[str, Dict[str, Any]],
+    people: Dict[str, str],
+    rd: Dict[str, Optional[str]],
+    any_: Optional[str],
+    known: bool,
+    home: Any,
+) -> Tuple[Dict[str, Any], List[str], Optional[Dict[str, Any]]]:
+    """Build `(seeds, pending, ages)` when seed narrowing is folded into the forked writer."""
+    from prompt_programs import ages as A
+    from prompt_programs.places import place_for
+    from prompt_programs.vocab import tags_match, vocabulary
+
+    vocab = vocabulary()
+    state: Optional[Dict[str, Any]] = None
+    if known:
+        every = [*rd.values(), any_]
+        young = any(v in A.YOUNG for v in every)
+        state = {
+            "v": A.AGES_VERSION,
+            "people": rd,
+            "anyone": any_,
+            "young": young,
+            "youngest": "child" if "child" in every else "teenager" if young else None,
+        }
+    out: Dict[str, Any] = {}
+    pending: List[str] = []
+    for sid, p in plans.items():
+        waiting = (state is None) or (any_ is None) or (sid in people and rd.get(sid) is None)
+        banks: List[Dict[str, Any]] = []
+        for b in p["banks"]:
+            leaf = vocab.leaves[b["list"]]
+            n: Optional[List[str]] = None
+            if b["role"] == "descent" and b["phrase"]:
+                # Stated descent or skin tone: don't inject contradicting world-wide descents.
+                n = []
+            elif b.get("where"):
+                within = [v.text for v in leaf.values if tags_match(v.tags, b["where"])]
+                n = within or None
+            banks.append({**b, "narrowed": n})
+        record: Dict[str, Any] = {"folded": True}
+        stage = rd.get(sid) if sid in people else None
+        if state is not None:
+            if state["young"]:
+                record["young"] = state["youngest"]
+            if sid in people and stage is not None:
+                record["stage"] = stage
+            kind = vocab.kind(p["kind"])
+            i = next((idx for idx, b in enumerate(banks) if b["role"] == "age"), None)
+            if stage in A.YOUNG:
+                grown = {lid for r in getattr(kind, "draws", ()) if r.adults for lid in _rule_lists(r, kind, {}, [])}
+                banks = [b for b in banks if b["list"] not in grown]
+                i = next((idx for idx, b in enumerate(banks) if b["role"] == "age"), None)
+                if i is not None:
+                    got = stage_ages(stage, None)
+                    banks[i] = {**banks[i], "narrowed": got}
+                    record["minor"] = got
+                banks = [staged_who(b, kind, stage) if b["role"] == "gender" else b for b in banks]
+            elif i is not None and not (p.get("answers") or {}).get("stated_age"):
+                age_leaf = vocab.leaves[banks[i]["list"]]
+                banks[i] = {**banks[i], "narrowed": [v.text for v in age_leaf.values if not v.opt_in]}
+        heritage = next((b["list"] for b in banks if b["role"] == "descent"), "")
+        said = next(iter((p.get("said") or {}).values()), "")
+        place = place_for(said, home, heritage) if heritage else None
+        out[sid] = {
+            "v": SEEDS_VERSION,
+            "kind": p["kind"],
+            "banks": banks,
+            "stated_descent": p.get("stated_descent", False),
+            **({"one": True} if p.get("one") else {}),
+            **({"kind_of": True} if p.get("kind_of") else {}),
+            **({"people": p["people"]} if p.get("people") else {}),
+            **({"answers": p["answers"]} if p.get("answers") else {}),
+            **({"place": place} if place else {}),
+            **record,
+        }
+        if waiting:
+            pending.append(sid)
+    return out, pending, state
 
 
 def _records(entry: Dict[str, Any], plans: Dict[str, Dict[str, Any]], asks: Dict[str, Any], scene: Dict[str, Any],

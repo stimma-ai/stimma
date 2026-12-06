@@ -150,14 +150,3 @@ async def test_the_variant_writer_asks_for_no_reasoning(wire, monkeypatch):
     assert not t.streamed and t.texts() == ["lamplight from a brass lamp"] and sent   # whole, the same switches
     for call in sent:
         _asked_for_no_reasoning(call, V.WRITE_TOKENS)
-async def test_the_judge_asks_for_no_reasoning(wire):
-    import asyncio
-
-    from prompt_programs.llm_judge import LlmJudge
-
-    sent, state = wire
-    state["answer"] = "1. ok"
-    import llm_resolver
-    judge = LlmJudge(asyncio.get_running_loop(), await llm_resolver.get_effective_llm_config("tool_assistant"))
-    await judge._call(("a man", "a 70-year-old man"), [("a man", "a [Age] man", "Age", "his age", "70-year-old", "kind")])
-    _asked_for_no_reasoning(sent[-1])

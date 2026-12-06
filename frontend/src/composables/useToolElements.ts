@@ -29,7 +29,8 @@
  */
 
 import axios from 'axios'
-import { computed, inject, nextTick, provide, ref, watch, type InjectionKey, type Ref } from 'vue'
+import { computed, inject, nextTick, onUnmounted, provide, ref, watch, type InjectionKey, type Ref } from 'vue'
+import { getCurrentProfileId, useProfile } from './useProfile'
 import { makeStorageKey } from '../utils/storageKeys'
 import { syncedStorage } from '../utils/workspaceStore'
 import {
@@ -156,6 +157,10 @@ export interface ToolElementsOptions {
   removeLoraRows?: (paths: string[]) => void
   parameters: () => Record<string, any>
   projectId: () => number | null
+  /** Tab's Fluent session scope key (routes non-deterministic element resolution through the Fluent parent chat). */
+  scopeKey?: () => string | null | undefined
+  /** Owning profile ID for this tab so profile switches before unmount never leak prompts. */
+  profileId?: () => string | null | undefined
   debounceMs?: number
   noticeMs?: number
 }
@@ -357,6 +362,7 @@ export function useToolElements(opts: ToolElementsOptions) {
     const order = new Map(p.attached.map((a, i) => [a.asset_id, i]))
     const ons = p.images.filter(c => c.state === 'on' && order.has(c.element_asset_id))
       .sort((a, b) => order.get(a.element_asset_id)! - order.get(b.element_asset_id)!)
+    const scopeKey = opts.scopeKey?.() || null
     return {
       elements: p.attached.map(a => ({ asset_id: a.asset_id, revision_id: a.revision_id ?? null })),
       tool_id: opts.toolId(),
@@ -365,6 +371,7 @@ export function useToolElements(opts: ToolElementsOptions) {
       parameters: opts.parameters(),
       enhance_enabled: !!opts.globalPrefs.value.promptOptions?.autoImprove?.enabled,
       project_id: opts.projectId(),
+      ...(scopeKey ? { scope_key: scopeKey } : {}),
       overrides: {
         user_ref_count: refsAllowed ? userImages.value.length : 0,
         // With no image slot to fill (batch mode, a mask), the elements send no images.
@@ -413,8 +420,45 @@ export function useToolElements(opts: ToolElementsOptions) {
     nextTick(() => { applying = false })
   }
 
+  const { currentProfileId } = useProfile()
+  const initialProfileId = getCurrentProfileId() ?? null
+  const ownerProfileId = () => (opts.profileId !== undefined ? (opts.profileId() ?? null) : initialProfileId)
+  const profileMatches = computed(() => (currentProfileId.value ?? null) === ownerProfileId())
+
+  let closed = false
+  const isInactive = () => closed || !profileMatches.value
+  let holdWaiters: Array<() => void> = []
+  function wakeHoldWaiters() {
+    if (!holdWaiters.length) return
+    const list = holdWaiters
+    holdWaiters = []
+    for (const resolve of list) resolve()
+  }
+  function waitForHolds(): Promise<void> {
+    if (isInactive() || !holds.held()) return Promise.resolve()
+    return new Promise(resolve => { holdWaiters.push(resolve) })
+  }
+
+  function cancelPending() {
+    immediatePending = false
+    if (timer) { clearTimeout(timer); timer = null }
+    if (spinnerTimer) { clearTimeout(spinnerTimer); spinnerTimer = null }
+    invalidate()
+    wakeHoldWaiters()
+  }
+
+  function closeSession() {
+    closed = true
+    cancelPending()
+  }
+  watch(profileMatches, (matches) => {
+    if (!matches) cancelPending()
+  }, { flush: 'sync' })
+  onUnmounted(closeSession)
+
   async function resolveNow(): Promise<ResolutionPlan | null> {
     if (timer) { clearTimeout(timer); timer = null }
+    if (isInactive()) return null
     const gen = ++generation
     if (!prefs.value.attached.length || !opts.toolId()) {
       if (prefs.value.loras.length) {
@@ -428,11 +472,11 @@ export function useToolElements(opts: ToolElementsOptions) {
     const body = requestBody()
     const key = inputKey(body)
     if (spinnerTimer) clearTimeout(spinnerTimer)
-    spinnerTimer = setTimeout(() => { if (gen === generation && inflight) working.value = true }, 150)
+    spinnerTimer = setTimeout(() => { if (!isInactive() && gen === generation && inflight) working.value = true }, 150)
     const request = (async () => {
       try {
-        const { data } = await axios.post('/api/elements/resolve', body)
-        if (gen !== generation) return plan.value   // the inputs moved on; Run's gate asks again
+        const { data } = await axios.post('/api/elements/resolve', body, { profileId: ownerProfileId() ?? '' } as any)
+        if (isInactive() || gen !== generation) return plan.value   // the inputs moved on; Run's gate asks again
         apply(data as ResolutionPlan)
         planKey = key
         if ((data as ResolutionPlan).warnings?.length) console.info('[elements]', (data as ResolutionPlan).warnings.join(' '))
@@ -440,7 +484,7 @@ export function useToolElements(opts: ToolElementsOptions) {
       } catch (e) {
         // Resolving never blocks a run: the images stay as they are.
         console.warn('[elements] resolve failed', e)
-        if (gen === generation) planKey = key
+        if (!isInactive() && gen === generation) planKey = key
         return plan.value
       } finally {
         if (gen === generation) {
@@ -463,7 +507,19 @@ export function useToolElements(opts: ToolElementsOptions) {
   // Handoffs (hop, Remix) on their way: nothing resolves until the last one lands. Each
   // handoff takes its own hold (holdForHandoff) and releases only that one (endRestore).
   const holds = handoffHolds()
+  function resolveIfNeeded() {
+    if (isInactive() || holds.held()) return
+    const key = inputKey()
+    if (key === planKey) {
+      if (inflight && inflightKey !== key) invalidate()
+      return
+    }
+    if (inflight && inflightKey === key) return
+    void resolveNow()
+  }
+
   function schedule(immediate: boolean, force = false) {
+    if (isInactive()) return
     // A hop or Remix is about to land: it picks once, when it has restored everything.
     if (!force && holds.held()) return
     if (timer) { clearTimeout(timer); timer = null }
@@ -472,21 +528,23 @@ export function useToolElements(opts: ToolElementsOptions) {
       immediatePending = true
       nextTick(() => {
         immediatePending = false
-        // A newer handoff took a hold meanwhile: its own final release picks.
-        if (!holds.held()) void resolveNow()
+        // A newer handoff took a hold meanwhile, or Run's ensureResolved already started it.
+        resolveIfNeeded()
       })
       return
     }
     // One already goes out after this tick, with every change made in it.
     if (immediatePending) return
-    timer = setTimeout(() => { timer = null; if (!holds.held()) void resolveNow() }, debounceMs)
+    timer = setTimeout(() => { timer = null; resolveIfNeeded() }, debounceMs)
   }
 
   /** Run's gate: the plan made for the inputs (prompt, images, checks, parameters) as they are now. */
   async function ensureResolved(): Promise<ResolutionPlan | null> {
+    if (isInactive()) return null
     // An answer can land after another edit: look again (a few times at most; never blocks a run).
     for (let attempt = 0; attempt < 3; attempt++) {
-      if (!prefs.value.attached.length || !opts.toolId()) return null
+      if (holds.held()) await waitForHolds()
+      if (isInactive() || !prefs.value.attached.length || !opts.toolId()) return null
       const key = inputKey()
       if (key === planKey) {
         if (timer) { clearTimeout(timer); timer = null }
@@ -618,11 +676,17 @@ export function useToolElements(opts: ToolElementsOptions) {
   function endRestore(hold: number) {
     if (!holds.release(hold)) return
     restoring = false
+    wakeHoldWaiters()
     schedule(true, true)
   }
 
   /** A hop or Remix starts landing: resolve once, when every handoff has called endRestore(). */
-  function holdForHandoff(): number { return holds.take() }
+  function holdForHandoff(): number {
+    if (timer) { clearTimeout(timer); timer = null }
+    planKey = null
+    if (inflight) invalidate()
+    return holds.take()
+  }
 
   function restoreElements(attachedList: AttachedElement[], images: ImageChoice[], incomingLoras: string[] = []) {
     restoring = false
@@ -664,7 +728,7 @@ export function useToolElements(opts: ToolElementsOptions) {
 
   return {
     attached, plan, working, attach, detach, forLora, ownedLoraPaths,
-    ensureResolved, resolveNow, elementContext, fluentContext, jobElements, agentState,
+    ensureResolved, resolveNow, closeSession, elementContext, fluentContext, jobElements, agentState,
     membersFor, isChecked, pickedBy, toggleImage, noticeFor, hasOverrides, resetChoices,
     elementImageCount, elementImages, elementMediaId, noteFor, carried, holdForHandoff, beginRestore, endRestore, restoreCarried, restoreLineage,
   }
