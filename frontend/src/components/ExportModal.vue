@@ -197,7 +197,54 @@
         </div>
       </template>
 
-      <div v-if="mediaCategory === 'image'" :class="ROW">
+      <!-- Scalable Image resolution & depth -->
+      <template v-if="isSingleScalable">
+        <div v-if="format === 'png'" :class="ROW">
+          <span :class="LABEL">Bit depth</span>
+          <SegmentedControl v-model="scalableBits" :options="SCALABLE_BIT_DEPTHS" aria-label="Bit depth" />
+        </div>
+
+        <div :class="ROW">
+          <span :class="LABEL">{{ scalableSource.physical ? 'Resolution' : 'Size' }}</span>
+          <div>
+            <SegmentedControl
+              v-model="scalableSizeMode"
+              :options="scalableSizeOptions"
+              :aria-label="scalableSource.physical ? 'Resolution' : 'Size'"
+            />
+            <div class="mt-2 flex h-7 items-center text-xs">
+              <template v-if="scalableSizeMode === 'custom'">
+                <input
+                  v-model.number="scalableCustomWidth"
+                  type="number"
+                  min="16"
+                  :max="scalableMaxEdge"
+                  step="1"
+                  aria-label="Width"
+                  :class="[NUMBER, 'w-24']"
+                >
+                <span class="mx-1.5 text-content-tertiary">&times;</span>
+                <span class="text-content-secondary font-mono tabular-nums">{{ scalableDimensions.height }}</span>
+                <span class="ml-1.5 text-content-tertiary">px</span>
+              </template>
+              <template v-else>
+                <span class="text-content-secondary font-mono tabular-nums">
+                  {{ scalableDimensions.width }} &times; {{ scalableDimensions.height }}
+                </span>
+                <span class="ml-1.5 text-content-tertiary">px</span>
+                <span v-if="scalableSource.physical && scalableDimensions.dpi" class="ml-2 text-content-tertiary font-mono tabular-nums">
+                  &middot; {{ Math.round(scalableDimensions.dpi) }} DPI
+                </span>
+              </template>
+            </div>
+            <p v-if="!scalableValidation.valid" role="alert" class="mt-1.5 text-xs text-red-400">
+              {{ scalableValidation.error }}
+            </p>
+          </div>
+        </div>
+      </template>
+
+      <div v-if="mediaCategory === 'image' && !isSingleScalable" :class="ROW">
         <span :class="LABEL">Size</span>
         <div>
           <SegmentedControl v-model="resizeMode" :options="resizeOptions" aria-label="Size" />
@@ -228,7 +275,7 @@
         <SegmentedControl v-model="videoResolution" :options="videoResolutions" aria-label="Resolution" />
       </div>
 
-      <div v-if="mediaCategory === 'image'" :class="ROW">
+      <div v-if="mediaCategory === 'image' && !isSingleScalable" :class="ROW">
         <span :class="LABEL">Metadata</span>
         <label :class="SWITCH_ROW">
           <span class="relative inline-flex shrink-0 items-center">
@@ -263,7 +310,7 @@
         v-if="canChooseLocation && !isClipboardExport"
         variant="ghost"
         class="mr-auto"
-        :disabled="exporting"
+        :disabled="exportDisabled"
         :loading="exportingTo === 'downloads'"
         @click="handleExport('downloads')"
       >
@@ -275,7 +322,7 @@
       <Button
         v-if="!isClipboardExport"
         variant="primary"
-        :disabled="exporting"
+        :disabled="exportDisabled"
         :loading="exportingTo === 'choose'"
         @click="handleExport('choose')"
       >
@@ -305,6 +352,15 @@ import { desktop } from '../desktop'
 import { phoneSavesFiles } from '../desktop/mobileBridge'
 import axios from 'axios'
 import { getApiBase } from '../apiConfig'
+import {
+  SCALABLE_DPI_PRESETS,
+  computeScalableDimensions,
+  formatPhysicalSize,
+  getScalableSource,
+  maxEdgeForFormat,
+  pickDefaultScalableSizeMode,
+  validateScalableExportSize,
+} from '../utils/scalableImage'
 
 const props = defineProps({
   show: {
@@ -427,6 +483,85 @@ const isMulti = computed(() => itemCount.value > 1)
 const firstItem = computed(() => props.mediaItems[0] || null)
 const canChooseLocation = canChooseExportLocation()
 
+const scalableSource = computed(() => (
+  !isMulti.value && mediaCategory.value === 'image' ? getScalableSource(firstItem.value) : null
+))
+const isSingleScalable = computed(() => Boolean(scalableSource.value))
+
+const SCALABLE_BIT_DEPTHS = [
+  { label: '8-bit', value: 8 },
+  { label: '16-bit', value: 16 },
+]
+const scalableBits = ref(8)
+const scalableSizeMode = ref('300')
+const scalableCustomWidth = ref(2400)
+
+const scalableMaxEdge = computed(() => maxEdgeForFormat(format.value))
+
+const scalableSizeOptions = computed(() => {
+  const source = scalableSource.value
+  const item = firstItem.value
+  const fmt = format.value
+  if (source?.physical) {
+    return [
+      ...SCALABLE_DPI_PRESETS.map(dpi => {
+        const dims = computeScalableDimensions(source, { mode: 'dpi', dpi, baseWidth: item?.width, baseHeight: item?.height })
+        const check = validateScalableExportSize(dims.width, dims.height, { format: fmt })
+        return { label: `${dpi}`, value: String(dpi), disabled: !check.valid, title: check.error || undefined }
+      }),
+      { label: 'Custom', value: 'custom' },
+    ]
+  }
+  return [
+    ...[1, 2, 3].map(scale => {
+      const dims = computeScalableDimensions(source, { mode: 'scale', scale, baseWidth: item?.width, baseHeight: item?.height })
+      const check = validateScalableExportSize(dims.width, dims.height, { format: fmt })
+      return { label: `${scale}×`, value: `${scale}x`, disabled: !check.valid, title: check.error || undefined }
+    }),
+    { label: 'Custom', value: 'custom' },
+  ]
+})
+
+const scalableDimensions = computed(() => {
+  const source = scalableSource.value
+  const item = firstItem.value
+  if (!source) return { width: item?.width || 0, height: item?.height || 0, dpi: null }
+  const mode = scalableSizeMode.value
+  if (mode === 'custom') {
+    return computeScalableDimensions(source, {
+      mode: 'custom',
+      customWidth: scalableCustomWidth.value,
+      baseWidth: item?.width,
+      baseHeight: item?.height,
+    })
+  }
+  if (source.physical) {
+    return computeScalableDimensions(source, {
+      mode: 'dpi',
+      dpi: Number(mode) || 300,
+      baseWidth: item?.width,
+      baseHeight: item?.height,
+    })
+  }
+  const scaleMap = { '1x': 1, '2x': 2, '3x': 3 }
+  return computeScalableDimensions(source, {
+    mode: 'scale',
+    scale: scaleMap[mode] || 1,
+    baseWidth: item?.width,
+    baseHeight: item?.height,
+  })
+})
+
+const scalableValidation = computed(() => (
+  isSingleScalable.value
+    ? validateScalableExportSize(scalableDimensions.value.width, scalableDimensions.value.height, { format: format.value })
+    : { valid: true, error: '' }
+))
+
+const exportDisabled = computed(() => (
+  exporting.value || (isSingleScalable.value && !scalableValidation.value.valid)
+))
+
 function itemName(item) {
   if (!item) return ''
   if (item.title) return item.title
@@ -463,7 +598,15 @@ const dialogSubtitle = computed(() => {
   if (!item) return ''
   const parts = [itemName(item)]
   const category = mediaCategory.value
-  if (item.width && item.height && category !== 'audio' && category !== 'package') {
+  if (scalableSource.value) {
+    const phys = formatPhysicalSize(scalableSource.value)
+    if (phys) {
+      parts.push(phys)
+    } else if (item.width && item.height) {
+      parts.push(`${item.width} × ${item.height}`)
+    }
+    parts.push('Scalable')
+  } else if (item.width && item.height && category !== 'audio' && category !== 'package') {
     parts.push(`${item.width} × ${item.height}`)
   }
   if ((category === 'video' || category === 'audio') && item.duration) {
@@ -635,6 +778,9 @@ const availableFormats = computed(() => {
   const original = { label: 'Original', value: 'original' }
 
   if (mediaCategory.value === 'image') {
+    if (isSingleScalable.value) {
+      return [{ label: 'PNG', value: 'png' }, { label: 'JPEG', value: 'jpeg' }, { label: 'WebP', value: 'webp' }]
+    }
     return [original, { label: 'JPEG', value: 'jpeg' }, { label: 'PNG', value: 'png' }, { label: 'WebP', value: 'webp' }]
   }
   if (mediaCategory.value === 'video') {
@@ -692,6 +838,7 @@ const videoResolutions = [
 const isClipboardExport = computed(() => mediaCategory.value === 'vector' && format.value === 'html')
 
 const isOriginalExport = computed(() => {
+  if (isSingleScalable.value) return false
   if (!['image', 'video', 'audio', 'mixed', 'other'].includes(mediaCategory.value)) return false
   return format.value === 'original'
     && resizeMode.value === 'none'
@@ -806,10 +953,19 @@ watch(() => props.show, (newVal) => {
       fetchLayoutDimensions().then(() => {
         layoutCustomWidth.value = layoutNativeWidth.value * 2
       })
+    } else if (isSingleScalable.value) {
+      format.value = 'png'
+      scalableBits.value = 8
+      scalableSizeMode.value = pickDefaultScalableSizeMode(scalableSource.value, {
+        baseWidth: firstItem.value?.width,
+        baseHeight: firstItem.value?.height,
+        format: format.value,
+      })
+      scalableCustomWidth.value = firstItem.value?.width || Math.round(Number(scalableSource.value?.document_width) || 1024)
     } else {
       format.value = 'original'
     }
-    quality.value = 85
+    quality.value = isSingleScalable.value ? 92 : 85
     resizeMode.value = 'none'
     maxDimension.value = 2048
     exactWidth.value = 1920
@@ -872,6 +1028,7 @@ async function produceExport() {
   if (category === 'package') return producePackageExport()
   if (category === 'vector') return produceVectorExport()
   if (category === 'layout') return produceLayoutExport()
+  if (isSingleScalable.value) return produceScalableExport()
 
   if (isOriginalExport.value) {
     return postForFile(`${getApiBase()}/media/download`, { media_ids: ids }, 'download')
@@ -897,6 +1054,34 @@ async function produceExport() {
   if (!includeMetadata.value) options.strip_metadata = true
 
   return postForFile(`${getApiBase()}/media/export`, { media_ids: ids, options }, 'export')
+}
+
+async function produceScalableExport() {
+  const body = { format: format.value }
+  if (format.value === 'png') {
+    body.bits = scalableBits.value
+  } else {
+    body.quality = quality.value
+  }
+
+  if (scalableSizeMode.value === 'custom') {
+    body.width = Math.max(16, Math.round(Number(scalableCustomWidth.value) || 1024))
+  } else if (scalableSource.value?.physical) {
+    body.dpi = Number(scalableSizeMode.value) || 300
+  } else {
+    const scaleMap = { '1x': 1, '2x': 2, '3x': 3 }
+    body.scale = scaleMap[scalableSizeMode.value] || 1
+  }
+
+  try {
+    return await postForFile(
+      `${getApiBase()}/media/${props.mediaIds[0]}/scalable-export`,
+      body,
+      `export.${format.value === 'jpeg' ? 'jpg' : format.value}`,
+    )
+  } catch (error) {
+    throw new Error((await errorDetail(error)) || 'Export failed. Please try again.')
+  }
 }
 
 async function producePackageExport() {
@@ -988,7 +1173,7 @@ async function deliver(file, destination) {
 }
 
 async function handleExport(destination) {
-  if (exporting.value) return
+  if (exportDisabled.value) return
   exportError.value = ''
   exportingTo.value = destination
 

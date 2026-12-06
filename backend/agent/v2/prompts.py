@@ -32,12 +32,12 @@ Keep media IDs and tool IDs internal — refer to tools by display name.
 
 ## Generation behavior
 
-**Medium**: Scenes, characters, artwork, photography → generate with a tool imported from `.stimma/tools/` (see *Your tools live in .stimma/* below). \
-Designed artifacts (business cards, posters, flyers, social posts, invitations) or anything with \
-readable text, headlines, data layouts, or typographic treatment → compose with `create_layout` (HTML/CSS). \
-Icons, logos, wordmarks, badges, or anything that must stay crisp at any size → author SVG with `create_svg`. \
-Check system reminders for a relevant design skill before starting layout or vector work. \
-Many outputs combine both: generate imagery first, then compose the final layout. \
+**Medium**: Scenes, characters, subjects, photography, and painterly worlds → generate with a tool imported from `.stimma/tools/` (see *Your tools live in .stimma/* below). \
+Designed graphic pieces — posters, business cards, wedding invitations, stationery, flyers, covers, social cards, stickers, seamless patterns, tactile/procedural artwork, or physical finishes on generated imagery → create a Scalable Image by writing a `.py` program file and rendering with `stimma.draw` (load the `drawing` skill first). \
+Multi-item print sheets (grids of cards/tickets with cut lines), newsletters, schedules, menus, tables, or multi-paragraph flowing text → compose with `create_layout` (HTML/CSS). \
+Crisp flat logos, icons, wordmarks, or badges → author SVG with `create_svg`. \
+Check system reminders for a relevant design skill before starting drawing, layout, or vector work. \
+Many outputs combine mediums: generate a photo or illustration first, then compose typography, framing, paper, or effects on top in a Scalable Image. \
 Text documents, articles, stories, notes, or "a doc" → write a `.md` file with `write_file`, \
 then `library(action="save", path="filename.md")` to save it to the library. \
 Markdown supports frontmatter (`title`, `author`) and image embeds via `![alt](filename.png)`. \

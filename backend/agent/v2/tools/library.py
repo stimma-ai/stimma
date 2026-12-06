@@ -1,12 +1,13 @@
 """Search, retrieve, save, and browse the media library."""
 
+import asyncio
 import hashlib
 import json
 import os
 import shutil
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, or_, and_, delete, func, Integer, literal, update
@@ -1473,6 +1474,8 @@ async def save_workspace_file(
     sources: Optional[List[int]] = None,
     based_on: Optional[int] = None,
     chat_id: Optional[int] = None,
+    before_commit: Optional[Callable[[AsyncSession, MediaItem], Awaitable[None]]] = None,
+    source_bytes: Optional[bytes] = None,
 ) -> str:
     """Save a workspace file as library media.
 
@@ -1487,13 +1490,13 @@ async def save_workspace_file(
         source = _normalize_source_path(path, workspace_dir)
     except ValueError as e:
         return f"Error: {e}"
-    if not source.exists():
+    if source_bytes is None and not source.exists():
         return f"Error: File not found: {source}"
     try:
         sources = _validate_source_ids(sources)
     except ValueError as e:
         return f"Error: {e}"
-    if provenance is None and not source.is_dir():
+    if provenance is None and source_bytes is None and not source.is_dir():
         from ..file_sources import provenance_for_saved_file
         if based_on is not None and (isinstance(based_on, bool) or not isinstance(based_on, int)):
             return "Error: based_on must be a library media id"
@@ -1502,8 +1505,8 @@ async def save_workspace_file(
             return f"Error: sources not found in the library: {missing}"
         provenance = await provenance_for_saved_file(session, workspace_dir, source, sources, based_on=based_on)
 
-    is_layout_bundle = source.is_dir() and source.name.lower().endswith('.stimmalayout')
-    is_package_bundle = source.is_dir() and source.name.lower().endswith('.stimmapackage')
+    is_layout_bundle = source_bytes is None and source.is_dir() and source.name.lower().endswith('.stimmalayout')
+    is_package_bundle = source_bytes is None and source.is_dir() and source.name.lower().endswith('.stimmapackage')
     is_bundle = is_layout_bundle or is_package_bundle
 
     if materialize_asset:
@@ -1542,6 +1545,9 @@ async def save_workspace_file(
 
     if is_bundle:
         shutil.copytree(str(source), dest)
+    elif source_bytes is not None:
+        with open(dest, "wb") as fh:
+            fh.write(source_bytes)
     else:
         shutil.copy2(str(source), dest)
 
@@ -1680,108 +1686,196 @@ async def save_workspace_file(
             else None
         ),
     )
-    session.add(media_item)
-    await session.flush()  # Get the ID
-    if metadata_source == "agent_v2_tool_input":
-        from agent_media_retention import retain_call_input
-        await retain_call_input(session, media_item.id)
-    elif chat_id is not None and not materialize_asset:
-        from agent_media_retention import retain_chat_draft
-        await retain_chat_draft(session, media_item.id, chat_id)
-
-    effective_project_id = project_id or infer_project_id_from_workspace_path(workspace_dir)
-
-    from utils.lineage import record_lineage_from_inputs, propagate_tool_lineage
-
-    source_inputs = json.loads(generation_metadata).get("source_inputs") or []
-    await record_lineage_from_inputs(session, media_item.id, source_inputs,
-                                     (provenance or {}).get("task_type") or "code")
-
-    inspired_ids: List[int] = []
-    if isinstance(inspired_by, int):
-        inspired_ids = [inspired_by]
-    elif isinstance(inspired_by, list):
-        inspired_ids = [value for value in inspired_by if isinstance(value, int)]
-
-    start_idx = len(source_inputs)
-    for offset, source_media_id in enumerate(inspired_ids):
-        session.add(MediaLineage(
-            media_id=media_item.id,
-            source_media_id=source_media_id,
-            source_order=start_idx + offset,
-            task_type=provenance.get("task_type") if provenance else "inspired",
-            relationship_type="inspired",
-        ))
-
-    await propagate_tool_lineage(
-        session, media_item.id, [s["media_id"] for s in source_inputs if s.get("media_id")],
-        own_tool_id=provenance.get("tool_id") if provenance else None,
+    from database import StorageObject
+    from storage_service import (
+        _staged_object_keys_var,
+        media_compatibility_path,
+        object_key_for_hash,
+        object_path,
     )
 
-    from core.profile_context import get_current_profile
-    from storage_service import stage_managed_media
-    await stage_managed_media(
-        session,
-        media=media_item,
-        profile_id=get_current_profile(),
-        remove_source=True,
-    )
+    profile_id = get_current_profile()
+    tracked_managed_keys: set[str] = set()
+    tracker_token = _staged_object_keys_var.set(tracked_managed_keys)
+    try:
+        try:
+            session.add(media_item)
+            await session.flush()  # Get the ID
+            if metadata_source == "agent_v2_tool_input":
+                from agent_media_retention import retain_call_input
+                await retain_call_input(session, media_item.id)
+            elif chat_id is not None and not materialize_asset:
+                from agent_media_retention import retain_chat_draft
+                await retain_chat_draft(session, media_item.id, chat_id)
 
-    # Staging copied only the render. Resolve the hash-bound portable manifest
-    # beside the original workspace file while its companion paths still exist.
-    if not is_bundle:
-        from media_sidecars import import_portable_manifest
-        await import_portable_manifest(session, media=media_item, source=source,
-                                       profile_id=get_current_profile())
+            effective_project_id = project_id or infer_project_id_from_workspace_path(workspace_dir)
 
-    asset_id = None
-    revision_id = None
-    if materialize_asset:
-        from asset_association_service import (
-            attach_asset_to_project,
-            set_asset_tag,
-        )
-        from asset_service import create_asset_from_media
-        if sprite_doc is not None:
-            from container_service import create_container_asset_from_media
-            from sprite_document import sprite_member_specs
+            from utils.lineage import record_lineage_from_inputs, propagate_tool_lineage
 
-            asset = await create_container_asset_from_media(
-                session,
-                media_id=media_item.id,
-                container_type="sprite",
-                members=await sprite_member_specs(session, sprite_doc),
-                title=sprite_doc.get("title"),
-                origin_type="library_save",
-                idempotency_key=f"library-save:media:{media_item.id}",
+            source_inputs = json.loads(generation_metadata).get("source_inputs") or []
+            await record_lineage_from_inputs(session, media_item.id, source_inputs,
+                                             (provenance or {}).get("task_type") or "code")
+
+            inspired_ids: List[int] = []
+            if isinstance(inspired_by, int):
+                inspired_ids = [inspired_by]
+            elif isinstance(inspired_by, list):
+                inspired_ids = [value for value in inspired_by if isinstance(value, int)]
+
+            start_idx = len(source_inputs)
+            for offset, source_media_id in enumerate(inspired_ids):
+                session.add(MediaLineage(
+                    media_id=media_item.id,
+                    source_media_id=source_media_id,
+                    source_order=start_idx + offset,
+                    task_type=provenance.get("task_type") if provenance else "inspired",
+                    relationship_type="inspired",
+                ))
+
+            await propagate_tool_lineage(
+                session, media_item.id, [s["media_id"] for s in source_inputs if s.get("media_id")],
+                own_tool_id=provenance.get("tool_id") if provenance else None,
             )
-        elif ext == "stimmapackage":
-            from packages.bundle import create_package_asset
 
-            asset = await create_package_asset(session, media=media_item, origin_type="library_save")
-        else:
-            asset = await create_asset_from_media(
+            from storage_service import stage_managed_media
+            await stage_managed_media(
                 session,
-                media_id=media_item.id,
-                origin_type="library_save",
-                idempotency_key=f"library-save:media:{media_item.id}",
+                media=media_item,
+                profile_id=profile_id,
+                remove_source=True,
             )
-        if effective_project_id is not None:
-            await attach_asset_to_project(session, effective_project_id, asset.id)
-        if save_tags:
-            for tag_id in await _resolve_or_create_tags(session, save_tags):
-                await set_asset_tag(
-                    session, asset_id=asset.id, tag_id=tag_id, add=True
+
+            # Staging copied only the render. Resolve the hash-bound portable manifest
+            # beside the original workspace file while its companion paths still exist.
+            if not is_bundle and source_bytes is None:
+                from media_sidecars import import_portable_manifest
+                await import_portable_manifest(session, media=media_item, source=source,
+                                               profile_id=profile_id)
+
+            if before_commit is not None:
+                await before_commit(session, media_item)
+
+            asset_id = None
+            revision_id = None
+            if materialize_asset:
+                from asset_association_service import (
+                    attach_asset_to_project,
+                    set_asset_tag,
                 )
-        asset_id = asset.id
-        revision_id = asset.current_revision_id
-    elif effective_project_id is not None:
-        # Contextual output (show, auto-save) stays bare Media for now; stage
-        # the project so it lands there whenever it becomes an Asset.
-        from project_service import attach_media_to_project
-        await attach_media_to_project(session, effective_project_id, media_item.id)
+                from asset_service import create_asset_from_media
+                if sprite_doc is not None:
+                    from container_service import create_container_asset_from_media
+                    from sprite_document import sprite_member_specs
 
-    await session.commit()
+                    asset = await create_container_asset_from_media(
+                        session,
+                        media_id=media_item.id,
+                        container_type="sprite",
+                        members=await sprite_member_specs(session, sprite_doc),
+                        title=sprite_doc.get("title"),
+                        origin_type="library_save",
+                        idempotency_key=f"library-save:media:{media_item.id}",
+                    )
+                elif ext == "stimmapackage":
+                    from packages.bundle import create_package_asset
+
+                    asset = await create_package_asset(session, media=media_item, origin_type="library_save")
+                else:
+                    asset = await create_asset_from_media(
+                        session,
+                        media_id=media_item.id,
+                        origin_type="library_save",
+                        idempotency_key=f"library-save:media:{media_item.id}",
+                    )
+                if effective_project_id is not None:
+                    await attach_asset_to_project(session, effective_project_id, asset.id)
+                if save_tags:
+                    for tag_id in await _resolve_or_create_tags(session, save_tags):
+                        await set_asset_tag(
+                            session, asset_id=asset.id, tag_id=tag_id, add=True
+                        )
+                asset_id = asset.id
+                revision_id = asset.current_revision_id
+            elif effective_project_id is not None:
+                # Contextual output (show, auto-save) stays bare Media for now; stage
+                # the project so it lands there whenever it becomes an Asset.
+                from project_service import attach_media_to_project
+                await attach_media_to_project(session, effective_project_id, media_item.id)
+
+            await session.commit()
+        except BaseException:
+            media_id_for_cleanup = media_item.id
+            orig_name_for_cleanup = media_item.original_filename or Path(dest).name
+            candidate_keys = set(tracked_managed_keys)
+            for h in (file_hash, media_item.file_hash):
+                if h:
+                    candidate_keys.add(object_key_for_hash(h))
+            for obj in list(session.identity_map.values()) + list(session.new):
+                if isinstance(obj, StorageObject) and obj.kind == "managed" and obj.object_key:
+                    candidate_keys.add(obj.object_key)
+
+            try:
+                await asyncio.shield(session.rollback())
+            except Exception:
+                pass
+
+            # Check whether a queued commit actually completed before removing compatibility/CAS artifacts.
+            media_committed = False
+            if media_id_for_cleanup is not None:
+                try:
+                    media_committed = (
+                        await asyncio.shield(
+                            session.scalar(
+                                select(MediaItem.id).where(MediaItem.id == media_id_for_cleanup).limit(1)
+                            )
+                        )
+                    ) is not None
+                except Exception:
+                    media_committed = True
+
+            if not media_committed:
+                try:
+                    if is_bundle:
+                        shutil.rmtree(dest, ignore_errors=True)
+                    elif os.path.exists(dest):
+                        os.remove(dest)
+                except OSError:
+                    pass
+
+                if media_id_for_cleanup is not None:
+                    try:
+                        compat = media_compatibility_path(profile_id, media_id_for_cleanup, orig_name_for_cleanup)
+                        if compat.is_dir() and not compat.is_symlink():
+                            shutil.rmtree(compat, ignore_errors=True)
+                        else:
+                            compat.unlink(missing_ok=True)
+                        Path(f"{compat}.stimmaedit.json").unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+                for key in candidate_keys:
+                    try:
+                        still_referenced = await asyncio.shield(
+                            session.scalar(
+                                select(StorageObject.id)
+                                .where(StorageObject.kind == "managed", StorageObject.object_key == key)
+                                .limit(1)
+                            )
+                        )
+                    except Exception:
+                        continue
+                    if still_referenced is None:
+                        try:
+                            obj_p = object_path(profile_id, key)
+                            if obj_p.is_dir() and not obj_p.is_symlink():
+                                shutil.rmtree(obj_p, ignore_errors=True)
+                            else:
+                                obj_p.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            raise
+    finally:
+        _staged_object_keys_var.reset(tracker_token)
 
     if media_item.storage_object_id is not None:
         try:

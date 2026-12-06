@@ -1823,11 +1823,15 @@ class JsonRpcProvider(ToolProvider):
                 uploaded_asset_ids.append(asset_id)
             return asset_id
 
+        from scalable_image_bundle import SCALABLE_INTERNAL_FORMATS
+
         async def attach_companions(file_path, primary_id, accepted):
             if prepared_sidecars is None or not self._capabilities.get("media_sidecars") or not accepted:
                 return
             records = []
             for original in (source_sidecars or {}).get(file_path, []):
+                if original.get("format") in SCALABLE_INTERNAL_FORMATS:
+                    continue
                 if not any(a.get("format") == original.get("format") and a.get("format_version") == original.get("format_version") for a in accepted):
                     continue
                 record = {k: v for k, v in original.items() if k not in ("file", "asset_id")}

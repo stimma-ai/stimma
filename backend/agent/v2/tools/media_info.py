@@ -83,7 +83,24 @@ async def _describe(session: AsyncSession, item: MediaItem) -> Dict[str, Any]:
     }
     from media_sidecars import companions_for_media
     from core.profile_context import get_current_profile
-    entry["sidecars"] = await companions_for_media(session, item.id, get_current_profile(), include_paths=False)
+    from scalable_image_bundle import SCALABLE_FONT_FORMAT, SCALABLE_SOURCE_FORMAT
+    raw_sidecars = await companions_for_media(session, item.id, get_current_profile(), include_paths=False)
+    entry["sidecars"] = [s for s in raw_sidecars if s.get("format") != SCALABLE_FONT_FORMAT]
+    scalable_sc = next((s for s in raw_sidecars if s.get("format") == SCALABLE_SOURCE_FORMAT), None)
+    if scalable_sc is not None:
+        entry["is_scalable_image"] = True
+        doc_w = scalable_sc.get("document_width")
+        doc_h = scalable_sc.get("document_height")
+        entry["scalable_image"] = {
+            "program_name": scalable_sc.get("program_name"),
+            "physical": bool(scalable_sc.get("physical")),
+            "document_size": [doc_w, doc_h] if doc_w is not None and doc_h is not None else None,
+            "default_dpi": scalable_sc.get("default_dpi"),
+            "props": scalable_sc.get("props") or {},
+            "props_schema": scalable_sc.get("props_schema") or {},
+            "engine": scalable_sc.get("engine"),
+            "engine_version": scalable_sc.get("engine_version"),
+        }
     if gen.get("input_usage"):
         entry["input_usage"] = gen["input_usage"]
     if gen.get("input_usage_note"):

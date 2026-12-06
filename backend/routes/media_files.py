@@ -2469,6 +2469,190 @@ async def export_layout(
         raise HTTPException(status_code=500, detail=f"Export failed: {str(e)}")
 
 
+class ScalableExportOptions(BaseModel):
+    format: str = "png"  # "png", "jpeg", "webp"
+    dpi: Optional[float] = None
+    scale: Optional[float] = None
+    width: Optional[int] = None
+    height: Optional[int] = None
+    long_edge: Optional[int] = None
+    bits: int = 8  # 8 or 16 (PNG only)
+    quality: int = 92  # 1..100 (JPEG / WebP)
+    background: str = "white"
+
+
+@router.post("/media/{media_id}/scalable-export")
+async def export_scalable_image(
+    media_id: int,
+    request: ScalableExportOptions = ScalableExportOptions(),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Re-render a Scalable Image at target DPI, scale, or dimensions without leaking source."""
+    from core.profile_context import get_current_profile
+    from media_actions import EXPORTED, record_and_commit
+    from scalable_image_bundle import ScalableSourceMissingInputError, load_scalable_source
+    from scalable_image_worker import (
+        DEFAULT_EXPORT_TIMEOUT,
+        ScalableImageTimeoutError,
+        ScalableImageWorkerError,
+        max_edge_for_format,
+        run_scalable_worker,
+    )
+
+    result = await session.execute(
+        select(MediaItem).where(MediaItem.id == media_id, MediaItem.ephemeral_run_id.is_(None))
+    )
+    item = result.scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="Media item not found")
+
+    fmt = (request.format or "png").lower()
+    if fmt == "jpg":
+        fmt = "jpeg"
+    if fmt not in ("png", "jpeg", "webp"):
+        raise HTTPException(status_code=400, detail=f"Unsupported export format: {request.format}")
+    if request.bits not in (8, 16):
+        raise HTTPException(status_code=400, detail="PNG bit depth must be 8 or 16")
+    if not (1 <= request.quality <= 100):
+        raise HTTPException(status_code=400, detail="Quality must be between 1 and 100")
+
+    edge_limit = max_edge_for_format(fmt)
+    size_specs = [
+        x for x in (request.dpi, request.scale, request.long_edge, request.width or request.height)
+        if x is not None
+    ]
+    if len(size_specs) > 1:
+        raise HTTPException(
+            status_code=400,
+            detail="Specify only one sizing mode: dpi, scale, long_edge, or width/height",
+        )
+    if request.dpi is not None and not (36.0 <= request.dpi <= 1200.0):
+        raise HTTPException(status_code=400, detail="DPI must be between 36 and 1200")
+    if request.scale is not None and not (0.25 <= request.scale <= 16.0):
+        raise HTTPException(status_code=400, detail="Scale must be between 0.25 and 16")
+    for dim_name, dim_val in (("width", request.width), ("height", request.height), ("long_edge", request.long_edge)):
+        if dim_val is not None and not (16 <= dim_val <= edge_limit):
+            raise HTTPException(status_code=400, detail=f"{dim_name} must be between 16 and {edge_limit}")
+
+    try:
+        loaded = await load_scalable_source(session, media_id, get_current_profile())
+    except ScalableSourceMissingInputError as exc:
+        log.warning("Scalable image export missing pinned input", media_id=media_id, error=str(exc))
+        raise HTTPException(
+            status_code=422,
+            detail="This Scalable Image is missing a required source asset or font and cannot be exported.",
+        )
+    if loaded is None:
+        raise HTTPException(status_code=400, detail="Not a scalable image")
+
+    bundle = loaded.bundle
+    worker_width = request.width
+    worker_height = request.height
+    worker_dpi = request.dpi
+    worker_long_edge = request.long_edge
+
+    if request.scale is not None:
+        base_w = item.width or int(round(float(bundle.get("document_width") or 1024)))
+        worker_width = max(16, int(round(base_w * request.scale)))
+        if worker_width > edge_limit:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Requested export dimensions exceed the maximum supported size ({edge_limit:,} px per side, 100 MP total).",
+            )
+    elif not size_specs:
+        if bundle.get("physical") and bundle.get("default_dpi"):
+            worker_dpi = float(bundle["default_dpi"])
+        elif item.width:
+            worker_width = int(item.width)
+        else:
+            worker_long_edge = 1280
+
+    # Strip media-ref wrappers from non-image props; image props ride in staged_images.
+    pinned_keys = set((bundle.get("pinned_media") or {}).keys())
+    clean_props = {
+        k: v for k, v in (bundle.get("props") or {}).items()
+        if k not in pinned_keys
+    }
+
+    ext = {"png": ".png", "jpeg": ".jpg", "webp": ".webp"}[fmt]
+    media_type = {"png": "image/png", "jpeg": "image/jpeg", "webp": "image/webp"}[fmt]
+    stem = Path(item.original_filename or item.file_path or f"image-{media_id}").stem
+    if worker_dpi is not None:
+        suffix = f"-{int(round(worker_dpi))}dpi"
+    elif request.scale is not None and request.scale != 1.0:
+        scale_label = f"{request.scale:g}x"
+        suffix = f"-{scale_label}"
+    elif worker_width is not None:
+        suffix = f"-{worker_width}px"
+    else:
+        suffix = ""
+    filename = f"{stem}{suffix}{ext}"
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="stimma-scalable-export-") as tmp_dir:
+            tmp_root = Path(tmp_dir).resolve()
+            out_path = tmp_root / f"export{ext}"
+            worker_resp = await run_scalable_worker(
+                {
+                    "program_source": bundle["program_source"],
+                    "filename": bundle.get("filename") or "program.py",
+                    "program_name": bundle.get("program_name"),
+                    "props": clean_props,
+                    "staged_images": loaded.staged_images,
+                    "pinned_fonts": loaded.pinned_fonts,
+                    "seed": bundle.get("seed"),
+                    "t": bundle.get("t"),
+                    "width": worker_width,
+                    "height": worker_height,
+                    "dpi": worker_dpi,
+                    "long_edge": worker_long_edge,
+                    "format": fmt,
+                    "bits": request.bits,
+                    "quality": request.quality,
+                    "background": request.background,
+                    "facts": False,
+                    "output_path": str(out_path),
+                    "output_root": str(tmp_root),
+                },
+                timeout=DEFAULT_EXPORT_TIMEOUT,
+            )
+            data = await asyncio.to_thread(out_path.read_bytes)
+    except ScalableImageTimeoutError as exc:
+        log.warning("Scalable image export timed out", media_id=media_id, error=str(exc))
+        raise HTTPException(
+            status_code=504,
+            detail="Export timed out. Try a smaller resolution or lower DPI.",
+        )
+    except ScalableImageWorkerError as exc:
+        log.warning(
+            "Scalable image export failed",
+            media_id=media_id,
+            error_type=exc.error_type,
+            error=str(exc),
+        )
+        msg = str(exc)
+        if "exceeds maximum edge limit" in msg or "exceeds maximum pixel limit" in msg:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Requested export dimensions exceed the maximum supported size ({edge_limit:,} px per side, 100 MP total).",
+            )
+        raise HTTPException(
+            status_code=422,
+            detail="Unable to render this Scalable Image with the requested export settings.",
+        )
+
+    await record_and_commit(session, EXPORTED, [media_id])
+    headers = {
+        "Content-Disposition": content_disposition("attachment", filename),
+        "Access-Control-Allow-Origin": "*",
+        "X-Export-Width": str(worker_resp["width"]),
+        "X-Export-Height": str(worker_resp["height"]),
+    }
+    if worker_resp.get("dpi") is not None:
+        headers["X-Export-DPI"] = f"{worker_resp['dpi']:g}"
+    return StreamingResponse(io.BytesIO(data), media_type=media_type, headers=headers)
+
+
 @router.get("/thumbnail/{file_hash}")
 async def get_thumbnail(
     request: Request,

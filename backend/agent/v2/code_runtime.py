@@ -371,6 +371,12 @@ def _import_denied_message(name: str) -> str:
     moment the boundary actually matters — repeating it here turns a dead end
     into a correction the model can act on without another round trip.
     """
+    if name == "doodla" or name.startswith("doodla."):
+        return (
+            f"Import '{name}' is not allowed in run_code. "
+            "Write a workspace .py file with @dd.program using write_file, then run it "
+            "with await stimma.draw.preview('file.py') or await stimma.draw.render('file.py')."
+        )
     return (
         f"Import '{name}' is not allowed in run_code. "
         f"{ALLOWED_MODULES_PROMPT_DESCRIPTION}"
@@ -1936,6 +1942,8 @@ class StimmaSDK:
         self.timers = StimmaTimersAPI(self)
         from .contact_sheet_sdk import StimmaContactSheetsAPI
         self.contact_sheets = StimmaContactSheetsAPI(self)
+        from .draw_sdk import StimmaDrawAPI
+        self.draw = StimmaDrawAPI(self)
         self._display_lock = threading.Lock()
         self._pending_display_calls: list[dict[str, Any]] = []
         self._display_receipts: list[str] = []
@@ -4102,7 +4110,8 @@ def compute_file_hash(path: Path) -> str:
 
 
 from .contact_sheet_sdk import ContactSheetDraft, StimmaContactSheetsAPI  # noqa: E402
+from .draw_sdk import StimmaDrawAPI  # noqa: E402
 
 StimmaSDK.NAMESPACES = {"library": StimmaLibraryAPI, "packages": StimmaPackagesAPI,
-                        "contact_sheets": StimmaContactSheetsAPI, "tasks": StimmaTasksAPI,
-                        "timers": StimmaTimersAPI}
+                        "contact_sheets": StimmaContactSheetsAPI, "draw": StimmaDrawAPI,
+                        "tasks": StimmaTasksAPI, "timers": StimmaTimersAPI}

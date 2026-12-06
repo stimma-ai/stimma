@@ -12,16 +12,19 @@ from database import MediaItem, MediaSidecar, StorageObject
 from storage_service import StorageServiceError, object_path, stage_managed_object
 
 
-async def attach_sidecars(session, *, media, sidecars, profile_id):
+async def attach_sidecars(session, *, media, sidecars, profile_id, allow_internal_scalable: bool = False):
     # Acquire the same deletion barrier/write reservation as managed media ingest.
     reserved = await session.scalar(update(MediaItem).where(
         MediaItem.id == media.id, MediaItem.deletion_pending_at.is_(None),
     ).values(indexed_date=MediaItem.indexed_date).returning(MediaItem.id))
     if reserved is None:
         raise ValueError("Media deletion is in progress")
+    from scalable_image_bundle import SCALABLE_INTERNAL_FORMATS
     for item in sidecars:
         record = dict(item.info)
         if not isinstance(record.get("format"), str) or not isinstance(record.get("format_version"), int):
+            continue
+        if not allow_internal_scalable and record["format"] in SCALABLE_INTERNAL_FORMATS:
             continue
         storage = None
         if item.data is not None:
@@ -178,7 +181,11 @@ async def write_portable_manifest(primary, records):
     primary = Path(primary)
     entries = []
     directory = primary.parent / (primary.name + ".sidecars")
+    from scalable_image_bundle import SCALABLE_INTERNAL_FORMATS
+
     for i, original in enumerate(records):
+        if original.get("format") in SCALABLE_INTERNAL_FORMATS:
+            continue
         entry = {k: v for k, v in original.items() if k not in ("file", "asset_id")}
         if original.get("status") != "unavailable":
             try:
@@ -215,9 +222,13 @@ async def import_portable_manifest(session, *, media, source, profile_id):
         if data.get("version") != 1 or data.get("primary_sha256") != actual or actual != media.file_hash:
             return
         parent = source.parent.resolve()
+        from scalable_image_bundle import SCALABLE_INTERNAL_FORMATS
+
         companions = []
         for entry in data.get("sidecars", []):
             record = dict(entry)
+            if record.get("format") in SCALABLE_INTERNAL_FORMATS:
+                continue
             raw = None
             if record.get("status") != "unavailable":
                 try:
