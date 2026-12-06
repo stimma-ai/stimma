@@ -784,6 +784,7 @@ async def takeover(profile_id, chat_id):
     """Desktop user input owns the chat from this point; stale MCP replies fail."""
     db = get_database_registry().get_database(profile_id)
     async with lock_for(profile_id):
+        to_cancel = []
         async with db.async_session_maker() as session:
             rows = await session.scalars(
                 select(McpOperation).where(
@@ -798,8 +799,10 @@ async def takeover(profile_id, chat_id):
                 job.state = "control_changed"
                 task = _tasks.get((profile_id, job.id))
                 if task:
-                    task.cancel()
+                    to_cancel.append(task)
             await session.commit()
+        for task in to_cancel:
+            task.cancel()
 
 
 async def watch_revocations():

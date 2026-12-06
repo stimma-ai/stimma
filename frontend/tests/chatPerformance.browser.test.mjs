@@ -46,6 +46,25 @@ test('long chat typing does not render history; updates and edits remain live', 
       if (route.request().method() === 'POST') sentMessages.push(route.request().postDataJSON())
       return route.fulfill({ json: { items: [], has_more: false } })
     }
+    if (path.endsWith('/queue')) {
+      if (route.request().method() === 'POST') {
+        const body = route.request().postDataJSON()
+        const queued = {
+          id: 'q1',
+          kind: body.mode === 'steer' ? 'steer' : 'followup',
+          text: body.message_text || '',
+          attachments: body.attachments || [],
+          selected_media_ids: body.selected_media_ids || [],
+          artifact_context: body.artifact_context ?? null,
+          mode: body.mode || 'queue',
+          steering: body.mode === 'steer',
+          editable: body.mode !== 'steer',
+          position: 1,
+        }
+        return route.fulfill({ json: { status: 'queued', item: queued, items: [queued], queue_version: 1 } })
+      }
+      return route.fulfill({ json: { items: [], queue_version: 0 } })
+    }
     if (path === '/api/models/available') return route.fulfill({ json: { models: [{ slug: 'test', name: 'Test', available: true, selectable: true, source: 'endpoint' }], global_default: 'test', cloud_status: 'available', llm_configured: true } })
     if (path.includes('skills') || path.includes('markers')) return route.fulfill({ json: [] })
     return route.fulfill({ json: {} })
@@ -134,7 +153,7 @@ test('long chat typing does not render history; updates and edits remain live', 
   await page.locator('textarea').fill('Queued while streaming')
   await page.locator('textarea').press('Enter')
   await expect(page.locator('textarea')).toHaveValue('')
-  assert.equal(await page.evaluate(() => window.chatTest.messageQueue[0].text), 'Queued while streaming')
+  await expect.poll(() => page.evaluate(() => window.chatTest.messageQueue[0]?.text)).toBe('Queued while streaming')
 
   await page.evaluate(() => window.mountLegacyComposer())
   const textarea = page.locator('textarea')

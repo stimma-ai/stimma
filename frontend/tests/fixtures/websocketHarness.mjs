@@ -78,7 +78,7 @@ export function websocketHarness({ mobile = false, remoteDevice = false, profile
     'window', 'document', 'WebSocket', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date', 'console',
     'mobileRecoveryEnabled', 'mobileTransportAdmitsSocket', 'mobileTransportEpoch', 'onMobileTransportAdmit',
     'onMobileTransportReady', 'setMobileSocketReady', 'createReconnectBackoff', 'LOCAL_RECONNECT', 'REMOTE_RECONNECT',
-    'realtimeScope', 'installRealtimeScope', 'getCachedPin', 'rejectCachedPin', 'PIN_REJECTED_CLOSE_CODE', 'mediaCacheCoordinator']
+    'realtimeScope', 'installRealtimeScope', 'getCachedPin', 'rejectCachedPin', 'PIN_REJECTED_CLOSE_CODE', 'mediaCacheCoordinator', 'resetAllQueueVersions']
   const create = new Function(...names, `${source}; return { useWebSocket, setRemoteServerConnection }`)
   const module = create(value => ({ value }), value => ({ value }), () => profile, () => false, () => url, () => true, () => {}, () => {},
     window, document, Socket, clock.setTimeout, clock.clearTimeout, clock.setInterval, clock.clearInterval,
@@ -87,7 +87,7 @@ export function websocketHarness({ mobile = false, remoteDevice = false, profile
     listener => (mobile ? recovery.onAdmit(listener) : () => {}), listener => (mobile ? recovery.onReady(listener) : () => {}),
     ready => { if (mobile) recovery.socket(ready) },
     () => createReconnectBackoff({ random: () => 1, now: clock.now }), LOCAL_RECONNECT, REMOTE_RECONNECT,
-    scope, () => {}, getCachedPin, rejectCachedPin, PIN_REJECTED_CLOSE_CODE, noopMediaCacheCoordinator)
+    scope, () => {}, getCachedPin, rejectCachedPin, PIN_REJECTED_CLOSE_CODE, noopMediaCacheCoordinator, () => {})
   module.setRemoteServerConnection(remoteDevice)
   const api = module.useWebSocket()
   const native = (generation, phase, budgetMs = 0) => recovery.nativeState({ generation, phase, budgetMs })
