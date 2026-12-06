@@ -37,6 +37,7 @@ from .base import (
     Accepted,
     Capabilities,
     Compacted,
+    Compacting,
     RateLimit,
     Reasoning,
     SessionSpec,
@@ -281,9 +282,21 @@ class ClaudeSession:
                         self.check_init(data)
                     yield Started(session_id=self.session_id or "", version=self.version or "",
                                   tools=list(data.get("tools") or []), servers=list(data.get("mcp_servers") or []))
+                elif message.subtype == "status":
+                    # "compacting" opens a compaction; a failed one ends with compact_result
+                    # "failed" (a stop mid-compaction reports that too), a good one with the boundary.
+                    data = message.data
+                    if data.get("status") == "compacting":
+                        yield Compacting()
+                    elif data.get("compact_result") == "failed":
+                        yield Compacted(trigger="auto", failed=str(data.get("compact_error") or "failed"))
                 elif message.subtype == "compact_boundary":
                     meta = message.data.get("compact_metadata") or {}
-                    yield Compacted(trigger=str(meta.get("trigger") or "auto"))
+                    post = _int_or_none(meta.get("post_tokens"))
+                    if post:
+                        self._context = post
+                    yield Compacted(trigger=str(meta.get("trigger") or "auto"),
+                                    pre_tokens=_int_or_none(meta.get("pre_tokens")), post_tokens=post)
             elif isinstance(message, UserMessage):
                 if message.uuid:
                     # Our inputs come back by the uuid we gave them; the actor
@@ -340,6 +353,13 @@ def _subagent_options(spec: SessionSpec) -> dict:
     }
     return {"tools": [AGENT_TOOL], "agents": agents, "disallowed_tools": [NO_FORKS],
             "allowed_tools": [qualified(n) for n in spec.tool_names] + [AGENT_TOOL]}
+
+
+def _int_or_none(value) -> Optional[int]:
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _prompt_size(usage: dict) -> int:

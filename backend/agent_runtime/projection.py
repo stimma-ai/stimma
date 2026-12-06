@@ -14,6 +14,9 @@ from typing import Optional
 from .usage import TurnUsage
 
 
+COMPACTION_ITEM = "context_compaction"
+
+
 class Projection:
     def __init__(self, chat_id: int, ws_manager) -> None:
         self.chat_id = chat_id
@@ -24,6 +27,7 @@ class Projection:
         self.last_text_item = None
         self.produced = False
         self.error = None  # an errors.TurnError the turn ended with
+        self.compaction_item = None  # the divider of a compaction still running
 
     async def _add(self, session, item):
         session.add(item)
@@ -119,9 +123,62 @@ class Projection:
             })
         return written
 
+    # -- compaction dividers ------------------------------------------------------------
+    # One ``context_compaction`` item where the conversation was made smaller to fit the
+    # window. Never sent to a model: it only marks the spot in the transcript.
+
+    async def compacting(self, session) -> None:
+        from database import ChatItem
+
+        await self._close_thinking(session)
+        if self.compaction_item is None:
+            self.compaction_item = await self._add(session, ChatItem(
+                chat_id=self.chat_id, item_type=COMPACTION_ITEM,
+                item_metadata=json.dumps({"compaction": {"state": "running"}})))
+
+    async def compacted(self, session, event, *, stopped: bool = False) -> None:
+        """Settle the running divider (or write one), from a driver's ``Compacted``."""
+        from sqlalchemy import select
+
+        from database import ChatItem
+
+        if event.trigger == "trimmed":
+            # Stimma's own loop: once per chat, where it first left messages out.
+            exists = (await session.execute(select(ChatItem.id).where(
+                ChatItem.chat_id == self.chat_id, ChatItem.item_type == COMPACTION_ITEM,
+                ChatItem.item_metadata.contains('"state": "trimmed"')).limit(1))).first()
+            if exists:
+                return
+            await self._close_thinking(session)
+            await self._add(session, ChatItem(chat_id=self.chat_id, item_type=COMPACTION_ITEM,
+                                              item_metadata=json.dumps({"compaction": {"state": "trimmed"}})))
+            return
+        if event.failed is not None:
+            info = {"state": "stopped"} if stopped else {"state": "failed", "error": event.failed[:300]}
+        else:
+            info = {"state": "done", "trigger": event.trigger}
+            if event.pre_tokens:
+                info["pre_tokens"] = event.pre_tokens
+            if event.post_tokens:
+                info["post_tokens"] = event.post_tokens
+                self.usage.context = event.post_tokens
+        item, self.compaction_item = self.compaction_item, None
+        if item is None:
+            await self._close_thinking(session)
+            await self._add(session, ChatItem(chat_id=self.chat_id, item_type=COMPACTION_ITEM,
+                                              item_metadata=json.dumps({"compaction": info})))
+        else:
+            await self._update(session, item, {"compaction": info})
+
     async def finish(self, session) -> None:
         """End of a run: usage onto the last reply and out to the UI."""
         await self._close_thinking(session)
+        if self.compaction_item is not None:
+            # The run ended while the harness was still compacting (a stop, a lost session).
+            item, self.compaction_item = self.compaction_item, None
+            # Written in the turn's event session: this is another one.
+            item = await session.merge(item)
+            await self._update(session, item, {"compaction": {"state": "stopped"}})
         if self.last_text_item is not None:
             try:
                 metadata = json.loads(self.last_text_item.item_metadata or "{}")

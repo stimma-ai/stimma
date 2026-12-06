@@ -1402,3 +1402,25 @@ async def test_persisted_queue_drains_and_restart_interrupts_without_losing_queu
     assert any(json.loads(u.item_metadata or "{}").get("stop_event") for u in users)
     assert sum(1 for u in users if first in (u.message_text or "")) == 1
     assert sum(1 for u in users if queued_next in (u.message_text or "")) == 1
+
+
+async def test_leaving_turns_out_to_fit_the_window_shows_one_divider(client, db_session, providers, events, fake):
+    from agent_runtime.actor import actors
+
+    entry = providers["chat"]
+    chat_id = await new_chat(db_session, entry.models[0].id)
+    window = entry.models[0].max_context_tokens
+    entry.models[0].max_context_tokens = 48_000
+    try:
+        # Eight turns of ~6k tokens each outgrow the window: the middle turns are left out.
+        turns = 8
+        fake.script(*[Reply(text=f"noted {i}") for i in range(turns)])
+        for i in range(turns):
+            await send(client, chat_id, f"note {i}: " + "word " * 4_800)
+            await turn_ends(events, chat_id, count=i + 1, timeout=60)
+        assert "were condensed" in fake.main_requests()[-1].raw, "no turns were left out"
+        dividers = await items(db_session, chat_id, "context_compaction")
+        assert [json.loads(d.item_metadata)["compaction"] for d in dividers] == [{"state": "trimmed"}]
+    finally:
+        entry.models[0].max_context_tokens = window
+        await actors.forget("default", chat_id)

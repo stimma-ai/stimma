@@ -1143,6 +1143,17 @@
           <!-- HITL Response - hidden (completed HITL displayed inline above) -->
           <template v-else-if="item.item_type === 'hitl_response'"></template>
 
+          <!-- Where the conversation was made smaller to fit the context window -->
+          <div v-else-if="item.item_type === 'context_compaction'" class="flex items-center gap-3 py-2" role="separator">
+            <div class="flex-1 h-px bg-edge"></div>
+            <span
+              class="text-[11px] text-content-muted"
+              :class="{ 'animate-pulse': compactionNotice(item).running }"
+              :title="compactionNotice(item).title"
+            >{{ compactionNotice(item).text }}</span>
+            <div class="flex-1 h-px bg-edge"></div>
+          </div>
+
           <!-- Skill injection - subtle indicator (legacy items carry stimpack_* metadata keys) -->
           <div v-else-if="item.item_type === 'stimpack_injection'" class="flex justify-center py-1">
             <span class="text-[11px] text-content-muted italic">Activated skill: {{ item.item_metadata?.skill_display_name || item.item_metadata?.skill_name || item.item_metadata?.stimpack_display_name || item.item_metadata?.stimpack_name || 'unknown' }}</span>
@@ -6164,6 +6175,21 @@ async function stopBackgroundTask(taskId: string) {
     if (!response.ok) reportActionError("Couldn't stop it.", await response.text())
   } catch (error) {
     reportActionError("Couldn't stop it.", error)
+  }
+}
+
+function compactionNotice(item) {
+  const info = getItemMetadata(item)?.compaction || {}
+  switch (info.state) {
+    case 'running': return { text: 'Compacting context…', running: true }
+    case 'failed': return { text: 'Context compaction failed', title: info.error }
+    case 'stopped': return { text: 'Context compaction stopped' }
+    case 'trimmed': return { text: 'Older messages no longer fit and are left out' }
+    default: {
+      const sizes = info.pre_tokens && info.post_tokens
+        ? ` · ${formatTokenCount(info.pre_tokens)} → ${formatTokenCount(info.post_tokens)} tokens` : ''
+      return { text: `Context compacted${sizes}` }
+    }
   }
 }
 
