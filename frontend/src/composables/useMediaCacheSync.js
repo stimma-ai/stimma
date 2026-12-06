@@ -13,6 +13,7 @@ import {
   defaultCacheStorage,
   defaultStorage,
 } from '../utils/mediaCache'
+import { clearDecodedImageCache, evictDecodedImageHashes } from '../utils/decodedImageCache'
 
 export const mediaCacheCoordinator = createMediaCacheCoordinator({
   isDesktop: () => checkIsDesktop(),
@@ -26,6 +27,8 @@ export const mediaCacheCoordinator = createMediaCacheCoordinator({
   clearDesktopCache: (dbGuid) => desktop.clearMediaCache(dbGuid),
   syncDesktopProfileStates: (states) => desktop.syncMediaCacheProfileStates(states),
   clearDesktopDragCache: (mediaIds) => clearRemoteDragCache(mediaIds),
+  evictMemoryHashes: (hashes) => evictDecodedImageHashes(hashes),
+  clearMemoryCache: () => clearDecodedImageCache(),
   storage: () => defaultStorage(),
   cacheStorage: () => defaultCacheStorage(),
   fetchImpl: (...args) => fetch(...args),

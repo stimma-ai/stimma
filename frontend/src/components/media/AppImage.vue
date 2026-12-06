@@ -17,7 +17,8 @@
     ]"
     :style="{ transform: 'translateZ(0)' }"
     :draggable="draggable"
-    @dragstart="$emit('dragstart', $event)"
+    :data-swap-pending="swapPending || undefined"
+    @dragstart="onDragStart"
   >
     <!-- Loading skeleton (shown until image loads or errors) -->
     <div
@@ -33,7 +34,7 @@
           :class="['max-w-full max-h-full', loaded && showChecker ? 'bg-checker' : '']"
           :style="contentStyle"
           :draggable="draggable"
-          @dragstart="$emit('dragstart', $event)"
+          @dragstart="onDragStart"
         >
           <img
             ref="imgRef"
@@ -57,6 +58,7 @@
     <!-- COVER MODE: Standard approach with bg-checker on img -->
     <img
       v-else-if="!contain && displaySrc && !error"
+      ref="imgRef"
       :src="displaySrc"
       :alt="alt"
       :class="[
@@ -109,6 +111,7 @@
 import { ref, watch, computed, onMounted, onBeforeUnmount } from 'vue'
 import { enqueueThumbnail, type ThumbnailQueueHandle } from '../../composables/useThumbnailQueue'
 import { subscribeImageRecovery, recoveredImageUrl } from '../../utils/imageRecovery'
+import { onDecodedImageEviction } from '../../utils/decodedImageCache'
 
 interface Props {
   src?: string
@@ -251,6 +254,16 @@ const contentStyle = computed(() => {
   return { aspectRatio: '1 / 1' }
 })
 
+// A picture held on screen while the next loads leaves at once when it is
+// permanently deleted or its profile locks.
+const stopEviction = onDecodedImageEviction((hashes) => {
+  if (!swapPending.value) return
+  const shown = displaySrc.value
+  if (hashes && !hashes.some(hash => shown.includes(hash))) return
+  displaySrc.value = ''
+  loaded.value = false
+})
+
 onMounted(() => {
   stopRecovery = subscribeImageRecovery({
     element: () => containerRef.value,
@@ -271,6 +284,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  stopEviction()
   stopRecovery?.()
   clearRetryTimer()
   queueHandle?.cancel()
@@ -278,6 +292,18 @@ onBeforeUnmount(() => {
   resizeObserver?.disconnect()
   resizeObserver = null
 })
+
+// The previous picture is still shown while the next one loads. Its actions
+// (drag here; menus in the hosts, via data-swap-pending) would act on the
+// next picture, so they wait for the swap.
+const swapPending = computed(() => props.preservePreviousOnSrcChange && !!sourceForLoad.value && !!displaySrc.value && displaySrc.value !== sourceForLoad.value)
+function onDragStart(event: DragEvent) {
+  if (swapPending.value) {
+    event.preventDefault()
+    return
+  }
+  emit('dragstart', event)
+}
 
 // Reset state when src changes. Optionally keep old image visible until next src is ready.
 watch(sourceForLoad, (nextSrc) => {
@@ -310,6 +336,10 @@ watch(sourceForLoad, (nextSrc) => {
     })
     return
   }
+
+  // Back to the picture still on screen before the pending swap finished:
+  // the bump above cancelled that swap, and what is shown stays as it is.
+  if (props.preservePreviousOnSrcChange && normalizedSrc && normalizedSrc === displaySrc.value) return
 
   if (!props.preservePreviousOnSrcChange || !displaySrc.value || !normalizedSrc || normalizedSrc === displaySrc.value) {
     displaySrc.value = normalizedSrc
@@ -351,6 +381,20 @@ watch(sourceForLoad, (nextSrc) => {
   }
   preload.src = normalizedSrc
 }, { immediate: true })
+
+// A picture already in memory (warmed by a preload, or shown a moment ago)
+// is complete the moment its src is set. Show it in the same frame: waiting
+// for the load event would paint the skeleton and fade in, a visible blink.
+function adoptIfComplete() {
+  const img = imgRef.value
+  if (loaded.value || error.value || !img || !displaySrc.value) return
+  if (!img.complete || !img.naturalWidth || img.getAttribute('src') !== displaySrc.value) return
+  naturalWidth.value = img.naturalWidth
+  naturalHeight.value = img.naturalHeight
+  loaded.value = true
+}
+watch(displaySrc, () => adoptIfComplete(), { flush: 'post' })
+onMounted(adoptIfComplete)
 
 function handleLoad(event: Event) {
   queueHandle?.done()

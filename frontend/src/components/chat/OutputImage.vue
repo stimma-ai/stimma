@@ -72,6 +72,21 @@
           :media-id="row.output.media_id"
           @unavailable="stackUnavailable = true"
         />
+        <!-- The opened picture loads like the slideshow's: the 1024 thumbnail,
+             then the screen tier, both by hash so the media cache keeps them,
+             and instantly when the collection warmed it ahead of time. -->
+        <MediaImage
+          v-else-if="heroImage || heroPending"
+          :media-id="row.output.media_id"
+          :file-hash="heroImage?.file_hash"
+          :src="heroSrc"
+          :thumbnail="false"
+          preserve-previous-on-src-change
+          :file-format="heroImage?.file_format"
+          :background-class="'bg-matte'"
+          :contain="true"
+          container-class="w-full h-full"
+        />
         <MediaImage
           v-else
           :media-id="row.output.media_id"
@@ -255,6 +270,9 @@ import { useExpirationClock } from '../../composables/useExpirationClock'
 import { getMediaType } from '../../utils/mediaTypes'
 import { useMediaApi } from '../../composables/useMediaApi'
 import { sanitizeSvg } from '../../utils/sanitizeHtml'
+import { useProgressiveImage } from '../../composables/useImageDelivery'
+import { preloadAndDecodeImage, isDecodedImageReady } from '../../utils/decodedImageCache'
+import { isTieredImage } from '../../utils/imageTiers'
 
 const props = defineProps({
   row: {
@@ -271,6 +289,9 @@ const props = defineProps({
     default: false
   },
   playable: { type: Boolean, default: false },
+  // The opened picture of a collection: loads thumb → screen like the
+  // slideshow, from the shared decoded cache the collection warms.
+  progressive: { type: Boolean, default: false },
   useThumbnail: {
     type: Boolean,
     default: true
@@ -327,16 +348,22 @@ const {
   loadStateForMedia
 } = useMediaState()
 
+// The media facts lookup for this row has finished, found or not.
+const stateSettled = ref(false)
+
 // Initialize on mount
 onMounted(async () => {
   initMediaState()
   await initMarkers()
   // Load markers and media state for this media if complete
   const isComplete = props.row.output.status === 'complete' || props.row.output.status === 'trashed'
-  if (isComplete && props.row.output.media_id) {
+  const mediaId = props.row.output.media_id
+  if (isComplete && mediaId) {
     await Promise.all([
-      loadMarkersForMedia([props.row.output.media_id]),
-      loadStateForMedia([props.row.output.media_id])
+      loadMarkersForMedia([mediaId]),
+      loadStateForMedia([mediaId]).finally(() => {
+        if (props.row.output.media_id === mediaId) stateSettled.value = true
+      })
     ])
   }
 })
@@ -347,9 +374,12 @@ watch(
   async (newMediaId) => {
     const isComplete = props.row.output.status === 'complete' || props.row.output.status === 'trashed'
     if (newMediaId && isComplete) {
+      stateSettled.value = false
       await Promise.all([
         loadMarkersForMedia([newMediaId]),
-        loadStateForMedia([newMediaId])
+        loadStateForMedia([newMediaId]).finally(() => {
+          if (props.row.output.media_id === newMediaId) stateSettled.value = true
+        })
       ])
     }
   }
@@ -422,6 +452,30 @@ const effectiveThumbnail = computed(() => {
   // screen tier is fetched by hash instead of an original by ID first.
   if (outputMediaType.value && ATOMIC_IMAGE_TYPES.has(outputMediaType.value) && currentMediaState.value?.file_hash) return false
   return true
+})
+
+// The opened picture: a confirmed, tiered image with known facts.
+const heroImage = computed(() => {
+  if (!props.progressive || props.row.output.deleted) return null
+  const known = currentMediaState.value
+  if (!known?.file_hash || outputMediaType.value !== 'image' || !isTieredImage(known)) return null
+  return {
+    id: props.row.output.media_id,
+    file_hash: known.file_hash,
+    file_format: known.file_format,
+    width: known.width,
+    height: known.height,
+    file_size: known.file_size,
+  }
+})
+// The picture's facts are still loading (if the lookup fails, the thumbnail
+// by ID below is the fallback): wait for them rather than fetch a
+// thumbnail by ID that no cache can keep and that is thrown away a moment later.
+const heroPending = computed(() => props.progressive && !stateSettled.value && !props.row.output.deleted && !currentMediaState.value?.file_hash
+  && outputMediaType.value === 'image' && isTieredImage({ file_format: props.row.output.file_format }))
+const { src: heroSrc } = useProgressiveImage(heroImage, {
+  loadScreen: url => preloadAndDecodeImage(url, { heavy: !url.includes('/variant/'), priority: 'high' }),
+  isWarm: isDecodedImageReady,
 })
 
 const videoRef = ref(null)

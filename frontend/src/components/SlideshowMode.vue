@@ -1487,6 +1487,7 @@ import {
   shouldQueueLiveArrival
 } from '../utils/slideshowLiveQueue'
 import { nearbyPreloadIndices, shouldPreloadVideoBytes } from '../utils/slideshowPreload'
+import { preloadAndDecodeImage, isDecodedImageReady, decodedImageUrls, evictDecodedImage } from '../utils/decodedImageCache'
 import { evictSlideshowCaches } from '../utils/slideshowEviction'
 import { announceProjectAssetsChanged } from '../utils/projectScope'
 
@@ -1932,85 +1933,16 @@ const mediaLoaded = ref(false) // Track whether current media has finished loadi
 // paying decode time again when the slideshow swaps. A screen bitmap is about
 // 26 MB against 64 MB for a 16 MP original, so ±3 neighbors fit.
 const MEDIA_PRELOAD_LIMIT = 6
-const DECODED_IMAGE_CACHE_LIMIT = 8
 // Neighbors too small for a `screen` variant preload their originals, on the
-// earlier budget: the nearest two, at most three decoded.
+// earlier budget: the nearest two. The decoded cache itself is app-wide
+// (utils/decodedImageCache), shared with the chat's image viewers.
 const ORIGINAL_PRELOAD_LIMIT = 2
-const ORIGINAL_DECODED_CACHE_LIMIT = 3
 // Video warming keeps its earlier, smaller budget: the nearest two neighbors.
 const VIDEO_PRELOAD_LIMIT = 2
 const WARMED_VIDEO_CACHE_LIMIT = 3
-const decodedImageCache = new Map() // url -> { image, promise }
 const warmedVideoCache = new Map() // file hash -> preload promise
 let mediaPreloadEpoch = 0
 let preloadDirection = 1
-
-function evictDecodedImage(url) {
-  const entry = decodedImageCache.get(url)
-  decodedImageCache.delete(url)
-  // Abort a speculative load still in flight and let the bitmap go.
-  entry?.cancel()
-}
-
-function retainDecodedImage(url, entry) {
-  decodedImageCache.delete(url)
-  decodedImageCache.set(url, entry)
-  while (decodedImageCache.size > DECODED_IMAGE_CACHE_LIMIT) {
-    evictDecodedImage(decodedImageCache.keys().next().value)
-  }
-  // Originals (images too small for a `screen` variant) keep the old budget.
-  const heavy = [...decodedImageCache].filter(([, cached]) => cached.heavy)
-  for (let i = 0; i < heavy.length - ORIGINAL_DECODED_CACHE_LIMIT; i++) evictDecodedImage(heavy[i][0])
-}
-
-// `heavy`: the URL is an original rather than a `screen` variant.
-function preloadAndDecodeImage(url, { heavy = false } = {}) {
-  const cached = decodedImageCache.get(url)
-  if (cached) {
-    retainDecodedImage(url, cached)
-    return cached.promise
-  }
-
-  let image = new Image()
-  image.fetchPriority = 'low'
-  const entry = { image, promise: null, ready: false, heavy, cancel: null }
-  entry.promise = new Promise((resolve) => {
-    let settled = false
-    const finish = async (loaded) => {
-      if (settled) return
-      image.onload = null
-      image.onerror = null
-      if (loaded && typeof image.decode === 'function') {
-        try { await image.decode() } catch { /* load succeeded; decode may already be complete */ }
-      }
-      if (settled) return
-      settled = true
-      if (!loaded && decodedImageCache.get(url) === entry) decodedImageCache.delete(url)
-      entry.ready = loaded
-      resolve(loaded)
-    }
-    entry.cancel = () => {
-      image.onload = null
-      image.onerror = null
-      if (!settled) {
-        image.src = ''
-        settled = true
-        resolve(false)
-      }
-      entry.image = null
-      image = null
-    }
-    image.onload = () => void finish(true)
-    image.onerror = () => void finish(false)
-    image.src = url
-  })
-  retainDecodedImage(url, entry)
-  return entry.promise
-}
-
-function isDecodedImageReady(url) {
-  return decodedImageCache.get(url)?.ready === true
-}
 
 // The hero image: thumb (instant, same box) → screen → full/original on zoom.
 const heroImageItem = computed(() => {
@@ -5161,7 +5093,7 @@ function removeMediaIdsFromCache(removedIds, removedPayloadIds = new Set()) {
     {
       itemsCache,
       metadataCache,
-      decodedImageCache,
+      decodedImageCache: { keys: decodedImageUrls },
       evictDecodedImage,
       warmedVideoCache,
       assetHeadOverrides,
@@ -6689,8 +6621,6 @@ onUnmounted(() => {
   mediaPreloadEpoch++
   // Late preloads (live follow, neighbors) check this before starting.
   slideshowViewActive = false
-  for (const entry of decodedImageCache.values()) entry.cancel?.()
-  decodedImageCache.clear()
   warmedVideoCache.clear()
   destroyMsePlayback()
   if (releaseHeroLoad) {

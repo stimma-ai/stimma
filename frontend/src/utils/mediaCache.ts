@@ -345,6 +345,10 @@ export interface MediaCacheCoordinatorDeps {
   clearDesktopCache?: (dbGuid?: string) => Promise<void>
   syncDesktopProfileStates?: (states: ProfilePinState[]) => Promise<void>
   clearDesktopDragCache: (mediaIds?: Iterable<number>) => Promise<void>
+  /** In-memory decoded images (utils/decodedImageCache): evict by hash. */
+  evictMemoryHashes?: (hashes: string[]) => void
+  /** In-memory decoded images: drop everything. */
+  clearMemoryCache?: () => void
   storage: () => StorageLike | null
   cacheStorage: () => CacheStorageLike | null
   sendSwMessage?: SwMessageSender | null
@@ -402,6 +406,7 @@ export function createMediaCacheCoordinator(deps: MediaCacheCoordinatorDeps) {
 
   async function evictAllCaches(dbGuid: string, hashes: string[]): Promise<void> {
     if (hashes.length === 0) return
+    deps.evictMemoryHashes?.(hashes)
     const tasks: Promise<unknown>[] = [
       evictBrowserCacheHashes(dbGuid, hashes, deps.cacheStorage(), resolveSwSender()),
     ]
@@ -412,6 +417,7 @@ export function createMediaCacheCoordinator(deps: MediaCacheCoordinatorDeps) {
   }
 
   async function clearAllCaches(dbGuid?: string): Promise<void> {
+    deps.clearMemoryCache?.()
     const tasks: Promise<unknown>[] = [
       clearBrowserMediaCache(dbGuid, deps.cacheStorage(), resolveSwSender()),
     ]
@@ -549,6 +555,9 @@ export function createMediaCacheCoordinator(deps: MediaCacheCoordinatorDeps) {
     if (existing) return existing
 
     const run = (async (): Promise<ReconcileResult> => {
+      // Decoded images in memory are not listed with the persistent caches;
+      // a missed deletion drops them all (a handful, cheap to warm again).
+      deps.clearMemoryCache?.()
       // Clear desktop dragCache whenever reconnect observes a changed non-zero
       // epoch — even if the surgical hash cache has zero cached or dead hashes.
       let dragCacheCleared = false

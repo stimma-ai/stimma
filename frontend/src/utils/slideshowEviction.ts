@@ -8,7 +8,7 @@
 export interface SlideshowEvictionTarget {
   itemsCache: { value: Map<number, any> }
   metadataCache: { value: Map<string, any> }
-  decodedImageCache: Map<string, { cancel?: () => void }>
+  decodedImageCache: { keys(): Iterable<string> }
   evictDecodedImage: (url: string) => void
   warmedVideoCache: Map<string, unknown>
   assetHeadOverrides: { value: Map<number, any> }

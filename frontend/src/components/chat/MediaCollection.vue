@@ -25,6 +25,10 @@ import { useMediaContextMenu } from '../../composables/useMediaContextMenu'
 import { useMediaState } from '../../composables/useMediaState'
 import { useViewport } from '../../composables/useViewport'
 import { getMediaType } from '../../utils/mediaTypes'
+import { useMediaApi } from '../../composables/useMediaApi'
+import { preloadAndDecodeImage, decodedImageEvictionGeneration } from '../../utils/decodedImageCache'
+import { isTieredImage, tierServesOriginal } from '../../utils/imageTiers'
+import { nearbyPreloadIndices } from '../../utils/slideshowPreload'
 import { consumeEscape, hasEscapeLayer } from '../../utils/escapeLayers'
 import { gridColumns, heroHeight, placeGrid, startingView, stripTileSize, visibleTiles } from '../../utils/mediaCollectionLayout'
 
@@ -190,6 +194,46 @@ watch(universe, ids => {
   loadStateForMedia(ids)
 }, { immediate: true })
 
+// Warm the pictures either side of the open one, as the slideshow does, so
+// stepping through them paints at once. The direction last stepped goes first.
+// The open picture's own screen tier settles before neighbors start.
+const NEIGHBOR_PRELOAD_LIMIT = 4
+const ORIGINAL_PRELOAD_LIMIT = 2
+const { getImageTierUrl } = useMediaApi()
+let preloadDirection = 1
+let preloadEpoch = 0
+function screenTarget(row) {
+  const known = mediaState.value[row?.output?.media_id]
+  if (!known?.file_hash || known.deleted_at || !isTieredImage(known)) return null
+  return { url: getImageTierUrl(known, 'screen'), heavy: tierServesOriginal(known, 'screen') }
+}
+// Pictures share one hero, so stepping between them swaps the image in place
+// once the next has decoded, never through an empty frame. Anything else
+// (video, sets, a result still running) gets a hero of its own.
+const activeIsPicture = computed(() => !!screenTarget(activeRow.value) && activeRow.value?.output?.status === 'complete')
+watch(activeIndex, (next, previous) => {
+  if (previous != null && next !== previous) preloadDirection = next < previous ? -1 : 1
+})
+watch(
+  () => [view.value === 'preview' && !isSingle.value, activeIndex.value, count.value, screenTarget(activeRow.value)?.url],
+  async ([previewing, index, total, currentUrl]) => {
+    const epoch = ++preloadEpoch
+    if (!previewing) return
+    // A lock or deletion meanwhile (or a cancelled load) warms nothing more.
+    const generation = decodedImageEvictionGeneration()
+    if (currentUrl && !await preloadAndDecodeImage(currentUrl, { priority: 'high', heavy: screenTarget(activeRow.value)?.heavy })) return
+    if (epoch !== preloadEpoch || generation !== decodedImageEvictionGeneration()) return
+    let originals = 0
+    for (const neighbor of nearbyPreloadIndices(index, total, preloadDirection, NEIGHBOR_PRELOAD_LIMIT)) {
+      const target = screenTarget(props.rows[neighbor])
+      if (!target || (target.heavy && ++originals > ORIGINAL_PRELOAD_LIMIT)) continue
+      void preloadAndDecodeImage(target.url, { heavy: target.heavy })
+    }
+  },
+  { immediate: true },
+)
+onBeforeUnmount(() => { preloadEpoch++ })
+
 // Keeps the picked point of the conversation still while the card changes height.
 function keepAnchored(change) {
   const scroller = rootRef.value?.closest('[data-chat-scroller]')
@@ -344,6 +388,13 @@ function onHeroClickCapture(event) {
   event.stopPropagation()
 }
 function onHeroContextCapture(event) {
+  // The previous picture is still on screen: a menu or long-press pick would
+  // act on the next one.
+  if (event.target.closest?.('[data-swap-pending]')) {
+    event.preventDefault()
+    event.stopPropagation()
+    return
+  }
   if (event.stimmaSynthetic && activePickable.value && !activeSelected.value) {
     event.preventDefault()
     event.stopPropagation()
@@ -560,13 +611,14 @@ onBeforeUnmount(() => {
                 :style="swipeX ? { transform: `translateX(${swipeX}px)` } : null"
               >
                 <OutputImage
-                  :key="activeRow.id ?? activeIndex"
+                  :key="activeIsPicture ? 'picture' : (activeRow.id ?? activeIndex)"
                   ref="heroRef"
                   :row="activeRow"
                   fill
                   bare
                   hide-type-chip
                   :use-thumbnail="false"
+                  progressive
                   playable
                   :fit-thumbnail="isSingle ? null : 1024"
                   :inset-left="topBand ? 48 : 36"

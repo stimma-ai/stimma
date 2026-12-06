@@ -20,6 +20,7 @@
     :draggable="draggable"
     :retry-on-error="thumbnail || isAudio"
     :queued="effectiveQueued"
+    :preserve-previous-on-src-change="preservePreviousOnSrcChange"
     @click="$emit('click', $event)"
     @load="$emit('load', $event)"
     @error="$emit('error', $event)"
@@ -114,6 +115,13 @@ interface Props {
   pixelHeight?: number | null
   /** Byte size of the original (media_items.file_size), for tier selection. */
   fileSize?: number | null
+  /**
+   * An exact image URL chosen by the caller (a progressive delivery tier).
+   * Identity props still drive drag and the context menu.
+   */
+  src?: string
+  /** Keep the shown picture until the next src has decoded (no blank frame). */
+  preservePreviousOnSrcChange?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -124,6 +132,7 @@ const props = withDefaults(defineProps<Props>(), {
   imgClass: '',
   loading: 'lazy',
   draggable: true,
+  preservePreviousOnSrcChange: false,
   enableContextMenu: true  // Enabled by default - context menu fetches item info itself
 })
 
@@ -149,6 +158,8 @@ const effectiveQueued = computed(() =>
 const imageSrc = computed(() => {
   const live = editorLivePreview(props.assetId)
   if (live) return live
+  // An explicit src, even an empty one (the caller is still choosing), wins.
+  if (props.src !== undefined) return props.src || undefined
   const identifier = props.fileHash ?? props.mediaId
   if (!identifier) return undefined
 

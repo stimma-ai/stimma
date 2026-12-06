@@ -472,3 +472,28 @@ test('S14: timed-out SW pending-write barrier prevents advancing last_seen_delet
 })
 
 
+
+test('a permanent deletion and a cache reset also drop decoded images held in memory', async () => {
+  const evicted: string[][] = []
+  let cleared = 0
+  const coordinator = createMediaCacheCoordinator({
+    isDesktop: () => false,
+    getApiBase: () => 'http://127.0.0.1:9191/api',
+    getCurrentDbGuid: () => 'db1',
+    getCurrentProfileId: () => 'profile-1',
+    getCachedPin: () => null,
+    listDesktopHashes: async () => [],
+    evictDesktopHashes: async () => 0,
+    clearDesktopDragCache: async () => {},
+    evictMemoryHashes: (hashes) => { evicted.push(hashes) },
+    clearMemoryCache: () => { cleared += 1 },
+    storage: () => makeMemoryStorage(),
+    cacheStorage: () => null,
+    fetchImpl: (async () => { throw new Error('no network') }) as unknown as typeof fetch,
+  })
+
+  await coordinator.handlePermanentDeletionEvent({ db_guid: 'db1', file_hashes: ['gone1', 'gone2'] })
+  assert.deepEqual(evicted, [['gone1', 'gone2']])
+  await coordinator.clearAllCaches('db1')
+  assert.equal(cleared, 1)
+})

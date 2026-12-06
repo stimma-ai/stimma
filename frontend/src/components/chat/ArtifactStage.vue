@@ -202,6 +202,9 @@
           <MediaImage
             v-else-if="fileKind(viewedRevision.file_format) === 'image'"
             :media-id="viewedRevision.media_id"
+            :file-hash="heroImage?.file_hash"
+            :src="heroSrc || undefined"
+            preserve-previous-on-src-change
             :thumbnail="false"
             :contain="false"
             :enable-context-menu="false"
@@ -257,6 +260,10 @@ import ContactSheetViewer from '../sheets/ContactSheetViewer.vue'
 import { useMediaApi } from '../../composables/useMediaApi'
 import { useMediaContextMenu } from '../../composables/useMediaContextMenu'
 import { getMediaType } from '../../utils/mediaTypes'
+import { useProgressiveImage } from '../../composables/useImageDelivery'
+import { preloadAndDecodeImage, isDecodedImageReady, decodedImageEvictionGeneration } from '../../utils/decodedImageCache'
+import { isTieredImage, tierServesOriginal } from '../../utils/imageTiers'
+import { nearbyPreloadIndices } from '../../utils/slideshowPreload'
 import type { ArtifactRevision } from '../../composables/useArtifactStage'
 import { toProjectId } from '../../utils/projectScope'
 import VideoTransportBar from '../media/VideoTransportBar.vue'
@@ -296,7 +303,7 @@ const emit = defineEmits<{
   'open-members': [mediaIds: number[], index: number]
 }>()
 
-const { getThumbnailUrl, getMediaFileUrl, getMseLoopUrls, getMediaItem } = useMediaApi()
+const { getThumbnailUrl, getMediaFileUrl, getMseLoopUrls, getMediaItem, getImageTierUrl } = useMediaApi()
 // The <MediaContextMenu> itself is mounted once by ChatView.
 const contextMenu = useMediaContextMenu()
 
@@ -514,6 +521,36 @@ onMounted(() => {
 })
 onBeforeUnmount(() => resizeObserver?.disconnect())
 
+let unmounted = false
+onBeforeUnmount(() => { unmounted = true })
+// An image version loads like the slideshow's picture: thumbnail, then the
+// screen tier, by hash so the media cache keeps them; the versions either side
+// stay warm so stepping through them paints at once.
+function tieredImage(rev: ArtifactRevision | null | undefined) {
+  if (!rev?.media_hash || fileKind(rev.file_format) !== 'image') return null
+  const item = { id: rev.media_id, file_hash: rev.media_hash, file_format: rev.file_format, width: rev.width, height: rev.height, file_size: rev.file_size }
+  return isTieredImage(item) ? item : null
+}
+const heroImage = computed(() => tieredImage(props.viewedRevision))
+const { src: heroSrc } = useProgressiveImage(heroImage, {
+  loadScreen: (url: string) => preloadAndDecodeImage(url, { heavy: !url.includes('/variant/'), priority: 'high' }),
+  isWarm: isDecodedImageReady,
+})
+watch(() => [props.viewedRevisionId, props.revisions.length, props.active] as const, async () => {
+  const current = heroImage.value
+  if (!current || props.active === false) return
+  const viewed = props.viewedRevisionId
+  // A lock or deletion meanwhile (or a cancelled load) warms nothing more.
+  const generation = decodedImageEvictionGeneration()
+  if (!await preloadAndDecodeImage(getImageTierUrl(current, 'screen'), { priority: 'high', heavy: tierServesOriginal(current, 'screen') })) return
+  if (unmounted || props.viewedRevisionId !== viewed || generation !== decodedImageEvictionGeneration()) return
+  const index = props.revisions.findIndex(rev => rev.id === viewed)
+  for (const neighbor of nearbyPreloadIndices(index, props.revisions.length, -1, 2)) {
+    const item = tieredImage(props.revisions[neighbor])
+    if (item) void preloadAndDecodeImage(getImageTierUrl(item, 'screen'), { heavy: tierServesOriginal(item, 'screen') })
+  }
+}, { immediate: true })
+
 const rootRef = ref<HTMLElement | null>(null)
 // Widgets that use the arrows themselves keep them; any control keeps Space.
 const ARROW_WIDGETS = '[role="radio"],[role="radiogroup"],[role="tab"],[role="tablist"],[role="slider"],[role="menu"],[role="menuitem"],[role="listbox"],[role="option"]'
@@ -565,6 +602,11 @@ function contextMenuTarget() {
 }
 
 function onHeroContextMenu(event: MouseEvent) {
+  // The previous version is still on screen: its menu would act on the next.
+  if ((event.target as HTMLElement | null)?.closest?.('[data-swap-pending]')) {
+    event.preventDefault()
+    return
+  }
   const target = contextMenuTarget()
   if (!target) return
   contextMenu.show({ event, ...target })
