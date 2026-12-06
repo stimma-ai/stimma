@@ -1340,10 +1340,15 @@ class PoolWriter:
         stale_session = False
         if use_fork:
             from prompt_programs import session as fluent_session
+            slot_words = str(getattr(job.slot, "words", "") or "").strip()
+            slot_preview = (slot_words[:32] + "…") if len(slot_words) > 32 else slot_words
+            fork_label = f"Write variants ({job.role}): {slot_preview}" if slot_preview else f"Write variants ({job.role})"
             raw_fork_ask = fluent_session.forked_ask(
                 str(job.scope_key),
                 profile_id=job.profile_id or self.store.profile_id,
                 session_id=job.session_id,
+                op="variant_write",
+                label=fork_label,
             )
 
             async def _checked_fork_ask(messages: Any, project_id: Optional[int] = None,

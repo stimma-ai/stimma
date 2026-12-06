@@ -32,6 +32,7 @@ live chat for (profile, kind, key) or creates it.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import json
 import time
@@ -96,6 +97,14 @@ class TurnResult:
     error_code: Optional[str] = None
     refused: bool = False
     forked: bool = False
+    driver: Optional[str] = None
+    model: Optional[str] = None
+    fork_mode: Optional[str] = None
+    fork_reason: Optional[str] = None
+    parent_turn_count: Optional[int] = None
+    parent_anchor_item_id: Optional[int] = None
+    vendor_session_id: Optional[str] = None
+    user_item_id: Optional[int] = None
 
 
 @dataclass
@@ -137,6 +146,20 @@ _open_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
 _scope_end_revs: dict[tuple[str, str, str], int] = {}
 _recovering_chats: set[tuple[str, int]] = set()
 _builtins_loaded = False
+_turn_trace_id: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "scoped_turn_trace_id",
+    default=None,
+)
+
+
+@contextlib.contextmanager
+def with_turn_trace_id(trace_id: str):
+    """Attach a per-call correlation ID to the ``user_message`` row written by ``post_message``."""
+    token = _turn_trace_id.set(trace_id)
+    try:
+        yield
+    finally:
+        _turn_trace_id.reset(token)
 
 
 def _db(profile_id: str):
@@ -537,6 +560,9 @@ async def post_message(profile_id: str, chat_id: int, text: str, *, model_text: 
         meta: dict = {"user_text": text} if model_text is not None and model_text != text else {}
         if owner_turn:
             meta["owner_turn"] = True
+        trace_id = _turn_trace_id.get()
+        if trace_id:
+            meta["trace_call_id"] = trace_id
         item = ChatItem(chat_id=chat_id, item_type="user_message", message_text=model_text or text,
                         item_metadata=json.dumps(meta) if meta else None)
         session.add(item)
@@ -580,7 +606,14 @@ async def run_turn(profile_id: str, chat_id: int, text: str, *, context: Optiona
     _waiters[(profile_id, input_id)] = waiter
     actors.get(profile_id, chat_id).signal()
     try:
-        return await asyncio.wait_for(asyncio.shield(waiter), timeout)
+        res = await asyncio.wait_for(asyncio.shield(waiter), timeout)
+        if res.user_item_id is None and isinstance(_item.id, int):
+            res.user_item_id = _item.id
+        return res
+    except TurnFailed as exc:
+        if exc.result.user_item_id is None and isinstance(_item.id, int):
+            exc.result.user_item_id = _item.id
+        raise
     finally:
         _waiters.pop((profile_id, input_id), None)
 
@@ -650,11 +683,19 @@ async def turn_over(actor, turn) -> None:
         outcome, message, code = "error", error.message, error.error_type
     else:
         outcome, message, code = "completed", None, None
+    route = getattr(actor, "route", None)
+    driver_name = getattr(route, "kind", None) if route is not None else None
+    model_name = (
+        getattr(route, "model_slug", None) or getattr(route, "model_id", None)
+    ) if route is not None else None
     async with _db(profile_id).async_session_maker() as session:
         rows = (await session.execute(select(RuntimeInput).where(RuntimeInput.id.in_(turn.input_ids))
                                       .order_by(RuntimeInput.id))).scalars().all()
         first = min((r.source_item_id for r in rows if r.source_item_id), default=None)
-        result = TurnResult(chat_id=chat_id, outcome=outcome, error=message, error_code=code)
+        result = TurnResult(
+            chat_id=chat_id, outcome=outcome, error=message, error_code=code,
+            driver=driver_name, model=model_name, user_item_id=first,
+        )
         if first is not None:
             # What this turn wrote: after its own message, and after the chat's last item when it started
             # (a turn queued behind another must not collect that one's later calls or reply).

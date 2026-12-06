@@ -133,6 +133,7 @@ class TurnState:
     error: Optional[errors.TurnError] = None  # what ended it, when its harness failed or couldn't start
     blocked: Optional[str] = None  # a scoped chat's turn that couldn't start (why)
     item_floor: Optional[int] = None  # a scoped chat's last item when this turn started (its output comes after)
+    source_item_id: Optional[int] = None  # first user_message ChatItem.id in this turn's input batch
     started: float = field(default_factory=time.monotonic)
 
 
@@ -1182,8 +1183,9 @@ class ChatActor:
             self._cancel_retry()
         self._retried = set()
         self.generation += 1
+        source_item_id = next((r.source_item_id for r in batch if isinstance(getattr(r, "source_item_id", None), int)), None)
         self.turn = TurnState(generation=self.generation, uid=str(uuid.uuid4()), input_ids=[r.id for r in batch],
-                              projection=Projection(self.chat_id, _ws()))
+                              projection=Projection(self.chat_id, _ws()), source_item_id=source_item_id)
         self.turn_done.clear()
         admission.reopen(self.key)
         return self.turn
@@ -1208,7 +1210,8 @@ class ChatActor:
                                   retake=retake)
                 await session.commit()
             if self._failures == 0:
-                await errors.write(session, _ws(), self.chat_id, error)
+                await errors.write(session, _ws(), self.chat_id, error,
+                                   source_item_id=turn.source_item_id if turn is not None else None)
         await _ws().broadcast("agent_stopped", {"chat_id": self.chat_id, "reason": "error", "error": error.message})
 
     def _after_outcome(self, turn: Optional[TurnState]) -> None:
@@ -1642,7 +1645,8 @@ class ChatActor:
                     await self._accepted(session, turn, event.uid)
                 elif isinstance(event, ev.Text):
                     await turn.projection.text(session, event.text, anchor=event.anchor,
-                                               session_id=self.session.session_id, user_uid=turn.uid)
+                                               session_id=self.session.session_id, user_uid=turn.uid,
+                                               source_item_id=turn.source_item_id)
                 elif isinstance(event, ev.Reasoning):
                     await turn.projection.reasoning(session, event.text)
                 elif isinstance(event, ev.ToolResultCommitted):
@@ -1737,7 +1741,7 @@ class ChatActor:
             await turn.projection.finish(session)
             error = getattr(turn.projection, "error", None)
             if error is not None:
-                await errors.write(session, ws, self.chat_id, error)
+                await errors.write(session, ws, self.chat_id, error, source_item_id=turn.source_item_id)
             await self._save_session(session)
         if queue_items is not None:
             await ws.broadcast("chat_queue_updated", {
@@ -1861,13 +1865,15 @@ class ChatActor:
 
     async def _end_with_error(self, error: errors.TurnError, session=None) -> None:
         ws = _ws()
+        source_item_id = None
         if self.turn is not None:
             self.turn.error = error
+            source_item_id = self.turn.source_item_id
         if session is None:
             async with _db(self.profile_id).async_session_maker() as fresh:
-                await errors.write(fresh, ws, self.chat_id, error)
+                await errors.write(fresh, ws, self.chat_id, error, source_item_id=source_item_id)
         else:
-            await errors.write(session, ws, self.chat_id, error)
+            await errors.write(session, ws, self.chat_id, error, source_item_id=source_item_id)
         await ws.broadcast("agent_stopped", {"chat_id": self.chat_id, "reason": "error", "error": error.message})
 
     async def _resolve_pauses(self, session, *, approved: bool, interrupted: bool) -> None:

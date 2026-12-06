@@ -398,11 +398,14 @@ class _Prompt:
         from prompt_programs.narrow import NarrowCache
         return NarrowCache(self.store.root / "narrow")
 
-    def ask_fn(self) -> Any:
+    def ask_fn(self, op: Optional[str] = None, label: Optional[str] = None) -> Any:
         from prompt_programs import program as prep
         if self.scope_key and prep.ask_model is prep._DEFAULT_ASK_MODEL:
             from prompt_programs import session
-            return session.parent_ask(self.scope_key, profile_id=self.profile_id, session_id=self.session_id)
+            return session.parent_ask(
+                self.scope_key, profile_id=self.profile_id, session_id=self.session_id,
+                op=op, label=label,
+            )
         return prep.ask_model
 
     def parts(self) -> List[Tuple[str, int, str]]:
@@ -1046,7 +1049,11 @@ async def _check_job(p: _Prompt, parts: List[Tuple[str, int, str, Dict[str, Any]
     items = [{"words": _words(p, kind, n), "reading": was, "before": was["seen"], "now": now}
              for kind, n, _, was, now in parts]
     try:
-        changed = await changed_parts(items, ask=p.ask_fn(), project_id=p.project_id)
+        changed = await changed_parts(
+            items,
+            ask=p.ask_fn("edit_check", f"Edit check ({len(items)} part{'s' if len(items) != 1 else ''})"),
+            project_id=p.project_id,
+        )
     except Exception as e:   # never stops a run: they are read again
         log.warning(f"[slots] checking an edit of {p.key} failed: {e}")
         changed = None
@@ -1108,8 +1115,14 @@ async def _read_job(p: _Prompt, kind: str, n: int, key: str) -> None:
         if not await _is_prompt_session_live(p):
             stale = True
             return
-        got = await reader.read_part(p.parsed, kind, n, ask=p.ask_fn(), project_id=p.project_id, model=p.model,
-                                     cache=p.cache(), mode=p.modes.get(n) if kind == "slot" else None)
+        words = _words(p, kind, n).strip()
+        preview = (words[:32] + "…") if len(words) > 32 else words
+        read_op = "slot_read" if kind == "slot" else "list_read"
+        read_label = f"Read {kind} #{n}: {preview}" if preview else f"Read {kind} #{n}"
+        got = await reader.read_part(
+            p.parsed, kind, n, ask=p.ask_fn(read_op, read_label), project_id=p.project_id, model=p.model,
+            cache=p.cache(), mode=p.modes.get(n) if kind == "slot" else None,
+        )
         if not await _is_prompt_session_live(p):
             stale = True
             return
@@ -1175,7 +1188,7 @@ def _settle(p: _Prompt) -> None:
                     except Exception as e:
                         get_logger(__name__).debug(f"[slots] no early look at {p.key}: {e}")
                 try:
-                    entry = await _assemble(p, p.ask_fn())
+                    entry = await _assemble(p, p.ask_fn("ages_check", "Check subject ages"))
                     if not await _is_prompt_session_live(p):
                         return
                     p.store.put(p.key, entry)

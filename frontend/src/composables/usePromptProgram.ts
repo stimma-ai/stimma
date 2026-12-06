@@ -11,8 +11,10 @@ import { findLists, findSlots } from '../utils/promptSyntax'
 import { useWebSocket } from './useWebSocket'
 import { getCurrentProfileId, useProfile } from './useProfile'
 import type { ListLook, SlotLook, SlotMarks } from './promptSlotMarks'
+import type { FluentSessionTraceResponse } from '../utils/fluentSessionTrace'
 
 export type { ChoicePool, ChoiceState, PreparedProgram, ProgramChoice, ProgramChoices, ProgramSlot } from '../utils/programWire'
+export type { FluentSessionTraceResponse } from '../utils/fluentSessionTrace'
 
 /**
  * Fluent slots: in Fluent (not Direct or Raw) the user marks what varies with slots,
@@ -819,10 +821,35 @@ export function usePromptProgram(o: Options) {
     }
   }
 
+  const scopeKey = computed<string | null>(() => {
+    const raw = o.scopeKey?.()
+    if (typeof raw !== 'string') return null
+    const cleaned = raw.trim()
+    return cleaned || null
+  })
+
+  /** Read-only developer inspection of this tab's Fluent sessions, parent turns, and ephemeral forks. */
+  async function fetchSessionTrace(signal?: AbortSignal): Promise<FluentSessionTraceResponse | null> {
+    if (isInactive()) return null
+    const sk = scopeKey.value
+    if (!sk) return null
+    const profileId = currentOwnerProfileId()
+    const { data } = await axios.get<FluentSessionTraceResponse>(
+      `${getApiBase()}/prompt-programs/session-trace`,
+      {
+        ...profileConfig(profileId),
+        params: { scope_key: sk },
+        ...(signal ? { signal } : {}),
+      },
+    )
+    if (isInactive()) return null
+    return data
+  }
+
   return {
     program, status, error, unsupported, typing, doneTyping, leftSlot, slots, choices, byId, slotById, pools, fresh, states, openCard, openId, marks,
-    sessionGeneration, sessionSuspended,
-    lookup, prepare, resetSession, endSession, fetchPools, needsRead, ensureReady, payload, fetchProgramText, previewRuns,
+    scopeKey, sessionGeneration, sessionSuspended,
+    lookup, prepare, resetSession, endSession, fetchPools, fetchSessionTrace, needsRead, ensureReady, payload, fetchProgramText, previewRuns,
     poolOf, optionsOf, moreLikeThese, addOwn, removeVariant, unremoveVariant, modeOf, setMode, clearMode, retrySlots, retrying, unreachable, setState, setStates, setValues, reset, resetAll, lookOfSlot,
     slotFor, toggleRow, openEditorList, openEditorSlot, close,
   }

@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
 
@@ -913,18 +914,30 @@ async def _judge(elements: list[Element], info: ToolInfo, prompt: str, remaining
             reply = await asyncio.wait_for(ask_model(messages), timeout)
         elif scope_key:
             from prompt_programs import session as fluent_session
-            sid = session_id or await fluent_session.live_session_id(
-                scope_key, profile_id=profile_id, project_id=project_id, create=True,
-            )
+            deadline = time.monotonic() + timeout
+            if session_id:
+                sid = session_id
+            else:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise asyncio.TimeoutError()
+                sid = await asyncio.wait_for(
+                    fluent_session.live_session_id(
+                        scope_key, profile_id=profile_id, project_id=project_id, create=True,
+                    ),
+                    left,
+                )
             if not sid:
                 return deterministic_plan(elements, remaining, fallback=True, pinned=pinned), False
-            reply = await asyncio.wait_for(
-                fluent_session.ask_parent(
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise asyncio.TimeoutError()
+            label = f"Resolve elements ({len(elements)})"
+            with fluent_session.trace_call("element_resolve", label):
+                reply = await fluent_session.ask_parent(
                     scope_key, messages, profile_id=profile_id, project_id=project_id,
-                    timeout=timeout, expected_session_id=sid,
-                ),
-                timeout,
-            )
+                    timeout=left, expected_session_id=sid,
+                )
         else:
             reply = await asyncio.wait_for(default_ask_model(messages, project_id), timeout)
         plan, _w = parse_reply(reply, elements, remaining, pinned)

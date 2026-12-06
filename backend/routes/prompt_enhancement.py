@@ -1359,11 +1359,21 @@ async def _complete_enhancement_text(
     max_tokens: int,
     temperature: float,
     expected_session_id: Optional[str] = None,
+    trace_op: Optional[str] = None,
+    trace_label: Optional[str] = None,
 ) -> str:
     """Run an enhancement completion either as a throwaway fork off the tab's Fluent
     scoped chat (when ``scope_key`` is set) or via standalone ``llm_complete_text``."""
     if scope_key:
         from prompt_programs import session as fluent_session
+        if trace_op:
+            with fluent_session.trace_call(trace_op, trace_label):
+                return await fluent_session.ask_forked(
+                    scope_key,
+                    messages,
+                    project_id=project_id,
+                    expected_session_id=expected_session_id,
+                )
         return await fluent_session.ask_forked(
             scope_key,
             messages,
@@ -1615,7 +1625,15 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
             log.info(f"Sending prompt improve request")
             original_messages = messages
 
+            has_lang = bool(request.target_language and request.target_language.strip())
+            trace_op = "finalize_improve_translate" if has_lang else "finalize_improve"
+            base_label = (
+                f"Improve & translate ({request.target_language.strip()})"
+                if has_lang
+                else (f"Improve prompt ({request.level})" if request.level else "Improve prompt")
+            )
             for attempt in range(3):
+                trace_label = f"{base_label} (retry {attempt + 1})" if attempt > 0 else base_label
                 improved_prompt = await _complete_enhancement_text(
                     messages,
                     scope_key=scope_key,
@@ -1624,6 +1642,8 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
                     max_tokens=max_tokens,
                     temperature=0.7,
                     expected_session_id=bound_session_id,
+                    trace_op=trace_op,
+                    trace_label=trace_label,
                 )
 
                 # Strip placeholder tokens the input never supplied.
@@ -1758,6 +1778,8 @@ async def translate_prompt(request: TranslatePromptRequest):
                 max_tokens=8192,
                 temperature=0.3,
                 expected_session_id=bound_session_id,
+                trace_op="finalize_translate",
+                trace_label=f"Translate prompt ({request.target_language})",
             )
 
             log.info(f"Prompt translate successful ({len(translated_prompt)} chars)")
@@ -1944,6 +1966,8 @@ async def prompt_to_ideogram_json(request: IdeogramJsonRequest):
                 max_tokens=8192,
                 temperature=0.4,
                 expected_session_id=bound_session_id,
+                trace_op="finalize_ideogram_json",
+                trace_label="Refine Ideogram JSON" if already_json else "Convert to Ideogram JSON",
             )
 
             try:

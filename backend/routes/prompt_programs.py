@@ -2,7 +2,7 @@
 
 from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from core.logging import get_logger
@@ -571,3 +571,20 @@ async def end_fluent_session(req: EndSessionRequest) -> Dict[str, Any]:
     from prompt_programs import session as fluent_session
     ended = await fluent_session.end_session(req.scope_key, profile_id=get_current_profile())
     return {"ended": ended}
+
+
+@router.get("/session-trace")
+async def get_fluent_session_trace(
+    scope_key: str = Query(..., min_length=1, max_length=256),
+    limit_sessions: int = Query(20, ge=1, le=50),
+) -> Dict[str, Any]:
+    """Read-only inspection of a Fluent tab scope's sessions, parent turns, and ephemeral forks."""
+    from prompt_programs import session as fluent_session
+    cleaned = fluent_session.normalize_scope_key(scope_key)
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="scope_key must not be empty")
+    return await fluent_session.inspect_scope(
+        cleaned,
+        profile_id=get_current_profile(),
+        limit_sessions=limit_sessions,
+    )

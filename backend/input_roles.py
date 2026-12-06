@@ -253,13 +253,15 @@ async def _ask_in_session(
 
     messages = _role_messages(prompt, instructions, count)
     try:
-        answer = await fluent_session.ask_parent(
-            scope_key,
-            messages,
-            profile_id=profile_id,
-            project_id=project_id,
-            expected_session_id=session_id,
-        )
+        label = f"Input image roles ({count} image{'s' if count != 1 else ''})"
+        with fluent_session.trace_call("input_roles", label):
+            answer = await fluent_session.ask_parent(
+                scope_key,
+                messages,
+                profile_id=profile_id,
+                project_id=project_id,
+                expected_session_id=session_id,
+            )
     except Exception as e:
         log.warning(f"input roles: parent session call failed ({type(e).__name__}); treating inputs as edits")
         return _all_change(count)

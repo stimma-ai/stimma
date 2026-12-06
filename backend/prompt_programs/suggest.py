@@ -435,7 +435,10 @@ async def suggest(prompt: str, ask: Optional[Ask] = None, cache: Optional[Narrow
             )
             if not sid:
                 return {k: [] for k in EMPTY}
-            ask = session.parent_ask(cleaned_scope, profile_id=profile_id, session_id=sid)
+            ask = session.parent_ask(
+                cleaned_scope, profile_id=profile_id, session_id=sid,
+                op="suggest_slots", label="Suggest slots",
+            )
     ask = ask or ask_model
     key = suggest_key(prompt, model, previous)
     if cache is not None:
@@ -484,7 +487,11 @@ async def kind_of(prompt: str, start: int, end: int, ask: Optional[Ask] = None, 
             )
             if not sid:
                 return ""
-            ask = session.parent_ask(cleaned_scope, profile_id=profile_id, session_id=sid)
+            words_preview = (words[:32] + "…") if len(words) > 32 else words
+            ask = session.parent_ask(
+                cleaned_scope, profile_id=profile_id, session_id=sid,
+                op="suggest_kind", label=f"Suggest kind: {words_preview}",
+            )
     ask = ask or ask_model
     key = hashlib.sha256(json.dumps([SUGGEST_VERSION, "kind", model, prompt, start, end],
                                     ensure_ascii=False).encode("utf-8")).hexdigest()[:32]
