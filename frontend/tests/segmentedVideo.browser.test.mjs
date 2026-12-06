@@ -102,14 +102,26 @@ async function open(t, { slow = false, managed = false, media = fixture } = {}) 
   return { page, requests }
 }
 
-test('slow mobile playback starts from a small segment without downloading the full video', { timeout: 30_000 }, async t => {
+test('fast playback starts at full quality from the first segment', { timeout: 30_000 }, async t => {
+  const { page, requests } = await open(t)
+  await expect.poll(() => page.evaluate(() => window.frames.length)).toBeGreaterThan(0)
+  const top = fixture.manifest.renditions.at(-1).id
+  assert.deepEqual(requests.slice(0, 2), [{ variant: top, part: 'init.mp4' }, { variant: top, part: 'segment-0.m4s' }])
+  await expect.poll(() => requests.filter(x => x.part.startsWith('segment-')).length).toBeGreaterThan(2)
+  assert.ok(requests.every(x => x.variant === top), 'no segment drops below full quality on a fast connection')
+  await page.evaluate(() => window.player.destroy())
+  assert.deepEqual(await page.evaluate(() => window.failures), [])
+})
+
+test('slow mobile playback falls back to a small segment without downloading the full video', { timeout: 30_000 }, async t => {
   const { page, requests } = await open(t, { slow: true })
   await expect.poll(() => page.evaluate(() => window.frames.length), { timeout: 12_000 }).toBeGreaterThan(0)
   const elapsed = await page.evaluate(() => window.frames[0].wall - window.start)
   t.diagnostic(`First frame at ${(elapsed / 1000).toFixed(2)} s on ~0.8 Mbps; ${requests.filter(x => x.part.startsWith('segment-')).length} segment requests`)
   assert.ok(elapsed < 5000, `first frame took ${elapsed} ms`)
   assert.ok(requests.filter(x => x.part.startsWith('segment-')).length < 4)
-  assert.equal(requests[0].variant, 'small')
+  assert.equal(requests.find(x => x.part === 'segment-0.m4s').variant, 'medium', 'tries full quality first')
+  assert.equal(requests.findLast(x => x.part === 'segment-0.m4s').variant, 'small')
   await page.waitForTimeout(2500)
   assert.ok(await page.evaluate(() => video.currentTime) > 2)
   await page.evaluate(() => window.player.destroy())
@@ -117,6 +129,17 @@ test('slow mobile playback starts from a small segment without downloading the f
   await page.waitForTimeout(200)
   assert.equal(requests.length, count, 'destroy stops requesting video')
   assert.deepEqual(await page.evaluate(() => window.failures), [])
+  // The page remembers the slow connection: the next video starts small.
+  await page.evaluate(() => {
+    window.player = new PlaybackTest.MseLoopPlayback(video, { playback: '/playback', manifest: '/legacy' }, {
+      onError: error => window.failures.push(error.message),
+      onMaintenanceError: error => window.failures.push(error.message),
+    })
+    void window.player.start().catch(error => window.failures.push(error.message))
+  })
+  await expect.poll(() => requests.length).toBeGreaterThan(count)
+  assert.equal(requests[count].variant, 'small')
+  await page.evaluate(() => window.player.destroy())
 })
 
 test('seeks into unfetched content and loops on one continuous timeline with bounded buffering', { timeout: 30_000 }, async t => {
@@ -125,7 +148,7 @@ test('seeks into unfetched content and loops on one continuous timeline with bou
   await page.evaluate(() => { window.player.seekLogical(19.5); video.playbackRate = 2 })
   await expect.poll(() => page.evaluate(() => window.boundaries.length), { timeout: 8000 }).toBeGreaterThan(0)
   assert.ok(requests.some(x => x.part === 'segment-9.m4s'))
-  assert.ok(requests.some(x => x.variant === 'medium'), 'fast connections upgrade quality')
+  assert.ok(requests.every(x => x.variant === 'medium'), 'fast connections stay at full quality')
   assert.ok(await page.evaluate(() => video.currentTime) > 20.4, 'loop never seeks the element back to zero')
   const stats = await page.evaluate(() => {
     const around = window.frames.filter(f => f.media > 20 && f.media < 21)

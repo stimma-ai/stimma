@@ -6,6 +6,9 @@ const CACHE_BYTES = 4 * 1024 * 1024
 // Audio sample clocks and MP4 timescales can round an encoded endpoint a few
 // microseconds short. Treat these as the canonical segment/loop boundary.
 const TIMESTAMP_TOLERANCE = 0.001
+// Throughput carries across videos in this page session, so a connection that
+// already proved slow starts the next video at a rendition it can sustain.
+let sessionBandwidth = 0
 
 export function playbackPartUrl(base, rendition, part) {
   const url = new URL(base, window.location.href)
@@ -29,6 +32,7 @@ export class SegmentedLoopPlayback {
     this.seekEpoch = 0
     this.bandwidth = 0
     this.samples = 0
+    this.degraded = false
     this.variant = null
     this.cache = new Map()
     this.cacheBytes = 0
@@ -69,7 +73,14 @@ export class SegmentedLoopPlayback {
       this.source.duration = Infinity
       this.buffer = this.source.addSourceBuffer(this.manifest.mime_type)
       this.buffer.mode = 'segments'
-      await this.appendAt(0)
+      try {
+        await this.appendAt(0)
+      } catch (error) {
+        if (this.destroyed || error.name === 'AbortError') throw error
+        // Full quality could not start in time; begin at the smallest rendition.
+        this.degrade()
+        await this.appendAt(0)
+      }
       this.video.addEventListener('seeking', this.onSeek)
       document.addEventListener('visibilitychange', this.onVisibility)
       this.tick()
@@ -95,18 +106,27 @@ export class SegmentedLoopPlayback {
     this.abort.signal.addEventListener('abort', abort, { once: true })
     // A bad high-quality request must not hold playback hostage. Retry from
     // the same timeline position at the smallest rendition after this budget.
+    // The server may still be encoding when asked, so waiting for headers gets
+    // a generous budget; the body of a larger rendition must arrive about as
+    // fast as it plays.
+    const smallest = variant.id === this.manifest.renditions[0].id
     let timedOut = false
-    const timer = setTimeout(() => { timedOut = true; abort() }, variant.id === this.manifest.renditions[0].id ? 30_000 : 4000)
-    const started = performance.now()
+    const expire = () => { timedOut = true; abort() }
+    let timer = setTimeout(expire, smallest ? 30_000 : 10_000)
     try {
       const response = await fetch(url, { signal: request.signal })
       if (!response.ok) throw new Error(`Video segment failed (${response.status})`)
+      clearTimeout(timer)
+      timer = setTimeout(expire, smallest ? 30_000 : Math.max(1000, this.manifest.segment_duration * 1000))
+      // Measure transfer only: server-side encoding time is not bandwidth.
+      const received = performance.now()
       const bytes = await response.arrayBuffer()
       if (this.destroyed || epoch !== this.seekEpoch) throw new DOMException('Playback cancelled', 'AbortError')
       if (name !== 'init.mp4') {
-        const measured = bytes.byteLength * 8000 / Math.max(1, performance.now() - started)
+        const measured = bytes.byteLength * 8000 / Math.max(1, performance.now() - received)
         this.bandwidth = this.bandwidth ? this.bandwidth * 0.6 + measured * 0.4 : measured
         this.samples++
+        if (this.samples >= 2) sessionBandwidth = this.bandwidth
       }
       if (bytes.byteLength <= CACHE_BYTES) {
         while (this.cache.size && this.cacheBytes + bytes.byteLength > CACHE_BYTES) {
@@ -129,11 +149,14 @@ export class SegmentedLoopPlayback {
   }
 
   chooseVariant() {
-    let selected = this.manifest.renditions[0]
-    if (this.samples >= 2) {
-      for (const variant of this.manifest.renditions) {
-        if (variant.bandwidth * 1.7 < this.bandwidth) selected = variant
-      }
+    const renditions = this.manifest.renditions
+    const estimate = this.samples >= 2 ? this.bandwidth : sessionBandwidth
+    // Start at full quality. Fall to the smallest rendition only once a
+    // larger request has failed, and pick by measured throughput after that.
+    if (!estimate) return this.degraded ? renditions[0] : renditions[renditions.length - 1]
+    let selected = renditions[0]
+    for (const variant of renditions) {
+      if (variant.bandwidth * 1.7 < estimate) selected = variant
     }
     return selected
   }
@@ -156,6 +179,14 @@ export class SegmentedLoopPlayback {
     }
     await appendBuffer(this.buffer, bytes, this.abort.signal)
     this.source.setLiveSeekableRange?.(0, (loop + 2) * this.duration)
+  }
+
+  degrade() {
+    this.bandwidth = 0
+    this.samples = 0
+    this.degraded = true
+    // Remember the slow connection: later videos start small, then climb.
+    sessionBandwidth = 1
   }
 
   bufferEnd(time) {
@@ -199,6 +230,7 @@ export class SegmentedLoopPlayback {
       this.samples = 0
       // Seeks, mobile suspension, and MMS endstreaming intentionally abort.
       if (error.name === 'AbortError') return
+      this.degrade()
       this.retryAt = performance.now() + 500
       this.failedRequests++
       if (this.failedRequests >= 3) this.owner.onError?.(error)

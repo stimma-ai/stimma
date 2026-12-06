@@ -2058,7 +2058,7 @@ function preloadSmallVideo(fileHash) {
     if (!response.ok) throw new Error(`video manifest preload failed (${response.status})`)
     const manifest = await response.json()
     const parts = manifest.streaming
-      ? ['init.mp4', 'segment-0.m4s'].map(part => playbackPartUrl(urls.playback, manifest.renditions[0].id, part))
+      ? ['init.mp4', 'segment-0.m4s'].map(part => playbackPartUrl(urls.playback, manifest.renditions[manifest.renditions.length - 1].id, part))
       : [urls.init, urls.segment]
     const responses = await Promise.all(parts.map(url => fetch(url)))
     if (responses.some(response => !response.ok)) throw new Error('video segment preload failed')
