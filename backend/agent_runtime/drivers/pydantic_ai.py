@@ -382,6 +382,7 @@ class _TurnTotals:
     cache_write: int = 0
     reasoning: int = 0
     context: int = 0
+    context_window: int = 0
     seconds: float = 0.0
     model: str = ""
     steps: int = 0
@@ -413,13 +414,15 @@ class _TurnTotals:
         self.output_tokens += usage.output_tokens
         self.reasoning += int((usage.details or {}).get("reasoning_tokens", 0))
         self.context = int(details.get("context_tokens") or usage.input_tokens or self.context)
+        self.context_window = int(details.get("context_window") or self.context_window)
         self.seconds += float(details.get("elapsed_seconds") or 0.0)
         self.model = response.model_name or self.model
 
     def usage(self) -> dict:
         return {"input_tokens": self.input_tokens, "output_tokens": self.output_tokens,
                 "cache_read_input_tokens": self.cache_read, "cache_creation_input_tokens": self.cache_write,
-                "reasoning_tokens": self.reasoning, "context_tokens": self.context}
+                "reasoning_tokens": self.reasoning, "context_tokens": self.context,
+                "context_window": self.context_window}
 
 
 class _Halted(Exception):
@@ -1035,7 +1038,9 @@ class PydanticSession:
                     raise
                 break
             self.last_config = config
-            return await self._unique_ids(to_response(resp, self.route.model_slug))
+            response = to_response(resp, self.route.model_slug)
+            response.provider_details["context_window"] = window
+            return await self._unique_ids(response)
 
     async def _unique_ids(self, response: ModelResponse) -> ModelResponse:
         """Call ids the chat has used before get fresh ones (some servers count from zero every reply).

@@ -683,6 +683,7 @@ class AcpSession:
         self._turn_started = 0.0
         self._cancel_requested = False
         self._context: Optional[int] = None
+        self._window: Optional[int] = None
         self._usage: dict = {}
         self._tool_calls: dict[str, str] = {}  # ACP tool call id -> Stimma tool name
         self._calls: dict[str, dict] = {}  # ACP tool call id -> what agy said about it
@@ -1154,6 +1155,8 @@ class AcpSession:
         elif kind == "usage_update":
             with suppress(TypeError, ValueError):
                 self._context = int(update.get("used"))
+            with suppress(TypeError, ValueError):
+                self._window = int(update.get("size")) or self._window
         elif kind == "compaction_update" and update.get("status") == "completed":
             self._emit(Compacted(trigger="auto"))
 
@@ -1349,6 +1352,8 @@ class AcpSession:
         usage = dict(self._usage)
         if self._context:
             usage["context_tokens"] = self._context
+        if self._window:
+            usage["context_window"] = self._window
         model = self.spec.model or ""
         self._emit(TurnEnded(
             session_id=self.session_id or "", subtype=subtype, is_error=is_error, result=result,

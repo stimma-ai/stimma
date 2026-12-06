@@ -103,6 +103,9 @@ class ClaudeSession:
         self._config_dir: Optional[Path] = None
         self._stderr: list[str] = []
         self._inventory_checked = False
+        # The latest top-level request's prompt size: what the conversation fills of the window now.
+        # (The result's usage sums every request in the turn, so it can't say this.)
+        self._context: Optional[int] = None
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -294,6 +297,8 @@ class ClaudeSession:
             elif isinstance(message, AssistantMessage):
                 if message.parent_tool_use_id:
                     continue
+                if message.usage:
+                    self._context = _prompt_size(message.usage) or self._context
                 for block in message.content:
                     if isinstance(block, ThinkingBlock) and block.thinking:
                         yield Reasoning(text=block.thinking)
@@ -307,10 +312,16 @@ class ClaudeSession:
                                 utilization=getattr(info, "utilization", None))
             elif isinstance(message, ResultMessage):
                 self.session_id = message.session_id or self.session_id
+                usage = dict(message.usage or {})
+                if self._context:
+                    usage["context_tokens"] = self._context
+                window = _context_window(message.model_usage)
+                if window:
+                    usage["context_window"] = window
                 yield TurnEnded(
                     session_id=message.session_id, subtype=message.subtype, is_error=bool(message.is_error),
                     result=message.result, taken_in=getattr(message, "user_message_uuids", None),
-                    usage=message.usage, model_usage=message.model_usage,
+                    usage=usage, model_usage=message.model_usage,
                     api_error_status=getattr(message, "api_error_status", None),
                     terminal_reason=getattr(message, "terminal_reason", None), duration_ms=message.duration_ms,
                 )
@@ -329,6 +340,15 @@ def _subagent_options(spec: SessionSpec) -> dict:
     }
     return {"tools": [AGENT_TOOL], "agents": agents, "disallowed_tools": [NO_FORKS],
             "allowed_tools": [qualified(n) for n in spec.tool_names] + [AGENT_TOOL]}
+
+
+def _prompt_size(usage: dict) -> int:
+    return sum(int(usage.get(k) or 0) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+
+
+def _context_window(model_usage: Optional[dict]) -> int:
+    """The main model's window as Claude Code reports it (the largest one: subagent models never exceed it)."""
+    return max((int((u or {}).get("contextWindow") or 0) for u in (model_usage or {}).values()), default=0)
 
 
 def _text_of(content) -> str:
