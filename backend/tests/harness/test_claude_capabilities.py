@@ -544,7 +544,8 @@ async def test_the_context_meter_reads_the_last_request_not_the_turns_sum(sandbo
                 yield message
 
     session = ClaudeSession.__new__(ClaudeSession)
-    session.client, session.session_id, session._inventory_checked, session._context = Replay(), "s", True, None
+    session.client, session.session_id, session._inventory_checked, session._context, session._window = (
+        Replay(), "s", True, None, 0)
     events = [e async for e in session.events()]
     ended = [e for e in events if isinstance(e, ev.TurnEnded)][-1]
     usage = TurnUsage()

@@ -34,8 +34,8 @@ def test_context_is_the_last_request_and_the_window_is_claude_codes():
                                "cache_creation_input_tokens": 600, "output_tokens": 300},
         model_usage={"claude-opus-5-5": {"contextWindow": 1_000_000}})
     session = ClaudeSession.__new__(ClaudeSession)
-    session.client, session.session_id, session._inventory_checked, session._context = (
-        _Client([*steps, result]), "s", True, None)
+    session.client, session.session_id, session._inventory_checked, session._context, session._window = (
+        _Client([*steps, result]), "s", True, None, 0)
 
     async def collect():
         return [e async for e in session.events()]
@@ -57,8 +57,8 @@ def test_no_reported_context_is_unknown_not_the_sum():
 
 def _events(messages):
     session = ClaudeSession.__new__(ClaudeSession)
-    session.client, session.session_id, session._inventory_checked, session._context = (
-        _Client(messages), "s", True, None)
+    session.client, session.session_id, session._inventory_checked, session._context, session._window = (
+        _Client(messages), "s", True, None, 0)
 
     async def collect():
         return [e async for e in session.events()]
@@ -84,3 +84,14 @@ def test_compaction_reports_its_start_its_sizes_and_a_failure():
     ])
     assert [type(e).__name__ for e in failed] == ["Compacting", "Compacted"]
     assert failed[1].failed == "Conversation too long"
+
+
+def test_a_result_without_model_usage_keeps_the_window():
+    # An early stop or error can end a turn with no modelUsage: the window stays the one reported before.
+    def result(model_usage):
+        return ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=False, num_turns=1,
+                             session_id="s", usage={"input_tokens": 1}, model_usage=model_usage)
+
+    ends = [e for e in _events([_assistant("a", 10, 1_000), result({"m": {"contextWindow": 1_000_000}}),
+                                result(None)]) if isinstance(e, ev.TurnEnded)]
+    assert [e.usage.get("context_window") for e in ends] == [1_000_000, 1_000_000]

@@ -602,7 +602,7 @@ class _Rpc:
 # usage_update's ``used`` falling below this share of the last report means agy compacted.
 COMPACTED_BELOW = 0.9
 _TURN_ACTIVITY = {"agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "usage_update",
-                  "plan", "compaction_update"}
+                  "plan"}
 
 
 class _Prompt:
