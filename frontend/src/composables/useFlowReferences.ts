@@ -1,4 +1,5 @@
 import { ref, computed, inject, isRef, type Ref, type ComputedRef, type InjectionKey } from 'vue'
+import { getCurrentProfileId } from './useProfile'
 
 // Provided by FlowView at the top of its subtree so every phase-tree row
 // (PhaseNode, EquationTraceRow, IterationGroup, IterationCard) can resolve
@@ -38,13 +39,13 @@ interface ChatBucket {
 
 // Module-scoped state so the phase tree and the chat composer (which live in
 // separate component subtrees under FlowView) can share the same list
-// without prop-drilling. Keyed by chatId because references are scoped to
-// the conversation, not the flow — a flow can host multiple chats and
-// each should carry its own pending context independently.
+// without prop-drilling. Keyed by (profile, chatId) because chat IDs are per
+// profile database and each conversation carries its own pending context.
 const buckets = new Map<string, ChatBucket>()
 
-function bucketFor(chatId: string | number | null): ChatBucket {
-  const key = chatId == null ? '' : String(chatId)
+function bucketFor(chatId: string | number | null, scope?: string): ChatBucket {
+  const profileScope = scope ?? (getCurrentProfileId() || '')
+  const key = `${profileScope}/${chatId == null ? '' : String(chatId)}`
   let b = buckets.get(key)
   if (!b) {
     b = { items: ref<FlowReference[]>([]), hoveredRefKey: ref<string | null>(null) }
@@ -69,16 +70,16 @@ export interface UseFlowReferences {
 // to a specific chat (e.g. sendMessage) or reactively follow a provided ref
 // (e.g. phase-tree rows whose chat scope is set by FlowView after async
 // load). Functions read the chatId lazily at call time so swaps mid-lifecycle
-// route to the correct bucket.
+// route to the correct bucket. Pass `pinnedScope` to lock to a profile ID.
 type ChatIdArg = string | number | null | undefined | Ref<string | number | null>
 
-export function useFlowReferences(chatIdArg: ChatIdArg): UseFlowReferences {
+export function useFlowReferences(chatIdArg: ChatIdArg, pinnedScope?: string): UseFlowReferences {
   const getId = (): string | number | null => {
     if (chatIdArg == null) return null
     if (isRef(chatIdArg)) return chatIdArg.value
     return chatIdArg
   }
-  const getBucket = (): ChatBucket => bucketFor(getId())
+  const getBucket = (): ChatBucket => bucketFor(getId(), pinnedScope)
 
   const items = computed<FlowReference[]>(() => getBucket().items.value)
   const hoveredRefKey = computed<string | null>(() => getBucket().hoveredRefKey.value)

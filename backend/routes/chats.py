@@ -1575,11 +1575,20 @@ async def clear_chat(
         except (json.JSONDecodeError, KeyError):
             pass
 
+    from agent_runtime import inputs as runtime_inputs
+    await runtime_inputs.drop_chat(session, chat_id)
+
     await session.commit()
+    queue_version = runtime_inputs.bump_queue_version(chat_id)
 
     # Broadcast that chat was cleared
     await ws_manager.broadcast("chat_cleared", {
         "chat_id": chat_id
+    })
+    await ws_manager.broadcast("chat_queue_updated", {
+        "chat_id": chat_id,
+        "items": [],
+        "queue_version": queue_version,
     })
 
     return {"success": True}
@@ -2206,6 +2215,283 @@ async def steer_agent(
     return {"accepted": True}
 
 
+class QueueItemCreateRequest(PydanticBaseModel):
+    input_uid: Optional[str] = None
+    mode: str = "queue"
+    message_text: Optional[str] = None
+    attachments: Optional[List[AttachmentInfo]] = None
+    selected_media_ids: Optional[List[int]] = None
+    artifact_context: Optional[dict] = None
+
+
+class QueueItemUpdateRequest(PydanticBaseModel):
+    message_text: Optional[str] = None
+    attachments: Optional[List[AttachmentInfo]] = None
+    selected_media_ids: Optional[List[int]] = None
+    artifact_context: Optional[dict] = None
+
+
+class QueueReorderRequest(PydanticBaseModel):
+    ids: List[str]
+
+
+class QueueItemRestartRequest(PydanticBaseModel):
+    keep_generating: Optional[bool] = False
+
+
+class RestartRequest(PydanticBaseModel):
+    message_text: Optional[str] = None
+    attachments: Optional[List[AttachmentInfo]] = None
+    selected_media_ids: Optional[List[int]] = None
+    artifact_context: Optional[dict] = None
+    keep_generating: Optional[bool] = False
+
+
+async def _get_live_chat_or_404(session: AsyncSession, chat_id: int, *, allow_scoped: bool = True) -> Chat:
+    result = await session.execute(select(Chat).where(Chat.id == chat_id, Chat.deleted_at.is_(None)))
+    chat = result.scalar_one_or_none()
+    if chat is None:
+        raise HTTPException(status_code=404, detail="Chat not found")
+    if not allow_scoped and chat.scope_kind is not None:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "scoped_chat", "message": "This conversation takes messages from its screen."},
+        )
+    return chat
+
+
+def _raise_queue_http_error(exc: Exception) -> None:
+    from agent_runtime.actor import QueueItemConflict, QueueItemNotFound, RestartTimeout
+
+    if isinstance(exc, QueueItemNotFound):
+        raise HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, RestartTimeout):
+        raise HTTPException(status_code=504, detail=str(exc))
+    if isinstance(exc, QueueItemConflict):
+        raise HTTPException(status_code=409, detail=str(exc))
+    if isinstance(exc, ValueError):
+        raise HTTPException(status_code=400, detail=str(exc))
+    raise exc
+
+
+async def _build_queue_payload(
+    session: AsyncSession,
+    chat_id: int,
+    *,
+    message_text: Optional[str],
+    attachments: Optional[List[AttachmentInfo]],
+    selected_media_ids: Optional[List[int]],
+    artifact_context: Optional[dict],
+) -> dict:
+    has_text = bool((message_text or "").strip())
+    has_attachments = bool(attachments)
+    has_selected = bool(selected_media_ids)
+    if not has_text and not has_attachments and not has_selected:
+        raise HTTPException(status_code=400, detail="Message cannot be empty")
+    metadata = await _attachment_metadata(session, chat_id, attachments) if attachments else {}
+    return {
+        "message_text": message_text or "",
+        "item_metadata": metadata,
+        "selected_media_ids": list(selected_media_ids or []),
+        "artifact_context": artifact_context,
+    }
+
+
+@router.get("/{chat_id}/queue")
+async def get_chat_queue(
+    chat_id: int,
+    check_ids: Optional[str] = Query(None),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Return pending steers and persisted queued follow-ups for this chat."""
+    await _get_live_chat_or_404(session, chat_id)
+    from agent_runtime import chats as runtime_chats, inputs as runtime_inputs
+    # Capture version before reading DB so any concurrent mutation yields a strictly higher version.
+    queue_version = runtime_inputs.current_queue_version(chat_id)
+    result: dict = {
+        "items": await runtime_chats.get_queue(session, chat_id),
+        "queue_version": queue_version,
+    }
+    if check_ids:
+        uids = [uid.strip() for uid in check_ids.split(",") if uid.strip()][:50]
+        if uids:
+            result["item_states"] = await runtime_chats.get_queue_item_states(session, chat_id, uids)
+    return result
+
+
+@router.post("/{chat_id}/queue")
+async def enqueue_chat_message(
+    chat_id: int,
+    request: QueueItemCreateRequest,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Persist a queued follow-up (mode='queue') or steer/send immediately (mode='steer')."""
+    await _get_live_chat_or_404(session, chat_id, allow_scoped=False)
+    if request.mode not in ("queue", "steer"):
+        raise HTTPException(status_code=400, detail="mode must be 'queue' or 'steer'")
+
+    from mcp_server.jobs import execution_caller, takeover
+    if execution_caller.get() is None:
+        from core.profile_context import get_current_profile
+        await takeover(get_current_profile(), chat_id)
+
+    payload = await _build_queue_payload(
+        session,
+        chat_id,
+        message_text=request.message_text,
+        attachments=request.attachments,
+        selected_media_ids=request.selected_media_ids,
+        artifact_context=request.artifact_context,
+    )
+    from agent_runtime import chats as runtime_chats
+    try:
+        return await runtime_chats.enqueue(chat_id, payload, mode=request.mode, input_uid=request.input_uid)
+    except Exception as exc:
+        _raise_queue_http_error(exc)
+
+
+@router.put("/{chat_id}/queue/order")
+async def reorder_chat_queue(
+    chat_id: int,
+    request: QueueReorderRequest,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Persist a new order for editable queued follow-ups. Returns 409 if an item was already picked up."""
+    await _get_live_chat_or_404(session, chat_id)
+    from agent_runtime import chats as runtime_chats
+    try:
+        return await runtime_chats.reorder_queued(chat_id, request.ids)
+    except Exception as exc:
+        _raise_queue_http_error(exc)
+
+
+@router.patch("/{chat_id}/queue/{input_uid}")
+async def update_queued_message(
+    chat_id: int,
+    input_uid: str,
+    request: QueueItemUpdateRequest,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Edit an editable queued follow-up in place. Returns 409 if it was already picked up."""
+    await _get_live_chat_or_404(session, chat_id)
+    update_data = request.dict(exclude_unset=True)
+    update_attachments = "attachments" in update_data
+    item_metadata = None
+    if update_attachments:
+        item_metadata = (
+            await _attachment_metadata(session, chat_id, request.attachments)
+            if request.attachments
+            else {}
+        )
+    from agent_runtime import chats as runtime_chats
+    try:
+        return await runtime_chats.edit_queued(
+            chat_id,
+            input_uid,
+            message_text=request.message_text if "message_text" in update_data else None,
+            item_metadata=item_metadata,
+            update_attachments=update_attachments,
+            selected_media_ids=request.selected_media_ids if "selected_media_ids" in update_data else None,
+            update_selected_media="selected_media_ids" in update_data,
+            artifact_context=request.artifact_context if "artifact_context" in update_data else None,
+            update_artifact_context="artifact_context" in update_data,
+        )
+    except Exception as exc:
+        _raise_queue_http_error(exc)
+
+
+@router.delete("/{chat_id}/queue/{input_uid}")
+async def delete_queued_message(
+    chat_id: int,
+    input_uid: str,
+    recall: bool = Query(False),
+    recall_token: Optional[str] = Query(None, max_length=128),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Cancel/delete an editable queued follow-up. Returns 409 if it was already picked up."""
+    await _get_live_chat_or_404(session, chat_id)
+    from agent_runtime import chats as runtime_chats
+    try:
+        return await runtime_chats.delete_queued(
+            chat_id,
+            input_uid,
+            recall=recall,
+            recall_token=recall_token,
+        )
+    except Exception as exc:
+        _raise_queue_http_error(exc)
+
+
+@router.post("/{chat_id}/queue/{input_uid}/steer")
+async def promote_queued_message_to_steer(
+    chat_id: int,
+    input_uid: str,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Promote an editable queued follow-up into an immediate steer (or send now if idle)."""
+    await _get_live_chat_or_404(session, chat_id, allow_scoped=False)
+    from agent_runtime import chats as runtime_chats
+    try:
+        return await runtime_chats.promote_queued_to_steer(chat_id, input_uid)
+    except Exception as exc:
+        _raise_queue_http_error(exc)
+
+
+@router.post("/{chat_id}/queue/{input_uid}/restart")
+async def restart_with_queued_message(
+    chat_id: int,
+    input_uid: str,
+    request: Optional[QueueItemRestartRequest] = None,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Interrupt the active turn cleanly and immediately start the next turn with this queued message."""
+    await _get_live_chat_or_404(session, chat_id, allow_scoped=False)
+
+    from agent_runtime import chats as runtime_chats
+    try:
+        return await runtime_chats.restart(
+            chat_id,
+            input_uid=input_uid,
+            keep_generating=bool(request.keep_generating if request else False),
+        )
+    except Exception as exc:
+        _raise_queue_http_error(exc)
+
+
+@router.post("/{chat_id}/restart")
+async def restart_chat_turn(
+    chat_id: int,
+    request: RestartRequest,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Interrupt the active turn cleanly and immediately start the next turn with a new message."""
+    await _get_live_chat_or_404(session, chat_id, allow_scoped=False)
+
+    from mcp_server.jobs import execution_caller, takeover
+    if execution_caller.get() is None:
+        from core.profile_context import get_current_profile
+        await takeover(get_current_profile(), chat_id)
+
+    payload = await _build_queue_payload(
+        session,
+        chat_id,
+        message_text=request.message_text,
+        attachments=request.attachments,
+        selected_media_ids=request.selected_media_ids,
+        artifact_context=request.artifact_context,
+    )
+
+    from agent_runtime import chats as runtime_chats
+    try:
+        return await runtime_chats.restart(
+            chat_id,
+            payload=payload,
+            keep_generating=bool(request.keep_generating),
+        )
+    except Exception as exc:
+        _raise_queue_http_error(exc)
+
+
 @router.post("/{chat_id}/items", response_model=ChatItemResponse)
 async def create_chat_item(
     chat_id: int,
@@ -2538,6 +2824,8 @@ async def delete_items_from_here(
     dropped_steers = await runtime_inputs.drop_from(session, chat_id, item_id, earliest_created_at)
 
     await session.commit()
+    queue_items = await runtime_inputs.queue_snapshot(session, chat_id)
+    queue_version = runtime_inputs.bump_queue_version(chat_id)
 
     for deleted_id in deleted_ids:
         await ws_manager.broadcast("chat_item_deleted", {
@@ -2547,6 +2835,9 @@ async def delete_items_from_here(
     if dropped_steers:
         # Steers the client still shows as pending: they will never be delivered now.
         await ws_manager.broadcast("chat_steers_dropped", {"chat_id": chat_id, "steer_ids": dropped_steers})
+    await ws_manager.broadcast("chat_queue_updated", {
+        "chat_id": chat_id, "items": queue_items, "queue_version": queue_version,
+    })
 
     return {"success": True, "deleted_ids": deleted_ids}
 

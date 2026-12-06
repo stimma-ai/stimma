@@ -839,3 +839,43 @@ async def test_a_subagent_call_that_needs_permission_asks_the_chat(client, db_se
     await client.post(f"/api/chats/{chat}/human-response", json={"approved": False, "request_item_id": request["id"]})
     await asyncio.sleep(2)
     assert not [j for j in await jobs(db_session, chat) if j.tool_name == "bash" and j.state == "done"]
+
+
+async def test_persisted_queue_drains_and_restart_interrupts_without_losing_queue(
+    client, db_session, chat, events, fake
+):
+    first = new_canary("claude-restart")
+    queued_next = new_canary("claude-queued")
+    fake.script(
+        Reply(tool_calls=[ToolCall(q("run_code"), {"code": SLOW_CODE.format(seconds=30)})]),
+        Reply(text="Restarted on Claude."),
+        Reply(text="Queued followup on Claude."),
+    )
+    await send(client, chat, "run the slow claude step")
+    await running_tool(db_session, chat, "run_code")
+
+    queued_resp = await client.post(
+        f"/api/chats/{chat}/queue",
+        json={"mode": "queue", "message_text": queued_next},
+    )
+    assert queued_resp.status_code == 200 and queued_resp.json()["status"] == "queued"
+
+    r = await client.post(
+        f"/api/chats/{chat}/restart",
+        json={"message_text": first},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["interrupted"] is True
+
+    stopped = await turn_ends(events, chat, count=3, timeout=60)
+    assert [s["reason"] for s in stopped] == ["cancelled", "completed", "completed"]
+    assert (await client.get(f"/api/chats/{chat}/queue")).json()["items"] == []
+    assert fake.find(first)
+    assert fake.find(queued_next)
+    users = await items(db_session, chat, "user_message")
+    assert any(json.loads(u.item_metadata or "{}").get("stop_event") for u in users)
+    assert sum(1 for u in users if first in (u.message_text or "")) == 1
+    assert sum(1 for u in users if queued_next in (u.message_text or "")) == 1
+    assistant_texts = [i.message_text for i in await items(db_session, chat, "assistant_message") if i.message_text]
+    assert "Restarted on Claude." in assistant_texts
+    assert "Queued followup on Claude." in assistant_texts

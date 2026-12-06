@@ -48,4 +48,7 @@ async def set_preference(key: str, value: dict = Body(...), session: AsyncSessio
         session.add(pref)
 
     await session.commit()
+    if key == "chat_followup_mode":
+        from utils.websocket import ws_manager
+        await ws_manager.broadcast("preference_updated", {"key": key, "value": value})
     return {"status": "success", "key": key}

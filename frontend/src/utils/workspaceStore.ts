@@ -124,8 +124,18 @@ export function isServerMode(): boolean {
   return serverMode
 }
 
+let workspaceConfigured = false
+
 export function isWorkspaceHydrated(): boolean {
   return hydrated
+}
+
+export function isWorkspaceReadyFor(
+  profileId: string | null = getCurrentProfileId(),
+  options: { requireConfigured?: boolean } = {},
+): boolean {
+  if (!serverMode) return options.requireConfigured ? workspaceConfigured : true
+  return hydrated && boundProfile === profileId
 }
 
 export function getDoc<T = unknown>(namespace: string, key: string): T | undefined {
@@ -594,6 +604,7 @@ export function installSnapshot(snapshot: Snapshot, profile: string, first: bool
     outbox.clear()
   }
   boundProfile = profile
+  workspaceConfigured = true
   serverMode = true
   hydrated = true
   closedTabs = snapshot.closed_tabs ?? []
@@ -664,6 +675,7 @@ export async function rehydrate(): Promise<void> {
 /** This server has a workspace, not yet read: reads are empty, writes dropped. */
 export function beginHydration(): void {
   epoch++
+  workspaceConfigured = true
   serverMode = true
   hydrated = false
   docs.clear()
@@ -673,6 +685,7 @@ export function beginHydration(): void {
 /** This server has no workspace: everything is local storage. */
 export function useLocalStorageOnly(): void {
   epoch++
+  workspaceConfigured = true
   serverMode = false
   hydrated = false
   boundProfile = null
@@ -680,6 +693,7 @@ export function useLocalStorageOnly(): void {
   outbox.clear()
   unacked = []
   closedTabs = []
+  notifyHydrated()
 }
 
 /**

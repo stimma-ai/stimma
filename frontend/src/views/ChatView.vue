@@ -1256,15 +1256,20 @@
         <ChatMessageQueue
           v-if="messageQueue.length > 0"
           :messages="messageQueue"
+          :agent-busy="showStopButton"
+          :restarting="restartingTurn"
           @steer="steerQueuedMessage"
-          @edit="editQueuedMessage"
+          @restart="requestRestartFromQueued"
+          @save-edit="saveEditedQueuedMessage"
           @remove="removeQueuedMessage"
+          @reorder="reorderQueuedMessages"
         />
         <MediaSelectionBar v-if="mediaCollections.selection.selecting.value" class="rounded-t-none" />
       </div>
       <ChatInputBox
         ref="chatInputBoxRef"
         :attached-top="composerDocked"
+        :context="composerModeHint"
         :project-id="chat ? (chat.project_id ?? null) : undefined"
         :draft="composerDraft"
         :attachments="inputAttachments"
@@ -1303,10 +1308,34 @@
           />
         </template>
         <template #actions="{ text, uploading }">
-          <SendButton v-if="showStopButton" icon="stop" title="Stop" @click="stopAgent" />
+          <template v-if="showStopButton">
+            <button
+              v-if="text.trim() || inputAttachments.length > 0 || hasRecalledSelectedMedia"
+              type="button"
+              data-composer-restart
+              :disabled="uploading || restartingTurn || isChatModelUnavailable || Boolean(imageUnsupportedMessage)"
+              class="h-8 px-2.5 rounded-md border border-edge bg-surface-raised/60 text-xs font-medium text-content-secondary hover:bg-surface-raised hover:text-content transition-colors disabled:opacity-50"
+              title="Stop current turn and immediately start with this message (Shift+Alt+Enter)"
+              @click="requestRestartFromComposer()"
+            >
+              Restart
+            </button>
+            <button
+              v-if="text.trim() || inputAttachments.length > 0 || hasRecalledSelectedMedia"
+              type="button"
+              data-composer-followup
+              :disabled="uploading || sending || isChatModelUnavailable || Boolean(imageUnsupportedMessage)"
+              class="h-8 px-3 rounded-md bg-accent text-accent-on text-xs font-medium hover:bg-accent/90 transition-colors disabled:opacity-50"
+              :title="followupMode === 'steer' ? 'Steer into current turn (Enter)' : 'Queue for next turn (Enter)'"
+              @click="enqueueComposerMessage(followupMode)"
+            >
+              {{ followupMode === 'steer' ? 'Steer' : 'Queue' }}
+            </button>
+            <SendButton icon="stop" title="Stop" @click="stopAgent" />
+          </template>
           <SendButton
             v-else
-            :disabled="(!text.trim() && inputAttachments.length === 0) || uploading || sending || isChatModelUnavailable || Boolean(imageUnsupportedMessage)"
+            :disabled="(!text.trim() && inputAttachments.length === 0 && !hasRecalledSelectedMedia) || uploading || sending || isChatModelUnavailable || Boolean(imageUnsupportedMessage)"
             :title="modelUnavailableMessage || (uploading ? 'Uploading…' : 'Send')"
             @click="sendMessage()"
           />
@@ -1318,8 +1347,8 @@
     <StopGeneratingDialog
       :show="stopGeneratingCount > 0"
       :in-progress="stopGeneratingCount"
-      @choose="keep => { stopGeneratingCount = 0; sendStop(keep) }"
-      @dismiss="stopGeneratingCount = 0"
+      @choose="keep => handleStopGeneratingChoice(keep)"
+      @dismiss="cancelPendingStopAction()"
     />
 
     <!-- Delete Confirmation Modal -->
@@ -1489,8 +1518,16 @@ import ChatMessageQueue, { type QueuedMessage } from '../components/chat/ChatMes
 import BackgroundTasksBar, { type BackgroundTask } from '../components/chat/BackgroundTasksBar.vue'
 import AgentTimersBar, { type AgentTimer } from '../components/chat/AgentTimersBar.vue'
 import StopGeneratingDialog from '../components/chat/StopGeneratingDialog.vue'
-import { useChatLiveState } from '../composables/useChatLiveState'
-import { useAgentActivity } from '../composables/useAgentActivity'
+import {
+  applyEditableQueueOrder,
+  applyQueueSnapshot,
+  getQueueConnectionEpoch,
+  getQueueWsRevision,
+  isEditableQueuedMessage,
+  latestEditableQueuedMessage,
+  useChatLiveState,
+} from '../composables/useChatLiveState'
+import { useFollowupMode } from '../composables/useFollowupMode'
 import { useChatDock, chatOnScreen, setStageIntent, takeStageIntent } from '../composables/useChatDock'
 import { useUnseenActivity } from '../composables/useUnseenActivity'
 import ChatDockHeader from '../components/chat/ChatDockHeader.vue'
@@ -1499,6 +1536,20 @@ import SkillsMenuButton from '../components/chat/SkillsMenuButton.vue'
 import FlowRefChip from '../components/flow/FlowRefChip.vue'
 import { useFlowReferences, formatReferencesForMessage, parseMessageReferences, type FlowReference } from '../composables/useFlowReferences'
 import { getChatDraft, useChatDraft } from '../composables/useChatDraft'
+import { makeStorageKey } from '../utils/storageKeys'
+import {
+  beginInFlightRecall,
+  claimRecallForRestore,
+  confirmRecalledId,
+  consumeRecalledStash,
+  endInFlightRecall,
+  getPendingRecallToken,
+  pendingRecallIds,
+  reconcilePendingRecalls,
+  removeRecalledStashById,
+  upsertRecalledStash,
+} from '../utils/recalledQueueStash'
+import { flushWorkspace, isServerMode, isWorkspaceReadyFor } from '../utils/workspaceStore'
 import { pendingMedia, consumePendingMedia } from '../composables/usePendingMedia'
 import { useMediaDetailsModal } from '../composables/useMediaDetailsModal'
 import ChatModelPicker from '../components/chat/ChatModelPicker.vue'
@@ -1581,7 +1632,7 @@ import { useStimpacksApi } from '../composables/useStimpacksApi'
 import { useSlideshow } from '../composables/useSlideshow'
 import { artifactRevisionEntries, collectChatMedia, collectionRowOf } from '../utils/chatMedia'
 import { getMediaType } from '../utils/mediaTypes'
-import { getCurrentProfileId, getCurrentDbGuid } from '../composables/useProfile'
+import { getCurrentProfileId, getCurrentDbGuid, isProfileReloading } from '../composables/useProfile'
 import { makeProfileKey } from '../utils/storageKeys'
 import { useWebSocket } from '../composables/useWebSocket'
 import { useRealtimeTopic } from '../composables/useRealtimeTopic'
@@ -1700,7 +1751,8 @@ watch(chatId, () => textRenderCache.clear())
 const itemIndex = computed(() => buildChatItemIndex(items.value))
 // The queue and the sending flag belong to the chat, not this view: the same
 // chat can be open full size and small in the dock at once.
-const liveState = useChatLiveState(chatId, () => `${getApiBase()}|${getCurrentProfileId()}|${getCurrentDbGuid()}`)
+const chatLiveScope = () => `${getApiBase()}|${getCurrentProfileId()}|${getCurrentDbGuid()}`
+const liveState = useChatLiveState(chatId, chatLiveScope)
 const sending = liveState.sending
 const messageHistory = ref([])  // History of sent messages
 const historyIndex = ref(-1)    // -1 = current input, 0+ = history position
@@ -1772,19 +1824,39 @@ const selectedMediaIds = ref([]) // Media IDs selected for "that one" references
 const editingItemId = ref(null) // ID of item being edited, null if not editing
 const editingText = ref('') // Current text in inline editor
 const editingMinSize = ref({ width: 0, height: 0 }) // Original bubble size when editing started
-const messageQueue = liveState.messageQueue // Messages sent while the agent is busy (shared per chat)
+const messageQueue = liveState.messageQueue // Server-persisted queue & active steers (shared per chat)
+const {
+  followupMode,
+  oppositeFollowupMode,
+  formatFollowupShortcutHint,
+} = useFollowupMode()
+const restartingTurn = ref(false)
+const pendingStopAction = ref<null
+  | { type: 'stop'; chatId: number | string; scope: string }
+  | { type: 'restart_composer'; chatId: number | string; scope: string; payload: any; restore: () => void }
+  | { type: 'restart_queued'; chatId: number | string; scope: string; id: string }
+>(null)
+let stopLookupEpoch = 0
+const hasRecalledSelectedMedia = computed(() => (composerDraft.value.recalledSelectedMediaIds?.length ?? 0) > 0)
+const hasEditableQueuedMessages = computed(() => messageQueue.value.some(isEditableQueuedMessage))
+const composerModeHint = computed(() => {
+  if (agentBusyForComposer()) {
+    return formatFollowupShortcutHint(followupMode.value, {
+      hasEditableQueued: hasEditableQueuedMessages.value,
+    })
+  }
+  if (hasEditableQueuedMessages.value) {
+    const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '')
+    return `${isMac ? '⌥' : 'Alt+'}↑ to edit queued`
+  }
+  return ''
+})
 // Any strip docked on top of the composer (it drops its top corners to match).
 const composerDocked = computed(() =>
   agentTimers.value.length > 0
   || runningBackgroundTasks.value.length > 0
   || messageQueue.value.length > 0
   || mediaCollections.selection.selecting.value)
-let lastSendStartedAt = 0 // When the last POST /items started (watchdog grace period)
-let queueBackoffUntil = 0 // Don't retry a failed queued send before this time
-let queueWatchdogTimer = null // Interval that reconciles state while messages are queued
-let reconcilingQueue = false // A view that just took the queue is catching up; nothing drains meanwhile
-let queueReconciled = true // This view has read the transcript since taking the queue
-let steerRetryTimer = null // Retries steers the server refused because its run hadn't registered yet
 // uploadInput is now managed by ChatInputBox
 
 // WebSocket - use shared singleton composable
@@ -3334,6 +3406,7 @@ async function loadChat() {
     // Sync auto-delete duration: ensure chat's generation_settings has the current profile value
     // This fixes the issue where new chats don't have auto_delete_duration set
     await syncAutoDeleteToChat()
+    void loadQueue(chatId.value)
 
   } catch (error) {
     console.error('Error loading chat:', error)
@@ -3543,7 +3616,7 @@ async function loadItems() {
     coveredThrough = data.items.length ? data.items[0].id : Number.NEGATIVE_INFINITY
     pageCursor = data.items.length ? data.items[data.items.length - 1].id : null
     items.value = data.items.reverse()
-    if (requestChatId === chatId.value) reconcileDeliveredSteers(items.value)
+    if (requestChatId === chatId.value) void loadQueue(requestChatId)
 
     const positioning = ++initialPositioning
     hasMore.value = data.has_more
@@ -3667,7 +3740,7 @@ async function resyncItems() {
         historyEpoch++
       }
     }
-    reconcileDeliveredSteers(result.items)
+    void loadQueue(chatId.value)
     if (!result.changed) return
     const container = messagesContainer.value
     const follow = !container || container.scrollHeight - container.scrollTop - container.clientHeight < 80
@@ -3837,13 +3910,36 @@ function handleKeyDown(event) {
     return
   }
 
-  // Alt+Enter while the agent is busy holds the message until the turn ends
-  // (plain Enter steers it into the running turn).
+  // Alt+Enter while the agent is busy inverts the configured default follow-up
+  // behavior (Steer <-> Queue) for this send.
   if (event.key === 'Enter' && event.altKey && !event.shiftKey && !event.ctrlKey && !event.metaKey) {
     event.preventDefault()
-    if (agentBusyForComposer()) queueMessage('queue')
+    if (agentBusyForComposer()) void enqueueComposerMessage(oppositeFollowupMode(followupMode.value))
     else sendMessage()
     return
+  }
+
+  // Shift+Alt+Enter or Cmd/Ctrl+Shift+Enter while busy interrupts and restarts
+  // immediately with the composer message.
+  const isRestartShortcut = event.key === 'Enter' && event.shiftKey && (
+    (event.altKey && !event.ctrlKey && !event.metaKey)
+    || ((event.metaKey || event.ctrlKey) && !event.altKey)
+  )
+  if (isRestartShortcut && showStopButton.value) {
+    event.preventDefault()
+    void requestRestartFromComposer()
+    return
+  }
+
+  // Alt+Up / Option+Up pulls the latest editable queued message back into the
+  // composer for editing without reaching for the mouse.
+  if (event.key === 'ArrowUp' && event.altKey && !event.shiftKey && !event.ctrlKey && !event.metaKey) {
+    const latest = latestEditableQueuedMessage(messageQueue.value)
+    if (latest) {
+      event.preventDefault()
+      void pullQueuedMessageToComposer(latest.id)
+      return
+    }
   }
 
   if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return
@@ -3982,165 +4078,655 @@ function agentBusyForComposer() {
   return ((agentRunning.value || agentPlanning.value) && !hasActiveHITLRequest.value) || sending.value
 }
 
-// Queue a message (when agent is busy). 'steer' (plain Enter) goes into the
-// running turn at its next step; 'queue' (Alt+Enter) waits for the turn to end.
-function queueMessage(mode: 'steer' | 'queue' = 'steer') {
-  // Photos still uploading would be left out of the queued message.
-  if (chatInputBoxRef.value?.uploading) return
-  const hasMessage = messageInput.value.trim()
-  const hasAttachments = inputAttachments.value.length > 0
+function buildArtifactContext() {
+  if (dockPinnedRevision.value) {
+    return {
+      asset_id: dockPinnedRevision.value.assetId,
+      revision_id: dockPinnedRevision.value.revisionId,
+      revision_number: dockPinnedRevision.value.revisionNumber,
+    }
+  }
+  if (
+    !narrow.value
+    && !artifactStage.workspaceFile.value
+    && artifactStage.stageOpen.value
+    && artifactStage.collectionItemId.value == null
+    && !artifactStage.onNewest.value
+    && artifactStage.assetId.value != null
+  ) {
+    return {
+      asset_id: artifactStage.assetId.value,
+      revision_id: artifactStage.viewedRevisionId.value,
+      revision_number: artifactStage.viewedRevision.value?.revision_number ?? null,
+    }
+  }
+  return null
+}
 
-  if (!hasMessage && !hasAttachments) return
+function takeComposerSubmission() {
+  if (noUsableChatModels.value) return null
+  if (isChatModelUnavailable.value) {
+    addToast(modelUnavailableMessage.value, 'error')
+    return null
+  }
+  if (chatInputBoxRef.value?.uploading) return null
 
-  const userMessage = messageInput.value.trim()
+  const rawText = messageInput.value
+  const userMessage = rawText.trim()
+  const rawAttachments = [...inputAttachments.value]
+  if (!userMessage && rawAttachments.length === 0 && !hasRecalledSelectedMedia.value) return null
 
-  // Add the user-authored message (without refs header) to history so arrow-
-  // up navigation shows what the user typed, not the prepended metadata.
+  const model = selectedChatModel.value
+  if (rawAttachments.some(a => !a.workspace_ref) && modelRejectsImageInput(model)) {
+    addToast(`${model.name} can't use images. Choose another model.`, 'error')
+    return null
+  }
+
+  const sendingChatId = chatId.value
+  const sendingScope = chatLiveScope()
+  const sendingProfileId = getCurrentProfileId() || ''
+  const sendingDraftKey = sendingChatId != null ? makeStorageKey('chat', sendingChatId, 'draft') : ''
+  const sendingDraft = composerDraft.value
+  const refsApi = useFlowReferences(sendingChatId, sendingProfileId)
+  const clearedRefs = [...refsApi.items.value]
+  const header = clearedRefs.length > 0 ? formatReferencesForMessage(clearedRefs) : ''
+  const messageText = header
+    ? (userMessage ? `${header}\n\n${userMessage}` : header)
+    : userMessage
+
+  const attachments = rawAttachments.map(a => ({
+    media_id: a.media_id || null,
+    path: a.path || null,
+    filename: a.filename || null,
+    workspace_ref: a.workspace_ref || null,
+  }))
+  const attachmentMediaIds = attachments.filter(a => a.media_id).map(a => a.media_id)
+  const recalledSelectedMediaIds = Array.isArray(sendingDraft.recalledSelectedMediaIds)
+    ? [...sendingDraft.recalledSelectedMediaIds]
+    : null
+  const recalledArtifactContext = sendingDraft.recalledArtifactContext ?? null
+  const allSelectedIds = Array.from(new Set([
+    ...(selectedMediaIds.value.length > 0 ? selectedMediaIds.value : []),
+    ...(recalledSelectedMediaIds || []),
+    ...attachmentMediaIds,
+  ]))
+
   if (userMessage) messageHistory.value.unshift(userMessage)
   historyIndex.value = -1
   savedCurrentInput.value = ''
 
-  // Build attachments for storage
-  const attachments = inputAttachments.value.map(a => ({
-    media_id: a.media_id || null,
-    path: a.path || null,
-    filename: a.filename || null,
-    workspace_ref: a.workspace_ref || null
-  }))
-
-  // Fold any attached flow references into the queued message body. The
-  // queue runs later via sendMessage(queuedMessage), which reads text as-is
-  // — so we need to bake the header in now. Clear refs so they don't leak
-  // into the next message the user composes while the queue drains.
-  const refsApi = useFlowReferences(chatId.value)
-  const refs = [...refsApi.items.value]
-  const header = refs.length > 0 ? formatReferencesForMessage(refs) : ''
-  const message = header
-    ? (userMessage ? `${header}\n\n${userMessage}` : header)
-    : userMessage
-  if (refs.length > 0) refsApi.clear()
-
-  // Add to queue
-  messageQueue.value.push({
-    id: `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
-    text: message,
-    attachments,
-    mode,
-    steering: false,
-  })
-
-  // Clear input
   messageInput.value = ''
   inputAttachments.value = []
-  pumpSteers()
-}
+  sendingDraft.recalledSelectedMediaIds = null
+  sendingDraft.recalledArtifactContext = null
+  if (clearedRefs.length > 0) refsApi.clear()
+  nextTick(() => {
+    if (messageInputRef.value) messageInputRef.value.style.height = 'auto'
+    if (textareaScrollRef.value) textareaScrollRef.value.scrollTop = 0
+  })
 
-// A transcript snapshot is also a delivery acknowledgement. A steer may
-// have landed while WebSocket coverage was interrupted; leaving it queued
-// would resend it on idle or restore the already-sent text into the composer
-// on navigation. Match IDs, never text: identical prompts can be intentional.
-function reconcileDeliveredSteers(transcript) {
-  if (!messageQueue.value.length) return
-  const delivered = new Set()
-  for (const item of transcript) {
-    if (item.item_type !== 'user_message') continue
-    const metadata = typeof item.item_metadata === 'string'
-      ? JSON.parse(item.item_metadata || '{}')
-      : item.item_metadata
-    if (metadata?.steer_id) delivered.add(metadata.steer_id)
+  const restore = () => {
+    if (
+      sendingChatId != null
+      && sendingDraftKey
+      && (sendingScope !== chatLiveScope() || isProfileReloading() || !isWorkspaceReadyFor(sendingProfileId))
+    ) {
+      upsertRecalledStash(sendingDraftKey, {
+        id: `restore-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        text: messageText,
+        attachments: rawAttachments,
+        selected_media_ids: recalledSelectedMediaIds || [],
+        artifact_context: recalledArtifactContext,
+        mode: 'queue',
+        steering: false,
+      }, { pendingDelete: false })
+      return
+    }
+    if (!sendingDraft.text) sendingDraft.text = rawText
+    else if (rawText) sendingDraft.text = `${rawText}\n${sendingDraft.text}`
+    sendingDraft.attachments = [
+      ...rawAttachments,
+      ...sendingDraft.attachments.filter(a =>
+        !rawAttachments.some(b => a.media_id ? a.media_id === b.media_id : JSON.stringify(a) === JSON.stringify(b))
+      ),
+    ]
+    if (recalledSelectedMediaIds && recalledSelectedMediaIds.length > 0) {
+      sendingDraft.recalledSelectedMediaIds = Array.from(new Set([
+        ...recalledSelectedMediaIds,
+        ...(sendingDraft.recalledSelectedMediaIds || []),
+      ]))
+    }
+    if (recalledArtifactContext && !sendingDraft.recalledArtifactContext) {
+      sendingDraft.recalledArtifactContext = recalledArtifactContext
+    }
+    for (const r of clearedRefs) refsApi.add(r)
   }
-  messageQueue.value = messageQueue.value.filter(msg => !delivered.has(msg.id))
-}
 
-// Remove a queued message
-function removeQueuedMessage(id: string) {
-  messageQueue.value = messageQueue.value.filter(m => m.id !== id)
-}
-
-// Pull one queued message back into the composer to edit and resend.
-function editQueuedMessage(id: string) {
-  const msg = messageQueue.value.find(m => m.id === id)
-  if (!msg || msg.steering) return
-  restoreQueueToComposer(chatId.value, [msg])
-}
-
-// Steer: deliver a queued message into the running turn at the agent's next
-// step. Once the server accepts it, it is the server's to deliver: in this
-// turn, in the next one, or (after a Stop) with the next message. It stays in
-// the queue (marked steering) until the server broadcasts it as a user_message
-// carrying its steer_id, or says it dropped it; it is never sent again from
-// here. Only a steer the server refused (409: the turn had ended or was
-// stopping) goes out as an ordinary message once the turn is over.
-function steerQueuedMessage(id: string) {
-  const msg = messageQueue.value.find(m => m.id === id)
-  if (!msg) return
-  msg.mode = 'steer'
-  pumpSteers()
-}
-
-// Hand every steer-mode message the server doesn't hold yet to the running
-// turn. Runs whenever a turn may be accepting steers, including the turn that
-// starts after Stop, so messages a stopping turn refused reach it.
-function pumpSteers() {
-  if (!liveState.isOwner.value || reconcilingQueue || !queueReconciled) return
-  if (!(agentRunning.value || agentPlanning.value) || hasActiveHITLRequest.value || sending.value) return
-  for (const msg of messageQueue.value) {
-    if (msg.mode === 'steer' && !msg.steering) postSteer(msg)
+  return {
+    sendingChatId,
+    sendingScope,
+    payload: {
+      message_text: messageText,
+      selected_media_ids: allSelectedIds.length > 0 ? allSelectedIds : null,
+      attachments: attachments.length > 0 ? attachments : null,
+      artifact_context: recalledArtifactContext ?? buildArtifactContext(),
+    },
+    restore,
   }
 }
 
-async function postSteer(msg: QueuedMessage) {
-  msg.steering = true
-  const mediaIds = msg.attachments.filter(a => a.media_id).map(a => a.media_id)
+async function readErrorDetail(response: Response): Promise<string> {
+  const raw = await response.text()
+  if (!raw) return ''
   try {
-    const response = await fetch(`/api/chats/${chatId.value}/steer`, {
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed.detail === 'string') return parsed.detail
+  } catch { /* Non-JSON response body */ }
+  return raw
+}
+
+async function loadQueue(targetChatId = chatId.value, targetScope = chatLiveScope()) {
+  if (targetChatId == null || targetScope !== chatLiveScope()) return
+  const epoch = getQueueConnectionEpoch()
+  const minWsRevision = getQueueWsRevision(targetChatId, targetScope)
+  const targetDraftKey = makeStorageKey('chat', targetChatId, 'draft')
+  const checkIds = pendingRecallIds(targetDraftKey)
+  const query = checkIds.length > 0
+    ? `?check_ids=${encodeURIComponent(checkIds.join(','))}`
+    : ''
+  try {
+    const response = await fetch(`/api/chats/${targetChatId}/queue${query}`)
+    if (!response.ok) return
+    const data = await response.json()
+    const items: QueuedMessage[] = Array.isArray(data.items) ? data.items : []
+    const applied = applyQueueSnapshot(targetChatId, targetScope, items, {
+      version: data.queue_version,
+      minWsRevision,
+      epoch,
+    })
+    if (targetScope === chatLiveScope() && epoch === getQueueConnectionEpoch()) {
+      if (data.item_states && typeof data.item_states === 'object') {
+        reconcilePendingRecalls(targetDraftKey, data.item_states)
+      }
+      if (targetChatId === chatId.value && (applied || data.item_states)) {
+        consumeStashedRecalls(targetChatId)
+      }
+    }
+  } catch (error) {
+    console.warn('Could not load chat queue:', error)
+  }
+}
+
+function consumeStashedRecalls(targetChatId: number | string | null): void {
+  if (targetChatId == null || isProfileReloading()) return
+  const currentProfileId = getCurrentProfileId() || ''
+  if (!isWorkspaceReadyFor(currentProfileId, { requireConfigured: true })) return
+  const draftKey = makeStorageKey('chat', targetChatId, 'draft')
+  const items = consumeRecalledStash(draftKey)
+  if (items.length === 0) return
+  for (const item of items) {
+    restoreQueuedItemToComposer(targetChatId, item)
+  }
+  if (isServerMode()) flushWorkspace()
+}
+
+function restoreQueuedItemToComposer(
+  targetChatId,
+  item: QueuedMessage,
+  captured?: {
+    draft: ReturnType<typeof getChatDraft>
+    refsApi: ReturnType<typeof useFlowReferences>
+    scope: string
+  },
+) {
+  if (!item || targetChatId == null) return
+  const draft = captured?.draft ?? getChatDraft(targetChatId)
+  const refsApi = captured?.refsApi ?? useFlowReferences(targetChatId)
+  const targetScope = captured?.scope ?? chatLiveScope()
+  const { refs, text } = parseMessageReferences(item.text || '')
+  for (const r of refs) refsApi.add(r)
+  if (text) {
+    draft.text = draft.text ? `${text}\n${draft.text}` : text
+  }
+  const incomingAttachments = item.attachments || []
+  if (incomingAttachments.length > 0) {
+    draft.attachments = [
+      ...incomingAttachments,
+      ...draft.attachments.filter(a =>
+        !incomingAttachments.some(b => a.media_id ? a.media_id === b.media_id : JSON.stringify(a) === JSON.stringify(b))
+      ),
+    ]
+  }
+  const incomingSelected = Array.isArray(item.selected_media_ids) ? item.selected_media_ids.filter(Boolean) : []
+  if (incomingSelected.length > 0) {
+    draft.recalledSelectedMediaIds = Array.from(new Set([
+      ...incomingSelected,
+      ...(draft.recalledSelectedMediaIds || []),
+    ]))
+  }
+  if (item.artifact_context) {
+    draft.recalledArtifactContext = item.artifact_context
+  }
+  if (targetChatId === chatId.value && targetScope === chatLiveScope()) {
+    nextTick(() => {
+      autoResizeTextarea()
+      messageInputRef.value?.focus()
+    })
+  }
+}
+
+// Enqueue or steer a message via the server-persisted per-chat queue.
+async function enqueueComposerMessage(mode: 'steer' | 'queue' = followupMode.value) {
+  const submission = takeComposerSubmission()
+  if (!submission) return
+  const { sendingChatId, sendingScope, payload, restore } = submission
+  const epoch = getQueueConnectionEpoch()
+  const minWsRevision = getQueueWsRevision(sendingChatId, sendingScope)
+  try {
+    const response = await fetch(`/api/chats/${sendingChatId}/queue`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        steer_id: msg.id,
-        message_text: msg.text,
-        selected_media_ids: [...selectedMediaIds.value, ...mediaIds],
-        attachments: msg.attachments.length > 0 ? msg.attachments : null,
-      }),
+      body: JSON.stringify({ ...payload, mode }),
     })
-    // Accepted: the server delivers it from here on (see steerQueuedMessage).
-    if (response.ok) return
-    // 409: no turn takes it. Either the turn ended or is stopping (the queue
-    // drain sends it once the turn is over) or the one just started hasn't
-    // registered yet — retry shortly.
-    msg.steering = false
+    if (!response.ok) {
+      restore()
+      reportActionError(mode === 'steer' ? "Couldn't steer message." : "Couldn't queue message.", await response.text())
+      return
+    }
+    const data = await response.json()
+    applyQueueSnapshot(sendingChatId, sendingScope, data.items || [], {
+      version: data.queue_version,
+      minWsRevision,
+      epoch,
+    })
+    if (sendingChatId === chatId.value && sendingScope === chatLiveScope() && data.status === 'sent') {
+      suppressingPostStop.value = false
+      agentRunning.value = true
+    }
   } catch (error) {
-    console.error('Error steering message:', error)
-    msg.steering = false
-  }
-  // The turn may have ended while this was in flight: nothing else wakes the drain.
-  processNextQueuedMessage()
-  if (!steerRetryTimer) {
-    steerRetryTimer = setTimeout(() => {
-      steerRetryTimer = null
-      pumpSteers()
-    }, 1000)
+    restore()
+    reportActionError(mode === 'steer' ? "Couldn't steer message." : "Couldn't queue message.", error)
   }
 }
 
-// Put queued messages back into a chat's composer, unsent, for the user to
-// edit and resend (Edit on one message, or every message when leaving the
-// chat with messages queued). Steers the server holds stay with it.
-function restoreQueueToComposer(targetChatId, messages = messageQueue.value.filter(m => !m.steering)) {
-  if (messages.length === 0 || targetChatId == null) return
-  const draft = getChatDraft(targetChatId)
-  const refsApi = useFlowReferences(targetChatId)
-  const texts = draft.text ? [draft.text] : []
-  let attachments = [...draft.attachments]
-  for (const msg of messages) {
-    const { refs, text } = parseMessageReferences(msg.text)
-    for (const r of refs) refsApi.add(r)
-    if (text) texts.push(text)
-    attachments = [...attachments, ...msg.attachments]
+async function saveEditedQueuedMessage({ id, text }: { id: string; text: string }) {
+  const targetChatId = chatId.value
+  const targetScope = chatLiveScope()
+  if (targetChatId == null) return
+  const epoch = getQueueConnectionEpoch()
+  const minWsRevision = getQueueWsRevision(targetChatId, targetScope)
+  try {
+    const response = await fetch(`/api/chats/${targetChatId}/queue/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message_text: text }),
+    })
+    if (response.status === 409) {
+      addToast('That queued message was already picked up.', 'info')
+      await loadQueue(targetChatId, targetScope)
+      return
+    }
+    if (response.status === 404) {
+      await loadQueue(targetChatId, targetScope)
+      return
+    }
+    if (!response.ok) {
+      reportActionError("Couldn't update queued message.", await response.text())
+      return
+    }
+    const data = await response.json()
+    applyQueueSnapshot(targetChatId, targetScope, data.items || [], {
+      version: data.queue_version,
+      minWsRevision,
+      epoch,
+    })
+  } catch (error) {
+    reportActionError("Couldn't update queued message.", error)
   }
-  draft.text = texts.join('\n')
-  draft.attachments = attachments
-  messageQueue.value = messageQueue.value.filter(m => !messages.includes(m))
+}
+
+async function removeQueuedMessage(id: string) {
+  const targetChatId = chatId.value
+  const targetScope = chatLiveScope()
+  if (targetChatId == null) return
+  const targetDraftKey = makeStorageKey('chat', targetChatId, 'draft')
+  const epoch = getQueueConnectionEpoch()
+  const minWsRevision = getQueueWsRevision(targetChatId, targetScope)
+  try {
+    const response = await fetch(`/api/chats/${targetChatId}/queue/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    })
+    if (response.status === 409) {
+      addToast('That queued message was already picked up.', 'info')
+      await loadQueue(targetChatId, targetScope)
+      return
+    }
+    if (response.status === 404) {
+      await loadQueue(targetChatId, targetScope)
+      return
+    }
+    if (!response.ok) {
+      reportActionError("Couldn't remove queued message.", await response.text())
+      return
+    }
+    removeRecalledStashById(targetDraftKey, id)
+    const data = await response.json()
+    applyQueueSnapshot(targetChatId, targetScope, data.items || [], {
+      version: data.queue_version,
+      minWsRevision,
+      epoch,
+    })
+  } catch (error) {
+    reportActionError("Couldn't remove queued message.", error)
+  }
+}
+
+async function pullQueuedMessageToComposer(id: string) {
+  const targetChatId = chatId.value
+  const targetScope = chatLiveScope()
+  if (targetChatId == null) return
+  const targetProfileId = getCurrentProfileId() || ''
+  const targetDraftKey = makeStorageKey('chat', targetChatId, 'draft')
+  if (!beginInFlightRecall(targetDraftKey, id)) return
+  const targetDraft = getChatDraft(targetChatId)
+  const targetRefsApi = useFlowReferences(targetChatId, targetProfileId)
+  const snapshot = messageQueue.value.find(m => m.id === id)
+  // Reuse any existing pending recall token so retrying Alt+Up after a reload
+  // still matches if the earlier DELETE?recall=1 commits while the retry runs.
+  const recallToken = getPendingRecallToken(targetDraftKey, id) || (
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+  )
+  const epoch = getQueueConnectionEpoch()
+  const minWsRevision = getQueueWsRevision(targetChatId, targetScope)
+  // Write-ahead journal before DELETE?recall=1 so navigating or reloading before
+  // the response returns still recovers the item if the server commits the recall.
+  if (snapshot) {
+    upsertRecalledStash(targetDraftKey, snapshot, { pendingDelete: true, recallToken })
+  }
+  let reconcileInFinally = false
+  try {
+    const params = new URLSearchParams({ recall: '1', recall_token: recallToken })
+    const response = await fetch(`/api/chats/${targetChatId}/queue/${encodeURIComponent(id)}?${params.toString()}`, {
+      method: 'DELETE',
+    })
+    if (response.status === 409) {
+      removeRecalledStashById(targetDraftKey, id)
+      addToast('That queued message was already picked up.', 'info')
+      reconcileInFinally = true
+      return
+    }
+    if (response.status === 404) {
+      // Do not clear the journal: an earlier DELETE?recall=1 (e.g. before reload)
+      // may have just committed on the server. Reconcile via item_states after
+      // releasing in-flight ownership.
+      reconcileInFinally = true
+      return
+    }
+    if (!response.ok) {
+      // Keep the journal intact for ambiguous failures (e.g. 502 after commit)
+      // and reconcile against authoritative item_states in finally.
+      reconcileInFinally = true
+      reportActionError("Couldn't pull queued message into composer.", await response.text())
+      return
+    }
+    const data = await response.json()
+    const items: QueuedMessage[] = Array.isArray(data.items) ? data.items : []
+    applyQueueSnapshot(targetChatId, targetScope, items, {
+      version: data.queue_version,
+      minWsRevision,
+      epoch,
+    })
+    const pulled = data.deleted || snapshot
+    if (pulled) {
+      const canRestoreNow = (
+        targetScope === chatLiveScope()
+        && !isProfileReloading()
+        && isWorkspaceReadyFor(targetProfileId)
+      )
+      if (canRestoreNow) {
+        if (claimRecallForRestore(targetDraftKey, id)) {
+          restoreQueuedItemToComposer(targetChatId, pulled, {
+            draft: targetDraft,
+            refsApi: targetRefsApi,
+            scope: targetScope,
+          })
+          if (isServerMode()) flushWorkspace()
+        }
+      } else {
+        // Profile switched, reloading, or workspace detached while DELETE was in
+        // flight: promote the journal entry to confirmed so the originating
+        // profile restores it once its workspace can save writes.
+        upsertRecalledStash(targetDraftKey, pulled, { pendingDelete: false, recallToken })
+      }
+    } else {
+      removeRecalledStashById(targetDraftKey, id)
+    }
+  } catch (error) {
+    // Keep the pendingDelete journal entry intact: a page reload or profile
+    // navigation can abort the fetch after the server already committed DELETE.
+    if (targetScope === chatLiveScope() && !isProfileReloading()) {
+      reconcileInFinally = true
+      reportActionError("Couldn't pull queued message into composer.", error)
+    }
+  } finally {
+    endInFlightRecall(targetDraftKey, id)
+    if (reconcileInFinally && targetScope === chatLiveScope() && !isProfileReloading()) {
+      void loadQueue(targetChatId, targetScope)
+    }
+  }
+}
+
+async function reorderQueuedMessages(ids: string[]) {
+  const targetChatId = chatId.value
+  const targetScope = chatLiveScope()
+  if (targetChatId == null || ids.length < 2) return
+  const previous = [...messageQueue.value]
+  const epoch = getQueueConnectionEpoch()
+  const minWsRevision = getQueueWsRevision(targetChatId, targetScope)
+  messageQueue.value = applyEditableQueueOrder(messageQueue.value, ids)
+  try {
+    const response = await fetch(`/api/chats/${targetChatId}/queue/order`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids }),
+    })
+    if (response.status === 409) {
+      addToast('Queue changed while reordering.', 'info')
+      await loadQueue(targetChatId, targetScope)
+      return
+    }
+    if (!response.ok) {
+      if (
+        targetChatId === chatId.value
+        && targetScope === chatLiveScope()
+        && getQueueConnectionEpoch() === epoch
+        && getQueueWsRevision(targetChatId, targetScope) === minWsRevision
+      ) {
+        messageQueue.value = previous
+      }
+      reportActionError("Couldn't reorder queue.", await response.text())
+      return
+    }
+    const data = await response.json()
+    applyQueueSnapshot(targetChatId, targetScope, data.items || [], {
+      version: data.queue_version,
+      minWsRevision,
+      epoch,
+    })
+  } catch (error) {
+    if (
+      targetChatId === chatId.value
+      && targetScope === chatLiveScope()
+      && getQueueConnectionEpoch() === epoch
+      && getQueueWsRevision(targetChatId, targetScope) === minWsRevision
+    ) {
+      messageQueue.value = previous
+    }
+    reportActionError("Couldn't reorder queue.", error)
+  }
+}
+
+async function steerQueuedMessage(id: string) {
+  const targetChatId = chatId.value
+  const targetScope = chatLiveScope()
+  if (targetChatId == null) return
+  const epoch = getQueueConnectionEpoch()
+  const minWsRevision = getQueueWsRevision(targetChatId, targetScope)
+  try {
+    const response = await fetch(`/api/chats/${targetChatId}/queue/${encodeURIComponent(id)}/steer`, {
+      method: 'POST',
+    })
+    if (response.status === 409) {
+      addToast('That queued message was already picked up.', 'info')
+      await loadQueue(targetChatId, targetScope)
+      return
+    }
+    if (response.status === 404) {
+      await loadQueue(targetChatId, targetScope)
+      return
+    }
+    if (!response.ok) {
+      reportActionError("Couldn't steer message.", await response.text())
+      return
+    }
+    const data = await response.json()
+    applyQueueSnapshot(targetChatId, targetScope, data.items || [], {
+      version: data.queue_version,
+      minWsRevision,
+      epoch,
+    })
+    if (targetChatId === chatId.value && targetScope === chatLiveScope() && data.status === 'sent') {
+      suppressingPostStop.value = false
+      agentRunning.value = true
+    }
+  } catch (error) {
+    reportActionError("Couldn't steer message.", error)
+  }
+}
+
+async function getForegroundGeneratingCount(targetChatId = chatId.value): Promise<number> {
+  if (targetChatId == null) return 0
+  try {
+    const response = await fetch(`/api/chats/${targetChatId}/background`)
+    if (!response.ok) return 0
+    const counts = (await response.json()).foreground?.counts
+    return counts
+      ? counts.generating + counts.queued + counts.preparing + counts.waiting
+      : 0
+  } catch (error) {
+    console.warn('Could not check for generations in progress', error)
+    return 0
+  }
+}
+
+async function requestRestartFromComposer() {
+  if (restartingTurn.value) return
+  const submission = takeComposerSubmission()
+  if (!submission) return
+  const { sendingChatId, sendingScope, payload, restore } = submission
+  const lookupEpoch = ++stopLookupEpoch
+  const inProgress = await getForegroundGeneratingCount(sendingChatId)
+  if (lookupEpoch !== stopLookupEpoch || chatId.value !== sendingChatId || chatLiveScope() !== sendingScope) {
+    restore()
+    return
+  }
+  const action = { type: 'restart_composer' as const, chatId: sendingChatId, scope: sendingScope, payload, restore }
+  if (inProgress > 0) {
+    pendingStopAction.value = action
+    stopGeneratingCount.value = inProgress
+    return
+  }
+  await executeRestart(action, false)
+}
+
+async function requestRestartFromQueued(id: string) {
+  if (restartingTurn.value) return
+  const targetChatId = chatId.value
+  const targetScope = chatLiveScope()
+  if (targetChatId == null) return
+  const lookupEpoch = ++stopLookupEpoch
+  const inProgress = await getForegroundGeneratingCount(targetChatId)
+  if (lookupEpoch !== stopLookupEpoch || chatId.value !== targetChatId || chatLiveScope() !== targetScope) return
+  const action = { type: 'restart_queued' as const, chatId: targetChatId, scope: targetScope, id }
+  if (inProgress > 0) {
+    pendingStopAction.value = action
+    stopGeneratingCount.value = inProgress
+    return
+  }
+  await executeRestart(action, false)
+}
+
+async function executeRestart(
+  action:
+    | { type: 'restart_composer'; chatId: number | string; scope: string; payload: any; restore: () => void }
+    | { type: 'restart_queued'; chatId: number | string; scope: string; id: string },
+  keepGenerating: boolean,
+) {
+  const { chatId: targetChatId, scope: targetScope } = action
+  if (targetChatId == null) return
+  restartingTurn.value = true
+  const sameChat = () => targetChatId === chatId.value && targetScope === chatLiveScope()
+  const wasRunning = sameChat() && showStopButton.value
+  if (wasRunning) suppressingPostStop.value = true
+  const epoch = getQueueConnectionEpoch()
+  const minWsRevision = getQueueWsRevision(targetChatId, targetScope)
+  try {
+    const url = action.type === 'restart_composer'
+      ? `/api/chats/${targetChatId}/restart`
+      : `/api/chats/${targetChatId}/queue/${encodeURIComponent(action.id)}/restart`
+    const body = action.type === 'restart_composer'
+      ? { ...action.payload, keep_generating: keepGenerating }
+      : { keep_generating: keepGenerating }
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    if (response.status === 409) {
+      if (sameChat()) suppressingPostStop.value = false
+      if (action.type === 'restart_composer') action.restore()
+      const detail = await readErrorDetail(response)
+      addToast(
+        detail || (action.type === 'restart_queued' ? 'That queued message was already picked up.' : "Couldn't restart turn."),
+        action.type === 'restart_queued' ? 'info' : 'error',
+      )
+      await loadQueue(targetChatId, targetScope)
+      return
+    }
+    if (response.status === 504) {
+      if (sameChat()) suppressingPostStop.value = false
+      if (action.type === 'restart_composer') action.restore()
+      const detail = await readErrorDetail(response)
+      addToast(detail || 'Current turn did not stop in time.', 'error')
+      return
+    }
+    if (!response.ok) {
+      if (sameChat()) suppressingPostStop.value = false
+      if (action.type === 'restart_composer') action.restore()
+      reportActionError("Couldn't restart turn.", await readErrorDetail(response))
+      return
+    }
+    const data = await response.json()
+    applyQueueSnapshot(targetChatId, targetScope, data.items || [], {
+      version: data.queue_version,
+      minWsRevision,
+      epoch,
+    })
+    if (sameChat()) {
+      suppressingPostStop.value = false
+      agentRunning.value = true
+      await nextTick()
+      scrollToBottom()
+    }
+  } catch (error) {
+    if (sameChat()) suppressingPostStop.value = false
+    if (action.type === 'restart_composer') action.restore()
+    reportActionError("Couldn't restart turn.", error)
+  } finally {
+    restartingTurn.value = false
+  }
 }
 
 function updateChatModel(slug) {
@@ -4301,140 +4887,54 @@ const imageUnsupportedMessage = computed(() => {
   return `${model.name} can't use images. Remove the image or choose another model.`
 })
 
-// Send a message (from input or from queue)
-async function sendMessage(queuedMessage = null) {
-  if (noUsableChatModels.value) {
-    // The composer already presents the appropriate setup path. Keep queued
-    // messages intact without surfacing a provider-specific error or toast.
-    if (queuedMessage) messageQueue.value.unshift(queuedMessage)
-    return
-  }
+// Send a message from the composer (or route to server-side steer/queue when busy)
+async function sendMessage() {
+  if (noUsableChatModels.value) return
 
   if (isChatModelUnavailable.value) {
     addToast(modelUnavailableMessage.value, 'error')
-    // A dequeued message must survive the early return — put it back.
-    if (queuedMessage) messageQueue.value.unshift(queuedMessage)
     return
   }
 
-  if (!queuedMessage && chatInputBoxRef.value?.uploading) return
+  if (chatInputBoxRef.value?.uploading) return
 
-  const pendingAttachments = queuedMessage?.attachments || inputAttachments.value
+  const hasMessage = messageInput.value.trim()
+  const hasAttachments = inputAttachments.value.length > 0
+  if (!hasMessage && !hasAttachments && !hasRecalledSelectedMedia.value) return
+
+  // If the agent is busy or a send is already in flight, route through the
+  // server-persisted queue using the configured follow-up default.
+  if (agentBusyForComposer()) {
+    await enqueueComposerMessage(followupMode.value)
+    return
+  }
+
   const model = selectedChatModel.value
-  if (pendingAttachments.some(a => !a.workspace_ref) && modelRejectsImageInput(model)) {
+  if (inputAttachments.value.some(a => !a.workspace_ref) && modelRejectsImageInput(model)) {
     addToast(`${model.name} can't use images. Choose another model.`, 'error')
-    if (queuedMessage) messageQueue.value.unshift(queuedMessage)
     return
   }
 
-  const sendingChatId = chatId.value
-  const sendingDraft = composerDraft.value
-  const refsApi = useFlowReferences(sendingChatId)
-  let message, attachments
-
-  if (queuedMessage) {
-    // Sending from queue — reference header was already baked in at queue
-    // time, so nothing to do here.
-    message = queuedMessage.text
-    attachments = queuedMessage.attachments || []
-  } else {
-    // Sending from input
-    const hasMessage = messageInput.value.trim()
-    const hasAttachments = inputAttachments.value.length > 0
-
-    if (!hasMessage && !hasAttachments) return
-
-    // If agent is busy or we're already sending, steer it into the turn
-    if (agentBusyForComposer()) {
-      queueMessage('steer')
-      return
-    }
-
-    message = messageInput.value.trim()
-
-    // Add to history (at the front, most recent first) — stores the user-
-    // authored text only, so arrow-up navigation doesn't replay the ref
-    // header as if the user had typed it.
-    if (message) messageHistory.value.unshift(message)
-    // Reset history navigation state
-    historyIndex.value = -1
-    savedCurrentInput.value = ''
-
-    // Bake any pending flow references into the outgoing message body.
-    // The agent sees them as a blockquote header above the user's message.
-    const refs = [...refsApi.items.value]
-    if (refs.length > 0) {
-      const header = formatReferencesForMessage(refs)
-      message = message ? `${header}\n\n${message}` : header
-    }
-
-    // Build attachments array for the backend
-    attachments = inputAttachments.value.map(a => ({
-      media_id: a.media_id || null,
-      path: a.path || null,
-      filename: a.filename || null,
-      workspace_ref: a.workspace_ref || null
-    }))
-  }
-
+  const targetChatId = chatId.value
   if (hasActiveHITLRequest.value) {
     const interrupted = await interruptPendingHITLRequest()
-    if (chatId.value !== sendingChatId) return
-    if (!interrupted) {
-      if (queuedMessage) messageQueue.value.unshift(queuedMessage)
-      return
-    }
+    if (chatId.value !== targetChatId || !interrupted) return
   }
 
-  // Collect attachment media IDs for selected_media_ids
-  const attachmentMediaIds = attachments
-    .filter(a => a.media_id)
-    .map(a => a.media_id)
+  const submission = takeComposerSubmission()
+  if (!submission) return
+  const { sendingChatId, payload, restore } = submission
 
-  // Clear input immediately (only if not from queue)
-  let clearedText = ''
-  let clearedAttachments = []
-  let clearedRefs = []
-  if (!queuedMessage) {
-    clearedText = messageInput.value
-    messageInput.value = ''
-    clearedAttachments = [...inputAttachments.value]
-    inputAttachments.value = []
-    clearedRefs = [...refsApi.items.value]
-    if (clearedRefs.length > 0) refsApi.clear()
-    // Reset textarea height after clearing
-    nextTick(() => {
-      if (messageInputRef.value) {
-        messageInputRef.value.style.height = 'auto'
-      }
-      if (textareaScrollRef.value) {
-        textareaScrollRef.value.scrollTop = 0
-      }
-    })
-  }
   sending.value = true
-
   // Clear post-stop suppression — user is starting a new interaction,
   // so any late-arriving items from the old run should no longer be suppressed.
   suppressingPostStop.value = false
-
   // Mark agent as running BEFORE the request to avoid race condition
   // (agent might finish before the fetch response arrives)
   agentRunning.value = true
-  lastSendStartedAt = Date.now()
 
-  // Once the POST is accepted the message is committed (the user_message is
-  // created server-side and arrives over WebSocket). Past this point a failure
-  // in post-send work (json parse, scroll) must NOT restore the composer —
-  // otherwise the just-sent attachments resuscitate in the input.
   let sent = false
   try {
-    // Combine selected_media_ids and attachment media IDs
-    const allSelectedIds = [
-      ...(selectedMediaIds.value.length > 0 ? selectedMediaIds.value : []),
-      ...attachmentMediaIds
-    ]
-
     const response = await fetch(`/api/chats/${sendingChatId}/items`, {
       method: 'POST',
       headers: {
@@ -4442,27 +4942,7 @@ async function sendMessage(queuedMessage = null) {
       },
       body: JSON.stringify({
         item_type: 'user_message',
-        message_text: message,
-        // Selected media IDs are passed to the agent for "that one" / "the third one" references
-        selected_media_ids: allSelectedIds.length > 0 ? allSelectedIds : null,
-        // Attachments include both library items and uploaded files
-        attachments: attachments.length > 0 ? attachments : null,
-        // Sent while pinned to an older artifact revision: tells the agent
-        // which version the user means so an edit branches from there
-        // instead of continuing off the latest.
-        artifact_context: dockPinnedRevision.value
-          ? {
-              asset_id: dockPinnedRevision.value.assetId,
-              revision_id: dockPinnedRevision.value.revisionId,
-              revision_number: dockPinnedRevision.value.revisionNumber,
-            }
-          : (!narrow.value && !artifactStage.workspaceFile.value && artifactStage.stageOpen.value && artifactStage.collectionItemId.value == null && !artifactStage.onNewest.value && artifactStage.assetId.value != null)
-          ? {
-              asset_id: artifactStage.assetId.value,
-              revision_id: artifactStage.viewedRevisionId.value,
-              revision_number: artifactStage.viewedRevision.value?.revision_number ?? null,
-            }
-          : null
+        ...payload,
       })
     })
 
@@ -4477,145 +4957,18 @@ async function sendMessage(queuedMessage = null) {
     await nextTick()
     scrollToBottom()
   } catch (error) {
-    if (queuedMessage) console.error('Error sending queued message:', error)
-    else reportActionError("Couldn't send.", error)
+    reportActionError("Couldn't send.", error)
     if (!sent) {
       // The POST never committed, so no agent run is coming — roll back the
-      // optimistic running flag, otherwise the composer and queue deadlock
-      // waiting for an agent_stopped that will never arrive.
+      // optimistic running flag, otherwise the composer deadlocks waiting for
+      // an agent_stopped that will never arrive.
       agentRunning.value = false
-      // A dequeued message that failed to send goes back to the queue front
-      // (visible, retried by the queue watchdog) instead of vanishing. The
-      // backoff keeps the idle-watcher from retrying in a tight loop while
-      // the backend is unreachable.
-      if (queuedMessage) {
-        messageQueue.value.unshift(queuedMessage)
-        queueBackoffUntil = Date.now() + 5000
-      }
-    }
-    // Restore attachments and refs only when the send itself failed (so the
-    // user can retry without re-attaching). If the message already committed,
-    // leave the composer cleared — restoring would bring sent attachments back.
-    if (!queuedMessage && !sent) {
-      if (!sendingDraft.text) sendingDraft.text = clearedText
-      else if (clearedText) sendingDraft.text = `${clearedText}\n${sendingDraft.text}`
-      sendingDraft.attachments = [...clearedAttachments, ...sendingDraft.attachments.filter(a =>
-        !clearedAttachments.some(b => a.media_id ? a.media_id === b.media_id : JSON.stringify(a) === JSON.stringify(b))
-      )]
-      for (const r of clearedRefs) refsApi.add(r)
+      restore()
     }
   } finally {
     sending.value = false
   }
 }
-
-// Process the next queued message when idle
-function processNextQueuedMessage() {
-  // Only the view that owns this chat's queue drains it, and never while the
-  // chat runs anywhere: this view's own flags may not have caught up yet (a
-  // view that just came into sight), the app-wide running set has.
-  if (!liveState.isOwner.value || reconcilingQueue) return
-  if (!queueReconciled) { reconcileQueueFromServer(); return }
-  if (sending.value || agentRunning.value || agentPlanning.value) return
-  if (chatId.value != null && isChatRunningAnywhere(chatId.value)) return
-  if (Date.now() < queueBackoffUntil) return
-
-  // Steers the server took (or may have: a send still in flight) are its to
-  // deliver; only what it never took goes out from here, oldest first.
-  const next = messageQueue.value.find(msg => !msg.steering)
-  if (!next) return
-  messageQueue.value = messageQueue.value.filter(msg => msg !== next)
-  sendMessage(next)
-}
-
-// Watch for idle state to process queue, and for a running turn to steer into
-watch(
-  [() => agentRunning.value, () => sending.value, () => agentPlanning.value, () => hasActiveHITLRequest.value],
-  ([running, isSending, planning]) => {
-    if (!running && !isSending && !planning) {
-      processNextQueuedMessage()
-    } else {
-      pumpSteers()
-    }
-  }
-)
-
-// Ownership moving here (this view came into sight) may find work waiting;
-// learn the chat's real state first, so nothing already sent goes again.
-// A view that takes the queue reads the transcript before anything drains:
-// it acknowledges steers delivered while this view wasn't listening (they
-// leave the queue). Until that read succeeds nothing drains or steers; a
-// failed read is retried by the next drain attempt (the watchdog runs while
-// messages wait).
-async function reconcileQueueFromServer() {
-  if (reconcilingQueue) return
-  const requestChatId = chatId.value
-  if (requestChatId == null) return
-  reconcilingQueue = true
-  try {
-    const response = await fetch(`/api/chats/${requestChatId}/items?${CHAT_WINDOW_QUERY}`)
-    if (!response.ok) throw new Error(`items ${response.status}`)
-    const data = await response.json()
-    if (requestChatId !== chatId.value) return
-    reconcileDeliveredSteers(data.items || [])
-    await syncAgentStatus()
-    // The view may have moved to another chat while this ran: that chat's
-    // queue still needs its own check.
-    if (requestChatId !== chatId.value) return
-    queueReconciled = true
-  } catch (error) {
-    console.warn('[queue] transcript check failed; will retry before sending', error)
-  } finally {
-    reconcilingQueue = false
-    if (requestChatId !== chatId.value && !queueReconciled) reconcileQueueFromServer()
-  }
-  if (queueReconciled && liveState.isOwner.value) {
-    processNextQueuedMessage()
-    pumpSteers()
-  }
-}
-watch([() => liveState.isOwner.value, chatId], ([owner]) => {
-  if (!owner || !messageQueue.value.length) return
-  queueReconciled = false
-  reconcileQueueFromServer()
-})
-const { isChatGenerating: isChatRunningAnywhere, resyncAgentActivity } = useAgentActivity()
-
-// Queue watchdog: while messages are queued, periodically reconcile agent
-// state with the server and try to drain. The idle-watcher above only fires
-// on local state *changes* — if agentRunning is stale-true (a missed
-// agent_stopped over WebSocket, a send that never started a run), nothing
-// ever changes and the queue would sit "queued" forever. The watchdog asks
-// the backend for the truth (syncAgentStatus) and retries the drain.
-// Only messages this view still has to send need it: steers the server holds
-// are delivered by the server.
-const unsentQueueLength = computed(() => messageQueue.value.filter(msg => !msg.steering).length)
-watch(unsentQueueLength, (len) => {
-  if (len > 0 && !queueWatchdogTimer) {
-    queueWatchdogTimer = setInterval(async () => {
-      if (unsentQueueLength.value === 0) {
-        clearInterval(queueWatchdogTimer)
-        queueWatchdogTimer = null
-        return
-      }
-      // Grace period after a send: the backend registers the run a moment
-      // after the POST returns, and plan-status would briefly report idle —
-      // reconciling in that window would double-send.
-      if (Date.now() - lastSendStartedAt < 8000) return
-      if (sending.value || !liveState.isOwner.value) return
-      await syncAgentStatus()
-      // The app-wide running set can be stale the same way (a start event
-      // with no run behind it); it blocks the drain too.
-      if (!agentRunning.value && chatId.value != null && isChatRunningAnywhere(chatId.value)) {
-        await resyncAgentActivity()
-      }
-      processNextQueuedMessage()
-    }, 5000)
-  } else if (len === 0 && queueWatchdogTimer) {
-    clearInterval(queueWatchdogTimer)
-    queueWatchdogTimer = null
-  }
-})
 
 
 // ===== Dock: presence and attention =====
@@ -5250,7 +5603,6 @@ async function retryAfterError() {
     // agent_started arrives over WebSocket; set optimistically so the
     // composer flips to the stop button without a gap.
     agentRunning.value = true
-    lastSendStartedAt = Date.now()
   } catch (error) {
     reportActionError("Couldn't retry.", error)
     items.value = [...items.value, ...removed]
@@ -5708,8 +6060,9 @@ async function clearChat() {
 
     if (!response.ok) throw new Error(await response.text())
     if (response.ok) {
-      // Clear local items array
+      // Clear local items and queue
       items.value = []
+      messageQueue.value = []
       serverInvokedSkills.value = { chatId: null, names: [] }
       olderChatMedia.value = { scope: null, items: [], cursor: null, done: false }
       skillsGeneration++
@@ -5777,9 +6130,29 @@ watch(chatId, () => {
   agentTimers.value = []
   loadAgentTimers()
   backgroundTasks.value = {}
-  stopGeneratingCount.value = 0
+  cancelPendingStopAction()
   loadBackgroundTasks()
 }, { immediate: true })
+
+watch([chatId, chatLiveScope], ([id]) => {
+  consumeStashedRecalls(id)
+}, { immediate: true })
+
+const handleWorkspaceLoadedForRecalls = () => {
+  consumeStashedRecalls(chatId.value)
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('workspace-loaded', handleWorkspaceLoadedForRecalls)
+}
+
+watch(getCurrentProfileId, cancelPendingStopAction)
+onDeactivated(cancelPendingStopAction)
+onUnmounted(() => {
+  cancelPendingStopAction()
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('workspace-loaded', handleWorkspaceLoadedForRecalls)
+  }
+})
 
 async function stopBackgroundTask(taskId: string) {
   try {
@@ -5804,44 +6177,70 @@ function backgroundNotice(item) {
 
 // Agent control functions
 async function stopAgent() {
+  const targetChatId = chatId.value
+  const targetScope = chatLiveScope()
+  if (targetChatId == null) return
+  const lookupEpoch = ++stopLookupEpoch
   // Generations in flight can carry on without the turn, so ask first.
-  try {
-    const response = await fetch(`/api/chats/${chatId.value}/background`)
-    if (response.ok) {
-      const counts = (await response.json()).foreground?.counts
-      const inProgress = counts
-        ? counts.generating + counts.queued + counts.preparing + counts.waiting
-        : 0
-      if (inProgress > 0) {
-        stopGeneratingCount.value = inProgress
-        return
-      }
-    }
-  } catch (error) {
-    console.warn('Could not check for generations in progress', error)
+  const inProgress = await getForegroundGeneratingCount(targetChatId)
+  if (lookupEpoch !== stopLookupEpoch || chatId.value !== targetChatId || chatLiveScope() !== targetScope) return
+  if (inProgress > 0) {
+    pendingStopAction.value = { type: 'stop', chatId: targetChatId, scope: targetScope }
+    stopGeneratingCount.value = inProgress
+    return
   }
-  await sendStop(false)
+  await sendStop(false, targetChatId, targetScope)
 }
 
-async function sendStop(keepGenerating: boolean) {
-  // Queued messages survive Stop: once the agent goes idle the first one starts
-  // the next turn and the steers among the rest follow it in.
+function cancelPendingStopAction() {
+  stopLookupEpoch += 1
+  const action = pendingStopAction.value
+  pendingStopAction.value = null
+  stopGeneratingCount.value = 0
+  if (action?.type === 'restart_composer') action.restore()
+}
+
+async function handleStopGeneratingChoice(keepGenerating: boolean) {
+  const action = pendingStopAction.value
+  pendingStopAction.value = null
+  stopGeneratingCount.value = 0
+  if (!action) return
+  if (action.chatId !== chatId.value || action.scope !== chatLiveScope()) {
+    if (action.type === 'restart_composer') action.restore()
+    return
+  }
+  if (action.type === 'stop') {
+    await sendStop(keepGenerating, action.chatId, action.scope)
+    return
+  }
+  await executeRestart(action, keepGenerating)
+}
+
+async function sendStop(
+  keepGenerating: boolean,
+  targetChatId: number | string | null = chatId.value,
+  targetScope = chatLiveScope(),
+) {
+  if (targetChatId == null) return
+  const sameChat = () => targetChatId === chatId.value && targetScope === chatLiveScope()
+  // Queued messages are held on the server across Stop so the user can edit,
+  // reorder, remove, or manually send them later.
   try {
     // Suppress stale items from in-flight operations until agent responds to stop
-    suppressingPostStop.value = true
-    const response = await fetch(`/api/chats/${chatId.value}/stop`, {
+    if (sameChat()) suppressingPostStop.value = true
+    const response = await fetch(`/api/chats/${targetChatId}/stop`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ keep_generating: keepGenerating }),
     })
     if (!response.ok) {
       reportActionError("Couldn't stop.", await response.text())
-      suppressingPostStop.value = false
+      if (sameChat()) suppressingPostStop.value = false
     }
     // suppressingPostStop is cleared when the agent's response arrives (chat_item_created handler)
   } catch (error) {
     reportActionError("Couldn't stop.", error)
-    suppressingPostStop.value = false
+    if (sameChat()) suppressingPostStop.value = false
   }
 }
 
@@ -6489,12 +6888,16 @@ function setupWebSocketSubscriptions() {
       ? JSON.parse(newItem.item_metadata || '{}')
       : (newItem.item_metadata || {})
 
-    // A steered queue message has been delivered (into this turn or the next).
-    if (metadata.steer_id) removeQueuedMessage(metadata.steer_id)
+    // A steered or queued message has been materialized into the transcript;
+    // remove it locally right away (authoritative chat_queue_updated follows).
+    const deliveredInputId = metadata.steer_id || metadata.queued_input_id
+    if (deliveredInputId) {
+      messageQueue.value = messageQueue.value.filter(msg => msg.id !== deliveredInputId)
+    }
 
-    // Handle stop event: this is the stop marker from the backend
-    if (metadata.stop_event) {
-      // The stop marker itself is not suppressed — let it through so it renders as "Interrupted"
+    // Handle stop event (the stop marker from the backend) or a brand new
+    // user message (e.g., from restart/send): clear post-stop suppression.
+    if (metadata.stop_event || newItem.item_type === 'user_message') {
       suppressingPostStop.value = false
     }
 
@@ -6542,6 +6945,35 @@ function setupWebSocketSubscriptions() {
     const index = items.value.findIndex(item => item.id === updatedItem.id)
     if (index !== -1) {
       items.value[index] = updatedItem
+    }
+  }))
+
+  // Authoritative server-side queue snapshot (keeps all tabs/devices in sync).
+  wsUnsubscribes.push(onWsEvent('chat_queue_updated', (data) => {
+    if (data.chat_id !== chatId.value) return
+    const scope = chatLiveScope()
+    const items: QueuedMessage[] = Array.isArray(data.items) ? data.items : []
+    const applied = applyQueueSnapshot(data.chat_id, scope, items, {
+      version: data.queue_version,
+      fromWs: true,
+    })
+    const draftKey = makeStorageKey('chat', data.chat_id, 'draft')
+    const confirmed = (
+      typeof data.recalled_id === 'string' && data.recalled_id
+        ? confirmRecalledId(draftKey, data.recalled_id, data.recall_token)
+        : false
+    )
+    if (applied || confirmed) {
+      consumeStashedRecalls(data.chat_id)
+    }
+    if (applied) {
+      const pending = pendingRecallIds(draftKey)
+      if (pending.length > 0) {
+        const liveIds = new Set(items.map(item => item.id))
+        if (pending.some(id => !liveIds.has(id))) {
+          void loadQueue(data.chat_id, scope)
+        }
+      }
     }
   }))
 
@@ -6892,14 +7324,6 @@ onDeactivated(() => {
 
 onUnmounted(() => {
   cleanupWebSocketSubscriptions()
-  if (steerRetryTimer) {
-    clearTimeout(steerRetryTimer)
-    steerRetryTimer = null
-  }
-  if (queueWatchdogTimer) {
-    clearInterval(queueWatchdogTimer)
-    queueWatchdogTimer = null
-  }
   window.removeEventListener('profile-changed', handleProfileChanged)
   window.removeEventListener('markers-changed', loadMarkers)
   window.removeEventListener('stimpacks-changed', handleSkillsChanged)
@@ -6931,13 +7355,7 @@ watch(() => route.params.id, (newId) => {
   if (props.chatId != null) return
   if (newId) {
     const parsed = parseInt(newId)
-    // Only reset the send queue when moving to a different conversation.
-    const chatChanged = chatId.value !== parsed
-    // The queue must not carry over — a message queued in the previous chat
-    // would otherwise post to this one — so it goes back into that chat's
-    // composer.
-    if (chatChanged && !liveState.heldElsewhere(chatId.value)) restoreQueueToComposer(chatId.value)
-    // Update chatId - subscriptions filter by this value automatically
+    // Update chatId - subscriptions and liveState queue follow per-chat automatically
     chatId.value = parsed
     loading.value = true
     items.value = []
@@ -6969,7 +7387,6 @@ watch(() => props.chatId, (newId) => {
   if (newId == null) return
   const n = resolveChatIdSource()
   if (n == null || n === chatId.value) return
-  if (!liveState.heldElsewhere(chatId.value)) restoreQueueToComposer(chatId.value)
   chatId.value = n
   loading.value = true
   items.value = []
@@ -6984,12 +7401,13 @@ watch(() => props.chatId, (newId) => {
   })
 })
 
-// Sync agent status on WebSocket reconnect
+// Sync agent status and persisted queue on WebSocket reconnect
 // This recovers from stale state if server restarted during agent execution
 watch(wsConnected, (connected, wasConnected) => {
   if (connected && !wasConnected && chatId.value) {
     console.log('[WebSocket] Reconnected, syncing agent status')
     syncAgentStatus()
+    void loadQueue(chatId.value)
   }
 })
 

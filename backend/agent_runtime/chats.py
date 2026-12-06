@@ -117,6 +117,74 @@ async def steer(chat_id: int, steer_id: str, payload: dict) -> bool:
     return await actor(chat_id).steer(steer_id, payload)
 
 
+async def get_queue(session, chat_id: int) -> list[dict]:
+    return await inputs.queue_snapshot(session, chat_id)
+
+
+async def get_queue_item_states(session, chat_id: int, input_uids: list[str]) -> dict[str, dict[str, Optional[str]]]:
+    return await inputs.input_states(session, chat_id, input_uids)
+
+
+async def enqueue(chat_id: int, payload: dict, *, mode: str = "queue", input_uid: Optional[str] = None) -> dict:
+    return await actor(chat_id).enqueue(payload, mode=mode, input_uid=input_uid)
+
+
+async def edit_queued(
+    chat_id: int,
+    input_uid: str,
+    *,
+    message_text: Optional[str] = None,
+    item_metadata: Optional[dict] = None,
+    update_attachments: bool = False,
+    selected_media_ids: Optional[list[int]] = None,
+    update_selected_media: bool = False,
+    artifact_context: Optional[dict] = None,
+    update_artifact_context: bool = False,
+) -> dict:
+    return await actor(chat_id).edit_queued(
+        input_uid,
+        message_text=message_text,
+        item_metadata=item_metadata,
+        update_attachments=update_attachments,
+        selected_media_ids=selected_media_ids,
+        update_selected_media=update_selected_media,
+        artifact_context=artifact_context,
+        update_artifact_context=update_artifact_context,
+    )
+
+
+async def delete_queued(
+    chat_id: int,
+    input_uid: str,
+    *,
+    recall: bool = False,
+    recall_token: Optional[str] = None,
+) -> dict:
+    return await actor(chat_id).delete_queued(input_uid, recall=recall, recall_token=recall_token)
+
+
+async def reorder_queued(chat_id: int, ordered_ids: list[str]) -> dict:
+    return await actor(chat_id).reorder_queued(ordered_ids)
+
+
+async def promote_queued_to_steer(chat_id: int, input_uid: str) -> dict:
+    return await actor(chat_id).promote_queued_to_steer(input_uid)
+
+
+async def restart(
+    chat_id: int,
+    *,
+    input_uid: Optional[str] = None,
+    payload: Optional[dict] = None,
+    keep_generating: bool = False,
+) -> dict:
+    return await actor(chat_id).restart(
+        input_uid=input_uid,
+        payload=payload,
+        keep_generating=keep_generating,
+    )
+
+
 async def stop(chat_id: int, *, keep_generating: Optional[bool]) -> bool:
     return await actor(chat_id).stop(keep_generating=bool(keep_generating))
 

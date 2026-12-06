@@ -674,11 +674,13 @@ class RuntimeInput(Base):
 
     id = Column(Integer, primary_key=True)
     chat_id = Column(Integer, ForeignKey('chats.id', ondelete='CASCADE'), nullable=False, index=True)
-    kind = Column(String, nullable=False)  # user | steer | answer | notification | wake | continuation
+    kind = Column(String, nullable=False)  # user | steer | followup | answer | notification | wake | continuation | owner
     input_uid = Column(String, nullable=False)
     payload = Column(Text, nullable=False, default="{}")  # JSON
     state = Column(String, nullable=False, default="queued", index=True)  # queued | sent | held | consumed | dropped
     generation = Column(Integer, nullable=True)
+    # Explicit queue order for user-reorderable follow-ups (NULL falls back to id).
+    position = Column(Integer, nullable=True)
     # The chat item written with this input (a user message, timer or notification).
     source_item_id = Column(Integer, nullable=True)
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)

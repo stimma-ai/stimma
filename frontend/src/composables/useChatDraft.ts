@@ -1,12 +1,16 @@
 import { computed, effectScope, reactive, unref, watch, type Ref } from 'vue'
 import { makeStorageKey } from '../utils/storageKeys'
-import { syncedStorage } from '../utils/workspaceStore'
+import { docKeyFor, isServerMode, syncedStorage } from '../utils/workspaceStore'
 
 interface ChatDraft {
   text: string
   attachments: any[]
   /** Photos still uploading into this draft; this device only, never saved. */
   uploading?: number
+  /** Selected media IDs recalled from a queued message via Alt+Up; in-memory only. */
+  recalledSelectedMediaIds?: number[] | null
+  /** Pinned artifact revision recalled from a queued message via Alt+Up; in-memory only. */
+  recalledArtifactContext?: Record<string, any> | null
 }
 
 // Drafts belong to conversations, not mounted views. Keep the reactive object
@@ -14,6 +18,20 @@ interface ChatDraft {
 const drafts = new Map<string, ChatDraft>()
 const DRAFT_SYNC_DELAY_MS = 1000
 let applyingRemote = false
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('workspace-loaded', () => {
+    for (const [key, state] of drafts) {
+      if (isServerMode() && docKeyFor(key) === null) continue
+      let next: Partial<ChatDraft> = {}
+      try { next = JSON.parse(syncedStorage.getItem(key) || '{}') || {} } catch { continue }
+      applyingRemote = true
+      state.text = typeof next.text === 'string' ? next.text : ''
+      state.attachments = Array.isArray(next.attachments) ? next.attachments.filter(a => a && typeof a === 'object') : []
+      applyingRemote = false
+    }
+  })
+}
 
 export function getChatDraft(chatId: string | number): ChatDraft {
   const key = makeStorageKey('chat', chatId, 'draft')

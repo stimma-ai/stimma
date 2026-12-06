@@ -15,6 +15,7 @@ import { createReconnectBackoff, LOCAL_RECONNECT, REMOTE_RECONNECT } from '../ut
 import { PIN_REJECTED_CLOSE_CODE, realtimeScope } from './realtimeScope.js'
 import { installRealtimeScope } from './useRealtimeTopic.js'
 import { mediaCacheCoordinator } from './useMediaCacheSync.js'
+import { resetAllQueueVersions } from './useChatLiveState'
 
 /**
  * Singleton WebSocket connection shared across all components
@@ -180,6 +181,7 @@ export function useWebSocket() {
         clearReconnectTimer()
 
         realtimeScope.socketOpened(send)
+        resetAllQueueVersions()
 
         // Notify listeners so they can refresh state - on both first connect and reconnect.
         // On first launch the frontend may mount before the backend is ready, causing initial

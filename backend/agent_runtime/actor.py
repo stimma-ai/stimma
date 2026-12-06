@@ -82,9 +82,24 @@ SERVING_RETRY_SECONDS = 5.0
 # How long forgetting a chat waits for its actor's loop to finish, and then for it to end once canceled.
 END_WAIT_SECONDS = 15.0
 CANCEL_WAIT_SECONDS = 5.0
+# How long a Restart waits for an active turn to stop cleanly, then after force-closing its session.
+RESTART_STOP_WAIT_SECONDS = 8.0
+RESTART_FORCE_WAIT_SECONDS = 4.0
 # A launch that declares one of these runs on its own key, not on the connection's sign-in.
 OWN_KEY_VARIABLES = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 STOP_MARKER_TEXT = "The user interrupted the current operation."
+
+
+class QueueItemNotFound(Exception):
+    """A queued follow-up could not be found."""
+
+
+class QueueItemConflict(Exception):
+    """A queued follow-up was already picked up, is not editable, or collided with another operation."""
+
+
+class RestartTimeout(Exception):
+    """An active turn could not stop cleanly in time for a restart."""
 
 
 def _ws():
@@ -136,9 +151,14 @@ class ChatActor:
         self.turn: Optional[TurnState] = None
         self.stopped = False
         self.ended = False  # forgotten (the chat was deleted): no further turn starts
-        # Held by the loop while it reads the queue and starts a turn, and by Stop:
+        # Held by the loop while it reads the queue and starts a turn, and by Stop/queue mutations:
         # a Stop either finds the turn or holds the inputs before the loop reads them.
         self._queue_lock = asyncio.Lock()
+        # Serializes multi-step control operations like Restart so overlapping restarts never interleave.
+        self._control_lock = asyncio.Lock()
+        self._stop_seq = 0  # incremented by explicit Stop; an in-flight Restart aborts if this changes
+        self._restarting = False  # barrier held across restart unwind so no competing turn reopens admission
+        self._reserved_uid: Optional[str] = None  # queued item currently claimed by an in-flight Restart
         self._failures = 0  # failed turns in a row
         self._retry: Optional[asyncio.TimerHandle] = None
         self._retry_seq = 0  # a retry that fired after being superseded does nothing
@@ -172,26 +192,685 @@ class ChatActor:
 
     async def steer(self, steer_id: str, payload: dict) -> bool:
         """Deliver a message into the running turn. False when no turn runs (or it was stopped)."""
-        turn = self.turn
-        if turn is None or self.session is None or turn.stopped:
-            return False
-        async with _db(self.profile_id).async_session_maker() as session:
-            if await inputs.exists(session, self.chat_id, steer_id):
-                return True
-            row = inputs.new(self.chat_id, "steer", steer_id, payload)
-            row.state = "sent"
-            row.generation = turn.generation
-            session.add(row)
-            await session.commit()
-            turn.sent_steers[steer_id] = row.id
-            text = await self._render(session, [row])
-        try:
-            await self.session.send(ev.TurnInput(uid=steer_id, text=text, opens_turn=False))
-        except Exception:  # noqa: BLE001 - it goes out with the next turn instead
-            log.warning("steer couldn't be sent; it goes with the next turn", chat=self.chat_id)
-            async with _db(self.profile_id).async_session_maker() as session:
-                await inputs.mark(session, [row.id], "queued")
+        from core.profile_context import ProfileScope
+
+        send_now = False
+        text = ""
+        row_id = None
+        queue_items = None
+        queue_version = 0
+        with ProfileScope(self.profile_id):
+            async with self._queue_lock:
+                turn = self.turn
+                if turn is None or turn.stopped or self._restarting:
+                    return False
+                async with _db(self.profile_id).async_session_maker() as session:
+                    if await inputs.exists(session, self.chat_id, steer_id):
+                        return True
+                    send_now = self.session is not None and turn.sent
+                    row = inputs.new(self.chat_id, "steer", steer_id, payload)
+                    if send_now:
+                        row.state = "sent"
+                        row.generation = turn.generation
+                    session.add(row)
+                    await session.commit()
+                    row_id = row.id
+                    if send_now:
+                        turn.sent_steers[steer_id] = row.id
+                        text = await self._render(session, [row], include_artifact_context=True)
+                    queue_items = await inputs.queue_snapshot(session, self.chat_id)
+                    queue_version = inputs.bump_queue_version(self.chat_id, self.profile_id)
+            await _ws().broadcast("chat_queue_updated", {
+                "chat_id": self.chat_id, "items": queue_items, "queue_version": queue_version,
+            })
+            if send_now and self.session is not None:
+                try:
+                    await self.session.send(ev.TurnInput(uid=steer_id, text=text, opens_turn=False))
+                except Exception:  # noqa: BLE001 - it goes out with the next turn instead
+                    log.warning("steer couldn't be sent; it goes with the next turn", chat=self.chat_id)
+                    async with self._queue_lock:
+                        async with _db(self.profile_id).async_session_maker() as session:
+                            await inputs.mark(session, [row_id], "queued")
+                            queue_items = await inputs.queue_snapshot(session, self.chat_id)
+                            queue_version = inputs.bump_queue_version(self.chat_id, self.profile_id)
+                    await _ws().broadcast("chat_queue_updated", {
+                        "chat_id": self.chat_id, "items": queue_items, "queue_version": queue_version,
+                    })
+                    self.signal()
         return True
+
+    async def _flush_pending_steers(self, turn: TurnState) -> None:
+        """Deliver steers that arrived while this turn's session was still starting up."""
+        to_send: list[tuple[int, str, str]] = []
+        async with self._queue_lock:
+            if turn is not self.turn or turn.stopped or self.session is None or not turn.sent:
+                return
+            async with _db(self.profile_id).async_session_maker() as session:
+                pending = await inputs.queued(session, self.chat_id, kinds=("steer",))
+                fresh = [r for r in pending if r.input_uid not in turn.sent_steers]
+                if not fresh:
+                    return
+                for row in fresh:
+                    row.state = "sent"
+                    row.generation = turn.generation
+                    turn.sent_steers[row.input_uid] = row.id
+                await session.commit()
+                for row in fresh:
+                    to_send.append((row.id, row.input_uid,
+                                    await self._render(session, [row], include_artifact_context=True)))
+        for row_id, uid, text in to_send:
+            if turn.stopped or self.session is None:
+                break
+            try:
+                await self.session.send(ev.TurnInput(uid=uid, text=text, opens_turn=False))
+            except Exception:  # noqa: BLE001 - goes out with the next turn instead
+                log.warning("startup steer couldn't be sent; it goes with the next turn", chat=self.chat_id)
+                async with _db(self.profile_id).async_session_maker() as session:
+                    await inputs.mark(session, [row_id], "queued")
+
+    async def _materialize_user_item(self, session, chat, payload: dict, *, queued_input_id: Optional[str] = None):
+        """Create a persisted user_message ChatItem with attachments, media_actions, and selected media."""
+        from database import ChatItem
+        from media_actions import note_for_next_message
+        from .chats import attach_media
+
+        created_at = datetime.utcnow()
+        metadata = dict(payload.get("item_metadata") or {})
+        if queued_input_id:
+            metadata["queued_input_id"] = queued_input_id
+        note = await note_for_next_message(session, chat.id, chat.created_at, created_at)
+        if note:
+            metadata["media_actions"] = note
+        selected_media_ids = payload.get("selected_media_ids") or None
+        item = ChatItem(
+            chat_id=self.chat_id,
+            item_type="user_message",
+            message_text=payload.get("message_text"),
+            media_ids=json.dumps(selected_media_ids) if selected_media_ids else None,
+            item_metadata=json.dumps(metadata) if metadata else None,
+            created_at=created_at,
+        )
+        session.add(item)
+        await session.flush()
+        await attach_media(session, chat, item, selected_media_ids)
+        chat.updated_at = created_at
+        return item
+
+    async def _collect_auto_name_task(self, session, chat, payload: dict) -> Optional[dict]:
+        """Prepare auto_name_chat parameters when this is one of the chat's first 3 user messages."""
+        from sqlalchemy import and_, select
+        from database import ChatItem
+
+        message_text = payload.get("message_text") or ""
+        selected_media_ids = payload.get("selected_media_ids") or None
+        has_naming_context = bool(message_text.strip()) or bool(selected_media_ids)
+        if not has_naming_context:
+            return None
+        rows = (await session.execute(
+            select(ChatItem.id, ChatItem.message_text)
+            .where(and_(ChatItem.chat_id == self.chat_id, ChatItem.item_type == "user_message"))
+            .order_by(ChatItem.id)
+        )).fetchall()
+        user_msg_count = len(rows)
+        if user_msg_count > 3:
+            return None
+        msg_texts = [m.message_text for m in rows if m.message_text]
+        return {
+            "chat_id": self.chat_id,
+            "user_message": message_text,
+            "profile_id": self.profile_id,
+            "selected_media_ids": selected_media_ids,
+            "user_messages": msg_texts if user_msg_count > 1 else None,
+            "current_name": chat.name if user_msg_count > 1 else None,
+        }
+
+    def _spawn_auto_name(self, info: Optional[dict]) -> None:
+        if not info:
+            return
+        from routes.chats import auto_name_chat
+        asyncio.create_task(auto_name_chat(**info))
+
+    async def enqueue(self, payload: dict, *, mode: str = "queue", input_uid: Optional[str] = None) -> dict:
+        """Persist a follow-up in SQLite (mode='queue') or steer/send immediately (mode='steer')."""
+        from core.profile_context import ProfileScope
+        from database import Chat
+
+        uid = input_uid or f"q-{uuid.uuid4().hex}"
+        if mode not in ("queue", "steer"):
+            raise ValueError(f"unsupported queue mode {mode!r}")
+
+        with ProfileScope(self.profile_id):
+            if mode == "steer":
+                send_now = False
+                steer_row_id = None
+                steer_text = ""
+                created_item_dict = None
+                auto_name_info = None
+                queue_items = None
+                queue_version = 0
+                async with self._queue_lock:
+                    if self.ended:
+                        raise QueueItemConflict("Chat is no longer active")
+                    turn = self.turn
+                    async with _db(self.profile_id).async_session_maker() as session:
+                        existing = await inputs.get_by_uid(session, self.chat_id, uid)
+                        if existing is not None:
+                            return {
+                                "status": "steered" if existing.kind == "steer" else "queued",
+                                "item": inputs.serialize_queue_item(existing),
+                                "items": await inputs.queue_snapshot(session, self.chat_id),
+                                "queue_version": inputs.current_queue_version(self.chat_id, self.profile_id),
+                            }
+                        chat = await session.get(Chat, self.chat_id)
+                        if chat is None or chat.deleted_at is not None:
+                            raise QueueItemNotFound("Chat not found")
+                        if (turn is not None and not turn.stopped) or self._restarting:
+                            steer_payload = dict(payload)
+                            selected_media_ids = steer_payload.get("selected_media_ids") or None
+                            if selected_media_ids and not steer_payload.get("workspace_files"):
+                                from agent.v2.service import _copy_media_to_workspace
+                                copied = await _copy_media_to_workspace(
+                                    selected_media_ids, self.chat_id, session, chat.project_id
+                                )
+                                if copied:
+                                    steer_payload["workspace_files"] = copied
+                            send_now = (not self._restarting) and self.session is not None and turn is not None and turn.sent
+                            row = inputs.new(self.chat_id, "steer", uid, steer_payload)
+                            if send_now:
+                                row.state = "sent"
+                                row.generation = turn.generation
+                            session.add(row)
+                            await session.commit()
+                            steer_row_id = row.id
+                            if send_now:
+                                turn.sent_steers[uid] = row.id
+                                steer_text = await self._render(session, [row], include_artifact_context=True)
+                            serialized = inputs.serialize_queue_item(row)
+                            queue_items = await inputs.queue_snapshot(session, self.chat_id)
+                            queue_version = inputs.bump_queue_version(self.chat_id, self.profile_id)
+                            status = "steered"
+                        else:
+                            # Turn already ended (or idle): materialize and start immediately.
+                            item = await self._materialize_user_item(session, chat, payload, queued_input_id=uid)
+                            user_payload = ({"artifact_context": payload["artifact_context"]}
+                                            if payload.get("artifact_context") else {})
+                            row = inputs.new(self.chat_id, "user", uid, user_payload, source_item_id=item.id)
+                            session.add(row)
+                            await session.commit()
+                            await session.refresh(item)
+                            created_item_dict = item.to_dict()
+                            serialized = created_item_dict
+                            auto_name_info = await self._collect_auto_name_task(session, chat, payload)
+                            queue_items = await inputs.queue_snapshot(session, self.chat_id)
+                            queue_version = inputs.bump_queue_version(self.chat_id, self.profile_id)
+                            self.stopped = False
+                            status = "sent"
+                if created_item_dict is not None:
+                    await _ws().broadcast("chat_item_created", {"chat_id": self.chat_id, "item": created_item_dict})
+                    await _ws().broadcast("chat_queue_updated", {
+                        "chat_id": self.chat_id, "items": queue_items, "queue_version": queue_version,
+                    })
+                    self._spawn_auto_name(auto_name_info)
+                    self.signal()
+                else:
+                    await _ws().broadcast("chat_queue_updated", {
+                        "chat_id": self.chat_id, "items": queue_items, "queue_version": queue_version,
+                    })
+                    if send_now and self.session is not None:
+                        try:
+                            await self.session.send(ev.TurnInput(uid=uid, text=steer_text, opens_turn=False))
+                        except Exception:  # noqa: BLE001 - goes out with the next turn instead
+                            log.warning("steer couldn't be sent; it goes with the next turn", chat=self.chat_id)
+                            async with self._queue_lock:
+                                async with _db(self.profile_id).async_session_maker() as session:
+                                    await inputs.mark(session, [steer_row_id], "queued")
+                                    queue_items = await inputs.queue_snapshot(session, self.chat_id)
+                                    queue_version = inputs.bump_queue_version(self.chat_id, self.profile_id)
+                            await _ws().broadcast("chat_queue_updated", {
+                                "chat_id": self.chat_id, "items": queue_items, "queue_version": queue_version,
+                            })
+                            self.signal()
+                return {
+                    "status": status, "item": serialized, "items": queue_items, "queue_version": queue_version,
+                }
+
+            # mode == "queue"
+            should_signal = False
+            queue_version = 0
+            async with self._queue_lock:
+                if self.ended:
+                    raise QueueItemConflict("Chat is no longer active")
+                async with _db(self.profile_id).async_session_maker() as session:
+                    existing = await inputs.get_by_uid(session, self.chat_id, uid)
+                    if existing is not None:
+                        return {
+                            "status": "queued",
+                            "item": inputs.serialize_queue_item(existing),
+                            "items": await inputs.queue_snapshot(session, self.chat_id),
+                            "queue_version": inputs.current_queue_version(self.chat_id, self.profile_id),
+                        }
+                    chat = await session.get(Chat, self.chat_id)
+                    if chat is None or chat.deleted_at is not None:
+                        raise QueueItemNotFound("Chat not found")
+                    current = [r for r in await inputs.pending_queue(session, self.chat_id)
+                               if inputs.is_queued_followup(r)]
+                    next_pos = max((inputs.sort_key(r)[0] for r in current), default=0) + 1 if current else None
+                    row = inputs.new(self.chat_id, "followup", uid, dict(payload), position=next_pos)
+                    if self.stopped and not self._restarting:
+                        row.state = "held"
+                    session.add(row)
+                    await session.commit()
+                    await session.refresh(row)
+                    serialized = inputs.serialize_queue_item(row)
+                    queue_items = await inputs.queue_snapshot(session, self.chat_id)
+                    queue_version = inputs.bump_queue_version(self.chat_id, self.profile_id)
+                    should_signal = row.state == "queued" and not self._restarting
+            await _ws().broadcast("chat_queue_updated", {
+                "chat_id": self.chat_id, "items": queue_items, "queue_version": queue_version,
+            })
+            if should_signal:
+                self.signal()
+            return {"status": "queued", "item": serialized, "items": queue_items, "queue_version": queue_version}
+
+    async def edit_queued(
+        self,
+        input_uid: str,
+        *,
+        message_text: Optional[str] = None,
+        item_metadata: Optional[dict] = None,
+        update_attachments: bool = False,
+        selected_media_ids: Optional[list[int]] = None,
+        update_selected_media: bool = False,
+        artifact_context: Optional[dict] = None,
+        update_artifact_context: bool = False,
+    ) -> dict:
+        """Edit a queued follow-up in place; 409 if it was already picked up by a turn."""
+        from core.profile_context import ProfileScope
+
+        with ProfileScope(self.profile_id):
+            async with self._queue_lock:
+                async with _db(self.profile_id).async_session_maker() as session:
+                    row = await inputs.get_by_uid(session, self.chat_id, input_uid)
+                    if row is None:
+                        raise QueueItemNotFound("Queued message not found")
+                    if not inputs.is_editable_followup(row) or row.input_uid == self._reserved_uid:
+                        raise QueueItemConflict("Queued message has already been picked up")
+                    data = inputs.payload(row)
+                    if message_text is not None:
+                        data["message_text"] = message_text
+                    if update_attachments:
+                        data["item_metadata"] = item_metadata or {}
+                    if update_selected_media:
+                        data["selected_media_ids"] = list(selected_media_ids or [])
+                    if update_artifact_context:
+                        data["artifact_context"] = artifact_context
+                    text_val = (data.get("message_text") or "").strip()
+                    atts = (data.get("item_metadata") or {}).get("attachments") or []
+                    sel_media = data.get("selected_media_ids") or []
+                    if not text_val and not atts and not sel_media:
+                        raise ValueError("Queued message cannot be empty")
+                    row.payload = json.dumps(data, default=str)
+                    await session.commit()
+                    await session.refresh(row)
+                    serialized = inputs.serialize_queue_item(row)
+                    queue_items = await inputs.queue_snapshot(session, self.chat_id)
+                    queue_version = inputs.bump_queue_version(self.chat_id, self.profile_id)
+            await _ws().broadcast("chat_queue_updated", {
+                "chat_id": self.chat_id, "items": queue_items, "queue_version": queue_version,
+            })
+            return {"item": serialized, "items": queue_items, "queue_version": queue_version}
+
+    async def delete_queued(
+        self,
+        input_uid: str,
+        *,
+        recall: bool = False,
+        recall_token: Optional[str] = None,
+    ) -> dict:
+        """Remove a queued follow-up; 409 if it was already picked up by a turn.
+
+        When ``recall=True``, marks the row ``recalled`` (instead of ``dropped``)
+        and includes ``recalled_id`` in the ``chat_queue_updated`` broadcast so
+        clients reloading mid-request can reconcile against a definitive server
+        outcome rather than queue absence alone.
+        """
+        from core.profile_context import ProfileScope
+
+        with ProfileScope(self.profile_id):
+            async with self._queue_lock:
+                async with _db(self.profile_id).async_session_maker() as session:
+                    row = await inputs.get_by_uid(session, self.chat_id, input_uid)
+                    if row is None:
+                        raise QueueItemNotFound("Queued message not found")
+                    if not inputs.is_editable_followup(row) or row.input_uid == self._reserved_uid:
+                        raise QueueItemConflict("Queued message has already been picked up")
+                    deleted_item = inputs.serialize_queue_item(row)
+                    if recall:
+                        row.state = "recalled"
+                        if recall_token:
+                            data = inputs.payload(row)
+                            data["_recall_token"] = recall_token
+                            row.payload = json.dumps(data, default=str)
+                    else:
+                        row.state = "dropped"
+                    row.deleted_at = datetime.utcnow()
+                    await session.commit()
+                    queue_items = await inputs.queue_snapshot(session, self.chat_id)
+                    queue_version = inputs.bump_queue_version(self.chat_id, self.profile_id)
+            ws_payload: dict = {
+                "chat_id": self.chat_id,
+                "items": queue_items,
+                "queue_version": queue_version,
+            }
+            if recall:
+                ws_payload["recalled_id"] = input_uid
+                if recall_token:
+                    ws_payload["recall_token"] = recall_token
+            await _ws().broadcast("chat_queue_updated", ws_payload)
+            return {
+                "deleted": deleted_item,
+                "recalled": recall,
+                "items": queue_items,
+                "queue_version": queue_version,
+            }
+
+    async def reorder_queued(self, ordered_ids: list[str]) -> dict:
+        """Persist a new ordering for editable queued follow-ups; 409 if any named item was already picked up."""
+        from core.profile_context import ProfileScope
+
+        if len(ordered_ids) != len(set(ordered_ids)):
+            raise ValueError("Duplicate ids in queue order")
+
+        with ProfileScope(self.profile_id):
+            async with self._queue_lock:
+                async with _db(self.profile_id).async_session_maker() as session:
+                    editable = [
+                        r for r in await inputs.pending_queue(session, self.chat_id)
+                        if inputs.is_editable_followup(r) and r.input_uid != self._reserved_uid
+                    ]
+                    by_uid = {r.input_uid: r for r in editable}
+                    missing = [uid for uid in ordered_ids if uid not in by_uid]
+                    if missing:
+                        raise QueueItemConflict("Queue changed while reordering; an item is no longer editable")
+                    reordered = [by_uid[uid] for uid in ordered_ids]
+                    remaining = [r for r in editable if r.input_uid not in set(ordered_ids)]
+                    for idx, row in enumerate(reordered + remaining, start=1):
+                        row.position = idx
+                    await session.commit()
+                    queue_items = await inputs.queue_snapshot(session, self.chat_id)
+                    queue_version = inputs.bump_queue_version(self.chat_id, self.profile_id)
+            await _ws().broadcast("chat_queue_updated", {
+                "chat_id": self.chat_id, "items": queue_items, "queue_version": queue_version,
+            })
+            return {"items": queue_items, "queue_version": queue_version}
+
+    async def promote_queued_to_steer(self, input_uid: str) -> dict:
+        """Promote an editable queued follow-up to an immediate steer (or send now if idle)."""
+        from core.profile_context import ProfileScope
+        from database import Chat
+
+        send_now = False
+        steer_row_id = None
+        steer_text = ""
+        created_item_dict = None
+        auto_name_info = None
+        queue_items = None
+        queue_version = 0
+        status = "steered"
+
+        with ProfileScope(self.profile_id):
+            async with self._queue_lock:
+                if self.ended:
+                    raise QueueItemConflict("Chat is no longer active")
+                turn = self.turn
+                async with _db(self.profile_id).async_session_maker() as session:
+                    row = await inputs.get_by_uid(session, self.chat_id, input_uid)
+                    if row is None:
+                        raise QueueItemNotFound("Queued message not found")
+                    if not inputs.is_editable_followup(row) or row.input_uid == self._reserved_uid:
+                        raise QueueItemConflict("Queued message has already been picked up")
+                    chat = await session.get(Chat, self.chat_id)
+                    if chat is None or chat.deleted_at is not None:
+                        raise QueueItemNotFound("Chat not found")
+                    data = inputs.payload(row)
+                    if (turn is not None and not turn.stopped) or self._restarting:
+                        selected_media_ids = data.get("selected_media_ids") or None
+                        if selected_media_ids and not data.get("workspace_files"):
+                            from agent.v2.service import _copy_media_to_workspace
+                            copied = await _copy_media_to_workspace(
+                                selected_media_ids, self.chat_id, session, chat.project_id
+                            )
+                            if copied:
+                                data["workspace_files"] = copied
+                                row.payload = json.dumps(data, default=str)
+                        row.kind = "steer"
+                        send_now = (not self._restarting) and self.session is not None and turn is not None and turn.sent
+                        if send_now:
+                            row.state = "sent"
+                            row.generation = turn.generation
+                        else:
+                            row.state = "queued"
+                        await session.commit()
+                        steer_row_id = row.id
+                        if send_now:
+                            turn.sent_steers[row.input_uid] = row.id
+                            steer_text = await self._render(session, [row], include_artifact_context=True)
+                        queue_items = await inputs.queue_snapshot(session, self.chat_id)
+                        queue_version = inputs.bump_queue_version(self.chat_id, self.profile_id)
+                        status = "steered"
+                    else:
+                        item = await self._materialize_user_item(
+                            session, chat, data, queued_input_id=row.input_uid
+                        )
+                        row.kind = "user"
+                        row.source_item_id = item.id
+                        row.state = "queued"
+                        await session.commit()
+                        await session.refresh(item)
+                        created_item_dict = item.to_dict()
+                        auto_name_info = await self._collect_auto_name_task(session, chat, data)
+                        queue_items = await inputs.queue_snapshot(session, self.chat_id)
+                        queue_version = inputs.bump_queue_version(self.chat_id, self.profile_id)
+                        self.stopped = False
+                        status = "sent"
+            if created_item_dict is not None:
+                await _ws().broadcast("chat_item_created", {"chat_id": self.chat_id, "item": created_item_dict})
+                await _ws().broadcast("chat_queue_updated", {
+                    "chat_id": self.chat_id, "items": queue_items, "queue_version": queue_version,
+                })
+                self._spawn_auto_name(auto_name_info)
+                self.signal()
+            else:
+                await _ws().broadcast("chat_queue_updated", {
+                    "chat_id": self.chat_id, "items": queue_items, "queue_version": queue_version,
+                })
+                if send_now and self.session is not None:
+                    try:
+                        await self.session.send(ev.TurnInput(uid=input_uid, text=steer_text, opens_turn=False))
+                    except Exception:  # noqa: BLE001 - goes out with the next turn instead
+                        log.warning("promoted steer couldn't be sent; it goes with the next turn", chat=self.chat_id)
+                        async with self._queue_lock:
+                            async with _db(self.profile_id).async_session_maker() as session:
+                                await inputs.mark(session, [steer_row_id], "queued")
+                                queue_items = await inputs.queue_snapshot(session, self.chat_id)
+                                queue_version = inputs.bump_queue_version(self.chat_id, self.profile_id)
+                        await _ws().broadcast("chat_queue_updated", {
+                            "chat_id": self.chat_id, "items": queue_items, "queue_version": queue_version,
+                        })
+                        self.signal()
+        result: dict = {"status": status, "items": queue_items, "queue_version": queue_version}
+        if created_item_dict is not None:
+            result["item"] = created_item_dict
+        return result
+
+    async def restart(
+        self,
+        *,
+        input_uid: Optional[str] = None,
+        payload: Optional[dict] = None,
+        keep_generating: bool = False,
+    ) -> dict:
+        """Stop the active turn cleanly (preserving stop/fence semantics) and start the next turn with this message.
+
+        Other queued follow-ups stay queued and drain automatically after the restarted turn completes.
+        """
+        from core.profile_context import ProfileScope
+        from database import Chat, ChatItem
+
+        if (input_uid is None) == (payload is None):
+            raise ValueError("restart requires exactly one of input_uid or payload")
+
+        async with self._control_lock:
+            with ProfileScope(self.profile_id):
+                committed = False
+                was_running = False
+                reserved = False
+                restarting_set = False
+                try:
+                    async with self._queue_lock:
+                        if self.ended:
+                            raise QueueItemConflict("Chat is no longer active")
+                        if input_uid is not None:
+                            async with _db(self.profile_id).async_session_maker() as session:
+                                row = await inputs.get_by_uid(session, self.chat_id, input_uid)
+                                if row is None:
+                                    raise QueueItemNotFound("Queued message not found")
+                                if not inputs.is_editable_followup(row) or row.input_uid == self._reserved_uid:
+                                    raise QueueItemConflict("Queued message has already been picked up")
+                            self._reserved_uid = input_uid
+                            reserved = True
+                        stop_seq_before = self._stop_seq
+                        # Hold the restart barrier until the replacement input commits so no competing
+                        # send/promotion can open a turn and clear the stop fence during unwind.
+                        self._restarting = True
+                        restarting_set = True
+                        turn, was_running, not_run, fenced, _queue_items = await self._stop_locked(
+                            keep_generating=keep_generating,
+                            exclude_followups=True,
+                            mark_stopped=False,
+                        )
+                    # Apply Stop side effects only after reserving the queued item (if any).
+                    from agent.v2.timers import end_timers, note_stop
+                    from agent.v2.tool_permission_gate import close_chat_requests
+                    note_stop(self.chat_id)
+                    close_chat_requests(self.chat_id, delegated_only=True)
+                    async with _db(self.profile_id).async_session_maker() as session:
+                        await end_timers(session, self.chat_id, reason="stopped")
+
+                    for item in not_run:
+                        await _ws().broadcast("chat_item_updated", {"chat_id": self.chat_id, "item": item.to_dict()})
+                    starting = self._starting
+                    if starting is not None and not starting.done():
+                        starting.cancel()
+                    if self.session is not None and turn is not None and turn.sent:
+                        with suppress(Exception):
+                            await self.session.interrupt()
+                    if fenced:
+                        await intents.cancel_for_stop(self.profile_id, fenced)
+                    if was_running:
+                        await self._wait_turn_unwind()
+                    async with _db(self.profile_id).async_session_maker() as session:
+                        await self._resolve_pauses(session, approved=False, interrupted=True)
+                        if was_running:
+                            marker = ChatItem(
+                                chat_id=self.chat_id,
+                                item_type="user_message",
+                                message_text=STOP_MARKER_TEXT,
+                                item_metadata=json.dumps({"stop_event": True}),
+                            )
+                            session.add(marker)
+                            chat = await session.get(Chat, self.chat_id)
+                            if chat is not None:
+                                chat.updated_at = datetime.utcnow()
+                            await session.commit()
+                            await _ws().broadcast(
+                                "chat_item_created", {"chat_id": self.chat_id, "item": marker.to_dict()}
+                            )
+                    if was_running:
+                        await _ws().broadcast("agent_stopped", {"chat_id": self.chat_id, "reason": "cancelled"})
+
+                    async with self._queue_lock:
+                        if self.ended or self._stop_seq != stop_seq_before:
+                            raise QueueItemConflict("Restart cancelled because the chat was stopped")
+                        async with _db(self.profile_id).async_session_maker() as session:
+                            chat = await session.get(Chat, self.chat_id)
+                            if chat is None or chat.deleted_at is not None:
+                                raise QueueItemNotFound("Chat not found")
+                            if input_uid is not None:
+                                row = await inputs.get_by_uid(session, self.chat_id, input_uid)
+                                if row is None or not inputs.is_editable_followup(row):
+                                    raise QueueItemConflict("Queued message is no longer available")
+                                msg_payload = inputs.payload(row)
+                                item = await self._materialize_user_item(
+                                    session, chat, msg_payload, queued_input_id=row.input_uid
+                                )
+                                row.kind = "user"
+                                row.source_item_id = item.id
+                                row.state = "queued"
+                            else:
+                                msg_payload = dict(payload or {})
+                                item = await self._materialize_user_item(session, chat, msg_payload)
+                                user_payload = ({"artifact_context": msg_payload["artifact_context"]}
+                                                if msg_payload.get("artifact_context") else {})
+                                session.add(inputs.new(
+                                    self.chat_id, "user", f"item-{item.id}", user_payload, source_item_id=item.id
+                                ))
+                            await session.commit()
+                            await session.refresh(item)
+                            created_item_dict = item.to_dict()
+                            auto_name_info = await self._collect_auto_name_task(session, chat, msg_payload)
+                            queue_items = await inputs.queue_snapshot(session, self.chat_id)
+                            queue_version = inputs.bump_queue_version(self.chat_id, self.profile_id)
+                            self.stopped = False
+                            self._restarting = False
+                            committed = True
+                    await _ws().broadcast("chat_item_created", {"chat_id": self.chat_id, "item": created_item_dict})
+                    await _ws().broadcast("chat_queue_updated", {
+                        "chat_id": self.chat_id, "items": queue_items, "queue_version": queue_version,
+                    })
+                    self._spawn_auto_name(auto_name_info)
+                    self.signal()
+                    return {
+                        "item": created_item_dict,
+                        "items": queue_items,
+                        "queue_version": queue_version,
+                        "interrupted": was_running,
+                    }
+                finally:
+                    should_wake = False
+                    if reserved or (restarting_set and not committed):
+                        async with self._queue_lock:
+                            if reserved and self._reserved_uid == input_uid:
+                                self._reserved_uid = None
+                            if restarting_set and not committed:
+                                self._restarting = False
+                                if (was_running or self.turn is not None) and not self.ended:
+                                    self.stopped = True
+                                should_wake = not self.ended and not self.stopped
+                    if should_wake:
+                        self.signal()
+
+    async def _wait_turn_unwind(self) -> None:
+        """Wait for an interrupted turn to unwind; force-close its session once if hung."""
+        if self.turn is None:
+            return
+        with suppress(asyncio.TimeoutError):
+            async with asyncio.timeout(RESTART_STOP_WAIT_SECONDS):
+                while self.turn is not None:
+                    await asyncio.shield(self.turn_done.wait())
+                    await asyncio.sleep(0)
+        if self.turn is None:
+            return
+        log.warning("active turn did not unwind after interrupt; force-closing harness session", chat=self.chat_id)
+        with suppress(Exception):
+            await self.close()
+        with suppress(asyncio.TimeoutError):
+            async with asyncio.timeout(RESTART_FORCE_WAIT_SECONDS):
+                while self.turn is not None:
+                    await asyncio.shield(self.turn_done.wait())
+                    await asyncio.sleep(0)
+        if self.turn is not None:
+            raise RestartTimeout("Active turn did not stop in time")
 
     def pause_recorded(self, tool_use_id: str) -> None:
         turn = self.turn
@@ -205,40 +884,60 @@ class ChatActor:
         if self.turn is not None and self.turn.paused and self.session is not None:
             await self.session.interrupt()
 
+    async def _stop_locked(
+        self,
+        *,
+        keep_generating: bool,
+        exclude_followups: bool = False,
+        mark_stopped: bool = True,
+    ):
+        """Fence admission, stop running jobs, and hold inputs. Caller holds ``self._queue_lock``."""
+        gate = admission.gate(self.key)
+        turn = self.turn
+        was_running = turn is not None
+        if mark_stopped:
+            self.stopped = True
+        if turn is not None:
+            turn.stopped = True
+        self._cancel_retry()
+        # Under the lock admission holds while it admits a call: a call is either
+        # admitted (and then swept here) or sees the fence; nothing slips between.
+        async with gate.lock:
+            admission.fence(self.key, "stop")
+            async with _db(self.profile_id).async_session_maker() as session:
+                # One transaction: the jobs' decision, their generations' fence, approved
+                # calls that never started, and the held inputs.
+                stopped_jobs = await ledger.set_decision(session, self.chat_id,
+                                                         "detach" if keep_generating else "kill")
+                # A hard Stop fences the stopped jobs' generations at the queue first.
+                fenced = [] if keep_generating else await intents.fence_for_stop(session, stopped_jobs)
+                unstarted = await ledger.cancel_unstarted(session, self.chat_id)
+                not_run = await answers.mark_not_run(session, self.chat_id, unstarted)
+                await inputs.hold(session, self.chat_id, exclude_followups=exclude_followups)
+                await session.commit()
+                for item in not_run:
+                    await session.refresh(item)
+                queue_items = await inputs.queue_snapshot(session, self.chat_id)
+            await ledger.cancel_chat(self.key, keep_generating=bool(keep_generating))
+        return turn, was_running, not_run, fenced, queue_items
+
     async def stop(self, *, keep_generating: bool, stop_marker: bool = True) -> bool:
         from core.profile_context import ProfileScope
 
-        gate = admission.gate(self.key)
         with ProfileScope(self.profile_id):
             async with self._queue_lock:
-                # The loop reads its queue and starts a turn under this lock: the turn
-                # found here is the one running, and inputs not in it are held below.
-                turn = self.turn
-                was_running = turn is not None
-                self.stopped = True
-                if turn is not None:
-                    turn.stopped = True
-                self._cancel_retry()
-                # Under the lock admission holds while it admits a call: a call is either
-                # admitted (and then swept here) or sees the fence; nothing slips between.
-                async with gate.lock:
-                    admission.fence(self.key, "stop")
-                    async with _db(self.profile_id).async_session_maker() as session:
-                        # One transaction: the jobs' decision, their generations' fence, approved
-                        # calls that never started, and the held inputs.
-                        stopped_jobs = await ledger.set_decision(session, self.chat_id,
-                                                                 "detach" if keep_generating else "kill")
-                        # A hard Stop fences the stopped jobs' generations at the queue first.
-                        fenced = [] if keep_generating else await intents.fence_for_stop(session, stopped_jobs)
-                        unstarted = await ledger.cancel_unstarted(session, self.chat_id)
-                        not_run = await answers.mark_not_run(session, self.chat_id, unstarted)
-                        await inputs.hold(session, self.chat_id)
-                        await session.commit()
-                        for item in not_run:
-                            await session.refresh(item)
-                    await ledger.cancel_chat(self.key, keep_generating=bool(keep_generating))
+                self._stop_seq += 1
+                turn, was_running, not_run, fenced, queue_items = await self._stop_locked(
+                    keep_generating=keep_generating,
+                    exclude_followups=False,
+                    mark_stopped=True,
+                )
+                queue_version = inputs.bump_queue_version(self.chat_id, self.profile_id)
             for item in not_run:
                 await _ws().broadcast("chat_item_updated", {"chat_id": self.chat_id, "item": item.to_dict()})
+            await _ws().broadcast("chat_queue_updated", {
+                "chat_id": self.chat_id, "items": queue_items, "queue_version": queue_version,
+            })
             starting = self._starting
             if starting is not None and not starting.done():
                 starting.cancel()  # Claude is still starting: the prompt never goes out
@@ -307,25 +1006,86 @@ class ChatActor:
 
     # -- the loop -----------------------------------------------------------------
 
+    async def _materialize_followups(self, batch: list) -> tuple[list[dict], Optional[list[dict]], int, list[dict]]:
+        """Materialize queued follow-up rows selected for this turn into ChatItems under ``_queue_lock``.
+
+        Flips each row to ``state='sent'`` with ``source_item_id`` set before the lock is released,
+        so concurrent edits/deletes/reorders/restarts immediately observe 409 Conflict.
+        """
+        from database import Chat, RuntimeInput
+
+        followup_rows = [r for r in batch if inputs.is_queued_followup(r)]
+        if not followup_rows:
+            return [], None, 0, []
+
+        created_items: list[dict] = []
+        auto_names: list[dict] = []
+        queue_items: Optional[list[dict]] = None
+        async with _db(self.profile_id).async_session_maker() as session:
+            chat = await session.get(Chat, self.chat_id)
+            if chat is None or chat.deleted_at is not None:
+                await inputs.mark(session, [r.id for r in followup_rows], "dropped")
+                batch[:] = [r for r in batch if r not in followup_rows]
+                return [], None, 0, []
+            next_gen = self.generation + 1
+            for row in list(followup_rows):
+                db_row = await session.get(RuntimeInput, row.id)
+                if db_row is None or not inputs.is_editable_followup(db_row):
+                    batch.remove(row)
+                    continue
+                data = inputs.payload(db_row)
+                item = await self._materialize_user_item(session, chat, data, queued_input_id=db_row.input_uid)
+                db_row.source_item_id = item.id
+                db_row.state = "sent"
+                db_row.generation = next_gen
+                row.source_item_id = item.id
+                row.state = "sent"
+                row.generation = next_gen
+                await session.flush()
+                created_items.append(item.to_dict())
+                info = await self._collect_auto_name_task(session, chat, data)
+                if info:
+                    auto_names.append(info)
+            await session.commit()
+            queue_items = await inputs.queue_snapshot(session, self.chat_id)
+            queue_version = inputs.bump_queue_version(self.chat_id, self.profile_id)
+        return created_items, queue_items, queue_version, auto_names
+
     async def _run(self) -> None:
         from core.profile_context import ProfileScope
 
         with ProfileScope(self.profile_id):
             while True:
                 self.wake.clear()
+                created_items: list[dict] = []
+                queue_items: Optional[list[dict]] = None
+                queue_version = 0
+                auto_names: list[dict] = []
                 try:
-                    # Reading the queue and starting the turn are one step under the queue
-                    # lock: a Stop sees either this turn or (after it) its held inputs.
+                    # Reading the queue, materializing follow-ups, and starting the turn are one step
+                    # under the queue lock: a Stop or edit sees either this turn or the still-queued rows.
                     async with self._queue_lock:
                         if self.ended:
                             return
                         batch = await self._next_batch()
                         if self.ended:
                             return  # forgotten while the queue was read: no further turn
+                        if batch:
+                            created_items, queue_items, queue_version, auto_names = (
+                                await self._materialize_followups(batch)
+                            )
                         turn = self._begin(batch) if batch else None
                 except Exception:
                     log.exception("actor couldn't read its inputs", chat=self.chat_id)
                     return
+                for item_dict in created_items:
+                    await _ws().broadcast("chat_item_created", {"chat_id": self.chat_id, "item": item_dict})
+                if queue_items is not None:
+                    await _ws().broadcast("chat_queue_updated", {
+                        "chat_id": self.chat_id, "items": queue_items, "queue_version": queue_version,
+                    })
+                for info in auto_names:
+                    self._spawn_auto_name(info)
                 if not batch:
                     if self.wake.is_set():
                         # signal() came while the queue was being read, and saw this
@@ -369,30 +1129,45 @@ class ChatActor:
             await self.close()
 
     async def _next_batch(self) -> list:
+        if self._restarting:
+            return []
         async with _db(self.profile_id).async_session_maker() as session:
             fresh = await inputs.queued(session, self.chat_id)
             if not fresh:
                 return []
             held = await inputs.held(session, self.chat_id)
+            # Held unmaterialized follow-ups stay paused in the queue rather than merging into a new user turn.
+            held_turn = [i for i in held if not inputs.is_queued_followup(i)]
+            followups = [i for i in fresh if inputs.is_queued_followup(i)]
+            non_followups = [i for i in fresh if not inputs.is_queued_followup(i)]
             pause = await admission.open_pause(session, self.chat_id)
-            answers_ = [i for i in fresh if i.kind == "answer"]
-            users = [i for i in fresh if i.kind in ("user", "steer", "owner")]
+            answers_ = [i for i in non_followups if i.kind == "answer"]
+            users = [i for i in non_followups if i.kind in ("user", "steer", "owner")]
+            continuations = [i for i in non_followups if i.kind == "continuation"]
             if pause is not None:
                 if answers_:
                     self.stopped = False
-                    return answers_[:1] + [i for i in fresh if i.kind in ("notification", "wake")]
+                    return answers_[:1] + [i for i in non_followups if i.kind in ("notification", "wake")]
                 if users:
                     await self._resolve_pauses(session, approved=False, interrupted=True)
                     self.stopped = False
-                    return _owner_apart(_in_order(held + fresh))
+                    return _owner_apart(_in_order(held_turn + non_followups))
                 return []
-            if held or self.stopped:
+            if held_turn or self.stopped:
                 # A Stop or a failed start holds inputs until the next message, answer or retry.
-                if not users and not answers_ and not [i for i in fresh if i.kind == "continuation"]:
+                if not users and not answers_ and not continuations:
                     return []
                 self.stopped = False
-                return _owner_apart(_in_order(held + fresh))
-            return _owner_apart(fresh)
+                return _owner_apart(_in_order(held_turn + non_followups))
+            if non_followups:
+                return _owner_apart(non_followups)
+            if followups:
+                # Drain one queued follow-up per turn (FIFO), leaving later ones editable/reorderable.
+                chosen = followups[0]
+                if chosen.input_uid == self._reserved_uid:
+                    return []
+                return [chosen]
+            return []
 
     def _begin(self, batch: list) -> TurnState:
         """The turn exists (and admission opens for it) before anyone hears it started.
@@ -400,7 +1175,7 @@ class ChatActor:
         Called under the queue lock, so a Stop from here on finds it, cancels
         its start and keeps its prompt back.
         """
-        if any(r.kind in ("user", "steer", "answer", "continuation", "owner") and r.id not in self._retried
+        if any(r.kind in ("user", "steer", "followup", "answer", "continuation", "owner") and r.id not in self._retried
                for r in batch):
             # The user's own message (or retry) starts afresh: its error shows, the backoff restarts.
             self._failures = 0
@@ -455,7 +1230,7 @@ class ChatActor:
     async def _retry_held(self, ids: list[int], seq: int) -> None:
         try:
             async with self._queue_lock:
-                if self.stopped or self.ended or seq != self._retry_seq:
+                if self.stopped or self.ended or self._restarting or seq != self._retry_seq:
                     return
                 async with _db(self.profile_id).async_session_maker() as session:
                     released = await inputs.release(session, ids)
@@ -473,14 +1248,19 @@ class ChatActor:
             self._retry.cancel()
             self._retry = None
 
-    async def _render(self, session, rows: list) -> str:
+    async def _render(self, session, rows: list, *, include_artifact_context: bool = False) -> str:
         from agent.v2.conversation import _item_to_message
         from database import ChatItem
 
         parts = []
         for row in rows:
             data = inputs.payload(row)
-            if row.kind in ("user", "steer", "owner"):
+            if row.kind in ("user", "steer", "followup", "owner"):
+                if include_artifact_context and data.get("artifact_context"):
+                    from agent.v2.system_reminders import build_artifact_context_reminder
+                    reminder = await build_artifact_context_reminder(session, data["artifact_context"])
+                    if reminder:
+                        parts.append(reminder)
                 item = await session.get(ChatItem, row.source_item_id) if row.source_item_id else None
                 if item is None:
                     item = ChatItem(chat_id=self.chat_id, item_type="user_message",
@@ -584,6 +1364,7 @@ class ChatActor:
         try:
             turn.sent = True
             await self.session.send(ev.TurnInput(uid=turn.uid, text=text, opens_turn=True))
+            await self._flush_pending_steers(turn)
             await self._consume()
         except TurnStalled as exc:
             # The watchdog: nothing from the harness and nothing running. The session
@@ -943,16 +1724,25 @@ class ChatActor:
                     self._settling.add(task)
                     task.add_done_callback(self._settling.discard)
         ws = _ws()
+        queue_items = None
+        queue_version = 0
         async with _db(self.profile_id).async_session_maker() as session:
             # Sent but never echoed: back in the queue, delivered once with the next turn
             # (held after a Stop or a failure, until the next message or retry).
             requeued = await inputs.requeue_unconsumed(
                 session, self.chat_id, to="held" if turn.stopped or turn.failed else "queued")
+            if requeued:
+                queue_items = await inputs.queue_snapshot(session, self.chat_id)
+                queue_version = inputs.bump_queue_version(self.chat_id, self.profile_id)
             await turn.projection.finish(session)
             error = getattr(turn.projection, "error", None)
             if error is not None:
                 await errors.write(session, ws, self.chat_id, error)
             await self._save_session(session)
+        if queue_items is not None:
+            await ws.broadcast("chat_queue_updated", {
+                "chat_id": self.chat_id, "items": queue_items, "queue_version": queue_version,
+            })
         if turn.stopped:
             return  # Stop announces its own agent_stopped, after the stop marker
         if turn.paused or turn.failed:
@@ -1151,7 +1941,7 @@ def _known_account(connection, located) -> Optional[str]:
 
 
 def _in_order(rows: list) -> list:
-    return sorted({r.id: r for r in rows}.values(), key=lambda r: r.id)
+    return sorted({r.id: r for r in rows}.values(), key=inputs.sort_key)
 
 
 def _owner_apart(rows: list) -> list:
