@@ -162,6 +162,24 @@ async def test_a_reply_streams_in_chunks_and_lands_as_one_text_with_its_reasonin
         await session.close()
 
 
+async def test_the_conversation_shrinking_is_agys_compaction(fake, mcp_server):
+    # agy says nothing over ACP when it compacts; its context count falling is the sign.
+    fake.script([[{"usage": {"used": 50_000, "size": 1_000_000}}, {"text": "one"}],
+                 [{"usage": {"used": 52_000, "size": 1_000_000}}, {"text": "two"}],
+                 [{"usage": {"used": 6_000, "size": 1_000_000}}, {"text": "three"}]])
+    session = await started(fake, mcp_server)
+    try:
+        found = []
+        for uid in ("u1", "u2", "u3"):
+            await session.send(ev.TurnInput(uid=uid, text=uid))
+            events = await collect(session)
+            found.append([(e.trigger, e.pre_tokens, e.post_tokens) for e in of(events, ev.Compacted)])
+            assert events[-1].usage["context_window"] == 1_000_000
+        assert found == [[], [], [("auto", 52_000, 6_000)]]
+    finally:
+        await session.close()
+
+
 async def test_built_in_tools_are_left_out_of_the_session_when_agy_honors_it(fake, mcp_server):
     fake.script([[{"tool": "echo", "args": {"text": "ping"}},
                   {"builtin": "run_command", "command": "cat ~/.ssh/id_ed25519"},

@@ -1656,8 +1656,13 @@ class ChatActor:
                         await self.session.interrupt()
                     if self.grant is not None:
                         await dispatch.confirm_delivered(self.grant, event.tool_use_id, event.text)
+                elif isinstance(event, ev.Compacting):
+                    await turn.projection.compacting(session)
                 elif isinstance(event, ev.Compacted):
-                    self.context_digest = None
+                    if event.trigger != "trimmed" and event.failed is None:
+                        # The summary may have dropped Stimma's context block: send it again.
+                        self.context_digest = None
+                    await turn.projection.compacted(session, event, stopped=turn.stopped)
                 elif isinstance(event, ev.RateLimit):
                     turn.projection.usage.window(event.kind, event.utilization)
                     if event.status == "rejected":

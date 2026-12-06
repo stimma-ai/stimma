@@ -473,6 +473,12 @@ async def test_compaction_reports_a_boundary(sandbox, fake):
     note(f"auto compaction: boundary trigger={auto[0]['trigger'] if auto else None}, "
          f"pre_tokens={auto[0]['pre_tokens'] if auto else None}")
     assert auto and auto[0]["trigger"] == "auto"
+    # What the chat's divider is made from (drivers/claude.py): "compacting", a result, then the
+    # boundary with the sizes before and after.
+    statuses = [(m.data.get("status"), m.data.get("compact_result")) for m in turn.of(SystemMessage)
+                if m.subtype == "status"]
+    assert statuses[:2] == [("compacting", None), (None, "success")], statuses
+    assert auto[0]["pre_tokens"] > auto[0]["post_tokens"] > 0
 
 
 async def test_session_storage_is_controllable(sandbox, fake):
@@ -516,3 +522,35 @@ async def test_inherited_environment_never_arrives(sandbox, fake, monkeypatch):
     assert not fake.find(canary)
     note("allowlisted environment: inherited ANTHROPIC_* and other variables never reach Claude Code; "
          "the declared base URL and key are what it used")
+
+
+async def test_the_context_meter_reads_the_last_request_not_the_turns_sum(sandbox, fake, mcp):
+    # Three requests in one turn (two tool steps), each re-sending its whole prompt. The result's
+    # usage sums them; what fills the window is the last one (drivers/claude.py reads that).
+    from agent_runtime.drivers import base as ev
+    from agent_runtime.drivers.claude import ClaudeSession
+    from agent_runtime.usage import TurnUsage
+
+    fake.script(Reply(tool_calls=[ToolCall(ECHO, {"text": "a"})], input_tokens=40_000),
+                Reply(tool_calls=[ToolCall(ECHO, {"text": "b"})], input_tokens=41_000),
+                Reply(text="done", input_tokens=42_000))
+    options = session_options(sandbox, fake.base_url, mcp_servers=mcp.config("token-a"))
+    async with ClaudeSDKClient(options) as client:
+        turn = await run_turn(client, "go")
+
+    class Replay:
+        async def receive_messages(self):
+            for message in turn.messages:
+                yield message
+
+    session = ClaudeSession.__new__(ClaudeSession)
+    session.client, session.session_id, session._inventory_checked, session._context = Replay(), "s", True, None
+    events = [e async for e in session.events()]
+    ended = [e for e in events if isinstance(e, ev.TurnEnded)][-1]
+    usage = TurnUsage()
+    usage.add(ended.usage, ended.duration_ms)
+    meta = usage.metadata()
+    note(f"summed prompt {meta['prompt_tokens']}, context {meta['context_tokens']}, window {meta['context_window']}")
+    assert meta["prompt_tokens"] >= 123_000
+    assert meta["context_tokens"] == 42_000
+    assert meta["context_window"] > 0

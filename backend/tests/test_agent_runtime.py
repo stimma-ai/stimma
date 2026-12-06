@@ -736,6 +736,54 @@ async def test_a_lost_response_is_retried_from_its_receipt_and_delivered_once_th
         grants.revoke_chat("default", chat_id)
 
 
+async def _dividers(db_session, chat_id: int) -> list[dict]:
+    async with db_session() as session:
+        rows = (await session.execute(select(ChatItem).where(
+            ChatItem.chat_id == chat_id, ChatItem.item_type == "context_compaction").order_by(ChatItem.id))).scalars().all()
+    return [json.loads(r.item_metadata)["compaction"] for r in rows]
+
+
+async def test_a_harness_compaction_is_one_divider_that_settles_in_place(db_session):
+    from agent_runtime.actor import ChatActor
+    from agent_runtime.drivers.base import Compacted, Compacting
+
+    chat_id = await _chat(db_session)
+    actor = ChatActor("default", chat_id)
+    actor.context_digest = "sent"
+    actor.session = FakeHarness([Compacting(), Compacted(trigger="auto", pre_tokens=180_000, post_tokens=22_000),
+                                 ended()])
+    actor.turn = _turn_for(chat_id)
+    await actor._consume()
+    assert await _dividers(db_session, chat_id) == [
+        {"state": "done", "trigger": "auto", "pre_tokens": 180_000, "post_tokens": 22_000}]
+    assert actor.context_digest is None, "the context block isn't sent again after a summary"
+    assert actor.turn.projection.usage.context == 22_000
+
+    # One that fails says so; one still running when the run ends was stopped.
+    actor.session = FakeHarness([Compacting(), Compacted(trigger="auto", failed="Conversation too long"), ended()])
+    actor.turn = _turn_for(chat_id)
+    await actor._consume()
+    actor.session = FakeHarness([Compacting(), ended()])
+    actor.turn = _turn_for(chat_id)
+    await actor._consume()
+    async with db_session() as session:
+        await actor.turn.projection.finish(session)
+    assert [d["state"] for d in await _dividers(db_session, chat_id)] == ["done", "failed", "stopped"]
+
+
+async def test_stimmas_own_loop_leaving_turns_out_shows_once_per_chat(db_session):
+    from agent_runtime.actor import ChatActor
+    from agent_runtime.drivers.base import Compacted
+
+    chat_id = await _chat(db_session)
+    actor = ChatActor("default", chat_id)
+    for _ in range(2):
+        actor.session = FakeHarness([Compacted(trigger="trimmed"), ended()])
+        actor.turn = _turn_for(chat_id)
+        await actor._consume()
+    assert await _dividers(db_session, chat_id) == [{"state": "trimmed"}]
+
+
 class _Quiet:
     async def broadcast(self, *args, **kwargs):
         pass

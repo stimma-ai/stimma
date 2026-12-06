@@ -69,6 +69,7 @@ from .. import errors  # noqa: E402
 from .base import (  # noqa: E402
     Accepted,
     Capabilities,
+    Compacted,
     RateLimit,
     Reasoning,
     Started,
@@ -482,6 +483,7 @@ class PydanticSession:
         self._system_prompt = ""
         self._agent_context = "main"
         self._prefix: Optional[list[dict]] = None
+        self._dropped_noted = False
         # What this turn's history is: chat items up to _upto, without the ones
         # still waiting to go out as input (this turn's own, and later ones).
         self._upto: Optional[int] = None
@@ -852,7 +854,7 @@ class PydanticSession:
 
         budget = compute_history_budget(window, _estimate_tokens(messages[:1])["system"], overhead)
         trimmed = _apply_token_budget(messages, budget=budget, correction=self._correction)
-        changed = trimmed is not messages
+        changed = dropped = trimmed is not messages
         trimmed = [dict(m) for m in trimmed]
         # A long run sheds its oldest tool output first (that keeps the record of
         # what was done), and only then whole steps.
@@ -860,7 +862,12 @@ class PydanticSession:
             changed = True
         untrimmed = trimmed
         trimmed = _trim_run_steps(untrimmed, budget=budget, correction=self._correction)
-        changed = changed or trimmed is not untrimmed
+        dropped = dropped or trimmed is not untrimmed
+        changed = changed or dropped
+        if dropped and not self._dropped_noted:
+            # Whole messages left out (not just old tool output shortened): the chat shows it once.
+            self._dropped_noted = True
+            self._emit(Compacted(trigger="trimmed"))
         _repair_tool_call_pairing(trimmed)
         if changed:
             # A provider continuing from its own stored copy would keep everything just removed.

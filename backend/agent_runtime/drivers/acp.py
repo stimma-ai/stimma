@@ -599,6 +599,8 @@ class _Rpc:
 
 
 # Session updates that mean agy is working on the turn (not housekeeping such as its command list).
+# usage_update's ``used`` falling below this share of the last report means agy compacted.
+COMPACTED_BELOW = 0.9
 _TURN_ACTIVITY = {"agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "usage_update",
                   "plan", "compaction_update"}
 
@@ -1153,12 +1155,15 @@ class AcpSession:
             if update.get("status") in ("completed", "failed"):
                 self._tool_done(str(update.get("toolCallId") or ""), update)
         elif kind == "usage_update":
+            before = self._context
             with suppress(TypeError, ValueError):
                 self._context = int(update.get("used"))
             with suppress(TypeError, ValueError):
                 self._window = int(update.get("size")) or self._window
-        elif kind == "compaction_update" and update.get("status") == "completed":
-            self._emit(Compacted(trigger="auto"))
+            # agy says nothing over ACP when it compacts (its own /compact included): the only
+            # sign is the conversation shrinking in a live session, which nothing else does.
+            if before and self._context and self._context < before * COMPACTED_BELOW:
+                self._emit(Compacted(trigger="auto", pre_tokens=before, post_tokens=self._context))
 
     # -- agy's own tools never run --------------------------------------------------------
 

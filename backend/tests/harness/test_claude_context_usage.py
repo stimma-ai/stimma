@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 
-from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock
+from claude_agent_sdk import AssistantMessage, ResultMessage, SystemMessage, TextBlock
 
 from agent_runtime.drivers import base as ev
 from agent_runtime.drivers.claude import ClaudeSession
@@ -53,3 +53,34 @@ def test_no_reported_context_is_unknown_not_the_sum():
     usage = TurnUsage()
     usage.add({"input_tokens": 10, "cache_read_input_tokens": 300_000})
     assert usage.metadata()["context_tokens"] == 0
+
+
+def _events(messages):
+    session = ClaudeSession.__new__(ClaudeSession)
+    session.client, session.session_id, session._inventory_checked, session._context = (
+        _Client(messages), "s", True, None)
+
+    async def collect():
+        return [e async for e in session.events()]
+
+    return asyncio.run(collect())
+
+
+def test_compaction_reports_its_start_its_sizes_and_a_failure():
+    # As Claude Code 2.1.325 sends them (seen in test_claude_capabilities' compaction probe).
+    done = _events([
+        SystemMessage(subtype="status", data={"status": "compacting", "compact_output_chars": 0}),
+        SystemMessage(subtype="status", data={"status": None, "compact_result": "success"}),
+        SystemMessage(subtype="compact_boundary", data={"compact_metadata": {
+            "trigger": "auto", "pre_tokens": 990_002, "post_tokens": 484}}),
+    ])
+    assert [type(e).__name__ for e in done] == ["Compacting", "Compacted"]
+    assert (done[1].trigger, done[1].pre_tokens, done[1].post_tokens, done[1].failed) == ("auto", 990_002, 484, None)
+
+    failed = _events([
+        SystemMessage(subtype="status", data={"status": "compacting"}),
+        SystemMessage(subtype="status", data={"status": None, "compact_result": "failed",
+                                              "compact_error": "Conversation too long"}),
+    ])
+    assert [type(e).__name__ for e in failed] == ["Compacting", "Compacted"]
+    assert failed[1].failed == "Conversation too long"

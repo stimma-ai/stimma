@@ -96,8 +96,21 @@ class ToolResultCommitted:
 
 
 @dataclass(frozen=True)
+class Compacting:
+    """The harness started summarizing the conversation to free up its context window."""
+
+
+@dataclass(frozen=True)
 class Compacted:
+    """The conversation was made smaller to fit the window (or that failed).
+
+    ``trigger``: ``auto`` or ``manual`` (the harness summarized), ``trimmed``
+    (Stimma's own loop left older messages out). Token counts when known.
+    """
     trigger: str
+    pre_tokens: Optional[int] = None
+    post_tokens: Optional[int] = None
+    failed: Optional[str] = None  # why it failed; None when it worked
 
 
 @dataclass(frozen=True)
