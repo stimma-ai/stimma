@@ -198,6 +198,8 @@ export function usePromptProgram(o: Options) {
     }
     program.value = got
     preparedSig.value = sig
+    rolledOverRetriedSig = null
+    if (got.working) lastServerSig = sig
     prune(got, ids, prev)
     settleEditedSeeds(got)
   }
@@ -211,6 +213,7 @@ export function usePromptProgram(o: Options) {
   let prepareEpoch = 0
   // Active Remix reset teardown: new lookups/prepares wait for /end to finish before starting.
   let resetting: Promise<void> | null = null
+  let rolledOverRetriedSig: string | null = null
 
   const { currentProfileId } = useProfile()
   const initialProfileId = getCurrentProfileId() ?? null
@@ -247,6 +250,10 @@ export function usePromptProgram(o: Options) {
     const editRolesPending = unsupported.value && (readInputImageCount() ?? 0) > 0
       && o.enabled.value && !!(o.prompt.value || '').trim() && startedSig !== signature.value
     if (status.value === 'busy' || needsRead() || editRolesPending) void prepare()
+    else if (!busy.value) {
+      const off = status.value === 'off'
+      if (needsServerCancel(signature.value, off)) cancelObsoleteOnServer(signature.value, off)
+    }
   }
   /** The caret left the slot just typed in, still typing elsewhere: that slot is done, read it. */
   function leftSlot() {
@@ -262,10 +269,35 @@ export function usePromptProgram(o: Options) {
     program.value = null
     preparedSig.value = null
   }
+  let lastServerSig: string | null = null
+  const needsServerCancel = (sig: string, cancelAll = false) =>
+    cancelAll
+      ? lastServerSig !== null
+      : lastServerSig !== sig && (lastServerSig !== null || (preparedSig.value !== null && preparedSig.value !== sig))
+  function cancelObsoleteOnServer(sig: string, cancelAll = false) {
+    lastServerSig = cancelAll ? null : sig
+    startedSig = null
+    if (!scopeKey.value || isInactive()) return
+    void axios.post(
+      `${getApiBase()}/prompt-programs/prepare`,
+      request({
+        ...(cancelAll ? { prompt: '' } : {}),
+        cache_only: true,
+        cancel_obsolete: true,
+        key: shownKey(program.value, preparedSig.value, settingsSig.value),
+      }),
+      profileConfig(),
+    ).catch(() => {})
+  }
+
   /** Load the prepared program for the current inputs if the server has one. Never calls a model. */
   async function lookup() {
-    if (isInactive() || status.value === 'off' || busy.value) return
+    if (isInactive() || busy.value) return
     const sig = signature.value
+    if (status.value === 'off') {
+      if (needsServerCancel(sig, true)) cancelObsoleteOnServer(sig, true)
+      return
+    }
     const id = ++lookupId
     if (resetting) {
       await resetting
@@ -275,12 +307,28 @@ export function usePromptProgram(o: Options) {
       const { data } = await axios.post<PrepareResponse>(`${getApiBase()}/prompt-programs/prepare`,
         request({ cache_only: true, key: shownKey(program.value, preparedSig.value, settingsSig.value) }),
         profileConfig())
-      if (isInactive() || id !== lookupId || sig !== signature.value) return
+      if (isInactive() || id !== lookupId || sig !== signature.value || !o.enabled.value || !(o.prompt.value || '').trim()) {
+        if (!isInactive() && !busy.value && status.value === 'off' && needsServerCancel(signature.value, true)) {
+          cancelObsoleteOnServer(signature.value, true)
+        }
+        return
+      }
+      if (data?.rolled_over) {
+        if (rolledOverRetriedSig !== sig) {
+          rolledOverRetriedSig = sig
+          setTimeout(() => {
+            if (!isInactive() && sig === signature.value && o.enabled.value && !!(o.prompt.value || '').trim()) void lookup()
+          }, 0)
+        }
+        return
+      }
+      const replaced = needsServerCancel(sig)
       if (data?.unsupported) {
         unsupportedSig.value = sig
         // Edit tools don't have slots, but with input images and a Fluent session we still
         // run one non-cache-only prepare so the parent chat classifies input-image roles ahead of submit.
         if ((readInputImageCount() ?? 0) > 0 && startedSig !== sig && o.prepareWhenFound?.()) void prepare()
+        else if (replaced) cancelObsoleteOnServer(sig, true)
         return
       }
       if (!holdsProgram(data)) {
@@ -289,6 +337,7 @@ export function usePromptProgram(o: Options) {
         // now, so a run doesn't start by waiting. Not while typing (done typing reads it),
         // and not a prompt that failed (the server retries those).
         if (status.value === 'stale' && o.prepareWhenFound?.()) void prepare()
+        else if (replaced) cancelObsoleteOnServer(sig)
         return
       }
       landed(data, sig)
@@ -296,6 +345,7 @@ export function usePromptProgram(o: Options) {
       // Slots the server hasn't been asked to read yet (a tool just opened, a preset): ask now,
       // unless the user is still typing; the answer comes at once and the reading runs behind it.
       if (data.reading && !data.working && o.prepareWhenFound?.() && startedSig !== sig) void prepare()
+      else if (replaced) cancelObsoleteOnServer(sig)
       pollReading(data)
     } catch {
       // Not prepared yet: the next run prepares.
@@ -322,7 +372,7 @@ export function usePromptProgram(o: Options) {
 
   /** Prepare for the current inputs (the model call happens here, if needed). */
   function prepare(force = false): Promise<boolean> {
-    if (isInactive()) return Promise.resolve(false)
+    if (isInactive() || !o.enabled.value || !(o.prompt.value || '').trim()) return Promise.resolve(false)
     const sig = signature.value
     if (inFlight && inFlight.sig === sig && (inFlight.force || !force)) return inFlight.done
     if (inFlight) {
@@ -347,6 +397,7 @@ export function usePromptProgram(o: Options) {
     const epoch = prepareEpoch
     busy.value = true
     startedSig = sig
+    lastServerSig = sig
     readingPolls = 0
     lookupId++  // a look-up sent before this answers from before the read started: drop it
     try {
@@ -354,16 +405,37 @@ export function usePromptProgram(o: Options) {
         await resetting
         if (isInactive() || epoch !== prepareEpoch) return false
       }
+      if (!o.enabled.value || !(o.prompt.value || '').trim()) {
+        if (startedSig === sig) startedSig = null
+        if (lastServerSig === sig) lastServerSig = null
+        return false
+      }
       const { data } = await axios.post<PrepareResponse>(`${getApiBase()}/prompt-programs/prepare`,
         request({ force, key: shownKey(program.value, preparedSig.value, settingsSig.value) }),
         profileConfig())
       if (isInactive() || epoch !== prepareEpoch) return false
+      if (data?.rolled_over) {
+        if (startedSig === sig) startedSig = null
+        if (lastServerSig === sig) lastServerSig = null
+        if (sig !== signature.value || status.value === 'off') {
+          setTimeout(() => { if (!isInactive() && epoch === prepareEpoch) void lookup() }, 0)
+        } else if (rolledOverRetriedSig !== sig && o.enabled.value && !!(o.prompt.value || '').trim()) {
+          rolledOverRetriedSig = sig
+          setTimeout(() => {
+            if (!isInactive() && epoch === prepareEpoch && sig === signature.value && o.enabled.value && !!(o.prompt.value || '').trim()) {
+              void prepare(force)
+            }
+          }, 0)
+        }
+        return false
+      }
       if (data?.unsupported) {
         unsupportedSig.value = sig
+        lastServerSig = null
         return true
       }
-      if (sig !== signature.value) {
-        // The inputs moved on while this ran, and their lookup was skipped (busy): look now.
+      if (sig !== signature.value || status.value === 'off') {
+        // The inputs moved on (or Fluent was disabled) while this ran: look/cancel now.
         setTimeout(() => { if (!isInactive() && epoch === prepareEpoch) void lookup() }, 0)
         return true
       }
@@ -376,7 +448,7 @@ export function usePromptProgram(o: Options) {
       const detail = e?.response?.data?.detail
       const code = prepareErrorCode(e)
       error.value = { sig, code, message: (typeof detail === 'string' ? detail : detail?.message) || 'Couldn’t read this prompt.' }
-      if (sig !== signature.value) setTimeout(() => { if (!isInactive() && epoch === prepareEpoch) void lookup() }, 0)
+      if (sig !== signature.value || status.value === 'off') setTimeout(() => { if (!isInactive() && epoch === prepareEpoch) void lookup() }, 0)
       return false
     } finally {
       if (epoch === prepareEpoch && (!inFlight || inFlight.sig === sig)) busy.value = false
@@ -590,6 +662,7 @@ export function usePromptProgram(o: Options) {
         await resetting
         if (isInactive() || epoch !== prepareEpoch || sig !== signature.value) return
       }
+      lastServerSig = sig
       const { data } = await axios.post<PrepareResponse>(`${getApiBase()}/prompt-programs/prepare`,
         request({ retry: true, key: shownKey(program.value, preparedSig.value, settingsSig.value) }),
         profileConfig())
@@ -695,7 +768,11 @@ export function usePromptProgram(o: Options) {
   watch([signature, () => o.enabled.value], () => {
     if (t) clearTimeout(t)
     if (isInactive() || typing.value) return
-    t = setTimeout(() => { t = null; if (!isInactive()) void lookup() }, 400)
+    t = setTimeout(() => {
+      t = null
+      if (isInactive()) return
+      void lookup()
+    }, 400)
   }, { immediate: true })
   // Coming back to the window: the server may have changed under us.
   const onFocus = () => { if (!isInactive()) void lookup() }
@@ -749,6 +826,8 @@ export function usePromptProgram(o: Options) {
     queued = null
     busy.value = false
     startedSig = null
+    lastServerSig = null
+    rolledOverRetriedSig = null
     stopTyping()
     if (readingTimer) { clearTimeout(readingTimer); readingTimer = null }
     if (poolsTimer) { clearTimeout(poolsTimer); poolsTimer = null }

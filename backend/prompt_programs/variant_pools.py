@@ -1349,6 +1349,9 @@ class PoolWriter:
                 session_id=job.session_id,
                 op="variant_write",
                 label=fork_label,
+                include_parent_history=False,
+                use_message_system_prompt=True,
+                stream=True,
             )
 
             async def _checked_fork_ask(messages: Any, project_id: Optional[int] = None,
@@ -1359,6 +1362,20 @@ class PoolWriter:
                 except fluent_session.StaleSessionError:
                     stale_session = True
                     raise
+
+            raw_stream = getattr(raw_fork_ask, "stream", None)
+            if callable(raw_stream):
+                async def _checked_fork_stream(messages: Any, project_id: Optional[int] = None,
+                                               max_tokens: int = 1500, **kwargs: Any):
+                    nonlocal stale_session
+                    try:
+                        async for delta in raw_stream(messages, project_id=project_id, max_tokens=max_tokens, **kwargs):
+                            yield delta
+                    except fluent_session.StaleSessionError:
+                        stale_session = True
+                        raise
+
+                _checked_fork_ask.stream = _checked_fork_stream  # type: ignore[attr-defined]
 
             turn_ask = _checked_fork_ask
         while i < len(parts) or (job.role == "first" and more < MORE_TURNS

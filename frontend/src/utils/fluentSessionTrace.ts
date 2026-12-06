@@ -250,6 +250,18 @@ export function forkModeBadge(call: FluentTraceCall): ForkModeBadge {
         detail: humanizeForkReason(call.fork_reason) ?? 'No prior parent history',
         tone: 'muted',
       }
+    case 'isolated_stream':
+      return {
+        label: 'Streaming',
+        detail: 'Isolated parallel stream (own system prompt, no parent history)',
+        tone: 'good',
+      }
+    case 'isolated':
+      return {
+        label: 'Isolated',
+        detail: 'Isolated parallel call (own system prompt, no parent history)',
+        tone: 'info',
+      }
     default:
       return call.forked
         ? { label: 'Forked', detail: null, tone: 'good' }
