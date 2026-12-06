@@ -12,7 +12,7 @@ const entries: Array<[string, string, Array<[string, string, string?]>]> = [
   ['folders', 'Folders', [['Folders', 'sources source folder watch scan rescan import storage']]],
   ['markers', 'Markers', [['Markers', 'tags labels colors icons auto mark']]],
   ['wildcards', 'Prompt variables', [['Wildcards', 'random prompt variables substitutions', 'prompt-wildcards'], ['Segments', 'fixed prompt text blocks substitutions', 'prompt-segments']]],
-  ['agent', 'Agent', [['Models', 'agent model reasoning'], ['Default instructions', 'system prompt instructions'], ['Memory', 'remember memories'], ['Tool permissions', 'permissions approval tools']]],
+  ['agent', 'Agent', [['Models', 'agent model reasoning'], ['Follow-up behavior', 'steer queue follow up busy alt enter'], ['Default instructions', 'system prompt instructions'], ['Memory', 'remember memories'], ['Tool permissions', 'permissions approval tools']]],
   ['mcp', 'MCP', [['MCP', 'model context protocol integrations clients'], ['Direct connections', 'remote computers connections']]],
   ['account', 'Stimma account', [['Stimma account', 'sign in login credits balance subscription billing cloud shared links shares revoke', 'stimma-account']]],
   ['server', 'Stimma server', [['Stimma server', 'devices pairing remote headless connection'], ['Enable server', 'enable server network access']]],

@@ -190,6 +190,16 @@ async function clearDesktopDragCache() {
   }
 }
 
+let profileReloading = false
+
+/**
+ * True once reloadToProfile() has started navigating this window to another
+ * profile; outgoing views must not consume the target profile's recovery state.
+ */
+export function isProfileReloading() {
+  return profileReloading
+}
+
 /**
  * Switch this window to `profileId` and reload onto its saved route so no
  * profile-scoped views, `<KeepAlive>` caches, or module singletons survive.
@@ -197,11 +207,17 @@ async function clearDesktopDragCache() {
  * is cached.
  */
 export async function reloadToProfile(profileId) {
-  const targetRoute = getSavedRouteForProfile(profileId)
-  setCurrentProfileId(profileId, { report: false })
-  await reportWindowProfile(profileId)
-  await clearDesktopDragCache()
-  navigateToProfileRoute(targetRoute)
+  profileReloading = true
+  try {
+    const targetRoute = getSavedRouteForProfile(profileId)
+    setCurrentProfileId(profileId, { report: false })
+    await reportWindowProfile(profileId)
+    await clearDesktopDragCache()
+    navigateToProfileRoute(targetRoute)
+  } catch (error) {
+    profileReloading = false
+    throw error
+  }
 }
 
 /**

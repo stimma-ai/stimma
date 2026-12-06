@@ -37,6 +37,43 @@
         </div>
       </div>
 
+      <!-- Follow-up behavior -->
+      <div>
+        <h4 class="text-xs font-semibold text-content-secondary">Follow-up behavior</h4>
+        <p class="mt-1 max-w-xl text-xs leading-relaxed text-content-tertiary">
+          Choose what Enter does when you send while the agent is busy. Press {{ altKeyLabel }}Enter to invert for one message.
+        </p>
+        <div class="mt-3 inline-flex rounded-md border border-edge bg-overlay-subtle p-0.5" role="radiogroup" aria-label="Default follow-up behavior">
+          <button
+            type="button"
+            role="radio"
+            :aria-checked="followupMode === 'steer'"
+            data-followup-mode-option="steer"
+            class="h-7 px-3 rounded-md text-xs font-medium transition-colors"
+            :class="followupMode === 'steer' ? 'bg-surface-raised text-content shadow-xs' : 'text-content-secondary hover:text-content'"
+            @click="saveFollowupMode('steer')"
+          >
+            Steer
+          </button>
+          <button
+            type="button"
+            role="radio"
+            :aria-checked="followupMode === 'queue'"
+            data-followup-mode-option="queue"
+            class="h-7 px-3 rounded-md text-xs font-medium transition-colors"
+            :class="followupMode === 'queue' ? 'bg-surface-raised text-content shadow-xs' : 'text-content-secondary hover:text-content'"
+            @click="saveFollowupMode('queue')"
+          >
+            Queue
+          </button>
+        </div>
+        <p class="mt-2 max-w-xl text-[11px] leading-relaxed text-content-muted">
+          {{ followupMode === 'steer'
+            ? 'Steer sends your follow-up into the running turn at the next step.'
+            : 'Queue holds your follow-up until the current turn finishes, then runs it next.' }}
+        </p>
+      </div>
+
       <!-- Default Instructions -->
       <div>
         <h4 class="text-xs font-semibold text-content-secondary">Default instructions</h4>
@@ -120,6 +157,7 @@ import type { ToolConfig } from '../../../composables/useAgentPresetsApi'
 import { useProvidersApi, type ProviderToolSummary } from '../../../composables/useProvidersApi'
 import { useProfile } from '../../../composables/useProfile'
 import { useAvailableModels } from '../../../composables/useAvailableModels'
+import { useFollowupMode, type FollowupMode } from '../../../composables/useFollowupMode'
 import { useWebSocket } from '../../../composables/useWebSocket'
 import { replacementFor } from '../../../utils/servedChange'
 
@@ -146,6 +184,19 @@ function emptyModels(): RoleModels {
 const { listAllTools } = useProvidersApi()
 const { currentProfileId } = useProfile()
 const { fetchModels } = useAvailableModels()
+const { followupMode, setFollowupMode } = useFollowupMode()
+const altKeyLabel = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '')
+  ? '⌥'
+  : 'Alt+'
+
+async function saveFollowupMode(mode: FollowupMode) {
+  if (followupMode.value === mode) return
+  try {
+    await setFollowupMode(mode)
+  } catch (err) {
+    reportActionError("Couldn't save follow-up behavior.", err)
+  }
+}
 
 // State
 const loading = ref(false)

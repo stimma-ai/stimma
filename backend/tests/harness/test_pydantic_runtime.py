@@ -1362,3 +1362,43 @@ async def test_a_long_run_sheds_old_tool_output_before_dropping_steps(client, db
     finally:
         entry.models[0].max_context_tokens = window
         await actors.forget("default", chat_id)
+
+
+async def test_persisted_queue_drains_and_restart_interrupts_without_losing_queue(
+    client, db_session, local_chat, events, fake
+):
+    first = new_canary("restart-msg")
+    queued_next = new_canary("queued-next")
+    fake.script(
+        Reply(tool_calls=[ToolCall("run_code", {"code": SLOW_CODE.format(seconds=30)})]),
+        Reply(text="Restarted cleanly."),
+        Reply(text="Queued followup done."),
+    )
+    await send(client, local_chat, "run something slow")
+    await running_tool(db_session, local_chat, "run_code")
+
+    q = await client.post(
+        f"/api/chats/{local_chat}/queue",
+        json={"mode": "queue", "message_text": queued_next},
+    )
+    assert q.status_code == 200 and q.json()["status"] == "queued"
+
+    r = await client.post(
+        f"/api/chats/{local_chat}/restart",
+        json={"message_text": first},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["interrupted"] is True
+
+    # 3 agent_stopped events: 1 cancelled (original) + 1 completed (restart) + 1 completed (queued followup).
+    stopped = await turn_ends(events, local_chat, count=3, timeout=45)
+    assert [s["reason"] for s in stopped] == ["cancelled", "completed", "completed"]
+
+    assert (await client.get(f"/api/chats/{local_chat}/queue")).json()["items"] == []
+    assert replies(events, local_chat) == ["Restarted cleanly.", "Queued followup done."]
+    assert len(fake.find(first)) >= 1
+    assert len(fake.find(queued_next)) == 1
+    users = await items(db_session, local_chat, "user_message")
+    assert any(json.loads(u.item_metadata or "{}").get("stop_event") for u in users)
+    assert sum(1 for u in users if first in (u.message_text or "")) == 1
+    assert sum(1 for u in users if queued_next in (u.message_text or "")) == 1

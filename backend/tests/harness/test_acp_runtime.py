@@ -830,3 +830,44 @@ async def test_code_in_a_child_session_cant_delegate(client, db_session, chat, e
     assert [c.tool_name for c in calls] == ["delegate", "run_code"]
     assert "stimma.delegate() is gone" in results[calls[1].tool_call_id]
     assert "I couldn't hand it on." in results[calls[0].tool_call_id]
+
+
+async def test_persisted_queue_drains_and_restart_interrupts_without_losing_queue(
+    client, db_session, chat, events, fake
+):
+    fake.script([
+        [{"text": "Working..."}, {"wait_cancel": True}, {"text": "never"}],
+        [{"text": "Restarted on ACP."}],
+        [{"text": "Queued followup on ACP."}],
+    ])
+    await send(client, chat, "start off-track work")
+    await fake.wait("prompt")
+    await asyncio.sleep(0.2)
+
+    q = await client.post(
+        f"/api/chats/{chat}/queue",
+        json={"mode": "queue", "message_text": "then finish queued work"},
+    )
+    assert q.status_code == 200 and q.json()["status"] == "queued"
+
+    r = await client.post(
+        f"/api/chats/{chat}/restart",
+        json={"message_text": "switch direction now"},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["interrupted"] is True
+
+    stopped = await turn_ends(events, chat, count=3, timeout=45)
+    assert [s["reason"] for s in stopped] == ["cancelled", "completed", "completed"]
+    assert fake.log("cancel")
+    assert (await client.get(f"/api/chats/{chat}/queue")).json()["items"] == []
+
+    prompts = fake.log("prompt")
+    assert len(prompts) == 3
+    assert "switch direction now" in prompts[1]["text"]
+    assert "then finish queued work" in prompts[2]["text"]
+    texts = [r.message_text for r in await items(db_session, chat, "assistant_message") if r.message_text]
+    assert "never" not in texts
+    assert "Restarted on ACP." in texts and "Queued followup on ACP." in texts
+    users = await items(db_session, chat, "user_message")
+    assert any(json.loads(u.item_metadata or "{}").get("stop_event") for u in users)

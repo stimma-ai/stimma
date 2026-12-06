@@ -109,6 +109,12 @@ class Projection:
         for item in written:
             await session.refresh(item)
             await self.ws.broadcast("chat_item_created", {"chat_id": self.chat_id, "item": item.to_dict()})
+        if written:
+            await self.ws.broadcast("chat_queue_updated", {
+                "chat_id": self.chat_id,
+                "items": await inputs.queue_snapshot(session, self.chat_id),
+                "queue_version": inputs.bump_queue_version(self.chat_id),
+            })
         return written
 
     async def finish(self, session) -> None:
