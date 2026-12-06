@@ -232,7 +232,7 @@
                 />
               </div>
               <span class="text-[10px] text-content-muted whitespace-nowrap">
-                {{ formatTokenCount(llmUsage.prompt_tokens) }} / {{ formatTokenCount(contextLimit) }} tokens
+                {{ formatTokenCount(llmUsage.context_tokens) }} / {{ formatTokenCount(contextLimit) }} tokens
                 <span v-if="llmUsage.completion_tokens">(+{{ formatTokenCount(llmUsage.completion_tokens) }} out)</span>
               </span>
             </div>
@@ -6612,10 +6612,12 @@ function openTraceForItem(item) {
   }
 }
 
-// Context limit for this chat's model, from the model catalog (auto resolves to
-// its concrete model). Conservative 128k fallback when no catalog info exists.
+// Context limit for this chat's model: the window the harness last reported
+// (Claude Code, Antigravity and Stimma's own loop each say what they enforce),
+// else the model catalog (auto resolves to its concrete model), else 128k.
 const contextLimit = computed(() => {
-  return getResolvedModel(runChatSlug.value)?.max_context_tokens || 131072
+  return llmUsage.value?.context_window
+    || getResolvedModel(runChatSlug.value)?.max_context_tokens || 131072
 })
 
 const tokenUsagePercent = computed(() => {

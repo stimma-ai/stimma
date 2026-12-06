@@ -14,6 +14,7 @@ class TurnUsage:
         self.cache_write = 0
         self.reasoning = 0
         self.context = 0  # the last request's prompt size, when the driver reports it
+        self.context_window = 0  # the model's window, when the harness reports it
         self.seconds = 0.0
         self.model = ""
         self.windows: dict[str, float] = {}
@@ -27,6 +28,8 @@ class TurnUsage:
         self.reasoning += int(usage.get("reasoning_tokens") or 0)
         if usage.get("context_tokens"):
             self.context = int(usage["context_tokens"])
+        if usage.get("context_window"):
+            self.context_window = int(usage["context_window"])
         self.seconds += duration_ms / 1000.0
         if model:
             self.model = model
@@ -48,7 +51,9 @@ class TurnUsage:
             "elapsed_seconds": round(self.seconds, 2),
             "tokens_per_second": round(self.completion / self.seconds, 1) if self.seconds else 0,
             "estimated_prompt_tokens": 0,
-            "context_tokens": self.context or total_prompt,
+            # Never the summed prompt: a turn of many requests sums far past the window.
+            "context_tokens": self.context,
+            "context_window": self.context_window,
         }
 
     def broadcast(self, chat_id: int) -> dict:
