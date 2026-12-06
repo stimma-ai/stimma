@@ -45,7 +45,7 @@ const bundled = await build({
 const script = (Array.isArray(bundled) ? bundled : [bundled]).flatMap(x => x.output).find(x => x.type === 'chunk').code
 process.on('exit', () => rmSync(scratch, { recursive: true, force: true }))
 
-async function open(t, { slow = false, managed = false, media = fixture } = {}) {
+async function open(t, { slow = false, chunk = 2048, managed = false, media = fixture } = {}) {
   const requests = []
   const server = createServer((req, res) => {
     const path = new URL(req.url, 'http://test.invalid').pathname
@@ -59,7 +59,7 @@ async function open(t, { slow = false, managed = false, media = fixture } = {}) 
       let offset = 0
       const timer = setInterval(() => {
         if (offset >= bytes.length) { clearInterval(timer); res.end(); return }
-        res.write(bytes.subarray(offset, offset + 2048)); offset += 2048
+        res.write(bytes.subarray(offset, offset + chunk)); offset += chunk
       }, 20) // ~0.8 Mbps, deliberately below the medium rendition's bitrate.
       res.on('close', () => clearInterval(timer))
       return
@@ -109,6 +109,15 @@ test('fast playback starts at full quality from the first segment', { timeout: 3
   assert.deepEqual(requests.slice(0, 2), [{ variant: top, part: 'init.mp4' }, { variant: top, part: 'segment-0.m4s' }])
   await expect.poll(() => requests.filter(x => x.part.startsWith('segment-')).length).toBeGreaterThan(2)
   assert.ok(requests.every(x => x.variant === top), 'no segment drops below full quality on a fast connection')
+  await page.evaluate(() => window.player.destroy())
+  assert.deepEqual(await page.evaluate(() => window.failures), [])
+})
+
+test('a connection that keeps up with full quality stays there', { timeout: 30_000 }, async t => {
+  // ~3.3 Mbps: full quality arrives faster than it plays, without ABR headroom.
+  const { page, requests } = await open(t, { slow: true, chunk: 8192 })
+  await expect.poll(() => requests.filter(x => x.part.startsWith('segment-')).length, { timeout: 15_000 }).toBeGreaterThan(3)
+  assert.ok(requests.every(x => x.variant === 'medium'), JSON.stringify(requests))
   await page.evaluate(() => window.player.destroy())
   assert.deepEqual(await page.evaluate(() => window.failures), [])
 })
