@@ -373,6 +373,7 @@ def _reconstruct_agent_turns(
 ) -> list[dict[str, Any]]:
     """Group persisted ``tool_screen`` ChatItems into sequential turns with paired tool calls."""
     turns: list[dict[str, Any]] = []
+    turns_by_user_item_id: dict[int, dict[str, Any]] = {}
     current: Optional[dict[str, Any]] = None
     tool_calls_by_id: dict[str, dict[str, Any]] = {}
     turn_idx = 0
@@ -416,6 +417,8 @@ def _reconstruct_agent_turns(
                 "_last_item_at": created_iso,
             }
             turns.append(current)
+            if isinstance(item_id, int):
+                turns_by_user_item_id[item_id] = current
             tool_calls_by_id = {}
         elif current is None:
             continue
@@ -477,10 +480,19 @@ def _reconstruct_agent_turns(
                 current["_last_item_at"] = created_iso
         elif itype == "error":
             err_msg = getattr(item, "message_text", None) or "Turn error"
-            current["error"] = _clip(err_msg)
-            current["status"] = "error"
+            err_meta = _parse_json_dict(getattr(item, "item_metadata", None))
+            err_src_id = err_meta.get("source_item_id")
+            err_target = (
+                turns_by_user_item_id.get(err_src_id)
+                if isinstance(err_src_id, int)
+                else None
+            ) or current
+            err_target["error"] = _clip(err_msg)
+            err_target["status"] = "error"
+            if isinstance(err_meta.get("code"), str) and not err_target.get("error_code"):
+                err_target["error_code"] = err_meta["code"]
             if created_iso:
-                current["_last_item_at"] = created_iso
+                err_target["_last_item_at"] = created_iso
 
     last_index = len(turns) - 1
     for idx, turn in enumerate(turns):

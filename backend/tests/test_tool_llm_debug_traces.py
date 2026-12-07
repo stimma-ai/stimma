@@ -674,6 +674,14 @@ class TestDeveloperModeTraceGuard:
             s.add_all([u_failed, u_queued])
             await s.flush()
             cid, u_failed_id, u_queued_id = chat.id, u_failed.id, u_queued.id
+            # Persisted error row written AFTER the queued message, pointing to u_failed via source_item_id.
+            s.add(ChatItem(
+                chat_id=chat.id,
+                item_type="error",
+                message_text="Upstream 500",
+                item_metadata=json.dumps({"code": "upstream_error", "source_item_id": u_failed_id}),
+                created_at=base_time + timedelta(seconds=2),
+            ))
             await s.commit()
 
         prompt_assistant.record_turn_start(
