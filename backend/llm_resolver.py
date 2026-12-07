@@ -935,6 +935,10 @@ async def resolve_role_effort(
     """
     if role not in ROLE_TIERS:
         return None
+    # The Fast slot (quick_task / tool_assistant) is Stimma-managed so interactive
+    # quick tasks never inherit a stale or high effort override.
+    if slot_for_role(role) == "fast":
+        return None
     if project_effort is None and project_id is not None:
         project_effort = await _project_role_effort(role, project_id)
     if project_effort:

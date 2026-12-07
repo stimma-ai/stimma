@@ -1313,7 +1313,8 @@ async def attach(actor, db_session, chat, route) -> bool:
     else:
         context = kind.correlation
     current.begin_turn(system_prompt=await system_prompt(db_session, chat), agent_context=context,
-                       floor=scoped.history_floor(chat))
+                       floor=scoped.history_floor(chat),
+                       temperature=kind.temperature if kind is not None else None)
     # The context block isn't part of the rebuilt history, so every turn carries it.
     actor.context_digest = None
     return False

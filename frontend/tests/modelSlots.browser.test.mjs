@@ -82,6 +82,9 @@ test('Agent settings show two model rows, Agent and Fast, each on its own defaul
   await expect(fast).toContainText('Fast')
   await expect(fast).toContainText('Tool screen, Fluent, and quick tasks.')
   await expect(fast).toContainText('Haiku 9')
+  // Agent keeps the effort picker; Fast is Stimma-managed with only the model picker.
+  await expect(agent.getByRole('button')).toHaveCount(2)
+  await expect(fast.getByRole('button')).toHaveCount(1)
   for (const gone of ['Quick Tasks', 'Tool Screen', 'New Chats', 'Flows']) {
     await expect(page.getByText(gone, { exact: true })).toHaveCount(0)
   }
@@ -90,6 +93,7 @@ test('Agent settings show two model rows, Agent and Fast, each on its own defaul
 test('picking a Fast model saves only the Fast slot', async t => {
   const { page, state } = await boot(t, 'agent')
   await page.locator('[data-model-slot="fast"]').getByRole('button').first().click()
+  await page.getByRole('listbox').locator('[data-dropdown-more]').click()
   await page.getByRole('option', { name: /Opus 9\.1/ }).last().click()
   await expect.poll(() => state.agentPatches.length).toBe(1)
   expect(state.agentPatches[0]).toEqual({ models: { fast: { model: OPUS, effort: null } } })

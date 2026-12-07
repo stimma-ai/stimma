@@ -209,6 +209,12 @@ async def update_project(
     if request.agent_tool_config is not None:
         import json
         project.agent_tool_config = json.dumps(request.agent_tool_config)
+    prev_fast = (
+        project.quick_task_model_slug,
+        project.tool_assistant_model_slug,
+        project.quick_task_effort,
+        project.tool_assistant_effort,
+    )
     for column in PROJECT_MODEL_COLUMNS:
         value = getattr(request, column)
         if value is not None:
@@ -218,9 +224,23 @@ async def update_project(
         value = getattr(request, column)
         if value is not None:
             setattr(project, column, value or None)
+    next_fast = (
+        project.quick_task_model_slug,
+        project.tool_assistant_model_slug,
+        project.quick_task_effort,
+        project.tool_assistant_effort,
+    )
     project.updated_at = datetime.utcnow()
     await session.commit()
     await session.refresh(project)
+    if next_fast != prev_fast:
+        from core.profile_context import get_current_profile
+        from prompt_programs import session as fluent_session
+        await fluent_session.end_all_sessions(
+            profile_id=get_current_profile(),
+            project_id=project_id,
+            reason="project_settings_updated",
+        )
     result = await _serialize_project(project, session)
     await ws_manager.broadcast("project_updated", {"project": result.model_dump()})
     return result

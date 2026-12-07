@@ -75,6 +75,40 @@ def _to_first_person(text: str) -> str:
     return out
 
 
+def _format_example_for_unified(intro: str, raw_reply: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+    """Convert a legacy reader.py worked example (list slots / integer part refs) into the exact
+    ``ParsedPrompt`` map + stable-ID shape used in unified sessions so the system prompt never
+    contradicts itself."""
+    fixed_intro = _to_first_person(intro)
+    fixed_intro = re.sub(r"⟨(\d+):", r"⟨s\1:", fixed_intro)
+    fixed_intro = re.sub(r"\{L(\d+):", r"{l\1:", fixed_intro)
+    fixed_intro = re.sub(r"\bpart (\d+)\b", r"s\1", fixed_intro)
+
+    out_slots: Dict[str, Any] = {}
+    for item in raw_reply.get("slots") or []:
+        if not isinstance(item, dict):
+            continue
+        n = item.get("n")
+        sid = f"s{n}" if isinstance(n, int) else str(item.get("id") or "s1")
+        slot_copy = copy.deepcopy(item)
+        slot_copy.pop("n", None)
+        kind_name = slot_copy.get("kind")
+        if isinstance(kind_name, str) and isinstance(slot_copy.get(kind_name), dict):
+            kobj = slot_copy[kind_name]
+            for ref_key in ("clothes_part", "face_part"):
+                if ref_key in kobj:
+                    rv = kobj[ref_key]
+                    kobj[ref_key] = f"s{rv}" if isinstance(rv, int) and rv > 0 else ""
+        out_slots[sid] = slot_copy
+
+    out_lists: Dict[str, str] = {}
+    for item in raw_reply.get("lists") or []:
+        if isinstance(item, dict) and isinstance(item.get("n"), int) and isinstance(item.get("label"), str):
+            out_lists[f"l{item['n']}"] = item["label"]
+
+    return fixed_intro, {"slots": out_slots, "lists": out_lists}
+
+
 def _render_spec1_reader(vocab: Any) -> str:
     """Render Specification 1 (slot & list analysis + full vocabulary catalog) in Markdown."""
     from prompt_programs import reader
@@ -94,6 +128,10 @@ def _render_spec1_reader(vocab: Any) -> str:
     one = "".join(" " + k.one for k in kinds if k.one)
     every_part = _to_first_person(
         reader.EVERY_PART.replace("{no_category}", no_cat).replace("{one}", one)
+    ).replace("{Ln: ...}", "{lN: ...}")
+    engine_sections = (
+        _to_first_person(reader.ENGINE_SECTIONS).rstrip()
+        + '\n  "free": {"about": "...", "lists": []}'
     )
     details = [
         f"### {_to_first_person(k.details_heading)}\n"
@@ -104,29 +142,30 @@ def _render_spec1_reader(vocab: Any) -> str:
     examples: List[str] = []
     for k in kinds:
         for e in k.examples:
+            fixed_intro, fixed_reply = _format_example_for_unified(e["intro"], e["reply"])
             reply = (
-                json.dumps(e["reply"], ensure_ascii=False, indent=e.get("indent"))
+                json.dumps(fixed_reply, ensure_ascii=False, indent=e.get("indent"))
                 if e.get("indent")
-                else json.dumps(e["reply"], ensure_ascii=False)
+                else json.dumps(fixed_reply, ensure_ascii=False)
             )
-            examples.append(f"{_to_first_person(e['intro'])}\n```json\n{reply}\n```")
+            examples.append(f"{fixed_intro}\n```json\n{reply}\n```")
 
     blocks = [
         "## Specification 1: Slot & List Analysis (`slots` and `lists`)\n\n"
         f"For each tagged slot (`⟨sN: words⟩`), return an object under `\"slots\"[\"sN\"]` saying what it is "
-        f"and how it varies. Each slot's kind-specific fields go inside an object named after its kind: {objects}. "
+        f"and how it varies. Each slot's kind-specific fields go inside a sibling nested object named after its kind: {objects}. "
         "For each tagged choice list (`{lN: a|b}`), return a concise 1–2 word label string under `\"lists\"[\"lN\"]`. "
         "When a person field references another slot (like `clothes_part` or `face_part`), reference that slot's "
-        "stable ID (e.g. `\"s2\"`).",
+        "stable ID (e.g. `\"s2\"`, or `\"\"` when none).",
         "### Slot Kinds (`kind`)\n" + "\n".join(recognize),
         "### Kind-Specific Fields\n\n" + "\n\n".join(sections),
-        "### Engine Kinds (`list` and `free`)\n" + _to_first_person(reader.ENGINE_SECTIONS),
+        "### Engine Kinds (`list` and `free`)\n" + engine_sections,
         "### Fields on Every Slot\n" + every_part,
         *details,
         "### Vocabulary Catalog (`Lists`)\n```text\n" + vocab.catalog() + "\n```",
     ]
     if examples:
-        blocks.append("### Worked Kind Examples\n\n" + "\n\n".join(examples))
+        blocks.append("### Worked Kind Examples (`slots` & `lists` Portion)\n\n" + "\n\n".join(examples))
     return "\n\n".join(blocks)
 
 
@@ -200,7 +239,7 @@ def _render_spec4_writer(vocab: Any) -> str:
         "### Writing Rules\n" + "\n".join(f"- {x}" for x in rules),
         "### Per-Variant Seed Guidelines\n" + "\n".join(f"- {x}" for x in seed_rules),
         "### Streaming Output Format (`jsonl`)\n"
-        "Stream one JSON object per line inside a single fenced `jsonl` block (start streaming immediately rather than pre-planning all variants upfront):\n"
+        "Respond immediately with no deliberation or upfront planning — begin the fenced `jsonl` block right away and generate each variant on the fly as you reach its seed. Stream one JSON object per line inside a single fenced `jsonl` block:\n"
         '1. On Turn 1 only, first line summarizing what my prompt fixes that no variant may contradict '
         '(time of day, light, weather, season, place, who and how many, framing, medium, or style): `{"fixed": "..."}`\n'
         '2. One line per variant, in numbered order: `{"n": 1, "text": "...", "idea": "..."}` '
@@ -344,6 +383,7 @@ class ParseState:
     # Stable ID -> last words/mode seen so we know what the user edited
     slot_words: Dict[str, str] = field(default_factory=dict)
     slot_modes: Dict[str, Optional[str]] = field(default_factory=dict)
+    slot_wider_kinds: Dict[str, str] = field(default_factory=dict)
     list_texts: Dict[str, str] = field(default_factory=dict)
     # Prompt-wide & per-slot age readings (keyed by stable slot ID)
     ages_anyone: Optional[str] = None
@@ -608,14 +648,26 @@ def build_initial_parse_prompt(
             '{\n'
             '  "slots": {\n'
             '    "s1": {\n'
-            '      "kind": "<person | animal | camera | light | list | free | ...>",\n'
+            '      "kind": "animal",\n'
             '      "label": "<2-3 word label>",\n'
-            '      "names": "kind | one",\n'
-            '      "category": "<exact category span from slot words, or empty>",\n'
-            '      "lead": "<exact hanging prefix before slot, or empty>",\n'
+            '      "names": "kind",\n'
+            '      "category": "",\n'
+            '      "lead": "a",\n'
             '      "brief": false,\n'
             '      "kind_of": "",\n'
-            '      "<kind_id>": { "...kind-specific fields from Specification 1..." }\n'
+            '      "wider_kind": "animal",\n'
+            '      "animal": { "noun": "...", "vary": ["breed", "life_stage"], "type": "", "breed": "", "stated": {} }\n'
+            '    },\n'
+            '    "s2": {\n'
+            '      "kind": "free",\n'
+            '      "label": "<2-3 word label>",\n'
+            '      "names": "kind",\n'
+            '      "category": "<exact replaceable category word(s) from the slot, or empty>",\n'
+            '      "lead": " in",\n'
+            '      "brief": false,\n'
+            '      "kind_of": "",\n'
+            '      "wider_kind": "",\n'
+            '      "free": { "about": "<concise description>", "lists": [] }\n'
             '    }\n'
             '  },\n'
             '  "lists": {\n'
@@ -641,11 +693,16 @@ def build_initial_parse_prompt(
             f'{roles_field}\n'
             '}\n'
             '```\n\n'
-            'Every slot must include its matching nested object named after its `"kind"` using exact Specification 1 keys:\n'
-            '- `"kind": "person"` -> `"person": {"noun": "<exact word from the slot naming the person>", "presentation": "", "stated": {}, ...}`\n'
-            '- `"kind": "list"` -> `"list": {"list": "<exact catalog id>", "stated": ""}`\n'
-            '- `"kind": "free"` -> `"free": {"about": "<concise description>", "lists": ["<optional catalog ids>"]}`\n'
-            '- Any other kind -> `"<kind>": { ... }` using its Specification 1 fields.'
+            'Key field rules (from Specification 1):\n'
+            '- `"names"`: use `"kind"` for almost all slots (any generic noun, role, place, setting, activity, pose, clothing, animal, etc. — e.g. `cat`, `setting`, `activity`, `woman`, `hat`). Use `"one"` **only** for a unique named entity (e.g. `"Eiffel Tower"`, `"Sherlock Holmes"`, `"Mona Lisa"`) or if I explicitly asked to flesh it out.\n'
+            '- `"category"`: for `"free"` (and other non-`person`/`animal`/`list`) slots with `"names": "kind"`, copy the replaceable category word(s) from inside the slot verbatim (e.g. `"setting"` for `⟨setting⟩`, `"activity"` for `⟨activity⟩`, `"clothing"` for `⟨clothing slightly open⟩`). Leaving `"category": ""` forces every variant to keep those words literally! Leave `"category": ""` for `person`, `animal`, `list`, or `"names": "one"`.\n'
+            '- `"lead"`: per Specification 1, only hanging joining words, articles, or punctuation right before the slot that would be left dangling if the slot were omitted (e.g. `"a"`, `" in"`, `" with a"`, `","`); never content words; `""` when nothing would hang.\n'
+            '- `"suggest.phrases"`: ONLY exact substrings currently outside `<slots>`/`{lists}`; return `[]` if nothing outside slots needs varying.\n\n'
+            'Every slot must include its matching sibling nested object named after its `"kind"` (`"person"`, `"animal"`, `"camera"`, `"light"`, `"list"`, or `"free"`) using exact Specification 1 keys:\n'
+            '- `"kind": "person"` -> `"person": {"noun": "<exact word from the slot naming the person>", "vary": ["..."], "presentation": "", "stated": {}, ...}`\n'
+            '- `"kind": "animal"` -> `"animal": {"noun": "<exact word from the slot naming the animal>", "vary": ["breed", "life_stage"] or ["life_stage"], "type": "", "breed": "<breed list id from Vocabulary Catalog or empty>", "stated": {}}` (if `"breed"` is empty `""`, include `"life_stage"` in `"vary"`; use `"species"` in `"vary"` ONLY for broad words like `"pet"`/`"animal"`/`"bird"`, and set `"type"`; for a specific animal like `"dog"`, `"cat"`, `"frog"`, `"tiger"`, NEVER include `"species"` in `"vary"`!)\n'
+            '- `"kind": "list"` -> `"list": {"list": "<exact catalog id>", "about": "...", "presentation": ""}`\n'
+            '- `"kind": "free"` -> `"free": {"about": "<concise description>", "lists": ["<optional catalog ids>"]}`'
         )
     else:
         schema_hint = (
@@ -760,6 +817,8 @@ def build_delta_parse_prompt(
         "Please return **only what's new or changed** in your analysis using the same fenced `json` shape:\n"
         '- In `"slots"` and `"lists"`, include entries **only** for new parts, edited parts, or existing parts '
         "whose reading genuinely changes because of this edit — omit unchanged parts so my earlier readings stay locked in.\n"
+        '- Keep each slot\'s top-level fields (`"kind"`, `"label"`, `"names"`, `"category"`, `"lead"`, `"wider_kind"`) '
+        'alongside its sibling nested object named after `"kind"` (e.g. `"animal": {...}` with `"life_stage"` in `"vary"` when `"breed"` is `""`, `"person": {...}`, `"list": {...}`, or `"free": {"about": "...", "lists": []}`).\n'
         '- Include `"ages"` or `"suggest"` only if they need to change; otherwise omit them.\n'
     )
     if need_input_roles:
@@ -865,9 +924,20 @@ def _broken_link_sids(
     state: ParseState,
     active_sids: set,
     edited_ids: Sequence[str],
+    current_prompt: str = "",
 ) -> List[str]:
-    """Return active slot IDs whose stored reading links to a target slot that disappeared or was edited."""
+    """Return active slot IDs whose stored reading links to a target slot that disappeared or was edited,
+    or whose ``about`` description explicitly depends on a removed/edited slot's words."""
     edited_set = set(edited_ids)
+    # Collect words of slots that were removed or changed (and are no longer present in the prompt).
+    removed_words: List[str] = []
+    prompt_lower = current_prompt.lower()
+    for prev_sid, prev_words in state.slot_words.items():
+        if prev_sid not in active_sids or prev_sid in edited_set:
+            w = (prev_words or "").strip().lower()
+            if len(w) >= 3 and (not prompt_lower or not re.search(rf"\b{re.escape(w)}\b", prompt_lower)):
+                removed_words.append(w)
+
     broken: List[str] = []
     for s_id in sorted(active_sids):
         prev_r = state.readings.get(s_id)
@@ -877,18 +947,98 @@ def _broken_link_sids(
         obj = prev_r.get(kind) if isinstance(kind, str) and isinstance(prev_r.get(kind), dict) else None
         if not obj:
             continue
+        hit = False
         for val in obj.values():
             if isinstance(val, dict) and set(val) == {"sid", "words"}:
                 target_sid = val.get("sid")
                 if target_sid not in active_sids or target_sid in edited_set:
-                    broken.append(s_id)
+                    hit = True
                     break
+        if not hit and removed_words:
+            about = str(obj.get("about") or "").lower()
+            if about and any(re.search(rf"\b{re.escape(rw)}\b", about) for rw in removed_words):
+                hit = True
+        if hit:
+            broken.append(s_id)
     return broken
 
 
 def _semantic_reading(r: Dict[str, Any]) -> Dict[str, Any]:
     """Return a reading stripped of transient positional/seen metadata for stability comparison."""
     return {k: v for k, v in r.items() if k not in ("n", "seen")}
+
+
+_SLOT_ENVELOPE_KEYS = frozenset({
+    "kind", "label", "names", "category", "lead", "brief", "kind_of", "wider_kind", "n", "id", "context",
+})
+
+
+def _normalize_slot_shape(
+    raw: Dict[str, Any],
+    seg_words: str = "",
+    *,
+    allow_label_fallback: bool = False,
+) -> Dict[str, Any]:
+    """Repair pure structural nesting slips from local models without guessing semantics.
+
+    Handles:
+    1. Inverted nesting where a model wraps the entire slot inside its kind key
+       (e.g. ``{"animal": {"kind": "animal", "label": "cat", "noun": "cat", ...}}``).
+    2. Flat ``"free"`` slots that put ``"about"``/``"lists"`` at top level instead of inside
+       ``"free": {...}`` (and on the final non-strict retry, falls back to ``label``/``seg_words``
+       rather than degrading the slot to ``"couldn't vary this"``).
+    3. Flat ``"list"`` slots that placed the catalog id directly at ``"list": "catalog.id"``.
+    """
+    from prompt_programs.vocab import vocabulary
+
+    kind_names = set(vocabulary().kind_names())
+    out = dict(raw)
+
+    # 1. Unwrap inverted nesting: {"<kind>": {"kind": "<kind>", "label": ..., ...}}
+    if not (isinstance(out.get("kind"), str) and out["kind"] in kind_names):
+        nested_kinds = [k for k, v in out.items() if k in kind_names and isinstance(v, dict)]
+        if len(nested_kinds) == 1:
+            nk = nested_kinds[0]
+            inner = out[nk]
+            unwrapped: Dict[str, Any] = {}
+            for ek in ("kind", "label", "names", "category", "lead", "brief", "kind_of", "wider_kind", "n"):
+                if ek in out:
+                    unwrapped[ek] = out[ek]
+                elif ek in inner:
+                    unwrapped[ek] = inner[ek]
+            resolved_kind = unwrapped.get("kind") if isinstance(unwrapped.get("kind"), str) and unwrapped.get("kind") in kind_names else nk
+            unwrapped["kind"] = resolved_kind
+            if isinstance(inner.get(resolved_kind), dict):
+                kind_obj = dict(inner[resolved_kind])
+            else:
+                kind_obj = {k: v for k, v in inner.items() if k not in _SLOT_ENVELOPE_KEYS}
+            if kind_obj:
+                unwrapped[resolved_kind] = kind_obj
+            out = unwrapped
+
+    kind = out.get("kind")
+    # 2. Flat "free" slot missing nested "free": {"about": ..., "lists": [...]}
+    if kind == "free" and not isinstance(out.get("free"), dict):
+        about_raw = out.get("about") if isinstance(out.get("about"), str) else ""
+        raw_lists = out.get("lists") if isinstance(out.get("lists"), list) else []
+        if about_raw.strip() or raw_lists:
+            out["free"] = {"about": about_raw.strip() or seg_words, "lists": raw_lists}
+        elif allow_label_fallback:
+            lbl_raw = out.get("label") if isinstance(out.get("label"), str) else ""
+            about = lbl_raw.strip() or seg_words
+            if about:
+                out["free"] = {"about": about, "lists": []}
+    # 3. Flat "list" slot with string catalog id at top-level "list"
+    elif kind == "list" and isinstance(out.get("list"), str) and out["list"].strip():
+        about_raw = out.get("about") if isinstance(out.get("about"), str) else ""
+        if not about_raw.strip():
+            about_raw = out.get("label") if isinstance(out.get("label"), str) else ""
+        out["list"] = {
+            "list": out["list"].strip(),
+            "about": about_raw.strip() or seg_words,
+        }
+
+    return out
 
 
 def _extract_raw_maps(
@@ -908,18 +1058,18 @@ def _extract_raw_maps(
                 continue
             key = str(k).strip().lower()
             if key in sid_to_n:
-                raw_slots_map[key] = v
+                raw_slots_map[key] = _normalize_slot_shape(v)
             elif key.isdigit() and int(key) in slot_ids:
-                raw_slots_map[slot_ids[int(key)]] = v
+                raw_slots_map[slot_ids[int(key)]] = _normalize_slot_shape(v)
     elif isinstance(raw_slots_in, list):
         for item in raw_slots_in:
             if not isinstance(item, dict):
                 continue
             item_id = str(item.get("id") or "").strip().lower()
             if item_id in sid_to_n:
-                raw_slots_map[item_id] = item
+                raw_slots_map[item_id] = _normalize_slot_shape(item)
             elif isinstance(item.get("n"), int) and item["n"] in slot_ids:
-                raw_slots_map[slot_ids[item["n"]]] = item
+                raw_slots_map[slot_ids[item["n"]]] = _normalize_slot_shape(item)
 
     raw_lists_in = got.get("lists")
     raw_lists_map: Dict[str, str] = {}
@@ -1007,9 +1157,10 @@ def _validate_delta_response(
     for sid, raw_slot in raw_slots_map.items():
         n = sid_to_n[sid]
         seg = segs_by_slot_n[n]
-        prepared = _normalize_part_refs(raw_slot, sid_to_n)
-        prepared["n"] = n
         slot_strict = strict or (strict_slot_ids is not None and sid in strict_slot_ids)
+        shaped = _normalize_slot_shape(raw_slot, seg.words, allow_label_fallback=not slot_strict)
+        prepared = _normalize_part_refs(shaped, sid_to_n)
+        prepared["n"] = n
         try:
             checked = reader.check_slot(
                 prepared,
@@ -1206,6 +1357,24 @@ def _sync_caches(
         kind = str(ph.get("kind") or "").strip()
         if text:
             state.kind_cache[(norm_prompt, text)] = kind
+    # Also index every parsed slot's words -> wider_kind so FluentSlotList's per-slot
+    # /suggest-kind prefetch costs 0 LLM calls instead of firing extra parent turns.
+    for n, s_id in slot_ids.items():
+        seg = segs_by_slot_n.get(n)
+        r = state.readings.get(s_id)
+        if seg is None or not isinstance(r, dict):
+            continue
+        words = str(seg.words or "").strip()
+        if not words:
+            continue
+        if s_id in state.slot_wider_kinds:
+            wk = state.slot_wider_kinds[s_id]
+        else:
+            raw_ko = str(r.get("kind_of") or "").strip()
+            wk = suggest_mod._kind(raw_ko) if raw_ko else ""
+            if wk.lower() in (suggest_mod.NO_KIND, words.lower()):
+                wk = ""
+        state.kind_cache[(norm_prompt, words.lower())] = wk
     return shown_suggest
 
 
@@ -1411,10 +1580,27 @@ async def ensure_parsed(
                 state.pending_modes.pop(prompt_key, None)
                 state.pending_img_count.pop(prompt_key, None)
         if for_suggest:
-            if previous_suggest and state.raw_suggest:
-                checked = suggest_mod.check_suggestions(raw_prompt, state.raw_suggest, previous_suggest)
-                return {"ok": True, "cached": True, "suggest": suggest_mod.shown(checked, previous_suggest), "session_id": sid}
+            res_sid = res.get("session_id") if isinstance(res, dict) else None
+            res_state = (
+                fluent_session.parse_state(cleaned_scope, profile_id=profile_id, session_id=res_sid)
+                if res_sid and res_sid != sid
+                else state
+            )
+            if previous_suggest and res_state.raw_suggest:
+                checked = suggest_mod.check_suggestions(raw_prompt, res_state.raw_suggest, previous_suggest)
+                return {
+                    "ok": True,
+                    "cached": True,
+                    "suggest": suggest_mod.shown(checked, previous_suggest),
+                    "session_id": res_sid or sid,
+                }
             return res
+        res_sid = res.get("session_id") if isinstance(res, dict) else None
+        if res_sid and res_sid != sid:
+            sid = res_sid
+            state = fluent_session.parse_state(cleaned_scope, profile_id=profile_id, session_id=sid)
+            reader_cache = fluent_session.reader_cache(cleaned_scope, profile_id=profile_id, session_id=sid)
+            ages_cache = fluent_session.ages_cache(cleaned_scope, profile_id=profile_id, session_id=sid)
         if _active_hit_ready():
             if clean_modes != state.active_modes:
                 _sync_caches(
@@ -1452,26 +1638,33 @@ async def ensure_parsed(
             state.pending_img_count.pop(prompt_key, None)
             return _active_suggest_reply()
 
-        slot_ids, list_ids, new_ids, edited_ids, mode_changed_ids = _assign_stable_ids(state, parsed, eff_modes)
+        cur_sid = sid
+        cur_state = state
+        cur_reader_cache = reader_cache
+        cur_ages_cache = ages_cache
+
+        slot_ids, list_ids, new_ids, edited_ids, mode_changed_ids = _assign_stable_ids(cur_state, parsed, eff_modes)
         tagged = render_tagged(parsed, slot_ids, list_ids)
-        is_initial = (not state.has_parsed) or force
+        is_initial = (not cur_state.has_parsed) or force
         active_sids = set(slot_ids.values())
         active_lids = set(list_ids.values())
-        broken_link_ids = [] if is_initial else _broken_link_sids(state, active_sids, edited_ids)
+        broken_link_ids = [] if is_initial else _broken_link_sids(
+            cur_state, active_sids, edited_ids, current_prompt=masked_prompt,
+        )
 
         required_slots = set(slot_ids.values()) if is_initial else (
             (set(new_ids) | set(edited_ids) | set(mode_changed_ids) | set(broken_link_ids)) & active_sids
         )
         # Also require any slot whose prior reading is missing/degraded.
         for s_id in slot_ids.values():
-            prev_r = state.readings.get(s_id)
+            prev_r = cur_state.readings.get(s_id)
             if prev_r is None or prev_r.get("degraded"):
                 required_slots.add(s_id)
         required_lists = set(list_ids.values()) if is_initial else (
             (set(new_ids) | set(edited_ids)) & active_lids
         )
         for l_id in list_ids.values():
-            if l_id not in state.list_labels:
+            if l_id not in cur_state.list_labels:
                 required_lists.add(l_id)
 
         need_input_roles = bool(eff_img_count > 0 and (is_initial or not _roles_ready(eff_img_count)))
@@ -1485,8 +1678,13 @@ async def ensure_parsed(
             n_slots = len(slot_ids)
             label = f"Parse prompt ({n_slots} slot{'s' if n_slots != 1 else ''})"
         else:
+            retry_sids = [
+                s_id for s_id in sorted(required_slots)
+                if s_id not in new_ids and s_id not in edited_ids
+                and s_id not in mode_changed_ids and s_id not in broken_link_ids
+            ]
             user_text = build_delta_parse_prompt(
-                state.last_tagged, tagged, new_ids, edited_ids, mode_changed_ids,
+                cur_state.last_tagged, tagged, new_ids, [*edited_ids, *retry_sids], mode_changed_ids,
                 slot_ids, eff_modes, parsed, elements="",
                 broken_link_ids=broken_link_ids,
                 input_image_count=eff_img_count,
@@ -1495,8 +1693,56 @@ async def ensure_parsed(
             op = "parse_prompt_delta"
             label = "Update parsed prompt (delta)"
 
+        # Instantaneous zero-LLM context rollover before sending a turn that would cross budget.
+        rolled_over = False
+        prior_readings_exact: Dict[Tuple[int, str, Optional[str]], Dict[str, Any]] = {}
+        prior_readings_by_slot: Dict[Tuple[str, Optional[str]], Dict[str, Any]] = {}
+        if ask is None:
+            new_sid, rolled_over = await fluent_session.rollover_parent_if_needed(
+                cleaned_scope,
+                user_text,
+                profile_id=profile_id,
+                project_id=project_id,
+                session_id=cur_sid,
+                image_count=eff_img_count,
+            )
+            if rolled_over and new_sid and new_sid != cur_sid:
+                for old_n, old_s_id in cur_state.slot_ids.items():
+                    old_r = cur_state.readings.get(old_s_id)
+                    if isinstance(old_r, dict) and not old_r.get("degraded"):
+                        old_w = cur_state.slot_words.get(old_s_id, "")
+                        old_m = cur_state.slot_modes.get(old_s_id)
+                        prior_readings_exact[(old_n, old_w, old_m)] = old_r
+                        prior_readings_by_slot.setdefault((old_w, old_m), old_r)
+                cur_sid = new_sid
+                cur_state = fluent_session.parse_state(cleaned_scope, profile_id=profile_id, session_id=cur_sid)
+                cur_reader_cache = fluent_session.reader_cache(
+                    cleaned_scope, profile_id=profile_id, session_id=cur_sid,
+                )
+                cur_ages_cache = fluent_session.ages_cache(
+                    cleaned_scope, profile_id=profile_id, session_id=cur_sid,
+                )
+                slot_ids, list_ids, new_ids, edited_ids, mode_changed_ids = _assign_stable_ids(
+                    cur_state, parsed, eff_modes,
+                )
+                tagged = render_tagged(parsed, slot_ids, list_ids)
+                is_initial = True
+                active_sids = set(slot_ids.values())
+                active_lids = set(list_ids.values())
+                broken_link_ids = []
+                required_slots = set(active_sids)
+                required_lists = set(active_lids)
+                need_input_roles = bool(eff_img_count > 0)
+                user_text = build_initial_parse_prompt(
+                    masked_prompt, tagged, slot_ids, list_ids, eff_modes, parsed,
+                    elements="", input_image_count=eff_img_count,
+                )
+                op = "parse_prompt"
+                n_slots = len(slot_ids)
+                label = f"Parse prompt ({n_slots} slot{'s' if n_slots != 1 else ''})"
+
         parent_ask = ask or fluent_session.parent_ask(
-            cleaned_scope, profile_id=profile_id, session_id=sid, op=op, label=label,
+            cleaned_scope, profile_id=profile_id, session_id=cur_sid, op=op, label=label,
         )
 
         # Call parent with one conversational retry on malformed JSON or validation errors,
@@ -1522,6 +1768,17 @@ async def ensure_parsed(
                 turn_prompt = (
                     "I couldn't apply your last JSON reply because of these issues:\n"
                     f"{issue_list}\n\n"
+                    'Reminder: each slot under `"slots"` MUST keep `"kind"`, `"label"`, `"names"` (`"kind"` or `"one"`), '
+                    '`"category"`, `"lead"`, `"brief"`, `"kind_of"`, `"wider_kind"` at the top level of the slot object, '
+                    'with its kind-specific fields in a sibling nested object named after `"kind"` (do NOT put `"kind"`/`"label"`/`"names"` inside the nested object):\n'
+                    "```json\n"
+                    '{"slots": {"s1": {"kind": "animal", "label": "cat", "names": "kind", "category": "", "lead": "", '
+                    '"brief": false, "kind_of": "", "wider_kind": "animal", '
+                    '"animal": {"noun": "cat", "vary": ["life_stage"], "type": "", "breed": "", "stated": {}}}, '
+                    '"s2": {"kind": "free", "label": "setting", "names": "kind", "category": "setting", "lead": "", '
+                    '"brief": false, "kind_of": "", "wider_kind": "", '
+                    '"free": {"about": "the setting", "lists": []}}}}\n'
+                    "```\n"
                     "Please return a corrected fenced `json` block fixing those fields."
                 )
             reply = await parent_ask(
@@ -1548,6 +1805,18 @@ async def ensure_parsed(
                 require_input_roles=(need_input_roles and acc_val_roles is None),
                 strict_slot_ids=(set(acc_val_slots.keys()) if attempt > 0 else None),
             )
+            raw_slots_for_wk, _ = _extract_raw_maps(got, slot_ids, list_ids)
+            from prompt_programs import suggest as _suggest_mod
+            sid_to_n_wk = {s_id: n for n, s_id in slot_ids.items()}
+            segs_wk = {n: seg for kind, n, seg in _marked_parts(parsed) if kind == "slot"}
+            for wk_sid, wk_raw in raw_slots_for_wk.items():
+                if isinstance(wk_raw, dict) and "wider_kind" in wk_raw:
+                    raw_wk = str(wk_raw.get("wider_kind") or "").strip()
+                    norm_wk = _suggest_mod._kind(raw_wk) if raw_wk else ""
+                    sw = str(segs_wk[sid_to_n_wk[wk_sid]].words or "").strip()
+                    if norm_wk.lower() in (_suggest_mod.NO_KIND, sw.lower()):
+                        norm_wk = ""
+                    cur_state.slot_wider_kinds[wk_sid] = norm_wk
             if attempt == 0:
                 val_slots, val_lists, parsed_ages, raw_suggest, parsed_roles = (
                     cur_slots, cur_lists, cur_ages, cur_suggest, cur_roles,
@@ -1587,10 +1856,28 @@ async def ensure_parsed(
         for n, s_id in slot_ids.items():
             seg = segs_by_slot_n[n]
             now_seen = reader.seen_in(parsed, seg)
-            prev_r = state.readings.get(s_id)
+            prev_r = cur_state.readings.get(s_id)
             if s_id in val_slots:
                 new_r = val_slots[s_id]
+                carry_r = (
+                    prior_readings_exact.get((n, seg.words, eff_modes.get(n)))
+                    or prior_readings_by_slot.get((seg.words, eff_modes.get(n)))
+                ) if rolled_over else None
                 if (
+                    rolled_over
+                    and carry_r is not None
+                    and _semantic_reading(carry_r) == _semantic_reading(new_r)
+                ):
+                    # Parent rolled over due to context budget, and the fresh parent produced the
+                    # exact same semantic reading: keep seen/scene intact so existing slot pools stay put!
+                    prev_seen = carry_r.get("seen") if isinstance(carry_r.get("seen"), dict) else now_seen
+                    kept_seen = {
+                        **prev_seen,
+                        "rest": now_seen["rest"],
+                        "read_rest": prev_seen.get("read_rest", prev_seen.get("rest", now_seen["rest"])),
+                    }
+                    cur_state.readings[s_id] = {**new_r, "n": n, "seen": kept_seen}
+                elif (
                     not is_initial
                     and prev_r is not None
                     and not prev_r.get("degraded")
@@ -1607,7 +1894,7 @@ async def ensure_parsed(
                         "rest": now_seen["rest"],
                         "read_rest": prev_seen.get("read_rest", prev_seen.get("rest", now_seen["rest"])),
                     }
-                    state.readings[s_id] = {**prev_r, "n": n, "seen": kept_seen}
+                    cur_state.readings[s_id] = {**prev_r, "n": n, "seen": kept_seen}
                 else:
                     # Genuine new, edited, broken-link, or scene-affected reading.
                     seen_meta = dict(now_seen)
@@ -1620,7 +1907,7 @@ async def ensure_parsed(
                     ):
                         # Scene edit elsewhere changed this slot's meaning -> distinct pool key.
                         seen_meta["scene"] = reader.scene_mark(now_seen["rest"])
-                    state.readings[s_id] = {**new_r, "seen": seen_meta}
+                    cur_state.readings[s_id] = {**new_r, "seen": seen_meta}
             elif prev_r is not None and not prev_r.get("degraded") and s_id not in required_slots:
                 # Omitted in delta -> locked in! Update lead/rest cleanly while preserving pool key.
                 before_map = reader.leads(parsed)
@@ -1631,7 +1918,7 @@ async def ensure_parsed(
                     "rest": now_seen["rest"],
                     "read_rest": prev_seen.get("read_rest", prev_seen.get("rest", now_seen["rest"])),
                 }
-                state.readings[s_id] = {
+                cur_state.readings[s_id] = {
                     **prev_r,
                     "n": n,
                     "lead": fit if fit is not None else str(prev_r.get("lead") or ""),
@@ -1639,7 +1926,7 @@ async def ensure_parsed(
                 }
             else:
                 # Degraded fallback if model failed twice or omitted a required slot.
-                state.readings[s_id] = {
+                cur_state.readings[s_id] = {
                     "n": n,
                     "kind": "free",
                     "label": seg.words,
@@ -1650,64 +1937,68 @@ async def ensure_parsed(
                     "reason": "; ".join(last_errors)[:200] or "parse failed",
                     "seen": now_seen,
                 }
-            state.slot_words[s_id] = seg.words
-            state.slot_modes[s_id] = eff_modes.get(n)
+            cur_state.slot_words[s_id] = seg.words
+            cur_state.slot_modes[s_id] = eff_modes.get(n)
 
         for n, l_id in list_ids.items():
             seg = segs_by_list_n[n]
             if l_id in val_lists:
-                state.list_labels[l_id] = val_lists[l_id]
-            elif l_id not in state.list_labels:
-                state.list_labels[l_id] = (seg.options[0] if getattr(seg, "options", None) else "choice")[:30]
-            state.list_texts[l_id] = seg.text
+                cur_state.list_labels[l_id] = val_lists[l_id]
+            elif l_id not in cur_state.list_labels:
+                cur_state.list_labels[l_id] = (seg.options[0] if getattr(seg, "options", None) else "choice")[:30]
+            cur_state.list_texts[l_id] = seg.text
 
         # Prune deleted slots/lists from state.
-        for dead in list(state.readings.keys()):
+        for dead in list(cur_state.readings.keys()):
             if dead not in active_sids:
-                state.readings.pop(dead, None)
-                state.slot_words.pop(dead, None)
-                state.slot_modes.pop(dead, None)
-                state.ages_slots.pop(dead, None)
-        for dead in list(state.list_labels.keys()):
+                cur_state.readings.pop(dead, None)
+                cur_state.slot_words.pop(dead, None)
+                cur_state.slot_modes.pop(dead, None)
+                cur_state.slot_wider_kinds.pop(dead, None)
+                cur_state.ages_slots.pop(dead, None)
+        for dead in list(cur_state.list_labels.keys()):
             if dead not in active_lids:
-                state.list_labels.pop(dead, None)
-                state.list_texts.pop(dead, None)
+                cur_state.list_labels.pop(dead, None)
+                cur_state.list_texts.pop(dead, None)
 
         if parsed_ages is not None:
             if parsed_ages.get("anyone"):
-                state.ages_anyone = str(parsed_ages["anyone"])
+                cur_state.ages_anyone = str(parsed_ages["anyone"])
             for s_id, stage in (parsed_ages.get("slots") or {}).items():
                 if s_id in active_sids:
-                    state.ages_slots[s_id] = stage
+                    cur_state.ages_slots[s_id] = stage
 
         if raw_suggest is not None:
-            state.raw_suggest = raw_suggest
+            cur_state.raw_suggest = raw_suggest
 
         if parsed_roles is not None and eff_img_count > 0:
             fluent_session.record_input_roles(
                 cleaned_scope, raw_prompt, eff_img_count, parsed_roles,
-                profile_id=profile_id, session_id=sid,
+                profile_id=profile_id, session_id=cur_sid,
             )
 
-        state.has_parsed = True
-        state.last_raw_prompt = raw_prompt
-        state.last_masked_prompt = masked_prompt
-        state.last_parsed = parsed
-        state.last_tagged = tagged
-        state.last_modes = dict(eff_modes)
-        state.slot_ids = dict(slot_ids)
-        state.list_ids = dict(list_ids)
+        cur_state.has_parsed = True
+        cur_state.last_raw_prompt = raw_prompt
+        cur_state.last_masked_prompt = masked_prompt
+        cur_state.last_parsed = parsed
+        cur_state.last_tagged = tagged
+        cur_state.last_modes = dict(eff_modes)
+        cur_state.slot_ids = dict(slot_ids)
+        cur_state.list_ids = dict(list_ids)
 
         shown_suggest = _sync_caches(
-            state, parsed, raw_prompt, model, eff_modes,
-            slot_ids, list_ids, reader_cache, ages_cache,
+            cur_state, parsed, raw_prompt, model, eff_modes,
+            slot_ids, list_ids, cur_reader_cache, cur_ages_cache,
             previous_suggest=previous_suggest,
         )
-        state.active_prompt_key = prompt_key
-        state.active_modes = dict(eff_modes)
-        state.pending_modes.pop(prompt_key, None)
-        state.pending_img_count.pop(prompt_key, None)
-        return {"ok": True, "cached": False, "suggest": shown_suggest, "session_id": sid}
+        cur_state.active_prompt_key = prompt_key
+        cur_state.active_modes = dict(eff_modes)
+        cur_state.pending_modes.pop(prompt_key, None)
+        cur_state.pending_img_count.pop(prompt_key, None)
+        if cur_state is not state:
+            state.pending_modes.pop(prompt_key, None)
+            state.pending_img_count.pop(prompt_key, None)
+        return {"ok": True, "cached": False, "suggest": shown_suggest, "session_id": cur_sid}
 
     async def _run_locked() -> Dict[str, Any]:
         async with state.parse_lock:
@@ -1763,32 +2054,38 @@ async def lookup_kind(
     if cache_key in state.kind_cache:
         return state.kind_cache[cache_key]
 
-    words_preview = (words[:32] + "…") if len(words) > 32 else words
-    parent_ask = ask or fluent_session.parent_ask(
-        cleaned_scope,
-        profile_id=profile_id,
-        session_id=sid,
-        op="suggest_kind",
-        label=f"Suggest kind: {words_preview}",
-    )
-    turn = build_custom_kind_prompt(hidden(raw_prompt), words)
-    try:
-        reply = await parent_ask([{"role": "user", "content": turn}], project_id, CUSTOM_KIND_TOKENS)
-    except fluent_session.StaleSessionError:
-        return ""
+    # Wait for any in-flight parse_prompt (including retries) before hitting the parent session,
+    # then re-check kind_cache (parsed slots and suggested phrases hit with 0 LLM calls).
+    async with state.parse_lock:
+        if cache_key in state.kind_cache:
+            return state.kind_cache[cache_key]
 
-    kind = ""
-    got = extract_json_object(reply)
-    if isinstance(got, dict) and isinstance(got.get("kind"), str):
-        kind = _kind(got["kind"])
-    if not kind:
-        lines = [ln.strip() for ln in str(reply or "").strip().splitlines() if ln.strip() and not ln.strip().startswith("```")]
-        if lines:
-            kind = _kind(lines[0].strip().strip('"\'').strip(".").strip('"\''))
-    if kind.lower() in (NO_KIND, words.lower()):
+        words_preview = (words[:32] + "…") if len(words) > 32 else words
+        parent_ask = ask or fluent_session.parent_ask(
+            cleaned_scope,
+            profile_id=profile_id,
+            session_id=sid,
+            op="suggest_kind",
+            label=f"Suggest kind: {words_preview}",
+        )
+        turn = build_custom_kind_prompt(hidden(raw_prompt), words)
+        try:
+            reply = await parent_ask([{"role": "user", "content": turn}], project_id, CUSTOM_KIND_TOKENS)
+        except fluent_session.StaleSessionError:
+            return ""
+
         kind = ""
-    state.kind_cache[cache_key] = kind
-    return kind
+        got = extract_json_object(reply)
+        if isinstance(got, dict) and isinstance(got.get("kind"), str):
+            kind = _kind(got["kind"])
+        if not kind:
+            lines = [ln.strip() for ln in str(reply or "").strip().splitlines() if ln.strip() and not ln.strip().startswith("```")]
+            if lines:
+                kind = _kind(lines[0].strip().strip('"\'').strip(".").strip('"\''))
+        if kind.lower() in (NO_KIND, words.lower()):
+            kind = ""
+        state.kind_cache[cache_key] = kind
+        return kind
 
 
 __all__ = [

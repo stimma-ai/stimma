@@ -760,6 +760,8 @@ async def _stream_ephemeral_events(
         elif isinstance(event, ev.TurnEnded):
             saw_turn_end = True
             _sync_sid(getattr(event, "session_id", None))
+            if meta_out is not None and isinstance(event.usage, dict):
+                meta_out["usage"] = dict(event.usage)
             if event.is_error:
                 turn_error = event.error or errors.from_turn(
                     event.result, event.api_error_status, event.subtype, rate_limited, limit_hit)
@@ -2109,6 +2111,7 @@ async def stream_persistent_fork(
     max_tokens: Optional[int] = None,
     temperature: Optional[float] = None,
     meta_out: Optional[dict] = None,
+    allow_whole_fallback: bool = True,
 ):
     """Stream text deltas for a persistent, resumable per-slot fork off ``parent_chat_id``.
 
@@ -2237,6 +2240,9 @@ async def stream_persistent_fork(
                 config = await get_chat_llm_config(route.model_slug, role="agent", effort=route.effort)
             else:
                 config = await get_effective_llm_config(route.role, route.project_id)
+            cfg_window = getattr(config, "max_context_tokens", None)
+            if meta_out is not None and isinstance(cfg_window, int) and cfg_window > 0:
+                meta_out["context_window"] = cfg_window
             eff_max = max_tokens if (isinstance(max_tokens, int) and max_tokens > 0) else 4500
             eff_temp = float(temperature) if isinstance(temperature, (int, float)) else 0.65
             chunks: list[str] = []
@@ -2251,6 +2257,8 @@ async def stream_persistent_fork(
                     session_id=f"chat-{parent_chat_id}",
                     **agent_llm_options(enable_thinking=bool(eff_thinking)),
                 )
+                if meta_out is not None and getattr(resp, "usage", None) is not None:
+                    meta_out["usage"] = resp.usage
                 return resp.content or ""
 
             with llm_correlation_context(agent_context, chat_id=parent_chat_id):
@@ -2274,13 +2282,15 @@ async def stream_persistent_fork(
                                     chunks.append(delta)
                                 yield delta
                     except StreamUnsupported:
-                        if chunks:
+                        if chunks or not allow_whole_fallback:
                             raise
                         reply = await _complete_whole()
                         if reply:
                             chunks.append(reply)
                             yield reply
                 else:
+                    if not allow_whole_fallback:
+                        raise StreamUnsupported(getattr(config, "provider_kind", None) or "provider")
                     reply = await _complete_whole()
                     if reply:
                         chunks.append(reply)

@@ -103,6 +103,38 @@ async def _one(message: dict):
     yield message
 
 
+def thinking_disabled_env(declared_env: dict[str, str], model: Optional[str]) -> dict[str, str]:
+    """Return a Claude Code launch environment with thinking disabled.
+
+    Claude Code 2.1.x strips ``thinking`` from the API request body when
+    ``CLAUDE_CODE_DISABLE_THINKING=1`` (keep ``MAX_THINKING_TOKENS=0`` for older builds).
+    On Claude Haiku 4+/5+, omitting ``thinking`` still lets the server run adaptive
+    thinking (~12-20s / 2k-4k thinking tokens), whereas sending
+    ``thinking: {"type": "disabled"}`` via ``CLAUDE_CODE_EXTRA_BODY`` actually disables it.
+    (Sonnet 5.5, Fable, and Opus reject ``thinking.type.disabled`` with HTTP 400, so
+    restrict this override strictly to Haiku 4+/5+.)
+    """
+    env = {
+        **declared_env,
+        **THINKING_OFF_ENV,
+    }
+    model_lower = (model or "").lower()
+    if "haiku" in model_lower and "claude-3" not in model_lower and "haiku-3" not in model_lower:
+        raw_extra = env.get("CLAUDE_CODE_EXTRA_BODY")
+        extra_body: dict = {}
+        if raw_extra:
+            try:
+                parsed = json.loads(raw_extra)
+                if isinstance(parsed, dict):
+                    extra_body = parsed
+            except ValueError:
+                extra_body = {}
+        if "thinking" not in extra_body:
+            extra_body["thinking"] = {"type": "disabled"}
+            env["CLAUDE_CODE_EXTRA_BODY"] = json.dumps(extra_body, separators=(",", ":"))
+    return env
+
+
 class ClaudeSession:
     capabilities = CAPABILITIES
 
@@ -134,9 +166,7 @@ class ClaudeSession:
 
     def _launch_env(self) -> dict[str, str]:
         if thinking_off(self.spec.thinking, self.spec.effort):
-            # Claude Code 2.1.x requires CLAUDE_CODE_DISABLE_THINKING=1 to strip `thinking` from
-            # the API request body; keep MAX_THINKING_TOKENS=0 for older CLI builds as well.
-            return {**self.spec.declared_env, **THINKING_OFF_ENV}
+            return thinking_disabled_env(self.spec.declared_env, self.spec.model)
         return self.spec.declared_env
 
     def options(self):

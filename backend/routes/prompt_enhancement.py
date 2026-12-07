@@ -1,7 +1,7 @@
 """Prompt enhancement routes for AI-assisted prompt editing."""
 from core.logging import get_logger
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from pydantic import BaseModel, Field
 import asyncio
@@ -1411,6 +1411,74 @@ async def _complete_enhancement_text(
     )
 
 
+def _trace_user_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for item in content:
+            if isinstance(item, dict):
+                if item.get("type") == "text" and item.get("text"):
+                    parts.append(str(item["text"]))
+                elif item.get("type") == "image_url":
+                    parts.append("[image]")
+        return "\n".join(parts)
+    return str(content or "")
+
+
+def _finish_improver_trace_exc(
+    trace_entry: Optional[Dict[str, Any]],
+    trace_started: float,
+    exc: BaseException,
+) -> None:
+    if trace_entry is None or trace_entry.get("status") != "running":
+        return
+    import prompt_improver_trace as improver_trace
+    from agent_runtime.small_calls import PlanCallError
+    from llm_resolver import LLMUnavailableError
+
+    if isinstance(exc, asyncio.CancelledError):
+        improver_trace.finish_call(
+            trace_entry, trace_started, status="canceled", error="Cancelled", error_code="canceled"
+        )
+    elif isinstance(exc, asyncio.TimeoutError):
+        improver_trace.finish_call(
+            trace_entry, trace_started, status="timeout", error="Request timed out", error_code="timeout"
+        )
+    elif isinstance(exc, HTTPException):
+        detail = exc.detail
+        if isinstance(detail, dict):
+            msg = str(detail.get("message") or detail)
+            code = str(detail.get("code") or f"http_{exc.status_code}")
+        else:
+            msg = str(detail or f"HTTP {exc.status_code}")
+            code = f"http_{exc.status_code}"
+        improver_trace.finish_call(
+            trace_entry, trace_started, status="error", error=msg, error_code=code
+        )
+    elif isinstance(exc, LLMUnavailableError):
+        improver_trace.finish_call(
+            trace_entry, trace_started, status="error", error=str(exc), error_code=exc.code
+        )
+    elif isinstance(exc, PlanCallError):
+        improver_trace.finish_call(
+            trace_entry, trace_started, status="error", error=exc.error.message, error_code=exc.error.error_type
+        )
+    elif isinstance(exc, LLMProviderHTTPError):
+        msg = f"HTTP {exc.upstream_status}: {exc.upstream_message}" if exc.upstream_message else f"HTTP {exc.upstream_status}"
+        improver_trace.finish_call(
+            trace_entry, trace_started, status="error", error=msg, error_code="llm_provider_error"
+        )
+    elif isinstance(exc, EntitlementError):
+        improver_trace.finish_call(
+            trace_entry, trace_started, status="error", error=str(exc), error_code="subscription_required"
+        )
+    else:
+        improver_trace.finish_call(
+            trace_entry, trace_started, status="error", error=str(exc) or type(exc).__name__, error_code=type(exc).__name__
+        )
+
+
 @router.post("/improve", response_model=ImprovePromptResponse)
 async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = Depends(get_db_session)):
     """
@@ -1619,12 +1687,40 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
             {"role": "user", "content": user_content}
         ]
 
+    import prompt_improver_trace as improver_trace
+
+    target_lang_clean = (request.target_language or "").strip() or None
+    trace_op = "improve_translate" if target_lang_clean else "improve"
+    level_part = request.level or "classic"
+    trace_label = (
+        f"Improve & translate ({level_part} · {mode} → {target_lang_clean})"
+        if target_lang_clean
+        else f"Improve ({level_part} · {mode})"
+    )
+
     with llm_correlation_context("prompt-agent"):
+        trace_entry: Optional[Dict[str, Any]] = None
+        trace_started = 0.0
         try:
             log.info("Sending standalone prompt improve request")
             original_messages = messages
 
             for attempt in range(3):
+                trace_entry, trace_started = improver_trace.start_call(
+                    scope_key=request.scope_key,
+                    op=trace_op,
+                    label=trace_label,
+                    mode=mode,
+                    level=request.level,
+                    target_language=target_lang_clean,
+                    target_model=family or request.model,
+                    attempt=attempt + 1,
+                    llm_config=llm_config,
+                    system_prompt=system_prompt,
+                    input_prompt=request.prompt,
+                    request_text=_trace_user_text(messages[-1]["content"]),
+                    image_count=len(source_images_b64),
+                )
                 raw_improved = await _complete_enhancement_text(
                     messages,
                     llm_config=llm_config,
@@ -1636,6 +1732,14 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
                 # Strip placeholder tokens the input never supplied.
                 improved_prompt = _strip_hallucinated_placeholders(improved_prompt, request.prompt)
                 if not improved_prompt.strip():
+                    improver_trace.finish_call(
+                        trace_entry,
+                        trace_started,
+                        status="error",
+                        raw_response_text=raw_improved,
+                        error="The tool assistant returned an empty prompt.",
+                        error_code="prompt_enhancement_failed",
+                    )
                     raise HTTPException(status_code=502, detail={
                         "code": "prompt_enhancement_failed",
                         "message": "The tool assistant returned an empty prompt. Generation was not started. "
@@ -1643,8 +1747,24 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
                     })
                 # A prompt that needs nothing comes back unchanged on purpose.
                 if request.level or " ".join(improved_prompt.split()) != " ".join(request.prompt.split()):
+                    improver_trace.finish_call(
+                        trace_entry,
+                        trace_started,
+                        status="completed",
+                        response_text=improved_prompt,
+                        raw_response_text=raw_improved,
+                    )
                     break
                 log.warning("Prompt improve returned unchanged text", attempt=attempt + 1)
+                improver_trace.finish_call(
+                    trace_entry,
+                    trace_started,
+                    status="error",
+                    response_text=improved_prompt,
+                    raw_response_text=raw_improved,
+                    error="Returned original prompt unchanged; retrying" if attempt < 2 else "Returned original prompt unchanged after 3 attempts.",
+                    error_code="prompt_unchanged" if attempt < 2 else "prompt_enhancement_failed",
+                )
                 if attempt == 2:
                     raise HTTPException(status_code=502, detail={
                         "code": "prompt_enhancement_failed",
@@ -1673,26 +1793,36 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
 
             return ImprovePromptResponse(improved_prompt=improved_prompt)
 
-        except HTTPException:
+        except asyncio.CancelledError as e:
+            _finish_improver_trace_exc(trace_entry, trace_started, e)
             raise
-        except asyncio.TimeoutError:
+        except HTTPException as e:
+            _finish_improver_trace_exc(trace_entry, trace_started, e)
+            raise
+        except asyncio.TimeoutError as e:
+            _finish_improver_trace_exc(trace_entry, trace_started, e)
             log.error("Prompt improve request timed out")
             raise HTTPException(status_code=504, detail="Request timed out")
         except LLMUnavailableError as e:
+            _finish_improver_trace_exc(trace_entry, trace_started, e)
             raise HTTPException(
                 status_code=e.status_code,
                 detail={"code": e.code, "message": str(e)},
             )
         except PlanCallError as e:
+            _finish_improver_trace_exc(trace_entry, trace_started, e)
             raise HTTPException(
                 status_code=502,
                 detail={"code": e.error.error_type, "message": e.error.message},
             )
         except LLMProviderHTTPError as e:
+            _finish_improver_trace_exc(trace_entry, trace_started, e)
             raise _provider_http_exception(e) from e
         except EntitlementError as e:
+            _finish_improver_trace_exc(trace_entry, trace_started, e)
             raise _entitlement_http_exception(e)
         except Exception as e:
+            _finish_improver_trace_exc(trace_entry, trace_started, e)
             log.error(
                 "Prompt improve error",
                 error_type=type(e).__name__,
@@ -1745,7 +1875,20 @@ async def translate_prompt(request: TranslatePromptRequest):
         {"role": "user", "content": user_content},
     ]
 
+    import prompt_improver_trace as improver_trace
+
     with llm_correlation_context("prompt-agent"):
+        trace_entry, trace_started = improver_trace.start_call(
+            scope_key=request.scope_key,
+            op="translate",
+            label=f"Translate → {target_lang}",
+            mode="translate",
+            target_language=target_lang,
+            llm_config=llm_config,
+            system_prompt=system_prompt,
+            input_prompt=request.prompt,
+            request_text=user_content,
+        )
         try:
             log.info(f"Translating prompt (standalone) -> {target_lang}")
 
@@ -1755,32 +1898,49 @@ async def translate_prompt(request: TranslatePromptRequest):
                 max_tokens=8192,
                 temperature=0.3,
             )
-            translated_prompt = _unwrap_fenced_text(raw_translated)
+            translated_prompt = _unwrap_fenced_text(raw_translated).strip()
+            improver_trace.finish_call(
+                trace_entry,
+                trace_started,
+                status="completed",
+                response_text=translated_prompt,
+                raw_response_text=raw_translated,
+            )
 
             log.info(f"Prompt translate successful ({len(translated_prompt)} chars)")
 
-            return TranslatePromptResponse(translated_prompt=translated_prompt.strip())
+            return TranslatePromptResponse(translated_prompt=translated_prompt)
 
-        except HTTPException:
+        except asyncio.CancelledError as e:
+            _finish_improver_trace_exc(trace_entry, trace_started, e)
             raise
-        except asyncio.TimeoutError:
+        except HTTPException as e:
+            _finish_improver_trace_exc(trace_entry, trace_started, e)
+            raise
+        except asyncio.TimeoutError as e:
+            _finish_improver_trace_exc(trace_entry, trace_started, e)
             log.error("Prompt translate request timed out")
             raise HTTPException(status_code=504, detail="Request timed out")
         except LLMUnavailableError as e:
+            _finish_improver_trace_exc(trace_entry, trace_started, e)
             raise HTTPException(
                 status_code=e.status_code,
                 detail={"code": e.code, "message": str(e)},
             )
         except PlanCallError as e:
+            _finish_improver_trace_exc(trace_entry, trace_started, e)
             raise HTTPException(
                 status_code=502,
                 detail={"code": e.error.error_type, "message": e.error.message},
             )
         except LLMProviderHTTPError as e:
+            _finish_improver_trace_exc(trace_entry, trace_started, e)
             raise _provider_http_exception(e) from e
         except EntitlementError as e:
+            _finish_improver_trace_exc(trace_entry, trace_started, e)
             raise _entitlement_http_exception(e)
         except Exception as e:
+            _finish_improver_trace_exc(trace_entry, trace_started, e)
             log.error(
                 "Prompt translate error",
                 error_type=type(e).__name__,
@@ -1928,7 +2088,29 @@ async def prompt_to_ideogram_json(request: IdeogramJsonRequest):
         {"role": "user", "content": user_content},
     ]
 
+    import prompt_improver_trace as improver_trace
+
+    target_lang_clean = (request.target_language or "").strip() or None
+    ideo_mode = "ideogram-refine" if already_json else "ideogram-convert"
+    ideo_label = (
+        f"Ideogram JSON ({'refine' if already_json else 'convert'} → {target_lang_clean})"
+        if target_lang_clean
+        else f"Ideogram JSON ({'refine' if already_json else 'convert'})"
+    )
+
     with llm_correlation_context("prompt-agent"):
+        trace_entry, trace_started = improver_trace.start_call(
+            scope_key=request.scope_key,
+            op="ideogram_json",
+            label=ideo_label,
+            mode=ideo_mode,
+            target_language=target_lang_clean,
+            target_model="ideogram",
+            llm_config=llm_config,
+            system_prompt=system_prompt,
+            input_prompt=request.prompt,
+            request_text=user_content,
+        )
         try:
             log.info("Converting prompt to Ideogram 4 JSON (standalone)")
 
@@ -1942,6 +2124,14 @@ async def prompt_to_ideogram_json(request: IdeogramJsonRequest):
             try:
                 json_prompt = _extract_json_object(raw)
             except json.JSONDecodeError as e:
+                improver_trace.finish_call(
+                    trace_entry,
+                    trace_started,
+                    status="error",
+                    raw_response_text=raw,
+                    error="The model returned invalid JSON for Ideogram.",
+                    error_code="invalid_json",
+                )
                 log.error(
                     "Ideogram JSON parse failed",
                     error_type=type(e).__name__,
@@ -1952,32 +2142,69 @@ async def prompt_to_ideogram_json(request: IdeogramJsonRequest):
                     detail="The model returned invalid JSON for Ideogram. Try again.",
                 )
 
+            improver_trace.finish_call(
+                trace_entry,
+                trace_started,
+                status="completed",
+                response_text=json_prompt,
+                raw_response_text=raw,
+            )
             log.info(f"Ideogram JSON conversion successful ({len(json_prompt)} chars)")
 
             return IdeogramJsonResponse(json_prompt=json_prompt)
 
-        except HTTPException:
+        except asyncio.CancelledError as e:
+            _finish_improver_trace_exc(trace_entry, trace_started, e)
             raise
-        except asyncio.TimeoutError:
+        except HTTPException as e:
+            _finish_improver_trace_exc(trace_entry, trace_started, e)
+            raise
+        except asyncio.TimeoutError as e:
+            _finish_improver_trace_exc(trace_entry, trace_started, e)
             log.error("Ideogram JSON request timed out")
             raise HTTPException(status_code=504, detail="Request timed out")
         except LLMUnavailableError as e:
+            _finish_improver_trace_exc(trace_entry, trace_started, e)
             raise HTTPException(
                 status_code=e.status_code,
                 detail={"code": e.code, "message": str(e)},
             )
         except PlanCallError as e:
+            _finish_improver_trace_exc(trace_entry, trace_started, e)
             raise HTTPException(
                 status_code=502,
                 detail={"code": e.error.error_type, "message": e.error.message},
             )
         except LLMProviderHTTPError as e:
+            _finish_improver_trace_exc(trace_entry, trace_started, e)
             raise _provider_http_exception(e) from e
         except EntitlementError as e:
+            _finish_improver_trace_exc(trace_entry, trace_started, e)
             raise _entitlement_http_exception(e)
         except Exception as e:
+            _finish_improver_trace_exc(trace_entry, trace_started, e)
             log.error(
                 "Ideogram JSON error",
                 error_type=type(e).__name__,
             )
             raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/improver/trace")
+async def get_prompt_improver_trace(
+    scope_key: str = Query(..., min_length=1, max_length=256),
+    limit: int = Query(100, ge=1, le=200),
+) -> Dict[str, Any]:
+    """Read-only Developer Mode inspection of Prompt Improver LLM calls for a ToolView tab scope."""
+    import prompt_improver_trace as improver_trace
+    from core.profile_context import get_current_profile
+
+    cleaned = improver_trace.normalize_scope_key(scope_key)
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="scope_key must not be empty")
+    return improver_trace.inspect_scope(
+        cleaned,
+        profile_id=get_current_profile(),
+        limit=limit,
+    )
+

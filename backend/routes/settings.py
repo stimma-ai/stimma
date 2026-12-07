@@ -2855,6 +2855,12 @@ async def update_agent_settings(request: AgentSettingsUpdate):
             ),
             "v2_permissions": request.tool_config.v2_permissions,
         }
+    prev_fast = dict(agent_data.get("models", {}).get("fast") or {})
+    prev_fast_identity = None
+    if request.models is not None:
+        from prompt_programs import session as fluent_session
+        prev_fast_identity = await fluent_session._current_model_identity(current_profile_id, None)
+
     if request.models is not None:
         from config import MODEL_SLOTS, slot_for_role
         from llm_resolver import SETTINGS_ROLES, normalize_model_slug
@@ -2879,6 +2885,16 @@ async def update_agent_settings(request: AgentSettingsUpdate):
     # Reload settings to pick up the changes immediately
     from config import reload_settings
     reload_settings()
+
+    if request.models is not None:
+        from prompt_programs import session as fluent_session
+        next_fast = dict(agent_data.get("models", {}).get("fast") or {})
+        next_fast_identity = await fluent_session._current_model_identity(current_profile_id, None)
+        if next_fast != prev_fast or next_fast_identity != prev_fast_identity:
+            await fluent_session.end_all_sessions(
+                profile_id=current_profile_id,
+                reason="agent_settings_updated",
+            )
 
     log.info("agent settings updated", profile=current_profile_id)
 

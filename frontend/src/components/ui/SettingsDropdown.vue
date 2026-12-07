@@ -72,71 +72,89 @@
           tabindex="-1"
           @keydown="handleDropdownKeydown"
         >
-          <div
-            v-for="(option, index) in filteredOptions"
+          <template
+            v-for="(option, index) in visibleOptions"
             :key="option.value"
-            :ref="el => setOptionRef(el, index)"
-            @click="option.disabled ? undefined : select(option.value)"
-            @mouseenter="option.disabled ? null : highlightedIndex = index"
-            class="flex w-full items-center text-left text-sm transition-colors"
-            :class="[
-              spacious ? 'gap-3 px-4' : 'gap-2 px-3',
-              option.description || option.meta
-                ? spacious ? 'py-3' : 'py-2'
-                : spacious ? 'py-2.5' : 'py-1.5',
-              option.disabled
-                ? 'cursor-not-allowed text-content-muted opacity-60'
-                : index === highlightedIndex
-                  ? 'bg-overlay-hover'
-                  : option.value === modelValue
-                    ? 'bg-selection/15'
-                    : 'hover:bg-surface-raised',
-            ]"
-            role="option"
-            :aria-selected="option.value === modelValue"
-            :aria-disabled="option.disabled || undefined"
           >
-            <ModelVendorIcon v-if="showVendorIcons" :model="option.vendor" size="sm" />
-            <span class="min-w-0 flex-1">
-              <span class="flex items-baseline justify-between gap-3">
-                <span class="flex min-w-0 items-center gap-1.5">
-                  <span class="truncate font-medium" :class="option.disabled ? 'text-content-muted' : 'text-content'">{{ option.label }}</span>
-                  <span
-                    v-if="option.tag"
-                    class="shrink-0 rounded border border-edge-subtle px-1 text-[9.5px] uppercase tracking-wide text-content-muted"
-                  >{{ option.tag }}</span>
-                </span>
-                <span v-if="option.meta" class="shrink-0 text-[11px] font-mono tabular-nums text-content-muted">{{ option.meta }}</span>
-              </span>
-              <span
-                v-if="option.description"
-                class="mt-0.5 block truncate text-[11px]"
-                :class="option.tone === 'cloud' ? 'stimma-cloud-text font-medium' : 'text-content-muted'"
-              >{{ option.description }}</span>
-            </span>
-            <button
-              v-if="option.previewUrl && !option.disabled"
-              type="button"
-              class="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-content-muted transition-colors duration-150 hover:bg-overlay-subtle hover:text-content focus-visible:outline-none focus-visible:ring-2 ring-accent/60"
-              :class="previewingValue === option.value ? 'text-accent-hi' : ''"
-              :aria-label="previewingValue === option.value ? `Stop ${option.label} preview` : `Preview ${option.label}`"
-              @click.stop="togglePreview(option)"
+            <div
+              v-if="showSecondaryDividerAt(index)"
+              class="my-1 border-t border-edge-subtle"
+              role="separator"
+            />
+            <div
+              :ref="el => setOptionRef(el, index)"
+              @click="option.disabled ? undefined : select(option.value)"
+              @mouseenter="option.disabled ? null : highlightedIndex = index"
+              class="flex w-full items-center text-left text-sm transition-colors"
+              :class="[
+                spacious ? 'gap-3 px-4' : 'gap-2 px-3',
+                option.description || option.meta
+                  ? spacious ? 'py-3' : 'py-2'
+                  : spacious ? 'py-2.5' : 'py-1.5',
+                option.disabled
+                  ? 'cursor-not-allowed text-content-muted opacity-60'
+                  : index === highlightedIndex
+                    ? 'bg-overlay-hover'
+                    : option.value === modelValue
+                      ? 'bg-selection/15'
+                      : 'hover:bg-surface-raised',
+              ]"
+              role="option"
+              :aria-selected="option.value === modelValue"
+              :aria-disabled="option.disabled || undefined"
             >
-              <svg v-if="previewingValue === option.value" class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path d="M7 6.75A.75.75 0 0 1 7.75 6h2.5a.75.75 0 0 1 .75.75v10.5a.75.75 0 0 1-.75.75h-2.5a.75.75 0 0 1-.75-.75V6.75Zm6 0a.75.75 0 0 1 .75-.75h2.5a.75.75 0 0 1 .75.75v10.5a.75.75 0 0 1-.75.75h-2.5a.75.75 0 0 1-.75-.75V6.75Z" />
+              <ModelVendorIcon v-if="showVendorIcons" :model="option.vendor" size="sm" />
+              <span class="min-w-0 flex-1">
+                <span class="flex items-baseline justify-between gap-3">
+                  <span class="flex min-w-0 items-center gap-1.5">
+                    <span class="truncate font-medium" :class="option.disabled ? 'text-content-muted' : 'text-content'">{{ option.label }}</span>
+                    <span
+                      v-if="option.tag"
+                      class="shrink-0 rounded border border-edge-subtle px-1 text-[9.5px] uppercase tracking-wide text-content-muted"
+                    >{{ option.tag }}</span>
+                  </span>
+                  <span v-if="option.meta" class="shrink-0 text-[11px] font-mono tabular-nums text-content-muted">{{ option.meta }}</span>
+                </span>
+                <span
+                  v-if="option.description"
+                  class="mt-0.5 block truncate text-[11px]"
+                  :class="option.tone === 'cloud' ? 'stimma-cloud-text font-medium' : 'text-content-muted'"
+                >{{ option.description }}</span>
+              </span>
+              <button
+                v-if="option.previewUrl && !option.disabled"
+                type="button"
+                class="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-content-muted transition-colors duration-150 hover:bg-overlay-subtle hover:text-content focus-visible:outline-none focus-visible:ring-2 ring-accent/60"
+                :class="previewingValue === option.value ? 'text-accent-hi' : ''"
+                :aria-label="previewingValue === option.value ? `Stop ${option.label} preview` : `Preview ${option.label}`"
+                @click.stop="togglePreview(option)"
+              >
+                <svg v-if="previewingValue === option.value" class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M7 6.75A.75.75 0 0 1 7.75 6h2.5a.75.75 0 0 1 .75.75v10.5a.75.75 0 0 1-.75.75h-2.5a.75.75 0 0 1-.75-.75V6.75Zm6 0a.75.75 0 0 1 .75-.75h2.5a.75.75 0 0 1 .75.75v10.5a.75.75 0 0 1-.75.75h-2.5a.75.75 0 0 1-.75-.75V6.75Z" />
+                </svg>
+                <svg v-else class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M8.25 5.824v12.352a.75.75 0 0 0 1.125.65l10.696-6.176a.75.75 0 0 0 0-1.3L9.375 5.175a.75.75 0 0 0-1.125.65Z" />
+                </svg>
+              </button>
+              <svg v-if="option.value === modelValue" class="h-3.5 w-3.5 shrink-0 text-accent-hi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75">
+                <path stroke-linecap="round" stroke-linejoin="round" d="m4.5 12.75 6 6 9-13.5" />
               </svg>
-              <svg v-else class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path d="M8.25 5.824v12.352a.75.75 0 0 0 1.125.65l10.696-6.176a.75.75 0 0 0 0-1.3L9.375 5.175a.75.75 0 0 0-1.125.65Z" />
-              </svg>
-            </button>
-            <svg v-if="option.value === modelValue" class="h-3.5 w-3.5 shrink-0 text-accent-hi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75">
-              <path stroke-linecap="round" stroke-linejoin="round" d="m4.5 12.75 6 6 9-13.5" />
-            </svg>
-          </div>
+            </div>
+          </template>
+          <button
+            v-if="hasHiddenSecondary"
+            type="button"
+            data-dropdown-more
+            class="mt-1 flex w-full items-center justify-between border-t border-edge-subtle px-3 py-2 text-left text-xs text-content-muted transition-colors hover:bg-surface-raised hover:text-content"
+            @click.stop="expandSecondary"
+          >
+            <span>{{ moreLabel || 'More options' }}</span>
+            <span class="text-[11px] tabular-nums">{{ hiddenSecondaryCount }}</span>
+          </button>
           <div v-if="isSearching" class="px-3 py-1.5 text-sm text-content-muted">
             Searching…
           </div>
-          <div v-if="filteredOptions.length === 0 && !isSearching" class="px-3 py-1.5 text-sm text-content-muted">
+          <div v-if="visibleOptions.length === 0 && !hasHiddenSecondary && !isSearching" class="px-3 py-1.5 text-sm text-content-muted">
             No matches
           </div>
         </div>
@@ -168,6 +186,8 @@ interface Option {
   vendor?: ModelVendorId
   disabled?: boolean
   previewUrl?: string
+  /** Tucked under the collapsible "More" cut until expanded or searched. */
+  secondary?: boolean
 }
 
 const props = defineProps<{
@@ -190,6 +210,8 @@ const props = defineProps<{
   spacious?: boolean
   menuWidth?: number
   placeholder?: string
+  /** Label for the disclosure row when some options are marked `secondary`. */
+  moreLabel?: string
   /** Server-backed catalog search used when an enum is too large for the schema. */
   searchOptions?: (query: string) => Promise<Option[]>
 }>()
@@ -207,6 +229,7 @@ const dropdown = ref<HTMLElement | null>(null)
 const optionsList = ref<HTMLElement | null>(null)
 const searchInput = ref<HTMLInputElement | null>(null)
 const isOpen = ref(false)
+const showSecondary = ref(false)
 const dropdownStyle = ref<Record<string, string>>({})
 const highlightedIndex = ref(0)
 const searchQuery = ref('')
@@ -234,11 +257,35 @@ const allOptions = computed(() => {
 
 const searchable = computed(() => !!props.searchOptions || allOptions.value.length > SEARCH_THRESHOLD)
 
+const hasSearchQuery = computed(() => searchable.value && searchQuery.value.trim().length > 0)
+
 const filteredOptions = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
   if (!searchable.value || !q) return allOptions.value
   return allOptions.value.filter(o => [o.label, o.description, o.meta, o.value].some(value => value?.toLowerCase().includes(q)))
 })
+
+const secondaryOptions = computed(() => filteredOptions.value.filter(o => o.secondary))
+const hasHiddenSecondary = computed(() => !hasSearchQuery.value && !showSecondary.value && secondaryOptions.value.length > 0)
+const hiddenSecondaryCount = computed(() => secondaryOptions.value.length)
+
+const visibleOptions = computed(() => {
+  if (hasSearchQuery.value || showSecondary.value) return filteredOptions.value
+  return filteredOptions.value.filter(o => !o.secondary)
+})
+
+function showSecondaryDividerAt(index: number): boolean {
+  if (hasSearchQuery.value || !showSecondary.value || index <= 0) return false
+  return Boolean(visibleOptions.value[index]?.secondary && !visibleOptions.value[index - 1]?.secondary)
+}
+
+let pendingHighlightIndex: number | null = null
+
+function expandSecondary() {
+  const firstSecondaryIdx = filteredOptions.value.findIndex(o => o.secondary && !o.disabled)
+  pendingHighlightIndex = firstSecondaryIdx >= 0 ? firstSecondaryIdx : null
+  showSecondary.value = true
+}
 
 function setOptionRef(el: any, index: number) {
   optionRefs.value[index] = el
@@ -258,9 +305,11 @@ function toggle() {
 function open() {
   searchQuery.value = ''
   optionRefs.value = []
+  // Keep secondary options under the cut unless the current selection lives there.
+  showSecondary.value = Boolean(allOptions.value.find(o => o.value === props.modelValue)?.secondary)
   // Set highlighted index to current selection
-  const currentIndex = filteredOptions.value.findIndex(o => o.value === props.modelValue && !o.disabled)
-  const firstEnabled = filteredOptions.value.findIndex(o => !o.disabled)
+  const currentIndex = visibleOptions.value.findIndex(o => o.value === props.modelValue && !o.disabled)
+  const firstEnabled = visibleOptions.value.findIndex(o => !o.disabled)
   highlightedIndex.value = currentIndex >= 0 ? currentIndex : Math.max(0, firstEnabled)
   isOpen.value = true
   scheduleRemoteSearch('')
@@ -330,14 +379,14 @@ function togglePreview(option: Option) {
 
 function moveHighlight(direction: 1 | -1) {
   let index = highlightedIndex.value
-  for (let attempts = 0; attempts < filteredOptions.value.length; attempts += 1) {
-    index = Math.max(0, Math.min(index + direction, filteredOptions.value.length - 1))
-    if (!filteredOptions.value[index]?.disabled) {
+  for (let attempts = 0; attempts < visibleOptions.value.length; attempts += 1) {
+    index = Math.max(0, Math.min(index + direction, visibleOptions.value.length - 1))
+    if (!visibleOptions.value[index]?.disabled) {
       highlightedIndex.value = index
       scrollToHighlighted()
       return
     }
-    if (index === 0 || index === filteredOptions.value.length - 1) return
+    if (index === 0 || index === visibleOptions.value.length - 1) return
   }
 }
 
@@ -367,8 +416,8 @@ function handleDropdownKeydown(e: KeyboardEvent) {
       break
     case 'Enter':
       e.preventDefault()
-      if (filteredOptions.value[highlightedIndex.value]) {
-        select(filteredOptions.value[highlightedIndex.value].value)
+      if (visibleOptions.value[highlightedIndex.value]) {
+        select(visibleOptions.value[highlightedIndex.value].value)
       }
       break
     case 'Escape':
@@ -377,11 +426,17 @@ function handleDropdownKeydown(e: KeyboardEvent) {
   }
 }
 
-// Re-anchor the highlight and scroll position whenever the filtered list
-// changes shape (typing narrows/widens it) so arrow-key nav stays in range.
-watch(filteredOptions, () => {
+// Re-anchor the highlight and scroll position whenever the visible list
+// changes shape (typing narrows/widens it, or expanding More) so arrow-key nav stays in range.
+watch(visibleOptions, () => {
   optionRefs.value = []
-  highlightedIndex.value = Math.max(0, filteredOptions.value.findIndex(option => !option.disabled))
+  const target = pendingHighlightIndex
+  pendingHighlightIndex = null
+  if (target !== null && target >= 0 && target < visibleOptions.value.length && !visibleOptions.value[target]?.disabled) {
+    highlightedIndex.value = target
+  } else {
+    highlightedIndex.value = Math.max(0, visibleOptions.value.findIndex(option => !option.disabled))
+  }
   nextTick(() => {
     scrollToHighlighted()
     if (isOpen.value) positionDropdown()

@@ -106,6 +106,7 @@ class Rendered:
     system: str
     text: str
     images: list[dict] = field(default_factory=list)  # {"media_type", "data" (base64)}
+    thinking: Optional[bool] = None
 
 
 def _image_of(block: dict) -> Optional[dict]:
@@ -229,8 +230,23 @@ class ThreadLostError(PlanCallError, ThreadLost):
 _LOST = frozenset({"harness_error", "model_unavailable"})
 
 
+def _thinking_intent(thinking: Optional[dict], extra_body: Optional[dict]) -> Optional[bool]:
+    if isinstance(thinking, dict):
+        t_type = str(thinking.get("type") or "").lower()
+        if t_type == "disabled":
+            return False
+        if t_type in ("enabled", "adaptive"):
+            return True
+    if isinstance(extra_body, dict):
+        ctk = extra_body.get("chat_template_kwargs")
+        if isinstance(ctk, dict) and "enable_thinking" in ctk:
+            return bool(ctk["enable_thinking"])
+    return None
+
+
 async def complete(config: Any, messages: list[dict], *, tools: Optional[list[dict]] = None,
-                   thinking: Optional[dict] = None, thread: Optional[Thread] = None, **_ignored: Any) -> LLMResponse:
+                   thinking: Optional[dict] = None, extra_body: Optional[dict] = None,
+                   thread: Optional[Thread] = None, **_ignored: Any) -> LLMResponse:
     """One small call on the plan ``config`` resolves to, as an ``LLMResponse``.
 
     In a thread (``thread``, else ``llm_threads.current()``) that goes on, only
@@ -249,6 +265,7 @@ async def complete(config: Any, messages: list[dict], *, tools: Optional[list[di
     if thread is not None and not resuming and thread.held:
         thread.end()   # another model, or started over: that conversation is done
     rendered = render(messages, new_only=resuming)
+    rendered.thinking = _thinking_intent(thinking, extra_body)
     began = time.monotonic()
     reply = await _call(kind, config, rendered, thread=thread)
     content = reply.text
@@ -400,7 +417,8 @@ def _ms(since: float) -> int:
 
 
 def claude_options(program: str, cwd: str, system: str, model: str, effort: Optional[str], stderr=None, *,
-                   resume: Optional[str] = None, keep: bool = False, session_id: Optional[str] = None):
+                   resume: Optional[str] = None, keep: bool = False, session_id: Optional[str] = None,
+                   thinking: Optional[bool] = None):
     """The session options of a small call on Claude (see the module docstring).
 
     ``keep``: a thread's session, kept by Claude Code for its next turn, under
@@ -427,9 +445,12 @@ def claude_options(program: str, cwd: str, system: str, model: str, effort: Opti
         kwargs["session_id"] = session_id
     if model:
         kwargs["model"] = model
-    if effort == "off":
+    from .drivers.claude import thinking_off
+
+    if thinking_off(thinking, effort):
         kwargs["thinking"] = {"type": "disabled"}
-        kwargs["effort"] = "low"
+        if effort == "off" or effort in CLAUDE_EFFORTS:
+            kwargs["effort"] = "low"
     elif effort in CLAUDE_EFFORTS:
         kwargs["effort"] = effort
     if stderr is not None:
@@ -456,12 +477,17 @@ async def _claude_call(config: Any, rendered: Rendered, *, resume: Optional[str]
 
     from ai_connections import claude_launch
     from ai_connections.claude import provider as claude
+    from .drivers.claude import thinking_disabled_env, thinking_off
 
     located = await claude.locate()
     if located is None:
         raise PlanCallError(errors.not_installed())
     provider = _provider(config)
+    model_id = str(getattr(config, "model", "") or "")
+    effort = getattr(config, "reasoning_level", None)
     declared = claude.chat_env(located, dict(getattr(provider, "env", {}) or {}))
+    if thinking_off(rendered.thinking, effort):
+        declared = thinking_disabled_env(declared, model_id)
     stderr: list[str] = []
 
     def _keep_line(line: str) -> None:
@@ -471,8 +497,9 @@ async def _claude_call(config: Any, rendered: Rendered, *, resume: Optional[str]
     fresh = keep and not resume  # a thread's first turn: its session is kept from here on
     session_id = str(uuid.uuid4()) if fresh else None
     options = claude_options(str(located.path), str(claude.workdir()), rendered.system,
-                             str(getattr(config, "model", "") or ""), getattr(config, "reasoning_level", None),
-                             _keep_line, resume=resume, keep=keep, session_id=session_id)
+                             model_id, effort,
+                             _keep_line, resume=resume, keep=keep, session_id=session_id,
+                             thinking=rendered.thinking)
     reply = Reply(model=str(getattr(config, "model", "") or ""))
     if keep or resume:
         from .sessions import config_dir
@@ -484,10 +511,6 @@ async def _claude_call(config: Any, rendered: Rendered, *, resume: Optional[str]
         # still leaves a session behind, and it is removed like any other.
         reply.session_id = session_id
         remember_thread(session_id, reply.store, "claude")
-    if getattr(config, "reasoning_level", None) == "off":
-        from .drivers.claude import THINKING_OFF_ENV
-
-        declared = {**declared, **THINKING_OFF_ENV}
     client = claude_launch.client(options, declared)
 
     async def close() -> None:
@@ -570,7 +593,8 @@ async def _agy_call(config: Any, rendered: Rendered, *, resume: Optional[str] = 
     work = agy.workdir() if threaded else Path(tempfile.mkdtemp(prefix="stimma-agy-call-"))
     spec = SessionSpec(program=str(located.path), declared_env=declared, cwd=str(work), system_prompt=rendered.system,
                        mcp_url="", mcp_token="", tool_names=[], model=str(getattr(config, "model", "") or ""),
-                       effort=getattr(config, "reasoning_level", None), persist=threaded, resume=resume)
+                       effort=getattr(config, "reasoning_level", None), thinking=rendered.thinking,
+                       persist=threaded, resume=resume)
     session = acp.AcpSession(spec, sign_in_guard=True, store=store)
     reply = Reply(model=spec.model or "", store=store.to_json() if threaded else "")
 

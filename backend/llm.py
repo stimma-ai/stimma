@@ -834,7 +834,7 @@ async def llm_completion(
     from agent_runtime import small_calls
     if small_calls.handles(config):
         # Claude and Antigravity plans have no API to call: their own program answers.
-        return await small_calls.complete(config, messages, tools=tools, thinking=thinking)
+        return await small_calls.complete(config, messages, tools=tools, thinking=thinking, extra_body=extra_body)
     kwargs = await _call_kwargs(config, messages, tools=tools, max_tokens=max_tokens, temperature=temperature,
                                 thinking=thinking, extra_body=extra_body, cacheable=cacheable, session_id=session_id,
                                 apply_endpoint_extras=apply_endpoint_extras)

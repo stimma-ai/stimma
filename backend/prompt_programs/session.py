@@ -30,6 +30,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 
 from agent_runtime import scoped
 from core.logging import get_logger
+from prompt_programs import context_budget
 
 log = get_logger(__name__)
 
@@ -39,6 +40,7 @@ FORK_TIMEOUT_SECONDS = 180.0
 _MAX_TRACE_SCOPES = 100
 _MAX_TRACE_CALLS_PER_SCOPE = 300
 _MAX_TRACE_TEXT_CHARS = 64_000
+_MAX_TRACKER_SESSIONS = 400
 
 SYSTEM_PROMPT = (
     "You're helping me author and iterate on a Fluent prompt program in Stimma. "
@@ -69,6 +71,7 @@ scoped.register(scoped.Kind(
     max_steps=1,
     correlation="prompt-program",
     abort_on_end=True,
+    temperature=0.2,
 ))
 
 
@@ -108,6 +111,18 @@ _trace_seq = itertools.count(1)
 _current_trace_meta: contextvars.ContextVar[Optional[Tuple[str, Optional[str]]]] = contextvars.ContextVar(
     "fluent_session_trace_meta", default=None,
 )
+
+# Bounded per-(profile_id, scope_key, chat_id) context-window token trackers (kept across
+# end_session / rollover so Inspector displays ended sessions' tokens & rollover reasons).
+_parent_trackers: "OrderedDict[Tuple[str, str, int], context_budget.ContextTracker]" = OrderedDict()
+# Budget-rollover forwarding map: (pid, scope_key, old_sid) -> new_sid (cleared on user end_session).
+_rollover_forward: Dict[Tuple[str, str, str], str] = {}
+# Pending fork rollover metadata: (pid, scope_key, sid, pool_key) -> {"from_fork_id", "reason"}.
+_pending_fork_rollover: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
+# Model identity bound to each live Fluent chat: (pid, scope_key, chat_id) -> identity string.
+# If the resolved Fast/tool_assistant model changes mid-session, we retire the old chat and start
+# fresh instead of porting conversation history across models/providers.
+_session_model_id: Dict[Tuple[str, str, int], str] = {}
 
 
 class StaleSessionError(Exception):
@@ -301,6 +316,51 @@ async def _open_unfenced_chat(
     return chat_id
 
 
+async def _chat_has_prior_turns(pid: str, chat_id: int) -> bool:
+    """Return True if ``chat_id`` already has persisted top-level user turns in SQLite."""
+    try:
+        from sqlalchemy import func, select
+        from database import ChatItem
+        from database_registry import get_database_registry
+
+        db = get_database_registry().get_database(pid)
+        async with db.async_session_maker() as db_sess:
+            count = int(
+                await db_sess.scalar(
+                    select(func.count(ChatItem.id)).where(
+                        ChatItem.chat_id == chat_id,
+                        ChatItem.parent_item_id.is_(None),
+                        ChatItem.item_type == "user_message",
+                    )
+                )
+                or 0
+            )
+            return count > 0
+    except Exception:
+        return False
+
+
+async def _current_model_identity(pid: str, project_id: Optional[int]) -> Optional[str]:
+    """Stable identity of the currently resolved ``tool_assistant`` (Fast) route, or None if unavailable."""
+    try:
+        from core.profile_context import ProfileScope
+        from llm_resolver import get_effective_llm_config
+
+        with ProfileScope(pid):
+            cfg = await get_effective_llm_config("tool_assistant", project_id)
+        if cfg is None:
+            return None
+        model = str(cfg.get_model() or "")
+        api_base = str(cfg.get_api_base() or "")
+        provider_kind = str(getattr(cfg, "provider_kind", None) or getattr(cfg, "source", None) or "")
+        provider_id = str(getattr(cfg, "provider_id", None) or "")
+        if not (model or api_base or provider_kind or provider_id):
+            return None
+        return f"{provider_kind}|{provider_id}|{api_base}|{model}"
+    except Exception:
+        return None
+
+
 async def live_session_id(
     scope_key: str,
     *,
@@ -337,7 +397,69 @@ async def live_session_id(
         ):
             return f"none:{_session_epochs.get(key, 0)}"
         if chat_id is not None and not _is_fenced(key, chat_id):
-            _observe_chat_id(pid, scope_key, chat_id)
+            cur_model_id = await _current_model_identity(pid, project_id) if isinstance(chat_id, int) else None
+            bound_model_id = _session_model_id.get((pid, scope_key, chat_id)) if isinstance(chat_id, int) else None
+            model_changed = bool(
+                isinstance(chat_id, int)
+                and cur_model_id is not None
+                and bound_model_id is not None
+                and bound_model_id != cur_model_id
+            )
+            # Rotate if this process has never observed `chat_id` (orphaned pre-restart chat with
+            # prior turns) OR if the resolved Fast model/provider changed since `chat_id` started.
+            # Never port conversation history across a model/provider switch.
+            if isinstance(chat_id, int) and (_last_chat_id.get(key) != chat_id or model_changed):
+                recovery_lock = _recovery_locks.setdefault(key, asyncio.Lock())
+                async with recovery_lock:
+                    live_now = await scoped.chat_for(pid, KIND, scope_key)
+                    if isinstance(live_now, int) and live_now != chat_id and not _is_fenced(key, live_now):
+                        # A sibling call already rotated `chat_id` while we waited for the lock.
+                        chat_id = live_now
+                        bound_model_id = _session_model_id.get((pid, scope_key, chat_id))
+                        model_changed = bool(
+                            cur_model_id is not None
+                            and bound_model_id is not None
+                            and bound_model_id != cur_model_id
+                        )
+                    should_rotate = model_changed or (
+                        _last_chat_id.get(key) != chat_id and await _chat_has_prior_turns(pid, chat_id)
+                    )
+                    if should_rotate:
+                        reason = (
+                            f"model switched ({bound_model_id} -> {cur_model_id})"
+                            if model_changed
+                            else "orphaned pre-restart chat"
+                        )
+                        log.info(
+                            "[fluent_session] rotating chat %s for scope=%s (%s)",
+                            chat_id, scope_key, reason,
+                        )
+                        try:
+                            token = (pid, chat_id)
+                            scoped._recovering_chats.add(token)
+                            try:
+                                await scoped.end(pid, chat_id)
+                            finally:
+                                scoped._recovering_chats.discard(token)
+                            clear_scope_state(scope_key, profile_id=pid, retired_chat_id=chat_id)
+                            replacement = await _open_unfenced_chat(pid, scope_key, project_id)
+                            if (
+                                replacement is not None
+                                and not _is_fenced(key, replacement)
+                                and _ending_count.get(key, 0) == 0
+                                and _teardown_epochs.get(key, 0) == pre_teardown
+                                and scoped._scope_end_revs.get(rev_key, 0) == pre_end_rev
+                            ):
+                                chat_id = replacement
+                        except Exception as exc:
+                            log.warning("[fluent_session] failed to rotate chat %s: %s", chat_id, exc)
+                    _observe_chat_id(pid, scope_key, chat_id)
+                    if isinstance(chat_id, int) and cur_model_id is not None:
+                        _session_model_id[(pid, scope_key, chat_id)] = cur_model_id
+            else:
+                _observe_chat_id(pid, scope_key, chat_id)
+                if isinstance(chat_id, int) and cur_model_id is not None:
+                    _session_model_id.setdefault((pid, scope_key, chat_id), cur_model_id)
             return f"chat:{chat_id}"
         return f"none:{_session_epochs.get(key, 0)}"
 
@@ -488,6 +610,356 @@ def slot_fork_state(
         return None
     bucket = _slot_forks.get((pid, cleaned, sid))
     return bucket.get(pool_key) if bucket else None
+
+
+def _get_parent_tracker(
+    pid: str,
+    scope_key: str,
+    chat_id: int,
+    *,
+    create: bool = True,
+) -> Optional[context_budget.ContextTracker]:
+    """Return (and optionally create) the bounded in-memory ``ContextTracker`` for a parent chat."""
+    cleaned = normalize_scope_key(scope_key) or scope_key
+    tkey = (pid, cleaned, chat_id)
+    tracker = _parent_trackers.get(tkey)
+    if tracker is not None:
+        if create:
+            _parent_trackers.move_to_end(tkey)
+        return tracker
+    if not create:
+        return None
+    sys_tok = context_budget.estimate_tokens(system_prompt())
+    win, win_src = context_budget.resolve_context_window_sync(profile_id=pid)
+    tracker = context_budget.ContextTracker(
+        system_tokens=sys_tok,
+        estimated_tokens=sys_tok,
+        context_window=win,
+        window_source=win_src,
+    )
+    _parent_trackers[tkey] = tracker
+    while len(_parent_trackers) > _MAX_TRACKER_SESSIONS:
+        _parent_trackers.popitem(last=False)
+    return tracker
+
+
+def parent_context_tracker(
+    scope_key: str,
+    chat_id: int,
+    *,
+    profile_id: Optional[str] = None,
+    create: bool = True,
+) -> Optional[context_budget.ContextTracker]:
+    """Return the ``ContextTracker`` for ``(scope_key, chat_id)``."""
+    return _get_parent_tracker(_profile(profile_id), scope_key, chat_id, create=create)
+
+
+def rollover_target(
+    scope_key: str,
+    session_id: Optional[str],
+    *,
+    profile_id: Optional[str] = None,
+) -> Optional[str]:
+    """Follow budget-rollover forwarding from ``session_id`` to the current live replacement, if any.
+
+    Returns ``None`` when ``session_id`` was ended by user teardown or is not forwarded to a
+    currently live session.
+    """
+    if not session_id:
+        return None
+    pid = _profile(profile_id)
+    cleaned = normalize_scope_key(scope_key) or scope_key
+    cur = session_id
+    for _ in range(16):
+        nxt = _rollover_forward.get((pid, cleaned, cur))
+        if not nxt or nxt == cur:
+            break
+        cur = nxt
+    if cur == session_id:
+        return None
+    if not _is_session_current_sync(pid, cleaned, cur):
+        return None
+    return cur
+
+
+def _clear_chat_caches_only(pid: str, scope_key: str, old_chat_id: int) -> None:
+    """Drop in-memory caches and persistent forks belonging solely to ``old_chat_id``.
+
+    Unlike ``clear_scope_state``, this does not cancel active scope tasks or erase
+    ``_parent_trackers``, allowing budget rollover to continue seamlessly onto the
+    replacement parent while keeping retired session metrics visible in Inspector.
+    """
+    cleaned = normalize_scope_key(scope_key) or scope_key
+    old_sid = f"chat:{old_chat_id}"
+    ckey = (pid, cleaned, old_sid)
+    for store in (_input_roles, _reader_cache, _ages_cache, _parse_states):
+        store.pop(ckey, None)
+    cleanup_metas: List[dict] = []
+    bucket = _slot_forks.pop(ckey, None) or {}
+    for rec in bucket.values():
+        meta = rec.get("cleanup_meta")
+        if isinstance(meta, dict):
+            cleanup_metas.append(meta)
+    if cleanup_metas:
+        _schedule_fork_cleanup(cleanup_metas)
+    for pk in [k for k in _pending_fork_rollover if k[:3] == ckey]:
+        _pending_fork_rollover.pop(pk, None)
+    _session_model_id.pop((pid, cleaned, old_chat_id), None)
+
+
+async def _rollover_parent_locked(
+    pid: str,
+    scope_key: str,
+    old_chat_id: int,
+    *,
+    project_id: Optional[int],
+    incoming_tokens: int,
+    reason: Optional[str] = None,
+) -> Optional[int]:
+    """Instantaneously retire ``old_chat_id`` and open a fresh parent chat for ``scope_key``.
+
+    Must be called while holding ``_scope_lock(pid, scope_key)``. Retires ``old_chat_id``
+    via ``scoped.end`` without bumping ``_teardown_epochs`` or ``_scope_end_revs``, keeping
+    the ended parent visible in Inspector with its ``rollover_reason`` and token stats.
+    """
+    cleaned = normalize_scope_key(scope_key) or scope_key
+    key = (pid, cleaned)
+    if _ending_count.get(key, 0) > 0 or _is_fenced(key, old_chat_id):
+        return None
+    old_tracker = _get_parent_tracker(pid, cleaned, old_chat_id, create=True)
+    assert old_tracker is not None
+    win, win_src = await context_budget.resolve_context_window(project_id=project_id, profile_id=pid)
+    old_tracker.set_window(win, win_src)
+    eff_reason = reason or context_budget.format_rollover_reason(
+        "parent",
+        current_tokens=old_tracker.current_tokens,
+        incoming_tokens=incoming_tokens,
+        budget=old_tracker.soft_budget,
+        window=old_tracker.context_window,
+    )
+
+    _fence_chat_id(key, old_chat_id)
+    token = (pid, old_chat_id)
+    scoped._recovering_chats.add(token)
+    try:
+        await scoped.end(pid, old_chat_id)
+    except scoped.StillRunning:
+        log.warning(
+            "fluent parent chat still running during budget rollover",
+            scope_key=cleaned,
+            chat_id=old_chat_id,
+        )
+        return None
+    finally:
+        scoped._recovering_chats.discard(token)
+
+    _clear_chat_caches_only(pid, cleaned, old_chat_id)
+
+    try:
+        new_chat_id = await scoped.open_chat(pid, KIND, cleaned, project_id=project_id)
+    except scoped.ScopeEnded:
+        return None
+    if new_chat_id is None or new_chat_id == old_chat_id or _is_fenced(key, new_chat_id):
+        return None
+
+    old_sid = f"chat:{old_chat_id}"
+    new_sid = f"chat:{new_chat_id}"
+    _last_chat_id[key] = new_chat_id
+    _session_epochs[key] = _session_epochs.get(key, 0) + 1
+    _state_version[key] = _state_version.get(key, 0) + 1
+    _rollover_forward[(pid, cleaned, old_sid)] = new_sid
+
+    old_tracker.rollover_reason = eff_reason
+    old_tracker.rolled_over_to_chat_id = new_chat_id
+
+    new_tracker = _get_parent_tracker(pid, cleaned, new_chat_id, create=True)
+    assert new_tracker is not None
+    new_tracker.set_window(old_tracker.context_window, old_tracker.window_source)
+    new_tracker.rolled_over_from_chat_id = old_chat_id
+
+    log.info(
+        "fluent parent session rolled over cleanly due to context budget",
+        scope_key=cleaned,
+        old_chat_id=old_chat_id,
+        new_chat_id=new_chat_id,
+        reason=eff_reason,
+    )
+    return new_chat_id
+
+
+async def rollover_parent_if_needed(
+    scope_key: str,
+    incoming_text: str,
+    *,
+    profile_id: Optional[str] = None,
+    project_id: Optional[int] = None,
+    session_id: Optional[str] = None,
+    image_count: int = 0,
+) -> Tuple[Optional[str], bool]:
+    """Roll over the live parent session instantaneously if ``incoming_text`` would cross budget.
+
+    Returns ``(session_id, rolled_over)``. When ``rolled_over`` is ``True``, callers like
+    ``unified_parse.ensure_parsed`` immediately switch to the fresh parent session and run
+    a full initial parse instead of a delta prompt.
+    """
+    cleaned = normalize_scope_key(scope_key)
+    if not cleaned:
+        return session_id, False
+    pid = _profile(profile_id)
+    key = (pid, cleaned)
+    if _ending_count.get(key, 0) > 0:
+        return session_id, False
+
+    lock = _scope_lock(pid, cleaned)
+    async with lock:
+        if _ending_count.get(key, 0) > 0:
+            return session_id, False
+        chat_id = _parse_chat_id_from_session(session_id)
+        if chat_id is None:
+            try:
+                chat_id = await scoped.chat_for(pid, KIND, cleaned)
+            except Exception:
+                chat_id = None
+        if chat_id is None or _is_fenced(key, chat_id):
+            return session_id, False
+        if session_id and not _is_session_current_sync(pid, cleaned, session_id):
+            return session_id, False
+
+        tracker = _get_parent_tracker(pid, cleaned, chat_id, create=True)
+        assert tracker is not None
+        win, win_src = await context_budget.resolve_context_window(project_id=project_id, profile_id=pid)
+        tracker.set_window(win, win_src)
+
+        incoming_tokens = context_budget.estimate_turn_input_tokens(
+            incoming_text, image_count=image_count,
+        )
+        if not tracker.should_rollover(incoming_tokens):
+            return f"chat:{chat_id}", False
+
+        new_chat_id = await _rollover_parent_locked(
+            pid,
+            cleaned,
+            chat_id,
+            project_id=project_id,
+            incoming_tokens=incoming_tokens,
+        )
+        if new_chat_id is None:
+            return f"chat:{chat_id}", False
+        return f"chat:{new_chat_id}", True
+
+
+def _ensure_fork_tracker(
+    pid: str,
+    scope_key: str,
+    chat_id: int,
+    fork_rec: Dict[str, Any],
+) -> context_budget.ContextTracker:
+    """Return (or initialize) the ``ContextTracker`` for a persistent slot fork.
+
+    Seeded with the parent session's cumulative prefix tokens and context window so
+    fork rollover accurately accounts for inherited parent history + fork turns.
+    """
+    tracker = fork_rec.get("context_tracker")
+    if isinstance(tracker, context_budget.ContextTracker):
+        return tracker
+    parent_tracker = _get_parent_tracker(pid, scope_key, chat_id, create=True)
+    assert parent_tracker is not None
+    base_tokens = parent_tracker.current_tokens
+    tracker = context_budget.ContextTracker(
+        system_tokens=base_tokens,
+        estimated_tokens=base_tokens,
+        tokens_source=parent_tracker.tokens_source,
+        context_window=parent_tracker.context_window,
+        window_source=parent_tracker.window_source,
+    )
+    fork_rec["context_tracker"] = tracker
+    return tracker
+
+
+async def rollover_slot_fork_if_needed(
+    scope_key: str,
+    pool_key: str,
+    incoming_text: str,
+    *,
+    profile_id: Optional[str] = None,
+    project_id: Optional[int] = None,
+    session_id: Optional[str] = None,
+) -> bool:
+    """Drop a persistent slot fork if its next turn would cross the soft context budget.
+
+    Returns ``True`` when the old fork handle was retired so the caller can immediately
+    re-fork off the current parent using ``fork_first_turn(..., have=...)`` to preserve
+    already-written variants without repeating them.
+    """
+    cleaned = normalize_scope_key(scope_key)
+    if not cleaned:
+        return False
+    pid = _profile(profile_id)
+    sid = session_id or ""
+    if sid and not _is_session_current_sync(pid, cleaned, sid):
+        return False
+    bucket = _slot_forks.get((pid, cleaned, sid))
+    fork_rec = bucket.get(pool_key) if bucket else None
+    if fork_rec is None or int(fork_rec.get("turn_count") or 0) <= 0:
+        return False
+
+    chat_id = _parse_chat_id_from_session(sid)
+    if chat_id is None:
+        last = _last_chat_id.get((pid, cleaned))
+        chat_id = last if isinstance(last, int) else None
+
+    slot_lock: asyncio.Lock = fork_rec["lock"]
+    async with slot_lock:
+        cur_bucket = _slot_forks.get((pid, cleaned, sid))
+        if not cur_bucket or cur_bucket.get(pool_key) is not fork_rec:
+            return False
+        if int(fork_rec.get("turn_count") or 0) <= 0:
+            return False
+
+        fork_tracker = (
+            _ensure_fork_tracker(pid, cleaned, chat_id, fork_rec)
+            if chat_id is not None
+            else fork_rec.get("context_tracker")
+        )
+        if not isinstance(fork_tracker, context_budget.ContextTracker):
+            return False
+
+        win, win_src = await context_budget.resolve_context_window(project_id=project_id, profile_id=pid)
+        fork_tracker.set_window(win, win_src)
+
+        incoming_tokens = context_budget.estimate_turn_input_tokens(incoming_text)
+        if not fork_tracker.should_rollover(incoming_tokens):
+            return False
+
+        reason = context_budget.format_rollover_reason(
+            "fork",
+            current_tokens=fork_tracker.current_tokens,
+            incoming_tokens=incoming_tokens,
+            budget=fork_tracker.soft_budget,
+            window=fork_tracker.context_window,
+        )
+        old_fork_id = fork_rec.get("fork_id")
+        cur_bucket.pop(pool_key, None)
+        meta = fork_rec.get("cleanup_meta")
+        if isinstance(meta, dict):
+            _schedule_fork_cleanup([meta])
+            fork_rec["cleanup_meta"] = None
+        _pending_fork_rollover[(pid, cleaned, sid, pool_key)] = {
+            "from_fork_id": old_fork_id,
+            "reason": reason,
+        }
+        if chat_id is not None:
+            parent_tracker = _get_parent_tracker(pid, cleaned, chat_id, create=True)
+            if parent_tracker is not None:
+                parent_tracker.fork_rollover_count += 1
+        log.info(
+            "fluent slot fork rolled over cleanly due to context budget",
+            scope_key=cleaned,
+            pool_key=pool_key,
+            old_fork_id=old_fork_id,
+            reason=reason,
+        )
+        return True
 
 
 def record_input_roles(
@@ -641,6 +1113,12 @@ def clear_scope_state(
                 cleanup_metas.append(meta)
     if cleanup_metas:
         _schedule_fork_cleanup(cleanup_metas)
+    for k in [entry for entry in _rollover_forward if entry[:2] == key]:
+        _rollover_forward.pop(k, None)
+    for k in [entry for entry in _pending_fork_rollover if entry[:2] == key and (new_sid is None or entry[2] != new_sid)]:
+        _pending_fork_rollover.pop(k, None)
+    for k in [entry for entry in _session_model_id if entry[:2] == key and (new_chat_id is None or entry[2] != new_chat_id)]:
+        _session_model_id.pop(k, None)
     _last_chat_id.pop(key, None)
     _parent_locks.pop(key, None)
     _session_epochs[key] = _session_epochs.get(key, 0) + 1
@@ -1050,6 +1528,8 @@ def _make_trace_entry(
     status: str = "running",
     error: Optional[str] = None,
     error_code: Optional[str] = None,
+    rollover_reason: Optional[str] = None,
+    rolled_over_from_fork_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     seq = next(_trace_seq)
     now = _now_iso()
@@ -1073,6 +1553,12 @@ def _make_trace_entry(
         "driver": None,
         "model": None,
         "vendor_session_id": None,
+        "context_tokens": None,
+        "context_budget": None,
+        "context_window": None,
+        "context_tokens_source": None,
+        "rollover_reason": rollover_reason,
+        "rolled_over_from_fork_id": rolled_over_from_fork_id,
         "request_system": _clip_trace_text(request_system),
         "request_text": _clip_trace_text(request_text),
         "system_prompt_override": _clip_trace_text(system_prompt_override),
@@ -1290,6 +1776,33 @@ async def ask_parent(
                 raise StaleSessionError(msg)
             _observe_chat_id(pid, scope_key, chat_id)
 
+        if isinstance(chat_id, int):
+            cur_model_id = await _current_model_identity(pid, project_id)
+            bound_model_id = _session_model_id.get((pid, scope_key, chat_id))
+            if cur_model_id is not None:
+                if bound_model_id is not None and bound_model_id != cur_model_id:
+                    msg = f"Fluent session {scope_key!r} model switched ({bound_model_id} -> {cur_model_id})"
+                    _record_stale(msg, cid=chat_id)
+                    raise StaleSessionError(msg)
+                _session_model_id.setdefault((pid, scope_key, chat_id), cur_model_id)
+
+        incoming_tokens = context_budget.estimate_turn_input_tokens(text, image_count=len(images))
+        tracker = _get_parent_tracker(pid, scope_key, chat_id, create=True)
+        if tracker is not None:
+            win, win_src = await context_budget.resolve_context_window(project_id=project_id, profile_id=pid)
+            tracker.set_window(win, win_src)
+            if tracker.should_rollover(incoming_tokens):
+                rolled_cid = await _rollover_parent_locked(
+                    pid,
+                    scope_key,
+                    chat_id,
+                    project_id=project_id,
+                    incoming_tokens=incoming_tokens,
+                )
+                if rolled_cid is not None:
+                    chat_id = rolled_cid
+                    tracker = _get_parent_tracker(pid, scope_key, chat_id, create=True)
+
         turn_index = _mem_parent_turn_high_water(pid, scope_key, chat_id) + 1
         turn_timeout = _remaining()
         if turn_timeout <= 0:
@@ -1346,6 +1859,20 @@ async def ask_parent(
                 error=str(exc) or type(exc).__name__, error_code=type(exc).__name__,
             )
             raise
+        if tracker is not None:
+            usage_dict = getattr(result, "usage", None)
+            ctx_win = usage_dict.get("context_window") if isinstance(usage_dict, dict) else None
+            tracker.record_turn(
+                user_text=text,
+                response_text=result.text,
+                image_count=len(images),
+                usage=usage_dict,
+                context_window=ctx_win,
+            )
+            entry["context_tokens"] = tracker.current_tokens
+            entry["context_budget"] = tracker.soft_budget
+            entry["context_window"] = tracker.context_window
+            entry["context_tokens_source"] = tracker.tokens_source
         _finish_trace_entry(entry, started_mono, status="completed", response_text=result.text, result=result)
         return result.text
     finally:
@@ -1759,6 +2286,7 @@ async def stream_slot_fork(
     temperature: Optional[float] = None,
     op: str = "variant_write",
     label: Optional[str] = None,
+    allow_whole_fallback: bool = True,
 ):
     """Stream text deltas for a persistent per-slot fork off the tab's ``fluent`` parent chat.
 
@@ -1846,6 +2374,16 @@ async def stream_slot_fork(
             raise StaleSessionError(msg)
         _observe_chat_id(pid, cleaned, chat_id)
 
+    if isinstance(chat_id, int):
+        cur_model_id = await _current_model_identity(pid, project_id)
+        bound_model_id = _session_model_id.get((pid, cleaned, chat_id))
+        if cur_model_id is not None:
+            if bound_model_id is not None and bound_model_id != cur_model_id:
+                msg = f"Fluent session {cleaned!r} model switched ({bound_model_id} -> {cur_model_id})"
+                _record_stale(msg, cid=chat_id)
+                raise StaleSessionError(msg)
+            _session_model_id.setdefault((pid, cleaned, chat_id), cur_model_id)
+
     sid = expected_session_id or f"chat:{chat_id}"
     bucket = _slot_forks.setdefault((pid, cleaned, sid), {})
     fork_rec = bucket.get(pool_key)
@@ -1882,6 +2420,38 @@ async def stream_slot_fork(
             _record_stale(msg, cid=chat_id)
             raise StaleSessionError(msg)
 
+        fork_tracker = _ensure_fork_tracker(pid, cleaned, chat_id, fork_rec)
+        win, win_src = await context_budget.resolve_context_window(project_id=project_id, profile_id=pid)
+        fork_tracker.set_window(win, win_src)
+        incoming_tokens = context_budget.estimate_turn_input_tokens(text)
+        pending_rollover = _pending_fork_rollover.pop((pid, cleaned, sid, pool_key), None)
+        if pending_rollover is None and fork_tracker.should_rollover(incoming_tokens):
+            reason = context_budget.format_rollover_reason(
+                "fork",
+                current_tokens=fork_tracker.current_tokens,
+                incoming_tokens=incoming_tokens,
+                budget=fork_tracker.soft_budget,
+                window=fork_tracker.context_window,
+            )
+            old_fork_id = fork_rec.get("fork_id")
+            meta = fork_rec.get("cleanup_meta")
+            if isinstance(meta, dict):
+                _schedule_fork_cleanup([meta])
+            fork_rec["fork_id"] = f"fork-{uuid.uuid4().hex[:8]}"
+            fork_rec["driver"] = None
+            fork_rec["vendor_session_id"] = None
+            fork_rec["pydantic_messages"] = None
+            fork_rec["cleanup_meta"] = None
+            fork_rec["turn_count"] = 0
+            fork_rec["fixed"] = ""
+            fork_rec.pop("context_tracker", None)
+            fork_tracker = _ensure_fork_tracker(pid, cleaned, chat_id, fork_rec)
+            fork_tracker.set_window(win, win_src)
+            pending_rollover = {"from_fork_id": old_fork_id, "reason": reason}
+            parent_tracker = _get_parent_tracker(pid, cleaned, chat_id, create=True)
+            if parent_tracker is not None:
+                parent_tracker.fork_rollover_count += 1
+
         resume_fork_id = fork_rec.get("vendor_session_id")
         fork_turn_index = int(fork_rec.get("turn_count") or 0) + 1
         started_mono = time.monotonic()
@@ -1893,12 +2463,32 @@ async def stream_slot_fork(
             fork_turn_index=fork_turn_index,
             system_prompt_override=None,
             status="running",
+            rollover_reason=(pending_rollover or {}).get("reason"),
+            rolled_over_from_fork_id=(pending_rollover or {}).get("from_fork_id"),
         ))
         meta_out: Dict[str, Any] = {}
         chunks: List[str] = []
         collected_chars = 0
+        total_response_chars = 0
         yielded = False
         finished = False
+        tracker_recorded = False
+
+        def _record_fork_usage() -> None:
+            nonlocal tracker_recorded
+            if tracker_recorded or not yielded:
+                return
+            tracker_recorded = True
+            fork_tracker.record_turn(
+                user_text=text,
+                response_chars=total_response_chars,
+                usage=meta_out.get("usage"),
+                context_window=meta_out.get("context_window"),
+            )
+            entry["context_tokens"] = fork_tracker.current_tokens
+            entry["context_budget"] = fork_tracker.soft_budget
+            entry["context_window"] = fork_tracker.context_window
+            entry["context_tokens_source"] = fork_tracker.tokens_source
 
         def _apply_meta() -> None:
             if meta_out.get("driver"):
@@ -1932,6 +2522,7 @@ async def stream_slot_fork(
                     max_tokens=max_tokens,
                     temperature=temperature,
                     meta_out=meta_out,
+                    allow_whole_fallback=allow_whole_fallback,
                 )
             ) as stream:
                 meta_applied = False
@@ -1941,12 +2532,26 @@ async def stream_slot_fork(
                         meta_applied = True
                     if delta:
                         yielded = True
+                        total_response_chars += len(delta)
                         if collected_chars < _MAX_TRACE_TEXT_CHARS:
                             chunks.append(delta)
                             collected_chars += len(delta)
                     yield delta
             if yielded:
                 fork_rec["turn_count"] = fork_turn_index
+                _record_fork_usage()
+        except StreamUnsupported:
+            if not yielded:
+                _remove_trace_entry(pid, cleaned, entry)
+            else:
+                _apply_meta()
+                _finish_trace_entry(
+                    entry, started_mono, status="error",
+                    response_text="".join(chunks) or None,
+                    error="StreamUnsupported mid-stream", error_code="stream_unsupported",
+                )
+            finished = True
+            raise
         except LookupError as exc:
             msg = f"Fluent session {cleaned!r} parent chat {chat_id} ended before slot fork"
             _apply_meta()
@@ -1997,6 +2602,10 @@ async def stream_slot_fork(
         finally:
             if not finished:
                 _apply_meta()
+                if yielded:
+                    if int(fork_rec.get("turn_count") or 0) < fork_turn_index:
+                        fork_rec["turn_count"] = fork_turn_index
+                    _record_fork_usage()
                 _finish_trace_entry(
                     entry, started_mono,
                     status="completed" if yielded else "canceled",
@@ -2246,6 +2855,8 @@ def _summarize_session(
     model_slug: Optional[str],
     runtime_sessions: List[Dict[str, Any]],
     calls: List[Dict[str, Any]],
+    context_snapshot: Optional[Dict[str, Any]] = None,
+    system_text: Optional[str] = None,
 ) -> Dict[str, Any]:
     parent_count = sum(1 for c in calls if c.get("kind") == "parent")
     fork_count = sum(1 for c in calls if c.get("kind") == "fork")
@@ -2266,6 +2877,28 @@ def _summarize_session(
         if not model and c.get("model"):
             model = c["model"]
 
+    snap = context_snapshot
+    if snap is None and chat_id is not None:
+        est = context_budget.estimate_tracker_from_calls(
+            system_text if system_text is not None else system_prompt(),
+            calls,
+            model_slug=model,
+        )
+        snap = est.snapshot()
+    if snap is None:
+        snap = {
+            "context_tokens": None,
+            "context_budget": None,
+            "context_window": None,
+            "context_utilization": None,
+            "context_tokens_source": None,
+            "context_window_source": None,
+            "rollover_reason": None,
+            "rolled_over_from_chat_id": None,
+            "rolled_over_to_chat_id": None,
+            "fork_rollover_count": 0,
+        }
+
     return {
         "chat_id": chat_id,
         "session_id": f"chat:{chat_id}" if chat_id is not None else "unassigned",
@@ -2282,6 +2915,16 @@ def _summarize_session(
         "error_count": error_count,
         "running_count": running_count,
         "has_reconstructed_turns": has_reconstructed,
+        "context_tokens": snap.get("context_tokens"),
+        "context_budget": snap.get("context_budget"),
+        "context_window": snap.get("context_window"),
+        "context_utilization": snap.get("context_utilization"),
+        "context_tokens_source": snap.get("context_tokens_source"),
+        "context_window_source": snap.get("context_window_source"),
+        "rollover_reason": snap.get("rollover_reason"),
+        "rolled_over_from_chat_id": snap.get("rolled_over_from_chat_id"),
+        "rolled_over_to_chat_id": snap.get("rolled_over_to_chat_id"),
+        "fork_rollover_count": snap.get("fork_rollover_count", 0),
         "runtime_sessions": runtime_sessions,
         "calls": calls,
     }
@@ -2299,11 +2942,12 @@ async def inspect_scope(
     """
     cleaned = normalize_scope_key(scope_key)
     pid = _profile(profile_id)
+    sys_prompt_text = system_prompt()
     if not cleaned:
         return {
             "scope_key": "",
             "profile_id": pid,
-            "system_prompt": system_prompt(),
+            "system_prompt": sys_prompt_text,
             "live_session_id": None,
             "live_chat_id": None,
             "sessions": [],
@@ -2437,6 +3081,7 @@ async def inspect_scope(
             c.get("turn_index") if isinstance(c.get("turn_index"), int) else 0,
         ))
 
+        mem_tracker = _parent_trackers.get((pid, cleaned, cid))
         sessions_out.append(_summarize_session(
             chat_id=cid,
             status="live" if is_live else "ended",
@@ -2448,6 +3093,8 @@ async def inspect_scope(
             model_slug=chat.model_slug,
             runtime_sessions=rs_by_chat.get(cid, []),
             calls=merged_calls,
+            context_snapshot=mem_tracker.snapshot() if mem_tracker is not None else None,
+            system_text=sys_prompt_text,
         ))
 
     # Include any in-memory-only calls (e.g. unit tests without DB or pre-open stale calls),
@@ -2468,6 +3115,7 @@ async def inspect_scope(
         )
         if is_live and live_chat_id is None:
             live_chat_id = cid
+        mem_tracker = _parent_trackers.get((pid, cleaned, cid)) if isinstance(cid, int) else None
         sessions_out.append(_summarize_session(
             chat_id=cid,
             status="live" if is_live else ("unassigned" if cid is None else "ended"),
@@ -2479,6 +3127,8 @@ async def inspect_scope(
             model_slug=None,
             runtime_sessions=[],
             calls=sorted_calls,
+            context_snapshot=mem_tracker.snapshot() if mem_tracker is not None else None,
+            system_text=sys_prompt_text,
         ))
 
     # Live session first, then newest chat_id first; apply limit_sessions to chat sessions
@@ -2494,7 +3144,7 @@ async def inspect_scope(
     return {
         "scope_key": cleaned,
         "profile_id": pid,
-        "system_prompt": system_prompt(),
+        "system_prompt": sys_prompt_text,
         "live_session_id": f"chat:{live_chat_id}" if live_chat_id is not None else None,
         "live_chat_id": live_chat_id,
         "sessions": sessions_out,
@@ -2529,6 +3179,75 @@ async def end_session(scope_key: str, *, profile_id: Optional[str] = None) -> bo
         if _last_chat_id.get(key) is None:
             _session_epochs[key] = _session_epochs.get(key, 0) + 1
             _state_version[key] = _state_version.get(key, 0) + 1
+
+
+async def end_all_sessions(
+    *,
+    profile_id: Optional[str] = None,
+    project_id: Optional[int] = None,
+    broadcast: bool = True,
+    reason: str = "model_changed",
+) -> List[str]:
+    """End all live ``fluent`` scoped chats for ``profile_id`` (optionally filtered to ``project_id``).
+
+    Used when the Fast/tool_assistant model changes so open ToolView tabs cleanly reload Fluent
+    on the new model/provider instead of porting conversation history across providers.
+    """
+    pid = _profile(profile_id)
+    scopes: set[str] = set()
+
+    try:
+        from sqlalchemy import select
+        from database import Chat
+        from database_registry import get_database_registry
+
+        db = get_database_registry().get_database(pid)
+        async with db.async_session_maker() as db_sess:
+            stmt = select(Chat.scope_key).where(
+                Chat.scope_kind == KIND,
+                Chat.deleted_at.is_(None),
+                Chat.scope_key.is_not(None),
+            )
+            if project_id is not None:
+                stmt = stmt.where(Chat.project_id == project_id)
+            rows = (await db_sess.execute(stmt)).scalars().all()
+            for sk in rows:
+                cleaned = normalize_scope_key(sk)
+                if cleaned:
+                    scopes.add(cleaned)
+    except Exception:
+        pass
+
+    if project_id is None:
+        for store in (_last_chat_id,):
+            for p, sk in list(store.keys()):
+                if p == pid and sk:
+                    scopes.add(sk)
+        for store in (_parse_states, _slot_forks, _reader_cache, _ages_cache, _input_roles):
+            for p, sk, _ in list(store.keys()):
+                if p == pid and sk:
+                    scopes.add(sk)
+
+    ended: List[str] = []
+    for sk in sorted(scopes):
+        try:
+            await end_session(sk, profile_id=pid)
+            ended.append(sk)
+        except Exception as exc:
+            log.warning("[fluent_session] failed to end scope=%s during %s: %s", sk, reason, exc)
+
+    if broadcast:
+        try:
+            from utils.websocket import ws_manager
+            await ws_manager.broadcast(
+                "fluent_model_changed",
+                {"profile_id": pid, "project_id": project_id, "reason": reason},
+                profile_id=pid,
+            )
+        except Exception:
+            pass
+
+    return ended
 
 
 def reset() -> None:
@@ -2566,6 +3285,10 @@ def reset() -> None:
     _fenced_chat_ids.clear()
     _recovery_locks.clear()
     _trace_store.clear()
+    _parent_trackers.clear()
+    _rollover_forward.clear()
+    _pending_fork_rollover.clear()
+    _session_model_id.clear()
 
 
 __all__ = [
@@ -2579,6 +3302,7 @@ __all__ = [
     "ask_parent",
     "cancel_suggest_scope",
     "clear_scope_state",
+    "end_all_sessions",
     "end_session",
     "forked_ask",
     "get_input_roles",
@@ -2589,10 +3313,14 @@ __all__ = [
     "live_session_id",
     "normalize_scope_key",
     "parent_ask",
+    "parent_context_tracker",
     "parse_state",
     "reader_cache",
     "record_input_roles",
     "reset",
+    "rollover_parent_if_needed",
+    "rollover_slot_fork_if_needed",
+    "rollover_target",
     "run_scoped_suggest",
     "scope_epoch",
     "scope_generation",

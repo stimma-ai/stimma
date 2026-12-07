@@ -186,11 +186,18 @@ class TestClaude:
         assert run["planted"] == {}, "nothing planted in Stimma's environment arrives"
         names = set(run["env_names"])
         from ai_connections.claude import provider as claude
+        from agent_runtime.drivers.claude import thinking_disabled_env
         provider = small_calls._provider(config)
-        declared = claude.chat_env(SimpleNamespace(path=Path("x"), source="own"), dict(provider.env))
+        declared = thinking_disabled_env(
+            claude.chat_env(SimpleNamespace(path=Path("x"), source="own"), dict(provider.env)),
+            config.model,
+        )
         allowed = set(claude_launch.environment(declared)) | claude_launch.SDK_SETS
         assert names <= allowed, sorted(names - allowed)
         assert run["env"]["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
+        assert run["env"]["CLAUDE_CODE_DISABLE_THINKING"] == "1"
+        assert run["env"]["MAX_THINKING_TOKENS"] == "0"
+        assert run["env"]["CLAUDE_CODE_EXTRA_BODY"] == '{"thinking":{"type":"disabled"}}'
         assert run["env"]["CLAUDE_CONFIG_DIR"] == str(world.claude_config) == str(world.root / "data" / "programs"
                                                                                     / "claude-code" / "home")
         assert run["env"]["ANTHROPIC_API_KEY"] is None
@@ -214,15 +221,15 @@ class TestClaude:
         assert response.timings["start_ms"] > 0 and response.timings["total_ms"] >= response.timings["model_ms"]
         print(f"EVIDENCE: Claude small call on the stand-in: {response.timings}")
 
-    async def test_a_pinned_effort_keeps_thinking_on(self, world):
+    async def test_a_stale_saved_fast_effort_is_ignored(self, world):
         from llm import llm_completion
 
         world.write({"agent": OPUS, "fast": {"model": OPUS, "effort": "high"}})
         await llm_completion(await fast_config(), TITLE)
         await small_calls.drain()
         run = next(r for r in world.runs() if r.get("initialize"))
-        assert run["argv"][run["argv"].index("--effort") + 1] == "high"
-        assert "CLAUDE_CODE_DISABLE_THINKING" not in run["env_names"]
+        assert run["argv"][run["argv"].index("--effort") + 1] == "low"
+        assert {"CLAUDE_CODE_DISABLE_THINKING", "MAX_THINKING_TOKENS"} <= set(run["env_names"])
 
     async def test_an_image_goes_along_as_an_image(self, world):
         from llm import llm_complete_vision
@@ -360,6 +367,29 @@ class TestAntigravity:
         assert world.acp_log("prompt")[0]["text"] == TITLE[1]["content"]
         saved = world.acp_log("conversation_saved")[0]["path"]
         assert not Path(saved).exists(), "the conversation was removed from agy's store"
+
+    async def test_thinking_false_selects_lowest_thought_level(self, world):
+        from llm import llm_completion
+
+        world.write({"agent": NEON, "fast": HYDROGEN})
+        world.acp(
+            [[{"text": "Quick reply"}]],
+            efforts=["off", "low", "medium", "high"],
+        )
+        config = await fast_config()
+        response = await llm_completion(
+            config,
+            TITLE,
+            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+        )
+        assert response.content == "Quick reply"
+        await small_calls.drain()
+        thought_sets = [
+            r["params"]["value"]
+            for r in world.acp_log("set_config_option")
+            if r["params"]["configId"] == "thinking"
+        ]
+        assert thought_sets == ["off"]
 
     async def test_at_most_two_run_at_once(self, world):
         from llm import llm_complete_batch

@@ -4,53 +4,6 @@
        A configured-but-broken LLM keeps the normal composer — sends fail
        loudly with a remedy CTA instead of the UI changing shape. -->
   <div v-if="!llmUnconfigured" class="relative">
-    <!-- Conversation panel (agent) — shows the real exchange + tool calls -->
-    <div v-if="showDebug && agent" class="mb-3 bg-surface-overlay border border-surface-raised rounded-lg overflow-hidden">
-      <div class="max-h-80 overflow-y-auto p-3 space-y-2 select-text">
-        <div v-if="agentDebugEntries.length === 0" class="text-xs text-content-muted italic py-4 text-center">
-          Send a message to see the conversation
-        </div>
-        <div
-          v-for="entry in agentDebugEntries"
-          :key="entry.id"
-          :class="[
-            'p-2.5 rounded-lg text-xs',
-            entry.role === 'user'
-              ? 'bg-blue-500/10 border border-blue-500/20'
-              : entry.role === 'tool'
-                ? 'bg-surface-raised border border-surface-raised'
-                : 'bg-purple-500/10 border border-purple-500/20'
-          ]"
-        >
-          <div :class="[
-            'text-[10px] font-medium mb-1.5',
-            entry.role === 'user' ? 'text-blue-500' : entry.role === 'tool' ? 'text-content-muted' : 'text-purple-500 dark:text-purple-400'
-          ]">
-            {{ entry.role === 'user' ? '→ You' : entry.role === 'tool' ? '⚙ Tool result' : '✦ Assistant' }}
-          </div>
-          <!-- Tool calls the assistant made -->
-          <div v-if="entry.toolCalls.length" class="mb-1.5 space-y-1">
-            <div
-              v-for="(tc, ti) in entry.toolCalls"
-              :key="ti"
-              class="px-2 py-1 rounded bg-purple-500/10 border border-purple-500/20 font-mono text-[10px] text-purple-600 dark:text-purple-300 break-all"
-            >
-              {{ tc.name }}({{ prettyArgs(tc.args) }})
-            </div>
-          </div>
-          <div v-if="entry.text" class="text-content-secondary whitespace-pre-wrap font-mono text-[11px] leading-relaxed break-words">{{ entry.text }}</div>
-        </div>
-      </div>
-      <div class="px-3 py-2 border-t border-surface-raised flex justify-end gap-3">
-        <button
-          v-if="agent"
-          @click="agent.clearHistory()"
-          class="text-[10px] text-content-muted hover:text-red-500 transition-colors"
-        >
-          Clear conversation
-        </button>
-      </div>
-    </div>
 
     <!-- Wrap panel of transient agent receipts. Sits ABOVE the input so new
          nuggets grow upward into the page rather than shoving the box down.
@@ -204,16 +157,6 @@
         </button>
         <!-- Active skills — skills targeting this tool feed the agent automatically. -->
         <SkillsMenuButton v-if="agent" :skills="activeSkills" mode="view" />
-        <!-- Conversation history (dev mode only) -->
-        <button
-          v-if="devModeRef"
-          @click="showDebug = !showDebug"
-          class="w-8 h-8 flex items-center justify-center rounded-lg transition-colors"
-          :class="showDebug ? 'text-purple-500 bg-purple-500/10' : 'text-content-muted hover:text-purple-500 hover:bg-purple-500/10'"
-          title="Show conversation history"
-        >
-          <BugAntIcon class="w-4 h-4" />
-        </button>
       </div>
 
       <SendButton
@@ -252,7 +195,7 @@
 import { ref, watch, nextTick, onUnmounted, inject, computed } from 'vue'
 import type { PromptEditorAgent } from '../../composables/promptEditorAgentKey'
 import { PROMPT_EDITOR_AGENT_KEY } from '../../composables/promptEditorAgentKey'
-import { SparklesIcon, ArrowUturnLeftIcon, ArrowUturnRightIcon, BugAntIcon } from '@heroicons/vue/24/solid'
+import { SparklesIcon, ArrowUturnLeftIcon, ArrowUturnRightIcon } from '@heroicons/vue/24/solid'
 import { WrenchIcon, ChevronUpIcon } from '@heroicons/vue/24/outline'
 import AgentIcon from '../icons/AgentIcon.vue'
 import { insertNewlineAtCaret } from '../../utils/textInput'
@@ -260,7 +203,6 @@ import { useTelemetry } from '../../composables/useTelemetry'
 import VoiceInputButton from '../voice/VoiceInputButton.vue'
 import SkillsMenuButton from '../chat/SkillsMenuButton.vue'
 import SendButton from '../ui/SendButton.vue'
-import { devModeRef } from '../../appConfig'
 import { isInsufficientBalanceCode, isLlmSetupCode } from '../../utils/llmErrorCodes'
 import PromptAgentThumbButtons from '@stimma/prompt-agent-thumb-buttons'
 import { useAuth } from '../../composables/useAuth'
@@ -410,27 +352,6 @@ if (agent) {
   })
 }
 
-// The debug/conversation panel shows the agent's real exchange (user turns,
-// assistant text + tool calls, tool results).
-interface AgentDebugEntry {
-  id: number
-  role: 'user' | 'assistant' | 'tool'
-  text: string
-  toolCalls: { name: string; args: string }[]
-}
-const agentDebugEntries = computed<AgentDebugEntry[]>(() => {
-  if (!agent) return []
-  return agent.messages.value.map((m, i) => ({
-    id: i,
-    role: m.role,
-    text: m.content || '',
-    toolCalls: (m.tool_calls || []).map(tc => ({ name: tc.function.name, args: tc.function.arguments })),
-  }))
-})
-function prettyArgs(args: string): string {
-  try { return JSON.stringify(JSON.parse(args)) } catch { return args }
-}
-
 // Refs
 const feedbackInput = ref<HTMLTextAreaElement | null>(null)
 const voiceBtn = ref<any>(null)
@@ -454,7 +375,6 @@ const error = ref<string | null>(null)
 // Discriminator for the last error, e.g. 'llm_insufficient_balance' — drives
 // the CTA shown beside the error text; never folded into the error string.
 const errorCode = ref<string | null>(null)
-const showDebug = ref(false)
 
 const cloudConnecting = ref(false)
 async function openCloudUrl(url: string) {
