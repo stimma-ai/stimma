@@ -1219,3 +1219,55 @@ print("HELP_OK")
 
 
 
+
+
+@pytest.mark.asyncio
+async def test_draw_sdk_named_palettes_render_rerender_fetch_and_media_info(session, test_chat, tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "duo.py").write_text(
+        "import doodla as dd\n\n"
+        "@dd.program(size=(120, 80))\n"
+        'def duo(p, ground: dd.Color = "#112233", ink: dd.Color = "#ffeedd", title: str = "HI"):\n'
+        "    p.background(ground)\n"
+        "    p.fill(ink)\n"
+        "    p.rect(0, 0, 10, 10)\n",
+        encoding="utf-8",
+    )
+    palettes = [
+        {"name": "Night", "colors": {"ground": "#112233", "ink": "#FFEEDD"}},
+        {"name": "Paper", "colors": {"ground": "#f4efe6", "ink": "#222222"}},
+    ]
+    out = await run_code(
+        code=(
+            f"r = await stimma.draw.render('duo.py', palettes={palettes!r})\n"
+            "r2 = await stimma.draw.rerender(r, props={'title': 'AGAIN'})\n"
+            "r3 = await stimma.draw.rerender(r2, palettes=[])\n"
+            "f = await stimma.draw.fetch(r2, dest='duo_copy.py')\n"
+            "print(json.dumps({'r': r.media_id, 'r2': r2.media_id, 'r3': r3.media_id, 'palettes': f['palettes'], 'palette': f['palette']}))"
+        ),
+        session=session,
+        chat_id=test_chat.id,
+        workspace_dir=workspace,
+    )
+    data = json.JSONDecoder().raw_decode(out.lstrip())[0]
+    expected = [
+        {"name": "Night", "colors": {"ground": "#112233", "ink": "#ffeedd"}},
+        {"name": "Paper", "colors": {"ground": "#f4efe6", "ink": "#222222"}},
+    ]
+    assert data["palettes"] == expected
+    assert data["palette"] is None
+
+    info = await build_media_info(session, data["r"])
+    assert info["scalable_image"]["palettes"] == expected
+    info3 = await build_media_info(session, data["r3"])
+    assert info3["scalable_image"]["palettes"] == []
+
+    bad = await run_code(
+        code="await stimma.draw.render('duo.py', palettes=[{'name': 'Odd', 'colors': {'title': '#000000'}}])",
+        session=session,
+        chat_id=test_chat.id,
+        workspace_dir=workspace,
+    )
+    assert "not a color prop" in bad
+    assert "ground" in bad and "ink" in bad

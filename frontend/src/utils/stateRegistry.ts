@@ -20,6 +20,8 @@ const MIGRATED: RegExp[] = [
   /^global_search_recents$/,
   /^model_picker_recent$/,
   /^chat_.+_draft$/,
+  /^scalable_.+_controls_draft$/,
+  /^scalable_palettes_kept$/,
   /^flow_.+_program_draft$/,
   /^flow_code_intro_seen$/,
   /^imageEditor_toolPrefs$/,
@@ -67,7 +69,7 @@ export const STATE_REGISTRY = {
     'imageEditor:toolPrefs', 'imageEditor:colorPicker:recents', 'svg-viewer', 'media_picker', 'remix',
     'send-to-tool', 'generate-more', 'onboarding_completed', 'providerManager', 'dismissed_warning',
     'mask_editor:brush_size', 'mask_editor:expand_percent', 'folder_picker_recents', 'sprite-player', 'recent', 'ui', 'contact-sheet',
-    'chat_dock', 'quick_ask', 'folders_coachmark',
+    'chat_dock', 'quick_ask', 'folders_coachmark', 'scalable:controls_draft', 'scalable:palettes_kept',
   ],
   /** Stays with this client. */
   device: [

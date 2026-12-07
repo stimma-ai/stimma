@@ -88,6 +88,20 @@
           >
             {{ loading ? 'Setting…' : 'Set as latest' }}
           </button>
+          <!-- A Scalable Image's own controls, by the picture. -->
+          <button
+            v-if="hasControls"
+            type="button"
+            class="flex h-7 items-center gap-1.5 rounded-md px-2 text-[11px] font-medium transition-colors coarse:h-11 coarse:px-3"
+            :class="showControls ? 'bg-overlay-light text-content' : 'text-content-secondary hover:bg-overlay-subtle hover:text-content'"
+            :aria-pressed="showControls"
+            data-testid="stage-controls-toggle"
+            @click="showControls = !showControls"
+          >
+            <AdjustmentsHorizontalIcon class="h-4 w-4" />
+            Controls
+            <span v-if="stageControls.dirty.value && !showControls" class="h-1.5 w-1.5 rounded-full bg-accent-hi"></span>
+          </button>
           <IconButton v-if="canOpenSlideshow && !heroOpensSlideshow" title="Open slideshow" aria-label="Open slideshow" @click="openSlideshow"><ArrowsPointingOutIcon class="w-4 h-4" /></IconButton>
           <IconButton v-if="heroKind !== 'package' && heroKind !== 'sheet' && heroKind !== 'element'" title="Download" aria-label="Download" @click="downloadRevision"><ArrowDownTrayIcon class="w-4 h-4" /></IconButton>
           <div ref="overflowButtonRef" class="flex">
@@ -99,8 +113,9 @@
       </div>
     </div>
 
+    <div ref="bodyRef" class="flex min-h-0 flex-1" :class="controlsPlace.beside ? '' : 'flex-col'">
     <!-- Hero -->
-    <div class="flex-1 min-h-0 flex flex-col relative" :class="workspaceFile || heroKind === 'sheet' || heroKind === 'element' ? '' : 'px-3 pt-3'">
+    <div class="flex-1 min-h-0 min-w-0 flex flex-col relative" :class="workspaceFile || heroKind === 'sheet' || heroKind === 'element' ? '' : 'px-3 pt-3'">
       <FileViewer v-if="workspaceFile && chatId != null && active !== false" :controls-target="fileControlsRef" :key="fileUrl(chatId, workspaceFile)" :url="fileUrl(chatId, workspaceFile)" :name="workspaceFile.name" :mime="workspaceFile.mime" :size="workspaceFile.size" :workspace-file="workspaceFile" :chat-id="chatId" class="flex-1 min-h-0" @attach="$emit('attach-file', $event)" @save="$emit('save-file', $event)" />
       <div v-else-if="loading && !viewedRevision" class="flex-1 flex items-center justify-center text-content-muted text-sm">
         Loading…
@@ -203,7 +218,7 @@
             v-else-if="fileKind(viewedRevision.file_format) === 'image'"
             :media-id="viewedRevision.media_id"
             :file-hash="heroImage?.file_hash"
-            :src="heroSrc || undefined"
+            :src="controlsPreview || heroSrc || undefined"
             preserve-previous-on-src-change
             :thumbnail="false"
             :contain="false"
@@ -213,6 +228,10 @@
             alt="Artifact"
           />
           <FileViewer v-else-if="active !== false" :controls-target="fileControlsRef" :url="getMediaFileUrl(viewedRevision.media_id)" :name="viewedRevision.filename || 'artifact.' + viewedRevision.file_format" :mime="viewedRevision.mime" :size="viewedRevision.file_size" :media-id="viewedRevision.media_id" :workspace-file="artifactFile" :chat-id="chatId" class="w-full h-full" @attach="$emit('attach-file', $event)" @save="$emit('save-file', $event)" />
+          <!-- Unsaved control changes: a slow render's progress, and the wipe
+               against the saved picture. -->
+          <ControlRenderBar v-if="hasControls" :item="controlsItem" />
+          <ControlCompare v-if="hasControls" :item="controlsItem" :saved-src="heroSrc || ''" />
         </div>
 
         <!-- Chip bar beneath the hero. The vector viewer reports the document's
@@ -225,6 +244,20 @@
         </div>
       </template>
     </div>
+    <!-- The controls go where the picture has room to spare: beside a
+         picture that leaves the panel's width free, under one that leaves its
+         height. -->
+    <div
+      v-if="hasControls && showControls"
+      class="flex-shrink-0 overflow-y-auto bg-surface px-3 py-3 custom-scrollbar"
+      :class="controlsPlace.beside ? 'w-72 border-l border-edge-subtle' : 'border-t border-edge-subtle'"
+      :style="controlsPlace.beside ? null : { maxHeight: controlsPlace.deck + 'px' }"
+      :data-placement="controlsPlace.beside ? 'beside' : 'below'"
+      data-testid="stage-controls"
+    >
+      <ScalableControls :item="controlsItem" :columns="controlsPlace.columns" :chat-id="chatId ?? null" pin-save @saved="$emit('controls-saved', $event)" />
+    </div>
+    </div>
   </div>
 </template>
 
@@ -235,7 +268,7 @@ import ElementKindLine from '../elements/ElementKindLine.vue'
 import FileViewer from '../viewers/FileViewer.vue'
 import Button from '../ui/Button.vue'
 import { fileUrl, fileSize, dragWorkspaceFile, fileKind, type WorkspaceFile } from '../../utils/fileRefs'
-import { computed, ref, watch, onBeforeUnmount, onMounted, onActivated, onDeactivated } from 'vue'
+import { computed, reactive, ref, watch, onBeforeUnmount, onMounted, onActivated, onDeactivated } from 'vue'
 import {
   ChevronDownIcon,
   EllipsisHorizontalIcon,
@@ -244,6 +277,7 @@ import {
   DocumentArrowDownIcon,
   ArrowDownTrayIcon,
   ArrowsPointingOutIcon,
+  AdjustmentsHorizontalIcon,
 } from '@heroicons/vue/24/outline'
 import { consumeEscape, hasEscapeLayer } from '../../utils/escapeLayers'
 import axios from 'axios'
@@ -252,6 +286,10 @@ import { addToast } from '../../composables/useToasts'
 import { useDesktopDownload } from '../../composables/useDesktopDownload'
 import { MediaImage } from '../media'
 import IconButton from '../ui/IconButton.vue'
+import ScalableControls from '../scalable/ScalableControls.vue'
+import { controlsPreviewUrl, useScalableControls } from '../../composables/useScalableControls'
+import ControlCompare from '../scalable/ControlCompare.vue'
+import ControlRenderBar from '../scalable/ControlRenderBar.vue'
 import LayoutViewer from '../viewers/LayoutViewer.vue'
 import SvgViewer from '../viewers/SvgViewer.vue'
 import SpritePlayer from '../viewers/SpritePlayer.vue'
@@ -301,9 +339,50 @@ const emit = defineEmits<{
   'set-latest': []
   'open-slideshow': [mediaId: number]
   'open-members': [mediaIds: number[], index: number]
+  'controls-saved': [result: Record<string, unknown>]
 }>()
 
 const { getThumbnailUrl, getMediaFileUrl, getMseLoopUrls, getMediaItem, getImageTierUrl } = useMediaApi()
+// The viewed version carries the program's props in its sidecars.
+const controlsItem = computed(() => {
+  const rev = props.viewedRevision
+  if (!rev || props.workspaceFile || props.asset?.id == null) return null
+  return { ...rev, id: rev.media_id, asset_id: props.asset.id }
+})
+const showControls = ref(false)
+const stageControls = useScalableControls(controlsItem)
+const hasControls = computed(() => stageControls.specs.value.length > 0)
+const controlsPreview = computed(() => controlsPreviewUrl(controlsItem.value))
+
+// Where the controls sit: whichever side leaves the picture larger. A wide
+// picture in a tall panel has spare height, so they go under it; a tall
+// picture in a wide panel has spare width, so they go beside it.
+const CONTROLS_COLUMN = 288
+const bodyRef = ref<HTMLElement | null>(null)
+const bodySize = reactive({ width: 0, height: 0 })
+const controlsPlace = computed(() => {
+  const { width, height } = bodySize
+  const rev = props.viewedRevision
+  const aspect = rev?.width && rev?.height ? rev.width / rev.height : 1
+  if (!width || !height) return { beside: true, deck: 0, columns: 1 }
+  const fitted = (w: number, h: number) => Math.max(0, Math.min(w, h * aspect))
+  // Under the picture: the height it leaves free, never less than enough to
+  // work in, never more than half the panel.
+  const deck = Math.round(Math.min(Math.max(height - width / aspect, height * 0.38), height * 0.5))
+  const beside = fitted(width - CONTROLS_COLUMN, height) * 1.1 >= fitted(width, height - deck)
+  return { beside, deck, columns: !beside && width >= 560 ? 2 : 1 }
+})
+let bodyObserver: ResizeObserver | null = null
+onMounted(() => {
+  if (typeof ResizeObserver === 'undefined' || !bodyRef.value) return
+  bodyObserver = new ResizeObserver(([entry]) => {
+    bodySize.width = entry.contentRect.width
+    bodySize.height = entry.contentRect.height
+  })
+  bodyObserver.observe(bodyRef.value)
+})
+onBeforeUnmount(() => bodyObserver?.disconnect())
+
 // The <MediaContextMenu> itself is mounted once by ChatView.
 const contextMenu = useMediaContextMenu()
 
@@ -628,11 +707,31 @@ function onOverflowClick(event?: MouseEvent) {
 
 const { downloadFromResponse, downloadUrl } = useDesktopDownload()
 
-function downloadRevision() {
+async function downloadRevision() {
   const rev = props.viewedRevision
   if (!rev) return
   const base = (props.asset?.title || 'artifact').replace(/[\\/:*?"<>|]+/g, '-')
-  downloadUrl(getMediaFileUrl(rev.media_id), rev.filename || `${base}.${rev.file_format}`)
+  // Unsaved control changes become a version first, so every file that
+  // leaves has a version behind it. A save already on its way is waited for,
+  // and the file is that new version's, whatever is viewed by then.
+  let mediaId = rev.media_id
+  if (stageControls.dirty.value) {
+    const joined = stageControls.saving.value
+    try {
+      const saved = await stageControls.save({ chatId: props.chatId ?? null })
+      if (saved) {
+        mediaId = saved.media_id as number
+        if (!joined) {
+          addToast(`Saved version ${saved.revision_number}`, 'success')
+          emit('controls-saved', saved)
+        }
+      }
+    } catch (error: any) {
+      if (!joined) addToast(error?.response?.data?.detail || 'Could not save', 'error')
+      return
+    }
+  }
+  downloadUrl(getMediaFileUrl(mediaId), rev.filename || `${base}.${rev.file_format}`)
 }
 const downloadingPackage = ref(false)
 

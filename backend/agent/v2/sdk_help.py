@@ -778,7 +778,7 @@ Specify "file.py:func_name" when a file defines multiple @dd.program functions."
     ),
     "draw.render": SDKMethodHelp(
         name="draw.render",
-        signature="await stimma.draw.render(file, props=None, *, seed=None, t=None, width=None, height=None, dpi=None, long_edge=None, fonts=None, tags=None) -> DrawResult",
+        signature="await stimma.draw.render(file, props=None, *, seed=None, t=None, width=None, height=None, dpi=None, long_edge=None, fonts=None, tags=None, palettes=None) -> DrawResult",
         summary="Render a workspace .py Scalable Image program and save it to the library with reproducible source attached.",
         details="""\
 Renders the program in an isolated sandbox (default 150 DPI for physical sizes like 5in×7in,
@@ -791,19 +791,25 @@ Returns a DrawResult (a ToolResult with .media_id, .path, .width, .height, .fact
 or stimma.show(r, role="final", revises=asset_id).
 
 Image props annotated with dd.Image (or list[dd.Image]) accept a library media_id, ToolResult,
-or workspace image path.""",
+or workspace image path.
+
+People can change the props themselves under Controls, next to the picture. palettes=
+gives them named color choices for this image: a list of up to 12
+{"name": "Dusk", "colors": {"sky": "#1d2b53", "ink": "#ffccaa"}}, keyed by the program's
+dd.Color prop names (names up to 40 characters). Start from stimma.draw.palette_ideas().""",
         group="draw",
         is_async=True,
     ),
     "draw.rerender": SDKMethodHelp(
         name="draw.rerender",
-        signature="await stimma.draw.rerender(target=None, props=None, *, asset_id=None, seed=None, t=None, width=None, height=None, dpi=None, long_edge=None, tags=None) -> DrawResult",
+        signature="await stimma.draw.rerender(target=None, props=None, *, asset_id=None, seed=None, t=None, width=None, height=None, dpi=None, long_edge=None, tags=None, palettes=None) -> DrawResult",
         summary="Re-render an existing Scalable Image with updated props (merged onto stored props) or resolution.",
         details="""\
 Loads the stored program, pinned input media, and custom fonts from an existing Scalable Image
 (pass a media_id / ToolResult as target, or pass asset_id=<id> explicitly to target an asset's
 current revision), merges any props overrides onto the recorded props, renders a fresh PNG, and
-saves a new media item with its source bundle and lineage.
+saves a new media item with its source bundle and lineage. The image's named palettes carry
+forward unless you pass palettes= (same shape as stimma.draw.render; [] removes them).
 Follow with stimma.show(r, role="final", revises=asset_id) to publish a new revision.""",
         group="draw",
         is_async=True,
@@ -815,11 +821,26 @@ Follow with stimma.show(r, role="final", revises=asset_id) to publish a new revi
         details="""\
 Pass a media_id / ToolResult as target, or asset_id=<id> explicitly to target an asset's current
 revision. Writes the stored .py source to `dest` (or its original filename) in the workspace and returns:
-  {"path", "media_id", "program_name", "props", "props_schema", "seed", "t", "document_size", "physical", "default_dpi"}.
+  {"path", "media_id", "program_name", "props", "props_schema", "seed", "t", "document_size", "physical", "default_dpi",
+   "palettes", "palette"}.
+palettes are the named color choices saved with the image; palette is the palette a person picked
+when they saved this version, as {"name", "colors": [hex]}, or None.
 Edit the file with edit_file, preview with stimma.draw.preview(...), render with stimma.draw.render(...),
 and show with revises=asset_id.""",
         group="draw",
         is_async=True,
+    ),
+    "draw.palette_ideas": SDKMethodHelp(
+        name="draw.palette_ideas",
+        signature="stimma.draw.palette_ideas(colors=3, count=8) -> list[dict]",
+        summary="Random color palettes of exactly `colors` colors from the installed palette library.",
+        details="""\
+Returns up to `count` palettes as {"name", "colors": ["#rrggbb", ...], "color_names"?}, drawn at
+random each call, so starting colors come from tested combinations rather than habit. Weigh
+them against what the person asked for, then assign colors to the program's dd.Color props.
+Returns [] when no installed stimpack provides palettes. Sync call — no await needed.""",
+        group="draw",
+        is_async=False,
     ),
     "draw.fonts": SDKMethodHelp(
         name="draw.fonts",
@@ -866,7 +887,7 @@ _GROUP_LABELS = {
 _GROUP_DESCRIPTIONS = {
     "core": "generated tools, parallel batches, progress, run times, shared project paths",
     "display": "show, show_grid",
-    "draw": "preview, render, rerender, fetch, fonts, help for Scalable Images (.py programs)",
+    "draw": "preview, render, rerender, fetch, palette_ideas, fonts, help for Scalable Images (.py programs)",
     "library": "search, browse, get, by_hash, save, export, lineage, regeneration",
     "contact_sheets": "present work for review in the chat's panel and read the user's review",
     "packages": "assemble, preview, edit and save deliverable packages",

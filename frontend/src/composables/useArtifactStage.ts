@@ -26,6 +26,8 @@ export interface ArtifactRevision {
   file_format: string
   width?: number | null
   height?: number | null
+  /** Companion summaries of the revision's media (a Scalable Image's program and props). */
+  sidecars?: Array<Record<string, any>>
 }
 
 export interface ArtifactMeta {
@@ -34,6 +36,8 @@ export interface ArtifactMeta {
   revision_number: number
   note?: string | null
   title?: string | null
+  /** Who made the version: "user" for one saved by hand from the preview panel. */
+  by?: string | null
 }
 
 // The divider sets the chat column's width. Each side keeps a minimum and the

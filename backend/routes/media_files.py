@@ -2490,9 +2490,9 @@ async def export_scalable_image(
     session: AsyncSession = Depends(get_db_session),
 ):
     """Re-render a Scalable Image at target DPI, scale, or dimensions without leaking source."""
-    from core.profile_context import get_current_profile
     from media_actions import EXPORTED, record_and_commit
-    from scalable_image_bundle import ScalableSourceMissingInputError, load_scalable_source
+    from routes.scalable_images import load_scalable_source_or_http
+    from scalable_image_bundle import merge_scalable_props
     from scalable_image_worker import (
         DEFAULT_EXPORT_TIMEOUT,
         ScalableImageTimeoutError,
@@ -2536,16 +2536,7 @@ async def export_scalable_image(
         if dim_val is not None and not (16 <= dim_val <= edge_limit):
             raise HTTPException(status_code=400, detail=f"{dim_name} must be between 16 and {edge_limit}")
 
-    try:
-        loaded = await load_scalable_source(session, media_id, get_current_profile())
-    except ScalableSourceMissingInputError as exc:
-        log.warning("Scalable image export missing pinned input", media_id=media_id, error=str(exc))
-        raise HTTPException(
-            status_code=422,
-            detail="This Scalable Image is missing a required source asset or font and cannot be exported.",
-        )
-    if loaded is None:
-        raise HTTPException(status_code=400, detail="Not a scalable image")
+    loaded = await load_scalable_source_or_http(session, media_id)
 
     bundle = loaded.bundle
     worker_width = request.width
@@ -2570,11 +2561,7 @@ async def export_scalable_image(
             worker_long_edge = 1280
 
     # Strip media-ref wrappers from non-image props; image props ride in staged_images.
-    pinned_keys = set((bundle.get("pinned_media") or {}).keys())
-    clean_props = {
-        k: v for k, v in (bundle.get("props") or {}).items()
-        if k not in pinned_keys
-    }
+    clean_props, staged_images, _ = merge_scalable_props(loaded)
 
     ext = {"png": ".png", "jpeg": ".jpg", "webp": ".webp"}[fmt]
     media_type = {"png": "image/png", "jpeg": "image/jpeg", "webp": "image/webp"}[fmt]
@@ -2600,7 +2587,7 @@ async def export_scalable_image(
                     "filename": bundle.get("filename") or "program.py",
                     "program_name": bundle.get("program_name"),
                     "props": clean_props,
-                    "staged_images": loaded.staged_images,
+                    "staged_images": staged_images,
                     "pinned_fonts": loaded.pinned_fonts,
                     "seed": bundle.get("seed"),
                     "t": bundle.get("t"),

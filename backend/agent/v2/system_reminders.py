@@ -10,6 +10,7 @@ wrapped in tags). The agent loop collects reminders from all providers and
 passes them to build_messages().
 """
 
+import json
 from typing import List, Optional, Set
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -100,12 +101,13 @@ async def build_artifact_context_reminder(
     session: AsyncSession,
     artifact_context: Optional[dict],
 ) -> Optional[str]:
-    """Tell the agent which artifact revision the user is currently looking at.
+    """Tell the agent which artifact revision the user is looking at, and any unsaved control changes.
 
     ``artifact_context`` comes from the chat send-message payload as
-    ``{asset_id, revision_id, revision_number}``. Silent (returns None) when
-    the user is viewing the current revision — nothing to say — or the
-    revision no longer exists.
+    ``{asset_id, revision_id, revision_number, unsaved_props?, unsaved_note?}``.
+    ``unsaved_props`` are the values the user has set with a Scalable Image's
+    controls but not saved. Silent (returns None) when the user is viewing the
+    current revision with nothing unsaved, or the revision no longer exists.
     """
     if not artifact_context:
         return None
@@ -114,23 +116,61 @@ async def build_artifact_context_reminder(
     revision_number = artifact_context.get("revision_number")
     if not asset_id or not revision_id:
         return None
+    unsaved_props = artifact_context.get("unsaved_props")
+    if not isinstance(unsaved_props, dict) or not unsaved_props:
+        unsaved_props = None
 
-    from database import Asset
+    from database import Asset, AssetRevision
 
     asset = await session.get(Asset, asset_id)
     if asset is None or asset.deleted_at is not None:
         return None
-    if asset.current_revision_id == revision_id:
+    is_current = asset.current_revision_id == revision_id
+    if is_current and unsaved_props is None:
         return None
 
-    return (
-        "<system-reminder>\n"
-        f"The user is currently viewing revision {revision_number} (revision_id={revision_id}) "
-        f"of asset {asset_id}, not its latest version. If they ask for changes, commit the "
-        f"result with revises={asset_id} and parent_revision={revision_id} so the new revision "
-        "branches from what they're looking at.\n"
-        "</system-reminder>"
-    )
+    lines: list[str] = []
+    if not is_current:
+        lines.append(
+            f"The user is currently viewing revision {revision_number} (revision_id={revision_id}) "
+            f"of asset {asset_id}, not its latest version. If they ask for changes, commit the "
+            f"result with revises={asset_id} and parent_revision={revision_id} so the new revision "
+            "branches from what they're looking at."
+        )
+    if unsaved_props is not None:
+        revision = await session.get(AssetRevision, revision_id)
+        if revision is not None and revision.asset_id == asset_id:
+            note = artifact_context.get("unsaved_note")
+            note = note.strip()[:300] if isinstance(note, str) and note.strip() else None
+            # seed and t are their own rerender arguments; inside props they are ignored.
+            own_args = {k: unsaved_props[k] for k in ("seed", "t") if k in unsaved_props}
+            prop_values = {k: v for k, v in unsaved_props.items() if k not in own_args}
+            values = json.dumps(prop_values, ensure_ascii=False, default=str)
+            if len(values) > 2000:
+                values = values[:2000] + "..."
+            arg_text = "".join(
+                f", {k}={json.dumps(v, ensure_ascii=False, default=str)}" for k, v in own_args.items()
+            )
+            shown = [f"the props {values}"] if prop_values else []
+            shown += [f"{k}={json.dumps(v, ensure_ascii=False, default=str)}" for k, v in own_args.items()]
+            props_arg = "props={**these_values, **your_changes}" if prop_values else "props=your_changes"
+            lines.append(
+                f"On screen, revision {revision_number} (media_id={revision.primary_media_id}) shows "
+                "changes the user made with its controls and has not saved"
+                + (f" ({note})" if note else "")
+                + f". The values on screen: {' and '.join(shown)}. When their request builds on what "
+                f"they see, start from these values, e.g. stimma.draw.rerender("
+                f"{revision.primary_media_id}, {props_arg}{arg_text})."
+                + (
+                    f" Pass {' and '.join(f'{k}=' for k in own_args)} as "
+                    f"{'its own argument' if len(own_args) == 1 else 'their own arguments'}, "
+                    "not inside props, or it has no effect."
+                    if own_args else ""
+                )
+            )
+    if not lines:
+        return None
+    return "<system-reminder>\n" + "\n".join(lines) + "\n</system-reminder>"
 
 
 def build_user_program_edit_reminder(flow_id: int) -> Optional[str]:

@@ -20,6 +20,7 @@ import asyncio
 import hashlib
 import json
 import mimetypes
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -123,6 +124,122 @@ def doodla_props_to_input_specs(dd_props: list[dict[str, Any]]) -> dict[str, dic
     return specs
 
 
+MAX_NAMED_PALETTES = 12
+MAX_PALETTE_NAME_LENGTH = 40
+_HEX_RE = re.compile(r"^#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+
+
+def normalize_hex_color(value: Any) -> str | None:
+    """Return ``#rrggbb`` for a hex string or an RGB(A) 0..255 sequence, else None."""
+    if isinstance(value, str):
+        m = _HEX_RE.match(value.strip())
+        if not m:
+            return None
+        digits = m.group(1)
+        if len(digits) == 3:
+            digits = "".join(ch * 2 for ch in digits)
+        return "#" + digits.lower()
+    if isinstance(value, (list, tuple)) and len(value) in (3, 4):
+        try:
+            channels = [int(round(float(c))) for c in value[:3]]
+        except (TypeError, ValueError):
+            return None
+        if all(0 <= c <= 255 for c in channels):
+            return "#" + "".join(f"{c:02x}" for c in channels)
+    return None
+
+
+def color_prop_names(props_schema: dict[str, Any]) -> list[str]:
+    """Names of the single-color props declared by a program (``dd.Color``)."""
+    return [
+        name
+        for name, spec in (props_schema or {}).items()
+        if isinstance(spec, dict)
+        and spec.get("type") == "str"
+        and (spec.get("ui") or {}).get("control") == "color"
+    ]
+
+
+def clean_named_palettes(
+    palettes: Any,
+    props_schema: dict[str, Any],
+    *,
+    strict: bool,
+) -> list[dict[str, Any]]:
+    """Validate ``[{name, colors: {prop: hex}}]`` against the program's color props.
+
+    ``strict`` raises ValueError on the first problem (the agent passed them);
+    otherwise bad entries are dropped (carried forward from an earlier version).
+    """
+    def fail(message: str) -> None:
+        if strict:
+            raise ValueError(message)
+
+    if palettes is None:
+        return []
+    if not isinstance(palettes, (list, tuple)):
+        fail("palettes must be a list of {name, colors} entries")
+        return []
+    if len(palettes) > MAX_NAMED_PALETTES:
+        fail(f"At most {MAX_NAMED_PALETTES} palettes, got {len(palettes)}")
+        palettes = list(palettes)[:MAX_NAMED_PALETTES]
+    color_props = set(color_prop_names(props_schema))
+    cleaned: list[dict[str, Any]] = []
+    for entry in palettes:
+        if not isinstance(entry, dict):
+            fail("Each palette must be a dict with 'name' and 'colors'")
+            continue
+        name = entry.get("name")
+        if not isinstance(name, str) or not name.strip():
+            fail("Each palette needs a name")
+            continue
+        name = name.strip()
+        if len(name) > MAX_PALETTE_NAME_LENGTH:
+            fail(f"Palette name '{name[:20]}...' is longer than {MAX_PALETTE_NAME_LENGTH} characters")
+            continue
+        colors = entry.get("colors")
+        if not isinstance(colors, dict) or not colors:
+            fail(f"Palette '{name}' needs colors as {{prop_name: '#rrggbb'}}")
+            continue
+        clean_colors: dict[str, str] = {}
+        for prop, raw in colors.items():
+            if prop not in color_props:
+                known = ", ".join(sorted(color_props)) or "none"
+                fail(f"Palette '{name}' sets '{prop}', which is not a color prop of this program (color props: {known})")
+                clean_colors = {}
+                break
+            hex_value = normalize_hex_color(raw)
+            if hex_value is None:
+                fail(f"Palette '{name}' has an invalid color for '{prop}': {raw!r} (use '#rrggbb')")
+                clean_colors = {}
+                break
+            clean_colors[prop] = hex_value
+        if clean_colors:
+            cleaned.append({"name": name, "colors": clean_colors})
+    return cleaned
+
+
+def matching_palette(
+    palette: Any,
+    props: dict[str, Any],
+    props_schema: dict[str, Any],
+) -> dict[str, Any] | None:
+    """``{name, colors: [hex]}`` when its colors are exactly the color props' values, else None."""
+    if not isinstance(palette, dict):
+        return None
+    name = palette.get("name")
+    colors = palette.get("colors")
+    if not isinstance(name, str) or not isinstance(colors, (list, tuple)) or not colors:
+        return None
+    hexes = [normalize_hex_color(c) for c in colors]
+    if any(h is None for h in hexes):
+        return None
+    values = [normalize_hex_color((props or {}).get(prop)) for prop in color_prop_names(props_schema)]
+    if not values or any(v is None for v in values) or set(values) != set(hexes):
+        return None
+    return {"name": name.strip()[:MAX_PALETTE_NAME_LENGTH], "colors": hexes}
+
+
 def build_scalable_bundle(
     *,
     program_source: str,
@@ -131,8 +248,16 @@ def build_scalable_bundle(
     pinned_media: dict[str, Any],
     pinned_font_meta: list[dict[str, Any]],
     render_sizing: dict[str, Any] | None = None,
+    palettes: list[dict[str, Any]] | None = None,
+    palette: dict[str, Any] | None = None,
+    render_cost: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Build ``(full_bundle, safe_summary_info)`` from a worker render response."""
+    """Build ``(full_bundle, safe_summary_info)`` from a worker render response.
+
+    ``palettes`` (the program's named palettes), ``palette`` (the browsed palette
+    a version was saved on) and ``render_cost`` (``{ms, width, height}`` of this
+    render) are optional and recorded on both the bundle and the summary.
+    """
     props_schema = doodla_props_to_input_specs(worker_result.get("dd_props") or [])
     props_stored: dict[str, Any] = dict(worker_result.get("resolved_props") or {})
     for prop_name, ref in (pinned_media or {}).items():
@@ -204,6 +329,10 @@ def build_scalable_bundle(
             "physical": physical,
         },
     }
+    for key, value in (("palettes", palettes), ("palette", palette), ("render_cost", render_cost)):
+        if value:
+            bundle[key] = value
+            summary_info[key] = value
     return bundle, summary_info
 
 
@@ -231,6 +360,9 @@ async def attach_scalable_source(
     font_files: list[Path] | None = None,
     font_snapshots: list[tuple[str, bytes]] | None = None,
     render_sizing: dict[str, Any] | None = None,
+    palettes: list[dict[str, Any]] | None = None,
+    palette: dict[str, Any] | None = None,
+    render_cost: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Attach the scalable source bundle + font sidecars and acquire media retention pins."""
     pinned_media = pinned_media or {}
@@ -282,6 +414,9 @@ async def attach_scalable_source(
         pinned_media=pinned_media,
         pinned_font_meta=pinned_font_meta,
         render_sizing=render_sizing,
+        palettes=palettes,
+        palette=palette,
+        render_cost=render_cost,
     )
     bundle_bytes = json.dumps(bundle, sort_keys=True).encode("utf-8")
     bundle_hash = hashlib.sha256(bundle_bytes).hexdigest()
@@ -603,6 +738,63 @@ async def load_scalable_source(
         staged_images=staged_images,
         pinned_fonts=pinned_fonts,
     )
+
+
+def merge_scalable_props(
+    loaded: LoadedScalableSource,
+    plain_overrides: dict[str, Any] | None = None,
+    staged_overrides: dict[str, Any] | None = None,
+    pinned_overrides: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Overlay prop overrides on a version's stored props as ``(plain, staged_images, pinned_media)``.
+
+    Stored image props ride in ``staged_images``/``pinned_media``; a plain
+    override (including ``None``) replaces an image prop, and an image override
+    replaces a plain value.
+    """
+    bundle = loaded.bundle
+    stored_pinned = dict(bundle.get("pinned_media") or {})
+    plain = {k: v for k, v in (bundle.get("props") or {}).items() if k not in stored_pinned}
+    staged = dict(loaded.staged_images)
+    pinned = dict(stored_pinned)
+    for k, v in (plain_overrides or {}).items():
+        plain[k] = v
+        staged.pop(k, None)
+        pinned.pop(k, None)
+    for k, v in (staged_overrides or {}).items():
+        staged[k] = v
+        plain.pop(k, None)
+    for k, v in (pinned_overrides or {}).items():
+        pinned[k] = v
+    return plain, staged, pinned
+
+
+def stored_render_sizing(bundle: dict[str, Any], media_width: int | None) -> dict[str, Any]:
+    """The sizing a version was rendered at: ``{width|height|dpi|long_edge}``, possibly empty."""
+    stored = bundle.get("render_sizing")
+    if isinstance(stored, dict):
+        return {
+            k: v for k, v in stored.items()
+            if k in ("width", "height", "dpi", "long_edge") and v is not None
+        }
+    if bundle.get("physical") and bundle.get("default_dpi"):
+        return {"dpi": float(bundle["default_dpi"])}
+    if media_width:
+        return {"width": int(media_width)}
+    return {}
+
+
+async def read_pinned_font_snapshots(loaded: LoadedScalableSource) -> list[tuple[str, bytes]]:
+    """Read a loaded source's pinned fonts as ``(filename, bytes)`` for a fresh bundle."""
+    snapshots: list[tuple[str, bytes]] = []
+    for f in loaded.pinned_fonts:
+        p = Path(str(f.get("path") or ""))
+        if not p.is_file():
+            raise ScalableSourceMissingInputError(
+                f"Pinned font file unavailable: {f.get('filename') or p.name}"
+            )
+        snapshots.append((str(f.get("filename") or p.name), await asyncio.to_thread(p.read_bytes)))
+    return snapshots
 
 
 async def release_scalable_owners_for_media(

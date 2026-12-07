@@ -72,6 +72,7 @@ AUTO_INSTALL_STATE_FILE = ".marketplace-auto-install-state.json"
 RESOURCE_TYPE_SKILL = "skill"
 RESOURCE_TYPE_RECIPE = "recipe"  # a Python module declaring package recipes (see packages/recipes.py)
 RECIPES_DIRNAME = "recipes"  # discovered layout: <pack>/recipes/<name>.py
+PALETTES_DIRNAME = "palettes"  # discovered layout: <pack>/palettes/<name>.json
 KNOWN_RESOURCE_TYPES = (
     RESOURCE_TYPE_SKILL,
     RESOURCE_TYPE_RECIPE,
@@ -1322,6 +1323,22 @@ def list_stimpack_recipe_files(profile_id: Optional[str] = None) -> list[tuple[s
                 continue
             seen.add(resolved)
             found.append((pack.name, path))
+    return found
+
+
+def list_stimpack_palette_files(profile_id: Optional[str] = None) -> list[tuple[str, Path]]:
+    """``(pack_name, json_path)`` for every ``palettes/*.json`` installed stimpacks ship.
+
+    Dev packs shadow profile copies by name, same as recipes and skills.
+    """
+    found: list[tuple[str, Path]] = []
+    for pack in list_installed_stimpacks(profile_id=profile_id):
+        palettes_dir = pack.dir_path / PALETTES_DIRNAME
+        if not palettes_dir.is_dir():
+            continue
+        for path in sorted(palettes_dir.glob("*.json")):
+            if path.is_file() and not path.name.startswith("_"):
+                found.append((pack.name, path))
     return found
 
 

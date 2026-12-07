@@ -100,6 +100,8 @@ async def _describe(session: AsyncSession, item: MediaItem) -> Dict[str, Any]:
             "props_schema": scalable_sc.get("props_schema") or {},
             "engine": scalable_sc.get("engine"),
             "engine_version": scalable_sc.get("engine_version"),
+            "palettes": scalable_sc.get("palettes") or [],
+            "palette": scalable_sc.get("palette"),
         }
     if gen.get("input_usage"):
         entry["input_usage"] = gen["input_usage"]

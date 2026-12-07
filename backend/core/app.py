@@ -1765,7 +1765,7 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["X-Profile-ID", "Content-Disposition"],  # Expose headers to frontend
+        expose_headers=["X-Profile-ID", "Content-Disposition", "X-Render-Ms"],  # Expose headers to frontend
     )
 
     return app

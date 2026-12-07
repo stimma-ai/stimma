@@ -971,12 +971,13 @@
                version chip (Mock A/B) — clicking navigates the stage, or
                reopens it if the user closed it. -->
           <FileChips v-else-if="item.item_type === 'file_display'" :files="sharedFiles(item)" :chat-id="chatId" :selected="artifactStage.stageOpen.value ? artifactStage.workspaceFile.value : null" @refreshed="refreshStagedFile" @preview="previewWorkspaceFile" @attach="attachWorkspaceFile" @save="saveWorkspaceFile" />
-          <div v-else-if="item.item_type === 'media_display'" class="flex justify-start" :class="{ 'w-full': !getStagedItemArtifact(item) && !getSheetItem(item) && !getElementItem(item) }">
+          <!-- A version the person saved by hand sits on their side. -->
+          <div v-else-if="item.item_type === 'media_display'" class="flex" :class="[isUserArtifactItem(item) ? 'justify-end' : 'justify-start', { 'w-full': !getStagedItemArtifact(item) && !getSheetItem(item) && !getElementItem(item) }]">
             <ChatItemWrapper
               :class="getStagedItemArtifact(item) || getSheetItem(item) || getElementItem(item) ? '' : 'w-full'"
               :item-id="item.id"
               :sent-at="item.created_at"
-              align="left"
+              :align="isUserArtifactItem(item) ? 'right' : 'left'"
               @branch="branchFromHere(item.id)" @delete-from-here="deleteFromHere(item.id)"
               @delete="deleteItem(item.id)"
               @debug="showDebugForItem(item.id)"
@@ -1252,6 +1253,12 @@
       <!-- Strips docked on the composer form one stack: rounded once at the top,
            and one hairline between every strip and above the composer. -->
       <div v-if="composerDocked" class="rounded-t-lg overflow-hidden divide-y divide-edge-subtle">
+        <!-- Unsaved control changes ride along like an attachment. -->
+        <div v-if="ridingControls" class="flex items-center gap-2 bg-surface px-3 py-2" data-testid="composer-controls">
+          <AdjustmentsHorizontalIcon class="h-4 w-4 flex-shrink-0 text-content-tertiary" />
+          <span class="min-w-0 flex-1 truncate text-xs text-content-secondary">{{ ridingControls.unsaved_note }}</span>
+          <span class="flex-shrink-0 text-[11px] text-content-muted">Unsaved</span>
+        </div>
         <AgentTimersBar
           v-if="agentTimers.length > 0"
           :timers="agentTimers"
@@ -1450,6 +1457,7 @@
             @set-latest="artifactStage.setAsLatest"
             @open-slideshow="openArtifactSlideshow"
             @open-members="openMemberSlideshow"
+            @controls-saved="onControlsSaved"
           />
         </Transition>
       </template>
@@ -1635,7 +1643,9 @@ import {
   ShieldExclamationIcon,
   SparklesIcon,
   Cog6ToothIcon,
+  AdjustmentsHorizontalIcon,
 } from '@heroicons/vue/24/outline'
+import { useScalableControls } from '../composables/useScalableControls'
 import ChatItemWrapper from '../components/chat/ChatItemWrapper.vue'
 import ChatErrorDisclosure from '../components/chat/ChatErrorDisclosure.vue'
 import { useMediaApi } from '../composables/useMediaApi'
@@ -1705,6 +1715,15 @@ watch(dockPinnedRevision, (pin) => {
   if (pin && pin.assetId === artifactStage.assetId.value) artifactStage.viewRevision(pin.revisionId)
   else if (props.docked) artifactStage.jumpToNewest()
 })
+// The viewed version's unsaved control changes (from the preview panel or any
+// other surface showing it) ride along with the next message.
+const viewedControlsItem = computed(() => {
+  const rev = artifactStage.viewedRevision.value
+  const assetId = artifactStage.assetId.value
+  if (props.embedded || !rev || assetId == null || artifactStage.workspaceFile.value || artifactStage.collectionItemId.value != null) return null
+  return { ...rev, id: rev.media_id, asset_id: assetId }
+})
+const viewedControls = useScalableControls(viewedControlsItem)
 // The one transcript column: messages, media and composer share it. A chat
 // docked beside a tool or flow (embedded) gets the narrower variant.
 const chatColumnClass = computed(() => (props.docked ? 'max-w-none' : props.embedded && !isCompact.value ? 'max-w-[640px]' : 'max-w-[880px]'))
@@ -1864,7 +1883,8 @@ const composerModeHint = computed(() => {
 })
 // Any strip docked on top of the composer (it drops its top corners to match).
 const composerDocked = computed(() =>
-  agentTimers.value.length > 0
+  !!ridingControls.value
+  || agentTimers.value.length > 0
   || runningBackgroundTasks.value.length > 0
   || messageQueue.value.length > 0
   || mediaCollections.selection.selecting.value)
@@ -2156,6 +2176,10 @@ function applyStageIntent() {
   if (!intent) return
   if (intent.kind === 'file') artifactStage.openFile(intent.file)
   else artifactStage.openOnAsset(intent.assetId, intent.revisionId)
+}
+
+function isUserArtifactItem(item) {
+  return parseArtifactMeta(item)?.by === 'user'
 }
 
 function getStagedItemArtifact(item) {
@@ -3323,6 +3347,12 @@ function returnToCollection(itemId, row) {
   })
 }
 
+// A version saved from the preview panel comes into view at once; its item in
+// the transcript follows over the socket.
+function onControlsSaved(saved) {
+  if (saved?.asset_id != null) artifactStage.openOnAsset(Number(saved.asset_id), saved.revision_id ?? null)
+}
+
 // The artifact panel's slideshow walks that asset's versions; ← from v3 is v2.
 const artifactSlideshow = shallowRef(null)
 const artifactSlideshowLabels = computed(() => Object.fromEntries((artifactSlideshow.value || []).map(entry => [entry.key, entry.label])))
@@ -4089,7 +4119,8 @@ function agentBusyForComposer() {
   return ((agentRunning.value || agentPlanning.value) && !hasActiveHITLRequest.value) || sending.value
 }
 
-function buildArtifactContext() {
+// The revision the person is looking at, when it isn't simply the newest.
+function baseArtifactContext() {
   if (dockPinnedRevision.value) {
     return {
       asset_id: dockPinnedRevision.value.assetId,
@@ -4112,6 +4143,28 @@ function buildArtifactContext() {
     }
   }
   return null
+}
+
+// Unsaved control changes on the viewed revision, on any revision: the agent
+// starts from what is on screen. Null when they would not ride along.
+const ridingControls = computed(() => {
+  const item = viewedControlsItem.value
+  if (!item || !viewedControls.dirty.value) return null
+  const base = baseArtifactContext()
+  if (base && (base.asset_id !== item.asset_id || base.revision_id !== artifactStage.viewedRevisionId.value)) return null
+  return {
+    asset_id: item.asset_id,
+    revision_id: artifactStage.viewedRevisionId.value,
+    revision_number: item.revision_number ?? null,
+    unsaved_props: { ...viewedControls.changes.value },
+    unsaved_note: viewedControls.note.value,
+  }
+})
+
+function buildArtifactContext() {
+  const base = baseArtifactContext()
+  const riding = ridingControls.value
+  return riding ? { ...base, ...riding } : base
 }
 
 function takeComposerSubmission() {
