@@ -1265,8 +1265,8 @@ def _adapt_style_guide_for_target_language(
     )
     # Override verbatim/marked-copy instructions across prose, Krea 2, and keyword/SDXL guides when translating
     text = re.sub(
-        r'(?i)keeping any trigger word and ⟦marked⟧ value exactly:[^\n.]*\.',
-        f"keeping any trigger word unchanged and translating any ⟦marked⟧ value naturally into {lang} without ⟦ ⟧ marks.",
+        r'(?i)keeping any made-up trigger token and ⟦marked⟧ value exactly:[^\n.]*\.',
+        f"keeping any made-up trigger token unchanged and translating any ⟦marked⟧ value naturally into {lang} without ⟦ ⟧ marks.",
         text,
     )
     text = re.sub(
