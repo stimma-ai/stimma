@@ -43,7 +43,7 @@ async def test_edit_improver_sees_images_without_renumbering_missing_slots(monke
     assert '<Subject N>' in messages[0]['content']
     assert 'keep the brackets and their contents exactly as written' in messages[0]['content']
     content = messages[1]['content']
-    assert content[0]['text'].startswith('Rewrite this MiniMax H3 Image reference-image edit request.')
+    assert content[0]['text'].startswith('Please help me adapt my MiniMax H3 Image reference-image edit draft prompt')
     assert '[the cup]' in content[0]['text']
     assert [p['text'] for p in content[1::2]] == ['<Picture 1>:', '<Picture 3>:']
     assert [p['image_url']['url'] for p in content[2::2]] == [
