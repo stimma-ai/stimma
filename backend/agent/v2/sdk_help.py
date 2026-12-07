@@ -832,6 +832,23 @@ Sync call — no await needed.""",
         group="draw",
         is_async=False,
     ),
+    "draw.help": SDKMethodHelp(
+        name="draw.help",
+        signature="stimma.draw.help(topic: str | None = None) -> str",
+        summary="Browse drawing operations, families, exact parameter names, defaults, and examples.",
+        details="""\
+Look up Scalable Image drawing operations before writing or tuning a .py program — never
+guess parameter names or write probe scripts to inspect signatures.
+
+  print(stimma.draw.help())              # index of all operation families
+  print(stimma.draw.help("smoke"))       # full docs, params, examples, and related ops
+  print(stimma.draw.help("smoke_area"))  # constructor docs for field-based smoke sources
+  print(stimma.draw.help("growth"))      # all operations in the growth family
+
+Sync call — no await needed.""",
+        group="draw",
+        is_async=False,
+    ),
 }
 
 
@@ -849,7 +866,7 @@ _GROUP_LABELS = {
 _GROUP_DESCRIPTIONS = {
     "core": "generated tools, parallel batches, progress, run times, shared project paths",
     "display": "show, show_grid",
-    "draw": "preview, render, rerender, fetch, fonts for Scalable Images (.py programs)",
+    "draw": "preview, render, rerender, fetch, fonts, help for Scalable Images (.py programs)",
     "library": "search, browse, get, by_hash, save, export, lineage, regeneration",
     "contact_sheets": "present work for review in the chat's panel and read the user's review",
     "packages": "assemble, preview, edit and save deliverable packages",
@@ -913,7 +930,7 @@ stimma quick reference (inside run_code / run_file):
     from stimma.tools.<category> import <name_from_catalog>
     r = await <name_from_catalog>(prompt="a cat", width=1024)   # r.media_id, r.path, r.seed
   stimma.show(r, role="final") commits+displays produced results ("intermediate" = display only); asyncio.gather() for parallel batches.
-  Scalable Images: write a .py file with write_file (@dd.program), then await stimma.draw.preview('file.py') / .render('file.py', props={...}) / .rerender(id, props={...}) / .fetch(id, dest='file.py'); stimma.draw.fonts() (sync).
+  Scalable Images: write a .py file with write_file (@dd.program), then await stimma.draw.preview('file.py') / .render('file.py', props={...}) / .rerender(id, props={...}) / .fetch(id, dest='file.py'); stimma.draw.fonts() / stimma.draw.help(topic) (sync).
   Library: await stimma.library.schema() for fields; .query(filters, limit=20, offset=0)
     returns items/total/has_more; .options('loras') discovers recorded names.
     .inspect([ids]) reads metadata/history without copying files.

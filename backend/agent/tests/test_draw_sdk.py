@@ -41,6 +41,8 @@ async def test_prompt_and_sdk_help_cover_scalable_images():
     assert "Scalable Image" in prompt
     assert "stimma.draw" in prompt
     assert "drawing" in prompt
+    assert "lettering" in prompt
+    assert "smoke" in prompt
 
     draw_help = get_sdk_method_help("draw")
     assert "stimma.draw.preview" in draw_help
@@ -48,7 +50,11 @@ async def test_prompt_and_sdk_help_cover_scalable_images():
     assert "stimma.draw.rerender" in draw_help
     assert "stimma.draw.fetch" in draw_help
     assert "stimma.draw.fonts()" in draw_help
-    assert "stimma.draw.preview" in get_sdk_quick_ref()
+    assert "stimma.draw.help(" in draw_help
+    quick_ref = get_sdk_quick_ref()
+    assert "stimma.draw.preview" in quick_ref
+    assert "stimma.draw.help(" in quick_ref
+    assert "sdk_help" not in quick_ref.splitlines()[-1]
 
 
 @pytest.mark.asyncio
@@ -1154,4 +1160,62 @@ async def test_draw_sdk_closes_root_fd_when_png_reservation_fails(
     assert "reservation exhausted" in out
     assert len(opened_fds) == 1
     assert opened_fds[0] in closed_fds
+
+
+@pytest.mark.asyncio
+async def test_draw_sdk_help_lists_families_ops_and_signatures(session, test_chat, tmp_path):
+    """stimma.draw.help() exposes public doodla op docs and Python wrapper signatures inside run_code."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+
+    code = """\
+overview = stimma.draw.help()
+assert "smoke:" in overview
+assert "growth:" in overview
+assert "text:" in overview
+
+smoke_doc = stimma.draw.help("smoke")
+assert "smoke  [smoke material]" in smoke_doc
+assert "Signature: p.smoke(" in smoke_doc
+assert "mask=None" in smoke_doc
+assert "amount=1.0" in smoke_doc
+assert "Parameters:" in smoke_doc
+assert "sources" in smoke_doc
+assert "Related in 'smoke':" in smoke_doc
+assert "smoke_area" in smoke_doc
+assert "doodla.help(" not in smoke_doc
+
+smoke_area_doc = stimma.draw.help("smoke_area")
+assert "Signature: dd.smoke_area(" in smoke_area_doc
+
+noise_doc = stimma.draw.help("noise")
+assert "Signature: dd.noise(" in noise_doc
+assert "Signature: p.noise(" not in noise_doc
+
+fluid_drop_doc = stimma.draw.help("fluid.drop")
+assert "Signature: fluid.drop(" in fluid_drop_doc
+
+growth_doc = stimma.draw.help("growth")
+assert "growth family" in growth_doc
+assert "reaction_diffusion" in growth_doc
+
+smoke_fam = stimma.draw.help("family:smoke")
+assert "smoke family" in smoke_fam
+assert "smoke_area" in smoke_fam
+
+miss = stimma.draw.help("smok")
+assert "Unknown drawing topic" in miss
+assert "Families:" in miss
+print("HELP_OK")
+"""
+    out = await run_code(
+        code=code,
+        session=session,
+        chat_id=test_chat.id,
+        workspace_dir=workspace,
+    )
+    assert "HELP_OK" in out
+    assert "Error" not in out
+
+
 

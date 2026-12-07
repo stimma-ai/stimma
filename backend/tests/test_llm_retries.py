@@ -221,3 +221,337 @@ async def test_a_chatgpt_plan_limit_is_not_asked_again(delays):
         with pytest.raises(httpx.HTTPStatusError):
             await complete(url, provider_kind='chatgpt')
     assert len(requests) == 1 and not delays
+
+
+@asynccontextmanager
+async def sse_provider(handlers):
+    requests = []
+    tasks = set()
+
+    async def handle(reader, writer):
+        task = asyncio.current_task()
+        tasks.add(task)
+        try:
+            head = await reader.readuntil(b'\r\n\r\n')
+            length = next(
+                (int(line.split(b':')[1]) for line in head.split(b'\r\n') if line.lower().startswith(b'content-length:')),
+                0,
+            )
+            body = await reader.readexactly(length) if length else b'{}'
+            requests.append(json.loads(body))
+            fn = handlers[min(len(requests) - 1, len(handlers) - 1)]
+            writer.write(
+                b'HTTP/1.1 200 OK\r\n'
+                b'Content-Type: text/event-stream\r\n'
+                b'Transfer-Encoding: chunked\r\n'
+                b'Connection: close\r\n\r\n'
+            )
+            await writer.drain()
+
+            async def send(text: str) -> None:
+                raw = text.encode('utf-8')
+                writer.write(f'{len(raw):x}\r\n'.encode('ascii') + raw + b'\r\n')
+                await writer.drain()
+
+            await fn(send)
+            writer.write(b'0\r\n\r\n')
+            await writer.drain()
+        except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+            pass
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            tasks.discard(task)
+
+    server = await asyncio.start_server(handle, '127.0.0.1', 0)
+    try:
+        port = server.sockets[0].getsockname()[1]
+        yield f'http://127.0.0.1:{port}/v1', requests
+    finally:
+        server.close()
+        await server.wait_closed()
+        for task in list(tasks):
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _sse_completed(text: str = 'Done') -> str:
+    payload = {
+        'type': 'response.completed',
+        'response': {
+            'id': 'resp_1',
+            'status': 'completed',
+            'output': [
+                {'type': 'message', 'content': [{'type': 'output_text', 'text': text}]},
+            ],
+            'usage': {'input_tokens': 10, 'output_tokens': 5},
+        },
+    }
+    return f'data: {json.dumps(payload)}\n\n'
+
+
+_REAL_SLEEP = asyncio.sleep
+
+
+async def test_chatgpt_sse_keepalives_do_not_mask_idle_stall_and_retries_cleanly(monkeypatch, delays):
+    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_IDLE_TIMEOUT', 0.12)
+    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_TOTAL_TIMEOUT', 2.0)
+
+    async def stall_with_keepalives(send):
+        for _ in range(30):
+            await send(': keepalive\n\n')
+            await _REAL_SLEEP(0.02)
+
+    async def ok_stream(send):
+        await send(_sse_completed('Recovered'))
+
+    async with sse_provider([stall_with_keepalives, ok_stream]) as (url, requests):
+        resp = await complete(url, provider_kind='chatgpt')
+
+    assert resp.choices[0].message.content == 'Recovered'
+    assert len(requests) == 2
+    assert len(delays) == 1
+
+
+async def test_chatgpt_sse_partial_output_stall_is_not_retried(monkeypatch, delays):
+    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_IDLE_TIMEOUT', 0.12)
+    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_TOTAL_TIMEOUT', 2.0)
+
+    async def partial_then_stall(send):
+        await send(f'data: {json.dumps({"type": "response.output_text.delta", "delta": "hi"})}\n\n')
+        for _ in range(30):
+            await send(': keepalive\n\n')
+            await _REAL_SLEEP(0.02)
+
+    async with sse_provider([partial_then_stall]) as (url, requests):
+        with pytest.raises(llm_http.LLMStreamError, match='stalled'):
+            await complete(url, provider_kind='chatgpt')
+
+    assert len(requests) == 1 and not delays
+
+
+async def test_chatgpt_sse_returns_immediately_on_response_completed_when_socket_stays_open(monkeypatch):
+    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_IDLE_TIMEOUT', 5.0)
+    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_TOTAL_TIMEOUT', 10.0)
+
+    async def completed_then_hang(send):
+        await send(_sse_completed('Immediate'))
+        await _REAL_SLEEP(10.0)
+
+    async with sse_provider([completed_then_hang]) as (url, requests):
+        resp = await asyncio.wait_for(complete(url, provider_kind='chatgpt'), timeout=1.5)
+
+    assert resp.choices[0].message.content == 'Immediate'
+    assert len(requests) == 1
+
+
+async def test_chatgpt_sse_total_stream_deadline_caps_retries_across_attempts(monkeypatch):
+    # Multiple keepalive-only attempts + real backoff must never outlive the single ChatGPT completion deadline.
+    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_IDLE_TIMEOUT', 0.12)
+    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_TOTAL_TIMEOUT', 0.25)
+    monkeypatch.setattr(llm_http, '_retry_delay', lambda attempt, response: 0.05)
+
+    async def stall_with_keepalives(send):
+        for _ in range(40):
+            await send(': keepalive\n\n')
+            await _REAL_SLEEP(0.02)
+
+    started = asyncio.get_running_loop().time()
+    async with sse_provider([stall_with_keepalives]) as (url, requests):
+        with pytest.raises(llm_http.LLMStreamError, match='stalled'):
+            await complete(url, provider_kind='chatgpt')
+    elapsed = asyncio.get_running_loop().time() - started
+
+    assert 0.2 <= elapsed < 0.5
+    assert len(requests) == 2
+
+
+async def test_chatgpt_stalled_before_headers_respects_deadline(monkeypatch):
+    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_IDLE_TIMEOUT', 0.12)
+    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_TOTAL_TIMEOUT', 0.25)
+    monkeypatch.setattr(llm_http, '_retry_delay', lambda attempt, response: 0.05)
+
+    requests = []
+    tasks = set()
+
+    async def handle(reader, writer):
+        task = asyncio.current_task()
+        tasks.add(task)
+        try:
+            head = await reader.readuntil(b'\r\n\r\n')
+            length = next(
+                int(line.split(b':')[1])
+                for line in head.split(b'\r\n')
+                if line.lower().startswith(b'content-length:')
+            )
+            requests.append(json.loads(await reader.readexactly(length)))
+            await _REAL_SLEEP(1.0)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            tasks.discard(task)
+
+    server = await asyncio.start_server(handle, '127.0.0.1', 0)
+    try:
+        port = server.sockets[0].getsockname()[1]
+        url = f'http://127.0.0.1:{port}/v1'
+        started = asyncio.get_running_loop().time()
+        with pytest.raises(llm_http.LLMStreamError, match='stalled'):
+            await complete(url, provider_kind='chatgpt')
+        elapsed = asyncio.get_running_loop().time() - started
+    finally:
+        server.close()
+        await server.wait_closed()
+        for task in list(tasks):
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert 0.2 <= elapsed < 0.5
+    assert len(requests) == 2
+
+
+async def test_chatgpt_deadline_does_not_affect_other_providers(monkeypatch, delays):
+    # A tiny ChatGPT deadline must never cap retries on default/non-ChatGPT transports.
+    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_TOTAL_TIMEOUT', 0.1)
+
+    async with provider([(503, {'error': 'overloaded'}, {}), SUCCESS]) as (url, requests):
+        resp = await complete(url)
+
+    assert resp.choices[0].message.content == 'Done'
+    assert len(requests) == 2 and len(delays) == 1
+
+    async with provider([(503, {'error': 'overloaded'}, {})]) as (url, requests):
+        with pytest.raises(httpx.HTTPStatusError):
+            await complete(url, provider_kind='chatgpt')
+
+    assert len(requests) == 1
+
+
+async def test_chatgpt_sse_untyped_json_frames_do_not_reset_idle_timer(monkeypatch):
+    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_IDLE_TIMEOUT', 0.12)
+    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_TOTAL_TIMEOUT', 0.25)
+    monkeypatch.setattr(llm_http, '_retry_delay', lambda attempt, response: 0.05)
+
+    async def stall_with_empty_json(send):
+        for _ in range(40):
+            await send('data: {}\n\n')
+            await _REAL_SLEEP(0.02)
+
+    started = asyncio.get_running_loop().time()
+    async with sse_provider([stall_with_empty_json]) as (url, requests):
+        with pytest.raises(llm_http.LLMStreamError, match='stalled'):
+            await complete(url, provider_kind='chatgpt')
+    elapsed = asyncio.get_running_loop().time() - started
+
+    assert 0.2 <= elapsed < 0.5
+    assert len(requests) == 2
+
+
+async def test_chatgpt_stream_cleanup_respects_total_deadline(monkeypatch):
+    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_IDLE_TIMEOUT', 0.05)
+    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_TOTAL_TIMEOUT', 0.05)
+    client_closed = False
+
+    class _SlowCloseResponse:
+        status_code = 200
+
+        async def aiter_lines(self):
+            yield 'data: ' + json.dumps({
+                'type': 'response.completed',
+                'response': {
+                    'id': 'resp_cleanup',
+                    'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': 'hi'}]}],
+                    'usage': {},
+                },
+            })
+
+    class _SlowCloseStreamCM:
+        async def __aenter__(self):
+            return _SlowCloseResponse()
+
+        async def __aexit__(self, exc_type, exc, tb):
+            try:
+                await _REAL_SLEEP(0.25)
+            except asyncio.CancelledError:
+                await _REAL_SLEEP(0.15)
+                return False
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def stream(self, *args, **kwargs):
+            return _SlowCloseStreamCM()
+
+        async def aclose(self):
+            nonlocal client_closed
+            await _REAL_SLEEP(0.02)
+            client_closed = True
+
+    monkeypatch.setattr(httpx, 'AsyncClient', _FakeClient)
+
+    started = asyncio.get_running_loop().time()
+    with pytest.raises(llm_http.LLMStreamError, match='stalled'):
+        await complete('http://127.0.0.1:9/v1', provider_kind='chatgpt')
+    elapsed = asyncio.get_running_loop().time() - started
+
+    assert elapsed < 0.12
+    await _REAL_SLEEP(0.05)
+    assert client_closed is True
+
+
+async def test_chatgpt_client_close_handling_cancellation_respects_total_deadline(monkeypatch):
+    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_IDLE_TIMEOUT', 0.05)
+    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_TOTAL_TIMEOUT', 0.05)
+
+    class _FastResponse:
+        status_code = 200
+
+        async def aiter_lines(self):
+            yield 'data: ' + json.dumps({
+                'type': 'response.completed',
+                'response': {
+                    'id': 'resp_client_cleanup',
+                    'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': 'hi'}]}],
+                    'usage': {},
+                },
+            })
+
+    class _FastStreamCM:
+        async def __aenter__(self):
+            return _FastResponse()
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    class _StubbornClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def stream(self, *args, **kwargs):
+            return _FastStreamCM()
+
+        async def aclose(self):
+            try:
+                await _REAL_SLEEP(0.25)
+            except asyncio.CancelledError:
+                await _REAL_SLEEP(0.15)
+                return None
+
+    monkeypatch.setattr(httpx, 'AsyncClient', _StubbornClient)
+
+    started = asyncio.get_running_loop().time()
+    with pytest.raises(llm_http.LLMStreamError, match='stalled'):
+        await complete('http://127.0.0.1:9/v1', provider_kind='chatgpt')
+    elapsed = asyncio.get_running_loop().time() - started
+
+    assert elapsed < 0.12
+
+
+
+

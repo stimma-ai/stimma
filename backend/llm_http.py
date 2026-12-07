@@ -180,6 +180,10 @@ class LLMStreamError(Exception):
     the wrong thing to tell the user.
     """
 
+    def __init__(self, message: str, *, transient: bool = False):
+        super().__init__(message)
+        self.transient = transient
+
 
 def classify_provider_http_error(exc: Exception) -> tuple[str, str] | None:
     """Turn common BYO-provider failures into short, actionable UI copy."""
@@ -763,7 +767,27 @@ def chatgpt_request_body(model: str, messages: list[dict], kwargs: dict) -> dict
     return body
 
 
-async def _acompletion_chatgpt(*, model, messages, api_key, api_base=None, **kwargs) -> _Obj:
+# Stream stall guards for ChatGPT SSE responses. httpx's read=600.0 resets on
+# any wire byte (including empty lines / `: keepalive` comments), so without
+# semantic-event and overall completion deadlines a wedged SSE stream (or
+# retries of one) can hang past the runtime's 15-minute silent-turn watchdog.
+_CHATGPT_STREAM_IDLE_TIMEOUT = 300.0
+_CHATGPT_STREAM_TOTAL_TIMEOUT = 600.0
+_BACKGROUND_CLEANUP_TASKS: set[asyncio.Task] = set()
+
+
+def _finish_background_cleanup(task: asyncio.Task) -> None:
+    _BACKGROUND_CLEANUP_TASKS.discard(task)
+    if not task.cancelled():
+        try:
+            task.exception()
+        except BaseException:
+            pass
+
+
+async def _acompletion_chatgpt(
+    *, model, messages, api_key, api_base=None, _deadline: float | None = None, **kwargs
+) -> _Obj:
     """Responses call on the user's ChatGPT plan (Sign in with ChatGPT).
 
     Differs from the API-key Responses path in three ways:
@@ -784,11 +808,62 @@ async def _acompletion_chatgpt(*, model, messages, api_key, api_base=None, **kwa
         log.warning("ChatGPT plan request ignored a saved endpoint; using OpenAI's API")
     url = chatgpt_auth.RESPONSES_URL
     body = chatgpt_request_body(model, messages, kwargs)
+    total_deadline = _deadline if _deadline is not None else (time.monotonic() + _CHATGPT_STREAM_TOTAL_TIMEOUT)
+
+    def _remaining_total() -> float:
+        return total_deadline - time.monotonic()
+
+    async def _await_bounded(coro, *, idle: float | None = None, transient_on_idle: bool = True):
+        rem_total = _remaining_total()
+        if rem_total <= 0:
+            coro.close()
+            raise LLMStreamError("The provider stream stalled before completing.", transient=False)
+        hit_total = idle is None or rem_total <= idle
+        limit = rem_total if hit_total else idle
+        if limit <= 0:
+            coro.close()
+            raise LLMStreamError(
+                "The provider stream stalled before completing.",
+                transient=transient_on_idle and not hit_total and _remaining_total() > 0,
+            )
+        try:
+            return await asyncio.wait_for(coro, timeout=limit)
+        except asyncio.TimeoutError:
+            raise LLMStreamError(
+                "The provider stream stalled before completing.",
+                transient=transient_on_idle and not hit_total and _remaining_total() > 0,
+            ) from None
+
+    async def _close_bounded(coro, *, had_error: bool) -> None:
+        rem = _remaining_total()
+        task = asyncio.ensure_future(coro)
+        try:
+            done, _ = await asyncio.wait({task}, timeout=max(0.0, rem))
+        except BaseException:
+            _BACKGROUND_CLEANUP_TASKS.add(task)
+            task.add_done_callback(_finish_background_cleanup)
+            task.cancel()
+            raise
+        if not done:
+            _BACKGROUND_CLEANUP_TASKS.add(task)
+            task.add_done_callback(_finish_background_cleanup)
+            if rem > 0:
+                task.cancel()
+            if not had_error:
+                raise LLMStreamError("The provider stream stalled before completing.", transient=False)
+            return
+        try:
+            task.result()
+        except BaseException:
+            if not had_error:
+                raise
+        if not had_error and rem <= 0:
+            raise LLMStreamError("The provider stream stalled before completing.", transient=False)
 
     async def _call(token: str) -> _Obj:
         from agent_runtime import plan_pacing
 
-        await plan_pacing.attempt()   # a small call's retries count against the plan's start rate
+        await _await_bounded(plan_pacing.attempt(), transient_on_idle=False)   # a small call's retries count against the plan's start rate
         headers = {
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
@@ -796,11 +871,24 @@ async def _acompletion_chatgpt(*, model, messages, api_key, api_base=None, **kwa
             "User-Agent": chatgpt_auth.USER_AGENT,
         }
         timeout = httpx.Timeout(300.0, read=600.0, connect=10.0)
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            async with client.stream("POST", url, json=body, headers=headers) as resp:
+        client = httpx.AsyncClient(timeout=timeout)
+        client_exc = False
+        try:
+            stream_cm = client.stream("POST", url, json=body, headers=headers)
+            resp = await _await_bounded(
+                stream_cm.__aenter__(),
+                idle=_CHATGPT_STREAM_IDLE_TIMEOUT,
+                transient_on_idle=True,
+            )
+            stream_exc = False
+            try:
                 if resp.status_code >= 400:
                     # The body has not been read yet on a streamed response.
-                    await resp.aread()
+                    await _await_bounded(
+                        resp.aread(),
+                        idle=_CHATGPT_STREAM_IDLE_TIMEOUT,
+                        transient_on_idle=False,
+                    )
                     error = ChatGPTPlanHTTPError(resp)
                     log.error(
                         f"ChatGPT API error {resp.status_code}"
@@ -821,12 +909,45 @@ async def _acompletion_chatgpt(*, model, messages, api_key, api_base=None, **kwa
                 text_deltas: list[str] = []
                 seen_types: list[str] = []
 
-                async for line in resp.aiter_lines():
+                idle_deadline = time.monotonic() + _CHATGPT_STREAM_IDLE_TIMEOUT
+                lines_iter = resp.aiter_lines().__aiter__()
+                while True:
+                    idle_rem = idle_deadline - time.monotonic()
+                    if idle_rem <= 0 or _remaining_total() <= 0:
+                        log.warning(
+                            "ChatGPT stream stalled before completion",
+                            seen_types=seen_types,
+                            output_items=len(items),
+                            text_chunks=len(text_deltas),
+                        )
+                        raise LLMStreamError(
+                            "The provider stream stalled before completing.",
+                            transient=not items and not text_deltas and _remaining_total() > 0,
+                        )
+                    try:
+                        line = await _await_bounded(
+                            lines_iter.__anext__(),
+                            idle=idle_rem,
+                            transient_on_idle=not items and not text_deltas,
+                        )
+                    except StopAsyncIteration:
+                        break
+                    except LLMStreamError:
+                        log.warning(
+                            "ChatGPT stream timed out waiting for next event",
+                            seen_types=seen_types,
+                            output_items=len(items),
+                            text_chunks=len(text_deltas),
+                        )
+                        raise
+
                     if not line.startswith("data:"):
                         continue
                     data = line[len("data:"):].strip()
-                    if not data or data == "[DONE]":
+                    if not data:
                         continue
+                    if data == "[DONE]":
+                        break
                     try:
                         payload = json.loads(data)
                     except json.JSONDecodeError:
@@ -835,7 +956,14 @@ async def _acompletion_chatgpt(*, model, messages, api_key, api_base=None, **kwa
                         continue
 
                     event_type = payload.get("type")
-                    if isinstance(event_type, str) and event_type not in seen_types:
+                    if not isinstance(event_type, str) or not event_type.strip():
+                        continue
+                    if event_type.strip().lower() in ("ping", "keepalive"):
+                        continue
+
+                    idle_deadline = time.monotonic() + _CHATGPT_STREAM_IDLE_TIMEOUT
+
+                    if event_type not in seen_types:
                         seen_types.append(event_type)
 
                     if event_type in ("error", "response.failed"):
@@ -871,6 +999,17 @@ async def _acompletion_chatgpt(*, model, messages, api_key, api_base=None, **kwa
                         response = payload.get("response")
                         if isinstance(response, dict):
                             final = response
+                            break
+            except BaseException:
+                stream_exc = True
+                raise
+            finally:
+                await _close_bounded(stream_cm.__aexit__(None, None, None), had_error=stream_exc)
+        except BaseException:
+            client_exc = True
+            raise
+        finally:
+            await _close_bounded(client.aclose(), had_error=client_exc)
 
         if final is None:
             # Ending without a terminal event means a truncated turn. Failing
@@ -906,7 +1045,10 @@ async def _acompletion_chatgpt(*, model, messages, api_key, api_base=None, **kwa
         # The token was resolved moments ago but was rejected — mint a fresh
         # one and retry once before telling the user to sign in.
         try:
-            refreshed = await chatgpt_auth.get_access_token(force_refresh=True)
+            refreshed = await _await_bounded(
+                chatgpt_auth.get_access_token(force_refresh=True),
+                transient_on_idle=False,
+            )
         except chatgpt_auth.ChatGPTAuthError as refresh_err:
             if refresh_err.code == "chatgpt_rate_limited":
                 from llm_resolver import LLMUnavailableError
@@ -1159,6 +1301,13 @@ async def acompletion(**kwargs) -> _Obj:
     # Keep a refreshed cloud token across transient retries, and refresh only
     # once for the whole request rather than once per attempt.
     kwargs["_auth_refresh_state"] = {}
+    chatgpt_deadline = (
+        time.monotonic() + _CHATGPT_STREAM_TOTAL_TIMEOUT
+        if kwargs.get("provider_kind") == "chatgpt"
+        else None
+    )
+    if chatgpt_deadline is not None:
+        kwargs["_deadline"] = chatgpt_deadline
     for attempt in range(3):
         response = None
         try:
@@ -1172,15 +1321,17 @@ async def acompletion(**kwargs) -> _Obj:
             if plan_limit or not (temporary or _retryable_response(response)) or attempt == 2:
                 raise
             delay = _retry_delay(attempt, response)
-            if delay is None:
+            if delay is None or (chatgpt_deadline is not None and (time.monotonic() + delay) >= chatgpt_deadline):
                 raise
         except LLMStreamError as error:
             # A stream that failed server-side (overload) is resent whole:
             # nothing from the failed attempt was returned or acted on.
             if not getattr(error, "transient", False) or attempt == 2:
                 raise
-            log.warning("Retrying after a transient stream failure", attempt=attempt + 1, reason=str(error)[:200])
             delay = _retry_delay(attempt, None)
+            if delay is None or (chatgpt_deadline is not None and (time.monotonic() + delay) >= chatgpt_deadline):
+                raise
+            log.warning("Retrying after a transient stream failure", attempt=attempt + 1, reason=str(error)[:200])
         except (httpx.TransportError, LLMConnectionError) as error:
             cause = error.__cause__ if isinstance(error, LLMConnectionError) else error
             # A read timeout may already have spent minutes generating output.
@@ -1188,6 +1339,8 @@ async def acompletion(**kwargs) -> _Obj:
             if attempt == 2 or not isinstance(cause, (httpx.ConnectTimeout, httpx.NetworkError, httpx.RemoteProtocolError)):
                 raise
             delay = _retry_delay(attempt, None)
+            if delay is None or (chatgpt_deadline is not None and (time.monotonic() + delay) >= chatgpt_deadline):
+                raise
         await asyncio.sleep(delay)
 
 
@@ -1302,7 +1455,8 @@ def _chat_request(*, model, messages, api_key=None, api_base=None, thinking=None
 
 async def _acompletion_once(*, model, messages, api_key=None, api_base=None,
                        thinking=None, cacheable=False, session_id=None,
-                       provider_kind=None, _auth_refresh_state=None, **kwargs) -> _Obj:
+                       provider_kind=None, _auth_refresh_state=None,
+                       _deadline=None, **kwargs) -> _Obj:
     """Make a raw HTTP POST to an OpenAI-compatible /chat/completions endpoint.
 
     Returns an _Obj with the same attribute shape as the openai SDK response:
@@ -1324,7 +1478,8 @@ async def _acompletion_once(*, model, messages, api_key=None, api_base=None,
     if provider_kind == "chatgpt":
         return await _acompletion_chatgpt(
             model=model, messages=messages, api_key=api_key, api_base=api_base,
-            thinking=thinking, cacheable=cacheable, session_id=session_id, **kwargs,
+            thinking=thinking, cacheable=cacheable, session_id=session_id,
+            _deadline=_deadline, **kwargs,
         )
     if provider_kind == "anthropic":
         return await _acompletion_anthropic(

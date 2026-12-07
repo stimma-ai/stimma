@@ -2439,4 +2439,91 @@ async def test_scalable_revision_creates_asset_snapshot_with_weak_source_binding
     assert resp_restored.status_code == 200, resp_restored.text
 
 
+def test_worker_cpu_limit_scales_with_rayon_threads_and_formats_signal_exits(tmp_path):
+    """RLIMIT_CPU scales with RAYON_NUM_THREADS so multithreaded renders aren't SIGKILLed early."""
+    import signal
+    import scalable_image_worker as worker_mod
+
+    threads = worker_mod._worker_thread_count()
+    assert 1 <= threads <= 4
+
+    # 30s wall timeout across 4 Rayon threads needs at least 4*30 + headroom CPU-seconds.
+    assert worker_mod._worker_cpu_limit_seconds(30.0, 4) >= 135
+    assert worker_mod._worker_cpu_limit_seconds(30.0, 1) >= 45
+    assert worker_mod._worker_cpu_limit_seconds(0.5, 1) >= 10
+
+    env = worker_mod._clean_worker_env(
+        str(tmp_path),
+        fonts_dir=None,
+        cpu_limit=135,
+        memory_limit_bytes=1024 * 1024 * 1024,
+        worker_threads=4,
+    )
+    assert env["RAYON_NUM_THREADS"] == "4"
+    assert env["STIMMA_SCALABLE_CPU_LIMIT"] == "135"
+
+    kill_msg = worker_mod._format_worker_exit_reason(-int(signal.SIGKILL))
+    assert "SIGKILL" in kill_msg
+    assert "memory or CPU limit" in kill_msg
+    if hasattr(signal, "SIGXCPU"):
+        xcpu_msg = worker_mod._format_worker_exit_reason(-int(signal.SIGXCPU))
+        assert "SIGXCPU" in xcpu_msg
+        assert "memory or CPU limit" in xcpu_msg
+        xcpu_stderr_msg = worker_mod._format_worker_exit_reason(
+            -int(signal.SIGXCPU),
+            "Fontconfig warning: missing cache",
+        )
+        assert "SIGXCPU" in xcpu_stderr_msg
+        assert "Fontconfig warning: missing cache" in xcpu_stderr_msg
+    assert worker_mod._format_worker_exit_reason(2) == "exit code 2"
+    assert worker_mod._format_worker_exit_reason(2, "boom") == "exit code 2; stderr: boom"
+
+
+@pytest.mark.asyncio
+async def test_worker_multithreaded_smoke_text_field_preview_succeeds(tmp_path):
+    """Real p.text_field + dd.smoke_area + p.smoke program previews cleanly under default timeout."""
+    smoke_src = """\
+import doodla as dd
+
+@dd.program(size=(1200, 900))
+def smoke_demo(p):
+    p.background("#0B0F17")
+    f = p.text_field(
+        "Smoke\\nDemo",
+        x=80,
+        y=200,
+        width=p.width - 160,
+        align="center",
+        valign="top",
+        font="Great Vibes",
+        size=190,
+        leading="1.05em",
+    )
+    src = dd.smoke_area(f, amount=0.85, size=5, start=0.0, stop=0.5)
+    p.smoke(
+        sources=src,
+        kind="wisps",
+        t=0.8,
+        rise=80,
+        spread=0.06,
+        turbulence=0.7,
+        laminar=40,
+        color="#DDE4EE",
+    )
+"""
+    out_png = tmp_path / "smoke_demo.png"
+    res = await run_scalable_worker({
+        "mode": "preview",
+        "program_source": smoke_src,
+        "filename": "smoke_demo.py",
+        "output_path": str(out_png),
+        "output_root": str(tmp_path),
+    })
+    assert out_png.is_file()
+    assert max(res["width"], res["height"]) == 768
+    with Image.open(out_png) as img:
+        extrema = img.convert("L").getextrema()
+        assert extrema[1] > extrema[0] + 40, f"Expected visible smoke contrast, got extrema {extrema}"
+
+
 

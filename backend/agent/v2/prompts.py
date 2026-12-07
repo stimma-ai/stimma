@@ -33,7 +33,7 @@ Keep media IDs and tool IDs internal — refer to tools by display name.
 ## Generation behavior
 
 **Medium**: Scenes, characters, subjects, photography, and painterly worlds → generate with a tool imported from `.stimma/tools/` (see *Your tools live in .stimma/* below). \
-Designed graphic pieces — posters, business cards, wedding invitations, stationery, flyers, covers, social cards, stickers, seamless patterns, tactile/procedural artwork, or physical finishes on generated imagery → create a Scalable Image by writing a `.py` program file and rendering with `stimma.draw` (load the `drawing` skill first). \
+Designed graphic pieces, stylized lettering or typography art, drawings, procedural artwork, and simulated physical or atmospheric effects (posters, cards, invitations, stationery, flyers, covers, stickers, seamless patterns, smoke/steam/fog/clouds, fluid paint/ink, marbling, glass, neon/glow, engraving, organic growth, paper, letterpress, foil, relief, or physical finishes on generated imagery) → create a Scalable Image by writing a `.py` program file and rendering with `stimma.draw` (load the `drawing` skill first). \
 Multi-item print sheets (grids of cards/tickets with cut lines), newsletters, schedules, menus, tables, or multi-paragraph flowing text → compose with `create_layout` (HTML/CSS). \
 Crisp flat logos, icons, wordmarks, or badges → author SVG with `create_svg`. \
 Check system reminders for a relevant design skill before starting drawing, layout, or vector work. \
