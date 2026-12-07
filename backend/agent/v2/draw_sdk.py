@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import functools
+import inspect
 import json
 import os
 import re
@@ -416,6 +418,155 @@ def _reserve_unique_workspace_png(
     raise RuntimeError(f"Could not allocate unique workspace PNG path for '{safe_stem}'")
 
 
+@functools.lru_cache(maxsize=1)
+def _load_doodla_ops() -> tuple[dict[str, Any], ...]:
+    """Load public doodla operation specifications once (thread-safe, no stdout capture)."""
+    import doodla as dd
+
+    return tuple(dd.ops())
+
+
+def _rewrite_help_refs(text: str) -> str:
+    return re.sub(r"\b(?:doodla|dd)\.help\(", "stimma.draw.help(", text)
+
+
+def _format_op_signature(op: dict[str, Any]) -> str | None:
+    """Return the public Python signature for an op, including wrapper-added keywords."""
+    op_name = str(op.get("name") or "")
+    if not op_name:
+        return None
+    try:
+        import doodla as dd
+    except ImportError:
+        return None
+    if "." in op_name:
+        owner, method_name = op_name.split(".", 1)
+        owner_cls = next(
+            (
+                getattr(dd, attr)
+                for attr in dir(dd)
+                if attr.lower() == owner.lower() and isinstance(getattr(dd, attr), type)
+            ),
+            None,
+        )
+        if owner_cls is None:
+            return None
+        fn = getattr(owner_cls, method_name, None)
+        if not callable(fn):
+            return None
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return None
+        params = [param for pname, param in sig.parameters.items() if pname != "self"]
+        return f"{op_name}{sig.replace(parameters=params)}"
+
+    kind = str(op.get("kind") or "")
+    order = (
+        (("dd.", dd), ("p.", dd.Canvas))
+        if kind in ("constructor", "field")
+        else (("p.", dd.Canvas), ("dd.", dd))
+    )
+    for prefix, container in order:
+        fn = getattr(container, op_name, None)
+        if not callable(fn):
+            continue
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            continue
+        if prefix == "p.":
+            params = [param for pname, param in sig.parameters.items() if pname != "self"]
+            sig = sig.replace(parameters=params)
+        return f"{prefix}{op_name}{sig}"
+    return None
+
+
+def _format_help_param(param: dict[str, Any]) -> str:
+    name = str(param.get("name", ""))
+    kind = str(param.get("kind") or "any")
+    parts: list[str] = []
+    choices = param.get("choices")
+    if choices:
+        parts.append(" | ".join(repr(c) for c in choices))
+    else:
+        parts.append(kind)
+    if param.get("required"):
+        parts.append("required")
+    elif param.get("default") is not None:
+        parts.append(f"default {param['default']!r}")
+    rng = param.get("range")
+    if isinstance(rng, (list, tuple)) and len(rng) == 2:
+        lo = f"{rng[0]:g}" if isinstance(rng[0], (int, float)) else str(rng[0])
+        hi = f"{rng[1]:g}" if isinstance(rng[1], (int, float)) else str(rng[1])
+        parts.append(f"range {lo}..{hi}")
+    header = f"    {name} ({', '.join(parts)})"
+    doc = _rewrite_help_refs((param.get("doc") or "").strip())
+    return f"{header}: {doc}" if doc else header
+
+
+def _first_doc_line(doc: str) -> str:
+    for line in (doc or "").splitlines():
+        line = line.strip()
+        if line:
+            return _rewrite_help_refs(line)
+    return ""
+
+
+def _format_op_help(op: dict[str, Any], family_ops: list[dict[str, Any]]) -> str:
+    name = str(op.get("name", ""))
+    family = str(op.get("family", ""))
+    kind = str(op.get("kind", ""))
+    tag = f"{family} {kind}".strip()
+    lines = [f"{name}  [{tag}]" if tag else name]
+    signature = _format_op_signature(op)
+    if signature:
+        lines.append(f"Signature: {signature}")
+    doc = _rewrite_help_refs((op.get("doc") or "").strip())
+    if doc:
+        lines.append(doc)
+    params = op.get("params") or []
+    if params:
+        lines.append("")
+        lines.append("Parameters:")
+        for param in params:
+            lines.append(_format_help_param(param))
+    siblings = [str(o["name"]) for o in family_ops if o.get("name") != name]
+    if siblings:
+        lines.append("")
+        lines.append(f"Related in '{family}': {', '.join(siblings)}")
+    return "\n".join(lines)
+
+
+def _format_family_help(family: str, family_ops: list[dict[str, Any]]) -> str:
+    lines = [f"{family} family ({len(family_ops)} ops):", ""]
+    for op in family_ops:
+        name = str(op.get("name", ""))
+        kind = str(op.get("kind", ""))
+        summary = _first_doc_line(str(op.get("doc") or ""))
+        if len(summary) > 120:
+            summary = summary[:117].rstrip() + "..."
+        prefix = f"  {name} [{kind}]" if kind else f"  {name}"
+        lines.append(f"{prefix} — {summary}" if summary else prefix)
+    if family_ops:
+        lines.append("")
+        lines.append(f'Call stimma.draw.help("{family_ops[0]["name"]}") for full parameters and examples.')
+    return "\n".join(lines)
+
+
+def _format_ops_overview(by_family: dict[str, list[dict[str, Any]]]) -> str:
+    lines = ["Scalable Image drawing operations by family:", ""]
+    for family in sorted(by_family):
+        names = ", ".join(str(o["name"]) for o in by_family[family])
+        lines.append(f"  {family}: {names}")
+    lines.append("")
+    lines.append(
+        'Call stimma.draw.help("<op_or_family>") for parameters and examples '
+        '(e.g. stimma.draw.help("smoke"), stimma.draw.help("text_field"), stimma.draw.help("growth")).'
+    )
+    return "\n".join(lines)
+
+
 class StimmaDrawAPI:
     """``stimma.draw`` — preview, render, re-render, and fetch Scalable Images."""
 
@@ -426,6 +577,47 @@ class StimmaDrawAPI:
     def fonts(self) -> list[dict[str, Any]]:
         """List available bundled font families (sync — no await needed)."""
         return list_available_fonts()
+
+    def help(self, topic: str | None = None) -> str:
+        """Inspect available drawing operations, families, parameters, and examples (sync)."""
+        try:
+            ops = _load_doodla_ops()
+        except ImportError:
+            return "Scalable Image drawing library is unavailable in this environment."
+
+        by_family: dict[str, list[dict[str, Any]]] = {}
+        by_name: dict[str, dict[str, Any]] = {}
+        for op in ops:
+            family = str(op.get("family") or "other")
+            by_family.setdefault(family, []).append(op)
+            op_name = str(op.get("name") or "")
+            if op_name:
+                by_name[op_name.lower()] = op
+
+        if topic is None or not str(topic).strip():
+            return _format_ops_overview(by_family)
+
+        raw = str(topic).strip()
+        key = raw.lower()
+        if key.startswith("family:"):
+            fam_key = key.split(":", 1)[1].strip()
+            if fam_key in by_family:
+                return _format_family_help(fam_key, by_family[fam_key])
+
+        op = by_name.get(key)
+        if op is not None:
+            family = str(op.get("family") or "other")
+            return _format_op_help(op, by_family.get(family, []))
+
+        if key in by_family:
+            return _format_family_help(key, by_family[key])
+
+        all_families = sorted(by_family)
+        return (
+            f"Unknown drawing topic: {raw!r}.\n"
+            f"Families: {', '.join(all_families)}\n"
+            'Call stimma.draw.help() for the full index or stimma.draw.help("<family>") to browse a family.'
+        )
 
     async def preview(
         self,

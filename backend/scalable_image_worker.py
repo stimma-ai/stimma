@@ -114,12 +114,47 @@ class ScalableImageTimeoutError(ScalableImageWorkerError):
     """Drawing program exceeded its wall-clock render timeout and was killed."""
 
 
+def _worker_thread_count() -> int:
+    return min(4, max(1, os.cpu_count() or 2))
+
+
+def _worker_cpu_limit_seconds(timeout: float, worker_threads: int) -> int:
+    # POSIX RLIMIT_CPU counts aggregate CPU time across all threads (e.g. Rayon
+    # workers), not wall-clock time. Scale the backstop with the worker's thread
+    # count so multithreaded renders can run for the full wall-clock timeout
+    # without being SIGKILLed early.
+    return max(10, int(math.ceil(timeout)) * max(1, worker_threads) + 15)
+
+
+def _format_worker_exit_reason(returncode: int | None, stderr_text: str = "") -> str:
+    if returncode is not None and returncode < 0:
+        sig_num = -returncode
+        try:
+            sig_name = signal.Signals(sig_num).name
+        except ValueError:
+            sig_name = f"SIG{sig_num}"
+        if sig_name in ("SIGKILL", "SIGXCPU"):
+            reason = (
+                f"killed by signal {sig_num} ({sig_name}; likely exceeded worker memory "
+                "or CPU limit — simplify heavy geometry or simulation sources)"
+            )
+        else:
+            reason = f"killed by signal {sig_num} ({sig_name})"
+    else:
+        reason = f"exit code {returncode}"
+    clean_stderr = (stderr_text or "").strip()
+    if clean_stderr:
+        return f"{reason}; stderr: {clean_stderr[-800:]}"
+    return reason
+
+
 def _clean_worker_env(
     work_dir: str,
     *,
     fonts_dir: str | None,
     cpu_limit: int,
     memory_limit_bytes: int,
+    worker_threads: int | None = None,
 ) -> dict[str, str]:
     try:
         mem_limit = int(memory_limit_bytes)
@@ -133,6 +168,7 @@ def _clean_worker_env(
             f"Worker memory limit must be positive, got {mem_limit}.",
             error_type="SandboxError",
         )
+    threads = max(1, int(worker_threads)) if worker_threads is not None else _worker_thread_count()
     env: dict[str, str] = {
         "HOME": work_dir,
         "TMPDIR": work_dir,
@@ -140,7 +176,7 @@ def _clean_worker_env(
         "TMP": work_dir,
         "PYTHONUNBUFFERED": "1",
         "PYTHONUTF8": "1",
-        "RAYON_NUM_THREADS": str(min(4, max(1, os.cpu_count() or 2))),
+        "RAYON_NUM_THREADS": str(threads),
         "OPENBLAS_NUM_THREADS": "1",
         "OMP_NUM_THREADS": "1",
         "STIMMA_SCALABLE_CPU_LIMIT": str(max(1, int(cpu_limit))),
@@ -1851,7 +1887,8 @@ async def run_scalable_worker(
             host_req_path.write_text(json.dumps(worker_request), encoding="utf-8")
             _make_readonly_tree(in_dir)
 
-            cpu_limit = max(5, int(math.ceil(timeout)) + 5)
+            worker_threads = _worker_thread_count()
+            cpu_limit = _worker_cpu_limit_seconds(timeout, worker_threads)
             cmd = [
                 sys.executable,
                 str(worker_file),
@@ -1863,6 +1900,7 @@ async def run_scalable_worker(
                 fonts_dir=str(RENDER_FONTS_DIR.resolve()) if RENDER_FONTS_DIR.is_dir() else None,
                 cpu_limit=cpu_limit,
                 memory_limit_bytes=memory_limit_bytes,
+                worker_threads=worker_threads,
             )
 
             popen_kwargs: dict[str, Any] = {
@@ -1922,7 +1960,7 @@ async def run_scalable_worker(
                     raise ScalableImageWorkerError(f"Worker returned unreadable response: {exc}") from exc
             else:
                 stderr_text = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
-                tail = stderr_text[-800:] if stderr_text else f"exit code {proc.returncode}"
+                tail = _format_worker_exit_reason(proc.returncode, stderr_text)
                 raise ScalableImageWorkerError(f"Scalable image worker exited unexpectedly: {tail}")
 
             if not payload.get("ok"):
