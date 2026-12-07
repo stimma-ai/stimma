@@ -86,8 +86,8 @@ class TestPlanModelsInPickers:
         assert [m.id for m in provider.models] == [
             "claude-plan:claude-opus-9-1", "claude-plan:claude-sonnet-9-0", "claude-plan:claude-haiku-9-0"]
         opus = provider.models[0]
-        assert opus.model_vendor == "anthropic" and opus.reasoning.levels == ["low", "medium", "high", "max"]
-        assert opus.reasoning.default == "medium"
+        assert opus.model_vendor == "anthropic" and opus.reasoning.levels == ["off", "low", "medium", "high", "max"]
+        assert (opus.reasoning.default, opus.reasoning.quick_task) == ("medium", "off")
 
         payload = await models_route.get_available_models()
         plan = [m for m in payload["models"] if m.get("provider_kind") == "claude"]
