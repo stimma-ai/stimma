@@ -102,7 +102,9 @@ async def get_trace(
 ) -> dict:
     """Developer Mode read-only trace of ToolView Agent sessions, turns, and tool calls for this tab."""
     from prompt_assistant import inspect_scope, normalize_scope_key
+    from prompt_improver_trace import require_developer_mode
 
+    require_developer_mode()
     cleaned = normalize_scope_key(scope_key)
     if not cleaned:
         raise HTTPException(status_code=400, detail={"code": "empty_scope", "message": "scope_key is required."})

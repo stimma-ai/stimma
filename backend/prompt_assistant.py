@@ -208,6 +208,10 @@ def record_turn_start(
     state_context: Optional[dict[str, Any]] = None,
 ) -> None:
     """Record live turn metadata when a ToolView Agent user message is posted."""
+    from prompt_improver_trace import is_developer_mode_enabled
+
+    if not is_developer_mode_enabled():
+        return
     key = (profile_id, int(chat_id), int(user_item_id))
     ctx_rendered: Optional[str] = None
     if isinstance(state_context, dict) and state_context:
@@ -237,6 +241,10 @@ def record_turn_start(
 
 def record_turn_outcome(outcome: scoped.TurnOutcome, profile_id: Optional[str] = None) -> None:
     """Record finished turn timing, driver/model metadata, and outcome for Developer Mode inspection."""
+    from prompt_improver_trace import is_developer_mode_enabled
+
+    if not is_developer_mode_enabled():
+        return
     result = outcome.result
     uid = result.user_item_id
     if not isinstance(uid, int):

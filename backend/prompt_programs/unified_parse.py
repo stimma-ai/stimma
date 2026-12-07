@@ -1697,8 +1697,50 @@ async def ensure_parsed(
         rolled_over = False
         prior_readings_exact: Dict[Tuple[int, str, Optional[str]], Dict[str, Any]] = {}
         prior_readings_by_slot: Dict[Tuple[str, Optional[str]], Dict[str, Any]] = {}
+
+        def _apply_rollover(new_sid: str) -> None:
+            nonlocal cur_sid, cur_state, cur_reader_cache, cur_ages_cache
+            nonlocal slot_ids, list_ids, new_ids, edited_ids, mode_changed_ids
+            nonlocal tagged, is_initial, active_sids, active_lids, broken_link_ids
+            nonlocal required_slots, required_lists, need_input_roles
+            nonlocal user_text, op, label, rolled_over
+            for old_n, old_s_id in cur_state.slot_ids.items():
+                old_r = cur_state.readings.get(old_s_id)
+                if isinstance(old_r, dict) and not old_r.get("degraded"):
+                    old_w = cur_state.slot_words.get(old_s_id, "")
+                    old_m = cur_state.slot_modes.get(old_s_id)
+                    prior_readings_exact[(old_n, old_w, old_m)] = old_r
+                    prior_readings_by_slot.setdefault((old_w, old_m), old_r)
+            cur_sid = new_sid
+            cur_state = fluent_session.parse_state(cleaned_scope, profile_id=profile_id, session_id=cur_sid)
+            cur_reader_cache = fluent_session.reader_cache(
+                cleaned_scope, profile_id=profile_id, session_id=cur_sid,
+            )
+            cur_ages_cache = fluent_session.ages_cache(
+                cleaned_scope, profile_id=profile_id, session_id=cur_sid,
+            )
+            slot_ids, list_ids, new_ids, edited_ids, mode_changed_ids = _assign_stable_ids(
+                cur_state, parsed, eff_modes,
+            )
+            tagged = render_tagged(parsed, slot_ids, list_ids)
+            is_initial = True
+            active_sids = set(slot_ids.values())
+            active_lids = set(list_ids.values())
+            broken_link_ids = []
+            required_slots = set(active_sids)
+            required_lists = set(active_lids)
+            need_input_roles = bool(eff_img_count > 0)
+            user_text = build_initial_parse_prompt(
+                masked_prompt, tagged, slot_ids, list_ids, eff_modes, parsed,
+                elements="", input_image_count=eff_img_count,
+            )
+            op = "parse_prompt"
+            n_slots = len(slot_ids)
+            label = f"Parse prompt ({n_slots} slot{'s' if n_slots != 1 else ''})"
+            rolled_over = True
+
         if ask is None:
-            new_sid, rolled_over = await fluent_session.rollover_parent_if_needed(
+            new_sid, did_roll = await fluent_session.rollover_parent_if_needed(
                 cleaned_scope,
                 user_text,
                 profile_id=profile_id,
@@ -1706,44 +1748,24 @@ async def ensure_parsed(
                 session_id=cur_sid,
                 image_count=eff_img_count,
             )
-            if rolled_over and new_sid and new_sid != cur_sid:
-                for old_n, old_s_id in cur_state.slot_ids.items():
-                    old_r = cur_state.readings.get(old_s_id)
-                    if isinstance(old_r, dict) and not old_r.get("degraded"):
-                        old_w = cur_state.slot_words.get(old_s_id, "")
-                        old_m = cur_state.slot_modes.get(old_s_id)
-                        prior_readings_exact[(old_n, old_w, old_m)] = old_r
-                        prior_readings_by_slot.setdefault((old_w, old_m), old_r)
-                cur_sid = new_sid
-                cur_state = fluent_session.parse_state(cleaned_scope, profile_id=profile_id, session_id=cur_sid)
-                cur_reader_cache = fluent_session.reader_cache(
-                    cleaned_scope, profile_id=profile_id, session_id=cur_sid,
-                )
-                cur_ages_cache = fluent_session.ages_cache(
-                    cleaned_scope, profile_id=profile_id, session_id=cur_sid,
-                )
-                slot_ids, list_ids, new_ids, edited_ids, mode_changed_ids = _assign_stable_ids(
-                    cur_state, parsed, eff_modes,
-                )
-                tagged = render_tagged(parsed, slot_ids, list_ids)
-                is_initial = True
-                active_sids = set(slot_ids.values())
-                active_lids = set(list_ids.values())
-                broken_link_ids = []
-                required_slots = set(active_sids)
-                required_lists = set(active_lids)
-                need_input_roles = bool(eff_img_count > 0)
-                user_text = build_initial_parse_prompt(
-                    masked_prompt, tagged, slot_ids, list_ids, eff_modes, parsed,
-                    elements="", input_image_count=eff_img_count,
-                )
-                op = "parse_prompt"
-                n_slots = len(slot_ids)
-                label = f"Parse prompt ({n_slots} slot{'s' if n_slots != 1 else ''})"
+            if did_roll and new_sid and new_sid != cur_sid:
+                _apply_rollover(new_sid)
 
-        parent_ask = ask or fluent_session.parent_ask(
-            cleaned_scope, profile_id=profile_id, session_id=cur_sid, op=op, label=label,
-        )
+        def _make_parent_ask() -> Callable[..., Any]:
+            if ask is not None:
+                return ask
+            # ensure_parsed owns context rollover explicitly before each attempt so
+            # ask_parent never silently swaps sessions behind cur_sid on a retry.
+            return fluent_session.parent_ask(
+                cleaned_scope,
+                profile_id=profile_id,
+                session_id=cur_sid,
+                op=op,
+                label=label,
+                allow_rollover=False,
+            )
+
+        parent_ask = _make_parent_ask()
 
         # Call parent with one conversational retry on malformed JSON or validation errors,
         # validating each reply first and merging valid Attempt 1 updates by stable ID so invalid
@@ -1781,6 +1803,24 @@ async def ensure_parsed(
                     "```\n"
                     "Please return a corrected fenced `json` block fixing those fields."
                 )
+                if ask is None:
+                    retry_sid, retry_rolled = await fluent_session.rollover_parent_if_needed(
+                        cleaned_scope,
+                        turn_prompt,
+                        profile_id=profile_id,
+                        project_id=project_id,
+                        session_id=cur_sid,
+                        image_count=eff_img_count,
+                    )
+                    if retry_rolled and retry_sid and retry_sid != cur_sid:
+                        _apply_rollover(retry_sid)
+                        parent_ask = _make_parent_ask()
+                        acc_val_slots = {}
+                        acc_val_lists = {}
+                        acc_val_ages = None
+                        acc_val_suggest = None
+                        acc_val_roles = None
+                        turn_prompt = user_text
             reply = await parent_ask(
                 [{"role": "user", "content": turn_prompt}],
                 project_id,

@@ -212,8 +212,6 @@ async def update_project(
     prev_fast = (
         project.quick_task_model_slug,
         project.tool_assistant_model_slug,
-        project.quick_task_effort,
-        project.tool_assistant_effort,
     )
     for column in PROJECT_MODEL_COLUMNS:
         value = getattr(request, column)
@@ -227,8 +225,6 @@ async def update_project(
     next_fast = (
         project.quick_task_model_slug,
         project.tool_assistant_model_slug,
-        project.quick_task_effort,
-        project.tool_assistant_effort,
     )
     project.updated_at = datetime.utcnow()
     await session.commit()

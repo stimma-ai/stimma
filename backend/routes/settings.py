@@ -2855,7 +2855,7 @@ async def update_agent_settings(request: AgentSettingsUpdate):
             ),
             "v2_permissions": request.tool_config.v2_permissions,
         }
-    prev_fast = dict(agent_data.get("models", {}).get("fast") or {})
+    prev_fast_model = (agent_data.get("models", {}).get("fast") or {}).get("model")
     prev_fast_identity = None
     if request.models is not None:
         from prompt_programs import session as fluent_session
@@ -2888,9 +2888,9 @@ async def update_agent_settings(request: AgentSettingsUpdate):
 
     if request.models is not None:
         from prompt_programs import session as fluent_session
-        next_fast = dict(agent_data.get("models", {}).get("fast") or {})
+        next_fast_model = (agent_data.get("models", {}).get("fast") or {}).get("model")
         next_fast_identity = await fluent_session._current_model_identity(current_profile_id, None)
-        if next_fast != prev_fast or next_fast_identity != prev_fast_identity:
+        if next_fast_model != prev_fast_model or next_fast_identity != prev_fast_identity:
             await fluent_session.end_all_sessions(
                 profile_id=current_profile_id,
                 reason="agent_settings_updated",

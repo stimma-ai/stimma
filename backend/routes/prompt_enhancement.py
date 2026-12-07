@@ -2199,6 +2199,7 @@ async def get_prompt_improver_trace(
     import prompt_improver_trace as improver_trace
     from core.profile_context import get_current_profile
 
+    improver_trace.require_developer_mode()
     cleaned = improver_trace.normalize_scope_key(scope_key)
     if not cleaned:
         raise HTTPException(status_code=400, detail="scope_key must not be empty")

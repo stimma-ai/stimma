@@ -123,6 +123,10 @@ _pending_fork_rollover: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
 # If the resolved Fast/tool_assistant model changes mid-session, we retire the old chat and start
 # fresh instead of porting conversation history across models/providers.
 _session_model_id: Dict[Tuple[str, str, int], str] = {}
+# Chats explicitly verified by live_session_id(create=True) (or created by rollover) in this
+# process, separate from _last_chat_id so read-only create=False lookups never bypass the
+# post-restart prior-turns check.
+_verified_chats: set[Tuple[str, str, int]] = set()
 
 
 class StaleSessionError(Exception):
@@ -405,57 +409,90 @@ async def live_session_id(
                 and bound_model_id is not None
                 and bound_model_id != cur_model_id
             )
-            # Rotate if this process has never observed `chat_id` (orphaned pre-restart chat with
-            # prior turns) OR if the resolved Fast model/provider changed since `chat_id` started.
+            unverified = isinstance(chat_id, int) and (pid, scope_key, chat_id) not in _verified_chats
+            # Rotate if this process has not yet verified `chat_id` (orphaned pre-restart chat with
+            # prior turns, even if a read-only create=False lookup already observed it) OR if the
+            # resolved Fast model/provider changed since `chat_id` started.
             # Never port conversation history across a model/provider switch.
-            if isinstance(chat_id, int) and (_last_chat_id.get(key) != chat_id or model_changed):
+            if isinstance(chat_id, int) and (unverified or model_changed):
+                needs_open = False
+                rotation_failed = False
                 recovery_lock = _recovery_locks.setdefault(key, asyncio.Lock())
                 async with recovery_lock:
                     live_now = await scoped.chat_for(pid, KIND, scope_key)
-                    if isinstance(live_now, int) and live_now != chat_id and not _is_fenced(key, live_now):
-                        # A sibling call already rotated `chat_id` while we waited for the lock.
-                        chat_id = live_now
-                        bound_model_id = _session_model_id.get((pid, scope_key, chat_id))
-                        model_changed = bool(
-                            cur_model_id is not None
-                            and bound_model_id is not None
-                            and bound_model_id != cur_model_id
+                    if live_now is None or _is_fenced(key, live_now):
+                        # A sibling call already retired or fenced this scope's chat while we waited.
+                        needs_open = True
+                    else:
+                        if isinstance(live_now, int) and live_now != chat_id:
+                            # A sibling call already rotated `chat_id` while we waited for the lock.
+                            chat_id = live_now
+                            bound_model_id = _session_model_id.get((pid, scope_key, chat_id))
+                            model_changed = bool(
+                                cur_model_id is not None
+                                and bound_model_id is not None
+                                and bound_model_id != cur_model_id
+                            )
+                        unverified_now = (pid, scope_key, chat_id) not in _verified_chats
+                        should_rotate = model_changed or (
+                            unverified_now and await _chat_has_prior_turns(pid, chat_id)
                         )
-                    should_rotate = model_changed or (
-                        _last_chat_id.get(key) != chat_id and await _chat_has_prior_turns(pid, chat_id)
-                    )
-                    if should_rotate:
-                        reason = (
-                            f"model switched ({bound_model_id} -> {cur_model_id})"
-                            if model_changed
-                            else "orphaned pre-restart chat"
-                        )
-                        log.info(
-                            "[fluent_session] rotating chat %s for scope=%s (%s)",
-                            chat_id, scope_key, reason,
-                        )
-                        try:
-                            token = (pid, chat_id)
-                            scoped._recovering_chats.add(token)
+                        if should_rotate:
+                            reason = (
+                                f"model switched ({bound_model_id} -> {cur_model_id})"
+                                if model_changed
+                                else "orphaned pre-restart chat"
+                            )
+                            log.info(
+                                "[fluent_session] rotating chat %s for scope=%s (%s)",
+                                chat_id, scope_key, reason,
+                            )
                             try:
-                                await scoped.end(pid, chat_id)
-                            finally:
-                                scoped._recovering_chats.discard(token)
-                            clear_scope_state(scope_key, profile_id=pid, retired_chat_id=chat_id)
-                            replacement = await _open_unfenced_chat(pid, scope_key, project_id)
-                            if (
-                                replacement is not None
-                                and not _is_fenced(key, replacement)
-                                and _ending_count.get(key, 0) == 0
-                                and _teardown_epochs.get(key, 0) == pre_teardown
-                                and scoped._scope_end_revs.get(rev_key, 0) == pre_end_rev
-                            ):
-                                chat_id = replacement
-                        except Exception as exc:
-                            log.warning("[fluent_session] failed to rotate chat %s: %s", chat_id, exc)
+                                token = (pid, chat_id)
+                                scoped._recovering_chats.add(token)
+                                try:
+                                    await scoped.end(pid, chat_id)
+                                finally:
+                                    scoped._recovering_chats.discard(token)
+                                clear_scope_state(scope_key, profile_id=pid, retired_chat_id=chat_id)
+                                needs_open = True
+                            except Exception as exc:
+                                log.warning("[fluent_session] failed to rotate chat %s: %s", chat_id, exc)
+                                # Fence the old chat and keep its model binding intact so we never
+                                # return old-model history or silently rebind it to the new model.
+                                _fence_chat_id(key, chat_id)
+                                rotation_failed = True
+                        else:
+                            _observe_chat_id(pid, scope_key, chat_id)
+                            _verified_chats.add((pid, scope_key, chat_id))
+                            if cur_model_id is not None:
+                                _session_model_id[(pid, scope_key, chat_id)] = cur_model_id
+                if rotation_failed:
+                    return f"none:{_session_epochs.get(key, 0)}"
+                if needs_open:
+                    # Open the replacement OUTSIDE recovery_lock so _open_unfenced_chat never
+                    # deadlocks re-acquiring recovery_lock when fenced chat IDs are present.
+                    try:
+                        replacement = await _open_unfenced_chat(pid, scope_key, project_id)
+                    except scoped.ScopeEnded:
+                        return f"none:{_session_epochs.get(key, 0)}"
+                    except Exception as exc:
+                        log.warning("[fluent_session] failed to open replacement chat after rotation: %s", exc)
+                        return f"none:{_session_epochs.get(key, 0)}"
+                    if (
+                        replacement is None
+                        or _is_fenced(key, replacement)
+                        or _ending_count.get(key, 0) > 0
+                        or _teardown_epochs.get(key, 0) != pre_teardown
+                        or scoped._scope_end_revs.get(rev_key, 0) != pre_end_rev
+                    ):
+                        return f"none:{_session_epochs.get(key, 0)}"
+                    chat_id = replacement
                     _observe_chat_id(pid, scope_key, chat_id)
-                    if isinstance(chat_id, int) and cur_model_id is not None:
-                        _session_model_id[(pid, scope_key, chat_id)] = cur_model_id
+                    if isinstance(chat_id, int):
+                        _verified_chats.add((pid, scope_key, chat_id))
+                        if cur_model_id is not None:
+                            _session_model_id[(pid, scope_key, chat_id)] = cur_model_id
             else:
                 _observe_chat_id(pid, scope_key, chat_id)
                 if isinstance(chat_id, int) and cur_model_id is not None:
@@ -705,6 +742,7 @@ def _clear_chat_caches_only(pid: str, scope_key: str, old_chat_id: int) -> None:
     for pk in [k for k in _pending_fork_rollover if k[:3] == ckey]:
         _pending_fork_rollover.pop(pk, None)
     _session_model_id.pop((pid, cleaned, old_chat_id), None)
+    _verified_chats.discard((pid, cleaned, old_chat_id))
 
 
 async def _rollover_parent_locked(
@@ -738,6 +776,7 @@ async def _rollover_parent_locked(
         window=old_tracker.context_window,
     )
 
+    prev_model_id = _session_model_id.get((pid, cleaned, old_chat_id))
     _fence_chat_id(key, old_chat_id)
     token = (pid, old_chat_id)
     scoped._recovering_chats.add(token)
@@ -765,6 +804,9 @@ async def _rollover_parent_locked(
     old_sid = f"chat:{old_chat_id}"
     new_sid = f"chat:{new_chat_id}"
     _last_chat_id[key] = new_chat_id
+    _verified_chats.add((pid, cleaned, new_chat_id))
+    if prev_model_id is not None:
+        _session_model_id[(pid, cleaned, new_chat_id)] = prev_model_id
     _session_epochs[key] = _session_epochs.get(key, 0) + 1
     _state_version[key] = _state_version.get(key, 0) + 1
     _rollover_forward[(pid, cleaned, old_sid)] = new_sid
@@ -1119,6 +1161,8 @@ def clear_scope_state(
         _pending_fork_rollover.pop(k, None)
     for k in [entry for entry in _session_model_id if entry[:2] == key and (new_chat_id is None or entry[2] != new_chat_id)]:
         _session_model_id.pop(k, None)
+    for k in [entry for entry in _verified_chats if entry[:2] == key and (new_chat_id is None or entry[2] != new_chat_id)]:
+        _verified_chats.discard(k)
     _last_chat_id.pop(key, None)
     _parent_locks.pop(key, None)
     _session_epochs[key] = _session_epochs.get(key, 0) + 1
@@ -1665,6 +1709,7 @@ async def ask_parent(
     project_id: Optional[int] = None,
     timeout: float = PARENT_TIMEOUT_SECONDS,
     expected_session_id: Optional[str] = None,
+    allow_rollover: bool = True,
 ) -> str:
     """Run one sequential turn in the tab's parent ``fluent`` scoped chat."""
     pid = _profile(profile_id)
@@ -1791,7 +1836,7 @@ async def ask_parent(
         if tracker is not None:
             win, win_src = await context_budget.resolve_context_window(project_id=project_id, profile_id=pid)
             tracker.set_window(win, win_src)
-            if tracker.should_rollover(incoming_tokens):
+            if allow_rollover and tracker.should_rollover(incoming_tokens):
                 rolled_cid = await _rollover_parent_locked(
                     pid,
                     scope_key,
@@ -2628,6 +2673,7 @@ def parent_ask(
     session_id: Optional[str] = None,
     op: Optional[str] = None,
     label: Optional[str] = None,
+    allow_rollover: bool = True,
 ) -> Callable[..., Any]:
     """Return an ``Ask``-compatible callable routed to ``ask_parent``."""
     async def _ask(messages: Sequence[Dict[str, Any]], project_id: Optional[int] = None,
@@ -2636,6 +2682,14 @@ def parent_ask(
             "profile_id": profile_id,
             "project_id": project_id,
         }
+        if not allow_rollover:
+            import inspect
+            sig = inspect.signature(ask_parent)
+            if (
+                "allow_rollover" in sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            ):
+                kwargs["allow_rollover"] = False
         if session_id is not None:
             kwargs["expected_session_id"] = session_id
         if op is not None:
@@ -3289,6 +3343,7 @@ def reset() -> None:
     _rollover_forward.clear()
     _pending_fork_rollover.clear()
     _session_model_id.clear()
+    _verified_chats.clear()
 
 
 __all__ = [

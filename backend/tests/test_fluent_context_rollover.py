@@ -758,3 +758,83 @@ async def test_slot_fork_follows_parent_budget_rollover_but_stops_on_user_end_se
     out_after_end = await writer.run(job_after_end)
     assert out_after_end == []
     assert used_chats == [601]
+
+
+@pytest.mark.asyncio
+async def test_ensure_parsed_retry_rollover_sends_full_initial_parse_and_commits_new_session(monkeypatch):
+    """Sol S3: If a malformed attempt-0 reply pushes the parent over budget, the retry must
+    roll over in ensure_parsed(), send a full initial parse prompt (not a correction-only retry)
+    to the replacement chat, and return the replacement session_id."""
+    _install_fake_scoped_lifecycle(monkeypatch, start_chat_id=700)
+
+    async def fake_window(**_kw):
+        return 32_000, "local_config"
+
+    monkeypatch.setattr(context_budget, "resolve_context_window", fake_window)
+    monkeypatch.setattr(context_budget, "resolve_context_window_sync", lambda **_kw: (32_000, "local_config"))
+
+    calls: List[Dict[str, Any]] = []
+
+    async def fake_run_turn(pid, chat_id, text, *, timeout=None, **_kw):
+        calls.append({"chat_id": chat_id, "text": text})
+        if len(calls) == 1:
+            # Attempt 0: malformed reply with high usage pushing chat:700 over the 19,200 soft budget.
+            return scoped.TurnResult(
+                chat_id=chat_id,
+                outcome="completed",
+                text="not valid json at all",
+                driver="local",
+                model="local-32k",
+                usage={"context_tokens": 20_000, "completion_tokens": 100, "context_window": 32_000},
+            )
+        # Attempt 1 on the rolled-over replacement chat: valid initial parse JSON.
+        payload = {
+            "slots": {
+                "s1": {
+                    "kind": "free",
+                    "category": "dog",
+                    "gender": None,
+                    "age": None,
+                    "short": None,
+                    "linked_to": None,
+                }
+            },
+            "lists": {},
+            "ages": {},
+            "suggest": [],
+        }
+        return scoped.TurnResult(
+            chat_id=chat_id,
+            outcome="completed",
+            text=json.dumps(payload),
+            driver="local",
+            model="local-32k",
+            usage={"context_tokens": 2_000, "completion_tokens": 100, "context_window": 32_000},
+        )
+
+    monkeypatch.setattr(scoped, "run_turn", fake_run_turn)
+
+    sid0 = await fluent_session.live_session_id("tab-retry-roll", profile_id="default", create=True)
+    assert sid0 == "chat:700"
+
+    prompt = "a <dog> in a park"
+    res = await unified_parse.ensure_parsed(
+        "tab-retry-roll",
+        prompt,
+        profile_id="default",
+        session_id=sid0,
+    )
+    assert res["ok"] is True
+    assert res["session_id"] == "chat:701"
+    assert len(calls) == 2
+    assert calls[0]["chat_id"] == 700
+    assert calls[1]["chat_id"] == 701
+    # Replacement chat received a full initial parse prompt, not a correction-only follow-up!
+    assert "my Fluent" in calls[1]["text"] or "my template" in calls[1]["text"]
+    assert "not valid json" not in calls[1]["text"].lower()
+    # Committed parse state is bound to the replacement chat:701.
+    st_new = fluent_session.parse_state("tab-retry-roll", profile_id="default", session_id="chat:701")
+    assert st_new.has_parsed is True
+    assert "s1" in st_new.readings
+    assert st_new.readings["s1"]["n"] == 1
+

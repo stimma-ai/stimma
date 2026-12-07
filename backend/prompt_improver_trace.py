@@ -105,6 +105,24 @@ def extract_llm_meta(llm_config: Any) -> Tuple[Optional[str], Optional[str], Opt
     return driver, provider, str(model) if model else None
 
 
+def is_developer_mode_enabled() -> bool:
+    """Return True when Developer Mode is enabled in global settings."""
+    try:
+        from config import get_settings
+
+        return bool(get_settings().developer_mode)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def require_developer_mode() -> None:
+    """Raise HTTP 403 unless Developer Mode is enabled in global settings."""
+    if not is_developer_mode_enabled():
+        from fastapi import HTTPException
+
+        raise HTTPException(status_code=403, detail="Developer mode is required")
+
+
 def start_call(
     *,
     scope_key: Optional[str],
@@ -121,13 +139,19 @@ def start_call(
     request_text: Optional[str] = None,
     image_count: int = 0,
     profile_id: Optional[str] = None,
-) -> Tuple[Dict[str, Any], float]:
-    """Record the start of a Prompt Improver LLM call and return ``(entry, started_mono)``."""
+) -> Tuple[Optional[Dict[str, Any]], float]:
+    """Record the start of a Prompt Improver LLM call and return ``(entry, started_mono)``.
+
+    Returns ``(None, started_mono)`` when Developer Mode is disabled so prompts
+    and responses are not captured in memory while the inspector is off.
+    """
+    started_mono = time.monotonic()
+    if not is_developer_mode_enabled():
+        return None, started_mono
     pid = _profile(profile_id)
     cleaned = normalize_scope_key(scope_key)
     driver, provider, model = extract_llm_meta(llm_config)
     seq = next(_trace_seq)
-    started_mono = time.monotonic()
     entry: Dict[str, Any] = {
         "call_id": f"imp-{seq}-{uuid.uuid4().hex[:8]}",
         "seq": seq,

@@ -43,7 +43,10 @@ def _enhancement_app() -> FastAPI:
 
 
 @pytest.fixture(autouse=True)
-def _clean_trace_state():
+def _clean_trace_state(monkeypatch):
+    import config as app_config
+
+    monkeypatch.setattr(app_config.get_settings(), "developer_mode", True)
     prompt_assistant.reset_trace()
     prompt_improver_trace.reset()
     yield
@@ -415,3 +418,45 @@ class TestToolViewAgentTrace:
                 select(Chat).where(Chat.scope_key == "never-seen-tab")
             )).scalars().all()
             assert created == []
+
+
+class TestDeveloperModeTraceGuard:
+    async def test_trace_routes_return_403_and_skip_capture_when_developer_mode_off(self, monkeypatch):
+        import config as app_config
+
+        monkeypatch.setattr(app_config.get_settings(), "developer_mode", False)
+
+        # Prompt Improver capture must be skipped while Developer Mode is off.
+        entry, started = prompt_improver_trace.start_call(
+            scope_key="tab-dev-off",
+            op="improve",
+            label="Improve (fill)",
+            input_prompt="secret draft prompt",
+            profile_id="profile-a",
+        )
+        assert entry is None
+        prompt_improver_trace.finish_call(entry, started, status="completed", response_text="secret reply")
+        assert prompt_improver_trace.inspect_scope("tab-dev-off", profile_id="profile-a")["total_count"] == 0
+
+        # ToolView Agent in-memory turn telemetry capture must also be skipped.
+        prompt_assistant.record_turn_start(
+            "profile-a",
+            1,
+            10,
+            user_text="secret message",
+            model_text="secret message",
+            state_context={"prompt": "secret"},
+        )
+        assert prompt_assistant._turn_traces == {}
+
+        # Both trace HTTP endpoints must refuse access with 403.
+        enh_app = _enhancement_app()
+        asst_app = _assistant_app()
+        with ProfileScope("profile-a"):
+            async with AsyncClient(transport=ASGITransport(app=enh_app), base_url="http://test") as client:
+                r_imp = await client.get("/api/prompt/improver/trace", params={"scope_key": "tab-dev-off"})
+                assert r_imp.status_code == 403
+            async with AsyncClient(transport=ASGITransport(app=asst_app), base_url="http://test") as client:
+                r_asst = await client.get("/api/prompt/assistant/trace", params={"scope_key": "tab-dev-off"})
+                assert r_asst.status_code == 403
+

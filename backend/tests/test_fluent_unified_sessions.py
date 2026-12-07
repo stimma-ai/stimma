@@ -3032,3 +3032,175 @@ async def test_end_all_sessions_ends_active_scopes_and_broadcasts(monkeypatch):
     ]
 
 
+@pytest.mark.asyncio
+async def test_model_rotation_after_prior_reset_does_not_deadlock(monkeypatch):
+    """Sol S1: Model rotation after an earlier reset (when _fenced_chat_ids is non-empty)
+    must open the replacement chat outside recovery_lock instead of self-deadlocking."""
+    current_model = {"id": "local|local-1|http://spark:8000|qwen4"}
+    next_id = {"val": 900}
+    live: Dict[str, Optional[int]] = {}
+    ended_chats: List[int] = []
+
+    async def fake_open(pid, kind, scope_key, project_id=None):
+        cid = live.get(scope_key)
+        if cid is None:
+            next_id["val"] += 1
+            cid = next_id["val"]
+            live[scope_key] = cid
+        return cid
+
+    async def fake_chat_for(pid, kind, scope_key):
+        return live.get(scope_key)
+
+    async def fake_end(pid, chat_id, *, timeout=5.0):
+        ended_chats.append(chat_id)
+        for k, v in list(live.items()):
+            if v == chat_id:
+                live[k] = None
+        return True
+
+    async def fake_model_id(pid, project_id):
+        return current_model["id"]
+
+    async def fake_has_prior_turns(pid, chat_id):
+        return False
+
+    monkeypatch.setattr(scoped, "open_chat", fake_open)
+    monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
+    monkeypatch.setattr(scoped, "end", fake_end)
+    monkeypatch.setattr(fluent_session, "_current_model_identity", fake_model_id)
+    monkeypatch.setattr(fluent_session, "_chat_has_prior_turns", fake_has_prior_turns)
+
+    # 1. Open chat:901, then explicitly reset it -> 901 is now fenced on this scope.
+    sid1 = await fluent_session.live_session_id("tab-rot-fence", profile_id="default", create=True)
+    assert sid1 == "chat:901"
+    await fluent_session.end_session("tab-rot-fence", profile_id="default")
+
+    # 2. Open fresh chat:902 under model A.
+    sid2 = await fluent_session.live_session_id("tab-rot-fence", profile_id="default", create=True)
+    assert sid2 == "chat:902"
+
+    # 3. Switch to model B while 901 is still in _fenced_chat_ids[key] -> must rotate cleanly without deadlock.
+    current_model["id"] = "claude|claude-plan|plan://claude|claude-haiku-5-5"
+    sid3 = await asyncio.wait_for(
+        fluent_session.live_session_id("tab-rot-fence", profile_id="default", create=True),
+        timeout=2.0,
+    )
+    assert sid3 == "chat:903"
+    assert ended_chats == [901, 902]
+
+
+@pytest.mark.asyncio
+async def test_model_rotation_still_running_fences_old_chat_and_preserves_binding(monkeypatch):
+    """Sol S2: If scoped.end raises StillRunning during model rotation, the old chat must
+    be fenced, keep its original model binding, and NOT be returned or rebound to the new model."""
+    current_model = {"id": "local|local-1|http://spark:8000|qwen4"}
+    live: Dict[str, Optional[int]] = {}
+    still_busy = {"value": True}
+    next_id = {"val": 950}
+
+    async def fake_open(pid, kind, scope_key, project_id=None):
+        cid = live.get(scope_key)
+        if cid is None:
+            next_id["val"] += 1
+            cid = next_id["val"]
+            live[scope_key] = cid
+        return cid
+
+    async def fake_chat_for(pid, kind, scope_key):
+        return live.get(scope_key)
+
+    async def fake_end(pid, chat_id, *, timeout=5.0):
+        if still_busy["value"]:
+            raise scoped.StillRunning()
+        for k, v in list(live.items()):
+            if v == chat_id:
+                live[k] = None
+        return True
+
+    async def fake_model_id(pid, project_id):
+        return current_model["id"]
+
+    async def fake_has_prior_turns(pid, chat_id):
+        return False
+
+    monkeypatch.setattr(scoped, "open_chat", fake_open)
+    monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
+    monkeypatch.setattr(scoped, "end", fake_end)
+    monkeypatch.setattr(fluent_session, "_current_model_identity", fake_model_id)
+    monkeypatch.setattr(fluent_session, "_chat_has_prior_turns", fake_has_prior_turns)
+
+    sid1 = await fluent_session.live_session_id("tab-still-running", profile_id="default", create=True)
+    assert sid1 == "chat:951"
+
+    # Switch model while old chat refuses teardown with StillRunning.
+    current_model["id"] = "claude|claude-plan|plan://claude|claude-haiku-5-5"
+    sid_busy = await fluent_session.live_session_id("tab-still-running", profile_id="default", create=True)
+    assert sid_busy.startswith("none:")
+    # Original binding must still be model A (never overwritten with model B).
+    assert fluent_session._session_model_id[("default", "tab-still-running", 951)] == (
+        "local|local-1|http://spark:8000|qwen4"
+    )
+    # A second attempt while still busy must also refuse to return chat:951.
+    sid_busy2 = await fluent_session.live_session_id("tab-still-running", profile_id="default", create=True)
+    assert sid_busy2.startswith("none:")
+
+    # Once teardown can succeed, the fenced chat is ended and a fresh replacement opens on model B.
+    still_busy["value"] = False
+    sid_recovered = await fluent_session.live_session_id("tab-still-running", profile_id="default", create=True)
+    assert sid_recovered == "chat:952"
+    assert fluent_session._session_model_id[("default", "tab-still-running", 952)] == (
+        "claude|claude-plan|plan://claude|claude-haiku-5-5"
+    )
+
+
+@pytest.mark.asyncio
+async def test_cache_only_lookup_after_restart_does_not_skip_prior_turn_rotation(monkeypatch):
+    """Sol S4: A read-only live_session_id(create=False) call after restart must not mark
+    a persisted chat as model-verified, so the next create=True still rotates prior-turn history."""
+    live: Dict[str, Optional[int]] = {"tab-restart": 980}
+    next_id = {"val": 980}
+    ended_chats: List[int] = []
+    prior_turns_chats = {980}
+
+    async def fake_open(pid, kind, scope_key, project_id=None):
+        cid = live.get(scope_key)
+        if cid is None:
+            next_id["val"] += 1
+            cid = next_id["val"]
+            live[scope_key] = cid
+        return cid
+
+    async def fake_chat_for(pid, kind, scope_key):
+        return live.get(scope_key)
+
+    async def fake_end(pid, chat_id, *, timeout=5.0):
+        ended_chats.append(chat_id)
+        for k, v in list(live.items()):
+            if v == chat_id:
+                live[k] = None
+        return True
+
+    async def fake_model_id(pid, project_id):
+        return "claude|claude-plan|plan://claude|claude-haiku-5-5"
+
+    async def fake_has_prior_turns(pid, chat_id):
+        return chat_id in prior_turns_chats
+
+    monkeypatch.setattr(scoped, "open_chat", fake_open)
+    monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
+    monkeypatch.setattr(scoped, "end", fake_end)
+    monkeypatch.setattr(fluent_session, "_current_model_identity", fake_model_id)
+    monkeypatch.setattr(fluent_session, "_chat_has_prior_turns", fake_has_prior_turns)
+
+    # Read-only lookup immediately after backend restart observes chat:980.
+    read_sid = await fluent_session.live_session_id("tab-restart", profile_id="default", create=False)
+    assert read_sid == "chat:980"
+
+    # Next prepare (create=True) must still see that chat:980 has unverified prior turns and rotate it!
+    prep_sid = await fluent_session.live_session_id("tab-restart", profile_id="default", create=True)
+    assert prep_sid == "chat:981"
+    assert ended_chats == [980]
+
+
+
