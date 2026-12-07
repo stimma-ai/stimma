@@ -167,6 +167,7 @@ from routes import (
     settings,
     share,
     sprite_media,
+    scalable_images,
     package_media,
     elements as element_routes,
     contact_sheets,
@@ -221,6 +222,7 @@ app.include_router(postprocessing.router)
 app.include_router(processing.router)
 app.include_router(media_files.router)
 app.include_router(svg_media.router)
+app.include_router(scalable_images.router)
 app.include_router(sprite_media.router)
 app.include_router(package_media.router)
 app.include_router(element_routes.router)

@@ -372,6 +372,8 @@ async def test_app(temp_appdata_dir: Path):
         app.include_router(assets.router)
         app.include_router(media_files.router)
         app.include_router(svg_media.router)
+        from routes import scalable_images as scalable_image_routes
+        app.include_router(scalable_image_routes.router)
         app.include_router(sprite_media.router)
         app.include_router(package_media.router)
         from routes import elements as element_routes

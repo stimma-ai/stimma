@@ -188,6 +188,11 @@
       </div>
 
 
+      <!-- Controls: what a Scalable Image lets you turn. First in the body: it
+           is the one section here you do things with. On a phone this sheet
+           covers the picture, so they live in the slideshow's deck instead. -->
+      <ScalableControls v-if="hasControls && !isInTrash && !isCompact" :item="currentItem" class="mb-6" />
+
       <!-- Chat source (if generated via chat) -->
       <div v-if="currentItem.chat_item_id" class="mb-4">
         <h4 class="m-0 mb-1 text-xs font-semibold text-content-secondary">Source</h4>
@@ -578,6 +583,9 @@ import Tooltip from './ui/Tooltip.vue'
 import { getApiBase, isDesktop } from '../apiConfig'
 import { formatRelativeTime, getRemainingTimeColor } from '../utils/timeFormat'
 import { formatPhysicalSize, getScalableSource, isScalableInternalSidecar } from '../utils/scalableImage'
+import { controlSpecs } from '../composables/useScalableControls'
+import { useViewport } from '../composables/useViewport'
+import ScalableControls from './scalable/ScalableControls.vue'
 import { useExpirationClock } from '../composables/useExpirationClock'
 import { useMediaContextMenu } from '../composables/useMediaContextMenu'
 import { useProvenanceBuilder } from '../composables/useMediaProvenance'
@@ -724,6 +732,8 @@ const contextMenu = useMediaContextMenu()
 const { getRevisions, restoreRevision, getContainers } = useAssetApi()
 
 const editingTags = ref(false)
+const hasControls = computed(() => controlSpecs(props.currentItem).length > 0)
+const { isCompact } = useViewport()
 const versions = ref([])
 // Recent versions are visible on arrival; deep history stays one click away.
 const VERSION_PREVIEW_COUNT = 5

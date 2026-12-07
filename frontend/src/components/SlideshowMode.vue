@@ -639,6 +639,10 @@
             @load="handleMediaLoad"
             @error="imageLoadFailed = true"
           />
+          <!-- Unsaved control changes: a slow render's progress, and the wipe
+               against the saved picture. -->
+          <ControlRenderBar v-if="heroControls.specs.value.length" :item="displayItem" />
+          <ControlCompare v-if="heroControls.specs.value.length" :item="displayItem" :saved-src="controlsSavedSrc" />
         </div>
         <!-- A sharper tier is on its way for the zoom; quiet, no text. -->
         <div
@@ -756,6 +760,23 @@
           :style="{ left: `${hostFlash.x}px`, top: `${hostFlash.y}px` }"
         >{{ hostFlash.text }}</span>
       </Transition>
+    </div>
+
+    <!-- Phones: a Scalable Image's controls take the strip's and the bar's
+         place under the picture, so the picture stays in view while they turn. -->
+    <div
+      v-if="controlsDeckOpen"
+      class="relative order-3 flex w-full shrink-0 flex-col border-t border-edge-subtle bg-surface"
+      :style="{ height: 'min(48dvh, 26rem)', paddingBottom: 'var(--safe-bottom, 0px)' }"
+      data-testid="slideshow-controls-deck"
+    >
+      <div class="min-h-0 flex-1 overflow-y-auto p-3 custom-scrollbar">
+        <ScalableControls :item="displayItem" :columns="slideshowRoomy ? 2 : 1" pin-save>
+          <template #header-end>
+            <button type="button" class="-mr-1.5 flex h-8 w-8 items-center justify-center rounded-md text-content-secondary hover:bg-overlay-subtle hover:text-content coarse:h-11 coarse:w-11" aria-label="Close controls" data-testid="slideshow-controls-close" @click="compactControls = false"><ChevronDownIcon class="h-4 w-4" /></button>
+          </template>
+        </ScalableControls>
+      </div>
     </div>
 
     <!-- Image Strip (shows thumbnails from current dataset, or single source image when viewing source) -->
@@ -981,7 +1002,7 @@
          user-draggable). Phones: a fixed full-width strip at the bottom edge
          that takes its own space below the picture, not a bubble over it. -->
     <div
-      v-if="!(slideshowCompact && compactImmersive)"
+      v-if="!(slideshowCompact && compactImmersive) && !controlsDeckOpen"
       ref="controlBar"
       :class="[
         slideshowCompact
@@ -1013,6 +1034,7 @@
         <span ref="compactStart" class="flex flex-none items-center"><slot v-if="contextShown" name="context" part="start" v-bind="contextProps" /></span>
         <div class="min-w-0 flex-1" />
         <span ref="compactEnd" class="flex flex-none items-center"><slot v-if="contextShown" name="context" part="end" v-bind="contextProps" /></span>
+        <button v-if="heroControls.specs.value.length" @click="compactControls = true" class="compact-bar-btn relative" aria-label="Controls" data-testid="slideshow-controls-button"><AdjustmentsHorizontalIcon class="h-icon-canvas w-icon-canvas" /><span v-if="heroControls.dirty.value" class="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-accent-hi"></span></button>
         <button @click="compactMoreOpen = true" class="compact-bar-btn" aria-label="More"><EllipsisHorizontalIcon class="h-icon-canvas w-icon-canvas" /></button>
       </template>
       <template v-else>
@@ -1410,6 +1432,10 @@ import { useBackOverride } from '../composables/useBackOverride'
 import { consumeEscape, isTopmostEscapeLayer } from '../utils/escapeLayers'
 import { useRouter } from 'vue-router'
 import { useMediaApi } from '../composables/useMediaApi'
+import { controlsPreviewUrl, onControlsSaved, useScalableControls } from '../composables/useScalableControls'
+import ControlCompare from './scalable/ControlCompare.vue'
+import ControlRenderBar from './scalable/ControlRenderBar.vue'
+import ScalableControls from './scalable/ScalableControls.vue'
 import { useAssetApi } from '../composables/useAssetApi'
 import { useAssetTrash } from '../composables/useAssetTrash'
 import { isPermanentDeleteEvent } from '../composables/usePermanentDeleteModifier'
@@ -1449,7 +1475,7 @@ import SlideshowMarkerControls from './SlideshowMarkerControls.vue'
 import MarkerBadges from './MarkerBadges.vue'
 import SlideshowInfoPanel from './SlideshowInfoPanel.vue'
 import Sheet from './ui/Sheet.vue'
-import { XMarkIcon, ArrowLeftIcon, InformationCircleIcon, EllipsisHorizontalIcon, Squares2X2Icon, ShareIcon, ArchiveBoxIcon, DocumentArrowDownIcon } from '@heroicons/vue/24/outline'
+import { AdjustmentsHorizontalIcon, ChevronDownIcon, XMarkIcon, ArrowLeftIcon, InformationCircleIcon, EllipsisHorizontalIcon, Squares2X2Icon, ShareIcon, ArchiveBoxIcon, DocumentArrowDownIcon } from '@heroicons/vue/24/outline'
 import { sanitizeSvg } from '../utils/sanitizeHtml'
 import { MediaContextMenu, MediaImage } from './media'
 import Spinner from './ui/Spinner.vue'
@@ -1575,7 +1601,7 @@ const props = defineProps({
 
 const emit = defineEmits(['close', 'findSimilar', 'update:index', 'update:currentMediaId', 'update:randomized', 'update:randomSeed', 'navigate-to-media', 'compare-with-source'])
 
-const { getThumbnailUrl, getMediaFileUrl, getImageTierUrl, getMseLoopUrls, getMediaItem, fetchMedia, deleteMedia, findMediaIndex, restoreFromTrash, permanentlyDeleteMedia, getMediaFaces, downloadMedia: downloadMediaApi, getProjects, addMediaToProject, removeMediaFromProject } = useMediaApi()
+const { getThumbnailUrl, getMediaFileUrl, getImageTierUrl, getMseLoopUrls, getMediaItem, fetchMedia, deleteMedia, findMediaIndex, restoreFromTrash, permanentlyDeleteMedia, getMediaFaces, getProjects, addMediaToProject, removeMediaFromProject } = useMediaApi()
 const {
   restore: restoreAsset,
   permanentlyDelete: permanentlyDeleteAsset,
@@ -1831,7 +1857,7 @@ function toggleImageStrip() {
 const currentLabel = computed(() => (isViewingSet.value || isViewingGrid.value || isViewingSource.value)
   ? ''
   : props.itemLabels[displayItem.value?._slideshowItemKey ?? currentPayloadId.value] || '')
-const visibleImageStrip = computed(() => stripWanted.value && !focusMode.value && props.showThumbnailStrip && !isViewingGrid.value && !(slideshowCompact.value && compactImmersive.value))
+const visibleImageStrip = computed(() => stripWanted.value && !focusMode.value && props.showThumbnailStrip && !isViewingGrid.value && !(slideshowCompact.value && compactImmersive.value) && !controlsDeckOpen.value)
 // Markers and collections state
 const availableMarkers = ref([])
 const mediaProjects = ref([])
@@ -1960,7 +1986,14 @@ const {
   loadScreen: (url) => preloadAndDecodeImage(url, { heavy: !url.includes('/variant/') }),
   isWarm: isDecodedImageReady,
 })
-const heroImageSrc = computed(() => heroProgressiveSrc.value || (displayItem.value?.file_hash ? getMediaFileUrl(displayItem.value.file_hash) : ''))
+// An unsaved control change draws over the saved picture until it is kept or dropped.
+const controlsPreviewSrc = computed(() => controlsPreviewUrl(displayItem.value))
+const controlsSavedSrc = computed(() => heroProgressiveSrc.value || (displayItem.value?.file_hash ? getMediaFileUrl(displayItem.value.file_hash) : ''))
+const heroImageSrc = computed(() => controlsPreviewSrc.value || controlsSavedSrc.value)
+const heroControls = useScalableControls(displayItem)
+// Phones: the controls deck under the picture.
+const compactControls = ref(false)
+const controlsDeckOpen = computed(() => slideshowCompact.value && compactControls.value && !compactImmersive.value && heroControls.specs.value.length > 0)
 
 // Resolves once the hero has left its thumbnail, so neighbor preloads never
 // compete with the current slide's own sharp tier.
@@ -2838,6 +2871,14 @@ async function refreshAssetHead(assetId, { force = false } = {}) {
     console.warn(`[SlideshowMode] Could not refresh Asset ${assetId} head:`, error)
   }
 }
+
+// A save answers before the socket does; follow it at once.
+const stopControlsSaved = onControlsSaved((saved) => {
+  if (saved?.as_new_asset) return
+  sourceViewStack.value = []
+  handleAssetCurrentRevisionChanged({ asset_id: saved.asset_id, media_id: saved.media_id })
+})
+onUnmounted(stopControlsSaved)
 
 function handleAssetCurrentRevisionChanged(data) {
   const assetId = Number(data?.asset_id ?? data?.asset?.asset_id ?? data?.asset?.id)
@@ -5467,18 +5508,32 @@ async function handleDeleteCurrentItem({ permanent = false } = {}) {
   }
 }
 
-function downloadMedia() {
-  if (!currentPayloadId.value) return
-  showExportModal.value = true
+// Unsaved control changes become a version first, so every file that leaves
+// has a version behind it. A save already on its way is waited for, not
+// repeated. Answers the new version to export, whatever is on screen by then;
+// null when nothing was saved; false when the save failed.
+async function saveControlsFirst() {
+  if (!heroControls.dirty.value) return null
+  const pinned = currentPayloadItem.value
+  const joined = heroControls.saving.value
+  try {
+    const saved = await heroControls.save()
+    if (!saved) return null
+    if (!joined) addToast(`Saved version ${saved.revision_number}`, 'success')
+    const fresh = await getMediaItem(saved.media_id).catch(() => null)
+    return { ...(fresh || pinned), id: saved.media_id }
+  } catch (error) {
+    if (!joined) addToast(error?.response?.data?.detail || 'Could not save', 'error')
+    return false
+  }
 }
 
-async function downloadMediaOriginal() {
+async function downloadMedia() {
   if (!currentPayloadId.value) return
-  try {
-    await downloadMediaApi([currentPayloadId.value])
-  } catch (error) {
-    console.error('Failed to download media:', error)
-  }
+  const saved = await saveControlsFirst()
+  if (saved === false) return
+  if (saved) exportTargetOverride.value = saved
+  showExportModal.value = true
 }
 
 function handlePrint() {

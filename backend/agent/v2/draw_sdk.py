@@ -9,6 +9,7 @@ import inspect
 import json
 import os
 import re
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,10 +20,15 @@ from sqlalchemy import select
 from core.profile_context import get_current_profile
 from database import Asset, AssetRevision, MediaItem
 from scalable_image_bundle import (
+    MAX_NAMED_PALETTES,
     attach_scalable_source,
+    clean_named_palettes,
     doodla_props_to_input_specs,
     list_available_fonts,
     load_scalable_source,
+    merge_scalable_props,
+    read_pinned_font_snapshots,
+    stored_render_sizing,
 )
 from scalable_image_worker import (
     DEFAULT_PREVIEW_TIMEOUT,
@@ -567,6 +573,19 @@ def _format_ops_overview(by_family: dict[str, list[dict[str, Any]]]) -> str:
     return "\n".join(lines)
 
 
+def _check_palettes_shape(palettes: Any) -> None:
+    """Fail before rendering when ``palettes`` is not ``[{name, colors: {prop: hex}}]``."""
+    if palettes is None:
+        return
+    if not isinstance(palettes, (list, tuple)):
+        raise TypeError("palettes must be a list like [{'name': 'Dusk', 'colors': {'sky': '#1d2b53'}}]")
+    if len(palettes) > MAX_NAMED_PALETTES:
+        raise ValueError(f"At most {MAX_NAMED_PALETTES} palettes, got {len(palettes)}")
+    for entry in palettes:
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not isinstance(entry.get("colors"), dict):
+            raise ValueError("Each palette must be {'name': str, 'colors': {color_prop: '#rrggbb'}}")
+
+
 class StimmaDrawAPI:
     """``stimma.draw`` — preview, render, re-render, and fetch Scalable Images."""
 
@@ -577,6 +596,16 @@ class StimmaDrawAPI:
     def fonts(self) -> list[dict[str, Any]]:
         """List available bundled font families (sync — no await needed)."""
         return list_available_fonts()
+
+    def palette_ideas(self, colors: int = 3, count: int = 8) -> list[dict[str, Any]]:
+        """Random palettes of exactly ``colors`` colors from the installed palette library (sync)."""
+        from palette_library import random_palettes
+
+        if isinstance(colors, bool) or not isinstance(colors, int) or colors < 1:
+            raise ValueError("colors must be a positive int")
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+            raise ValueError("count must be a positive int")
+        return random_palettes(colors=colors, count=min(count, 50), profile_id=get_current_profile())
 
     def help(self, topic: str | None = None) -> str:
         """Inspect available drawing operations, families, parameters, and examples (sync)."""
@@ -726,8 +755,10 @@ class StimmaDrawAPI:
         long_edge: int | None = None,
         fonts: list[str | os.PathLike[str]] | None = None,
         tags: list[str] | None = None,
+        palettes: list[dict[str, Any]] | None = None,
     ) -> DrawResult:
         """Render a Scalable Image, save it to the library with its source bundle, and return a DrawResult."""
+        _check_palettes_shape(palettes)
         prog_path, display_name, program_name = _parse_program_ref(self._sdk, file)
         source = await asyncio.to_thread(prog_path.read_text, encoding="utf-8")
         font_paths = _resolve_font_paths(self._sdk, fonts)
@@ -754,6 +785,8 @@ class StimmaDrawAPI:
             long_edge=long_edge,
             tags=tags,
             extra_source_media_ids=[],
+            palettes=palettes,
+            palettes_strict=True,
         )
 
     async def rerender(
@@ -769,8 +802,13 @@ class StimmaDrawAPI:
         dpi: float | None = None,
         long_edge: int | None = None,
         tags: list[str] | None = None,
+        palettes: list[dict[str, Any]] | None = None,
     ) -> DrawResult:
-        """Re-render an existing Scalable Image with updated props, seed, or dimensions."""
+        """Re-render an existing Scalable Image with updated props, seed, or dimensions.
+
+        ``palettes`` replaces the named palettes; left out, the source's carry forward.
+        """
+        _check_palettes_shape(palettes)
         async with self._db_lock:
             source_media_id = await _resolve_target_media_id(self._sdk, target, asset_id=asset_id)
             loaded = await load_scalable_source(self._sdk.session, source_media_id, get_current_profile())
@@ -783,51 +821,30 @@ class StimmaDrawAPI:
             program_name = bundle.get("program_name")
 
             # Start from stored non-image props + stored pinned media, then apply overrides.
-            stored_pinned = dict(bundle.get("pinned_media") or {})
-            merged_plain = {
-                k: v for k, v in (bundle.get("props") or {}).items()
-                if k not in stored_pinned
-            }
-            merged_staged = dict(loaded.staged_images)
-            merged_pinned = dict(stored_pinned)
-
+            ov_plain: dict[str, Any] = {}
+            ov_staged: dict[str, Any] = {}
+            ov_pinned: dict[str, Any] = {}
             if props:
                 ov_plain, ov_staged, ov_pinned = await _prepare_props(
                     self._sdk, source, program_name, props, persist_workspace_files=True
                 )
-                for k, v in ov_plain.items():
-                    merged_plain[k] = v
-                    merged_staged.pop(k, None)
-                    merged_pinned.pop(k, None)
-                for k, v in ov_staged.items():
-                    merged_staged[k] = v
-                    merged_plain.pop(k, None)
-                for k, v in ov_pinned.items():
-                    merged_pinned[k] = v
+            merged_plain, merged_staged, merged_pinned = merge_scalable_props(
+                loaded, ov_plain, ov_staged, ov_pinned
+            )
 
             effective_seed = bundle.get("seed") if seed is None else seed
             effective_t = bundle.get("t") if t is None else t
             if all(x is None for x in (width, height, dpi, long_edge)):
-                stored_sizing = bundle.get("render_sizing")
-                if isinstance(stored_sizing, dict):
-                    width = stored_sizing.get("width")
-                    height = stored_sizing.get("height")
-                    dpi = stored_sizing.get("dpi")
-                    long_edge = stored_sizing.get("long_edge")
-                elif bundle.get("physical") and bundle.get("default_dpi"):
-                    dpi = float(bundle["default_dpi"])
-                else:
-                    source_media = await self._sdk.session.get(MediaItem, source_media_id)
-                    if source_media is not None and source_media.width:
-                        width = int(source_media.width)
+                source_media = await self._sdk.session.get(MediaItem, source_media_id)
+                sizing = stored_render_sizing(bundle, source_media.width if source_media else None)
+                width = sizing.get("width")
+                height = sizing.get("height")
+                dpi = sizing.get("dpi")
+                long_edge = sizing.get("long_edge")
 
-        font_snapshots: list[tuple[str, bytes]] = []
-        for f in loaded.pinned_fonts:
-            p = Path(str(f.get("path") or ""))
-            if not p.is_file():
-                raise FileNotFoundError(f"Pinned font file unavailable: {f.get('filename') or p.name}")
-            font_name = str(f.get("filename") or p.name)
-            font_snapshots.append((font_name, await asyncio.to_thread(p.read_bytes)))
+        font_snapshots = await read_pinned_font_snapshots(loaded)
+        carry_palettes = palettes is None
+        effective_palettes = bundle.get("palettes") if carry_palettes else palettes
 
         return await self._render_and_persist(
             source=source,
@@ -846,6 +863,8 @@ class StimmaDrawAPI:
             long_edge=long_edge,
             tags=tags,
             extra_source_media_ids=[source_media_id],
+            palettes=effective_palettes,
+            palettes_strict=not carry_palettes,
         )
 
     async def fetch(
@@ -925,19 +944,7 @@ class StimmaDrawAPI:
         prog_name = bundle.get("program_name")
         ref_str = f"{rel_dest.as_posix()}:{prog_name}" if prog_name else rel_dest.as_posix()
 
-        stored_sizing = bundle.get("render_sizing")
-        if isinstance(stored_sizing, dict):
-            sizing = {
-                k: v
-                for k, v in stored_sizing.items()
-                if k in ("width", "height", "dpi", "long_edge") and v is not None
-            }
-        elif bundle.get("physical") and bundle.get("default_dpi"):
-            sizing = {"dpi": float(bundle["default_dpi"])}
-        elif source_media is not None and source_media.width:
-            sizing = {"width": int(source_media.width)}
-        else:
-            sizing = {}
+        sizing = stored_render_sizing(bundle, source_media.width if source_media else None)
 
         return MediaRecord({
             "path": rel_dest.as_posix(),
@@ -956,6 +963,8 @@ class StimmaDrawAPI:
             "document_size": [bundle.get("document_width"), bundle.get("document_height")],
             "physical": bool(bundle.get("physical", False)),
             "default_dpi": bundle.get("default_dpi"),
+            "palettes": bundle.get("palettes") or [],
+            "palette": bundle.get("palette"),
         })
 
     async def _render_and_persist(
@@ -977,6 +986,8 @@ class StimmaDrawAPI:
         long_edge: int | None,
         tags: list[str] | None,
         extra_source_media_ids: list[int],
+        palettes: list[dict[str, Any]] | None = None,
+        palettes_strict: bool = True,
     ) -> DrawResult:
         workspace_root = self._sdk.workspace_dir.resolve()
         render_sizing = {
@@ -989,6 +1000,7 @@ class StimmaDrawAPI:
         try:
             out_path, rel_path = _reserve_unique_workspace_png(root_fd, workspace_root, stem)
             try:
+                started = time.perf_counter()
                 resp = await run_scalable_worker(
                     {
                         "mode": "render",
@@ -1011,6 +1023,16 @@ class StimmaDrawAPI:
                         "output_rel_path": rel_path.as_posix(),
                     },
                     timeout=DEFAULT_RENDER_TIMEOUT,
+                )
+                render_cost = {
+                    "ms": int(round((time.perf_counter() - started) * 1000)),
+                    "width": int(resp["width"]),
+                    "height": int(resp["height"]),
+                }
+                clean_palettes = clean_named_palettes(
+                    palettes,
+                    doodla_props_to_input_specs(resp.get("dd_props") or []),
+                    strict=palettes_strict,
                 )
                 png_bytes = await _to_thread_with_dup_fd(read_confined_bytes, root_fd, rel_path)
 
@@ -1057,6 +1079,8 @@ class StimmaDrawAPI:
                         pinned_media=pinned_media,
                         font_snapshots=font_snapshots,
                         render_sizing=render_sizing,
+                        palettes=clean_palettes,
+                        render_cost=render_cost,
                     )
 
                 async with self._db_lock:
