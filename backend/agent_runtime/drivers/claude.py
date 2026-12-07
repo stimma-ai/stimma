@@ -43,6 +43,7 @@ from .base import (
     SessionSpec,
     Started,
     Text,
+    TextDelta,
     ToolResultCommitted,
     ToolUse,
     TurnEnded,
@@ -64,6 +65,7 @@ NO_FORKS = "Agent(fork)"
 # Claude Code versions the runtime's checks have passed on.
 TESTED_VERSIONS = ("2.1.325", "2.1.332")
 MCP_CONNECT_SECONDS = 20.0
+CLAUDE_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 
 
 class ToolsNotConnected(RuntimeError):
@@ -122,6 +124,17 @@ class ClaudeSession:
             json.dump(config, handle)
         return str(path)
 
+    def _launch_env(self) -> dict[str, str]:
+        if self.spec.thinking is False:
+            # Claude Code 2.1.x requires CLAUDE_CODE_DISABLE_THINKING=1 to strip `thinking` from
+            # the API request body; keep MAX_THINKING_TOKENS=0 for older CLI builds as well.
+            return {
+                **self.spec.declared_env,
+                "CLAUDE_CODE_DISABLE_THINKING": "1",
+                "MAX_THINKING_TOKENS": "0",
+            }
+        return self.spec.declared_env
+
     def options(self):
         from claude_agent_sdk import ClaudeAgentOptions
 
@@ -147,10 +160,15 @@ class ClaudeSession:
             kwargs.update(_subagent_options(spec))
         if spec.model:
             kwargs["model"] = spec.model
-        if spec.effort:
+        if spec.thinking is False:
+            kwargs["thinking"] = {"type": "disabled"}
+            kwargs["effort"] = "low"
+        elif spec.effort in CLAUDE_EFFORTS:
             kwargs["effort"] = spec.effort
         if spec.max_turns:
             kwargs["max_turns"] = spec.max_turns
+        if spec.stream_deltas:
+            kwargs["include_partial_messages"] = True
         if spec.resume:
             kwargs["resume"] = spec.resume
             if spec.resume_at:
@@ -170,7 +188,7 @@ class ClaudeSession:
         from ai_connections import claude_launch
 
         try:
-            self.client = claude_launch.client(self.options(), self.spec.declared_env)
+            self.client = claude_launch.client(self.options(), self._launch_env())
             await self.client.connect()
             info = await self.client.get_server_info() or {}
             self.version = str(info.get("claude_code_version") or "") or None
@@ -270,11 +288,19 @@ class ClaudeSession:
             ToolUseBlock,
             UserMessage,
         )
+        from claude_agent_sdk.types import StreamEvent
 
         if self.client is None:
             raise SessionLost("no session")
         async for message in self.client.receive_messages():
-            if isinstance(message, SystemMessage):
+            if isinstance(message, StreamEvent):
+                if not message.parent_tool_use_id:
+                    raw = message.event or {}
+                    if raw.get("type") == "content_block_delta":
+                        delta = raw.get("delta") or {}
+                        if delta.get("type") == "text_delta" and delta.get("text"):
+                            yield TextDelta(text=str(delta["text"]))
+            elif isinstance(message, SystemMessage):
                 if message.subtype == "init":
                     data = message.data
                     self.session_id = data.get("session_id") or self.session_id

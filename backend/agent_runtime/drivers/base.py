@@ -36,12 +36,14 @@ class SessionSpec:
     tool_names: list[str]  # our tools, unqualified
     model: Optional[str] = None
     effort: Optional[str] = None
+    thinking: Optional[bool] = None
     resume: Optional[str] = None  # vendor session id
     resume_at: Optional[str] = None  # keep history up to this assistant message
     drop_turn: Optional[str] = None  # our uuid of the user turn to drop
     fork: bool = False
     persist: bool = True  # False: not kept (Claude: no session file; Antigravity: conversation removed at close)
     max_turns: Optional[int] = None
+    stream_deltas: bool = False  # True: also emit incremental TextDelta events during a turn
     subagents: dict[str, Subagent] = field(default_factory=dict)  # name -> subagent
 
 
@@ -75,6 +77,12 @@ class Text:
     text: str
     message_id: Optional[str]
     anchor: Optional[str]  # the vendor's id for this assistant message (truncate-tail)
+
+
+@dataclass(frozen=True)
+class TextDelta:
+    """An incremental text chunk streamed during an assistant message."""
+    text: str
 
 
 @dataclass(frozen=True)

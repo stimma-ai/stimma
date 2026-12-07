@@ -1476,11 +1476,14 @@ class ChatActor:
 
         prompt = await system_prompt(session, chat)
         tool_names = chat_tool_names(scope, hidden, profile_id=self.profile_id, chat_id=self.chat_id)
+        needs_mcp = kind is None or bool(tool_names)
         spec = ev.SessionSpec(
             program=str(located.path), declared_env=declared, cwd=workspace,
             system_prompt=prompt,
-            mcp_url=f"http://127.0.0.1:{port()}/agent-mcp/", mcp_token=token,
+            mcp_url=f"http://127.0.0.1:{port()}/agent-mcp/" if needs_mcp else "",
+            mcp_token=token if needs_mcp else "",
             tool_names=tool_names, model=route.model_id, effort=route.effort,
+            thinking=kind.thinking if kind is not None else None,
             resume=resume, subagents=claude_subagents(prompt, tool_names) if kind is None else {},
             max_turns=kind.max_steps if kind is not None else None,
         )
@@ -1489,10 +1492,11 @@ class ChatActor:
             await _prepare_workspace(workspace, chat)
         try:
             await harness.start()
-            from .mcp.endpoint import endpoint
-            if not {"initialize", "tools/list"} <= endpoint.attached(grant.grant_id):
-                await harness.close()
-                raise ToolsNotConnected("the session never listed Stimma's tools")
+            if needs_mcp:
+                from .mcp.endpoint import endpoint
+                if not {"initialize", "tools/list"} <= endpoint.attached(grant.grant_id):
+                    await harness.close()
+                    raise ToolsNotConnected("the session never listed Stimma's tools")
         except BaseException:
             if materialized_files:
                 sessions.remove_files(materialized_files)
