@@ -847,7 +847,7 @@ async def _apply_generation_prompt_pipeline(
     program_run = None
     level: Optional[str] = None
     fixed_spans: Optional[List[Tuple[int, int, str]]] = None
-    outcome: Optional[Dict[str, Any]] = improve_outcome
+    outcome: Dict[str, Any] = improve_outcome if improve_outcome is not None else {}
     program_opts = (prompt_options or {}).get("program")
     fluent = not raw and isinstance(program_opts, dict) and bool(program_opts.get("enabled")) and ctx["program_supported"]
     if fluent:
@@ -1014,9 +1014,11 @@ async def _apply_generation_prompt_pipeline(
         updated["prompt_direct"] = {"filled": filled if filled is not None else prompt, "level": level,
                                     "sent": processed_prompt, "improve": outcome or {}}
     # Trigger words for every LoRA this run uses, at the front when missing (Fluent and
-    # Direct; never Raw, and never inside a structured format).
+    # Direct; never Raw, and never inside a structured format). Only when no model wrote
+    # the prompt: the improver works them in itself, a phrase in its own words.
     structured = ctx["mode"] == "minimax-h3" or (ctx["mode"] == "ideogram" and enhance_on)
-    if not raw and add_triggers and not structured and isinstance(updated.get("prompt"), str):
+    model_wrote = (outcome or {}).get("improved") == "true"
+    if not raw and add_triggers and not structured and not model_wrote and isinstance(updated.get("prompt"), str):
         updated["prompt"] = prepend_missing_triggers(updated["prompt"], await lora_context_for(tool_id, updated, profile_id))
     return updated
 

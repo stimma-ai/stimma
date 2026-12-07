@@ -106,12 +106,13 @@ def enhancement_mode(
 
 # The improve requests' own wording, beside the guides (which are hashed whole):
 # part of the per-image improver's cache key, so a change here writes prompts afresh.
+# improve-7: LoRA triggers are told as intent: a token goes in as written, a phrase is worked in organically.
 # improve-6: a video from a start frame follows the frame where the request describes its people or place differently.
 # improve-5: an edit whose images are all references is written as the new picture (input_roles).
 # improve-4: every guide says never to add sexualized dress, pose or expression for a child or a teenager.
 # improve-3: a model that makes no photos is named in the request too.
 # improve-2: a picture is said to be a photo unless something sets another look.
-IMPROVE_VERSION = "improve-6"
+IMPROVE_VERSION = "improve-7"
 
 # Enhancement style -> the prompts.yaml key for its system prompt. ``ideogram``
 # is intentionally absent: that family routes to /to-ideogram-json instead, and
@@ -694,7 +695,7 @@ def _protected_text_guidance(
         if translate:
             bullet = (
                 "- Text inside ⟦ ⟧ marks: each is the user's choice. Preserve its exact meaning translated "
-                "naturally into the target language (unless it is a proper noun, LoRA trigger word, or input "
+                "naturally into the target language (unless it is a proper noun, made-up LoRA trigger token like ohwx, or input "
                 "reference like <image1>/<Picture 1>), and omit the ⟦ ⟧ marks from the final prompt. "
                 "Never drop, split up, or contradict a marked choice elsewhere."
             )
@@ -789,8 +790,9 @@ def element_guidance_text(context: Optional[Dict[str, Any]], surface: str) -> st
 
 
 def _lora_guidance(lora_context: List[Dict[str, Any]], *, keyword_mode: bool = False) -> str:
-    """The trigger words and notes of the LoRAs that are on for this image.
-    keyword_mode: a tag list, where a trigger word is its own tag, not part of a sentence."""
+    """The trigger words and notes of the LoRAs that are on for this image, told as
+    their intent: a made-up token goes in as it is, a phrase sets the scene in the
+    prompt's own words. keyword_mode: a tag list, where each trigger is its own tag."""
     useful = [lo for lo in lora_context or [] if (lo.get("trigger_words") or (lo.get("notes") or "").strip())]
     if not useful:
         return ""  # nothing the prompt needs: LoRAs work by being on
@@ -799,17 +801,17 @@ def _lora_guidance(lora_context: List[Dict[str, Any]], *, keyword_mode: bool = F
         words = ", ".join(f'"{w}"' for w in lora.get("trigger_words") or []) or "none"
         notes = (lora.get("notes") or "").strip() or "none"
         lines.append(f"- {lora.get('name')}: trigger words {words}; notes: {notes}")
-    placing = (
-        " Each trigger word is a tag of its own, near the start." if keyword_mode else
-        " Write a grammatical sentence around it, as you would around a name: \"photo of sks man at a "
-        "market\" stays \"photo of sks man at a market.\" with the next sentence saying what he does (\"He "
-        "chooses apples at a stall.\"), or becomes \"photo of sks man choosing apples at a market\"; never "
-        "\"photo of sks man walks through a market\"."
+    using = (
+        " Each trigger goes in as written, a tag of its own near the start." if keyword_mode else
+        " Use them as someone writing this prompt by hand would. A made-up token, like \"ohwx woman\", goes "
+        "in exactly as written, where it reads naturally. A trigger in ordinary words, like \"2000s smartphone "
+        "candid photo of\", says what the LoRA is for: let it set the scene and work it into the prompt "
+        "organically, in your own words and language, rather than pasting it on."
     )
     return (
         "\n\nLoRAs (add-on model weights) are switched on for this image. They work by being on: their "
-        "names are not prompt text, so never write a LoRA's name. Put each trigger word below into the prompt "
-        "exactly as written." + placing + " A LoRA without trigger words needs nothing in the prompt. The "
+        "names are not prompt text, so never write a LoRA's name. Their trigger words are how the user calls "
+        "them up in a prompt." + using + " A LoRA without trigger words needs nothing in the prompt. The "
         "notes are the user's own guidance for prompting that LoRA: follow them. Don't explain any of this in "
         "your output.\n"
         + "\n".join(lines)
@@ -1331,8 +1333,8 @@ def _target_language_guidance(
             f'specifically to the string value of the JSON "prompt" field. Write that "prompt" field in {lang} '
             "as a natural, fluent speaker would write it. "
             "Preserve every visual detail and every ⟦marked⟧ drawn value's exact meaning (translated naturally into "
-            f"{lang} unless it is a proper noun, LoRA trigger word, or input reference like <image1>/<Picture 1>). "
-            "Keep all <imageN>/<Picture N> input references, __VERBATIM_X__ placeholders, LoRA trigger words, and "
+            f"{lang} unless it is a proper noun, made-up LoRA trigger token like ohwx, or input reference like <image1>/<Picture 1>). "
+            "Keep all <imageN>/<Picture N> input references, __VERBATIM_X__ placeholders, made-up LoRA trigger tokens, and "
             "model-required syntax verbatim. "
             'Return ONLY one JSON object (no markdown fences, no commentary): '
             '{"prompt": "<final rewritten prompt in target language without ⟦ ⟧ marks>", '
@@ -1343,8 +1345,8 @@ def _target_language_guidance(
     return (
         f"\n\nTarget language: write the final rewritten prompt in {lang} as a natural, fluent speaker would write it. "
         "Preserve every visual detail and every ⟦marked⟧ value's exact meaning (translated naturally into the target "
-        "language unless it is a proper noun, LoRA trigger word, or input reference like <image1>/<Picture 1>). "
-        "Keep all <imageN>/<Picture N> input references, __VERBATIM_X__ placeholders, LoRA trigger words, and "
+        "language unless it is a proper noun, made-up LoRA trigger token like ohwx, or input reference like <image1>/<Picture 1>). "
+        "Keep all <imageN>/<Picture N> input references, __VERBATIM_X__ placeholders, made-up LoRA trigger tokens, and "
         "model-required syntax verbatim. "
         "Output ONLY the final prompt in the target language."
     )

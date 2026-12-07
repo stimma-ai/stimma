@@ -1735,6 +1735,8 @@ async def run_prompt_pipeline(
     if preloaded_improved is not None:
         log.debug("[prompt-pipeline] Using preloaded prompt enhancement")
         processed = preloaded_improved
+        if outcome is not None:
+            outcome["improved"] = "true"
     elif fixed_spans:
         # Resolving wildcards moves text, so the values travel as marks and are
         # located again afterwards.
@@ -1763,6 +1765,7 @@ async def run_prompt_pipeline(
             effective_scope_key, project_id=project_id, create=True
         )
 
+    model_wrote = preloaded_improved is not None
     if enhance_on and not ideogram_json_mode and preloaded_improved is None:
         improve_state = outcome if outcome is not None else {}
         improve_session_kwargs: Dict[str, Any] = {}
@@ -1799,7 +1802,8 @@ async def run_prompt_pipeline(
             target_language=translate_target if combine_improve_translate else None,
             **improve_session_kwargs,
         )
-        if combine_improve_translate and improve_state.get("improved") == "true":
+        model_wrote = improve_state.get("improved") == "true"
+        if combine_improve_translate and model_wrote:
             translated_already = True
 
     # 3) Translate.
@@ -1838,9 +1842,11 @@ async def run_prompt_pipeline(
         preserve_brackets=(h3_task is not None or combine_json_translate),
     )
 
-    # A LoRA may do little without its trigger, and the rewrite or translation
-    # can lose it. Structured formats have no safe place to prepend.
-    if enhance_on and not ideogram_json_mode and h3_task is None:
+    # A LoRA may do little without its trigger. When the improver wrote the prompt it
+    # was told the triggers and worked them in (a phrase in its own words, so there is
+    # nothing to check for); otherwise all we can do is put them at the front.
+    # Structured formats have no safe place to prepend.
+    if enhance_on and not model_wrote and not ideogram_json_mode and h3_task is None:
         processed = prepend_missing_triggers(processed, lora_context)
 
     # 5) Ideogram JSON — on the fully resolved prompt (last step).

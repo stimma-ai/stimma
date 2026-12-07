@@ -70,10 +70,12 @@ class TestLoraChoices:
 class TestTriggerWordsAreOptIn:
     """Builds without Fluent (and the agent) send no loraTriggers: nothing is added."""
 
-    async def _run(self, monkeypatch, prompt_options):
+    async def _run(self, monkeypatch, prompt_options, improved=None):
         import routes.generation as gen
 
         async def fake_pipeline(db, prompt, options, **kw):
+            if improved and kw.get("outcome") is not None:
+                kw["outcome"]["improved"] = improved
             return prompt
 
         async def fake_context(tool_id, parameters, profile_id=None):
@@ -96,6 +98,11 @@ class TestTriggerWordsAreOptIn:
     async def test_fluent_builds_add_missing_triggers(self, monkeypatch):
         assert await self._run(monkeypatch, {"loraTriggers": True}) == "wolfcut, a woman"
         assert await self._run(monkeypatch, {"loraTriggers": False}) == "a woman"
+
+    async def test_never_after_the_improver_wrote_the_prompt(self, monkeypatch):
+        opts = {"loraTriggers": True, "direct": True, "autoImprove": {"enabled": True}}
+        assert await self._run(monkeypatch, opts, improved="true") == "a woman"
+        assert await self._run(monkeypatch, opts, improved="fallback") == "wolfcut, a woman"
 
     async def test_raw_never(self, monkeypatch):
         assert await self._run(monkeypatch, {"raw": True, "loraTriggers": True}) == "a woman"

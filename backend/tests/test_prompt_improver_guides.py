@@ -122,13 +122,13 @@ async def test_tag_guide_gives_a_peopleless_request_no_humans():
     assert '"no humans, scenery"' in text
 
 
-def test_trigger_words_sit_in_a_grammatical_sentence_or_their_own_tag():
+def test_trigger_words_are_told_as_intent_or_as_their_own_tag():
     from routes.prompt_enhancement import _lora_guidance
     lora = [{"name": "subject", "trigger_words": ["ohwx"], "notes": ""}]
     prose = _lora_guidance(lora)
     tags = _lora_guidance(lora, keyword_mode=True)
-    assert '"ohwx"' in prose and "grammatical sentence" in prose and "own tag" not in prose
-    assert '"ohwx"' in tags and "a tag of its own" in tags and "grammatical sentence" not in tags
+    assert '"ohwx"' in prose and "work it into the prompt organically" in prose and "tag of its own" not in prose
+    assert '"ohwx"' in tags and "a tag of its own" in tags and "organically" not in tags
 
 
 async def test_image_guides_make_a_picture_a_photo_unless_something_sets_another_look():

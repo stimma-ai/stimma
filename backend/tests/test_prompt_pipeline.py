@@ -981,9 +981,11 @@ LORA_CONTEXT = [{"name": "mara", "trigger_words": ["ohwx mara"], "notes": "A spe
 
 class TestLoraContext:
     @pytest.mark.asyncio
-    async def test_enhancer_receives_notes_and_a_dropped_trigger_is_restored(
+    async def test_enhancer_receives_notes_and_its_writing_is_trusted(
         self, generation_app, generation_db_session, monkeypatch
     ):
+        """The improver is told the triggers and works them in itself (a phrase in its
+        own words), so nothing is checked or added after it."""
         import routes.prompt_enhancement as pe
 
         seen = []
@@ -1000,47 +1002,42 @@ class TestLoraContext:
             lora_context=LORA_CONTEXT,
         )
         assert seen[0].lora_context == LORA_CONTEXT
-        assert out == "ohwx mara, a woman reading on a train"
+        assert out == "a woman reading on a train"
 
     @pytest.mark.asyncio
-    async def test_kept_trigger_is_not_doubled_even_when_verbatim_protected(
+    async def test_a_failed_improve_puts_triggers_at_the_front(
         self, generation_app, generation_db_session, monkeypatch
     ):
         import routes.prompt_enhancement as pe
 
         async def fake_improve(request, session):
-            return pe.ImprovePromptResponse(improved_prompt=f"{request.prompt} on a train")
+            raise RuntimeError("the chat model is down")
 
         monkeypatch.setattr(pe, "improve_prompt", fake_improve)
+        outcome = {}
         out = await pp.run_prompt_pipeline(
             _db(generation_db_session),
-            "[OHWX Mara] reading",
+            "reading on a train",
             {"autoImprove": {"enabled": True}},
             lora_context=LORA_CONTEXT,
+            level="expand",
+            outcome=outcome,
         )
-        assert out == "OHWX Mara reading on a train"
+        assert outcome["improved"] == "fallback"
+        assert out == "ohwx mara, reading on a train"
 
     @pytest.mark.asyncio
-    async def test_trigger_lost_in_translation_is_restored(
-        self, generation_app, generation_db_session, monkeypatch
+    async def test_a_kept_trigger_is_not_doubled_when_nothing_is_improved(
+        self, generation_app, generation_db_session
     ):
-        import routes.prompt_enhancement as pe
-
-        async def fake_improve(request, session):
-            return pe.ImprovePromptResponse(improved_prompt="ohwx mara reads")
-
-        async def fake_translate(request):
-            return pe.TranslatePromptResponse(translated_prompt="ella lee")
-
-        monkeypatch.setattr(pe, "improve_prompt", fake_improve)
-        monkeypatch.setattr(pe, "translate_prompt", fake_translate)
         out = await pp.run_prompt_pipeline(
             _db(generation_db_session),
-            "reading",
-            {"autoImprove": {"enabled": True}, "translate": {"enabled": True, "language": "es"}},
+            "[OHWX Mara] reading on a train",
+            {"autoImprove": {"enabled": True}},
             lora_context=LORA_CONTEXT,
+            level="off",
         )
-        assert out == "ohwx mara, ella lee"
+        assert out == "OHWX Mara reading on a train"
 
     @pytest.mark.asyncio
     async def test_enhance_off_is_verbatim(self, generation_app, generation_db_session):
