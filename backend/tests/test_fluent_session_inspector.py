@@ -170,7 +170,7 @@ class TestFluentSessionTraceRecording:
         inspected = await fluent_session.inspect_scope("tab-trace-1", profile_id="p1")
         assert inspected["scope_key"] == "tab-trace-1"
         assert inspected["profile_id"] == "p1"
-        assert inspected["system_prompt"] == fluent_session.SYSTEM_PROMPT
+        assert inspected["system_prompt"] == fluent_session.system_prompt()
         assert inspected["live_chat_id"] == 101
         assert inspected["live_session_id"] == "chat:101"
         assert len(inspected["sessions"]) == 1

@@ -51,7 +51,8 @@ from prompt_programs.store import MAX_ROOT_CACHES
 import llm_threads
 from prompt_programs.variants import (
     AGE, CUT, DEFAULT_VARIETY, HAVE_SHOWN, MIN_POOL, MORE_TURNS, TOPUP, TURN, VARIANTS_VERSION, Ask, Pins, Seeds,
-    Session, Slot, Turn, age_stages, age_years, ask_writer, clamp_variety, draw_seeds, first_turn, more_turn,
+    Session, Slot, Turn, age_stages, age_years, ask_writer, clamp_variety, draw_seeds, first_turn, fork_first_turn,
+    fork_more_turn, more_turn,
     reply_text, retry_note, split, stages_of, variety_bucket, variety_mark, write_turn, year_ages,
 )
 
@@ -1327,15 +1328,15 @@ class PoolWriter:
         cores = [str(v["seeds"]["core"]) for v in have if (v.get("seeds") or {}).get("core")]
         base = len(self.store.batches(job.key))
         v_write = variety_bucket(job.variety)
-        parts = split(draw_seeds(random.Random(f"{job.key}|{base}"), seeds, n, job.slot.words, cores,
-                                 variety=v_write), TURN)
+        use_fork = bool(job.scope_key) and ((self.ask is _ask and ASK is ask_writer) or self.ask is ask_writer)
+        drawn_all = draw_seeds(random.Random(f"{job.key}|{base}"), seeds, n, job.slot.words, cores, variety=v_write)
+        parts = [drawn_all] if use_fork else split(drawn_all, TURN)
         out: List[str] = []
         restarted, again_note = False, ""
         fresh = False
         more = 0
         asked = 0
         i = 0
-        use_fork = bool(job.scope_key) and ((self.ask is _ask and ASK is ask_writer) or self.ask is ask_writer)
         turn_ask: Ask = self.ask
         stale_session = False
         if use_fork:
@@ -1343,40 +1344,43 @@ class PoolWriter:
             slot_words = str(getattr(job.slot, "words", "") or "").strip()
             slot_preview = (slot_words[:32] + "…") if len(slot_words) > 32 else slot_words
             fork_label = f"Write variants ({job.role}): {slot_preview}" if slot_preview else f"Write variants ({job.role})"
-            raw_fork_ask = fluent_session.forked_ask(
-                str(job.scope_key),
-                profile_id=job.profile_id or self.store.profile_id,
-                session_id=job.session_id,
-                op="variant_write",
-                label=fork_label,
-                include_parent_history=False,
-                use_message_system_prompt=True,
-                stream=True,
-            )
 
-            async def _checked_fork_ask(messages: Any, project_id: Optional[int] = None,
-                                        max_tokens: int = 1500, **kwargs: Any) -> str:
+            async def _checked_fork_stream(messages: Any, project_id: Optional[int] = None,
+                                           max_tokens: int = 1500, **kwargs: Any):
                 nonlocal stale_session
+                prompt_text = ""
+                if isinstance(messages, list) and messages:
+                    prompt_text = str(messages[-1].get("content") or "")
+                elif isinstance(messages, str):
+                    prompt_text = messages
                 try:
-                    return await raw_fork_ask(messages, project_id=project_id, max_tokens=max_tokens, **kwargs)
+                    async for delta in fluent_session.stream_slot_fork(
+                        str(job.scope_key),
+                        job.key,
+                        prompt_text,
+                        profile_id=job.profile_id or self.store.profile_id,
+                        project_id=project_id,
+                        expected_session_id=job.session_id,
+                        max_tokens=max_tokens,
+                        temperature=kwargs.get("temperature"),
+                        op="variant_write",
+                        label=fork_label,
+                    ):
+                        yield delta
                 except fluent_session.StaleSessionError:
                     stale_session = True
                     raise
 
-            raw_stream = getattr(raw_fork_ask, "stream", None)
-            if callable(raw_stream):
-                async def _checked_fork_stream(messages: Any, project_id: Optional[int] = None,
-                                               max_tokens: int = 1500, **kwargs: Any):
-                    nonlocal stale_session
-                    try:
-                        async for delta in raw_stream(messages, project_id=project_id, max_tokens=max_tokens, **kwargs):
-                            yield delta
-                    except fluent_session.StaleSessionError:
-                        stale_session = True
-                        raise
+            async def _checked_fork_ask(messages: Any, project_id: Optional[int] = None,
+                                        max_tokens: int = 1500, **kwargs: Any) -> str:
+                chunks: List[str] = []
+                async for delta in _checked_fork_stream(
+                    messages, project_id=project_id, max_tokens=max_tokens, **kwargs
+                ):
+                    chunks.append(delta)
+                return "".join(chunks)
 
-                _checked_fork_ask.stream = _checked_fork_stream  # type: ignore[attr-defined]
-
+            _checked_fork_ask.stream = _checked_fork_stream  # type: ignore[attr-defined]
             turn_ask = _checked_fork_ask
         while i < len(parts) or (job.role == "first" and more < MORE_TURNS
                                  and len(self.store.variants(job.key)) < MIN_POOL):
@@ -1433,9 +1437,35 @@ class PoolWriter:
                     self._cuts[job.key] = cut
                 lost = False
                 if use_fork:
-                    a = 1
-                    sent = first_turn(job.slot, part, seeds, have=[v["text"] for v in pool][-HAVE_SHOWN:],
-                                      again=again_note if restarted else "", variety=v_write)
+                    fork_rec = fluent_session.slot_fork_state(
+                        str(job.scope_key),
+                        job.key,
+                        profile_id=job.profile_id or self.store.profile_id,
+                        session_id=job.session_id,
+                    )
+                    prior_turns = int(fork_rec.get("turn_count") or 0) if fork_rec else 0
+                    if prior_turns > 0:
+                        a = len(pool) + 1
+                        user_text = fork_more_turn(
+                            job.slot,
+                            part,
+                            a,
+                            seeds,
+                            fixed=str((fork_rec or {}).get("fixed") or ""),
+                            again=again_note if restarted else "",
+                            variety=v_write,
+                        )
+                    else:
+                        a = 1
+                        user_text = fork_first_turn(
+                            job.slot,
+                            part,
+                            seeds,
+                            have=[v["text"] for v in pool][-HAVE_SHOWN:],
+                            again=again_note if restarted else "",
+                            variety=v_write,
+                        )
+                    sent = [{"role": "user", "content": user_text}]
                     try:
                         turn = await write_turn(job.slot, part, sent, ask=turn_ask, a=a, project_id=job.project_id,
                                                 seen=seen, landed=landed, cut=cut, variety=v_write)
@@ -1445,6 +1475,14 @@ class PoolWriter:
                     if stale_session:
                         log.info(f"[variants] pool {job.key}: originating Fluent session ended; stopping writer job")
                         break
+                    fork_rec = fluent_session.slot_fork_state(
+                        str(job.scope_key),
+                        job.key,
+                        profile_id=job.profile_id or self.store.profile_id,
+                        session_id=job.session_id,
+                    )
+                    if fork_rec is not None and turn.fixed and not fork_rec.get("fixed"):
+                        fork_rec["fixed"] = turn.fixed
                     self.calls += 1
                     logged = turn.passed
                     if logged:
@@ -1525,14 +1563,14 @@ class PoolWriter:
                         break
                     log.info(f"[variants] pool {job.key}: a second turn kept under half; it stands as it is")
                     break
-                # Not appended. Once more from a fresh first turn with fresh seeds for what is left,
-                # told what went wrong when it is something the writer can mend.
+                # Not appended. Once more from a fresh first turn (or conversational follow-up on a persistent fork)
+                # with fresh seeds for what is left, told what went wrong when it is something the writer can mend.
                 restarted, fresh = True, True
                 again_note = retry_note(job.slot, dict(turn.dropped), seeds)
                 left = sum(len(p.specs) for p in parts[i:])
                 again = draw_seeds(random.Random(f"{job.key}|{base}|again"), seeds, left, job.slot.words, cores,
                                    variety=v_write)
-                parts = parts[:i] + split(again, TURN)
+                parts = parts[:i] + ([again] if use_fork else split(again, TURN))
                 log.info(f"[variants] pool {job.key}: a turn kept {len(turn.variants)} of {turn.asked} "
                          f"({turn.error or dict(turn.dropped)}); starting its session again")
                 continue

@@ -1754,6 +1754,207 @@ def more_turn(drawn: Drawn, a: int, seeds: Seeds, *, unseeded_start: bool = Fals
     return "\n".join(lines)
 
 
+def _fork_voice(text: str) -> str:
+    """Ensure inherited vocabulary/rule text speaks in first person ('I'/'my') for the user."""
+    out = text
+    out = re.sub(r"\bThe user's\b", "My", out)
+    out = re.sub(r"\bthe user's\b", "my", out)
+    out = re.sub(r"\bThe user\b", "I", out)
+    out = re.sub(r"\bthe user\b", "I", out)
+    return out
+
+
+def fork_first_turn(slot: Slot, drawn: Drawn, seeds: Seeds, have: Sequence[str] = (), again: str = "", *,
+                    variety: float = DEFAULT_VARIETY) -> str:
+    """Turn 1 user message for a persistent per-slot fork off the Fluent parent session.
+
+    Inherits the shared coding-agent system prompt (including Specification 4's writing rules
+    and per-kind rules) and the parent's ParsedPrompt analysis via native fork / prefix cache,
+    so this message focuses cleanly on the target slot, its constraints, and its seed lines.
+    """
+    from prompt_programs.vocab import vocabulary
+
+    kind = vocabulary().kind(slot.kind)
+    n = len(drawn.specs)
+    mode = variety_config(variety).rule_mode
+    cat = "" if slot.one or slot.brief else valid_category(slot.words, slot.category, slot.kind)
+    keep = slot.keep()
+    before, after = slot.around()
+
+    lines: List[str] = [
+        f'Let\'s expand the slot `⟦{slot.words}⟧` from my parsed template above.',
+        "",
+        f"Please write **{n}** distinct, concrete visual variants for this slot. "
+        f"Each variant replaces **only** the marked span `⟦{slot.words}⟧` in my template:",
+        "```text",
+        slot.marked(),
+        "```",
+        "",
+        "### Constraints & Writing Rules",
+        f'- **Grammar & placement:** Stands between `"{before}"` and `"{after}"` — each variant must read naturally '
+        "right in that spot as one continuous phrase, with no repeated neighboring words and no extra surrounding scene text.",
+    ]
+
+    if slot.brief and not slot.one:
+        lines.append(f"- **Slot rule (description brief):** {_fork_voice(BRIEF_LINE.replace('{words}', slot.words))}")
+    elif slot.kind_of and not slot.one:
+        lines.append(
+            "- **Slot rule (other members of kind):** "
+            + _fork_voice(OTHERS_LINE.replace("{words}", slot.words).replace("{kind_of}", slot.kind_of))
+        )
+    elif slot.one:
+        lines.append(
+            "- **Slot rule (specific named thing):** "
+            + _fork_voice(ONE_LINE.replace("{keep}", ", ".join(f'"{k}"' for k in (keep or [slot.words]))))
+        )
+        if kind is not None and kind.writer_one:
+            lines.append(f"- **Kind detail:** {_fork_voice(kind.writer_one)}")
+    elif not cat:
+        lines.append(
+            "- **Keep words:** No replaceable category word — every variant must contain these exact words in order: "
+            + ", ".join(f'"{k}"' for k in (keep or [slot.words])) + "."
+        )
+    elif keep:
+        lines.append(
+            f'- **Category & keep words:** Category word is `"{cat}"` (you may narrow it to a more specific kind of '
+            f'{cat} that is still a {cat}, or keep `"{cat}"` with concrete words of your own — never a neighboring thing). '
+            "Every variant must contain these exact words in order: "
+            + ", ".join(f'"{k}"' for k in keep) + "."
+        )
+    else:
+        whole_rule = (
+            _fork_voice(kind.whole.replace("{cat}", cat))
+            if kind is not None and kind.whole
+            else f'The whole marked part is the category `"{cat}"`: every variant must be one particular {cat}, '
+                 f"described concretely in its own words and still a {cat} — never something merely like it or near it."
+        )
+        lines.append(f"- **Category rule:** {whole_rule}")
+
+    lines.append(f"- **Variety (`{mode}`):** {_fork_voice(VARIETY_RULE[mode])}")
+    if any(s.ideas for s in drawn.specs):
+        lines.append(f"- **Seed ideas (`{mode}`):** {_fork_voice(VARIETY_IDEAS_RULE[mode])}")
+    for ml in minors_lines(seeds):
+        lines.append(f"- **Age / minors constraint:** {_fork_voice(ml)}")
+    if not slot.one:
+        for note in seeds.notes:
+            lines.append(f"- **Scene note:** {_fork_voice(note)}")
+    if kind is not None and kind.note:
+        lines.append(f"- **Kind note:** {_fork_voice(kind.note)}")
+    bound = next((b for b in (seeds.core, seeds.spread) if b is not None), None)
+    leaf = vocabulary().get(bound.list_id) if bound is not None and not slot.one else None
+    if leaf is not None and leaf.writer_note:
+        lines.append(f"- **Vocabulary note:** {_fork_voice(leaf.writer_note)}")
+
+    if slot.elements:
+        lines += [
+            "",
+            "### Attached Elements",
+            _fork_voice(ELEMENTS_LINE),
+            "```text",
+            slot.elements,
+            "```",
+        ]
+
+    if drawn.short:
+        lines.append("")
+        for b in drawn.short:
+            lines.append(
+                f"Spread the variants across these {b.label.lower()} choices where they fit: "
+                + "; ".join(f'"{t}"' for t, _ in b.values) + "."
+            )
+
+    if have:
+        lines += [
+            "",
+            "### Already Written (Do Not Repeat or Paraphrase)",
+            *[f"- {t}" for t in list(have)[-HAVE_SHOWN:]],
+        ]
+
+    if again:
+        lines += ["", "### Feedback on Previous Attempt", _fork_voice(again)]
+
+    if any(s.line() for s in drawn.specs):
+        lines += [
+            "",
+            f"### Seed Assignments (1–{n})",
+            "Use each numbered seed line to steer that variant's concrete attributes so my pool stays broad and unrepetitive:",
+            "```text",
+            *[f"{i}. {s.line()}" for i, s in enumerate(drawn.specs, 1)],
+            "```",
+        ]
+    if any(s.core for s in drawn.specs):
+        lines += ["", _fork_voice(CORE_NOTE)]
+    if seeds.folded and any(s.line() for s in drawn.specs):
+        lines += ["", _fork_voice(FOLDED_NARROWING_NOTE)]
+
+    lines += [
+        "",
+        "### Output Format",
+        f"Start streaming immediately (work through each seed as you emit its line rather than pre-planning all {n} upfront). Stream a single fenced `jsonl` block — one JSON object per line, in this order:",
+        '1. First line: `{"fixed": "<concise summary of what my prompt fixes that no variant may contradict>"}`',
+        f'2. Variants `1` through `{n}`: `{{"n": 1, "text": "...", "idea": "..."}}`',
+        f'3. Final optional line (after variant {n}) if any assigned seed ideas or cores conflicted with my prompt: `{{"rejected": ["..."]}}`',
+        "",
+        "I'll follow up in this same thread if I want more variants or have feedback on this slot.",
+    ]
+    return "\n".join(lines)
+
+
+def fork_more_turn(slot: Slot, drawn: Drawn, a: int, seeds: Seeds, *, fixed: str = "", again: str = "",
+                   variety: float = DEFAULT_VARIETY) -> str:
+    """Turn 2+ follow-up message on a slot's existing persistent fork ("More" / top-up / retry)."""
+    n = len(drawn.specs)
+    mode = variety_config(variety).rule_mode
+    end = a + n - 1
+    fixed_clause = f' and stay strictly inside the fixed scene facts you identified (`"{fixed}"`)' if fixed else ""
+
+    if mode == "conservative":
+        lead = (
+            f"Please write **{n}** more classic, everyday variants for this same slot (`⟦{slot.words}⟧`), "
+            f"numbered **{a}** through **{end}**. Make each one clearly distinct in concrete details from every "
+            f"variant you wrote earlier (no repeats or paraphrases) without drifting into contrived choices{fixed_clause}."
+        )
+    elif mode == "wild":
+        lead = (
+            f"Please write **{n}** more bold, unexpected variants for this same slot (`⟦{slot.words}⟧`), "
+            f"numbered **{a}** through **{end}**. Push into fresh, surprising territory clearly distinct from every "
+            f"variant you wrote earlier (no repeats or paraphrases){fixed_clause}."
+        )
+    else:
+        lead = (
+            f"Please write **{n}** more variants for this same slot (`⟦{slot.words}⟧`), "
+            f"numbered **{a}** through **{end}**. Make each one clearly distinct from every variant you wrote earlier "
+            f"(no repeats, paraphrases, or the same idea reworded){fixed_clause}."
+        )
+
+    lines: List[str] = [
+        lead,
+        "",
+        "Keep every constraint from Turn 1 — stay a true member of what my marked words name, never a neighboring thing; "
+        "when broad options run short, vary materials, details, parts, and textures rather than changing anything my prompt fixes.",
+    ]
+    if again:
+        lines += ["", "### Feedback on Previous Attempt", _fork_voice(again)]
+    if any(s.line() for s in drawn.specs):
+        lines += [
+            "",
+            f"### Next Seed Assignments ({a}–{end})",
+            "```text",
+            *[f"{a + i}. {s.line()}" for i, s in enumerate(drawn.specs)],
+            "```",
+        ]
+    if any(s.core for s in drawn.specs):
+        lines += ["", 'If any seed cores conflict with my prompt, list them under `"rejected"` as before.']
+    if seeds.folded and any(s.line() for s in drawn.specs):
+        lines += ["", _fork_voice(FOLDED_NARROWING_NOTE)]
+    lines += [
+        "",
+        f'Please stream them in the same fenced `jsonl` format (`{{"n": {a}, "text": "...", "idea": "..."}}` '
+        f'through `{{"n": {end}, ...}}`, plus optional `{{"rejected": [...]}}`).',
+    ]
+    return "\n".join(lines)
+
+
 def reply_text(variants: Sequence[Dict[str, Any]], a: int, rejected: Sequence[str] = ()) -> str:
     """A turn's reply as the log keeps it: only the variants that passed, numbered on from `a`,
     in the reply format, so a later turn never copies a mistake that was dropped."""
@@ -1867,17 +2068,19 @@ async def _consume(it: Any, on_text: Callable[[str], None], t0: float,
                    cut: Optional[asyncio.Event] = None) -> Optional[float]:
     """Read a stream of text deltas into `on_text` under three deadlines enforced here, whatever
     the client library does (a measured stream once hung with its connection open and its read
-    timeout never fired): FIRST_TOKEN_SECONDS to the first text, STALL_SECONDS between texts, and
+    timeout never fired): FIRST_TOKEN_SECONDS to the first text (or since the last liveness
+    heartbeat while a reasoning model is actively thinking), STALL_SECONDS between texts, and
     TURN_SECONDS for the whole. Returns the seconds to the first text; raises Deadline, and
     Deadline(CUT) as soon as `cut` is set."""
     import time
     first: Optional[float] = None
+    last_activity = t0
     if cut is None:
         try:
             while True:
                 now = time.monotonic()
                 left = TURN_SECONDS - (now - t0)
-                wait = min(left, FIRST_TOKEN_SECONDS - (now - t0) if first is None else STALL_SECONDS)
+                wait = min(left, FIRST_TOKEN_SECONDS - (now - last_activity) if first is None else STALL_SECONDS)
                 if left <= 0:
                     raise Deadline("overall deadline")
                 try:
@@ -1888,9 +2091,10 @@ async def _consume(it: Any, on_text: Callable[[str], None], t0: float,
                 except TimeoutError:
                     raise Deadline("overall deadline" if wait >= left else
                                    "first-token deadline" if first is None else "stall deadline") from None
+                last_activity = time.monotonic()
                 if delta:
                     if first is None:
-                        first = round(time.monotonic() - t0, 3)
+                        first = round(last_activity - t0, 3)
                     on_text(str(delta))
         finally:
             with contextlib.suppress(Exception):
@@ -1926,7 +2130,7 @@ async def _consume(it: Any, on_text: Callable[[str], None], t0: float,
                 raise Deadline(CUT)
             now = time.monotonic()
             left = TURN_SECONDS - (now - t0)
-            wait = min(left, FIRST_TOKEN_SECONDS - (now - t0) if first is None else STALL_SECONDS)
+            wait = min(left, FIRST_TOKEN_SECONDS - (now - last_activity) if first is None else STALL_SECONDS)
             if left <= 0:
                 raise Deadline("overall deadline")
             get_task = asyncio.create_task(queue.get())
@@ -1957,9 +2161,10 @@ async def _consume(it: Any, on_text: Callable[[str], None], t0: float,
                 return first
             if kind == "error":
                 raise payload
+            last_activity = time.monotonic()
             if payload:
                 if first is None:
-                    first = round(time.monotonic() - t0, 3)
+                    first = round(last_activity - t0, 3)
                 on_text(str(payload))
     finally:
         stop.cancel()
@@ -2182,7 +2387,8 @@ __all__ = ["AGE", "CUT", "DEFAULT_VARIETY", "STAGE", "Ask", "Bank", "Deadline", 
            "MIN_POOL", "MORE_TURNS", "ObjectReader", "Pins", "SHORTLIST", "Seeds", "VarietyConfig", "kind_seeds",
            "system_text", "typical_text", "Session", "Slot", "Spec", "TOPUP", "TURN", "Turn", "VARIANTS_VERSION",
            "age_stages", "asked_who", "opt_in_who", "age_years", "allowed_ages", "article_before", "ask_writer", "bank",
-           "check", "clamp_variety", "context_words", "draw_seeds", "first_turn", "retry_note", "gender_mark",
+           "check", "clamp_variety", "context_words", "draw_seeds", "first_turn", "fork_first_turn", "fork_more_turn",
+           "retry_note", "gender_mark",
            "gender_needs", "has_run", "kept_chunks", "list_seeds", "slot_keep", "messages", "minor_line", "minor_words",
            "minors_lines", "young_line", "more_turn", "parse_reply", "person_seeds", "repair", "reply_text", "split",
            "stages_of", "tokens", "valid_category", "variety_bucket", "variety_config", "variety_mark", "write_turn",

@@ -187,5 +187,5 @@ async def test_classic_improve_has_no_level_detail_line(llm):
 async def test_tag_model_request_asks_for_a_tag_list_with_additions(llm):
     await pe.improve_prompt(ImprovePromptRequest(prompt="a cat on a sofa", model="sdxl", level="fill"), None)
     user = llm.await_args.kwargs["messages"][1]["content"]
-    assert user.startswith("Rewrite this image request as a tag list") and "light touch" not in user
-    assert "add the concrete tags the picture is missing" in user and user.endswith("a cat on a sofa")
+    assert user.startswith("Please help me adapt my image prompt into a tag list") and "light touch" not in user
+    assert "add the concrete tags the picture is missing" in user and "a cat on a sofa" in user

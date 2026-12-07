@@ -128,32 +128,32 @@ def test_improve_request_defaults_input_image_count_zero():
         (
             ImprovePromptRequest(prompt="a beautiful handbag", model="flux1-dev", input_image_count=0),
             "improve_system_prompt",
-            "Rewrite this image request as a concrete visual description.",
+            "Please help me adapt my image prompt into a concrete visual description",
         ),
         (
             ImprovePromptRequest(prompt="1girl, handbag", model="sdxl_base_1.0.safetensors", input_image_count=0),
             "improve_keyword_system_prompt",
-            "Rewrite this image request as a tag list for a tag-based image model.",
+            "Please help me adapt my image prompt into a tag list for a tag-based image model.",
         ),
         (
             ImprovePromptRequest(prompt="put the handbag on the table", model="flux1-dev", input_image_count=1),
             "improve_image_edit_system_prompt",
-            "Refine this image-edit instruction:",
+            "Please help me refine my image-edit instruction",
         ),
         (
             ImprovePromptRequest(prompt="slow dolly in", model="some-unknown-model", is_video=True, input_image_count=1),
             "improve_cinematography_system_prompt",
-            "Please improve this prompt with a light touch:",
+            "Please help me improve my draft prompt with a light touch",
         ),
         (
             ImprovePromptRequest(prompt="locked-off medium shot of a speaker", model="ltx-2.5", is_video=True),
             "improve_ltx_25_system_prompt",
-            "Rewrite this request as an LTX-2.5 audiovisual caption.",
+            "Please help me adapt my draft prompt as an LTX-2.5 audiovisual caption.",
         ),
         (
             ImprovePromptRequest(prompt="soft leather rustle", model="some-unknown-model", is_audio=True),
             "improve_audio_system_prompt",
-            "Please improve this prompt with a light touch:",
+            "Please help me improve my draft prompt with a light touch",
         ),
         (
             ImprovePromptRequest(
@@ -164,27 +164,27 @@ def test_improve_request_defaults_input_image_count_zero():
                 h3_duration=5,
             ),
             "improve_minimax_h3_system_prompt",
-            "Rewrite this request as MiniMax H3 T2VA Context-IR",
+            "Please help me adapt my draft prompt into MiniMax H3 T2VA Context-IR",
         ),
         (
             ImprovePromptRequest(prompt="a tea shop poster", model="qwen-image-2.1"),
             "improve_qwen_image_21_system_prompt",
-            "Rewrite this request as a Qwen-Image-2.1 text-to-image prompt.",
+            "Please help me adapt my draft prompt as a Qwen-Image-2.1 text-to-image prompt.",
         ),
         (
             ImprovePromptRequest(prompt="make the mug blue", model="qwen-image-2.1", input_image_count=1),
             "improve_qwen_image_21_edit_system_prompt",
-            "Rewrite this Qwen-Image-2.1 edit request. The model receives one input image.",
+            "Please help me adapt my Qwen-Image-2.1 edit prompt. The model receives one input image.",
         ),
         (
             ImprovePromptRequest(prompt="a fox in snow", model="flux3-klein"),
             "improve_flux3_klein_system_prompt",
-            "Rewrite this request as a FLUX.3 Klein text-to-image caption.",
+            "Please help me adapt my draft prompt as a FLUX.3 Klein text-to-image caption.",
         ),
         (
             ImprovePromptRequest(prompt="make the mug blue", model="flux3-klein", input_image_count=1),
             "improve_flux3_klein_edit_system_prompt",
-            "Rewrite this FLUX.3 Klein edit request. The model receives one reference image.",
+            "Please help me adapt my FLUX.3 Klein edit prompt. The model receives one reference image.",
         ),
     ],
 )
@@ -770,7 +770,7 @@ async def test_krea_2_gets_the_prose_request(prompt_variant_probe):
 
     await pe.improve_prompt(ImprovePromptRequest(prompt="a fox in snow", model="krea-2-turbo"), session=None)
     assert prompt_variant_probe["prompt_keys"] == ["improve_krea2_system_prompt"]
-    assert prompt_variant_probe["messages"][1]["content"].startswith("Rewrite this image request as a concrete")
+    assert prompt_variant_probe["messages"][1]["content"].startswith("Please help me adapt my image prompt into a concrete")
 
 
 @pytest.mark.parametrize("edit,expected", [(False, "minimax-h3-image"), (True, "minimax-h3-image-edit")])

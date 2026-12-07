@@ -443,21 +443,28 @@ async def suggest(prompt: str, ask: Optional[Ask] = None, cache: Optional[Narrow
     cross-session disk cache so session context is never hidden."""
     if raw or not _body(prompt):
         return {k: [] for k in EMPTY}
-    from prompt_programs import session
+    from prompt_programs import session, unified_parse
     cleaned_scope = session.normalize_scope_key(scope_key)
     if cleaned_scope:
         cache = None
         if ask is None:
-            sid = session_id or await session.live_session_id(
-                cleaned_scope, profile_id=profile_id, project_id=project_id, create=True
-            )
-            if not sid:
+            try:
+                res = await unified_parse.ensure_parsed(
+                    cleaned_scope,
+                    prompt,
+                    profile_id=profile_id,
+                    project_id=project_id,
+                    session_id=session_id,
+                    model=model or None,
+                    previous_suggest=previous,
+                    for_suggest=True,
+                )
+            except session.StaleSessionError:
                 return {k: [] for k in EMPTY}
-            ask = session.forked_ask(
-                cleaned_scope, profile_id=profile_id, session_id=sid,
-                op="suggest_slots", label="Suggest slots",
-                include_parent_history=False, use_message_system_prompt=True,
-            )
+            got_suggest = res.get("suggest")
+            if isinstance(got_suggest, dict) and all(isinstance(got_suggest.get(k), list) for k in EMPTY):
+                return got_suggest
+            return {k: [] for k in EMPTY}
     ask = ask or ask_model
     key = suggest_key(prompt, model, previous)
     if cache is not None:
@@ -491,26 +498,24 @@ async def kind_of(prompt: str, start: int, end: int, ask: Optional[Ask] = None, 
                   session_id: Optional[str] = None) -> str:
     """The wider kind of the words at prompt[start:end] ("hairstyle" for "short bob"), for Add
     Variety; "" when there is nothing wider (the model says "none", or gives the words back) or it
-    can't be said. When `scope_key` is set, runs as an isolated fork under the tab's Fluent session
-    and bypasses the cross-session disk cache."""
+    can't be said. When `scope_key` is set, checks the session's parsed suggestions first (0 LLM
+    calls) and otherwise runs one quick follow-up turn on the Fluent parent session."""
     words = prompt[start:end].strip() if 0 <= start < end <= len(prompt) else ""
     if not words or _MARKS.search(words):
         return ""
-    from prompt_programs import session
+    from prompt_programs import session, unified_parse
     cleaned_scope = session.normalize_scope_key(scope_key)
     if cleaned_scope:
         cache = None
         if ask is None:
-            sid = session_id or await session.live_session_id(
-                cleaned_scope, profile_id=profile_id, project_id=project_id, create=True
-            )
-            if not sid:
-                return ""
-            words_preview = (words[:32] + "…") if len(words) > 32 else words
-            ask = session.forked_ask(
-                cleaned_scope, profile_id=profile_id, session_id=sid,
-                op="suggest_kind", label=f"Suggest kind: {words_preview}",
-                include_parent_history=False, use_message_system_prompt=True,
+            return await unified_parse.lookup_kind(
+                cleaned_scope,
+                prompt,
+                start,
+                end,
+                profile_id=profile_id,
+                project_id=project_id,
+                session_id=session_id,
             )
     ask = ask or ask_model
     key = hashlib.sha256(json.dumps([SUGGEST_VERSION, "kind", model, prompt, start, end],

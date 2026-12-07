@@ -673,6 +673,45 @@ async def stream_forked_turn(
             yield delta
 
 
+async def stream_persistent_fork(
+    profile_id: str,
+    parent_chat_id: int,
+    text: str,
+    *,
+    system_prompt: Optional[str] = None,
+    resume_fork_id: Optional[str] = None,
+    fork_state: Optional[dict] = None,
+    thinking: Optional[bool] = None,
+    max_tokens: Optional[int] = None,
+    temperature: Optional[float] = None,
+    meta_out: Optional[dict] = None,
+):
+    """Stream text deltas for a persistent, resumable fork off ``parent_chat_id``."""
+    from . import forks
+
+    async with contextlib.aclosing(
+        forks.stream_persistent_fork(
+            profile_id, parent_chat_id, text,
+            system_prompt=system_prompt,
+            resume_fork_id=resume_fork_id,
+            fork_state=fork_state,
+            thinking=thinking,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            meta_out=meta_out,
+        )
+    ) as stream:
+        async for delta in stream:
+            yield delta
+
+
+async def cleanup_persistent_fork(cleanup_meta: Optional[dict]) -> None:
+    """Remove persisted vendor artifacts for a retired child fork."""
+    from . import forks
+
+    await forks.cleanup_persistent_fork(cleanup_meta)
+
+
 def blocked(profile_id: str, chat) -> Optional[str]:
     """Why a turn of this scoped chat can't start now, or None."""
     spec = kind_of(chat)

@@ -86,6 +86,12 @@ class TextDelta:
 
 
 @dataclass(frozen=True)
+class ThinkingDelta:
+    """An incremental reasoning chunk streamed during an assistant message (liveness heartbeat)."""
+    text: str = ""
+
+
+@dataclass(frozen=True)
 class Reasoning:
     text: str
 

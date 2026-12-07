@@ -88,6 +88,7 @@ from .base import (
     Started,
     Text,
     TextDelta,
+    ThinkingDelta,
     ToolResultCommitted,
     ToolUse,
     TurnEnded,
@@ -1149,7 +1150,10 @@ class AcpSession:
                 self._emit(TextDelta(text=chunk))
         elif kind == "agent_thought_chunk":
             self._flush_text()
-            self._thought += _chunk_text(update.get("content"))
+            chunk = _chunk_text(update.get("content"))
+            self._thought += chunk
+            if self.spec.stream_deltas and chunk:
+                self._emit(ThinkingDelta())
         elif kind == "tool_call":
             self._flush_thought()
             self._flush_text()

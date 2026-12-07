@@ -1,21 +1,18 @@
 """The Fluent prompt session: a scoped chat of kind ``fluent``, one per tool tab.
 
 Unlike ``tool_screen`` (the user-facing prompt-assistant chat with editor tools),
-``fluent`` is a headless, tool-free scoped chat owned by the Fluent and
-ToolView generation pipeline:
+``fluent`` is a headless, tool-free scoped chat owned by the Fluent pipeline:
 
-- **Parent session** (``ask_parent``): sequential, context-bearing turns for one
-  tool tab — minors age reading, input-image role classification, and
-  non-deterministic element resolution. Kept compact so the parent history stays
-  fast and bounded.
-- **Throwaway forks** (``ask_forked`` / ``stream_forked``): parallel, isolated
-  single-turn forks off the parent chat (``scoped.run_forked_turn`` /
-  ``scoped.stream_forked_turn``) for slot/list reading, edit checks, editor
-  suggestions, slot variant writers (with live streaming when supported), and
-  per-image prompt finalize (improve / translate / Ideogram JSON). Stateless
-  calls pass ``include_parent_history=False`` and ``use_message_system_prompt=True``
-  so provider KV caches hit their dedicated system prompt while running fully in
-  parallel without contending on the parent lock.
+- **Parent session** (``ask_parent``): one unified conversational thread per tool
+  tab carrying the shared coding-agent system prompt + vocabulary catalog. Turn 1
+  parses the full template (slots, lists, ages, suggestions) in a single turn;
+  Turn 2+ applies map-shaped deltas on edits, and custom "Add Variety" lookups
+  run as quick follow-ups on the same parent.
+- **Persistent per-slot forks** (``stream_slot_fork``): forked once natively off
+  the parent chat (``include_parent_history=True``, inheriting the exact parent
+  system prompt for prefix KV-cache reuse) after the parent's parse turn finishes.
+  Turn 1 streams the full initial batch of variants in one turn; Turn 2+ ("More"
+  / top-up) resumes the exact same forked thread without spawning new forks.
 """
 from __future__ import annotations
 
@@ -44,23 +41,20 @@ _MAX_TRACE_CALLS_PER_SCOPE = 300
 _MAX_TRACE_TEXT_CHARS = 64_000
 
 SYSTEM_PROMPT = (
-    "You are Stimma's Fluent prompt-session assistant for one tool tab. "
-    "Across turns in this session, you read prompts and their variable <slot> parts, "
-    "check how edits affect slots, classify input-image roles (change vs reference), "
-    "resolve attached elements, suggest prompt improvements, and spawn isolated forks "
-    "to write slot variants or finalize individual generation prompts. "
-    "Always follow the specific task instructions and exact output format given in each message. "
-    "Return ONLY the requested output (JSON, JSONL, or prompt text) with no extra commentary."
+    "You're helping me author and iterate on a Fluent prompt program in Stimma. "
+    "Follow the template specification and output schema requested in each turn."
 )
 
 SEED = (
-    "We've been working on this tool tab's prompt in this Fluent session. "
-    "That earlier session isn't available anymore, so follow the task instructions in the message below."
+    "We've been working together on my Fluent prompt template in this workspace. "
+    "Our earlier thread isn't available anymore, so please follow the specification above "
+    "and handle my latest message below."
 )
 
 
 def system_prompt() -> str:
-    return SYSTEM_PROMPT
+    from prompt_programs.unified_parse import unified_system_prompt
+    return unified_system_prompt()
 
 
 scoped.register(scoped.Kind(
@@ -82,12 +76,16 @@ scoped.register(scoped.Kind(
 _parent_locks: Dict[Tuple[str, str], asyncio.Lock] = {}
 
 # Per-(profile_id, scope_key, session_id) in-memory session caches (cleared on end_session / chat rollover / reset):
-# - input roles classified by the parent chat for (norm_prompt, norm_instructions, count)
-# - session-local reader & ages caches so polls never re-ask inside the same session while
-#   still bypassing cross-session global disk caches and isolating rolled-over chats.
+# - input roles classified for (norm_prompt, norm_instructions, count)
+# - session-local reader & ages caches populated by unified_parse so polls never re-ask inside
+#   the same session while isolating rolled-over chats
+# - unified ParseState (stable slot/list IDs, delta readings, suggest cache, single-flight coalescing)
+# - persistent per-slot writer forks (1 fork per pool_key, resumed on "More" / top-up)
 _input_roles: Dict[Tuple[str, str, str], Dict[Tuple[str, str, int], List[Any]]] = {}
 _reader_cache: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
 _ages_cache: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+_parse_states: Dict[Tuple[str, str, str], Any] = {}
+_slot_forks: Dict[Tuple[str, str, str], Dict[str, Dict[str, Any]]] = {}
 _session_epochs: Dict[Tuple[str, str], int] = {}
 _teardown_epochs: Dict[Tuple[str, str], int] = {}
 _state_version: Dict[Tuple[str, str], int] = {}
@@ -104,7 +102,7 @@ _current_suggest_task: contextvars.ContextVar[Optional[asyncio.Task]] = contextv
 
 # Bounded per-(profile_id, scope_key) in-memory call trace for Developer Mode inspection.
 # Deliberately NOT cleared by end_session / clear_scope_state so ended sessions and their
-# ephemeral forks remain visible alongside the new live session. Cleared by reset() in tests.
+# forks remain visible alongside the new live session. Cleared by reset() in tests.
 _trace_store: "OrderedDict[Tuple[str, str], List[Dict[str, Any]]]" = OrderedDict()
 _trace_seq = itertools.count(1)
 _current_trace_meta: contextvars.ContextVar[Optional[Tuple[str, Optional[str]]]] = contextvars.ContextVar(
@@ -436,6 +434,62 @@ def ages_cache(
     return SessionCache(bucket, f"fluent-ages:{pid}:{scope_key}:{sid}", is_writable=writable)
 
 
+def parse_state(
+    scope_key: str,
+    *,
+    profile_id: Optional[str] = None,
+    session_id: Optional[str] = None,
+) -> Any:
+    """Return the per-session unified ``ParseState`` for ``(scope_key, session_id)``."""
+    from prompt_programs.unified_parse import ParseState
+
+    pid = _profile(profile_id)
+    cleaned = normalize_scope_key(scope_key) or scope_key
+    sid = session_id or ""
+    if session_id and not _is_session_current_sync(pid, cleaned, session_id):
+        return ParseState()
+    key = (pid, cleaned, sid)
+    state = _parse_states.get(key)
+    if state is None:
+        state = ParseState()
+        _parse_states[key] = state
+    return state
+
+
+def _schedule_fork_cleanup(metas: Sequence[Optional[dict]]) -> None:
+    """Schedule best-effort background cleanup of retired persistent slot forks."""
+    valid = [m for m in metas if isinstance(m, dict) and m.get("vendor_session_id")]
+    if not valid:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    async def _clean() -> None:
+        for meta in valid:
+            await scoped.cleanup_persistent_fork(meta)
+
+    loop.create_task(_clean())
+
+
+def slot_fork_state(
+    scope_key: str,
+    pool_key: str,
+    *,
+    profile_id: Optional[str] = None,
+    session_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Return the persistent per-slot fork record for ``pool_key``, if one exists."""
+    pid = _profile(profile_id)
+    cleaned = normalize_scope_key(scope_key) or scope_key
+    sid = session_id or ""
+    if session_id and not _is_session_current_sync(pid, cleaned, session_id):
+        return None
+    bucket = _slot_forks.get((pid, cleaned, sid))
+    return bucket.get(pool_key) if bucket else None
+
+
 def record_input_roles(
     scope_key: str,
     prompt: str,
@@ -572,6 +626,21 @@ def clear_scope_state(
     for store in (_input_roles, _reader_cache, _ages_cache):
         for k in [entry for entry in store if entry[:2] == key and (new_sid is None or entry[2] != new_sid)]:
             store.pop(k, None)
+    for k in [entry for entry in _parse_states if entry[:2] == key and (new_sid is None or entry[2] != new_sid)]:
+        st = _parse_states.pop(k, None)
+        if st is not None:
+            for t in list(getattr(st, "inflight", {}).values()):
+                if not t.done():
+                    t.cancel()
+    cleanup_metas: List[dict] = []
+    for k in [entry for entry in _slot_forks if entry[:2] == key and (new_sid is None or entry[2] != new_sid)]:
+        bucket = _slot_forks.pop(k, None) or {}
+        for rec in bucket.values():
+            meta = rec.get("cleanup_meta")
+            if isinstance(meta, dict):
+                cleanup_metas.append(meta)
+    if cleanup_metas:
+        _schedule_fork_cleanup(cleanup_metas)
     _last_chat_id.pop(key, None)
     _parent_locks.pop(key, None)
     _session_epochs[key] = _session_epochs.get(key, 0) + 1
@@ -875,6 +944,12 @@ def _infer_call_meta(
 ) -> Tuple[str, str]:
     blob = f"{system_text or ''}\n{user_text or ''}".lower()
     if kind == "parent":
+        if "updated my fluent template" in blob or "only what's new or changed" in blob:
+            return ("parse_prompt_delta", "Update parsed prompt (delta)")
+        if "parsedprompt" in blob or "analyze my fluent prompt template" in blob:
+            return ("parse_prompt", "Parse prompt")
+        if "want to add variety to it" in blob or "wider kind" in blob:
+            return ("suggest_kind", "Suggest kind")
         if "same_intent" in blob or "preserved" in blob or "prompt edit" in blob or "edit check" in blob:
             return ("edit_check", "Edit check")
         if "subject_ages" in blob or "minors" in blob or "depicts people" in blob or "age" in blob and "under 18" in blob:
@@ -969,6 +1044,8 @@ def _make_trace_entry(
     image_count: int,
     turn_index: Optional[int] = None,
     parent_turn_index: Optional[int] = None,
+    fork_id: Optional[str] = None,
+    fork_turn_index: Optional[int] = None,
     system_prompt_override: Optional[str] = None,
     status: str = "running",
     error: Optional[str] = None,
@@ -988,6 +1065,8 @@ def _make_trace_entry(
         "parent_turn_index": parent_turn_index,
         "parent_anchor_item_id": None,
         "user_item_id": None,
+        "fork_id": fork_id,
+        "fork_turn_index": fork_turn_index,
         "forked": False,
         "fork_mode": None,
         "fork_reason": None,
@@ -1667,6 +1746,272 @@ async def stream_forked(
             )
 
 
+async def stream_slot_fork(
+    scope_key: str,
+    pool_key: str,
+    text: str,
+    *,
+    profile_id: Optional[str] = None,
+    project_id: Optional[int] = None,
+    timeout: float = FORK_TIMEOUT_SECONDS,
+    expected_session_id: Optional[str] = None,
+    max_tokens: Optional[int] = None,
+    temperature: Optional[float] = None,
+    op: str = "variant_write",
+    label: Optional[str] = None,
+):
+    """Stream text deltas for a persistent per-slot fork off the tab's ``fluent`` parent chat.
+
+    Turn 1 forks natively off the parent chat with ``include_parent_history=True`` and
+    no system-prompt override so provider prompt caches hit the parent's exact prefix.
+    Turn 2+ ("More" / top-up) resumes the same forked thread without spawning a new fork.
+    """
+    pid = _profile(profile_id)
+    cleaned = normalize_scope_key(scope_key) or scope_key
+    key = (pid, cleaned)
+    eff_label = label or op.replace("_", " ").title()
+    expected_cid = _parse_chat_id_from_session(expected_session_id)
+    deadline = time.monotonic() + max(0.0, float(timeout))
+
+    def _remaining() -> float:
+        return deadline - time.monotonic()
+
+    def _record_stale(msg: str, cid: Optional[int] = None) -> None:
+        _append_trace_entry(pid, cleaned, _make_trace_entry(
+            kind="fork",
+            chat_id=cid if cid is not None else expected_cid,
+            op=op, label=eff_label,
+            request_system=None, request_text=text, image_count=0,
+            system_prompt_override=None,
+            status="stale", error=msg, error_code="stale_session",
+        ))
+
+    def _record_timeout(msg: str, cid: Optional[int] = None) -> None:
+        _append_trace_entry(pid, cleaned, _make_trace_entry(
+            kind="fork",
+            chat_id=cid if cid is not None else expected_cid,
+            op=op, label=eff_label,
+            request_system=None, request_text=text, image_count=0,
+            system_prompt_override=None,
+            status="timeout", error=msg, error_code="timeout",
+        ))
+
+    if expected_session_id:
+        if not _is_session_current_sync(pid, cleaned, expected_session_id):
+            msg = f"Fluent session {cleaned!r} is no longer {expected_session_id}"
+            _record_stale(msg)
+            raise StaleSessionError(msg)
+        pre_ver = _state_version.get(key, 0)
+        left = _remaining()
+        if left <= 0:
+            msg = f"Fluent slot fork timed out during session lookup after {timeout:g}s."
+            _record_timeout(msg)
+            raise asyncio.TimeoutError(msg)
+        try:
+            chat_id = await asyncio.wait_for(scoped.chat_for(pid, KIND, cleaned), timeout=left)
+        except asyncio.TimeoutError:
+            msg = f"Fluent slot fork timed out during session lookup after {timeout:g}s."
+            _record_timeout(msg)
+            raise asyncio.TimeoutError(msg) from None
+        if (
+            _ending_count.get(key, 0) > 0
+            or _state_version.get(key, 0) != pre_ver
+            or chat_id is None
+            or _is_fenced(key, chat_id)
+            or (expected_session_id.startswith("chat:") and f"chat:{chat_id}" != expected_session_id)
+        ):
+            msg = f"Fluent session {cleaned!r} chat ended or changed ({expected_session_id} -> {chat_id!r})"
+            _record_stale(msg)
+            raise StaleSessionError(msg)
+        _observe_chat_id(pid, cleaned, chat_id)
+    else:
+        left = _remaining()
+        if left <= 0:
+            msg = f"Fluent slot fork timed out before opening session ({timeout:g}s)."
+            _record_timeout(msg)
+            raise asyncio.TimeoutError(msg)
+        try:
+            chat_id = await asyncio.wait_for(_open_unfenced_chat(pid, cleaned, project_id), timeout=left)
+        except asyncio.TimeoutError:
+            msg = f"Fluent slot fork timed out while opening session after {timeout:g}s."
+            _record_timeout(msg)
+            raise asyncio.TimeoutError(msg) from None
+        except scoped.ScopeEnded as exc:
+            msg = f"Fluent session {cleaned!r} ended before slot fork could open"
+            _record_stale(msg)
+            raise StaleSessionError(msg) from exc
+        if chat_id is None or _ending_count.get(key, 0) > 0 or _is_fenced(key, chat_id):
+            msg = f"Fluent session {cleaned!r} is ending before slot fork"
+            _record_stale(msg, cid=chat_id if isinstance(chat_id, int) else None)
+            raise StaleSessionError(msg)
+        _observe_chat_id(pid, cleaned, chat_id)
+
+    sid = expected_session_id or f"chat:{chat_id}"
+    bucket = _slot_forks.setdefault((pid, cleaned, sid), {})
+    fork_rec = bucket.get(pool_key)
+    if fork_rec is None:
+        fork_rec = {
+            "fork_id": f"fork-{uuid.uuid4().hex[:8]}",
+            "pool_key": pool_key,
+            "lock": asyncio.Lock(),
+            "driver": None,
+            "vendor_session_id": None,
+            "pydantic_messages": None,
+            "cleanup_meta": None,
+            "turn_count": 0,
+            "fixed": "",
+        }
+        bucket[pool_key] = fork_rec
+
+    slot_lock: asyncio.Lock = fork_rec["lock"]
+    wait_lock = _remaining()
+    if wait_lock <= 0:
+        msg = f"Fluent slot fork timed out waiting for slot lock ({timeout:g}s)."
+        _record_timeout(msg, cid=chat_id)
+        raise asyncio.TimeoutError(msg)
+    try:
+        await asyncio.wait_for(slot_lock.acquire(), timeout=wait_lock)
+    except asyncio.TimeoutError:
+        msg = f"Fluent slot fork timed out waiting for slot lock after {timeout:g}s."
+        _record_timeout(msg, cid=chat_id)
+        raise asyncio.TimeoutError(msg) from None
+
+    try:
+        if expected_session_id and not _is_session_current_sync(pid, cleaned, expected_session_id):
+            msg = f"Fluent session {cleaned!r} ended while waiting for slot fork lock"
+            _record_stale(msg, cid=chat_id)
+            raise StaleSessionError(msg)
+
+        resume_fork_id = fork_rec.get("vendor_session_id")
+        fork_turn_index = int(fork_rec.get("turn_count") or 0) + 1
+        started_mono = time.monotonic()
+        entry = _append_trace_entry(pid, cleaned, _make_trace_entry(
+            kind="fork", chat_id=chat_id, op=op, label=eff_label,
+            request_system=None, request_text=text, image_count=0,
+            parent_turn_index=None,
+            fork_id=fork_rec["fork_id"],
+            fork_turn_index=fork_turn_index,
+            system_prompt_override=None,
+            status="running",
+        ))
+        meta_out: Dict[str, Any] = {}
+        chunks: List[str] = []
+        collected_chars = 0
+        yielded = False
+        finished = False
+
+        def _apply_meta() -> None:
+            if meta_out.get("driver"):
+                entry["driver"] = meta_out["driver"]
+            if meta_out.get("model"):
+                entry["model"] = meta_out["model"]
+            entry["forked"] = bool(meta_out.get("forked", False))
+            if meta_out.get("fork_mode") is not None:
+                entry["fork_mode"] = meta_out["fork_mode"]
+            if meta_out.get("fork_reason") is not None:
+                entry["fork_reason"] = meta_out["fork_reason"]
+            if meta_out.get("vendor_session_id"):
+                entry["vendor_session_id"] = meta_out["vendor_session_id"]
+            ptc = meta_out.get("parent_turn_count")
+            if isinstance(ptc, int):
+                entry["parent_turn_index"] = ptc
+            anchor_id = meta_out.get("parent_anchor_item_id")
+            if isinstance(anchor_id, int):
+                entry["parent_anchor_item_id"] = anchor_id
+
+        try:
+            async with contextlib.aclosing(
+                scoped.stream_persistent_fork(
+                    pid,
+                    chat_id,
+                    text,
+                    system_prompt=None,
+                    resume_fork_id=resume_fork_id,
+                    fork_state=fork_rec,
+                    thinking=False,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    meta_out=meta_out,
+                )
+            ) as stream:
+                meta_applied = False
+                async for delta in stream:
+                    if not meta_applied and meta_out:
+                        _apply_meta()
+                        meta_applied = True
+                    if delta:
+                        yielded = True
+                        if collected_chars < _MAX_TRACE_TEXT_CHARS:
+                            chunks.append(delta)
+                            collected_chars += len(delta)
+                    yield delta
+            if yielded:
+                fork_rec["turn_count"] = fork_turn_index
+        except LookupError as exc:
+            msg = f"Fluent session {cleaned!r} parent chat {chat_id} ended before slot fork"
+            _apply_meta()
+            _finish_trace_entry(entry, started_mono, status="stale", error=msg, error_code="stale_session")
+            finished = True
+            raise StaleSessionError(msg) from exc
+        except scoped.TurnFailed as exc:
+            res = exc.result
+            code = res.error_code or "llm_unavailable"
+            status = "timeout" if (code in ("timeout", "timed_out") or res.outcome == "timeout") else "error"
+            _apply_meta()
+            _finish_trace_entry(
+                entry, started_mono, status=status,
+                response_text="".join(chunks) or res.text or None,
+                error=res.error or f"Fluent slot fork failed ({res.outcome}).",
+                error_code=code, result=res,
+            )
+            finished = True
+            _raise_turn_error(exc)
+        except asyncio.CancelledError:
+            _apply_meta()
+            _finish_trace_entry(
+                entry, started_mono, status="canceled",
+                response_text="".join(chunks) or None,
+                error="Cancelled", error_code="canceled",
+            )
+            finished = True
+            raise
+        except asyncio.TimeoutError as exc:
+            msg = str(exc) or f"Fluent slot fork timed out after {timeout:g}s."
+            _apply_meta()
+            _finish_trace_entry(
+                entry, started_mono, status="timeout",
+                response_text="".join(chunks) or None,
+                error=msg, error_code="timeout",
+            )
+            finished = True
+            raise
+        except Exception as exc:
+            _apply_meta()
+            _finish_trace_entry(
+                entry, started_mono, status="error",
+                response_text="".join(chunks) or None,
+                error=str(exc) or type(exc).__name__, error_code=type(exc).__name__,
+            )
+            finished = True
+            raise
+        finally:
+            if not finished:
+                _apply_meta()
+                _finish_trace_entry(
+                    entry, started_mono,
+                    status="completed" if yielded else "canceled",
+                    response_text="".join(chunks) or None,
+                )
+            # If the scope ended while this fork was running, clean up any newly created vendor fork immediately.
+            if not _is_session_current_sync(pid, cleaned, sid):
+                meta = fork_rec.get("cleanup_meta")
+                if isinstance(meta, dict):
+                    _schedule_fork_cleanup([meta])
+                    fork_rec["cleanup_meta"] = None
+    finally:
+        slot_lock.release()
+
+
 def parent_ask(
     scope_key: str,
     *,
@@ -1958,7 +2303,7 @@ async def inspect_scope(
         return {
             "scope_key": "",
             "profile_id": pid,
-            "system_prompt": SYSTEM_PROMPT,
+            "system_prompt": system_prompt(),
             "live_session_id": None,
             "live_chat_id": None,
             "sessions": [],
@@ -2149,7 +2494,7 @@ async def inspect_scope(
     return {
         "scope_key": cleaned,
         "profile_id": pid,
-        "system_prompt": SYSTEM_PROMPT,
+        "system_prompt": system_prompt(),
         "live_session_id": f"chat:{live_chat_id}" if live_chat_id is not None else None,
         "live_chat_id": live_chat_id,
         "sessions": sessions_out,
@@ -2192,6 +2537,18 @@ def reset() -> None:
         if not task.done():
             _canceled_suggest_tasks.add(task)
             task.cancel()
+    for st in list(_parse_states.values()):
+        for t in list(getattr(st, "inflight", {}).values()):
+            if not t.done():
+                t.cancel()
+    cleanup_metas: List[dict] = []
+    for bucket in list(_slot_forks.values()):
+        for rec in bucket.values():
+            meta = rec.get("cleanup_meta")
+            if isinstance(meta, dict):
+                cleanup_metas.append(meta)
+    if cleanup_metas:
+        _schedule_fork_cleanup(cleanup_metas)
     _suggest_tasks.clear()
     _suggest_task_chat.clear()
     _canceled_suggest_tasks.clear()
@@ -2199,6 +2556,8 @@ def reset() -> None:
     _input_roles.clear()
     _reader_cache.clear()
     _ages_cache.clear()
+    _parse_states.clear()
+    _slot_forks.clear()
     _session_epochs.clear()
     _teardown_epochs.clear()
     _state_version.clear()
@@ -2230,13 +2589,16 @@ __all__ = [
     "live_session_id",
     "normalize_scope_key",
     "parent_ask",
+    "parse_state",
     "reader_cache",
     "record_input_roles",
     "reset",
     "run_scoped_suggest",
     "scope_epoch",
     "scope_generation",
+    "slot_fork_state",
     "stream_forked",
+    "stream_slot_fork",
     "system_prompt",
     "trace_call",
 ]

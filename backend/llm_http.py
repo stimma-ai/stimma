@@ -1643,9 +1643,11 @@ _NO_STREAM: set = set()
 
 
 async def astream_chat(*, model, messages, api_key=None, api_base=None, thinking=None, cacheable=False,
-                       session_id=None, provider_kind=None, **kwargs):
+                       session_id=None, provider_kind=None, emit_thinking_heartbeat=False, **kwargs):
     """Stream an OpenAI-compatible /chat/completions reply: an async iterator of its text deltas
-    (reasoning deltas are never yielded). Raises StreamUnsupported before any delta when this
+    (reasoning deltas are never yielded; when ``emit_thinking_heartbeat=True``, reasoning deltas
+    yield an empty string ``""`` so callers enforcing a first-token deadline know the model is
+    actively thinking). Raises StreamUnsupported before any delta when this
     provider has no streamed chat path here (native OpenAI Responses, ChatGPT, Anthropic), when
     the endpoint refused a streamed request, or when it answered without streaming; the caller
     asks for the whole reply instead. It sets no deadline of its own: the caller enforces them
@@ -1693,9 +1695,14 @@ async def astream_chat(*, model, messages, api_key=None, api_base=None, thinking
                     if isinstance(ev, dict) and ev.get("error"):
                         raise LLMStreamError(str(ev["error"])[:300])
                     for ch in (ev.get("choices") or []) if isinstance(ev, dict) else []:
-                        txt = (ch.get("delta") or {}).get("content")
+                        delta = ch.get("delta") or {}
+                        txt = delta.get("content")
                         if txt:
                             yield str(txt)
+                        elif emit_thinking_heartbeat and any(
+                            delta.get(k) for k in ("reasoning_content", "reasoning", "thinking")
+                        ):
+                            yield ""
     except httpx.RequestError as e:
         target = "Stimma" if is_stimma_cloud else f"the LLM endpoint at {api_base}"
         raise LLMConnectionError(f"Couldn't connect to {target}: {str(e).strip() or type(e).__name__}",
