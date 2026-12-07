@@ -119,14 +119,32 @@ def cache_for(profile_id: Optional[str]) -> NarrowCache:
 
 
 def _json_object(reply: str) -> Optional[Dict[str, Any]]:
-    m = re.search(r"\{.*\}", reply or "", re.S)
-    if not m:
+    text = reply or ""
+    m = re.search(r"\{.*\}", text, re.S)
+    if m:
+        try:
+            got = json.loads(m.group(0))
+            if isinstance(got, dict):
+                return got
+        except ValueError:
+            pass
+    # Fallback when prose after/before the JSON contains stray braces.
+    decoder = json.JSONDecoder()
+    candidates: List[Dict[str, Any]] = []
+    idx = text.find("{")
+    while idx != -1:
+        try:
+            parsed, end = decoder.raw_decode(text, idx)
+        except ValueError:
+            idx = text.find("{", idx + 1)
+            continue
+        if isinstance(parsed, dict):
+            candidates.append(parsed)
+        idx = text.find("{", end)
+    if not candidates:
         return None
-    try:
-        got = json.loads(m.group(0))
-    except ValueError:
-        return None
-    return got if isinstance(got, dict) else None
+    preferred = [c for c in candidates if "phrases" in c or "medium" in c]
+    return preferred[-1] if preferred else candidates[-1]
 
 
 def _blocked(prompt: str) -> Tuple[List[Span], List[Span]]:
@@ -435,9 +453,10 @@ async def suggest(prompt: str, ask: Optional[Ask] = None, cache: Optional[Narrow
             )
             if not sid:
                 return {k: [] for k in EMPTY}
-            ask = session.parent_ask(
+            ask = session.forked_ask(
                 cleaned_scope, profile_id=profile_id, session_id=sid,
                 op="suggest_slots", label="Suggest slots",
+                include_parent_history=False, use_message_system_prompt=True,
             )
     ask = ask or ask_model
     key = suggest_key(prompt, model, previous)
@@ -472,8 +491,8 @@ async def kind_of(prompt: str, start: int, end: int, ask: Optional[Ask] = None, 
                   session_id: Optional[str] = None) -> str:
     """The wider kind of the words at prompt[start:end] ("hairstyle" for "short bob"), for Add
     Variety; "" when there is nothing wider (the model says "none", or gives the words back) or it
-    can't be said. When `scope_key` is set, runs in the tab's Fluent parent session and bypasses
-    the cross-session disk cache."""
+    can't be said. When `scope_key` is set, runs as an isolated fork under the tab's Fluent session
+    and bypasses the cross-session disk cache."""
     words = prompt[start:end].strip() if 0 <= start < end <= len(prompt) else ""
     if not words or _MARKS.search(words):
         return ""
@@ -488,9 +507,10 @@ async def kind_of(prompt: str, start: int, end: int, ask: Optional[Ask] = None, 
             if not sid:
                 return ""
             words_preview = (words[:32] + "…") if len(words) > 32 else words
-            ask = session.parent_ask(
+            ask = session.forked_ask(
                 cleaned_scope, profile_id=profile_id, session_id=sid,
                 op="suggest_kind", label=f"Suggest kind: {words_preview}",
+                include_parent_history=False, use_message_system_prompt=True,
             )
     ask = ask or ask_model
     key = hashlib.sha256(json.dumps([SUGGEST_VERSION, "kind", model, prompt, start, end],
@@ -505,8 +525,11 @@ async def kind_of(prompt: str, start: int, end: int, ask: Optional[Ask] = None, 
                           project_id, KIND_TOKENS)
     except session.StaleSessionError:
         return ""
-    first = str(reply or "").strip().splitlines()[0] if str(reply or "").strip() else ""
+    lines = [ln.strip() for ln in str(reply or "").strip().splitlines() if ln.strip()]
+    first = lines[0] if lines else ""
     kind = _kind(first.strip().strip('"\'').strip(".").strip('"\''))
+    if not kind and len(lines) > 1:
+        kind = _kind(lines[-1].strip().strip('"\'').strip(".").strip('"\''))
     # "none" is the answer that there is nothing wider; so is the words given back.
     if kind.lower() in (NO_KIND, words.lower()):
         kind = ""

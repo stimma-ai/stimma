@@ -513,11 +513,16 @@ class PydanticSession:
         self._floor = 0  # chat items at or before this id are left out (a scoped chat's fresh start)
         self._snapshot_upto: Optional[int] = None
         self._snapshot_exclude: Optional[set[int]] = None
+        self._include_history = True
+        self._max_tokens: Optional[int] = None
+        self._temperature: Optional[float] = None
 
     # -- what the actor calls --------------------------------------------------
 
     def begin_turn(self, *, system_prompt: str, agent_context: str, floor: int = 0,
-                   upto: Optional[int] = None, exclude: Optional[set[int]] = None) -> None:
+                   upto: Optional[int] = None, exclude: Optional[set[int]] = None,
+                   include_history: bool = True, max_tokens: Optional[int] = None,
+                   temperature: Optional[float] = None) -> None:
         self._system_prompt = system_prompt
         self._agent_context = agent_context
         self._floor = floor
@@ -527,6 +532,9 @@ class PydanticSession:
         self._exclude = set()
         self._snapshot_upto = upto
         self._snapshot_exclude = set(exclude) if exclude is not None else None
+        self._include_history = include_history
+        self._max_tokens = max_tokens if (isinstance(max_tokens, int) and max_tokens > 0) else None
+        self._temperature = float(temperature) if isinstance(temperature, (int, float)) else None
         self._states.clear()
         self._squeezed.clear()
         self._squeezed_code.clear()
@@ -642,7 +650,7 @@ class PydanticSession:
                         self._finished = False
                         prompt = [p.content for p in self._steer_parts(steers)]
                         continue
-                    if self._finished:
+                    if self._finished or self.max_steps <= 1:
                         break
                     nudge = repair.nudge_for(last, unfinished=self._unfinished)
                     if nudge and not nudged:
@@ -797,13 +805,23 @@ class PydanticSession:
                                       json_schema=s["function"]["parameters"], takes_ctx=True,
                                       sequential=s["function"]["name"] not in self._read_only)
                      for s in schemas]
-            model = repair.RepairModel(StimmaModel(self), visible=self._visible, on_finish=self._finish_requested)
+            allow_incomplete = not (self.ephemeral or (self.scoped and self.max_steps <= 1))
+            model = repair.RepairModel(
+                StimmaModel(self),
+                visible=self._visible,
+                on_finish=self._finish_requested,
+                allow_incomplete_text=allow_incomplete,
+            )
             self._agent = Agent(model, tools=tools, output_type=str, retries=1)
         return self._agent
 
     async def _mark_history(self) -> None:
         """Fix what this turn's history is, before it starts: every chat item so far, except the
         ones still waiting to go out as input (this turn's own go out as its prompt)."""
+        if not self._include_history:
+            self._upto = 0
+            self._exclude = set()
+            return
         if self._snapshot_upto is not None:
             self._upto = self._snapshot_upto
             self._exclude = set(self._snapshot_exclude or ())
@@ -823,6 +841,9 @@ class PydanticSession:
     async def _prefix_messages(self) -> list[dict]:
         """The conversation before this turn, rebuilt from chat items the way Stimma's own loop did."""
         if self._prefix is not None:
+            return self._prefix
+        if not self._include_history:
+            self._prefix = [{"role": "system", "content": self._system_prompt}] if self._system_prompt else []
             return self._prefix
         from sqlalchemy import select
 
@@ -1019,11 +1040,34 @@ class PydanticSession:
                 outgoing = self._fit([*prefix, *tail], window, overhead)
                 self._going_out()
                 try:
+                    budget = max_output_tokens(window, getattr(config, "max_output_tokens", None))
+                    eff_max_tokens = (
+                        min(self._max_tokens, budget)
+                        if (self._max_tokens is not None and self._max_tokens > 0)
+                        else budget
+                    )
                     resp = await llm_completion(
                         config, outgoing, tools=tools, cacheable=True,
-                        max_tokens=max_output_tokens(window, getattr(config, "max_output_tokens", None)),
+                        max_tokens=eff_max_tokens,
+                        temperature=self._temperature,
                         session_id=f"chat-{self.chat_id}", small_call=False,
                         **agent_llm_options(enable_thinking=self.thinking))
+                    if (
+                        self._max_tokens is not None
+                        and not resp.content
+                        and not resp.tool_calls
+                        and resp.thinking
+                        and getattr(resp.finish_reason, "value", str(resp.finish_reason)) == "length"
+                    ):
+                        retry_budget = min(budget, max(2048, eff_max_tokens * 4))
+                        if retry_budget > eff_max_tokens:
+                            self._going_out()
+                            resp = await llm_completion(
+                                config, outgoing, tools=tools, cacheable=True,
+                                max_tokens=retry_budget,
+                                temperature=self._temperature,
+                                session_id=f"chat-{self.chat_id}", small_call=False,
+                                **agent_llm_options(enable_thinking=self.thinking))
                 except Exception as exc:
                     if self.ephemeral and provider_kind == "chatgpt":
                         from .. import plan_pacing

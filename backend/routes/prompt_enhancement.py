@@ -1366,20 +1366,18 @@ async def _complete_enhancement_text(
     scoped chat (when ``scope_key`` is set) or via standalone ``llm_complete_text``."""
     if scope_key:
         from prompt_programs import session as fluent_session
+        kwargs = {
+            "project_id": project_id,
+            "expected_session_id": expected_session_id,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "include_parent_history": False,
+            "use_message_system_prompt": True,
+        }
         if trace_op:
             with fluent_session.trace_call(trace_op, trace_label):
-                return await fluent_session.ask_forked(
-                    scope_key,
-                    messages,
-                    project_id=project_id,
-                    expected_session_id=expected_session_id,
-                )
-        return await fluent_session.ask_forked(
-            scope_key,
-            messages,
-            project_id=project_id,
-            expected_session_id=expected_session_id,
-        )
+                return await fluent_session.ask_forked(scope_key, messages, **kwargs)
+        return await fluent_session.ask_forked(scope_key, messages, **kwargs)
     return await llm_complete_text(
         config=llm_config,
         messages=messages,

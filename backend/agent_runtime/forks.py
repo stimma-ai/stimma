@@ -595,6 +595,9 @@ async def run_forked_turn(
     system_prompt: Optional[str] = None,
     max_steps: Optional[int] = None,
     thinking: Optional[bool] = None,
+    max_tokens: Optional[int] = None,
+    temperature: Optional[float] = None,
+    include_parent_history: bool = True,
     timeout: float = FORK_TIMEOUT_SECONDS,
 ):
     """Run an ephemeral, isolated single-turn fork off ``parent_chat_id``.
@@ -628,19 +631,28 @@ async def run_forked_turn(
             prompt = system_prompt if system_prompt is not None else await prompts.system_prompt(db_session, chat)
             workspace = str(execution_workspace_dir(chat))
             scope = tool_scope(chat)
-            floor = scoped.history_floor(chat)
-            upto = int(await db_session.scalar(select(func.coalesce(func.max(ChatItem.id), 0))
-                                               .where(ChatItem.chat_id == parent_chat_id)) or 0)
-            exclude = set((await db_session.execute(select(RuntimeInput.source_item_id).where(
-                RuntimeInput.chat_id == parent_chat_id,
-                RuntimeInput.state.in_(("queued", "sent", "dropped")),
-                RuntimeInput.source_item_id.is_not(None),
-            ))).scalars().all())
-            all_history = await seeding.history(db_session, parent_chat_id)
-            parent_revision = seeding.revision(all_history)
-            prior_items = [i for i in all_history if i.id > floor and i.id <= upto and i.id not in exclude]
-            claude_row = await sessions.current(db_session, parent_chat_id, driver="claude") if route.kind == "claude" else None
-            acp_row = await sessions.current(db_session, parent_chat_id, driver="antigravity") if route.kind == "antigravity" else None
+            if include_parent_history:
+                floor = scoped.history_floor(chat)
+                upto = int(await db_session.scalar(select(func.coalesce(func.max(ChatItem.id), 0))
+                                                   .where(ChatItem.chat_id == parent_chat_id)) or 0)
+                exclude = set((await db_session.execute(select(RuntimeInput.source_item_id).where(
+                    RuntimeInput.chat_id == parent_chat_id,
+                    RuntimeInput.state.in_(("queued", "sent", "dropped")),
+                    RuntimeInput.source_item_id.is_not(None),
+                ))).scalars().all())
+                all_history = await seeding.history(db_session, parent_chat_id)
+                parent_revision = seeding.revision(all_history)
+                prior_items = [i for i in all_history if i.id > floor and i.id <= upto and i.id not in exclude]
+                claude_row = await sessions.current(db_session, parent_chat_id, driver="claude") if route.kind == "claude" else None
+                acp_row = await sessions.current(db_session, parent_chat_id, driver="antigravity") if route.kind == "antigravity" else None
+            else:
+                floor = 0
+                upto = 0
+                exclude = set()
+                parent_revision = ""
+                prior_items = []
+                claude_row = None
+                acp_row = None
 
         eff_thinking = thinking if thinking is not None else (kind.thinking if kind is not None else True)
         eff_max_steps = max_steps if max_steps is not None else (kind.max_steps if kind is not None else None)
@@ -661,7 +673,8 @@ async def run_forked_turn(
                 parent_row=claude_row, parent_revision=parent_revision,
                 parent_busy=parent_busy, prior_items=prior_items,
                 parent_turn_count=parent_turn_count,
-                parent_anchor_item_id=parent_anchor_item_id, timeout=timeout,
+                parent_anchor_item_id=parent_anchor_item_id,
+                include_parent_history=include_parent_history, timeout=timeout,
             )
 
         if route.kind == "antigravity":
@@ -674,7 +687,8 @@ async def run_forked_turn(
                 parent_row=acp_row, parent_revision=parent_revision,
                 parent_busy=parent_busy, prior_items=prior_items,
                 parent_turn_count=parent_turn_count,
-                parent_anchor_item_id=parent_anchor_item_id, timeout=timeout,
+                parent_anchor_item_id=parent_anchor_item_id,
+                include_parent_history=include_parent_history, timeout=timeout,
             )
 
         return await _run_pydantic_fork(
@@ -686,8 +700,97 @@ async def run_forked_turn(
             exclude=exclude, prior_items=prior_items,
             parent_turn_count=parent_turn_count,
             parent_anchor_item_id=parent_anchor_item_id, thinking=eff_thinking,
-            max_steps=eff_max_steps, timeout=timeout,
+            max_steps=eff_max_steps, max_tokens=max_tokens, temperature=temperature,
+            include_parent_history=include_parent_history, timeout=timeout,
         )
+
+
+async def stream_forked_turn(
+    profile_id: str,
+    parent_chat_id: int,
+    text: str,
+    *,
+    system_prompt: Optional[str] = None,
+    thinking: Optional[bool] = None,
+    max_tokens: Optional[int] = None,
+    temperature: Optional[float] = None,
+    meta_out: Optional[dict] = None,
+):
+    """Stream text deltas for an isolated, tool-free single-turn fork off ``parent_chat_id``.
+
+    Raises ``llm_http.StreamUnsupported`` before yielding any delta when the chat's
+    driver or provider does not support streaming here (Claude, Antigravity, ChatGPT,
+    native OpenAI Responses, Anthropic), so callers can fall back to ``run_forked_turn``.
+    """
+    from core.profile_context import ProfileScope
+    from database import Chat
+    from llm import llm_stream_text
+    from llm_correlation import llm_correlation_context
+    from llm_http import StreamUnsupported
+    from llm_resolver import ephemeral_plan_pacing, get_chat_llm_config, get_effective_llm_config
+
+    from . import scoped
+
+    with ProfileScope(profile_id):
+        async with _db(profile_id).async_session_maker() as db_session:
+            chat = await db_session.get(Chat, parent_chat_id)
+            if chat is None or chat.deleted_at is not None:
+                raise LookupError("no such chat")
+            route = await chat_route(db_session, chat)
+            if route is None:
+                raise scoped.TurnFailed(scoped.TurnResult(
+                    chat_id=parent_chat_id, outcome="error",
+                    error="No model configured.", error_code="not_configured",
+                ))
+            kind = scoped.kind_of(chat)
+            prompt = system_prompt if system_prompt is not None else await prompts.system_prompt(db_session, chat)
+
+        if route.kind in ("claude", "antigravity"):
+            raise StreamUnsupported(route.kind)
+
+        eff_thinking = thinking if thinking is not None else (kind.thinking if kind is not None else False)
+        agent_context = kind.correlation if kind is not None else "main"
+        driver_name = getattr(route, "kind", None) or "pydantic_ai"
+        model_name = getattr(route, "model_slug", None) or getattr(route, "model_id", None)
+        if meta_out is not None:
+            meta_out.update({
+                "driver": driver_name,
+                "model": model_name,
+                "forked": False,
+                "fork_mode": "isolated_stream",
+                "fork_reason": None,
+                "parent_turn_count": 0,
+                "parent_anchor_item_id": None,
+            })
+
+        with ephemeral_plan_pacing():
+            if route.role == "agent":
+                config = await get_chat_llm_config(route.model_slug, role="agent", effort=route.effort)
+            else:
+                config = await get_effective_llm_config(route.role, route.project_id)
+            if getattr(config, "provider_kind", None) in ("openai", "chatgpt", "anthropic"):
+                raise StreamUnsupported(getattr(config, "provider_kind", None) or "provider")
+            messages: list[dict] = []
+            if prompt:
+                messages.append({"role": "system", "content": prompt})
+            messages.append({"role": "user", "content": text})
+            eff_max = max_tokens if (isinstance(max_tokens, int) and max_tokens > 0) else 1500
+            eff_temp = float(temperature) if isinstance(temperature, (int, float)) else 0.3
+            import contextlib
+            with llm_correlation_context(agent_context, chat_id=parent_chat_id):
+                async with contextlib.aclosing(
+                    llm_stream_text(
+                        config,
+                        messages,
+                        max_tokens=eff_max,
+                        temperature=eff_temp,
+                        enable_thinking=bool(eff_thinking),
+                        cacheable=True,
+                        session_id=f"chat-{parent_chat_id}",
+                    )
+                ) as stream:
+                    async for delta in stream:
+                        yield delta
 
 
 def _finish_fork_result(
@@ -749,6 +852,9 @@ async def _run_pydantic_fork(
     parent_anchor_item_id: Optional[int] = None,
     thinking: bool,
     max_steps: Optional[int],
+    max_tokens: Optional[int] = None,
+    temperature: Optional[float] = None,
+    include_parent_history: bool = True,
     timeout: float,
 ):
     from .drivers.pydantic_ai import MAX_STEPS, PydanticSession
@@ -756,8 +862,14 @@ async def _run_pydantic_fork(
 
     driver_name = getattr(route, "kind", None) or "pydantic_ai"
     model_name = getattr(route, "model_slug", None) or getattr(route, "model_id", None)
-    fork_mode = "prefix_snapshot" if prior_items else "fresh"
-    fork_reason = None if prior_items else "no_parent_history"
+    if not include_parent_history:
+        fork_mode = "isolated"
+        fork_reason = None
+        forked = False
+    else:
+        fork_mode = "prefix_snapshot" if prior_items else "fresh"
+        fork_reason = None if prior_items else "no_parent_history"
+        forked = bool(prior_items)
 
     _token, grant = grants.issue_fork(
         profile_id=profile_id, chat_id=parent_chat_id, workspace_dir=workspace,
@@ -776,6 +888,8 @@ async def _run_pydantic_fork(
     session.begin_turn(
         system_prompt=system_prompt, agent_context=agent_context,
         floor=floor, upto=upto, exclude=exclude,
+        include_history=include_parent_history,
+        max_tokens=max_tokens, temperature=temperature,
     )
     prompt_text = _compose_fork_prompt(text, ctx_block=ctx_block)
     try:
@@ -790,7 +904,7 @@ async def _run_pydantic_fork(
             chat_id=parent_chat_id, outcome="error",
             error="The forked turn timed out.", error_code="timeout",
             tool_calls=hosts.grant_tool_calls(grant.grant_id),
-            forked=bool(prior_items),
+            forked=forked,
             driver=driver_name, model=model_name, fork_mode=fork_mode, fork_reason=fork_reason,
             parent_turn_count=parent_turn_count, parent_anchor_item_id=parent_anchor_item_id,
         )) from None
@@ -802,7 +916,7 @@ async def _run_pydantic_fork(
             grants.revoke_grant(grant.grant_id)
     return _finish_fork_result(
         parent_chat_id, last_text, turn_error, tool_calls,
-        forked=bool(prior_items), driver=driver_name, model=model_name,
+        forked=forked, driver=driver_name, model=model_name,
         fork_mode=fork_mode, fork_reason=fork_reason, parent_turn_count=parent_turn_count,
         parent_anchor_item_id=parent_anchor_item_id,
     )
@@ -827,6 +941,7 @@ async def _run_claude_fork(
     prior_items: list,
     parent_turn_count: int = 0,
     parent_anchor_item_id: Optional[int] = None,
+    include_parent_history: bool = True,
     timeout: float,
 ):
     from ai_connections import claude_launch
@@ -858,17 +973,20 @@ async def _run_claude_fork(
     bind = sessions.binding(profile_id, route.provider_id, f"{config}|{account or 'unknown-' + uuid.uuid4().hex}")
 
     fallback_reason: Optional[str] = None
-    if parent_busy:
-        fallback_reason = "parent_busy"
-    elif parent_row is None:
-        fallback_reason = "no_parent_session"
+    if not include_parent_history:
+        can_fork = False
     else:
-        stale_reason = sessions.needs_fresh(parent_row, bind=bind, revision=parent_revision)
-        if stale_reason is not None:
-            fallback_reason = f"stale:{stale_reason}"
-        elif not Path(sessions.transcript_files(config, workspace, parent_row.vendor_session_id)[0]).is_file():
-            fallback_reason = "missing_transcript"
-    can_fork = fallback_reason is None
+        if parent_busy:
+            fallback_reason = "parent_busy"
+        elif parent_row is None:
+            fallback_reason = "no_parent_session"
+        else:
+            stale_reason = sessions.needs_fresh(parent_row, bind=bind, revision=parent_revision)
+            if stale_reason is not None:
+                fallback_reason = f"stale:{stale_reason}"
+            elif not Path(sessions.transcript_files(config, workspace, parent_row.vendor_session_id)[0]).is_file():
+                fallback_reason = "missing_transcript"
+        can_fork = fallback_reason is None
 
     token, grant = grants.issue_fork(
         profile_id=profile_id, chat_id=parent_chat_id, workspace_dir=workspace,
@@ -897,6 +1015,8 @@ async def _run_claude_fork(
         )
 
     def _fork_meta(used_native: bool) -> tuple[str, Optional[str]]:
+        if not include_parent_history:
+            return "isolated", None
         if used_native:
             return "native_fork", None
         if prior_items:
@@ -1015,6 +1135,7 @@ async def _run_acp_fork(
     prior_items: list,
     parent_turn_count: int = 0,
     parent_anchor_item_id: Optional[int] = None,
+    include_parent_history: bool = True,
     timeout: float,
 ):
     from ai_connections.antigravity import provider as agy
@@ -1069,19 +1190,24 @@ async def _run_acp_fork(
         same_store = src_store is not None and src_store.key() == store.key()
 
     fallback_reason: Optional[str] = None
-    if parent_busy:
-        fallback_reason = "parent_busy"
-    elif parent_row is None:
-        fallback_reason = "no_parent_session"
-    elif not same_store:
-        fallback_reason = "different_store"
+    if not include_parent_history:
+        can_fork = False
     else:
-        stale_reason = sessions.needs_fresh(parent_row, bind=bind, revision=parent_revision)
-        if stale_reason is not None:
-            fallback_reason = f"stale:{stale_reason}"
-    can_fork = fallback_reason is None
+        if parent_busy:
+            fallback_reason = "parent_busy"
+        elif parent_row is None:
+            fallback_reason = "no_parent_session"
+        elif not same_store:
+            fallback_reason = "different_store"
+        else:
+            stale_reason = sessions.needs_fresh(parent_row, bind=bind, revision=parent_revision)
+            if stale_reason is not None:
+                fallback_reason = f"stale:{stale_reason}"
+        can_fork = fallback_reason is None
 
     def _fork_meta(used_native: bool) -> tuple[str, Optional[str]]:
+        if not include_parent_history:
+            return "isolated", None
         if used_native:
             return "native_fork", None
         if prior_items:

@@ -196,9 +196,12 @@ async def stream_writer(messages: List[Dict[str, Any]], project_id: Optional[int
 
     cfg = await get_effective_llm_config("tool_assistant", project_id)
     with llm_correlation_context("prompt-program"):
-        async for delta in llm_stream_text(cfg, messages, max_tokens=max_tokens, temperature=temperature,
-                                           enable_thinking=False, cacheable=True):
-            yield delta
+        async with contextlib.aclosing(
+            llm_stream_text(cfg, messages, max_tokens=max_tokens, temperature=temperature,
+                            enable_thinking=False, cacheable=True)
+        ) as stream:
+            async for delta in stream:
+                yield delta
 
 
 ask_writer.stream = stream_writer   # type: ignore[attr-defined]
@@ -1860,30 +1863,6 @@ class Deadline(Exception):
 CUT = "cut for More like these"   # a background turn's error when More like these took its pool
 
 
-async def _next(it: Any, wait: float, cut: Optional[asyncio.Event]) -> Any:
-    """The stream's next text within `wait` seconds (TimeoutError), or Deadline(CUT) the moment
-    `cut` is set."""
-    if cut is None:
-        async with asyncio.timeout(wait):
-            return await it.__anext__()
-    if cut.is_set():
-        raise Deadline(CUT)
-    nxt = asyncio.ensure_future(it.__anext__())
-    stop = asyncio.ensure_future(cut.wait())
-    try:
-        done, _ = await asyncio.wait({nxt, stop}, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
-    finally:
-        stop.cancel()
-    if nxt in done:
-        return nxt.result()
-    nxt.cancel()
-    with contextlib.suppress(BaseException):
-        await nxt
-    if stop in done:
-        raise Deadline(CUT)
-    raise TimeoutError
-
-
 async def _consume(it: Any, on_text: Callable[[str], None], t0: float,
                    cut: Optional[asyncio.Event] = None) -> Optional[float]:
     """Read a stream of text deltas into `on_text` under three deadlines enforced here, whatever
@@ -1893,27 +1872,103 @@ async def _consume(it: Any, on_text: Callable[[str], None], t0: float,
     Deadline(CUT) as soon as `cut` is set."""
     import time
     first: Optional[float] = None
+    if cut is None:
+        try:
+            while True:
+                now = time.monotonic()
+                left = TURN_SECONDS - (now - t0)
+                wait = min(left, FIRST_TOKEN_SECONDS - (now - t0) if first is None else STALL_SECONDS)
+                if left <= 0:
+                    raise Deadline("overall deadline")
+                try:
+                    async with asyncio.timeout(max(0.0, wait)):
+                        delta = await it.__anext__()
+                except StopAsyncIteration:
+                    return first
+                except TimeoutError:
+                    raise Deadline("overall deadline" if wait >= left else
+                                   "first-token deadline" if first is None else "stall deadline") from None
+                if delta:
+                    if first is None:
+                        first = round(time.monotonic() - t0, 3)
+                    on_text(str(delta))
+        finally:
+            with contextlib.suppress(Exception):
+                await it.aclose()
+
+    if cut.is_set():
+        with contextlib.suppress(Exception):
+            await it.aclose()
+        raise Deadline(CUT)
+
+    # Advance and close `it` inside one dedicated task so contextvars-backed context managers
+    # (trace_call, ProfileScope, llm_correlation_context) enter and exit in the same Context.
+    queue: asyncio.Queue[Tuple[str, Any]] = asyncio.Queue(maxsize=1)
+
+    async def _pump() -> None:
+        try:
+            async for delta in it:
+                await queue.put(("delta", delta))
+            await queue.put(("end", None))
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:
+            await queue.put(("error", exc))
+        finally:
+            with contextlib.suppress(Exception):
+                await it.aclose()
+
+    pump = asyncio.create_task(_pump())
+    stop = asyncio.create_task(cut.wait())
     try:
         while True:
+            if cut.is_set():
+                raise Deadline(CUT)
             now = time.monotonic()
             left = TURN_SECONDS - (now - t0)
             wait = min(left, FIRST_TOKEN_SECONDS - (now - t0) if first is None else STALL_SECONDS)
             if left <= 0:
                 raise Deadline("overall deadline")
+            get_task = asyncio.create_task(queue.get())
             try:
-                delta = await _next(it, max(0.0, wait), cut)
-            except StopAsyncIteration:
-                return first
-            except TimeoutError:
+                done, _ = await asyncio.wait(
+                    {get_task, stop},
+                    timeout=max(0.0, wait),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            except BaseException:
+                get_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await get_task
+                raise
+            if stop in done:
+                get_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await get_task
+                raise Deadline(CUT)
+            if get_task not in done:
+                get_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await get_task
                 raise Deadline("overall deadline" if wait >= left else
-                               "first-token deadline" if first is None else "stall deadline") from None
-            if delta:
+                               "first-token deadline" if first is None else "stall deadline")
+            kind, payload = get_task.result()
+            if kind == "end":
+                return first
+            if kind == "error":
+                raise payload
+            if payload:
                 if first is None:
                     first = round(time.monotonic() - t0, 3)
-                on_text(str(delta))
+                on_text(str(payload))
     finally:
-        with contextlib.suppress(Exception):
-            await it.aclose()
+        stop.cancel()
+        with contextlib.suppress(BaseException):
+            await stop
+        if not pump.done():
+            pump.cancel()
+        with contextlib.suppress(BaseException):
+            await pump
 
 
 async def write_turn(slot: Slot, drawn: Drawn, sent: List[Dict[str, Any]], *, ask: Ask, a: int = 1,

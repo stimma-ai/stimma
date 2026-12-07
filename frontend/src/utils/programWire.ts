@@ -96,7 +96,7 @@ export interface PreparedProgram {
 }
 
 /** What /prepare answers, before it is known which of its forms this is. */
-export type PrepareResponse = Partial<PreparedProgram> & { unsupported?: string }
+export type PrepareResponse = Partial<PreparedProgram> & { unsupported?: string; rolled_over?: boolean }
 
 /** The seeds a variant was written with: each only when given. */
 export interface VariantSeeds {

@@ -760,9 +760,14 @@ async def _call_kwargs(
     api_base = config.get_api_base()
     # Self-hosted endpoints: apply content policy, extra system prompt, fixed
     # extra_body, and reasoning-method translation. Cloud handles its own.
-    if apply_endpoint_extras and getattr(config, "reasoning_control", None):
+    has_reasoning_control = bool(getattr(config, "reasoning_control", None))
+    reasoning_method = getattr(config, "reasoning_method", None)
+    if apply_endpoint_extras and (has_reasoning_control or reasoning_method):
         extra_body = _apply_endpoint_reasoning(config, extra_body, thinking)
-        thinking = None
+        if has_reasoning_control or (reasoning_method and reasoning_method != "none"):
+            thinking = None
+    elif apply_endpoint_extras and getattr(config, "extra_body", None):
+        extra_body = _merge_extra_body(config.extra_body, extra_body)
     if apply_endpoint_extras and _is_local_endpoint(api_base):
         messages = await _inject_local_system(config, messages)
         # Reasoning is controlled via extra_body for local endpoints; the
@@ -945,6 +950,7 @@ async def llm_stream_text(
     temperature: float = 0.3,
     enable_thinking: bool = False,
     cacheable: bool = False,
+    session_id: Optional[str] = None,
 ):
     """Stream a completion's text: an async iterator of content deltas, with the same request as
     llm_complete_text (reasoning off by default, the endpoint's reasoning dialect, content policy
@@ -961,10 +967,12 @@ async def llm_stream_text(
     if small_calls.handles(config):
         raise StreamUnsupported("plan")
     kwargs = await _call_kwargs(config, _normalize_parallel_tool_history(messages), max_tokens=max_tokens,
-                                temperature=temperature, cacheable=cacheable,
+                                temperature=temperature, cacheable=cacheable, session_id=session_id,
                                 **agent_llm_options(enable_thinking=enable_thinking))
-    async for delta in astream_chat(**kwargs):
-        yield delta
+    import contextlib
+    async with contextlib.aclosing(astream_chat(**kwargs)) as stream:
+        async for delta in stream:
+            yield delta
 
 
 async def llm_complete_vision(

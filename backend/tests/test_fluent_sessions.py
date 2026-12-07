@@ -21,7 +21,7 @@ import importlib
 import json
 import random
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import pytest
 from fastapi import FastAPI
@@ -381,10 +381,23 @@ class TestParentTurnsAndCaching:
 
     async def test_suggest_scoped_routes_to_parent_and_bypasses_disk_cache(self, tmp_path, monkeypatch):
         disk_cache = NarrowCache(tmp_path / "suggest-disk")
-        parent_calls: List[str] = []
+        fork_calls: List[Tuple[str, bool, bool]] = []
 
-        async def fake_ask_parent(scope_key, messages, *, profile_id=None, project_id=None, timeout=120.0, expected_session_id=None):
-            parent_calls.append(scope_key)
+        async def fake_ask_forked(
+            scope_key,
+            messages,
+            *,
+            profile_id=None,
+            project_id=None,
+            timeout=180.0,
+            system_prompt_override=None,
+            expected_session_id=None,
+            max_tokens=None,
+            temperature=None,
+            include_parent_history=True,
+            use_message_system_prompt=False,
+        ):
+            fork_calls.append((scope_key, include_parent_history, use_message_system_prompt))
             if "wider kind" in messages[0]["content"].lower():
                 return "dog"
             return json.dumps({
@@ -399,17 +412,26 @@ class TestParentTurnsAndCaching:
                 "time_stated": False,
             })
 
-        monkeypatch.setattr(fluent_session, "ask_parent", fake_ask_parent)
+        async def fake_live_session_id(scope_key, *, profile_id=None, project_id=None, create=False):
+            return f"chat:{100 if scope_key == 'tab-s1' else 101}"
+
+        monkeypatch.setattr(fluent_session, "ask_forked", fake_ask_forked)
+        monkeypatch.setattr(fluent_session, "live_session_id", fake_live_session_id)
 
         s1 = await suggest.suggest("a golden retriever on grass", cache=disk_cache, scope_key="tab-s1", profile_id="p1")
         s2 = await suggest.suggest("a golden retriever on grass", cache=disk_cache, scope_key="tab-s2", profile_id="p1")
         assert s1["phrases"] and s2["phrases"]
-        assert parent_calls == ["tab-s1", "tab-s2"]
+        assert fork_calls == [("tab-s1", False, True), ("tab-s2", False, True)]
 
         k1 = await suggest.kind_of("a golden retriever", 2, 18, cache=disk_cache, scope_key="tab-s1", profile_id="p1")
         k2 = await suggest.kind_of("a golden retriever", 2, 18, cache=disk_cache, scope_key="tab-s2", profile_id="p1")
         assert (k1, k2) == ("dog", "dog")
-        assert parent_calls == ["tab-s1", "tab-s2", "tab-s1", "tab-s2"]
+        assert fork_calls == [
+            ("tab-s1", False, True),
+            ("tab-s2", False, True),
+            ("tab-s1", False, True),
+            ("tab-s2", False, True),
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -538,7 +560,7 @@ class TestForkedWritersAndVariantStore:
         batch_counter = 0
 
         async def fake_ask_forked(scope_key, messages, *, profile_id=None, project_id=None,
-                                  timeout=180.0, system_prompt_override=None):
+                                  timeout=180.0, system_prompt_override=None, **_kwargs):
             nonlocal active, max_active, batch_counter
             fork_calls.append(scope_key)
             batch_counter += 1
@@ -563,7 +585,13 @@ class TestForkedWritersAndVariantStore:
                 }))
             return "\n".join(lines)
 
+        async def no_stream(*_args, **_kwargs):
+            from llm_http import StreamUnsupported
+            raise StreamUnsupported("test")
+            yield  # pragma: no cover
+
         monkeypatch.setattr(fluent_session, "ask_forked", fake_ask_forked)
+        monkeypatch.setattr(fluent_session, "stream_forked", no_stream)
 
         def fail_threads(*args, **kwargs):
             raise AssertionError("scoped forked writers must not use llm_threads")
@@ -631,7 +659,7 @@ class TestCombinedFinalizeForks:
         fork_calls: List[Dict[str, Any]] = []
 
         async def fake_ask_forked(scope_key, messages, *, profile_id=None, project_id=None,
-                                  timeout=180.0, system_prompt_override=None, expected_session_id=None):
+                                  timeout=180.0, system_prompt_override=None, expected_session_id=None, **_kwargs):
             fork_calls.append({"scope_key": scope_key, "messages": list(messages)})
             return "画面中 <image1> 的红狐狸站在 __VERBATIM_A__ 旁边"
 
@@ -664,7 +692,7 @@ class TestCombinedFinalizeForks:
         fork_calls: List[str] = []
 
         async def fake_ask_forked(scope_key, messages, *, profile_id=None, project_id=None,
-                                  timeout=180.0, system_prompt_override=None, expected_session_id=None):
+                                  timeout=180.0, system_prompt_override=None, expected_session_id=None, **_kwargs):
             sys_text = messages[0]["content"]
             fork_calls.append(sys_text)
             if len(fork_calls) == 1:
@@ -693,7 +721,7 @@ class TestCombinedFinalizeForks:
         fork_calls: List[List[Dict[str, Any]]] = []
 
         async def fake_ask_forked(scope_key, messages, *, profile_id=None, project_id=None,
-                                  timeout=180.0, system_prompt_override=None, expected_session_id=None):
+                                  timeout=180.0, system_prompt_override=None, expected_session_id=None, **_kwargs):
             fork_calls.append(list(messages))
             assert "__VERBATIM_A__" in messages[-1]["content"]
             return json.dumps({
@@ -732,7 +760,7 @@ class TestCombinedFinalizeForks:
         seen_users: List[str] = []
 
         async def fake_ask_forked(scope_key, messages, *, profile_id=None, project_id=None,
-                                  timeout=180.0, system_prompt_override=None, expected_session_id=None):
+                                  timeout=180.0, system_prompt_override=None, expected_session_id=None, **_kwargs):
             seen_users.append(messages[-1]["content"])
             if len(seen_users) == 1:
                 return "not valid json at all"
@@ -767,7 +795,7 @@ class TestCombinedFinalizeForks:
         fork_calls: List[List[Dict[str, Any]]] = []
 
         async def fake_ask_forked_ok(scope_key, messages, *, profile_id=None, project_id=None,
-                                     timeout=180.0, system_prompt_override=None, expected_session_id=None):
+                                     timeout=180.0, system_prompt_override=None, expected_session_id=None, **_kwargs):
             fork_calls.append(list(messages))
             return json.dumps({
                 "prompt": "一只来自<image1>的红狐狸戴着钴蓝围巾站在__VERBATIM_A__旁",
@@ -806,7 +834,7 @@ class TestCombinedFinalizeForks:
         bad_calls: List[str] = []
 
         async def fake_ask_forked_bad(scope_key, messages, *, profile_id=None, project_id=None,
-                                      timeout=180.0, system_prompt_override=None, expected_session_id=None):
+                                      timeout=180.0, system_prompt_override=None, expected_session_id=None, **_kwargs):
             bad_calls.append(messages[0]["content"])
             if "Target language:" in messages[0]["content"]:
                 # Drops <image1> from value 1 and drops value 2 from prompt
@@ -1786,10 +1814,16 @@ class TestSolRegressions:
                 lines.append(json.dumps({"n": i, "text": f"striped tabby cat take {i} in daylight"}))
             return SimpleNamespace(text="\n".join(lines))
 
+        async def no_stream(*_args, **_kwargs):
+            from llm_http import StreamUnsupported
+            raise StreamUnsupported("test")
+            yield  # pragma: no cover
+
         monkeypatch.setattr(scoped, "open_chat", fake_open_chat)
         monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
         monkeypatch.setattr(scoped, "end_key", fake_end_key)
         monkeypatch.setattr(scoped, "run_forked_turn", fake_run_forked_turn)
+        monkeypatch.setattr(scoped, "stream_forked_turn", no_stream)
 
         # Observe chat 71 in session state
         sid = await fluent_session.live_session_id("tab-s8-writer", profile_id="p-s8-w", create=False)
@@ -2053,6 +2087,9 @@ class TestSolRegressions:
         async def fake_run_turn(profile_id, chat_id, text, *, timeout=120.0):
             if ages.READING_BATCH_SYSTEM in text:
                 return SimpleNamespace(text=json.dumps({"anyone": "adult", "people": {"young_woman": "adult"}}))
+            raise AssertionError(f"unexpected parent turn: {text[:80]}")
+
+        async def fake_run_forked_turn(profile_id, chat_id, text, **kwargs):
             return SimpleNamespace(text=json.dumps({
                 "slots": [{
                     "n": 1,
@@ -2075,6 +2112,7 @@ class TestSolRegressions:
         monkeypatch.setattr(scoped, "open_chat", fake_open_chat)
         monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
         monkeypatch.setattr(scoped, "run_turn", fake_run_turn)
+        monkeypatch.setattr(scoped, "run_forked_turn", fake_run_forked_turn)
 
         # Pause inside _read_job right after reader.read_part caches the café reading (before liveness check finishes)
         post_read_hit = asyncio.Event()
@@ -2212,9 +2250,7 @@ class TestSolRegressions:
 
         live_chat: Dict[str, int] = {"tab-r4-3": 903}
         opened: List[int] = []
-        turn_started = asyncio.Event()
-        release_turn = asyncio.Event()
-        run_calls = 0
+        fork_calls = 0
 
         async def fake_open_chat(profile_id, kind_name, key, *, project_id=None):
             if key not in live_chat:
@@ -2228,46 +2264,30 @@ class TestSolRegressions:
         async def fake_end_key(profile_id, kind_name, key):
             return live_chat.pop(key, None) is not None
 
-        async def fake_run_turn(profile_id, chat_id, text, *, timeout=120.0):
-            nonlocal run_calls
-            run_calls += 1
-            if run_calls == 1:
-                turn_started.set()
-                await release_turn.wait()
-                return SimpleNamespace(text="ok")
-            raise AssertionError("queued suggest/kind_of must not run a turn after /end")
+        async def fake_run_forked_turn(profile_id, chat_id, text, **kwargs):
+            nonlocal fork_calls
+            fork_calls += 1
+            raise AssertionError("stale suggest/kind_of must not run a fork after /end")
 
         monkeypatch.setattr(scoped, "open_chat", fake_open_chat)
         monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
         monkeypatch.setattr(scoped, "end_key", fake_end_key)
-        monkeypatch.setattr(scoped, "run_turn", fake_run_turn)
+        monkeypatch.setattr(scoped, "run_forked_turn", fake_run_forked_turn)
 
-        # Hold the parent lock on chat 903
-        blocker = asyncio.create_task(
-            fluent_session.ask_parent(
-                "tab-r4-3", [{"role": "user", "content": "hold"}], profile_id="p-r4-3"
-            )
-        )
-        await asyncio.wait_for(turn_started.wait(), timeout=2.0)
-
-        # Queue suggest() and kind_of() while the parent lock is held
-        s_task = asyncio.create_task(
-            suggest_mod.suggest("a woman in a red coat", scope_key="tab-r4-3", profile_id="p-r4-3")
-        )
-        k_task = asyncio.create_task(
-            suggest_mod.kind_of("a woman in a red coat", 13, 21, scope_key="tab-r4-3", profile_id="p-r4-3")
-        )
-        await asyncio.sleep(0.05)
-
-        # End the session while both are queued, then release the parent lock
+        # Observe live session chat:903, then end it before suggest/kind_of run with that session_id
+        sid = await fluent_session.live_session_id("tab-r4-3", profile_id="p-r4-3", create=False)
+        assert sid == "chat:903"
         await fluent_session.end_session("tab-r4-3", profile_id="p-r4-3")
-        release_turn.set()
 
-        await blocker
-        s_res = await s_task
-        k_res = await k_task
+        s_res = await suggest_mod.suggest(
+            "a woman in a red coat", scope_key="tab-r4-3", profile_id="p-r4-3", session_id=sid,
+        )
+        k_res = await suggest_mod.kind_of(
+            "a woman in a red coat", 13, 21, scope_key="tab-r4-3", profile_id="p-r4-3", session_id=sid,
+        )
         assert s_res == {"phrases": [], "adds": []}
         assert k_res == ""
+        assert fork_calls == 0
         assert opened == []
         assert "tab-r4-3" not in live_chat
 
@@ -2275,7 +2295,7 @@ class TestSolRegressions:
         live_chat["tab-r4-3-retry"] = 904
         retry_turns = 0
 
-        async def retry_run_turn(profile_id, chat_id, text, *, timeout=120.0):
+        async def retry_run_forked_turn(profile_id, chat_id, text, **kwargs):
             nonlocal retry_turns
             retry_turns += 1
             if retry_turns == 1:
@@ -2283,7 +2303,7 @@ class TestSolRegressions:
                 return SimpleNamespace(text="not json at all")
             raise AssertionError("retry must not run after /end")
 
-        monkeypatch.setattr(scoped, "run_turn", retry_run_turn)
+        monkeypatch.setattr(scoped, "run_forked_turn", retry_run_forked_turn)
         s_retry = await suggest_mod.suggest("a woman in a red coat", scope_key="tab-r4-3-retry", profile_id="p-r4-3")
         assert s_retry == {"phrases": [], "adds": []}
         assert retry_turns == 1
@@ -2431,8 +2451,14 @@ class TestSolRegressions:
             live_chat.pop("tab-r4-6", None)
             raise LookupError("no such chat")
 
+        async def fake_stream_forked_deleted(profile_id, chat_id, text, **kwargs):
+            live_chat.pop("tab-r4-6", None)
+            raise LookupError("no such chat")
+            yield  # pragma: no cover
+
         monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
         monkeypatch.setattr(scoped, "run_forked_turn", fake_run_forked_deleted)
+        monkeypatch.setattr(scoped, "stream_forked_turn", fake_stream_forked_deleted)
 
         # Direct ask_forked maps LookupError -> StaleSessionError
         with pytest.raises(fluent_session.StaleSessionError):
@@ -2542,7 +2568,7 @@ class TestSolRegressions:
         kind_out = await kind_task
         suggest_out = await suggest_task
         assert kind_out == {"kind": ""}
-        assert suggest_out == {"phrases": [], "adds": []}
+        assert suggest_out == {"phrases": [], "adds": [], "canceled": True}
         # Neither request reopened a second chat or ran a turn after /end
         assert opened == [1001]
         assert turns == []

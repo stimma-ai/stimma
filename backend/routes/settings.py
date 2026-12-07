@@ -1881,7 +1881,7 @@ async def _profile_endpoint(config) -> "tuple[dict, Optional[LLMDetected]]":
     Returns (scenarios, detected). Used by the test route and reusable for
     profiling arbitrary endpoints.
     """
-    import time, base64, struct, zlib
+    import json, time, base64, struct, zlib
     from llm import llm_completion
     from llm_http import classify_provider_http_error
 
@@ -2043,13 +2043,73 @@ async def _profile_endpoint(config) -> "tuple[dict, Optional[LLMDetected]]":
     # mostly needs it OFF. Some self-hosted vLLM/Qwen builds honor
     # reasoning_effort:"high" for ON yet ignore reasoning_effort:"none" for OFF —
     # they blank the reasoning field but still spend the full token budget
-    # reasoning, which starves the answer and stalls the call. The template-level
-    # enable_thinking flag is the reliable lever there, so when it verifiably
-    # suppresses reasoning on a reasoning-eliciting prompt, prefer it.
+    # reasoning, or omit <think> tags and spill chain-of-thought straight into
+    # content (e.g. GLM-5.3-flash), which breaks JSON/structured callers.
+    # Verify both that thinking is empty AND that a strict JSON-only prompt
+    # returns clean output without leaked CoT prose before accepting OFF.
+    JSON_OFF_Q = [
+        {"role": "system", "content": "Reply with JSON only. No explanation."},
+        {"role": "user", "content": 'Return {"ok": true}'},
+    ]
+
+    _fenced_json_re = re.compile(r"^```(?:[a-zA-Z0-9_-]+)?[ \t]*\r?\n(.*?)\r?\n```[ \t]*$", re.DOTALL)
+
+    def _clean_json_payload(raw_text: Optional[str]) -> Optional[dict]:
+        raw = (raw_text or "").strip()
+        if not raw:
+            return None
+        if raw.startswith("```"):
+            m = _fenced_json_re.match(raw)
+            if not m:
+                return None
+            raw = m.group(1).strip()
+        if not raw.startswith("{"):
+            return None
+        def _no_dup_keys(pairs):
+            obj = {}
+            for k, v in pairs:
+                if k in obj:
+                    raise ValueError(f"duplicate key: {k}")
+                obj[k] = v
+            return obj
+
+        try:
+            parsed = json.loads(raw, object_pairs_hook=_no_dup_keys)
+        except Exception:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    def _is_exact_ok_json(raw_text: Optional[str]) -> bool:
+        parsed = _clean_json_payload(raw_text)
+        return (
+            parsed is not None
+            and len(parsed) == 1
+            and parsed.get("ok") is True
+        )
+
+    def _off_reply_leaks_cot(resp) -> bool:
+        if getattr(resp, "thinking", None):
+            return True
+        return not _is_exact_ok_json(getattr(resp, "content", None))
+
+    async def _json_off_probe(extra: dict, *, max_tokens: int = 128):
+        return await llm_completion(
+            config,
+            messages=JSON_OFF_Q,
+            max_tokens=max_tokens,
+            temperature=0.0,
+            extra_body=extra,
+            apply_endpoint_extras=False,
+        )
+
     if reasoning_on and reasoning_method == "reasoning_effort" and is_local and not is_openrouter:
         try:
             effort_off_check = await _think_probe({"reasoning_effort": "none"})
             effort_has_off = bool(effort_off_check.content) and not effort_off_check.thinking
+            if effort_has_off:
+                json_check = await _json_off_probe({"reasoning_effort": "none"})
+                if _off_reply_leaks_cot(json_check):
+                    effort_has_off = False
         except Exception:
             effort_has_off = False
         reasoning_off = not effort_has_off
@@ -2057,11 +2117,32 @@ async def _profile_endpoint(config) -> "tuple[dict, Optional[LLMDetected]]":
             try:
                 off_check = await _think_probe({"chat_template_kwargs": {"enable_thinking": False}})
                 if off_check.content and not off_check.thinking:
-                    reasoning_off = False
-                    reasoning_method = "enable_thinking"
-                    detected_reasoning_levels = []
+                    et_json_check = await _json_off_probe({"chat_template_kwargs": {"enable_thinking": False}})
+                    if not _off_reply_leaks_cot(et_json_check):
+                        reasoning_off = False
+                        reasoning_method = "enable_thinking"
+                        detected_reasoning_levels = []
             except Exception:
                 pass
+        # Always-on reasoning_effort models (e.g. GLM-5.3-flash) can't turn thinking off
+        # cleanly, but often accept "low" for fast, clean quick tasks with reasoning kept
+        # separated in reasoning_content instead of leaking into content.
+        if reasoning_off and reasoning_method == "reasoning_effort" and "low" not in detected_reasoning_levels:
+            try:
+                low_check = await _json_off_probe({"reasoning_effort": "low"}, max_tokens=512)
+                if _is_exact_ok_json(getattr(low_check, "content", None)):
+                    order = ["minimal", "low", "medium", "high", "xhigh", "max"]
+                    merged = set(detected_reasoning_levels) | {"low"}
+                    detected_reasoning_levels = [lvl for lvl in order if lvl in merged]
+            except Exception:
+                pass
+    elif reasoning_on and reasoning_method == "enable_thinking" and is_local and not is_openrouter:
+        try:
+            et_json_check = await _json_off_probe({"chat_template_kwargs": {"enable_thinking": False}})
+            if _off_reply_leaks_cot(et_json_check):
+                reasoning_off = True
+        except Exception:
+            pass
 
     # --- Classify reasoning mode (method was set above by whichever probe reasoned) ---
     reasoning_mode: Optional[str] = None

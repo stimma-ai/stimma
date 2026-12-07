@@ -335,6 +335,11 @@ SLOTS_VERSION = "slots-3"   # slots-3: a slot is one choice, drawn from a pool o
 # Background work, by (store, cache key): a part's reading, and a prompt's settling (narrowing
 # with the model once a reading lands, then starting its option pools). Never started twice.
 _reads: Dict[Tuple[str, str], Any] = {}
+_scope_reads: Dict[Tuple[str, str], Dict[Tuple[str, str], Any]] = {}
+_scope_read_session: Dict[Tuple[str, str], Optional[str]] = {}
+_scope_prepare_seq: Dict[Tuple[str, str], int] = {}
+_scope_latest_key: Dict[Tuple[str, str], str] = {}
+_scope_latest_session: Dict[Tuple[str, str], Optional[str]] = {}
 _waiters: Dict[Tuple[str, str], Dict[str, "_Prompt"]] = {}
 _settling: Dict[Tuple[str, str], Any] = {}
 _role_tasks: Dict[Tuple[str, str, str, str, int], Any] = {}
@@ -347,6 +352,88 @@ _changed: set = set()
 # A part read again because an edit elsewhere in the prompt changed its scene: the mark its
 # new reading's pool is keyed by (reader.scene_mark), until that reading is kept with it.
 _scenes: Dict[Tuple[str, str], str] = {}
+
+
+def _scope_bucket_key(scope_key: Optional[str], profile_id: Optional[str]) -> Optional[Tuple[str, str]]:
+    if not scope_key:
+        return None
+    from prompt_programs import session
+    cleaned = session.normalize_scope_key(scope_key)
+    if not cleaned:
+        return None
+    return (session._profile(profile_id), cleaned)
+
+
+def _register_scope_read(p: "_Prompt", flight: Tuple[str, str], task: Any) -> None:
+    skey = _scope_bucket_key(p.scope_key, p.profile_id)
+    if skey is None:
+        return
+    bucket = _scope_reads.setdefault(skey, {})
+    bucket[flight] = task
+    _scope_read_session[flight] = p.session_id
+
+    def _cleanup(t: Any, sk: Tuple[str, str] = skey, fl: Tuple[str, str] = flight) -> None:
+        b = _scope_reads.get(sk)
+        if b and b.get(fl) is t:
+            b.pop(fl, None)
+            _scope_read_session.pop(fl, None)
+            if not b:
+                _scope_reads.pop(sk, None)
+
+    task.add_done_callback(_cleanup)
+
+
+def _flight_matches_session(flight: Tuple[str, str], session_id: str) -> bool:
+    recorded = _scope_read_session.get(flight)
+    if recorded is not None:
+        return recorded == session_id
+    return isinstance(flight[0], str) and flight[0].endswith(f"|{session_id}")
+
+
+def cancel_scope(
+    scope_key: Optional[str],
+    profile_id: Optional[str] = None,
+    *,
+    keep_flights: Optional[set] = None,
+    retired_session_id: Optional[str] = None,
+) -> int:
+    """Cancel in-flight slot reads/checks for a tab scope, optionally sparing ``keep_flights``
+    or restricting cancellation to flights owned by ``retired_session_id``."""
+    skey = _scope_bucket_key(scope_key, profile_id)
+    if skey is None:
+        return 0
+    if retired_session_id is not None:
+        if _scope_latest_session.get(skey) == retired_session_id:
+            _scope_latest_key.pop(skey, None)
+            _scope_latest_session.pop(skey, None)
+    elif keep_flights is None:
+        _scope_latest_key.pop(skey, None)
+        _scope_latest_session.pop(skey, None)
+        _scope_prepare_seq[skey] = _scope_prepare_seq.get(skey, 0) + 1
+    bucket = _scope_reads.get(skey)
+    if not bucket:
+        return 0
+    keep = set(keep_flights or ())
+    if retired_session_id is not None:
+        for fl in bucket:
+            if not _flight_matches_session(fl, retired_session_id):
+                keep.add(fl)
+    kept_tasks = {t for fl, t in bucket.items() if fl in keep and not t.done()}
+    canceled_tasks: set = set()
+    for fl, task in list(bucket.items()):
+        if fl in keep:
+            continue
+        bucket.pop(fl, None)
+        _scope_read_session.pop(fl, None)
+        if _reads.get(fl) is task:
+            _reads.pop(fl, None)
+        _waiters.pop(fl, None)
+        if task not in kept_tasks and task not in canceled_tasks and not task.done():
+            task.cancel()
+            canceled_tasks.add(task)
+    if not bucket:
+        _scope_reads.pop(skey, None)
+    return len(canceled_tasks)
 
 
 @dataclass
@@ -377,6 +464,9 @@ class _Prompt:
     session_id: Optional[str] = None
     # Stable program identity excluding tab scope and Fluent chat session, for replay compatibility.
     replay_key: str = ""
+    # Session epoch & teardown generation captured immediately after live_session_id().
+    session_epoch: int = 0
+    session_gen: Tuple[int, int] = (0, 0)
 
     @property
     def root(self) -> str:
@@ -398,10 +488,15 @@ class _Prompt:
         from prompt_programs.narrow import NarrowCache
         return NarrowCache(self.store.root / "narrow")
 
-    def ask_fn(self, op: Optional[str] = None, label: Optional[str] = None) -> Any:
+    def ask_fn(self, op: Optional[str] = None, label: Optional[str] = None, *, isolated: bool = False) -> Any:
         from prompt_programs import program as prep
         if self.scope_key and prep.ask_model is prep._DEFAULT_ASK_MODEL:
             from prompt_programs import session
+            if isolated:
+                return session.forked_ask(
+                    self.scope_key, profile_id=self.profile_id, session_id=self.session_id,
+                    op=op, label=label, include_parent_history=False, use_message_system_prompt=True,
+                )
             return session.parent_ask(
                 self.scope_key, profile_id=self.profile_id, session_id=self.session_id,
                 op=op, label=label,
@@ -485,12 +580,14 @@ async def _read_prompt(prompt: str, profile_id: Optional[str], project_id: Optio
     parsed = parse(masked)
     if not parsed.varies():
         return None
+    session_gen = session.scope_generation(scope_key, profile_id=profile_id) if scope_key else (0, 0)
     session_id = (
         await session.live_session_id(scope_key, profile_id=profile_id, project_id=project_id, create=create_session)
         if scope_key
         else None
     )
-    model = await prep.model_fingerprint(project_id)
+    session_epoch = session.scope_epoch(scope_key, profile_id=profile_id) if scope_key else 0
+    model = None if (scope_key and session.scope_generation(scope_key, profile_id=profile_id) != session_gen) else await prep.model_fingerprint(project_id)
     by_n = slot_modes(parsed, modes)
     v_bucket = variety_bucket(variety)
     stable_key = _key(model, masked, exact, by_n, elements, v_bucket)
@@ -502,7 +599,7 @@ async def _read_prompt(prompt: str, profile_id: Optional[str], project_id: Optio
     return _Prompt(prompt, parsed, masked, exact,
                    cache_key, model,
                    prep.store_for(profile_id), profile_id, project_id, shown, by_n, elements, v_bucket,
-                   scope_key, session_id, stable_key)
+                   scope_key, session_id, stable_key, session_epoch, session_gen)
 
 
 _WORD = re.compile(r"\w+|\s+|[^\w\s]")
@@ -978,6 +1075,7 @@ def _start(p: _Prompt, force: bool = False) -> None:
             flight = (p.root, key)
             _reads[flight] = task
             _waiters.setdefault(flight, {})[p.key] = p
+            _register_scope_read(p, flight, task)
             task.add_done_callback(lambda t, k=flight: _reads.pop(k, None) if _reads.get(k) is t else None)
         started = True
     if not started and not any((p.root, key) in _reads for _, _, key in p.parts()):
@@ -990,6 +1088,7 @@ def _read(p: _Prompt, kind: str, n: int, key: str) -> None:
     task = asyncio.ensure_future(_read_job(p, kind, n, key))
     _reads[flight] = task
     _waiters.setdefault(flight, {})[p.key] = p
+    _register_scope_read(p, flight, task)
     task.add_done_callback(lambda t, k=flight: _reads.pop(k, None) if _reads.get(k) is t else None)
 
 
@@ -1036,7 +1135,9 @@ def _settle_dependents(flights: Sequence[Tuple[str, str]], owner: _Prompt) -> No
         if dep.scope_key and _has_pending_reads(dep):
             continue
         if dep.key != owner.key and not _has_pending_reads(dep) and _needs_scene_check(dep):
-            _start(dep)
+            dep_skey = _scope_bucket_key(dep.scope_key, dep.profile_id)
+            if dep_skey is None or _scope_latest_key.get(dep_skey) == dep.key:
+                _start(dep)
             continue
         _settle(dep)
 
@@ -1045,35 +1146,50 @@ async def _check_job(p: _Prompt, parts: List[Tuple[str, int, str, Dict[str, Any]
     """Ask once whether an edit changes the parts read before it. The ones it doesn't keep their
     readings, with no more calls; the others are read again, their earlier readings standing
     meanwhile. A failed check or a reply that can't be used reads them all again."""
+    import asyncio
     from prompt_programs.reader import changed_parts
     items = [{"words": _words(p, kind, n), "reading": was, "before": was["seen"], "now": now}
              for kind, n, _, was, now in parts]
     try:
         changed = await changed_parts(
             items,
-            ask=p.ask_fn("edit_check", f"Edit check ({len(items)} part{'s' if len(items) != 1 else ''})"),
+            ask=p.ask_fn("edit_check", f"Edit check ({len(items)} part{'s' if len(items) != 1 else ''})", isolated=True),
             project_id=p.project_id,
         )
+    except asyncio.CancelledError:
+        cur_task = asyncio.current_task()
+        for _, _, key, _, _ in parts:
+            flight = (p.root, key)
+            if _reads.get(flight) is cur_task:
+                _reads.pop(flight, None)
+                _waiters.pop(flight, None)
+        raise
     except Exception as e:   # never stops a run: they are read again
         log.warning(f"[slots] checking an edit of {p.key} failed: {e}")
         changed = None
+    cur_task = asyncio.current_task()
     if not await _is_prompt_session_live(p):
         for _, _, key, _, _ in parts:
             flight = (p.root, key)
-            _reads.pop(flight, None)
-            _waiters.pop(flight, None)
+            if _reads.get(flight) is cur_task:
+                _reads.pop(flight, None)
+                _waiters.pop(flight, None)
         return
     from prompt_programs.reader import scene_mark
     again = set(range(1, len(parts) + 1)) if changed is None else changed
     kept = 0
     finished_flights: List[Tuple[str, str]] = []
+    re_read: List[Tuple[str, int, str]] = []
     for i, (kind, n, key, was, now) in enumerate(parts, 1):
         flight = (p.root, key)
+        if _reads.get(flight) is not cur_task:
+            continue
         if i in again:
             # Read again for a scene edited elsewhere (or one it was already read again for):
             # its new pool is keyed by the scene it stands in now, its old one standing in meanwhile.
             if kind == "slot" and (was["seen"].get("scene") or was["seen"].get("rest", now["rest"]) != now["rest"]):
                 _scenes[flight] = scene_mark(now["rest"])
+            re_read.append((kind, n, key))
             continue
         try:
             # kept as read, its scene now the prompt's as it stands (what the next edit is checked against),
@@ -1084,17 +1200,20 @@ async def _check_job(p: _Prompt, parts: List[Tuple[str, int, str, Dict[str, Any]
             kept += 1
         except Exception as e:
             log.warning(f"[slots] keeping a reading of {p.key} failed: {e}")
-            again.add(i)
+            re_read.append((kind, n, key))
             continue
         _reads.pop(flight, None)
         finished_flights.append(flight)
-    log.info(f"[slots] an edit of {p.key}: {kept} part(s) keep their readings, {len(again)} read again"
+    log.info(f"[slots] an edit of {p.key}: {kept} part(s) keep their readings, {len(re_read)} read again"
              + (" (the check couldn't be used)" if changed is None else ""))
-    for i, (kind, n, key, _, _) in enumerate(parts, 1):
-        if i in again:
-            _changed.add((p.root, key))
-            _read(p, kind, n, key)
-    _settle_dependents(finished_flights, p)
+    for kind, n, key in re_read:
+        flight = (p.root, key)
+        if _reads.get(flight) is not cur_task:
+            continue
+        _changed.add(flight)
+        _read(p, kind, n, key)
+    if finished_flights:
+        _settle_dependents(finished_flights, p)
 
 
 def _has_pending_reads(p: _Prompt) -> bool:
@@ -1107,6 +1226,7 @@ def _words(p: _Prompt, kind: str, n: int) -> str:
 
 
 async def _read_job(p: _Prompt, kind: str, n: int, key: str) -> None:
+    import asyncio
     from prompt_programs import reader
     from core.logging import get_logger
     flight = (p.root, key)
@@ -1120,7 +1240,7 @@ async def _read_job(p: _Prompt, kind: str, n: int, key: str) -> None:
         read_op = "slot_read" if kind == "slot" else "list_read"
         read_label = f"Read {kind} #{n}: {preview}" if preview else f"Read {kind} #{n}"
         got = await reader.read_part(
-            p.parsed, kind, n, ask=p.ask_fn(read_op, read_label), project_id=p.project_id, model=p.model,
+            p.parsed, kind, n, ask=p.ask_fn(read_op, read_label, isolated=True), project_id=p.project_id, model=p.model,
             cache=p.cache(), mode=p.modes.get(n) if kind == "slot" else None,
         )
         if not await _is_prompt_session_live(p):
@@ -1147,6 +1267,9 @@ async def _read_job(p: _Prompt, kind: str, n: int, key: str) -> None:
                         except OSError:
                             pass
             _changed.discard(flight)
+    except asyncio.CancelledError:
+        stale = True
+        raise
     except Exception as e:   # a model slip or an unreachable model never stops a run: the part stands as written
         if not await _is_prompt_session_live(p):
             stale = True
@@ -1154,9 +1277,13 @@ async def _read_job(p: _Prompt, kind: str, n: int, key: str) -> None:
         get_logger(__name__).warning(f"[slots] reading part {n} of {p.key} failed: {e}")
         _failed[flight] = str(e)[:200] or type(e).__name__
     finally:
-        _reads.pop(flight, None)
+        cur_task = asyncio.current_task()
+        owns_flight = _reads.get(flight) is cur_task
+        if owns_flight:
+            _reads.pop(flight, None)
         if stale:
-            _waiters.pop(flight, None)
+            if owns_flight:
+                _waiters.pop(flight, None)
         else:
             _settle_dependents([flight], p)
 
@@ -1251,11 +1378,30 @@ async def _schedule_input_roles(
     task.add_done_callback(lambda t, k=key: _role_tasks.pop(k, None) if _role_tasks.get(k) is t else None)
 
 
+def _prompt_session_live(p: _Prompt) -> bool:
+    """Return True if ``p``'s scoped Fluent session has not ended or rolled over since discovery."""
+    if not p.scope_key or not p.session_id:
+        return True
+    from prompt_programs import session
+    if (
+        session.is_ending(p.scope_key, profile_id=p.profile_id)
+        or session.scope_epoch(p.scope_key, profile_id=p.profile_id) != p.session_epoch
+        or session.scope_generation(p.scope_key, profile_id=p.profile_id) != p.session_gen
+    ):
+        return False
+    pid = session._profile(p.profile_id)
+    last = session._last_chat_id.get((pid, p.scope_key))
+    if p.session_id.startswith("chat:") and last is not None and f"chat:{last}" != p.session_id:
+        return False
+    return True
+
+
 async def prepare(prompt: str, *, profile_id: Optional[str], project_id: Optional[int] = None,
                   start: bool = True, force: bool = False, shown: Optional[str] = None,
                   modes: Optional[Dict[str, str]] = None, elements: str = "",
                   variety: Optional[float] = None, scope_key: Optional[str] = None,
-                  input_image_count: int = 0, session_id: Optional[str] = None) -> Dict[str, Any]:
+                  input_image_count: int = 0, session_id: Optional[str] = None,
+                  cancel_obsolete: bool = False) -> Dict[str, Any]:
     """The prompt's entry now: every slot and list from the parse, each `ready` with its reading
     or still `reading`. Never waits on a model. `start` reads what isn't read yet in the
     background (`force`: everything again); `reading` says something is still out, `working`
@@ -1278,9 +1424,17 @@ async def prepare(prompt: str, *, profile_id: Optional[str], project_id: Optiona
     if cleaned_scope and session_id:
         if not await session.is_session_live(cleaned_scope, session_id, profile_id=profile_id):
             return {"key": None, "slots": [], "choices": []}
+    manage_scope = bool((start or cancel_obsolete) and cleaned_scope)
+    skey = _scope_bucket_key(cleaned_scope, profile_id) if manage_scope else None
+    my_seq: Optional[int] = None
+    if skey is not None:
+        my_seq = _scope_prepare_seq.get(skey, 0) + 1
+        _scope_prepare_seq[skey] = my_seq
     p = await _read_prompt(prompt, profile_id, project_id, shown, modes, elements, variety,
                            scope_key=cleaned_scope, create_session=(start and not session_id))
     if p is None:
+        if skey is not None and _scope_prepare_seq.get(skey) == my_seq:
+            cancel_scope(cleaned_scope, profile_id=profile_id)
         if start and cleaned_scope and img_count > 0:
             await _schedule_input_roles(
                 cleaned_scope,
@@ -1293,11 +1447,27 @@ async def prepare(prompt: str, *, profile_id: Optional[str], project_id: Optiona
         return {"key": None, "slots": [], "choices": []}
     if cleaned_scope and session_id and p.session_id != session_id:
         return {"key": None, "slots": [], "choices": []}
+    if not _prompt_session_live(p):
+        return {"key": None, "rolled_over": True}
     entry = await _assemble(p, None)
+    if not _prompt_session_live(p):
+        return {"key": None, "rolled_over": True}
     # A part read as written, or whose call failed, is read again by the next prepare that starts work.
     again = any((p.root, key) in _failed for _, _, key in p.parts())
-    if start and (entry["reading"] or again or force):
-        _start(p, force)
+    is_latest = skey is None or _scope_prepare_seq.get(skey) == my_seq
+    if (start or cancel_obsolete) and is_latest:
+        if skey is not None:
+            _scope_latest_key[skey] = p.key
+            _scope_latest_session[skey] = p.session_id
+            current_flights = {(p.root, key) for _, _, key in p.parts()}
+            cancel_scope(cleaned_scope, profile_id=p.profile_id, keep_flights=current_flights)
+        if start and (entry["reading"] or again or force):
+            _start(p, force)
+    if start and is_latest:   # write the pools it has none of; `force` (an explicit retry) asks a failed write again at once
+        from prompt_programs import program as prep
+        prep.on_prepared(entry, project_id=p.project_id, profile_id=p.profile_id, retry=force)
+    entry["working"] = _working(p)
+    p.store.put(p.key, entry)
     if start and cleaned_scope and img_count > 0:
         await _schedule_input_roles(
             cleaned_scope,
@@ -1307,11 +1477,6 @@ async def prepare(prompt: str, *, profile_id: Optional[str], project_id: Optiona
             project_id=project_id,
             session_id=p.session_id,
         )
-    if start:   # write the pools it has none of; `force` (an explicit retry) asks a failed write again at once
-        from prompt_programs import program as prep
-        prep.on_prepared(entry, project_id=p.project_id, profile_id=p.profile_id, retry=force)
-    entry["working"] = _working(p)
-    p.store.put(p.key, entry)
     was = _was(p)
     return {**entry, "was": was} if was else entry
 
@@ -1343,6 +1508,6 @@ def raw_spans(prompt: str, entry: Dict[str, Any]) -> List[Optional[Tuple[Span, i
     return [((a, b), prompt.count("\n", 0, a) + 1) for a, b in found]
 
 
-__all__ = ["Parsed", "SLOT_RE", "SLOTS_VERSION", "Segment", "TECH_TAG_RE", "compose", "current", "find_slots", "idle",
+__all__ = ["Parsed", "SLOT_RE", "SLOTS_VERSION", "Segment", "TECH_TAG_RE", "cancel_scope", "compose", "current", "find_slots", "idle",
            "edited_marks", "is_comment", "match_marks", "parse", "parse_slot_inner", "prepare", "preparing", "raw_spans", "slot_ids",
            "unwrap_slots"]

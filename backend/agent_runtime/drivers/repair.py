@@ -61,6 +61,11 @@ EMPTY_NUDGE = (
     "Reply with a message now, or make the appropriate tool call if there is work to do.\n"
     "</system-reminder>"
 )
+EMPTY_NUDGE_TEXT_ONLY = (
+    "<system-reminder>\n"
+    "Your last reply was empty. Reply with the requested output now.\n"
+    "</system-reminder>"
+)
 CONTINUATION_NUDGE = (
     "<system-reminder>\n"
     "Your last tool call reported unresolved work (the flow build is still broken). "
@@ -280,10 +285,12 @@ class RepairModel(WrapperModel):
     """
 
     def __init__(self, wrapped, *, visible: Optional[Callable[[], bool]] = None,
-                 on_finish: Optional[Callable[[], None]] = None) -> None:
+                 on_finish: Optional[Callable[[], None]] = None,
+                 allow_incomplete_text: bool = True) -> None:
         super().__init__(wrapped)
         self._visible = visible or (lambda: False)
         self._on_finish = on_finish or (lambda: None)
+        self._allow_incomplete_text = allow_incomplete_text
 
     async def _ask(self, messages, model_settings, model_request_parameters, offered: set[str]):
         response = repair_response(
@@ -298,7 +305,7 @@ class RepairModel(WrapperModel):
             return response
         if not finish and not is_empty(response):
             return response
-        nudge = FINISH_NUDGE if finish else EMPTY_NUDGE
+        nudge = FINISH_NUDGE if finish else (EMPTY_NUDGE if offered else EMPTY_NUDGE_TEXT_ONLY)
         nudged = [*messages, ModelRequest(parts=[UserPromptPart(content=nudge)])]
         retry, finish = await self._ask(nudged, model_settings, model_request_parameters, offered)
         usage = response.usage + retry.usage
@@ -307,5 +314,7 @@ class RepairModel(WrapperModel):
                 self._on_finish()
             return replace(retry, usage=usage)
         thinking = [p for p in (*response.parts, *retry.parts) if isinstance(p, ThinkingPart)]
+        if not self._allow_incomplete_text:
+            return replace(retry, parts=thinking, usage=usage)
         return replace(retry, parts=[*thinking, TextPart(content=INCOMPLETE_TEXT)], usage=usage,
                        finish_reason="stop")

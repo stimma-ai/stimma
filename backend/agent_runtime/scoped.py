@@ -629,6 +629,9 @@ async def run_forked_turn(
     system_prompt: Optional[str] = None,
     max_steps: Optional[int] = None,
     thinking: Optional[bool] = None,
+    max_tokens: Optional[int] = None,
+    temperature: Optional[float] = None,
+    include_parent_history: bool = True,
     timeout: float = RUN_TURN_SECONDS,
 ) -> TurnResult:
     """Run an ephemeral, isolated single-turn fork off ``parent_chat_id`` without mutating parent history."""
@@ -638,8 +641,36 @@ async def run_forked_turn(
         profile_id, parent_chat_id, text,
         context=context, images=images, caller_tools=caller_tools,
         system_prompt=system_prompt, max_steps=max_steps, thinking=thinking,
+        max_tokens=max_tokens, temperature=temperature,
+        include_parent_history=include_parent_history,
         timeout=timeout,
     )
+
+
+async def stream_forked_turn(
+    profile_id: str,
+    parent_chat_id: int,
+    text: str,
+    *,
+    system_prompt: Optional[str] = None,
+    thinking: Optional[bool] = None,
+    max_tokens: Optional[int] = None,
+    temperature: Optional[float] = None,
+    meta_out: Optional[dict] = None,
+):
+    """Stream text deltas for an isolated, tool-free single-turn fork off ``parent_chat_id``."""
+    from . import forks
+
+    async with contextlib.aclosing(
+        forks.stream_forked_turn(
+            profile_id, parent_chat_id, text,
+            system_prompt=system_prompt, thinking=thinking,
+            max_tokens=max_tokens, temperature=temperature,
+            meta_out=meta_out,
+        )
+    ) as stream:
+        async for delta in stream:
+            yield delta
 
 
 def blocked(profile_id: str, chat) -> Optional[str]:

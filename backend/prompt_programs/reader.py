@@ -304,7 +304,36 @@ def _json(reply: str) -> Dict[str, Any]:
     try:
         got = json.loads(text)
     except ValueError as e:
-        raise _Bad(f"it isn't valid JSON ({e})") from None
+        first_err = e
+        # Local models occasionally emit brief prose around a valid JSON block.
+        # Check fenced blocks first, then scan balanced JSON objects with raw_decode.
+        candidates: List[Dict[str, Any]] = []
+        for m in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S):
+            try:
+                parsed = json.loads(m.group(1))
+            except ValueError:
+                continue
+            if isinstance(parsed, dict):
+                candidates.append(parsed)
+        if not candidates:
+            decoder = json.JSONDecoder()
+            idx = text.find("{")
+            while idx != -1:
+                try:
+                    parsed, end = decoder.raw_decode(text, idx)
+                except ValueError:
+                    idx = text.find("{", idx + 1)
+                    continue
+                if isinstance(parsed, dict):
+                    candidates.append(parsed)
+                idx = text.find("{", end)
+        if not candidates:
+            raise _Bad(f"it isn't valid JSON ({first_err})") from None
+        preferred = [
+            c for c in candidates
+            if "slots" in c or "lists" in c or ("kind" in c and "n" in c)
+        ]
+        return preferred[-1] if preferred else candidates[-1]
     if not isinstance(got, dict):
         raise _Bad("it isn't a JSON object")
     return got

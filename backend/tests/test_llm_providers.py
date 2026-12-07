@@ -754,8 +754,11 @@ async def test_profile_retries_provider_advertised_effort_when_high_is_unsupport
             raise httpx.HTTPStatusError("rejected", request=request, response=response)
         thinking = "worked it out" if extra.get("reasoning_effort") == "xhigh" else None
         tool_calls = [SimpleNamespace(name="get_weather")] if kwargs.get("tools") else []
+        msgs = kwargs.get("messages") or []
+        is_json_probe = any('{"ok": true}' in str(m.get("content", "")) for m in msgs)
         return SimpleNamespace(
-            content="answer", thinking=thinking, tool_calls=tool_calls,
+            content='{"ok": true}' if is_json_probe else "answer",
+            thinking=thinking, tool_calls=tool_calls,
             _raw=None, usage=SimpleNamespace(prompt_tokens=10),
         )
 
@@ -1287,11 +1290,13 @@ async def test_profile_classifies_the_verified_off_method(monkeypatch, effort_of
     async def completion(*_args, **kwargs):
         extra = kwargs.get("extra_body") or {}
         is_off_probe = extra.get("reasoning_effort") == "none"
+        msgs = kwargs.get("messages") or []
+        is_json_probe = any('{"ok": true}' in str(m.get("content", "")) for m in msgs)
         message = {"content": "Hidden work</think>answer"}
         if is_off_probe and effort_off == "empty":
             message = {"content": ""}
         elif is_off_probe and effort_off == "answer":
-            message = {"content": "answer"}
+            message = {"content": '{"ok": true}' if is_json_probe else "answer"}
         if kwargs.get("tools"):
             message["tool_calls"] = [{"id": "call1", "function": {"name": "get_weather", "arguments": "{}"}}]
         return llm._normalize_response(_Obj({

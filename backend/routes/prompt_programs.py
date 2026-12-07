@@ -50,6 +50,9 @@ class PrepareRequest(BaseModel):
     scope_key: Optional[str] = Field(default=None, max_length=256)
     # Number of attached input images on the tab (triggers parent input-role classification when > 0).
     input_image_count: Optional[int] = Field(default=None, ge=0)
+    # Editor signal when accepting a cache-only replacement prompt (slotless/cached/unsupported)
+    # so obsolete in-flight reads for the previous prompt are canceled without starting new work.
+    cancel_obsolete: bool = False
 
 
 class PreviewRequest(PrepareRequest):
@@ -92,6 +95,8 @@ async def _prepare(req: PrepareRequest) -> Optional[Dict[str, Any]]:
     )
     img_count = int((ctx.get("enhance") or {}).get("input_image_count") or 0)
     if not ctx["program_supported"]:
+        if req.scope_key and (not req.cache_only or req.cancel_obsolete):
+            slots.cancel_scope(req.scope_key, profile_id=get_current_profile())
         if (
             req.scope_key
             and not req.cache_only
@@ -112,7 +117,8 @@ async def _prepare(req: PrepareRequest) -> Optional[Dict[str, Any]]:
                                    start=not req.cache_only, force=req.force, shown=req.key,
                                    modes=modes(req.choices), elements=fluent_element_text(req.element_context),
                                    variety=req.variety, scope_key=req.scope_key,
-                                   input_image_count=img_count)
+                                   input_image_count=img_count,
+                                   cancel_obsolete=bool(req.cancel_obsolete))
     except Exception as e:
         http = program_http_error(e)
         if http is None:
@@ -166,6 +172,8 @@ async def prepare(req: PrepareRequest) -> Dict[str, Any]:
     entry = await _prepare(req)
     if entry.get("unsupported"):  # structured formats are still enhanced per image
         return {"key": None, "unsupported": entry["unsupported"]}
+    if entry.get("rolled_over"):
+        return {"key": None, "rolled_over": True}
     if not entry.get("key"):   # nothing in the prompt varies
         return {"key": None, "slots": [], "choices": []}
     # Readings and seeds that land start their pools (slots._settle); a slot whose pool isn't
@@ -508,10 +516,12 @@ class SuggestRequest(BaseModel):
 async def suggest_slots(req: SuggestRequest) -> Dict[str, Any]:
     """Phrases in the prompt worth varying (Add Detail or Add Variety, with their kind and label) and slots to add."""
     from prompt_programs import session as fluent_session
-    from prompt_programs.suggest import cache_for, model_name, suggest
-    try:
-        profile_id = get_current_profile()
-        cleaned_scope = fluent_session.normalize_scope_key(req.scope_key)
+    from prompt_programs.suggest import EMPTY, cache_for, model_name, suggest
+
+    profile_id = get_current_profile()
+    cleaned_scope = fluent_session.normalize_scope_key(req.scope_key)
+
+    async def _run() -> Dict[str, Any]:
         sid = None
         if cleaned_scope and req.prompt.strip() and not req.raw:
             sid = await fluent_session.live_session_id(
@@ -521,6 +531,16 @@ async def suggest_slots(req: SuggestRequest) -> Dict[str, Any]:
         return await suggest(req.prompt, cache=cache_for(profile_id), project_id=req.project_id,
                              model=model, raw=req.raw, previous=req.previous,
                              scope_key=cleaned_scope, profile_id=profile_id, session_id=sid)
+
+    try:
+        if cleaned_scope and req.prompt.strip() and not req.raw:
+            result, canceled = await fluent_session.run_scoped_suggest(
+                cleaned_scope, _run, profile_id=profile_id,
+            )
+            if canceled or result is None:
+                return {**{k: [] for k in EMPTY}, "canceled": True}
+            return result
+        return await _run()
     except Exception as e:
         http = program_http_error(e, failed="suggest_failed")
         if http is None:

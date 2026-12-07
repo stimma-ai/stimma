@@ -114,6 +114,14 @@ test('forkModeBadge and humanizeForkReason explain each fork mode clearly', () =
   assert.equal(snap.label, 'Prefix snapshot')
   assert.equal(snap.tone, 'info')
 
+  const iso = forkModeBadge(makeCall({ kind: 'fork', forked: false, fork_mode: 'isolated' }))
+  assert.equal(iso.label, 'Isolated')
+  assert.equal(iso.tone, 'info')
+
+  const stream = forkModeBadge(makeCall({ kind: 'fork', forked: false, fork_mode: 'isolated_stream' }))
+  assert.equal(stream.label, 'Streaming')
+  assert.equal(stream.tone, 'good')
+
   const fallback = forkModeBadge(makeCall({
     kind: 'fork', forked: false, fork_mode: 'seeded_fallback', fork_reason: 'parent_busy',
   }))

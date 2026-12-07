@@ -81,8 +81,9 @@
       >
         <div class="text-[13px] font-medium text-content-secondary">No Fluent calls recorded for this tab yet</div>
         <div class="text-[12px] text-content-muted max-w-md">
-          Parent session turns (slot reads, edit checks, age checks, input roles, element resolution, suggestions)
-          and ephemeral forks (variant writing, Improve, Translate, Ideogram JSON) will appear here as you work.
+          Parent session turns (age checks, input roles, element resolution) and parallel forks
+          (slot reads, edit checks, suggestions, streaming variants, Improve, Translate, Ideogram JSON)
+          will appear here as you work.
         </div>
         <div class="mt-1 font-mono text-[11px] text-content-muted">scope: {{ trace.scope_key }}</div>
       </div>

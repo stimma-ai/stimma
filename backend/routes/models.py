@@ -494,6 +494,18 @@ def _apply_local_profile(
     if model.reasoning_control_source == "manual":
         return
     if mode == "always":
+        if control == "openai_effort" and detected_levels:
+            levels = list(detected_levels)
+            default = levels[-1]
+            model.reasoning = LLMReasoningConfig(
+                mode="required",
+                levels=levels,
+                default=default,
+                quick_task=levels[0],
+                control=control,
+                wire_levels={level: level for level in levels},
+            )
+            return
         model.reasoning = LLMReasoningConfig(
             mode="required", levels=["high"], default="high", quick_task="high",
             control=control, wire_levels={"high": True if control in {"enable_thinking", "think"} else "high"},
