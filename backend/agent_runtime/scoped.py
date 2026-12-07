@@ -107,6 +107,7 @@ class TurnResult:
     vendor_session_id: Optional[str] = None
     user_item_id: Optional[int] = None
     user_item_ids: tuple[int, ...] = ()
+    dropped_user_item_ids: tuple[int, ...] = ()
     usage: Optional[dict[str, Any]] = None
 
 
@@ -794,6 +795,7 @@ async def turn_over(actor, turn) -> None:
                 ChatItem.chat_id == chat_id, ChatItem.id > after).order_by(ChatItem.id))).scalars().all()
             _collect(result, items)
         dropped: list[int] = []
+        dropped_source_ids: list[int] = []
         if outcome != "completed":
             # Nothing of a stopped or failed turn runs later by itself (what it held, and what queued
             # behind it): the owner decides. A dropped message stays out of the history too.
@@ -801,11 +803,12 @@ async def turn_over(actor, turn) -> None:
                 RuntimeInput.chat_id == chat_id, RuntimeInput.state.in_(("held", "queued")),
                 RuntimeInput.deleted_at.is_(None)))).all()
             dropped = [r[0] for r in dropped_rows]
-            source_ids.extend(r[1] for r in dropped_rows if isinstance(r[1], int))
+            dropped_source_ids = [r[1] for r in dropped_rows if isinstance(r[1], int)]
             if dropped:
                 await session.execute(update(RuntimeInput).where(RuntimeInput.id.in_(dropped))
                                       .values(state="dropped").execution_options(synchronize_session=False))
         result.user_item_ids = tuple(dict.fromkeys(source_ids))
+        result.dropped_user_item_ids = tuple(dict.fromkeys(dropped_source_ids))
         chat = await session.get(Chat, chat_id)
         if chat is not None:
             chat.scope_touched_at = datetime.utcnow()

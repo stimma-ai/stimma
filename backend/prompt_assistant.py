@@ -247,21 +247,49 @@ def record_turn_outcome(outcome: scoped.TurnOutcome, profile_id: Optional[str] =
     pid = _profile(profile_id)
     cid = int(result.chat_id)
     explicit_ids = tuple(i for i in (getattr(result, "user_item_ids", ()) or ()) if isinstance(i, int))
+    dropped_ids = tuple(i for i in (getattr(result, "dropped_user_item_ids", ()) or ()) if isinstance(i, int))
     if explicit_ids:
         target_uids = list(dict.fromkeys(explicit_ids))
     elif isinstance(result.user_item_id, int):
         target_uids = [result.user_item_id]
         # Fallback when only user_item_id is populated: also cover any newer in-flight
-        # traces started on the same chat batch.
+        # traces started on the same chat batch (excluding explicitly dropped IDs).
+        dropped_set = set(dropped_ids)
         for (k_pid, k_cid, k_uid), k_rec in list(_turn_traces.items()):
-            if k_pid == pid and k_cid == cid and k_uid > result.user_item_id and k_rec.get("status") == "running":
+            if (
+                k_pid == pid
+                and k_cid == cid
+                and k_uid > result.user_item_id
+                and k_uid not in dropped_set
+                and k_rec.get("status") == "running"
+            ):
                 target_uids.append(k_uid)
     else:
+        target_uids = []
+
+    target_set = set(target_uids)
+    dropped_uids = [i for i in dict.fromkeys(dropped_ids) if i not in target_set]
+    if not target_uids and not dropped_uids:
         return
 
     status = result.outcome or "completed"
     ended_iso = _now_iso()
     dur_ms = max(0, int(outcome.duration_ms)) if outcome.duration_ms is not None else None
+
+    # Queued/held messages dropped before they ever ran always finalize as "canceled"
+    # with terminal timing only (never inheriting the failed turn's error or provider metadata).
+    for dropped_uid in dropped_uids:
+        d_rec = _turn_traces.get((pid, cid, dropped_uid))
+        if d_rec is None:
+            continue
+        d_rec["status"] = "canceled"
+        d_rec["ended_at"] = ended_iso
+        d_dur = _duration_between(d_rec.get("started_at"), ended_iso)
+        if d_dur is not None:
+            d_rec["duration_ms"] = d_dur
+
+    if not target_uids:
+        return
 
     if not is_developer_mode_enabled():
         # Finalize every already-started trace in the batch with terminal status and timing

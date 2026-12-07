@@ -637,4 +637,85 @@ class TestDeveloperModeTraceGuard:
         snap_cancel = await prompt_assistant.inspect_scope("tab-cancel-off", profile_id="profile-a")
         assert [t["status"] for t in snap_cancel["sessions"][0]["turns"]] == ["canceled"]
 
+    async def test_dropped_queued_inputs_finalize_as_canceled_without_inheriting_error(
+        self, monkeypatch, multi_profile_dbs
+    ):
+        """Sol S11: When a turn fails and drops queued messages behind it, the failed turn gets
+        error + provider metadata while dropped messages finalize as canceled with timing only."""
+        import config as app_config
+
+        monkeypatch.setattr(app_config.get_settings(), "developer_mode", True)
+        db_a = multi_profile_dbs["profile-a"]
+        base_time = datetime(2026, 4, 10, 16, 0, 0)
+        async with db_a.async_session_maker() as s:
+            chat = Chat(
+                name="Agent drop test",
+                scope_kind=prompt_assistant.KIND,
+                scope_key="tab-drop-1",
+                created_at=base_time,
+                updated_at=base_time,
+            )
+            s.add(chat)
+            await s.flush()
+            u_failed = ChatItem(
+                chat_id=chat.id,
+                item_type="user_message",
+                message_text="First message",
+                item_metadata=json.dumps({"user_text": "First message"}),
+                created_at=base_time,
+            )
+            u_queued = ChatItem(
+                chat_id=chat.id,
+                item_type="user_message",
+                message_text="Queued second message",
+                item_metadata=json.dumps({"user_text": "Queued second message"}),
+                created_at=base_time + timedelta(seconds=1),
+            )
+            s.add_all([u_failed, u_queued])
+            await s.flush()
+            cid, u_failed_id, u_queued_id = chat.id, u_failed.id, u_queued.id
+            await s.commit()
+
+        prompt_assistant.record_turn_start(
+            "profile-a", cid, u_failed_id, user_text="First message", model_text="First message",
+        )
+        prompt_assistant.record_turn_start(
+            "profile-a", cid, u_queued_id, user_text="Queued second message", model_text="Queued second message",
+        )
+
+        prompt_assistant.record_turn_outcome(
+            scoped.TurnOutcome(
+                kind=prompt_assistant.KIND,
+                result=scoped.TurnResult(
+                    chat_id=cid,
+                    outcome="error",
+                    error="Upstream 500",
+                    error_code="upstream_error",
+                    driver="openai",
+                    model="gpt-5-mini",
+                    user_item_id=u_failed_id,
+                    user_item_ids=(u_failed_id,),
+                    dropped_user_item_ids=(u_queued_id,),
+                ),
+                llm_config=None,
+                duration_ms=420,
+            ),
+            profile_id="profile-a",
+        )
+
+        snap = await prompt_assistant.inspect_scope("tab-drop-1", profile_id="profile-a")
+        t_failed, t_queued = snap["sessions"][0]["turns"]
+        assert t_failed["status"] == "error"
+        assert t_failed["error"] == "Upstream 500"
+        assert t_failed["driver"] == "openai"
+        assert t_failed["model"] == "gpt-5-mini"
+
+        assert t_queued["status"] == "canceled"
+        assert t_queued["error"] is None
+        assert t_queued["error_code"] is None
+        assert t_queued["driver"] is None
+        assert t_queued["model"] is None
+        assert t_queued["ended_at"] is not None
+
+
 
