@@ -305,41 +305,35 @@ async def test_pydantic_session_complete_isolated_short_circuits_history_and_ret
 async def test_complete_enhancement_text_uses_isolated_system_prompt(monkeypatch):
     captured: Dict[str, Any] = {}
 
-    async def fake_ask_forked(
-        scope_key,
+    async def fail_ask_forked(*a, **kw):
+        raise AssertionError("_complete_enhancement_text must run standalone, not on fluent_session")
+
+    async def fake_llm_complete_text(
+        config,
         messages,
         *,
-        project_id=None,
-        expected_session_id=None,
         max_tokens=None,
         temperature=None,
-        include_parent_history=True,
-        use_message_system_prompt=False,
+        **kw,
     ):
         captured.update(
-            scope_key=scope_key,
+            config=config,
             messages=messages,
             max_tokens=max_tokens,
             temperature=temperature,
-            include_parent_history=include_parent_history,
-            use_message_system_prompt=use_message_system_prompt,
         )
         return "A golden retriever standing in autumn leaves."
 
-    monkeypatch.setattr(fluent_session, "ask_forked", fake_ask_forked)
+    monkeypatch.setattr(fluent_session, "ask_forked", fail_ask_forked)
+    monkeypatch.setattr(pe, "llm_complete_text", fake_llm_complete_text)
     out = await pe._complete_enhancement_text(
         [{"role": "system", "content": "STYLE GUIDE"}, {"role": "user", "content": "dog outdoors"}],
-        scope_key="tab-enh",
-        llm_config=None,
-        project_id=1,
+        llm_config=SimpleNamespace(get_model=lambda: "test-model"),
         max_tokens=600,
         temperature=0.4,
-        trace_op="finalize_improve",
-        trace_label="Improve prompt",
     )
     assert out == "A golden retriever standing in autumn leaves."
-    assert captured["include_parent_history"] is False
-    assert captured["use_message_system_prompt"] is True
+    assert captured["messages"][0]["content"] == "STYLE GUIDE"
     assert captured["max_tokens"] == 600
     assert captured["temperature"] == 0.4
 
@@ -1182,11 +1176,11 @@ async def test_idle_sweep_rollover_does_not_self_cancel_discovering_suggest_or_p
 
     started_read13 = asyncio.Event()
 
-    async def fake_read_job(p, kind, n, key):
+    async def fake_unified_parse_job(p, flights, *, force=False):
         started_read13.set()
         await asyncio.sleep(0.05)
 
-    monkeypatch.setattr(pp_slots, "_read_job", fake_read_job)
+    monkeypatch.setattr(pp_slots, "_unified_parse_job", fake_unified_parse_job)
 
     skey = pp_slots._scope_bucket_key("tab-s9", "p-s9")
     assert skey is not None

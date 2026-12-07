@@ -44,6 +44,7 @@ from .base import (
     Started,
     Text,
     TextDelta,
+    ThinkingDelta,
     ToolResultCommitted,
     ToolUse,
     TurnEnded,
@@ -300,6 +301,8 @@ class ClaudeSession:
                         delta = raw.get("delta") or {}
                         if delta.get("type") == "text_delta" and delta.get("text"):
                             yield TextDelta(text=str(delta["text"]))
+                        elif delta.get("type") == "thinking_delta" and self.spec.stream_deltas:
+                            yield ThinkingDelta()
             elif isinstance(message, SystemMessage):
                 if message.subtype == "init":
                     data = message.data

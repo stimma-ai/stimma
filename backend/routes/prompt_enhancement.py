@@ -1350,34 +1350,57 @@ def _target_language_guidance(
     )
 
 
+_OUTER_FENCE_RE = re.compile(r"^\s*```[a-zA-Z0-9_-]*[ \t]*\n(.*?)\n[ \t]*```\s*$", re.S)
+_LABELED_FENCE_RE = re.compile(r"```(?:text|txt|prompt|markdown|md|json|JSON)?[ \t]*\n(.*?)\n[ \t]*```", re.S)
+
+
+def _unwrap_fenced_text(text: str) -> str:
+    """Unwrap a markdown fenced code block returned by a coding agent while keeping bare replies intact."""
+    cleaned = re.sub(r"<think>.*?</think>", "", str(text or ""), flags=re.S).strip()
+    if not cleaned:
+        return ""
+    m = _OUTER_FENCE_RE.match(cleaned)
+    if m:
+        return m.group(1).strip()
+    blocks = list(_LABELED_FENCE_RE.finditer(cleaned))
+    if len(blocks) == 1:
+        # Unwrap when the model added brief framing prose around a single fenced answer.
+        inner = blocks[0].group(1).strip()
+        if inner:
+            return inner
+    return cleaned
+
+
+def _format_agent_task(
+    lead: str,
+    prompt_text: str,
+    *,
+    instructions: Optional[str] = None,
+    roles_line: str = "",
+    output_format: str,
+    prompt_lang: str = "text",
+) -> str:
+    """Format a standalone per-image prompt task in first/second-person coding-agent style."""
+    sections = [
+        lead,
+        f"## My Draft Prompt\n```{prompt_lang}\n{prompt_text}\n```",
+    ]
+    if instructions and instructions.strip():
+        sections.append(f"## My Additional Instructions\n{instructions.strip()}")
+    if roles_line and roles_line.strip():
+        sections.append(f"## Input Image Roles\n{roles_line.strip()}")
+    sections.append(f"## Output Format\n{output_format}")
+    return "\n\n".join(sections)
+
+
 async def _complete_enhancement_text(
     messages: List[Dict[str, Any]],
     *,
-    scope_key: Optional[str],
     llm_config: Any,
-    project_id: Optional[int],
     max_tokens: int,
     temperature: float,
-    expected_session_id: Optional[str] = None,
-    trace_op: Optional[str] = None,
-    trace_label: Optional[str] = None,
 ) -> str:
-    """Run an enhancement completion either as a throwaway fork off the tab's Fluent
-    scoped chat (when ``scope_key`` is set) or via standalone ``llm_complete_text``."""
-    if scope_key:
-        from prompt_programs import session as fluent_session
-        kwargs = {
-            "project_id": project_id,
-            "expected_session_id": expected_session_id,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "include_parent_history": False,
-            "use_message_system_prompt": True,
-        }
-        if trace_op:
-            with fluent_session.trace_call(trace_op, trace_label):
-                return await fluent_session.ask_forked(scope_key, messages, **kwargs)
-        return await fluent_session.ask_forked(scope_key, messages, **kwargs)
+    """Run a standalone per-image enhancement completion (orthogonal to Fluent sessions)."""
     return await llm_complete_text(
         config=llm_config,
         messages=messages,
@@ -1389,7 +1412,7 @@ async def _complete_enhancement_text(
 @router.post("/improve", response_model=ImprovePromptResponse)
 async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = Depends(get_db_session)):
     """
-    Auto-improve an image generation prompt using AI.
+    Auto-improve an image generation prompt using AI in a standalone per-image thread.
 
     Fleshes out sparse requests and refines detailed descriptions while
     preserving the original intent. Classic Improve retries unchanged model
@@ -1408,29 +1431,20 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
 
     from agent_runtime.small_calls import PlanCallError
     from llm_resolver import LLMUnavailableError, get_effective_llm_config
-    from prompt_programs import session as fluent_session
 
-    scope_key = fluent_session.normalize_scope_key(request.scope_key)
-    bound_session_id: Optional[str] = None
-    llm_config = None
-    if scope_key:
-        bound_session_id = request.session_id or await fluent_session.live_session_id(
-            scope_key, project_id=request.project_id, create=True,
+    try:
+        llm_config = await get_effective_llm_config('tool_assistant', request.project_id)
+    except LLMUnavailableError as e:
+        raise HTTPException(
+            status_code=e.status_code,
+            detail={"code": e.code, "message": str(e)},
         )
-    else:
-        try:
-            llm_config = await get_effective_llm_config('tool_assistant', request.project_id)
-        except LLMUnavailableError as e:
-            raise HTTPException(
-                status_code=e.status_code,
-                detail={"code": e.code, "message": str(e)},
-            )
 
     # "off" reaches the model only where it needs its format, and keeps the user's words.
     # Edits: what each input image is for. A submit asks once about the prompt as
     # typed and hands the answer down (input_roles); the Improve button's prompt is
-    # the typed one, so it asks here. A request that describes a new picture of
-    # what the images show is written as that picture, not as an edit.
+    # the typed one, so it asks here on a standalone call. A request that describes a
+    # new picture of what the images show is written as that picture, not as an edit.
     roles: Optional[List[InputRole]] = None
     if request_mode in _EDIT_MODES and request.input_image_count > 0:
         roles = from_json(request.input_roles)
@@ -1440,8 +1454,8 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
                 roles = await classify_input_roles(
                     prompt=request.prompt, instructions=request.instructions,
                     count=request.input_image_count, llm_config=llm_config,
-                    scope_key=scope_key, profile_id=get_current_profile(),
-                    project_id=request.project_id, session_id=bound_session_id)
+                    scope_key=None, profile_id=get_current_profile(),
+                    project_id=request.project_id, session_id=None)
     system_prompt, source_images_b64, mode = await style_guide(
         request, session, fill=request.level == "off", roles=roles)
     translated_drawn_json = bool(request.target_language and request.target_language.strip() and request.drawn_values)
@@ -1459,7 +1473,7 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
     references = request_mode in _EDIT_MODES and mode not in _EDIT_MODES
     # Said in the request to a text-to-image guide that is drawing from references.
     t2i = "reference-guided" if references else "text-to-image"
-    refs_note = " The image model also receives the reference images the guide lists." if references else ""
+    refs_note = " The image model will also receive the reference images listed in your instructions." if references else ""
     roles_line = "" if references else _roles_line(request_mode, roles)
     max_tokens = (improve_max_tokens(fitted_target(length_target(mode, request.level, family), request.prompt))
                   if request.level else 8192)
@@ -1468,122 +1482,107 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
         f"audio_conditioned={request.audio_conditioned}"
     )
 
-    json_reply_clause = 'Return ONLY the JSON object {"prompt": "...", "values": {"1": "...", ...}}:'
+    json_output_format = (
+        'Please return a single fenced `json` block containing `{"prompt": "...", "values": {"1": "...", ...}}` '
+        "with no commentary outside the block."
+    )
 
-    def _reply_clause(default_clause: str) -> str:
-        return json_reply_clause if translated_drawn_json else default_clause
+    def _output_format(default_desc: str) -> str:
+        if translated_drawn_json:
+            return json_output_format
+        return f"Please return only {default_desc} inside a fenced `text` block, with no commentary outside the block."
 
-    # Build the user message
+    # Build the user message in first/second-person coding-agent style
     if mode == "minimax-h3":
-        instr = (f"\n\nAdditional instructions: {request.instructions.strip()}"
-                 if request.instructions and request.instructions.strip() else "")
-        user_content = (
-            f"Rewrite this request as MiniMax H3 {str(request.h3_task or 't2va').upper()} "
-            f"Context-IR for a {float(request.h3_duration or 0):.2f}-second target video. "
-            f"{_reply_clause('Return only the final model prompt:')}\n\n"
-            f"{request.prompt}{instr}"
+        lead = (
+            f"Please help me adapt my draft prompt into MiniMax H3 {str(request.h3_task or 't2va').upper()} "
+            f"Context-IR for a {float(request.h3_duration or 0):.2f}-second target video, following all rules in your instructions."
         )
+        out_fmt = _output_format("the final model prompt")
     elif mode in ("minimax-h3-image", "minimax-h3-image-edit"):
-        instr = (f"\n\nAdditional instructions: {request.instructions.strip()}"
-                 if request.instructions and request.instructions.strip() else "")
         task = "reference-image edit" if mode.endswith("-edit") else "text-to-image"
-        user_content = (
-            f"Rewrite this MiniMax H3 Image {task if not references else 'reference-guided'} request.{refs_note} "
-            f"{_reply_clause('Return only the finished-image caption:')}\n\n{request.prompt}{instr}{roles_line}"
+        lead = (
+            f"Please help me adapt my MiniMax H3 Image {task if not references else 'reference-guided'} draft prompt "
+            f"following all rules in your instructions.{refs_note}"
         )
+        out_fmt = _output_format("the finished-image caption")
     elif mode == "qwen-image-2.1-edit":
-        instr = (f"\n\nAdditional instructions: {request.instructions.strip()}"
-                 if request.instructions and request.instructions.strip() else "")
-        user_content = (
-            f"Rewrite this Qwen-Image-2.1 edit request. The model receives "
+        lead = (
+            f"Please help me adapt my Qwen-Image-2.1 edit prompt. The model receives "
             f"{_qwen_image_refs_phrase(request.input_image_count)}"
             + (" (attached below, labeled)" if source_images_b64 else "")
-            + f". {_reply_clause('Return only the final model prompt:')}\n\n"
-            f"{request.prompt}{instr}{roles_line}"
+            + "."
         )
+        out_fmt = _output_format("the final model prompt")
     elif mode == "qwen-image-2.1":
-        instr = (f"\n\nAdditional instructions: {request.instructions.strip()}"
-                 if request.instructions and request.instructions.strip() else "")
-        user_content = (
-            f"Rewrite this request as a Qwen-Image-2.1 {t2i} prompt.{refs_note} "
-            f"{_reply_clause('Return only the final model prompt:')}\n\n{request.prompt}{instr}"
-        )
+        lead = f"Please help me adapt my draft prompt as a Qwen-Image-2.1 {t2i} prompt.{refs_note}"
+        out_fmt = _output_format("the final model prompt")
     elif mode == "flux3-klein-edit":
-        instr = (f"\n\nAdditional instructions: {request.instructions.strip()}"
-                 if request.instructions and request.instructions.strip() else "")
-        user_content = (
-            f"Rewrite this FLUX.3 Klein edit request. The model receives "
+        lead = (
+            f"Please help me adapt my FLUX.3 Klein edit prompt. The model receives "
             f"{_flux3_image_refs_phrase(request.input_image_count)}"
             + (" (attached below, labeled)" if source_images_b64 else "")
-            + f". {_reply_clause('Return only the final model prompt:')}\n\n"
-            f"{request.prompt}{instr}{roles_line}"
+            + "."
         )
+        out_fmt = _output_format("the final model prompt")
     elif mode == "flux3-klein":
-        instr = (f"\n\nAdditional instructions: {request.instructions.strip()}"
-                 if request.instructions and request.instructions.strip() else "")
-        user_content = (
-            f"Rewrite this request as a FLUX.3 Klein {t2i} caption.{refs_note} "
-            f"{_reply_clause('Return only the final model prompt:')}\n\n{request.prompt}{instr}"
-        )
+        lead = f"Please help me adapt my draft prompt as a FLUX.3 Klein {t2i} caption.{refs_note}"
+        out_fmt = _output_format("the final model prompt")
     elif mode == "ltx-2.5":
-        instr = (f"\n\nAdditional instructions: {request.instructions.strip()}"
-                 if request.instructions and request.instructions.strip() else "")
         frame_context = (
-            " The attached image is the exact first frame; ground the opening composition in it."
+            " The attached image is the exact first frame; please ground the opening composition in it."
             if source_images_b64 else ""
         )
-        user_content = (
-            "Rewrite this request as an LTX-2.5 audiovisual caption."
-            f"{frame_context} {_reply_clause('Return only the final model prompt:')}\n\n{request.prompt}{instr}"
-        )
+        lead = f"Please help me adapt my draft prompt as an LTX-2.5 audiovisual caption.{frame_context}"
+        out_fmt = _output_format("the final model prompt")
     elif source_images_b64:
-        # i2v: the attached frame is reference; the user's text is direction for
+        # i2v: the attached frame is reference; my text is direction for
         # the clip, to be turned into motion/camera — not a prompt to "improve".
-        instr = (f"\n\nAdditional instructions: {request.instructions.strip()}"
-                 if request.instructions and request.instructions.strip() else "")
-        tail = f" {json_reply_clause}" if translated_drawn_json else ""
-        user_content = (
-            "The image is the first frame. Here is the user's direction for the clip — "
-            f"turn it into shot direction (motion and camera):{tail}\n\n{request.prompt}{instr}"
+        lead = (
+            "The attached image is the first frame. Please help me turn my direction for this clip "
+            "into shot direction (motion and camera) following the rules in your instructions."
         )
+        out_fmt = _output_format("the shot direction prompt")
     elif mode == "edit":
-        # The user's text is an instruction applied to the input image(s) the model
+        # My text is an instruction applied to the input image(s) the model
         # already sees — refine it as an edit instruction, not a scene description.
-        instr = (f"\n\nAdditional instructions: {request.instructions.strip()}"
-                 if request.instructions and request.instructions.strip() else "")
-        tail = f" {json_reply_clause}" if translated_drawn_json else ""
-        user_content = f"Refine this image-edit instruction:{tail}\n\n{request.prompt}{instr}{roles_line}"
+        lead = "Please help me refine my image-edit instruction following all rules in your instructions."
+        out_fmt = _output_format("the refined image-edit instruction")
     elif mode in ("prose", "krea-2"):
-        instr = (f"\n\nAdditional instructions: {request.instructions.strip()}"
-                 if request.instructions and request.instructions.strip() else "")
-        user_content = (
-            "Rewrite this image request as a concrete visual description. Add only concrete "
-            "things the picture is missing, and keep the original intent. Keep its people exactly as they "
-            "are: add no one, and never write that someone is absent. Write about light only if the request "
-            "names where it comes from. " + _medium_line(request.model, tags=False) + refs_note + " "
-            f"{_reply_clause('Return only the rewritten prompt:')}\n\n"
-            f"{request.prompt}{instr}"
+        lead = (
+            "Please help me adapt my image prompt into a concrete visual description following the rules in your instructions. "
+            "Add only concrete details the picture is missing and keep my original intent. Keep my people exactly as they are: "
+            "add no one, and never write that someone is absent. Write about light only if my prompt names where it comes from. "
+            + _medium_line(request.model, tags=False)
+            + refs_note
         )
+        out_fmt = _output_format("the rewritten prompt")
     elif mode == "keyword":
-        instr = (f"\n\nAdditional instructions: {request.instructions.strip()}"
-                 if request.instructions and request.instructions.strip() else "")
         marked_clause = (
             "and translate every marked value naturally into the target language"
             if translated_drawn_json
             else "and every marked value"
         )
-        user_content = (
-            f"Rewrite this image request as a tag list for a tag-based image model. Keep every stated detail "
-            f"{marked_clause}, and add the concrete tags the picture is missing. Keep its people exactly "
-            "as they are and add no one. " + _medium_line(request.model, tags=True) + " "
-            f"{_reply_clause('Return only the tag list:')}\n\n{request.prompt}{instr}"
+        lead = (
+            f"Please help me adapt my image prompt into a tag list for a tag-based image model. Keep every detail I stated "
+            f"{marked_clause}, and add the concrete tags the picture is missing. Keep my people exactly as they are and "
+            "add no one. " + _medium_line(request.model, tags=True)
         )
+        out_fmt = _output_format("the tag list")
     elif request.instructions and request.instructions.strip():
-        tail = f" {json_reply_clause}" if translated_drawn_json else ""
-        user_content = f"Please improve this prompt according to these instructions:{tail}\n\nInstructions: {request.instructions}\n\nPrompt:\n{request.prompt}"
+        lead = "Please help me improve my draft prompt according to my instructions below."
+        out_fmt = _output_format("the improved prompt")
     else:
-        tail = f" {json_reply_clause}" if translated_drawn_json else ""
-        user_content = f"Please improve this prompt with a light touch:{tail}\n\n{request.prompt}"
+        lead = "Please help me improve my draft prompt with a light touch while preserving my intent."
+        out_fmt = _output_format("the improved prompt")
+
+    user_content = _format_agent_task(
+        lead,
+        request.prompt,
+        instructions=request.instructions,
+        roles_line=roles_line,
+        output_format=out_fmt,
+    )
 
     if source_images_b64:
         # Multimodal: H3 may carry first and last frames; generic I2V carries one.
@@ -1620,29 +1619,17 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
 
     with llm_correlation_context("prompt-agent"):
         try:
-            log.info(f"Sending prompt improve request")
+            log.info("Sending standalone prompt improve request")
             original_messages = messages
 
-            has_lang = bool(request.target_language and request.target_language.strip())
-            trace_op = "finalize_improve_translate" if has_lang else "finalize_improve"
-            base_label = (
-                f"Improve & translate ({request.target_language.strip()})"
-                if has_lang
-                else (f"Improve prompt ({request.level})" if request.level else "Improve prompt")
-            )
             for attempt in range(3):
-                trace_label = f"{base_label} (retry {attempt + 1})" if attempt > 0 else base_label
-                improved_prompt = await _complete_enhancement_text(
+                raw_improved = await _complete_enhancement_text(
                     messages,
-                    scope_key=scope_key,
                     llm_config=llm_config,
-                    project_id=request.project_id,
                     max_tokens=max_tokens,
                     temperature=0.7,
-                    expected_session_id=bound_session_id,
-                    trace_op=trace_op,
-                    trace_label=trace_label,
                 )
+                improved_prompt = _unwrap_fenced_text(raw_improved)
 
                 # Strip placeholder tokens the input never supplied.
                 improved_prompt = _strip_hallucinated_placeholders(improved_prompt, request.prompt)
@@ -1666,13 +1653,12 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
                 # which can encourage another identical answer. Keep the
                 # original instructions and attached images on every attempt.
                 feedback = (
-                    "Rewrite feedback: the previous answer repeated the input. "
-                    "Perform the rewrite using different wording. For a sparse request, "
-                    "add concrete visual or sensory details appropriate to the requested medium. "
-                    "For a detailed prompt, rephrase its sentences while retaining every specific "
-                    "subject, color, material, number, action, and spatial relationship. "
-                    f"Preserve protected text and required model formatting. "
-                    f"{_reply_clause('Return only the rewritten prompt.')}"
+                    "## Feedback on Previous Attempt\n"
+                    "Your previous answer repeated my input unchanged. Please rewrite it using different wording. "
+                    "For a sparse prompt, add concrete visual or sensory details appropriate to the medium. "
+                    "For a detailed prompt, rephrase its sentences while keeping every specific subject, color, "
+                    "material, number, action, and spatial relationship intact. Preserve protected text and required "
+                    f"model formatting.\n\n{out_fmt}"
                 )
                 original_user = original_messages[-1]["content"]
                 retry_user = (
@@ -1687,11 +1673,6 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
 
         except HTTPException:
             raise
-        except fluent_session.StaleSessionError as e:
-            raise HTTPException(
-                status_code=409,
-                detail={"code": "fluent_session_ended", "message": str(e)},
-            )
         except asyncio.TimeoutError:
             log.error("Prompt improve request timed out")
             raise HTTPException(status_code=504, detail="Request timed out")
@@ -1720,7 +1701,7 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
 @router.post("/translate", response_model=TranslatePromptResponse)
 async def translate_prompt(request: TranslatePromptRequest):
     """
-    Translate an image generation prompt into a target language using AI.
+    Translate an image generation prompt into a target language using AI in a standalone per-image thread.
 
     Preserves verbatim [brackets], placeholder tokens, wildcard syntax, and
     comments — only the natural-language description is translated. This runs as
@@ -1729,56 +1710,50 @@ async def translate_prompt(request: TranslatePromptRequest):
     """
     from agent_runtime.small_calls import PlanCallError
     from llm_resolver import LLMUnavailableError, get_effective_llm_config
-    from prompt_programs import session as fluent_session
 
-    if not request.target_language.strip():
+    target_lang = request.target_language.strip()
+    if not target_lang:
         raise HTTPException(status_code=400, detail="target_language is required")
 
     if not request.prompt.strip():
         # Nothing to translate (e.g. a tool with no prompt input).
         return TranslatePromptResponse(translated_prompt=request.prompt)
 
-    scope_key = fluent_session.normalize_scope_key(request.scope_key)
-    bound_session_id: Optional[str] = None
-    llm_config = None
-    if scope_key:
-        bound_session_id = request.session_id or await fluent_session.live_session_id(
-            scope_key, project_id=request.project_id, create=True,
+    try:
+        llm_config = await get_effective_llm_config('tool_assistant', request.project_id)
+    except LLMUnavailableError as e:
+        raise HTTPException(
+            status_code=e.status_code,
+            detail={"code": e.code, "message": str(e)},
         )
-    else:
-        try:
-            llm_config = await get_effective_llm_config('tool_assistant', request.project_id)
-        except LLMUnavailableError as e:
-            raise HTTPException(
-                status_code=e.status_code,
-                detail={"code": e.code, "message": str(e)},
-            )
 
     system_prompt_template = get_prompt("prompt_enhancement", "translate_system_prompt")
     if not system_prompt_template:
         raise HTTPException(status_code=500, detail="translate_system_prompt not configured")
-    system_prompt = system_prompt_template.replace("{target_language}", request.target_language.strip())
+    system_prompt = system_prompt_template.replace("{target_language}", target_lang)
 
+    user_content = _format_agent_task(
+        f"Please help me translate my image prompt into **{target_lang}**, following all translation, verbatim, "
+        "and placeholder preservation rules in your instructions.",
+        request.prompt,
+        output_format="Please return only the translated prompt inside a fenced `text` block, with no commentary outside the block.",
+    )
     messages = [
         {"role": "system", "content": system_prompt},
-        {"role": "user", "content": request.prompt},
+        {"role": "user", "content": user_content},
     ]
 
     with llm_correlation_context("prompt-agent"):
         try:
-            log.info(f"Translating prompt -> {request.target_language}")
+            log.info(f"Translating prompt (standalone) -> {target_lang}")
 
-            translated_prompt = await _complete_enhancement_text(
+            raw_translated = await _complete_enhancement_text(
                 messages,
-                scope_key=scope_key,
                 llm_config=llm_config,
-                project_id=request.project_id,
                 max_tokens=8192,
                 temperature=0.3,
-                expected_session_id=bound_session_id,
-                trace_op="finalize_translate",
-                trace_label=f"Translate prompt ({request.target_language})",
             )
+            translated_prompt = _unwrap_fenced_text(raw_translated)
 
             log.info(f"Prompt translate successful ({len(translated_prompt)} chars)")
 
@@ -1786,11 +1761,6 @@ async def translate_prompt(request: TranslatePromptRequest):
 
         except HTTPException:
             raise
-        except fluent_session.StaleSessionError as e:
-            raise HTTPException(
-                status_code=409,
-                detail={"code": "fluent_session_ended", "message": str(e)},
-            )
         except asyncio.TimeoutError:
             log.error("Prompt translate request timed out")
             raise HTTPException(status_code=504, detail="Request timed out")
@@ -1905,7 +1875,7 @@ def _canvas_description(width: Optional[int], height: Optional[int]) -> str:
 @router.post("/to-ideogram-json", response_model=IdeogramJsonResponse)
 async def prompt_to_ideogram_json(request: IdeogramJsonRequest):
     """
-    Convert a plain-text prompt into Ideogram 4.0 structured JSON format.
+    Convert a plain-text prompt into Ideogram 4.0 structured JSON format in a standalone per-image thread.
 
     Ideogram 4 is trained on structured JSON captions, so this produces better
     text rendering, layout, and style fidelity. Offered only for the Ideogram 4
@@ -1914,26 +1884,17 @@ async def prompt_to_ideogram_json(request: IdeogramJsonRequest):
     import json
     from agent_runtime.small_calls import PlanCallError
     from llm_resolver import LLMUnavailableError, get_effective_llm_config
-    from prompt_programs import session as fluent_session
 
-    scope_key = fluent_session.normalize_scope_key(request.scope_key)
-    bound_session_id: Optional[str] = None
-    llm_config = None
-    if scope_key:
-        bound_session_id = request.session_id or await fluent_session.live_session_id(
-            scope_key, project_id=request.project_id, create=True,
+    try:
+        llm_config = await get_effective_llm_config('tool_assistant', request.project_id)
+    except LLMUnavailableError as e:
+        raise HTTPException(
+            status_code=e.status_code,
+            detail={"code": e.code, "message": str(e)},
         )
-    else:
-        try:
-            llm_config = await get_effective_llm_config('tool_assistant', request.project_id)
-        except LLMUnavailableError as e:
-            raise HTTPException(
-                status_code=e.status_code,
-                detail={"code": e.code, "message": str(e)},
-            )
 
     # If the prompt is ALREADY an Ideogram JSON object, take a lighter touch:
-    # enhance the wording but keep the user's structure, layout, and bboxes.
+    # enhance the wording but keep my structure, layout, and bboxes.
     # Otherwise convert prose/keywords into a fresh JSON caption.
     already_json = _looks_like_ideogram_json(request.prompt)
     prompt_key = "ideogram_json_refine_system_prompt" if already_json else "ideogram_json_system_prompt"
@@ -1945,27 +1906,35 @@ async def prompt_to_ideogram_json(request: IdeogramJsonRequest):
     )
     if request.target_language and request.target_language.strip():
         system_prompt = system_prompt.rstrip() + _target_language_guidance(request.target_language, json_mode=True)
-    log.info(f"Ideogram JSON mode={'refine' if already_json else 'convert'}")
+    log.info(f"Ideogram JSON mode={'refine' if already_json else 'convert'} (standalone)")
 
+    lead = (
+        "Please help me refine my Ideogram 4 structured JSON caption below while keeping my structure, "
+        "layout, and bounding boxes intact."
+        if already_json
+        else "Please help me convert my draft prompt below into an Ideogram 4 structured JSON caption "
+             "following the schema and canvas rules in your instructions."
+    )
+    user_content = _format_agent_task(
+        lead,
+        request.prompt,
+        output_format="Please return only the final Ideogram JSON object inside a fenced `json` block.",
+        prompt_lang="json" if already_json else "text",
+    )
     messages = [
         {"role": "system", "content": system_prompt},
-        {"role": "user", "content": request.prompt},
+        {"role": "user", "content": user_content},
     ]
 
     with llm_correlation_context("prompt-agent"):
         try:
-            log.info("Converting prompt to Ideogram 4 JSON")
+            log.info("Converting prompt to Ideogram 4 JSON (standalone)")
 
             raw = await _complete_enhancement_text(
                 messages,
-                scope_key=scope_key,
                 llm_config=llm_config,
-                project_id=request.project_id,
                 max_tokens=8192,
                 temperature=0.4,
-                expected_session_id=bound_session_id,
-                trace_op="finalize_ideogram_json",
-                trace_label="Refine Ideogram JSON" if already_json else "Convert to Ideogram JSON",
             )
 
             try:
@@ -1987,11 +1956,6 @@ async def prompt_to_ideogram_json(request: IdeogramJsonRequest):
 
         except HTTPException:
             raise
-        except fluent_session.StaleSessionError as e:
-            raise HTTPException(
-                status_code=409,
-                detail={"code": "fluent_session_ended", "message": str(e)},
-            )
         except asyncio.TimeoutError:
             log.error("Ideogram JSON request timed out")
             raise HTTPException(status_code=504, detail="Request timed out")

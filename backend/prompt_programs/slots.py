@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from core.logging import get_logger
 
@@ -467,6 +467,8 @@ class _Prompt:
     # Session epoch & teardown generation captured immediately after live_session_id().
     session_epoch: int = 0
     session_gen: Tuple[int, int] = (0, 0)
+    # Number of attached input images on the tab (classified in the unified parent turn).
+    input_image_count: int = 0
 
     @property
     def root(self) -> str:
@@ -565,7 +567,8 @@ def slot_modes(parsed: Parsed, modes: Optional[Dict[str, str]]) -> Dict[int, str
 async def _read_prompt(prompt: str, profile_id: Optional[str], project_id: Optional[int],
                        shown: Optional[str] = None, modes: Optional[Dict[str, str]] = None,
                        elements: str = "", variety: Optional[float] = None,
-                       scope_key: Optional[str] = None, create_session: bool = False) -> Optional[_Prompt]:
+                       scope_key: Optional[str] = None, create_session: bool = False,
+                       input_image_count: int = 0) -> Optional[_Prompt]:
     """The prompt as parsed for reading, or None when nothing in it varies."""
     from prompt_pipeline import _profile_wildcards_and_segments
     from prompt_programs import program as prep, session
@@ -599,7 +602,8 @@ async def _read_prompt(prompt: str, profile_id: Optional[str], project_id: Optio
     return _Prompt(prompt, parsed, masked, exact,
                    cache_key, model,
                    prep.store_for(profile_id), profile_id, project_id, shown, by_n, elements, v_bucket,
-                   scope_key, session_id, stable_key, session_epoch, session_gen)
+                   scope_key, session_id, stable_key, session_epoch, session_gen,
+                   max(0, int(input_image_count or 0)))
 
 
 _WORD = re.compile(r"\w+|\s+|[^\w\s]")
@@ -1020,10 +1024,15 @@ def _working(p: _Prompt) -> bool:
 
 
 def _start(p: _Prompt, force: bool = False) -> None:
-    """Read whatever of the prompt isn't read yet, each part on its own, and settle the prompt
-    once each lands. Returns at once."""
+    """Read whatever of the prompt isn't read yet, each part on its own (or in one unified
+    parent turn when a Fluent tab session is active), and settle the prompt once ready.
+    Returns at once."""
     import asyncio
+    from prompt_programs import program as prep
     from prompt_programs.reader import cached, leads, seen_in
+    if p.scope_key and prep.ask_model is prep._DEFAULT_ASK_MODEL:
+        _start_unified(p, force=force)
+        return
     readings, labels = cached(p.parsed, p.model, p.cache(), p.modes) if not force else ({}, {})
     earlier = _earlier(p) if not force else {}
     before = leads(p.parsed)
@@ -1080,6 +1089,96 @@ def _start(p: _Prompt, force: bool = False) -> None:
         started = True
     if not started and not any((p.root, key) in _reads for _, _, key in p.parts()):
         _settle(p)
+
+
+def _start_unified(p: _Prompt, *, force: bool = False) -> None:
+    """Parse all slots, lists, ages, input roles, and suggestions for a scoped Fluent tab in ONE parent turn."""
+    import asyncio
+    flights = [(p.root, key) for _, _, key in p.parts()]
+    if not flights:
+        _settle(p)
+        return
+    if (
+        not force
+        and all(fl in _reads for fl in flights)
+        and all(getattr(_reads[fl], "_input_image_count", 0) >= p.input_image_count for fl in flights)
+    ):
+        for fl in flights:
+            _waiters.setdefault(fl, {})[p.key] = p
+            setattr(_reads[fl], "_input_image_count", p.input_image_count)
+        return
+    for fl in flights:
+        _failed.pop(fl, None)
+    task = asyncio.ensure_future(_unified_parse_job(p, flights, force=force))
+    setattr(task, "_input_image_count", p.input_image_count)
+    for fl in flights:
+        _reads[fl] = task
+        _waiters.setdefault(fl, {})[p.key] = p
+        _register_scope_read(p, fl, task)
+        task.add_done_callback(lambda t, k=fl: _reads.pop(k, None) if _reads.get(k) is t else None)
+
+
+async def _unified_parse_job(p: _Prompt, flights: List[Tuple[str, str]], *, force: bool = False) -> None:
+    import asyncio
+    from prompt_programs import session as fluent_session, unified_parse
+
+    stale = False
+    try:
+        if not await _is_prompt_session_live(p):
+            stale = True
+            return
+        cur_task = asyncio.current_task()
+        cur_img_count = getattr(cur_task, "_input_image_count", p.input_image_count)
+        await unified_parse.ensure_parsed(
+            p.scope_key or "",
+            p.typed,
+            profile_id=p.profile_id,
+            project_id=p.project_id,
+            session_id=p.session_id,
+            model=p.model,
+            modes=p.modes,
+            elements=p.elements,
+            input_image_count=cur_img_count,
+            force=force,
+            masked_override=p.masked,
+        )
+        if not await _is_prompt_session_live(p):
+            stale = True
+            return
+        cache = p.cache()
+        for kind, _n, key in p.parts():
+            fl = (p.root, key)
+            _changed.discard(fl)
+            if kind == "slot":
+                hit = cache.get_raw(key)
+                if isinstance(hit, dict) and hit.get("degraded"):
+                    _failed[fl] = str(hit.get("reason") or "degraded")
+    except fluent_session.StaleSessionError:
+        stale = True
+        return
+    except asyncio.CancelledError:
+        stale = True
+        raise
+    except Exception as e:
+        if not await _is_prompt_session_live(p):
+            stale = True
+            return
+        log.warning(f"[slots] unified parse for {p.key} failed: {e}")
+        reason = str(e)[:200] or type(e).__name__
+        for fl in flights:
+            _failed[fl] = reason
+    finally:
+        cur_task = asyncio.current_task()
+        owned: List[Tuple[str, str]] = []
+        for fl in flights:
+            if _reads.get(fl) is cur_task:
+                _reads.pop(fl, None)
+                owned.append(fl)
+        if stale:
+            for fl in owned:
+                _waiters.pop(fl, None)
+        else:
+            _settle_dependents(flights, p)
 
 
 def _read(p: _Prompt, kind: str, n: int, key: str) -> None:
@@ -1315,7 +1414,12 @@ def _settle(p: _Prompt) -> None:
                     except Exception as e:
                         get_logger(__name__).debug(f"[slots] no early look at {p.key}: {e}")
                 try:
-                    entry = await _assemble(p, p.ask_fn("ages_check", "Check subject ages"))
+                    if p.scope_key and prep.ask_model is prep._DEFAULT_ASK_MODEL:
+                        entry = await _assemble(p, None)
+                        if entry.get("seeds_pending"):
+                            entry = await _assemble(p, p.ask_fn("ages_check", "Check subject ages"))
+                    else:
+                        entry = await _assemble(p, p.ask_fn("ages_check", "Check subject ages"))
                     if not await _is_prompt_session_live(p):
                         return
                     p.store.put(p.key, entry)
@@ -1338,42 +1442,77 @@ async def _schedule_input_roles(
     profile_id: Optional[str],
     project_id: Optional[int],
     session_id: Optional[str] = None,
+    use_unified: bool = False,
+    is_latest_fn: Optional[Callable[[], bool]] = None,
 ) -> None:
     """Determine input-image roles in the tab's Fluent parent session during prepare."""
     import asyncio
-    from prompt_programs import session
+    from prompt_programs import session, unified_parse
 
     cleaned = session.normalize_scope_key(scope_key)
     n = max(0, int(count or 0))
     if not cleaned or n <= 0 or not str(prompt or "").strip():
         return
+    if is_latest_fn and not is_latest_fn():
+        return
     sid = session_id or await session.live_session_id(
         cleaned, profile_id=profile_id, project_id=project_id, create=True,
     )
+    if is_latest_fn and not is_latest_fn():
+        return
     if session.get_input_roles(cleaned, prompt, n, profile_id=profile_id, session_id=sid) is not None:
         return
     norm = re.sub(r"\s+", " ", str(prompt)).strip()
     key = (str(profile_id or ""), cleaned, sid, norm, n)
     if key in _role_tasks:
+        setattr(_role_tasks[key], "_latest_fn", is_latest_fn)
         return
+
+    resolved_model: Optional[str] = None
+    if use_unified:
+        from prompt_programs import program as prep
+        resolved_model = await prep.model_fingerprint(project_id)
+        if is_latest_fn and not is_latest_fn():
+            return
+        if session.get_input_roles(cleaned, prompt, n, profile_id=profile_id, session_id=sid) is not None:
+            return
+        if key in _role_tasks:
+            setattr(_role_tasks[key], "_latest_fn", is_latest_fn)
+            return
 
     async def _go() -> None:
         try:
             if not await session.is_session_live(cleaned, sid, profile_id=profile_id):
                 return
-            from input_roles import read_in_session
-            await read_in_session(
-                prompt=prompt,
-                count=n,
-                scope_key=cleaned,
-                profile_id=profile_id,
-                project_id=project_id,
-                session_id=sid,
-            )
+            cur_task = asyncio.current_task()
+            latest_cb = getattr(cur_task, "_latest_fn", is_latest_fn)
+            if latest_cb and not latest_cb():
+                return
+            if use_unified:
+                await unified_parse.ensure_parsed(
+                    cleaned,
+                    prompt,
+                    profile_id=profile_id,
+                    project_id=project_id,
+                    session_id=sid,
+                    model=resolved_model or None,
+                    input_image_count=n,
+                )
+            else:
+                from input_roles import read_in_session
+                await read_in_session(
+                    prompt=prompt,
+                    count=n,
+                    scope_key=cleaned,
+                    profile_id=profile_id,
+                    project_id=project_id,
+                    session_id=sid,
+                )
         except Exception as e:
             log.debug(f"[slots] parent input-role read failed: {e}")
 
     task = asyncio.ensure_future(_go())
+    setattr(task, "_latest_fn", is_latest_fn)
     _role_tasks[key] = task
     task.add_done_callback(lambda t, k=key: _role_tasks.pop(k, None) if _role_tasks.get(k) is t else None)
 
@@ -1417,7 +1556,7 @@ async def prepare(prompt: str, *, profile_id: Optional[str], project_id: Optiona
     an entry and pools of its own too. `variety`: continuous 0.0-1.0 variety setting (quantized to
     coarse buckets for entry/pool keys). `scope_key`: the tool tab's Fluent session scope key.
     `input_image_count`: number of attached input images on the tab (triggers parent input-role read)."""
-    from prompt_programs import session
+    from prompt_programs import program as prep, session, unified_parse
 
     cleaned_scope = session.normalize_scope_key(scope_key)
     img_count = max(0, int(input_image_count or 0))
@@ -1430,20 +1569,37 @@ async def prepare(prompt: str, *, profile_id: Optional[str], project_id: Optiona
     if skey is not None:
         my_seq = _scope_prepare_seq.get(skey, 0) + 1
         _scope_prepare_seq[skey] = my_seq
+
+    def _is_latest() -> bool:
+        return skey is None or _scope_prepare_seq.get(skey) == my_seq
+
     p = await _read_prompt(prompt, profile_id, project_id, shown, modes, elements, variety,
-                           scope_key=cleaned_scope, create_session=(start and not session_id))
+                           scope_key=cleaned_scope, create_session=(start and not session_id),
+                           input_image_count=img_count)
     if p is None:
-        if skey is not None and _scope_prepare_seq.get(skey) == my_seq:
-            cancel_scope(cleaned_scope, profile_id=profile_id)
-        if start and cleaned_scope and img_count > 0:
-            await _schedule_input_roles(
-                cleaned_scope,
-                prompt,
-                img_count,
-                profile_id=profile_id,
-                project_id=project_id,
-                session_id=session_id,
-            )
+        if _is_latest():
+            if skey is not None:
+                cancel_scope(cleaned_scope, profile_id=profile_id)
+                my_seq = _scope_prepare_seq.get(skey)
+            if start and cleaned_scope:
+                unified_parse.sync_input_image_count(
+                    cleaned_scope,
+                    img_count,
+                    prompt=prompt,
+                    profile_id=profile_id,
+                    session_id=session_id,
+                )
+                if img_count > 0:
+                    await _schedule_input_roles(
+                        cleaned_scope,
+                        prompt,
+                        img_count,
+                        profile_id=profile_id,
+                        project_id=project_id,
+                        session_id=session_id,
+                        use_unified=(prep.ask_model is prep._DEFAULT_ASK_MODEL),
+                        is_latest_fn=_is_latest,
+                    )
         return {"key": None, "slots": [], "choices": []}
     if cleaned_scope and session_id and p.session_id != session_id:
         return {"key": None, "slots": [], "choices": []}
@@ -1452,23 +1608,44 @@ async def prepare(prompt: str, *, profile_id: Optional[str], project_id: Optiona
     entry = await _assemble(p, None)
     if not _prompt_session_live(p):
         return {"key": None, "rolled_over": True}
-    # A part read as written, or whose call failed, is read again by the next prepare that starts work.
-    again = any((p.root, key) in _failed for _, _, key in p.parts())
-    is_latest = skey is None or _scope_prepare_seq.get(skey) == my_seq
+    # A part read as written (degraded), or whose call failed, is read again by the next prepare that starts work.
+    again = any((p.root, key) in _failed for _, _, key in p.parts()) or any(
+        isinstance(s, dict) and s.get("degraded") for s in (entry.get("slots") or [])
+    )
+    use_unified = bool(p.scope_key and prep.ask_model is prep._DEFAULT_ASK_MODEL)
+    needs_roles = bool(
+        use_unified
+        and img_count > 0
+        and session.get_input_roles(
+            cleaned_scope, prompt, img_count, profile_id=profile_id, session_id=p.session_id,
+        ) is None
+    )
+    is_latest = _is_latest()
     if (start or cancel_obsolete) and is_latest:
         if skey is not None:
             _scope_latest_key[skey] = p.key
             _scope_latest_session[skey] = p.session_id
             current_flights = {(p.root, key) for _, _, key in p.parts()}
             cancel_scope(cleaned_scope, profile_id=p.profile_id, keep_flights=current_flights)
-        if start and (entry["reading"] or again or force):
+        if start and cleaned_scope:
+            unified_parse.sync_input_image_count(
+                cleaned_scope,
+                img_count,
+                prompt=prompt,
+                profile_id=profile_id,
+                session_id=p.session_id,
+            )
+            for _, _, key in p.parts():
+                fl = (p.root, key)
+                if fl in _reads:
+                    setattr(_reads[fl], "_input_image_count", img_count)
+        if start and (entry["reading"] or again or force or needs_roles):
             _start(p, force)
     if start and is_latest:   # write the pools it has none of; `force` (an explicit retry) asks a failed write again at once
-        from prompt_programs import program as prep
         prep.on_prepared(entry, project_id=p.project_id, profile_id=p.profile_id, retry=force)
     entry["working"] = _working(p)
     p.store.put(p.key, entry)
-    if start and cleaned_scope and img_count > 0:
+    if start and is_latest and cleaned_scope and img_count > 0 and not use_unified:
         await _schedule_input_roles(
             cleaned_scope,
             prompt,
@@ -1476,6 +1653,7 @@ async def prepare(prompt: str, *, profile_id: Optional[str], project_id: Optiona
             profile_id=profile_id,
             project_id=project_id,
             session_id=p.session_id,
+            is_latest_fn=_is_latest,
         )
     was = _was(p)
     return {**entry, "was": was} if was else entry

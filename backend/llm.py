@@ -951,6 +951,7 @@ async def llm_stream_text(
     enable_thinking: bool = False,
     cacheable: bool = False,
     session_id: Optional[str] = None,
+    emit_thinking_heartbeat: bool = False,
 ):
     """Stream a completion's text: an async iterator of content deltas, with the same request as
     llm_complete_text (reasoning off by default, the endpoint's reasoning dialect, content policy
@@ -969,6 +970,8 @@ async def llm_stream_text(
     kwargs = await _call_kwargs(config, _normalize_parallel_tool_history(messages), max_tokens=max_tokens,
                                 temperature=temperature, cacheable=cacheable, session_id=session_id,
                                 **agent_llm_options(enable_thinking=enable_thinking))
+    if emit_thinking_heartbeat:
+        kwargs["emit_thinking_heartbeat"] = True
     import contextlib
     async with contextlib.aclosing(astream_chat(**kwargs)) as stream:
         async for delta in stream:

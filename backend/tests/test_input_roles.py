@@ -114,7 +114,8 @@ async def test_a_plain_edit_reads_as_before(improver):
         input_image_count=1, input_media_ids=[11]), session=object())
 
     system, user = improver["rewrite"][0]
-    assert user["content"] == "Refine this image-edit instruction:\n\nchange the shirt to blue"
+    assert "image-edit instruction" in user["content"]
+    assert "change the shirt to blue" in user["content"]
 
 
 async def test_generic_edit_models_write_references_as_prose_named_by_ordinal(improver):
@@ -127,8 +128,8 @@ async def test_generic_edit_models_write_references_as_prose_named_by_ordinal(im
 
     system, user = improver["rewrite"][0]
     assert "- the first image gives the man.\n- the second image gives the woman." in system["content"]
-    assert user["content"].startswith("Rewrite this image request as a concrete visual description.")
-    assert "The image model also receives the reference images the guide lists." in user["content"]
+    assert "concrete visual description" in user["content"]
+    assert "reference images listed in your instructions" in user["content"]
 
 
 async def test_roles_are_asked_once_per_prompt_whatever_the_images(improver):

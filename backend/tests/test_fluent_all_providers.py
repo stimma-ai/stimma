@@ -240,6 +240,75 @@ def test_acp_notification_emits_text_delta_only_when_stream_deltas_enabled():
     assert [e.text for e in ev_plain if isinstance(e, ev.Text)] == ["part 1 part 2"]
 
 
+async def test_claude_and_acp_emit_thinking_delta_only_when_stream_deltas_enabled():
+    from claude_agent_sdk.types import StreamEvent
+
+    think_msg = StreamEvent(
+        uuid="u-think",
+        session_id="claude-sid-1",
+        event={"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "hmm"}},
+        parent_tool_use_id=None,
+    )
+
+    class _FakeClient:
+        async def receive_messages(self):
+            yield think_msg
+
+    sess_on = claude_driver.ClaudeSession(_claude_spec(stream_deltas=True))
+    sess_on.client = _FakeClient()
+    assert [type(e) for e in [e async for e in sess_on.events()]] == [ev.ThinkingDelta]
+
+    sess_off = claude_driver.ClaudeSession(_claude_spec(stream_deltas=False))
+    sess_off.client = _FakeClient()
+    assert [e async for e in sess_off.events()] == []
+
+    # ACP agent_thought_chunk
+    for enabled, expected in ((True, 1), (False, 0)):
+        acp_sess = acp.AcpSession(ev.SessionSpec(
+            program="agy", declared_env={}, cwd="/tmp", system_prompt="",
+            mcp_url="", mcp_token="", tool_names=[], stream_deltas=enabled,
+        ))
+        acp_sess.session_id = "sid-think"
+        acp_sess._turn_open = True
+        acp_sess._notification("session/update", {
+            "sessionId": "sid-think",
+            "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "planning"}},
+        })
+        events = []
+        while not acp_sess._events.empty():
+            events.append(acp_sess._events.get_nowait())
+        assert len([e for e in events if isinstance(e, ev.ThinkingDelta)]) == expected
+
+
+async def test_variants_consume_heartbeats_keep_thinking_stream_alive(monkeypatch):
+    import time
+    from prompt_programs import variants
+
+    monkeypatch.setattr(variants, "FIRST_TOKEN_SECONDS", 0.08)
+    monkeypatch.setattr(variants, "STALL_SECONDS", 0.08)
+    monkeypatch.setattr(variants, "TURN_SECONDS", 1.0)
+
+    # Active thinking heartbeats ("") past FIRST_TOKEN_SECONDS should NOT fail, then deliver text.
+    async def _thinking_then_text():
+        for _ in range(3):
+            await asyncio.sleep(0.04)
+            yield ""
+        yield '{"n": 1, "text": "ok"}'
+
+    received: list[str] = []
+    first = await variants._consume(_thinking_then_text(), received.append, time.monotonic())
+    assert received == ['{"n": 1, "text": "ok"}']
+    assert first is not None and first >= 0.1
+
+    # A genuinely silent stream with NO heartbeats must still fail fast at FIRST_TOKEN_SECONDS.
+    async def _silent():
+        await asyncio.sleep(0.3)
+        yield "too late"
+
+    with pytest.raises(variants.Deadline, match="first-token deadline"):
+        await variants._consume(_silent(), received.append, time.monotonic())
+
+
 # ---------------------------------------------------------------------------
 # 3. Tool-free scoped parent chats skip MCP setup & handshakes
 # ---------------------------------------------------------------------------

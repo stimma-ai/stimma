@@ -381,57 +381,61 @@ class TestParentTurnsAndCaching:
 
     async def test_suggest_scoped_routes_to_parent_and_bypasses_disk_cache(self, tmp_path, monkeypatch):
         disk_cache = NarrowCache(tmp_path / "suggest-disk")
-        fork_calls: List[Tuple[str, bool, bool]] = []
+        parent_calls: List[Tuple[str, str]] = []
 
-        async def fake_ask_forked(
+        async def fake_ask_parent(
             scope_key,
             messages,
             *,
             profile_id=None,
             project_id=None,
-            timeout=180.0,
-            system_prompt_override=None,
+            timeout=120.0,
             expected_session_id=None,
             max_tokens=None,
-            temperature=None,
-            include_parent_history=True,
-            use_message_system_prompt=False,
         ):
-            fork_calls.append((scope_key, include_parent_history, use_message_system_prompt))
-            if "wider kind" in messages[0]["content"].lower():
-                return "dog"
-            return json.dumps({
-                "phrases": [{"phrase": "golden retriever", "way": "any", "kind": "dog", "names": "kind", "label": "dog"}],
-                "medium": "photo",
-                "camera_stated": False,
-                "people": [],
-                "face_described": False,
-                "light_stated": False,
-                "setting_stated": False,
-                "setting_after": "golden retriever",
-                "time_stated": False,
-            })
+            user_txt = messages[-1]["content"] if messages else ""
+            parent_calls.append((scope_key, user_txt))
+            if "I highlighted" in user_txt:
+                return '```json\n{"kind": "plant"}\n```'
+            return "```json\n" + json.dumps({
+                "slots": {},
+                "lists": {},
+                "ages": {"anyone": "none", "slots": {}},
+                "suggest": {
+                    "phrases": [{"phrase": "golden retriever", "way": "any", "kind": "dog", "names": "kind", "label": "dog"}],
+                    "medium": "photo",
+                    "camera_stated": False,
+                    "people": [],
+                    "face_described": False,
+                    "light_stated": False,
+                    "setting_stated": False,
+                    "setting_after": "golden retriever",
+                    "time_stated": False,
+                },
+            }) + "\n```"
 
         async def fake_live_session_id(scope_key, *, profile_id=None, project_id=None, create=False):
-            return f"chat:{100 if scope_key == 'tab-s1' else 101}"
+            return f"mem:{scope_key}:0"
 
-        monkeypatch.setattr(fluent_session, "ask_forked", fake_ask_forked)
+        monkeypatch.setattr(fluent_session, "ask_parent", fake_ask_parent)
         monkeypatch.setattr(fluent_session, "live_session_id", fake_live_session_id)
 
         s1 = await suggest.suggest("a golden retriever on grass", cache=disk_cache, scope_key="tab-s1", profile_id="p1")
         s2 = await suggest.suggest("a golden retriever on grass", cache=disk_cache, scope_key="tab-s2", profile_id="p1")
         assert s1["phrases"] and s2["phrases"]
-        assert fork_calls == [("tab-s1", False, True), ("tab-s2", False, True)]
+        assert [c[0] for c in parent_calls] == ["tab-s1", "tab-s2"]
 
-        k1 = await suggest.kind_of("a golden retriever", 2, 18, cache=disk_cache, scope_key="tab-s1", profile_id="p1")
-        k2 = await suggest.kind_of("a golden retriever", 2, 18, cache=disk_cache, scope_key="tab-s2", profile_id="p1")
+        # Suggested phrase ("golden retriever") resolves in 0 extra LLM calls from ParseState!
+        k1 = await suggest.kind_of("a golden retriever on grass", 2, 18, cache=disk_cache, scope_key="tab-s1", profile_id="p1")
+        k2 = await suggest.kind_of("a golden retriever on grass", 2, 18, cache=disk_cache, scope_key="tab-s2", profile_id="p1")
         assert (k1, k2) == ("dog", "dog")
-        assert fork_calls == [
-            ("tab-s1", False, True),
-            ("tab-s2", False, True),
-            ("tab-s1", False, True),
-            ("tab-s2", False, True),
-        ]
+        assert len(parent_calls) == 2
+
+        # Unlisted custom phrase ("grass") runs 1 quick follow-up turn on each scope's parent (bypassing disk cache)
+        c1 = await suggest.kind_of("a golden retriever on grass", 22, 27, cache=disk_cache, scope_key="tab-s1", profile_id="p1")
+        c2 = await suggest.kind_of("a golden retriever on grass", 22, 27, cache=disk_cache, scope_key="tab-s2", profile_id="p1")
+        assert (c1, c2) == ("plant", "plant")
+        assert [c[0] for c in parent_calls] == ["tab-s1", "tab-s2", "tab-s1", "tab-s2"]
 
 
 # ---------------------------------------------------------------------------
@@ -553,16 +557,28 @@ class TestFoldedSeedNarrowing:
 
 class TestForkedWritersAndVariantStore:
     async def test_pool_writer_uses_parallel_throwaway_forks_and_caches_in_variant_store(self, tmp_path, monkeypatch):
-        fork_calls: List[str] = []
+        fork_calls: List[Tuple[str, str]] = []
         active = 0
         max_active = 0
         both_running = asyncio.Event()
         batch_counter = 0
 
-        async def fake_ask_forked(scope_key, messages, *, profile_id=None, project_id=None,
-                                  timeout=180.0, system_prompt_override=None, **_kwargs):
+        async def fake_stream_slot_fork(
+            scope_key,
+            pool_key,
+            text,
+            *,
+            profile_id=None,
+            project_id=None,
+            timeout=180.0,
+            expected_session_id=None,
+            max_tokens=None,
+            temperature=None,
+            op="variant_write",
+            label=None,
+        ):
             nonlocal active, max_active, batch_counter
-            fork_calls.append(scope_key)
+            fork_calls.append((scope_key, pool_key))
             batch_counter += 1
             b = batch_counter
             active += 1
@@ -575,23 +591,16 @@ class TestForkedWritersAndVariantStore:
                 pass
             await asyncio.sleep(0.01)
             active -= 1
-            user_msg = messages[-1]["content"]
-            word = "cat" if "⟦cat⟧" in user_msg else "hat"
-            lines = [json.dumps({"fixed": "none"})]
-            for i in range(1, variants.TURN + 1):
-                lines.append(json.dumps({
+            word = "cat" if "⟦cat⟧" in text else "hat"
+            yield json.dumps({"fixed": "none"}) + "\n"
+            for i in range(1, variants.N_OTHER + 1):
+                yield json.dumps({
                     "n": i,
                     "text": f"striped {word} take {b}-{i} in soft daylight",
-                }))
-            return "\n".join(lines)
+                }) + "\n"
 
-        async def no_stream(*_args, **_kwargs):
-            from llm_http import StreamUnsupported
-            raise StreamUnsupported("test")
-            yield  # pragma: no cover
-
-        monkeypatch.setattr(fluent_session, "ask_forked", fake_ask_forked)
-        monkeypatch.setattr(fluent_session, "stream_forked", no_stream)
+        monkeypatch.setattr(fluent_session, "stream_slot_fork", fake_stream_slot_fork)
+        monkeypatch.setattr(fluent_session, "slot_fork_state", lambda *a, **kw: None)
 
         def fail_threads(*args, **kwargs):
             raise AssertionError("scoped forked writers must not use llm_threads")
@@ -619,20 +628,15 @@ class TestForkedWritersAndVariantStore:
             profile_id="p1",
         )
 
-        # Start two writer slots in parallel
+        # Start two writer slots in parallel (1 persistent fork turn each, no TURN=10 split)
         assert writer.submit(job_cat)
         assert writer.submit(job_hat)
         await writer.drain()
 
-        assert max_active >= 2, "throwaway forked writers should run in parallel"
-        assert len(store.variants(key_cat)) >= variants.TURN
-        assert len(store.variants(key_hat)) >= variants.TURN
-        # No persistent writer session state saved on VariantStore for throwaway forks
-        assert not store.session(key_cat)
-        assert not store.session(key_hat)
-
-        calls_after_first = len(fork_calls)
-        assert calls_after_first >= 2
+        assert max_active >= 2, "per-slot forked writers should run in parallel"
+        assert len(store.variants(key_cat)) >= variants.N_OTHER
+        assert len(store.variants(key_hat)) >= variants.N_OTHER
+        assert len(fork_calls) == 2
 
         # A brand-new session (tab-w2) requesting the same pool key reuses VariantStore with ZERO new forks
         job_cat_2 = Job(
@@ -644,7 +648,7 @@ class TestForkedWritersAndVariantStore:
         )
         assert not writer.submit(job_cat_2)
         await writer.drain()
-        assert len(fork_calls) == calls_after_first
+        assert len(fork_calls) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -656,17 +660,24 @@ class TestCombinedFinalizeForks:
     async def test_scoped_improve_and_translate_combine_into_single_throwaway_fork(
         self, generation_db_session, monkeypatch
     ):
-        fork_calls: List[Dict[str, Any]] = []
+        from routes import prompt_enhancement as pe
 
-        async def fake_ask_forked(scope_key, messages, *, profile_id=None, project_id=None,
-                                  timeout=180.0, system_prompt_override=None, expected_session_id=None, **_kwargs):
-            fork_calls.append({"scope_key": scope_key, "messages": list(messages)})
-            return "画面中 <image1> 的红狐狸站在 __VERBATIM_A__ 旁边"
+        calls: List[Dict[str, Any]] = []
+
+        async def fake_llm(config, messages, **kwargs):
+            calls.append({"messages": list(messages)})
+            return "```text\n画面中 <image1> 的红狐狸站在 __VERBATIM_A__ 旁边\n```"
 
         async def fail_translate(*args, **kwargs):
             raise AssertionError("standalone translate should not run when combined improve+translate succeeds")
 
-        monkeypatch.setattr(fluent_session, "ask_forked", fake_ask_forked)
+        async def fail_fluent(*args, **kwargs):
+            raise AssertionError("finalize routes must run standalone and never call fluent_session.ask_forked")
+
+        monkeypatch.setattr(fluent_session, "ask_forked", fail_fluent)
+        monkeypatch.setattr(fluent_session, "live_session_id", lambda *_a, **_kw: asyncio.sleep(0, result="chat:701"))
+        monkeypatch.setattr(pe, "llm_complete_text", fake_llm)
+        monkeypatch.setattr("llm_resolver.get_effective_llm_config", lambda *_a, **_kw: asyncio.sleep(0, result=SimpleNamespace(get_model=lambda: "mock")))
         monkeypatch.setattr("routes.prompt_enhancement.translate_prompt", fail_translate)
 
         out = await pp.run_prompt_pipeline(
@@ -679,9 +690,8 @@ class TestCombinedFinalizeForks:
             },
             model="flux",
         )
-        assert len(fork_calls) == 1
-        assert fork_calls[0]["scope_key"] == "tab-fin-1"
-        assert "Simplified Chinese" in fork_calls[0]["messages"][0]["content"]
+        assert len(calls) == 1
+        assert "Simplified Chinese" in calls[0]["messages"][0]["content"]
         assert "<image1>" in out
         assert "EXACT SIGN" in out
         assert "⟦" not in out and "⟧" not in out
@@ -689,17 +699,21 @@ class TestCombinedFinalizeForks:
     async def test_scoped_improve_and_translate_falls_back_to_standalone_translate_on_error(
         self, generation_db_session, monkeypatch
     ):
-        fork_calls: List[str] = []
+        from routes import prompt_enhancement as pe
 
-        async def fake_ask_forked(scope_key, messages, *, profile_id=None, project_id=None,
-                                  timeout=180.0, system_prompt_override=None, expected_session_id=None, **_kwargs):
+        calls: List[str] = []
+
+        async def fake_llm(config, messages, **kwargs):
             sys_text = messages[0]["content"]
-            fork_calls.append(sys_text)
-            if len(fork_calls) == 1:
-                raise LLMUnavailableError("transient fork failure")
+            calls.append(sys_text)
+            if len(calls) == 1:
+                raise LLMUnavailableError("transient finalize failure")
             return "一只站在雪地里的狐狸"
 
-        monkeypatch.setattr(fluent_session, "ask_forked", fake_ask_forked)
+        monkeypatch.setattr(fluent_session, "live_session_id", lambda *_a, **_kw: asyncio.sleep(0, result="chat:702"))
+        monkeypatch.setattr(fluent_session, "is_session_live", lambda *_a, **_kw: asyncio.sleep(0, result=True))
+        monkeypatch.setattr(pe, "llm_complete_text", fake_llm)
+        monkeypatch.setattr("llm_resolver.get_effective_llm_config", lambda *_a, **_kw: asyncio.sleep(0, result=SimpleNamespace(get_model=lambda: "mock")))
 
         out = await pp.run_prompt_pipeline(
             SimpleNamespace(async_session_maker=generation_db_session),
@@ -712,17 +726,18 @@ class TestCombinedFinalizeForks:
             model="flux",
             level="fill",
         )
-        assert len(fork_calls) == 2
+        assert len(calls) == 2
         assert out == "一只站在雪地里的狐狸"
 
     async def test_scoped_translate_and_ideogram_json_combine_into_single_throwaway_fork(
         self, generation_db_session, monkeypatch
     ):
-        fork_calls: List[List[Dict[str, Any]]] = []
+        from routes import prompt_enhancement as pe
 
-        async def fake_ask_forked(scope_key, messages, *, profile_id=None, project_id=None,
-                                  timeout=180.0, system_prompt_override=None, expected_session_id=None, **_kwargs):
-            fork_calls.append(list(messages))
+        calls: List[List[Dict[str, Any]]] = []
+
+        async def fake_llm(config, messages, **kwargs):
+            calls.append(list(messages))
             assert "__VERBATIM_A__" in messages[-1]["content"]
             return json.dumps({
                 "prompt": "Un renard rouge dans la neige avec un panneau __VERBATIM_A__",
@@ -733,7 +748,9 @@ class TestCombinedFinalizeForks:
         async def fail_translate(*args, **kwargs):
             raise AssertionError("standalone translate should not run when combined translate+Ideogram succeeds")
 
-        monkeypatch.setattr(fluent_session, "ask_forked", fake_ask_forked)
+        monkeypatch.setattr(fluent_session, "live_session_id", lambda *_a, **_kw: asyncio.sleep(0, result="chat:703"))
+        monkeypatch.setattr(pe, "llm_complete_text", fake_llm)
+        monkeypatch.setattr("llm_resolver.get_effective_llm_config", lambda *_a, **_kw: asyncio.sleep(0, result=SimpleNamespace(get_model=lambda: "mock")))
         monkeypatch.setattr("routes.prompt_enhancement.translate_prompt", fail_translate)
 
         out = await pp.run_prompt_pipeline(
@@ -747,8 +764,8 @@ class TestCombinedFinalizeForks:
             model="ideogram:4@0",
             model_vendor="ideogram",
         )
-        assert len(fork_calls) == 1
-        assert "French" in fork_calls[0][0]["content"]
+        assert len(calls) == 1
+        assert "French" in calls[0][0]["content"]
         parsed = json.loads(out)
         assert 'Say "EXACT"' in parsed["prompt"]
         assert parsed["text"] == 'Say "EXACT"'
@@ -757,17 +774,21 @@ class TestCombinedFinalizeForks:
     async def test_scoped_translate_and_ideogram_json_fallback_preserves_verbatim(
         self, generation_db_session, monkeypatch
     ):
+        from routes import prompt_enhancement as pe
+
         seen_users: List[str] = []
 
-        async def fake_ask_forked(scope_key, messages, *, profile_id=None, project_id=None,
-                                  timeout=180.0, system_prompt_override=None, expected_session_id=None, **_kwargs):
+        async def fake_llm(config, messages, **kwargs):
             seen_users.append(messages[-1]["content"])
             if len(seen_users) == 1:
                 return "not valid json at all"
             assert "__VERBATIM_A__" in messages[-1]["content"]
             return "Un panneau disant __VERBATIM_A__ sous la pluie"
 
-        monkeypatch.setattr(fluent_session, "ask_forked", fake_ask_forked)
+        monkeypatch.setattr(fluent_session, "live_session_id", lambda *_a, **_kw: asyncio.sleep(0, result="chat:704"))
+        monkeypatch.setattr(fluent_session, "is_session_live", lambda *_a, **_kw: asyncio.sleep(0, result=True))
+        monkeypatch.setattr(pe, "llm_complete_text", fake_llm)
+        monkeypatch.setattr("llm_resolver.get_effective_llm_config", lambda *_a, **_kw: asyncio.sleep(0, result=SimpleNamespace(get_model=lambda: "mock")))
 
         out = await pp.run_prompt_pipeline(
             SimpleNamespace(async_session_maker=generation_db_session),
@@ -787,16 +808,17 @@ class TestCombinedFinalizeForks:
     async def test_combined_improve_translate_verifies_drawn_values_and_embedded_refs(
         self, generation_db_session, monkeypatch
     ):
+        from routes import prompt_enhancement as pe
+
         prompt = "a red fox from <image1> wearing a cobalt scarf beside [EXACT SIGN]"
         s1 = (0, len("a red fox from <image1>"))
         s2_start = prompt.index("cobalt scarf")
         s2 = (s2_start, s2_start + len("cobalt scarf"))
 
-        fork_calls: List[List[Dict[str, Any]]] = []
+        calls: List[List[Dict[str, Any]]] = []
 
-        async def fake_ask_forked_ok(scope_key, messages, *, profile_id=None, project_id=None,
-                                     timeout=180.0, system_prompt_override=None, expected_session_id=None, **_kwargs):
-            fork_calls.append(list(messages))
+        async def fake_llm_ok(config, messages, **kwargs):
+            calls.append(list(messages))
             return json.dumps({
                 "prompt": "一只来自<image1>的红狐狸戴着钴蓝围巾站在__VERBATIM_A__旁",
                 "values": {
@@ -808,7 +830,10 @@ class TestCombinedFinalizeForks:
         async def fail_translate(*args, **kwargs):
             raise AssertionError("standalone translate should not run when combined JSON verification succeeds")
 
-        monkeypatch.setattr(fluent_session, "ask_forked", fake_ask_forked_ok)
+        monkeypatch.setattr(fluent_session, "live_session_id", lambda *_a, **_kw: asyncio.sleep(0, result="chat:705"))
+        monkeypatch.setattr(fluent_session, "is_session_live", lambda *_a, **_kw: asyncio.sleep(0, result=True))
+        monkeypatch.setattr(pe, "llm_complete_text", fake_llm_ok)
+        monkeypatch.setattr("llm_resolver.get_effective_llm_config", lambda *_a, **_kw: asyncio.sleep(0, result=SimpleNamespace(get_model=lambda: "mock")))
         monkeypatch.setattr("routes.prompt_enhancement.translate_prompt", fail_translate)
 
         out = await pp.run_prompt_pipeline(
@@ -824,7 +849,7 @@ class TestCombinedFinalizeForks:
             fixed_spans=[s1, s2],
             input_image_count=1,
         )
-        assert len(fork_calls) == 1
+        assert len(calls) == 1
         assert "<image1>" in out
         assert "钴蓝围巾" in out
         assert "EXACT SIGN" in out
@@ -833,8 +858,7 @@ class TestCombinedFinalizeForks:
         # and standalone translate runs on the original prompt with all values preserved.
         bad_calls: List[str] = []
 
-        async def fake_ask_forked_bad(scope_key, messages, *, profile_id=None, project_id=None,
-                                      timeout=180.0, system_prompt_override=None, expected_session_id=None, **_kwargs):
+        async def fake_llm_bad(config, messages, **kwargs):
             bad_calls.append(messages[0]["content"])
             if "Target language:" in messages[0]["content"]:
                 # Drops <image1> from value 1 and drops value 2 from prompt
@@ -844,9 +868,11 @@ class TestCombinedFinalizeForks:
                 }, ensure_ascii=False)
             return "来自<image1>的红狐狸戴着钴蓝围巾站在__VERBATIM_A__旁"
 
-        monkeypatch.setattr(fluent_session, "ask_forked", fake_ask_forked_bad)
         monkeypatch.undo()
-        monkeypatch.setattr(fluent_session, "ask_forked", fake_ask_forked_bad)
+        monkeypatch.setattr(fluent_session, "live_session_id", lambda *_a, **_kw: asyncio.sleep(0, result="chat:706"))
+        monkeypatch.setattr(fluent_session, "is_session_live", lambda *_a, **_kw: asyncio.sleep(0, result=True))
+        monkeypatch.setattr(pe, "llm_complete_text", fake_llm_bad)
+        monkeypatch.setattr("llm_resolver.get_effective_llm_config", lambda *_a, **_kw: asyncio.sleep(0, result=SimpleNamespace(get_model=lambda: "mock")))
 
         outcome: Dict[str, Any] = {}
         out_fb = await pp.run_prompt_pipeline(
@@ -872,6 +898,8 @@ class TestCombinedFinalizeForks:
     async def test_ask_forked_timeout_falls_back_in_translate_and_ideogram(
         self, generation_db_session, monkeypatch
     ):
+        from routes import prompt_enhancement as pe
+
         async def fake_open_chat(profile_id, kind_name, key, *, project_id=None):
             return 99
 
@@ -888,9 +916,14 @@ class TestCombinedFinalizeForks:
                 )
             )
 
+        async def fake_llm_timeout(*args, **kwargs):
+            raise asyncio.TimeoutError("standalone finalize timed out")
+
         monkeypatch.setattr(scoped, "open_chat", fake_open_chat)
         monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
         monkeypatch.setattr(scoped, "run_forked_turn", fake_run_forked_turn)
+        monkeypatch.setattr(pe, "llm_complete_text", fake_llm_timeout)
+        monkeypatch.setattr("llm_resolver.get_effective_llm_config", lambda *_a, **_kw: asyncio.sleep(0, result=SimpleNamespace(get_model=lambda: "mock")))
 
         with pytest.raises(asyncio.TimeoutError):
             await fluent_session.ask_forked(
@@ -977,8 +1010,7 @@ class TestSolRegressions:
         assert people2 == {"s1": "child", "s2": "adult"}
 
     async def test_scoped_prepare_waits_for_all_slot_reads_before_batched_ages(self, tmp_path, monkeypatch):
-        from prompt_programs import ages, program as prep, reader
-        from prompt_programs.vocab import vocabulary
+        from prompt_programs import ages, program as prep
 
         store = ProgramStore(tmp_path / "programs")
         monkeypatch.setattr(prep, "store_for", lambda profile_id=None: store)
@@ -987,48 +1019,69 @@ class TestSolRegressions:
             return "mock-model"
         monkeypatch.setattr(prep, "model_fingerprint", _fake_fp)
 
-        age_snapshots: List[Dict[str, str]] = []
+        parent_turns: List[str] = []
 
-        async def fake_read_part(parsed, kind, n, **kwargs):
-            await asyncio.sleep(0.02 * n)
-            words = "woman" if n == 1 else "barista"
-            reading = {
-                "n": n,
-                "kind": "person",
-                "label": words.title(),
-                "lead": "a",
-                "category": "",
-                "person": {
-                    "noun": words,
-                    "presentation": "feminine" if n == 1 else "any",
-                    "stated": {},
-                    "vary": ["age", "descent", "hair"],
-                    "outfit": "person.outfit.casual",
-                    "people": "one",
-                    "being": "human",
+        async def fake_run_turn(profile_id, chat_id, text, *, timeout=120.0):
+            parent_turns.append(text)
+            return SimpleNamespace(text="```json\n" + json.dumps({
+                "slots": {
+                    "s1": {
+                        "kind": "person",
+                        "label": "Woman",
+                        "lead": "a",
+                        "category": "",
+                        "person": {
+                            "noun": "woman",
+                            "presentation": "feminine",
+                            "stated": {},
+                            "vary": ["age", "descent", "hair"],
+                            "outfit": "person.outfit.casual",
+                            "people": "one",
+                            "being": "human",
+                        },
+                    },
+                    "s2": {
+                        "kind": "person",
+                        "label": "Barista",
+                        "lead": "a",
+                        "category": "",
+                        "person": {
+                            "noun": "barista",
+                            "presentation": "any",
+                            "stated": {},
+                            "vary": ["age", "descent", "hair"],
+                            "outfit": "person.outfit.casual",
+                            "people": "one",
+                            "being": "human",
+                        },
+                    },
                 },
-            }
-            cache = kwargs.get("cache")
-            if cache is not None:
-                seg = next(seg for k, m, seg in reader._marked(parsed) if (k, m) == (kind, n))
-                key = reader.part_key(parsed, seg, kwargs.get("model"), vocabulary().version, kwargs.get("mode"))
-                cache.put_raw(key, {k: v for k, v in reading.items() if k != "n"})
-            return reading
+                "lists": {},
+                "ages": {"anyone": "adult", "slots": {"s1": "adult", "s2": "adult"}},
+                "suggest": {
+                    "phrases": [],
+                    "medium": "photo",
+                    "camera_stated": False,
+                    "people": ["woman", "barista"],
+                    "face_described": False,
+                    "light_stated": False,
+                    "setting_stated": True,
+                    "setting_after": "",
+                    "time_stated": False,
+                },
+            }) + "\n```")
 
-        async def fake_reading_batch(people, prompt, cache, ask, project_id=None, *, timeout=None):
-            age_snapshots.append(dict(people))
-            return {sid: "adult" for sid in people}, "adult", True
+        orig_reading_batch = ages.reading_batch
 
-        async def fake_open_chat(profile_id, kind_name, key, *, project_id=None):
-            return 501
+        async def guard_reading_batch(people, prompt, cache, ask, project_id=None, **kw):
+            if ask is not None:
+                raise AssertionError("unified parse should populate ages in the single parent turn without extra reading_batch calls")
+            return await orig_reading_batch(people, prompt, cache, ask, project_id, **kw)
 
-        async def fake_chat_for(profile_id, kind_name, key):
-            return 501
-
-        monkeypatch.setattr("prompt_programs.reader.read_part", fake_read_part)
-        monkeypatch.setattr(ages, "reading_batch", fake_reading_batch)
-        monkeypatch.setattr(scoped, "open_chat", fake_open_chat)
-        monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
+        monkeypatch.setattr(scoped, "open_chat", lambda *_a, **_kw: asyncio.sleep(0, result=501))
+        monkeypatch.setattr(scoped, "chat_for", lambda *_a, **_kw: asyncio.sleep(0, result=501))
+        monkeypatch.setattr(scoped, "run_turn", fake_run_turn)
+        monkeypatch.setattr(ages, "reading_batch", guard_reading_batch)
 
         await slots.prepare(
             "a <woman> talking to a <barista> in a cafe",
@@ -1038,14 +1091,21 @@ class TestSolRegressions:
         )
         await slots.idle()
 
-        assert len(age_snapshots) == 1
-        assert set(age_snapshots[0].values()) == {"woman", "barista"}
+        done = await slots.prepare(
+            "a <woman> talking to a <barista> in a cafe",
+            profile_id="p-s6",
+            scope_key="tab-s6",
+            start=False,
+        )
+        assert len(parent_turns) == 1
+        assert done["reading"] is False
+        assert done["ages"]["anyone"] == "adult"
+        assert set(done["ages"]["people"].keys()) == {"woman", "barista"}
 
     async def test_reopened_scope_does_not_carry_ended_session_readings_but_reuses_variant_store(
         self, tmp_path, monkeypatch
     ):
-        from prompt_programs import ages, program as prep, reader
-        from prompt_programs.vocab import vocabulary
+        from prompt_programs import program as prep
 
         program_store = ProgramStore(tmp_path / "programs")
         variant_store = VariantStore(tmp_path / "pools")
@@ -1072,39 +1132,45 @@ class TestSolRegressions:
         async def fake_end_key(profile_id, kind_name, key):
             return live_chat.pop(key, None) is not None
 
-        read_calls: List[int] = []
+        turn_chat_ids: List[int] = []
 
-        async def fake_read_part(parsed, kind, n, **kwargs):
-            read_calls.append(n)
-            reading = {
-                "n": n,
-                "kind": "free",
-                "label": "Cat",
-                "lead": "a",
-                "category": "",
-                "free": {"stated": {}, "vary": ["coat"]},
-            }
-            cache = kwargs.get("cache")
-            if cache is not None:
-                seg = next(seg for k, m, seg in reader._marked(parsed) if (k, m) == (kind, n))
-                key = reader.part_key(parsed, seg, kwargs.get("model"), vocabulary().version, kwargs.get("mode"))
-                cache.put_raw(key, {k: v for k, v in reading.items() if k != "n"})
-            return reading
-
-        async def fake_reading_batch(people, prompt, cache, ask, project_id=None, *, timeout=None):
-            return {}, "none", True
+        async def fake_run_turn(profile_id, chat_id, text, *, timeout=120.0):
+            turn_chat_ids.append(chat_id)
+            return SimpleNamespace(text="```json\n" + json.dumps({
+                "slots": {
+                    "s1": {
+                        "kind": "free",
+                        "label": "Cat",
+                        "lead": "a",
+                        "category": "",
+                        "free": {"stated": {}, "vary": ["coat"]},
+                    }
+                },
+                "lists": {},
+                "ages": {"anyone": "none", "slots": {}},
+                "suggest": {
+                    "phrases": [],
+                    "medium": "photo",
+                    "camera_stated": False,
+                    "people": [],
+                    "face_described": False,
+                    "light_stated": False,
+                    "setting_stated": False,
+                    "setting_after": "",
+                    "time_stated": False,
+                },
+            }) + "\n```")
 
         monkeypatch.setattr(scoped, "open_chat", fake_open_chat)
         monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
         monkeypatch.setattr(scoped, "end_key", fake_end_key)
-        monkeypatch.setattr("prompt_programs.reader.read_part", fake_read_part)
-        monkeypatch.setattr(ages, "reading_batch", fake_reading_batch)
+        monkeypatch.setattr(scoped, "run_turn", fake_run_turn)
 
         # Session 1 reads <cat> and populates VariantStore for its pool key
         first = await slots.prepare("a <cat> on a mat", profile_id="p-s8", scope_key="tab-reopen", start=True)
         await slots.idle()
         first_done = await slots.prepare("a <cat> on a mat", profile_id="p-s8", scope_key="tab-reopen", start=False)
-        assert read_calls == [1]
+        assert turn_chat_ids == [101]
         pool_key_1 = first_done["slots"][0]["pool"]
         assert pool_key_1
         variant_store.append(pool_key_1, {"batch": 1, "role": "pool", "variants": [{"text": "ginger tabby cat"}]})
@@ -1124,7 +1190,7 @@ class TestSolRegressions:
         )
         assert reopened_before["slots"][0]["state"] == "reading"
         await slots.idle()
-        assert read_calls == [1, 1]
+        assert turn_chat_ids == [101, 102]
 
         reopened_done = await slots.prepare(
             "a <cat> on a mat", profile_id="p-s8", scope_key="tab-reopen", start=False
@@ -1141,14 +1207,15 @@ class TestSolRegressions:
 
         captured: List[List[Dict[str, Any]]] = []
 
-        async def fake_forked(scope_key, messages, **kwargs):
+        async def fake_llm(config, messages, **kwargs):
             captured.append(list(messages))
             return json.dumps({
                 "prompt": "Une femme avec un parapluie rouge vif",
                 "values": {"1": "parapluie rouge vif"},
             })
 
-        monkeypatch.setattr(fluent_session, "ask_forked", fake_forked)
+        monkeypatch.setattr(pe, "llm_complete_text", fake_llm)
+        monkeypatch.setattr("llm_resolver.get_effective_llm_config", lambda *_a, **_kw: asyncio.sleep(0, result=SimpleNamespace(get_model=lambda: "mock")))
 
         for model_name in ("flux-dev", "sdxl-base-1.0", "qwen-image-2.1", "flux-3-klein"):
             captured.clear()
@@ -1280,8 +1347,7 @@ class TestSolRegressions:
     async def test_newer_prepare_sharing_inflight_read_still_settles_and_runs_age_batch(
         self, tmp_path, monkeypatch
     ):
-        from prompt_programs import ages, program as prep, reader
-        from prompt_programs.vocab import vocabulary
+        from prompt_programs import program as prep
 
         store = ProgramStore(tmp_path / "programs")
         monkeypatch.setattr(prep, "store_for", lambda profile_id=None: store)
@@ -1290,84 +1356,95 @@ class TestSolRegressions:
             return "mock-model"
         monkeypatch.setattr(prep, "model_fingerprint", _fake_fp)
 
+        turn1_started = asyncio.Event()
         woman_gate = asyncio.Event()
-        barista_done = asyncio.Event()
-        age_calls: List[Dict[str, str]] = []
+        turn_prompts: List[str] = []
 
-        async def fake_read_part(parsed, kind, n, **kwargs):
-            seg = next(seg for k, m, seg in reader._marked(parsed) if (k, m) == (kind, n))
-            words = seg.words
-            if words == "woman":
+        async def fake_run_turn(profile_id, chat_id, text, *, timeout=120.0):
+            turn_prompts.append(text)
+            if len(turn_prompts) == 1:
+                turn1_started.set()
                 await woman_gate.wait()
-            reading = {
-                "n": n,
-                "kind": "person",
-                "label": words.title(),
-                "lead": "a",
-                "category": "",
-                "person": {
-                    "noun": words,
-                    "presentation": "feminine" if words == "woman" else "any",
-                    "stated": {},
-                    "vary": ["age", "descent", "hair"],
-                    "outfit": "person.outfit.casual",
-                    "people": "one",
-                    "being": "human",
+                return SimpleNamespace(text="```json\n" + json.dumps({
+                    "slots": {
+                        "s1": {
+                            "kind": "person",
+                            "label": "Woman",
+                            "lead": "a",
+                            "category": "",
+                            "person": {
+                                "noun": "woman",
+                                "presentation": "feminine",
+                                "stated": {},
+                                "vary": ["age", "descent", "hair"],
+                                "outfit": "person.outfit.casual",
+                                "people": "one",
+                                "being": "human",
+                            },
+                        },
+                    },
+                    "lists": {},
+                    "ages": {"anyone": "adult", "slots": {"s1": "adult"}},
+                    "suggest": {
+                        "phrases": [], "medium": "photo", "camera_stated": False,
+                        "people": ["woman"], "face_described": False,
+                        "light_stated": False, "setting_stated": True,
+                        "setting_after": "", "time_stated": False,
+                    },
+                }) + "\n```")
+            return SimpleNamespace(text="```json\n" + json.dumps({
+                "slots": {
+                    "s2": {
+                        "kind": "person",
+                        "label": "Barista",
+                        "lead": "a",
+                        "category": "",
+                        "person": {
+                            "noun": "barista",
+                            "presentation": "any",
+                            "stated": {},
+                            "vary": ["age", "descent", "hair"],
+                            "outfit": "person.outfit.casual",
+                            "people": "one",
+                            "being": "human",
+                        },
+                    },
                 },
-            }
-            cache = kwargs.get("cache")
-            if cache is not None:
-                key = reader.part_key(parsed, seg, kwargs.get("model"), vocabulary().version, kwargs.get("mode"))
-                cache.put_raw(key, {k: v for k, v in reading.items() if k != "n"})
-            if words == "barista":
-                barista_done.set()
-            return reading
+                "ages": {"anyone": "adult", "slots": {"s1": "adult", "s2": "adult"}},
+            }) + "\n```")
 
-        async def fake_reading_batch(people, prompt, cache, ask, project_id=None, *, timeout=None):
-            age_calls.append(dict(people))
-            return {sid: "adult" for sid in people}, "adult", True
+        monkeypatch.setattr(scoped, "open_chat", lambda *_a, **_kw: asyncio.sleep(0, result=601))
+        monkeypatch.setattr(scoped, "chat_for", lambda *_a, **_kw: asyncio.sleep(0, result=601))
+        monkeypatch.setattr(scoped, "run_turn", fake_run_turn)
 
-        async def fake_open_chat(profile_id, kind_name, key, *, project_id=None):
-            return 601
-
-        async def fake_chat_for(profile_id, kind_name, key):
-            return 601
-
-        monkeypatch.setattr("prompt_programs.reader.read_part", fake_read_part)
-        monkeypatch.setattr(ages, "reading_batch", fake_reading_batch)
-        monkeypatch.setattr(scoped, "open_chat", fake_open_chat)
-        monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
-
-        # Prepare 1 starts reading <woman> (slow)
+        # Prepare 1 starts parsing <woman> (slow)
         await slots.prepare(
             "a <woman> in a cafe",
             profile_id="p-s6-share",
             scope_key="tab-s6-share",
             start=True,
         )
-        # Prepare 2 shares <woman> on line 1 and adds <barista> on line 2 (finishes first!)
+        await asyncio.wait_for(turn1_started.wait(), timeout=2.0)
+
+        # Prepare 2 shares <woman> on line 1 and adds <barista> on line 2 while Prepare 1 is in-flight
         p2 = await slots.prepare(
             "a <woman> in a cafe\ntalking to a <barista>",
             profile_id="p-s6-share",
             scope_key="tab-s6-share",
             start=True,
         )
-        await asyncio.wait_for(barista_done.wait(), timeout=2.0)
-        # Let <barista>'s _read_job unwind before releasing <woman>
-        await asyncio.sleep(0.02)
         woman_gate.set()
         await slots.idle()
 
-        assert any(set(snap.values()) == {"woman", "barista"} for snap in age_calls)
         stored_p2 = store.get(p2["key"])
         assert stored_p2 is not None
         assert stored_p2.get("ages") is not None
+        assert set(stored_p2["ages"]["people"].keys()) == {"woman", "barista"}
 
     async def test_stale_edit_check_after_chat_rollover_does_not_overwrite_new_chat_cache(
         self, tmp_path, monkeypatch
     ):
-        from prompt_programs import ages, program as prep, reader
-        from prompt_programs.vocab import vocabulary
+        from prompt_programs import program as prep
 
         store = ProgramStore(tmp_path / "programs")
         monkeypatch.setattr(prep, "store_for", lambda profile_id=None: store)
@@ -1392,46 +1469,55 @@ class TestSolRegressions:
         async def fake_end_key(profile_id, kind_name, key):
             return live_chat.pop(key, None) is not None
 
-        async def fake_read_part(parsed, kind, n, **kwargs):
-            label = "OldCat" if live_chat.get("tab-s8-roll") == 701 else "NewCat"
-            reading = {
-                "n": n,
-                "kind": "free",
-                "label": label,
-                "lead": "a",
-                "category": "",
-                "free": {"stated": {}, "vary": ["coat"]},
-            }
-            cache = kwargs.get("cache")
-            if cache is not None:
-                seg = next(seg for k, m, seg in reader._marked(parsed) if (k, m) == (kind, n))
-                key = reader.part_key(parsed, seg, kwargs.get("model"), vocabulary().version, kwargs.get("mode"))
-                cache.put_raw(key, {k: v for k, v in reading.items() if k != "n"})
-            return reading
+        old_edit_started = asyncio.Event()
+        release_old_edit = asyncio.Event()
 
-        check_started = asyncio.Event()
-        release_check = asyncio.Event()
-
-        async def fake_changed_parts(items, *, ask, project_id):
-            check_started.set()
-            await release_check.wait()
-            return set()  # says "same" -> would try to _carry OldCat!
-
-        async def fake_reading_batch(people, prompt, cache, ask, project_id=None, *, timeout=None):
-            return {}, "none", True
+        async def fake_run_turn(profile_id, chat_id, text, *, timeout=120.0):
+            if chat_id == 701 and "velvet" in text:
+                old_edit_started.set()
+                await release_old_edit.wait()
+                return SimpleNamespace(text="```json\n" + json.dumps({
+                    "slots": {
+                        "s1": {
+                            "kind": "free",
+                            "label": "OldCat",
+                            "lead": "a",
+                            "category": "",
+                            "free": {"stated": {}, "vary": ["coat"]},
+                        }
+                    },
+                    "ages": {"anyone": "none", "slots": {}},
+                }) + "\n```")
+            label = "OldCat" if chat_id == 701 else "NewCat"
+            return SimpleNamespace(text="```json\n" + json.dumps({
+                "slots": {
+                    "s1": {
+                        "kind": "free",
+                        "label": label,
+                        "lead": "a",
+                        "category": "",
+                        "free": {"stated": {}, "vary": ["coat"]},
+                    }
+                },
+                "lists": {},
+                "ages": {"anyone": "none", "slots": {}},
+                "suggest": {
+                    "phrases": [], "medium": "photo", "camera_stated": False,
+                    "people": [], "face_described": False, "light_stated": False,
+                    "setting_stated": False, "setting_after": "", "time_stated": False,
+                },
+            }) + "\n```")
 
         monkeypatch.setattr(scoped, "open_chat", fake_open_chat)
         monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
         monkeypatch.setattr(scoped, "end_key", fake_end_key)
-        monkeypatch.setattr("prompt_programs.reader.read_part", fake_read_part)
-        monkeypatch.setattr("prompt_programs.reader.changed_parts", fake_changed_parts)
-        monkeypatch.setattr(ages, "reading_batch", fake_reading_batch)
+        monkeypatch.setattr(scoped, "run_turn", fake_run_turn)
 
         # Chat 701 reads <cat> as OldCat
         first = await slots.prepare("a <cat> on a mat", profile_id="p-s8-roll", scope_key="tab-s8-roll", start=True)
         await slots.idle()
 
-        # Chat 701 edits line 1 -> launches _check_job holding OldCat
+        # Chat 701 edits line 1 -> launches unified delta parse holding OldCat
         await slots.prepare(
             "a <cat> on a velvet mat",
             profile_id="p-s8-roll",
@@ -1439,7 +1525,7 @@ class TestSolRegressions:
             shown=first["key"],
             start=True,
         )
-        await asyncio.wait_for(check_started.wait(), timeout=2.0)
+        await asyncio.wait_for(old_edit_started.wait(), timeout=2.0)
 
         # Roll over to Chat 702 and read the edited prompt fresh as NewCat
         await fluent_session.end_session("tab-s8-roll", profile_id="p-s8-roll")
@@ -1449,8 +1535,8 @@ class TestSolRegressions:
             scope_key="tab-s8-roll",
             start=True,
         )
-        # Wait only for Chat 702's reads/settle while Chat 701's check is still paused
-        release_check.set()
+        # Release Chat 701's stale turn after Chat 702 starts
+        release_old_edit.set()
         await slots.idle()
 
         after = await slots.prepare(
@@ -1561,8 +1647,7 @@ class TestSolRegressions:
     async def test_partial_child_ages_survive_cache_only_poll_and_retry_only_missing(
         self, tmp_path, monkeypatch
     ):
-        from prompt_programs import ages, narrow as narrow_mod, program as prep, reader
-        from prompt_programs.vocab import vocabulary
+        from prompt_programs import ages, narrow as narrow_mod, program as prep
 
         store = ProgramStore(tmp_path / "programs")
         monkeypatch.setattr(prep, "store_for", lambda profile_id=None: store)
@@ -1582,39 +1667,41 @@ class TestSolRegressions:
         async def fake_chat_for(profile_id, kind_name, key):
             return live_chat.get(key)
 
-        async def fake_read_part(parsed, kind, n, **kwargs):
-            reading = {
-                "n": n,
-                "kind": "person",
-                "label": "Boy",
-                "lead": "a",
-                "category": "",
-                "person": {
-                    "noun": "little boy",
-                    "presentation": "masculine",
-                    "stated": {},
-                    "vary": ["age", "descent", "hair"],
-                    "outfit": "person.outfit.casual",
-                    "people": "one",
-                    "being": "human",
-                },
-            }
-            cache = kwargs.get("cache")
-            if cache is not None:
-                seg = next(seg for k, m, seg in reader._marked(parsed) if (k, m) == (kind, n))
-                key = reader.part_key(parsed, seg, kwargs.get("model"), vocabulary().version, kwargs.get("mode"))
-                cache.put_raw(key, {k: v for k, v in reading.items() if k != "n"})
-            return reading
-
         age_prompts: List[str] = []
 
         async def fake_run_turn(profile_id, chat_id, text, *, timeout=120.0):
+            if "ParsedPrompt" in text or "I couldn't apply" in text:
+                # Unified parse parses <little boy> and anyone="child", leaving slot s1 age missing
+                return SimpleNamespace(text="```json\n" + json.dumps({
+                    "slots": {
+                        "s1": {
+                            "kind": "person",
+                            "label": "Boy",
+                            "lead": "a",
+                            "category": "",
+                            "person": {
+                                "noun": "little boy",
+                                "presentation": "masculine",
+                                "stated": {},
+                                "vary": ["age", "descent", "hair"],
+                                "outfit": "person.outfit.casual",
+                                "people": "one",
+                                "being": "human",
+                            },
+                        }
+                    },
+                    "lists": {},
+                    "ages": {"anyone": "child", "slots": {}},
+                    "suggest": {
+                        "phrases": [], "medium": "photo", "camera_stated": False,
+                        "people": ["little boy"], "face_described": False,
+                        "light_stated": False, "setting_stated": False,
+                        "setting_after": "", "time_stated": False,
+                    },
+                }) + "\n```")
             age_prompts.append(text)
             if len(age_prompts) == 1:
-                # Attempt 1: valid anyone="child", missing little_boy
-                return SimpleNamespace(text=json.dumps({"anyone": "child", "people": {}}))
-            if len(age_prompts) == 2:
-                # Attempt 2: times out past NARROW_SECONDS (0.05s)
+                # Fallback reading_batch attempt 1: times out past NARROW_SECONDS (0.05s)
                 await asyncio.sleep(0.5)
                 return SimpleNamespace(text=json.dumps({"people": {"little_boy": "child"}}))
             # Retry on next live prepare: asks ONLY for little_boy (not anyone)
@@ -1624,7 +1711,6 @@ class TestSolRegressions:
         monkeypatch.setattr(scoped, "open_chat", fake_open_chat)
         monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
         monkeypatch.setattr(scoped, "run_turn", fake_run_turn)
-        monkeypatch.setattr("prompt_programs.reader.read_part", fake_read_part)
         assert ages.AGES_VERSION
 
         await slots.prepare(
@@ -1667,13 +1753,12 @@ class TestSolRegressions:
         assert done["ages"]["people"]["little_boy"] == "child"
         assert done["seeds_pending"] == []
         assert done["reading"] is False
-        assert len(age_prompts) == 3
+        assert len(age_prompts) == 2
 
     async def test_rapid_edits_on_cached_slot_recheck_latest_scene_and_settle_latest_prompt(
         self, tmp_path, monkeypatch
     ):
-        from prompt_programs import ages, program as prep, reader
-        from prompt_programs.vocab import vocabulary
+        from prompt_programs import program as prep
 
         store = ProgramStore(tmp_path / "programs")
         monkeypatch.setattr(prep, "store_for", lambda profile_id=None: store)
@@ -1684,67 +1769,50 @@ class TestSolRegressions:
 
         monkeypatch.setattr(prep, "model_fingerprint", _fake_fp)
 
-        async def fake_open_chat(profile_id, kind_name, key, *, project_id=None):
-            return 610
+        edit_1_started = asyncio.Event()
+        release_edit_1 = asyncio.Event()
+        seen_turns: List[str] = []
 
-        async def fake_chat_for(profile_id, kind_name, key):
-            return 610
+        async def fake_run_turn(profile_id, chat_id, text, *, timeout=120.0):
+            seen_turns.append(text)
+            if "in a cafe" in text and "train station" not in text:
+                edit_1_started.set()
+                await release_edit_1.wait()
+            if len(seen_turns) == 1:
+                return SimpleNamespace(text="```json\n" + json.dumps({
+                    "slots": {
+                        "s1": {
+                            "kind": "person",
+                            "label": "Woman",
+                            "lead": "a",
+                            "category": "",
+                            "person": {
+                                "noun": "woman",
+                                "presentation": "feminine",
+                                "stated": {},
+                                "vary": ["age", "descent", "hair"],
+                                "outfit": "person.outfit.casual",
+                                "people": "one",
+                                "being": "human",
+                            },
+                        }
+                    },
+                    "lists": {},
+                    "ages": {"anyone": "adult", "slots": {"s1": "adult"}},
+                    "suggest": {
+                        "phrases": [], "medium": "photo", "camera_stated": False,
+                        "people": ["woman"], "face_described": False,
+                        "light_stated": False, "setting_stated": True,
+                        "setting_after": "", "time_stated": False,
+                    },
+                }) + "\n```")
+            return SimpleNamespace(text="```json\n" + json.dumps({
+                "ages": {"anyone": "adult", "slots": {"s1": "adult"}},
+            }) + "\n```")
 
-        async def fake_read_part(parsed, kind, n, **kwargs):
-            seg = next(seg for k, m, seg in reader._marked(parsed) if (k, m) == (kind, n))
-            reading = {
-                "n": n,
-                "kind": "person",
-                "label": "Woman",
-                "lead": "a",
-                "category": "",
-                "seen": reader.seen_in(parsed, seg),
-                "person": {
-                    "noun": "woman",
-                    "presentation": "feminine",
-                    "stated": {},
-                    "vary": ["age", "descent", "hair"],
-                    "outfit": "person.outfit.casual",
-                    "people": "one",
-                    "being": "human",
-                },
-            }
-            cache = kwargs.get("cache")
-            if cache is not None:
-                key = reader.part_key(parsed, seg, kwargs.get("model"), vocabulary().version, kwargs.get("mode"))
-                cache.put_raw(key, {k: v for k, v in reading.items() if k != "n"})
-            return reading
-
-        check_1_started = asyncio.Event()
-        release_check_1 = asyncio.Event()
-        checked_rests: List[str] = []
-        age_prompts: List[str] = []
-
-        async def fake_changed_parts(items, *, ask, project_id):
-            rest = items[0]["now"]["rest"]
-            checked_rests.append(rest)
-            if len(checked_rests) == 1:
-                check_1_started.set()
-                await release_check_1.wait()
-            return set()
-
-        async def fake_reading_batch(people, prompt, cache, ask, project_id=None, *, timeout=None):
-            if ask is None:
-                hit = cache.get_raw(prompt) if cache is not None else None
-                if hit is not None:
-                    return hit["people"], hit["anyone"], True
-                return {sid: None for sid in people}, None, False
-            age_prompts.append(prompt)
-            res = {"people": {sid: "adult" for sid in people}, "anyone": "adult"}
-            if cache is not None:
-                cache.put_raw(prompt, res)
-            return res["people"], res["anyone"], True
-
-        monkeypatch.setattr(scoped, "open_chat", fake_open_chat)
-        monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
-        monkeypatch.setattr("prompt_programs.reader.read_part", fake_read_part)
-        monkeypatch.setattr("prompt_programs.reader.changed_parts", fake_changed_parts)
-        monkeypatch.setattr(ages, "reading_batch", fake_reading_batch)
+        monkeypatch.setattr(scoped, "open_chat", lambda *_a, **_kw: asyncio.sleep(0, result=610))
+        monkeypatch.setattr(scoped, "chat_for", lambda *_a, **_kw: asyncio.sleep(0, result=610))
+        monkeypatch.setattr(scoped, "run_turn", fake_run_turn)
 
         # Initial read caches <woman> with rest="in a quiet room"
         p0 = await slots.prepare(
@@ -1755,7 +1823,7 @@ class TestSolRegressions:
         )
         await slots.idle()
 
-        # Rapid edit 1: starts _check_job for "in a cafe"
+        # Rapid edit 1: starts delta parse for "in a cafe"
         p1 = await slots.prepare(
             "a <woman>\nin a cafe",
             profile_id="p-s6-rapid",
@@ -1763,9 +1831,9 @@ class TestSolRegressions:
             shown=p0["key"],
             start=True,
         )
-        await asyncio.wait_for(check_1_started.wait(), timeout=2.0)
+        await asyncio.wait_for(edit_1_started.wait(), timeout=2.0)
 
-        # Rapid edit 2 while edit 1's check is in-flight (<woman> is cached!)
+        # Rapid edit 2 while edit 1 is in-flight (<woman> is cached!)
         p2 = await slots.prepare(
             "a <woman>\nin a train station",
             profile_id="p-s6-rapid",
@@ -1773,12 +1841,11 @@ class TestSolRegressions:
             shown=p1["key"],
             start=True,
         )
-        release_check_1.set()
+        release_edit_1.set()
         await slots.idle()
 
-        # Edit 2 MUST have its own scene check ("in a train station") AND settle with ages!
-        assert any("train station" in r for r in checked_rests)
-        assert any("train station" in pr for pr in age_prompts)
+        # Edit 2 MUST settle with ages for "in a train station"!
+        assert any("train station" in t for t in seen_turns)
         latest = store.get(p2["key"])
         assert latest is not None
         assert latest.get("ages") is not None
@@ -1804,26 +1871,19 @@ class TestSolRegressions:
         async def fake_end_key(profile_id, kind_name, key):
             return live_chat.pop(key, None) is not None
 
-        async def fake_run_forked_turn(profile_id, chat_id, text, **kwargs):
+        async def fake_stream_persistent_fork(profile_id, chat_id, text, **kwargs):
             fork_chat_ids.append(chat_id)
-            # End the tab's Fluent chat during turn 1 (before turn 2 of a multi-turn first write)
+            # End the tab's Fluent chat during Turn 1
             if len(fork_chat_ids) == 1:
                 await fluent_session.end_session("tab-s8-writer", profile_id=profile_id)
-            lines = [json.dumps({"fixed": "none"})]
-            for i in range(1, variants.TURN + 1):
-                lines.append(json.dumps({"n": i, "text": f"striped tabby cat take {i} in daylight"}))
-            return SimpleNamespace(text="\n".join(lines))
-
-        async def no_stream(*_args, **_kwargs):
-            from llm_http import StreamUnsupported
-            raise StreamUnsupported("test")
-            yield  # pragma: no cover
+            yield json.dumps({"fixed": "none"}) + "\n"
+            for i in range(1, variants.N_OTHER + 1):
+                yield json.dumps({"n": i, "text": f"striped tabby cat take {i} in daylight"}) + "\n"
 
         monkeypatch.setattr(scoped, "open_chat", fake_open_chat)
         monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
         monkeypatch.setattr(scoped, "end_key", fake_end_key)
-        monkeypatch.setattr(scoped, "run_forked_turn", fake_run_forked_turn)
-        monkeypatch.setattr(scoped, "stream_forked_turn", no_stream)
+        monkeypatch.setattr(scoped, "stream_persistent_fork", fake_stream_persistent_fork)
 
         # Observe chat 71 in session state
         sid = await fluent_session.live_session_id("tab-s8-writer", profile_id="p-s8-w", create=False)
@@ -1846,11 +1906,22 @@ class TestSolRegressions:
         assert writer.submit(job)
         await writer.drain()
 
-        # Exactly 1 fork ran on chat 71; /end stopped the job before turn 2 and NEVER reopened chat 72!
+        # Subsequent "More" bound to ended chat:71 MUST stop cleanly and NEVER reopen chat 72!
+        more_job = Job(
+            key="c" * 32,
+            slot=job.slot,
+            seeds=job.seeds,
+            role="more",
+            scope_key="tab-s8-writer",
+            profile_id="p-s8-w",
+            session_id="chat:71",
+        )
+        await writer.more(more_job)
+
         assert fork_chat_ids == [71]
         assert open_calls == []
         assert "tab-s8-writer" not in live_chat
-        assert len(store.variants("c" * 32)) >= variants.TURN
+        assert len(store.variants("c" * 32)) >= variants.N_OTHER
         assert writer.failed("c" * 32) is None
 
     async def test_ideogram_json_rejects_partially_translated_shared_text_field_and_allows_non_lettering(
@@ -1990,11 +2061,15 @@ class TestSolRegressions:
 
         captured: List[List[Dict[str, Any]]] = []
 
-        async def fake_forked_inspect(scope_key, messages, **kwargs):
-            captured.append(list(messages))
+        async def fake_cfg(*a, **kw):
+            return SimpleNamespace(provider="openai", get_model=lambda: "mock-model")
+
+        async def fake_complete_inspect(*, llm_config=None, messages=None, **kwargs):
+            captured.append(list(messages or []))
             return json.dumps({"prompt": "Un lever de soleil doré", "values": {"1": "lever de soleil"}})
 
-        monkeypatch.setattr(fluent_session, "ask_forked", fake_forked_inspect)
+        monkeypatch.setattr("llm_resolver.get_effective_llm_config", fake_cfg)
+        monkeypatch.setattr(pe, "llm_complete_text", fake_complete_inspect)
 
         # 1) LTX-2.5 French request must NOT say "in English"
         req_ltx = pe.ImprovePromptRequest(
@@ -2031,8 +2106,8 @@ class TestSolRegressions:
         # 3) Empty reply on attempt 1 MUST reach pipeline retry loop with JSON reminder (not bypass to standalone translate!)
         retry_calls: List[List[Dict[str, Any]]] = []
 
-        async def fake_forked_empty_then_ok(scope_key, messages, **kwargs):
-            retry_calls.append(list(messages))
+        async def fake_complete_empty_then_ok(*, llm_config=None, messages=None, **kwargs):
+            retry_calls.append(list(messages or []))
             if len(retry_calls) == 1:
                 return "   "
             return json.dumps({
@@ -2043,7 +2118,7 @@ class TestSolRegressions:
         async def fail_translate(*args, **kwargs):
             raise AssertionError("standalone translate must not run when empty combined reply succeeds on retry")
 
-        monkeypatch.setattr(fluent_session, "ask_forked", fake_forked_empty_then_ok)
+        monkeypatch.setattr(pe, "llm_complete_text", fake_complete_empty_then_ok)
         monkeypatch.setattr(pe, "translate_prompt", fail_translate)
 
         prompt = "a woman holding a bright red umbrella"
@@ -2067,7 +2142,7 @@ class TestSolRegressions:
     async def test_r4_1_cached_read_keeps_original_scene_across_concurrent_prepare_gap(
         self, tmp_path, monkeypatch
     ):
-        from prompt_programs import ages, program as prep, reader
+        from prompt_programs import program as prep
 
         store = ProgramStore(tmp_path / "programs")
         monkeypatch.setattr(prep, "store_for", lambda profile_id=None: store)
@@ -2084,37 +2159,47 @@ class TestSolRegressions:
         async def fake_chat_for(profile_id, kind_name, key):
             return 901
 
-        async def fake_run_turn(profile_id, chat_id, text, *, timeout=120.0):
-            if ages.READING_BATCH_SYSTEM in text:
-                return SimpleNamespace(text=json.dumps({"anyone": "adult", "people": {"young_woman": "adult"}}))
-            raise AssertionError(f"unexpected parent turn: {text[:80]}")
+        seen_turns: List[str] = []
 
-        async def fake_run_forked_turn(profile_id, chat_id, text, **kwargs):
-            return SimpleNamespace(text=json.dumps({
-                "slots": [{
-                    "n": 1,
-                    "kind": "person",
-                    "label": "Young woman",
-                    "lead": "a",
-                    "category": "",
-                    "person": {
-                        "noun": "young woman",
-                        "presentation": "feminine",
-                        "stated": {},
-                        "vary": ["hair", "outfit"],
-                        "outfit": "person.outfit.casual",
-                        "people": "one",
-                        "being": "human",
+        async def fake_run_turn(profile_id, chat_id, text, *, timeout=120.0):
+            seen_turns.append(text)
+            if len(seen_turns) == 1:
+                return SimpleNamespace(text="```json\n" + json.dumps({
+                    "slots": {
+                        "s1": {
+                            "kind": "person",
+                            "label": "Young woman",
+                            "lead": "a",
+                            "category": "",
+                            "person": {
+                                "noun": "young woman",
+                                "presentation": "feminine",
+                                "stated": {},
+                                "vary": ["hair", "outfit"],
+                                "outfit": "person.outfit.casual",
+                                "people": "one",
+                                "being": "human",
+                            },
+                        },
                     },
-                }],
-            }))
+                    "lists": {},
+                    "ages": {"anyone": "adult", "slots": {"s1": "adult"}},
+                    "suggest": {
+                        "phrases": [], "medium": "photo", "camera_stated": False,
+                        "people": ["young woman"], "face_described": False,
+                        "light_stated": False, "setting_stated": True,
+                        "setting_after": "", "time_stated": False,
+                    },
+                }) + "\n```")
+            return SimpleNamespace(text="```json\n" + json.dumps({
+                "ages": {"anyone": "adult", "slots": {"s1": "adult"}},
+            }) + "\n```")
 
         monkeypatch.setattr(scoped, "open_chat", fake_open_chat)
         monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
         monkeypatch.setattr(scoped, "run_turn", fake_run_turn)
-        monkeypatch.setattr(scoped, "run_forked_turn", fake_run_forked_turn)
 
-        # Pause inside _read_job right after reader.read_part caches the café reading (before liveness check finishes)
+        # Pause inside _unified_parse_job right after ensure_parsed caches the café reading (before liveness check finishes)
         post_read_hit = asyncio.Event()
         release_post_read = asyncio.Event()
         orig_live = slots._is_prompt_session_live
@@ -2130,37 +2215,28 @@ class TestSolRegressions:
 
         monkeypatch.setattr(slots, "_is_prompt_session_live", gated_live)
 
-        check_calls: List[List[Dict[str, Any]]] = []
-
-        async def fake_changed_parts(items, *, ask, project_id=None):
-            check_calls.append(items)
-            return set()  # keep reading after checking
-
-        monkeypatch.setattr(reader, "changed_parts", fake_changed_parts)
-
         p_cafe = "a <young woman>\nin a sunlit cafe"
         p_station = "a <young woman>\nat a crowded train station"
 
         await slots.prepare(p_cafe, profile_id="p-r4-1", scope_key="tab-r4-1", start=True)
         await asyncio.wait_for(post_read_hit.wait(), timeout=2.0)
 
-        # Newer prepare arrives in the gap after read_part cached café but before _read_job finishes!
+        # Newer prepare arrives in the gap after ensure_parsed cached café but before _unified_parse_job finishes!
         station_mid = await slots.prepare(p_station, profile_id="p-r4-1", scope_key="tab-r4-1", start=True)
         assert station_mid["reading"] is True
 
         release_post_read.set()
         await slots.idle()
 
-        assert len(check_calls) == 1
-        assert check_calls[0][0]["before"]["rest"] == "in a sunlit cafe"
-        assert check_calls[0][0]["now"]["rest"] == "at a crowded train station"
+        assert len(seen_turns) == 2
+        assert "in a sunlit cafe" in seen_turns[1]
+        assert "at a crowded train station" in seen_turns[1]
 
     async def test_r4_2_pending_age_never_draws_from_existing_adult_pool(self, tmp_path, monkeypatch):
-        from prompt_programs import ages, narrow as narrow_mod, program as prep, reader
+        from prompt_programs import ages, narrow as narrow_mod, program as prep
         from prompt_programs.fill import fill
         from prompt_programs.fluent import Variants
         from prompt_programs.variant_pools import VariantStore
-        from prompt_programs.vocab import vocabulary
 
         store = ProgramStore(tmp_path / "programs")
         vstore = VariantStore(tmp_path / "pools")
@@ -2173,45 +2249,48 @@ class TestSolRegressions:
 
         monkeypatch.setattr(prep, "model_fingerprint", _fake_fp)
 
+        chat_ids = {"tab-r4-2-adult": 902, "tab-r4-2-pending": 9020}
+
         async def fake_open_chat(profile_id, kind_name, key, *, project_id=None):
-            return 902
+            return chat_ids[key]
 
         async def fake_chat_for(profile_id, kind_name, key):
-            return 902
+            return chat_ids.get(key)
+
+        person_slot = {
+            "kind": "person",
+            "label": "Person",
+            "lead": "a",
+            "category": "",
+            "person": {
+                "noun": "person",
+                "presentation": "neutral",
+                "stated": {},
+                "vary": ["age", "hair"],
+                "outfit": "person.outfit.casual",
+                "people": "one",
+                "being": "human",
+            },
+        }
+        empty_suggest = {
+            "phrases": [], "medium": "photo", "camera_stated": False,
+            "people": ["person"], "face_described": False,
+            "light_stated": False, "setting_stated": True,
+            "setting_after": "", "time_stated": False,
+        }
 
         # First settle an adult session with the same slot text to learn the exact adult pool key
         async def adult_turn(profile_id, chat_id, text, *, timeout=120.0):
-            return SimpleNamespace(text=json.dumps({"anyone": "adult", "people": {"person": "adult"}}))
-
-        async def fake_read_part(parsed, kind, n, **kwargs):
-            reading = {
-                "n": n,
-                "kind": "person",
-                "label": "Person",
-                "lead": "a",
-                "category": "",
-                "person": {
-                    "noun": "person",
-                    "presentation": "neutral",
-                    "stated": {},
-                    "vary": ["age", "hair"],
-                    "outfit": "person.outfit.casual",
-                    "people": "one",
-                    "being": "human",
-                },
-            }
-            cache = kwargs.get("cache")
-            if cache is not None:
-                seg = next(seg for k, m, seg in reader._marked(parsed) if (k, m) == (kind, n))
-                reading["seen"] = reader.seen_in(parsed, seg)
-                key = reader.part_key(parsed, seg, kwargs.get("model"), vocabulary().version, kwargs.get("mode"))
-                cache.put_raw(key, {k: v for k, v in reading.items() if k != "n"})
-            return reading
+            return SimpleNamespace(text="```json\n" + json.dumps({
+                "slots": {"s1": person_slot},
+                "lists": {},
+                "ages": {"anyone": "adult", "slots": {"s1": "adult"}},
+                "suggest": empty_suggest,
+            }) + "\n```")
 
         monkeypatch.setattr(scoped, "open_chat", fake_open_chat)
         monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
         monkeypatch.setattr(scoped, "run_turn", adult_turn)
-        monkeypatch.setattr("prompt_programs.reader.read_part", fake_read_part)
         assert ages.AGES_VERSION
 
         await slots.prepare("a <person> in a park", profile_id="p-r4-2", scope_key="tab-r4-2-adult", start=True)
@@ -2221,8 +2300,15 @@ class TestSolRegressions:
         assert adult_pool
         vstore.append(adult_pool, {"variants": [{"text": "bearded 42-year-old executive", "seeds": {"age": "42"}}]})
 
-        # New session whose age classification times out (ages=None)
+        # New session whose unified parse omits ages and fallback age classification times out (ages=None)
         async def timeout_turn(profile_id, chat_id, text, *, timeout=120.0):
+            if "ParsedPrompt" in text or "I couldn't apply" in text:
+                return SimpleNamespace(text="```json\n" + json.dumps({
+                    "slots": {"s1": person_slot},
+                    "lists": {},
+                    "ages": {"anyone": "", "slots": {}},
+                    "suggest": empty_suggest,
+                }) + "\n```")
             await asyncio.sleep(0.5)
             return SimpleNamespace(text="{}")
 
@@ -2250,7 +2336,7 @@ class TestSolRegressions:
 
         live_chat: Dict[str, int] = {"tab-r4-3": 903}
         opened: List[int] = []
-        fork_calls = 0
+        parent_calls = 0
 
         async def fake_open_chat(profile_id, kind_name, key, *, project_id=None):
             if key not in live_chat:
@@ -2264,15 +2350,15 @@ class TestSolRegressions:
         async def fake_end_key(profile_id, kind_name, key):
             return live_chat.pop(key, None) is not None
 
-        async def fake_run_forked_turn(profile_id, chat_id, text, **kwargs):
-            nonlocal fork_calls
-            fork_calls += 1
-            raise AssertionError("stale suggest/kind_of must not run a fork after /end")
+        async def fake_run_turn(profile_id, chat_id, text, **kwargs):
+            nonlocal parent_calls
+            parent_calls += 1
+            raise AssertionError("stale suggest/kind_of must not run a parent turn after /end")
 
         monkeypatch.setattr(scoped, "open_chat", fake_open_chat)
         monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
         monkeypatch.setattr(scoped, "end_key", fake_end_key)
-        monkeypatch.setattr(scoped, "run_forked_turn", fake_run_forked_turn)
+        monkeypatch.setattr(scoped, "run_turn", fake_run_turn)
 
         # Observe live session chat:903, then end it before suggest/kind_of run with that session_id
         sid = await fluent_session.live_session_id("tab-r4-3", profile_id="p-r4-3", create=False)
@@ -2287,7 +2373,7 @@ class TestSolRegressions:
         )
         assert s_res == {"phrases": [], "adds": []}
         assert k_res == ""
-        assert fork_calls == 0
+        assert parent_calls == 0
         assert opened == []
         assert "tab-r4-3" not in live_chat
 
@@ -2295,7 +2381,7 @@ class TestSolRegressions:
         live_chat["tab-r4-3-retry"] = 904
         retry_turns = 0
 
-        async def retry_run_forked_turn(profile_id, chat_id, text, **kwargs):
+        async def retry_run_turn(profile_id, chat_id, text, **kwargs):
             nonlocal retry_turns
             retry_turns += 1
             if retry_turns == 1:
@@ -2303,7 +2389,7 @@ class TestSolRegressions:
                 return SimpleNamespace(text="not json at all")
             raise AssertionError("retry must not run after /end")
 
-        monkeypatch.setattr(scoped, "run_forked_turn", retry_run_forked_turn)
+        monkeypatch.setattr(scoped, "run_turn", retry_run_turn)
         s_retry = await suggest_mod.suggest("a woman in a red coat", scope_key="tab-r4-3-retry", profile_id="p-r4-3")
         assert s_retry == {"phrases": [], "adds": []}
         assert retry_turns == 1
@@ -2393,11 +2479,15 @@ class TestSolRegressions:
 
         captured: List[List[Dict[str, Any]]] = []
 
-        async def fake_forked(scope_key, messages, **kwargs):
+        async def fake_cfg(*a, **kw):
+            return SimpleNamespace(provider="openai", get_model=lambda: "mock-model")
+
+        async def fake_complete(*, llm_config=None, messages=None, **kwargs):
             captured.append(list(messages))
             return json.dumps({"prompt": "Une femme en manteau rouge", "values": {"1": "manteau rouge"}})
 
-        monkeypatch.setattr(fluent_session, "ask_forked", fake_forked)
+        monkeypatch.setattr("llm_resolver.get_effective_llm_config", fake_cfg)
+        monkeypatch.setattr(pe, "llm_complete_text", fake_complete)
 
         models_to_audit = [
             ("flux", False),
@@ -2459,6 +2549,7 @@ class TestSolRegressions:
         monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
         monkeypatch.setattr(scoped, "run_forked_turn", fake_run_forked_deleted)
         monkeypatch.setattr(scoped, "stream_forked_turn", fake_stream_forked_deleted)
+        monkeypatch.setattr(scoped, "stream_persistent_fork", fake_stream_forked_deleted)
 
         # Direct ask_forked maps LookupError -> StaleSessionError
         with pytest.raises(fluent_session.StaleSessionError):
@@ -2471,9 +2562,10 @@ class TestSolRegressions:
 
         # PoolWriter.run stops cleanly without tallying a failure or setting _failed
         live_chat["tab-r4-6"] = 906
+        pool_key = "f" * 32
         writer = PoolWriter(vstore)
         job = Job(
-            key="pool-r4-6",
+            key=pool_key,
             slot=Slot(words="coat", prompt="a woman in a <coat>", span=(13, 19), kind="free"),
             seeds=Seeds(),
             scope_key="tab-r4-6",
@@ -2481,8 +2573,8 @@ class TestSolRegressions:
             session_id="chat:906",
         )
         await writer.run(job)
-        assert "pool-r4-6" not in writer._failed
-        assert (vstore.session("pool-r4-6") or {}).get("failures", 0) == 0
+        assert pool_key not in writer._failed
+        assert (vstore.session(pool_key) or {}).get("failures", 0) == 0
 
     async def test_r5_1_suggest_routes_bind_session_before_model_name_lookup(
         self, monkeypatch
@@ -3083,10 +3175,11 @@ class TestSolRegressions:
         self, monkeypatch
     ):
         import prompt_pipeline as pp
+        from routes import prompt_enhancement as pe
 
         live_chat: Dict[str, int] = {}
         opened: List[int] = []
-        forks: List[int] = []
+        calls: List[int] = []
         next_id = 1500
 
         async def fake_open_chat(profile_id, kind_name, key, *, project_id=None):
@@ -3103,26 +3196,30 @@ class TestSolRegressions:
         async def fake_end_key(profile_id, kind_name, key):
             return live_chat.pop(key, None) is not None
 
-        async def fake_run_forked_turn(profile_id, chat_id, text, **kwargs):
-            forks.append(chat_id)
+        async def fake_cfg(*a, **kw):
+            return SimpleNamespace(provider="openai", get_model=lambda: "mock-model")
+
+        async def fake_complete(*, llm_config=None, messages=None, **kwargs):
+            calls.append(1)
             # End the session during attempt 1 and return a reply that drops the placeholder
-            await fluent_session.end_session("tab-r6-3", profile_id=profile_id)
-            return SimpleNamespace(text="un panneau rouge sans placeholder")
+            await fluent_session.end_session("tab-r6-3", profile_id="default")
+            return "un panneau rouge sans placeholder"
 
         monkeypatch.setattr(scoped, "open_chat", fake_open_chat)
         monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
         monkeypatch.setattr(scoped, "end_key", fake_end_key)
-        monkeypatch.setattr(scoped, "run_forked_turn", fake_run_forked_turn)
+        monkeypatch.setattr("llm_resolver.get_effective_llm_config", fake_cfg)
+        monkeypatch.setattr(pe, "llm_complete_text", fake_complete)
 
         out = await pp._translate_with_verbatim_protection(
             "a red sign saying [OPEN LATE]",
             "fr",
             scope_key="tab-r6-3",
         )
-        # Aborted cleanly with original prompt; never reopened a second chat or ran a retry fork
+        # Aborted cleanly with original prompt; never reopened a second chat or ran a retry
         assert out == "a red sign saying [OPEN LATE]"
         assert opened == [1501]
-        assert forks == [1501]
+        assert len(calls) == 1
 
     async def test_r6_4_ideogram_validator_handles_above_object_and_that_displays_lettering(
         self, monkeypatch
@@ -3643,11 +3740,11 @@ class TestSolRegressions:
         import generation_queue as gq
         import lora_notes
         from prompt_programs import program as prep
-        from routes import generation as gen
+        from routes import generation as gen, prompt_enhancement as pe
 
         live_chat: Dict[str, int] = {}
         opened: List[int] = []
-        forks: List[int] = []
+        calls: List[int] = []
         next_id = 2000
 
         async def fake_open_chat(profile_id, kind_name, key, *, project_id=None):
@@ -3664,9 +3761,12 @@ class TestSolRegressions:
         async def fake_end_key(profile_id, kind_name, key):
             return live_chat.pop(key, None) is not None
 
-        async def fake_run_forked_turn(profile_id, chat_id, text, **kwargs):
-            forks.append(chat_id)
-            return SimpleNamespace(text="improved forever prompt")
+        async def fake_cfg(*a, **kw):
+            return SimpleNamespace(provider="openai", get_model=lambda: "mock-model")
+
+        async def fake_complete(*, llm_config=None, messages=None, **kwargs):
+            calls.append(1)
+            return "improved forever prompt"
 
         async def fake_lora_ctx(*_args, **_kwargs):
             return []
@@ -3690,7 +3790,8 @@ class TestSolRegressions:
         monkeypatch.setattr(scoped, "open_chat", fake_open_chat)
         monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
         monkeypatch.setattr(scoped, "end_key", fake_end_key)
-        monkeypatch.setattr(scoped, "run_forked_turn", fake_run_forked_turn)
+        monkeypatch.setattr("llm_resolver.get_effective_llm_config", fake_cfg)
+        monkeypatch.setattr(pe, "llm_complete_text", fake_complete)
         monkeypatch.setattr(lora_notes, "lora_context_for", fake_lora_ctx)
         monkeypatch.setattr(gen, "keyframe_audio_media_ids", fake_keyframe_audio)
         monkeypatch.setattr(prep, "model_fingerprint", fake_fp)
@@ -3739,10 +3840,10 @@ class TestSolRegressions:
         sig_1, spec_1 = captured[0]
         assert spec_1["improve"].get("session_id") == "chat:2001"
         assert opened == [2001]
-        assert forks == [2001]
+        assert len(calls) == 1
 
         # 2) End session chat:2001 and replay warm refill using captured spec_1:
-        # must NOT open chat:2002 or run a fork or populate hot["sent"].
+        # must NOT open chat:2002 or run an LLM call or populate hot["sent"].
         assert await fluent_session.end_session("tab-r8-2", profile_id="default") is True
         q = gq.GenerationQueue.__new__(gq.GenerationQueue)
         q._get_db = lambda _pid: SimpleNamespace(async_session_maker=generation_db_session)
@@ -3751,7 +3852,7 @@ class TestSolRegressions:
         assert ok is False
         assert "sent" not in hot
         assert opened == [2001]
-        assert forks == [2001]
+        assert len(calls) == 1
 
         # 3) A fresh submit after rollover opens chat:2002 and produces a DIFFERENT Direct fill signature.
         await gen._apply_generation_prompt_pipeline(
@@ -3830,11 +3931,11 @@ class TestSolRegressions:
         import generation_queue as gq
         import lora_notes
         from prompt_programs import program as prep
-        from routes import generation as gen
+        from routes import generation as gen, prompt_enhancement as pe
 
         live_chat: Dict[str, int] = {"tab-r9-1": 2101}
         opened: List[int] = []
-        forks: List[int] = []
+        calls: List[int] = []
         next_id = 2101
 
         async def fake_open_chat(profile_id, kind_name, key, *, project_id=None):
@@ -3851,16 +3952,20 @@ class TestSolRegressions:
         async def fake_end_key(profile_id, kind_name, key):
             return live_chat.pop(key, None) is not None
 
-        async def fake_run_forked_turn(profile_id, chat_id, text, **kwargs):
-            forks.append(chat_id)
-            # Session ends while the fork is in flight, yet the fork still returns a valid reply
-            await fluent_session.end_session("tab-r9-1", profile_id=profile_id)
-            return SimpleNamespace(text="valid reply after session ended")
+        async def fake_cfg(*a, **kw):
+            return SimpleNamespace(provider="openai", get_model=lambda: "mock-model")
+
+        async def fake_complete(*, llm_config=None, messages=None, **kwargs):
+            calls.append(1)
+            # Session ends while the standalone improve call is in flight, yet it still returns a valid reply
+            await fluent_session.end_session("tab-r9-1", profile_id="default")
+            return "valid reply after session ended"
 
         monkeypatch.setattr(scoped, "open_chat", fake_open_chat)
         monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
         monkeypatch.setattr(scoped, "end_key", fake_end_key)
-        monkeypatch.setattr(scoped, "run_forked_turn", fake_run_forked_turn)
+        monkeypatch.setattr("llm_resolver.get_effective_llm_config", fake_cfg)
+        monkeypatch.setattr(pe, "llm_complete_text", fake_complete)
 
         # Part A: _improve_fluent_draw rechecks liveness before publishing and refuses the reply
         q = gq.GenerationQueue.__new__(gq.GenerationQueue)
@@ -3886,7 +3991,7 @@ class TestSolRegressions:
         ok = await q._improve_fluent_draw("gen-r9-1", hot, spec)
         assert ok is False
         assert "sent" not in hot
-        assert forks == [2101]
+        assert len(calls) == 1
         assert opened == []
 
         # Part B: an in-flight submit paused at improve_signature does NOT consume a pre-buffered

@@ -721,22 +721,26 @@ async def _stream_ephemeral_events(
     driver_name: str,
     model_name: Optional[str],
     meta_out: Optional[dict],
+    on_session_id=None,
 ):
     from .scoped import TurnFailed, TurnResult
 
     saw_deltas = False
     yielded_any = False
+    saw_turn_end = False
     rate_limited: Optional[int] = None
     limit_hit = False
 
-    def _sync_sid() -> None:
-        if meta_out is not None:
-            sid = getattr(harness, "session_id", None)
-            if sid:
+    def _sync_sid(event_sid: Optional[str] = None) -> None:
+        sid = getattr(harness, "session_id", None) or event_sid or None
+        if sid:
+            if meta_out is not None:
                 meta_out["vendor_session_id"] = sid
+            if on_session_id is not None:
+                on_session_id(str(sid))
 
     async for event in harness.events():
-        _sync_sid()
+        _sync_sid(getattr(event, "session_id", None))
         if isinstance(event, ev.TextDelta):
             if event.text:
                 saw_deltas = True
@@ -747,12 +751,15 @@ async def _stream_ephemeral_events(
                 prefix = "\n\n" if (yielded_any and driver_kind == "antigravity") else ""
                 yielded_any = True
                 yield prefix + event.text
+        elif isinstance(event, (ev.ThinkingDelta, ev.Reasoning)):
+            yield ""
         elif isinstance(event, ev.RateLimit):
             if event.status == "rejected":
                 limit_hit = True
                 rate_limited = event.resets_at
         elif isinstance(event, ev.TurnEnded):
-            _sync_sid()
+            saw_turn_end = True
+            _sync_sid(getattr(event, "session_id", None))
             if event.is_error:
                 turn_error = event.error or errors.from_turn(
                     event.result, event.api_error_status, event.subtype, rate_limited, limit_hit)
@@ -768,6 +775,16 @@ async def _stream_ephemeral_events(
             if not yielded_any and event.result:
                 yield event.result
             return
+
+    if not saw_turn_end:
+        raise TurnFailed(TurnResult(
+            chat_id=parent_chat_id, outcome="error", text="",
+            error=f"{driver_kind.capitalize()} stream ended before TurnEnded.",
+            error_code="stream_truncated",
+            forked=False, driver=driver_name, model=model_name,
+            fork_mode="isolated_stream",
+            vendor_session_id=getattr(harness, "session_id", None) or None,
+        ))
 
 
 async def _stream_claude_fork(
@@ -1614,3 +1631,691 @@ async def _run_acp_fork(
         fork_mode=fork_mode, fork_reason=fork_reason, parent_turn_count=parent_turn_count,
         parent_anchor_item_id=parent_anchor_item_id, vendor_session_id=fork_vendor_sid,
     )
+
+
+async def _stream_claude_persistent_fork(
+    *,
+    profile_id: str,
+    parent_chat_id: int,
+    route,
+    workspace: str,
+    system_prompt: str,
+    text: str,
+    thinking: Optional[bool],
+    parent_row,
+    parent_revision: str,
+    parent_busy: bool,
+    prior_items: list,
+    parent_turn_count: int,
+    parent_anchor_item_id: Optional[int],
+    resume_fork_id: Optional[str],
+    fork_state: Optional[dict],
+    meta_out: Optional[dict],
+):
+    from ai_connections import claude_launch
+    from ai_connections.claude import provider as claude
+    from config import get_settings
+
+    from .actor import _sign_in
+    from .drivers.acp import _await_uninterruptible
+    from .drivers.claude import ClaudeSession, ToolsNotConnected
+    from .scoped import TurnFailed, TurnResult
+
+    driver_name = getattr(route, "kind", None) or "claude"
+    model_name = getattr(route, "model_slug", None) or getattr(route, "model_id", None)
+
+    located = await claude.locate()
+    if located is None:
+        err = errors.not_installed()
+        raise TurnFailed(TurnResult(
+            chat_id=parent_chat_id, outcome="error", error=err.message, error_code=err.error_type,
+            driver=driver_name, model=model_name, fork_mode="native_fork",
+        ))
+
+    provider = next((p for p in get_settings().llm_providers if p.id == route.provider_id), None)
+    declared = claude.chat_env(located, dict(getattr(provider, "env", {}) or {}))
+    config_dir = sessions.config_dir(claude_launch.environment(declared))
+    account = _sign_in(claude, located, declared)
+    bind = sessions.binding(profile_id, route.provider_id, f"{config_dir}|{account or 'unknown-' + uuid.uuid4().hex}")
+
+    fallback_reason: Optional[str] = None
+    can_native_fork = False
+    if not resume_fork_id:
+        if parent_busy:
+            fallback_reason = "parent_busy"
+        elif parent_row is None:
+            fallback_reason = "no_parent_session"
+        else:
+            stale_reason = sessions.needs_fresh(parent_row, bind=bind, revision=parent_revision)
+            if stale_reason is not None:
+                fallback_reason = f"stale:{stale_reason}"
+            elif not Path(sessions.transcript_files(config_dir, workspace, parent_row.vendor_session_id)[0]).is_file():
+                fallback_reason = "missing_transcript"
+        can_native_fork = fallback_reason is None
+
+    def _build_spec(*, resume_sid: Optional[str], do_fork: bool) -> ev.SessionSpec:
+        return ev.SessionSpec(
+            program=str(located.path),
+            declared_env=declared,
+            cwd=workspace,
+            system_prompt=system_prompt,
+            mcp_url="",
+            mcp_token="",
+            tool_names=[],
+            model=route.model_id,
+            effort=route.effort,
+            thinking=thinking,
+            resume=resume_sid,
+            fork=do_fork,
+            persist=True,
+            max_turns=1,
+            stream_deltas=True,
+        )
+
+    harness: Optional[ClaudeSession] = None
+    mode = "fresh"
+    forked = False
+    parent_sid = parent_row.vendor_session_id if parent_row is not None else None
+    observed_child_sid: Optional[str] = None
+    completed = False
+
+    def _cleanup_meta_for(child_sid: str) -> dict:
+        return {
+            "driver": "claude",
+            "vendor_session_id": child_sid,
+            "parent_session_id": parent_sid,
+            "cwd": workspace,
+            "config_dir": str(config_dir),
+        }
+
+    def _track_child_sid(sid: Optional[str]) -> None:
+        nonlocal observed_child_sid
+        if sid and sid != parent_sid:
+            observed_child_sid = str(sid)
+            if meta_out is not None:
+                meta_out["vendor_session_id"] = observed_child_sid
+
+    try:
+        if resume_fork_id:
+            attempt = ClaudeSession(_build_spec(resume_sid=resume_fork_id, do_fork=False))
+            try:
+                await attempt.start()
+                harness = attempt
+                mode = "fork_resume"
+                forked = True
+                _track_child_sid(getattr(harness, "session_id", None))
+            except (asyncio.CancelledError, ToolsNotConnected):
+                await _await_uninterruptible(attempt.close())
+                raise
+            except Exception as exc:  # noqa: BLE001 - fall back to fresh fork off parent
+                fallback_reason = f"fork_resume_failed:{type(exc).__name__}"
+                log.info("persistent claude fork resume failed; re-forking from parent",
+                         chat=parent_chat_id, error=type(exc).__name__)
+                await _await_uninterruptible(attempt.close())
+                if parent_row is not None and not parent_busy:
+                    stale_reason = sessions.needs_fresh(parent_row, bind=bind, revision=parent_revision)
+                    can_native_fork = stale_reason is None
+
+        if harness is None and can_native_fork and parent_row is not None:
+            attempt = ClaudeSession(_build_spec(resume_sid=parent_row.vendor_session_id, do_fork=True))
+            try:
+                await attempt.start()
+                harness = attempt
+                mode = "native_fork"
+                forked = True
+                _track_child_sid(getattr(harness, "session_id", None))
+            except (asyncio.CancelledError, ToolsNotConnected):
+                await _await_uninterruptible(attempt.close())
+                raise
+            except Exception as exc:  # noqa: BLE001 - fall back to seeded persistent session
+                fallback_reason = f"native_fork_failed:{type(exc).__name__}"
+                log.info("persistent claude fork couldn't start; falling back to seeded session",
+                         chat=parent_chat_id, error=type(exc).__name__)
+                await _await_uninterruptible(attempt.close())
+
+        if harness is None:
+            harness = ClaudeSession(_build_spec(resume_sid=None, do_fork=False))
+            await harness.start()
+            mode = "seeded_fallback" if prior_items else "fresh"
+            forked = False
+            _track_child_sid(getattr(harness, "session_id", None))
+
+        if meta_out is not None:
+            meta_out.update({
+                "driver": driver_name,
+                "model": model_name,
+                "forked": forked,
+                "fork_mode": mode,
+                "fork_reason": None if forked else (fallback_reason or ("no_parent_history" if not prior_items else None)),
+                "parent_turn_count": parent_turn_count,
+                "parent_anchor_item_id": parent_anchor_item_id,
+            })
+
+        prompt_text = text if forked else _compose_fork_prompt(text, seed_items=prior_items, ctx_block=None)
+        await harness.send(ev.TurnInput(
+            uid=f"fork-{uuid.uuid4().hex}", text=prompt_text, images=[], opens_turn=True,
+        ))
+        async for delta in _stream_ephemeral_events(
+            harness,
+            parent_chat_id=parent_chat_id,
+            driver_kind="claude",
+            driver_name=driver_name,
+            model_name=model_name,
+            meta_out=meta_out,
+            on_session_id=_track_child_sid,
+        ):
+            yield delta
+
+        _track_child_sid(getattr(harness, "session_id", None))
+        completed = True
+        if observed_child_sid:
+            if fork_state is not None:
+                fork_state["driver"] = "claude"
+                fork_state["vendor_session_id"] = observed_child_sid
+                fork_state["cleanup_meta"] = _cleanup_meta_for(observed_child_sid)
+    except ToolsNotConnected as exc:
+        err = errors.tools_not_connected(str(exc))
+        raise TurnFailed(TurnResult(
+            chat_id=parent_chat_id, outcome="error", error=err.message, error_code=err.error_type,
+            forked=forked, driver=driver_name, model=model_name, fork_mode=mode,
+            vendor_session_id=observed_child_sid or (getattr(harness, "session_id", None) if harness else None),
+        )) from None
+    except (TurnFailed, asyncio.CancelledError):
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise TurnFailed(TurnResult(
+            chat_id=parent_chat_id, outcome="error",
+            error=f"Claude stopped unexpectedly: {exc}", error_code="harness_error",
+            forked=forked, driver=driver_name, model=model_name, fork_mode=mode,
+            vendor_session_id=observed_child_sid or (getattr(harness, "session_id", None) if harness else None),
+        )) from None
+    finally:
+        if harness is not None:
+            _track_child_sid(getattr(harness, "session_id", None))
+            await _await_uninterruptible(harness.close())
+            _track_child_sid(getattr(harness, "session_id", None))
+        if not completed and observed_child_sid and observed_child_sid != parent_sid:
+            if observed_child_sid != resume_fork_id:
+                await _await_uninterruptible(cleanup_persistent_fork(_cleanup_meta_for(observed_child_sid)))
+            elif fork_state is not None and not fork_state.get("cleanup_meta"):
+                fork_state["cleanup_meta"] = _cleanup_meta_for(observed_child_sid)
+
+
+async def _stream_acp_persistent_fork(
+    *,
+    profile_id: str,
+    parent_chat_id: int,
+    route,
+    workspace: str,
+    system_prompt: str,
+    text: str,
+    thinking: Optional[bool],
+    parent_row,
+    parent_revision: str,
+    parent_busy: bool,
+    prior_items: list,
+    parent_turn_count: int,
+    parent_anchor_item_id: Optional[int],
+    resume_fork_id: Optional[str],
+    fork_state: Optional[dict],
+    meta_out: Optional[dict],
+):
+    from ai_connections.antigravity import provider as agy
+    from config import get_settings
+
+    from .drivers.acp import (
+        GEMINI_MODEL,
+        AcpSession,
+        NotReady,
+        Store,
+        _await_uninterruptible,
+        chat_store,
+        known_account,
+        not_gemini,
+        not_installed,
+    )
+    from .drivers.claude import SessionLost
+    from .scoped import TurnFailed, TurnResult
+
+    driver_name = getattr(route, "kind", None) or "antigravity"
+    model_name = getattr(route, "model_slug", None) or getattr(route, "model_id", None)
+
+    if not GEMINI_MODEL.fullmatch(route.model_id or ""):
+        err = not_gemini(route.model_id)
+        raise TurnFailed(TurnResult(
+            chat_id=parent_chat_id, outcome="error", error=err.message, error_code=err.error_type,
+            driver=driver_name, model=model_name, fork_mode="native_fork",
+        ))
+    located = await agy.locate()
+    if located is None:
+        err = not_installed()
+        raise TurnFailed(TurnResult(
+            chat_id=parent_chat_id, outcome="error", error=err.message, error_code=err.error_type,
+            driver=driver_name, model=model_name, fork_mode="native_fork",
+        ))
+
+    provider = next((p for p in get_settings().llm_providers if p.id == route.provider_id), None)
+    declared = agy.chat_env(located, dict(getattr(provider, "env", {}) or {}))
+    store = chat_store()
+    account = known_account(agy, located)
+    bind = sessions.binding(profile_id, route.provider_id,
+                            f"{store.key()}|{account or 'unknown-' + uuid.uuid4().hex}")
+
+    same_store = False
+    if parent_row is not None:
+        src_store = Store.from_json(parent_row.transcript_files)
+        same_store = src_store is not None and src_store.key() == store.key()
+
+    fallback_reason: Optional[str] = None
+    can_native_fork = False
+    if not resume_fork_id:
+        if parent_busy:
+            fallback_reason = "parent_busy"
+        elif parent_row is None:
+            fallback_reason = "no_parent_session"
+        elif not same_store:
+            fallback_reason = "different_store"
+        else:
+            stale_reason = sessions.needs_fresh(parent_row, bind=bind, revision=parent_revision)
+            if stale_reason is not None:
+                fallback_reason = f"stale:{stale_reason}"
+        can_native_fork = fallback_reason is None
+
+    def _build_spec(*, resume_sid: Optional[str], do_fork: bool) -> ev.SessionSpec:
+        return ev.SessionSpec(
+            program=str(located.path),
+            declared_env=declared,
+            cwd=workspace,
+            system_prompt=system_prompt,
+            mcp_url="",
+            mcp_token="",
+            tool_names=[],
+            model=route.model_id,
+            effort=route.effort,
+            thinking=thinking,
+            resume=resume_sid,
+            fork=do_fork,
+            persist=True,
+            stream_deltas=True,
+        )
+
+    harness: Optional[AcpSession] = None
+    mode = "fresh"
+    forked = False
+    parent_sid = parent_row.vendor_session_id if parent_row is not None else None
+    observed_child_sid: Optional[str] = None
+    completed = False
+
+    def _cleanup_meta_for(child_sid: str) -> dict:
+        return {
+            "driver": "antigravity",
+            "vendor_session_id": child_sid,
+            "parent_session_id": parent_sid,
+            "program": str(located.path),
+            "store": store,
+            "declared_env": dict(declared),
+            "cwd": workspace,
+        }
+
+    def _track_child_sid(sid: Optional[str]) -> None:
+        nonlocal observed_child_sid
+        if sid and sid != parent_sid:
+            observed_child_sid = str(sid)
+            if meta_out is not None:
+                meta_out["vendor_session_id"] = observed_child_sid
+
+    try:
+        if resume_fork_id:
+            attempt = AcpSession(_build_spec(resume_sid=resume_fork_id, do_fork=False), sign_in_guard=True, store=store)
+            attempt.account = account
+            try:
+                await attempt.start()
+                attempt_sid = getattr(attempt, "session_id", None) or None
+                if attempt_sid == resume_fork_id:
+                    harness = attempt
+                    mode = "fork_resume"
+                    forked = True
+                    _track_child_sid(attempt_sid)
+                else:
+                    # ACP started a fresh session instead of resuming; close and clean up the orphan.
+                    await _await_uninterruptible(attempt.close())
+                    if attempt_sid and attempt_sid != parent_sid:
+                        await _await_uninterruptible(cleanup_persistent_fork(_cleanup_meta_for(attempt_sid)))
+                    fallback_reason = "fork_resume_lost"
+            except (asyncio.CancelledError, NotReady):
+                attempt_sid = getattr(attempt, "session_id", None) or None
+                await _await_uninterruptible(attempt.close())
+                if attempt_sid and attempt_sid != parent_sid and attempt_sid != resume_fork_id:
+                    await _await_uninterruptible(cleanup_persistent_fork(_cleanup_meta_for(attempt_sid)))
+                raise
+            except Exception as exc:  # noqa: BLE001
+                attempt_sid = getattr(attempt, "session_id", None) or None
+                fallback_reason = f"fork_resume_failed:{type(exc).__name__}"
+                await _await_uninterruptible(attempt.close())
+                if attempt_sid and attempt_sid != parent_sid and attempt_sid != resume_fork_id:
+                    await _await_uninterruptible(cleanup_persistent_fork(_cleanup_meta_for(attempt_sid)))
+
+        if harness is None:
+            do_fork = bool(can_native_fork and parent_row is not None)
+            harness = AcpSession(
+                _build_spec(resume_sid=parent_row.vendor_session_id if do_fork else None, do_fork=do_fork),
+                sign_in_guard=True,
+                store=store,
+            )
+            harness.account = account
+            await harness.start()
+            _track_child_sid(getattr(harness, "session_id", None))
+            forked = bool(harness.forked)
+            if forked:
+                mode = "native_fork"
+            else:
+                if do_fork:
+                    fallback_reason = "acp_fork_unsupported"
+                mode = "seeded_fallback" if prior_items else "fresh"
+
+        if meta_out is not None:
+            meta_out.update({
+                "driver": driver_name,
+                "model": model_name,
+                "forked": forked,
+                "fork_mode": mode,
+                "fork_reason": None if forked else (fallback_reason or ("no_parent_history" if not prior_items else None)),
+                "parent_turn_count": parent_turn_count,
+                "parent_anchor_item_id": parent_anchor_item_id,
+            })
+
+        prompt_text = text if forked else _compose_fork_prompt(text, seed_items=prior_items, ctx_block=None)
+        await harness.send(ev.TurnInput(
+            uid=f"fork-{uuid.uuid4().hex}", text=prompt_text, images=[], opens_turn=True,
+        ))
+        async for delta in _stream_ephemeral_events(
+            harness,
+            parent_chat_id=parent_chat_id,
+            driver_kind="antigravity",
+            driver_name=driver_name,
+            model_name=model_name,
+            meta_out=meta_out,
+            on_session_id=_track_child_sid,
+        ):
+            yield delta
+
+        _track_child_sid(getattr(harness, "session_id", None))
+        completed = True
+        if observed_child_sid:
+            if fork_state is not None:
+                fork_state["driver"] = "antigravity"
+                fork_state["vendor_session_id"] = observed_child_sid
+                fork_state["cleanup_meta"] = _cleanup_meta_for(observed_child_sid)
+    except TurnFailed:
+        raise
+    except NotReady as exc:
+        _note_plan_error("antigravity", exc.error)
+        raise TurnFailed(TurnResult(
+            chat_id=parent_chat_id, outcome="error", error=exc.error.message, error_code=exc.error.error_type,
+            forked=forked, driver=driver_name, model=model_name, fork_mode=mode,
+            vendor_session_id=observed_child_sid or (getattr(harness, "session_id", None) if harness else None),
+        )) from None
+    except (SessionLost, OSError) as exc:
+        err = getattr(exc, "error", None)
+        if err is not None:
+            _note_plan_error("antigravity", err)
+            raise TurnFailed(TurnResult(
+                chat_id=parent_chat_id, outcome="error", error=err.message, error_code=err.error_type,
+                forked=forked, driver=driver_name, model=model_name, fork_mode=mode,
+                vendor_session_id=observed_child_sid or (getattr(harness, "session_id", None) if harness else None),
+            )) from None
+        raise TurnFailed(TurnResult(
+            chat_id=parent_chat_id, outcome="error",
+            error=f"Antigravity stopped unexpectedly: {exc}", error_code="harness_error",
+            forked=forked, driver=driver_name, model=model_name, fork_mode=mode,
+            vendor_session_id=observed_child_sid or (getattr(harness, "session_id", None) if harness else None),
+        )) from None
+    finally:
+        if harness is not None:
+            _track_child_sid(getattr(harness, "session_id", None))
+            await _await_uninterruptible(harness.close())
+            _track_child_sid(getattr(harness, "session_id", None))
+        if not completed and observed_child_sid and observed_child_sid != parent_sid:
+            if observed_child_sid != resume_fork_id:
+                await _await_uninterruptible(cleanup_persistent_fork(_cleanup_meta_for(observed_child_sid)))
+            elif fork_state is not None and not fork_state.get("cleanup_meta"):
+                fork_state["cleanup_meta"] = _cleanup_meta_for(observed_child_sid)
+
+
+def _history_to_messages(prior_items: list) -> list[dict[str, str]]:
+    """Convert tool-free parent ChatItem rows into OpenAI/Anthropic role-message dicts."""
+    out: list[dict[str, str]] = []
+    for item in prior_items:
+        text = str(getattr(item, "message_text", None) or "")
+        if not text.strip():
+            continue
+        itype = getattr(item, "item_type", "")
+        if itype == "user_message":
+            out.append({"role": "user", "content": text})
+        elif itype == "assistant_message":
+            out.append({"role": "assistant", "content": text})
+    return out
+
+
+async def stream_persistent_fork(
+    profile_id: str,
+    parent_chat_id: int,
+    text: str,
+    *,
+    system_prompt: Optional[str] = None,
+    resume_fork_id: Optional[str] = None,
+    fork_state: Optional[dict] = None,
+    thinking: Optional[bool] = None,
+    max_tokens: Optional[int] = None,
+    temperature: Optional[float] = None,
+    meta_out: Optional[dict] = None,
+):
+    """Stream text deltas for a persistent, resumable per-slot fork off ``parent_chat_id``.
+
+    Turn 1 (``resume_fork_id=None`` and no ``fork_state["pydantic_messages"]``) forks
+    natively off the parent chat with ``include_parent_history=True`` and the parent's
+    exact system prompt (prefix-cached), persisting the child session so Turn 2+
+    (``resume_fork_id`` set or ``fork_state["pydantic_messages"]`` populated) continues
+    the exact same forked thread across Claude, Antigravity (ACP), and Pydantic AI.
+    """
+    import contextlib
+
+    from sqlalchemy import func
+
+    from agent.v2.llm_options import agent_llm_options
+    from core.profile_context import ProfileScope
+    from database import Chat, ChatItem, RuntimeInput
+    from llm import llm_completion, llm_stream_text
+    from llm_correlation import llm_correlation_context
+    from llm_http import StreamUnsupported
+    from llm_resolver import ephemeral_plan_pacing, get_chat_llm_config, get_effective_llm_config
+
+    from . import scoped
+    from .actor import actors
+    from .tool_calls import execution_workspace_dir
+
+    with ProfileScope(profile_id):
+        async with _db(profile_id).async_session_maker() as db_session:
+            chat = await db_session.get(Chat, parent_chat_id)
+            if chat is None or chat.deleted_at is not None:
+                raise LookupError("no such chat")
+            route = await chat_route(db_session, chat)
+            if route is None:
+                raise scoped.TurnFailed(scoped.TurnResult(
+                    chat_id=parent_chat_id, outcome="error",
+                    error="No model configured.", error_code="not_configured",
+                ))
+            kind = scoped.kind_of(chat)
+            prompt = system_prompt if system_prompt is not None else await prompts.system_prompt(db_session, chat)
+            workspace = str(execution_workspace_dir(chat)) if route.kind in ("claude", "antigravity") else ""
+            floor = scoped.history_floor(chat)
+            upto = int(await db_session.scalar(
+                select(func.coalesce(func.max(ChatItem.id), 0)).where(ChatItem.chat_id == parent_chat_id)
+            ) or 0)
+            exclude = set((await db_session.execute(select(RuntimeInput.source_item_id).where(
+                RuntimeInput.chat_id == parent_chat_id,
+                RuntimeInput.state.in_(("queued", "sent", "dropped")),
+                RuntimeInput.source_item_id.is_not(None),
+            ))).scalars().all())
+            all_history = await seeding.history(db_session, parent_chat_id)
+            parent_revision = seeding.revision(all_history)
+            prior_items = [i for i in all_history if i.id > floor and i.id <= upto and i.id not in exclude]
+            claude_row = await sessions.current(db_session, parent_chat_id, driver="claude") if route.kind == "claude" else None
+            acp_row = await sessions.current(db_session, parent_chat_id, driver="antigravity") if route.kind == "antigravity" else None
+
+        eff_thinking = thinking if thinking is not None else (kind.thinking if kind is not None else False)
+        agent_context = kind.correlation if kind is not None else "main"
+        driver_name = getattr(route, "kind", None) or "pydantic_ai"
+        model_name = getattr(route, "model_slug", None) or getattr(route, "model_id", None)
+        parent_actor = actors.existing(profile_id, parent_chat_id)
+        parent_busy = bool(parent_actor is not None and parent_actor.running)
+        included_user_ids = [i.id for i in prior_items if i.item_type == "user_message"]
+        parent_turn_count = len(included_user_ids)
+        parent_anchor_item_id = included_user_ids[-1] if included_user_ids else None
+
+        if route.kind == "claude":
+            _check_plan_hold("claude", parent_chat_id)
+            async with contextlib.aclosing(
+                _stream_claude_persistent_fork(
+                    profile_id=profile_id, parent_chat_id=parent_chat_id, route=route,
+                    workspace=workspace, system_prompt=prompt, text=text, thinking=eff_thinking,
+                    parent_row=claude_row, parent_revision=parent_revision, parent_busy=parent_busy,
+                    prior_items=prior_items, parent_turn_count=parent_turn_count,
+                    parent_anchor_item_id=parent_anchor_item_id,
+                    resume_fork_id=resume_fork_id, fork_state=fork_state, meta_out=meta_out,
+                )
+            ) as stream:
+                async for delta in stream:
+                    yield delta
+            return
+
+        if route.kind == "antigravity":
+            _check_plan_hold("antigravity", parent_chat_id)
+            async with contextlib.aclosing(
+                _stream_acp_persistent_fork(
+                    profile_id=profile_id, parent_chat_id=parent_chat_id, route=route,
+                    workspace=workspace, system_prompt=prompt, text=text, thinking=eff_thinking,
+                    parent_row=acp_row, parent_revision=parent_revision, parent_busy=parent_busy,
+                    prior_items=prior_items, parent_turn_count=parent_turn_count,
+                    parent_anchor_item_id=parent_anchor_item_id,
+                    resume_fork_id=resume_fork_id, fork_state=fork_state, meta_out=meta_out,
+                )
+            ) as stream:
+                async for delta in stream:
+                    yield delta
+            return
+
+        # Pydantic AI / HTTP providers: persistent in-memory branch anchored to parent ChatItem prefix.
+        existing_msgs = list(fork_state.get("pydantic_messages") or []) if fork_state is not None else []
+        resuming_pydantic = bool(existing_msgs)
+        if resuming_pydantic:
+            base_messages = existing_msgs
+            fork_mode = "fork_resume"
+            forked = True
+        else:
+            base_messages = []
+            if prompt:
+                base_messages.append({"role": "system", "content": prompt})
+            history_msgs = _history_to_messages(prior_items)
+            base_messages.extend(history_msgs)
+            fork_mode = "prefix_snapshot" if history_msgs else "fresh"
+            forked = bool(history_msgs)
+        messages = [*base_messages, {"role": "user", "content": text}]
+        if meta_out is not None:
+            meta_out.update({
+                "driver": driver_name,
+                "model": model_name,
+                "forked": forked,
+                "fork_mode": fork_mode,
+                "fork_reason": None if forked else "no_parent_history",
+                "parent_turn_count": parent_turn_count,
+                "parent_anchor_item_id": parent_anchor_item_id,
+            })
+
+        with ephemeral_plan_pacing():
+            if route.role == "agent":
+                config = await get_chat_llm_config(route.model_slug, role="agent", effort=route.effort)
+            else:
+                config = await get_effective_llm_config(route.role, route.project_id)
+            eff_max = max_tokens if (isinstance(max_tokens, int) and max_tokens > 0) else 4500
+            eff_temp = float(temperature) if isinstance(temperature, (int, float)) else 0.65
+            chunks: list[str] = []
+
+            async def _complete_whole() -> str:
+                resp = await llm_completion(
+                    config,
+                    messages,
+                    max_tokens=eff_max,
+                    temperature=eff_temp,
+                    cacheable=True,
+                    session_id=f"chat-{parent_chat_id}",
+                    **agent_llm_options(enable_thinking=bool(eff_thinking)),
+                )
+                return resp.content or ""
+
+            with llm_correlation_context(agent_context, chat_id=parent_chat_id):
+                can_stream = getattr(config, "provider_kind", None) not in ("openai", "chatgpt", "anthropic")
+                if can_stream:
+                    try:
+                        async with contextlib.aclosing(
+                            llm_stream_text(
+                                config,
+                                messages,
+                                max_tokens=eff_max,
+                                temperature=eff_temp,
+                                enable_thinking=bool(eff_thinking),
+                                cacheable=True,
+                                session_id=f"chat-{parent_chat_id}",
+                                emit_thinking_heartbeat=True,
+                            )
+                        ) as stream:
+                            async for delta in stream:
+                                if delta:
+                                    chunks.append(delta)
+                                yield delta
+                    except StreamUnsupported:
+                        if chunks:
+                            raise
+                        reply = await _complete_whole()
+                        if reply:
+                            chunks.append(reply)
+                            yield reply
+                else:
+                    reply = await _complete_whole()
+                    if reply:
+                        chunks.append(reply)
+                        yield reply
+
+            full_reply = "".join(chunks)
+            if fork_state is not None and full_reply.strip():
+                fork_state["driver"] = driver_name
+                fork_state["pydantic_messages"] = [*messages, {"role": "assistant", "content": full_reply}]
+
+
+async def cleanup_persistent_fork(cleanup_meta: Optional[dict]) -> None:
+    """Best-effort cleanup of a persisted child fork's vendor artifacts (never touches parent)."""
+    if not isinstance(cleanup_meta, dict):
+        return
+    driver = cleanup_meta.get("driver")
+    child_sid = cleanup_meta.get("vendor_session_id")
+    parent_sid = cleanup_meta.get("parent_session_id")
+    if not child_sid or child_sid == parent_sid:
+        return
+    try:
+        if driver == "claude":
+            config_dir = cleanup_meta.get("config_dir")
+            cwd = cleanup_meta.get("cwd")
+            if config_dir and cwd:
+                sessions.remove_files(sessions.transcript_files(Path(config_dir), str(cwd), str(child_sid)))
+        elif driver == "antigravity":
+            from .drivers import acp
+
+            program = cleanup_meta.get("program")
+            store = cleanup_meta.get("store")
+            declared = cleanup_meta.get("declared_env") or {}
+            cwd = cleanup_meta.get("cwd")
+            if program and store is not None:
+                await acp.forget_session(str(program), store, str(child_sid), dict(declared), cwd=cwd)
+    except Exception:  # noqa: BLE001 - best-effort cleanup
+        log.debug("couldn't clean up persistent fork", driver=driver, session_id=child_sid, exc_info=True)
+

@@ -232,6 +232,8 @@ def early_job(entry: Dict[str, Any], slot: Dict[str, Any], *, model: str = "", p
     anchor the session, and only an adult in a prompt with no one young. Structure only."""
     from prompt_programs.seeding import _people_like, age_pending
     from prompt_programs.variants import Seeds
+    if scope_key or entry.get("scope_key"):
+        return None   # Scoped Fluent sessions run 1 unified parent parse + 1 persistent fork per slot
     if not slot.get("pool") or slot["id"] not in (entry.get("seeds_pending") or []) or age_pending(entry, slot["id"]):
         return None
     record = (entry.get("seeds") or {}).get(slot["id"])
