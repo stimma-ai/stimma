@@ -67,6 +67,13 @@ NO_FORKS = "Agent(fork)"
 TESTED_VERSIONS = ("2.1.325", "2.1.332")
 MCP_CONNECT_SECONDS = 20.0
 CLAUDE_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+# Stimma's "off" rung on a Claude plan model: Claude Code with thinking turned off.
+THINKING_OFF_ENV = {"CLAUDE_CODE_DISABLE_THINKING": "1", "MAX_THINKING_TOKENS": "0"}
+
+
+def thinking_off(thinking: Optional[bool], effort: Optional[str]) -> bool:
+    """Whether a session runs with thinking off: asked for outright, or the "off" effort."""
+    return thinking is False or effort == "off"
 
 
 class ToolsNotConnected(RuntimeError):
@@ -126,14 +133,10 @@ class ClaudeSession:
         return str(path)
 
     def _launch_env(self) -> dict[str, str]:
-        if self.spec.thinking is False:
+        if thinking_off(self.spec.thinking, self.spec.effort):
             # Claude Code 2.1.x requires CLAUDE_CODE_DISABLE_THINKING=1 to strip `thinking` from
             # the API request body; keep MAX_THINKING_TOKENS=0 for older CLI builds as well.
-            return {
-                **self.spec.declared_env,
-                "CLAUDE_CODE_DISABLE_THINKING": "1",
-                "MAX_THINKING_TOKENS": "0",
-            }
+            return {**self.spec.declared_env, **THINKING_OFF_ENV}
         return self.spec.declared_env
 
     def options(self):
@@ -161,7 +164,7 @@ class ClaudeSession:
             kwargs.update(_subagent_options(spec))
         if spec.model:
             kwargs["model"] = spec.model
-        if spec.thinking is False:
+        if thinking_off(spec.thinking, spec.effort):
             kwargs["thinking"] = {"type": "disabled"}
             kwargs["effort"] = "low"
         elif spec.effort in CLAUDE_EFFORTS:

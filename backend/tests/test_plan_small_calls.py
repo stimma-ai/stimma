@@ -206,11 +206,23 @@ class TestClaude:
         response = await llm_completion(config, TITLE)
         await small_calls.drain()
         run = next(r for r in world.runs() if r.get("initialize"))
-        assert run["argv"][run["argv"].index("--effort") + 1] == "low", "Fast runs at the model's cheap level"
+        # Fast starts at "off": Claude Code with thinking turned off.
+        assert {"CLAUDE_CODE_DISABLE_THINKING", "MAX_THINKING_TOKENS"} <= set(run["env_names"])
+        assert run["argv"][run["argv"].index("--effort") + 1] == "low"
         assert response.content == "fake reply" and response.usage.prompt_tokens == 21
         assert set(response.timings) == {"queued_ms", "start_ms", "model_ms", "total_ms"}
         assert response.timings["start_ms"] > 0 and response.timings["total_ms"] >= response.timings["model_ms"]
         print(f"EVIDENCE: Claude small call on the stand-in: {response.timings}")
+
+    async def test_a_pinned_effort_keeps_thinking_on(self, world):
+        from llm import llm_completion
+
+        world.write({"agent": OPUS, "fast": {"model": OPUS, "effort": "high"}})
+        await llm_completion(await fast_config(), TITLE)
+        await small_calls.drain()
+        run = next(r for r in world.runs() if r.get("initialize"))
+        assert run["argv"][run["argv"].index("--effort") + 1] == "high"
+        assert "CLAUDE_CODE_DISABLE_THINKING" not in run["env_names"]
 
     async def test_an_image_goes_along_as_an_image(self, world):
         from llm import llm_complete_vision
@@ -589,3 +601,22 @@ async def test_the_cap_is_per_plan():
     assert plan_pacing.running("antigravity") == 1
     for kind in ("claude", "claude", "antigravity"):
         plan_pacing.release(kind)
+
+
+def test_claude_plan_models_offer_off_and_fast_starts_there():
+    from ai_connections import picker
+    from ai_connections.base import Model
+    from model_tiers import seed_effort
+
+    config = picker.model_config("claude", CLAUDE_ID, Model(
+        id="claude-haiku-9-0", name="Haiku 9", series="haiku", efforts=["low", "medium", "high", "xhigh", "max"]))
+    r = config.reasoning
+    assert r.levels == ["off", "low", "medium", "high", "xhigh", "max"]
+    assert (r.quick_task, r.default) == ("off", "medium")
+    assert seed_effort("quick_task", r.levels, r.default, r.quick_task) == "off"
+    assert seed_effort("tool_assistant", r.levels, r.default, r.quick_task) == "off"
+    assert seed_effort("chat", r.levels, r.default, r.quick_task) == "medium"
+    # Antigravity has no way to turn thinking off: its ladder is what agy offers.
+    agy = picker.model_config("antigravity", AGY_ID, Model(
+        id="gemini-5-neon", name="Neon", series="neon", efforts=["low", "medium", "high"]))
+    assert agy.reasoning.levels[0] == "low"

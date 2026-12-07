@@ -67,6 +67,15 @@ def test_claude_session_thinking_false_env_and_options():
     assert opts.include_partial_messages is True
 
 
+def test_claude_session_off_effort_turns_thinking_off():
+    sess = claude_driver.ClaudeSession(_claude_spec(thinking=None, effort="off"))
+    env = sess._launch_env()
+    assert env["CLAUDE_CODE_DISABLE_THINKING"] == "1" and env["MAX_THINKING_TOKENS"] == "0"
+    opts = sess.options()
+    assert opts.thinking == {"type": "disabled"}
+    assert opts.effort == "low"
+
+
 def test_claude_session_effort_filtering_and_default_thinking():
     sess_ok = claude_driver.ClaudeSession(_claude_spec(thinking=None, effort="high"))
     assert "CLAUDE_CODE_DISABLE_THINKING" not in sess_ok._launch_env()

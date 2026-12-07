@@ -427,7 +427,10 @@ def claude_options(program: str, cwd: str, system: str, model: str, effort: Opti
         kwargs["session_id"] = session_id
     if model:
         kwargs["model"] = model
-    if effort in CLAUDE_EFFORTS:
+    if effort == "off":
+        kwargs["thinking"] = {"type": "disabled"}
+        kwargs["effort"] = "low"
+    elif effort in CLAUDE_EFFORTS:
         kwargs["effort"] = effort
     if stderr is not None:
         kwargs["stderr"] = stderr
@@ -481,6 +484,10 @@ async def _claude_call(config: Any, rendered: Rendered, *, resume: Optional[str]
         # still leaves a session behind, and it is removed like any other.
         reply.session_id = session_id
         remember_thread(session_id, reply.store, "claude")
+    if getattr(config, "reasoning_level", None) == "off":
+        from .drivers.claude import THINKING_OFF_ENV
+
+        declared = {**declared, **THINKING_OFF_ENV}
     client = claude_launch.client(options, declared)
 
     async def close() -> None:

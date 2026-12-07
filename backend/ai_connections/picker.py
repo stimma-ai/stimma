@@ -54,8 +54,13 @@ def model_config(kind: str, provider_id: str, model: Model):
     levels = list(model.efforts)
     if levels:
         default = "medium" if "medium" in levels else levels[len(levels) // 2]
-        reasoning = LLMReasoningConfig(mode="required", levels=levels, default=default,
-                                       quick_task=levels[0], control="none")
+        # Claude Code can turn thinking off, so a Claude model offers an "off" rung below its
+        # efforts, and quick work (the Fast slot) starts there.
+        off = kind == "claude" and "off" not in levels
+        if off:
+            levels = ["off", *levels]
+        reasoning = LLMReasoningConfig(mode="optional" if off else "required", levels=levels,
+                                       default=default, quick_task=levels[0], control="none")
     else:
         reasoning = LLMReasoningConfig()
     return LLMProviderModelConfig(
