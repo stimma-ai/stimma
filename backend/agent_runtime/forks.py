@@ -555,17 +555,21 @@ def _compose_fork_prompt(text: str, *, ctx_block: str, seed_items: Optional[list
 
 async def _consume_ephemeral(session, *, timeout: float, driver_kind: str) -> tuple[str, Optional[errors.TurnError]]:
     """Read events from an ephemeral driver session until TurnEnded."""
-    last_text = ""
+    texts: list[str] = []
+    fallback_result = ""
     turn_error: Optional[errors.TurnError] = None
     rate_limited: Optional[int] = None
     limit_hit = False
 
     async def read() -> None:
-        nonlocal last_text, turn_error, rate_limited, limit_hit
+        nonlocal fallback_result, turn_error, rate_limited, limit_hit
         async for event in session.events():
             if isinstance(event, ev.Text):
                 if event.text:
-                    last_text = event.text
+                    texts.append(event.text)
+            elif isinstance(event, ev.ToolUse):
+                # A tool call starts a new step; keep only text from the final answer step.
+                texts.clear()
             elif isinstance(event, ev.RateLimit):
                 if event.status == "rejected":
                     limit_hit = True
@@ -574,13 +578,15 @@ async def _consume_ephemeral(session, *, timeout: float, driver_kind: str) -> tu
                 if event.is_error:
                     turn_error = event.error or errors.from_turn(
                         event.result, event.api_error_status, event.subtype, rate_limited, limit_hit)
-                elif not last_text and event.result:
-                    last_text = event.result
+                elif event.result:
+                    fallback_result = event.result
                 return
 
     await asyncio.wait_for(read(), timeout=timeout)
     if turn_error is not None and driver_kind in ("claude", "antigravity"):
         _note_plan_error(driver_kind, turn_error)
+    sep = "\n\n" if driver_kind == "antigravity" else ""
+    last_text = sep.join(texts) if texts else fallback_result
     return last_text, turn_error
 
 
@@ -656,6 +662,7 @@ async def run_forked_turn(
 
         eff_thinking = thinking if thinking is not None else (kind.thinking if kind is not None else True)
         eff_max_steps = max_steps if max_steps is not None else (kind.max_steps if kind is not None else None)
+        agent_context = kind.correlation if kind is not None else "main"
         ctx_block = _format_context_block(kind, context)
         parent_actor = actors.existing(profile_id, parent_chat_id)
         parent_busy = bool(parent_actor is not None and parent_actor.running)
@@ -669,7 +676,8 @@ async def run_forked_turn(
                 profile_id=profile_id, parent_chat_id=parent_chat_id, route=route,
                 workspace=workspace, scope=scope, system_prompt=prompt,
                 text=text, ctx_block=ctx_block, images=list(images or ()),
-                caller_tools=list(caller_tools or ()), max_turns=eff_max_steps,
+                caller_tools=list(caller_tools or ()), thinking=eff_thinking,
+                max_turns=eff_max_steps,
                 parent_row=claude_row, parent_revision=parent_revision,
                 parent_busy=parent_busy, prior_items=prior_items,
                 parent_turn_count=parent_turn_count,
@@ -683,7 +691,7 @@ async def run_forked_turn(
                 profile_id=profile_id, parent_chat_id=parent_chat_id, route=route,
                 workspace=workspace, scope=scope, system_prompt=prompt,
                 text=text, ctx_block=ctx_block, images=list(images or ()),
-                caller_tools=list(caller_tools or ()),
+                caller_tools=list(caller_tools or ()), thinking=eff_thinking,
                 parent_row=acp_row, parent_revision=parent_revision,
                 parent_busy=parent_busy, prior_items=prior_items,
                 parent_turn_count=parent_turn_count,
@@ -694,7 +702,7 @@ async def run_forked_turn(
         return await _run_pydantic_fork(
             profile_id=profile_id, parent_chat_id=parent_chat_id, route=route,
             workspace=workspace, scope=scope, system_prompt=prompt,
-            agent_context=(kind.correlation if kind is not None else "main"),
+            agent_context=agent_context,
             text=text, ctx_block=ctx_block, images=list(images or ()),
             caller_tools=list(caller_tools or ()), floor=floor, upto=upto,
             exclude=exclude, prior_items=prior_items,
@@ -703,6 +711,250 @@ async def run_forked_turn(
             max_steps=eff_max_steps, max_tokens=max_tokens, temperature=temperature,
             include_parent_history=include_parent_history, timeout=timeout,
         )
+
+
+async def _stream_ephemeral_events(
+    harness,
+    *,
+    parent_chat_id: int,
+    driver_kind: str,
+    driver_name: str,
+    model_name: Optional[str],
+    meta_out: Optional[dict],
+):
+    from .scoped import TurnFailed, TurnResult
+
+    saw_deltas = False
+    yielded_any = False
+    rate_limited: Optional[int] = None
+    limit_hit = False
+
+    def _sync_sid() -> None:
+        if meta_out is not None:
+            sid = getattr(harness, "session_id", None)
+            if sid:
+                meta_out["vendor_session_id"] = sid
+
+    async for event in harness.events():
+        _sync_sid()
+        if isinstance(event, ev.TextDelta):
+            if event.text:
+                saw_deltas = True
+                yielded_any = True
+                yield event.text
+        elif isinstance(event, ev.Text):
+            if not saw_deltas and event.text:
+                prefix = "\n\n" if (yielded_any and driver_kind == "antigravity") else ""
+                yielded_any = True
+                yield prefix + event.text
+        elif isinstance(event, ev.RateLimit):
+            if event.status == "rejected":
+                limit_hit = True
+                rate_limited = event.resets_at
+        elif isinstance(event, ev.TurnEnded):
+            _sync_sid()
+            if event.is_error:
+                turn_error = event.error or errors.from_turn(
+                    event.result, event.api_error_status, event.subtype, rate_limited, limit_hit)
+                if driver_kind in ("claude", "antigravity"):
+                    _note_plan_error(driver_kind, turn_error)
+                raise TurnFailed(TurnResult(
+                    chat_id=parent_chat_id, outcome="error", text="",
+                    error=turn_error.message, error_code=turn_error.error_type,
+                    forked=False, driver=driver_name, model=model_name,
+                    fork_mode="isolated_stream",
+                    vendor_session_id=getattr(harness, "session_id", None) or None,
+                ))
+            if not yielded_any and event.result:
+                yield event.result
+            return
+
+
+async def _stream_claude_fork(
+    *,
+    parent_chat_id: int,
+    route,
+    workspace: str,
+    system_prompt: str,
+    text: str,
+    thinking: Optional[bool],
+    meta_out: Optional[dict],
+):
+    from ai_connections.claude import provider as claude
+    from config import get_settings
+
+    from .drivers.acp import _await_uninterruptible
+    from .drivers.claude import ClaudeSession, ToolsNotConnected
+    from .scoped import TurnFailed, TurnResult
+
+    driver_name = getattr(route, "kind", None) or "claude"
+    model_name = getattr(route, "model_slug", None) or getattr(route, "model_id", None)
+
+    located = await claude.locate()
+    if located is None:
+        err = errors.not_installed()
+        raise TurnFailed(TurnResult(
+            chat_id=parent_chat_id, outcome="error", error=err.message, error_code=err.error_type,
+            driver=driver_name, model=model_name, fork_mode="isolated_stream",
+        ))
+
+    provider = next((p for p in get_settings().llm_providers if p.id == route.provider_id), None)
+    declared = claude.chat_env(located, dict(getattr(provider, "env", {}) or {}))
+
+    spec = ev.SessionSpec(
+        program=str(located.path),
+        declared_env=declared,
+        cwd=workspace,
+        system_prompt=system_prompt,
+        mcp_url="",
+        mcp_token="",
+        tool_names=[],
+        model=route.model_id,
+        effort=route.effort,
+        thinking=thinking,
+        persist=False,
+        max_turns=1,
+        stream_deltas=True,
+    )
+    harness = ClaudeSession(spec)
+    try:
+        await harness.start()
+        await harness.send(ev.TurnInput(
+            uid=f"fork-{uuid.uuid4().hex}", text=text, images=[], opens_turn=True,
+        ))
+        async for delta in _stream_ephemeral_events(
+            harness,
+            parent_chat_id=parent_chat_id,
+            driver_kind="claude",
+            driver_name=driver_name,
+            model_name=model_name,
+            meta_out=meta_out,
+        ):
+            yield delta
+    except ToolsNotConnected as exc:
+        err = errors.tools_not_connected(str(exc))
+        raise TurnFailed(TurnResult(
+            chat_id=parent_chat_id, outcome="error", error=err.message, error_code=err.error_type,
+            forked=False, driver=driver_name, model=model_name, fork_mode="isolated_stream",
+            vendor_session_id=getattr(harness, "session_id", None) or None,
+        )) from None
+    except (TurnFailed, asyncio.CancelledError):
+        raise
+    except Exception as exc:  # noqa: BLE001 - wrap SDK/process failures as TurnFailed
+        raise TurnFailed(TurnResult(
+            chat_id=parent_chat_id, outcome="error",
+            error=f"Claude stopped unexpectedly: {exc}", error_code="harness_error",
+            forked=False, driver=driver_name, model=model_name, fork_mode="isolated_stream",
+            vendor_session_id=getattr(harness, "session_id", None) or None,
+        )) from None
+    finally:
+        await _await_uninterruptible(harness.close())
+
+
+async def _stream_acp_fork(
+    *,
+    parent_chat_id: int,
+    route,
+    workspace: str,
+    system_prompt: str,
+    text: str,
+    thinking: Optional[bool],
+    meta_out: Optional[dict],
+):
+    from ai_connections.antigravity import provider as agy
+    from config import get_settings
+
+    from .drivers.acp import (
+        GEMINI_MODEL,
+        AcpSession,
+        NotReady,
+        _await_uninterruptible,
+        chat_store,
+        known_account,
+        not_gemini,
+        not_installed,
+    )
+    from .drivers.claude import SessionLost
+    from .scoped import TurnFailed, TurnResult
+
+    driver_name = getattr(route, "kind", None) or "antigravity"
+    model_name = getattr(route, "model_slug", None) or getattr(route, "model_id", None)
+
+    if not GEMINI_MODEL.fullmatch(route.model_id or ""):
+        err = not_gemini(route.model_id)
+        raise TurnFailed(TurnResult(
+            chat_id=parent_chat_id, outcome="error", error=err.message, error_code=err.error_type,
+            driver=driver_name, model=model_name, fork_mode="isolated_stream",
+        ))
+    located = await agy.locate()
+    if located is None:
+        err = not_installed()
+        raise TurnFailed(TurnResult(
+            chat_id=parent_chat_id, outcome="error", error=err.message, error_code=err.error_type,
+            driver=driver_name, model=model_name, fork_mode="isolated_stream",
+        ))
+
+    provider = next((p for p in get_settings().llm_providers if p.id == route.provider_id), None)
+    declared = agy.chat_env(located, dict(getattr(provider, "env", {}) or {}))
+    store = chat_store()
+    account = known_account(agy, located)
+
+    spec = ev.SessionSpec(
+        program=str(located.path),
+        declared_env=declared,
+        cwd=workspace,
+        system_prompt=system_prompt,
+        mcp_url="",
+        mcp_token="",
+        tool_names=[],
+        model=route.model_id,
+        effort=route.effort,
+        thinking=thinking,
+        persist=False,
+        stream_deltas=True,
+    )
+    harness = AcpSession(spec, sign_in_guard=True, store=store)
+    harness.account = account
+    try:
+        await harness.start()
+        await harness.send(ev.TurnInput(
+            uid=f"fork-{uuid.uuid4().hex}", text=text, images=[], opens_turn=True,
+        ))
+        async for delta in _stream_ephemeral_events(
+            harness,
+            parent_chat_id=parent_chat_id,
+            driver_kind="antigravity",
+            driver_name=driver_name,
+            model_name=model_name,
+            meta_out=meta_out,
+        ):
+            yield delta
+    except TurnFailed:
+        raise
+    except NotReady as exc:
+        _note_plan_error("antigravity", exc.error)
+        raise TurnFailed(TurnResult(
+            chat_id=parent_chat_id, outcome="error", error=exc.error.message, error_code=exc.error.error_type,
+            forked=False, driver=driver_name, model=model_name, fork_mode="isolated_stream",
+            vendor_session_id=getattr(harness, "session_id", None) or None,
+        )) from None
+    except (SessionLost, OSError) as exc:
+        err = getattr(exc, "error", None)
+        if err is not None:
+            _note_plan_error("antigravity", err)
+            raise TurnFailed(TurnResult(
+                chat_id=parent_chat_id, outcome="error", error=err.message, error_code=err.error_type,
+                forked=False, driver=driver_name, model=model_name, fork_mode="isolated_stream",
+                vendor_session_id=getattr(harness, "session_id", None) or None,
+            )) from None
+        raise TurnFailed(TurnResult(
+            chat_id=parent_chat_id, outcome="error",
+            error=f"Antigravity stopped unexpectedly: {exc}", error_code="harness_error",
+            forked=False, driver=driver_name, model=model_name, fork_mode="isolated_stream",
+            vendor_session_id=getattr(harness, "session_id", None) or None,
+        )) from None
+    finally:
+        await _await_uninterruptible(harness.close())
 
 
 async def stream_forked_turn(
@@ -718,10 +970,14 @@ async def stream_forked_turn(
 ):
     """Stream text deltas for an isolated, tool-free single-turn fork off ``parent_chat_id``.
 
+    Streams deltas for OpenAI-compatible ``pydantic_ai`` endpoints, Claude (via
+    ``include_partial_messages``), and Antigravity (via ACP ``agent_message_chunk``).
     Raises ``llm_http.StreamUnsupported`` before yielding any delta when the chat's
-    driver or provider does not support streaming here (Claude, Antigravity, ChatGPT,
-    native OpenAI Responses, Anthropic), so callers can fall back to ``run_forked_turn``.
+    provider does not support streaming here (ChatGPT, native OpenAI Responses,
+    Anthropic API), so callers can fall back to ``run_forked_turn``.
     """
+    import contextlib
+
     from core.profile_context import ProfileScope
     from database import Chat
     from llm import llm_stream_text
@@ -730,6 +986,7 @@ async def stream_forked_turn(
     from llm_resolver import ephemeral_plan_pacing, get_chat_llm_config, get_effective_llm_config
 
     from . import scoped
+    from .tool_calls import execution_workspace_dir
 
     with ProfileScope(profile_id):
         async with _db(profile_id).async_session_maker() as db_session:
@@ -744,9 +1001,7 @@ async def stream_forked_turn(
                 ))
             kind = scoped.kind_of(chat)
             prompt = system_prompt if system_prompt is not None else await prompts.system_prompt(db_session, chat)
-
-        if route.kind in ("claude", "antigravity"):
-            raise StreamUnsupported(route.kind)
+            workspace = str(execution_workspace_dir(chat)) if route.kind in ("claude", "antigravity") else ""
 
         eff_thinking = thinking if thinking is not None else (kind.thinking if kind is not None else False)
         agent_context = kind.correlation if kind is not None else "main"
@@ -763,6 +1018,30 @@ async def stream_forked_turn(
                 "parent_anchor_item_id": None,
             })
 
+        if route.kind == "claude":
+            _check_plan_hold("claude", parent_chat_id)
+            async with contextlib.aclosing(
+                _stream_claude_fork(
+                    parent_chat_id=parent_chat_id, route=route, workspace=workspace,
+                    system_prompt=prompt, text=text, thinking=eff_thinking, meta_out=meta_out,
+                )
+            ) as stream:
+                async for delta in stream:
+                    yield delta
+            return
+
+        if route.kind == "antigravity":
+            _check_plan_hold("antigravity", parent_chat_id)
+            async with contextlib.aclosing(
+                _stream_acp_fork(
+                    parent_chat_id=parent_chat_id, route=route, workspace=workspace,
+                    system_prompt=prompt, text=text, thinking=eff_thinking, meta_out=meta_out,
+                )
+            ) as stream:
+                async for delta in stream:
+                    yield delta
+            return
+
         with ephemeral_plan_pacing():
             if route.role == "agent":
                 config = await get_chat_llm_config(route.model_slug, role="agent", effort=route.effort)
@@ -776,7 +1055,6 @@ async def stream_forked_turn(
             messages.append({"role": "user", "content": text})
             eff_max = max_tokens if (isinstance(max_tokens, int) and max_tokens > 0) else 1500
             eff_temp = float(temperature) if isinstance(temperature, (int, float)) else 0.3
-            import contextlib
             with llm_correlation_context(agent_context, chat_id=parent_chat_id):
                 async with contextlib.aclosing(
                     llm_stream_text(
@@ -934,6 +1212,7 @@ async def _run_claude_fork(
     ctx_block: str,
     images: list[dict],
     caller_tools: list,
+    thinking: Optional[bool] = None,
     max_turns: Optional[int],
     parent_row,
     parent_revision: str,
@@ -1008,6 +1287,7 @@ async def _run_claude_fork(
             tool_names=tool_names,
             model=route.model_id,
             effort=route.effort,
+            thinking=thinking,
             resume=parent_row.vendor_session_id if native_fork and parent_row is not None else None,
             fork=native_fork,
             persist=False,
@@ -1129,6 +1409,7 @@ async def _run_acp_fork(
     ctx_block: str,
     images: list[dict],
     caller_tools: list,
+    thinking: Optional[bool] = None,
     parent_row,
     parent_revision: str,
     parent_busy: bool,
@@ -1233,6 +1514,7 @@ async def _run_acp_fork(
         tool_names=tool_names,
         model=route.model_id,
         effort=route.effort,
+        thinking=thinking,
         resume=parent_row.vendor_session_id if can_fork and parent_row is not None else None,
         fork=can_fork,
         persist=False,

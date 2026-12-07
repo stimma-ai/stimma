@@ -87,6 +87,7 @@ from .base import (
     SessionSpec,
     Started,
     Text,
+    TextDelta,
     ToolResultCommitted,
     ToolUse,
     TurnEnded,
@@ -912,8 +913,14 @@ class AcpSession:
                 if wanted not in values:
                     # Older agy lists one id per thinking level ("<model>-high").
                     variants = [v for v in values if v.startswith(f"{wanted}-")]
-                    wanted = f"{wanted}-{spec.effort}" if f"{wanted}-{spec.effort}" in variants else (
-                        variants[0] if variants else "")
+                    if spec.thinking is False:
+                        wanted = next(
+                            (f"{wanted}-{lvl}" for lvl in _LOWEST_THOUGHT_LEVELS if f"{wanted}-{lvl}" in variants),
+                            variants[0] if variants else "",
+                        )
+                    else:
+                        wanted = f"{wanted}-{spec.effort}" if f"{wanted}-{spec.effort}" in variants else (
+                            variants[0] if variants else "")
                 if not wanted:
                     raise NotReady(model_unavailable(spec.model, values))
                 if model_option.get("currentValue") != wanted:
@@ -926,11 +933,11 @@ class AcpSession:
                 if models_block.get("currentModelId") != spec.model:
                     await self.client.request("session/set_model", {"sessionId": self.session_id,
                                                                     "modelId": spec.model})
-        if spec.effort:
+        if spec.thinking is False or spec.effort:
             options = self.setup.get("configOptions") or options
             thought = next((o for o in options if isinstance(o, dict) and o.get("category") == "thought_level"), None)
             if thought is not None:
-                value = _match_effort(thought, spec.effort)
+                value = _lowest_thought_level(thought) if spec.thinking is False else _match_effort(thought, spec.effort or "")
                 if value and value != thought.get("currentValue"):
                     await self._set_option(str(thought.get("id")), value)
         # Whatever the saved connection says, the session runs a Gemini model or not at all.
@@ -1136,7 +1143,10 @@ class AcpSession:
             self._accept_opening()
         if kind == "agent_message_chunk":
             self._flush_thought()
-            self._text += _chunk_text(update.get("content"))
+            chunk = _chunk_text(update.get("content"))
+            self._text += chunk
+            if self.spec.stream_deltas and chunk:
+                self._emit(TextDelta(text=chunk))
         elif kind == "agent_thought_chunk":
             self._flush_text()
             self._thought += _chunk_text(update.get("content"))
@@ -1399,6 +1409,7 @@ def _option_values(option: dict) -> list[str]:
 
 
 _EFFORT_NAMES = {"xhigh": ("xhigh", "extra", "extra high"), "max": ("max", "maximum")}
+_LOWEST_THOUGHT_LEVELS = ("off", "none", "minimal", "low")
 
 
 def _match_effort(option: dict, effort: str) -> Optional[str]:
@@ -1411,6 +1422,15 @@ def _match_effort(option: dict, effort: str) -> Optional[str]:
         if value.lower() in wanted or name.lower() in wanted:
             return value
     return None
+
+
+def _lowest_thought_level(option: dict) -> Optional[str]:
+    for level in _LOWEST_THOUGHT_LEVELS:
+        matched = _match_effort(option, level)
+        if matched:
+            return matched
+    values = _option_values(option)
+    return values[0] if values else None
 
 
 def _usage_of(usage: Any) -> dict:
@@ -1550,8 +1570,12 @@ async def attach(actor, db_session, chat, route, prior: list) -> bool:
                     expected_source_rev = src.source_revision
                     expected_prompt_marker = src.source_prompt_marker
 
+    from .. import scoped
+
+    kind = scoped.kind_of(chat)
     sys_prompt = await system_prompt(db_session, chat)
     tool_names = chat_tool_names(scope, profile_id=actor.profile_id, chat_id=actor.chat_id)
+    needs_mcp = kind is None or bool(tool_names)
     if getattr(chat, "scope_kind", None) is None:
         await actor_module._prepare_workspace(workspace, chat)
 
@@ -1563,9 +1587,12 @@ async def attach(actor, db_session, chat, route, prior: list) -> bool:
         sp = SessionSpec(
             program=str(located.path), declared_env=declared, cwd=workspace,
             system_prompt=sys_prompt,
-            mcp_url=f"http://127.0.0.1:{port()}/agent-mcp/", mcp_token=tok,
+            mcp_url=f"http://127.0.0.1:{port()}/agent-mcp/" if needs_mcp else "",
+            mcp_token=tok if needs_mcp else "",
             tool_names=tool_names,
-            model=route.model_id, effort=route.effort, resume=resume_id, fork=use_fork,
+            model=route.model_id, effort=route.effort,
+            thinking=kind.thinking if kind is not None else None,
+            resume=resume_id, fork=use_fork,
         )
         h = AcpSession(sp, sign_in_guard=True, store=store)
         h.account = account
@@ -1581,7 +1608,7 @@ async def attach(actor, db_session, chat, route, prior: list) -> bool:
 
         try:
             await h.start()
-            attached = await _tools_attached(endpoint, gr.grant_id)
+            attached = (await _tools_attached(endpoint, gr.grant_id)) if needs_mcp else True
         except NotReady as exc:
             await _await_uninterruptible(_cleanup_start())
             raise actor_module._NotReady(exc.error) from None

@@ -1576,6 +1576,8 @@ async def stream_forked(
             entry["fork_mode"] = meta_out["fork_mode"]
         if meta_out.get("fork_reason") is not None:
             entry["fork_reason"] = meta_out["fork_reason"]
+        if meta_out.get("vendor_session_id"):
+            entry["vendor_session_id"] = meta_out["vendor_session_id"]
 
     try:
         async with contextlib.aclosing(

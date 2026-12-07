@@ -791,3 +791,26 @@ async def test_a_session_in_a_fresh_folder_without_a_keyring_is_a_sign_in_card(f
         assert session.session_id
     finally:
         await session.close()
+
+
+async def test_thinking_false_picks_lowest_thought_level_and_streams_text_deltas(fake, mcp_server):
+    fake.script(
+        [[{"text": "Hello from streaming ACP."}]],
+        models=["gemini-4-neon", "gemini-4-carbon"],
+        efforts=["low", "medium", "high"],
+    )
+    session = await started(
+        fake, mcp_server,
+        model="gemini-4-carbon", effort=None, thinking=False, stream_deltas=True,
+    )
+    try:
+        options = {r["params"]["configId"]: r["params"]["value"] for r in fake.log("set_config_option")}
+        assert options == {"model": "gemini-4-carbon", "thinking": "low"}
+        await session.send(ev.TurnInput(uid="u1", text="stream please"))
+        events = await collect(session)
+        deltas = [e.text for e in of(events, ev.TextDelta)]
+        assert deltas and "".join(deltas) == "Hello from streaming ACP."
+        assert [e.text for e in of(events, ev.Text)] == ["Hello from streaming ACP."]
+    finally:
+        await session.close()
+
