@@ -460,12 +460,12 @@ class TestDeveloperModeTraceGuard:
                 r_asst = await client.get("/api/prompt/assistant/trace", params={"scope_key": "tab-dev-off"})
                 assert r_asst.status_code == 403
 
-    async def test_mid_flight_developer_mode_disable_skips_improver_payload_and_evicts_running_agent_turn(
+    async def test_mid_flight_developer_mode_disable_finalizes_batch_and_canceled_turns_without_payloads(
         self, monkeypatch, multi_profile_dbs
     ):
         import config as app_config
 
-        # Start both traces while Developer Mode is enabled.
+        # Start traces while Developer Mode is enabled.
         monkeypatch.setattr(app_config.get_settings(), "developer_mode", True)
 
         # 1. Prompt Improver call starts while dev mode is ON, finishes after dev mode is OFF.
@@ -478,47 +478,73 @@ class TestDeveloperModeTraceGuard:
         )
         assert entry is not None
 
-        # 2. ToolView Agent turn starts while dev mode is ON, persisted reply saved, outcome arrives with dev mode OFF.
+        # 2. ToolView Agent:
+        #    - chat A: two-message batch (u1 + u2) completed while dev mode is OFF
+        #    - chat B: single-message turn (u_cancel) canceled while dev mode is OFF (no reply/error ChatItem)
         db_a = multi_profile_dbs["profile-a"]
         base_time = datetime(2026, 4, 10, 15, 0, 0)
         async with db_a.async_session_maker() as s:
-            chat = Chat(
-                name="Agent mid-off",
+            chat_batch = Chat(
+                name="Agent batch mid-off",
                 scope_kind=prompt_assistant.KIND,
                 scope_key="tab-mid-off",
                 created_at=base_time,
                 updated_at=base_time,
             )
-            s.add(chat)
+            chat_cancel = Chat(
+                name="Agent cancel mid-off",
+                scope_kind=prompt_assistant.KIND,
+                scope_key="tab-cancel-off",
+                created_at=base_time,
+                updated_at=base_time,
+            )
+            s.add_all([chat_batch, chat_cancel])
             await s.flush()
             u1 = ChatItem(
-                chat_id=chat.id,
+                chat_id=chat_batch.id,
                 item_type="user_message",
                 message_text="Brighten it",
                 item_metadata=json.dumps({"user_text": "Brighten it"}),
                 created_at=base_time,
             )
-            s.add(u1)
-            await s.flush()
-            a1 = ChatItem(
-                chat_id=chat.id,
+            u2 = ChatItem(
+                chat_id=chat_batch.id,
+                item_type="user_message",
+                message_text="And make it warmer",
+                item_metadata=json.dumps({"user_text": "And make it warmer"}),
+                created_at=base_time + timedelta(seconds=1),
+            )
+            a_batch = ChatItem(
+                chat_id=chat_batch.id,
                 item_type="assistant_message",
-                message_text="Brightened the lighting.",
+                message_text="Brightened and warmed the lighting.",
                 created_at=base_time + timedelta(seconds=2),
             )
-            s.add(a1)
-            chat_id, u1_id = chat.id, u1.id
+            u_cancel = ChatItem(
+                chat_id=chat_cancel.id,
+                item_type="user_message",
+                message_text="Cancel me",
+                item_metadata=json.dumps({"user_text": "Cancel me"}),
+                created_at=base_time,
+            )
+            s.add_all([u1, u2, a_batch, u_cancel])
+            await s.flush()
+            batch_chat_id, u1_id, u2_id = chat_batch.id, u1.id, u2.id
+            cancel_chat_id, u_cancel_id = chat_cancel.id, u_cancel.id
             await s.commit()
 
         prompt_assistant.record_turn_start(
-            "profile-a",
-            chat_id,
-            u1_id,
-            user_text="Brighten it",
-            model_text="Brighten it",
-            state_context={"prompt": "dim room"},
+            "profile-a", batch_chat_id, u1_id,
+            user_text="Brighten it", model_text="Brighten it", state_context={"prompt": "dim room"},
         )
-        assert ("profile-a", chat_id, u1_id) in prompt_assistant._turn_traces
+        prompt_assistant.record_turn_start(
+            "profile-a", batch_chat_id, u2_id,
+            user_text="And make it warmer", model_text="And make it warmer", state_context={"prompt": "dim room"},
+        )
+        prompt_assistant.record_turn_start(
+            "profile-a", cancel_chat_id, u_cancel_id,
+            user_text="Cancel me", model_text="Cancel me", state_context={"prompt": "dim room"},
+        )
 
         # Turn Developer Mode OFF mid-flight.
         monkeypatch.setattr(app_config.get_settings(), "developer_mode", False)
@@ -536,29 +562,79 @@ class TestDeveloperModeTraceGuard:
         assert entry["response_text"] is None
         assert entry["raw_response_text"] is None
 
-        # Sol S10: record_turn_outcome evicts the stale "running" in-memory record.
+        # Sol S10a: two-message batch finishes while dev mode is OFF (only u1_id in user_item_id,
+        # both in user_item_ids) -> BOTH u1 and u2 finalize to "completed" with timing only.
         prompt_assistant.record_turn_outcome(
             scoped.TurnOutcome(
                 kind=prompt_assistant.KIND,
                 result=scoped.TurnResult(
-                    chat_id=chat_id,
+                    chat_id=batch_chat_id,
                     outcome="completed",
-                    text="Brightened the lighting.",
+                    text="Brightened and warmed the lighting.",
                     driver="openai",
                     model="gpt-5-mini",
+                    vendor_session_id="resp_secret",
                     user_item_id=u1_id,
+                    user_item_ids=(u1_id, u2_id),
                 ),
                 llm_config=None,
                 duration_ms=950,
             ),
             profile_id="profile-a",
         )
-        assert ("profile-a", chat_id, u1_id) not in prompt_assistant._turn_traces
+        for uid in (u1_id, u2_id):
+            rec = prompt_assistant._turn_traces[("profile-a", batch_chat_id, uid)]
+            assert rec["status"] == "completed"
+            assert rec["duration_ms"] == 950
+            assert rec["ended_at"] is not None
+            assert rec["driver"] is None
+            assert rec["model"] is None
+            assert rec["vendor_session_id"] is None
 
-        # Re-enabling Developer Mode shows the true DB-reconstructed completed status (never stuck "running").
+        # Sol S10b: canceled single-message turn finishes while dev mode is OFF -> preserves "canceled".
+        prompt_assistant.record_turn_outcome(
+            scoped.TurnOutcome(
+                kind=prompt_assistant.KIND,
+                result=scoped.TurnResult(
+                    chat_id=cancel_chat_id,
+                    outcome="canceled",
+                    error="User canceled",
+                    driver="openai",
+                    model="gpt-5-mini",
+                    user_item_id=u_cancel_id,
+                ),
+                llm_config=None,
+                duration_ms=320,
+            ),
+            profile_id="profile-a",
+        )
+        c_rec = prompt_assistant._turn_traces[("profile-a", cancel_chat_id, u_cancel_id)]
+        assert c_rec["status"] == "canceled"
+        assert c_rec["duration_ms"] == 320
+        assert c_rec["error"] is None
+
+        # Sol S10c: an unstarted turn finishing while dev mode is OFF creates NO new trace entry.
+        prompt_assistant.record_turn_outcome(
+            scoped.TurnOutcome(
+                kind=prompt_assistant.KIND,
+                result=scoped.TurnResult(
+                    chat_id=9999,
+                    outcome="completed",
+                    user_item_id=8888,
+                ),
+                llm_config=None,
+                duration_ms=100,
+            ),
+            profile_id="profile-a",
+        )
+        assert ("profile-a", 9999, 8888) not in prompt_assistant._turn_traces
+
+        # Re-enabling Developer Mode shows accurate statuses for both the batch and the canceled turn.
         monkeypatch.setattr(app_config.get_settings(), "developer_mode", True)
-        snap = await prompt_assistant.inspect_scope("tab-mid-off", profile_id="profile-a")
-        assert len(snap["sessions"]) == 1
-        assert snap["sessions"][0]["turns"][0]["status"] == "completed"
+        snap_batch = await prompt_assistant.inspect_scope("tab-mid-off", profile_id="profile-a")
+        assert [t["status"] for t in snap_batch["sessions"][0]["turns"]] == ["completed", "completed"]
+
+        snap_cancel = await prompt_assistant.inspect_scope("tab-cancel-off", profile_id="profile-a")
+        assert [t["status"] for t in snap_cancel["sessions"][0]["turns"]] == ["canceled"]
 
 

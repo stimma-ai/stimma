@@ -244,22 +244,37 @@ def record_turn_outcome(outcome: scoped.TurnOutcome, profile_id: Optional[str] =
     from prompt_improver_trace import is_developer_mode_enabled
 
     result = outcome.result
-    uid = result.user_item_id
-    if not isinstance(uid, int):
-        return
     pid = _profile(profile_id)
-    key = (pid, int(result.chat_id), uid)
-    if not is_developer_mode_enabled():
-        # Evict any in-memory "running" entry recorded before Developer Mode was turned off
-        # so re-enabling the inspector reconstructs the true terminal state from DB items.
-        _turn_traces.pop(key, None)
-        return
-    rec = _turn_traces.get(key)
-    if rec is None:
-        rec = {}
-        _turn_traces[key] = rec
+    cid = int(result.chat_id)
+    explicit_ids = tuple(i for i in (getattr(result, "user_item_ids", ()) or ()) if isinstance(i, int))
+    if explicit_ids:
+        target_uids = list(dict.fromkeys(explicit_ids))
+    elif isinstance(result.user_item_id, int):
+        target_uids = [result.user_item_id]
+        # Fallback when only user_item_id is populated: also cover any newer in-flight
+        # traces started on the same chat batch.
+        for (k_pid, k_cid, k_uid), k_rec in list(_turn_traces.items()):
+            if k_pid == pid and k_cid == cid and k_uid > result.user_item_id and k_rec.get("status") == "running":
+                target_uids.append(k_uid)
     else:
-        _turn_traces.move_to_end(key)
+        return
+
+    status = result.outcome or "completed"
+    ended_iso = _now_iso()
+    dur_ms = max(0, int(outcome.duration_ms)) if outcome.duration_ms is not None else None
+
+    if not is_developer_mode_enabled():
+        # Finalize every already-started trace in the batch with terminal status and timing
+        # only, without creating new entries or capturing payloads while Developer Mode is off.
+        for target_uid in target_uids:
+            rec = _turn_traces.get((pid, cid, target_uid))
+            if rec is None:
+                continue
+            rec["status"] = status
+            rec["ended_at"] = ended_iso
+            if dur_ms is not None:
+                rec["duration_ms"] = dur_ms
+        return
 
     driver = result.driver
     model = result.model
@@ -273,20 +288,33 @@ def record_turn_outcome(outcome: scoped.TurnOutcome, profile_id: Optional[str] =
         except Exception:  # noqa: BLE001
             pass
 
-    rec["status"] = result.outcome or "completed"
-    rec["ended_at"] = _now_iso()
-    rec["duration_ms"] = max(0, int(outcome.duration_ms)) if outcome.duration_ms is not None else rec.get("duration_ms")
-    if driver:
-        rec["driver"] = driver
-    if model:
-        rec["model"] = model
-    if result.vendor_session_id:
-        rec["vendor_session_id"] = result.vendor_session_id
-    rec["refused"] = bool(result.refused)
-    if result.error:
-        rec["error"] = _clip(result.error)
-    if result.error_code:
-        rec["error_code"] = result.error_code
+    primary_uid = target_uids[0]
+    for target_uid in target_uids:
+        key = (pid, cid, target_uid)
+        rec = _turn_traces.get(key)
+        if rec is None:
+            if target_uid != primary_uid:
+                continue
+            rec = {}
+            _turn_traces[key] = rec
+        else:
+            _turn_traces.move_to_end(key)
+
+        rec["status"] = status
+        rec["ended_at"] = ended_iso
+        if dur_ms is not None:
+            rec["duration_ms"] = dur_ms
+        if driver:
+            rec["driver"] = driver
+        if model:
+            rec["model"] = model
+        if result.vendor_session_id:
+            rec["vendor_session_id"] = result.vendor_session_id
+        rec["refused"] = bool(result.refused)
+        if result.error:
+            rec["error"] = _clip(result.error)
+        if result.error_code:
+            rec["error_code"] = result.error_code
 
     while len(_turn_traces) > _MAX_TURN_RECORDS:
         _turn_traces.popitem(last=False)

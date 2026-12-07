@@ -106,6 +106,7 @@ class TurnResult:
     parent_anchor_item_id: Optional[int] = None
     vendor_session_id: Optional[str] = None
     user_item_id: Optional[int] = None
+    user_item_ids: tuple[int, ...] = ()
     usage: Optional[dict[str, Any]] = None
 
 
@@ -779,7 +780,8 @@ async def turn_over(actor, turn) -> None:
     async with _db(profile_id).async_session_maker() as session:
         rows = (await session.execute(select(RuntimeInput).where(RuntimeInput.id.in_(turn.input_ids))
                                       .order_by(RuntimeInput.id))).scalars().all()
-        first = min((r.source_item_id for r in rows if r.source_item_id), default=None)
+        source_ids = [r.source_item_id for r in rows if isinstance(r.source_item_id, int)]
+        first = min(source_ids, default=None)
         result = TurnResult(
             chat_id=chat_id, outcome=outcome, error=message, error_code=code,
             driver=driver_name, model=model_name, user_item_id=first, usage=usage_meta,
@@ -795,12 +797,15 @@ async def turn_over(actor, turn) -> None:
         if outcome != "completed":
             # Nothing of a stopped or failed turn runs later by itself (what it held, and what queued
             # behind it): the owner decides. A dropped message stays out of the history too.
-            dropped = list((await session.execute(select(RuntimeInput.id).where(
+            dropped_rows = (await session.execute(select(RuntimeInput.id, RuntimeInput.source_item_id).where(
                 RuntimeInput.chat_id == chat_id, RuntimeInput.state.in_(("held", "queued")),
-                RuntimeInput.deleted_at.is_(None)))).scalars().all())
+                RuntimeInput.deleted_at.is_(None)))).all()
+            dropped = [r[0] for r in dropped_rows]
+            source_ids.extend(r[1] for r in dropped_rows if isinstance(r[1], int))
             if dropped:
                 await session.execute(update(RuntimeInput).where(RuntimeInput.id.in_(dropped))
                                       .values(state="dropped").execution_options(synchronize_session=False))
+        result.user_item_ids = tuple(dict.fromkeys(source_ids))
         chat = await session.get(Chat, chat_id)
         if chat is not None:
             chat.scope_touched_at = datetime.utcnow()
