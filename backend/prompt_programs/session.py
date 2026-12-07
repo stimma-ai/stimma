@@ -2347,6 +2347,8 @@ async def stream_slot_fork(
     no system-prompt override so provider prompt caches hit the parent's exact prefix.
     Turn 2+ ("More" / top-up) resumes the same forked thread without spawning a new fork.
     """
+    from llm_http import StreamUnsupported
+
     pid = _profile(profile_id)
     cleaned = normalize_scope_key(scope_key) or scope_key
     key = (pid, cleaned)
