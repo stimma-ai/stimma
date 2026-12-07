@@ -317,6 +317,7 @@ async def test_scoped_writer_uses_single_turn_persistent_slot_fork_and_resumes_o
     async def fake_stream_slot_fork(
         scope_key, pk, text, *, profile_id=None, project_id=None,
         expected_session_id=None, max_tokens=None, temperature=None, op="variant_write", label=None,
+        allow_whole_fallback=True,
     ):
         rec = fork_records.setdefault(pk, {"fork_id": "fork-dog-1", "turn_count": 0, "fixed": ""})
         turn_no = rec["turn_count"] + 1
@@ -850,6 +851,20 @@ async def test_s1_persistent_fork_whole_reply_paths_use_cacheable_llm_completion
     assert [c["provider_kind"] for c in completion_calls] == ["openai", "anthropic", "local"]
     assert all(c["cacheable"] is True for c in completion_calls)
     assert all(c["session_id"] == "chat-33" for c in completion_calls)
+
+    # With allow_whole_fallback=False (used by variants.py streaming path), non-streaming providers
+    # must propagate StreamUnsupported instead of blocking under the 30s first-token deadline.
+    for prov in ("chatgpt", "openai", "anthropic", "local"):
+        monkeypatch.setattr(
+            "llm_resolver.get_effective_llm_config",
+            lambda _r, _p=None, pk=prov: asyncio.sleep(0, result=SimpleNamespace(provider_kind=pk, get_model=lambda: f"m-{pk}")),
+        )
+        with pytest.raises(StreamUnsupported):
+            _ = [
+                d async for d in forks.stream_persistent_fork(
+                    "default", 33, f"No-fallback for {prov}", fork_state={}, allow_whole_fallback=False,
+                )
+            ]
 
 
 @pytest.mark.asyncio
@@ -2713,3 +2728,554 @@ async def test_r5_s19_canceling_suggest_owner_preserves_pending_prepare_metadata
     ]
     assert not st.pending_modes
     assert not st.pending_img_count
+
+
+def test_delta_parse_prompt_includes_slot_shape_reminder():
+    """Turn 2+ delta prompts include a concise reminder of top-level + sibling nested slot shape."""
+    p = pp_slots.parse("a <cat> in <indoor setting> doing <activity>")
+    slot_ids = {1: "s1", 2: "s2", 3: "s3"}
+    prompt = unified_parse.build_delta_parse_prompt(
+        "a ⟨s1: tiger⟩ in ⟨s2: setting⟩ doing ⟨s3: activity⟩",
+        "a ⟨s1: cat⟩ in ⟨s2: indoor setting⟩ doing ⟨s3: activity⟩",
+        new_ids=[],
+        edited_ids=["s1", "s2"],
+        mode_changed_ids=[],
+        slot_ids=slot_ids,
+        modes={},
+        parsed=p,
+    )
+    assert 'sibling nested object named after `"kind"`' in prompt
+    assert '"animal": {...}' in prompt
+    assert '"free": {"about": "...", "lists": []}' in prompt
+    assert '"life_stage"' in prompt
+
+
+def test_system_prompt_and_turn1_have_no_contradictory_schema_examples():
+    """System prompt worked examples must use exact ParsedPrompt map/stable-ID shape (not legacy arrays),
+    Turn 1 must not include the literal '<kind_id>' key trap, and fluent parent kind must declare temperature=0.2."""
+    from agent_runtime import scoped
+
+    unified_parse._cached_system_prompt = ("", "")
+    sp = unified_parse.unified_system_prompt()
+    assert '"slots": [' not in sp
+    assert '"clothes_part": 2' not in sp
+    assert '"clothes_part": "s2"' in sp
+    assert '"l1": "Season"' in sp
+    assert '⟨s1: elderly African man⟩' in sp
+    assert '{l1: summer|autumn}' in sp
+    assert '"free": {"about": "...", "lists": []}' in sp
+
+    examples_section = sp.split("### Worked Kind Examples")[1].split("\n\n---\n\n")[0]
+    example_blocks = [json.loads(m.group(1)) for m in unified_parse._FENCED_JSON.finditer(examples_section)]
+    assert len(example_blocks) >= 4
+    for ex in example_blocks:
+        assert isinstance(ex["slots"], dict)
+        assert isinstance(ex["lists"], dict)
+        for sid, slot_obj in ex["slots"].items():
+            assert sid.startswith("s")
+            assert "n" not in slot_obj
+
+    p = pp_slots.parse("a <cat> in <indoor setting>")
+    t1 = unified_parse.build_initial_parse_prompt(
+        "a <cat> in <indoor setting>",
+        "a ⟨s1: cat⟩ in ⟨s2: indoor setting⟩",
+        {1: "s1", 2: "s2"},
+        {},
+        {},
+        p,
+    )
+    assert "<kind_id>" not in t1
+    assert '"animal": {' in t1
+    assert '"free": {' in t1
+
+    fluent_kind = scoped.kind("fluent")
+    assert fluent_kind is not None
+    assert fluent_kind.temperature == pytest.approx(0.2)
+
+
+@pytest.mark.asyncio
+async def test_live_session_id_rotates_orphaned_pre_restart_chat(monkeypatch):
+    """If live_session_id(create=True) encounters an unobserved DB chat with prior turns
+    (e.g. after a backend restart), it ends that orphaned chat and opens a clean replacement."""
+    from agent_runtime import scoped
+
+    opened = [63, 64]
+    ended: List[int] = []
+    current_chat = {"id": 63}
+
+    async def fake_open_chat(pid, kind_name, scope_key, project_id=None):
+        cid = opened.pop(0) if opened else current_chat["id"]
+        current_chat["id"] = cid
+        return cid
+
+    async def fake_chat_for(pid, kind_name, scope_key):
+        return current_chat["id"]
+
+    async def fake_end(pid, chat_id):
+        ended.append(chat_id)
+        current_chat["id"] = None
+
+    async def fake_has_prior(pid, chat_id):
+        return chat_id == 63
+
+    monkeypatch.setattr(scoped, "open_chat", fake_open_chat)
+    monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
+    monkeypatch.setattr(scoped, "end", fake_end)
+    monkeypatch.setattr(fluent_session, "_chat_has_prior_turns", fake_has_prior)
+
+    sid = await fluent_session.live_session_id("tab-orphan-restart", profile_id="default", create=True)
+    assert sid == "chat:64"
+    assert ended == [63]
+
+
+@pytest.mark.asyncio
+async def test_inverted_slot_nesting_and_flat_free_retry_recover_without_degrading(monkeypatch):
+    """Local models that invert slot nesting or emit flat free slots recover instead of degrading."""
+    calls: List[str] = []
+
+    async def fake_live_session_id(*a, **kw):
+        return "chat:2020"
+
+    async def fake_ask_parent(_scope, messages, **kw):
+        calls.append(messages[-1]["content"])
+        if len(calls) == 1:
+            # Attempt 0: s1 is inverted animal with valid noun/vary; s2 is flat free missing free object
+            return json.dumps({
+                "slots": {
+                    "s1": {
+                        "animal": {
+                            "kind": "animal",
+                            "label": "cat",
+                            "names": "animal",
+                            "category": "",
+                            "lead": "a ",
+                            "wider_kind": "feline",
+                            "noun": "cat",
+                            "vary": ["life_stage"],
+                            "type": "",
+                            "breed": "",
+                            "stated": {},
+                        }
+                    },
+                    "s2": {
+                        "kind": "free",
+                        "label": "indoor setting",
+                        "names": "free",
+                        "category": "setting",
+                        "lead": "",
+                        "wider_kind": "environment",
+                    },
+                },
+                "lists": {},
+                "ages": {"anyone": "none", "slots": {}},
+                "suggest": {
+                    "phrases": [], "medium": "photo", "camera_stated": False, "people": [],
+                    "face_described": False, "light_stated": False, "setting_stated": False,
+                    "setting_after": "", "time_stated": False,
+                },
+            })
+        # Attempt 1: model STILL omits nested "free" object -> non-strict fallback rescues it instead of degrading!
+        return json.dumps({
+            "slots": {
+                "s2": {
+                    "free": {
+                        "kind": "free",
+                        "label": "indoor setting",
+                        "names": "free",
+                        "category": "setting",
+                        "lead": "",
+                        "wider_kind": "environment",
+                    }
+                }
+            }
+        })
+
+    monkeypatch.setattr(fluent_session, "live_session_id", fake_live_session_id)
+    monkeypatch.setattr(fluent_session, "is_session_live_sync", lambda _s, sid, profile_id=None: sid == "chat:2020")
+    monkeypatch.setattr(fluent_session, "_is_session_current_sync", lambda _p, _s, sid: sid == "chat:2020")
+    monkeypatch.setattr(fluent_session, "ask_parent", fake_ask_parent)
+
+    res = await unified_parse.ensure_parsed(
+        "tab-shape-fix", "a <cat> in <indoor setting>", profile_id="default", session_id="chat:2020",
+    )
+    assert res["ok"] is True
+    assert len(calls) == 2
+    # Retry prompt must show the concrete sibling nested JSON shape example.
+    assert "sibling nested object named after" in calls[1]
+    assert '"animal": {"noun": "cat"' in calls[1]
+    st = fluent_session.parse_state("tab-shape-fix", profile_id="default", session_id="chat:2020")
+    assert st.readings["s1"]["kind"] == "animal"
+    assert not st.readings["s1"].get("degraded")
+    assert st.slot_wider_kinds.get("s1") == "feline"
+    assert st.readings["s2"]["kind"] == "free"
+    assert not st.readings["s2"].get("degraded")
+    assert st.readings["s2"]["free"]["about"] == "indoor setting"
+
+
+@pytest.mark.asyncio
+async def test_model_switch_rotates_fluent_session_instead_of_porting_history(monkeypatch):
+    """Switching the Fast model (e.g. local -> claude) must end the old Fluent chat, clear
+    in-memory ParseState, and open a clean replacement chat rather than reusing the old session."""
+    current_model = {"id": "local|local-1|http://spark:8000|qwen4"}
+    live_chat = {"id": None}
+    next_id = {"n": 500}
+    ended_chats: List[int] = []
+
+    async def fake_open(pid, kind, scope_key, project_id=None):
+        if live_chat["id"] is None:
+            next_id["n"] += 1
+            live_chat["id"] = next_id["n"]
+        return live_chat["id"]
+
+    async def fake_chat_for(pid, kind, scope_key):
+        return live_chat["id"]
+
+    async def fake_end(pid, chat_id):
+        ended_chats.append(chat_id)
+        if live_chat["id"] == chat_id:
+            live_chat["id"] = None
+        return True
+
+    async def fake_model_id(pid, project_id):
+        return current_model["id"]
+
+    async def fake_has_prior_turns(pid, chat_id):
+        return False
+
+    monkeypatch.setattr(scoped, "open_chat", fake_open)
+    monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
+    monkeypatch.setattr(scoped, "end", fake_end)
+    monkeypatch.setattr(fluent_session, "_current_model_identity", fake_model_id)
+    monkeypatch.setattr(fluent_session, "_chat_has_prior_turns", fake_has_prior_turns)
+
+    sid1 = await fluent_session.live_session_id("tab-switch", profile_id="default", create=True)
+    assert sid1 == "chat:501"
+    st1 = fluent_session.parse_state("tab-switch", profile_id="default", session_id=sid1)
+    st1.has_parsed = True
+    st1.readings["s1"] = {"kind": "animal"}
+
+    # Switch Fast model from local -> claude: live_session_id(create=True) must rotate cleanly.
+    current_model["id"] = "claude|claude-plan|plan://claude|claude-haiku-5-5"
+    sid2 = await fluent_session.live_session_id("tab-switch", profile_id="default", create=True)
+    assert sid2 == "chat:502"
+    assert ended_chats == [501]
+    assert not fluent_session.is_session_live_sync("tab-switch", sid1, profile_id="default")
+    st2 = fluent_session.parse_state("tab-switch", profile_id="default", session_id=sid2)
+    assert st2.has_parsed is False
+    assert st2.readings == {}
+
+
+@pytest.mark.asyncio
+async def test_ask_parent_rejects_turn_after_model_switch(monkeypatch):
+    """An in-flight ask_parent bound to a previous model's session must raise StaleSessionError
+    rather than sending a delta turn on the newly selected model."""
+    current_model = {"id": "local|local-1|http://spark:8000|qwen4"}
+    live_chat = {"id": 701}
+
+    async def fake_open(pid, kind, scope_key, project_id=None):
+        return live_chat["id"]
+
+    async def fake_chat_for(pid, kind, scope_key):
+        return live_chat["id"]
+
+    async def fake_model_id(pid, project_id):
+        return current_model["id"]
+
+    async def fake_has_prior_turns(pid, chat_id):
+        return False
+
+    monkeypatch.setattr(scoped, "open_chat", fake_open)
+    monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
+    monkeypatch.setattr(fluent_session, "_current_model_identity", fake_model_id)
+    monkeypatch.setattr(fluent_session, "_chat_has_prior_turns", fake_has_prior_turns)
+
+    sid = await fluent_session.live_session_id("tab-stale-model", profile_id="default", create=True)
+    assert sid == "chat:701"
+
+    # Model changes underneath the live session before ask_parent runs.
+    current_model["id"] = "claude|claude-plan|plan://claude|claude-haiku-5-5"
+    with pytest.raises(fluent_session.StaleSessionError, match="model switched"):
+        await fluent_session.ask_parent(
+            "tab-stale-model",
+            [{"role": "user", "content": "delta prompt"}],
+            profile_id="default",
+            expected_session_id=sid,
+        )
+
+
+@pytest.mark.asyncio
+async def test_end_all_sessions_ends_active_scopes_and_broadcasts(monkeypatch):
+    """end_all_sessions tears down active Fluent scopes and emits fluent_model_changed."""
+    ended: List[str] = []
+    broadcasts: List[tuple] = []
+
+    async def fake_end_session(scope_key, *, profile_id=None):
+        ended.append(scope_key)
+        return True
+
+    async def fake_broadcast(event, payload, **kw):
+        broadcasts.append((event, payload, kw))
+
+    from utils import websocket as ws_mod
+
+    pid = "profile-end-all-isolated"
+    monkeypatch.setitem(fluent_session._last_chat_id, (pid, "tab-a"), 801)
+    monkeypatch.setitem(fluent_session._last_chat_id, (pid, "tab-b"), 802)
+    monkeypatch.setattr(fluent_session, "end_session", fake_end_session)
+    monkeypatch.setattr(ws_mod.ws_manager, "broadcast", fake_broadcast)
+
+    result = await fluent_session.end_all_sessions(profile_id=pid, reason="agent_settings_updated")
+    assert result == ["tab-a", "tab-b"]
+    assert ended == ["tab-a", "tab-b"]
+    assert broadcasts == [
+        ("fluent_model_changed", {"profile_id": pid, "project_id": None, "reason": "agent_settings_updated"}, {"profile_id": pid}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_model_rotation_after_prior_reset_does_not_deadlock(monkeypatch):
+    """Sol S1: Model rotation after an earlier reset (when _fenced_chat_ids is non-empty)
+    must open the replacement chat outside recovery_lock instead of self-deadlocking."""
+    current_model = {"id": "local|local-1|http://spark:8000|qwen4"}
+    next_id = {"val": 900}
+    live: Dict[str, Optional[int]] = {}
+    ended_chats: List[int] = []
+
+    async def fake_open(pid, kind, scope_key, project_id=None):
+        cid = live.get(scope_key)
+        if cid is None:
+            next_id["val"] += 1
+            cid = next_id["val"]
+            live[scope_key] = cid
+        return cid
+
+    async def fake_chat_for(pid, kind, scope_key):
+        return live.get(scope_key)
+
+    async def fake_end(pid, chat_id, *, timeout=5.0):
+        ended_chats.append(chat_id)
+        for k, v in list(live.items()):
+            if v == chat_id:
+                live[k] = None
+        return True
+
+    async def fake_model_id(pid, project_id):
+        return current_model["id"]
+
+    async def fake_has_prior_turns(pid, chat_id):
+        return False
+
+    monkeypatch.setattr(scoped, "open_chat", fake_open)
+    monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
+    monkeypatch.setattr(scoped, "end", fake_end)
+    monkeypatch.setattr(fluent_session, "_current_model_identity", fake_model_id)
+    monkeypatch.setattr(fluent_session, "_chat_has_prior_turns", fake_has_prior_turns)
+
+    # 1. Open chat:901, then explicitly reset it -> 901 is now fenced on this scope.
+    sid1 = await fluent_session.live_session_id("tab-rot-fence", profile_id="default", create=True)
+    assert sid1 == "chat:901"
+    await fluent_session.end_session("tab-rot-fence", profile_id="default")
+
+    # 2. Open fresh chat:902 under model A.
+    sid2 = await fluent_session.live_session_id("tab-rot-fence", profile_id="default", create=True)
+    assert sid2 == "chat:902"
+
+    # 3. Switch to model B while 901 is still in _fenced_chat_ids[key] -> must rotate cleanly without deadlock.
+    current_model["id"] = "claude|claude-plan|plan://claude|claude-haiku-5-5"
+    sid3 = await asyncio.wait_for(
+        fluent_session.live_session_id("tab-rot-fence", profile_id="default", create=True),
+        timeout=2.0,
+    )
+    assert sid3 == "chat:903"
+    assert ended_chats == [901, 902]
+
+
+@pytest.mark.asyncio
+async def test_model_rotation_still_running_fences_old_chat_and_preserves_binding(monkeypatch):
+    """Sol S2: If scoped.end raises StillRunning during model rotation, the old chat must
+    be fenced, keep its original model binding, and NOT be returned or rebound to the new model."""
+    current_model = {"id": "local|local-1|http://spark:8000|qwen4"}
+    live: Dict[str, Optional[int]] = {}
+    still_busy = {"value": True}
+    next_id = {"val": 950}
+
+    async def fake_open(pid, kind, scope_key, project_id=None):
+        cid = live.get(scope_key)
+        if cid is None:
+            next_id["val"] += 1
+            cid = next_id["val"]
+            live[scope_key] = cid
+        return cid
+
+    async def fake_chat_for(pid, kind, scope_key):
+        return live.get(scope_key)
+
+    async def fake_end(pid, chat_id, *, timeout=5.0):
+        if still_busy["value"]:
+            raise scoped.StillRunning()
+        for k, v in list(live.items()):
+            if v == chat_id:
+                live[k] = None
+        return True
+
+    async def fake_model_id(pid, project_id):
+        return current_model["id"]
+
+    async def fake_has_prior_turns(pid, chat_id):
+        return False
+
+    monkeypatch.setattr(scoped, "open_chat", fake_open)
+    monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
+    monkeypatch.setattr(scoped, "end", fake_end)
+    monkeypatch.setattr(fluent_session, "_current_model_identity", fake_model_id)
+    monkeypatch.setattr(fluent_session, "_chat_has_prior_turns", fake_has_prior_turns)
+
+    sid1 = await fluent_session.live_session_id("tab-still-running", profile_id="default", create=True)
+    assert sid1 == "chat:951"
+
+    # Switch model while old chat refuses teardown with StillRunning.
+    current_model["id"] = "claude|claude-plan|plan://claude|claude-haiku-5-5"
+    sid_busy = await fluent_session.live_session_id("tab-still-running", profile_id="default", create=True)
+    assert sid_busy.startswith("none:")
+    # Original binding must still be model A (never overwritten with model B).
+    assert fluent_session._session_model_id[("default", "tab-still-running", 951)] == (
+        "local|local-1|http://spark:8000|qwen4"
+    )
+    # A second attempt while still busy must also refuse to return chat:951.
+    sid_busy2 = await fluent_session.live_session_id("tab-still-running", profile_id="default", create=True)
+    assert sid_busy2.startswith("none:")
+
+    # Once teardown can succeed, the fenced chat is ended and a fresh replacement opens on model B.
+    still_busy["value"] = False
+    sid_recovered = await fluent_session.live_session_id("tab-still-running", profile_id="default", create=True)
+    assert sid_recovered == "chat:952"
+    assert fluent_session._session_model_id[("default", "tab-still-running", 952)] == (
+        "claude|claude-plan|plan://claude|claude-haiku-5-5"
+    )
+
+
+@pytest.mark.asyncio
+async def test_cache_only_lookup_after_restart_does_not_skip_prior_turn_rotation(monkeypatch):
+    """Sol S4: A read-only live_session_id(create=False) call after restart must not mark
+    a persisted chat as model-verified, so the next create=True still rotates prior-turn history."""
+    live: Dict[str, Optional[int]] = {"tab-restart": 980}
+    next_id = {"val": 980}
+    ended_chats: List[int] = []
+    prior_turns_chats = {980}
+
+    async def fake_open(pid, kind, scope_key, project_id=None):
+        cid = live.get(scope_key)
+        if cid is None:
+            next_id["val"] += 1
+            cid = next_id["val"]
+            live[scope_key] = cid
+        return cid
+
+    async def fake_chat_for(pid, kind, scope_key):
+        return live.get(scope_key)
+
+    async def fake_end(pid, chat_id, *, timeout=5.0):
+        ended_chats.append(chat_id)
+        for k, v in list(live.items()):
+            if v == chat_id:
+                live[k] = None
+        return True
+
+    async def fake_model_id(pid, project_id):
+        return "claude|claude-plan|plan://claude|claude-haiku-5-5"
+
+    async def fake_has_prior_turns(pid, chat_id):
+        return chat_id in prior_turns_chats
+
+    monkeypatch.setattr(scoped, "open_chat", fake_open)
+    monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
+    monkeypatch.setattr(scoped, "end", fake_end)
+    monkeypatch.setattr(fluent_session, "_current_model_identity", fake_model_id)
+    monkeypatch.setattr(fluent_session, "_chat_has_prior_turns", fake_has_prior_turns)
+
+    # Read-only lookup immediately after backend restart observes chat:980.
+    read_sid = await fluent_session.live_session_id("tab-restart", profile_id="default", create=False)
+    assert read_sid == "chat:980"
+
+    # Next prepare (create=True) must still see that chat:980 has unverified prior turns and rotate it!
+    prep_sid = await fluent_session.live_session_id("tab-restart", profile_id="default", create=True)
+    assert prep_sid == "chat:981"
+    assert ended_chats == [980]
+
+
+@pytest.mark.asyncio
+async def test_model_rotation_aborts_before_opening_replacement_if_explicit_reset_occurred(monkeypatch):
+    """Sol S9: If an explicit end_session finishes while model rotation is tearing down the old chat,
+    rotation must detect the bumped teardown epoch BEFORE calling _open_unfenced_chat so no leaked
+    replacement live chat is created."""
+    current_model = {"id": "local|local-1|http://spark:8000|qwen4"}
+    live: Dict[str, Optional[int]] = {}
+    next_id = {"val": 990}
+    open_calls: List[int] = []
+    end_started = asyncio.Event()
+    allow_end_finish = asyncio.Event()
+
+    async def fake_open(pid, kind, scope_key, project_id=None):
+        cid = live.get(scope_key)
+        if cid is None:
+            next_id["val"] += 1
+            cid = next_id["val"]
+            live[scope_key] = cid
+            open_calls.append(cid)
+        return cid
+
+    async def fake_chat_for(pid, kind, scope_key):
+        return live.get(scope_key)
+
+    async def fake_end(pid, chat_id, *, timeout=5.0):
+        if chat_id == 991:
+            end_started.set()
+            await allow_end_finish.wait()
+        for k, v in list(live.items()):
+            if v == chat_id:
+                live[k] = None
+        return True
+
+    async def fake_end_key(pid, kind, scope_key, *, timeout=5.0):
+        live[scope_key] = None
+        return True
+
+    async def fake_model_id(pid, project_id):
+        return current_model["id"]
+
+    async def fake_has_prior_turns(pid, chat_id):
+        return False
+
+    monkeypatch.setattr(scoped, "open_chat", fake_open)
+    monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
+    monkeypatch.setattr(scoped, "end", fake_end)
+    monkeypatch.setattr(scoped, "end_key", fake_end_key)
+    monkeypatch.setattr(fluent_session, "_current_model_identity", fake_model_id)
+    monkeypatch.setattr(fluent_session, "_chat_has_prior_turns", fake_has_prior_turns)
+
+    sid1 = await fluent_session.live_session_id("tab-rot-reset", profile_id="default", create=True)
+    assert sid1 == "chat:991"
+    assert open_calls == [991]
+
+    # Switch model and kick off rotation; pause inside scoped.end(991).
+    current_model["id"] = "claude|claude-plan|plan://claude|claude-haiku-5-5"
+    rot_task = asyncio.create_task(
+        fluent_session.live_session_id("tab-rot-reset", profile_id="default", create=True)
+    )
+    await end_started.wait()
+
+    # An explicit user reset runs and finishes while rotation is mid-teardown.
+    await fluent_session.end_session("tab-rot-reset", profile_id="default")
+    allow_end_finish.set()
+
+    sid_after = await asyncio.wait_for(rot_task, timeout=2.0)
+    assert sid_after.startswith("none:")
+    # Crucial: no replacement chat (992) was opened!
+    assert open_calls == [991]
+    assert (
+        await fluent_session.live_session_id("tab-rot-reset", profile_id="default", create=False)
+    ).startswith("none:")
+
+
+
+

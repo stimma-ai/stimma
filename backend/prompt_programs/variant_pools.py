@@ -1353,6 +1353,7 @@ class PoolWriter:
                     prompt_text = str(messages[-1].get("content") or "")
                 elif isinstance(messages, str):
                     prompt_text = messages
+                allow_whole = bool(kwargs.pop("allow_whole_fallback", False))
                 try:
                     async for delta in fluent_session.stream_slot_fork(
                         str(job.scope_key),
@@ -1365,6 +1366,7 @@ class PoolWriter:
                         temperature=kwargs.get("temperature"),
                         op="variant_write",
                         label=fork_label,
+                        allow_whole_fallback=allow_whole,
                     ):
                         yield delta
                 except fluent_session.StaleSessionError:
@@ -1375,7 +1377,11 @@ class PoolWriter:
                                         max_tokens: int = 1500, **kwargs: Any) -> str:
                 chunks: List[str] = []
                 async for delta in _checked_fork_stream(
-                    messages, project_id=project_id, max_tokens=max_tokens, **kwargs
+                    messages,
+                    project_id=project_id,
+                    max_tokens=max_tokens,
+                    allow_whole_fallback=True,
+                    **kwargs,
                 ):
                     chunks.append(delta)
                 return "".join(chunks)
@@ -1386,13 +1392,22 @@ class PoolWriter:
                                  and len(self.store.variants(job.key)) < MIN_POOL):
             if use_fork and job.session_id:
                 from prompt_programs import session as fluent_session
+                eff_profile = job.profile_id or self.store.profile_id
                 if not await fluent_session.is_session_live(
                     str(job.scope_key),
                     job.session_id,
-                    profile_id=job.profile_id or self.store.profile_id,
+                    profile_id=eff_profile,
                 ):
-                    stale_session = True
-                    break
+                    forwarded = fluent_session.rollover_target(
+                        str(job.scope_key),
+                        job.session_id,
+                        profile_id=eff_profile,
+                    )
+                    if forwarded:
+                        job.session_id = forwarded
+                    else:
+                        stale_session = True
+                        break
             if i == len(parts):
                 # Short of MIN_POOL after its planned turns (repeats, drops): one more turn, a few times.
                 more += 1
@@ -1409,13 +1424,22 @@ class PoolWriter:
                     break   # More like these went ahead and wrote at least what this top-up had left
                 if use_fork and job.session_id:
                     from prompt_programs import session as fluent_session
+                    eff_profile = job.profile_id or self.store.profile_id
                     if not await fluent_session.is_session_live(
                         str(job.scope_key),
                         job.session_id,
-                        profile_id=job.profile_id or self.store.profile_id,
+                        profile_id=eff_profile,
                     ):
-                        stale_session = True
-                        break
+                        forwarded = fluent_session.rollover_target(
+                            str(job.scope_key),
+                            job.session_id,
+                            profile_id=eff_profile,
+                        )
+                        if forwarded:
+                            job.session_id = forwarded
+                        else:
+                            stale_session = True
+                            break
                 removed = list(self.store.removed(job.key))
                 pool = self.store.variants(job.key)
                 seen = {_norm(v["text"]) for v in pool} | set(removed)
@@ -1437,10 +1461,11 @@ class PoolWriter:
                     self._cuts[job.key] = cut
                 lost = False
                 if use_fork:
+                    eff_profile = job.profile_id or self.store.profile_id
                     fork_rec = fluent_session.slot_fork_state(
                         str(job.scope_key),
                         job.key,
-                        profile_id=job.profile_id or self.store.profile_id,
+                        profile_id=eff_profile,
                         session_id=job.session_id,
                     )
                     prior_turns = int(fork_rec.get("turn_count") or 0) if fork_rec else 0
@@ -1455,7 +1480,16 @@ class PoolWriter:
                             again=again_note if restarted else "",
                             variety=v_write,
                         )
-                    else:
+                        if await fluent_session.rollover_slot_fork_if_needed(
+                            str(job.scope_key),
+                            job.key,
+                            user_text,
+                            profile_id=eff_profile,
+                            project_id=job.project_id,
+                            session_id=job.session_id,
+                        ):
+                            prior_turns = 0
+                    if prior_turns <= 0:
                         a = 1
                         user_text = fork_first_turn(
                             job.slot,

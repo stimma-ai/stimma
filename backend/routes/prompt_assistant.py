@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from core.logging import get_logger
@@ -54,7 +54,7 @@ async def send_message(request: AssistantMessageRequest) -> AssistantMessageResp
     """
     from agent_runtime import scoped
     from agent_runtime.actor import actors
-    from prompt_assistant import KIND, render_screen_edits
+    from prompt_assistant import KIND, record_turn_start, render_screen_edits
 
     text = request.text.strip()
     if not text:
@@ -66,9 +66,18 @@ async def send_message(request: AssistantMessageRequest) -> AssistantMessageResp
         chat_id = await scoped.open_chat(profile_id, KIND, request.scope_key, project_id=request.project_id)
     except scoped.StillRunning:
         raise HTTPException(status_code=409, detail=STILL_RUNNING) from None
+    rendered_model_text = render_screen_edits(text, request.screen_edits)
     item, _input_id = await scoped.post_message(
-        profile_id, chat_id, text, model_text=render_screen_edits(text, request.screen_edits),
+        profile_id, chat_id, text, model_text=rendered_model_text,
         context=request.state_context)
+    record_turn_start(
+        profile_id,
+        chat_id,
+        item.id,
+        user_text=text,
+        model_text=rendered_model_text,
+        state_context=request.state_context,
+    )
     actors.get(profile_id, chat_id).signal()
     return AssistantMessageResponse(chat_id=chat_id, item_id=item.id)
 
@@ -84,6 +93,22 @@ async def get_chat(scope_key: str) -> dict:
     chat_id = await scoped.chat_for(profile_id, KIND, scope_key)
     found = actors.existing(profile_id, chat_id) if chat_id is not None else None
     return {"chat_id": chat_id, "running": bool(found and found.running)}
+
+
+@router.get("/trace")
+async def get_trace(
+    scope_key: str = Query(..., min_length=1, max_length=256),
+    limit_sessions: int = Query(20, ge=1, le=50),
+) -> dict:
+    """Developer Mode read-only trace of ToolView Agent sessions, turns, and tool calls for this tab."""
+    from prompt_assistant import inspect_scope, normalize_scope_key
+    from prompt_improver_trace import require_developer_mode
+
+    require_developer_mode()
+    cleaned = normalize_scope_key(scope_key)
+    if not cleaned:
+        raise HTTPException(status_code=400, detail={"code": "empty_scope", "message": "scope_key is required."})
+    return await inspect_scope(cleaned, profile_id=_profile(), limit_sessions=limit_sessions)
 
 
 @router.post("/end")

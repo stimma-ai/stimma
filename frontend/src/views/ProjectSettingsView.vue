@@ -225,7 +225,7 @@ async function saveRoleModel(role, slug) {
 }
 
 const hasOverrides = computed(() => Object.keys(ROLE_COLUMNS).some(
-  role => localModels.value[role] || localEfforts.value[role]
+  role => localModels.value[role] || (role === 'agent' && localEfforts.value[role])
 ))
 
 /** Drop every override so the project follows the profile again. */

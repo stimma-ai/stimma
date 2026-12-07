@@ -123,3 +123,55 @@ test('other models show no ChatGPT plan line', async t => {
     await expect(dialog.getByTestId('chatgpt-plan-usage')).toHaveCount(0)
   }
 })
+
+test('Fast role prioritizes small subscription models above the cut and uses consistent limits wording', async t => {
+  const claudeOpus = route('claude-plan:claude-opus-5-5', 'provider', {
+    name: 'Opus 5.5', model_vendor: 'anthropic', provider_id: 'claude-plan', provider_kind: 'claude', provider_name: 'Claude',
+    series: 'opus', default_for: ['agent'],
+  })
+  const claudeHaiku = route('claude-plan:claude-haiku-5-5', 'provider', {
+    name: 'Haiku 5.5', model_vendor: 'anthropic', provider_id: 'claude-plan', provider_kind: 'claude', provider_name: 'Claude',
+    series: 'haiku', default_for: ['fast'],
+  })
+  const agyNeon = route('antigravity-plan:gemini-4-neon', 'provider', {
+    name: 'Gemini 4 Neon', model_vendor: 'google', provider_id: 'antigravity-plan', provider_kind: 'antigravity', provider_name: 'Antigravity',
+    series: 'neon', default_for: ['agent'],
+  })
+  const agyHydrogen = route('antigravity-plan:gemini-4-hydrogen', 'provider', {
+    name: 'Gemini 4 Hydrogen', model_vendor: 'google', provider_id: 'antigravity-plan', provider_kind: 'antigravity', provider_name: 'Antigravity',
+    series: 'hydrogen', default_for: ['fast'],
+  })
+  const gptLuna = route('chatgpt-1:gpt-6-luna', 'provider', {
+    name: 'GPT-6-Luna', model_vendor: 'openai', provider_id: 'chatgpt-1', provider_kind: 'chatgpt', provider_name: 'ChatGPT',
+    series: 'luna', default_for: ['fast'],
+  })
+  const page = await boot(t, {
+    extra: [claudeOpus, claudeHaiku, agyNeon, agyHydrogen, gptLuna],
+    roleDefaults: {
+      agent: { auto: { model: claudeOpus.slug, effort: null, levels: [] }, resolved: { model: claudeOpus.slug, effort: null, levels: [] } },
+      fast: { auto: { model: claudeHaiku.slug, effort: null, levels: [] }, resolved: { model: claudeHaiku.slug, effort: null, levels: [] } },
+    },
+  })
+
+  // Open Fast dropdown (second row).
+  await page.locator('#settings [data-model-slot="fast"] button').first().click()
+  const listbox = page.getByRole('listbox')
+  await expect(listbox.getByRole('option', { name: /Haiku 5\.5/ })).toHaveCount(2) // Default + Haiku entry
+  await expect(listbox.getByRole('option', { name: /Gemini 4 Hydrogen/ })).toHaveCount(1)
+  await expect(listbox.getByRole('option', { name: /GPT-6-Luna/ })).toHaveCount(1)
+  // Large subscription models sit under the cut initially.
+  await expect(listbox.getByRole('option', { name: /Opus 5\.5/ })).toHaveCount(0)
+  await expect(listbox.getByRole('option', { name: /Gemini 4 Neon/ })).toHaveCount(0)
+  await expect(listbox.getByRole('option', { name: /GPT-6\.1 Sol/ })).toHaveCount(0)
+  // Consistent "limits" wording across all 3 external subscription providers.
+  await expect(listbox.getByText('Uses your Claude limits').first()).toBeVisible()
+  await expect(listbox.getByText('Uses your Antigravity limits')).toBeVisible()
+  await expect(listbox.getByText('Uses your ChatGPT limits')).toBeVisible()
+  await expect(listbox.getByText(/Uses your (Claude|Antigravity|ChatGPT) balance/)).toHaveCount(0)
+
+  // Expanding "More models" reveals the large subscription models.
+  await listbox.locator('[data-dropdown-more]').click()
+  await expect(listbox.getByRole('option', { name: /Opus 5\.5/ })).toHaveCount(1)
+  await expect(listbox.getByRole('option', { name: /Gemini 4 Neon/ })).toHaveCount(1)
+  await expect(listbox.getByRole('option', { name: /GPT-6\.1 Sol/ })).toHaveCount(1)
+})

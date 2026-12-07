@@ -58,8 +58,27 @@ def test_claude_session_thinking_false_env_and_options():
     assert env["CLAUDE_CODE_DISABLE_THINKING"] == "1"
     assert env["MAX_THINKING_TOKENS"] == "0"
     assert env["HOME"] == "/tmp/fake-home"
+    assert json.loads(env["CLAUDE_CODE_EXTRA_BODY"]) == {"thinking": {"type": "disabled"}}
     # Does not mutate declared_env in place
     assert "CLAUDE_CODE_DISABLE_THINKING" not in sess.spec.declared_env
+    assert "CLAUDE_CODE_EXTRA_BODY" not in sess.spec.declared_env
+
+    # Merges cleanly with an existing CLAUDE_CODE_EXTRA_BODY without clobbering other keys.
+    sess_merged = claude_driver.ClaudeSession(
+        _claude_spec(
+            thinking=False,
+            declared_env={"HOME": "/tmp/fake-home", "CLAUDE_CODE_EXTRA_BODY": '{"metadata":{"k":"v"}}'},
+        )
+    )
+    assert json.loads(sess_merged._launch_env()["CLAUDE_CODE_EXTRA_BODY"]) == {
+        "metadata": {"k": "v"},
+        "thinking": {"type": "disabled"},
+    }
+
+    # Sonnet 5.5, Fable, Opus, and legacy Haiku 3 must NOT receive thinking.type.disabled (400 on 5.x).
+    for other_model in ("claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2", "claude-3-5-haiku-latest"):
+        other = claude_driver.ClaudeSession(_claude_spec(model=other_model, thinking=False))
+        assert "CLAUDE_CODE_EXTRA_BODY" not in other._launch_env()
 
     opts = sess.options()
     assert opts.thinking == {"type": "disabled"}

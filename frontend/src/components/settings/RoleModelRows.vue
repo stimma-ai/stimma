@@ -45,33 +45,70 @@ const ROLES = [
   { key: 'fast', label: 'Fast', description: `Tool screen, ${PROMPT_BRAND}, and quick tasks.` },
 ]
 
-function optionFor(model: any) {
+function optionFor(model: any, extra?: { secondary?: boolean }) {
   return {
     value: model.slug,
     label: model.name,
     vendor: resolveModelVendorId(model) || undefined,
-    // Where the request goes: whose balance for hosted models, the host for
-    // your own. Menu-only — the trigger hides details, so a long self-hosted
-    // name still gets the full width.
+    // Where the request goes: whose limits or balance for hosted models, the
+    // host for your own. Menu-only — the trigger hides details, so a long
+    // self-hosted name still gets the full width.
     description: modelSourceLine(model),
     meta: model.cost_tier || '',
     tag: model.legacy ? 'Legacy' : undefined,
+    ...(extra?.secondary ? { secondary: true } : {}),
   }
+}
+
+const SUBSCRIPTION_KINDS = new Set(['claude', 'chatgpt', 'antigravity'])
+const SMALL_SUBSCRIPTION_SERIES = new Set(['haiku', 'luna', 'hydrogen', 'flash-lite', 'mini', 'nano'])
+
+function isSubscriptionModel(model: any): boolean {
+  return SUBSCRIPTION_KINDS.has(model.provider_kind)
+}
+
+/** Whether a subscription plan model is one of the small/fast models (Haiku, Luna, Hydrogen). */
+function isSmallSubscriptionModel(model: any): boolean {
+  if (!isSubscriptionModel(model)) return false
+  if (Array.isArray(model.default_for) && model.default_for.includes('fast')) return true
+  if (typeof model.series === 'string' && SMALL_SUBSCRIPTION_SERIES.has(model.series.toLowerCase())) return true
+  const slug = String(model.slug || '').toLowerCase().replace(/[-_:]/g, ' ')
+  const name = String(model.name || '').toLowerCase()
+  return /\b(haiku|luna|hydrogen)\b/.test(slug) || /\b(haiku|luna|hydrogen)\b/.test(name)
 }
 
 /** The chat picker's connection order: local servers, plans, API keys, then Stimma Cloud. */
 function connectionRank(model: any) {
   if (model.source === 'stimma_cloud') return 3
   if (model.source === 'endpoint' || model.provider_kind === 'local') return 0
-  if (['claude', 'chatgpt', 'antigravity'].includes(model.provider_kind)) return 1
+  if (SUBSCRIPTION_KINDS.has(model.provider_kind)) return 1
   return 2
 }
 
-const modelOptions = computed(() => selectableModels.value
+const sortedModels = computed(() => selectableModels.value
   .filter(model => model.source !== 'auto' && !model.collapsed)
   .map((model, index) => ({ model, index }))
   .sort((a, b) => connectionRank(a.model) - connectionRank(b.model) || a.index - b.index)
-  .map(({ model }) => optionFor(model)))
+  .map(({ model }) => model))
+
+const modelOptions = computed(() => sortedModels.value.map(model => optionFor(model)))
+
+/**
+ * Fast role options: prioritize local and small subscription models (Haiku,
+ * Luna, Hydrogen) above the cut, and tuck large subscription models under it.
+ */
+const fastModelOptions = computed(() => {
+  const primary: any[] = []
+  const secondary: any[] = []
+  for (const model of sortedModels.value) {
+    if (isSubscriptionModel(model) && !isSmallSubscriptionModel(model)) {
+      secondary.push(optionFor(model, { secondary: true }))
+    } else {
+      primary.push(optionFor(model))
+    }
+  }
+  return [...primary, ...secondary]
+})
 
 /** Whether this row is running on something the user actually chose. */
 function isExplicit(role: string) {
@@ -99,16 +136,17 @@ function blockFor(role: string, fallbackOnly = false): Record<string, any> {
  * you hand the row back to automatic selection.
  */
 function optionsFor(role: string) {
+  const base = role === 'fast' ? fastModelOptions.value : modelOptions.value
   // A row pinned to a route the list leads past keeps it: dropping it would
   // show "Default" while the pinned route is still what gets called.
   const pinned = selectableModels.value.find(m => m.collapsed && m.slug === props.modelValue?.[role])
-  const options = pinned ? [...modelOptions.value, optionFor(pinned)] : modelOptions.value
+  const options = pinned ? [...base, optionFor(pinned)] : base
   const option = options.find(o => o.value === blockFor(role, true).model)
   if (!option) return options
   // The real entry stays in the list below: an explicit pin on the same model
   // is a different state from tracking it, and the trigger needs a match for
   // whichever one is selected.
-  return [{ ...option, value: '', tag: 'Default' }, ...options]
+  return [{ ...option, value: '', tag: 'Default', secondary: false }, ...options]
 }
 
 /** Levels to offer, same treatment. */
@@ -175,15 +213,17 @@ onMounted(() => fetchModels(props.projectId ?? null, true))
           hide-trigger-details
           class="w-[302px]"
           :menu-width="340"
+          :more-label="role.key === 'fast' ? 'More models' : undefined"
           :marked="isExplicit(role.key)"
           :title="isExplicit(role.key) ? RESET_HINT : ''"
           :model-value="selectedFor(role.key)"
           :options="optionsFor(role.key)"
           @update:model-value="slug => emit('update:role', role.key, slug)"
         />
-        <!-- Fixed width so this reads as a column, and wide enough for "Medium". -->
+        <!-- Effort is only offered on Agent; Fast is Stimma-managed at the model's
+             lowest-latency rung. The spacer keeps both model triggers aligned. -->
         <SettingsDropdown
-          v-if="effortLevels(role.key).length"
+          v-if="role.key === 'agent' && effortLevels(role.key).length"
           control
           compact
           fill

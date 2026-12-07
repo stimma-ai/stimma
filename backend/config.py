@@ -418,7 +418,14 @@ class LLMProviderConfig(BaseModel):
     @model_validator(mode="after")
     def refresh_branded_catalog(self):
         # Saved provider lists must follow the shipped catalog on upgrade.
-        if self.kind not in {"openai", "anthropic"} or self.deleted_at:
+        if self.deleted_at:
+            return self
+        if self.kind == "chatgpt":
+            from llm_provider_catalog import upgrade_chatgpt_reasoning
+            for model in self.models:
+                model.reasoning = upgrade_chatgpt_reasoning(model.model_id, model.reasoning)
+            return self
+        if self.kind not in {"openai", "anthropic"}:
             return self
         from llm_provider_catalog import branded_models
         previous = {model.model_id: model for model in self.models}

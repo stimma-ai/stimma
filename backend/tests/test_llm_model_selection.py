@@ -944,6 +944,20 @@ class TestRoleEffort:
         resolved = await llm_resolver.resolve_role_effort("flow", project_effort="off")
         assert resolved == "off"
 
+    @pytest.mark.asyncio
+    async def test_fast_slot_ignores_saved_effort_pins(self, monkeypatch):
+        import llm_resolver
+
+        monkeypatch.setattr(
+            llm_resolver, "get_settings",
+            lambda: _stub_settings(role_efforts={"quick_task": "high", "tool_assistant": "medium", "chat": "high"}),
+        )
+        assert await llm_resolver.resolve_role_effort("quick_task") is None
+        assert await llm_resolver.resolve_role_effort("quick_task", project_effort="max") is None
+        assert await llm_resolver.resolve_role_effort("tool_assistant") is None
+        assert await llm_resolver.resolve_role_effort("tool_assistant", project_effort="high") is None
+        assert await llm_resolver.resolve_role_effort("chat") == "high"
+
 
 def test_chat_effort_resolves_chat_then_project_then_profile(monkeypatch):
     import llm_resolver

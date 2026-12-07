@@ -1426,8 +1426,15 @@ def repair(text: str, left: Sequence[str], right: Sequence[str], *, words: str =
     parts = _norm(before).split()
     for k in range(len(parts), 0, -1):
         run = " ".join(parts[-k:])
-        if "<" in run and t.lower().startswith(run.lower() + " "):
+        if "<" not in run:
+            continue
+        if t.lower().startswith(run.lower() + " "):
             t = t[len(run):].lstrip()
+            did.append("left")
+            break
+        plain_run = _norm(re.sub(r"<([^<>]+)>", r"\1", run))
+        if plain_run and len(plain_run.split()) >= 2 and t.lower().startswith(plain_run.lower() + " "):
+            t = t[len(plain_run):].lstrip()
             did.append("left")
             break
     if "<" in t:
@@ -1791,8 +1798,7 @@ def fork_first_turn(slot: Slot, drawn: Drawn, seeds: Seeds, have: Sequence[str] 
         "```",
         "",
         "### Constraints & Writing Rules",
-        f'- **Grammar & placement:** Stands between `"{before}"` and `"{after}"` — each variant must read naturally '
-        "right in that spot as one continuous phrase, with no repeated neighboring words and no extra surrounding scene text.",
+        f'- **Grammar & placement:** Stands between `"{before}"` and `"{after}"` — write **only** the replacement for `⟦{slot.words}⟧` as one continuous phrase that reads naturally in that spot. Never repeat words from `"{before}"` or `"{after}"` and never add surrounding scene text.',
     ]
 
     if slot.brief and not slot.one:
@@ -1890,7 +1896,7 @@ def fork_first_turn(slot: Slot, drawn: Drawn, seeds: Seeds, have: Sequence[str] 
     lines += [
         "",
         "### Output Format",
-        f"Start streaming immediately (work through each seed as you emit its line rather than pre-planning all {n} upfront). Stream a single fenced `jsonl` block — one JSON object per line, in this order:",
+        f"Respond immediately with no deliberation or upfront planning — begin the fenced `jsonl` block right away and generate each variant on the fly as you reach its seed (do not pre-plan all {n} ahead of time). Stream a single fenced `jsonl` block — one JSON object per line, in this order (do **not** repeat `ParsedPrompt` or `\"slots\"` JSON):",
         '1. First line: `{"fixed": "<concise summary of what my prompt fixes that no variant may contradict>"}`',
         f'2. Variants `1` through `{n}`: `{{"n": 1, "text": "...", "idea": "..."}}`',
         f'3. Final optional line (after variant {n}) if any assigned seed ideas or cores conflicted with my prompt: `{{"rejected": ["..."]}}`',
@@ -1949,8 +1955,8 @@ def fork_more_turn(slot: Slot, drawn: Drawn, a: int, seeds: Seeds, *, fixed: str
         lines += ["", _fork_voice(FOLDED_NARROWING_NOTE)]
     lines += [
         "",
-        f'Please stream them in the same fenced `jsonl` format (`{{"n": {a}, "text": "...", "idea": "..."}}` '
-        f'through `{{"n": {end}, ...}}`, plus optional `{{"rejected": [...]}}`).',
+        f'Respond immediately with no deliberation or upfront planning — start the fenced `jsonl` block right away '
+        f'(`{{"n": {a}, "text": "...", "idea": "..."}}` through `{{"n": {end}, ...}}`, plus optional `{{"rejected": [...]}}`).',
     ]
     return "\n".join(lines)
 

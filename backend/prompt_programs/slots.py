@@ -1129,7 +1129,7 @@ async def _unified_parse_job(p: _Prompt, flights: List[Tuple[str, str]], *, forc
             return
         cur_task = asyncio.current_task()
         cur_img_count = getattr(cur_task, "_input_image_count", p.input_image_count)
-        await unified_parse.ensure_parsed(
+        res = await unified_parse.ensure_parsed(
             p.scope_key or "",
             p.typed,
             profile_id=p.profile_id,
@@ -1142,6 +1142,22 @@ async def _unified_parse_job(p: _Prompt, flights: List[Tuple[str, str]], *, forc
             force=force,
             masked_override=p.masked,
         )
+        rolled_sid = res.get("session_id") if isinstance(res, dict) else None
+        if (
+            p.scope_key
+            and rolled_sid
+            and rolled_sid != p.session_id
+            and await fluent_session.is_session_live(p.scope_key, rolled_sid, profile_id=p.profile_id)
+        ):
+            old_key = p.key
+            p.session_id = rolled_sid
+            p.session_epoch = fluent_session.scope_epoch(p.scope_key, profile_id=p.profile_id)
+            p.session_gen = fluent_session.scope_generation(p.scope_key, profile_id=p.profile_id)
+            p.key = _key(p.model, p.masked, p.exact, p.modes, p.elements, p.variety, p.scope_key, rolled_sid)
+            skey = _scope_bucket_key(p.scope_key, p.profile_id)
+            if skey is not None and _scope_latest_key.get(skey) == old_key:
+                _scope_latest_key[skey] = p.key
+                _scope_latest_session[skey] = rolled_sid
         if not await _is_prompt_session_live(p):
             stale = True
             return

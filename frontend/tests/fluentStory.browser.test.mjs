@@ -427,7 +427,9 @@ test('Add Variety on a person rewrites it as its kind; a slot with nothing wider
   await expect(page.locator('[data-row-wrap][data-open] [data-remove-slot]')).toBeVisible()
   await shot('row-no-way')
 
-  // An edit elsewhere in the prompt asks no kind again for slots that kept their place and words.
+  // Wait for the rewritten <person> slot's initial kind lookup (deferred until reading finishes),
+  // then verify an edit elsewhere in the prompt asks no kind again for unchanged slots.
+  await expect.poll(asked, { timeout: 4000 }).toEqual(['young man', 'porch', 'person'])
   const n = calls.kind.length
   await editor.focus()
   await page.keyboard.press('ControlOrMeta+End')

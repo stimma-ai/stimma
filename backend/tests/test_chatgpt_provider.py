@@ -160,6 +160,47 @@ class TestModelConfig:
         })
         assert model.reasoning.default in model.reasoning.levels
 
+    def test_luna_keeps_off_rung_even_when_plan_catalog_omits_none(self):
+        """Live ChatGPT /models omits 'none' for Luna, yet the endpoint accepts it."""
+        model = chatgpt_model("p", {
+            "id": "gpt-6-luna",
+            "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
+            "default_reasoning_effort": "medium",
+        })
+        assert model.reasoning.levels == ["off", "low", "medium", "high", "xhigh", "max"]
+        assert model.reasoning.mode == "optional"
+        assert model.reasoning.default == "medium"
+        assert model.reasoning.quick_task == "off"
+        assert model.reasoning.wire_levels["off"] == "none"
+
+    def test_saved_chatgpt_provider_upgrades_luna_to_include_off(self):
+        """Already-saved ChatGPT providers gain Luna's off rung on load without re-sync."""
+        stale = chatgpt_model("chatgpt-saved", {
+            "id": "gpt-6-luna",
+            "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
+            "default_reasoning_effort": "medium",
+        })
+        stale.reasoning = stale.reasoning.model_copy(update={
+            "mode": "required",
+            "levels": ["low", "medium", "high", "xhigh", "max"],
+            "quick_task": "low",
+            "wire_levels": {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"},
+        })
+        provider = LLMProviderConfig(
+            id="chatgpt-saved",
+            kind="chatgpt",
+            name="ChatGPT",
+            base_url=chatgpt_auth.API_BASE_URL,
+            api_key=None,
+            models=[stale],
+            last_test_passed=True,
+        )
+        upgraded = provider.models[0].reasoning
+        assert upgraded.mode == "optional"
+        assert upgraded.levels[0] == "off"
+        assert upgraded.quick_task == "off"
+        assert upgraded.wire_levels["off"] == "none"
+
 
 class TestResolution:
     @pytest.mark.asyncio

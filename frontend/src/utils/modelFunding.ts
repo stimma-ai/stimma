@@ -26,17 +26,22 @@ function endpointHost(url?: string): string {
   try { return new URL(url).host } catch { return url }
 }
 
+const SUBSCRIPTION_LIMIT_NAMES: Record<string, string> = {
+  claude: 'Claude',
+  chatgpt: 'ChatGPT',
+  antigravity: 'Antigravity',
+}
+
 export function modelSourceLine(model?: FundingModel | null): string {
   if (!model) return ''
   if (model.source === 'stimma_cloud') return 'Uses Stimma Account credits'
   if (model.provider_kind === 'local' || model.source === 'endpoint') {
     return model.provider_name || endpointHost(model.endpoint_url) || 'Local endpoint'
   }
-  // A ChatGPT subscription is not a balance that draws down per token — it is
-  // a plan with usage windows. Saying "balance" would imply the wrong thing
-  // about what running out looks like.
-  // OpenAI's sign-in rules name it this way.
-  if (model.provider_kind === 'chatgpt') return 'Using ChatGPT plan'
+  // External subscription plans (Claude, ChatGPT, Antigravity) draw from
+  // plan usage limits rather than a per-token prepaid credit balance.
+  const planName = model.provider_kind ? SUBSCRIPTION_LIMIT_NAMES[model.provider_kind] : undefined
+  if (planName) return `Uses your ${planName} limits`
   return model.provider_name ? `Uses your ${model.provider_name} balance` : ''
 }
 

@@ -342,7 +342,7 @@ const saveRoleEffort = (role: string, effort: string) =>
 
 const hasExplicitModels = computed(() => ROLE_KEYS.some(role => {
   const sel = localModels.value[role]
-  return (sel?.model && sel.model !== 'auto') || !!sel?.effort
+  return (sel?.model && sel.model !== 'auto') || (role === 'agent' && !!sel?.effort)
 }))
 
 /**
@@ -357,6 +357,7 @@ async function resetModels() {
   localModels.value = cleared
   try {
     await axios.patch(`${getApiBase()}/settings/agent`, { models: cleared })
+    await fetchModels(null, true)
   } catch (err) {
     reportActionError("Couldn't reset models.", err)
   }

@@ -239,8 +239,19 @@
                 ? 'stimma-cloud-border-solid stimma-cloud-text font-medium bg-overlay-subtle'
                 : 'text-content-tertiary bg-overlay-subtle border border-edge-subtle'"
             >{{ tool.metadata.display_price }}</span>
-            <!-- Quiet icon group: presets, layout. -->
+            <!-- Quiet icon group: debug (dev), presets, layout. -->
             <div class="flex items-center gap-0.5" role="group" aria-label="Tool options">
+              <IconButton
+                v-if="devModeRef"
+                size="lg"
+                data-tool-llm-debug-trigger
+                :active="llmDebugOpen"
+                title="LLM Debug (dev)"
+                aria-label="Open LLM Debug panel"
+                @click="openToolLlmDebug()"
+              >
+                <BugAntIcon class="h-icon-nav w-icon-nav text-amber-500" />
+              </IconButton>
               <PresetPicker
                 v-if="tool.full_tool_id"
                 :tool-id="tool.full_tool_id"
@@ -249,7 +260,7 @@
                 :active-preset-name="activePreset?.name"
                 :is-modified="isModified"
                 :has-active-preset="hasActivePreset"
-                @select="handlePresetSelect"
+                @select="onPresetSelect"
                 @saved="handlePresetSaved"
                 @save="saveToActivePreset"
                 @revert="handleRevertToBaseState"
@@ -1318,6 +1329,19 @@
       @cancel="resolveConfirm(false)"
     />
 
+    <!-- Unified Developer Mode LLM Debug Panel (Fluent, ToolView Agent, Prompt Improver) -->
+    <ToolLlmDebugPanel
+      v-if="devModeRef"
+      :show="llmDebugOpen"
+      :initial-tab="llmDebugTab"
+      :program="promptProgram"
+      :scope-key="promptAgentScopeKey"
+      :profile-id="promptAgentProfileId"
+      :agent="promptEditorAgent"
+      @update:tab="(t) => { llmDebugTab = t }"
+      @close="llmDebugOpen = false"
+    />
+
     <!-- Debug: Copy tool JSON button (lower right) - dev mode only -->
     <button
       v-if="tool && devModeRef"
@@ -1344,7 +1368,9 @@ import { createMobileKeepAwakeLease } from '../desktop/mobileBridge'
 import { devModeRef, hidePricesRef } from '../appConfig'
 import { usePromptMiniAgent } from '../composables/usePromptMiniAgent'
 import { usePromptEditorUndo } from '../composables/usePromptEditorUndo'
-import { PROMPT_EDITOR_AGENT_KEY } from '../composables/promptEditorAgentKey'
+import { PROMPT_EDITOR_AGENT_KEY, type PromptEditorAgent } from '../composables/promptEditorAgentKey'
+import ToolLlmDebugPanel from '../components/generation/ToolLlmDebugPanel.vue'
+import type { LlmDebugTab } from '../utils/llmDebugTrace'
 
 defineOptions({
   name: 'ToolView'
@@ -1357,7 +1383,7 @@ const props = defineProps<{
 
 import { useRouter, useRoute } from 'vue-router'
 import axios from 'axios'
-import { ArchiveBoxIcon, ArrowsPointingOutIcon, PencilIcon, PhotoIcon, SparklesIcon } from '@heroicons/vue/24/outline'
+import { ArchiveBoxIcon, ArrowsPointingOutIcon, BugAntIcon, PencilIcon, PhotoIcon, SparklesIcon } from '@heroicons/vue/24/outline'
 import { ClockIcon, InformationCircleIcon } from '@heroicons/vue/24/solid'
 import FluentIcon from '../components/icons/FluentIcon.vue'
 import { keepAsset } from '../utils/keepAsset'
@@ -1407,6 +1433,7 @@ import { useToolSchemaFeatures } from '../composables/useToolSchemaFeatures'
 import type { MediaInputConfig } from '../composables/useToolSchemaFeatures'
 import { useVideoFrameExtraction, type FramePosition } from '../composables/useVideoFrameExtraction'
 import { useTelemetry } from '../composables/useTelemetry'
+import { copyToClipboard } from '../utils/clipboard'
 import { makeGlobalKey, makeToolDbKey, makeToolProfileKey } from '../utils/storageKeys'
 import { mergeSlotItems } from '../utils/toolInputSlots'
 import { snapDimsToGrid as snapDimsToSchemaGrid } from '../utils/resolutionControls'
@@ -1421,7 +1448,6 @@ import { isDrawerEdgeTouch } from '../utils/drawerGesture'
 import { parseGenerationConfig, type GenerationConfigUpdate } from '../utils/parseGenerationConfig'
 import type { PromptMetadata } from '../types/generationMetadata'
 import { STIMMA_TOOL_PROVIDER_DISPLAY_NAME, isStimmaCloudTool as isStimmaCloud } from '../utils/stimmaCloud'
-import { copyToClipboard } from '../utils/clipboard'
 import { sanitizeSvg } from '../utils/sanitizeHtml'
 import { formatTaskTypeLabel } from '../utils/taskTypeIcons'
 import { validateTaskType } from '../utils/taskTypeValidation'
@@ -4896,10 +4922,20 @@ function getCurrentState() {
 // saveToActivePreset, saveAsToolDefaults are now provided by useToolState composable
 const { track: trackTelemetry } = useTelemetry()
 
+function onPresetSelect(preset: any) {
+  const prevPrompt = (globalPrefs.value.prompt || '').trim()
+  handlePresetSelect(preset)
+  const nextPrompt = (globalPrefs.value.prompt || '').trim()
+  if (nextPrompt !== prevPrompt) {
+    void promptProgram.resetSession()
+  }
+}
+
 function handleResetToDefaults() {
   trackTelemetry('params_reset', { _toolId: tool.value?.full_tool_id }, 'generation')
   clearActivePreset()
   remixSource.value = null
+  void promptProgram.resetSession()
 }
 
 function handleRevertToBaseState() {
@@ -4907,7 +4943,12 @@ function handleRevertToBaseState() {
     _toolId: tool.value?.full_tool_id,
     _presetId: activePreset.value?.id,
   }, 'generation')
+  const prevPrompt = (globalPrefs.value.prompt || '').trim()
   revertToBaseState()
+  const nextPrompt = (globalPrefs.value.prompt || '').trim()
+  if (nextPrompt !== prevPrompt) {
+    void promptProgram.resetSession()
+  }
 }
 
 // Load data
@@ -7666,7 +7707,7 @@ const promptMiniAgent = usePromptMiniAgent({
   },
 })
 
-provide(PROMPT_EDITOR_AGENT_KEY, {
+const promptEditorAgent: PromptEditorAgent = {
   send: promptMiniAgent.send,
   running: promptMiniAgent.running,
   error: promptMiniAgent.error,
@@ -7681,6 +7722,19 @@ provide(PROMPT_EDITOR_AGENT_KEY, {
   redo: undo.redo,
   canUndo: undo.canUndo,
   canRedo: undo.canRedo,
+}
+provide(PROMPT_EDITOR_AGENT_KEY, promptEditorAgent)
+
+// Unified Developer Mode LLM Debug Panel (Fluent, ToolView Agent, Prompt Improver)
+const llmDebugOpen = ref(false)
+const llmDebugTab = ref<LlmDebugTab>('fluent')
+function openToolLlmDebug(tab?: LlmDebugTab) {
+  if (!devModeRef.value) return
+  if (tab) llmDebugTab.value = tab
+  llmDebugOpen.value = true
+}
+watch(devModeRef, (on) => {
+  if (!on) llmDebugOpen.value = false
 })
 
 // WebSocket handling

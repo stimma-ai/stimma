@@ -12,6 +12,7 @@ import { useWebSocket } from './useWebSocket'
 import { getCurrentProfileId, useProfile } from './useProfile'
 import type { ListLook, SlotLook, SlotMarks } from './promptSlotMarks'
 import type { FluentSessionTraceResponse } from '../utils/fluentSessionTrace'
+import { isMajorPromptRewrite } from '../utils/promptProgramReset'
 
 export type { ChoicePool, ChoiceState, PreparedProgram, ProgramChoice, ProgramChoices, ProgramSlot } from '../utils/programWire'
 export type { FluentSessionTraceResponse } from '../utils/fluentSessionTrace'
@@ -199,6 +200,8 @@ export function usePromptProgram(o: Options) {
     program.value = got
     preparedSig.value = sig
     rolledOverRetriedSig = null
+    const landedPrompt = (o.prompt.value || '').trim()
+    if (landedPrompt) lastSessionPrompt = landedPrompt
     if (got.working) lastServerSig = sig
     prune(got, ids, prev)
     settleEditedSeeds(got)
@@ -211,9 +214,12 @@ export function usePromptProgram(o: Options) {
   // in-flight continuations, timers, and focus/WS callbacks cannot reopen a closed scope.
   let sessionEnded = false
   let prepareEpoch = 0
-  // Active Remix reset teardown: new lookups/prepares wait for /end to finish before starting.
+  // Active session reset teardown: new lookups/prepares wait for /end to finish before starting.
   let resetting: Promise<void> | null = null
   let rolledOverRetriedSig: string | null = null
+  // Last non-empty prompt seen by the current Fluent session, used to detect prompt clearing
+  // or major prompt replacement that should start a fresh session.
+  let lastSessionPrompt: string | null = null
 
   const { currentProfileId } = useProfile()
   const initialProfileId = getCurrentProfileId() ?? null
@@ -303,6 +309,8 @@ export function usePromptProgram(o: Options) {
       await resetting
       if (isInactive() || id !== lookupId || sig !== signature.value || status.value === 'off' || busy.value) return
     }
+    const curPrompt = (o.prompt.value || '').trim()
+    if (curPrompt && lastSessionPrompt === null) lastSessionPrompt = curPrompt
     try {
       const { data } = await axios.post<PrepareResponse>(`${getApiBase()}/prompt-programs/prepare`,
         request({ cache_only: true, key: shownKey(program.value, preparedSig.value, settingsSig.value) }),
@@ -410,6 +418,7 @@ export function usePromptProgram(o: Options) {
         if (lastServerSig === sig) lastServerSig = null
         return false
       }
+      lastSessionPrompt = (o.prompt.value || '').trim()
       const { data } = await axios.post<PrepareResponse>(`${getApiBase()}/prompt-programs/prepare`,
         request({ force, key: shownKey(program.value, preparedSig.value, settingsSig.value) }),
         profileConfig())
@@ -798,8 +807,18 @@ export function usePromptProgram(o: Options) {
     }
     changedTimer = setTimeout(settle, CHANGED_GATHER_MS)
   }
+  const onModelChanged = (data: { project_id?: number | null } | null) => {
+    if (isInactive()) return
+    if (data?.project_id != null && data.project_id !== (o.projectId.value ?? null)) return
+    void resetSession()
+  }
   ws.on('fluent_prompt_changed', onChanged)
-  onUnmounted(() => { ws.off('fluent_prompt_changed', onChanged); if (changedTimer) clearTimeout(changedTimer) })
+  ws.on('fluent_model_changed', onModelChanged)
+  onUnmounted(() => {
+    ws.off('fluent_prompt_changed', onChanged)
+    ws.off('fluent_model_changed', onModelChanged)
+    if (changedTimer) clearTimeout(changedTimer)
+  })
   // While this prompt runs on its words as written, the server keeps trying to read it in
   // the background: look now and then, so the editor (and the next run) pick it up.
   let errorPoll: ReturnType<typeof setInterval> | null = null
@@ -841,10 +860,12 @@ export function usePromptProgram(o: Options) {
   }, { flush: 'sync' })
   onUnmounted(() => cancelPendingWork(true))
 
-  /** Start the tab's Fluent session over (e.g. Remix): invalidate in-flight work, tear down
+  /** Start the tab's Fluent session over (e.g. Remix, Reset to defaults, Reset Fluent,
+      cleared/rewritten prompt, tool/project switch): invalidate in-flight work, tear down
       the old scoped chat, then resume preparing the replacement prompt in this live tab. */
-  async function resetSession(): Promise<void> {
+  async function resetSession(opts?: { reprepare?: boolean }): Promise<void> {
     if (isInactive()) return
+    lastSessionPrompt = null
     sessionGeneration.value++
     cancelPendingWork(false)
     program.value = null
@@ -878,10 +899,38 @@ export function usePromptProgram(o: Options) {
       }
       if (!isInactive() && epoch === prepareEpoch) {
         if (t) { clearTimeout(t); t = null }
-        void lookup()
+        if ((o.prompt.value || '').trim()) {
+          if (opts?.reprepare && o.enabled.value) void prepare(true)
+          else void lookup()
+        }
       }
     }
   }
+
+  // Clearing the prompt or replacing it with an unrelated prompt starts a fresh Fluent session
+  // so old prompt history never bleeds into the new prompt's parent chat.
+  watch(() => (o.prompt.value || '').trim(), (next) => {
+    if (isInactive() || !o.enabled.value || !o.scopeKey?.()) return
+    if (lastSessionPrompt === null) return
+    if (!next || isMajorPromptRewrite(lastSessionPrompt, next)) {
+      void resetSession()
+    }
+  }, { flush: 'sync' })
+
+  // Switching the active tool or project on the same tab starts a fresh Fluent session.
+  watch(
+    () => [o.toolId.value || null, o.projectId?.value ?? null] as const,
+    ([nextTool, nextProject], prev) => {
+      if (!prev || isInactive() || !o.scopeKey?.()) return
+      const [prevTool, prevProject] = prev
+      const toolChanged = prevTool !== null && nextTool !== null && prevTool !== nextTool
+      const projectChanged = prevProject !== nextProject
+      if (!toolChanged && !projectChanged) return
+      if (lastSessionPrompt !== null || program.value !== null || lastServerSig !== null) {
+        void resetSession()
+      }
+    },
+  )
 
   /** Permanently end this tab's Fluent scoped chat and clear its server-side session state. */
   async function endSession(): Promise<void> {

@@ -289,8 +289,9 @@ def chatgpt_model(
 ) -> LLMProviderModelConfig:
     """Build a model config from one entry of the plan's model list."""
     model_id = str(entry["id"])
+    series = chatgpt_series(model_id)
     default_levels, default_context = CHATGPT_SERIES_DEFAULTS.get(
-        chatgpt_series(model_id) or "", (CHATGPT_REASONING_LEVELS, 272_000)
+        series or "", (CHATGPT_REASONING_LEVELS, 272_000)
     )
     reported = [
         _CHATGPT_WIRE_TO_LEVEL.get(str(effort).strip().lower())
@@ -299,6 +300,12 @@ def chatgpt_model(
     levels = [
         level for level in default_levels if level in reported
     ] or list(default_levels)
+    # ChatGPT's plan /models list omits "none" for Luna even though the
+    # Responses endpoint accepts reasoning_effort="none" and disables thinking
+    # (0 reasoning tokens). Preserve the "off" rung so Fast / quick tasks do
+    # not silently fall back to "low".
+    if series == "luna" and "off" in default_levels and "off" not in levels:
+        levels = ["off", *levels]
     default_effort = _CHATGPT_WIRE_TO_LEVEL.get(
         str(entry.get("default_reasoning_effort") or "").strip().lower()
     )
@@ -328,6 +335,28 @@ def chatgpt_model(
             {level: CHATGPT_REASONING_WIRE[level] for level in levels},
         ),
     )
+
+
+def upgrade_chatgpt_reasoning(
+    model_id: str,
+    reasoning: LLMReasoningConfig,
+) -> LLMReasoningConfig:
+    """Ensure saved ChatGPT-plan Luna models keep the off rung after upgrade."""
+    series = chatgpt_series(model_id)
+    default_levels, _ = CHATGPT_SERIES_DEFAULTS.get(series or "", ([], 0))
+    if series != "luna" or "off" not in default_levels or "off" in reasoning.levels:
+        return reasoning
+    levels = ["off", *reasoning.levels]
+    wire_levels = {
+        "off": CHATGPT_REASONING_WIRE["off"],
+        **(reasoning.wire_levels or {}),
+    }
+    return reasoning.model_copy(update={
+        "mode": "optional",
+        "levels": levels,
+        "quick_task": "off",
+        "wire_levels": wire_levels,
+    })
 
 
 def branded_models(kind: str, provider_id: str) -> list[LLMProviderModelConfig]:

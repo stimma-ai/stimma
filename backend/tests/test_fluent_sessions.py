@@ -576,6 +576,7 @@ class TestForkedWritersAndVariantStore:
             temperature=None,
             op="variant_write",
             label=None,
+            allow_whole_fallback=True,
         ):
             nonlocal active, max_active, batch_counter
             fork_calls.append((scope_key, pool_key))

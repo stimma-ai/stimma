@@ -40,6 +40,7 @@ from llm_resolver import (
     resolve_role_effort,
     resolve_role_model_slug,
     set_catalog_cache,
+    slot_for_role,
 )
 from privacy_lockdown import is_privacy_lockdown_enabled
 from llm_model_repoint import repoint_config_selections, repoint_profile_databases
@@ -1387,14 +1388,21 @@ async def get_available_models(project_id: Optional[int] = Query(None)):
 
     # 2. Add user-owned providers. Provider-qualified model IDs avoid actual
     # collisions; canonical IDs let the picker lead with one route per model.
+    from ai_connections.picker import saved_models as saved_plan_models
     for provider in _active_providers():
         if not provider.enabled:
             continue
         provider_name = _provider_display_name(provider)
+        plan_meta_by_id = (
+            {m.id: m for m in saved_plan_models(provider.kind, provider)}
+            if provider.kind in ("claude", "chatgpt", "antigravity")
+            else {}
+        )
         for provider_model in provider.models:
             if not provider_model.enabled:
                 continue
             canonical_id = canonical_model_id(provider.kind, provider_model.model_id)
+            plan_meta = plan_meta_by_id.get(provider_model.model_id)
             models.append({
                 "slug": provider_model.id,
                 "source": "provider",
@@ -1415,6 +1423,8 @@ async def get_available_models(project_id: Optional[int] = Query(None)):
                 "reasoning": provider_model.reasoning.model_dump(),
                 "supports_tools": provider_model.supports_tools,
                 "input_modalities": provider_model.input_modalities,
+                **({"series": plan_meta.series} if plan_meta and plan_meta.series else {}),
+                **({"default_for": list(plan_meta.default_for)} if plan_meta and plan_meta.default_for else {}),
             })
     preferred = shadowed_routes(
         (model["slug"], model.get("canonical_model_id"), model.get("provider_kind", STIMMA_ROUTE))
@@ -1631,8 +1641,9 @@ async def get_available_models(project_id: Optional[int] = Query(None)):
         # A project choice that can't run now yields to the profile's, as it
         # does when the project's chats and flows run.
         override = None if pinned_slug_falls_through(override) else _lockdown_safe(override)
-        profile_effort = settings.get_role_effort(role)
-        project_effort = project_efforts.get(role)
+        is_fast_slot = slot_for_role(role) == "fast"
+        profile_effort = None if is_fast_slot else settings.get_role_effort(role)
+        project_effort = None if is_fast_slot else project_efforts.get(role)
 
         resolved_for_role = await resolve_role_model_slug(
             role, project_slug=override,

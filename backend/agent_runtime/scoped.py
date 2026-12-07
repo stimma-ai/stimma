@@ -70,6 +70,7 @@ class Kind:
     correlation: str = "main"  # the agent context its model requests carry (llm_correlation.AGENT_CONTEXTS)
     on_turn: Optional[Callable[["TurnOutcome"], None]] = None  # telemetry for a finished turn
     abort_on_end: bool = False  # abort in-flight open_chat if end_key/end fires before completion
+    temperature: Optional[float] = None  # default sampling temperature for parent turns (None = provider default)
 
     @property
     def needs_owner(self) -> bool:
@@ -105,6 +106,9 @@ class TurnResult:
     parent_anchor_item_id: Optional[int] = None
     vendor_session_id: Optional[str] = None
     user_item_id: Optional[int] = None
+    user_item_ids: tuple[int, ...] = ()
+    dropped_user_item_ids: tuple[int, ...] = ()
+    usage: Optional[dict[str, Any]] = None
 
 
 @dataclass
@@ -685,6 +689,7 @@ async def stream_persistent_fork(
     max_tokens: Optional[int] = None,
     temperature: Optional[float] = None,
     meta_out: Optional[dict] = None,
+    allow_whole_fallback: bool = True,
 ):
     """Stream text deltas for a persistent, resumable fork off ``parent_chat_id``."""
     from . import forks
@@ -699,6 +704,7 @@ async def stream_persistent_fork(
             max_tokens=max_tokens,
             temperature=temperature,
             meta_out=meta_out,
+            allow_whole_fallback=allow_whole_fallback,
         )
     ) as stream:
         async for delta in stream:
@@ -758,13 +764,28 @@ async def turn_over(actor, turn) -> None:
     model_name = (
         getattr(route, "model_slug", None) or getattr(route, "model_id", None)
     ) if route is not None else None
+    usage_meta: Optional[dict[str, Any]] = None
+    proj = getattr(turn, "projection", None)
+    proj_usage = getattr(proj, "usage", None)
+    if proj_usage is not None and hasattr(proj_usage, "metadata"):
+        try:
+            usage_meta = proj_usage.metadata()
+        except Exception:  # noqa: BLE001
+            usage_meta = None
+    cfg_window = getattr(getattr(actor.session, "last_config", None), "max_context_tokens", None)
+    if isinstance(cfg_window, int) and cfg_window > 0:
+        if usage_meta is None:
+            usage_meta = {"context_window": cfg_window}
+        elif not usage_meta.get("context_window"):
+            usage_meta["context_window"] = cfg_window
     async with _db(profile_id).async_session_maker() as session:
         rows = (await session.execute(select(RuntimeInput).where(RuntimeInput.id.in_(turn.input_ids))
                                       .order_by(RuntimeInput.id))).scalars().all()
-        first = min((r.source_item_id for r in rows if r.source_item_id), default=None)
+        source_ids = [r.source_item_id for r in rows if isinstance(r.source_item_id, int)]
+        first = min(source_ids, default=None)
         result = TurnResult(
             chat_id=chat_id, outcome=outcome, error=message, error_code=code,
-            driver=driver_name, model=model_name, user_item_id=first,
+            driver=driver_name, model=model_name, user_item_id=first, usage=usage_meta,
         )
         if first is not None:
             # What this turn wrote: after its own message, and after the chat's last item when it started
@@ -774,15 +795,20 @@ async def turn_over(actor, turn) -> None:
                 ChatItem.chat_id == chat_id, ChatItem.id > after).order_by(ChatItem.id))).scalars().all()
             _collect(result, items)
         dropped: list[int] = []
+        dropped_source_ids: list[int] = []
         if outcome != "completed":
             # Nothing of a stopped or failed turn runs later by itself (what it held, and what queued
             # behind it): the owner decides. A dropped message stays out of the history too.
-            dropped = list((await session.execute(select(RuntimeInput.id).where(
+            dropped_rows = (await session.execute(select(RuntimeInput.id, RuntimeInput.source_item_id).where(
                 RuntimeInput.chat_id == chat_id, RuntimeInput.state.in_(("held", "queued")),
-                RuntimeInput.deleted_at.is_(None)))).scalars().all())
+                RuntimeInput.deleted_at.is_(None)))).all()
+            dropped = [r[0] for r in dropped_rows]
+            dropped_source_ids = [r[1] for r in dropped_rows if isinstance(r[1], int)]
             if dropped:
                 await session.execute(update(RuntimeInput).where(RuntimeInput.id.in_(dropped))
                                       .values(state="dropped").execution_options(synchronize_session=False))
+        result.user_item_ids = tuple(dict.fromkeys(source_ids))
+        result.dropped_user_item_ids = tuple(dict.fromkeys(dropped_source_ids))
         chat = await session.get(Chat, chat_id)
         if chat is not None:
             chat.scope_touched_at = datetime.utcnow()

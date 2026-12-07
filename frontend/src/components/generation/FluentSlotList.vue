@@ -146,7 +146,7 @@ function askKinds() {
   if (!ask) return
   const p = props.program
   const open = openId.value
-  const want = p.slots.value.filter(s => p.byId.value[s.id] && !(kindKey(s) in kinds.value) && !asking.has(kindKey(s)) && !failed.has(kindKey(s)))
+  const want = p.slots.value.filter(s => s.state !== 'reading' && p.byId.value[s.id] && !(kindKey(s) in kinds.value) && !asking.has(kindKey(s)) && !failed.has(kindKey(s)))
     .sort((a, b) => Number(b.id === open) - Number(a.id === open))
   for (const s of want) {
     if (asking.size >= KIND_ASKS && s.id !== open) break
