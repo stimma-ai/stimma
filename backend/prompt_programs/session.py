@@ -470,6 +470,14 @@ async def live_session_id(
                 if rotation_failed:
                     return f"none:{_session_epochs.get(key, 0)}"
                 if needs_open:
+                    # Check teardown generation BEFORE opening a replacement so an explicit
+                    # reset that finished while we rotated never leaks a fresh live chat.
+                    if (
+                        _ending_count.get(key, 0) > 0
+                        or _teardown_epochs.get(key, 0) != pre_teardown
+                        or scoped._scope_end_revs.get(rev_key, 0) != pre_end_rev
+                    ):
+                        return f"none:{_session_epochs.get(key, 0)}"
                     # Open the replacement OUTSIDE recovery_lock so _open_unfenced_chat never
                     # deadlocks re-acquiring recovery_lock when fenced chat IDs are present.
                     try:

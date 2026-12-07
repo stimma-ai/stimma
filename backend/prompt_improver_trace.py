@@ -209,6 +209,8 @@ def finish_call(
     entry["status"] = status
     entry["ended_at"] = _now_iso()
     entry["duration_ms"] = max(0, int((time.monotonic() - started_mono) * 1000))
+    if not is_developer_mode_enabled():
+        return
     if response_text is not None:
         entry["response_text"] = _clip(response_text)
     if raw_response_text is not None and raw_response_text != response_text:

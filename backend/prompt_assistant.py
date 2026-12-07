@@ -243,14 +243,17 @@ def record_turn_outcome(outcome: scoped.TurnOutcome, profile_id: Optional[str] =
     """Record finished turn timing, driver/model metadata, and outcome for Developer Mode inspection."""
     from prompt_improver_trace import is_developer_mode_enabled
 
-    if not is_developer_mode_enabled():
-        return
     result = outcome.result
     uid = result.user_item_id
     if not isinstance(uid, int):
         return
     pid = _profile(profile_id)
     key = (pid, int(result.chat_id), uid)
+    if not is_developer_mode_enabled():
+        # Evict any in-memory "running" entry recorded before Developer Mode was turned off
+        # so re-enabling the inspector reconstructs the true terminal state from DB items.
+        _turn_traces.pop(key, None)
+        return
     rec = _turn_traces.get(key)
     if rec is None:
         rec = {}

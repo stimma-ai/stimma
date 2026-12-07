@@ -3203,4 +3203,79 @@ async def test_cache_only_lookup_after_restart_does_not_skip_prior_turn_rotation
     assert ended_chats == [980]
 
 
+@pytest.mark.asyncio
+async def test_model_rotation_aborts_before_opening_replacement_if_explicit_reset_occurred(monkeypatch):
+    """Sol S9: If an explicit end_session finishes while model rotation is tearing down the old chat,
+    rotation must detect the bumped teardown epoch BEFORE calling _open_unfenced_chat so no leaked
+    replacement live chat is created."""
+    current_model = {"id": "local|local-1|http://spark:8000|qwen4"}
+    live: Dict[str, Optional[int]] = {}
+    next_id = {"val": 990}
+    open_calls: List[int] = []
+    end_started = asyncio.Event()
+    allow_end_finish = asyncio.Event()
+
+    async def fake_open(pid, kind, scope_key, project_id=None):
+        cid = live.get(scope_key)
+        if cid is None:
+            next_id["val"] += 1
+            cid = next_id["val"]
+            live[scope_key] = cid
+            open_calls.append(cid)
+        return cid
+
+    async def fake_chat_for(pid, kind, scope_key):
+        return live.get(scope_key)
+
+    async def fake_end(pid, chat_id, *, timeout=5.0):
+        if chat_id == 991:
+            end_started.set()
+            await allow_end_finish.wait()
+        for k, v in list(live.items()):
+            if v == chat_id:
+                live[k] = None
+        return True
+
+    async def fake_end_key(pid, kind, scope_key, *, timeout=5.0):
+        live[scope_key] = None
+        return True
+
+    async def fake_model_id(pid, project_id):
+        return current_model["id"]
+
+    async def fake_has_prior_turns(pid, chat_id):
+        return False
+
+    monkeypatch.setattr(scoped, "open_chat", fake_open)
+    monkeypatch.setattr(scoped, "chat_for", fake_chat_for)
+    monkeypatch.setattr(scoped, "end", fake_end)
+    monkeypatch.setattr(scoped, "end_key", fake_end_key)
+    monkeypatch.setattr(fluent_session, "_current_model_identity", fake_model_id)
+    monkeypatch.setattr(fluent_session, "_chat_has_prior_turns", fake_has_prior_turns)
+
+    sid1 = await fluent_session.live_session_id("tab-rot-reset", profile_id="default", create=True)
+    assert sid1 == "chat:991"
+    assert open_calls == [991]
+
+    # Switch model and kick off rotation; pause inside scoped.end(991).
+    current_model["id"] = "claude|claude-plan|plan://claude|claude-haiku-5-5"
+    rot_task = asyncio.create_task(
+        fluent_session.live_session_id("tab-rot-reset", profile_id="default", create=True)
+    )
+    await end_started.wait()
+
+    # An explicit user reset runs and finishes while rotation is mid-teardown.
+    await fluent_session.end_session("tab-rot-reset", profile_id="default")
+    allow_end_finish.set()
+
+    sid_after = await asyncio.wait_for(rot_task, timeout=2.0)
+    assert sid_after.startswith("none:")
+    # Crucial: no replacement chat (992) was opened!
+    assert open_calls == [991]
+    assert (
+        await fluent_session.live_session_id("tab-rot-reset", profile_id="default", create=False)
+    ).startswith("none:")
+
+
+
 

@@ -460,3 +460,105 @@ class TestDeveloperModeTraceGuard:
                 r_asst = await client.get("/api/prompt/assistant/trace", params={"scope_key": "tab-dev-off"})
                 assert r_asst.status_code == 403
 
+    async def test_mid_flight_developer_mode_disable_skips_improver_payload_and_evicts_running_agent_turn(
+        self, monkeypatch, multi_profile_dbs
+    ):
+        import config as app_config
+
+        # Start both traces while Developer Mode is enabled.
+        monkeypatch.setattr(app_config.get_settings(), "developer_mode", True)
+
+        # 1. Prompt Improver call starts while dev mode is ON, finishes after dev mode is OFF.
+        entry, started = prompt_improver_trace.start_call(
+            scope_key="tab-mid-off",
+            op="improve",
+            label="Improve (fill)",
+            input_prompt="initial prompt",
+            profile_id="profile-a",
+        )
+        assert entry is not None
+
+        # 2. ToolView Agent turn starts while dev mode is ON, persisted reply saved, outcome arrives with dev mode OFF.
+        db_a = multi_profile_dbs["profile-a"]
+        base_time = datetime(2026, 4, 10, 15, 0, 0)
+        async with db_a.async_session_maker() as s:
+            chat = Chat(
+                name="Agent mid-off",
+                scope_kind=prompt_assistant.KIND,
+                scope_key="tab-mid-off",
+                created_at=base_time,
+                updated_at=base_time,
+            )
+            s.add(chat)
+            await s.flush()
+            u1 = ChatItem(
+                chat_id=chat.id,
+                item_type="user_message",
+                message_text="Brighten it",
+                item_metadata=json.dumps({"user_text": "Brighten it"}),
+                created_at=base_time,
+            )
+            s.add(u1)
+            await s.flush()
+            a1 = ChatItem(
+                chat_id=chat.id,
+                item_type="assistant_message",
+                message_text="Brightened the lighting.",
+                created_at=base_time + timedelta(seconds=2),
+            )
+            s.add(a1)
+            chat_id, u1_id = chat.id, u1.id
+            await s.commit()
+
+        prompt_assistant.record_turn_start(
+            "profile-a",
+            chat_id,
+            u1_id,
+            user_text="Brighten it",
+            model_text="Brighten it",
+            state_context={"prompt": "dim room"},
+        )
+        assert ("profile-a", chat_id, u1_id) in prompt_assistant._turn_traces
+
+        # Turn Developer Mode OFF mid-flight.
+        monkeypatch.setattr(app_config.get_settings(), "developer_mode", False)
+
+        # Sol S5: finish_call finalizes status/timing without capturing response/error payload.
+        prompt_improver_trace.finish_call(
+            entry,
+            started,
+            status="completed",
+            response_text="secret improved response",
+            raw_response_text="secret raw response",
+        )
+        assert entry["status"] == "completed"
+        assert entry["ended_at"] is not None
+        assert entry["response_text"] is None
+        assert entry["raw_response_text"] is None
+
+        # Sol S10: record_turn_outcome evicts the stale "running" in-memory record.
+        prompt_assistant.record_turn_outcome(
+            scoped.TurnOutcome(
+                kind=prompt_assistant.KIND,
+                result=scoped.TurnResult(
+                    chat_id=chat_id,
+                    outcome="completed",
+                    text="Brightened the lighting.",
+                    driver="openai",
+                    model="gpt-5-mini",
+                    user_item_id=u1_id,
+                ),
+                llm_config=None,
+                duration_ms=950,
+            ),
+            profile_id="profile-a",
+        )
+        assert ("profile-a", chat_id, u1_id) not in prompt_assistant._turn_traces
+
+        # Re-enabling Developer Mode shows the true DB-reconstructed completed status (never stuck "running").
+        monkeypatch.setattr(app_config.get_settings(), "developer_mode", True)
+        snap = await prompt_assistant.inspect_scope("tab-mid-off", profile_id="profile-a")
+        assert len(snap["sessions"]) == 1
+        assert snap["sessions"][0]["turns"][0]["status"] == "completed"
+
+
