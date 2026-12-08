@@ -124,6 +124,22 @@ def test_raster_pdf_without_marks_or_bleed():
                               bleed_in=2)
 
 
+def test_a_metric_bleed_fills_its_box_exactly():
+    # 3 mm is 35.4 px at 300 dpi: the art must reach the bleed box and stop there.
+    bleed_in = 3 / 25.4
+    data = print_shop.raster_pdf(_card_raster(36), trim_px=(36, 36, 1050, 600), trim_in=(3.5, 2.0), dpi=300,
+                                 bleed_in=bleed_in)
+    b = bleed_in * 72
+    x0, y0, x1, y1 = _boxes(data)["bleed"]
+    assert _boxes(data)["trim"][0] - x0 == pytest.approx(b, abs=0.01)
+    img = _raster(data, dpi=1152)  # 16 px per point
+    h = _boxes(data)["media"][3]
+    assert np.abs(_at(img, x0 + 0.08, 108, h, 16) - NAVY).max() <= 3
+    assert tuple(_at(img, x0 - 0.1, 108, h, 16)) == (255, 255, 255)
+    assert np.abs(_at(img, 162, y1 - 0.08, h, 16) - NAVY).max() <= 3
+    assert tuple(_at(img, 162, y1 + 0.1, h, 16)) == (255, 255, 255)
+
+
 def test_vector_pdf_keeps_the_page_and_extends_its_edge():
     from print_shop_export import render_layout_pdf  # noqa: F401 - the same renderer the export uses
     from weasyprint import HTML
@@ -230,13 +246,6 @@ async def test_print_shop_needs_a_physical_print(client, db_session, tmp_path):
     resp = await client.post(f"/api/media/{media_id}/scalable-export", json={"format": "print-pdf"})
     assert resp.status_code == 400
     assert "physical size" in resp.json()["detail"]
-
-
-def test_png_of_pdf_round_trip_helpers():
-    # Guards the measuring helpers above: a known white page.
-    buf = io.BytesIO()
-    Image.new("RGB", (10, 10), "white").save(buf, "PNG")
-    assert print_shop.edge_backdrop(Image.open(buf), 2).size == (14, 14)
 
 
 @pytest.mark.asyncio

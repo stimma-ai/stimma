@@ -201,7 +201,12 @@
       <template v-if="isPrintShop">
         <div v-if="isSingleScalable" :class="ROW">
           <span :class="LABEL">Resolution</span>
-          <SegmentedControl v-model="printShopDpi" :options="PRINT_SHOP_DPIS" aria-label="Resolution" />
+          <div>
+            <SegmentedControl v-model="printShopDpi" :options="printShopDpiOptions" aria-label="Resolution" />
+            <p v-if="!printShopValidation.valid" role="alert" class="mt-1.5 text-xs text-red-400">
+              {{ printShopValidation.error }}
+            </p>
+          </div>
         </div>
         <div :class="ROW">
           <span :class="LABEL">Bleed</span>
@@ -546,6 +551,22 @@ const offersPrintShop = computed(() => (
 ))
 const isPrintShop = computed(() => format.value === 'print-pdf')
 
+// The print re-renders with its bleed, so check the size it will actually be.
+function printShopCheck(dpi) {
+  const source = scalableSource.value
+  if (!source) return { valid: true, error: '' }
+  const dims = computeScalableDimensions(source, { mode: 'dpi', dpi })
+  const bleed = 2 * Math.ceil(printShopBleed.value * dpi)
+  return validateScalableExportSize(dims.width + bleed, dims.height + bleed, { format: 'png' })
+}
+const printShopDpiOptions = computed(() => PRINT_SHOP_DPIS.map(option => {
+  const check = printShopCheck(option.value)
+  return { ...option, disabled: !check.valid, title: check.error || undefined }
+}))
+const printShopValidation = computed(() => (
+  isPrintShop.value && isSingleScalable.value ? printShopCheck(printShopDpi.value) : { valid: true, error: '' }
+))
+
 const scalableSizeOptions = computed(() => {
   const source = scalableSource.value
   const item = firstItem.value
@@ -632,7 +653,9 @@ const scalableValidation = computed(() => (
 ))
 
 const exportDisabled = computed(() => (
-  exporting.value || (isSingleScalable.value && !isPrintShop.value && !scalableValidation.value.valid)
+  exporting.value
+    || (isSingleScalable.value && !isPrintShop.value && !scalableValidation.value.valid)
+    || !printShopValidation.value.valid
 ))
 
 function itemName(item) {

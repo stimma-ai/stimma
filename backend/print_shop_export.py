@@ -4,6 +4,9 @@ The Export dialog and the agent's ``stimma.library.export`` both come here. A
 print re-renders through its sandboxed worker past its trim by the bleed; a
 layout renders to a vector PDF at its page size. Both then go through
 ``print_shop`` for the page, the crop marks and the trim and bleed boxes.
+
+PDFium is not thread-safe, so the ``print_shop`` calls run on the event loop
+thread, never in worker threads, like every other PDFium use in the app.
 """
 
 from __future__ import annotations
@@ -23,8 +26,6 @@ import print_shop
 from database import MediaItem
 from print_shop import PrintShopError
 
-#: Print resolutions the step renders prints at.
-PRINT_DPIS = (300.0, 600.0)
 DEFAULT_PRINT_DPI = 300.0
 _LAYOUT_RESET_CSS = (
     "body { margin: 0 !important; padding: 0 !important;"
@@ -69,10 +70,11 @@ def render_layout_pdf(bundle_dir: Path) -> bytes:
     base_url = str(bundle_dir.resolve())
     reset_css = CSS(string=_LAYOUT_RESET_CSS)
     if height is None:
-        # Auto height: measure the content on a very tall page.
+        # Auto height: measure the content on a very tall page, without the reset
+        # that stretches the first child to the page.
         measure_css = CSS(string=f"@page {{ size: {width}px 100000px; margin: 0; }}")
         doc = HTML(string=html, base_url=base_url).render(
-            stylesheets=[measure_css, reset_css], presentational_hints=True,
+            stylesheets=[measure_css], presentational_hints=True,
         )
         page_box = doc.pages[0]._page_box
         content_height = width
@@ -100,7 +102,7 @@ async def layout_print_pdf(item: MediaItem, *, bleed_in: float | None = None,
     bleed = print_shop.DEFAULT_BLEED_IN if bleed_in is None else float(bleed_in)
     print_shop.bleed_points(bleed)  # checked before the render
     source = await asyncio.to_thread(render_layout_pdf, bundle_dir)
-    data = await asyncio.to_thread(print_shop.vector_pdf, source, bleed_in=bleed, crop_marks=crop_marks)
+    data = print_shop.vector_pdf(source, bleed_in=bleed, crop_marks=crop_marks)
     trim = tuple(v / print_shop.POINTS_PER_INCH for v in print_shop.page_size(source))
     return PrintShopFile(data, f"{_stem(item, f'layout-{item.id}')}-print.pdf", trim, bleed)
 
@@ -149,13 +151,10 @@ async def scalable_print_pdf(session: AsyncSession, item: MediaItem, loaded, *, 
         )
         raw = await asyncio.to_thread(out_path.read_bytes)
 
-    def build() -> bytes:
-        with Image.open(io.BytesIO(raw)) as img:
-            img.load()
-            return print_shop.raster_pdf(img, trim_px=tuple(resp["trim"]), trim_in=trim_in, dpi=float(resp["dpi"] or dpi),
-                                         bleed_in=bleed, crop_marks=crop_marks)
-
-    data = await asyncio.to_thread(build)
+    with Image.open(io.BytesIO(raw)) as img:
+        img.load()
+        data = print_shop.raster_pdf(img, trim_px=tuple(resp["trim"]), trim_in=trim_in, dpi=float(resp["dpi"] or dpi),
+                                     bleed_in=bleed, crop_marks=crop_marks)
     warnings = [w for w in resp.get("warnings") or [] if "safe margin" in w or "stops at the trim" in w]
     stem = _stem(item, f"print-{item.id}")
     return PrintShopFile(data, f"{stem}-print.pdf", trim_in, bleed, warnings)

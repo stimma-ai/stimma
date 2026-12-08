@@ -33,8 +33,11 @@ MARK_WIDTH_PT = 0.25
 MARK_MARGIN_PT = 6.0
 #: Resolution of the repeated edge that fills a layout's bleed.
 EDGE_DPI = 300.0
-#: Pixels of the page kept under its own edge in a layout's bleed backdrop.
-EDGE_OVERLAP_PX = 6
+#: Pixels of the page kept under its own edge in a layout's bleed backdrop: enough
+#: to hide the antialiased seam, too few to show through translucent art.
+EDGE_OVERLAP_PX = 2
+#: Largest page side the step accepts, in inches.
+MAX_PAGE_IN = 120.0
 
 
 class PrintShopError(ValueError):
@@ -134,8 +137,21 @@ def _draw_lines(page: pdfium.PdfPage, lines: list[tuple[float, float, float, flo
         pdfium_c.FPDFPage_InsertObject(page.raw, path)
 
 
+def _paper_outside_bleed(page: pdfium.PdfPage, sheet: Sheet) -> None:
+    """White paper over everything outside the bleed box, so art that overshoots it
+    by a fraction of a pixel ends exactly at the box."""
+    x0, y0, x1, y1 = sheet.bleed_box
+    for x, y, w, h in ((0, 0, sheet.page_w, y0), (0, y1, sheet.page_w, sheet.page_h - y1),
+                       (0, y0, x0, y1 - y0), (x1, y0, sheet.page_w - x1, y1 - y0)):
+        rect = pdfium_c.FPDFPageObj_CreateNewRect(x, y, w, h)
+        pdfium_c.FPDFPageObj_SetFillColor(rect, 255, 255, 255, 255)
+        pdfium_c.FPDFPath_SetDrawMode(rect, pdfium_c.FPDF_FILLMODE_WINDING, False)
+        pdfium_c.FPDFPage_InsertObject(page.raw, rect)
+
+
 def _finish(pdf: pdfium.PdfDocument, page: pdfium.PdfPage, sheet: Sheet) -> bytes:
     if sheet.crop_marks:
+        _paper_outside_bleed(page, sheet)
         _draw_lines(page, sheet.crop_marks_lines())
     page.gen_content()
     page.set_mediabox(0, 0, sheet.page_w, sheet.page_h)
@@ -159,11 +175,10 @@ def raster_pdf(img: Image.Image, *, trim_px: tuple[int, int, int, int], trim_in:
     tx, ty, tw, th = trim_px
     if tw <= 0 or th <= 0:
         raise PrintShopError("The print has no trim area")
-    keep = int(round(bleed / POINTS_PER_INCH * dpi))
+    keep = int(math.ceil(bleed / POINTS_PER_INCH * dpi - 1e-6))  # covers the bleed box
     have = min(tx, ty, img.width - tx - tw, img.height - ty - th)
-    if keep > have + 1:
+    if keep > have:
         raise PrintShopError(f"The render has {have} px of bleed; {keep} px are needed")
-    keep = min(keep, have)
     art = img.crop((tx - keep, ty - keep, tx + tw + keep, ty + th + keep))
     sheet = Sheet(trim_in[0] * POINTS_PER_INCH, trim_in[1] * POINTS_PER_INCH, bleed, crop_marks)
     sx, sy = sheet.trim_w / tw, sheet.trim_h / th  # points per pixel, exact at the trim
@@ -209,6 +224,8 @@ def vector_pdf(source: bytes, *, bleed_in: float | None = None, crop_marks: bool
             raise PrintShopError("The layout has no pages")
         src_page = src[0]
         left, bottom, right, top = src_page.get_cropbox()
+        if max(right - left, top - bottom) > MAX_PAGE_IN * POINTS_PER_INCH:
+            raise PrintShopError(f"The page is larger than {MAX_PAGE_IN:g} in")
         sheet = Sheet(right - left, top - bottom, bleed, crop_marks)
         pdf = pdfium.PdfDocument.new()
         page = pdf.new_page(sheet.page_w, sheet.page_h)
