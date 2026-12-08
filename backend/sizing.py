@@ -177,6 +177,40 @@ def envelope_from_schema(props: Optional[Dict[str, Any]]) -> Optional[Envelope]:
     )
 
 
+def _grid_pair(env: Envelope, fw: float, fh: float, ratio: float) -> Optional[Pair]:
+    """The step-grid pair inside the envelope closest to fw×fh at ``ratio``.
+    Mirrors gridPair in the frontend: widths near the ideal first, then the
+    whole width range; only division and multiplication feed the comparison."""
+    step = env.step
+    area = fw * fh
+    w_min = math.ceil(env.min_width / step - 1e-9) * step
+    w_cap = min(env.max_width, env.max_pixels / max(env.min_height, 1))
+    w_max = math.floor(w_cap / step + 1e-9) * step if math.isfinite(w_cap) else math.inf
+
+    def scan(start, stop):
+        best, best_cost = None, math.inf
+        w = start
+        while w <= stop:
+            h_lo = max(env.min_height, env.min_pixels / w, w / env.max_aspect)
+            h_hi = min(env.max_height, env.max_pixels / w,
+                       w / env.min_aspect if env.min_aspect > 0 else math.inf)
+            lo = math.ceil(h_lo / step - 1e-9) * step
+            hi = math.floor(h_hi / step + 1e-9) * step if math.isfinite(h_hi) else math.inf
+            if lo <= hi:
+                h = min(hi, max(lo, _js_round(w / ratio / step) * step))
+                cost = abs(w / h / ratio - 1) + 0.25 * abs((w * h) / area - 1)
+                if cost < best_cost:
+                    best, best_cost = (int(w), int(h)), cost
+            w += step
+        return best
+
+    near = scan(max(w_min, math.floor(fw * 0.75 / step) * step),
+                min(w_max, math.ceil(fw * 1.34 / step) * step))
+    if near or not math.isfinite(w_max):
+        return near
+    return scan(w_min, w_max)
+
+
 def fit_envelope(env: Envelope, w: float, h: float) -> Tuple[int, int, bool]:
     """Bring a size inside an envelope: scale uniformly into the pixel bounds,
     clamp the shape into the aspect bounds, fit the per-axis bounds, round to
@@ -195,27 +229,10 @@ def fit_envelope(env: Envelope, w: float, h: float) -> Tuple[int, int, bool]:
     up = max(1.0, env.min_width / fw, env.min_height / fh)
     fw, fh = fw * up, fh * up
 
-    step = env.step
-
-    def axis(v, lo_b, hi_b, rnd):
-        x = rnd(v / step) * step
-        x = max(math.ceil(lo_b / step) * step, x)
-        if math.isfinite(hi_b):
-            x = min(math.floor(hi_b / step) * step, x)
-        return int(x)
-
-    rw = axis(fw, env.min_width, env.max_width, _js_round)
-    rh = axis(fh, env.min_height, env.max_height, _js_round)
-    if rw * rh > env.max_pixels:
-        rw = axis(fw, env.min_width, env.max_width, math.floor)
-        rh = axis(fh, env.min_height, env.max_height, math.floor)
-    elif rw * rh < env.min_pixels:
-        rw = axis(fw, env.min_width, env.max_width, math.ceil)
-        rh = axis(fh, env.min_height, env.max_height, math.ceil)
-    if rw / rh > env.max_aspect + _EPS and rw - step >= env.min_width:
-        rw -= step
-    if rw / rh < env.min_aspect - _EPS and rh - step >= env.min_height:
-        rh -= step
+    # Pick the grid pair that meets every bound at once (axis, area and
+    # aspect) and comes closest to the ideal shape, then size.
+    pick = _grid_pair(env, fw, fh, ratio)
+    rw, rh = pick if pick else (int(round(fw)), int(round(fh)))
     return rw, rh, clamped
 
 

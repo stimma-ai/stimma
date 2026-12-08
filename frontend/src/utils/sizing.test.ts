@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import {
   nearestAllowed, planCrop, planEdit, planFinalSize, planJob, fitEnvelope, envelopeFromSchema,
-  type Pair,
+  type Pair, type EditPlan,
 } from './sizing.ts'
 
 // One copy of the vectors, shared with backend/tests/test_sizing.py.
@@ -89,4 +89,54 @@ test('every offered edit level plans back to its native size', () => {
       }
     }
   }
+})
+
+// A Seedream-like envelope: 1:16 to 16:1, 0.88 to 16 MP.
+const seedream = (step: number) => envelopeFromSchema({
+  width: { minimum: 256, maximum: 8192, 'x-step': step, 'x-min-pixels': 921600, 'x-max-pixels': 16777216, 'x-min-aspect': 1 / 16, 'x-max-aspect': 16 },
+  height: { minimum: 256, maximum: 8192 },
+})!
+
+function inside(e: ReturnType<typeof seedream>, w: number, h: number): boolean {
+  return w % e.step === 0 && h % e.step === 0 && w >= e.minWidth && w <= e.maxWidth && h >= e.minHeight && h <= e.maxHeight
+    && w * h >= e.minPixels && w * h <= e.maxPixels && w / h >= e.minAspect - 1e-12 && w / h <= e.maxAspect + 1e-12
+}
+
+test('envelope fit never leaves an aspect bound after rounding (256×4160 on a 1:16 model)', () => {
+  for (const step of [16, 1]) {
+    const e = seedream(step)
+    const fit = fitEnvelope(e, 256, 4160)
+    assert.ok(inside(e, fit.width, fit.height), `step ${step}: ${fit.width}x${fit.height}`)
+    assert.ok(fit.height / fit.width <= 16 + 1e-12)
+  }
+  assert.deepEqual(fitEnvelope(seedream(16), 256, 4160), { width: 256, height: 4096, aspectClamped: true })
+})
+
+test('envelope fit lands inside every bound across many sizes, at step 16 and step 1', () => {
+  let s = 11
+  const r = () => { s = (s * 1103515245 + 12345) % 2147483648; return s }
+  for (const step of [16, 1]) {
+    const e = seedream(step)
+    for (let i = 0; i < 400; i++) {
+      const w = 32 + r() % 12000, h = 32 + r() % 12000
+      const fit = fitEnvelope(e, w, h)
+      assert.ok(inside(e, fit.width, fit.height), `step ${step}: ${w}x${h} -> ${fit.width}x${fit.height}`)
+    }
+  }
+})
+
+// GPT Image 2.5-like envelope: up to 3:1.
+const gpt = envelopeFromSchema({
+  width: { minimum: 16, maximum: 3840, 'x-step': 16, 'x-min-pixels': 655360, 'x-max-pixels': 8294400, 'x-min-aspect': 1 / 3, 'x-max-aspect': 3 },
+  height: { minimum: 16, maximum: 3840 },
+})!
+
+test('envelope frame edits trim a sliver but pad a shape far past the bound', () => {
+  const sliver = planJob([3100, 1000], [3100, 1000], null, gpt)! as EditPlan
+  assert.equal(sliver.mode, 'trim')
+  const far = planJob([5000, 1000], [5000, 1000], null, gpt)! as EditPlan
+  assert.equal(far.mode, 'pad')
+  const [fw, fh] = planFinalSize(far)
+  assert.ok(Math.abs(fw / fh - 5) < 0.02, `${fw}x${fh}`)
+  assert.ok(inside(gpt as any, far.request[0], far.request[1]))
 })

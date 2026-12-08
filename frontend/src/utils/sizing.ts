@@ -199,24 +199,44 @@ export function fitEnvelope(env: Envelope, w: number, h: number): EnvelopeFit {
   const up = Math.max(1, env.minWidth / fw, env.minHeight / fh)
   fw *= up; fh *= up
 
-  const step = env.step
-  const lo = (v: number, min: number) => Math.max(Math.ceil(min / step) * step, v)
-  const hi = (v: number, max: number) => Math.min(Math.floor(max / step) * step, v)
-  const axis = (v: number, min: number, max: number, round: (x: number) => number) =>
-    hi(lo(round(v / step) * step, min), max)
-  let rw = axis(fw, env.minWidth, env.maxWidth, Math.round)
-  let rh = axis(fh, env.minHeight, env.maxHeight, Math.round)
-  if (rw * rh > env.maxPixels) {
-    rw = axis(fw, env.minWidth, env.maxWidth, Math.floor)
-    rh = axis(fh, env.minHeight, env.maxHeight, Math.floor)
-  } else if (rw * rh < env.minPixels) {
-    rw = axis(fw, env.minWidth, env.maxWidth, Math.ceil)
-    rh = axis(fh, env.minHeight, env.maxHeight, Math.ceil)
-  }
-  // Rounding can push the shape a hair past an aspect bound; step back inside.
-  if (rw / rh > env.maxAspect + EPS && rw - step >= env.minWidth) rw -= step
-  if (rw / rh < env.minAspect - EPS && rh - step >= env.minHeight) rh -= step
+  // Pick the grid pair that meets every bound at once (axis, area and
+  // aspect) and comes closest to the ideal shape, then size.
+  const pick = gridPair(env, fw, fh, ratio)
+  const rw = pick ? pick[0] : fw
+  const rh = pick ? pick[1] : fh
   return { width: rw, height: rh, aspectClamped }
+}
+
+/**
+ * The step-grid pair inside the envelope closest to fw×fh at the given ratio.
+ * Searches widths near the ideal first, then the whole width range. Only
+ * division and multiplication feed the comparison, so the backend's copy of
+ * this rule picks the same pair.
+ */
+function gridPair(env: Envelope, fw: number, fh: number, ratio: number): Pair | null {
+  const step = env.step
+  const area = fw * fh
+  const wMin = Math.ceil(env.minWidth / step - 1e-9) * step
+  const wCap = Math.min(env.maxWidth, env.maxPixels / Math.max(env.minHeight, 1))
+  const wMax = Math.floor(wCap / step + 1e-9) * step
+  const scan = (from: number, to: number): Pair | null => {
+    let best: Pair | null = null
+    let bestCost = Infinity
+    for (let w = from; w <= to; w += step) {
+      const hLo = Math.max(env.minHeight, env.minPixels / w, w / env.maxAspect)
+      const hHi = Math.min(env.maxHeight, env.maxPixels / w, w / env.minAspect)
+      const lo = Math.ceil(hLo / step - 1e-9) * step
+      const hi = Math.floor(hHi / step + 1e-9) * step
+      if (lo > hi) continue
+      const h = Math.min(hi, Math.max(lo, Math.round(w / ratio / step) * step))
+      const cost = Math.abs(w / h / ratio - 1) + 0.25 * Math.abs((w * h) / area - 1)
+      if (cost < bestCost) { bestCost = cost; best = [w, h] }
+    }
+    return best
+  }
+  const near = scan(Math.max(wMin, Math.floor((fw * 0.75) / step) * step), Math.min(wMax, Math.ceil((fw * 1.34) / step) * step))
+  if (near || !Number.isFinite(wMax)) return near
+  return scan(wMin, wMax)
 }
 
 /**
