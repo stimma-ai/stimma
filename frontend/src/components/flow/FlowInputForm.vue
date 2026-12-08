@@ -20,17 +20,6 @@
         />
       </div>
 
-      <div v-if="res.hasAspectRatio" class="py-2.5">
-        <label class="block text-ctl font-semibold text-content-secondary mb-2">Aspect ratio</label>
-        <GeminiResolutionPicker
-          :aspect-ratio="String(values.aspect_ratio ?? '1:1')"
-          :image-size="String(values.image_size ?? '1K')"
-          :image-size-choices="imageSizeChoices"
-          @update:aspect-ratio="values.aspect_ratio = $event"
-          @update:image-size="setImageSize($event)"
-        />
-      </div>
-
       <div v-if="res.hasMegapixels" class="py-2.5">
         <label class="block text-ctl font-semibold text-content-secondary mb-2">Megapixels</label>
         <MegapixelsPicker
@@ -438,7 +427,6 @@ import SettingsDropdown from '../ui/SettingsDropdown.vue'
 import ScrubValue from '../ui/ScrubValue.vue'
 import ResolutionPicker from '../ResolutionPicker.vue'
 import MegapixelsPicker from '../generation/MegapixelsPicker.vue'
-import GeminiResolutionPicker from '../generation/GeminiResolutionPicker.vue'
 import UpscaleResolutionPicker from '../generation/UpscaleResolutionPicker.vue'
 import { detectResolutionControls, paramsConsumedByResolutionPickers } from '../../utils/resolutionControls'
 import { defaultResolutionPolicy, policyWithDims, resolveResolution, type ResolutionPolicy, type ImageDims } from '../../utils/resolutionPolicy'
@@ -620,7 +608,7 @@ const fields = computed<Field[]>(() => {
 })
 
 // ----- Resolution-family special controls (shared with ToolView) -----
-// Same detection ToolView uses, so a flow's width/height/megapixels/aspect_ratio/
+// Same detection ToolView uses, so a flow's width/height/megapixels/
 // upscale inputs render with the dedicated pickers here AND after freezing.
 const normalizedProps = computed<Record<string, any>>(() => {
   const schema = props.schema || {}
@@ -637,7 +625,6 @@ const visibleFields = computed(() => fields.value.filter((f) => !pickerConsumed.
 
 // The picker's follow-image tiles only make sense if the flow takes images.
 const hasReferenceImages = computed(() => 'input_images' in normalizedProps.value)
-const imageSizeChoices = computed<string[]>(() => normalizedProps.value.image_size?.enum || [])
 const megapixelsMin = computed<number | undefined>(() => normalizedProps.value.megapixels?.minimum)
 const megapixelsMax = computed<number | undefined>(() => normalizedProps.value.megapixels?.maximum)
 
@@ -680,12 +667,6 @@ function setDims(width: number, height: number) {
   values.width = width
   values.height = height
 }
-// Only persist image_size if the flow actually declares it — otherwise an
-// undeclared key would leak into the submitted values.
-function setImageSize(value: string) {
-  if ('image_size' in normalizedProps.value) values.image_size = value
-}
-
 // Upscale picker: a composite UI state ({mode, scaleFactor, targetResolution})
 // over the flow's scale_factor / resolution inputs. Mode is UI-only (kept out of
 // `values` so it isn't submitted to the flow).

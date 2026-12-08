@@ -12,7 +12,7 @@ import { nearestAllowed } from './sizing.ts'
  * Triggers are intentionally identical to what ToolView has always used:
  *  - width + height            -> ResolutionPicker            (name-based)
  *  - megapixels                -> MegapixelsPicker            (name-based)
- *  - aspect_ratio              -> GeminiResolutionPicker      (name-based)
+ *  - aspect_ratio              -> no picker: an ordinary dropdown
  *  - width.x-allowed-dimensions-> ResolutionPicker, list mode (hint-based)
  *  - scale_factor|resolution
  *      w/ x-control:
@@ -150,10 +150,6 @@ export function paramsConsumedByResolutionPickers(props: Props): Set<string> {
     consumed.add('height')
   }
   if (c.hasMegapixels) consumed.add('megapixels')
-  if (c.hasAspectRatio) {
-    consumed.add('aspect_ratio')
-    consumed.add('image_size')
-  }
   if (c.showUpscalePicker) {
     consumed.add('scale_factor')
     consumed.add('resolution')

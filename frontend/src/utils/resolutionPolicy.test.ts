@@ -225,3 +225,56 @@ test('size slider snaps to megapixel detents', () => {
   // A detent past a fractional maximum never snaps out of range.
   assert.ok(Math.abs(snapMpDetent(Math.log2(1.877), lo, Math.log2(1.905)) - 1.877) < 1e-9)
 })
+
+import { plannedShapes, plannedLevels, shapeChoices } from './resolutionPolicy.ts'
+
+// A Nano Banana 3-like image list: native shapes at 1K, 2K and 4K.
+const nb: [number, number][] = [
+  [1024, 1024], [1248, 832], [832, 1248], [1152, 864], [864, 1152], [1344, 756], [756, 1344],
+  [2048, 2048], [2496, 1664], [1664, 2496], [2336, 1752], [1752, 2336], [2720, 1530], [1530, 2720],
+  [4096, 4096], [4992, 3328], [3328, 4992], [4672, 3504], [3504, 4672], [5440, 3060], [3060, 5440],
+]
+const nbProps = { width: { default: 1024, 'x-allowed-dimensions': nb }, height: { default: 1024 } }
+const planned = { planned: true }
+
+test('planned list: shapes include those a minor crop can serve', () => {
+  const shapes = plannedShapes(nb)
+  for (const r of ['1:1', '4:3', '3:2', '16:9', '9:16', '5:4', '4:5']) assert.ok(shapes.includes(r), r)
+  assert.ok(!shapes.includes('21:9'))
+})
+
+test('planned list: a 2K pick stays 2K and shows its own size', () => {
+  const r = resolveResolution({ ratio: '16:9', mp: 4, tier: 1530, followShape: false, followSize: false }, null, nbProps, planned)
+  assert.deepEqual([r.width, r.height], [2720, 1530])
+  assert.deepEqual(r.output, [2720, 1530])
+  const sq = resolveResolution({ ratio: '1:1', mp: 4, tier: 2048, followShape: false, followSize: false }, null, nbProps, planned)
+  assert.deepEqual(sq.output, [2048, 2048])
+})
+
+test('planned list: a cropped shape offers one size per tier and shows the final size', () => {
+  const policy: ResolutionPolicy = { ratio: '5:4', mp: 1, tier: 1600, followShape: false, followSize: false }
+  const levels = plannedLevels(policy, null, nbProps)
+  assert.equal(levels.length, 3)
+  const r = resolveResolution(policy, null, nbProps, planned)
+  assert.ok(Math.abs(r.output[0] / r.output[1] - 1.25) < 0.01)
+  assert.deepEqual([r.width, r.height], r.output)
+})
+
+test('planned list: following the image makes it the frame, at the remembered tier', () => {
+  const policy: ResolutionPolicy = { ratio: '1:1', mp: 1, tier: 1024, followShape: true, followSize: false }
+  const r = resolveResolution(policy, { width: 3000, height: 1000 }, nbProps, planned)
+  assert.equal(r.shapeFromImage, true)
+  // 3:1 is past every native shape: the frame is padded and the output cropped back to 3:1.
+  assert.ok(Math.abs(r.output[0] / r.output[1] - 3) < 0.02)
+  assert.ok(Math.abs(r.width / r.height - 3) < 0.01)
+})
+
+test('envelope tools: shapes stay inside the aspect bounds and sizes inside the pixel bounds', () => {
+  const env = { width: { default: 1024, minimum: 256, maximum: 4096, 'x-step': 16, 'x-min-pixels': 655360, 'x-max-pixels': 4194304, 'x-min-aspect': 0.5, 'x-max-aspect': 2 }, height: { default: 1024, minimum: 256, maximum: 4096 } }
+  const shapes = shapeChoices(env, true)
+  assert.ok(!shapes.includes('21:9') && shapes.includes('16:9'))
+  const r = resolveResolution({ ratio: '16:9', mp: 16, tier: 0, followShape: false, followSize: false }, null, env, planned)
+  assert.ok(r.width * r.height <= 4194304)
+  assert.equal(r.width % 16, 0)
+  assert.ok(megapixelBounds(env, 1).max <= 4)
+})

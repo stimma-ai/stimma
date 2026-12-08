@@ -65,3 +65,28 @@ test('envelopeFromSchema ignores list and freeform tools', () => {
   assert.equal(envelopeFromSchema({ width: { 'x-allowed-dimensions': [[1024, 1024]] } }), null)
   assert.equal(envelopeFromSchema({ width: { minimum: 256 } }), null)
 })
+
+import { cropLevels, editLevels, planFinalSize as finalOf } from './sizing.ts'
+
+test('every offered crop level plans back to the size it shows', () => {
+  for (const [name, list] of Object.entries(vectors.lists) as [string, Pair[]][]) {
+    for (const [a, b] of [[1, 1], [4, 3], [3, 2], [16, 9], [21, 9], [9, 16], [5, 4], [2, 3]]) {
+      for (const level of cropLevels(list, a, b)) {
+        const plan = planCrop(list, level.target[0], level.target[1])
+        assert.deepEqual(finalOf(plan), level.final, `${name} ${a}:${b} ${level.target}`)
+        assert.ok(Math.abs(level.final[0] / level.final[1] - a / b) < 0.01 * (a / b) + 2 / level.final[1])
+      }
+    }
+  }
+})
+
+test('every offered edit level plans back to its native size', () => {
+  for (const [name, list] of Object.entries(vectors.lists) as [string, Pair[]][]) {
+    for (const [w, h] of [[1000, 1500], [1920, 1080], [3000, 1000], [777, 777], [600, 2400]]) {
+      for (const level of editLevels(list, w, h)) {
+        const plan = planEdit(list, w, h, level.target[0] * level.target[1])
+        assert.deepEqual(plan.request, level.request, `${name} ${w}x${h} ${level.target}`)
+      }
+    }
+  }
+})

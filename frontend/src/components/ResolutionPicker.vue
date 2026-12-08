@@ -132,7 +132,7 @@
         <div class="flex items-center gap-2 mt-4">
           <input v-no-autocorrect
             type="number"
-            :value="resolved.width"
+            :value="tiers ? resolved.output[0] : resolved.width"
             :disabled="!!tiers"
             :class="dimInputClass"
             @change="onTypedDims(Number(($event.target as HTMLInputElement).value), resolved.height)"
@@ -140,7 +140,7 @@
           <span class="text-content-muted">×</span>
           <input v-no-autocorrect
             type="number"
-            :value="resolved.height"
+            :value="tiers ? resolved.output[1] : resolved.height"
             :disabled="!!tiers"
             :class="dimInputClass"
             @change="onTypedDims(resolved.width, Number(($event.target as HTMLInputElement).value))"
@@ -160,8 +160,9 @@
 import { consumeEscape, isTopmostEscapeLayer } from '../utils/escapeLayers'
 import { ref, computed, watch, nextTick, onUnmounted } from 'vue'
 import {
-  RATIO_CHOICES,
   resolveResolution,
+  shapeChoices,
+  plannedLevels,
   ratioValue,
   formatMegapixels,
   formatTier,
@@ -191,6 +192,8 @@ const props = withDefaults(defineProps<{
   armedText?: string
   /** How list-constrained sizes are labelled: '720p' for video, '1.6MP' for images. */
   sizeStyle?: 'tier' | 'mp'
+  /** Image jobs planned by the shared sizing rules: list tools offer crop shapes and edit sizes. */
+  planned?: boolean
 }>(), {
   image: null,
   hasImageInput: false,
@@ -199,6 +202,7 @@ const props = withDefaults(defineProps<{
   compact: false,
   armedText: '',
   sizeStyle: 'mp',
+  planned: false,
 })
 
 const emit = defineEmits<{
@@ -235,10 +239,10 @@ const sliderTicks = computed(() => {
   return ticks
 })
 
-const resolved = computed(() => resolveResolution(props.policy, props.image ?? null, props.schemaProps))
+const resolved = computed(() => resolveResolution(props.policy, props.image ?? null, props.schemaProps, { planned: props.planned }))
 const allowed = computed(() => detectResolutionControls(props.schemaProps).allowedDimensions)
 const tiers = computed(() => (allowed.value && allowed.value.length ? tierGroups(allowed.value) : null))
-const ratioChoices = computed<readonly string[]>(() => tiers.value ? tiers.value.map(g => g.ratio) : RATIO_CHOICES)
+const ratioChoices = computed<readonly string[]>(() => shapeChoices(props.schemaProps, props.planned))
 function tierLabel(shortEdge: number, pair?: [number, number]): string {
   if (props.sizeStyle === 'tier') return formatTier(shortEdge)
   return formatMegapixels(pair ? (pair[0] * pair[1]) / MP_UNIT : resolved.value.mp)
@@ -246,11 +250,16 @@ function tierLabel(shortEdge: number, pair?: [number, number]): string {
 /** Sizes offered at the current aspect, deduped by label. */
 const sizeOptions = computed(() => {
   if (!tiers.value) return []
-  const g = tiers.value.find(x => x.ratio === resolved.value.ratioLabel)
-  if (!g) return []
+  let finals: [number, number][]
+  if (props.planned) {
+    finals = plannedLevels(props.policy, props.image ?? null, props.schemaProps).map(l => l.final)
+  } else {
+    const g = tiers.value.find(x => x.ratio === resolved.value.ratioLabel)
+    finals = g ? g.pairs : []
+  }
   const seen = new Set<string>()
   const out: { tier: number; label: string }[] = []
-  for (const p of g.pairs) {
+  for (const p of finals) {
     const tier = Math.min(p[0], p[1])
     const label = tierLabel(tier, p)
     if (seen.has(label)) continue
@@ -261,12 +270,12 @@ const sizeOptions = computed(() => {
 })
 const hasImage = computed(() => !!(props.image && props.image.width > 0 && props.image.height > 0))
 
-const sizeLabel = computed(() => tiers.value ? tierLabel(resolved.value.tier ?? 0, [resolved.value.width, resolved.value.height]) : formatMegapixels(resolved.value.mp))
+const sizeLabel = computed(() => tiers.value ? tierLabel(resolved.value.tier ?? 0, resolved.value.output) : formatMegapixels(resolved.value.mp))
 // Preset pairs have a useful shape/size name; flexible dimensions are clearer
 // as the actual output pixels, without an approximate ratio or redundant area.
 const triggerValue = computed(() => tiers.value
   ? `${resolved.value.ratioLabel} · ${sizeLabel.value.replace('MP', ' MP')}`
-  : `${resolved.value.width} × ${resolved.value.height}`)
+  : `${resolved.value.output[0]} × ${resolved.value.output[1]}`)
 // The pill names the axis the reference image locks. With following armed but
 // no image yet, it has no fill.
 const lockTag = computed(() => {
@@ -285,7 +294,7 @@ const lockAspect = computed(() => {
 })
 // The glyph draws the real output shape inside its 24px frame (min 7px side).
 const glyph = computed(() => {
-  const w = resolved.value.width, h = resolved.value.height
+  const [w, h] = resolved.value.output
   const max = 15
   const [gw, gh] = !(w > 0) || !(h > 0) ? [max, max]
     : w >= h ? [max, Math.max(7, Math.round((h / w) * max))] : [Math.max(7, Math.round((w / h) * max)), max]

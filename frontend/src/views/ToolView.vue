@@ -439,16 +439,8 @@
               :has-image-input="!isFromScratch"
               :schema-props="parameterSchema?.properties"
               :size-style="outputsVideo ? 'tier' : 'mp'"
+              :planned="!outputsVideo"
               @update:policy="setResolutionPolicy"
-            />
-            <!-- Aspect ratio picker (for tools with aspect_ratio param) -->
-            <GeminiResolutionPicker
-              v-if="hasAspectRatio"
-              :aspect-ratio="modelParams.aspect_ratio || '1:1'"
-              :image-size="modelParams.image_size || '1K'"
-              :image-size-choices="imageSizeChoices"
-              @update:aspect-ratio="modelParams.aspect_ratio = $event"
-              @update:image-size="modelParams.image_size = $event"
             />
             <!-- Megapixels picker (for tools with megapixels param) -->
             <MegapixelsPicker
@@ -1483,7 +1475,6 @@ import { shouldPlayStageVideo } from '../utils/stageVideoPlayback'
 import { mobileAutoplayAllowed } from '../composables/useMobilePlaybackLifecycle'
 import {
   AIPromptEditor,
-  GeminiResolutionPicker,
   JobErrorModal,
   JobInfoModal,
   LoraPoolPanel,
@@ -4760,6 +4751,9 @@ const isMac = computed(() => navigator.platform.toUpperCase().indexOf('MAC') >= 
 
 
 const schemaPropsForResolution = computed(() => parameterSchema.value?.properties)
+// Image jobs are planned by the shared sizing rules (crop shapes, frame-aware
+// edits); video keeps the model's native sizes.
+const resolveOptions = computed(() => ({ planned: !outputsVideo.value }))
 
 const resolutionPolicy = computed<ResolutionPolicy>({
   get: () => {
@@ -4797,7 +4791,7 @@ function setResolutionPolicy(p: ResolutionPolicy) {
  */
 function applyResolutionPolicy() {
   if (!hasWidthHeight.value && !allowedDimensions.value) return
-  const r = resolveResolution(resolutionPolicy.value, drivingImage.value, schemaPropsForResolution.value)
+  const r = resolveResolution(resolutionPolicy.value, drivingImage.value, schemaPropsForResolution.value, resolveOptions.value)
   modelParams.value.width = r.width
   modelParams.value.height = r.height
 }
@@ -4824,7 +4818,7 @@ watch(() => [modelParams.value.width, modelParams.value.height], ([w, h]) => {
   if (!hasWidthHeight.value && !allowedDimensions.value) return
   const wn = Number(w), hn = Number(h)
   if (!(wn > 0) || !(hn > 0)) return
-  const r = resolveResolution(resolutionPolicy.value, drivingImage.value, schemaPropsForResolution.value)
+  const r = resolveResolution(resolutionPolicy.value, drivingImage.value, schemaPropsForResolution.value, resolveOptions.value)
   if (r.width === wn && r.height === hn) return
   uiState.value.resolutionPolicy = policyWithDims(resolutionPolicy.value, wn, hn)
 })
@@ -5023,7 +5017,7 @@ async function loadTool(forceReload = false, silent = false) {
   // picks the most square one).
   if (allowedDimensions.value) {
     const seed = defaultResolutionPolicy(parameterSchema.value?.properties, !isFromScratch.value)
-    const r = resolveResolution(seed, null, parameterSchema.value?.properties)
+    const r = resolveResolution(seed, null, parameterSchema.value?.properties, resolveOptions.value)
     modelParams.value.width = r.width
     modelParams.value.height = r.height
   }
@@ -5784,7 +5778,7 @@ async function handleHopToTool(targetTool: { full_tool_id: string; name: string 
       })),
       // Shape travels with the work; size stays with the target tool.
       ...((hasWidthHeight.value || allowedDimensions.value)
-        ? { size_policy: { ...carriedPolicy(resolutionPolicy.value, resolveResolution(resolutionPolicy.value, drivingImage.value, parameterSchema.value?.properties)), from: tool.value.name } }
+        ? { size_policy: { ...carriedPolicy(resolutionPolicy.value, resolveResolution(resolutionPolicy.value, drivingImage.value, parameterSchema.value?.properties, resolveOptions.value)), from: tool.value.name } }
         : {}),
       // Don't transfer sampling params - let target tool use its defaults
     }
