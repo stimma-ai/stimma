@@ -57,6 +57,10 @@ class OpenStackResponse(BaseModel):
     # Which save of the document this is; a later write names it to prove it
     # isn't overwriting a save it never saw.
     generation: int = 0
+    # The opened version's own stack, when that version is this document
+    # replayed over a newer render of its print (the print's controls changed
+    # outside the editor). The editor moves onto that render.
+    print_document: Optional[dict] = None
 
 
 class WriteDocumentRequest(BaseModel):
@@ -184,12 +188,26 @@ async def open_stack(
                     "base; falling back to the requested revision"
                 )
 
+    print_document = None
+    if stored is not None:
+        from scalable_image_bundle import load_print_edits
+
+        edits = await load_print_edits(session, media.id, get_current_profile())
+        edits_base = (edits.document.get("base") or {}) if edits is not None else {}
+        if (
+            edits is not None
+            and edits.working_document_id == document.id
+            and edits_base.get("media_id") != base_info.media_id
+        ):
+            print_document = edits.document
+
     return OpenStackResponse(
         document_id=document.id,
         base=base_info,
         document=stored,
         head_revision_id=asset.current_revision_id,
         generation=document.generation or 0,
+        print_document=print_document,
     )
 
 

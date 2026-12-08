@@ -352,6 +352,50 @@ def write_payload(path: Path, data: bytes) -> None:
         temp.unlink(missing_ok=True)
 
 
+def _payload_refs(value: Any) -> Iterable[str]:
+    """Every payload ref a stack document names, wherever it sits."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if isinstance(item, str) and key.endswith("_ref"):
+                yield item
+            else:
+                yield from _payload_refs(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _payload_refs(item)
+
+
+def snapshot_payloads(directory: Path, document: dict) -> dict[str, str]:
+    """Freeze the payloads a document names, as ``{ref: snapshot ref}``.
+
+    Some payloads are rewritten in place under a stable name (a Paint layer
+    takes every stroke). A saved version must replay the pixels it was saved
+    with, so each named payload gets a link to its current file. Writes replace
+    files rather than modify them, so the link keeps those bytes; a payload
+    that has not changed since the last save links to the same snapshot.
+    """
+    root = directory / "payloads"
+    snapshots: dict[str, str] = {}
+    for ref in set(_payload_refs(document)):
+        subdir, _, name = ref.rpartition("/")
+        if subdir not in ("", "payloads") or name.startswith("snap-"):
+            continue
+        try:
+            source = resolve_payload(root, name)
+            stat = source.stat()
+        except (ImageStackError, OSError):
+            continue
+        snapshot = f"snap-{stat.st_ino:x}-{stat.st_mtime_ns:x}{source.suffix}"
+        target = root / snapshot
+        if not target.exists():
+            try:
+                os.link(source, target)
+            except OSError:
+                shutil.copy2(source, target)
+        snapshots[ref] = f"payloads/{snapshot}"
+    return snapshots
+
+
 def write_render_cache(profile_id: str, path: Path, data: bytes) -> None:
     with profile_render_lock:
         profile = app_dirs.get_profile_dir(profile_id)

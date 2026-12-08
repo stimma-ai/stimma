@@ -21,13 +21,17 @@ from core.profile_context import get_current_profile
 from database import Asset, AssetRevision, MediaItem
 from scalable_image_bundle import (
     MAX_NAMED_PALETTES,
+    PrintEdits,
+    attach_print_edits,
     attach_scalable_source,
     clean_named_palettes,
     doodla_props_to_input_specs,
     list_available_fonts,
+    load_print_edits,
     load_scalable_source,
     merge_scalable_props,
     read_pinned_font_snapshots,
+    rebased_print_document,
     stored_render_sizing,
 )
 from scalable_image_worker import (
@@ -841,13 +845,16 @@ class StimmaDrawAPI:
         """Re-render an existing print with updated props, seed, or dimensions.
 
         ``palettes`` replaces the named palettes; left out, the source's carry forward.
+        A print edited in the image editor keeps its edits: they replay over the new render.
         """
         _check_palettes_shape(palettes)
         async with self._db_lock:
-            source_media_id = await _resolve_target_media_id(self._sdk, target, asset_id=asset_id)
+            target_media_id = await _resolve_target_media_id(self._sdk, target, asset_id=asset_id)
+            edits = await load_print_edits(self._sdk.session, target_media_id, get_current_profile())
+            source_media_id = edits.print_media_id if edits is not None else target_media_id
             loaded = await load_scalable_source(self._sdk.session, source_media_id, get_current_profile())
             if loaded is None:
-                raise ValueError(f"Media {source_media_id} is not a print.")
+                raise ValueError(f"Media {target_media_id} is not a print.")
 
             bundle = loaded.bundle
             source = str(bundle["program_source"])
@@ -879,8 +886,11 @@ class StimmaDrawAPI:
         font_snapshots = await read_pinned_font_snapshots(loaded)
         carry_palettes = palettes is None
         effective_palettes = bundle.get("palettes") if carry_palettes else palettes
+        if edits is not None:
+            from print_replay import ensure_window
+            ensure_window()
 
-        return await self._render_and_persist(
+        rendered = await self._render_and_persist(
             source=source,
             display_name=display_name,
             program_name=program_name,
@@ -900,6 +910,112 @@ class StimmaDrawAPI:
             palettes=effective_palettes,
             palettes_strict=not carry_palettes,
         )
+        if edits is None:
+            return rendered
+        return await self._replay_print_edits(edits, rendered, tags=tags)
+
+    async def _replay_print_edits(self, edits: PrintEdits, rendered: DrawResult, *, tags: list[str] | None) -> DrawResult:
+        """Replay an edited print's stack over its new base render and save that as the result."""
+        from asset_service import AssetServiceError, acquire_media_owner
+        from print_replay import replay_in_app
+        from routes.media import IMAGE_EDITOR_TOOL_ID
+
+        workspace_root = self._sdk.workspace_dir.resolve()
+        root_fd = open_confined_root_fd(self._sdk.workspace_dir)
+        try:
+            base_rel = Path(rendered.path)
+            try:
+                png_bytes = await replay_in_app(edited_media_id=edits.media_id, base_media_id=rendered.media_id)
+            except BaseException:
+                unlink_confined_path(root_fd, base_rel)
+                raise
+            out_path, rel_path = _reserve_unique_workspace_png(root_fd, workspace_root, f"{base_rel.stem}_edited")
+            try:
+                await _to_thread_with_dup_fd(_write_bytes_confined, root_fd, rel_path, png_bytes)
+                async with self._db_lock:
+                    base = await self._sdk.session.get(MediaItem, rendered.media_id)
+                    document = rebased_print_document(edits.document, base)
+
+                    async def _attach_edits(db_session, media_item: MediaItem) -> None:
+                        await attach_print_edits(
+                            db_session,
+                            media=media_item,
+                            profile_id=get_current_profile(),
+                            print_media_id=base.id,
+                            working_document_id=edits.working_document_id,
+                            document=document,
+                            payloads=edits.payloads,
+                        )
+                        try:
+                            # The editor moves onto this render when it next opens the asset.
+                            await acquire_media_owner(
+                                db_session,
+                                media_id=base.id,
+                                root_kind="working_document",
+                                root_id=str(edits.working_document_id),
+                                role="print_base",
+                                idempotency_key=f"print-base:{edits.working_document_id}:{base.id}",
+                            )
+                        except AssetServiceError:
+                            pass
+
+                    saved_raw = await save_workspace_file(
+                        session=self._sdk.session,
+                        path=str(out_path),
+                        workspace_dir=self._sdk.workspace_dir,
+                        save_tags=tags,
+                        provenance={
+                            "tool_id": IMAGE_EDITOR_TOOL_ID,
+                            "task_type": "image-to-image",
+                            "source_inputs": [{"media_id": base.id, "role": "source_image"}],
+                        },
+                        project_id=self._sdk.project_id,
+                        metadata_source="agent_v2_draw",
+                        materialize_asset=False,
+                        sources=[base.id],
+                        chat_id=self._sdk.chat_id,
+                        before_commit=_attach_edits,
+                        source_bytes=png_bytes,
+                    )
+                if saved_raw.startswith("Error:"):
+                    raise RuntimeError(saved_raw)
+                media_id = int(json.loads(saved_raw)["media_id"])
+            except BaseException:
+                unlink_confined_path(root_fd, rel_path)
+                raise
+            # The bare base render is in the library for the stack; the workspace keeps the result.
+            unlink_confined_path(root_fd, base_rel)
+        finally:
+            close_confined_root(root_fd)
+
+        from PIL import Image
+        import io
+        with Image.open(io.BytesIO(png_bytes)) as img:
+            width, height = img.size
+        result = DrawResult(
+            path=rel_path,
+            width=width,
+            height=height,
+            seed=rendered.seed,
+            tool_name=rendered.tool_name,
+            parameters=rendered.parameters,
+            duration_ms=rendered.duration_ms,
+            media_id=media_id,
+            task_type=rendered.task_type,
+            input_media_ids=[rendered.media_id],
+            facts=rendered.facts,
+            warnings=rendered.warnings,
+            dpi=rendered.dpi,
+            document_size=rendered.document_size,
+            physical=rendered.physical,
+            props_schema=rendered.props_schema,
+        )
+        results = self._sdk._tool_results
+        if rendered in results:
+            results[results.index(rendered)] = result
+        else:
+            results.append(result)
+        return result
 
     async def fetch(
         self,

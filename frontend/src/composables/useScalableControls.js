@@ -16,6 +16,9 @@ import { computed, reactive, ref, toValue, watch } from 'vue'
 import axios from 'axios'
 import { getApiBase } from '../apiConfig'
 import { getScalableSource } from '../utils/scalableImage'
+import {
+  canvasBlob, fetchPrintEdits, isEditedPrint, loadImage as loadPicture, replayPrintEdits, saveEditedPrintVersion,
+} from '../imageEditor/stack/printReplay'
 import { SCREEN_LONG_SIDE } from '../utils/imageTiers'
 import { makeStorageKey } from '../utils/storageKeys'
 import { docKeyFor, isServerMode, onNamespaceChange, syncedStorage, writeDoc } from '../utils/workspaceStore'
@@ -173,8 +176,12 @@ async function work(entry, edge) {
         { responseType: 'blob', signal: controller.signal },
       )
       const reported = Number(response.headers?.['x-render-ms'])
-      entry.times[edge] = Math.round(reported > 0 ? reported : performance.now() - started)
-      const url = URL.createObjectURL(response.data)
+      // An edited print previews its base; its edits replay over it here.
+      const picture = entry.edited && !controller.signal.aborted
+        ? await replayOver(entry, response.data)
+        : response.data
+      entry.times[edge] = Math.round(entry.edited || !(reported > 0) ? performance.now() - started : reported)
+      const url = URL.createObjectURL(picture)
       await loadImage(url)
       if (controller.signal.aborted || !isLive(entry)) {
         // Cancelled, or the draft let go, while the frame decoded.
@@ -195,6 +202,16 @@ async function work(entry, edge) {
     edge = entry.next
     // A small frame of the values now on screen, and the control at rest: sharpen.
     if (!edge && !entry.error && !entry.restTimer && entry.shownSerial === entry.serial && entry.shownEdge < entry.fullEdge) edge = entry.fullEdge
+  }
+}
+
+async function replayOver(entry, blob) {
+  const record = await fetchPrintEdits(entry.mediaId)
+  const baseUrl = URL.createObjectURL(blob)
+  try {
+    return await canvasBlob(await replayPrintEdits(record, await loadPicture(baseUrl)))
+  } finally {
+    URL.revokeObjectURL(baseUrl)
   }
 }
 
@@ -233,9 +250,9 @@ function valuesChanged(entry) {
   entry.restTimer = setTimeout(() => rested(entry), REST_MS)
 }
 
-function newDraft(assetId, mediaId, specs, base, renderCost, fullEdge = FULL_EDGE) {
+function newDraft(assetId, mediaId, specs, base, renderCost, fullEdge = FULL_EDGE, edited = false) {
   return {
-    assetId, specs, fullEdge,
+    assetId, specs, fullEdge, edited,
     // Undo: earlier and later states of the draft, as { values, palette }.
     past: [], future: [], lastKey: null, lastAt: 0,
     mediaId, base, values: {}, previewUrl: null, shownEdge: 0, shownSerial: -1, serial: 0,
@@ -266,6 +283,8 @@ export function useScalableControls(itemSource) {
   const saved = computed(() => savedProps(specs.value, source.value?.props))
   const palettes = computed(() => source.value?.palettes || [])
   const assetId = computed(() => assetKey(item.value))
+  // Edited in the image editor: a change re-renders the print and replays the edits.
+  const edited = computed(() => isEditedPrint(item.value))
 
   // A draft belongs to the version it started from.
   const draft = computed(() => {
@@ -294,7 +313,7 @@ export function useScalableControls(itemSource) {
     const mediaId = mediaKey(item.value)
     if (!drafts[key] || drafts[key].mediaId !== mediaId) {
       discard(key)
-      drafts[key] = newDraft(key, mediaId, specs.value, { ...saved.value }, source.value?.render_cost, boxEdges[key])
+      drafts[key] = newDraft(key, mediaId, specs.value, { ...saved.value }, source.value?.render_cost, boxEdges[key], edited.value)
     }
     return drafts[key]
   }
@@ -402,7 +421,9 @@ export function useScalableControls(itemSource) {
     entry.saving = true
     entry.saveRequest = (async () => {
       try {
-        const { data } = await axios.post(`${getApiBase()}/media/${entry.mediaId}/scalable-revision`, body)
+        const data = entry.edited
+          ? await saveEditedPrintVersion(entry.mediaId, { props: body.props, palette: body.palette, note: body.note, chatId })
+          : (await axios.post(`${getApiBase()}/media/${entry.mediaId}/scalable-revision`, body)).data
         // Only this draft is done; one started since on another version stays.
         if (drafts[key] === entry) discard(key)
         forgetStoredDraft(storageKey, entry.mediaId, submitted)
@@ -418,7 +439,7 @@ export function useScalableControls(itemSource) {
 
   return {
     source, specs, saved, values, palettes, applied, changedNames, changes, dirty, previewUrl, rendering, comparing, saving,
-    error, note, set, setMany, reset, compare, save, undo, redo, canUndo, canRedo,
+    error, note, edited, set, setMany, reset, compare, save, undo, redo, canUndo, canRedo,
   }
 }
 

@@ -19,6 +19,7 @@ import { getCachedPin } from '../../composables/usePinLock'
 import { getApiBase } from '../../apiConfig'
 import { newOpId } from './opId'
 import type {
+  DocumentBase,
   JournalEntry,
   ModelReferenceImage,
   Op,
@@ -33,6 +34,7 @@ import {
 } from './documentTerminology'
 import {
   captureCommittedState,
+  documentCommitStateHash,
   ensureCommittedState,
   hasUncommittedChanges,
 } from './commitState'
@@ -149,6 +151,8 @@ export function useStackDocument() {
       documentId: data.document_id,
       base: data.base,
       headRevisionId: data.head_revision_id,
+      // The opened version is this stack over a newer render of its print.
+      printDocument: (data.print_document ?? null) as StackDocument | null,
     }
   }
 
@@ -222,7 +226,7 @@ export function useStackDocument() {
    * Record the durable boundary between working persistence and an Asset
    * commit. Saving document.json or reloading the browser never calls this.
    */
-  function markCommitted(assetId?: number, revisionId?: number, autosave = false) {
+  function markCommitted(assetId?: number, revisionId?: number, autosave = false, committed?: StackDocument) {
     if (!doc.value) return
     if (assetId !== undefined && revisionId !== undefined) {
       doc.value.last_commit = {
@@ -231,8 +235,14 @@ export function useStackDocument() {
         ...(autosave ? { autosave: true } : {}),
       }
     }
-    captureCommittedState(doc.value)
-    dirtySinceSave.value = false
+    if (committed) {
+      // The state the version was rendered from; anything since stays unsaved.
+      doc.value.committed_state_hash = documentCommitStateHash(committed)
+      refreshUncommittedChanges()
+    } else {
+      captureCommittedState(doc.value)
+      dirtySinceSave.value = false
+    }
     schedulePersist()
   }
 
@@ -571,6 +581,24 @@ export function useStackDocument() {
   }
 
   /**
+   * Move the stack onto another render of its base: a print whose controls
+   * changed. Every edit replays over the new pixels; undo puts the old ones back.
+   */
+  function setBase(base: Partial<DocumentBase>) {
+    const d = doc.value
+    if (!d) return
+    const was = { base: { ...d.base } }
+    const next = { base: { ...d.base, ...base } }
+    if (JSON.stringify(was.base) === JSON.stringify(next.base)) return
+    record(
+      'set_base',
+      next,
+      was,
+      () => { d.base = { ...next.base } }
+    )
+  }
+
+  /**
    * Swap the whole document for another one, journaling the swap.
    *
    * For conversions, not for editing: a migration changes the base, the canvas
@@ -748,6 +776,7 @@ export function useStackDocument() {
     annotateLabel,
     setBlend,
     setOutput,
+    setBase,
     replaceDocument,
     touchOp,
     pickCandidate,

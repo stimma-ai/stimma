@@ -36,9 +36,21 @@ from scalable_image_worker import RENDER_FONTS_DIR
 
 SCALABLE_SOURCE_FORMAT = "scalable_image.source"
 SCALABLE_FONT_FORMAT = "scalable_image.font"
-SCALABLE_INTERNAL_FORMATS = frozenset({SCALABLE_SOURCE_FORMAT, SCALABLE_FONT_FORMAT})
+# An edited print: pixels from the image editor's stack over a print base.
+SCALABLE_EDITS_FORMAT = "scalable_image.edits"
+SCALABLE_INTERNAL_FORMATS = frozenset({SCALABLE_SOURCE_FORMAT, SCALABLE_FONT_FORMAT, SCALABLE_EDITS_FORMAT})
 SCALABLE_SOURCE_VERSION = 1
 SCALABLE_OWNER_ROOT_KIND = "scalable_image_media"
+
+
+PRINT_EDITS_VERSION = 1
+# Summary fields of the print base's source carried onto an edited print, so
+# its Controls show wherever a print's do. Never the program source.
+_PRINT_EDITS_SUMMARY_KEYS = (
+    "engine", "engine_version", "program_name", "document_width", "document_height",
+    "physical", "inch", "default_dpi", "render_sizing", "seed", "props", "props_schema",
+    "pinned_media", "palettes", "palette", "render_cost",
+)
 
 
 class ScalableSourceMissingInputError(RuntimeError):
@@ -738,6 +750,130 @@ async def load_scalable_source(
         staged_images=staged_images,
         pinned_fonts=pinned_fonts,
     )
+
+
+@dataclass
+class PrintEdits:
+    """An edited print: the image editor's stack replayed over a print base.
+
+    ``document`` is the stack document that made the edited pixels, its base
+    naming the print render (``base.media_id``) it sat on.
+    """
+    media_id: int
+    print_media_id: int
+    working_document_id: int
+    document: dict[str, Any]
+    # Payload refs the document names -> frozen copies made when it was saved.
+    payloads: dict[str, str] = field(default_factory=dict)
+    info: dict[str, Any] = field(default_factory=dict)
+
+
+async def print_source_summary(session: AsyncSession, media_id: int, profile_id: str) -> dict[str, Any] | None:
+    """A print's safe source summary (its sidecar info), or None when the media is not a print."""
+    companions = await companions_for_media(session, media_id, profile_id, include_paths=False)
+    return next(
+        (c for c in companions if c.get("format") == SCALABLE_SOURCE_FORMAT and c.get("status") == "available"),
+        None,
+    )
+
+
+async def attach_print_edits(
+    session: AsyncSession,
+    *,
+    media: MediaItem,
+    profile_id: str,
+    print_media_id: int,
+    working_document_id: int,
+    document: dict[str, Any],
+    payloads: dict[str, str] | None = None,
+) -> None:
+    """Record that ``media`` is the editor's stack over the print ``print_media_id``.
+
+    The sidecar's info mirrors the print's Controls summary; its file holds the
+    stack document. The print base is pinned for as long as the edited media lives.
+    """
+    summary = await print_source_summary(session, print_media_id, profile_id)
+    if summary is None:
+        raise ValueError(f"Media {print_media_id} is not a print")
+    payload = {
+        "version": PRINT_EDITS_VERSION,
+        "print_media_id": int(print_media_id),
+        "working_document_id": int(working_document_id),
+        "document": document,
+        "payloads": dict(payloads or {}),
+    }
+    # Key order kept as the editor wrote it: its state hash reads the document as text.
+    data = json.dumps(payload).encode("utf-8")
+    info: dict[str, Any] = {k: summary[k] for k in _PRINT_EDITS_SUMMARY_KEYS if summary.get(k) is not None}
+    info.update({
+        "format": SCALABLE_EDITS_FORMAT,
+        "format_version": PRINT_EDITS_VERSION,
+        "mime_type": "application/json",
+        "display_label": "Edited print",
+        "print_media_id": int(print_media_id),
+        "working_document_id": int(working_document_id),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "byte_size": len(data),
+        "descriptor": {"print_media_id": int(print_media_id)},
+    })
+    await attach_sidecars(
+        session,
+        media=media,
+        sidecars=[OutputSidecar(info=info, data=data)],
+        profile_id=profile_id,
+        allow_internal_scalable=True,
+    )
+    await acquire_media_owner(
+        session,
+        media_id=int(print_media_id),
+        root_kind=SCALABLE_OWNER_ROOT_KIND,
+        root_id=str(media.id),
+        role="print_base",
+        idempotency_key=f"scalable-print-base:{media.id}:{print_media_id}",
+        allow_deleted=True,
+    )
+
+
+async def load_print_edits(session: AsyncSession, media_id: int, profile_id: str) -> PrintEdits | None:
+    """The edited-print record on ``media_id``, or None for anything else."""
+    companions = await companions_for_media(session, media_id, profile_id, include_paths=True)
+    record = next(
+        (c for c in companions if c.get("format") == SCALABLE_EDITS_FORMAT and c.get("status") == "available"),
+        None,
+    )
+    if record is None or not record.get("file"):
+        return None
+    path = Path(record["file"])
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(await asyncio.to_thread(path.read_text, encoding="utf-8"))
+        info = {k: v for k, v in record.items() if k != "file"}
+        return PrintEdits(
+            media_id=int(media_id),
+            print_media_id=int(payload["print_media_id"]),
+            working_document_id=int(payload["working_document_id"]),
+            document=dict(payload["document"]),
+            payloads=dict(payload.get("payloads") or {}),
+            info=info,
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def rebased_print_document(document: dict[str, Any], base: MediaItem) -> dict[str, Any]:
+    """The stack document moved onto a new render of its print.
+
+    Only the base pixels change. Asset and revision name the lineage saves
+    commit against, and the document's size stays its coordinate space: a
+    render at another resolution is drawn into it, so every edit keeps its place.
+    """
+    out = json.loads(json.dumps(document))
+    base_ref = dict(out.get("base") or {})
+    base_ref.update(media_id=int(base.id), file_hash=base.file_hash)
+    base_ref.pop("payload_ref", None)
+    out["base"] = base_ref
+    return out
 
 
 def merge_scalable_props(

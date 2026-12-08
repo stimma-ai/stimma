@@ -14,10 +14,11 @@ import tempfile
 import time
 import uuid
 from collections import OrderedDict
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -29,14 +30,19 @@ from core.profile_context import get_current_profile
 from database import Asset, AssetRevision, Chat, ChatItem, MediaItem, MediaOwner
 from scalable_image_bundle import (
     LoadedScalableSource,
+    PrintEdits,
     ScalableSourceMissingInputError,
+    attach_print_edits,
     attach_scalable_source,
     clean_named_palettes,
     doodla_props_to_input_specs,
+    load_print_edits,
     load_scalable_source,
     matching_palette,
     merge_scalable_props,
+    print_source_summary,
     read_pinned_font_snapshots,
+    rebased_print_document,
     stored_render_sizing,
 )
 from scalable_image_worker import (
@@ -275,7 +281,9 @@ async def scalable_preview(
     # Order by arrival, before anything awaits.
     order = next(_preview_order)
     await _get_media_or_404(session, media_id)
-    loaded = await load_scalable_source_or_http(session, media_id, cached=True)
+    # An edited print previews its base; the app replays the edits over it.
+    print_media_id, _ = await _print_and_edits(session, media_id)
+    loaded = await load_scalable_source_or_http(session, print_media_id, cached=True)
     overlay = body.props or {}
     plain_ov, staged_ov, _ = await _resolve_prop_overrides(session, loaded, overlay)
     plain, staged, _ = merge_scalable_props(loaded, plain_ov, staged_ov)
@@ -348,39 +356,30 @@ class ScalableRevisionResponse(BaseModel):
     note: str
 
 
-@router.post("/media/{media_id}/scalable-revision", response_model=ScalableRevisionResponse)
-async def save_scalable_revision(
-    media_id: int,
-    body: ScalableRevisionRequest,
-    session: AsyncSession = Depends(get_db_session),
-):
-    """Render changed controls at the version's own size and save a new revision or asset."""
-    from asset_association_service import clear_asset_expiration
-    from asset_service import commit_revision, create_asset_from_media
-    from generation_metadata import build_parameters, dump_generation_metadata
-    from media_actions import EDITED, record_media_action
-    from upload_service import UploadError, UploadService
-    from utils.lineage import propagate_tool_lineage, record_lineage_from_inputs
+@dataclass
+class _Rendered:
+    """A print rendered with changed controls, not yet in the library."""
 
-    source_item = await _get_media_or_404(session, media_id)
-    source_revision = await _revision_of(session, media_id)
-    if source_revision is None:
-        raise HTTPException(status_code=400, detail="This image is not a saved version of an asset")
-    source_asset = await session.get(Asset, source_revision.asset_id)
-    if source_asset is None or source_asset.deleted_at is not None or source_asset.state != "active":
-        raise HTTPException(status_code=409, detail="The asset is unavailable")
-    chat = None
-    if body.chat_id is not None:
-        chat = await session.get(Chat, body.chat_id)
-        if chat is None or chat.deleted_at is not None:
-            raise HTTPException(status_code=404, detail="Chat not found")
+    png_bytes: bytes
+    resp: dict[str, Any]
+    render_ms: int
+    pinned: dict[str, Any]
+    sizing: dict[str, Any]
+    font_snapshots: list[tuple[str, bytes]]
 
-    loaded = await load_scalable_source_or_http(session, media_id, cached=True)
-    overlay = body.props or {}
+
+async def _render_with_controls(
+    session: AsyncSession,
+    *,
+    print_item: MediaItem,
+    loaded: LoadedScalableSource,
+    overlay: dict[str, Any],
+    error_media_id: int,
+) -> _Rendered:
+    """Render the print's program with ``overlay`` over its props, at its own size."""
     plain_ov, staged_ov, pinned_ov = await _resolve_prop_overrides(session, loaded, overlay)
     plain, staged, pinned = merge_scalable_props(loaded, plain_ov, staged_ov, pinned_ov)
-    bundle = loaded.bundle
-    sizing = stored_render_sizing(bundle, source_item.width)
+    sizing = stored_render_sizing(loaded.bundle, print_item.width)
     try:
         font_snapshots = await read_pinned_font_snapshots(loaded)
     except ScalableSourceMissingInputError:
@@ -388,26 +387,161 @@ async def save_scalable_revision(
             status_code=422,
             detail="This print is missing a required source asset or font and cannot be rendered.",
         )
-
     try:
         png_bytes, resp, render_ms = await _render_png(
             _worker_request(loaded, plain, staged, overlay, mode="render", **sizing),
             DEFAULT_RENDER_TIMEOUT,
         )
     except ScalableImageWorkerError as exc:
-        raise _worker_error_to_http(exc, media_id, "save")
+        raise _worker_error_to_http(exc, error_media_id, "save")
+    return _Rendered(
+        png_bytes=png_bytes, resp=resp, render_ms=render_ms, pinned=pinned,
+        sizing=sizing, font_snapshots=font_snapshots,
+    )
 
-    stem = Path(source_item.original_filename or source_item.file_path or f"image-{media_id}").stem
+
+async def _upload_png(png_bytes: bytes, source_item: MediaItem) -> int:
+    """Upload a PNG as library media (provisionally owned) and return its id."""
+    from upload_service import UploadError, UploadService
+
+    stem = Path(source_item.original_filename or source_item.file_path or f"image-{source_item.id}").stem
     try:
         uploaded, _ = await UploadService().upload_file(png_bytes, f"{stem}.png", materialize_asset=False)
     except UploadError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    return int(uploaded.id)
 
-    new_props_schema = bundle.get("props_schema") or {}
-    note = (body.note or "").strip() or DEFAULT_SAVE_NOTE
+
+async def _record_print(
+    session: AsyncSession,
+    *,
+    media: MediaItem,
+    rendered: _Rendered,
+    loaded: LoadedScalableSource,
+    rerender_source_id: int,
+    requested_palette: Optional[dict[str, Any]],
+) -> None:
+    """Provenance, lineage and the source bundle for a print rendered with changed controls."""
+    from generation_metadata import build_parameters, dump_generation_metadata
+    from utils.lineage import propagate_tool_lineage, record_lineage_from_inputs
+
+    resp = rendered.resp
+    bundle = loaded.bundle
+    # Provenance and lineage, as a re-render from the agent records them.
+    source_inputs: list[dict[str, Any]] = []
+    for prop_name, ref in rendered.pinned.items():
+        for mid in (ref if isinstance(ref, list) else [ref]):
+            if mid is not None:
+                source_inputs.append({"media_id": int(mid), "role": f"prop:{prop_name}"})
+    source_inputs.append({"media_id": rerender_source_id, "role": "rerender_source"})
+    params = dict(resp.get("resolved_props") or {})
+    params["program_name"] = resp.get("program_name")
+    if resp.get("dpi") is not None:
+        params["dpi"] = resp["dpi"]
+    seed = params.pop("seed", resp.get("seed"))
+    media.tool_id = SCALABLE_TOOL_ID
+    media.generation_metadata = dump_generation_metadata(
+        task_type=SCALABLE_TOOL_ID,
+        source="stimma",
+        tool_id=SCALABLE_TOOL_ID,
+        parameters=build_parameters(params, **({"seed": seed} if seed is not None else {})),
+        source_inputs=source_inputs,
+    )
+    await record_lineage_from_inputs(session, media.id, source_inputs, SCALABLE_TOOL_ID)
+    await propagate_tool_lineage(
+        session, media.id, [s["media_id"] for s in source_inputs], own_tool_id=SCALABLE_TOOL_ID,
+    )
+
+    new_props_schema = doodla_props_to_input_specs(resp.get("dd_props") or []) or (bundle.get("props_schema") or {})
+    # A browsed palette, or the source's own when none is given, is kept
+    # only while its colors are still the color props' values.
+    if requested_palette is None:
+        requested_palette = bundle.get("palette")
+    palette = matching_palette(requested_palette, resp.get("resolved_props") or {}, new_props_schema)
+    await attach_scalable_source(
+        session,
+        media=media,
+        profile_id=get_current_profile(),
+        program_source=str(bundle["program_source"]),
+        filename=str(bundle.get("filename") or "program.py"),
+        worker_result=resp,
+        pinned_media=rendered.pinned,
+        font_snapshots=rendered.font_snapshots,
+        render_sizing=rendered.sizing,
+        palettes=clean_named_palettes(bundle.get("palettes"), new_props_schema, strict=False),
+        palette=palette,
+        render_cost={"ms": rendered.render_ms, "width": int(resp["width"]), "height": int(resp["height"])},
+    )
+
+
+async def _drop_provisional_owner(session: AsyncSession, media_id: int) -> None:
+    provisional = list(await session.scalars(
+        select(MediaOwner).where(
+            MediaOwner.media_id == media_id,
+            MediaOwner.root_kind == "upload",
+            MediaOwner.root_id == str(media_id),
+            MediaOwner.deleted_at.is_(None),
+        )
+    ))
+    for owner in provisional:
+        await session.delete(owner)
+
+
+async def _source_version(session: AsyncSession, media_id: int) -> tuple[MediaItem, AssetRevision, Asset]:
+    """The media a control change starts from, and its revision and asset."""
+    source_item = await _get_media_or_404(session, media_id)
+    source_revision = await _revision_of(session, media_id)
+    if source_revision is None:
+        raise HTTPException(status_code=400, detail="This image is not a saved version of an asset")
+    source_asset = await session.get(Asset, source_revision.asset_id)
+    if source_asset is None or source_asset.deleted_at is not None or source_asset.state != "active":
+        raise HTTPException(status_code=409, detail="The asset is unavailable")
+    return source_item, source_revision, source_asset
+
+
+async def _live_chat(session: AsyncSession, chat_id: Optional[int], *, fresh: bool = False) -> Optional[Chat]:
+    if chat_id is None:
+        return None
+    chat = await session.get(Chat, chat_id, populate_existing=fresh)
+    if chat is None or chat.deleted_at is not None:
+        raise HTTPException(status_code=404, detail="Chat not found")
+    return chat
+
+
+@dataclass
+class _Committed:
+    target_asset: Any
+    committed: Any
+    note: str
+    display_item: Any = None
+    new_asset_project_ids: list[int] = field(default_factory=list)
+
+
+async def _commit_version(
+    session: AsyncSession,
+    *,
+    media: MediaItem,
+    source_media_id: int,
+    source_asset: Asset,
+    source_revision: AssetRevision,
+    note: str,
+    as_new_asset: bool,
+    chat: Optional[Chat],
+    origin: str,
+    origin_type: str,
+    before_commit=None,
+) -> _Committed:
+    """Commit ``media`` as the next version of the asset (or a new asset) and commit the session.
+
+    Takes the asset's writer lock, as save-edit does, only after the upload,
+    then judges availability and "From version N" on fresh rows. Rolls back
+    and raises on failure.
+    """
+    from asset_association_service import clear_asset_expiration
+    from asset_service import commit_revision, create_asset_from_media
+    from media_actions import EDITED, record_media_action
+
     try:
-        # As save-edit does: take the asset's writer lock only after the upload,
-        # then judge availability and "From version N" on fresh rows.
         from routes.media import _lock_editor_asset
 
         source_asset = await _lock_editor_asset(session, source_revision.asset_id)
@@ -416,71 +550,23 @@ async def save_scalable_revision(
         source_revision = await session.get(AssetRevision, source_revision.id, populate_existing=True)
         if source_revision is None or source_revision.deleted_at is not None:
             raise HTTPException(status_code=409, detail="This version is no longer available")
-        if not body.as_new_asset and source_asset.current_revision_id != source_revision.id:
+        if not as_new_asset and source_asset.current_revision_id != source_revision.id:
             note = f"From version {source_revision.revision_number} · {note}"
         if chat is not None:
-            chat = await session.get(Chat, chat.id, populate_existing=True)
-            if chat is None or chat.deleted_at is not None:
-                raise HTTPException(status_code=404, detail="Chat not found")
+            chat = await _live_chat(session, chat.id, fresh=True)
 
-        media = await session.get(MediaItem, uploaded.id)
-        if media is None:
-            raise RuntimeError(f"Media item {uploaded.id} not found after upload")
-
-        # Provenance and lineage, as a re-render from the agent records them.
-        source_inputs: list[dict[str, Any]] = []
-        for prop_name, ref in pinned.items():
-            for mid in (ref if isinstance(ref, list) else [ref]):
-                if mid is not None:
-                    source_inputs.append({"media_id": int(mid), "role": f"prop:{prop_name}"})
-        source_inputs.append({"media_id": media_id, "role": "rerender_source"})
-        params = dict(resp.get("resolved_props") or {})
-        params["program_name"] = resp.get("program_name")
-        if resp.get("dpi") is not None:
-            params["dpi"] = resp["dpi"]
-        seed = params.pop("seed", resp.get("seed"))
-        media.tool_id = SCALABLE_TOOL_ID
-        media.generation_metadata = dump_generation_metadata(
-            task_type=SCALABLE_TOOL_ID,
-            source="stimma",
-            tool_id=SCALABLE_TOOL_ID,
-            parameters=build_parameters(params, **({"seed": seed} if seed is not None else {})),
-            source_inputs=source_inputs,
-        )
-        await record_lineage_from_inputs(session, media.id, source_inputs, SCALABLE_TOOL_ID)
-        await propagate_tool_lineage(
-            session, media.id, [s["media_id"] for s in source_inputs], own_tool_id=SCALABLE_TOOL_ID,
-        )
-
-        new_props_schema = doodla_props_to_input_specs(resp.get("dd_props") or []) or new_props_schema
-        # A browsed palette, or the source's own when none is given, is kept
-        # only while its colors are still the color props' values.
-        requested_palette = body.palette.model_dump() if body.palette is not None else bundle.get("palette")
-        palette = matching_palette(requested_palette, resp.get("resolved_props") or {}, new_props_schema)
-        await attach_scalable_source(
-            session,
-            media=media,
-            profile_id=get_current_profile(),
-            program_source=str(bundle["program_source"]),
-            filename=str(bundle.get("filename") or "program.py"),
-            worker_result=resp,
-            pinned_media=pinned,
-            font_snapshots=font_snapshots,
-            render_sizing=sizing,
-            palettes=clean_named_palettes(bundle.get("palettes"), new_props_schema, strict=False),
-            palette=palette,
-            render_cost={"ms": render_ms, "width": int(resp["width"]), "height": int(resp["height"])},
-        )
+        if before_commit is not None:
+            await before_commit(source_revision)
 
         await clear_asset_expiration(session, source_asset.id)
         new_asset_project_ids: list[int] = []
-        if body.as_new_asset:
+        if as_new_asset:
             target_asset = await create_asset_from_media(
                 session,
                 media_id=media.id,
-                origin_type="scalable_controls_save_as_new",
+                origin_type=origin_type,
                 origin_id=str(source_asset.id),
-                idempotency_key=f"scalable-controls:{media.id}:new-asset",
+                idempotency_key=f"{origin}:{media.id}:new-asset",
             )
             committed = await session.get(AssetRevision, target_asset.current_revision_id)
             committed.note = note
@@ -494,23 +580,14 @@ async def save_scalable_revision(
                 media_id=media.id,
                 parent_revision_id=source_revision.id,
                 note=note,
-                idempotency_key=f"scalable-controls:{media.id}:revision",
+                idempotency_key=f"{origin}:{media.id}:revision",
             )
             target_asset = source_asset
 
-        provisional = list(await session.scalars(
-            select(MediaOwner).where(
-                MediaOwner.media_id == media.id,
-                MediaOwner.root_kind == "upload",
-                MediaOwner.root_id == str(media.id),
-                MediaOwner.deleted_at.is_(None),
-            )
-        ))
-        for owner in provisional:
-            await session.delete(owner)
+        await _drop_provisional_owner(session, media.id)
         await record_media_action(
-            session, EDITED, media_id=media_id, asset_id=source_asset.id,
-            detail={"result_media_id": media.id, "save_as_new": body.as_new_asset},
+            session, EDITED, media_id=source_media_id, asset_id=source_asset.id,
+            detail={"result_media_id": media.id, "save_as_new": as_new_asset},
         )
         display_item = None
         if chat is not None:
@@ -554,34 +631,319 @@ async def save_scalable_revision(
         raise
     except Exception as exc:
         await session.rollback()
-        log.error(f"Failed to save Scalable Image version: {exc}", exc_info=True)
+        log.error(f"Failed to save print version: {exc}", exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to save the new version") from exc
-
-    result = ScalableRevisionResponse(
-        asset_id=target_asset.id,
-        revision_id=committed.id,
-        media_id=media.id,
-        revision_number=committed.revision_number,
+    return _Committed(
+        target_asset=target_asset,
+        committed=committed,
         note=note,
+        display_item=display_item,
+        new_asset_project_ids=new_asset_project_ids,
     )
 
-    if display_item is not None:
-        await ws_manager.broadcast("chat_item_created", {"chat_id": chat.id, "item": display_item.to_dict()})
+
+async def _announce_version(done: _Committed, *, media_id: int, as_new_asset: bool, chat_id: Optional[int]) -> ScalableRevisionResponse:
+    target_asset, committed = done.target_asset, done.committed
+    if done.display_item is not None:
+        await ws_manager.broadcast("chat_item_created", {"chat_id": chat_id, "item": done.display_item.to_dict()})
         if target_asset.expires_at is not None:
             from utils.background_tasks import notify_asset_expiration_changed
 
             notify_asset_expiration_changed()
     await ws_manager.broadcast(
-        "asset_created" if body.as_new_asset else "asset_current_revision_changed",
-        {"asset_id": target_asset.id, "revision_id": committed.id, "media_id": media.id},
+        "asset_created" if as_new_asset else "asset_current_revision_changed",
+        {"asset_id": target_asset.id, "revision_id": committed.id, "media_id": media_id},
     )
-    if body.as_new_asset:
+    if as_new_asset:
         from project_service import broadcast_project_assets_changed
-        for pid in new_asset_project_ids:
+        for pid in done.new_asset_project_ids:
             await broadcast_project_assets_changed(
-                pid, asset_ids=[target_asset.id], media_ids=[media.id], action="added",
+                pid, asset_ids=[target_asset.id], media_ids=[media_id], action="added",
             )
-    return result
+    return ScalableRevisionResponse(
+        asset_id=target_asset.id,
+        revision_id=committed.id,
+        media_id=media_id,
+        revision_number=committed.revision_number,
+        note=done.note,
+    )
+
+
+@router.post("/media/{media_id}/scalable-revision", response_model=ScalableRevisionResponse)
+async def save_scalable_revision(
+    media_id: int,
+    body: ScalableRevisionRequest,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Render changed controls at the version's own size and save a new revision or asset."""
+    source_item, source_revision, source_asset = await _source_version(session, media_id)
+    chat = await _live_chat(session, body.chat_id)
+
+    loaded = await load_scalable_source_or_http(session, media_id, cached=True)
+    rendered = await _render_with_controls(
+        session, print_item=source_item, loaded=loaded, overlay=body.props or {}, error_media_id=media_id,
+    )
+    new_media_id = await _upload_png(rendered.png_bytes, source_item)
+    note = (body.note or "").strip() or DEFAULT_SAVE_NOTE
+
+    async def record(_revision: AssetRevision) -> None:
+        media = await session.get(MediaItem, new_media_id)
+        if media is None:
+            raise RuntimeError(f"Media item {new_media_id} not found after upload")
+        await _record_print(
+            session,
+            media=media,
+            rendered=rendered,
+            loaded=loaded,
+            rerender_source_id=media_id,
+            requested_palette=body.palette.model_dump() if body.palette is not None else None,
+        )
+
+    media = await session.get(MediaItem, new_media_id)
+    done = await _commit_version(
+        session,
+        media=media,
+        source_media_id=media_id,
+        source_asset=source_asset,
+        source_revision=source_revision,
+        note=note,
+        as_new_asset=body.as_new_asset,
+        chat=chat,
+        origin="scalable-controls",
+        origin_type="scalable_controls_save_as_new",
+        before_commit=record,
+    )
+    return await _announce_version(done, media_id=new_media_id, as_new_asset=body.as_new_asset, chat_id=body.chat_id)
+
+
+# ---------------------------------------------------------------------------
+# Edited prints: a new print base, and the editor's stack replayed over it
+# ---------------------------------------------------------------------------
+
+
+async def _print_and_edits(
+    session: AsyncSession, media_id: int,
+) -> tuple[int, Optional[PrintEdits]]:
+    """The print whose program draws ``media_id``: itself, or an edited print's base."""
+    edits = await load_print_edits(session, media_id, get_current_profile())
+    return (edits.print_media_id if edits is not None else int(media_id)), edits
+
+
+class PrintBaseRequest(BaseModel):
+    props: dict[str, Any] = {}
+    palette: Optional[BrowsedPalette] = None
+    # The editor's stack document the new base is for; an edited print names its own.
+    working_document_id: Optional[int] = None
+
+
+class PrintBaseResponse(BaseModel):
+    media_id: int
+    file_hash: str
+    width: int
+    height: int
+
+
+@router.post("/media/{media_id}/print-base", response_model=PrintBaseResponse)
+async def render_print_base(
+    media_id: int,
+    body: PrintBaseRequest,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Render a print (or an edited print's base) with changed controls, for a stack to sit on.
+
+    The render is a print in its own right but not a version: the stack
+    document it belongs to keeps it, and the edited version made from it pins it.
+    """
+    import image_stack_service as stack_service
+    from asset_service import acquire_media_owner
+    from database import WorkingDocument
+
+    await _get_media_or_404(session, media_id)
+    print_media_id, edits = await _print_and_edits(session, media_id)
+    document_id = edits.working_document_id if edits is not None else body.working_document_id
+    if document_id is None:
+        raise HTTPException(status_code=400, detail="Name the edit document this print is for")
+    document = await session.get(WorkingDocument, document_id)
+    if document is None or document.deleted_at is not None or document.editor_type != stack_service.EDITOR_TYPE:
+        raise HTTPException(status_code=404, detail="Stack document not found")
+
+    print_item = await _get_media_or_404(session, print_media_id)
+    loaded = await load_scalable_source_or_http(session, print_media_id, cached=True)
+    rendered = await _render_with_controls(
+        session, print_item=print_item, loaded=loaded, overlay=body.props or {}, error_media_id=media_id,
+    )
+    new_media_id = await _upload_png(rendered.png_bytes, print_item)
+    try:
+        media = await session.get(MediaItem, new_media_id)
+        await _record_print(
+            session,
+            media=media,
+            rendered=rendered,
+            loaded=loaded,
+            rerender_source_id=print_media_id,
+            requested_palette=body.palette.model_dump() if body.palette is not None else None,
+        )
+        await acquire_media_owner(
+            session,
+            media_id=media.id,
+            root_kind="working_document",
+            root_id=str(document.id),
+            role="print_base",
+            idempotency_key=f"print-base:{document.id}:{media.id}",
+        )
+        await _drop_provisional_owner(session, media.id)
+        await session.commit()
+    except HTTPException:
+        await session.rollback()
+        raise
+    except Exception as exc:
+        await session.rollback()
+        log.error(f"Failed to render print base: {exc}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to render the print") from exc
+    return PrintBaseResponse(
+        media_id=media.id, file_hash=media.file_hash, width=int(media.width or 0), height=int(media.height or 0),
+    )
+
+
+@router.get("/media/{media_id}/print-edits")
+async def get_print_edits(media_id: int, session: AsyncSession = Depends(get_db_session)):
+    """An edited print's stack: the document and the print base it sits on."""
+    await _get_media_or_404(session, media_id)
+    edits = await load_print_edits(session, media_id, get_current_profile())
+    if edits is None:
+        raise HTTPException(status_code=404, detail="Not an edited print")
+    return {
+        "media_id": edits.media_id,
+        "print_media_id": edits.print_media_id,
+        "working_document_id": edits.working_document_id,
+        "document": edits.document,
+        "payloads": edits.payloads,
+    }
+
+
+async def _edited_print_media(
+    session: AsyncSession,
+    *,
+    png_bytes: bytes,
+    edits: PrintEdits,
+    base: MediaItem,
+    name_from: MediaItem,
+) -> tuple[int, dict[str, Any]]:
+    """Upload an edited print's replayed pixels; return the media id and its rebased document."""
+    if await print_source_summary(session, base.id, get_current_profile()) is None:
+        raise HTTPException(status_code=422, detail="The new base is not a print")
+    return await _upload_png(png_bytes, name_from), rebased_print_document(edits.document, base)
+
+
+async def record_edited_print(
+    session: AsyncSession,
+    *,
+    media: MediaItem,
+    base: MediaItem,
+    document: dict[str, Any],
+    working_document_id: int,
+    payloads: dict[str, str],
+) -> None:
+    """Provenance, lineage and the edits record for an edited print's pixels."""
+    from generation_metadata import dump_generation_metadata
+    from routes.media import IMAGE_EDITOR_TOOL_ID
+    from utils.lineage import propagate_tool_lineage, record_lineage
+
+    await record_lineage(session=session, media_id=media.id, source_media_ids=[base.id], task_type="image-to-image")
+    media.tool_id = IMAGE_EDITOR_TOOL_ID
+    await propagate_tool_lineage(session, media.id, [base.id], own_tool_id=IMAGE_EDITOR_TOOL_ID)
+    media.generation_metadata = dump_generation_metadata(
+        task_type="image-to-image",
+        source="stimma",
+        tool_id=IMAGE_EDITOR_TOOL_ID,
+        source_inputs=[{"media_id": base.id, "role": "source_image"}],
+    )
+    await attach_print_edits(
+        session,
+        media=media,
+        profile_id=get_current_profile(),
+        print_media_id=base.id,
+        working_document_id=working_document_id,
+        document=document,
+        payloads=payloads,
+    )
+
+
+@router.post("/media/{media_id}/print-edit-revision", response_model=ScalableRevisionResponse)
+async def save_edited_print_revision(
+    media_id: int,
+    file: UploadFile,
+    base_media_id: int = Form(...),
+    note: str = Form(""),
+    chat_id: Optional[int] = Form(None),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Save an edited print whose controls changed: the stack replayed over a new print base.
+
+    ``file`` is the replay (made in the app, where the editor's compositor
+    lives) and ``base_media_id`` the print render it was replayed over.
+    """
+    source_item, source_revision, source_asset = await _source_version(session, media_id)
+    edits = await load_print_edits(session, media_id, get_current_profile())
+    if edits is None:
+        raise HTTPException(status_code=400, detail="Not an edited print")
+    chat = await _live_chat(session, chat_id)
+    base = await _get_media_or_404(session, base_media_id)
+    new_media_id, document = await _edited_print_media(
+        session, png_bytes=await file.read(), edits=edits, base=base, name_from=source_item,
+    )
+
+    async def record(_revision: AssetRevision) -> None:
+        media = await session.get(MediaItem, new_media_id)
+        if media is None:
+            raise RuntimeError(f"Media item {new_media_id} not found after upload")
+        await record_edited_print(
+            session, media=media, base=base, document=document,
+            working_document_id=edits.working_document_id, payloads=edits.payloads,
+        )
+
+    media = await session.get(MediaItem, new_media_id)
+    done = await _commit_version(
+        session,
+        media=media,
+        source_media_id=media_id,
+        source_asset=source_asset,
+        source_revision=source_revision,
+        note=(note or "").strip() or DEFAULT_SAVE_NOTE,
+        as_new_asset=False,
+        chat=chat,
+        origin="print-edits",
+        origin_type="print_edits_save_as_new",
+        before_commit=record,
+    )
+    return await _announce_version(done, media_id=new_media_id, as_new_asset=False, chat_id=chat_id)
+
+
+class PrintReplayFailed(BaseModel):
+    detail: str = ""
+
+
+@router.post("/print-replay/{request_id}")
+async def deliver_print_replay(request_id: str, file: UploadFile):
+    """A window's replay of an edited print the server asked for. The first one wins."""
+    import print_replay
+
+    data = await file.read()
+    if not data.startswith(b"\x89PNG"):
+        raise HTTPException(status_code=422, detail="Expected a PNG")
+    if not print_replay.deliver(request_id, data):
+        raise HTTPException(status_code=409, detail="Nothing is waiting for this replay")
+    return {"ok": True}
+
+
+@router.post("/print-replay/{request_id}/failed")
+async def fail_print_replay(request_id: str, body: PrintReplayFailed):
+    """A window could not replay the edits; the request stops waiting."""
+    import print_replay
+
+    if not print_replay.fail(request_id, body.detail):
+        raise HTTPException(status_code=409, detail="Nothing is waiting for this replay")
+    return {"ok": True}
 
 
 # ---------------------------------------------------------------------------

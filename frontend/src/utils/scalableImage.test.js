@@ -150,3 +150,11 @@ test('user-facing components never mention doodla', () => {
     assert.equal(/\bdoodla\b/i.test(content), false, `${rel} must not contain user-facing word "doodla"`)
   }
 })
+
+test('an edited print shows its print\'s controls summary', () => {
+  const edits = { format: 'scalable_image.edits', status: 'available', props_schema: { ground: {} }, print_media_id: 4 }
+  assert.equal(getScalableSource({ sidecars: [edits] }), edits)
+  const own = { format: 'scalable_image.source', status: 'available' }
+  assert.equal(getScalableSource({ sidecars: [edits, own] }), own)
+  assert.equal(getScalableSource({ sidecars: [{ ...edits, status: 'unavailable' }] }), null)
+})

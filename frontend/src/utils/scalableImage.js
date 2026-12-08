@@ -4,6 +4,8 @@
  */
 
 export const SCALABLE_SOURCE_FORMAT = 'scalable_image.source'
+// A print edited in the image editor: carries its print's controls summary.
+export const SCALABLE_EDITS_FORMAT = 'scalable_image.edits'
 export const SCALABLE_INTERNAL_PREFIX = 'scalable_image.'
 
 export const SCALABLE_DPI_PRESETS = [72, 150, 300, 600]
@@ -20,12 +22,15 @@ export function isScalableInternalSidecar(sidecar) {
   return typeof sidecar?.format === 'string' && sidecar.format.startsWith(SCALABLE_INTERNAL_PREFIX)
 }
 
+/**
+ * A print's source summary: its own, or for a print edited in the image
+ * editor, its print's (the edits replay over whatever the print draws).
+ */
 export function getScalableSource(item) {
   const sidecars = item?.sidecars
   if (!Array.isArray(sidecars)) return null
-  return sidecars.find(
-    (s) => s?.format === SCALABLE_SOURCE_FORMAT && s?.status === 'available'
-  ) || null
+  const available = format => sidecars.find(s => s?.format === format && s?.status === 'available')
+  return available(SCALABLE_SOURCE_FORMAT) || available(SCALABLE_EDITS_FORMAT) || null
 }
 
 export function isScalableImage(item) {

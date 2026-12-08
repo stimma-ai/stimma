@@ -84,6 +84,10 @@ export function applyJournalInverse(
     case 'set_output':
       d.output = inv.output
       break
+    // The print under the stack was re-rendered with changed controls.
+    case 'set_base':
+      d.base = { ...inv.base }
+      break
     // A conversion's inverse is the entire document it replaced.
     case 'flatten_whole_ops':
       if (inv.document) return inv.document
@@ -160,6 +164,9 @@ export function applyJournalForward(d: StackDocument, entry: JournalEntry): void
     }
     case 'set_output':
       d.output = fwd.output
+      break
+    case 'set_base':
+      d.base = { ...fwd.base }
       break
   }
 }

@@ -2481,6 +2481,8 @@ class ScalableExportOptions(BaseModel):
     bits: int = 8  # 8 or 16 (PNG only)
     quality: int = 92  # 1..100 (JPEG / WebP)
     background: str = "white"
+    # An edited print: render only its base, which the app replays the edits over.
+    print_base: bool = False
 
 
 @router.post("/media/{media_id}/scalable-export")
@@ -2536,7 +2538,21 @@ async def export_scalable_image(
         if dim_val is not None and not (16 <= dim_val <= edge_limit):
             raise HTTPException(status_code=400, detail=f"{dim_name} must be between 16 and {edge_limit}")
 
-    loaded = await load_scalable_source_or_http(session, media_id)
+    from core.profile_context import get_current_profile
+    from scalable_image_bundle import load_print_edits
+
+    edits = await load_print_edits(session, media_id, get_current_profile())
+    size_item = item
+    if edits is not None:
+        if not request.print_base:
+            raise HTTPException(
+                status_code=409,
+                detail="This print has edits from the image editor. Export it from the app to keep them.",
+            )
+        size_item = await session.get(MediaItem, edits.print_media_id) or item
+        loaded = await load_scalable_source_or_http(session, edits.print_media_id)
+    else:
+        loaded = await load_scalable_source_or_http(session, media_id)
 
     bundle = loaded.bundle
     worker_width = request.width
@@ -2545,7 +2561,7 @@ async def export_scalable_image(
     worker_long_edge = request.long_edge
 
     if request.scale is not None:
-        base_w = item.width or int(round(float(bundle.get("document_width") or 1024)))
+        base_w = size_item.width or int(round(float(bundle.get("document_width") or 1024)))
         worker_width = max(16, int(round(base_w * request.scale)))
         if worker_width > edge_limit:
             raise HTTPException(
@@ -2555,8 +2571,8 @@ async def export_scalable_image(
     elif not size_specs:
         if bundle.get("physical") and bundle.get("default_dpi"):
             worker_dpi = float(bundle["default_dpi"])
-        elif item.width:
-            worker_width = int(item.width)
+        elif size_item.width:
+            worker_width = int(size_item.width)
         else:
             worker_long_edge = 1280
 

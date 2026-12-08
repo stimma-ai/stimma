@@ -131,3 +131,19 @@ test('reorder round-trips leave region compositions untouched', () => {
   assert.deepEqual(d.edits.map(op => op.id), ['a', 'b'])
   assert.equal((d.edits[0] as any).regions[0].mask_components.length, 3)
 })
+
+test('a print re-render moves the base under the stack, and undo moves it back', () => {
+  const d = doc([{ id: 'a', class: 'parametric', enabled: true, label: 'Adjust', exec: { kind: 'adjust' }, params: {} }])
+  const before = { ...d.base }
+  const after = { ...d.base, media_id: 7, file_hash: 'rerendered' }
+  const entry: JournalEntry = { seq: 1, action: 'set_base', forward: { base: after }, inverse: { base: before } }
+
+  applyJournalForward(d, entry)
+  assert.deepEqual(d.base, after)
+  assert.equal(d.edits.length, 1)
+  assert.deepEqual(d.canvas, { width: 100, height: 100 })
+
+  const undone = applyJournalInverse(d, entry)
+  assert.deepEqual(undone.base, before)
+  assert.equal(undone.edits[0].id, 'a')
+})

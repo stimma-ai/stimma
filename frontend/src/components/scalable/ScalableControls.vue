@@ -231,8 +231,9 @@
     <!-- Unsaved changes: keep them as a version, or let them go. -->
     <div v-if="dirty" class="mt-2.5 flex items-center gap-1.5" :class="pinSave ? 'sticky -bottom-3 z-10 -mx-3 -mb-3 border-t border-edge-subtle bg-surface px-3 py-2' : ''">
       <div class="flex items-stretch">
-        <Button size="sm" class="!rounded-r-none" :loading="saving" data-testid="controls-save" @click="save()">Save version</Button>
+        <Button size="sm" :class="edited ? '' : '!rounded-r-none'" :loading="saving" data-testid="controls-save" @click="save()">Save version</Button>
         <button
+          v-if="!edited"
           ref="saveMenuButton"
           type="button"
           aria-label="More save options"
@@ -305,6 +306,8 @@ const props = defineProps({
   columns: { type: Number, default: 1 },
   // A save from a chat's preview panel shows in that chat.
   chatId: { type: [Number, String], default: null },
+  // Controls that apply as they change (the image editor's base) instead of a draft to save.
+  controls: { type: Object, default: null },
 })
 const emit = defineEmits(['saved'])
 
@@ -319,7 +322,8 @@ ControlReset.inheritAttrs = false
 const {
   specs, saved, values, palettes, applied, changedNames, dirty, rendering, comparing, saving, error, note,
   set, setMany, reset, compare, save: commit, undo, redo, canUndo, canRedo,
-} = useScalableControls(() => props.item)
+  edited,
+} = props.controls ?? useScalableControls(() => props.item)
 
 // Colors are gathered where the first one sits, under a palette, once an
 // image has two or more. Every other control keeps the program's order.

@@ -484,12 +484,19 @@ export class StackCompositor {
   private readonly maxCacheBytes: number
   private readonly maxHeadBytes: number
 
+  /**
+   * A replay that must be complete (an edited print's version): a part that
+   * cannot be loaded fails its step instead of contributing nothing.
+   */
+  private readonly strict: boolean
+
   constructor(
     private deps: CompositorDeps,
-    options: { stageCacheBytes?: number; headCacheBytes?: number } = {},
+    options: { stageCacheBytes?: number; headCacheBytes?: number; strict?: boolean } = {},
   ) {
     this.maxCacheBytes = options.stageCacheBytes ?? 160 * 1024 * 1024
     this.maxHeadBytes = options.headCacheBytes ?? 96 * 1024 * 1024
+    this.strict = options.strict ?? false
   }
 
   clear() {
@@ -880,6 +887,7 @@ export class StackCompositor {
         ? luminanceToAlphaCanvas(positioned, width, height)
         : positioned
     } catch (error) {
+      if (this.strict) throw error
       console.warn('[imageStack] mask component could not be loaded', error)
       return null
     }
@@ -982,7 +990,21 @@ export class StackCompositor {
         // spans every expanded band plus the ingest margin, and the original
         // overlay below covers the interior.
         const origin = picked.patch_origin ?? [0, 0]
-        ctx.drawImage(patch as any, origin[0], origin[1])
+        // A document rendered at another scale (a preview, an export) draws
+        // the patch, authored in document pixels, at that scale too.
+        const patchScale = Number((doc as any)._preview_scale ?? 1) || 1
+        if (patchScale === 1) {
+          ctx.drawImage(patch as any, origin[0], origin[1])
+        } else {
+          const natural = patch as any
+          ctx.drawImage(
+            patch as any,
+            origin[0] * patchScale,
+            origin[1] * patchScale,
+            (natural.naturalWidth || natural.width) * patchScale,
+            (natural.naturalHeight || natural.height) * patchScale,
+          )
+        }
 
         // The original overdraw, feathered on the EXPANDED edges only. The
         // model's border content often comes back softer than the source (a

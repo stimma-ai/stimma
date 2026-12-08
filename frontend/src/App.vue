@@ -304,6 +304,7 @@
 </template>
 
 <script setup>
+import { initPrintReplay } from './imageEditor/stack/printReplayResponder'
 import { flowsEnabled, loadFlowsPreference } from './composables/useExperimentalFlows'
 import { mobileRecoveryStatus, mobileRecoveryVisible } from './composables/useMobileRecovery.js'
 
@@ -1055,6 +1056,8 @@ async function loadAppSettings() {
   const privacyLockdown = settings.privacy_lockdown_active === true
   setPrivacyLockdownActive(privacyLockdown)
   initFeatureFlags(useWebSocket().on)
+  // The agent's re-render of an edited print replays its edits in a window.
+  initPrintReplay(useWebSocket().on)
   // Account push events (balance/entitlements) -> quiet data refreshes.
   initAccountEvents()
   // Sidebar "finished while away" dots must track even when the sidebar

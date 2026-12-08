@@ -199,7 +199,7 @@
 
       <!-- Print resolution & depth -->
       <template v-if="isSingleScalable">
-        <div v-if="format === 'png'" :class="ROW">
+        <div v-if="format === 'png' && !scalableEdited" :class="ROW">
           <span :class="LABEL">Bit depth</span>
           <SegmentedControl v-model="scalableBits" :options="SCALABLE_BIT_DEPTHS" aria-label="Bit depth" />
         </div>
@@ -224,12 +224,12 @@
                   :class="[NUMBER, 'w-24']"
                 >
                 <span class="mx-1.5 text-content-tertiary">&times;</span>
-                <span class="text-content-secondary font-mono tabular-nums">{{ scalableDimensions.height }}</span>
+                <span class="text-content-secondary font-mono tabular-nums">{{ scalableShownDimensions.height }}</span>
                 <span class="ml-1.5 text-content-tertiary">px</span>
               </template>
               <template v-else>
                 <span class="text-content-secondary font-mono tabular-nums">
-                  {{ scalableDimensions.width }} &times; {{ scalableDimensions.height }}
+                  {{ scalableShownDimensions.width }} &times; {{ scalableShownDimensions.height }}
                 </span>
                 <span class="ml-1.5 text-content-tertiary">px</span>
                 <span v-if="scalableSource.physical && scalableDimensions.dpi" class="ml-2 text-content-tertiary font-mono tabular-nums">
@@ -361,6 +361,11 @@ import {
   pickDefaultScalableSizeMode,
   validateScalableExportSize,
 } from '../utils/scalableImage'
+import {
+  canvasBlob, fetchPrintEdits, isEditedPrint, loadImage as loadPicture, replayPrintEdits,
+} from '../imageEditor/stack/printReplay'
+import { blobWithDpi } from '../utils/imageDpi'
+import { geometryBelow } from '../imageEditor/stack/geometryTransform'
 
 const props = defineProps({
   show: {
@@ -552,9 +557,34 @@ const scalableDimensions = computed(() => {
   })
 })
 
+// A print edited in the image editor exports at a scale of its own size: its
+// print renders at that scale and the edits replay over it, here in the app.
+const scalableEdited = computed(() => isSingleScalable.value && isEditedPrint(firstItem.value))
+const editedExportScale = computed(() => {
+  const item = firstItem.value
+  if (!scalableEdited.value || !item?.width) return 1
+  const mode = scalableSizeMode.value
+  if (mode === 'custom') return Math.max(16, Number(scalableCustomWidth.value) || 0) / item.width
+  if (scalableSource.value?.physical) {
+    const baseWidth = Number(scalableSource.value?.render_cost?.width) || item.width
+    return scalableDimensions.value.width / baseWidth
+  }
+  return ({ '1x': 1, '2x': 2, '3x': 3 })[mode] || 1
+})
+const scalableShownDimensions = computed(() => {
+  if (!scalableEdited.value) return scalableDimensions.value
+  const item = firstItem.value
+  const scale = editedExportScale.value
+  return {
+    width: Math.max(1, Math.round((item?.width || 0) * scale)),
+    height: Math.max(1, Math.round((item?.height || 0) * scale)),
+    dpi: scalableDimensions.value.dpi,
+  }
+})
+
 const scalableValidation = computed(() => (
   isSingleScalable.value
-    ? validateScalableExportSize(scalableDimensions.value.width, scalableDimensions.value.height, { format: format.value })
+    ? validateScalableExportSize(scalableShownDimensions.value.width, scalableShownDimensions.value.height, { format: format.value })
     : { valid: true, error: '' }
 ))
 
@@ -1056,7 +1086,69 @@ async function produceExport() {
   return postForFile(`${getApiBase()}/media/export`, { media_ids: ids, options }, 'export')
 }
 
+const EXPORT_TYPES = { png: 'image/png', jpeg: 'image/jpeg', webp: 'image/webp' }
+
+async function produceEditedPrintExport() {
+  const mediaId = Number(props.mediaIds[0])
+  const record = await fetchPrintEdits(mediaId)
+  // The scale from the document to what is exported. A preset resolution
+  // sizes the whole print; otherwise the output follows the picture, whose
+  // own width may not be the document's (cropped, or rendered larger).
+  const doc = record.document
+  const frameWidth = geometryBelow(doc, doc.edits.length).width || doc.canvas.width
+  const item = firstItem.value
+  let scale
+  if (scalableSource.value?.physical && scalableSizeMode.value !== 'custom') {
+    scale = scalableDimensions.value.width / doc.canvas.width
+  } else {
+    scale = (editedExportScale.value * (item?.width || frameWidth)) / frameWidth
+  }
+  const width = Math.max(16, Math.round(doc.canvas.width * scale))
+  // The whole print renders before the edits crop it: it must fit too.
+  const source = scalableSource.value
+  const aspect = Number(source?.document_height) / Number(source?.document_width) || doc.canvas.height / doc.canvas.width
+  const baseCheck = validateScalableExportSize(width, Math.max(1, Math.round(width * aspect)), { format: 'png' })
+  if (!baseCheck.valid) throw new Error(baseCheck.error)
+  let base
+  try {
+    base = await postForFile(
+      `${getApiBase()}/media/${mediaId}/scalable-export`,
+      { format: 'png', bits: 8, width, print_base: true },
+      'export.png',
+    )
+  } catch (error) {
+    throw new Error((await errorDetail(error)) || 'Export failed. Please try again.')
+  }
+  const baseUrl = URL.createObjectURL(base.blob)
+  let replayed
+  try {
+    replayed = await replayPrintEdits(record, await loadPicture(baseUrl))
+  } finally {
+    URL.revokeObjectURL(baseUrl)
+  }
+  if (format.value === 'jpeg') {
+    // JPEG has no transparency: flatten onto white, as the print export does.
+    const flat = document.createElement('canvas')
+    flat.width = replayed.width
+    flat.height = replayed.height
+    const ctx = flat.getContext('2d')
+    ctx.fillStyle = '#ffffff'
+    ctx.fillRect(0, 0, flat.width, flat.height)
+    ctx.drawImage(replayed, 0, 0)
+    replayed = flat
+  }
+  const type = EXPORT_TYPES[format.value] || 'image/png'
+  const encoded = await canvasBlob(replayed, type, type === 'image/png' ? undefined : quality.value / 100)
+  // A physical print keeps the resolution it was exported at: the base's
+  // pixels across the print's own width, whatever the edits cropped.
+  const inches = Number(source?.document_width) / (Number(source?.inch) || 72)
+  const blob = source?.physical && inches > 0 ? await blobWithDpi(encoded, width / inches) : encoded
+  const ext = format.value === 'jpeg' ? 'jpg' : format.value
+  return { blob, filename: base.filename.replace(/\.png$/i, `.${ext}`) }
+}
+
 async function produceScalableExport() {
+  if (scalableEdited.value) return produceEditedPrintExport()
   const body = { format: format.value }
   if (format.value === 'png') {
     body.bits = scalableBits.value

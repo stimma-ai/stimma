@@ -77,6 +77,11 @@ import { useStackDocument, newOpId } from '../imageEditor/stack/useStackDocument
 import { useStackCandidates } from '../imageEditor/stack/useStackCandidates'
 import { createEditorRenderer, RENDER_BURST_SETTLE_MS } from '../imageEditor/stack/editorRenderer'
 import { StackCompositor, stackHashes, canvasToBlob } from '../imageEditor/stack/useStackCompositor'
+import { scaleDocument } from '../imageEditor/stack/printReplay'
+import { usePrintBaseControls } from '../imageEditor/stack/usePrintBaseControls'
+import { documentCommitStateHash } from '../imageEditor/stack/commitState'
+import ScalableControls from '../components/scalable/ScalableControls.vue'
+import { SCALABLE_SOURCE_FORMAT, getScalableSource } from '../utils/scalableImage'
 import {
   LiveAdjustPreview,
   maskedAdjustmentNeedsCompositorPreview,
@@ -6603,36 +6608,7 @@ function scaledRetouchPreviewDocument(): any | null {
     displayBox.value.width / Math.max(1, source.width),
     displayBox.value.height / Math.max(1, source.height),
   )
-  const preview = JSON.parse(JSON.stringify(doc))
-  preview.canvas = {
-    width: Math.max(1, Math.round(doc.canvas.width * scale)),
-    height: Math.max(1, Math.round(doc.canvas.height * scale)),
-  }
-  preview._preview_scale = scale
-  for (const op of preview.edits ?? []) {
-    if (op.class === 'patch' && op.blend?.feather_px) {
-      op.blend.feather_px *= scale
-    }
-    if (op.exec?.kind !== 'retouch-regions') continue
-    for (const region of op.regions ?? []) {
-      if (!region.settings) continue
-      region.settings.feather_px = (region.settings.feather_px ?? 0) * scale
-      if (region.settings.blur) region.settings.blur *= scale
-      if (region.settings.sharpenRadius) {
-        region.settings.sharpenRadius = Math.max(
-          0.5,
-          region.settings.sharpenRadius * scale,
-        )
-      }
-      if (region.settings.grainSize) {
-        region.settings.grainSize = Math.max(
-          0,
-          (1 + region.settings.grainSize / 12) * scale * 12 - 12,
-        )
-      }
-    }
-  }
-  return preview
+  return scaleDocument(doc, scale)
 }
 
 function scheduleRetouchSettingsPreview() {
@@ -8148,6 +8124,8 @@ function setOutputParams(patch: Record<string, any>) {
  * mechanism that could disagree with it.
  */
 const savedCursor = ref(0)
+// Edits journaled at open, before history loads, that belong to the saved state.
+let adoptedBeforeHistory = 0
 const confirmingRevert = ref(false)
 
 const canRevert = computed(() =>
@@ -8223,19 +8201,25 @@ async function save(asNew = false) {
   error.value = null
   savingNote.value = null
   try {
+    // A print control just set belongs in this version.
+    await printControls.settle()
     await stack.flush()
+    // The version is this exact state: a print control landing mid-save must
+    // not pair these pixels with a document naming another base.
+    const committedDoc = JSON.parse(JSON.stringify(stack.doc.value))
     // Always flatten the REAL document, never the stage. Saving from inside
     // the annotate family would otherwise write the composite the overlay is
     // drawing over — the one without its annotations.
-    const flattened = await applyOutputStage(await compositor.render(stack.doc.value))
+    const flattened = await applyOutputStage(await compositor.render(committedDoc))
     const blob = await canvasToBlob(flattened)
     const form = new FormData()
     form.append('file', blob, 'edited.png')
-    form.append('source_media_id', String(stack.doc.value.base.media_id))
-    form.append('asset_id', String(stack.doc.value.base.asset_id))
-    form.append('base_revision_id', String(stack.doc.value.base.revision_id))
+    form.append('source_media_id', String(committedDoc.base.media_id))
+    form.append('asset_id', String(committedDoc.base.asset_id))
+    form.append('base_revision_id', String(committedDoc.base.revision_id))
     form.append('working_document_id', String(stack.documentId.value))
     form.append('stack_summary', JSON.stringify(stack.executedStackSummary()))
+    form.append('stack_document', JSON.stringify(committedDoc))
     if (asNew) {
       form.append('save_as_new', 'true')
       appendProjectId(form, saveProjectId.value)
@@ -8252,7 +8236,7 @@ async function save(asNew = false) {
       headers: { 'Content-Type': 'multipart/form-data' },
     })
     savedRevisionId.value = data.revision_id
-    stack.markCommitted(data.asset_id, data.revision_id)
+    stack.markCommitted(data.asset_id, data.revision_id, false, committedDoc)
     if (sidebarTab.value === 'info') void loadEditorMediaInfo()
     savedCursor.value = stack.cursor.value
     // The version commit already succeeded. Persist its working-state boundary
@@ -8333,6 +8317,8 @@ async function discardEmptyAutosaveIfPossible(): Promise<boolean> {
 async function autosaveEdits(force = false) {
   if (autosaving.value || saving.value) return
   try {
+    // Leaving right after setting a print control still keeps it.
+    await printControls.settle()
     await stack.flush()
   } catch {
     return // The composition itself did not persist; the next leave retries.
@@ -8351,21 +8337,23 @@ async function autosaveEdits(force = false) {
   if (!force && !stack.dirtySinceSave.value) return
   autosaving.value = true
   try {
-    const flattened = await compositor.render(stack.doc.value)
+    const committedDoc = JSON.parse(JSON.stringify(stack.doc.value))
+    const flattened = await compositor.render(committedDoc)
     const blob = await canvasToBlob(flattened)
     const form = new FormData()
     form.append('file', blob, 'edited.png')
-    form.append('source_media_id', String(stack.doc.value.base.media_id))
-    form.append('asset_id', String(stack.doc.value.base.asset_id))
-    form.append('base_revision_id', String(stack.doc.value.base.revision_id))
+    form.append('source_media_id', String(committedDoc.base.media_id))
+    form.append('asset_id', String(committedDoc.base.asset_id))
+    form.append('base_revision_id', String(committedDoc.base.revision_id))
     form.append('working_document_id', String(stack.documentId.value))
     form.append('stack_summary', JSON.stringify(stack.executedStackSummary()))
+    form.append('stack_document', JSON.stringify(committedDoc))
     form.append('autosave', 'true')
     const { data } = await axios.post('/api/media/save-edit', form, {
       headers: { 'Content-Type': 'multipart/form-data' },
     })
     savedRevisionId.value = data.revision_id
-    stack.markCommitted(data.asset_id, data.revision_id, true)
+    stack.markCommitted(data.asset_id, data.revision_id, true, committedDoc)
     if (sidebarTab.value === 'info') void loadEditorMediaInfo()
     void stack.flush().catch(() => {})
   } catch (err) {
@@ -8448,6 +8436,92 @@ async function applyOutputStage(flattened: HTMLCanvasElement): Promise<HTMLCanva
     shapes.push(...transformShapes((op as any).params?.shapes || [], [sx, 0, 0, sy, 0, 0]))
   }
   return applyAnnotations(scaled, scaled.width, scaled.height, shapes, scaled)
+}
+
+// -- the print under the stack ----------------------------------------------
+
+/**
+ * When the base is a print, its controls sit under the stack. A change
+ * renders the print again and moves the stack onto the new render, so every
+ * edit replays over it; undo moves it back.
+ */
+const printBaseItem = ref<any>(null)
+let printBaseToken = 0
+
+async function loadPrintBase(mediaId: number | undefined) {
+  const token = ++printBaseToken
+  if (!mediaId || stack.doc.value?.base.payload_ref) {
+    printBaseItem.value = null
+    return
+  }
+  try {
+    const { data } = await axios.get(`/api/media/${mediaId}`)
+    if (token !== printBaseToken) return
+    // Controls belong to an asset's version; this render is the asset's base.
+    // Only a print's own render: an edited print as a base has its edits baked in.
+    printBaseItem.value = getScalableSource(data)?.format === SCALABLE_SOURCE_FORMAT
+      ? { ...data, asset_id: Number(props.assetId) }
+      : null
+  } catch {
+    if (token === printBaseToken) printBaseItem.value = null
+  }
+}
+
+watch(() => stack.doc.value?.base.media_id, mediaId => { void loadPrintBase(mediaId) }, { immediate: true })
+// Undo and redo can move the base too.
+watch(() => stack.doc.value?.base, base => {
+  if (base && baseInfo.value && baseInfo.value.media_id !== base.media_id) baseInfo.value = { ...baseInfo.value, ...base }
+}, { deep: true })
+
+function applyPrintBase(base: { media_id: number; file_hash: string }) {
+  stack.setBase({ media_id: base.media_id, file_hash: base.file_hash })
+  void render()
+}
+
+const printControls = usePrintBaseControls(
+  () => printBaseItem.value,
+  () => stack.documentId.value,
+  applyPrintBase,
+  () => stack.doc.value?.base.media_id ?? null,
+)
+
+/**
+ * Open onto the print render a version made elsewhere was replayed over. When
+ * this stack is exactly that version's, nothing is left unsaved.
+ *
+ * Only a version made from this stack's last save moves it. One made from an
+ * older version carries that version's edits, not these; the stack stays as
+ * it is rather than put these edits over that version.
+ */
+function adoptPrintRender(printDocument: any, revisionId: number | null | undefined) {
+  const doc = stack.doc.value
+  const base = printDocument?.base
+  if (!doc || !base?.media_id || base.media_id === doc.base.media_id) return
+  const onOurBase = { ...printDocument, base: { ...printDocument.base, media_id: doc.base.media_id, file_hash: doc.base.file_hash } }
+  if (doc.committed_state_hash && documentCommitStateHash(onOurBase) !== doc.committed_state_hash) return
+  stack.setBase({ media_id: base.media_id, file_hash: base.file_hash })
+  // That version is now what this stack last committed: unchanged, it is
+  // clean; with edits made since, those stay unsaved.
+  if (!revisionId) return
+  stack.markCommitted(doc.base.asset_id, revisionId, false, printDocument)
+  // Revert walks back to the saved state, which now includes this move. With
+  // edits made before it arrived, those sit below it and the old point stands.
+  if (stack.dirtySinceSave.value) return
+  if (stack.historyLoaded.value) savedCursor.value = stack.cursor.value
+  else adoptedBeforeHistory = stack.cursor.value
+}
+
+/** Catch up with a version made elsewhere over a newer render of the print. */
+async function reconcilePrintRender() {
+  if (props.revisionId || !stack.doc.value) return
+  try {
+    const { data } = await axios.post('/api/image-stack/open', { asset_id: Number(props.assetId) })
+    if (data.document_id !== stack.documentId.value || !data.print_document) return
+    adoptPrintRender(data.print_document, data.head_revision_id)
+    void render()
+  } catch (reconcileError) {
+    console.warn('[imageEditor] could not check the print render', reconcileError)
+  }
 }
 
 const migrationNote = ref<string | null>(null)
@@ -8702,7 +8776,7 @@ async function hydrateEditorExtras() {
   // The compact header names the document; desktop only needs this on Info.
   if (isCompact.value) void loadEditorMediaInfo()
   void stack.hydrateHistory()
-    .then(() => { savedCursor.value = stack.openedCursor.value })
+    .then(() => { savedCursor.value = stack.openedCursor.value + adoptedBeforeHistory })
     .catch(() => {
       // The current composition is already open. History failure disables Undo but
       // must not take the image back down.
@@ -8804,6 +8878,11 @@ onMounted(async () => {
     void discardEmptyAutosaveIfPossible().catch((discardError) => {
       console.warn('[imageEditor] could not clear empty autosave', discardError)
     })
+    // The print's controls changed outside the editor: that version is this
+    // stack over a newer render of the print, so the stack moves onto it.
+    if (opened.printDocument) {
+      adoptPrintRender(opened.printDocument, props.revisionId ? Number(props.revisionId) : opened.headRevisionId)
+    }
     // A saved Asset head and a working document base are different things.
     // The composition owns the latter and is authoritative whenever it exists.
     baseInfo.value = stack.doc.value?.base
@@ -8837,6 +8916,8 @@ onMounted(async () => {
 // shortcuts would keep firing on whatever screen you moved to.
 onActivated(() => {
   editorActive.value = true
+  // Kept alive while away: the print's controls may have changed elsewhere.
+  if (editorReady) void reconcilePrintRender()
   // Re-entering a KeepAlive'd editor is a fresh editing session. The previous
   // session may have ended on Info, but the useful landing surface is Edits.
   sidebarTab.value = 'edits'
@@ -9885,6 +9966,14 @@ watch(
             :media-id="Number(baseInfo.media_id)"
             :width="baseInfo.width"
             :height="baseInfo.height"
+            :label="printBaseItem ? 'Print' : undefined"
+          />
+          <ScalableControls
+            v-if="printBaseItem"
+            :item="printBaseItem"
+            :controls="printControls"
+            class="px-2 pb-2"
+            data-testid="editor-print-controls"
           />
         </div>
 

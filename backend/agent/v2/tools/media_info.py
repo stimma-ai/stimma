@@ -83,10 +83,15 @@ async def _describe(session: AsyncSession, item: MediaItem) -> Dict[str, Any]:
     }
     from media_sidecars import companions_for_media
     from core.profile_context import get_current_profile
-    from scalable_image_bundle import SCALABLE_FONT_FORMAT, SCALABLE_SOURCE_FORMAT
+    from scalable_image_bundle import SCALABLE_EDITS_FORMAT, SCALABLE_FONT_FORMAT, SCALABLE_SOURCE_FORMAT
     raw_sidecars = await companions_for_media(session, item.id, get_current_profile(), include_paths=False)
     entry["sidecars"] = [s for s in raw_sidecars if s.get("format") != SCALABLE_FONT_FORMAT]
     scalable_sc = next((s for s in raw_sidecars if s.get("format") == SCALABLE_SOURCE_FORMAT), None)
+    edited_sc = next((s for s in raw_sidecars if s.get("format") == SCALABLE_EDITS_FORMAT), None)
+    if scalable_sc is None and edited_sc is not None:
+        # Edited in the image editor: draw.rerender replays those edits over the new render.
+        scalable_sc = edited_sc
+        entry["edited_print"] = True
     if scalable_sc is not None:
         entry["is_scalable_image"] = True
         doc_w = scalable_sc.get("document_width")

@@ -1859,6 +1859,19 @@ async def discard_empty_edit_autosave(
     if not head.autosave or head.parent_revision_id != base.id:
         raise HTTPException(status_code=409, detail="The Asset has newer changes")
 
+    # A print whose controls changed under an empty stack is still a change.
+    from core.profile_context import get_current_profile
+    stored = await stack_service.read_document(stack_service.document_dir(document, get_current_profile()))
+    stored_base = (stored or {}).get("base") if isinstance(stored, dict) else None
+    if isinstance(stored_base, dict) and stored_base.get("media_id") not in (None, base.primary_media_id):
+        return DiscardEditAutosaveResponse(
+            discarded=False,
+            reason="print_base",
+            asset_id=asset.id,
+            revision_id=head.id,
+            media_id=head.primary_media_id,
+        )
+
     saved_version_id = await session.scalar(
         select(AssetRevision.id).where(
             AssetRevision.asset_id == asset.id,
@@ -1910,6 +1923,7 @@ async def save_edited_image(
     working_document_id: int = Form(...),
     stack_summary: Optional[str] = Form(None),
     project_id: Optional[int] = Form(None),
+    stack_document_json: Optional[str] = Form(None, alias="stack_document"),
     session: AsyncSession = Depends(get_db_session)
 ):
     """
@@ -1935,6 +1949,10 @@ async def save_edited_image(
     a directory. ``stack_summary`` records the ops that were enabled at save
     time. Saving advances the Asset head but not the working document's base:
     the stack is a composition over the Revision it was authored against.
+
+    ``stack_document`` is the document the file was rendered from. When its
+    base is a print, the new version records it, so the print's controls stay
+    reachable and a control change can replay the edits over a new render.
     """
     from upload_service import UploadService, UploadError
     from utils.lineage import (
@@ -1977,6 +1995,15 @@ async def save_edited_image(
             ))
             if existing_marker_ids != set(selected_marker_ids):
                 raise HTTPException(status_code=400, detail="Invalid marker IDs")
+
+    parsed_stack_document = None
+    if stack_document_json:
+        try:
+            parsed_stack_document = json.loads(stack_document_json)
+        except (json.JSONDecodeError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid stack document JSON") from exc
+        if not isinstance(parsed_stack_document, dict):
+            raise HTTPException(status_code=400, detail="Invalid stack document JSON")
 
     parsed_stack_summary = None
     if stack_summary:
@@ -2082,12 +2109,24 @@ async def save_edited_image(
                         head_media is not None
                         and head_media.tool_id == IMAGE_EDITOR_TOOL_ID
                     )
+            # A print's controls changed elsewhere: that head is this same
+            # stack replayed over a new render of the print, so it is this
+            # document's lineage too, though never a head to replace in place.
+            replaceable = same_lineage
+            if not same_lineage:
+                from core.profile_context import get_current_profile as _profile
+                from scalable_image_bundle import load_print_edits
+                head_edits = await load_print_edits(session, head.primary_media_id, _profile())
+                same_lineage = (
+                    head_edits is not None
+                    and head_edits.working_document_id == stack_document.id
+                )
             if autosave and not same_lineage:
                 raise HTTPException(
                     status_code=409,
                     detail="The Asset has newer changes",
                 )
-            if head.autosave and same_lineage:
+            if head.autosave and replaceable:
                 mutable_autosave = head
 
         await record_lineage(
@@ -2234,6 +2273,32 @@ async def save_edited_image(
         # keeps the base its composition was authored against.
         if save_as_new:
             document.base_revision_id = committed_revision.id
+
+        # Edits over a print keep the print: the version records its stack, so
+        # a control change can re-render the base and replay the edits. A new
+        # asset starts from the flattened pixels with a stack of its own.
+        stack_base = (parsed_stack_document or {}).get("base") if not save_as_new else None
+        if (
+            isinstance(stack_base, dict)
+            and not stack_base.get("payload_ref")
+            and stack_base.get("media_id") == source_media_id
+        ):
+            from scalable_image_bundle import attach_print_edits, print_source_summary
+            if await print_source_summary(session, source_media_id, get_current_profile()) is not None:
+                payloads = await asyncio.to_thread(
+                    stack_service.snapshot_payloads,
+                    stack_service.document_dir(stack_document, get_current_profile()),
+                    parsed_stack_document,
+                )
+                await attach_print_edits(
+                    session,
+                    media=db_media_item,
+                    profile_id=get_current_profile(),
+                    print_media_id=source_media_id,
+                    working_document_id=stack_document.id,
+                    document=parsed_stack_document,
+                    payloads=payloads,
+                )
 
         provisional_owners = list(await session.scalars(
             select(MediaOwner).where(

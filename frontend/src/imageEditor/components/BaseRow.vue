@@ -20,6 +20,8 @@ defineProps<{
   mediaId: number
   width?: number
   height?: number
+  /** What the base is, when it is more than an image: "Print". */
+  label?: string
 }>()
 </script>
 
@@ -41,7 +43,7 @@ defineProps<{
     />
 
     <div :class="['min-w-0 flex-1', ROW_COLUMN]">
-      <span class="text-sm text-content-tertiary">Original image</span>
+      <span class="text-sm text-content-tertiary">{{ label || 'Original image' }}</span>
       <p v-if="width && height" class="text-xs text-content-tertiary/70">
         {{ width }} × {{ height }}
       </p>
