@@ -1681,6 +1681,25 @@ async def test_delete_worker_stops_before_database_teardown():
     assert task.done()
 
 
+def test_delete_worker_survives_a_replaced_event_loop():
+    """A host that replaces its event loop gets a worker that can idle and be woken."""
+    import delete_operations
+
+    async def start_idle_worker():
+        await delete_operations.ensure_delete_worker_started()
+        task = delete_operations._worker_task
+        # Let the worker finish its first pass and park on the wake event.
+        await asyncio.sleep(0.2)
+        alive = not task.done()
+        error = None if alive else task.exception()
+        await delete_operations.stop_delete_worker()
+        return alive, error
+
+    for _ in range(2):
+        alive, error = asyncio.run(start_idle_worker())
+        assert alive, f"delete worker died: {error!r}"
+
+
 @pytest.mark.asyncio
 async def test_privacy_wal_checkpoint_retries_without_waiting_for_reader(test_app):
     """A short-lived reader must not consume the delete operation's deadline."""

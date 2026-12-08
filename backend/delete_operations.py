@@ -55,8 +55,12 @@ PROGRESS_BROADCAST_INTERVAL_SECONDS = 0.25
 LEASE_RECOVERY_INTERVAL_SECONDS = 5.0
 
 _worker_task: asyncio.Task | None = None
-_worker_lock = asyncio.Lock()
-_worker_wake_event = asyncio.Event()
+# asyncio primitives bind to the first loop that waits on them. Hosts (and test
+# clients) can replace their event loop while the process stays alive, so the
+# worker's lock and wake event belong to the loop that is running, not to the module.
+_worker_loop: asyncio.AbstractEventLoop | None = None
+_worker_lock: asyncio.Lock | None = None
+_worker_wake_event: asyncio.Event | None = None
 _last_progress_broadcast_at: dict[str, float] = {}
 _last_lease_recovery_at: dict[str, float] = {}
 
@@ -175,8 +179,28 @@ async def queue_released_media(session, media_ids):
         event.listen(session.sync_session, "after_commit", _wake_after_release, once=True)
 
 
+def _worker_primitives() -> tuple[asyncio.Lock, asyncio.Event]:
+    """Return the worker lock and wake event for the running loop."""
+    global _worker_loop, _worker_lock, _worker_wake_event
+    loop = asyncio.get_running_loop()
+    if _worker_loop is not loop or _worker_lock is None or _worker_wake_event is None:
+        _worker_loop = loop
+        _worker_lock = asyncio.Lock()
+        _worker_wake_event = asyncio.Event()
+    return _worker_lock, _worker_wake_event
+
+
+def _wake_worker() -> None:
+    try:
+        _lock, wake_event = _worker_primitives()
+    except RuntimeError:
+        # No running loop: nothing in this thread can be waiting on the event.
+        return
+    wake_event.set()
+
+
 def _wake_after_release(session):
-    _worker_wake_event.set()
+    _wake_worker()
 
 
 async def _retained_file_paths(session, paths: list[str]) -> set[str]:
@@ -598,8 +622,9 @@ async def ensure_delete_worker_started() -> None:
 
     # Queue producers call this after committing. Wake an existing worker as
     # well as ensuring one exists.
-    _worker_wake_event.set()
-    async with _worker_lock:
+    worker_lock, wake_event = _worker_primitives()
+    wake_event.set()
+    async with worker_lock:
         current_loop = asyncio.get_running_loop()
         if _worker_task and not _worker_task.done():
             # Test clients and embedded hosts can replace their event loop while
@@ -615,7 +640,8 @@ async def stop_delete_worker() -> None:
     """Stop the background delete worker before its database registry closes."""
     global _worker_task
 
-    async with _worker_lock:
+    worker_lock, _wake_event = _worker_primitives()
+    async with worker_lock:
         task = _worker_task
         _worker_task = None
         if task is None or task.done():
@@ -637,6 +663,7 @@ async def stop_delete_worker() -> None:
 
 async def _delete_worker_loop() -> None:
     log.info("DELETE OPS: worker started")
+    _lock, wake_event = _worker_primitives()
     try:
         while True:
             did_work = False
@@ -659,12 +686,12 @@ async def _delete_worker_loop() -> None:
                 continue
             try:
                 await asyncio.wait_for(
-                    _worker_wake_event.wait(), timeout=WORKER_RECOVERY_SECONDS
+                    wake_event.wait(), timeout=WORKER_RECOVERY_SECONDS
                 )
             except asyncio.TimeoutError:
                 # Recover durable work whose producer died before notifying us.
                 pass
-            _worker_wake_event.clear()
+            wake_event.clear()
     except asyncio.CancelledError:
         log.info("DELETE OPS: worker stopped")
         raise
