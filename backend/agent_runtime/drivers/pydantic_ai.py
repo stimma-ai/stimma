@@ -121,6 +121,10 @@ _CONTEXT_LIMIT_PATTERNS = (
     re.compile(r"maximum context length is\s*([\d,]+)\s*tokens", re.IGNORECASE),
     re.compile(r"max(?:imum)?[_ -]?model[_ -]?len(?:gth)?[^\d]{0,20}([\d,]+)", re.IGNORECASE),
 )
+# Images per request a provider reported allowing (vLLM's --limit-mm-per-prompt), by
+# (endpoint, model), learned the same way.
+IMAGE_CAPS: dict[tuple[str, str], int] = {}
+_IMAGE_LIMIT_PATTERN = re.compile(r"at most\s+(\d+)\s+image", re.IGNORECASE)
 _OVERFLOW_HINTS = ("context length", "context_length", "maximum context", "context window", "prompt is too long",
                    "too many tokens", "maximum number of tokens", "reduce the length", "input is too long")
 
@@ -164,7 +168,10 @@ def turn_error(exc: BaseException) -> errors.TurnError:
     from llm_http import ContentFilteredError, QuotaExceededError, classify_provider_http_error
     from llm_resolver import LLMUnavailableError
 
-    raw = f"{type(exc).__name__}: {exc}"[:2000]
+    from agent.v2.service import _format_raw_error
+
+    # The provider's own message (sanitized) goes behind the error's Details, as in Stimma's own loop.
+    raw = _format_raw_error(exc)[:2000]
     if isinstance(exc, QuotaExceededError):
         return errors.TurnError("quota_exceeded", str(exc), raw=raw,
                                 extra={"session": getattr(exc, "session", None), "weekly": getattr(exc, "weekly", None)})
@@ -299,19 +306,42 @@ def to_wire(messages: list[ModelMessage], context: frozenset[str] | set[str] = f
     return out
 
 
-def _limit_images(messages: list[dict]) -> None:
-    """Only the newest few images stay in the request; older ones can be viewed again."""
+def reported_image_limit(exc: BaseException) -> Optional[int]:
+    """The images-per-request limit a rejected request names, when it names one."""
+    response = getattr(exc, "response", None)
+    if response is None or getattr(response, "status_code", None) not in {400, 413, 422}:
+        return None
+    try:
+        match = _IMAGE_LIMIT_PATTERN.search(response.text or "")
+    except Exception:  # noqa: BLE001
+        return None
+    return int(match.group(1)) if match else None
+
+
+def _limit_images(messages: list[dict], limit: int = MAX_TAIL_IMAGES) -> None:
+    """Only the newest few images stay in the request; older ones can be viewed again.
+
+    Applies to the whole outgoing request (history and this turn together):
+    servers such as vLLM reject a prompt with more images than they allow.
+    Messages whose images are dropped get a new content list, so a cached
+    history prefix that shares the old list is left intact.
+    """
     seen = 0
     for message in reversed(messages):
         content = message.get("content")
         if not isinstance(content, list):
             continue
+        replaced = None
         for index in range(len(content) - 1, -1, -1):
-            if content[index].get("type") != "image_url":
+            if not isinstance(content[index], dict) or content[index].get("type") != "image_url":
                 continue
             seen += 1
-            if seen > MAX_TAIL_IMAGES:
-                content[index] = {"type": "text", "text": "(An image was shown here; view it again if needed.)"}
+            if seen > limit:
+                if replaced is None:
+                    replaced = list(content)
+                replaced[index] = {"type": "text", "text": "(An image was shown here; view it again if needed.)"}
+        if replaced is not None:
+            message["content"] = replaced
 
 
 def _usage_of(resp) -> RequestUsage:
@@ -1033,11 +1063,13 @@ class PydanticSession:
                 window = min(window, CONTEXT_CAPS[key])
             prefix = await self._prefix_messages()
             tail = to_wire(messages, self._context_texts)
-            learned = False
+            learned = image_learned = False
             while True:
                 tools = (self._tool_schemas() or None) if self.tools_enabled else None
                 overhead = len(json.dumps(tools)) // 4 if tools else 0
                 outgoing = self._fit([*prefix, *tail], window, overhead)
+                # History and this turn each cap their own images; the request as a whole must too.
+                _limit_images(outgoing, min(MAX_TAIL_IMAGES, IMAGE_CAPS.get(key, MAX_TAIL_IMAGES)))
                 self._going_out()
                 try:
                     budget = max_output_tokens(window, getattr(config, "max_output_tokens", None))
@@ -1085,6 +1117,14 @@ class PydanticSession:
                         log.warning("the model's server enforces a smaller context window; fitting to it",
                                     chat=self.chat_id, configured=window, enforced=reported)
                         window, learned = reported, True
+                        continue
+                    allowed = reported_image_limit(exc)
+                    if allowed is not None and allowed < IMAGE_CAPS.get(key, MAX_TAIL_IMAGES) and not image_learned:
+                        # Same for images: the server allows fewer per request than Stimma sends.
+                        IMAGE_CAPS[key] = allowed
+                        log.warning("the model's server allows fewer images per request; sending fewer",
+                                    chat=self.chat_id, allowed=allowed)
+                        image_learned = True
                         continue
                     raise
                 break

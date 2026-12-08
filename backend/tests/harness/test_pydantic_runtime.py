@@ -67,9 +67,11 @@ def fake(fake_server):
 
     fake_server.clear_script()
     pydantic_ai.CONTEXT_CAPS.clear()  # a window one test's server reported never shrinks another's
+    pydantic_ai.IMAGE_CAPS.clear()
     yield fake_server
     fake_server.clear_script()
     pydantic_ai.CONTEXT_CAPS.clear()
+    pydantic_ai.IMAGE_CAPS.clear()
 
 
 def provider_entry(wire: str, base_url: str):
@@ -302,6 +304,60 @@ async def test_image_from_a_tool_reaches_the_model(client, db_session, chat, eve
     await turn_ends(events, chat_id)
     request = fake.main_requests()[-1]
     assert request.raw.count("data:image/jpeg;base64,") + request.raw.count('"image_url"') >= 1, request.raw[:2000]
+
+
+def _image_parts(request) -> int:
+    return sum(1 for m in request.body["messages"] if isinstance(m.get("content"), list)
+               for p in m["content"] if isinstance(p, dict) and p.get("type") == "image_url")
+
+
+def _pictures(chat_id: int, names: list[str]) -> None:
+    from PIL import Image
+
+    from agent.v2.workspace import get_workspace_dir
+
+    workspace = Path(get_workspace_dir(chat_id, None))
+    workspace.mkdir(parents=True, exist_ok=True)
+    for n, name in enumerate(names):
+        Image.new("RGB", (32, 32), (40 * n % 255, 90, 160)).save(workspace / name)
+
+
+async def test_history_and_this_turn_together_stay_within_the_image_cap(client, db_session, local_chat, events, fake):
+    from agent_runtime.drivers.pydantic_ai import MAX_TAIL_IMAGES
+
+    # Earlier turns keep their newest images and this turn keeps its own; a local server
+    # (vLLM --limit-mm-per-prompt) rejects the whole request if the sum passes its limit.
+    names = [f"pic{n}.png" for n in range(MAX_TAIL_IMAGES + 3)]
+    _pictures(local_chat, names)
+    first, rest = names[:MAX_TAIL_IMAGES], names[MAX_TAIL_IMAGES:]
+    fake.script(Reply(tool_calls=[ToolCall("view_image", {"path": n}) for n in first]), Reply(text="Seen."))
+    await send(client, local_chat, "look at the first pictures")
+    await turn_ends(events, local_chat)
+    before = len(fake.main_requests())
+    fake.script(Reply(tool_calls=[ToolCall("view_image", {"path": n}) for n in rest]), Reply(text="Seen too."))
+    await send(client, local_chat, "now the rest")
+    stopped = await turn_ends(events, local_chat, 2)
+    assert stopped[-1]["reason"] == "completed", stopped
+    requests = fake.main_requests()[before:]
+    assert _image_parts(requests[-1]) == MAX_TAIL_IMAGES, [_image_parts(r) for r in requests]
+    assert all(_image_parts(r) <= MAX_TAIL_IMAGES for r in requests)
+
+
+async def test_a_server_image_limit_is_learned_and_the_request_sent_again(client, db_session, local_chat, events,
+                                                                          fake):
+    from agent_runtime.drivers import pydantic_ai
+
+    _pictures(local_chat, ["a.png", "b.png"])
+    fake.script(Reply(tool_calls=[ToolCall("view_image", {"path": "a.png"}), ToolCall("view_image", {"path": "b.png"})]),
+                Reply(fault="error", status=400, error_type="BadRequestError",
+                      error_message="At most 1 image(s) may be provided in one prompt. (parameter=image)"),
+                Reply(text="Both seen."))
+    await send(client, local_chat, "look at both")
+    stopped = await turn_ends(events, local_chat)
+    assert stopped[-1]["reason"] == "completed", stopped
+    assert replies(events, local_chat)[-1] == "Both seen."
+    assert _image_parts(fake.main_requests()[-2]) == 2 and _image_parts(fake.main_requests()[-1]) == 1
+    assert list(pydantic_ai.IMAGE_CAPS.values()) == [1]
 
 
 async def test_next_turn_replays_the_history_from_chat_items(client, db_session, local_chat, events, fake):
@@ -557,6 +613,16 @@ async def test_s32_provider_error_is_a_typed_card(client, db_session, local_chat
     assert stopped[-1]["reason"] == "error"
     card = events.created(local_chat, "error")[-1]
     assert meta(card)["error_type"] == "provider_invalid_key"
+
+
+async def test_a_provider_rejection_shows_the_provider_message_in_details(client, db_session, local_chat, events,
+                                                                         fake):
+    fake.script(Reply(fault="error", status=400, error_type="BadRequestError",
+                      error_message="Unsupported value for parameter frobnicate."))
+    await send(client, local_chat, "hello")
+    await turn_ends(events, local_chat)
+    card = events.created(local_chat, "error")[-1]
+    assert "Unsupported value for parameter frobnicate." in json.dumps(meta(card)), meta(card)
 
 
 async def test_s32_dropped_stream_retries_or_fails_cleanly(client, db_session, providers, events, fake):
