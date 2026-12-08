@@ -172,8 +172,8 @@ def usable(v: Any) -> None:
 def _check_installed(root: Path, need_release: int) -> Dict[str, Any]:
     """The installed copy's manifest, or _Reject with why it can't be the base. Cached by stat
     (an install or update replaces the directory, so the manifest changes with it)."""
-    key = (str(root), _stat(root), _stat(root / MANIFEST), need_release)
     m = read_manifest(root)
+    key = (str(root), _stat(root), _stat(root / MANIFEST), json.dumps(m, sort_keys=True), need_release)
     if key not in _validated:
         if m is None:
             why: Optional[str] = "no readable vocab/manifest.json"
