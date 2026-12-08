@@ -2044,16 +2044,31 @@ async def test_empty_trash_durably_enqueues_more_than_10k_assets_promptly(
             )
         ).one()
 
-    started = time.monotonic()
-    with patch(
-        "delete_operations.ensure_delete_worker_started",
-        new=AsyncMock(),
-    ):
-        response = await client.delete("/api/assets")
-    elapsed = time.monotonic() - started
+    # "Promptly" means the request enqueues in batches rather than doing work per
+    # Asset. Count statements instead of timing it: wall time on a shared CI host
+    # swings with disk sync stalls, while per-Asset work would issue thousands.
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    statements: list[str] = []
+
+    def count(_conn, _cursor, statement, *_args):
+        statements.append(statement)
+
+    event.listen(Engine, "before_cursor_execute", count)
+    try:
+        with patch(
+            "delete_operations.ensure_delete_worker_started",
+            new=AsyncMock(),
+        ):
+            response = await client.delete("/api/assets")
+    finally:
+        event.remove(Engine, "before_cursor_execute", count)
     assert response.status_code == 202, response.text
     assert response.json()["accepted"] >= asset_count
-    assert elapsed < 5
+    # A fixed ceiling, so shrinking the IN-chunk size can't hide per-Asset work.
+    # Today this request issues ~52 statements.
+    assert len(statements) <= 88, len(statements)
     active = (await client.get("/api/delete-operations/active")).json()
     assert active["summary"]["total_assets"] >= asset_count
     assert active["summary"]["processed_assets"] == 0
