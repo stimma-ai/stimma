@@ -44,6 +44,11 @@ def restart_interrupted() -> TurnError:
     return TurnError("restart_interrupted", "Stimma restarted before this turn finished. Try again.")
 
 
+def empty_reply() -> TurnError:
+    """The model ended its turn with no text and no call."""
+    return TurnError("empty_reply", "The model ended its turn without replying. Try again.")
+
+
 def call_stalled(tool_name: str, seconds: float) -> TurnError:
     """A call still running after its turn ended made no progress within its limit, so it was stopped."""
     return TurnError("call_stalled", f"A {tool_name} call was still running {int(seconds // 60)} minutes after "

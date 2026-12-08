@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 import uuid
 from contextlib import suppress
@@ -70,8 +71,8 @@ IDLE_CLOSE_SECONDS = 600.0
 RETRY_BACKOFF_SECONDS = (5.0, 30.0, 120.0)
 # Watchdog: a turn whose harness sends nothing for this long while none of the chat's calls
 # runs is ended (typed error card, inputs held on the backoff above). Long enough for the
-# slowest whole reply a model sends without streaming.
-SILENT_TURN_SECONDS = 900.0
+# slowest whole reply a model sends without streaming. Tests shorten it with STIMMA_SILENT_TURN_SECONDS.
+SILENT_TURN_SECONDS = float(os.environ.get("STIMMA_SILENT_TURN_SECONDS") or 900.0)
 # How often the watchdog looks while it waits for the harness.
 WATCH_SECONDS = 30.0
 # A call still running when its turn ended (the harness gave up on it without a cancel) is
@@ -1681,6 +1682,9 @@ class ChatActor:
                     if event.is_error and not turn.stopped and not turn.paused and event.subtype != "error_during_execution":
                         turn.projection.error = event.error or errors.from_turn(
                             event.result, event.api_error_status, event.subtype, turn.rate_limited, turn.limit_hit)
+                    elif not event.is_error and not state["worked"] and not turn.stopped and not turn.paused:
+                        # The model ended the turn having said and done nothing: say so, never just go quiet.
+                        turn.projection.error = errors.empty_reply()
                     if event.taken_in is not None:
                         # The result lists what the turn took in. Claude Code doesn't always echo
                         # a prompt it took (a <task-notification> prompt never comes back), and an
