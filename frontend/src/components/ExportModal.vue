@@ -197,8 +197,30 @@
         </div>
       </template>
 
+      <!-- Print shop: page at trim plus bleed, with crop marks -->
+      <template v-if="isPrintShop">
+        <div v-if="isSingleScalable" :class="ROW">
+          <span :class="LABEL">Resolution</span>
+          <SegmentedControl v-model="printShopDpi" :options="PRINT_SHOP_DPIS" aria-label="Resolution" />
+        </div>
+        <div :class="ROW">
+          <span :class="LABEL">Bleed</span>
+          <SegmentedControl v-model="printShopBleed" :options="PRINT_SHOP_BLEEDS" aria-label="Bleed" />
+        </div>
+        <div :class="ROW">
+          <span :class="LABEL">Marks</span>
+          <label :class="SWITCH_ROW">
+            <span class="relative inline-flex shrink-0 items-center">
+              <input v-model="printShopCropMarks" type="checkbox" role="switch" class="peer sr-only">
+              <span :class="SWITCH" />
+            </span>
+            Crop marks
+          </label>
+        </div>
+      </template>
+
       <!-- Print resolution & depth -->
-      <template v-if="isSingleScalable">
+      <template v-if="isSingleScalable && !isPrintShop">
         <div v-if="format === 'png' && !scalableEdited" :class="ROW">
           <span :class="LABEL">Bit depth</span>
           <SegmentedControl v-model="scalableBits" :options="SCALABLE_BIT_DEPTHS" aria-label="Bit depth" />
@@ -503,6 +525,25 @@ const scalableCustomWidth = ref(2400)
 
 const scalableMaxEdge = computed(() => maxEdgeForFormat(format.value))
 
+// Print shop PDFs: prints with a physical size, and layouts.
+const PRINT_SHOP_DPIS = [
+  { label: '300', value: 300 },
+  { label: '600', value: 600 },
+]
+const PRINT_SHOP_BLEEDS = [
+  { label: '⅛ in', value: 0.125 },
+  { label: '3 mm', value: 3 / 25.4 },
+  { label: 'None', value: 0 },
+]
+const printShopDpi = ref(300)
+const printShopBleed = ref(0.125)
+const printShopCropMarks = ref(true)
+// An edited print replays its edits in the app, so it has no print-shop render yet.
+const offersPrintShop = computed(() => (
+  !isMulti.value && (mediaCategory.value === 'layout' || (Boolean(scalableSource.value?.physical) && !scalableEdited.value))
+))
+const isPrintShop = computed(() => format.value === 'print-pdf')
+
 const scalableSizeOptions = computed(() => {
   const source = scalableSource.value
   const item = firstItem.value
@@ -589,7 +630,7 @@ const scalableValidation = computed(() => (
 ))
 
 const exportDisabled = computed(() => (
-  exporting.value || (isSingleScalable.value && !scalableValidation.value.valid)
+  exporting.value || (isSingleScalable.value && !isPrintShop.value && !scalableValidation.value.valid)
 ))
 
 function itemName(item) {
@@ -786,6 +827,8 @@ const spriteUsesSheetOptions = computed(() => (
 ))
 const spriteUsesGeometry = computed(() => !['stills'].includes(format.value))
 
+const PRINT_SHOP_FORMAT = { label: 'Print shop', value: 'print-pdf' }
+
 const availableFormats = computed(() => {
   if (mediaCategory.value === 'vector') {
     return [
@@ -798,18 +841,20 @@ const availableFormats = computed(() => {
   }
 
   if (mediaCategory.value === 'layout') {
-    return [
+    const layoutFormats = [
       { label: 'PDF', value: 'pdf' },
       { label: 'PNG', value: 'png' },
       { label: 'HTML', value: 'html' },
     ]
+    return offersPrintShop.value ? [...layoutFormats, PRINT_SHOP_FORMAT] : layoutFormats
   }
 
   const original = { label: 'Original', value: 'original' }
 
   if (mediaCategory.value === 'image') {
     if (isSingleScalable.value) {
-      return [{ label: 'PNG', value: 'png' }, { label: 'JPEG', value: 'jpeg' }, { label: 'WebP', value: 'webp' }]
+      const printFormats = [{ label: 'PNG', value: 'png' }, { label: 'JPEG', value: 'jpeg' }, { label: 'WebP', value: 'webp' }]
+      return offersPrintShop.value ? [...printFormats, PRINT_SHOP_FORMAT] : printFormats
     }
     return [original, { label: 'JPEG', value: 'jpeg' }, { label: 'PNG', value: 'png' }, { label: 'WebP', value: 'webp' }]
   }
@@ -995,6 +1040,9 @@ watch(() => props.show, (newVal) => {
     } else {
       format.value = 'original'
     }
+    printShopDpi.value = 300
+    printShopBleed.value = 0.125
+    printShopCropMarks.value = true
     quality.value = isSingleScalable.value ? 92 : 85
     resizeMode.value = 'none'
     maxDimension.value = 2048
@@ -1147,8 +1195,23 @@ async function produceEditedPrintExport() {
   return { blob, filename: base.filename.replace(/\.png$/i, `.${ext}`) }
 }
 
+function printShopBody() {
+  return { format: 'print-pdf', bleed: printShopBleed.value, crop_marks: printShopCropMarks.value }
+}
+
 async function produceScalableExport() {
   if (scalableEdited.value) return produceEditedPrintExport()
+  if (isPrintShop.value) {
+    try {
+      return await postForFile(
+        `${getApiBase()}/media/${props.mediaIds[0]}/scalable-export`,
+        { ...printShopBody(), dpi: printShopDpi.value },
+        'print.pdf',
+      )
+    } catch (error) {
+      throw new Error((await errorDetail(error)) || 'Export failed. Please try again.')
+    }
+  }
   const body = { format: format.value }
   if (format.value === 'png') {
     body.bits = scalableBits.value
@@ -1234,6 +1297,13 @@ async function produceSpriteExport() {
 }
 
 async function produceLayoutExport() {
+  if (isPrintShop.value) {
+    try {
+      return await postForFile(`${getApiBase()}/media/${props.mediaIds[0]}/layout-export`, printShopBody(), 'print.pdf')
+    } catch (error) {
+      throw new Error((await errorDetail(error)) || 'Export failed. Please try again.')
+    }
+  }
   const body = { format: format.value }
   if (format.value === 'png') {
     if (layoutScaleMode.value === 'custom') body.width = layoutCustomWidth.value

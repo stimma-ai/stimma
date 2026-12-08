@@ -2309,11 +2309,43 @@ async def get_layout_html(
     return HTMLResponse(content=html_content, headers={'Access-Control-Allow-Origin': '*'})
 
 
+async def _print_shop_response(session: AsyncSession, media_id: int, build) -> StreamingResponse:
+    """Builds a print-shop PDF with ``build()`` and sends it as a download."""
+    from media_actions import EXPORTED, record_and_commit
+    from print_shop import PrintShopError
+    from scalable_image_worker import ScalableImageTimeoutError, ScalableImageWorkerError
+
+    try:
+        result = await build()
+    except PrintShopError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except ScalableImageTimeoutError as exc:
+        log.warning("Print-shop export timed out", media_id=media_id, error=str(exc))
+        raise HTTPException(status_code=504, detail="Export timed out. Try a lower resolution.")
+    except ScalableImageWorkerError as exc:
+        log.warning("Print-shop export failed", media_id=media_id, error_type=exc.error_type, error=str(exc))
+        raise HTTPException(status_code=422, detail="Unable to render this print for a print shop.")
+    await record_and_commit(session, EXPORTED, [media_id])
+    return StreamingResponse(
+        io.BytesIO(result.data),
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": content_disposition("attachment", result.filename),
+            "Access-Control-Allow-Origin": "*",
+            "X-Export-Trim": f"{result.trim_in[0]:g}x{result.trim_in[1]:g}in",
+            "X-Export-Bleed": f"{result.bleed_in:g}in",
+        },
+    )
+
+
 class LayoutExportOptions(BaseModel):
-    format: str = "pdf"  # "pdf", "png", "html"
+    format: str = "pdf"  # "pdf", "print-pdf", "png", "html"
     # PNG options — scale multiplier OR explicit width (height derived from aspect ratio)
     scale: Optional[float] = None  # e.g. 1.0, 2.0, 3.0
     width: Optional[int] = None    # explicit pixel width
+    # Print-shop PDF options: bleed in inches (default 0.125) and crop marks.
+    bleed: Optional[float] = None
+    crop_marks: bool = True
 
 
 @router.post("/media/{media_id}/layout-export")
@@ -2360,6 +2392,14 @@ async def export_layout(
     base_name = bundle_dir.stem.replace('.stimmalayout', '') or f"layout-{media_id}"
 
     fmt = request.format.lower()
+
+    if fmt == "print-pdf":
+        from print_shop_export import layout_print_pdf
+
+        return await _print_shop_response(
+            session, media_id,
+            lambda: layout_print_pdf(item, bleed_in=request.bleed, crop_marks=request.crop_marks),
+        )
 
     if fmt == "html":
         from utils.local_render import inline_bundle_html
@@ -2483,6 +2523,9 @@ class ScalableExportOptions(BaseModel):
     background: str = "white"
     # An edited print: render only its base, which the app replays the edits over.
     print_base: bool = False
+    # Print-shop PDF ("print-pdf"): bleed in inches (default 0.125) and crop marks.
+    bleed: Optional[float] = None
+    crop_marks: bool = True
 
 
 @router.post("/media/{media_id}/scalable-export")
@@ -2513,6 +2556,20 @@ async def export_scalable_image(
     fmt = (request.format or "png").lower()
     if fmt == "jpg":
         fmt = "jpeg"
+    if fmt == "print-pdf":
+        from core.profile_context import get_current_profile
+        from print_shop_export import scalable_print_pdf
+        from scalable_image_bundle import load_print_edits
+
+        if await load_print_edits(session, media_id, get_current_profile()) is not None:
+            raise HTTPException(status_code=409, detail="This print has edits from the image editor, "
+                                                        "so it can't be exported for a print shop yet.")
+        loaded = await load_scalable_source_or_http(session, media_id)
+        return await _print_shop_response(
+            session, media_id,
+            lambda: scalable_print_pdf(session, item, loaded, bleed_in=request.bleed,
+                                       crop_marks=request.crop_marks, dpi=request.dpi),
+        )
     if fmt not in ("png", "jpeg", "webp"):
         raise HTTPException(status_code=400, detail=f"Unsupported export format: {request.format}")
     if request.bits not in (8, 16):

@@ -2643,6 +2643,14 @@ def _execute_request(request: dict[str, Any]) -> dict[str, Any]:
     region = tuple(request["region"]) if request.get("region") is not None else None
     only = request.get("only")
     collect_facts = bool(request.get("facts", True))
+    # Print-shop renders reach past the trim by the bleed, given in inches.
+    bleed_in = request.get("bleed_in")
+    bleed = None
+    if bleed_in is not None:
+        bleed_in = float(bleed_in)
+        if not (0.0 <= bleed_in <= 1.0):
+            raise ValueError("bleed_in must be between 0 and 1 inch")
+        bleed = bleed_in * float(prog.inch) or None  # document units
 
     # Pre-check pixel bounds before allocating the canvas.
     fmt = str(request.get("format") or "png")
@@ -2650,8 +2658,9 @@ def _execute_request(request: dict[str, Any]) -> dict[str, Any]:
     d = _resolve_density(prog, width, height, dpi, density, long_edge)
     if not (d > 0 and math.isfinite(d)):
         raise ValueError(f"Invalid render density: {d}")
-    est_w = _px(prog.width * d)
-    est_h = _px(prog.height * d)
+    bleed_px = int(math.ceil(bleed * d)) if bleed else 0
+    est_w = _px(prog.width * d) + 2 * bleed_px
+    est_h = _px(prog.height * d) + 2 * bleed_px
     if est_w > format_max_edge or est_h > format_max_edge:
         raise ValueError(
             f"Requested render size ({est_w}x{est_h} px) exceeds maximum edge limit ({format_max_edge} px)."
@@ -2676,6 +2685,7 @@ def _execute_request(request: dict[str, Any]) -> dict[str, Any]:
             region=region,
             only=only,
             facts=collect_facts,
+            **({"bleed": bleed} if bleed else {}),
         )
     except PermissionError as exc:
         raise ScalableImageSandboxError(str(exc), error_type="SandboxError", file=display_name) from None
@@ -2716,6 +2726,8 @@ def _execute_request(request: dict[str, Any]) -> dict[str, Any]:
         "width": int(rendered.width),
         "height": int(rendered.height),
         "dpi": float(rendered.dpi) if rendered.dpi is not None else None,
+        "trim": [int(v) for v in getattr(rendered, "trim", (0, 0, rendered.width, rendered.height))],
+        "bleed": float(getattr(rendered, "bleed", 0.0)),
         "document_width": float(prog.width),
         "document_height": float(prog.height),
         "physical": bool(prog.physical),

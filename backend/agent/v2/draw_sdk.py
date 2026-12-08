@@ -719,8 +719,16 @@ class StimmaDrawAPI:
         only: str | None = None,
         out: str | os.PathLike[str] | None = None,
         fonts: list[str | os.PathLike[str]] | None = None,
+        bleed: float | bool | None = None,
     ) -> DrawResult:
-        """Render a fast workspace preview (not saved to the library) with layout facts."""
+        """Render a fast workspace preview (not saved to the library) with layout facts.
+
+        ``bleed=True`` (0.125 in) or a bleed in inches previews the print-shop render:
+        the picture reaches past the trim by the bleed and the facts check it."""
+        if bleed is True:
+            bleed = 0.125
+        elif bleed is False:
+            bleed = None
         prog_path, display_name, program_name = _parse_program_ref(self._sdk, file)
         source = await asyncio.to_thread(prog_path.read_text, encoding="utf-8")
         font_paths = _resolve_font_paths(self._sdk, fonts)
@@ -765,6 +773,7 @@ class StimmaDrawAPI:
                         "long_edge": long_edge,
                         "region": list(region) if region is not None else None,
                         "only": only,
+                        "bleed_in": float(bleed) if bleed is not None else None,
                         "format": "png",
                         "facts": True,
                         "output_path": str(out_path),
