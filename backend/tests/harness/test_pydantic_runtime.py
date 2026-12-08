@@ -622,7 +622,7 @@ async def test_a_provider_rejection_shows_the_provider_message_in_details(client
     await send(client, local_chat, "hello")
     await turn_ends(events, local_chat)
     card = events.created(local_chat, "error")[-1]
-    assert "Unsupported value for parameter frobnicate." in json.dumps(meta(card)), meta(card)
+    assert "Unsupported value for parameter frobnicate." in meta(card)["raw_error"], meta(card)
 
 
 async def test_s32_dropped_stream_retries_or_fails_cleanly(client, db_session, providers, events, fake):

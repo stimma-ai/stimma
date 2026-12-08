@@ -124,7 +124,7 @@ _CONTEXT_LIMIT_PATTERNS = (
 # Images per request a provider reported allowing (vLLM's --limit-mm-per-prompt), by
 # (endpoint, model), learned the same way.
 IMAGE_CAPS: dict[tuple[str, str], int] = {}
-_IMAGE_LIMIT_PATTERN = re.compile(r"at most\s+(\d+)\s+image", re.IGNORECASE)
+_IMAGE_LIMIT_PATTERN = re.compile(r"at most\s+(\d+)\s+image\(s\)\s+may be provided in one prompt", re.IGNORECASE)
 _OVERFLOW_HINTS = ("context length", "context_length", "maximum context", "context window", "prompt is too long",
                    "too many tokens", "maximum number of tokens", "reduce the length", "input is too long")
 
@@ -309,7 +309,7 @@ def to_wire(messages: list[ModelMessage], context: frozenset[str] | set[str] = f
 def reported_image_limit(exc: BaseException) -> Optional[int]:
     """The images-per-request limit a rejected request names, when it names one."""
     response = getattr(exc, "response", None)
-    if response is None or getattr(response, "status_code", None) not in {400, 413, 422}:
+    if response is None or getattr(response, "status_code", None) != 400:
         return None
     try:
         match = _IMAGE_LIMIT_PATTERN.search(response.text or "")
@@ -1069,7 +1069,8 @@ class PydanticSession:
                 overhead = len(json.dumps(tools)) // 4 if tools else 0
                 outgoing = self._fit([*prefix, *tail], window, overhead)
                 # History and this turn each cap their own images; the request as a whole must too.
-                _limit_images(outgoing, min(MAX_TAIL_IMAGES, IMAGE_CAPS.get(key, MAX_TAIL_IMAGES)))
+                image_cap = min(MAX_TAIL_IMAGES, IMAGE_CAPS.get(key, MAX_TAIL_IMAGES))
+                _limit_images(outgoing, image_cap)
                 self._going_out()
                 try:
                     budget = max_output_tokens(window, getattr(config, "max_output_tokens", None))
@@ -1119,9 +1120,9 @@ class PydanticSession:
                         window, learned = reported, True
                         continue
                     allowed = reported_image_limit(exc)
-                    if allowed is not None and allowed < IMAGE_CAPS.get(key, MAX_TAIL_IMAGES) and not image_learned:
+                    if allowed is not None and allowed < image_cap and not image_learned:
                         # Same for images: the server allows fewer per request than Stimma sends.
-                        IMAGE_CAPS[key] = allowed
+                        IMAGE_CAPS[key] = min(allowed, IMAGE_CAPS.get(key, allowed))
                         log.warning("the model's server allows fewer images per request; sending fewer",
                                     chat=self.chat_id, allowed=allowed)
                         image_learned = True
