@@ -742,6 +742,31 @@ async def test_video_snaps_without_a_size_request():
     assert "_size_request" not in p
 
 
+_VEO_DIMS = [[1280, 720], [720, 1280], [1920, 1080], [1080, 1920], [3840, 2160], [2160, 3840]]
+
+
+@pytest.mark.asyncio
+async def test_omitted_video_size_keeps_the_default_tier_for_a_wide_start_frame():
+    """A 4:1 start frame on a 720p-default video tool stays at 720p: video
+    defaults pick among native pairs only, never image-style cropped sizes."""
+    reg = _video_reg({"width": {"type": "integer", "default": 1280, "x-allowed-dimensions": _VEO_DIMS},
+                      "height": {"type": "integer", "default": 720}})
+    p = await _submit(reg, {"prompt": "pan", "input_images": [11]}, {11: (2880, 720)})
+    assert (p["width"], p["height"]) == (1280, 720)
+    assert "_size_request" not in p
+
+
+def test_follow_input_dims_video_uses_native_pairs():
+    from agent.tools.stp_utils import follow_input_dims
+
+    desc = SimpleNamespace(parameter_schema={"properties": {
+        "width": {"type": "integer", "default": 1280, "x-allowed-dimensions": _VEO_DIMS},
+        "height": {"type": "integer", "default": 720},
+    }})
+    assert follow_input_dims(desc, 2880, 720, video=True) == (1280, 720)
+    assert follow_input_dims(desc, 1000, 1500, video=True) == (720, 1280)
+
+
 def test_snap_dims_to_schema_keeps_the_tier():
     from agent.tools.stp_utils import snap_dims_to_schema
 

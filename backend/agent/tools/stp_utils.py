@@ -243,23 +243,37 @@ def snap_dims_to_schema(tool_descriptor, width: float, height: float) -> Tuple[i
     )
 
 
-def follow_input_dims(tool_descriptor, src_w: float, src_h: float) -> Tuple[int, int]:
-    """Target size for a call that left width/height to the tool, given the
-    input that sets the frame. Mirrors ToolView's default resolution policy:
-    the shape always follows the input; a tool with a fixed size list keeps
-    the size tier nearest its default pair's short edge (the target is the
-    input's shape at that tier, and the job plans the native pair from it),
-    while a freeform tool also follows the input's size, scaled uniformly into
-    the schema's bounds."""
+def follow_input_dims(tool_descriptor, src_w: float, src_h: float,
+                      video: bool = False) -> Tuple[int, int]:
+    """Size for a call that left width/height to the tool, given the input
+    that sets the frame. Mirrors ToolView's default resolution policy: the
+    shape always follows the input; a tool with a fixed size list keeps the
+    size tier nearest its default pair's short edge, while a freeform tool
+    also follows the input's size, scaled uniformly into the schema's bounds.
+    For a video the list tool gets the native pair of the input's shape at
+    that tier. For an image it gets the target (the input's shape at the
+    tier the edit plans to), and the job plans the native pair from it."""
     props = (tool_descriptor.parameter_schema or {}).get("properties", {})
     allowed = _get_allowed_dimensions(tool_descriptor)
+    try:
+        default_tier = min(float(props["width"]["default"]), float(props["height"]["default"]))
+    except (KeyError, TypeError, ValueError):
+        default_tier = None
+    if allowed and video:
+        target = math.log(src_w / src_h)
+
+        def dist(pair):
+            return abs(math.log(pair[0] / pair[1]) - target)
+
+        best = min(dist(p) for p in allowed)
+        shape = [p for p in allowed if dist(p) - best < 0.02]
+        tier = default_tier if default_tier is not None else float(min(shape[0]))
+        pick = min(shape, key=lambda p: abs(min(p) - tier))
+        return int(pick[0]), int(pick[1])
     if allowed:
         sw, sh = int(round(src_w)), int(round(src_h))
         levels = sizing.edit_levels(allowed, sw, sh)
-        try:
-            tier = min(float(props["width"]["default"]), float(props["height"]["default"]))
-        except (KeyError, TypeError, ValueError):
-            tier = float(min(min(p) for p in allowed))
+        tier = default_tier if default_tier is not None else float(min(min(p) for p in allowed))
         level = sizing.level_by_tier(levels, tier)
         return level["target"] if level else (sw, sh)
 

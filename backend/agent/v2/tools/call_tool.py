@@ -745,7 +745,7 @@ async def execute_call_tool(
         src = await _media_dims(frame_id) if frame_id is not None and may_change else None
         if src:
             if has_dims and not caller_set_dims:
-                width, height = follow_input_dims(tool_descriptor, *src)
+                width, height = follow_input_dims(tool_descriptor, *src, video=_outputs_video(task_type))
                 frame_input = frame_id == first_input_id and not _outputs_video(task_type)
             elif has_dims and locked_id is not None:
                 asked = asked_dims
