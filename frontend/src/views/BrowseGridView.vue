@@ -249,7 +249,7 @@
 defineOptions({
   name: 'BrowseGridView'
 })
-import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
+import { ref, computed, onMounted, onUnmounted, onActivated, nextTick, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import FilterBar from '../components/FilterBar.vue'
 import PageHeader from '../components/ui/PageHeader.vue'
@@ -384,7 +384,11 @@ const getMediaItem = (assetId, options = {}) => (
 // Determine if we're using external filter state (for SavedViewPage) or global state
 // This is determined once at setup time - external filters won't toggle during component lifetime
 const useExternalFilters = props.filterState !== null
-const globalFilterScope = props.isTrashMode ? 'trash' : 'browse'
+// Each browser keeps its own filters: Assets, Trash, and each project's
+// Assets, so a cached grid and its filter bar always agree.
+const globalFilterScope = props.isTrashMode ? 'trash' : props.projectId != null ? `project-${props.projectId}` : 'browse'
+// Only the top-level Assets browser reads and writes the /browse URL query.
+const isTopLevelAssets = globalFilterScope === 'browse'
 
 // Global filter state - always available but only used when external filters not provided
 const globalFilterState = useBrowseFilters(globalFilterScope)
@@ -1147,11 +1151,13 @@ async function softReloadMedia() {
   // the view-level count in sync as well: it controls whether VirtualMediaGrid
   // is mounted at all, so leaving it at zero makes first-run Source imports
   // invisible until a hard reload even though mediaList has the new total.
+  const requestId = loadRequestId.value
   await Promise.all([
     mediaList?.silentReload(),
     loadImplicitMarkers(),
   ])
-  if (mediaList) {
+  // A filter change (hard load) since this started owns the count now.
+  if (mediaList && requestId === loadRequestId.value) {
     totalCount.value = mediaList.totalCount.value
   }
 }
@@ -1898,7 +1904,7 @@ watch(() => filters.sortBy, (newSort, oldSort) => {
 // Keep the Made with filter (and the project scope it opens with) in the URL,
 // so removing the chip sticks across a refresh and the link stays shareable.
 watch(() => [(filters.madeWith || []).join(','), !!filters.includeProjects], ([mw, includeProjects]) => {
-  if (initializing.value || route.name !== 'browse' || useExternalFilters) return
+  if (initializing.value || route.name !== 'browse' || useExternalFilters || !isTopLevelAssets) return
   const entry = replaceRouteQuery((query) => {
     const before = getRouteQuerySignature(query)
     if (mw) query.mw = mw
@@ -1913,7 +1919,7 @@ watch(() => [(filters.madeWith || []).join(','), !!filters.includeProjects], ([m
 })
 
 watch(() => route.query, async (query) => {
-  if (initializing.value || route.name !== 'browse' || useExternalFilters) return
+  if (initializing.value || route.name !== 'browse' || useExternalFilters || !isTopLevelAssets) return
   await applyUrlFiltersFromQuery(query, { reload: true })
 }, { deep: true })
 
@@ -1963,7 +1969,7 @@ onMounted(async () => {
   window.addEventListener('media-set-created', handleSetCreated)
 
   // Check for URL query parameters and apply them to browse filters only
-  if (!useExternalFilters && route.name === 'browse' && hasBrowseFilterQuery(route.query)) {
+  if (!useExternalFilters && isTopLevelAssets && route.name === 'browse' && hasBrowseFilterQuery(route.query)) {
     console.log('[BrowseGridView] Found URL query params', { queryKeys: Object.keys(route.query) })
     await applyUrlFiltersFromQuery(route.query)
     console.log('[BrowseGridView] Decoded filters from URL', { filterCount: Object.keys(filters).length })
@@ -2145,8 +2151,16 @@ onMounted(async () => {
     }
   }))
 
-  wsUnsubscribers.push(wsOn('asset_current_revision_changed', () => {
+  wsUnsubscribers.push(wsOn('asset_current_revision_changed', (data) => {
     softReloadMedia()
+    // A new revision keeps the asset's place, so the silent reload doesn't see
+    // it; refresh that tile so it shows the new image.
+    const assetId = Number(data?.asset_id)
+    if (assetId && mediaList?.findIndex(assetId) >= 0) {
+      getMediaItem(assetId)
+        .then(item => mediaList?.updateItem(assetId, item))
+        .catch(error => console.error('Failed to refresh revised asset:', error))
+    }
   }))
 
   wsUnsubscribers.push(wsOn('assets_updated', (data) => {
@@ -2176,26 +2190,17 @@ onMounted(async () => {
   }
 })
 
-// Determine which route name this instance should respond to
-const myRouteName = computed(() => props.isTrashMode ? 'trash' : 'browse')
-
-// Watch for when this view becomes visible by watching the route
-// Skip when using external filters (e.g., SavedViewPage) - the parent manages lifecycle
-if (!useExternalFilters) {
-  watch(
-    () => route.name,
-    async (newRouteName, oldRouteName) => {
-      // Double-check: skip for external filters (belt-and-suspenders for HMR/KeepAlive)
-      if (useExternalFilters) return
-      const isNavigatingToMe = newRouteName === myRouteName.value && oldRouteName !== myRouteName.value
-
-      // Navigated TO this view - reload data
-      if (isNavigatingToMe && !initializing.value) {
-        await loadMedia()
-      }
-    }
-  )
-}
+// Coming back to a cached browser keeps it exactly as it was left: same grid,
+// scroll, loaded tiles, filters and slideshow. WebSocket events keep it current
+// while hidden; a silent refresh only catches anything they missed, and leaves
+// the grid alone when nothing changed. (A full loadMedia here unmounted the
+// grid while it refetched, which dropped every loaded tile and the scroll.)
+let activatedOnce = false
+onActivated(() => {
+  if (!activatedOnce) { activatedOnce = true; return }
+  if (useExternalFilters || initializing.value || slideshowState.active) return
+  void softReloadMedia()
+})
 
 // Handle settings loaded - reload filters now that bundle_id is available
 // This fixes the timing issue where filters are loaded before settings

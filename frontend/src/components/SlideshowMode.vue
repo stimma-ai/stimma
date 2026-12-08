@@ -5833,11 +5833,12 @@ function navigateToCollection(collectionId) {
 }
 
 function filterByTag(tagId) {
-  setTagFilter(tagId)
-
   const route = router.currentRoute.value
   const isProjectRoute = route.matched.some(r => r.path.startsWith('/projects/:id'))
   const projectId = route.params.id
+  // A project's Assets keeps its own filters.
+  if (isProjectRoute && projectId) useBrowseFilters(`project-${projectId}`).setTagFilter(tagId)
+  else setTagFilter(tagId)
 
   if (isProjectRoute && projectId) {
     if (route.name === 'project-assets') {

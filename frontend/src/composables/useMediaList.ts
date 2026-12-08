@@ -375,6 +375,9 @@ export function useMediaList(options: UseMediaListOptions) {
     notifyCacheChanged()
   }
 
+  // Bumped by reset(), so a silent reload started under old filters is dropped.
+  let resetGeneration = 0
+
   /**
    * Update a cached item in place
    */
@@ -394,6 +397,7 @@ export function useMediaList(options: UseMediaListOptions) {
    * Reset the cache (when filters change)
    */
   function reset(newFilterParams?: FetchMediaParams): void {
+    resetGeneration++
     itemsCache.value = new Map()
     loadedPages.value = new Set()
     loadingPages.value = new Map()
@@ -408,6 +412,7 @@ export function useMediaList(options: UseMediaListOptions) {
    * @returns true if data was updated, false if unchanged
    */
   async function silentReload(): Promise<boolean> {
+    const generation = resetGeneration
     try {
       const params = filterParams.value || buildFilterParams()
       // Refresh one fixed-size grid page, not the whole library. Updating only
@@ -418,6 +423,9 @@ export function useMediaList(options: UseMediaListOptions) {
         page: 1,
         page_size: gridPageSize
       })
+
+      // The filters changed while this was in flight; its answer is stale.
+      if (generation !== resetGeneration) return false
 
       const newTotal = response.total
       const oldTotal = totalCount.value
