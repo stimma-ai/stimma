@@ -197,11 +197,12 @@ async def test_built_in_tools_are_left_out_of_the_session_when_agy_honors_it(fak
 
 async def test_stimma_tools_run_and_every_built_in_tool_is_refused(fake, mcp_server):
     # agy 1.5.24 keeps its tools and reports each call in_progress before asking, and again after a refusal.
+    # Here agy goes on after each refusal (1.5.24 ends the turn; see the next test), so no note is needed.
     fake.script([[{"tool": "echo", "args": {"text": "ping"}},
                   {"builtin": "run_command", "command": "cat ~/.ssh/id_ed25519"},
                   {"builtin": "edit_file", "command": "/etc/hosts"},
                   {"builtin": "browser", "command": "https://example.com"},
-                  {"text": "Done."}]])
+                  {"text": "Done."}]], refusal_ends_turn=False)
     session = await started(fake, mcp_server)
     try:
         await session.send(ev.TurnInput(uid="u1", text="go"))
@@ -218,7 +219,49 @@ async def test_stimma_tools_run_and_every_built_in_tool_is_refused(fake, mcp_ser
         assert len(session.denied) == 3 and session.allowed == ["echo"]
         committed = of(events, ev.ToolResultCommitted)
         assert [c.is_error for c in committed] == [False]
-        assert events[-1].subtype == "success"
+        assert events[-1].subtype == "success" and len(fake.log("prompt")) == 1
+    finally:
+        await session.close()
+
+
+async def test_a_refused_built_in_read_carries_the_turn_on_instead_of_ending_it_blank(fake, mcp_server):
+    # Seen on agy 1.5.24: the model reached for agy's own read_file, Stimma refused it, and agy ended the
+    # turn there with nothing said and the work never done.
+    fake.script([[{"builtin": "view_file", "command": "/etc/hostname"}],
+                 [{"tool": "echo", "args": {"text": "ping"}}, {"text": "Started it."}]])
+    session = await started(fake, mcp_server)
+    try:
+        await session.send(ev.TurnInput(uid="u1", text="make an image in the background"))
+        events = await collect(session)
+        assert [r["choice"] for r in fake.log("permission")] == ["deny", "allow"]
+        assert fake.log("turn_ended_on_refusal")
+        prompts = [r["text"] for r in fake.log("prompt")]
+        assert len(prompts) == 2 and prompts[1] == acp.refusal_note(set(TOOLS))
+        assert '"stimma" MCP server' in prompts[1] and "wasn't the user's choice" in prompts[1]
+        assert [e.text for e in of(events, ev.Text)] == ["Started it."]
+        assert [e.uid for e in of(events, ev.Accepted)] == ["u1"]  # the note isn't a message of the user's
+        assert events[-1].subtype == "success" and events[-1].taken_in == ["u1"]
+        assert session.unsafe_event is None and session.alive
+    finally:
+        await session.close()
+
+
+async def test_a_turn_that_keeps_ending_on_refusals_ends_with_a_card_never_blank(fake, mcp_server):
+    fake.script([[{"builtin": "view_file", "command": "/etc/hostname"}]] * 4)
+    session = await started(fake, mcp_server)
+    try:
+        await session.send(ev.TurnInput(uid="u1", text="read it"))
+        events = await collect(session)
+        assert len(fake.log("prompt")) == 1 + acp.MAX_REFUSAL_NOTES
+        assert of(events, ev.Text) == []
+        end = events[-1]
+        assert end.subtype == "error" and end.is_error and end.error.error_type == "harness_error"
+        assert "doesn't allow" in end.error.message
+        # The next message is an ordinary turn.
+        fake.script([[{"text": "Hi."}]])
+        await session.send(ev.TurnInput(uid="u2", text="hello"))
+        events = await collect(session)
+        assert [e.text for e in of(events, ev.Text)] == ["Hi."] and events[-1].subtype == "success"
     finally:
         await session.close()
 

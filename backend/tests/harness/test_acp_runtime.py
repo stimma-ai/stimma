@@ -292,12 +292,14 @@ async def test_built_in_tools_are_left_out_of_a_chat_session_when_agy_honors_it(
 
 async def test_s02_a_stimma_tool_runs_through_the_endpoint_and_built_ins_are_refused(client, db_session, chat,
                                                                                      events, fake):
+    # agy ends the turn on each refusal; the driver's note carries it on (the next scripted turn).
     fake.script([[{"tool": "glob", "args": {"pattern": "*"}},
-                  {"builtin": "run_command", "command": "ls /"},
-                  {"builtin": "edit_file", "command": "notes.txt"},
-                  {"text": "Listed the workspace."}]])
+                  {"builtin": "run_command", "command": "ls /"}],
+                 [{"builtin": "edit_file", "command": "notes.txt"}],
+                 [{"text": "Listed the workspace."}]])
     await send(client, chat, "what's in the workspace?")
     await turn_ends(events, chat)
+    assert len(await items(db_session, chat, "user_message")) == 1  # the notes aren't the user's messages
     calls = await items(db_session, chat, "tool_call")
     results = await items(db_session, chat, "tool_result")
     assert [c.tool_name for c in calls] == ["glob"] and len(results) == 1

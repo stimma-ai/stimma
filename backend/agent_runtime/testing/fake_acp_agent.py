@@ -16,7 +16,7 @@ Environment:
      "append_prompt": true, "models": [...], "efforts": [...],
      "mid_prompt": "steer" | "queue" | "replace" | "reject" | [one per mid-turn prompt],
      "skip_mcp": false, "mode": "default", "modes": [...], "refuse_set_mode": false,
-     "pre_allowed": [builtin, ...], "honor_disable": true, "clean_exit": null,
+     "pre_allowed": [builtin, ...], "honor_disable": true, "clean_exit": null, "refusal_ends_turn": true,
      "turns": [[step, ...], ...]}
 
   A turn's steps: ``{"text": s}``, ``{"thought": s}``, ``{"tool": name,
@@ -32,7 +32,8 @@ Environment:
   ``{"usage": {"used": n, "size": n}}``, ``{"mode": id}`` (agy switches the
   session's mode itself), ``{"stop": reason}``, ``{"meta": {...}}`` (the
   prompt answer's ``_meta``), ``{"error": {"code": n, "message": s}}``,
-  ``{"exit": true}``. Tool calls are reported the way agy 1.5.24 reports them:
+  ``{"exit": true}``. A refused built-in ends the turn there (``end_turn``), as agy 1.5.24 does,
+  unless ``refusal_ends_turn`` is false; the next prompt plays the next turn. Tool calls are reported the way agy 1.5.24 reports them:
   ``in_progress`` first, then ``pending`` while it asks, then ``in_progress``
   and ``completed`` (allowed) or ``in_progress`` and ``failed`` (refused). Turns are taken in order; the position is kept next to
   the script (``<script>.pos``), so it survives a restart.
@@ -469,6 +470,10 @@ class Agent:
                 if result == "cancelled":
                     stop = "cancelled"
                     break
+                if result == "refused" and script().get("refusal_ends_turn", True):
+                    # agy 1.5.24+ ends the turn right after a refused call; the model never hears of it.
+                    log("turn_ended_on_refusal")
+                    break
                 if isinstance(step, dict) and "stop" in step:
                     stop = step["stop"]
                 if isinstance(step, dict) and "meta" in step:
@@ -708,6 +713,7 @@ class Agent:
             await self.update({"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "completed"})
         else:
             await self.update({"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "failed"})
+            return "refused"
         return None
 
 

@@ -36,7 +36,11 @@ browser...) are kept out in layers:
 - the session is put in agy's ``default`` mode at start and refused when agy
   won't stay there; in it agy asks before each of its own tools, whatever allow
   or deny rules are saved;
-- every permission request that isn't for one of Stimma's tools is refused;
+- every permission request that isn't for one of Stimma's tools is refused.
+  agy ends the turn as soon as a call is refused, without the model seeing the
+  refusal, so the driver carries the turn on with a short note that points the
+  model at Stimma's own tools (at most ``MAX_REFUSAL_NOTES`` times a turn); a
+  turn that still ends with nothing said ends with a card, never blank;
 - and when agy runs one of its own tools without asking anyway (a mode
   switch, a setting changed under it), the turn ends with an error card and the
   agy process is stopped at once. agy reports every call ``in_progress`` before it
@@ -114,6 +118,8 @@ ACP_ARGS = ("acp", "--process-per-session")
 # agy 1.5.24 accepts it but keeps the tools of its default agent; sent so a version that
 # honors it does.
 DISABLE_BUILT_IN_TOOLS = True
+# How many times a turn is carried on after agy ended it on a refused tool of its own.
+MAX_REFUSAL_NOTES = 2
 # The only mode a Stimma session runs in: agy asks before every tool call.
 SAFE_MODE = "default"
 # What Stimma saves into its own agy folder: agy's "Tool Permission" that asks before
@@ -608,12 +614,22 @@ _TURN_ACTIVITY = {"agent_message_chunk", "agent_thought_chunk", "tool_call", "to
 
 
 class _Prompt:
-    __slots__ = ("request_id", "uid", "opening")
+    __slots__ = ("request_id", "uid", "opening", "note")
 
-    def __init__(self, request_id: int, uid: str, opening: bool) -> None:
+    def __init__(self, request_id: int, uid: str, opening: bool, note: bool = False) -> None:
         self.request_id = request_id
         self.uid = uid
         self.opening = opening
+        self.note = note  # the driver's own note after a refusal, not something the user sent
+
+
+def refusal_note(ours: set[str]) -> str:
+    """What the model is told after Stimma refused one of agy's own tools (agy had ended the turn there)."""
+    examples = [name for name in ("read_file", "glob", "run_code") if name in ours]
+    hint = f" (such as {', '.join(examples)})" if examples else ""
+    return ("That tool call was declined automatically: this app doesn't allow the built-in tools. It wasn't the "
+            f"user's choice. Use the tools of the \"{SERVER_NAME}\" MCP server instead{hint}, and carry on with "
+            "the user's request. If none of them can do it, say so.")
 
 
 class PromptRejected(SessionLost):
@@ -693,6 +709,8 @@ class AcpSession:
         self._calls: dict[str, dict] = {}  # ACP tool call id -> what agy said about it
         self._approved: set[str] = set()  # tool call ids Stimma allowed (its own tools)
         self._refused: set[str] = set()  # tool call ids of agy's own tools Stimma refused
+        self._refused_since_prompt = 0  # refusals of the latest prompt that agy said nothing after (yet)
+        self._refusal_notes = 0  # notes sent this turn after agy ended it on a refusal
         self._closed = False
         self._closing: Optional[asyncio.Task] = None
 
@@ -1038,6 +1056,8 @@ class AcpSession:
             self._updates = 0
             self._replied = False
             self._usage = {}
+            self._refused_since_prompt = 0
+            self._refusal_notes = 0
             self._emit(Started(session_id=self.session_id or "", version=self.version or "",
                                tools=sorted(self.ours), servers=[{"name": SERVER_NAME}]))
             self._prompt(item, opening=True)
@@ -1046,8 +1066,9 @@ class AcpSession:
             return  # not taken in: the actor sends it again as the next turn
         self._prompt(item, opening=False)
 
-    def _prompt(self, item: TurnInput, *, opening: bool) -> None:
+    def _prompt(self, item: TurnInput, *, opening: bool, note: bool = False) -> None:
         assert self.client is not None
+        self._refused_since_prompt = 0
         content: list[dict] = [{"type": "text", "text": item.text}]
         for image in item.images:
             content.append({"type": "image", "mimeType": image.get("media_type", "image/jpeg"), "data": image["data"]})
@@ -1057,7 +1078,7 @@ class AcpSession:
             _session_prompt_inflight[sid] = _session_prompt_inflight.get(sid, 0) + 1
         request_id, future = self.client.start_request("session/prompt", {"sessionId": self.session_id,
                                                                            "prompt": content})
-        self._prompts.append(_Prompt(request_id, item.uid, opening))
+        self._prompts.append(_Prompt(request_id, item.uid, opening, note))
 
         def _finish(f, rid=request_id, prompt_sid=sid):
             if prompt_sid:
@@ -1145,6 +1166,8 @@ class AcpSession:
         if kind == "agent_message_chunk":
             self._flush_thought()
             chunk = _chunk_text(update.get("content"))
+            if chunk.strip():
+                self._refused_since_prompt = 0  # agy went on after the refusal
             self._text += chunk
             if self.spec.stream_deltas and chunk:
                 self._emit(TextDelta(text=chunk))
@@ -1155,6 +1178,7 @@ class AcpSession:
             if self.spec.stream_deltas and chunk:
                 self._emit(ThinkingDelta())
         elif kind == "tool_call":
+            self._refused_since_prompt = 0  # agy went on after the refusal
             self._flush_thought()
             self._flush_text()
             call_id = str(update.get("toolCallId") or "")
@@ -1270,6 +1294,8 @@ class AcpSession:
                             "toolCallId": str(tool_call.get("toolCallId") or "")})
         if tool_call.get("toolCallId"):
             self._refused.add(str(tool_call["toolCallId"]))
+        if self._turn_open:
+            self._refused_since_prompt += 1
         log.info("refused one of agy's built-in tools", kind=str(tool_call.get("kind") or "other"))
         option = _option(options, ("reject_once", "reject_always"))
         if option:
@@ -1299,7 +1325,7 @@ class AcpSession:
         if exc is None:
             result = future.result() or {}
             stop = str(result.get("stopReason") or "end_turn")
-            if stop == "end_turn" or (prompt.opening and stop != "cancelled"):
+            if not prompt.note and (stop == "end_turn" or (prompt.opening and stop != "cancelled")):
                 # Its own answer says agy took it in (a steer counts only on end_turn).
                 self._accept(prompt.uid)
             if not (not prompt.opening and stop == "cancelled" and not self._cancel_requested):
@@ -1316,6 +1342,8 @@ class AcpSession:
                 self._flush_thought()
                 self._flush_text()
             return
+        if self._carry_on_after_refusal(exc):
+            return
         self._flush_thought()
         if self._outcome and self._outcome[0] == "stop" and self._outcome[1].get("stopReason") == "refusal":
             # agy's quota notice is the card's text, not a reply (the stop reason says so).
@@ -1323,6 +1351,25 @@ class AcpSession:
             self._text = ""
         self._flush_text()
         self._finish()
+
+    def _carry_on_after_refusal(self, exc: Optional[BaseException]) -> bool:
+        """agy ended the turn right after Stimma refused one of its tools: tell the model and carry on."""
+        if (exc is not None or not self._refused_since_prompt or self._cancel_requested
+                or self.unsafe_event is not None or self._refusal_notes >= MAX_REFUSAL_NOTES or not self.alive
+                or not self._outcome or self._outcome[0] != "stop"
+                or str(self._outcome[1].get("stopReason") or "end_turn") != "end_turn"):
+            return False
+        self._refusal_notes += 1
+        log.info("agy ended the turn on a refused tool; carrying it on", note=self._refusal_notes)
+        self._flush_thought()
+        self._flush_text()
+        try:
+            self._prompt(TurnInput(uid=f"refusal-note-{uuid.uuid4().hex[:8]}", text=refusal_note(self.ours)),
+                         opening=False, note=True)
+        except Exception:  # noqa: BLE001 - the turn ends as it stands
+            log.exception("couldn't carry the turn on after a refusal")
+            return False
+        return True
 
     def _finish(self) -> None:
         """Every prompt of the turn is answered: end it the way the last meaningful answer says."""
@@ -1359,6 +1406,11 @@ class AcpSession:
                            error=plan_limit(reset_time(structured) or reset_time(text), (structured or text)[:500]))
         elif stop == "max_turn_requests":
             self._end_turn(subtype="error_max_turns", is_error=True, result=text[:500])
+        elif not text.strip() and (self._refused_since_prompt or self._refusal_notes):
+            # agy stopped on a refused tool of its own and never said anything: never a blank reply.
+            self._end_turn(subtype="error", is_error=True, error=harness_error(
+                "ended on a refused built-in tool", "Antigravity stopped after trying a tool Stimma doesn't allow. "
+                "Try again."))
         else:
             self._end_turn(subtype="success", is_error=False, result=text[-500:] or None)
 
