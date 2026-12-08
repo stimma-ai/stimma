@@ -167,9 +167,18 @@ def normalize_model_slug(model_slug: Optional[str]) -> Optional[str]:
     return normalized
 
 
+def acceptance_llm_enabled() -> bool:
+    """Whether every role resolves to the acceptance lane's in-process LLM.
+
+    ``STIMMA_TEST_LLM=configured`` keeps the fake generation tools but uses the
+    configured models (the driver scenarios aim them at a scripted model server).
+    """
+    return bool(os.environ.get("STIMMA_TEST_PROVIDER")) and os.environ.get("STIMMA_TEST_LLM") != "configured"
+
+
 def _acceptance_llm_config(role: str) -> Optional[LLMEndpointConfig]:
     """Deterministic in-process LLM used by the acceptance lane."""
-    if not os.environ.get("STIMMA_TEST_PROVIDER"):
+    if not acceptance_llm_enabled():
         return None
     return LLMEndpointConfig(
         url="stimma://acceptance-llm",

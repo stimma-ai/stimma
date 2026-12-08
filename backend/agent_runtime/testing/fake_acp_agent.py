@@ -36,6 +36,16 @@ Environment:
   ``in_progress`` first, then ``pending`` while it asks, then ``in_progress``
   and ``completed`` (allowed) or ``in_progress`` and ``failed`` (refused). Turns are taken in order; the position is kept next to
   the script (``<script>.pos``), so it survives a restart.
+  With ``"model": {"base_url": url, "api_key": s}`` in the script, turns aren't
+  scripted here: each prompt runs a small agent loop against an OpenAI Chat
+  Completions server at ``url`` (the scripted fake model), offering it the
+  session's MCP tools, running the calls it makes through MCP and sending the
+  results back, until it answers without a call. The conversation is kept in
+  the session's conversation file, so ``session/resume`` after a restart goes
+  on where it was. A message sent mid-turn in ``steer`` mode joins the
+  conversation before the next model request. A model error is reported the
+  way agy reports one: a 429 as a ``refusal`` stop with agy's
+  ``RESOURCE_EXHAUSTED`` notice, anything else as the turn's error.
 - ``FAKE_ACP_LOG``: the JSON-lines log.
 - ``FAKE_ACP_NO_KEYRING=1`` (or ``"keyring": false`` in the script): there is
   no system keyring, so agy keeps the sign-in as a file in the app data folder
@@ -48,7 +58,8 @@ before ``acp`` is logged; agy 1.5.24 doesn't apply it to ``agy acp``).
 Each session keeps a conversation file where agy keeps its conversations
 (``<gemini dir>/<app data dir>/conversations/<id>.pb``, by default under
 ``$HOME/.gemini/antigravity-cli``). ``<launcher> conversations clean --yes <id>...``
-removes them from ``$HOME``'s store like agy (exit 1 with "not found" for an
+removes them from ``$HOME``'s store like agy; ``<launcher> usage --json`` answers SUCCESS while
+``signed_in`` is true and records the sign-in (``account`` in the script) in agy's log (exit 1 with "not found" for an
 unknown id; ``clean_exit`` forces another exit code).
 """
 from __future__ import annotations
@@ -67,11 +78,21 @@ LOG = os.environ.get("FAKE_ACP_LOG", "")
 FLAGS: dict[str, str] = {}  # agy's own command-line flags this run was given
 
 
-def write_launcher(directory: Path) -> Path:
-    """An executable that runs this agent with the current interpreter (the test's ``agy``)."""
+def write_launcher(directory: Path, *, script: Optional[Path] = None, log_file: Optional[Path] = None) -> Path:
+    """An executable that runs this agent with the current interpreter (the test's ``agy``).
+
+    ``script`` and ``log_file`` are the defaults for ``FAKE_ACP_SCRIPT`` and ``FAKE_ACP_LOG`` when the
+    environment doesn't name them (the connection's own commands, such as ``agy usage``, run without the
+    variables a chat's connection declares).
+    """
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "agy"
-    path.write_text(f"#!/bin/sh\nexec '{sys.executable}' -I '{Path(__file__).resolve()}' \"$@\"\n")
+    defaults = ""
+    if script is not None:
+        defaults += f"export FAKE_ACP_SCRIPT=\"${{FAKE_ACP_SCRIPT:-{script}}}\"\n"
+    if log_file is not None:
+        defaults += f"export FAKE_ACP_LOG=\"${{FAKE_ACP_LOG:-{log_file}}}\"\n"
+    path.write_text(f"#!/bin/sh\n{defaults}exec '{sys.executable}' -I '{Path(__file__).resolve()}' \"$@\"\n")
     path.chmod(0o755)
     return path
 
@@ -149,11 +170,21 @@ def signed_in_here() -> bool:
     return has_keyring() or (app_folder() / "fake-sign-in").exists()
 
 
-def save_conversation(session_id: str) -> None:
+def save_conversation(session_id: str, history: Optional[list] = None) -> None:
     folder = store_dir()
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / f"{session_id}.pb").write_text("conversation")
-    log("conversation_saved", path=str(folder / f"{session_id}.pb"))
+    path = folder / f"{session_id}.pb"
+    path.write_text(json.dumps(history) if history is not None else "conversation")
+    if history is None:
+        log("conversation_saved", path=str(path))
+
+
+def load_conversation(session_id: str) -> list:
+    try:
+        history = json.loads((store_dir() / f"{session_id}.pb").read_text())
+    except (OSError, ValueError):
+        return []
+    return history if isinstance(history, list) else []
 
 
 class McpLink:
@@ -163,6 +194,7 @@ class McpLink:
         self.server = server
         self.session = None
         self.tools: list[str] = []
+        self.schemas: list[dict] = []
         self.ready = asyncio.Event()
         self.stop = asyncio.Event()
         self.error: Optional[str] = None
@@ -179,6 +211,9 @@ class McpLink:
                     await session.initialize()
                     listed = await session.list_tools()
                     self.tools = [t.name for t in listed.tools]
+                    self.schemas = [{"type": "function", "function": {
+                        "name": t.name, "description": t.description or "",
+                        "parameters": t.inputSchema or {"type": "object", "properties": {}}}} for t in listed.tools]
                     self.session = session
                     log("mcp_attached", name=self.server.get("name"), tools=self.tools)
                     self.ready.set()
@@ -208,6 +243,10 @@ class Agent:
         self.builtins_off = False
         self.mid_count = 0
         self.meta: dict = {}
+        self.prompt_text = ""
+        self.last_tool_result: Optional[str] = None
+        self.history: list = []  # model mode: the session's conversation
+        self.steers: list[str] = []  # model mode: messages sent mid-turn, not yet in the conversation
 
     async def write(self, message: dict) -> None:
         async with self.out_lock:
@@ -286,6 +325,7 @@ class Agent:
                     await self.reply(request_id, error={"code": -32002, "message": "Resource not found"})
                     return
                 self.session_id = params["sessionId"]
+                self.history = load_conversation(self.session_id)
             elif method == "session/fork":
                 source_id = params.get("sessionId")
                 if conf.get("fail_fork") or source_id not in known_sessions() or \
@@ -295,13 +335,15 @@ class Agent:
                     return
                 self.session_id = uuid.uuid4().hex
                 remember_session(self.session_id)
+                self.history = load_conversation(source_id)
                 log(method, params=safe, servers=servers, flags=FLAGS,
                     source_session_id=source_id, forked_session_id=self.session_id)
             else:
                 log(method, params=safe, servers=servers, flags=FLAGS)
                 self.session_id = uuid.uuid4().hex
                 remember_session(self.session_id)
-            save_conversation(self.session_id)
+                self.history = []
+            save_conversation(self.session_id, self.history if conf.get("model") else None)
             self.builtins_off = bool(params.get("disableBuiltInTools")) and conf.get("honor_disable", False)
             self.mode = conf.get("mode", "default")
             for link in self.links:
@@ -345,6 +387,7 @@ class Agent:
             images = sum(1 for b in params.get("prompt") or [] if b.get("type") == "image")
             log("prompt", text=text, images=images, running=self.running is not None and not self.running.done(),
                 session=self.session_id)
+            self.prompt_text = text
             await self.prompt(request_id, text, conf)
         elif method == "session/cancel":
             log("cancel")
@@ -378,9 +421,12 @@ class Agent:
             elif mode == "steer":
                 earlier, self.answer_to = self.answer_to, request_id
                 await self.reply(earlier, {"stopReason": "end_turn"})
-                self.extra_steps.extend(next_turn())
+                if conf.get("model"):
+                    self.steers.append(text)
+                else:
+                    self.extra_steps.extend(next_turn())
             elif mode == "queue":
-                self.queued.append((request_id, conf))
+                self.queued.append((request_id, text))
             else:
                 self.cancelled.set()
                 await asyncio.wait([self.running])
@@ -393,7 +439,11 @@ class Agent:
         self.answer_to = request_id
         self.extra_steps = []
         self.meta = {}
-        self.running = asyncio.create_task(self.run(next_turn()))
+        if script().get("model"):
+            self.steers = [self.prompt_text]
+            self.running = asyncio.create_task(self.run([{"model_turn": True}]))
+        else:
+            self.running = asyncio.create_task(self.run(next_turn()))
 
     async def run(self, steps: list) -> None:
         stop = "end_turn"
@@ -407,7 +457,15 @@ class Agent:
                 if self.cancelled.is_set():
                     stop = "cancelled"
                     break
-                result = await self.step(step)
+                if isinstance(step, dict) and step.get("model_turn"):
+                    result, outcome = await self.model_turn()
+                    if isinstance(outcome, dict) and "error" in outcome:
+                        error = outcome["error"]
+                        break
+                    if isinstance(outcome, dict) and "stop" in outcome:
+                        stop = outcome["stop"]
+                else:
+                    result = await self.step(step)
                 if result == "cancelled":
                     stop = "cancelled"
                     break
@@ -429,7 +487,7 @@ class Agent:
                 await self.reply(target, answer)
             log("turn_end", stop=stop, error=error)
             if self.queued:
-                request_id, _ = self.queued.pop(0)
+                request_id, self.prompt_text = self.queued.pop(0)
                 self.start(request_id)
 
     async def wait_or_cancel(self, seconds: float) -> bool:
@@ -481,6 +539,93 @@ class Agent:
         outcome = (answer or {}).get("outcome") or {}
         return outcome.get("optionId") if outcome.get("outcome") == "selected" else None
 
+    async def model_turn(self) -> tuple[Optional[str], Optional[dict]]:
+        """One prompt in model mode: ask the model, run its calls over MCP, until it answers without one."""
+        import httpx
+
+        model = script().get("model") or {}
+        url = str(model.get("base_url", "")).rstrip("/") + "/chat/completions"
+        headers = {"Authorization": f"Bearer {model.get('api_key') or 'fake'}"}
+        for _ in range(int(model.get("max_steps", 25))):
+            while self.steers:
+                self.history.append({"role": "user", "content": self.steers.pop(0)})
+            save_conversation(self.session_id, self.history)
+            if self.cancelled.is_set():
+                return "cancelled", None
+            tools = [schema for link in self.links for schema in link.schemas]
+            body = {"model": self.model, "messages": self.history, "tools": tools, "stream": False}
+            request = asyncio.create_task(self._post(url, body, headers))
+            cancel = asyncio.create_task(self.cancelled.wait())
+            done, _ = await asyncio.wait({request, cancel}, return_when=asyncio.FIRST_COMPLETED)
+            if request not in done:
+                request.cancel()
+                return "cancelled", None
+            cancel.cancel()
+            try:
+                status, answer = request.result()
+            except (httpx.HTTPError, OSError) as exc:
+                log("model_failed", error=f"{type(exc).__name__}: {exc}")
+                return None, {"error": {"code": -32603, "message": f"Internal error: {type(exc).__name__}"}}
+            if status == 429:
+                detail = json.dumps(answer)[:300]
+                notice = (f"Error 429, Message: You have exhausted your capacity. {detail}, "
+                          f"Status: RESOURCE_EXHAUSTED")
+                await self.step({"text": notice})
+                return None, {"stop": "refusal"}
+            if status >= 400:
+                return None, {"error": {"code": -32603, "message": f"Internal error: model answered {status}"}}
+            choice = ((answer or {}).get("choices") or [{}])[0]
+            message = choice.get("message") or {}
+            reasoning = message.get("reasoning_content") or message.get("reasoning")
+            if reasoning:
+                await self.step({"thought": reasoning})
+            if message.get("content"):
+                await self.step({"text": message["content"]})
+            calls = message.get("tool_calls") or []
+            self.history.append({"role": "assistant", "content": message.get("content") or "",
+                                 **({"tool_calls": calls} if calls else {})})
+            usage = (answer or {}).get("usage") or {}
+            if usage.get("prompt_tokens"):
+                await self.step({"usage": {"used": int(usage["prompt_tokens"]), "size": 200_000}})
+            if not calls and self.steers:
+                continue  # a message sent mid-turn arrived while the model answered: it goes in next
+            if not calls:
+                save_conversation(self.session_id, self.history)
+                if choice.get("finish_reason") == "length":
+                    return None, {"stop": "max_tokens"}
+                return None, None
+            for call in calls:
+                function = call.get("function") or {}
+                name = str(function.get("name") or "")
+                try:
+                    args = json.loads(function.get("arguments") or "{}")
+                except ValueError:
+                    args = None
+                if not isinstance(args, dict):
+                    # agy can't run a call whose arguments aren't an object; the model hears so.
+                    log("bad_arguments", name=name)
+                    text = f"Error: the arguments for {name} weren't a JSON object."
+                else:
+                    self.last_tool_result = None
+                    outcome = await self.mcp_tool(name, args)
+                    if outcome == "cancelled":
+                        return "cancelled", None
+                    text = self.last_tool_result if self.last_tool_result is not None else \
+                        "Error: the tool call failed."
+                self.history.append({"role": "tool", "tool_call_id": call.get("id") or "", "content": text})
+        return None, {"stop": "max_turn_requests"}
+
+    @staticmethod
+    async def _post(url: str, body: dict, headers: dict) -> tuple[int, Any]:
+        import httpx
+
+        async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=10.0)) as client:
+            response = await client.post(url, json=body, headers=headers)
+            try:
+                return response.status_code, response.json()
+            except ValueError:
+                return response.status_code, {"text": response.text[:500]}
+
     async def mcp_tool(self, name: str, args: dict) -> Optional[str]:
         call_id = f"call-{uuid.uuid4().hex[:8]}"
         title = f"Run mcp_stimma_{name}"
@@ -490,12 +635,14 @@ class Agent:
         choice = await self.ask(call_id, title, "other", args)
         log("permission", title=title, choice=choice)
         if choice not in ("allow", "always"):
+            self.last_tool_result = "Error: the user denied this tool call."
             await self.update({"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "in_progress"})
             await self.update({"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "failed"})
             return None
         link = next((l for l in self.links if name in l.tools and l.session is not None), None)
         if link is None:
             log("tool_missing", name=name)
+            self.last_tool_result = f"Error: no tool named {name}."
             await self.update({"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "failed"})
             return None
         await self.update({"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "in_progress"})
@@ -513,9 +660,11 @@ class Agent:
             result = call.result()
         except Exception as exc:  # noqa: BLE001
             log("tool_failed", name=name, error=f"{type(exc).__name__}: {exc}")
+            self.last_tool_result = f"Error: {type(exc).__name__}: {exc}"
             await self.update({"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "failed"})
             return None
         text = "\n".join(getattr(c, "text", "") or f"[{c.type}]" for c in result.content)
+        self.last_tool_result = text
         log("tool_result", name=name, is_error=bool(result.isError), text=text[:2000])
         await self.update({"sessionUpdate": "tool_call_update", "toolCallId": call_id,
                            "status": "failed" if result.isError else "completed",
@@ -616,6 +765,20 @@ def clean(ids: list[str]) -> int:
     return 0
 
 
+def usage() -> int:
+    """``agy usage --json``: SUCCESS while signed in, and the account in agy's log as agy writes it."""
+    conf = script()
+    if conf.get("signed_in") is not True:
+        print("Error: not logged in. Sign in first.", file=sys.stderr)
+        return 1
+    folder = Path(os.environ.get("HOME", "/nonexistent")) / ".gemini" / "antigravity-cli" / "log"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "cli-fake.log").write_text(
+        f"I applyAuthResult: email={conf.get('account', 'someone@example.com')}, ok\n")
+    print(json.dumps({"status": "SUCCESS", "command": {"data": {"groups": []}}}))
+    return 0
+
+
 def main(argv: list[str]) -> int:
     flags, rest = _flags(argv)
     FLAGS.update(flags)
@@ -639,6 +802,8 @@ def main(argv: list[str]) -> int:
         found = sorted(p.stem for p in folder.glob("*.pb")) if folder.is_dir() else []
         print("\n".join(found) if found else "No saved conversations found.")
         return 0
+    if rest[:1] == ["usage"]:
+        return usage()
     if rest[:1] == ["--version"]:
         print(script().get("version", "1.5.24"))
         return 0

@@ -741,6 +741,13 @@ class TestToolProvider(ToolProvider):
 
         start_time = asyncio.get_event_loop().time()
 
+        # Built-in "simslow" marker: each stage takes a second (a five-second job).
+        delay = 1.0 if re.search(r"\bsimslow\b", prompt_text) else config.delay_per_stage
+        # Built-in "simhold-<name>" marker: the job reports it is generating, then waits until
+        # the file <$STIMMA_TEST_GATE_DIR>/<name> exists (a scenario opens the gate), so a test
+        # can act while a render is in flight: Stop it, restart the backend, steer the agent.
+        hold = re.search(r"\bsimhold-([a-z0-9_-]+)", prompt_text)
+
         for progress, stage, message in stages:
             # Check for cancellation
             if request_id in self._cancelled_requests:
@@ -765,8 +772,20 @@ class TestToolProvider(ToolProvider):
                 message=message,
             )
 
+            if hold and progress == 0.5:
+                gate_dir = _os.environ.get("STIMMA_TEST_GATE_DIR")
+                gate = _os.path.join(gate_dir, hold.group(1)) if gate_dir else None
+                while gate and not _os.path.exists(gate):
+                    if request_id in self._cancelled_requests:
+                        break
+                    await asyncio.sleep(0.05)
+                if request_id in self._cancelled_requests:
+                    self._cancelled_requests.discard(request_id)
+                    yield ExecutionResult(success=False, error="Cancelled by user")
+                    return
+
             if progress < 1.0:
-                await asyncio.sleep(config.delay_per_stage)
+                await asyncio.sleep(delay)
 
         # Generate dummy output
         generation_time = asyncio.get_event_loop().time() - start_time

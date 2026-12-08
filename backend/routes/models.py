@@ -1547,7 +1547,8 @@ async def get_available_models(project_id: Optional[int] = Query(None)):
     # Otherwise the model list loads as "unavailable" and the composer silently
     # no-ops sends — a race the acceptance chat tests only win by sending before
     # /models/available resolves.
-    if os.environ.get("STIMMA_TEST_PROVIDER"):
+    from llm_resolver import acceptance_llm_enabled
+    if acceptance_llm_enabled():
         cloud_status = "available"
         cloud_message = ""
         auto_model.update({
@@ -1580,7 +1581,7 @@ async def get_available_models(project_id: Optional[int] = Query(None)):
         and account_ever_had_credits(load_auth_state())
     )
     llm_configured = bool(
-        os.environ.get("STIMMA_TEST_PROVIDER")
+        acceptance_llm_enabled()
         or has_provider_models
         or agent_has_endpoint
         or agent_fast_has_endpoint
@@ -1691,7 +1692,7 @@ async def get_available_models(project_id: Optional[int] = Query(None)):
             "max_context_tokens": get_max_context_tokens(slug),
         })
 
-    if not cloud_chat and not lockdown and not os.environ.get("STIMMA_TEST_PROVIDER"):
+    if not cloud_chat and not lockdown and not acceptance_llm_enabled():
         # Credits say nothing about chat here; the client must not offer them for it.
         cloud_status = "cloud_chat_off"
         cloud_message = ""

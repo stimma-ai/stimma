@@ -1,0 +1,595 @@
+"""The scenario rig: a real Stimma backend in its own process, every chat driver aimed at one scripted model.
+
+A scenario is written once and run against every driver. The rig starts the
+backend the way the app does (``main.py``) in a throwaway data folder, with
+the fake generation backend switched on (``STIMMA_TEST_PROVIDER``), and
+declares one connection per driver, all pointed at the same
+:class:`~agent_runtime.testing.fake_model.FakeModelServer`:
+
+- ``local``: Pydantic AI in process, OpenAI Chat Completions (a local server)
+- ``openai``: Pydantic AI in process, OpenAI Responses (an API key; the
+  ChatGPT plan speaks the same wire to a pinned address)
+- ``anthropic``: Pydantic AI in process, Anthropic Messages (an API key)
+- ``claude``: the unmodified Claude Code binary through the Agent SDK, its
+  model address declared the way an enterprise gateway declares it
+- ``agy``: the ACP driver against the stand-in ``agy acp``
+  (``fake_acp_agent``) in model mode, which runs its own small agent loop on
+  the fake model's Chat Completions wire
+
+So one script of model turns (:class:`Reply` with :class:`ToolCall`) drives
+any of them. Tool names are written bare (``run_code``); the rig renames a
+call to the name the request offered (Claude's ``mcp__stimma__run_code``).
+
+Scenarios check the runtime's records, never the model's wording: chat
+items, the job ledger (``runtime_jobs``), generation intents
+(``runtime_intents``), pauses, inputs and the generation queue
+(``generation_jobs``), read straight from the profile's database. Because the
+backend is a real process it can be stopped, killed and started again on the
+same data, which is how restarts and crashes are exercised.
+
+The fake generation backend is the test provider: renders finish in well
+under a second with fixed outputs; prompt markers make a job fail
+(``simfail``), lose its provider once (``simdisconnect``), run slowly
+(``simslow``) or wait at a gate the scenario opens (``simhold-<name>``, see
+:meth:`Rig.release`).
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import closing
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Iterable, Optional
+
+import httpx
+
+from agent_runtime.testing.fake_acp_agent import write_launcher
+from agent_runtime.testing.fake_model import FakeModelServer, RecordedRequest, Reply, ToolCall, has_tools
+
+BACKEND = Path(__file__).resolve().parents[2]
+PROFILE = "default"
+FAKE_KEY = "fake-key-for-the-fake-model"
+IMAGE_TOOL = "text-to-image:test-model"
+VIDEO_TOOL = "image-to-video:test-i2v"
+
+
+# -- drivers -------------------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Driver:
+    name: str  # what a scenario's parameter id shows
+    provider_id: str
+    kind: str
+    model_id: str
+    harness: str  # "pydantic", "claude" or "acp"
+
+    @property
+    def slug(self) -> str:
+        return f"{self.provider_id}:{self.model_id}"
+
+
+DRIVERS: dict[str, Driver] = {d.name: d for d in (
+    Driver("local", "fake-local", "local", "fake-local-model", "pydantic"),
+    # API-key OpenAI and Anthropic connections always carry the shipped catalog's models (config.py
+    # refreshes them at load), so these must be catalog ids: another id isn't there, and the chat would
+    # run on some other connection's model.
+    Driver("openai", "fake-openai", "openai", "gpt-6.1-terra", "pydantic"),
+    Driver("anthropic", "fake-anthropic", "anthropic", "claude-sonnet-5-5", "pydantic"),
+    Driver("claude", "fake-claude", "claude", "claude-opus-5-5", "claude"),
+    Driver("agy", "fake-agy", "antigravity", "gemini-4-neon", "acp"),
+)}
+
+
+def claude_cli() -> Optional[str]:
+    """The Claude Code binary to run: ``STIMMA_TEST_CLAUDE_CLI``, else ``claude`` on PATH (through a mise shim)."""
+    path = os.environ.get("STIMMA_TEST_CLAUDE_CLI") or shutil.which("claude")
+    if not path:
+        return None
+    real = os.path.realpath(path)
+    if os.path.basename(real) == "mise":
+        try:
+            real = subprocess.run(["mise", "which", "claude"], capture_output=True, text=True, timeout=20,
+                                  check=True).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
+    return real if real and os.path.isfile(real) and os.access(real, os.X_OK) else None
+
+
+def selected_drivers() -> list[str]:
+    """``STIMMA_SCENARIO_DRIVERS=local,claude`` narrows a run; Claude needs its binary."""
+    wanted = [d.strip() for d in os.environ.get("STIMMA_SCENARIO_DRIVERS", "").split(",") if d.strip()]
+    names = wanted or list(DRIVERS)
+    unknown = [n for n in names if n not in DRIVERS]
+    if unknown:
+        raise ValueError(f"unknown drivers {unknown}; expected some of {sorted(DRIVERS)}")
+    return names
+
+
+# -- the scripted model --------------------------------------------------------------------------------------
+
+def offered_name(request: RecordedRequest, bare: str) -> str:
+    """The name the request offered for a bare tool name (``run_code`` → ``mcp__stimma__run_code`` on Claude)."""
+    names = request.tool_names()
+    if bare in names:
+        return bare
+    for name in names:
+        if name.endswith("__" + bare) or name.endswith("_" + bare):
+            return name
+    return bare
+
+
+def bind(reply: Reply | Callable[[RecordedRequest], Reply]) -> Callable[[RecordedRequest], Reply]:
+    """A script item that names each call the way the request offered it."""
+
+    def responder(request: RecordedRequest) -> Reply:
+        built = reply(request) if callable(reply) else reply
+        if not built.tool_calls:
+            return built
+        calls = [ToolCall(offered_name(request, c.name), c.arguments, id=c.id, extra_content=c.extra_content)
+                 for c in built.tool_calls]
+        return Reply(**{**built.__dict__, "tool_calls": calls})
+
+    return responder
+
+
+def call(name: str, **arguments: Any) -> ToolCall:
+    return ToolCall(name, arguments)
+
+
+def code(source: str, **extra: Any) -> ToolCall:
+    """A ``run_code`` call."""
+    return ToolCall("run_code", {"code": source, **extra})
+
+
+def generate_code(prompts: Iterable[str], *, video: bool = False, show: bool = True) -> str:
+    """Code that renders each prompt on the fake image tool, in parallel (then a fake video of each), and shows them."""
+    prompts = list(prompts)
+    lines = [
+        "import asyncio",
+        "from stimma.tools.text_to_image import text_to_image_test_model",
+        f"prompts = {prompts!r}",
+        "results = await asyncio.gather(*[text_to_image_test_model(prompt=p, width=512, height=512) for p in prompts])",
+    ]
+    if video:
+        lines += [
+            "from stimma.tools.image_to_video import image_to_video_test_i2v",
+            "results = await asyncio.gather(*[image_to_video_test_i2v(input_images=[r.path], prompt=p)"
+            " for r, p in zip(results, prompts)])",
+        ]
+    if show:
+        lines.append("for r in results:\n    stimma.show(r, role='final')")
+    lines.append("print('rendered', [r.media_id for r in results])")
+    return "\n".join(lines)
+
+
+# -- the backend process -------------------------------------------------------------------------------------
+
+def free_port() -> int:
+    with closing(socket.socket()) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+class BackendFailed(RuntimeError):
+    pass
+
+
+@dataclass
+class Backend:
+    """``main.py`` in its own process on a throwaway data folder."""
+
+    root: Path
+    env: dict[str, str]
+    port: int = field(default_factory=free_port)
+    proc: Optional[subprocess.Popen] = None
+    starts: int = 0
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    @property
+    def log_path(self) -> Path:
+        return self.root / "backend.log"
+
+    def profile(self) -> str:
+        """The profile id the backend settled on (a new install renames a plain id)."""
+        import yaml
+
+        try:
+            config = yaml.safe_load((Path(self.env["STIMMA_DATA_DIR"]) / "config.yaml").read_text()) or {}
+            return str(config["profiles"][0]["id"])
+        except (OSError, KeyError, IndexError, TypeError):
+            return PROFILE
+
+    def start(self, timeout: float = 90.0) -> None:
+        assert self.proc is None or self.proc.poll() is not None, "already running"
+        self.starts += 1
+        handle = open(self.log_path, "a")
+        handle.write(f"\n===== start {self.starts} =====\n")
+        handle.flush()
+        self.proc = subprocess.Popen(
+            [sys.executable, "main.py", f"--port={self.port}"], cwd=BACKEND, env=self.env,
+            stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT, start_new_session=True)
+        handle.close()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                raise BackendFailed(f"backend exited with {self.proc.returncode}; log: {self.tail()}")
+            try:
+                response = httpx.get(f"{self.url}/api/chats/agent/running", headers={"X-Profile-ID": self.profile()},
+                                     timeout=2.0)
+                if response.status_code == 200:
+                    return
+            except httpx.HTTPError:
+                pass
+            time.sleep(0.2)
+        raise BackendFailed(f"backend didn't answer within {timeout:.0f}s; log: {self.tail()}")
+
+    def stop(self, *, kill: bool = False, timeout: float = 30.0) -> None:
+        """End the process: a clean shutdown (SIGTERM, as the app's quit does) or a crash (SIGKILL)."""
+        if self.proc is None or self.proc.poll() is not None:
+            return
+        try:
+            os.killpg(self.proc.pid, signal.SIGKILL if kill else signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            self.proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(self.proc.pid, signal.SIGKILL)
+            self.proc.wait(10)
+
+    def restart(self, *, kill: bool = False) -> None:
+        self.stop(kill=kill)
+        self.start()
+
+    def tail(self, lines: int = 60) -> str:
+        try:
+            return "\n".join(self.log_path.read_text(errors="replace").splitlines()[-lines:])
+        except OSError:
+            return "(no log)"
+
+
+# -- the rig -------------------------------------------------------------------------------------------------
+
+class Timeout(AssertionError):
+    pass
+
+
+class Rig:
+    """One backend, one fake model, one fake agy; a scenario drives chats through the backend's own routes."""
+
+    def __init__(self, root: Path, model: FakeModelServer, *, live: Optional[dict] = None) -> None:
+        self.root = root
+        self.model = model
+        self.live = live
+        self.gates = root / "gates"
+        self.gates.mkdir(parents=True, exist_ok=True)
+        self.data = root / "data"
+        self.acp_root = root / "agy"
+        self.acp_script = self.acp_root / "script.json"
+        self.acp_log = self.acp_root / "log.jsonl"
+        self.acp_program = write_launcher(self.acp_root / "bin", script=self.acp_script, log_file=self.acp_log)
+        self.write_acp_script()
+        self.write_config()
+        self.backend = Backend(root, self.environment())
+        self.http = httpx.Client(base_url=self.backend.url, headers={"X-Profile-ID": PROFILE}, timeout=60.0)
+        self._db: Optional[Path] = None
+
+    # -- setup -----------------------------------------------------------------------------------------------
+
+    def write_acp_script(self, **extra: Any) -> None:
+        script = {"version": "1.5.24", "signed_in": True,
+                  "model": {"base_url": self.model.openai_base_url, "api_key": FAKE_KEY}, **extra}
+        self.acp_root.mkdir(parents=True, exist_ok=True)
+        self.acp_script.write_text(json.dumps(script))
+
+    def providers(self) -> list[dict]:
+        from ai_connections import picker
+        from ai_connections.base import Model
+        from config import LLMProviderConfig, LLMProviderModelConfig
+
+        entries = []
+        for driver in DRIVERS.values():
+            if driver.harness == "pydantic":
+                model = LLMProviderModelConfig(
+                    id=driver.slug, model_id=driver.model_id, name=driver.model_id, max_context_tokens=64_000,
+                    content_policy_enabled=False, input_modalities=["text", "image"])
+                # Both vendors' addresses end in /v1, as the catalog's do (api.anthropic.com/v1).
+                base = self.model.openai_base_url
+                entries.append(LLMProviderConfig(id=driver.provider_id, kind=driver.kind, name=driver.name,
+                                                 base_url=base, api_key=FAKE_KEY, models=[model]))
+            elif driver.harness == "claude":
+                model = picker.model_config("claude", driver.provider_id,
+                                            Model(id=driver.model_id, name="Opus 5.5", series="opus",
+                                                  efforts=["low", "medium", "high"]))
+                entries.append(LLMProviderConfig(
+                    id=driver.provider_id, kind="claude", name="Claude", base_url="plan://claude", models=[model],
+                    env={"ANTHROPIC_BASE_URL": self.model.base_url, "ANTHROPIC_API_KEY": FAKE_KEY}))
+            else:
+                model = picker.model_config("antigravity", driver.provider_id,
+                                            Model(id=driver.model_id, name="Gemini 4 Neon", series="neon",
+                                                  efforts=["low", "medium", "high"]))
+                entries.append(LLMProviderConfig(
+                    id=driver.provider_id, kind="antigravity", name="Antigravity", base_url="plan://antigravity",
+                    models=[model], env={"FAKE_ACP_SCRIPT": str(self.acp_script), "FAKE_ACP_LOG": str(self.acp_log)}))
+        return [e.model_dump(mode="json", exclude_none=True) for e in entries]
+
+    def write_config(self) -> None:
+        import yaml
+
+        library = self.data / "library"
+        library.mkdir(parents=True, exist_ok=True)
+        config = {
+            "profiles": [{"id": PROFILE, "name": "Scenarios",
+                          "folders": [{"path": str(library), "allow_generate": True, "is_uploads_folder": True,
+                                       "uploads_subfolder": "uploads"}],
+                          "markers": [{"name": "favorite", "icon_svg": "heroicons:heart", "color": "#ef4444"}]}],
+            "tool_providers": [], "generators": [],
+            "default_model": DRIVERS["local"].slug, "quick_task_model": DRIVERS["local"].slug,
+            "llm_providers": self.providers(),
+            "cloud": {"base_url": "http://127.0.0.1:1"},
+            "clip": {"model": "ViT-g-14", "pretrained": "laion2b_s12b_b42k"},
+            "face_detection": {"enabled": False},
+            "telemetry": {"enabled": False},
+            "server": {"host": "127.0.0.1", "log_level": "INFO"},
+        }
+        (self.data / "config.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
+        # Antigravity is connected in Stimma, as a person's is once they've signed in; its sign-in is read
+        # when the app asks (``sign_ins``).
+        (self.data / "ai-connections.json").write_text(json.dumps({"antigravity": {"enabled": True}}))
+
+    def environment(self) -> dict[str, str]:
+        keep = ("PATH", "LANG", "LC_ALL", "TZ", "TMPDIR", "SSL_CERT_FILE", "SYSTEMROOT", "UV_CACHE_DIR")
+        env = {k: os.environ[k] for k in keep if k in os.environ}
+        home = self.root / "home"
+        home.mkdir(exist_ok=True)
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        cli = claude_cli()
+        if cli:
+            (bin_dir / "claude").unlink(missing_ok=True)
+            (bin_dir / "claude").symlink_to(cli)
+        (bin_dir / "agy").unlink(missing_ok=True)
+        (bin_dir / "agy").symlink_to(self.acp_program)
+        # Only the rig's own claude and agy are found: never the person's.
+        path = [str(bin_dir)] + [p for p in env.get("PATH", "").split(os.pathsep)
+                                 if p and not (Path(p) / "agy").exists() and not (Path(p) / "claude").exists()]
+        env.update({
+            "PATH": os.pathsep.join(path),
+            "HOME": str(home),
+            "STIMMA_DATA_DIR": str(self.data),
+            "STIMMA_CACHE_DIR": str(self.root / "cache"),
+            "STIMMA_TEST_PROVIDER": "1",
+            "STIMMA_TEST_LLM": "configured",
+            "STIMMA_TEST_GATE_DIR": str(self.gates),
+            "STIMMA_MODELS_BASE_URL": "http://127.0.0.1:1",
+            "PYTHONUNBUFFERED": "1",
+            "STIMMA_FLUENT_JUDGE": "none",
+            "STIMMA_FLUENT_FIX_MODEL": "off",
+            "NO_COLOR": "1",
+            "TERM": "dumb",
+        })
+        return env
+
+    # -- lifecycle -------------------------------------------------------------------------------------------
+
+    def start(self) -> None:
+        self.backend.start()
+        self.http.headers["X-Profile-ID"] = self.backend.profile()
+
+    def close(self) -> None:
+        self.http.close()
+        self.backend.stop()
+
+    def restart(self, *, kill: bool = False) -> None:
+        self.backend.restart(kill=kill)
+
+    # -- the model -------------------------------------------------------------------------------------------
+
+    def script(self, *replies: Reply | Callable[[RecordedRequest], Reply]) -> None:
+        self.model.script(*[bind(r) for r in replies])
+
+    def clear(self) -> None:
+        self.model.clear_script()
+        self._acp_reset()
+        for gate in self.gates.iterdir():
+            gate.unlink()
+
+    def _acp_reset(self) -> None:
+        for suffix in (".pos",):
+            Path(str(self.acp_script) + suffix).unlink(missing_ok=True)
+
+    # -- routes ----------------------------------------------------------------------------------------------
+
+    def api(self, method: str, path: str, *, ok: Iterable[int] = (200,), **kwargs: Any) -> Any:
+        response = self.http.request(method, path, **kwargs)
+        if response.status_code not in tuple(ok):
+            raise AssertionError(f"{method} {path} -> {response.status_code}: {response.text[:600]}")
+        return response.json() if response.content else None
+
+    def new_chat(self, driver: Driver | str, **fields: Any) -> int:
+        driver = DRIVERS[driver] if isinstance(driver, str) else driver
+        chat = self.api("POST", "/api/chats", json={"name": fields.pop("name", "Scenario"), **fields})
+        self.api("PATCH", f"/api/chats/{chat['id']}", json={"model_slug": driver.slug})
+        return chat["id"]
+
+    def send(self, chat_id: int, text: str, **extra: Any) -> dict:
+        return self.api("POST", f"/api/chats/{chat_id}/items",
+                        json={"item_type": "user_message", "message_text": text, **extra})
+
+    def steer(self, chat_id: int, text: str, steer_id: Optional[str] = None) -> Any:
+        body: dict[str, Any] = {"message_text": text}
+        if steer_id:
+            body["steer_id"] = steer_id
+        return self.api("POST", f"/api/chats/{chat_id}/steer", json=body, ok=(200, 409))
+
+    def stop(self, chat_id: int, *, keep_generating: bool = False) -> Any:
+        return self.api("POST", f"/api/chats/{chat_id}/stop", json={"keep_generating": keep_generating})
+
+    def answer(self, chat_id: int, **response: Any) -> Any:
+        return self.api("POST", f"/api/chats/{chat_id}/human-response", json=response)
+
+    def sign_ins(self) -> list:
+        """Ask every connection for its sign-in, as the app does when it opens (a plan resumes a session
+        only under a sign-in Stimma knows)."""
+        return self.api("GET", "/api/ai/connections")
+
+    def running(self, chat_id: int) -> bool:
+        return chat_id in self.api("GET", "/api/chats/agent/running")["chat_ids"]
+
+    def background(self, chat_id: int) -> list:
+        state = self.api("GET", "/api/chats/agent/running")["background"]
+        return next((b["task_ids"] for b in state if b["chat_id"] == chat_id), [])
+
+    # -- the fake generation backend -------------------------------------------------------------------------
+
+    def release(self, name: str) -> None:
+        """Open the gate ``simhold-<name>`` jobs wait at."""
+        (self.gates / name).touch()
+
+    # -- records ---------------------------------------------------------------------------------------------
+
+    def db_path(self) -> Path:
+        if self._db is None or not self._db.exists():
+            found = sorted(p for p in self.data.rglob("*.db") if "profile" in str(p).lower() or p.name.startswith("stimma"))
+            found = [p for p in found if p.stat().st_size > 0]
+            if not found:
+                raise AssertionError(f"no profile database under {self.data}")
+            # The profile's database is the one with chat tables.
+            for path in found:
+                with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as conn:
+                    if conn.execute("select 1 from sqlite_master where name='chat_items'").fetchone():
+                        self._db = path
+                        break
+            if self._db is None:
+                raise AssertionError(f"no database with chat_items among {found}")
+        return self._db
+
+    def query(self, sql: str, *args: Any) -> list[dict]:
+        for attempt in range(20):
+            try:
+                with closing(sqlite3.connect(f"file:{self.db_path()}?mode=ro", uri=True, timeout=10)) as conn:
+                    conn.row_factory = sqlite3.Row
+                    return [dict(r) for r in conn.execute(sql, args).fetchall()]
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc) or attempt == 19:
+                    raise
+                time.sleep(0.1)
+        return []
+
+    def items(self, chat_id: int, item_type: Optional[str] = None) -> list[dict]:
+        sql = "select * from chat_items where chat_id = ?"
+        args: list[Any] = [chat_id]
+        if item_type:
+            sql += " and item_type = ?"
+            args.append(item_type)
+        rows = self.query(sql + " order by id", *args)
+        for row in rows:
+            row["meta"] = _json(row.get("item_metadata"))
+        return rows
+
+    def visible(self, chat_id: int, item_type: Optional[str] = None) -> list[dict]:
+        return [r for r in self.items(chat_id, item_type) if not r.get("deleted_at")]
+
+    def jobs(self, chat_id: int) -> list[dict]:
+        return self.query("select * from runtime_jobs where chat_id = ? order by id", chat_id)
+
+    def intents(self, chat_id: int) -> list[dict]:
+        return self.query("select * from runtime_intents where chat_id = ? order by id", chat_id)
+
+    def pauses(self, chat_id: int) -> list[dict]:
+        return self.query("select * from runtime_pauses where chat_id = ? order by id", chat_id)
+
+    def inputs(self, chat_id: int) -> list[dict]:
+        return self.query("select * from runtime_inputs where chat_id = ? order by id", chat_id)
+
+    def generation_jobs(self, ids: Optional[Iterable[int]] = None) -> list[dict]:
+        rows = self.query("select * from generation_jobs order by id")
+        if ids is not None:
+            wanted = set(ids)
+            rows = [r for r in rows if r["id"] in wanted]
+        return rows
+
+    def chat_generations(self, chat_id: int) -> list[dict]:
+        """The queue's jobs for this chat's intents."""
+        ids = [i["generation_job_id"] for i in self.intents(chat_id) if i.get("generation_job_id")]
+        return self.generation_jobs(ids)
+
+    def errors(self, chat_id: int) -> list[dict]:
+        return [r for r in self.visible(chat_id, "error")]
+
+    # -- waiting ---------------------------------------------------------------------------------------------
+
+    def until(self, predicate: Callable[[], Any], timeout: float = 60.0, what: str = "condition",
+              interval: float = 0.1) -> Any:
+        deadline = time.monotonic() + timeout
+        last_exc: Optional[BaseException] = None
+        while time.monotonic() < deadline:
+            try:
+                value = predicate()
+                if value:
+                    return value
+            except AssertionError as exc:
+                last_exc = exc
+            if self.backend.proc is not None and self.backend.proc.poll() is not None:
+                raise BackendFailed(f"backend died while waiting for {what}: {self.backend.tail()}")
+            time.sleep(interval)
+        raise Timeout(f"timed out after {timeout:.0f}s waiting for {what}"
+                      + (f" (last: {last_exc})" if last_exc else ""))
+
+    def settled(self, chat_id: int, timeout: float = 90.0, *, script_done: bool = True) -> None:
+        """The chat is idle: no turn running, nothing queued, and (by default) the model's script used up."""
+
+        def idle() -> bool:
+            if script_done and self.model.pending():
+                return False
+            if self.running(chat_id):
+                return False
+            queued = [i for i in self.inputs(chat_id) if i["state"] in ("queued", "sent") and not i.get("deleted_at")]
+            return not queued
+
+        self.until(idle, timeout, f"chat {chat_id} to settle")
+        # Ending a turn and noticing it ended are two steps; give the actor a beat to write its last items.
+        time.sleep(0.3)
+
+    def turn_started(self, chat_id: int, timeout: float = 60.0) -> None:
+        self.until(lambda: self.running(chat_id), timeout, f"chat {chat_id} to start a turn", interval=0.05)
+
+    def job_state(self, chat_id: int, tool: str, state: str | tuple[str, ...], timeout: float = 60.0) -> dict:
+        states = (state,) if isinstance(state, str) else state
+
+        def found():
+            return next((j for j in self.jobs(chat_id) if j["tool_name"] == tool and j["state"] in states), None)
+
+        return self.until(found, timeout, f"a {tool} job in {states}")
+
+
+def _json(value: Any) -> dict:
+    if isinstance(value, dict):
+        return value
+    if not value:
+        return {}
+    try:
+        parsed = json.loads(value)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def make_rig(*, live: Optional[dict] = None) -> tuple[Rig, FakeModelServer, Path]:
+    root = Path(tempfile.mkdtemp(prefix="stimma-scenarios-"))
+    model = FakeModelServer(main_filter=has_tools, exhausted_reply=Reply(text="(no more script)"))
+    model.start()
+    rig = Rig(root, model, live=live)
+    return rig, model, root
