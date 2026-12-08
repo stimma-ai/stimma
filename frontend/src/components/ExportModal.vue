@@ -108,7 +108,7 @@
         <div :class="['grid gap-1.5', availableFormats.length === 4 ? 'grid-cols-4' : 'grid-cols-3']" role="radiogroup" aria-label="Export format">
           <label v-for="fmt in availableFormats" :key="fmt.value" class="cursor-pointer">
             <input v-model="format" type="radio" name="export-format" :value="fmt.value" class="peer sr-only">
-            <span :class="[TILE, format === fmt.value ? TILE_ON : TILE_OFF]">{{ fmt.label }}</span>
+            <span :class="[availableFormats.length === 4 ? TILE_TIGHT : TILE, format === fmt.value ? TILE_ON : TILE_OFF]">{{ fmt.label }}</span>
           </label>
         </div>
       </div>
@@ -415,6 +415,8 @@ const { getThumbnailUrl } = useMediaApi()
 const ROW = 'grid grid-cols-[84px_minmax(0,1fr)] items-start gap-3'
 const LABEL = 'pt-1.5 text-xs font-semibold text-content-secondary'
 const TILE = 'flex min-h-8 items-center justify-center rounded-md px-3 py-1.5 text-center text-xs font-medium transition-colors duration-150 peer-focus-visible:outline-none peer-focus-visible:ring-2 peer-focus-visible:ring-accent/60'
+// Four tiles to a row: tighter padding keeps two-word labels on one line.
+const TILE_TIGHT = TILE.replace('px-3', 'px-1.5 whitespace-nowrap')
 const TILE_ON = 'bg-selection/15 text-content'
 const TILE_OFF = 'bg-overlay-faint text-content-secondary hover:bg-overlay-subtle hover:text-content'
 const NUMBER = 'px-2.5 py-1 bg-surface-overlay border border-edge rounded text-content-secondary text-xs tabular-nums focus:outline-none focus:border-accent'
