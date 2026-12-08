@@ -19,6 +19,10 @@ SIZES = [
 ]
 
 
+# Set "size" to make the fake model answer at a size it wasn't asked for.
+_ANSWER = {}
+
+
 @pytest.fixture
 def sized_tool(test_provider, monkeypatch):
     descriptor = test_provider._descriptors[TOOL]
@@ -40,14 +44,16 @@ def sized_tool(test_provider, monkeypatch):
                 call["frame"] = frame.copy()
                 call["frame_path"] = Path(images[0])
         calls.append(call)
-        size = (parameters["width"], parameters["height"])
+        size = _ANSWER.get("size") or (parameters["width"], parameters["height"])
         out = Image.new("RGB", size, "white")
         out.paste((255, 0, 0), (0, 0, size[0], 1))  # red top row marks the canvas edge
         out.save(output_path)
         yield ExecutionResult(success=True, metadata={})
 
     monkeypatch.setattr(test_provider, "execute", execute)
-    return calls
+    _ANSWER.clear()
+    yield calls
+    _ANSWER.clear()
 
 
 async def _run(queue, session_maker, params, task_type="image-to-image"):
@@ -144,3 +150,18 @@ async def test_a_listed_target_runs_as_sent(generation_queue, generation_db_sess
         "_size_request": {"target": [1344, 756], "frame": False}}, task_type="text-to-image")
     assert (sized_tool[-1]["parameters"]["width"], sized_tool[-1]["parameters"]["height"]) == (1344, 756)
     assert size == (1344, 756) and top_left == (255, 0, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target,answer", [
+    ((1344, 756), (1360, 768)),   # listed target, no crop planned
+    ((1200, 750), (1300, 870)),   # crop planned against another size
+])
+async def test_recorded_size_is_the_saved_file_when_the_model_answers_off_size(
+        generation_queue, generation_db_session, sized_tool, target, answer):
+    _ANSWER["size"] = answer
+    item, size, _, recorded = await _run(generation_queue, generation_db_session, {
+        "prompt": "x", "width": target[0], "height": target[1],
+        "_size_request": {"target": list(target), "frame": False}}, task_type="text-to-image")
+    assert (item.width, item.height) == size
+    assert (recorded["width"], recorded["height"]) == size

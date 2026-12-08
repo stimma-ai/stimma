@@ -56,6 +56,11 @@ def _valid_request(size_request: Any) -> Optional[Tuple[Tuple[int, int], bool]]:
     return (tw, th), bool(size_request.get("frame"))
 
 
+def image_size(path: str) -> Optional[Tuple[int, int]]:
+    """Displayed (orientation-corrected) size of an image file, or None."""
+    return _source_size(path)
+
+
 def _source_size(path: str) -> Optional[Tuple[int, int]]:
     try:
         with Image.open(path) as im:

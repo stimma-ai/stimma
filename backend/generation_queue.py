@@ -4036,9 +4036,6 @@ class GenerationQueue:
             if size_request and 'video' not in task_type and 'audio' not in task_type:
                 size_plan = await job_sizing.plan_job_size(
                     tool_schema, size_request, exec_params, profile_id)
-                if size_plan:
-                    # The recorded size is the image the user gets.
-                    params['width'], params['height'] = size_plan.final
 
             # Structured media params (keyframes, …) join the direct-input lineage.
             nested = await self._nested_lineage(params, tool_schema, profile_id)
@@ -4210,8 +4207,14 @@ class GenerationQueue:
                     "Metadata-only tools cannot run through the generation queue."
                 )
 
-            if size_plan and size_plan.output_crop:
-                await asyncio.to_thread(job_sizing.crop_output, actual_output_path, size_plan)
+            if size_plan:
+                if size_plan.output_crop:
+                    await asyncio.to_thread(job_sizing.crop_output, actual_output_path, size_plan)
+                # Record the size of the file as saved, not the planned one, so
+                # the metadata agrees with the image whatever the provider sent.
+                saved = await asyncio.to_thread(job_sizing.image_size, actual_output_path)
+                if saved:
+                    params['width'], params['height'] = saved
 
             # Legacy compatibility: create a result-like object for post-processing
             class ResultCompat:
