@@ -847,6 +847,19 @@ class _FakeWin32ConfinedOps:
             raise OSError(f"Cannot truncate handle: {handle}")
         os.ftruncate(int(entry["fd"]), 0)
 
+    def make_readonly_tree(self, root: Path) -> None:
+        """Windows ``_make_readonly_tree``: set FILE_ATTRIBUTE_READONLY on staged files only.
+
+        On POSIX the real helper chmods files 0o444 and directories 0o555, which the fake's
+        attribute-based ``clear_readonly`` never undoes, so a render under this fake would
+        leave an undeletable staging tree behind. Track the attribute in the fake instead.
+        """
+        import os
+
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for fname in filenames:
+                self.readonly_inodes.add(self.inode_of(Path(dirpath) / fname))
+
     def clear_readonly(self, handle: int, current_attributes: int) -> None:
         entry = self.open_handles.get(handle)
         if entry is None:
@@ -1049,6 +1062,7 @@ async def test_confined_path_helpers_work_without_dir_fd(monkeypatch, tmp_path):
         fake_ops = _FakeWin32ConfinedOps(worker_mod)
         monkeypatch.setattr(worker_mod, "_supports_dir_fd", lambda: False)
         monkeypatch.setattr(worker_mod, "_get_win32_ops", lambda: fake_ops)
+        monkeypatch.setattr(worker_mod, "_make_readonly_tree", fake_ops.make_readonly_tree)
 
     # Non-directory root is rejected and leaks no handles.
     with pytest.raises(PermissionError):
@@ -1317,6 +1331,7 @@ async def test_worker_pins_out_dir_against_swap_and_marks_staged_readonly_on_win
             mp.setattr(worker_mod, "_supports_dir_fd", lambda: False)
             mp.setattr(worker_mod, "_get_win32_ops", lambda: fake_ops)
             mp.setattr(worker_mod.asyncio, "create_subprocess_exec", _swap_out_with_ordinary_dir)
+            mp.setattr(worker_mod, "_make_readonly_tree", fake_ops.make_readonly_tree)
             res = await run_scalable_worker({
                 "mode": "preview",
                 "program_source": CARD_PROGRAM,
