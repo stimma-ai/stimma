@@ -113,6 +113,40 @@ async def after_submit(intent_id: Optional[str], generation_job_id: int) -> None
         await session.commit()
 
 
+async def settle(intent_id: Optional[str]) -> None:
+    """The tool saw its job end: the intent takes the job's outcome now, not at the next restart.
+
+    Left open, an intent is only settled by :func:`reconcile` at startup, and
+    by then a failed job may have been purged, which reads as a generation
+    whose outcome is unknown. A Stop's fenced intents are left to
+    :func:`cancel_for_stop`.
+    """
+    if not intent_id:
+        return
+    context = current_job.get()
+    if context is None:
+        return
+    from database import RuntimeIntent
+    from database_registry import get_database_registry
+
+    db = get_database_registry().get_database(context.profile_id)
+    async with db.async_session_maker() as session:
+        intent = (await session.execute(select(RuntimeIntent).where(
+            RuntimeIntent.intent_id == intent_id, RuntimeIntent.state.in_(OPEN)))).scalar_one_or_none()
+        if intent is None:
+            return
+        job = await _job_for(session, intent)
+        state = _state_for(job) if job is not None else None
+        if state is None:
+            return
+        # Only while still open: a Stop that fenced it meanwhile (``cancelling``) settles it itself.
+        await session.execute(
+            update(RuntimeIntent).where(RuntimeIntent.id == intent.id, RuntimeIntent.state.in_(OPEN))
+            .values(state=state, generation_job_id=job.id, settled_at=datetime.utcnow())
+            .execution_options(synchronize_session=False))
+        await session.commit()
+
+
 async def fence_for_stop(session, job_ids: list[int]) -> list[str]:
     """Hard Stop, first step: the stopped jobs' open intents become ``cancelling``. Returns their ids.
 

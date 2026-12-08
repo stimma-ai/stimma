@@ -1023,6 +1023,10 @@ async def execute_call_tool(
     except asyncio.CancelledError:
         await queue.cancel_job(job_id, profile_id=get_current_profile())
         raise
+    try:
+        await runtime_intents.settle(intent_id)
+    except Exception as e:  # the ledger catches up at the next startup
+        log.warning(f"[call_tool_v2] couldn't settle the generation's intent: {e}")
 
     # 8. Handle failure
     if errors and not media_ids and cancelled_count == 0:
