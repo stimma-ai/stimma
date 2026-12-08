@@ -120,3 +120,12 @@ def test_envelope_fit_searches_past_the_near_band():
     w, h, _ = sizing.fit_envelope(e, 501, 1000)
     assert (w, h) == (1808, 512)
     assert isinstance(w, int) and isinstance(h, int)
+
+
+def test_envelope_fit_floors_max_height_to_the_step():
+    e = sizing.envelope_from_schema({
+        "width": {"x-step": 16, "x-min-pixels": 921600},
+        "height": {"maximum": 520},
+    })
+    w, h, _ = sizing.fit_envelope(e, 128, 4096)
+    assert (w, h) == (1808, 512)

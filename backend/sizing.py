@@ -184,8 +184,10 @@ def _grid_pair(env: Envelope, fw: float, fh: float, ratio: float) -> Optional[Pa
     step = env.step
     area = fw * fh
     # Width range any legal pair can have, from the axis, area and aspect bounds.
+    # The tallest legal height is the max height floored to the step grid.
+    h_top = math.floor(env.max_height / step + 1e-9) * step if math.isfinite(env.max_height) else math.inf
     w_low = max(env.min_width, env.min_height * env.min_aspect,
-                env.min_pixels / env.max_height if math.isfinite(env.max_height) else 0)
+                env.min_pixels / h_top if math.isfinite(h_top) and h_top > 0 else 0)
     w_cap = min(env.max_width, env.max_pixels / max(env.min_height, 1), env.max_height * env.max_aspect)
     w_min = max(step, math.ceil(w_low / step - 1e-9) * step)
     w_max = math.floor(w_cap / step + 1e-9) * step if math.isfinite(w_cap) else math.inf
@@ -213,7 +215,7 @@ def _grid_pair(env: Envelope, fw: float, fh: float, ratio: float) -> Optional[Pa
         return near
     # Nothing legal near the ideal: search every width the bounds allow (or,
     # with no upper bound at all, a wide band above the ideal).
-    stop = w_max if math.isfinite(w_max) else max(w_min, math.ceil(fw * 64 / step) * step)
+    stop = w_max if math.isfinite(w_max) else max(w_min, math.ceil(fw * 64 / step) * step) + 64 * step
     return scan(w_min, stop)
 
 

@@ -140,6 +140,15 @@ test('envelope fit searches past the near band when only far widths are legal', 
   assert.ok(Number.isInteger(fit.width) && Number.isInteger(fit.height))
 })
 
+test('envelope fit floors the max height to the step before deriving the width range', () => {
+  const e = envelopeFromSchema({
+    width: { 'x-step': 16, 'x-min-pixels': 921600 },
+    height: { maximum: 520 },
+  })!
+  const fit = fitEnvelope(e, 128, 4096)
+  assert.deepEqual([fit.width, fit.height], [1808, 512])
+})
+
 // GPT Image 2.5-like envelope: up to 3:1.
 const gpt = envelopeFromSchema({
   width: { minimum: 16, maximum: 3840, 'x-step': 16, 'x-min-pixels': 655360, 'x-max-pixels': 8294400, 'x-min-aspect': 1 / 3, 'x-max-aspect': 3 },

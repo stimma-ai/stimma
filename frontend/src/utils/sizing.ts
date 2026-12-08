@@ -215,8 +215,10 @@ function gridPair(env: Envelope, fw: number, fh: number, ratio: number): Pair | 
   const step = env.step
   const area = fw * fh
   // Width range any legal pair can have, from the axis, area and aspect bounds.
+  // The tallest legal height is the max height floored to the step grid.
+  const hTop = Number.isFinite(env.maxHeight) ? Math.floor(env.maxHeight / step + 1e-9) * step : Infinity
   const wLow = Math.max(env.minWidth, env.minHeight * env.minAspect,
-    Number.isFinite(env.maxHeight) ? env.minPixels / env.maxHeight : 0)
+    Number.isFinite(hTop) && hTop > 0 ? env.minPixels / hTop : 0)
   const wCap = Math.min(env.maxWidth, env.maxPixels / Math.max(env.minHeight, 1), env.maxHeight * env.maxAspect)
   const wMin = Math.max(step, Math.ceil(wLow / step - 1e-9) * step)
   const wMax = Number.isFinite(wCap) ? Math.floor(wCap / step + 1e-9) * step : Infinity
@@ -239,7 +241,7 @@ function gridPair(env: Envelope, fw: number, fh: number, ratio: number): Pair | 
   if (near) return near
   // Nothing legal near the ideal: search every width the bounds allow (or,
   // with no upper bound at all, a wide band above the ideal).
-  return scan(wMin, Number.isFinite(wMax) ? wMax : Math.max(wMin, Math.ceil((fw * 64) / step) * step))
+  return scan(wMin, Number.isFinite(wMax) ? wMax : Math.max(wMin, Math.ceil((fw * 64) / step) * step) + 64 * step)
 }
 
 /** Last resort for an envelope no pair can satisfy: whole steps, clamped per axis. */
