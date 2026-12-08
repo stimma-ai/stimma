@@ -114,11 +114,16 @@ test('a finished picture in the task strip opens a slideshow over the strip', as
   } catch (error) {
     assert.fail(`${error.message}\nerrors: ${errors.join('; ')}\nmedia: ${mediaFetched.join(',')}`)
   }
+  // Strip order: 703, 702, 701. The picture shown follows it.
+  const shown = hash => expect(page.locator(`img[src*="/api/media/by-hash/${hash}/file"]:visible`)).toHaveCount(1)
+  await shown('hash702')
   await page.keyboard.press('ArrowRight')
   await expect(page.getByText(/^\s*3 \/ 3\s*$/).first()).toBeVisible()
+  await shown('hash701')
   await page.keyboard.press('ArrowLeft')
   await page.keyboard.press('ArrowLeft')
   await expect(page.getByText(/^\s*1 \/ 3\s*$/).first()).toBeVisible()
+  await shown('hash703')
   // The slideshow is the strip's three pictures, nothing from the chat.
   assert.deepEqual([...new Set(mediaFetched)].sort(), [701, 702, 703])
   assert.deepEqual(errors, [])
