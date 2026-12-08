@@ -289,19 +289,49 @@ ledger = Ledger()
 async def settle_lost_jobs(session: AsyncSession, profile_id: str) -> list[int]:
     """After a restart: the profile's jobs that were still running are interrupted. Returns their ids.
 
-    A job running in the background (``detached``) lived only in the old
-    process too. Their generations are reconciled separately
-    (``intents.reconcile``); a job's own receipt, if it was written, stands.
+    A job moved to the background (``detached``) keeps that state after its
+    run finishes; the run's notification in the chat says how it ended. One
+    with a notification is settled by it; one without one lived only in the
+    old process and is interrupted too. Generations are reconciled
+    separately (``intents.reconcile``); a job's own receipt, if it was
+    written, stands.
     """
     from database import RuntimeJob
     rows = (await session.execute(
         select(RuntimeJob).where(RuntimeJob.state.in_(("admitted", "running", "detached")),
                                  RuntimeJob.deleted_at.is_(None))
     )).scalars().all()
+    told = await _told_runs(session, {row.chat_id for row in rows if row.state == "detached"})
+    lost = []
     for row in rows:
         if ledger.running(profile_id, row.id) is not None:
             continue
-        row.state = "interrupted"
+        ended = told.get((row.chat_id, row.bg_id)) if row.state == "detached" else None
+        if ended is not None:
+            row.state = {"failed": "failed", "interrupted": "interrupted"}.get(ended, "done")
+        else:
+            row.state = "interrupted"
+            lost.append(row.id)
         row.settled_at = datetime.utcnow()
     await session.commit()
-    return [row.id for row in rows]
+    return lost
+
+
+async def _told_runs(session: AsyncSession, chat_ids: set[int]) -> dict[tuple[int, str], str]:
+    """(chat, background task id) -> how it ended, from the notifications the chats were given."""
+    from database import ChatItem
+    if not chat_ids:
+        return {}
+    found: dict[tuple[int, str], str] = {}
+    for chat_id, meta in (await session.execute(
+        select(ChatItem.chat_id, ChatItem.item_metadata).where(
+            ChatItem.chat_id.in_(chat_ids), ChatItem.item_type == "user_message",
+            ChatItem.item_metadata.like('%"background_task"%'))
+    )).all():
+        try:
+            task = json.loads(meta or "{}").get("background_task") or {}
+        except (ValueError, TypeError, AttributeError):
+            continue
+        if isinstance(task, dict) and task.get("id"):
+            found[(chat_id, str(task["id"]))] = str(task.get("state") or "")
+    return found
