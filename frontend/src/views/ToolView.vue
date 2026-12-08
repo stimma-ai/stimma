@@ -1429,6 +1429,7 @@ import { copyToClipboard } from '../utils/clipboard'
 import { makeGlobalKey, makeToolDbKey, makeToolProfileKey } from '../utils/storageKeys'
 import { mergeSlotItems } from '../utils/toolInputSlots'
 import { snapDimsToGrid as snapDimsToSchemaGrid } from '../utils/resolutionControls'
+import { nearestAllowed } from '../utils/sizing'
 import { getBlob, putBlob, deleteBlob } from '../utils/syncedBlobs'
 import { evictDeletedMediaFromToolState, extractDeletionIds } from '../utils/toolMediaEviction'
 import { docKeyFor, isServerMode, onNamespaceChange, syncedStorage } from '../utils/workspaceStore'
@@ -6765,15 +6766,18 @@ function setResolution(args: { width?: number; height?: number; megapixels?: num
     else if (hasAR) targetAspect = aspectRatioToDecimal(String(args.aspect_ratio))
     if (hasMP) targetArea = Number(args.megapixels) * 1_000_000
     if (targetAspect == null && targetArea == null) return 'Provide a width/height, aspect_ratio, or megapixels.'
-    let best = dims[0], bestScore = Infinity
-    for (const [w, h] of dims) {
-      let score = 0
-      if (targetAspect != null) score += Math.abs((w / h) - targetAspect)
-      if (targetArea != null) score += (Math.abs((w * h) - targetArea) / 1_000_000) * 0.01
-      if (score < bestScore) { bestScore = score; best = [w, h] }
-    }
-    onResolutionUpdate(best[0], best[1])
-    return `Set resolution to ${best[0]}×${best[1]} (nearest supported).`
+    const curW = Number(modelParams.value.width) || dims[0][0]
+    const curH = Number(modelParams.value.height) || dims[0][1]
+    const want = hasW && hasH && !hasMP && !hasAR
+      ? { width: Number(args.width), height: Number(args.height) }
+      : dimensionsForAreaAndAspect(targetArea ?? curW * curH, targetAspect ?? curW / curH)
+    if (!want) return 'Provide a width/height, aspect_ratio, or megapixels.'
+    // Image jobs are planned from the requested size (shape kept, output
+    // cropped when needed); video takes the nearest supported pair.
+    const [w, h] = outputsVideo.value ? nearestAllowed(dims, want.width, want.height) : [want.width, want.height]
+    onResolutionUpdate(w, h)
+    const out = resolveResolution(resolutionPolicy.value, drivingImage.value, schemaPropsForResolution.value, resolveOptions.value).output
+    return `Set resolution to ${out[0]}×${out[1]} (nearest supported).`
   }
 
   // Width/height tools (the user may express size as megapixels and/or aspect).
