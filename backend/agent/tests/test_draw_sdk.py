@@ -1206,6 +1206,13 @@ smoke_fam = stimma.draw.help("family:smoke")
 assert "smoke family" in smoke_fam
 assert "smoke_area" in smoke_fam
 
+assert "bubbles:" in overview
+bubble_doc = stimma.draw.help("bubble")
+assert "Signature: p.bubble(" in bubble_doc
+assert "Signature: dd.bubble_path(" in bubble_doc
+assert "thought" in bubble_doc
+assert stimma.draw.help("bubbles") == bubble_doc
+
 miss = stimma.draw.help("smok")
 assert "Unknown drawing topic" in miss
 assert "Families:" in miss

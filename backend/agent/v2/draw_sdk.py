@@ -560,11 +560,40 @@ def _format_family_help(family: str, family_ops: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+_BUBBLE_TOPICS = {"bubble", "bubbles", "bubble_path", "speech_bubble", "speech_bubbles", "thought_bubble"}
+
+
+def _format_bubble_help() -> str | None:
+    """Docs for speech and thought bubbles, which are canvas helpers rather than registered ops."""
+    try:
+        import doodla as dd
+    except ImportError:
+        return None
+    method = getattr(getattr(dd, "Canvas", None), "bubble", None)
+    path_fn = getattr(dd, "bubble_path", None)
+    if not callable(method) or not callable(path_fn):
+        return None
+    out = ["bubbles  [speech and thought bubbles]", ""]
+    for label, fn, drop_self in (("p.bubble", method, True), ("dd.bubble_path", path_fn, False)):
+        try:
+            sig = inspect.signature(fn)
+            if drop_self:
+                sig = sig.replace(parameters=[v for k, v in sig.parameters.items() if k != "self"])
+            out.append(f"Signature: {label}{sig}")
+        except (TypeError, ValueError):
+            out.append(f"Signature: {label}(...)")
+        out.append(inspect.cleandoc(fn.__doc__ or ""))
+        out.append("")
+    return _rewrite_help_refs("\n".join(out).rstrip())
+
+
 def _format_ops_overview(by_family: dict[str, list[dict[str, Any]]]) -> str:
     lines = ["Drawing operations by family:", ""]
     for family in sorted(by_family):
         names = ", ".join(str(o["name"]) for o in by_family[family])
         lines.append(f"  {family}: {names}")
+    if _format_bubble_help() is not None:
+        lines.append("  bubbles: bubble, bubble_path (speech and thought bubbles; stimma.draw.help(\"bubble\"))")
     lines.append("")
     lines.append(
         'Call stimma.draw.help("<op_or_family>") for parameters and examples '
@@ -640,6 +669,11 @@ class StimmaDrawAPI:
 
         if key in by_family:
             return _format_family_help(key, by_family[key])
+
+        if key in _BUBBLE_TOPICS:
+            bubble_doc = _format_bubble_help()
+            if bubble_doc is not None:
+                return bubble_doc
 
         all_families = sorted(by_family)
         return (

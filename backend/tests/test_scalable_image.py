@@ -2542,3 +2542,34 @@ def smoke_demo(p):
 
 
 
+
+
+BUBBLE_PROGRAM = '''\
+import doodla as dd
+
+@dd.program(size=(400, 300))
+def strip(p, line: str = "Did you hear that?"):
+    p.background("#fdfaf3")
+    p.stroke("#1d1b22")
+    p.stroke_weight(3)
+    p.fill(255)
+    p.text_size(22)
+    p.bubble(150, 90, to=(80, 260), gap=20, text=line)
+    p.bubble(300, 110, 150, 110, to=(330, 270), shape="cloud", text="hmm...")
+'''
+
+
+@pytest.mark.asyncio
+async def test_worker_renders_speech_bubbles(tmp_path):
+    out = tmp_path / "bubbles.png"
+    result = await run_scalable_worker({
+        "mode": "preview",
+        "program_source": BUBBLE_PROGRAM,
+        "filename": "strip.py",
+        "output_path": str(out),
+    })
+    assert result["program_name"] == "strip"
+    with Image.open(out) as img:
+        px = img.convert("RGB")
+        dark = sum(1 for p in px.getdata() if max(p) < 80)
+    assert dark > 500  # outlines and words were drawn
