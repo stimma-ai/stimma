@@ -246,6 +246,42 @@ async def test_a_refused_built_in_read_carries_the_turn_on_instead_of_ending_it_
         await session.close()
 
 
+async def test_a_refused_read_among_parallel_calls_still_carries_the_turn_on(fake, mcp_server):
+    # agy 1.5.26 with the model reading two files at once: the first is refused, and agy reports the
+    # second as a new tool_call that failed before it ends the turn. That isn't agy going on.
+    fake.script([[{"thought": "Read both."}, {"builtin": "view_file", "command": "/etc/hostname", "siblings": 1}],
+                 [{"tool": "echo", "args": {"text": "ping"}}, {"text": "Started it."}]])
+    session = await started(fake, mcp_server)
+    try:
+        await session.send(ev.TurnInput(uid="u1", text="make an image in the background"))
+        events = await collect(session)
+        assert len(fake.log("prompt")) == 2
+        assert [e.text for e in of(events, ev.Text)] == ["Started it."] and events[-1].subtype == "success"
+    finally:
+        await session.close()
+
+
+async def test_a_turn_that_ends_blank_after_a_refusal_and_a_tool_of_ours_ends_with_a_card(fake, mcp_server):
+    fake.script([[{"builtin": "view_file", "command": "/etc/hostname"}], [{"tool": "echo", "args": {"text": "ping"}}]])
+    session = await started(fake, mcp_server)
+    try:
+        await session.send(ev.TurnInput(uid="u1", text="read it"))
+        events = await collect(session)
+        assert of(events, ev.Text) == [] and events[-1].subtype == "error" and events[-1].is_error
+    finally:
+        await session.close()
+
+
+def test_the_frame_trace_is_off_by_default_and_keeps_secrets_out(monkeypatch, tmp_path):
+    monkeypatch.delenv(acp.TRACE_ENV, raising=False)
+    assert acp.trace_path() is None
+    frame = {"method": "session/new", "params": {"mcpServers": [{"url": "http://x", "headers": [
+        {"name": "Authorization", "value": "Bearer s3cret"}]}], "apiKey": "k3y",
+        "prompt": [{"type": "image", "data": "A" * 5000}, {"type": "text", "text": "hello"}]}}
+    out = json.dumps(acp._redacted(frame))
+    assert "s3cret" not in out and "k3y" not in out and "A" * 300 not in out and "hello" in out
+
+
 async def test_a_turn_that_keeps_ending_on_refusals_ends_with_a_card_never_blank(fake, mcp_server):
     fake.script([[{"builtin": "view_file", "command": "/etc/hostname"}]] * 4)
     session = await started(fake, mcp_server)

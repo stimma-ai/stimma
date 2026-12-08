@@ -21,7 +21,7 @@ Environment:
 
   A turn's steps: ``{"text": s}``, ``{"thought": s}``, ``{"tool": name,
   "args": {...}}`` (one of the client's MCP tools, after asking permission),
-  ``{"builtin": name, "command": s, "seconds": n}`` (one of agy's own tools:
+  ``{"builtin": name, "command": s, "seconds": n, "siblings": n}`` (one of agy's own tools:
   asks permission and logs whether it ran; a name in ``pre_allowed`` runs
   without asking, as agy does when its saved "Tool Permission" is
   ``always-proceed``, reporting progress once when it takes ``seconds``; every
@@ -33,7 +33,8 @@ Environment:
   session's mode itself), ``{"stop": reason}``, ``{"meta": {...}}`` (the
   prompt answer's ``_meta``), ``{"error": {"code": n, "message": s}}``,
   ``{"exit": true}``. A refused built-in ends the turn there (``end_turn``), as agy 1.5.24 does,
-  unless ``refusal_ends_turn`` is false; the next prompt plays the next turn. Tool calls are reported the way agy 1.5.24 reports them:
+  unless ``refusal_ends_turn`` is false; the next prompt plays the next turn. ``siblings``: the
+  model's other calls in that reply, which agy then reports as new ``tool_call``\ s that failed. Tool calls are reported the way agy 1.5.24 reports them:
   ``in_progress`` first, then ``pending`` while it asks, then ``in_progress``
   and ``completed`` (allowed) or ``in_progress`` and ``failed`` (refused). Turns are taken in order; the position is kept next to
   the script (``<script>.pos``), so it survives a restart.
@@ -530,7 +531,8 @@ class Agent:
         elif "tool" in step:
             return await self.mcp_tool(step["tool"], step.get("args") or {})
         elif "builtin" in step:
-            return await self.builtin(step["builtin"], step.get("command", ""), float(step.get("seconds") or 0))
+            return await self.builtin(step["builtin"], step.get("command", ""), float(step.get("seconds") or 0),
+                                      int(step.get("siblings") or 0))
         return None
 
     async def ask(self, call_id: str, title: str, kind: str, raw: dict) -> Optional[str]:
@@ -676,7 +678,7 @@ class Agent:
                            "content": [{"type": "content", "content": {"type": "text", "text": text[:2000]}}]})
         return None
 
-    async def builtin(self, name: str, command: str, seconds: float = 0.0) -> Optional[str]:
+    async def builtin(self, name: str, command: str, seconds: float = 0.0, siblings: int = 0) -> Optional[str]:
         if self.builtins_off:
             log("builtin_unavailable", name=name)
             return None
@@ -713,6 +715,12 @@ class Agent:
             await self.update({"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "completed"})
         else:
             await self.update({"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "failed"})
+            for _ in range(siblings):
+                # The model's other calls in the same reply: agy 1.5.26 drops them after a refusal and
+                # reports each as a new tool_call that failed, never asking about it.
+                await self.update({"sessionUpdate": "tool_call", "toolCallId": f"call-{uuid.uuid4().hex[:8]}",
+                                   "title": title, "kind": kinds.get(name, "other"), "status": "failed",
+                                   "rawInput": raw})
             return "refused"
         return None
 

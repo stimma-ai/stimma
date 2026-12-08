@@ -40,7 +40,10 @@ browser...) are kept out in layers:
   agy ends the turn as soon as a call is refused, without the model seeing the
   refusal, so the driver carries the turn on with a short note that points the
   model at Stimma's own tools (at most ``MAX_REFUSAL_NOTES`` times a turn); a
-  turn that still ends with nothing said ends with a card, never blank;
+  turn that still ends with nothing said ends with a card, never blank. Only
+  agy's text or a Stimma tool it asks for counts as it going on after a
+  refusal: the model's other calls in the same reply are reported as new
+  ``tool_call``\ s that failed, which isn't;
 - and when agy runs one of its own tools without asking anyway (a mode
   switch, a setting changed under it), the turn ends with an error card and the
   agy process is stopped at once. agy reports every call ``in_progress`` before it
@@ -55,6 +58,10 @@ turn steers it natively only on agy versions whose steering the live check has
 confirmed; otherwise it waits for the turn to end and goes out as the next one.
 A steer counts as taken in only when agy answers that steer's own prompt with
 ``end_turn``.
+
+``STIMMA_ACP_TRACE=1`` writes every ACP frame agy and Stimma exchange (header
+values, keys named like secrets and image data left out) to
+``<data dir>/Logs/acp-trace/``, one file per agy process; it is off by default.
 
 Conversations live where agy keeps them (its store, inside Stimma's folder);
 each session records its store, and a chat's deletion removes them there (a
@@ -477,10 +484,47 @@ def _option(options: list, kinds: tuple[str, ...]) -> Optional[str]:
 # -- JSON-RPC over the program's stdio -----------------------------------------------------
 
 
+# Opt-in trace of every ACP frame, for diagnosing what agy sends in a live run (off unless set).
+TRACE_ENV = "STIMMA_ACP_TRACE"
+_SECRET_KEY = re.compile(r"authorization|token|secret|password|api[_-]?key|cookie", re.I)
+
+
+def _redacted(value: Any, key: str = "") -> Any:
+    """``value`` without secrets (header values, keys named like one) or image data."""
+    if isinstance(value, dict):
+        if key == "headers" or ("name" in value and "value" in value and _SECRET_KEY.search(str(value.get("name")))):
+            return {k: ("[redacted]" if k == "value" else _redacted(v, k)) for k, v in value.items()}
+        return {k: ("[redacted]" if _SECRET_KEY.search(str(k)) and isinstance(v, str) else _redacted(v, str(k)))
+                for k, v in value.items()}
+    if isinstance(value, list):
+        if key == "headers":
+            return [_redacted({**h, "value": "[redacted]"}, "") if isinstance(h, dict) else "[redacted]" for h in value]
+        return [_redacted(v, key) for v in value]
+    if isinstance(value, str) and key == "data" and len(value) > 200:
+        return f"[{len(value)} chars]"
+    return value
+
+
+def trace_path() -> Optional[Path]:
+    """Where this process traces ACP frames, when ``STIMMA_ACP_TRACE`` is set."""
+    if os.environ.get(TRACE_ENV, "").strip().lower() not in ("1", "true", "yes", "on"):
+        return None
+    try:
+        from log_tail import get_log_dir
+        folder = get_log_dir() / "acp-trace"
+    except Exception:  # noqa: BLE001 - no data dir: the system temp folder
+        folder = Path(tempfile.gettempdir()) / "stimma-acp-trace"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}.jsonl"
+
+
 class _Rpc:
     def __init__(self, proc, on_notification: Callable[[str, dict], None],
                  on_request: Callable[[str, dict], Awaitable[Any]], on_exit: Callable[[], None]) -> None:
         self.proc = proc
+        self._trace: Optional[Path] = None
+        with suppress(Exception):
+            self._trace = trace_path()
         self._next = 0
         self._pending: dict[int, asyncio.Future] = {}
         self._on_notification = on_notification
@@ -497,12 +541,22 @@ class _Rpc:
         if self.closed or self.proc.stdin is None:
             raise SessionLost("agy isn't running")
         data = (json.dumps(message, separators=(",", ":")) + "\n").encode()
+        self.trace("out", message)
         async with self._write_lock:
             try:
                 self.proc.stdin.write(data)
                 await self.proc.stdin.drain()
             except (BrokenPipeError, ConnectionResetError) as exc:
                 raise SessionLost("agy closed its input") from exc
+
+    def trace(self, direction: str, message: dict) -> None:
+        if self._trace is None:
+            return
+        try:
+            with open(self._trace, "a", encoding="utf-8") as out:
+                out.write(json.dumps({"t": round(time.time(), 3), "dir": direction, "msg": _redacted(message)}) + "\n")
+        except Exception:  # noqa: BLE001 - tracing never breaks a session
+            self._trace = None
 
     def start_request(self, method: str, params: dict) -> tuple[int, asyncio.Future]:
         self._next += 1
@@ -562,6 +616,7 @@ class _Rpc:
                     continue
                 if not isinstance(message, dict):
                     continue
+                self.trace("in", message)
                 method = message.get("method")
                 if isinstance(method, str) and "id" in message:
                     asyncio.get_running_loop().create_task(
@@ -717,7 +772,8 @@ class AcpSession:
         self._calls: dict[str, dict] = {}  # ACP tool call id -> what agy said about it
         self._approved: set[str] = set()  # tool call ids Stimma allowed (its own tools)
         self._refused: set[str] = set()  # tool call ids of agy's own tools Stimma refused
-        self._refused_since_prompt = 0  # refusals agy said nothing after (yet), since the turn or its last note
+        self._refused_since_prompt = 0  # refusals agy hasn't gone on from (yet), since the turn or its last note
+        self._refused_in_turn = False  # Stimma refused one of agy's own tools this turn
         self._refusal_notes = 0  # notes sent this turn after agy ended it on a refusal
         self._closed = False
         self._closing: Optional[asyncio.Task] = None
@@ -1065,6 +1121,7 @@ class AcpSession:
             self._replied = False
             self._usage = {}
             self._refused_since_prompt = 0
+            self._refused_in_turn = False
             self._refusal_notes = 0
             self._emit(Started(session_id=self.session_id or "", version=self.version or "",
                                tools=sorted(self.ours), servers=[{"name": SERVER_NAME}]))
@@ -1186,7 +1243,6 @@ class AcpSession:
             if self.spec.stream_deltas and chunk:
                 self._emit(ThinkingDelta())
         elif kind == "tool_call":
-            self._refused_since_prompt = 0  # agy went on after the refusal
             self._flush_thought()
             self._flush_text()
             call_id = str(update.get("toolCallId") or "")
@@ -1295,6 +1351,7 @@ class AcpSession:
             option = _option(options, ("allow_once",))
             if option:
                 self.allowed.append(tool)
+                self._refused_since_prompt = 0  # agy went on after any refusal: it's running a tool of ours
                 if tool_call.get("toolCallId"):
                     self._approved.add(str(tool_call["toolCallId"]))
                 return {"outcome": {"outcome": "selected", "optionId": option}}
@@ -1304,6 +1361,7 @@ class AcpSession:
             self._refused.add(str(tool_call["toolCallId"]))
         if self._turn_open:
             self._refused_since_prompt += 1
+            self._refused_in_turn = True
         log.info("refused one of agy's built-in tools", kind=str(tool_call.get("kind") or "other"))
         option = _option(options, ("reject_once", "reject_always"))
         if option:
@@ -1415,7 +1473,7 @@ class AcpSession:
                            error=plan_limit(reset_time(structured) or reset_time(text), (structured or text)[:500]))
         elif stop == "max_turn_requests":
             self._end_turn(subtype="error_max_turns", is_error=True, result=text[:500])
-        elif not text.strip() and (self._refused_since_prompt or self._refusal_notes):
+        elif not text.strip() and self._refused_in_turn:
             # agy stopped on a refused tool of its own and never said anything: never a blank reply.
             self._end_turn(subtype="error", is_error=True, error=harness_error(
                 "ended on a refused built-in tool", "Antigravity stopped after trying a tool Stimma doesn't allow. "
