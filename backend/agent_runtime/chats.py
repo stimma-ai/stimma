@@ -95,7 +95,11 @@ def add_notification(session, chat_id: int, note: dict):
     return item, row
 
 
-async def deliver_notification(chat_id: int, note: dict, ws_manager, *, wake: bool) -> None:
+async def deliver_notification(chat_id: int, note: dict, ws_manager, *, wake: bool, kept: bool = False) -> None:
+    """Save a finished background task's notification; with ``wake``, start a turn on it.
+
+    ``kept``: the task was kept going past a Stop, so it wakes the stopped chat too.
+    """
     from database_registry import get_database_registry
 
     profile_id = _profile()
@@ -109,7 +113,9 @@ async def deliver_notification(chat_id: int, note: dict, ws_manager, *, wake: bo
     if ws_manager is not None:
         await ws_manager.broadcast("chat_item_created", {"chat_id": chat_id, "item": item.to_dict()})
     found = actor(chat_id, profile_id)
-    if wake and not found.stopped:
+    if wake and kept:
+        await found.wake_after_kept()
+    elif wake and not found.stopped:
         found.signal()
 
 

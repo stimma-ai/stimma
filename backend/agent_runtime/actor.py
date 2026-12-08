@@ -192,6 +192,17 @@ class ChatActor:
         if self.task is None or self.task.done():
             self.task = asyncio.create_task(self._run(), name=f"chat-actor-{self.chat_id}")
 
+    async def wake_after_kept(self) -> None:
+        """Work kept going past a Stop ("keep generating") finished: it ends the Stop's hold.
+
+        The person chose to keep it, so its notification starts a turn like any
+        background finish. Messages the Stop held still wait for the person.
+        """
+        async with self._queue_lock:
+            if self.stopped and self.turn is None and not self._restarting:
+                self.stopped = False
+        self.signal()
+
     async def steer(self, steer_id: str, payload: dict) -> bool:
         """Deliver a message into the running turn. False when no turn runs (or it was stopped)."""
         from core.profile_context import ProfileScope

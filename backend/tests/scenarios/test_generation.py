@@ -219,23 +219,25 @@ def test_stop_keep_generating_moves_it_to_the_background(rig, driver):
     _stop_settles(rig, chat)
     assert rig.chat_generations(chat)[0]["status"] == "processing", "the render kept going"
 
+    # Keep generating means the person kept the work: its finish wakes the chat like any background task.
+    rig.script(Reply(text="The fox is ready."))
     rig.release("stop4")
     rig.until(lambda: rig.chat_generations(chat)[0]["status"] == "completed", 30, "the render to finish")
     rig.until(lambda: [i["state"] for i in rig.intents(chat)] == ["done"], 10, "the intent to settle")
-    # Keep generating detaches without a wake: the notification waits for the person's next message.
     note = rig.until(lambda: [i for i in rig.inputs(chat) if i["kind"] == "notification"], 30, "the notification")
     assert len(note) == 1 and job["bg_id"] in note[0]["payload"]
-    time.sleep(1.5)
-    assert len(rig.model.main_requests()) - main0 == 1, "the notification didn't wake the stopped chat"
-    assert not rig.running(chat)
-
-    rig.script(Reply(text="Here's the fox."))
-    rig.send(chat, "how did it go?")
     rig.settled(chat)
     notes = notifications(rig, chat)
     assert len(notes) == 1 and job["bg_id"] in notes[0]["message_text"]
+    woke = [r for r in rig.visible(chat, "assistant_message") if r["message_text"] == "The fox is ready."]
+    assert len(woke) == 1 and woke[0]["id"] > notes[0]["id"], "the notification woke the stopped chat"
+
+    # The next message is an ordinary turn; the notification isn't sent again.
+    rig.script(Reply(text="All good."))
+    rig.send(chat, "how did it go?")
+    rig.settled(chat)
     assert len([i for i in rig.inputs(chat) if i["kind"] == "notification"]) == 1
-    no_runaway(rig, chat, main0, 2, ex0)
+    no_runaway(rig, chat, main0, 3, ex0)
 
 
 # -- 3. after a notification turn, a follow-up gets exactly one turn ----------------------------------------

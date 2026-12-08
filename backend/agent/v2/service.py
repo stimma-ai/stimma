@@ -275,7 +275,8 @@ async def _settle_lost_background_runs(chat_id: int, session: AsyncSession, ws_m
     return bool(lost)
 
 
-async def deliver_background_notification(chat_id: int, note: dict, ws_manager, *, wake: bool) -> None:
+async def deliver_background_notification(chat_id: int, note: dict, ws_manager, *, wake: bool,
+                                          kept: bool = False) -> None:
     """Hand a finished background task's receipt to the agent that owns it.
 
     note: {text, task: {id, label, state}}. A running turn takes it at its next
@@ -284,7 +285,7 @@ async def deliver_background_notification(chat_id: int, note: dict, ws_manager, 
     """
     if await _is_runtime_chat_id(chat_id):
         from agent_runtime.chats import deliver_notification
-        await deliver_notification(chat_id, note, ws_manager, wake=wake)
+        await deliver_notification(chat_id, note, ws_manager, wake=wake, kept=kept)
         return
     if is_execution_active(chat_id):
         _pending_notifications.setdefault(_chat_key(chat_id), []).append({**note, "wake": wake})
@@ -354,7 +355,8 @@ async def _on_background_finished(run, output: str) -> None:
         "text": notification_text(run, output),
         "task": {"id": run.id, "label": run.label, "state": run.state},
     }
-    await deliver_background_notification(run.chat_id, note, run.ws_manager or global_ws, wake=run.wake)
+    await deliver_background_notification(run.chat_id, note, run.ws_manager or global_ws, wake=run.wake,
+                                          kept=run.wake and run.reason == "stop")
 
 
 # Chats the agent asked to move into another project during their own turn:
@@ -2755,9 +2757,10 @@ async def interrupt_execution(
 
     from . import background as bg
     if keep_generating and _chat_key(chat_id) in _active_chat_executions:
-        await bg.request_detach(chat_id, wake=False)
+        await bg.request_detach(chat_id, wake=True)  # kept going: its finish wakes the chat
     for run in bg.list_runs(chat_id, include_finished=False):
-        run.wake = False
+        if run.reason != "stop":
+            run.wake = False
 
     was_active = _chat_key(chat_id) in _active_chat_executions
     _mark_interrupted(chat_id)

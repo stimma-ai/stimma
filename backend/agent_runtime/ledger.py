@@ -255,7 +255,7 @@ class Ledger:
             return  # already being canceled (Stop got there first): let it write its receipt
         row = await session.get(RuntimeJob, run.job_id)
         decision = row.decision if row is not None else "kill"
-        if decision == "detach" and await self.detach(key, reason="stop", wake=False):
+        if decision == "detach" and await self.detach(key, reason="stop", wake=True):
             return
         if decision == "detach" and run.tool_name not in DETACHABLE and run.tool_name not in OWN_LOOP:
             return  # finishes on its own; its receipt is kept for the next turn
@@ -278,7 +278,7 @@ class Ledger:
     async def cancel_chat(self, chat_key: tuple[str, int], *, keep_generating: bool) -> None:
         """Stop: detach what can keep generating (when asked), cancel the rest."""
         for run in self.running_for_chat(chat_key):
-            if keep_generating and await self.detach(run.key, reason="stop", wake=False):
+            if keep_generating and await self.detach(run.key, reason="stop", wake=True):
                 continue
             run.task.cancel()
 
