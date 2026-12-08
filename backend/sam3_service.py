@@ -360,7 +360,7 @@ class SAM3Service:
         want_visualization: bool,
     ) -> SAM3Result:
         """Run segmentation synchronously. Called in thread pool."""
-        from osam._models.yoloworld.clip import tokenize
+        from osam._models._clip.clip import tokenize
 
         try:
             original_width, original_height = image.size
