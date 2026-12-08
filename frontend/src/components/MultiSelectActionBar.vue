@@ -1,6 +1,6 @@
 <template>
   <Transition name="slide-up">
-    <div v-if="visible" class="multi-select-action-bar fixed bottom-6 left-1/2 -translate-x-1/2 z-chrome max-w-[800px] w-fit bg-surface backdrop-blur-xl border border-edge-subtle rounded-lg shadow-lg compact:left-3 compact:right-3 compact:translate-x-0 compact:w-auto compact:max-w-none compact:bottom-[calc(0.75rem+var(--safe-bottom))]">
+    <div v-if="visible" class="multi-select-action-bar fixed bottom-6 left-1/2 -translate-x-1/2 z-chrome max-w-[calc(100vw-2rem)] w-fit min-[1025px]:w-max bg-surface backdrop-blur-xl border border-edge-subtle rounded-lg shadow-lg compact:left-3 compact:right-3 compact:translate-x-0 compact:w-auto compact:max-w-none compact:bottom-[calc(0.75rem+var(--safe-bottom))]">
       <!-- Ask: a prompt aimed at the selection, above the bar; the bar's own
            actions stay put while you type. -->
       <div v-if="askOpen" class="absolute bottom-[calc(100%+10px)] left-1/2 -translate-x-1/2 compact:left-0 compact:right-0 compact:translate-x-0">
