@@ -221,6 +221,9 @@ async def test_export_of_an_edited_print_renders_only_the_base_when_asked(client
     edited_media_id = made["edited"]["media_id"]
     refused = await client.post(f"/api/media/{edited_media_id}/scalable-export", json={"format": "png"})
     assert refused.status_code == 409
+    # A print-shop render would drop the edits, so it is refused too.
+    shop = await client.post(f"/api/media/{edited_media_id}/scalable-export", json={"format": "print-pdf"})
+    assert shop.status_code == 409
     base = await client.post(
         f"/api/media/{edited_media_id}/scalable-export",
         json={"format": "png", "width": 600, "print_base": True},
