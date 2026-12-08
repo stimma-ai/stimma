@@ -385,7 +385,9 @@ class ClaudeSession:
                 for block in message.content:
                     if isinstance(block, ThinkingBlock) and block.thinking:
                         yield Reasoning(text=block.thinking)
-                    elif isinstance(block, TextBlock) and block.text:
+                    elif isinstance(block, TextBlock) and block.text and not message.error:
+                        # A message with ``error`` is Claude Code's "API Error: ..." stand-in, not a reply:
+                        # the turn's result carries the same failure, which becomes the error card.
                         yield Text(text=block.text, message_id=message.message_id, anchor=message.uuid)
                     elif isinstance(block, ToolUseBlock):
                         yield ToolUse(tool_use_id=block.id, name=block.name)
