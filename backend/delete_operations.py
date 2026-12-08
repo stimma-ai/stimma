@@ -710,12 +710,25 @@ async def _truncate_privacy_wal(db) -> bool:
             # otherwise-finished delete operation behind a short-lived reader.
             # Return busy immediately instead; the worker retries on its next
             # pass and still does not report completion until truncation wins.
-            await connection.exec_driver_sql("PRAGMA busy_timeout = 0")
-            result = await connection.exec_driver_sql(
-                "PRAGMA wal_checkpoint(TRUNCATE)"
+            # The connection goes back to the pool afterwards, so put its usual
+            # timeout back; otherwise later sessions fail at once on any lock.
+            busy_timeout = int(
+                (await connection.exec_driver_sql("PRAGMA busy_timeout")).scalar()
             )
-            row = result.first()
-            return row is None or row[0] == 0
+            await connection.exec_driver_sql("PRAGMA busy_timeout = 0")
+            try:
+                result = await connection.exec_driver_sql(
+                    "PRAGMA wal_checkpoint(TRUNCATE)"
+                )
+                row = result.first()
+                return row is None or row[0] == 0
+            finally:
+                try:
+                    await connection.exec_driver_sql(
+                        f"PRAGMA busy_timeout = {busy_timeout}"
+                    )
+                except Exception:
+                    await connection.invalidate()
     except Exception as exc:
         log.warning(
             "DELETE OPS: privacy WAL checkpoint deferred",

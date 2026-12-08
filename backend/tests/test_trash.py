@@ -1727,6 +1727,21 @@ async def test_privacy_wal_checkpoint_retries_without_waiting_for_reader(test_ap
             await reader.exec_driver_sql("ROLLBACK")
 
 
+@pytest.mark.asyncio
+async def test_privacy_wal_checkpoint_leaves_pooled_connection_waiting_for_locks(test_app):
+    """The checkpoint's no-wait setting must not stay on the connection it returns to the pool."""
+    from database_registry import get_database_registry
+    from delete_operations import _truncate_privacy_wal
+
+    db = get_database_registry().get_database("default")
+    # Leave the checkpoint's connection as the only one the pool can hand out next.
+    await db.async_engine.dispose()
+    await _truncate_privacy_wal(db)
+    async with db.async_engine.connect() as connection:
+        busy_timeout = (await connection.exec_driver_sql("PRAGMA busy_timeout")).scalar()
+    assert busy_timeout == 30000
+
+
 # Fixtures specific to this test module
 
 @pytest.fixture
