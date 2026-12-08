@@ -23,7 +23,7 @@
             hide-type-chip
             :fit-thumbnail="256"
             class="!rounded-media !bg-matte"
-            @view-image="(id: number) => emit('view', id)"
+            @view-image="() => viewMade(item)"
           />
           <template v-else-if="item.state === 'failed'">
             <div class="absolute inset-0 flex flex-col items-center justify-center gap-1 bg-red-500/10 px-2 text-center">
@@ -106,7 +106,12 @@ const props = defineProps<{
   /** Changes whenever the task's counts do: time to look again. */
   version: string
 }>()
-const emit = defineEmits<{ view: [mediaId: number] }>()
+const emit = defineEmits<{
+  /** One picture on its own (an input). */
+  view: [mediaId: number]
+  /** A made picture, in a slideshow over everything made so far, in strip order. */
+  viewList: [mediaIds: number[], index: number]
+}>()
 
 const items = ref<PeekItem[]>([])
 const total = ref(0)
@@ -143,6 +148,13 @@ function outputRow(item: PeekItem) {
     id: `peek_${props.taskId}_${item.item}`,
     output: { status: 'complete', media_id: item.media_id, file_format: item.file_format },
   }
+}
+
+function viewMade(item: PeekItem) {
+  const made = items.value.filter(i => i.state === 'done' && i.media_id)
+  const index = made.findIndex(i => i.item === item.item)
+  if (index === -1) return
+  emit('viewList', made.map(i => i.media_id!), index)
 }
 
 function ghost(item: PeekItem): number | null {
