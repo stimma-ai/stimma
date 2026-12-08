@@ -10,9 +10,10 @@ its own items and no ledger job. Every server call:
 2. Passes the admission barrier (``admission``): a Stop or an open pause
    refuses it; ``ask_user`` or a call that needs permission records the
    pause and its card, fences the chat and returns at once. A delegated
-   task's own session (a grant with ``approvals="wait"``) can't pause the
-   chat: its call puts the same card up and waits in place for the answer;
-   a retry of it while the card is up waits on that same card.
+   task's own session (a grant with ``approvals="wait"``) or a Claude Code
+   subagent's call can't pause the chat: its call puts the same card up and
+   waits in place for the answer; a retry of it while the card is up waits
+   on that same card.
 3. Gets a job row and a tool_call item, then runs under the ledger in a task
    of its own (with the job set as the context for generation intents).
 4. Its tool_result item and receipt are committed before the result is
@@ -208,9 +209,10 @@ async def _call(grant: ChatGrant, tool_use_id: str, name: str, args: dict,
                         pause_kind = "ask_user"
                     elif await needs_permission(name, args_json, chat, session, workspace_dir):
                         pause_kind = "permission"
-                    if pause_kind == "ask_user" and grant.approvals == "wait":
+                    in_place = grant.approvals == "wait" or (pause_kind is not None and _subagent_call(tool_use_id))
+                    if pause_kind == "ask_user" and in_place:
                         return Receipt.text(NO_ASKING_TEXT, is_error=True)
-                    if pause_kind is not None and grant.approvals == "wait":
+                    if pause_kind is not None and in_place:
                         # The card goes up and is waited on outside the lock; recorded here
                         # first, so a retry of this call finds it.
                         asking = _AskInPlace(g, grant, tool_use_id, name, args, args_json, model_slug)
@@ -295,6 +297,13 @@ class _AskInPlace:
                     session, chat, self.grant, self.tool_use_id, self.name, self.args, self.args_json,
                     str(execution_workspace_dir(chat)), tool_scope(chat), self.model_slug, approved=True)
             return self.running
+
+
+def _subagent_call(tool_use_id: str) -> bool:
+    """A call a Claude Code subagent made (a delegated task on a Claude plan), over the chat's own grant."""
+    from .drivers.claude import is_subagent_call
+
+    return is_subagent_call(tool_use_id)
 
 
 async def _answer_in_place(grant: ChatGrant, name: str, args: dict) -> Optional[Receipt]:

@@ -8,7 +8,10 @@ pre-allowed, a system prompt of our own, the chat's workspace as its working
 directory. A session given subagents (``spec.subagents``) gets one built-in
 tool, ``Agent``, to hand them work; each subagent can use only the Stimma
 tools it lists, and Claude Code's own subagents, forks and background agents
-stay off. The MCP server address and token go in a file only this user can
+stay off. A ``PreToolUse`` hook notes each call a subagent makes
+(:func:`is_subagent_call`): it reaches Stimma over the chat's own MCP
+connection, and a delegated task's call that needs permission waits on the
+chat's card in place instead of pausing the chat. The MCP server address and token go in a file only this user can
 read (``--mcp-config <path>``), never on the command line.
 
 At start the session must show exactly our server, connected, and exactly
@@ -26,6 +29,7 @@ import json
 import os
 import shutil
 import tempfile
+from collections import OrderedDict
 from contextlib import suppress
 from pathlib import Path
 from typing import AsyncIterator, Optional
@@ -63,6 +67,9 @@ AGENT_TOOL = "Agent"
 AGENT_TOOL_NAMES = frozenset({"Agent", "Task"})
 # Forks copy the whole conversation with all of its tools: only our own subagents run.
 NO_FORKS = "Agent(fork)"
+# Calls made by a subagent, by tool_use_id, as the PreToolUse hook saw them (the newest few).
+_SUBAGENT_CALLS: "OrderedDict[str, None]" = OrderedDict()
+SUBAGENT_CALLS_KEPT = 2000
 # Claude Code versions the runtime's checks have passed on.
 TESTED_VERSIONS = ("2.1.325", "2.1.332")
 MCP_CONNECT_SECONDS = 20.0
@@ -403,9 +410,23 @@ class ClaudeSession:
                 )
 
 
+def is_subagent_call(tool_use_id: Optional[str]) -> bool:
+    """Whether a call was made by one of a session's subagents (a delegated task), not its main agent."""
+    return bool(tool_use_id) and tool_use_id in _SUBAGENT_CALLS
+
+
+async def _note_subagent_call(input_data: dict, tool_use_id: Optional[str], context) -> dict:
+    """PreToolUse: Claude Code names the subagent a call comes from (``agent_id``), before the call reaches us."""
+    if input_data.get("agent_id") and tool_use_id:
+        _SUBAGENT_CALLS[tool_use_id] = None
+        while len(_SUBAGENT_CALLS) > SUBAGENT_CALLS_KEPT:
+            _SUBAGENT_CALLS.popitem(last=False)
+    return {}
+
+
 def _subagent_options(spec: SessionSpec) -> dict:
     """Claude Code's Agent tool and nothing else built in, for our subagents only."""
-    from claude_agent_sdk import AgentDefinition
+    from claude_agent_sdk import AgentDefinition, HookMatcher
 
     agents = {
         name: AgentDefinition(
@@ -415,7 +436,8 @@ def _subagent_options(spec: SessionSpec) -> dict:
         for name, sub in spec.subagents.items()
     }
     return {"tools": [AGENT_TOOL], "agents": agents, "disallowed_tools": [NO_FORKS],
-            "allowed_tools": [qualified(n) for n in spec.tool_names] + [AGENT_TOOL]}
+            "allowed_tools": [qualified(n) for n in spec.tool_names] + [AGENT_TOOL],
+            "hooks": {"PreToolUse": [HookMatcher(matcher=None, hooks=[_note_subagent_call])]}}
 
 
 def _int_or_none(value) -> Optional[int]:

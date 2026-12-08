@@ -1627,8 +1627,9 @@ class ChatActor:
                 if now >= grace_until:
                     return None  # no echo in time: the steer goes out again with the next turn
                 continue
-            if ledger.running_for_chat(self.key):
-                state["seen"] = now  # a call of the chat is running: that's activity
+            if ledger.running_for_chat(self.key) or admission.gate(self.key).asking:
+                # A call of the chat is running, or a delegated task's call waits on its card: activity.
+                state["seen"] = now
                 continue
             if now - state["seen"] >= SILENT_TURN_SECONDS:
                 log.warning("runtime turn stalled", chat=self.chat_id, driver=turn.driver)
