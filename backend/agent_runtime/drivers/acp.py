@@ -487,6 +487,7 @@ class _Rpc:
         self._on_request = on_request
         self._on_exit = on_exit
         self._write_lock = asyncio.Lock()
+        self._sending: set[asyncio.Task] = set()  # requests started but maybe not written yet
         self.closed = False
         self.stderr: list[str] = []
         self._tasks = {asyncio.create_task(self._read(), name="acp-read"),
@@ -508,8 +509,15 @@ class _Rpc:
         request_id = self._next
         future = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
-        asyncio.get_running_loop().create_task(self._send_request(request_id, method, params, future))
+        task = asyncio.get_running_loop().create_task(self._send_request(request_id, method, params, future))
+        self._sending.add(task)
+        task.add_done_callback(self._sending.discard)
         return request_id, future
+
+    async def sent(self) -> None:
+        """Until every request started so far has been written (a cancel must follow the prompt it cancels)."""
+        if self._sending:
+            await asyncio.gather(*list(self._sending), return_exceptions=True)
 
     async def _send_request(self, request_id: int, method: str, params: dict, future: asyncio.Future) -> None:
         try:
@@ -709,7 +717,7 @@ class AcpSession:
         self._calls: dict[str, dict] = {}  # ACP tool call id -> what agy said about it
         self._approved: set[str] = set()  # tool call ids Stimma allowed (its own tools)
         self._refused: set[str] = set()  # tool call ids of agy's own tools Stimma refused
-        self._refused_since_prompt = 0  # refusals of the latest prompt that agy said nothing after (yet)
+        self._refused_since_prompt = 0  # refusals agy said nothing after (yet), since the turn or its last note
         self._refusal_notes = 0  # notes sent this turn after agy ended it on a refusal
         self._closed = False
         self._closing: Optional[asyncio.Task] = None
@@ -1068,7 +1076,6 @@ class AcpSession:
 
     def _prompt(self, item: TurnInput, *, opening: bool, note: bool = False) -> None:
         assert self.client is not None
-        self._refused_since_prompt = 0
         content: list[dict] = [{"type": "text", "text": item.text}]
         for image in item.images:
             content.append({"type": "image", "mimeType": image.get("media_type", "image/jpeg"), "data": image["data"]})
@@ -1104,6 +1111,7 @@ class AcpSession:
             return
         self._cancel_requested = True
         with suppress(SessionLost):
+            await self.client.sent()
             await self.client.notify("session/cancel", {"sessionId": self.session_id})
         loop = asyncio.get_running_loop()
         deadline = loop.time() + CANCEL_SECONDS
@@ -1332,7 +1340,7 @@ class AcpSession:
                 self._outcome = ("stop", result)
             for key, value in _usage_of(result.get("usage")).items():
                 self._usage[key] = self._usage.get(key, 0) + value
-        elif prompt.opening or not isinstance(exc, AcpError):
+        elif prompt.opening or prompt.note or not isinstance(exc, AcpError):
             self._outcome = ("error", exc)
         else:
             log.info("agy refused a message sent during the turn; it goes out with the next one", code=exc.code)
@@ -1360,6 +1368,7 @@ class AcpSession:
                 or str(self._outcome[1].get("stopReason") or "end_turn") != "end_turn"):
             return False
         self._refusal_notes += 1
+        self._refused_since_prompt = 0
         log.info("agy ended the turn on a refused tool; carrying it on", note=self._refusal_notes)
         self._flush_thought()
         self._flush_text()

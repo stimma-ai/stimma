@@ -266,6 +266,20 @@ async def test_a_turn_that_keeps_ending_on_refusals_ends_with_a_card_never_blank
         await session.close()
 
 
+async def test_an_error_answering_the_refusal_note_ends_the_turn_with_its_card(fake, mcp_server):
+    fake.script([[{"text": "I'll check."}, {"builtin": "view_file", "command": "/etc/hostname"}],
+                 [{"error": {"code": -32603, "message": "Internal error: upstream failed"}}]])
+    session = await started(fake, mcp_server)
+    try:
+        await session.send(ev.TurnInput(uid="u1", text="read it"))
+        events = await collect(session)
+        assert len(fake.log("prompt")) == 2
+        assert [e.text for e in of(events, ev.Text)] == ["I'll check."]
+        assert events[-1].subtype == "error" and events[-1].is_error
+    finally:
+        await session.close()
+
+
 async def test_stop_cancels_the_turn_through_session_cancel(fake, mcp_server):
     fake.script([[{"text": "Working on it."}, {"wait_cancel": True}, {"text": "never"}]])
     session = await started(fake, mcp_server)
