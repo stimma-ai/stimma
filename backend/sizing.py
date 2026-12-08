@@ -16,6 +16,12 @@ import math
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+# Desktop-only job parameter: {"target": [w, h], "frame": bool}. The user's
+# target size (not a native pair) and whether input_images[0] is the edit base.
+# The generation queue plans the native request from it and strips it before
+# the provider call.
+SIZING_PARAM = "_size_request"
+
 Pair = Tuple[int, int]
 Rect = Dict[str, int]  # {"x", "y", "width", "height"}
 
@@ -231,3 +237,30 @@ def plan_job(target: Sequence[int], frame: Optional[Sequence[int]],
             return plan_crop([[fw, fh]], tw, th)
         return {"request": (fw, fh), "crop": None}
     return None
+
+
+def edit_levels(allowed: Sequence[Sequence[int]], sw: int, sh: int) -> List[Dict[str, Pair]]:
+    """Sizes an edit of a sw×sh frame can come back at: one per native size
+    tier, smallest first. The target keeps the frame's shape at that tier's area.
+    Mirrors editLevels in the frontend picker."""
+    out: List[Dict[str, Pair]] = []
+    seen = set()
+    for area in sorted({p[0] * p[1] for p in allowed}):
+        k = math.sqrt(area / (sw * sh))
+        target = (max(1, _js_round(sw * k)), max(1, _js_round(sh * k)))
+        plan = plan_edit(allowed, sw, sh, target[0] * target[1])
+        if plan["request"] in seen:
+            continue
+        seen.add(plan["request"])
+        out.append({"target": target, "request": plan["request"], "final": plan_final_size(plan)})
+    return out
+
+
+def level_by_tier(levels: List[Dict[str, Pair]], tier: float) -> Optional[Dict[str, Pair]]:
+    """The level whose finished short edge is nearest ``tier`` (ties go to the smaller)."""
+    best, best_d = None, math.inf
+    for level in levels:
+        d = abs(min(level["final"]) - tier)
+        if d < best_d:
+            best, best_d = level, d
+    return best

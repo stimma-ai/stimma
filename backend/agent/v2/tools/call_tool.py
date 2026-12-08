@@ -14,6 +14,8 @@ from sqlalchemy import select
 from ..tools_registry import tool, ToolParameter
 
 import app_dirs
+import sizing
+from sizing import SIZING_PARAM
 from core.logging import get_logger
 from utils.workspace_copy import copy_workspace_file
 from core.profile_context import get_current_profile
@@ -562,6 +564,28 @@ def _parse_ratio(value: Any) -> Optional[tuple]:
     return (w, h) if w > 0 and h > 0 else None
 
 
+def _outputs_video(task_type: Optional[str]) -> bool:
+    return "video" in (task_type or "")
+
+
+def _plan_size(tool_descriptor, task_type, width, height, frame):
+    """The size to request, and the sizing request the queue plans an image job
+    from. ``width``/``height`` are the target (the caller's size or the one
+    that follows the frame); ``frame`` is the edit base's size when
+    input_images[0] is the frame. Video keeps to the nearest allowed pair."""
+    props = (tool_descriptor.parameter_schema or {}).get("properties", {})
+    allowed = _get_allowed_dimensions(tool_descriptor)
+    envelope = sizing.envelope_from_schema(props)
+    target = (int(round(width)), int(round(height)))
+    if (allowed or envelope) and not _outputs_video(task_type):
+        plan = sizing.plan_job(target, frame, allowed, envelope)
+        request = {"target": list(target), "frame": bool(frame)}
+        return int(plan["request"][0]), int(plan["request"][1]), request
+    if allowed:
+        return (*_snap_to_allowed(*target, allowed), None)
+    return width, height, None
+
+
 @input_call()
 async def execute_call_tool(
     tool_id: str,
@@ -651,10 +675,9 @@ async def execute_call_tool(
     width = final_params.pop("width", None) or 1024
     height = final_params.pop("height", None) or 1024
     asked_dims = (width, height)
-
-    allowed_dims = _get_allowed_dimensions(tool_descriptor)
-    if allowed_dims:
-        width, height = _snap_to_allowed(width, height, allowed_dims)
+    # Whether input_images[0] is the edit base (the frame) the job plans from.
+    frame_input = False
+    size_request: Optional[Dict[str, Any]] = None
 
     # 5. Capture input media IDs for lineage parity with ToolView payloads
     input_images = final_params.get("input_images", [])
@@ -723,6 +746,7 @@ async def execute_call_tool(
         if src:
             if has_dims and not caller_set_dims:
                 width, height = follow_input_dims(tool_descriptor, *src)
+                frame_input = frame_id == first_input_id and not _outputs_video(task_type)
             elif has_dims and locked_id is not None:
                 asked = asked_dims
                 width, height = frame_shaped_dims(tool_descriptor, *src, *asked)
@@ -741,6 +765,8 @@ async def execute_call_tool(
                             f"frame is {src[0]}x{src[1]}; used {choice} so the frame keeps its shape."
                         )
                     final_params["aspect_ratio"] = choice
+        width, height, size_request = _plan_size(
+            tool_descriptor, task_type, width, height, src if frame_input else None)
         # A tool with fixed shapes may still not fit the start frame. Center-crop
         # it to the output's shape rather than let the tool stretch it.
         if src and start_id is not None and start_id == locked_id:
@@ -755,6 +781,9 @@ async def execute_call_tool(
                 note = (f"This tool has no {src[0]}x{src[1]} shape; requested a center crop "
                         "of the start frame to fit.")
                 shape_note = f"{shape_note} {note}" if shape_note else note
+
+    else:
+        width, height, size_request = _plan_size(tool_descriptor, task_type, width, height, None)
 
     # 5a. Metadata-only builtin tools (e.g. detect-objects) don't produce media —
     #     the generation queue is image-shaped end to end (output file, ingest,
@@ -914,6 +943,8 @@ async def execute_call_tool(
     prompt_request = kwargs.get("prompt_request") or prompt_request_for
     if crop_shape:
         job_params["_start_frame_crop_shape"] = crop_shape
+    if size_request and "width" in param_props:
+        job_params[SIZING_PARAM] = size_request
     prepared = PreparedPrompt(job_params) if kwargs.get("prompt_processed") else await prepare_prompt(
         job_params,
         tool_id=tool_id,

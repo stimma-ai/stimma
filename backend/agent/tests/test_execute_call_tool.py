@@ -683,6 +683,75 @@ def test_follow_input_dims_list_tool_keeps_default_short_edge():
     assert follow_input_dims(desc, 720, 1280) == (1440, 2560)
 
 
+# A Nano Banana 3-like list: the same shapes at 1K, 2K and 4K.
+_NB_DIMS = [
+    [1024, 1024], [1248, 832], [832, 1248], [1344, 756], [756, 1344],
+    [2048, 2048], [2496, 1664], [1664, 2496], [2720, 1530], [1530, 2720],
+    [4096, 4096], [4992, 3328], [3328, 4992], [5440, 3060], [3060, 5440],
+]
+
+
+def _image_reg():
+    return _video_reg({
+        "width": {"type": "integer", "default": 1024, "x-allowed-dimensions": _NB_DIMS},
+        "height": {"type": "integer", "default": 1024},
+    }, task_types=("text-to-image", "image-to-image"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [(2048, 2048), (2720, 1530), (3328, 4992)])
+async def test_listed_size_tier_survives(size):
+    """A 2K or 4K pair is requested as itself, never collapsed to the 1K pair of its shape."""
+    p = await _submit(_image_reg(), {"prompt": "x", "width": size[0], "height": size[1]}, {},
+                      task_type="text-to-image")
+    assert (p["width"], p["height"]) == size
+    assert p["_size_request"] == {"target": list(size), "frame": False}
+
+
+@pytest.mark.asyncio
+async def test_unlisted_size_is_planned_from_the_target():
+    """An unlisted size goes out at the plan's native pair; the target rides along unsnapped."""
+    p = await _submit(_image_reg(), {"prompt": "x", "width": 1920, "height": 1080}, {},
+                      task_type="text-to-image")
+    assert (p["width"], p["height"]) == (1344, 756)
+    assert p["_size_request"] == {"target": [1920, 1080], "frame": False}
+
+
+@pytest.mark.asyncio
+async def test_omitted_size_makes_the_first_image_the_frame():
+    p = await _submit(_image_reg(), {"prompt": "x", "input_images": [11]}, {11: (1000, 1500)},
+                      task_type="image-to-image")
+    assert p["_size_request"]["frame"] is True
+    tw, th = p["_size_request"]["target"]
+    assert abs(tw / th - 1000 / 1500) < 0.01
+    assert (p["width"], p["height"]) == (832, 1248)
+
+
+@pytest.mark.asyncio
+async def test_explicit_size_with_a_reference_is_not_a_frame():
+    p = await _submit(_image_reg(), {"prompt": "x", "input_images": [11], "width": 2720, "height": 1530},
+                      {11: (1000, 1500)}, task_type="image-to-image")
+    assert (p["width"], p["height"]) == (2720, 1530)
+    assert p["_size_request"] == {"target": [2720, 1530], "frame": False}
+
+
+@pytest.mark.asyncio
+async def test_video_snaps_without_a_size_request():
+    p = await _submit(_video_reg(), {"prompt": "walks", "width": 1920, "height": 1080}, {})
+    assert (p["width"], p["height"]) == (1344, 768)
+    assert "_size_request" not in p
+
+
+def test_snap_dims_to_schema_keeps_the_tier():
+    from agent.tools.stp_utils import snap_dims_to_schema
+
+    desc = SimpleNamespace(parameter_schema={"properties": {
+        "width": {"x-allowed-dimensions": _NB_DIMS}, "height": {}}})
+    assert snap_dims_to_schema(desc, 2048, 2048) == (2048, 2048)
+    assert snap_dims_to_schema(desc, 2720, 1530) == (2720, 1530)
+    assert snap_dims_to_schema(desc, 1920, 1080) == (1344, 756)
+
+
 @pytest.mark.asyncio
 async def test_a_prompt_its_caller_already_processed_goes_out_as_given():
     """A chain step runs its own prompt pipeline (a Raw step sends its words exactly as

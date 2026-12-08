@@ -12,6 +12,7 @@ from collections import defaultdict
 from difflib import get_close_matches
 from typing import List, Dict, Any, Optional, Tuple
 
+import sizing
 from core.logging import get_logger
 from providers.registry import ProviderRegistry
 
@@ -212,25 +213,15 @@ def _get_allowed_dimensions(tool_descriptor) -> Optional[List[List[int]]]:
 
 
 def _snap_to_allowed(w: int, h: int, allowed: List[List[int]]) -> Tuple[int, int]:
-    """Find the nearest allowed dimension pair by aspect ratio similarity."""
-    target_ratio = w / h if h else 1.0
-    best = allowed[0]
-    best_diff = float("inf")
-    for pair in allowed:
-        pw, ph = pair[0], pair[1]
-        ratio = pw / ph if ph else 1.0
-        diff = abs(ratio - target_ratio)
-        if diff < best_diff:
-            best_diff = diff
-            best = pair
-    return best[0], best[1]
+    """Nearest allowed pair: closest shape first, then the largest size that
+    does not overshoot the request (the shared sizing rule)."""
+    return sizing.nearest_allowed(allowed, w, h)
 
 
 def snap_dims_to_schema(tool_descriptor, width: float, height: float) -> Tuple[int, int]:
-    """Snap (width, height) onto the tool's legal grid: nearest allowed pair by
-    aspect-ratio similarity for constrained tools (same rule call_tool applies,
-    so a portrait source lands on the portrait pair, not a same-area square),
-    otherwise clamp+round each axis to the schema's min/max/x-step."""
+    """Snap (width, height) onto the tool's legal grid: the nearest allowed
+    pair for constrained tools (shape first, then size, as call_tool and the
+    cloud do), otherwise clamp+round each axis to the schema's min/max/x-step."""
     allowed = _get_allowed_dimensions(tool_descriptor)
     if allowed:
         return _snap_to_allowed(int(round(width)), int(round(height)), allowed)
@@ -253,27 +244,24 @@ def snap_dims_to_schema(tool_descriptor, width: float, height: float) -> Tuple[i
 
 
 def follow_input_dims(tool_descriptor, src_w: float, src_h: float) -> Tuple[int, int]:
-    """Output size for a call that left width/height to the tool, given the
+    """Target size for a call that left width/height to the tool, given the
     input that sets the frame. Mirrors ToolView's default resolution policy:
     the shape always follows the input; a tool with a fixed size list keeps
-    the short edge of its default pair, while a freeform tool also follows the
-    input's size, scaled uniformly into the schema's bounds."""
+    the size tier nearest its default pair's short edge (the target is the
+    input's shape at that tier, and the job plans the native pair from it),
+    while a freeform tool also follows the input's size, scaled uniformly into
+    the schema's bounds."""
     props = (tool_descriptor.parameter_schema or {}).get("properties", {})
     allowed = _get_allowed_dimensions(tool_descriptor)
     if allowed:
-        target = math.log(src_w / src_h)
-
-        def dist(pair):
-            return abs(math.log(pair[0] / pair[1]) - target)
-
-        best = min(dist(p) for p in allowed)
-        shape = [p for p in allowed if dist(p) - best < 0.02]
+        sw, sh = int(round(src_w)), int(round(src_h))
+        levels = sizing.edit_levels(allowed, sw, sh)
         try:
             tier = min(float(props["width"]["default"]), float(props["height"]["default"]))
         except (KeyError, TypeError, ValueError):
-            tier = float(min(shape[0]))
-        pick = min(shape, key=lambda p: abs(min(p) - tier))
-        return int(pick[0]), int(pick[1])
+            tier = float(min(min(p) for p in allowed))
+        level = sizing.level_by_tier(levels, tier)
+        return level["target"] if level else (sw, sh)
 
     w_p = props.get("width", {})
     h_p = props.get("height", w_p)
@@ -290,21 +278,12 @@ def frame_shaped_dims(tool_descriptor, src_w: float, src_h: float,
                       want_w: float, want_h: float) -> Tuple[int, int]:
     """Output size for a call that asked for want_w×want_h while a pinned frame
     of src_w×src_h fixes the shape: the frame's shape at the requested pixel
-    count. A tool with a fixed size list gets its pair nearest that shape, at
-    the size tier closest to the request."""
+    count. A tool with a fixed size list gets the nearest allowed pair to that
+    (the frame's shape first, then the largest size not above the request)."""
+    scale = math.sqrt((want_w * want_h) / (src_w * src_h))
     allowed = _get_allowed_dimensions(tool_descriptor)
     if allowed:
-        target = math.log(src_w / src_h)
-
-        def dist(pair):
-            return abs(math.log(pair[0] / pair[1]) - target)
-
-        best = min(dist(p) for p in allowed)
-        shape = [p for p in allowed if dist(p) - best < 0.02]
-        area = want_w * want_h
-        pick = min(shape, key=lambda p: abs(math.log(p[0] * p[1] / area)))
-        return int(pick[0]), int(pick[1])
-    scale = math.sqrt((want_w * want_h) / (src_w * src_h))
+        return _snap_to_allowed(int(round(src_w * scale)), int(round(src_h * scale)), allowed)
     props = (tool_descriptor.parameter_schema or {}).get("properties", {})
     w_p = props.get("width", {})
     h_p = props.get("height", w_p)

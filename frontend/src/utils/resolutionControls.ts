@@ -1,3 +1,5 @@
+import { nearestAllowed } from './sizing.ts'
+
 /**
  * Detection of the "resolution family" special controls from an STP properties
  * map (`{ name: stpProperty }`).
@@ -113,22 +115,18 @@ export function snapScaleFactor(c: ScaleFactorConstraints, value: number): numbe
  * Snap a (width, height) onto a tool's legal grid so inherited or edited
  * source dimensions land on a size the model actually accepts — a 640×384
  * image-to-image source should run at 640×384, an off-grid size snaps to the
- * nearest legal one. Mirrors the backend snap (stimma-cloud tool-params.ts,
- * agent stp_utils.snap_dims_to_schema): nearest allowed pair for constrained
- * tools, otherwise clamp+round each axis to the schema's min/max/step.
+ * nearest legal one. Mirrors the backend snap (agent
+ * stp_utils.snap_dims_to_schema): the shared nearestAllowed rule for
+ * constrained tools (shape first, then the largest size not above the
+ * request), otherwise clamp+round each axis to the schema's min/max/step.
  */
 export function snapDimsToGrid(props: Props, width: number, height: number): { width: number; height: number } {
   if (!Number.isFinite(width) || !Number.isFinite(height)) return { width, height }
   const p = props || {}
   const dims = detectResolutionControls(p).allowedDimensions
   if (dims && dims.length) {
-    let best = dims[0]
-    let bestDist = Infinity
-    for (const [w, h] of dims) {
-      const d = (w - width) ** 2 + (h - height) ** 2
-      if (d < bestDist) { bestDist = d; best = [w, h] }
-    }
-    return { width: best[0], height: best[1] }
+    const [w, h] = nearestAllowed(dims, Math.round(width), Math.round(height))
+    return { width: w, height: h }
   }
   const snapAxis = (v: number, axis: any) => {
     const step = Number(axis?.['x-step']) || Number(axis?.multipleOf) || 1

@@ -12,6 +12,14 @@
  * never request a bigger price tier just to crop it away.
  */
 
+/**
+ * Desktop-only job parameter: `{ target: [w, h], frame: boolean }`. The user's
+ * target size (not a native pair) and whether input_images[0] is the edit
+ * base. The backend queue plans the native request from it and strips it
+ * before the provider call.
+ */
+export const SIZING_PARAM = '_size_request'
+
 export type Pair = [number, number]
 
 export interface Rect {
@@ -233,4 +241,78 @@ export function planJob(
     return fit.aspectClamped ? planCrop([req], tw, th) : { request: req, crop: null }
   }
   return null
+}
+
+/** One size the picker can offer: the target to send and what comes back. */
+export interface SizeLevel {
+  /** Size to send as the job's target. */
+  target: Pair
+  /** Native size the model is asked for. */
+  request: Pair
+  /** Size of the finished image, after any crop. */
+  final: Pair
+}
+
+function distinctAreas(list: Pair[]): number[] {
+  return [...new Set(list.map(p => p[0] * p[1]))].sort((a, b) => a - b)
+}
+
+/**
+ * Sizes an edit of a sw×sh frame can come back at: one per native size tier,
+ * smallest first. The target keeps the frame's shape at that tier's area.
+ */
+export function editLevels(list: Pair[], sw: number, sh: number): SizeLevel[] {
+  const out: SizeLevel[] = []
+  const seen = new Set<string>()
+  for (const area of distinctAreas(list)) {
+    const k = Math.sqrt(area / (sw * sh))
+    const target: Pair = [Math.max(1, Math.round(sw * k)), Math.max(1, Math.round(sh * k))]
+    const plan = planEdit(list, sw, sh, target[0] * target[1])
+    const key = plan.request.join('x')
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({ target, request: plan.request, final: planFinalSize(plan) })
+  }
+  return out
+}
+
+/** Wasted share of a native pair when its output is cropped to rw:rh. */
+export function cropWaste(p: Pair, rw: number, rh: number): number {
+  const r = cropTo(p[0], p[1], rw, rh)
+  return 1 - (r.width * r.height) / (p[0] * p[1])
+}
+
+/**
+ * Sizes a rw:rh image can be made at without a frame: every native pair that
+ * serves the shape exactly or with a minor crop (at most 10% thrown away),
+ * smallest first, deduplicated by the finished size.
+ */
+export function cropLevels(list: Pair[], rw: number, rh: number): SizeLevel[] {
+  const out: SizeLevel[] = []
+  const seen = new Set<string>()
+  const cands = list
+    .filter(p => cropWaste(p, rw, rh) <= 0.10 + EPS)
+    .map(p => cropTo(p[0], p[1], rw, rh))
+    .sort((a, b) => a.width * a.height - b.width * b.height)
+  for (const r of cands) {
+    const target: Pair = [r.width, r.height]
+    const plan = planCrop(list, target[0], target[1])
+    const final = planFinalSize(plan)
+    const key = final.join('x')
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({ target: final, request: plan.request, final })
+  }
+  return out
+}
+
+/** The level whose finished short edge is nearest `tier` (ties go to the smaller). */
+export function levelByTier(levels: SizeLevel[], tier: number): SizeLevel | null {
+  let best: SizeLevel | null = null
+  let bestDist = Infinity
+  for (const l of levels) {
+    const d = Math.abs(Math.min(l.final[0], l.final[1]) - tier)
+    if (d < bestDist) { bestDist = d; best = l }
+  }
+  return best
 }

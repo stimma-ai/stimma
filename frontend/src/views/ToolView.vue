@@ -6032,6 +6032,8 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
     inputImageWidth: inputImageWidth.value,
     inputImageHeight: inputImageHeight.value,
     finalResolution: finalResolution.value,
+    // When the size follows the first image's shape, that image is the frame.
+    sizeFrame: resolutionPolicy.value.followShape && !!drivingImage.value && !outputsVideo.value,
   }
 
   const builderConfig: PayloadBuilderConfig = {
