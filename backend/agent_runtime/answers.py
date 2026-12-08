@@ -26,6 +26,9 @@ from .ledger import Ledger, Receipt, ledger
 
 log = get_logger(__name__)
 
+# An approved call's result, when the conversation already shows it as the call's result.
+RESULT_ABOVE = "Its result is the call's result above."
+
 
 async def record(session, ws_manager, chat, pause, request_item_id: Optional[int], response: dict, *,
                  response_saved: bool = False, carry: Optional[dict] = None) -> bool:
@@ -94,8 +97,13 @@ async def record(session, ws_manager, chat, pause, request_item_id: Optional[int
     return starts_turn
 
 
-async def run_approved(grant, input_row) -> str:
+async def run_approved(grant, input_row, *, in_history: bool = False) -> str:
     """Carry out what an approval claimed, once. Returns the next turn's text.
+
+    ``in_history``: the session rebuilds its conversation from the chat's
+    items (Stimma's own loop), so the call's result item is already in it as
+    the call's result; the text then points there instead of repeating it.
+    A vendor's session keeps its own transcript and gets the result here.
 
     The approved call runs with exactly its arguments; an approved step inside
     a delegated task resumes that task. Either way only a job still
@@ -107,8 +115,8 @@ async def run_approved(grant, input_row) -> str:
     """
     data = inputs.payload(input_row)
     if await _is_continuation(grant, data):
-        return await _resume_delegate(grant, data)
-    text = await _run_approved_call(grant, input_row)
+        return await _resume_delegate(grant, data, in_history=in_history)
+    text = await _run_approved_call(grant, input_row, in_history=in_history)
     if data.get("provider_state"):
         await _stamp_call(grant, data)
     if data.get("not_run"):
@@ -117,7 +125,7 @@ async def run_approved(grant, input_row) -> str:
     return text
 
 
-async def _run_approved_call(grant, input_row) -> str:
+async def _run_approved_call(grant, input_row, *, in_history: bool = False) -> str:
     """Run the call an approval claimed (exactly its arguments, once)."""
     from database import ChatItem, RuntimeJob, RuntimePause
     from database_registry import get_database_registry
@@ -174,6 +182,8 @@ async def _run_approved_call(grant, input_row) -> str:
                     "Ask before issuing it again.")
         return (f"The user approved {job.tool_name}, then stopped it before it finished. Check its effects "
                 "before issuing it again.")
+    if in_history:
+        return f"The user approved {job.tool_name}, and it ran exactly as you issued it. {RESULT_ABOVE}"
     return (f"The user approved {job.tool_name}, and it ran exactly as you issued it. Its result:\n"
             f"{receipt.summary(4000)}")
 
@@ -324,7 +334,7 @@ async def _is_continuation(grant, data: dict) -> bool:
             return False
 
 
-async def _resume_delegate(grant, data: dict) -> str:
+async def _resume_delegate(grant, data: dict, *, in_history: bool = False) -> str:
     """Resume a delegated task from the step the user approved, once; its result answers the delegate call."""
     from database import RuntimeJob, RuntimePause
     from database_registry import get_database_registry
@@ -372,6 +382,9 @@ async def _resume_delegate(grant, data: dict) -> str:
                     "so it did not resume. Ask before starting it again.")
         return (f"The user approved {step} inside the delegated task, then stopped it before it finished. Check "
                 "its effects before starting it again.")
+    if in_history:
+        return (f"The user approved {step} inside the delegated task, and the task carried on from there. "
+                f"{RESULT_ABOVE}")
     return (f"The user approved {step} inside the delegated task, and the task carried on from there. "
             f"Its result:\n{receipt.summary(4000)}")
 

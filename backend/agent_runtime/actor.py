@@ -59,7 +59,7 @@ from .drivers.claude import ClaudeSession, SessionLost, ToolsNotConnected
 from .ledger import DETACHABLE, OWN_LOOP, Receipt, ledger
 from .mcp.grants import ChatGrant, grants
 from .projection import Projection
-from .routing import Route, chat_route
+from .routing import HARNESS_KINDS, Route, chat_route
 
 log = get_logger(__name__)
 
@@ -1275,7 +1275,10 @@ class ChatActor:
                 parts.append(str(message.get("content") if message else item.message_text or ""))
             elif row.kind == "answer":
                 if data.get("job_id") and self.grant is not None:
-                    parts.append(await answers.run_approved(self.grant, row))
+                    # Stimma's own loop replays the chat's items, the call's result among them.
+                    in_history = self.turn is not None and bool(self.turn.driver) \
+                        and self.turn.driver not in HARNESS_KINDS
+                    parts.append(await answers.run_approved(self.grant, row, in_history=in_history))
                     if self.turn is not None:
                         # Delivered once the harness takes in the turn that carries it.
                         self.turn.told.append(data["job_id"])
