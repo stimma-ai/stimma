@@ -290,15 +290,17 @@ watch(showSaveAsModal, (isOpen) => {
 })
 
 // Show a saved view. Its own unsaved filter edits survive an update from
-// elsewhere (a rename, or a save from another window); only an unmodified
-// page takes the new filters.
+// elsewhere (a rename, or a save from another window): the saved baseline
+// always moves, the working filters only when the page had no edits.
 function applyView(view, { keepEdits = false } = {}) {
+  const hadEdits = keepEdits && isModified.value
   savedViewName.value = displaySavedViewName(view.name)
   savedViewProjectId.value = view.project_id ?? null
-  setCompactTitle(savedViewName.value || 'Saved view')
-  if (keepEdits && isModified.value) return
+  // A cached page in the background must not take over the visible header.
+  if (route.name === 'saved-view' && parseInt(route.params.id) === ownViewId) {
+    setCompactTitle(savedViewName.value || 'Saved view')
+  }
 
-  // Apply saved filters
   const savedFilters = normalizeBrowseFilters({
     // Views saved before the top-level browser hid project assets keep
     // showing them; views saved since store their own choice.
@@ -306,8 +308,9 @@ function applyView(view, { keepEdits = false } = {}) {
     ...view.filters,
     sortBy: view.sort_by
   })
-  Object.assign(filters, savedFilters)
   originalFilters.value = JSON.parse(JSON.stringify(savedFilters))
+  if (hadEdits) return
+  Object.assign(filters, savedFilters)
   if (keepEdits) return
 
   // Reset similar search state

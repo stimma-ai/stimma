@@ -1151,11 +1151,13 @@ async function softReloadMedia() {
   // the view-level count in sync as well: it controls whether VirtualMediaGrid
   // is mounted at all, so leaving it at zero makes first-run Source imports
   // invisible until a hard reload even though mediaList has the new total.
+  const requestId = loadRequestId.value
   await Promise.all([
     mediaList?.silentReload(),
     loadImplicitMarkers(),
   ])
-  if (mediaList) {
+  // A filter change (hard load) since this started owns the count now.
+  if (mediaList && requestId === loadRequestId.value) {
     totalCount.value = mediaList.totalCount.value
   }
 }
@@ -1967,7 +1969,7 @@ onMounted(async () => {
   window.addEventListener('media-set-created', handleSetCreated)
 
   // Check for URL query parameters and apply them to browse filters only
-  if (!useExternalFilters && route.name === 'browse' && hasBrowseFilterQuery(route.query)) {
+  if (!useExternalFilters && isTopLevelAssets && route.name === 'browse' && hasBrowseFilterQuery(route.query)) {
     console.log('[BrowseGridView] Found URL query params', { queryKeys: Object.keys(route.query) })
     await applyUrlFiltersFromQuery(route.query)
     console.log('[BrowseGridView] Decoded filters from URL', { filterCount: Object.keys(filters).length })
