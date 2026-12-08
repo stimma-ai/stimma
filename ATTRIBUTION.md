@@ -126,7 +126,8 @@ license:
 | cssselect2 | 0.9.0 | BSD | https://doc.courtbouillon.org/cssselect2/ |
 | dateparser | 1.3.0 | BSD | https://github.com/scrapinghub/dateparser |
 | ddgs | 9.11.3 | MIT | https://github.com/deedy5/ddgs |
-| doodla | 0.1.0 | MIT | https://github.com/stimma-ai/doodla |
+| doodla | 0.1.3 | MIT | https://github.com/stimma-ai/doodla |
+| doodla-fonts-cjk | 1.0.0 | OFL-1.1 AND MIT | https://github.com/stimma-ai/doodla |
 | fastapi | 0.141.1 | MIT | https://github.com/fastapi/fastapi |
 | ffmpeg-python | 0.2.0 | Apache-2.0 | https://github.com/kkroening/ffmpeg-python |
 | filelock | 4.2.7 | MIT | https://github.com/tox-dev/filelock |

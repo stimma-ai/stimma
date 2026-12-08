@@ -29,7 +29,7 @@ dependencies = [
     # Image processing
     "pillow>=12.2",
     "piexif==1.1.3",
-    "doodla>=0.1.2,<0.2",
+    "doodla[cjk]>=0.1.3,<0.2",
     # ML/AI (ONNX-based - no PyTorch)
     # Note: onnx, imgviz come transitively from osam/rembg
     "numpy>=1.26.2",

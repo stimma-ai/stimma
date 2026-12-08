@@ -995,18 +995,31 @@ wheels = [
 
 [[package]]
 name = "doodla"
-version = "0.1.2"
+version = "0.1.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/28/17/b8831c8e4a5c6c6f9dd8caaf22504280c94aefdbe7dbfbbed84380b8f630/doodla-0.1.2.tar.gz", hash = "sha256:82fcae20842cd35039c467d815fef1fd09925c5b980feac205695da699e23ff1", size = 4593124, upload-time = "2026-12-08T16:00:21.4Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d5/31/11f0bb1bdc4168bc82e376c17619221742d02b45df0446be07c6280a49e9/doodla-0.1.3.tar.gz", hash = "sha256:ccbaf293260613a588f1c1c43e60d611d58e92d9891879403ce1dd9ddf034c9a", size = 4604964, upload-time = "2026-12-08T16:48:29.706Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3e/22/b1c378695a504223e21a09a544dcf79711b4560536a2e2daf23d794bd534/doodla-0.1.2-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:3e1066a9bb35ad58f0aee634d969adb3df36c79f93c75700dffc3a10a2d40566", size = 9069875, upload-time = "2026-12-08T16:00:09.596Z" },
-    { url = "https://files.pythonhosted.org/packages/50/79/d99d59ea04b887ff27f3631b3704b9e9a609927f1250e24d7f3e14027125/doodla-0.1.2-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:5726c74795a5332ca89bf0d29157b4c6b93ead80e0e95fc44eb56aa7f90e9d24", size = 8581943, upload-time = "2026-12-08T16:00:11.817Z" },
-    { url = "https://files.pythonhosted.org/packages/d6/c5/49213628367f10298adcdcf34a05afd235ec579170c1f33f1dcd28c00c0e/doodla-0.1.2-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:40c15d83c719065a331ebf03a18cb54692f68c1776eddd079a9627f06c261cff", size = 8691271, upload-time = "2026-12-08T16:00:14.17Z" },
-    { url = "https://files.pythonhosted.org/packages/ee/c5/3240919ca99e1e35e6dd84de7ca86a3e372a3e585722573f82d385554640/doodla-0.1.2-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:19ef1fd46e093371274c5b62c7d138dc04bbcdacf1e70c889740ff5465773ab5", size = 9376887, upload-time = "2026-12-08T16:00:16.348Z" },
-    { url = "https://files.pythonhosted.org/packages/8a/6e/83eaa76985ce8205c770bdec2319b82514066e874983e691311b5765bccb/doodla-0.1.2-cp310-abi3-win_amd64.whl", hash = "sha256:dfc30e4c49d97b8e77a9a267c65542a3128588d9e3f0d5faceef2e197c67475b", size = 10065537, upload-time = "2026-12-08T16:00:19.092Z" },
+    { url = "https://files.pythonhosted.org/packages/ac/6c/c5fd26524cdd972e6b90eb2af17659372dded070e2b8b0909892614663d1/doodla-0.1.3-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:f33031cb959803b28df938db862b6590bc07845d6a1f85b8bbdc3b28407da6a2", size = 9666208, upload-time = "2026-12-08T16:48:18.706Z" },
+    { url = "https://files.pythonhosted.org/packages/78/c6/81ba7ed1a2f75d080c6674c40fc7cc2871ad136cd74d20ccc2ad3cfd0a5a/doodla-0.1.3-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:a6598e4b0446598727818231128a31c2588d2d0b63e473852b08a801c7613ca7", size = 9183161, upload-time = "2026-12-08T16:48:21.11Z" },
+    { url = "https://files.pythonhosted.org/packages/46/f4/9b894e42aefae9c47172bc502803db4ad27a3ecd865fa227e0bc4be4eb03/doodla-0.1.3-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:4c139cd0e074c2f329ed2791e3f563c32f5bff16c38b01033f962ae7aa3e73ce", size = 9285452, upload-time = "2026-12-08T16:48:23.188Z" },
+    { url = "https://files.pythonhosted.org/packages/a3/8f/6f878cc864e5cd6db20fb6b0f10ada66d9bb68dc1273b48877f4de881ceb/doodla-0.1.3-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:096f9a4683f01aa7d609f8c05ec5161776ba12baa9fe0404adf07021e63789b6", size = 9972143, upload-time = "2026-12-08T16:48:25.591Z" },
+    { url = "https://files.pythonhosted.org/packages/f8/38/6689eb89fb0734e0e12cad3515c920f370db8fa40b1a5f0abc8f8e588c5f/doodla-0.1.3-cp310-abi3-win_amd64.whl", hash = "sha256:8abbc5d40237bbbc65db4b2334fc4b7dd006d48b4d7978e88ad7499e16935083", size = 10661385, upload-time = "2026-12-08T16:48:27.752Z" },
+]
+
+[package.optional-dependencies]
+cjk = [
+    { name = "doodla-fonts-cjk" },
+]
+
+[[package]]
+name = "doodla-fonts-cjk"
+version = "1.0.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/cb/e0/ff6f3be9c24e94bdb957639392c49eec9696d13c70b87dcedad9401324de/doodla_fonts_cjk-1.0.0-py3-none-any.whl", hash = "sha256:57c69d19e1bda590314ef33fa93fa763a18399759fe2e4f9b45f2a1cb4470c49", size = 50012050, upload-time = "2026-12-08T16:48:37.114Z" },
 ]
 
 [[package]]
@@ -3732,7 +3745,7 @@ dependencies = [
     { name = "claude-agent-sdk" },
     { name = "cryptography" },
     { name = "ddgs" },
-    { name = "doodla" },
+    { name = "doodla", extra = ["cjk"] },
     { name = "fastapi" },
     { name = "ffmpeg-python" },
     { name = "filelock" },
@@ -3792,7 +3805,7 @@ requires-dist = [
     { name = "claude-agent-sdk", specifier = ">=0.2.189,<0.3" },
     { name = "cryptography", specifier = ">=50.0.0" },
     { name = "ddgs", specifier = ">=8.0" },
-    { name = "doodla", specifier = ">=0.1.2,<0.2" },
+    { name = "doodla", extras = ["cjk"], specifier = ">=0.1.3,<0.2" },
     { name = "fastapi", specifier = ">=0.115,<1" },
     { name = "ffmpeg-python", specifier = "==0.2.0" },
     { name = "filelock", specifier = ">=4.2.1,<5" },
