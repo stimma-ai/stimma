@@ -1,0 +1,236 @@
+/**
+ * Output sizing for models with a fixed size list or a size envelope.
+ *
+ * These rules decide which native size to request from a model and how to
+ * shape the input and output around it. The backend runs the same rules
+ * (backend/sizing.py) when it plans a job; both implementations are checked
+ * against the shared vectors in tests/fixtures/sizingVectors.json, so a rule
+ * change must land in both places at once.
+ *
+ * Principles: never resample model output (cropping is the only output
+ * operation), keep the edit base's pixels aligned, keep the user's shape, and
+ * never request a bigger price tier just to crop it away.
+ */
+
+export type Pair = [number, number]
+
+export interface Rect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface CropPlan {
+  /** Native size to request. */
+  request: Pair
+  /** Center crop of the output, or null when the output is used as-is. */
+  crop: Rect | null
+}
+
+export type EditPlan =
+  | { request: Pair; mode: 'trim'; sourceCrop: Rect | null; outputCrop: null }
+  | { request: Pair; mode: 'pad'; content: Rect; outputCrop: Rect }
+
+/** Size envelope advertised on the width property (x-min/max-pixels, x-min/max-aspect). */
+export interface Envelope {
+  minPixels: number
+  maxPixels: number
+  /** width / height bounds */
+  minAspect: number
+  maxAspect: number
+  minWidth: number
+  maxWidth: number
+  minHeight: number
+  maxHeight: number
+  step: number
+}
+
+export interface EnvelopeFit {
+  width: number
+  height: number
+  /** The requested shape was outside the aspect bounds. */
+  aspectClamped: boolean
+}
+
+const EPS = 1e-12
+
+const lr = (w: number, h: number) => Math.log(w / h)
+const same = (p: Pair, w: number, h: number) => p[0] === w && p[1] === h
+
+/** Nearest listed pair by shape first, then the largest size that does not overshoot. */
+export function nearestAllowed(list: Pair[], w: number, h: number): Pair {
+  const hit = list.find(p => same(p, w, h))
+  if (hit) return [hit[0], hit[1]]
+  const t = lr(w, h)
+  const d = (p: Pair) => Math.abs(lr(p[0], p[1]) - t)
+  const best = Math.min(...list.map(d))
+  const band = list.filter(p => d(p) <= best + 0.02)
+  const area = w * h
+  let pick: Pair | null = null
+  for (const p of band) {
+    if (p[0] * p[1] <= 1.05 * area && (!pick || p[0] * p[1] > pick[0] * pick[1])) pick = p
+  }
+  if (!pick) {
+    for (const p of band) {
+      if (!pick || p[0] * p[1] < pick[0] * pick[1]) pick = p
+    }
+  }
+  return [pick![0], pick![1]]
+}
+
+/** Largest tw:th rectangle centered inside pw×ph, rounded to whole pixels. */
+export function cropTo(pw: number, ph: number, tw: number, th: number): Rect {
+  const r = tw / th
+  let cw: number
+  let ch: number
+  if (pw / ph > r) {
+    ch = ph
+    cw = Math.min(pw, Math.round(ph * r))
+  } else {
+    cw = pw
+    ch = Math.min(ph, Math.round(pw / r))
+  }
+  return { x: Math.floor((pw - cw) / 2), y: Math.floor((ph - ch) / 2), width: cw, height: ch }
+}
+
+/** No frame: generate at a native pair and center-crop the output to the target shape. */
+export function planCrop(list: Pair[], tw: number, th: number): CropPlan {
+  if (list.some(p => same(p, tw, th))) return { request: [tw, th], crop: null }
+  const c = list.map(p => {
+    const r = cropTo(p[0], p[1], tw, th)
+    return { p, r, waste: 1 - (r.width * r.height) / (p[0] * p[1]), a: r.width * r.height }
+  })
+  const minWaste = Math.min(...c.map(x => x.waste))
+  const limit = Math.max(0.10, minWaste + 0.02)
+  const eligible = c.filter(x => x.waste <= limit + EPS)
+  const area = tw * th
+  let pick: (typeof c)[number] | null = null
+  for (const x of eligible) {
+    if (x.a <= 1.05 * area && (!pick || x.a > pick.a)) pick = x
+  }
+  if (!pick) {
+    const minA = Math.min(...eligible.map(x => x.a))
+    for (const x of eligible) {
+      if (x.a <= 1.25 * minA && (!pick || x.waste < pick.waste - EPS
+        || (Math.abs(x.waste - pick.waste) <= EPS && x.a < pick.a))) pick = x
+    }
+  }
+  const p = pick!
+  const crop = p.r.width === p.p[0] && p.r.height === p.p[1] ? null : p.r
+  return { request: [p.p[0], p.p[1]], crop }
+}
+
+/**
+ * Frame (edit base): fit the source to a native pair. Trim a sliver and
+ * resize when that loses at most 10% of the source, else pad onto the native
+ * canvas and crop the output back to the content.
+ */
+export function planEdit(list: Pair[], sw: number, sh: number, targetArea?: number | null): EditPlan {
+  const k = targetArea ? Math.sqrt(targetArea / (sw * sh)) : 1
+  const P = nearestAllowed(list, Math.round(sw * k), Math.round(sh * k))
+  const t = cropTo(sw, sh, P[0], P[1])
+  const trimmed = 1 - (t.width * t.height) / (sw * sh)
+  if (trimmed <= 0.10 + EPS) {
+    return { request: P, mode: 'trim', sourceCrop: t.width === sw && t.height === sh ? null : t, outputCrop: null }
+  }
+  const s = Math.min(P[0] / sw, P[1] / sh)
+  const cw = Math.round(sw * s)
+  const ch = Math.round(sh * s)
+  const content = { x: Math.floor((P[0] - cw) / 2), y: Math.floor((P[1] - ch) / 2), width: cw, height: ch }
+  return { request: P, mode: 'pad', content, outputCrop: content }
+}
+
+/** The size a plan's output ends up at, after any crop. */
+export function planFinalSize(plan: CropPlan | EditPlan): Pair {
+  const crop = 'mode' in plan ? plan.outputCrop : plan.crop
+  return crop ? [crop.width, crop.height] : [plan.request[0], plan.request[1]]
+}
+
+type Props = Record<string, any> | null | undefined
+
+/** The envelope a tool advertises on its width property, or null for list/freeform tools. */
+export function envelopeFromSchema(props: Props): Envelope | null {
+  const w = props?.width
+  if (!w || typeof w !== 'object') return null
+  const keys = ['x-min-pixels', 'x-max-pixels', 'x-min-aspect', 'x-max-aspect']
+  if (!keys.some(k => w[k] != null)) return null
+  const h = props?.height ?? w
+  const num = (v: any, fallback: number) => (Number.isFinite(Number(v)) && v != null ? Number(v) : fallback)
+  return {
+    minPixels: num(w['x-min-pixels'], 0),
+    maxPixels: num(w['x-max-pixels'], Infinity),
+    minAspect: num(w['x-min-aspect'], 0),
+    maxAspect: num(w['x-max-aspect'], Infinity),
+    minWidth: num(w.minimum, 1),
+    maxWidth: num(w.maximum, Infinity),
+    minHeight: num(h.minimum, 1),
+    maxHeight: num(h.maximum, Infinity),
+    step: Math.max(1, num(w['x-step'], 1)),
+  }
+}
+
+/**
+ * Bring a size inside an envelope: scale uniformly into the pixel bounds
+ * (keeps shape), clamp the shape into the aspect bounds, fit the per-axis
+ * bounds, round to the step, then recheck the bounds after rounding.
+ */
+export function fitEnvelope(env: Envelope, w: number, h: number): EnvelopeFit {
+  let area = w * h
+  if (area > env.maxPixels) area = env.maxPixels
+  if (area < env.minPixels) area = env.minPixels
+  let ratio = w / h
+  let aspectClamped = false
+  if (ratio > env.maxAspect) { ratio = env.maxAspect; aspectClamped = true }
+  if (ratio < env.minAspect) { ratio = env.minAspect; aspectClamped = true }
+  let fw = Math.sqrt(area * ratio)
+  let fh = fw / ratio
+  // Per-axis bounds, keeping the (clamped) shape where the bounds allow it.
+  const down = Math.min(1, env.maxWidth / fw, env.maxHeight / fh)
+  fw *= down; fh *= down
+  const up = Math.max(1, env.minWidth / fw, env.minHeight / fh)
+  fw *= up; fh *= up
+
+  const step = env.step
+  const lo = (v: number, min: number) => Math.max(Math.ceil(min / step) * step, v)
+  const hi = (v: number, max: number) => Math.min(Math.floor(max / step) * step, v)
+  const axis = (v: number, min: number, max: number, round: (x: number) => number) =>
+    hi(lo(round(v / step) * step, min), max)
+  let rw = axis(fw, env.minWidth, env.maxWidth, Math.round)
+  let rh = axis(fh, env.minHeight, env.maxHeight, Math.round)
+  if (rw * rh > env.maxPixels) {
+    rw = axis(fw, env.minWidth, env.maxWidth, Math.floor)
+    rh = axis(fh, env.minHeight, env.maxHeight, Math.floor)
+  } else if (rw * rh < env.minPixels) {
+    rw = axis(fw, env.minWidth, env.maxWidth, Math.ceil)
+    rh = axis(fh, env.minHeight, env.maxHeight, Math.ceil)
+  }
+  // Rounding can push the shape a hair past an aspect bound; step back inside.
+  if (rw / rh > env.maxAspect + EPS && rw - step >= env.minWidth) rw -= step
+  if (rw / rh < env.minAspect - EPS && rh - step >= env.minHeight) rh -= step
+  return { width: rw, height: rh, aspectClamped }
+}
+
+/**
+ * The native request and output crop for a job.
+ * `allowed` is the tool's size list; `envelope` its envelope (one of the two).
+ * `frame` is the edit base's size when the first input image is the frame.
+ */
+export function planJob(
+  target: Pair,
+  frame: Pair | null,
+  allowed: Pair[] | null,
+  envelope: Envelope | null,
+): CropPlan | EditPlan | null {
+  const [tw, th] = target
+  if (allowed && allowed.length) {
+    return frame ? planEdit(allowed, frame[0], frame[1], tw * th) : planCrop(allowed, tw, th)
+  }
+  if (envelope) {
+    const fit = fitEnvelope(envelope, tw, th)
+    const req: Pair = [fit.width, fit.height]
+    if (frame) return planEdit([req], frame[0], frame[1])
+    return fit.aspectClamped ? planCrop([req], tw, th) : { request: req, crop: null }
+  }
+  return null
+}
