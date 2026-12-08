@@ -246,10 +246,11 @@ def vector_pdf(source: bytes, *, bleed_in: float | None = None, crop_marks: bool
                 edges = bitmap.to_pil()
             finally:
                 bitmap.close()
-            bpx = max(1, int(math.ceil(bleed * scale)))
-            backdrop = edge_backdrop(edges, bpx)
-            # Exact at the trim: the page's pixels map onto its points.
+            # Exact at the trim: the page's pixels map onto its points, and enough of
+            # them (at the scale they land at) to cover the bleed box.
             px_w, px_h = sheet.trim_w / edges.width, sheet.trim_h / edges.height
+            bpx = max(1, int(math.ceil(bleed / min(px_w, px_h) - 1e-6)))
+            backdrop = edge_backdrop(edges, bpx)
             _place_image(pdf, page, backdrop, sheet.trim_x - bpx * px_w, sheet.trim_y - bpx * px_h,
                          backdrop.width * px_w, backdrop.height * px_h)
         xobject = src.page_as_xobject(0, pdf)
