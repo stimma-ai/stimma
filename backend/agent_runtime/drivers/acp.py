@@ -703,6 +703,14 @@ class PromptRejected(SessionLost):
         self.error = error
 
 
+class ProcessLost(SessionLost):
+    """agy ended with a turn open: the turn failed (``error`` is its card) and goes on the actor's backoff."""
+
+    def __init__(self, error: errors.TurnError) -> None:
+        super().__init__(error.raw or error.message)
+        self.error = error
+
+
 async def _await_uninterruptible(coro):
     """Run ``coro`` to completion even if canceled, then propagate any cancellation."""
     task = asyncio.ensure_future(coro)
@@ -1111,9 +1119,12 @@ class AcpSession:
             return
         if self._cancel_requested:
             self._end_turn(subtype="interrupted", is_error=False)
-        else:
-            self._end_turn(subtype="error", is_error=True,
-                           error=harness_error(self.stderr_tail(), "Antigravity stopped unexpectedly. Try again."))
+            return
+        # A failed turn, like a Claude Code that died: its untaken prompt waits on the backoff. Ended as an
+        # ordinary turn, that prompt would go straight out again, to an agy that may die on it every time.
+        self._turn_open = False
+        self._prompts.clear()
+        self._emit(ProcessLost(harness_error(self.stderr_tail(), "Antigravity stopped unexpectedly. Try again.")))
 
     def _exited(self) -> None:
         if not self._closed:
@@ -1177,7 +1188,7 @@ class AcpSession:
     async def events(self) -> AsyncIterator:
         while True:
             event = await self._events.get()
-            if isinstance(event, PromptRejected):
+            if isinstance(event, (PromptRejected, ProcessLost)):
                 raise event
             yield event
 

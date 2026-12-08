@@ -488,13 +488,15 @@ async def test_an_error_answer_after_agy_started_working_ends_the_turn_with_its_
         await session.close()
 
 
-async def test_agy_exiting_mid_turn_ends_the_turn_with_an_error(fake, mcp_server):
+async def test_agy_exiting_mid_turn_fails_the_turn(fake, mcp_server):
+    # A failed turn (the actor's backoff), not an ended one whose untaken prompt would go straight out again.
     fake.script([[{"text": "Starting."}, {"exit": True}]])
     session = await started(fake, mcp_server)
     try:
         await session.send(ev.TurnInput(uid="u1", text="hi"))
-        events = await collect(session)
-        assert events[-1].is_error and events[-1].error.error_type == "harness_error"
+        with pytest.raises(acp.ProcessLost) as lost:
+            await collect(session)
+        assert lost.value.error.error_type == "harness_error"
         assert not session.alive
     finally:
         await session.close()
