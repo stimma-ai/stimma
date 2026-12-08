@@ -274,7 +274,7 @@ def _state_for(job) -> Optional[str]:
     return None
 
 
-async def reconcile(session, chat_id: Optional[int] = None) -> list:
+async def reconcile(session, chat_id: Optional[int] = None, *, commit: bool = True) -> list:
     """Settle open intents against the generation queue. Returns the intents whose outcome is unknown.
 
     Runs after the queue's own restart recovery. Never resubmits anything.
@@ -301,7 +301,8 @@ async def reconcile(session, chat_id: Optional[int] = None) -> list:
         intent.settled_at = datetime.utcnow()
         if intent.state == "outcome_unknown":
             unknown.append(intent)
-    await session.commit()
+    if commit:
+        await session.commit()
     return unknown
 
 

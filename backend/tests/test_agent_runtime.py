@@ -2642,3 +2642,31 @@ async def test_a_call_whose_result_lands_at_the_limit_keeps_it(db_session, monke
     cards, notes, told = await _settled(db_session, chat_id)
     assert cards == []
     assert len(notes) == 1 and "has finished" in told[0].message_text
+
+
+async def test_a_reused_background_id_isnt_settled_by_an_earlier_runs_notice(db_session):
+    """Background ids start over after a restart (bg-1 again): an old bg-1's notice says nothing of a new bg-1."""
+    from datetime import datetime, timedelta
+
+    from agent_runtime.ledger import settle_lost_jobs
+
+    chat_id = await _chat(db_session)
+    now = datetime.utcnow()
+    async with db_session() as session:
+        notice = ChatItem(chat_id=chat_id, item_type="user_message", message_text="<task-notification>bg-1 done",
+                          created_at=now - timedelta(minutes=5),
+                          item_metadata=json.dumps({"background_task": {"id": "bg-1", "state": "completed"}}))
+        old = RuntimeJob(chat_id=chat_id, tool_name="run_code", args_hash="h1", intent_id="i-old", state="detached", bg_id="bg-1",
+                         started_at=now - timedelta(minutes=10))
+        new = RuntimeJob(chat_id=chat_id, tool_name="run_code", args_hash="h2", intent_id="i-new", state="detached", bg_id="bg-1",
+                         started_at=now - timedelta(minutes=1))
+        session.add_all([notice, old, new])
+        await session.commit()
+        old_id, new_id = old.id, new.id
+    async with db_session() as session:
+        lost = await settle_lost_jobs(session, "default")
+    async with db_session() as session:
+        states = {j.id: j.state for j in (await session.execute(
+            select(RuntimeJob).where(RuntimeJob.id.in_([old_id, new_id])))).scalars()}
+    assert states == {old_id: "done", new_id: "interrupted"}
+    assert lost == [new_id]

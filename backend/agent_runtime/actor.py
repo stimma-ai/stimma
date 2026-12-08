@@ -2163,13 +2163,17 @@ async def settle_at_startup(*, queue=None) -> list[tuple[str, int]]:
                 except Exception:  # noqa: BLE001 - a missing card never blocks recovery
                     await session.rollback()
                     log.exception("couldn't mark messages a restart left unanswered")
-                lost = await settle_lost_jobs(session, profile_id)
-                unknown = await intents.reconcile(session)
+                # Settling and telling are one commit: a crash in between never settles a loss
+                # without its notice (the next start finds the jobs still running and tries again).
+                lost = await settle_lost_jobs(session, profile_id, commit=False)
+                unknown = await intents.reconcile(session, commit=False)
                 try:
                     await _tell_lost(session, lost, unknown)
-                except Exception:  # noqa: BLE001 - as above
+                except Exception:  # noqa: BLE001 - as above; the jobs are still settled
                     await session.rollback()
                     log.exception("couldn't tell chats what a restart lost")
+                    await settle_lost_jobs(session, profile_id)
+                    await intents.reconcile(session)
                 await inputs.requeue_all_sent(session)
                 pending += [(profile_id, chat_id) for chat_id in await inputs.chats_with_queued(session)]
     return pending

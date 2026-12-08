@@ -286,7 +286,7 @@ class Ledger:
 ledger = Ledger()
 
 
-async def settle_lost_jobs(session: AsyncSession, profile_id: str) -> list[int]:
+async def settle_lost_jobs(session: AsyncSession, profile_id: str, *, commit: bool = True) -> list[int]:
     """After a restart: the profile's jobs that were still running are interrupted. Returns their ids.
 
     A job moved to the background (``detached``) keeps that state after its
@@ -302,29 +302,37 @@ async def settle_lost_jobs(session: AsyncSession, profile_id: str) -> list[int]:
                                  RuntimeJob.deleted_at.is_(None))
     )).scalars().all()
     told = await _told_runs(session, {row.chat_id for row in rows if row.state == "detached"})
+
+    def ended_for(row) -> Optional[str]:
+        # Background ids start over after a restart (bg-1 again): only a notice written after
+        # this job started is about it.
+        started = row.started_at or datetime.min
+        return next((state for at, state in told.get((row.chat_id, row.bg_id), []) if at and at >= started), None)
+
     lost = []
     for row in rows:
         if ledger.running(profile_id, row.id) is not None:
             continue
-        ended = told.get((row.chat_id, row.bg_id)) if row.state == "detached" else None
+        ended = ended_for(row) if row.state == "detached" else None
         if ended is not None:
             row.state = {"failed": "failed", "interrupted": "interrupted"}.get(ended, "done")
         else:
             row.state = "interrupted"
             lost.append(row.id)
         row.settled_at = datetime.utcnow()
-    await session.commit()
+    if commit:
+        await session.commit()
     return lost
 
 
-async def _told_runs(session: AsyncSession, chat_ids: set[int]) -> dict[tuple[int, str], str]:
-    """(chat, background task id) -> how it ended, from the notifications the chats were given."""
+async def _told_runs(session: AsyncSession, chat_ids: set[int]) -> dict[tuple[int, str], list[tuple[datetime, str]]]:
+    """(chat, background task id) -> when and how each run by that id ended, from the chats' notifications."""
     from database import ChatItem
     if not chat_ids:
         return {}
-    found: dict[tuple[int, str], str] = {}
-    for chat_id, meta in (await session.execute(
-        select(ChatItem.chat_id, ChatItem.item_metadata).where(
+    found: dict[tuple[int, str], list[tuple[datetime, str]]] = {}
+    for chat_id, meta, at in (await session.execute(
+        select(ChatItem.chat_id, ChatItem.item_metadata, ChatItem.created_at).where(
             ChatItem.chat_id.in_(chat_ids), ChatItem.item_type == "user_message",
             ChatItem.item_metadata.like('%"background_task"%'))
     )).all():
@@ -333,5 +341,5 @@ async def _told_runs(session: AsyncSession, chat_ids: set[int]) -> dict[tuple[in
         except (ValueError, TypeError, AttributeError):
             continue
         if isinstance(task, dict) and task.get("id"):
-            found[(chat_id, str(task["id"]))] = str(task.get("state") or "")
+            found.setdefault((chat_id, str(task["id"])), []).append((at, str(task.get("state") or "")))
     return found
