@@ -47,6 +47,7 @@ under a second with fixed outputs; prompt markers make a job fail
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -72,6 +73,9 @@ BACKEND = Path(__file__).resolve().parents[2]
 PROFILE = "default"
 FAKE_KEY = "fake-key-for-the-fake-model"
 IMAGE_TOOL = "text-to-image:test-model"
+SCENARIO_BUNDLE = "ai.stimma.stimma.scenarios"
+# What a live run's harness processes are called, to wait until a scenario's sessions are gone.
+HARNESS_PROGRAMS = ("claude", "agy", "antigravity")
 VIDEO_TOOL = "image-to-video:test-i2v"
 FAKE_ENDPOINTS = os.environ.get("STIMMA_FAKE_ENDPOINTS") == "1"
 # A chat turn only each real client sends (the postflight check needs one from each real driver that ran).
@@ -120,15 +124,16 @@ def real_binary(name: str) -> Optional[tuple[str, Path]]:
     return fake_endpoints.cached(name, wanted.get(name))
 
 
-def claude_cli() -> Optional[str]:
+def claude_cli(*, live: bool = False) -> Optional[str]:
     """The Claude Code binary to run: ``STIMMA_TEST_CLAUDE_CLI``, else ``claude`` on PATH (through a mise shim).
 
-    In fake-endpoint mode, only the prepared binary cache counts.
+    In fake-endpoint mode, only the prepared binary cache counts. Live, only the real ``claude`` on
+    PATH: a test stand-in never gets a plan's credential.
     """
-    if FAKE_ENDPOINTS:
+    if FAKE_ENDPOINTS and not live:
         found = real_binary("claude")
         return str(found[1]) if found else None
-    path = os.environ.get("STIMMA_TEST_CLAUDE_CLI") or shutil.which("claude")
+    path = (None if live else os.environ.get("STIMMA_TEST_CLAUDE_CLI")) or shutil.which("claude")
     if not path:
         return None
     real = os.path.realpath(path)
@@ -271,6 +276,7 @@ class Backend:
 
     root: Path
     env: dict[str, str]
+    sandbox: str = "fake"
     port: int = field(default_factory=free_port)
     proc: Optional[subprocess.Popen] = None
     starts: int = 0
@@ -300,7 +306,10 @@ class Backend:
         handle.write(f"\n===== start {self.starts} =====\n")
         handle.flush()
         self.proc = subprocess.Popen(
-            [sys.executable, "main.py", f"--port={self.port}"], cwd=BACKEND, env=self.env,
+            # Its own app identity: the system keychain entries (a ChatGPT sign-in) are keyed by it,
+            # so a scenario run never reads or replaces the app's own.
+            [sys.executable, "main.py", f"--port={self.port}", f"--bundle-id={SCENARIO_BUNDLE}",
+             f"--sandbox={self.sandbox}"], cwd=BACKEND, env=self.env,
             stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT, start_new_session=True)
         handle.close()
         deadline = time.monotonic() + timeout
@@ -351,7 +360,7 @@ class Timeout(AssertionError):
 class Rig:
     """One backend, one fake model, one fake agy; a scenario drives chats through the backend's own routes."""
 
-    def __init__(self, root: Path, model: FakeModelServer, *, live: Optional[dict] = None,
+    def __init__(self, root: Path, model: FakeModelServer, *, live=None,
                  proxy: Optional[fake_endpoints.TrapProxy] = None) -> None:
         self.root = root
         self.model = model
@@ -366,7 +375,9 @@ class Rig:
         self.acp_program = write_launcher(self.acp_root / "bin", script=self.acp_script, log_file=self.acp_log)
         self.write_acp_script()
         self.write_config()
-        self.backend = Backend(root, self.environment())
+        self.chats_made: list[int] = []
+        self.harness_seen: dict[int, tuple[str, str]] = {}  # pid -> (start time, name)
+        self.backend = Backend(root, self.environment(), sandbox="live" if live is not None else "fake")
         self.http = httpx.Client(base_url=self.backend.url, headers={"X-Profile-ID": PROFILE}, timeout=60.0)
         self._db: Optional[Path] = None
 
@@ -420,7 +431,28 @@ class Rig:
                 entries.append(LLMProviderConfig(
                     id=driver.provider_id, kind="antigravity", name="Antigravity", base_url="plan://antigravity",
                     models=[model], env={"FAKE_ACP_SCRIPT": str(self.acp_script), "FAKE_ACP_LOG": str(self.acp_log)}))
-        return [e.model_dump(mode="json", exclude_none=True) for e in entries]
+        out = [e.model_dump(mode="json", exclude_none=True) for e in entries]
+        if self.live is not None:
+            from live import provider_entry
+            out.append(provider_entry(self.live))
+        return out
+
+    @property
+    def live_driver(self) -> Optional[Driver]:
+        """The live run's driver (a real connection), or None on the fake model."""
+        if self.live is None:
+            return None
+        return Driver(self.live.name, self.live.provider_id, self.live.kind, self.live.model_id, self.live.harness)
+
+    def existing_profile(self) -> str:
+        """A live folder keeps its profile from run to run (the app renames a plain id once)."""
+        import yaml
+
+        try:
+            config = yaml.safe_load((self.data / "config.yaml").read_text()) or {}
+            return str(config["profiles"][0]["id"])
+        except (OSError, KeyError, IndexError, TypeError):
+            return PROFILE
 
     def write_config(self) -> None:
         import yaml
@@ -428,12 +460,16 @@ class Rig:
         library = self.data / "library"
         library.mkdir(parents=True, exist_ok=True)
         config = {
-            "profiles": [{"id": PROFILE, "name": "Scenarios",
+            "profiles": [{"id": self.existing_profile(), "name": "Scenarios",
                           "folders": [{"path": str(library), "allow_generate": True, "is_uploads_folder": True,
                                        "uploads_subfolder": "uploads"}],
-                          "markers": [{"name": "favorite", "icon_svg": "heroicons:heart", "color": "#ef4444"}]}],
+                          "markers": [{"name": "favorite", "icon_svg": "heroicons:heart", "color": "#ef4444"}],
+                          # Chats name their driver; everything else (titles, small calls) stays on the
+                          # fake model, so a live run never opens a second session on the plan.
+                          "agent": {"models": {"agent": {"model": DRIVERS["local"].slug},
+                                               "fast": {"model": DRIVERS["local"].slug}}}}],
             "tool_providers": [], "generators": [],
-            "default_model": DRIVERS["local"].slug, "quick_task_model": DRIVERS["local"].slug,
+
             "llm_providers": self.providers(),
             "cloud": {"base_url": "http://127.0.0.1:1"},
             "clip": {"model": "ViT-g-14", "pretrained": "laion2b_s12b_b42k"},
@@ -441,7 +477,10 @@ class Rig:
             "telemetry": {"enabled": False},
             "server": {"host": "127.0.0.1", "log_level": "INFO"},
         }
-        (self.data / "config.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
+        path = self.data / "config.yaml"
+        path.touch(mode=0o600, exist_ok=True)
+        os.chmod(path, 0o600)  # a live run's connection declares a plan credential
+        path.write_text(yaml.safe_dump(config, sort_keys=False))
         # Antigravity is connected in Stimma, as a person's is once they've signed in; its sign-in is read
         # when the app asks (``sign_ins``).
         (self.data / "ai-connections.json").write_text(json.dumps({"antigravity": {"enabled": True}}))
@@ -453,12 +492,19 @@ class Rig:
         home.mkdir(exist_ok=True)
         bin_dir = self.root / "bin"
         bin_dir.mkdir(exist_ok=True)
-        cli = claude_cli()
+        cli = claude_cli(live=self.is_live)
+        if self.is_live and self.live.harness == "claude" and not cli:
+            from live import LiveRefused
+            raise LiveRefused("no claude on PATH: a live Claude run uses the real Claude Code only")
         if cli and not FAKE_ENDPOINTS:
             (bin_dir / "claude").unlink(missing_ok=True)
             (bin_dir / "claude").symlink_to(cli)
         (bin_dir / "agy").unlink(missing_ok=True)
-        (bin_dir / "agy").symlink_to(self.acp_program)
+        real_agy = shutil.which("agy") if self.live is not None and self.live.harness == "acp" else None
+        if self.live is not None and self.live.harness == "acp" and not real_agy:
+            from live import LiveRefused
+            raise LiveRefused("no agy on PATH: a live Antigravity run uses the real agy only")
+        (bin_dir / "agy").symlink_to(os.path.realpath(real_agy) if real_agy else self.acp_program)
         # Only the rig's own claude and agy are found: never the person's.
         path = [str(bin_dir)] + [p for p in env.get("PATH", "").split(os.pathsep)
                                  if p and not (Path(p) / "agy").exists() and not (Path(p) / "claude").exists()]
@@ -470,6 +516,9 @@ class Rig:
             "STIMMA_TEST_PROVIDER": "1",
             "STIMMA_TEST_LLM": "configured",
             "STIMMA_TEST_GATE_DIR": str(self.gates),
+            # The agy connection's own commands (``agy usage``, the sign-in check) run the stand-in too.
+            "FAKE_ACP_SCRIPT": str(self.acp_script),
+            "FAKE_ACP_LOG": str(self.acp_log),
             "STIMMA_MODELS_BASE_URL": "http://127.0.0.1:1",
             "PYTHONUNBUFFERED": "1",
             "STIMMA_FLUENT_JUDGE": "none",
@@ -533,6 +582,14 @@ class Rig:
         self.backend.stop()
 
     def restart(self, *, kill: bool = False) -> None:
+        if self.is_live:
+            # A crash leaves the harness running in its own process group: the new backend starts
+            # only once the old sessions are gone, so a plan never has two at once.
+            self.harness_pids()
+            self.backend.stop(kill=kill)
+            self.wait_harness_gone(60, kill_after=20)
+            self.backend.start()
+            return
         self.backend.restart(kill=kill)
 
     # -- the model -------------------------------------------------------------------------------------------
@@ -565,7 +622,104 @@ class Rig:
         self.used = self.used | {driver.name}
         chat = self.api("POST", "/api/chats", json={"name": fields.pop("name", "Scenario"), **fields})
         self.api("PATCH", f"/api/chats/{chat['id']}", json={"model_slug": driver.slug})
+        self.chats_made.append(chat["id"])
         return chat["id"]
+
+    def harness_pids(self) -> set[int]:
+        """The Claude Code / agy processes this rig's backends started that are still alive.
+
+        Found by program name only (never a command line): the current
+        backend's descendants, plus any seen before that outlived their
+        backend (a crash leaves them behind). Raises if the process table
+        can't be read: unknown is never taken as "none".
+        """
+        # pid, parent, start time (five words, so a reused pid is never mistaken for ours), program name.
+        # The C locale: lstart is always five words there, whatever the person's own locale.
+        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,lstart=,comm="], capture_output=True, text=True,
+                             timeout=10, check=True, env={**os.environ, "LC_ALL": "C", "LANG": "C"}).stdout
+        children: dict[int, list[tuple[int, str]]] = {}
+        identity: dict[int, tuple[str, str]] = {}
+        for line in out.splitlines():
+            parts = line.split(None, 7)
+            if len(parts) == 8 and parts[0].isdigit() and parts[1].isdigit():
+                pid, name = int(parts[0]), os.path.basename(parts[7]).lower()
+                children.setdefault(int(parts[1]), []).append((pid, name))
+                identity[pid] = (" ".join(parts[2:7]), name)
+        if not identity:
+            raise RuntimeError("couldn't read the process table")
+        found: set[int] = set()
+        todo = [self.backend.proc.pid] if self.backend.proc is not None and self.backend.proc.poll() is None else []
+        while todo:
+            for pid, name in children.get(todo.pop(), []):
+                todo.append(pid)
+                if name.startswith(HARNESS_PROGRAMS):
+                    found.add(pid)
+        found |= {pid for pid, seen in self.harness_seen.items() if identity.get(pid) == seen}
+        self.harness_seen.update({pid: identity[pid] for pid in found})
+        return found
+
+    def harness_processes(self) -> int:
+        return len(self.harness_pids())
+
+    def wait_harness_gone(self, timeout: float = 120.0, *, kill_after: Optional[float] = None) -> None:
+        """Wait until no harness process of this rig is alive; past ``kill_after`` seconds, end them."""
+        deadline = time.monotonic() + timeout
+        start = time.monotonic()
+        while (pids := self.harness_pids()) and time.monotonic() < deadline:
+            if kill_after is not None and time.monotonic() - start > kill_after:
+                for pid in pids:
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.kill(pid, signal.SIGKILL)
+            time.sleep(0.25)
+        if self.harness_pids():
+            raise AssertionError("a harness session is still open; not starting another")
+
+    def end_sessions(self, timeout: float = 120.0) -> None:
+        """Live: close every harness session the scenario opened before the next one starts.
+
+        One session at a time per plan: the scenario's chats are deleted (which
+        stops their turns and closes their sessions), and the next scenario
+        waits until no Claude Code or agy process is left.
+        """
+        failed: Optional[BaseException] = None
+        try:
+            for chat_id in self.chats_made:
+                self.api("DELETE", f"/api/chats/{chat_id}", ok=(200, 404))
+        except BaseException as exc:  # noqa: BLE001 - the harness is still waited out below
+            failed = exc
+        self.chats_made.clear()
+        dead = self.backend.proc is None or self.backend.proc.poll() is not None
+        # With no backend left to close them, its sessions are ended here.
+        self.wait_harness_gone(timeout, kill_after=20 if (dead or failed) else None)
+        if failed is not None:
+            raise failed
+
+    @property
+    def is_live(self) -> bool:
+        return self.live is not None
+
+    def turn(self, chat_id: int, text: str, *replies: Reply | Callable[[RecordedRequest], Reply],
+             **extra: Any) -> dict:
+        """Send the user's message; on the fake model, script the replies it stands for first.
+
+        Written for both modes: the message tells a real model exactly what to do,
+        and the replies are what the fake model does in its place.
+        """
+        if not self.is_live:
+            self.script(*replies)
+        return self.send(chat_id, text, **extra)
+
+    def quiet(self, chat_id: int, seconds: float = 6.0) -> None:
+        """Nothing more happens in the chat on its own: no turn starts, no item is written, nothing waits."""
+        last = (self.items(chat_id) or [{"id": 0}])[-1]["id"]
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            assert not self.running(chat_id), "a turn started with nothing new arriving"
+            time.sleep(0.25)
+        later = [(r["item_type"], (r["message_text"] or "")[:60]) for r in self.items(chat_id) if r["id"] > last]
+        assert not later, f"items written with nothing new arriving: {later}"
+        left = [i for i in self.inputs(chat_id) if i["state"] in ("queued", "sent") and not i.get("deleted_at")]
+        assert not left, f"inputs left waiting: {left}"
 
     def send(self, chat_id: int, text: str, **extra: Any) -> dict:
         return self.api("POST", f"/api/chats/{chat_id}/items",
@@ -609,7 +763,9 @@ class Rig:
             found = [p for p in found if p.stat().st_size > 0]
             if not found:
                 raise AssertionError(f"no profile database under {self.data}")
-            # The profile's database is the one with chat tables.
+            # The profile's database is the one with chat tables (a live folder may hold older profiles).
+            profile = self.backend.profile()
+            found = [p for p in found if profile in str(p)] or found
             for path in found:
                 with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as conn:
                     if conn.execute("select 1 from sqlite_master where name='chat_items'").fetchone():
@@ -676,6 +832,11 @@ class Rig:
 
     def until(self, predicate: Callable[[], Any], timeout: float = 60.0, what: str = "condition",
               interval: float = 0.1) -> Any:
+        if self.is_live:
+            # Keep track of the harness processes while they run, so one a crash orphans is still known.
+            self.harness_pids()
+            # A real model (or a shared local server) is far slower than the script.
+            timeout *= float(os.environ.get("STIMMA_LIVE_TIMEOUT_SCALE", "8"))
         deadline = time.monotonic() + timeout
         last_exc: Optional[BaseException] = None
         while time.monotonic() < deadline:
@@ -687,6 +848,8 @@ class Rig:
                 last_exc = exc
             if self.backend.proc is not None and self.backend.proc.poll() is not None:
                 raise BackendFailed(f"backend died while waiting for {what}: {self.backend.tail()}")
+            if self.is_live:
+                self.harness_pids()
             time.sleep(interval)
         raise Timeout(f"timed out after {timeout:.0f}s waiting for {what}"
                       + (f" (last: {last_exc})" if last_exc else ""))
@@ -730,8 +893,33 @@ def _json(value: Any) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def make_rig(*, live: Optional[dict] = None) -> tuple[Rig, FakeModelServer, Path]:
-    root = Path(tempfile.mkdtemp(prefix="stimma-scenarios-"))
+def make_rig(*, live=None) -> tuple[Rig, FakeModelServer, Path]:
+    """A rig on a throwaway folder, or (live) on the persistent live folder that keeps sign-ins."""
+    if live is not None:
+        import fcntl
+
+        from live import LiveRefused, live_dir
+        # One live run at a time on this computer, whatever its target or folder (a lock outside
+        # STIMMA_LIVE_DIR), and each target in a folder of its own.
+        import pwd
+
+        # The account's own home (not $HOME or $TMPDIR, which a run can change).
+        lock_dir = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".cache"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        lock = open(lock_dir / "stimma-live-scenarios.lock", "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            lock.close()
+            raise LiveRefused("another live scenario run is in progress on this computer") from exc
+        base = live_dir()
+        base.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(base, 0o700)
+        root = base / live.name
+        root.mkdir(exist_ok=True, mode=0o700)
+        os.chmod(root, 0o700)
+    else:
+        root = Path(tempfile.mkdtemp(prefix="stimma-scenarios-"))
     proxy = None
     if FAKE_ENDPOINTS:
         fake_endpoints.require_sealed()
@@ -740,4 +928,6 @@ def make_rig(*, live: Optional[dict] = None) -> tuple[Rig, FakeModelServer, Path
                             key=FAKE_KEY if FAKE_ENDPOINTS else None)
     model.start()
     rig = Rig(root, model, live=live, proxy=proxy)
+    if live is not None:
+        rig.live_lock = lock  # held (and released with the process) for the whole run
     return rig, model, root

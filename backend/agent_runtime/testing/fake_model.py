@@ -95,7 +95,8 @@ class Reply:
       - ``truncated``: stops at the output limit; text and arguments are cut
         in half.
       - ``error``: an HTTP error (``status``, vendor-shaped ``error_message``).
-      - ``drop``: the stream starts, then the connection closes without a stop.
+      - ``drop``: the stream starts, then the connection closes without a stop
+        (a request that isn't streamed gets no answer at all).
 
     ``retry_after`` (seconds) goes with an ``error``: a ``retry-after`` header,
     and on Gemini a ``RetryInfo`` detail.
@@ -115,6 +116,7 @@ class Reply:
     input_tokens: int = 0
     output_tokens: int = 0
     retry_after: Optional[float] = None
+    headers: dict = field(default_factory=dict)  # extra response headers (a 429's reset time, say)
 
     def __post_init__(self) -> None:
         if self.fault is not None and self.fault not in FAULTS:
@@ -382,13 +384,14 @@ class FakeModelServer:
 
     # -- lifecycle ---------------------------------------------------------
 
-    def start(self) -> "FakeModelServer":
+    def start(self, port: int = 0) -> "FakeModelServer":
+        """Listen (on ``port``: start again where a stopped server was, to drop connections for a while)."""
         fake = self
 
         class Handler(_Handler):
             server_ref = fake
 
-        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
         self._httpd.daemon_threads = True
         self._thread = threading.Thread(target=self._httpd.serve_forever, name="fake-model", daemon=True)
         self._thread.start()
@@ -611,6 +614,10 @@ class _Handler(BaseHTTPRequestHandler):
             if reply.fault == "error":
                 self._error(request.api, reply)
                 return
+            if reply.fault == "drop" and not request.stream:
+                # Nothing to start: the connection closes with no answer at all.
+                self._drop()
+                return
             if request.api == "gemini" and fake.strict_signatures and not self._signatures_kept(request):
                 self._json(400, self._google_error(
                     400, "Function call is missing a thought_signature in functionCall parts."))
@@ -720,7 +727,7 @@ class _Handler(BaseHTTPRequestHandler):
             payload = self._google_error(reply.status, reply.error_message, reply.retry_after)
         else:
             payload = {"error": {"message": reply.error_message, "type": reply.error_type, "code": reply.error_type}}
-        self._json(reply.status, payload, headers)
+        self._json(reply.status, payload, {**reply.headers, **headers})
 
     @staticmethod
     def _google_error(status: int, message: str, retry_after: Optional[float] = None) -> dict:
