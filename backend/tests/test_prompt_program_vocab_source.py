@@ -212,6 +212,13 @@ def test_a_tree_without_what_a_base_needs_is_not_used(world):
     world.install("p1", empty)
     v = vocab.vocabulary("p1")
     assert v.base["from"] == "bundled" and "lacks" in v.base["reason"]
+    os.environ[vocab.ROOTS_ENV] = str(Path(__file__).parent / "fixtures" / "vocab_packs" / "vael")
+    try:   # what an extra root adds doesn't make an empty base usable
+        vocab.vocabulary.cache_clear()
+        v = vocab.vocabulary("p1")
+        assert v.base["from"] == "bundled" and "lacks" in v.base["reason"]
+    finally:
+        del os.environ[vocab.ROOTS_ENV]
 
 
 def test_sync_refuses_the_snapshot_itself():

@@ -90,9 +90,14 @@ def sync(src: Path) -> None:
             shutil.copyfile(dest / "LICENSE", stage / "LICENSE")
         source = {"pack": PACK, "release": m["release"], "tree_sha": m["tree_sha"], "commit": _commit(src)}
         (stage / SOURCE).write_text(json.dumps(source, indent=2) + "\n", encoding="utf-8")
-        check(stage)
+        if check(stage) != m:
+            raise SystemExit(f"{src}: changed while syncing; run sync again")
         os.rename(dest, old)
-        os.rename(stage, dest)
+        try:
+            os.rename(stage, dest)
+        except BaseException:
+            os.rename(old, dest)
+            raise
         shutil.rmtree(old)
     finally:
         if stage.exists():

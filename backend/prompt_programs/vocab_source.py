@@ -173,8 +173,8 @@ def _check_installed(root: Path, need_release: int) -> Dict[str, Any]:
     """The installed copy's manifest, or _Reject with why it can't be the base. Cached by stat
     (an install or update replaces the directory, so the manifest changes with it)."""
     key = (str(root), _stat(root), _stat(root / MANIFEST), need_release)
+    m = read_manifest(root)
     if key not in _validated:
-        m = read_manifest(root)
         if m is None:
             why: Optional[str] = "no readable vocab/manifest.json"
         elif not isinstance(m.get("schema"), int) or m["schema"] > SCHEMA:
@@ -188,18 +188,19 @@ def _check_installed(root: Path, need_release: int) -> Dict[str, Any]:
         _validated[key] = why
     if _validated[key] is not None:
         raise _Reject(_validated[key])
-    return read_manifest(root) or {}
+    return m or {}
 
 
-def _load(root: Path, extras: Tuple[Path, ...], key: Tuple[Any, ...], sha: Optional[str] = None):
-    """The tree loaded from root and the extras, shared by key. With `sha`, the files must still
-    hash to it after the load, so an update landing mid-read is never cached under the old hash."""
+def _load(root: Path, extras: Tuple[Path, ...], key: Tuple[Any, ...], manifest: Optional[Dict[str, Any]] = None):
+    """The tree loaded from root and the extras, shared by key. With the `manifest` that passed
+    the checks, the files and manifest must be unchanged after the load, so an update landing
+    mid-read is never cached under the old hash."""
     from prompt_programs.vocab import load
     v = _loaded.get(key)
     if v is None:
         v = load((root, *extras))
-        usable(v)
-        if sha is not None and tree_sha(root) != sha:
+        usable(load((root,)) if extras else v)   # the base itself, not what the extras add
+        if manifest is not None and (read_manifest(root) != manifest or tree_sha(root) != manifest["tree_sha"]):
             raise _Reject("it changed while loading")
         _loaded[key] = v
     return v
@@ -229,7 +230,7 @@ def _choose(profile_id: Optional[str]) -> Tuple[Base, Any]:
         try:
             m = _check_installed(inst, bundled_rel)
             base = Base(inst, "installed", int(m["release"]))
-            return base, _load(inst, extras, ("sha", m["tree_sha"], extra_key), sha=m["tree_sha"])
+            return base, _load(inst, extras, ("sha", m["tree_sha"], extra_key), manifest=m)
         except Exception as e:
             why = str(e) if isinstance(e, _Reject) else f"doesn't load ({e})"
             tried.append(f"installed: {why}")
