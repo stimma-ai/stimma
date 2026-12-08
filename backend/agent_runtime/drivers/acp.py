@@ -118,7 +118,7 @@ MIN_VERSION = (1, 5, 1)
 TESTED_VERSIONS: tuple[str, ...] = ("1.5.24",)
 # Versions on which the live check saw a prompt sent mid-turn steer the running
 # turn (not replace it). Elsewhere a steer waits and goes out as the next turn.
-STEER_TESTED_VERSIONS: tuple[str, ...] = ("1.5.24",)
+STEER_TESTED_VERSIONS: tuple[str, ...] = ("1.5.24", "1.5.26")
 # agy's docs: required for HTTP MCP servers the client supplies.
 ACP_ARGS = ("acp", "--process-per-session")
 # agy 1.5's session/new (and resume, fork) field that leaves its own tools out of the session.
