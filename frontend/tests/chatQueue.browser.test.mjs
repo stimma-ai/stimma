@@ -75,7 +75,7 @@ test('persisted queue survives reload, reorders, edits, Alt+Up recalls, respects
       })
     }
     if (path.endsWith('/plan-status')) {
-      return route.fulfill({ json: { active: true, running: true, planning: false } })
+      return route.fulfill({ json: { has_plan: true, status: 'running', is_stale: false } })
     }
     if (path.endsWith('/background')) {
       return route.fulfill({ json: { tasks: [], foreground: { counts: { generating: 0, queued: 0, preparing: 0, waiting: 0 } } } })
@@ -407,7 +407,7 @@ test('Alt+Up recall and submission rollback survive profile switches, pre-hydrat
       return route.fulfill({ json: { id: 1, name: 'Chat 1', model_slug: 'test', generation_settings: {} } })
     }
     if (path.endsWith('/plan-status')) {
-      return route.fulfill({ json: { active: true, running: true, planning: false } })
+      return route.fulfill({ json: { has_plan: true, status: 'running', is_stale: false } })
     }
     if (path.endsWith('/background')) {
       if (releasePendingFgCount === 'arm') {
