@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import io
 
 import numpy as np
 import pypdfium2 as pdfium
@@ -278,3 +277,46 @@ async def test_agent_exports_a_layout_for_a_print_shop(tmp_path, capsys):
                 await sdk.library.export(7, "print-pdf", dpi=600)
     finally:
         await engine.dispose()
+
+
+def _bundle(tmp_path, html: str, width: int, height: int | None):
+    from flow_runtime.layout_bundle import assemble_index_html
+
+    bundle = tmp_path / "page.stimmalayout"
+    bundle.mkdir()
+    (bundle / "index.html").write_text(assemble_index_html(html, width=width, height=height))
+    return bundle
+
+
+def test_translucent_layout_art_is_even_up_to_the_bleed(tmp_path):
+    from print_shop_export import render_layout_pdf
+
+    bundle = _bundle(tmp_path, '<div style="width:100%;height:100%;background:rgba(0,0,0,0.5)"></div>', 336, 192)
+    data = print_shop.vector_pdf(render_layout_pdf(bundle))
+    img = _raster(data)
+    h = 216.0
+    for x in (27.3, 35.5, 36.3, 37, 60, 287.6):  # bleed, both sides of the trim, inside
+        assert np.abs(_at(img, x, 108, h) - 128).max() <= 3, x
+
+
+def test_auto_height_layout_measures_its_content(tmp_path):
+    from print_shop_export import render_layout_pdf
+
+    bundle = _bundle(tmp_path, "<p>One</p><p>Two</p><p>Three</p>", 400, None)
+    w, h = print_shop.page_size(render_layout_pdf(bundle))
+    assert w == pytest.approx(300.0)
+    assert 30 < h < 300
+
+
+def test_a_short_bleed_at_low_dpi_still_covers_the_box():
+    # 0.105 in at 72 dpi rounds to 8 px, so each pixel is placed at 0.945 pt and the
+    # 9 px of bleed the render has fall short of 9 pt: the edge pixel repeats.
+    a = np.zeros((2 + 18, 8 + 18, 3), np.uint8)
+    a[:] = NAVY
+    data = print_shop.raster_pdf(Image.fromarray(a), trim_px=(9, 9, 8, 2), trim_in=(0.105, 0.03), dpi=72)
+    boxes = _boxes(data)
+    img = _raster(data, dpi=1152)
+    x0, y0, x1, y1 = boxes["bleed"]
+    h = boxes["media"][3]
+    for x, y in ((x0 + 0.08, (y0 + y1) / 2), (x1 - 0.08, (y0 + y1) / 2), ((x0 + x1) / 2, y1 - 0.08)):
+        assert np.abs(_at(img, x, y, h, 16) - NAVY).max() <= 3, (x, y)

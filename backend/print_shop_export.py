@@ -70,9 +70,10 @@ def render_layout_pdf(bundle_dir: Path) -> bytes:
     base_url = str(bundle_dir.resolve())
     reset_css = CSS(string=_LAYOUT_RESET_CSS)
     if height is None:
-        # Auto height: measure the content on a very tall page, without the reset
-        # that stretches the first child to the page.
-        measure_css = CSS(string=f"@page {{ size: {width}px 100000px; margin: 0; }}")
+        # Auto height: measure the content on a very tall page, without anything
+        # that stretches the page's boxes to fill it.
+        measure_css = CSS(string=f"@page {{ size: {width}px 100000px; margin: 0; }}"
+                                 " html, body { height: auto !important; min-height: 0 !important; }")
         doc = HTML(string=html, base_url=base_url).render(
             stylesheets=[measure_css], presentational_hints=True,
         )
@@ -81,7 +82,9 @@ def render_layout_pdf(bundle_dir: Path) -> bytes:
         if getattr(page_box, "children", None):
             content_height = math.ceil(page_box.children[0].height)
         height = max(1, content_height)
-    page_css = CSS(string=f"@page {{ size: {width}px {height}px; margin: 0; }}")
+    # White paper behind the page: translucent art reads the same as on paper, and
+    # the page is opaque over the edge pixels that fill its bleed.
+    page_css = CSS(string=f"@page {{ size: {width}px {height}px; margin: 0; background: white; }}")
     return HTML(string=html, base_url=base_url).write_pdf(
         stylesheets=[page_css, reset_css], presentational_hints=True,
     )

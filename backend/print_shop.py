@@ -38,6 +38,8 @@ EDGE_DPI = 300.0
 EDGE_OVERLAP_PX = 2
 #: Largest page side the step accepts, in inches.
 MAX_PAGE_IN = 120.0
+#: Most pixels a layout page is rendered at to find its edge; big pages use fewer dpi.
+EDGE_MAX_PIXELS = 25_000_000
 
 
 class PrintShopError(ValueError):
@@ -175,16 +177,23 @@ def raster_pdf(img: Image.Image, *, trim_px: tuple[int, int, int, int], trim_in:
     tx, ty, tw, th = trim_px
     if tw <= 0 or th <= 0:
         raise PrintShopError("The print has no trim area")
-    keep = int(math.ceil(bleed / POINTS_PER_INCH * dpi - 1e-6))  # covers the bleed box
-    have = min(tx, ty, img.width - tx - tw, img.height - ty - th)
-    if keep > have:
-        raise PrintShopError(f"The render has {have} px of bleed; {keep} px are needed")
-    art = img.crop((tx - keep, ty - keep, tx + tw + keep, ty + th + keep))
     sheet = Sheet(trim_in[0] * POINTS_PER_INCH, trim_in[1] * POINTS_PER_INCH, bleed, crop_marks)
     sx, sy = sheet.trim_w / tw, sheet.trim_h / th  # points per pixel, exact at the trim
+    # Enough pixels to cover the bleed box at the scale they are placed at.
+    kx, ky = (int(math.ceil(bleed / scale - 1e-6)) for scale in (sx, sy))
+    have = min(tx, ty, img.width - tx - tw, img.height - ty - th)
+    if max(kx, ky) > have + 2:
+        raise PrintShopError(f"The render has {have} px of bleed; {max(kx, ky)} px are needed")
+    # A pixel or two short (pixel rounding) repeats the outermost pixels.
+    a = np.asarray(_flatten(img))
+    pad = max(0, kx - have, ky - have)
+    if pad:
+        a = np.pad(a, ((pad, pad), (pad, pad), (0, 0)), mode="edge")
+    x0, y0 = tx + pad - kx, ty + pad - ky
+    art = Image.fromarray(np.ascontiguousarray(a[y0:y0 + th + 2 * ky, x0:x0 + tw + 2 * kx]))
     pdf = pdfium.PdfDocument.new()
     page = pdf.new_page(sheet.page_w, sheet.page_h)
-    _place_image(pdf, page, art, sheet.trim_x - keep * sx, sheet.trim_y - keep * sy, art.width * sx, art.height * sy)
+    _place_image(pdf, page, art, sheet.trim_x - kx * sx, sheet.trim_y - ky * sy, art.width * sx, art.height * sy)
     return _finish(pdf, page, sheet)
 
 
@@ -230,7 +239,8 @@ def vector_pdf(source: bytes, *, bleed_in: float | None = None, crop_marks: bool
         pdf = pdfium.PdfDocument.new()
         page = pdf.new_page(sheet.page_w, sheet.page_h)
         if bleed > 0:
-            scale = edge_dpi / POINTS_PER_INCH
+            area_in = sheet.trim_w * sheet.trim_h / POINTS_PER_INCH ** 2
+            scale = min(edge_dpi, math.sqrt(EDGE_MAX_PIXELS / area_in)) / POINTS_PER_INCH
             bitmap = src_page.render(scale=scale)
             try:
                 edges = bitmap.to_pil()
