@@ -384,10 +384,12 @@ def _work(grant: ChatGrant, job_id: int, tool_use_id: str, name: str, args_json:
         try:
             with ProfileScope(grant.profile_id):
                 async with db.async_session_maker() as session:
-                    chat = await session.get(Chat, grant.chat_id)
-                    project_dir = get_project_workspace(chat.project_id) if chat else None
-                    enabled = await _enabled_skills(session, grant.chat_id)
+                    # A kill can land before the tool starts (its job row already
+                    # reads running), so the receipt below covers the setup too.
                     try:
+                        chat = await session.get(Chat, grant.chat_id)
+                        project_dir = get_project_workspace(chat.project_id) if chat else None
+                        enabled = await _enabled_skills(session, grant.chat_id)
                         result = await execute_tool(
                             name, args_json, tool_use_id, grant.chat_id, workspace_dir,
                             str(project_dir) if project_dir else None, session, _ws(),

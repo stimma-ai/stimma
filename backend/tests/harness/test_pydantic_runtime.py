@@ -893,6 +893,33 @@ async def test_abort_before_an_edit_stops_the_turn_and_nothing_more_runs(client,
     await events.wait(lambda: "fresh turn" in replies(events, local_chat), 30)
 
 
+async def test_abort_while_a_job_is_still_setting_up_settles_it_as_cancelled(client, db_session, local_chat,
+                                                                              fake, monkeypatch):
+    # The job row reads running before the tool itself starts. A kill in that gap must
+    # still settle it, or the edit that follows sees a job that never ends.
+    import agent_runtime.dispatch as dispatch
+
+    real_enabled_skills = dispatch._enabled_skills
+    in_setup = asyncio.Event()
+
+    async def setup_until_killed(*args, **kwargs):
+        # The turn reads the skills too; hold only the job's own setup.
+        if not asyncio.current_task().get_name().startswith("runtime-job-"):
+            return await real_enabled_skills(*args, **kwargs)
+        in_setup.set()
+        await asyncio.Event().wait()  # held here until the kill cancels it
+
+    monkeypatch.setattr(dispatch, "_enabled_skills", setup_until_killed)
+    fake.script(Reply(tool_calls=[ToolCall("run_code", {"code": SLOW_CODE.format(seconds=3)})]),
+                Reply(text="after the old turn"))
+    await send(client, local_chat, "run the slow step")
+    await asyncio.wait_for(in_setup.wait(), 60)
+    response = await client.post(f"/api/chats/{local_chat}/abort")
+    assert response.status_code == 200, response.text
+    job = [j for j in await jobs(db_session, local_chat) if j.tool_name == "run_code"][-1]
+    assert job.state == "cancelled" and job.decision == "kill"
+
+
 async def test_an_outside_cancel_stops_the_turn_and_a_takeover_does_not(db_session, local_chat, events, fake,
                                                                          monkeypatch):
     import threading
