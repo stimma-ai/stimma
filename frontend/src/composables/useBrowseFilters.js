@@ -17,8 +17,10 @@ const scopedState = {
   trash: createScopedState()
 }
 
+// Scopes: 'browse' (top-level Assets), 'trash', and 'project-<id>' for each
+// project's Assets, created on first use.
 export function useBrowseFilters(scope = 'browse') {
-  const state = scopedState[scope] || scopedState.browse
+  const state = scopedState[scope] ??= createScopedState()
   const {
     filters,
     similarSearchActive,

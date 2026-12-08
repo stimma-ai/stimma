@@ -384,7 +384,11 @@ const getMediaItem = (assetId, options = {}) => (
 // Determine if we're using external filter state (for SavedViewPage) or global state
 // This is determined once at setup time - external filters won't toggle during component lifetime
 const useExternalFilters = props.filterState !== null
-const globalFilterScope = props.isTrashMode ? 'trash' : 'browse'
+// Each browser keeps its own filters: Assets, Trash, and each project's
+// Assets, so a cached grid and its filter bar always agree.
+const globalFilterScope = props.isTrashMode ? 'trash' : props.projectId != null ? `project-${props.projectId}` : 'browse'
+// Only the top-level Assets browser reads and writes the /browse URL query.
+const isTopLevelAssets = globalFilterScope === 'browse'
 
 // Global filter state - always available but only used when external filters not provided
 const globalFilterState = useBrowseFilters(globalFilterScope)
@@ -1898,7 +1902,7 @@ watch(() => filters.sortBy, (newSort, oldSort) => {
 // Keep the Made with filter (and the project scope it opens with) in the URL,
 // so removing the chip sticks across a refresh and the link stays shareable.
 watch(() => [(filters.madeWith || []).join(','), !!filters.includeProjects], ([mw, includeProjects]) => {
-  if (initializing.value || route.name !== 'browse' || useExternalFilters) return
+  if (initializing.value || route.name !== 'browse' || useExternalFilters || !isTopLevelAssets) return
   const entry = replaceRouteQuery((query) => {
     const before = getRouteQuerySignature(query)
     if (mw) query.mw = mw
@@ -1913,7 +1917,7 @@ watch(() => [(filters.madeWith || []).join(','), !!filters.includeProjects], ([m
 })
 
 watch(() => route.query, async (query) => {
-  if (initializing.value || route.name !== 'browse' || useExternalFilters) return
+  if (initializing.value || route.name !== 'browse' || useExternalFilters || !isTopLevelAssets) return
   await applyUrlFiltersFromQuery(query, { reload: true })
 }, { deep: true })
 
@@ -2145,8 +2149,16 @@ onMounted(async () => {
     }
   }))
 
-  wsUnsubscribers.push(wsOn('asset_current_revision_changed', () => {
+  wsUnsubscribers.push(wsOn('asset_current_revision_changed', (data) => {
     softReloadMedia()
+    // A new revision keeps the asset's place, so the silent reload doesn't see
+    // it; refresh that tile so it shows the new image.
+    const assetId = Number(data?.asset_id)
+    if (assetId && mediaList?.findIndex(assetId) >= 0) {
+      getMediaItem(assetId)
+        .then(item => mediaList?.updateItem(assetId, item))
+        .catch(error => console.error('Failed to refresh revised asset:', error))
+    }
   }))
 
   wsUnsubscribers.push(wsOn('assets_updated', (data) => {

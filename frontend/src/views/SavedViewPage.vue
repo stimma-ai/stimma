@@ -107,10 +107,11 @@
 <script setup>
 import { displaySavedViewName } from '../utils/savedViewName'
 import { reportActionError } from '../composables/useToasts'
-import { ref, reactive, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
+import { ref, reactive, computed, onMounted, onUnmounted, onActivated, nextTick, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import BrowseGridView from './BrowseGridView.vue'
 import { useMediaApi } from '../composables/useMediaApi'
+import { useWebSocket } from '../composables/useWebSocket'
 import { setCompactTitle } from '../composables/useCompactChrome'
 import { useTabNavigation } from '../composables/useTabNavigation'
 import { cloneDefaultBrowseFilters, normalizeBrowseFilters } from '../constants/browseFilters'
@@ -128,6 +129,7 @@ const {
   reorderSavedView
 } = useMediaApi()
 const { slideshowActive } = useTabNavigation()
+const { on: onWebSocketEvent } = useWebSocket()
 
 // This instance's saved view. KeepAlive caches one page per view id, so read it
 // once: following the live route would make a hidden page load whichever view
@@ -287,34 +289,46 @@ watch(showSaveAsModal, (isOpen) => {
   }
 })
 
+// Show a saved view. Its own unsaved filter edits survive an update from
+// elsewhere (a rename, or a save from another window); only an unmodified
+// page takes the new filters.
+function applyView(view, { keepEdits = false } = {}) {
+  savedViewName.value = displaySavedViewName(view.name)
+  savedViewProjectId.value = view.project_id ?? null
+  setCompactTitle(savedViewName.value || 'Saved view')
+  if (keepEdits && isModified.value) return
+
+  // Apply saved filters
+  const savedFilters = normalizeBrowseFilters({
+    // Views saved before the top-level browser hid project assets keep
+    // showing them; views saved since store their own choice.
+    includeProjects: !('includeProjects' in (view.filters || {})),
+    ...view.filters,
+    sortBy: view.sort_by
+  })
+  Object.assign(filters, savedFilters)
+  originalFilters.value = JSON.parse(JSON.stringify(savedFilters))
+  if (keepEdits) return
+
+  // Reset similar search state
+  similarSearchState.active.value = false
+  similarSearchState.sourceItem.value = null
+  similarSearchState.sourceItems.value = []
+}
+
 async function loadSavedView() {
   try {
-    const view = await getSavedView(savedViewId.value)
-    savedViewName.value = displaySavedViewName(view.name)
-    savedViewProjectId.value = view.project_id ?? null
-    setCompactTitle(displaySavedViewName(view.name) || 'Saved view')
-
-    // Apply saved filters
-    const savedFilters = normalizeBrowseFilters({
-      // Views saved before the top-level browser hid project assets keep
-      // showing them; views saved since store their own choice.
-      includeProjects: !('includeProjects' in (view.filters || {})),
-      ...view.filters,
-      sortBy: view.sort_by
-    })
-    Object.assign(filters, savedFilters)
-    originalFilters.value = JSON.parse(JSON.stringify(savedFilters))
-
-    // Reset similar search state
-    similarSearchState.active.value = false
-    similarSearchState.sourceItem.value = null
-    similarSearchState.sourceItems.value = []
+    applyView(await getSavedView(savedViewId.value))
   } catch (error) {
     console.error('Failed to load saved view:', error)
     // Navigate back to browse if view not found
     router.push({ name: 'browse' })
   }
 }
+
+const unsubscribeViewUpdated = onWebSocketEvent('saved_view_updated', (data) => {
+  if (data?.saved_view?.id === ownViewId) applyView(data.saved_view, { keepEdits: true })
+})
 
 async function handleProfileChanged() {
   // On profile change, navigate back to browse since saved views are profile-specific
@@ -328,12 +342,15 @@ onMounted(async () => {
   window.addEventListener('profile-changed', handleProfileChanged)
 })
 
-// Note: We intentionally do NOT reload on KeepAlive reactivation
-// The component state is preserved by KeepAlive, and real-time updates
-// are handled via WebSocket events. Reloading on every reactivation
-// causes state loss (scroll position, slideshow state) and is unnecessary.
+// No reload on KeepAlive reactivation: the cached page keeps its filters,
+// scroll and slideshow, and WebSocket events keep it current. The app clears
+// the compact title on every navigation, so put ours back.
+onActivated(() => {
+  if (!initializing.value) setCompactTitle(savedViewName.value || 'Saved view')
+})
 
 onUnmounted(() => {
+  unsubscribeViewUpdated()
   window.removeEventListener('profile-changed', handleProfileChanged)
 })
 </script>

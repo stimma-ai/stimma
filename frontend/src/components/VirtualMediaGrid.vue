@@ -691,6 +691,10 @@ const FAST_SCROLL_PX_PER_MS = 2.5
 
 function handleScroll() {
   if (!scroller.value) return
+  // A hidden grid (cached view in the background, slideshow over it) reads
+  // scrollTop as 0. Recording that would lose the real position when a live
+  // update lands while it's hidden; activation re-runs this once it's shown.
+  if (scroller.value.$el.offsetParent === null) return
 
   const { scrollTop } = scroller.value.$el
 
