@@ -54,7 +54,9 @@ test('a chat collection works by touch on a phone', async ({ page, context }) =>
   await touch('touchEnd');
   const bar = page.getByTestId('media-selection-bar');
   await expect(bar).toContainText('1 selected');
-  await bar.getByRole('button', { name: 'Add to message' }).click();
+  // A finger taps it, as on a phone. After a long-press, Chromium sends no click
+  // on release, so a mouse click here would be the one the long-press swallows.
+  await bar.getByRole('button', { name: 'Add to message' }).tap();
   await expect(page.locator('.chat-attachments > div')).toHaveCount(1);
 
   // Full screen keeps every image reachable and returns to the message.

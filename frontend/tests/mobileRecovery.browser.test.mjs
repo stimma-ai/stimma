@@ -133,7 +133,18 @@ test('native recovery phases hold writes for their budgets, send them once, and 
 })
 
 test('the installed Vite client reconnects without reloading an unchanged phone page', async t => {
-  const server = await createServer({ configFile: false, root, logLevel: 'silent', plugins: [mobileDevReconnect()], server: { port: 0, host: '127.0.0.1' } })
+  // The dev server itself serves the page: Chromium blocks the HMR socket from a
+  // page Playwright fulfills (Local Network Access).
+  const fixture = {
+    name: 'recovery-fixture',
+    configureServer(server) {
+      server.middlewares.use('/recovery-fixture', (_request, response) => {
+        response.setHeader('Content-Type', 'text/html')
+        response.end('<input id="draft"><script type="module" src="/@vite/client"></script>')
+      })
+    },
+  }
+  const server = await createServer({ configFile: false, root, logLevel: 'silent', plugins: [mobileDevReconnect(), fixture], server: { port: 0, host: '127.0.0.1' } })
   await server.listen(); t.after(() => server.close())
   const browser = await chromium.launch(); t.after(() => browser.close())
   const page = await browser.newPage()
@@ -146,7 +157,6 @@ test('the installed Vite client reconnects without reloading an unchanged phone 
     window.WebSocket = class extends Original { constructor(...args) { super(...args); window.sockets.push(this) } }
   })
   const origin = server.resolvedUrls.local[0]
-  await page.route('**/recovery-fixture', route => route.fulfill({ contentType: 'text/html', body: '<input id="draft"><script type="module" src="/@vite/client"></script>' }))
   await page.goto(`${origin}recovery-fixture`)
   await page.waitForFunction(() => sockets.some(s => s.protocol === 'vite-hmr' && s.readyState === 1))
   const identity = await page.evaluate(() => pageIdentity)
