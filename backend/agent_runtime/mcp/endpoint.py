@@ -83,7 +83,7 @@ def build_server() -> Server:
         # ids start over in every session, and a receipt must never answer another session's call.
         mcp_session = context.request.headers.get("mcp-session-id", "") if context.request is not None else ""
         tool_use_id = (_meta_value(context.meta, TOOL_USE_ID_META)
-                       or f"mcp-{mcp_session[:32]}-{context.request_id}")
+                       or f"{dispatch.UNNAMED_CALL_PREFIX}{mcp_session[:32]}-{context.request_id}")
         progress_token = getattr(context.meta, "progressToken", None) if context.meta else None
 
         async def progress(elapsed: float, message: Optional[str]) -> None:

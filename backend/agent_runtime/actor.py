@@ -1658,9 +1658,11 @@ class ChatActor:
                 elif isinstance(event, ev.Reasoning):
                     await turn.projection.reasoning(session, event.text)
                 elif isinstance(event, ev.ToolResultCommitted):
-                    if event.tool_use_id in turn.paused:
+                    if event.tool_use_id in turn.paused or any(dispatch.unnamed_call(p) for p in turn.paused):
                         # The pause's result is in: interrupt first, before the harness
-                        # asks the model for more.
+                        # asks the model for more. A harness that doesn't name its calls
+                        # to Stimma (agy) reports them under ids of its own, so a pause it
+                        # can't name is in at the first result committed after it.
                         await self.session.interrupt()
                     if self.grant is not None:
                         await dispatch.confirm_delivered(self.grant, event.tool_use_id, event.text)

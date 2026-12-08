@@ -50,6 +50,15 @@ def on_pause(callback: Callable[[tuple[str, int], str], None]) -> None:
     _pause_listeners.append(callback)
 
 
+# A call the harness didn't name (no call id in the MCP request's ``_meta``) is named after
+# its MCP session and request instead; the harness's own reports never carry that id.
+UNNAMED_CALL_PREFIX = "mcp-"
+
+
+def unnamed_call(tool_use_id: str) -> bool:
+    return tool_use_id.startswith(UNNAMED_CALL_PREFIX)
+
+
 def _notify_pause(chat_key: tuple[str, int], tool_use_id: str) -> None:
     for callback in list(_pause_listeners):
         try:
