@@ -5,6 +5,7 @@ import hashlib
 import os
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -273,7 +274,7 @@ def test_malformed_manifests_are_refused(local_model_mirror, files):
     assert local_model_mirror.hits == []
 
 
-def test_single_file_downloads_have_a_stall_timeout(monkeypatch, tmp_path):
+def test_single_file_downloads_have_a_stall_timeout(monkeypatch, tmp_path, pytestconfig):
     import urllib.request
     got = {}
 
@@ -292,6 +293,9 @@ def test_single_file_downloads_have_a_stall_timeout(monkeypatch, tmp_path):
         return Resp()
 
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
-    from conftest import _REAL_MODEL_DOWNLOAD
-    _REAL_MODEL_DOWNLOAD[0]("https://example.invalid/x", tmp_path / "x")
+    # By path: "conftest" can name another folder's conftest (tests/scenarios has one).
+    here = Path(__file__).with_name("conftest.py").resolve()
+    backend_conftest = next(p for p in pytestconfig.pluginmanager.get_plugins()
+                            if getattr(p, "__file__", None) and Path(p.__file__).resolve() == here)
+    backend_conftest._REAL_MODEL_DOWNLOAD[0]("https://example.invalid/x", tmp_path / "x")
     assert got["timeout"] == model_cache.STALL_TIMEOUT
