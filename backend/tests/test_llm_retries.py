@@ -350,12 +350,15 @@ async def test_chatgpt_sse_returns_immediately_on_response_completed_when_socket
 
 async def test_chatgpt_sse_total_stream_deadline_caps_retries_across_attempts(monkeypatch):
     # Multiple keepalive-only attempts + real backoff must never outlive the single ChatGPT completion deadline.
-    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_IDLE_TIMEOUT', 0.12)
-    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_TOTAL_TIMEOUT', 0.25)
+    # The idle clock starts only once headers arrive, so per-attempt setup (a process's first httpx client
+    # builds its SSL context in ~0.1s) eats into the window for a second attempt. Leave it ample room: a retry
+    # is allowed while setup + idle + backoff < total, i.e. setup < 0.45s here.
+    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_IDLE_TIMEOUT', 0.5)
+    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_TOTAL_TIMEOUT', 1.0)
     monkeypatch.setattr(llm_http, '_retry_delay', lambda attempt, response: 0.05)
 
     async def stall_with_keepalives(send):
-        for _ in range(40):
+        for _ in range(150):
             await send(': keepalive\n\n')
             await _REAL_SLEEP(0.02)
 
@@ -365,13 +368,14 @@ async def test_chatgpt_sse_total_stream_deadline_caps_retries_across_attempts(mo
             await complete(url, provider_kind='chatgpt')
     elapsed = asyncio.get_running_loop().time() - started
 
-    assert 0.2 <= elapsed < 0.5
+    assert 0.9 <= elapsed < 1.5
     assert len(requests) == 2
 
 
 async def test_chatgpt_stalled_before_headers_respects_deadline(monkeypatch):
-    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_IDLE_TIMEOUT', 0.12)
-    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_TOTAL_TIMEOUT', 0.25)
+    # Same window as the keepalive test above: room for cold per-attempt setup before a second attempt.
+    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_IDLE_TIMEOUT', 0.5)
+    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_TOTAL_TIMEOUT', 1.0)
     monkeypatch.setattr(llm_http, '_retry_delay', lambda attempt, response: 0.05)
 
     requests = []
@@ -388,7 +392,7 @@ async def test_chatgpt_stalled_before_headers_respects_deadline(monkeypatch):
                 if line.lower().startswith(b'content-length:')
             )
             requests.append(json.loads(await reader.readexactly(length)))
-            await _REAL_SLEEP(1.0)
+            await _REAL_SLEEP(5.0)
         except asyncio.CancelledError:
             raise
         finally:
@@ -411,13 +415,15 @@ async def test_chatgpt_stalled_before_headers_respects_deadline(monkeypatch):
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    assert 0.2 <= elapsed < 0.5
+    assert 0.9 <= elapsed < 1.5
     assert len(requests) == 2
 
 
 async def test_chatgpt_deadline_does_not_affect_other_providers(monkeypatch, delays):
     # A tiny ChatGPT deadline must never cap retries on default/non-ChatGPT transports.
-    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_TOTAL_TIMEOUT', 0.1)
+    # 0.4s is below the shortest first backoff (0.5s), so it always blocks the ChatGPT retry, yet leaves the
+    # request itself room for a cold client's setup.
+    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_TOTAL_TIMEOUT', 0.4)
 
     async with provider([(503, {'error': 'overloaded'}, {}), SUCCESS]) as (url, requests):
         resp = await complete(url)
@@ -433,12 +439,13 @@ async def test_chatgpt_deadline_does_not_affect_other_providers(monkeypatch, del
 
 
 async def test_chatgpt_sse_untyped_json_frames_do_not_reset_idle_timer(monkeypatch):
-    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_IDLE_TIMEOUT', 0.12)
-    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_TOTAL_TIMEOUT', 0.25)
+    # Same window as the keepalive test above: room for cold per-attempt setup before a second attempt.
+    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_IDLE_TIMEOUT', 0.5)
+    monkeypatch.setattr(llm_http, '_CHATGPT_STREAM_TOTAL_TIMEOUT', 1.0)
     monkeypatch.setattr(llm_http, '_retry_delay', lambda attempt, response: 0.05)
 
     async def stall_with_empty_json(send):
-        for _ in range(40):
+        for _ in range(150):
             await send('data: {}\n\n')
             await _REAL_SLEEP(0.02)
 
@@ -448,7 +455,7 @@ async def test_chatgpt_sse_untyped_json_frames_do_not_reset_idle_timer(monkeypat
             await complete(url, provider_kind='chatgpt')
     elapsed = asyncio.get_running_loop().time() - started
 
-    assert 0.2 <= elapsed < 0.5
+    assert 0.9 <= elapsed < 1.5
     assert len(requests) == 2
 
 
