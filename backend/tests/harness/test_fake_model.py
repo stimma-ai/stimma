@@ -310,3 +310,150 @@ async def test_backend_clients_parse_the_fake(fake):
         assert json.loads(message.tool_calls[0].function.arguments) == {"q": q}
     assert [req.api for req in fake.requests] == ["anthropic", "chat", "responses"]
     assert all(req.tool_names() == ["lookup"] for req in fake.requests)
+
+
+# -- Gemini generateContent ----------------------------------------------------
+
+GEMINI_TOOL = {"functionDeclarations": [{"name": "lookup", "description": "Look something up.",
+                                         "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}]}
+
+
+def gemini(fake, *, stream: bool = True, key: str = "fake", thoughts: bool = True, **body):
+    method = "streamGenerateContent?alt=sse" if stream else "generateContent"
+    payload = {"contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+               "systemInstruction": {"parts": [{"text": "be brief"}]}, "tools": [GEMINI_TOOL],
+               "generationConfig": {"thinkingConfig": {"includeThoughts": thoughts}}, **body}
+    return httpx.post(f"{fake.base_url}/v1beta/models/gemini-test:{method}", json=payload,
+                      headers={"x-goog-api-key": key}, timeout=10)
+
+
+def gemini_chunks(response: httpx.Response) -> list[dict]:
+    return [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+
+
+def gemini_parts(chunks: list[dict]) -> list[dict]:
+    return [p for c in chunks for p in c["candidates"][0]["content"]["parts"]]
+
+
+def test_gemini_stream_text_thoughts_and_function_calls(fake):
+    fake.script(Reply(text="Let me look it up.", thinking="planning",
+                      tool_calls=[ToolCall("lookup", {"q": "cats"}), ToolCall("lookup", {"q": "dogs"})]))
+    response = gemini(fake)
+    assert response.status_code == 200 and response.headers["content-type"].startswith("text/event-stream")
+    chunks = gemini_chunks(response)
+    parts = gemini_parts(chunks)
+    assert "".join(p["text"] for p in parts if p.get("thought")) == "planning"
+    assert "".join(p.get("text", "") for p in parts if not p.get("thought")) == "Let me look it up."
+    calls = [p for p in parts if "functionCall" in p]
+    # Whole calls, both in one chunk, each with a signature; the turn's first part has one too.
+    assert [c["functionCall"]["args"] for c in calls] == [{"q": "cats"}, {"q": "dogs"}]
+    # Gemini 3's parallel calls: the first call of the step carries the signature, the next doesn't.
+    assert calls[0]["thoughtSignature"] and "thoughtSignature" not in calls[1] and parts[0]["thoughtSignature"]
+    assert sum(1 for c in chunks if any("functionCall" in p for p in c["candidates"][0]["content"]["parts"])) == 1
+    assert chunks[-1]["candidates"][0]["finishReason"] == "STOP"
+    assert chunks[-1]["usageMetadata"]["thoughtsTokenCount"] > 0
+    request = fake.requests[-1]
+    assert request.api == "gemini" and request.main and request.stream and request.model == "gemini-test"
+    assert request.tool_names() == ["lookup"] and request.system_text() == "be brief"
+    assert request.user_texts() == ["hi"] and request.thinking() == {"includeThoughts": True}
+    assert set(fake.signatures_issued) == {p["thoughtSignature"] for p in parts if "thoughtSignature" in p}
+
+
+def test_gemini_thought_text_only_when_asked_and_not_streamed(fake):
+    fake.script(Reply(text="done", thinking="secret plan"))
+    body = gemini(fake, stream=False, thoughts=False).json()
+    parts = body["candidates"][0]["content"]["parts"]
+    assert [p["text"] for p in parts] == ["done"] and not any(p.get("thought") for p in parts)
+    assert body["usageMetadata"]["thoughtsTokenCount"] > 0 and fake.requests[-1].stream is False
+
+
+def test_gemini_history_function_results_and_signatures(fake):
+    fake.script(Reply(text="ok"))
+    history = [{"role": "user", "parts": [{"text": "find cats"}]},
+               {"role": "model", "parts": [{"functionCall": {"name": "lookup", "args": {"q": "c"}, "id": "c1"},
+                                            "thoughtSignature": "c2ln"}]},
+               {"role": "user", "parts": [{"functionResponse": {"name": "lookup", "id": "c1",
+                                                                "response": {"output": "3 cats"}}}]}]
+    gemini(fake, contents=history)
+    request = fake.requests[-1]
+    assert request.user_texts() == ["find cats"]
+    assert request.tool_results() == [{"id": "c1", "name": "lookup", "text": "3 cats", "images": 0,
+                                       "is_error": False}]
+    assert request.signatures() == ["c2ln"]
+
+
+def test_gemini_strict_signatures_need_the_calls_own_signature_back_on_it():
+    with FakeModelServer(strict_signatures=True) as fake:
+        fake.script(Reply(text="Looking.", tool_calls=[ToolCall("lookup", {"q": "x"})]), Reply(text="kept"))
+        parts = gemini_parts(gemini_chunks(gemini(fake)))
+        call = next(p for p in parts if "functionCall" in p)
+        text_signature = parts[0]["thoughtSignature"]
+        assert call["thoughtSignature"] != text_signature
+
+        def history(model_parts):
+            return [{"role": "user", "parts": [{"text": "x"}]}, {"role": "model", "parts": model_parts},
+                    {"role": "user", "parts": [{"functionResponse": {"name": "lookup", "response": {}}}]}]
+
+        bare_call = {"functionCall": call["functionCall"]}
+        for dropped in ([bare_call], [{"text": "Looking.", "thoughtSignature": text_signature}, bare_call]):
+            response = gemini(fake, contents=history(dropped))
+            assert response.status_code == 400 and response.json()["error"]["status"] == "INVALID_ARGUMENT"
+        assert gemini(fake, contents=history([{"text": "Looking."}, call])).status_code == 200
+
+
+@pytest.mark.parametrize("fault,check", [
+    ("truncated", lambda chunks: chunks[-1]["candidates"][0]["finishReason"] == "MAX_TOKENS"),
+    ("bad_args", lambda chunks: isinstance(next(p for p in gemini_parts(chunks)
+                                                if "functionCall" in p)["functionCall"]["args"], str)),
+    ("torn", lambda chunks: "<tool_call>" in "".join(p.get("text", "") for p in gemini_parts(chunks))),
+    ("empty", lambda chunks: not "".join(p.get("text", "") for p in gemini_parts(chunks))),
+])
+def test_gemini_faults(fake, fault, check):
+    fake.script(Reply(text="some words here to cut", tool_calls=[ToolCall("lookup", {"q": "x"})], fault=fault))
+    chunks = gemini_chunks(gemini(fake))
+    assert check(chunks), chunks
+
+
+def test_gemini_error_with_retry_info_and_a_dropped_stream(fake):
+    fake.script(Reply(fault="error", status=429, error_message="quota", retry_after=2),
+                Reply(text="a long reply that is cut off", fault="drop"))
+    response = gemini(fake)
+    assert response.status_code == 429 and response.headers["retry-after"] == "2"
+    error = response.json()["error"]
+    assert error["status"] == "RESOURCE_EXHAUSTED"
+    assert error["details"] == [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "2s"}]
+    chunks = gemini_chunks(gemini(fake))
+    assert len(chunks) == 1 and "finishReason" not in chunks[0]["candidates"][0]
+
+
+def test_gemini_models_and_count_tokens(fake):
+    listed = httpx.get(f"{fake.base_url}/v1beta/models", headers={"x-goog-api-key": "k"}).json()
+    assert listed["models"][0]["name"] == "models/fake-model"
+    one = httpx.get(f"{fake.base_url}/v1beta/models/fake-model?key=k")
+    assert one.status_code == 200 and one.json()["baseModelId"] == "fake-model"
+    counted = httpx.post(f"{fake.base_url}/v1beta/models/fake-model:countTokens", json={"contents": []})
+    assert counted.json()["totalTokens"] >= 1 and not fake.model_requests()
+
+
+def test_auth_evidence_never_keeps_the_credential():
+    with FakeModelServer(key="dummy") as fake:
+        fake.script(Reply(text="a"), Reply(text="b"), Reply(text="c"))
+        gemini(fake, key="dummy")
+        httpx.post(f"{fake.base_url}/v1beta/models/m:generateContent?key=real-looking-key", json={"contents": []})
+        anthropic(fake, stream=False)  # x-api-key "fake": not the declared key
+        ok, by_query, other = fake.requests
+        assert ok.auth_ok is True and not ok.auth_foreign and ok.headers["x-goog-api-key"] == "<redacted>"
+        assert by_query.auth_foreign and "real-looking-key" not in by_query.path
+        assert other.auth_foreign and fake.foreign() == [by_query, other]
+        assert all("real-looking-key" not in r.path + json.dumps(r.headers) for r in fake.requests)
+
+
+def test_offers_tools_finds_mcp_tools_under_any_client_name():
+    from agent_runtime.testing.fake_model import offers_tools
+
+    with FakeModelServer(main_filter=offers_tools("run_code")) as fake:
+        fake.script(Reply(text="main"))
+        own = {"functionDeclarations": [{"name": "run_command"}, {"name": "view_file"}]}
+        gemini(fake, tools=[own])  # agy's own tools only: a side call
+        gemini(fake, tools=[own, {"functionDeclarations": [{"name": "mcp_stimma_run_code"}]}])
+        assert [r.main for r in fake.requests] == [False, True]

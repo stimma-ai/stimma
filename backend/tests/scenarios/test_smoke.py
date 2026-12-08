@@ -2,7 +2,7 @@ from rig import Reply, call
 
 # The wire each driver's requests reach the model on: a chat that quietly ran on another connection
 # (the catalog replacing a model id, a fallback) would show here.
-WIRE = {"local": "chat", "openai": "responses", "anthropic": "anthropic", "claude": "anthropic", "agy": "chat"}
+WIRE = {"local": "chat", "openai": "responses", "anthropic": "anthropic", "claude": "anthropic", "agy": "chat", "agy-real": "gemini"}
 
 
 def test_plain_reply_and_a_tool(rig, driver):

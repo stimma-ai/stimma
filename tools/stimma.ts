@@ -637,6 +637,8 @@ Commands:
   test acceptance Run the release acceptance lane (fresh sandbox + fake tools)
   test scenarios  Run the opt-in driver scenarios (every chat driver on a scripted model);
                   STIMMA_SCENARIO_DRIVERS=local,claude narrows the drivers
+  test scenarios --real  The same on the real Claude Code and agy, sealed off from the
+                  network (Linux; drivers claude and agy-real plus the in-process ones)
   test acceptance --electron  Run the same lane inside the Electron shell (Tier B)
   test acceptance --headed --slow-mo=250  Watch Chromium run the lane slowly
   test acceptance --viewport=phone  Run the phone lane (390×844, touch): route
@@ -2570,11 +2572,24 @@ async function main(): Promise<void> {
         // Opt-in driver scenarios (backend/tests/scenarios): a real backend per run, every chat
         // driver on a scripted model. Never part of `test backend` or CI.
         // A named file or test narrows the run; otherwise the whole suite.
-        const named = rest.some((arg) => !arg.startsWith("-") && arg.includes("tests/"));
-        await run("uv", ["run", "pytest", ...(named ? [] : ["tests/scenarios"]), "-p", "no:cacheprovider", ...rest], {
-          cwd: join(repoRoot, "backend"),
-          env: { ...Deno.env.toObject(), STIMMA_SCENARIOS: "1" },
-        });
+        // --real: the unmodified Claude Code and agy against the fake model, sealed off from the network
+        // (Linux; see backend/agent_runtime/testing/fake_endpoints.py). The binaries are prepared first,
+        // outside the seal, with Stimma's own installers.
+        const real = rest.includes("--real");
+        const args = rest.filter((arg) => arg !== "--real");
+        const named = args.some((arg) => !arg.startsWith("-") && arg.includes("tests/"));
+        const pytest = ["-m", "pytest", ...(named ? [] : ["tests/scenarios"]), "-p", "no:cacheprovider", ...args];
+        const backendDir = join(repoRoot, "backend");
+        const env = { ...Deno.env.toObject(), STIMMA_SCENARIOS: "1" };
+        if (real) {
+          const endpoints = ["run", "python", "-m", "agent_runtime.testing.fake_endpoints"];
+          for (const program of ["agy", "claude"]) {
+            await run("uv", [...endpoints, "prep", program], { cwd: backendDir, env });
+          }
+          await run("uv", [...endpoints, "run", "--", "python", ...pytest], { cwd: backendDir, env });
+        } else {
+          await run("uv", ["run", "python", ...pytest], { cwd: backendDir, env });
+        }
       } else if (sub === "acceptance") {
         await testAcceptance(rest);
       } else if (sub === "cv2-parity") {

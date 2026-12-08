@@ -15,6 +15,18 @@ declares one connection per driver, all pointed at the same
 - ``agy``: the ACP driver against the stand-in ``agy acp``
   (``fake_acp_agent``) in model mode, which runs its own small agent loop on
   the fake model's Chat Completions wire
+- ``agy-real``: the unmodified ``agy`` on a Gemini API key, its model address
+  declared on the connection (``GOOGLE_GEMINI_BASE_URL``), speaking the fake
+  model's Gemini wire. Fake-endpoint mode only (below).
+
+Fake-endpoint mode (``STIMMA_FAKE_ENDPOINTS=1``, started through
+``tools/stimma test scenarios --real``) runs the real Claude Code and agy
+sealed off from the network (``agent_runtime.testing.fake_endpoints``): a
+loopback-only namespace, a trap proxy, Stimma isolated (its own managed
+copies of both programs, seeded from the prepared binary cache, in homes
+under the rig's folder), the dummy key checked on every model request, and
+a postflight check that fails the run if anything else was used. The
+stand-in agy isn't available there (isolated, Stimma runs its managed agy).
 
 So one script of model turns (:class:`Reply` with :class:`ToolCall`) drives
 any of them. Tool names are written bare (``run_code``); the rig renames a
@@ -52,6 +64,7 @@ from typing import Any, Callable, Iterable, Optional
 
 import httpx
 
+from agent_runtime.testing import fake_endpoints
 from agent_runtime.testing.fake_acp_agent import write_launcher
 from agent_runtime.testing.fake_model import FakeModelServer, RecordedRequest, Reply, ToolCall, has_tools
 
@@ -60,6 +73,12 @@ PROFILE = "default"
 FAKE_KEY = "fake-key-for-the-fake-model"
 IMAGE_TOOL = "text-to-image:test-model"
 VIDEO_TOOL = "image-to-video:test-i2v"
+FAKE_ENDPOINTS = os.environ.get("STIMMA_FAKE_ENDPOINTS") == "1"
+# A chat turn only each real client sends (the postflight check needs one from each real driver that ran).
+REAL_TURNS = {
+    "claude": lambda r: r.api == "anthropic" and r.headers.get("user-agent", "").startswith("claude-cli/"),
+    "agy-real": lambda r: r.api == "gemini",
+}
 
 
 # -- drivers -------------------------------------------------------------------------------------------------
@@ -86,11 +105,29 @@ DRIVERS: dict[str, Driver] = {d.name: d for d in (
     Driver("anthropic", "fake-anthropic", "anthropic", "claude-sonnet-5-5", "pydantic"),
     Driver("claude", "fake-claude", "claude", "claude-opus-5-5", "claude"),
     Driver("agy", "fake-agy", "antigravity", "gemini-4-neon", "acp"),
+    # On an API key agy still offers its own model list; the model id goes into the Gemini request's path.
+    Driver("agy-real", "fake-agy-real", "antigravity", os.environ.get("STIMMA_SCENARIO_AGY_MODEL", "gemini-4-neon"),
+           "acp"),
 )}
+STAND_IN_ONLY = ("agy",)
+REAL_ONLY = ("agy-real",)
+
+
+def real_binary(name: str) -> Optional[tuple[str, Path]]:
+    """A prepared real binary from the cache (``STIMMA_SCENARIO_BINARIES``: a version per program, default newest)."""
+    wanted = dict(part.split("=", 1) for part in os.environ.get("STIMMA_SCENARIO_BINARIES", "").split(",")
+                  if "=" in part)
+    return fake_endpoints.cached(name, wanted.get(name))
 
 
 def claude_cli() -> Optional[str]:
-    """The Claude Code binary to run: ``STIMMA_TEST_CLAUDE_CLI``, else ``claude`` on PATH (through a mise shim)."""
+    """The Claude Code binary to run: ``STIMMA_TEST_CLAUDE_CLI``, else ``claude`` on PATH (through a mise shim).
+
+    In fake-endpoint mode, only the prepared binary cache counts.
+    """
+    if FAKE_ENDPOINTS:
+        found = real_binary("claude")
+        return str(found[1]) if found else None
     path = os.environ.get("STIMMA_TEST_CLAUDE_CLI") or shutil.which("claude")
     if not path:
         return None
@@ -107,11 +144,29 @@ def claude_cli() -> Optional[str]:
 def selected_drivers() -> list[str]:
     """``STIMMA_SCENARIO_DRIVERS=local,claude`` narrows a run; Claude needs its binary."""
     wanted = [d.strip() for d in os.environ.get("STIMMA_SCENARIO_DRIVERS", "").split(",") if d.strip()]
-    names = wanted or list(DRIVERS)
+    absent = STAND_IN_ONLY if FAKE_ENDPOINTS else REAL_ONLY
+    names = wanted or [n for n in DRIVERS if n not in absent]
     unknown = [n for n in names if n not in DRIVERS]
     if unknown:
         raise ValueError(f"unknown drivers {unknown}; expected some of {sorted(DRIVERS)}")
+    misplaced = [n for n in names if n in absent]
+    if misplaced:
+        where = "the stand-in agy runs only outside" if FAKE_ENDPOINTS else "real agy runs only in"
+        raise ValueError(f"{misplaced}: {where} fake-endpoint mode (tools/stimma test scenarios --real)")
     return names
+
+
+def main_request(request: RecordedRequest) -> bool:
+    """Which requests consume the script: a chat's turns, which offer Stimma's tools.
+
+    Elsewhere a request with any tool is one (side calls such as titles offer
+    none). Real agy offers its own tools and lists Stimma's MCP tools in its
+    system prompt for its proxy tool, so a Gemini request is a turn when it
+    offers the proxy and names the stimma server.
+    """
+    if request.api != "gemini":
+        return has_tools(request)
+    return AGY_MCP_PROXY in request.tool_names() and "# stimma" in request.system_text()
 
 
 # -- the scripted model --------------------------------------------------------------------------------------
@@ -127,6 +182,21 @@ def offered_name(request: RecordedRequest, bare: str) -> str:
     return bare
 
 
+# Real agy offers its own tools and reaches every MCP tool through this one (Stimma's are all "lazy").
+AGY_MCP_PROXY = "call_mcp_tool"
+
+
+def offered_call(request: RecordedRequest, call: ToolCall) -> ToolCall:
+    """``call`` as the request's client offers it: renamed (Claude), or through agy's MCP proxy tool."""
+    name = offered_name(request, call.name)
+    offered = request.tool_names()
+    if name not in offered and AGY_MCP_PROXY in offered:
+        arguments = call.arguments if isinstance(call.arguments, dict) else json.loads(call.arguments or "{}")
+        return ToolCall(AGY_MCP_PROXY, {"ServerName": "stimma", "ToolName": call.name, "Arguments": arguments},
+                        id=call.id, extra_content=call.extra_content)
+    return ToolCall(name, call.arguments, id=call.id, extra_content=call.extra_content)
+
+
 def bind(reply: Reply | Callable[[RecordedRequest], Reply]) -> Callable[[RecordedRequest], Reply]:
     """A script item that names each call the way the request offered it."""
 
@@ -134,8 +204,7 @@ def bind(reply: Reply | Callable[[RecordedRequest], Reply]) -> Callable[[Recorde
         built = reply(request) if callable(reply) else reply
         if not built.tool_calls:
             return built
-        calls = [ToolCall(offered_name(request, c.name), c.arguments, id=c.id, extra_content=c.extra_content)
-                 for c in built.tool_calls]
+        calls = [offered_call(request, c) for c in built.tool_calls]
         return Reply(**{**built.__dict__, "tool_calls": calls})
 
     return responder
@@ -269,10 +338,12 @@ class Timeout(AssertionError):
 class Rig:
     """One backend, one fake model, one fake agy; a scenario drives chats through the backend's own routes."""
 
-    def __init__(self, root: Path, model: FakeModelServer, *, live: Optional[dict] = None) -> None:
+    def __init__(self, root: Path, model: FakeModelServer, *, live: Optional[dict] = None,
+                 proxy: Optional[fake_endpoints.TrapProxy] = None) -> None:
         self.root = root
         self.model = model
         self.live = live
+        self.proxy = proxy
         self.gates = root / "gates"
         self.gates.mkdir(parents=True, exist_ok=True)
         self.data = root / "data"
@@ -315,8 +386,21 @@ class Rig:
                                                   efforts=["low", "medium", "high"]))
                 entries.append(LLMProviderConfig(
                     id=driver.provider_id, kind="claude", name="Claude", base_url="plan://claude", models=[model],
-                    env={"ANTHROPIC_BASE_URL": self.model.base_url, "ANTHROPIC_API_KEY": FAKE_KEY}))
+                    env={"ANTHROPIC_BASE_URL": self.model.base_url, "ANTHROPIC_API_KEY": FAKE_KEY,
+                         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}))
+            elif driver.name in REAL_ONLY:
+                if not FAKE_ENDPOINTS:
+                    continue
+                model = picker.model_config("antigravity", driver.provider_id,
+                                            Model(id=driver.model_id, name=driver.model_id, series="neon",
+                                                  efforts=["low", "medium", "high"]))
+                entries.append(LLMProviderConfig(
+                    id=driver.provider_id, kind="antigravity", name="Antigravity (API key)",
+                    base_url="plan://antigravity", models=[model],
+                    env={"GEMINI_API_KEY": FAKE_KEY, "GOOGLE_GEMINI_BASE_URL": self.model.base_url}))
             else:
+                if FAKE_ENDPOINTS:
+                    continue
                 model = picker.model_config("antigravity", driver.provider_id,
                                             Model(id=driver.model_id, name="Gemini 4 Neon", series="neon",
                                                   efforts=["low", "medium", "high"]))
@@ -357,7 +441,7 @@ class Rig:
         bin_dir = self.root / "bin"
         bin_dir.mkdir(exist_ok=True)
         cli = claude_cli()
-        if cli:
+        if cli and not FAKE_ENDPOINTS:
             (bin_dir / "claude").unlink(missing_ok=True)
             (bin_dir / "claude").symlink_to(cli)
         (bin_dir / "agy").unlink(missing_ok=True)
@@ -380,7 +464,50 @@ class Rig:
             "NO_COLOR": "1",
             "TERM": "dumb",
         })
+        if os.environ.get("STIMMA_ACP_TRACE"):
+            env["STIMMA_ACP_TRACE"] = os.environ["STIMMA_ACP_TRACE"]
+        if FAKE_ENDPOINTS:
+            env.update(self.seal())
         return env
+
+    def seal(self) -> dict[str, str]:
+        """Fake-endpoint mode: Stimma isolated on its managed copies of the real programs, behind the trap proxy.
+
+        Refuses (``NotSealed``) unless the run is sealed off from the network
+        and every home and model address passes the preflight check.
+        """
+        fake_endpoints.require_sealed()
+        assert self.proxy is not None and self.model.key == FAKE_KEY
+        for name in ("claude", "agy"):
+            found = real_binary(name)
+            if found:
+                fake_endpoints.seed_managed(self.data, name, *found)
+        agy_home = self.data / "programs" / "antigravity-cli" / "home"
+        # agy talks the public Gemini API on an API key (its own keys in this file are kept by the driver).
+        settings = agy_home / ".gemini" / "antigravity-cli" / "settings.json"
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text(json.dumps({"modelProvider": "gemini"}))
+        homes = [self.root / "home", agy_home, self.data / "programs" / "claude-code" / "home"]
+        fake_endpoints.preflight(root=self.root, homes=homes, urls=[self.model.base_url])
+        return {"STIMMA_HARNESS_ISOLATED": "1", **self.proxy.env()}
+
+    def dump_requests(self) -> Path:
+        """Write what the fake model received (credentials already redacted) to ``requests.jsonl``."""
+        path = self.root / "requests.jsonl"
+        with path.open("w") as out:
+            for r in list(self.model.requests):
+                out.write(json.dumps({"index": r.index, "method": r.method, "path": r.path, "api": r.api,
+                                      "main": r.main, "model": r.model, "auth_ok": r.auth_ok,
+                                      "foreign": r.auth_foreign, "disconnected": r.disconnected,
+                                      "tools": r.tool_names(), "headers": r.headers, "body": r.body}) + "\n")
+        return path
+
+    def postflight(self) -> list[str]:
+        """What proves the run touched nothing real (empty when clean); see ``fake_endpoints.postflight``."""
+        if not FAKE_ENDPOINTS:
+            return []
+        reached = {n: REAL_TURNS[n] for n in sorted(self.used) if n in REAL_TURNS}
+        return fake_endpoints.postflight(self.model, self.proxy, reached=reached)
 
     # -- lifecycle -------------------------------------------------------------------------------------------
 
@@ -418,8 +545,11 @@ class Rig:
             raise AssertionError(f"{method} {path} -> {response.status_code}: {response.text[:600]}")
         return response.json() if response.content else None
 
+    used: set = set()
+
     def new_chat(self, driver: Driver | str, **fields: Any) -> int:
         driver = DRIVERS[driver] if isinstance(driver, str) else driver
+        self.used = self.used | {driver.name}
         chat = self.api("POST", "/api/chats", json={"name": fields.pop("name", "Scenario"), **fields})
         self.api("PATCH", f"/api/chats/{chat['id']}", json={"model_slug": driver.slug})
         return chat["id"]
@@ -589,7 +719,12 @@ def _json(value: Any) -> dict:
 
 def make_rig(*, live: Optional[dict] = None) -> tuple[Rig, FakeModelServer, Path]:
     root = Path(tempfile.mkdtemp(prefix="stimma-scenarios-"))
-    model = FakeModelServer(main_filter=has_tools, exhausted_reply=Reply(text="(no more script)"))
+    proxy = None
+    if FAKE_ENDPOINTS:
+        fake_endpoints.require_sealed()
+        proxy = fake_endpoints.TrapProxy().start()
+    model = FakeModelServer(main_filter=main_request, exhausted_reply=Reply(text="(no more script)"),
+                            key=FAKE_KEY if FAKE_ENDPOINTS else None)
     model.start()
-    rig = Rig(root, model, live=live)
+    rig = Rig(root, model, live=live, proxy=proxy)
     return rig, model, root

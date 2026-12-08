@@ -50,6 +50,14 @@ def rig():
     finally:
         built.close()
         model.stop()
+        problems = built.postflight()
+        if built.proxy is not None:
+            print(f"\nhosts the programs tried (all refused): {built.proxy.census() or 'none'}")
+            built.proxy.stop()
+        if problems:
+            raise AssertionError("fake-endpoint postflight failed: " + "; ".join(problems))
+        if os.environ.get("STIMMA_SCENARIOS_KEEP"):
+            built.dump_requests()
         if not os.environ.get("STIMMA_SCENARIOS_KEEP"):
             shutil.rmtree(root, ignore_errors=True)
         else:
@@ -69,13 +77,18 @@ def pytest_generate_tests(metafunc):
         metafunc.parametrize("driver", [pytest.param(None, id="off")])
         return
     if "driver" in metafunc.fixturenames:
-        from rig import DRIVERS, claude_cli, selected_drivers
+        from rig import DRIVERS, FAKE_ENDPOINTS, claude_cli, real_binary, selected_drivers
 
         names = selected_drivers()
         params = []
         for name in names:
             marks = []
             if DRIVERS[name].harness == "claude" and claude_cli() is None:
+                if FAKE_ENDPOINTS:
+                    # A --real run must run the real programs; one missing is a failure, not a skip.
+                    raise pytest.UsageError("no prepared claude (python -m agent_runtime.testing.fake_endpoints prep claude)")
                 marks.append(pytest.mark.skip(reason="no claude binary (STIMMA_TEST_CLAUDE_CLI or claude on PATH)"))
+            if name == "agy-real" and real_binary("agy") is None:
+                raise pytest.UsageError("no prepared agy (python -m agent_runtime.testing.fake_endpoints prep agy)")
             params.append(pytest.param(DRIVERS[name], id=name, marks=marks))
         metafunc.parametrize("driver", params)

@@ -1,13 +1,23 @@
 """A scripted fake model server for harness and driver tests.
 
-It speaks three wire formats, streaming or not:
+It speaks four wire formats, streaming or not:
 
 - Anthropic Messages: ``POST /v1/messages`` (SSE with ``tool_use`` blocks),
   ``POST /v1/messages/count_tokens``
 - OpenAI Chat Completions: ``POST /v1/chat/completions`` (``tool_calls`` deltas)
 - OpenAI Responses: ``POST /v1/responses`` (``function_call`` output items)
+- Gemini: ``POST /v1beta/models/<model>:streamGenerateContent?alt=sse``
+  (``functionCall`` parts, thought parts and thought signatures),
+  ``:generateContent``, ``:countTokens``
 
-plus ``GET /v1/models`` in either vendor's shape.
+plus ``GET /v1/models`` in either OpenAI vendor's shape and
+``GET /v1beta/models[/<model>]`` in Google's. The same :class:`Reply` script
+drives every dialect.
+
+Each request records whether it carried the dummy key the test declared
+(``FakeModelServer(key=...)``): ``auth_ok`` when it did, ``auth_foreign`` when
+it carried any other credential (compared, never stored), which is the proof a
+real client never used a real login.
 
 A test scripts the model's turns as a queue of :class:`Reply` objects (or
 callables that build one from the request), points a real client or vendor
@@ -32,6 +42,7 @@ is busy driving the client::
 """
 from __future__ import annotations
 
+import base64
 import itertools
 import json
 import select
@@ -44,7 +55,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Iterator, Optional, Union
 
 FAULTS = frozenset({"empty", "torn", "bad_args", "truncated", "error", "drop"})
-_SECRET_HEADERS = {"authorization", "x-api-key", "cookie", "proxy-authorization"}
+_SECRET_HEADERS = {"authorization", "x-api-key", "x-goog-api-key", "cookie", "proxy-authorization"}
+MODEL_APIS = ("anthropic", "chat", "responses", "gemini")
+# A Google error's status name per HTTP status.
+_GOOGLE_STATUS = {400: "INVALID_ARGUMENT", 401: "UNAUTHENTICATED", 403: "PERMISSION_DENIED", 404: "NOT_FOUND",
+                  429: "RESOURCE_EXHAUSTED", 500: "INTERNAL", 503: "UNAVAILABLE", 504: "DEADLINE_EXCEEDED"}
 
 
 @dataclass
@@ -81,6 +96,9 @@ class Reply:
         in half.
       - ``error``: an HTTP error (``status``, vendor-shaped ``error_message``).
       - ``drop``: the stream starts, then the connection closes without a stop.
+
+    ``retry_after`` (seconds) goes with an ``error``: a ``retry-after`` header,
+    and on Gemini a ``RetryInfo`` detail.
     """
 
     text: str = ""
@@ -96,6 +114,7 @@ class Reply:
     chunk_delay: float = 0.0
     input_tokens: int = 0
     output_tokens: int = 0
+    retry_after: Optional[float] = None
 
     def __post_init__(self) -> None:
         if self.fault is not None and self.fault not in FAULTS:
@@ -113,7 +132,7 @@ class RecordedRequest:
     index: int
     method: str
     path: str
-    api: str  # "anthropic", "chat", "responses", "count_tokens", "models", "other"
+    api: str  # "anthropic", "chat", "responses", "gemini", "count_tokens", "models", "other"
     headers: dict[str, str]
     body: Any
     raw: str
@@ -121,13 +140,22 @@ class RecordedRequest:
     disconnected: bool = False
     reply: Optional[Reply] = None
     received_at: float = field(default_factory=time.monotonic)
+    # Whether the request carried the declared dummy key (None: it carried no credential at all), and
+    # whether it carried any other credential. Never the credential itself.
+    auth_ok: Optional[bool] = None
+    auth_foreign: bool = False
 
     @property
     def stream(self) -> bool:
+        if self.api == "gemini":
+            return ":streamGenerateContent" in self.path
         return isinstance(self.body, dict) and bool(self.body.get("stream"))
 
     @property
     def model(self) -> Optional[str]:
+        if self.api == "gemini":
+            name = self.path.split("?", 1)[0].rsplit("/", 1)[-1]
+            return name.split(":", 1)[0] or None
         return self.body.get("model") if isinstance(self.body, dict) else None
 
     def tool_names(self) -> list[str]:
@@ -138,10 +166,37 @@ class RecordedRequest:
         for tool in self.body.get("tools") or []:
             if not isinstance(tool, dict):
                 continue
+            for declaration in tool.get("functionDeclarations") or tool.get("function_declarations") or []:
+                if isinstance(declaration, dict) and declaration.get("name"):
+                    names.append(declaration["name"])
             name = tool.get("name") or (tool.get("function") or {}).get("name")
             if name:
                 names.append(name)
         return names
+
+    def thinking(self) -> Optional[dict]:
+        """Gemini's ``generationConfig.thinkingConfig`` as sent, if any."""
+        if not isinstance(self.body, dict):
+            return None
+        config = self.body.get("generationConfig") or self.body.get("generation_config") or {}
+        value = config.get("thinkingConfig") or config.get("thinking_config") if isinstance(config, dict) else None
+        return value if isinstance(value, dict) else None
+
+    def signatures(self) -> list[str]:
+        """Every Gemini thought signature this request carried back in its history, oldest first."""
+        out = []
+        for content in self._gemini_contents():
+            for part in content.get("parts") or []:
+                if isinstance(part, dict):
+                    signature = part.get("thoughtSignature") or part.get("thought_signature")
+                    if signature:
+                        out.append(signature)
+        return out
+
+    def _gemini_contents(self) -> list[dict]:
+        if self.api != "gemini" or not isinstance(self.body, dict):
+            return []
+        return [c for c in self.body.get("contents") or [] if isinstance(c, dict)]
 
     def system_text(self) -> str:
         """The system prompt as text (Anthropic ``system``, a chat system message, or ``instructions``)."""
@@ -155,6 +210,11 @@ class RecordedRequest:
             parts += [b.get("text", "") for b in system if isinstance(b, dict)]
         if isinstance(self.body.get("instructions"), str):
             parts.append(self.body["instructions"])
+        instruction = self.body.get("systemInstruction") or self.body.get("system_instruction")
+        if isinstance(instruction, dict):
+            parts += [p.get("text", "") for p in instruction.get("parts") or [] if isinstance(p, dict)]
+        elif isinstance(instruction, str):
+            parts.append(instruction)
         for message in self.body.get("messages") or []:
             if isinstance(message, dict) and message.get("role") in ("system", "developer"):
                 parts.append(_content_text(message.get("content")))
@@ -163,6 +223,8 @@ class RecordedRequest:
     def messages(self) -> list[dict]:
         if not isinstance(self.body, dict):
             return []
+        if self.api == "gemini":
+            return self._gemini_contents()
         items = self.body.get("messages")
         if items is None and isinstance(self.body.get("input"), list):
             items = self.body["input"]
@@ -174,6 +236,12 @@ class RecordedRequest:
         for message in self.messages():
             if message.get("role") != "user":
                 continue
+            if self.api == "gemini":
+                text = "\n".join(p["text"] for p in message.get("parts") or []
+                                 if isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought"))
+                if text:
+                    out.append(text)
+                continue
             text = _content_text(message.get("content"), skip_tool_results=True)
             if text:
                 out.append(text)
@@ -183,6 +251,19 @@ class RecordedRequest:
         """Every tool result carried in this request: ``{"id", "text", "images", "is_error"}``."""
         out = []
         for message in self.messages():
+            for part in message.get("parts") or [] if self.api == "gemini" else []:
+                result = part.get("functionResponse") or part.get("function_response") if isinstance(part, dict) else None
+                if isinstance(result, dict):
+                    response = result.get("response")
+                    # Gemini's convention: {"output": ...} for a result, {"error": ...} for a failure.
+                    inner = response.get("output", response.get("error")) if isinstance(response, dict) else None
+                    if isinstance(response, dict) and len(response) == 1 and isinstance(inner, str):
+                        text = inner
+                    else:
+                        text = response if isinstance(response, str) else json.dumps(response)
+                    out.append({"id": result.get("id"), "name": result.get("name"), "text": text,
+                                "images": len(result.get("parts") or []),
+                                "is_error": isinstance(response, dict) and "error" in response})
             if message.get("role") == "tool":
                 out.append({"id": message.get("tool_call_id"), "text": _content_text(message.get("content")),
                             "images": _count_images(message.get("content")), "is_error": False})
@@ -224,6 +305,32 @@ def _content_text(content: Any, *, skip_tool_results: bool = False) -> str:
     return "\n".join(p for p in parts if p)
 
 
+def _credentials(headers: Any, path: str) -> list[str]:
+    """Every credential a request carries (bearer token, API key header, ``key=`` query, cookie)."""
+    found = []
+    for name in ("x-api-key", "x-goog-api-key"):
+        if headers.get(name):
+            found.append(headers[name])
+    auth = headers.get("authorization") or ""
+    if auth:
+        found.append(auth.split(" ", 1)[1].strip() if " " in auth else auth)
+    if headers.get("cookie"):
+        found.append("cookie:" + headers["cookie"])
+    query = path.split("?", 1)[1] if "?" in path else ""
+    for pair in query.split("&"):
+        if pair.startswith("key="):
+            found.append(pair[4:])
+    return found
+
+
+def _redact_query(path: str) -> str:
+    if "?" not in path:
+        return path
+    base, query = path.split("?", 1)
+    kept = ["key=<redacted>" if p.startswith("key=") else p for p in query.split("&")]
+    return base + "?" + "&".join(kept)
+
+
 def _count_images(content: Any) -> int:
     if not isinstance(content, list):
         return 0
@@ -253,8 +360,15 @@ class FakeModelServer:
         side_reply: ScriptItem = Reply(text="ok"),
         exhausted_reply: ScriptItem = Reply(text="The fake model has no more scripted turns."),
         models: tuple[str, ...] = ("fake-model",),
+        key: Optional[str] = None,
+        strict_signatures: bool = False,
     ) -> None:
         self.main_filter = main_filter
+        self.key = key
+        # Gemini: a model turn in the history with a function call but no thought signature is a 400, as the
+        # real API answers for function calling with thinking.
+        self.strict_signatures = strict_signatures
+        self.signatures_issued: list[str] = []
         self.side_reply = side_reply
         self.exhausted_reply = exhausted_reply
         self.models = models
@@ -353,7 +467,17 @@ class FakeModelServer:
     def model_requests(self) -> list[RecordedRequest]:
         """Every model call (main and side), excluding token counts and model lists."""
         with self._cond:
-            return [r for r in self.requests if r.api in ("anthropic", "chat", "responses")]
+            return [r for r in self.requests if r.api in MODEL_APIS]
+
+    def foreign(self) -> list[RecordedRequest]:
+        """Requests that carried a credential other than the declared key (a real login)."""
+        with self._cond:
+            return [r for r in self.requests if r.auth_foreign]
+
+    def unknown(self) -> list[RecordedRequest]:
+        """Requests to a path the fake doesn't serve."""
+        with self._cond:
+            return [r for r in self.requests if r.api == "other"]
 
     def wait_for(self, predicate: Callable[["FakeModelServer"], bool], timeout: float = 30.0) -> bool:
         """Block until ``predicate(self)`` holds (re-checked on every request or hang-up)."""
@@ -375,7 +499,7 @@ class FakeModelServer:
             return [r for r in self.requests if needle in r.raw]
 
     def classify(self, request: RecordedRequest) -> bool:
-        if request.api not in ("anthropic", "chat", "responses"):
+        if request.api not in MODEL_APIS:
             return False
         return self.main_filter(request) if self.main_filter else True
 
@@ -386,6 +510,27 @@ class FakeModelServer:
 def has_tools(request: RecordedRequest) -> bool:
     """A ``main_filter`` for harnesses whose side calls offer no tools."""
     return bool(request.tool_names())
+
+
+def offers_tools(*bare: str, server: str = "stimma") -> Callable[[RecordedRequest], bool]:
+    """A ``main_filter`` for clients that offer their own tools on every request (real agy).
+
+    Main when the request offers at least one of ``bare`` under any name a
+    client gives an MCP tool (``x``, ``mcp__stimma__x``, ``mcp_stimma_x``,
+    ``stimma__x``); every other request is a side call.
+    """
+    wanted = set(bare)
+
+    def matches(request: RecordedRequest) -> bool:
+        for name in request.tool_names():
+            if name in wanted:
+                return True
+            for prefix in (f"mcp__{server}__", f"mcp_{server}_", f"{server}__", f"{server}_"):
+                if name.startswith(prefix) and name[len(prefix):] in wanted:
+                    return True
+        return False
+
+    return matches
 
 
 # ---------------------------------------------------------------------------
@@ -404,7 +549,24 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         request = self._read(None)
-        if request.path.rstrip("/").endswith("/models"):
+        path = request.path.split("?", 1)[0].rstrip("/")
+        google = (path.startswith(("/v1beta/", "/v1/models/")) or "x-goog-api-key" in self.headers
+                  or "key=" in request.path.split("?", 1)[-1])
+        if google and "/models" in path:
+            request.api = "models"
+            self.server_ref._record(request)
+            models = [self._google_model(m) for m in self.server_ref.models]
+            if path.endswith("/models"):
+                self._json(200, {"models": models})
+                return
+            name = path.rsplit("/", 1)[-1]
+            found = next((m for m in models if m["name"] == f"models/{name}"), None)
+            if found:
+                self._json(200, found)
+            else:
+                self._json(404, self._google_error(404, f"models/{name} is not found"))
+            return
+        if path.endswith("/models"):
             request.api = "models"
             self.server_ref._record(request)
             self._json(200, self._models_body())
@@ -423,7 +585,14 @@ class _Handler(BaseHTTPRequestHandler):
             fake._record(request)
             self._json(200, {"input_tokens": _approx_tokens(raw)})
             return
-        if path.endswith("/messages"):
+        if "/models/" in path and path.endswith(":countTokens"):
+            request.api = "count_tokens"
+            fake._record(request)
+            self._json(200, {"totalTokens": _approx_tokens(raw)})
+            return
+        if "/models/" in path and (path.endswith(":streamGenerateContent") or path.endswith(":generateContent")):
+            request.api = "gemini"
+        elif path.endswith("/messages"):
             request.api = "anthropic"
         elif path.endswith("/chat/completions"):
             request.api = "chat"
@@ -442,7 +611,12 @@ class _Handler(BaseHTTPRequestHandler):
             if reply.fault == "error":
                 self._error(request.api, reply)
                 return
-            writer = {"anthropic": self._anthropic, "chat": self._chat, "responses": self._responses}[request.api]
+            if request.api == "gemini" and fake.strict_signatures and not self._signatures_kept(request):
+                self._json(400, self._google_error(
+                    400, "Function call is missing a thought_signature in functionCall parts."))
+                return
+            writer = {"anthropic": self._anthropic, "chat": self._chat, "responses": self._responses,
+                      "gemini": self._gemini}[request.api]
             writer(request, reply)
         except (_Gone, BrokenPipeError, ConnectionResetError):
             request.disconnected = True
@@ -451,15 +625,27 @@ class _Handler(BaseHTTPRequestHandler):
     # -- plumbing --
 
     def _read(self, raw: Optional[str]) -> RecordedRequest:
-        headers = {k.lower(): ("<redacted>" if k.lower() in _SECRET_HEADERS else v) for k, v in self.headers.items()}
+        plain = {k.lower(): v for k, v in self.headers.items()}
+        headers = {k: ("<redacted>" if k in _SECRET_HEADERS else v) for k, v in plain.items()}
         body: Any = None
         if raw:
             try:
                 body = json.loads(raw)
             except json.JSONDecodeError:
                 body = None
-        return RecordedRequest(index=len(self.server_ref.requests), method=self.command, path=self.path,
-                               api="other", headers=headers, body=body, raw=raw or "")
+        credentials = _credentials(plain, self.path)
+        key = self.server_ref.key
+        auth_ok = None
+        foreign = False
+        if credentials:
+            if key is None:
+                auth_ok = True
+            else:
+                auth_ok = all(c == key for c in credentials)
+                foreign = not auth_ok
+        return RecordedRequest(index=len(self.server_ref.requests), method=self.command,
+                               path=_redact_query(self.path), api="other", headers=headers, body=body,
+                               raw=raw or "", auth_ok=auth_ok, auth_foreign=foreign)
 
     def _client_gone(self) -> bool:
         try:
@@ -484,9 +670,11 @@ class _Handler(BaseHTTPRequestHandler):
                 if time.monotonic() > hold_deadline:
                     break
 
-    def _json(self, status: int, payload: Any) -> None:
+    def _json(self, status: int, payload: Any, headers: Optional[dict] = None) -> None:
         data = json.dumps(payload).encode()
         self.send_response(status)
+        for name, value in (headers or {}).items():
+            self.send_header(name, str(value))
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(data)))
         self.end_headers()
@@ -523,12 +711,41 @@ class _Handler(BaseHTTPRequestHandler):
         return {"object": "list", "data": [{"id": m, "object": "model", "created": 0, "owned_by": "fake"} for m in models]}
 
     def _error(self, api: str, reply: Reply) -> None:
+        headers = {}
+        if reply.retry_after is not None:
+            headers["retry-after"] = f"{reply.retry_after:g}"
         if api == "anthropic":
             payload = {"type": "error", "error": {"type": reply.error_type, "message": reply.error_message}}
+        elif api == "gemini":
+            payload = self._google_error(reply.status, reply.error_message, reply.retry_after)
         else:
             payload = {"error": {"message": reply.error_message, "type": reply.error_type, "code": reply.error_type}}
-        self._json(reply.status, payload)
+        self._json(reply.status, payload, headers)
 
+    @staticmethod
+    def _google_error(status: int, message: str, retry_after: Optional[float] = None) -> dict:
+        details: list[dict] = []
+        if retry_after is not None:
+            details.append({"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": f"{retry_after:g}s"})
+        return {"error": {"code": status, "message": message, "status": _GOOGLE_STATUS.get(status, "UNKNOWN"),
+                          **({"details": details} if details else {})}}
+
+    @staticmethod
+    def _google_model(model: str) -> dict:
+        return {"name": f"models/{model}", "baseModelId": model, "version": "001", "displayName": model,
+                "inputTokenLimit": 1_048_576, "outputTokenLimit": 65_536, "thinking": True,
+                "supportedGenerationMethods": ["generateContent", "countTokens"]}
+
+    def _signatures_kept(self, request: RecordedRequest) -> bool:
+        """Each model step with function calls echoes the signature the fake gave its first call, on that call."""
+        issued = set(self.server_ref.signatures_issued)
+        for content in request.messages():
+            if content.get("role") != "model":
+                continue
+            calls = [p for p in content.get("parts") or [] if isinstance(p, dict) and "functionCall" in p]
+            if calls and calls[0].get("thoughtSignature") not in issued:
+                return False
+        return True
     # -- shaping the reply --
 
     @staticmethod
@@ -759,6 +976,99 @@ class _Handler(BaseHTTPRequestHandler):
             self._drop()
             return
         event("response.incomplete" if truncated else "response.completed", response=final)
+
+
+    # -- Gemini generateContent / streamGenerateContent --
+
+    def _gemini(self, request: RecordedRequest, reply: Reply) -> None:
+        """Gemini's shape: whole ``functionCall`` parts (never argument fragments), thought parts and signatures.
+
+        The first part of the turn and the first function call carry a
+        ``thoughtSignature``, as current Gemini models send them; the client
+        has to echo the call's back on that call (``strict_signatures`` turns
+        a missing or changed one into the API's 400). Thought text is sent only when the request asked for
+        it (``thinkingConfig.includeThoughts``).
+        """
+        fake = self.server_ref
+        text, calls, truncated = self._plan(reply)
+        model = request.model or "fake-model"
+        in_tok, out_tok = self._usage(request, reply, text + "".join(c.raw_arguments() for c in calls))
+        thinking = request.thinking() or {}
+        include_thoughts = bool(thinking.get("includeThoughts") or thinking.get("include_thoughts"))
+        thought_tokens = _approx_tokens(reply.thinking) if reply.thinking else 0
+        response_id = f"fake-{fake.next_id()}"
+
+        def signature() -> str:
+            value = base64.b64encode(f"fake-sig-{fake.next_id()}".encode()).decode()
+            with fake._cond:
+                fake.signatures_issued.append(value)
+            return value
+
+        def call_part(call: ToolCall, call_id: str) -> dict:
+            raw = call.raw_arguments()
+            if reply.fault == "bad_args":
+                arguments: Any = json.loads(raw) if raw.startswith('"') else raw  # a JSON string, not an object
+            else:
+                try:
+                    arguments = json.loads(raw)
+                except json.JSONDecodeError:
+                    arguments = raw
+            return {"functionCall": {"name": call.name, "args": arguments, "id": call_id}}
+
+        ids = [c.id or f"call_fake_{fake.next_id()}" for c in calls]
+        finish = "MAX_TOKENS" if truncated else "STOP"
+        usage = {"promptTokenCount": in_tok, "candidatesTokenCount": out_tok,
+                 "totalTokenCount": in_tok + out_tok + thought_tokens}
+        if thought_tokens:
+            usage["thoughtsTokenCount"] = thought_tokens
+
+        def envelope(parts: list[dict], finish_reason: Optional[str] = None, with_usage: bool = False) -> dict:
+            candidate: dict[str, Any] = {"content": {"role": "model", "parts": parts}, "index": 0}
+            if finish_reason:
+                candidate["finishReason"] = finish_reason
+            out: dict[str, Any] = {"candidates": [candidate], "modelVersion": model, "responseId": response_id}
+            if with_usage:
+                out["usageMetadata"] = usage
+            return out
+
+        thought_parts = [{"text": reply.thinking, "thought": True}] if reply.thinking and include_thoughts else []
+        text_parts = [{"text": text}] if text else []
+        call_parts = [call_part(c, i) for c, i in zip(calls, ids)]
+        if call_parts:
+            # Gemini 3: the first function call of a step carries the signature (parallel calls share it).
+            call_parts[0]["thoughtSignature"] = signature()
+        if not request.stream:
+            parts = thought_parts + text_parts + call_parts
+            if parts and "thoughtSignature" not in parts[0]:
+                parts[0]["thoughtSignature"] = signature()
+            if not parts:
+                parts = [{"text": ""}]
+            self._json(200, envelope(parts, finish, with_usage=True))
+            return
+        self._start_stream()
+        first = True
+
+        def send(parts: list[dict], finish_reason: Optional[str] = None, with_usage: bool = False) -> None:
+            nonlocal first
+            if first and parts and "thoughtSignature" not in parts[0]:
+                parts[0]["thoughtSignature"] = signature()
+            first = first and not parts
+            self._sse(envelope(parts, finish_reason, with_usage), reply=reply)
+
+        for piece in _pieces(reply.thinking if include_thoughts else ""):
+            send([{"text": piece, "thought": True}])
+        for n, piece in enumerate(_pieces(text)):
+            send([{"text": piece}])
+            if reply.fault == "drop" and n == 0:
+                self._drop()
+                return
+        if reply.fault == "drop":
+            self._drop()
+            return
+        if call_parts:
+            send(call_parts)
+        # The last chunk carries the finish reason and the usage (with an empty text part, as Gemini sends).
+        send([{"text": ""}], finish, with_usage=True)
 
 
 def _pieces(text: str, size: int = 12) -> Iterator[str]:
