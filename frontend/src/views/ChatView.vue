@@ -1270,6 +1270,7 @@
           :chat-id="chatId"
           @stop="stopBackgroundTask"
           @view="mediaId => openSlideshow(mediaId)"
+          @view-list="openMemberSlideshow"
         />
         <ChatMessageQueue
           v-if="messageQueue.length > 0"

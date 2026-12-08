@@ -35,6 +35,7 @@
         :task-id="task.id"
         :version="version(task)"
         @view="id => emit('view', id)"
+        @view-list="(ids, index) => emit('viewList', ids, index)"
       />
     </div>
   </div>
@@ -64,7 +65,7 @@ export interface BackgroundTask {
 }
 
 defineProps<{ tasks: BackgroundTask[]; chatId?: number | null }>()
-const emit = defineEmits<{ stop: [id: string]; view: [mediaId: number] }>()
+const emit = defineEmits<{ stop: [id: string]; view: [mediaId: number]; viewList: [mediaIds: number[], index: number] }>()
 
 const stopping = reactive(new Set<string>())
 const open = reactive(new Set<string>())
