@@ -31,7 +31,7 @@ def poster(
     if photo is not None:
         p.image(photo, 0, 0, p.width, p.height * 0.5, fit=dd.COVER)
     p.fill(accent)
-    p.text(title, x=p.width * 0.08, y=p.height * 0.65, font="Inter", size=p.width * 0.08)
+    p.text(title, x=p.width * 0.08, y=p.height * 0.65, font="Inter", font_size=p.width * 0.08)
 '''
 
 
@@ -335,7 +335,7 @@ def collage(p, photos: list[dd.Image], title: str = "GALLERY"):
     if photos:
         p.image(photos[0], 0, 0, p.width, p.height * 0.5, fit=dd.COVER)
     p.fill("#222222")
-    p.text(f"{title} ({len(photos)})", x=20, y=150, font="Inter", size=24)
+    p.text(f"{title} ({len(photos)})", x=20, y=150, font="Inter", font_size=24)
 """
     (workspace / "collage.py").write_text(collage_src, encoding="utf-8")
     img_path = workspace / "sample.png"
@@ -467,7 +467,7 @@ import doodla as dd
 def banner(p, title: str = "HI", gallery: list[dd.Image] | None = []):
     p.background("#FF0000" if gallery is None else "#00FF00")
     p.fill("#FFFFFF")
-    p.text(title, x=p.width / 2, y=p.height / 2, font="Inter", size=24, align="center")
+    p.text(title, x=p.width / 2, y=p.height / 2, font="Inter", font_size=24, align="center")
 """
     (workspace / "banner.py").write_text(src, encoding="utf-8")
 
@@ -526,7 +526,7 @@ def hero_banner(p, hero: dd.Image, title: str = "ORIGINAL"):
     p.background("#112233")
     p.image(hero, 0, 0, p.width * 0.4, p.height, fit=dd.COVER)
     p.fill("#FFFFFF")
-    p.text(title, x=p.width * 0.45, y=p.height / 2, font="Inter", size=24)
+    p.text(title, x=p.width * 0.45, y=p.height / 2, font="Inter", font_size=24)
 """
     (workspace / "hero_banner.py").write_text(prog_src, encoding="utf-8")
 
@@ -1213,6 +1213,11 @@ assert "Signature: dd.bubble_path(" in bubble_doc
 assert "thought" in bubble_doc
 assert stimma.draw.help("bubbles") == bubble_doc
 assert stimma.draw.help("family:bubbles") == bubble_doc
+
+conventions = stimma.draw.help("conventions")
+assert "center=(x, y)" in conventions and "font_size=" in conventions
+assert "doodla.help(" not in conventions
+assert 'stimma.draw.help("conventions")' in overview
 
 miss = stimma.draw.help("smok")
 assert "Unknown drawing topic" in miss

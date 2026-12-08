@@ -601,9 +601,22 @@ def _format_ops_overview(by_family: dict[str, list[dict[str, Any]]]) -> str:
     lines.append("")
     lines.append(
         'Call stimma.draw.help("<op_or_family>") for parameters and examples '
-        '(e.g. stimma.draw.help("smoke"), stimma.draw.help("text_field"), stimma.draw.help("growth")).'
+        '(e.g. stimma.draw.help("smoke"), stimma.draw.help("text_field"), stimma.draw.help("growth")), '
+        'and stimma.draw.help("conventions") for the argument names every family shares.'
     )
     return "\n".join(lines)
+
+
+def _format_conventions_help() -> str | None:
+    """The argument names every drawing family shares, from the library's own reference."""
+    try:
+        from doodla import docs
+    except ImportError:
+        return None
+    text = getattr(docs, "CONVENTIONS", None)
+    if not text:
+        return None
+    return _rewrite_help_refs(text.replace("## Conventions\n\n", "", 1).strip())
 
 
 def _check_palettes_shape(palettes: Any) -> None:
@@ -673,6 +686,11 @@ class StimmaDrawAPI:
 
         if key in by_family:
             return _format_family_help(key, by_family[key])
+
+        if key in ("conventions", "convention", "names", "vocabulary"):
+            conventions = _format_conventions_help()
+            if conventions is not None:
+                return conventions
 
         if key.removeprefix("family:").strip() in _BUBBLE_TOPICS:
             bubble_doc = _format_bubble_help()

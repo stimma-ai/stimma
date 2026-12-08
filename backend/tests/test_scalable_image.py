@@ -58,7 +58,7 @@ def invite(
         p.fill(accent)
         p.rect(0, p.height * 0.48, p.width, p.height * 0.02)
     p.fill(accent)
-    p.text(title, x=p.width * 0.08, y=p.height * 0.65, font="Inter", size=p.width * 0.08)
+    p.text(title, x=p.width * 0.08, y=p.height * 0.65, font="Inter", font_size=p.width * 0.08)
 '''
 
 UNITLESS_PROGRAM = '''\
@@ -68,7 +68,7 @@ import doodla as dd
 def banner(p, headline: str = "HELLO"):
     p.background("#1C2331")
     p.fill("#F5F3EE")
-    p.text(headline, x=p.width * 0.1, y=p.height * 0.6, font="Inter", size=p.height * 0.25)
+    p.text(headline, x=p.width * 0.1, y=p.height * 0.6, font="Inter", font_size=p.height * 0.25)
 '''
 
 
@@ -2511,10 +2511,10 @@ def smoke_demo(p):
         align="center",
         valign="top",
         font="Great Vibes",
-        size=190,
+        font_size=190,
         leading="1.05em",
     )
-    src = dd.smoke_area(f, amount=0.85, size=5, start=0.0, stop=0.5)
+    src = dd.smoke_area(f, emission=0.85, size=5, start=0.0, stop=0.5)
     p.smoke(
         sources=src,
         kind="wisps",

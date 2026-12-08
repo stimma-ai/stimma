@@ -48,7 +48,7 @@ def swatch(
     if photo is not None:
         p.image(photo, 0, 0, p.width * 0.5, p.height * 0.5, fit=dd.COVER)
     p.fill(ink)
-    p.text(title, x=p.width * 0.1, y=p.height * 0.8, font="Inter", size=p.height * 0.15)
+    p.text(title, x=p.width * 0.1, y=p.height * 0.8, font="Inter", font_size=p.height * 0.15)
 '''
 
 PALETTES = [
