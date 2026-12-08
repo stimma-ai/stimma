@@ -4,8 +4,9 @@
     v-else
     class="inline-flex shrink-0 items-center justify-center overflow-hidden text-content-secondary [&_svg]:block [&_svg]:h-full [&_svg]:w-full"
     :class="sizeClass"
-    :title="label"
-    :aria-label="label"
+    :title="label || undefined"
+    :aria-label="label || undefined"
+    :aria-hidden="label ? undefined : 'true'"
   >
     <CpuChipIcon v-if="props.provider === 'local'" aria-hidden="true" />
     <span v-else-if="providerSvg" class="contents" v-html="safeProviderSvg" />
@@ -42,7 +43,10 @@ const providerSvg = computed(() => ({
   openrouter: OPENROUTER_SVG,
 }[props.provider || ''] || ''))
 const safeProviderSvg = computed(() => sanitizeSvg(providerSvg.value))
-const label = computed(() => ({
+// The local chip is a generic mark that always sits beside its own name
+// ("Local models", a server), so it stays decorative rather than announcing
+// "Model provider" ahead of that name.
+const label = computed(() => props.provider === 'local' ? '' : ({
   chatgpt: 'ChatGPT',
   google: 'Google',
   together: 'Together AI',
