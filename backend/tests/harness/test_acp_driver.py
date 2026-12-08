@@ -461,6 +461,60 @@ async def test_reply_text_that_reads_like_an_api_error_stays_a_reply(fake, mcp_s
             await session.close()
 
 
+AGY_GAVE_UP = "\n\u26a0 agent executor error: generating and executing: Error {code}, Message: {message}, Status: {status}, Details: []\n"
+
+
+@pytest.mark.parametrize("code,status,message,card", [
+    (503, "UNAVAILABLE", "The service is currently unavailable.", "llm_provider_unavailable"),
+    (429, "RESOURCE_EXHAUSTED", "quota. quotaResetDelay: 3600s", "plan_limit"),
+    (400, "INVALID_ARGUMENT", "bad request", "harness_error"),
+])
+async def test_agys_notice_that_it_gave_up_on_the_model_is_a_card_not_a_reply(fake, mcp_server, code, status, message,
+                                                                               card):
+    # Real agy 1.5.26, after its own retries: one chunk of its own, then an ordinary end of turn.
+    fake.script([[{"text": "Let me look."},
+                  {"chunk": AGY_GAVE_UP.format(code=code, message=message, status=status)}]])
+    session = await started(fake, mcp_server)
+    try:
+        await session.send(ev.TurnInput(uid="u1", text="hi"))
+        events = await collect(session)
+        end = events[-1]
+        assert end.is_error and end.error is not None and end.error.error_type == card, end
+        assert "agent executor error" not in "".join(e.text for e in of(events, ev.Text))
+        assert [e.text for e in of(events, ev.Text)] == ["Let me look."]
+        if card == "plan_limit":
+            assert end.error.resets_at
+    finally:
+        await session.close()
+
+
+async def test_agy_giving_up_after_a_refused_tool_ends_with_its_card_and_no_refusal_note(fake, mcp_server):
+    fake.script([[{"builtin": "view_file", "command": "/etc/hostname"},
+                  {"chunk": AGY_GAVE_UP.format(code=503, message="busy", status="UNAVAILABLE")}],
+                 [{"text": "never"}]], refusal_ends_turn=False)
+    session = await started(fake, mcp_server)
+    try:
+        await session.send(ev.TurnInput(uid="u1", text="look"))
+        events = await collect(session)
+        assert len(fake.log("prompt")) == 1, "no refusal note after agy gave up"
+        assert events[-1].error is not None and events[-1].error.error_type == "llm_provider_unavailable"
+    finally:
+        await session.close()
+
+
+async def test_a_reply_chunk_with_only_agys_warning_prefix_stays_a_reply(fake, mcp_server):
+    text = "\n\u26a0 agent executor error: that's what agy prints when a model request fails\n"
+    fake.script([[{"chunk": text}]])
+    session = await started(fake, mcp_server)
+    try:
+        await session.send(ev.TurnInput(uid="u1", text="what does agy print?"))
+        events = await collect(session)
+        assert events[-1].subtype == "success" and events[-1].error is None
+        assert "".join(e.text for e in of(events, ev.Text)).strip() == text.strip()
+    finally:
+        await session.close()
+
+
 async def test_a_prompt_refused_before_any_work_is_a_failed_turn(fake, mcp_server):
     fake.script([[{"error": {"code": -32000, "message": "Authentication required"}}],
                  [{"error": {"code": -32603, "message": "RESOURCE_EXHAUSTED (code 429): quota exhausted"}}]])

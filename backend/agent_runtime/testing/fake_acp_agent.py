@@ -29,6 +29,7 @@ Environment:
   data dir>/settings.json``) has ``toolPermission: always-proceed``; none
   is offered when the session asked for ``disableBuiltInTools`` and
   ``honor_disable`` is on, which agy 1.5.24 isn't), ``{"wait": seconds}``, ``{"wait_cancel": true}``,
+  ``{"chunk": text}`` (one message chunk, unsplit),
   ``{"usage": {"used": n, "size": n}}``, ``{"mode": id}`` (agy switches the
   session's mode itself), ``{"stop": reason}``, ``{"meta": {...}}`` (the
   prompt answer's ``_meta``), ``{"error": {"code": n, "message": s}}``,
@@ -518,7 +519,9 @@ class Agent:
             return False
 
     async def step(self, step: dict) -> Optional[str]:
-        if "text" in step:
+        if "chunk" in step:  # one message chunk exactly as given (agy's own notices arrive whole)
+            await self.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": step["chunk"]}})
+        elif "text" in step:
             text = step["text"]
             half = len(text) // 2
             for part in (text[:half], text[half:]):

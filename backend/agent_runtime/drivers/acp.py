@@ -254,6 +254,12 @@ def harness_error(detail: str = "", message: str = "Antigravity stopped with an 
     return errors.TurnError("harness_error", message, raw=detail)
 
 
+# How agy 1.5 reports a model request it gave up on (after its own retries): one message chunk of its own,
+# "\n⚠ agent executor error: generating and executing: Error 503, Message: …, Status: UNAVAILABLE, …\n",
+# and then an ordinary end of turn.
+EXECUTOR_ERROR = "\n\u26a0 agent executor error: "
+_EXECUTOR_ERROR = re.compile(r"\n\u26a0 agent executor error: generating and executing: "
+                             r"(Error \d{3}, Message: .*, Status: [A-Z_]+, Details: .*)\n", re.S)
 # agy reports an upstream API failure as the turn's text ("Error 429, Message: …,
 # Status: RESOURCE_EXHAUSTED" or "RESOURCE_EXHAUSTED (code 429): …").
 _API_ERROR = re.compile(r"Error (\d{3}), Message: (.+?), Status: ([A-Z_]+|\d{3}[^,\n]*)", re.S)
@@ -1196,6 +1202,7 @@ class AcpSession:
             self._refused_since_prompt = 0
             self._refused_in_turn = False
             self._refusal_notes = 0
+            self._executor_error: Optional[str] = None
             self._emit(Started(session_id=self.session_id or "", version=self.version or "",
                                tools=sorted(self.ours), servers=[{"name": SERVER_NAME}]))
             self._prompt(item, opening=True)
@@ -1304,6 +1311,11 @@ class AcpSession:
         if kind == "agent_message_chunk":
             self._flush_thought()
             chunk = _chunk_text(update.get("content"))
+            failed = _EXECUTOR_ERROR.fullmatch(chunk)
+            if failed:
+                # agy's own notice that it gave up on the model, not a reply: the turn ends with its card.
+                self._executor_error = failed.group(1)
+                return
             if chunk.strip():
                 self._refused_since_prompt = 0  # agy went on after the refusal
             self._text += chunk
@@ -1494,6 +1506,7 @@ class AcpSession:
     def _carry_on_after_refusal(self, exc: Optional[BaseException]) -> bool:
         """agy ended the turn right after Stimma refused one of its tools: tell the model and carry on."""
         if (exc is not None or not self._refused_since_prompt or self._cancel_requested
+                or getattr(self, "_executor_error", None)  # agy gave up on the model: the turn ends with its card
                 or self.unsafe_event is not None or self._refusal_notes >= MAX_REFUSAL_NOTES or not self.alive
                 or not self._outcome or self._outcome[0] != "stop"
                 or str(self._outcome[1].get("stopReason") or "end_turn") != "end_turn"):
@@ -1536,6 +1549,12 @@ class AcpSession:
             return
         result = outcome[1]
         stop = str(result.get("stopReason") or "end_turn")
+        failed = getattr(self, "_executor_error", None)
+        if failed and stop == "end_turn" and not self._cancel_requested:
+            detail = failed
+            self._end_turn(subtype="error", is_error=True, result=text[:500] or None,
+                           error=error_from_text(detail, replied=bool(text.strip())) or harness_error(detail[:500]))
+            return
         if stop == "cancelled":
             if self._cancel_requested:
                 self._end_turn(subtype="interrupted", is_error=False)
