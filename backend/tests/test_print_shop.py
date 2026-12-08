@@ -26,7 +26,7 @@ import doodla as dd
 def card(p, name: str = "Ada Lovelace"):
     p.background(29, 53, 87)
     p.fill(240, 230, 200)
-    p.text(name, x=24, y=60, font="Inter", size=18)
+    p.text(name, x=24, y=60, font="Inter", font_size=18)
 '''
 
 LAYOUT_HTML = (
