@@ -502,6 +502,52 @@ async def test_agy_exiting_mid_turn_fails_the_turn(fake, mcp_server):
         await session.close()
 
 
+async def test_closing_mid_turn_cancels_agys_turn_first_and_still_fails_it(fake, mcp_server):
+    # Real agy resumes, at its next start, a conversation whose process ended mid-turn, and asks the model
+    # again on its own. Answered as cancelled first, the conversation is left alone.
+    fake.script([[{"text": "Working on it."}, {"wait_cancel": True}, {"text": "never"}]])
+    session = await started(fake, mcp_server)
+    await session.send(ev.TurnInput(uid="u1", text="long job"))
+    await asyncio.sleep(0.5)
+    began = time.monotonic()
+    await session.close()
+    assert time.monotonic() - began < acp.CLOSE_CANCEL_SECONDS + 3
+    assert fake.log("cancel"), "agy was asked to cancel the turn before its process went"
+    # The turn ends the way a close always ended it: a failed turn, not a cancelled or finished one.
+    with pytest.raises(acp.ProcessLost):
+        await collect(session, timeout=5)
+
+
+async def test_a_close_given_up_while_agy_is_asked_to_cancel_still_stops_agy(fake, mcp_server, monkeypatch):
+    fake.script([[{"text": "Working on it."}, {"wait_cancel": True}]])
+    session = await started(fake, mcp_server)
+    await session.send(ev.TurnInput(uid="u1", text="long job"))
+    await asyncio.sleep(0.5)
+    asked = asyncio.Event()
+
+    async def stuck() -> None:  # an agy that never takes the cancel
+        asked.set()
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(session, "_cancel_before_close", stuck)
+    closing = asyncio.create_task(session.close())
+    await asked.wait()
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    await gone(session)
+    assert not session.alive
+
+
+async def test_closing_an_idle_session_sends_no_cancel(fake, mcp_server):
+    fake.script([[{"text": "Hi."}]])
+    session = await started(fake, mcp_server)
+    await session.send(ev.TurnInput(uid="u1", text="hi"))
+    await collect(session)
+    await session.close()
+    assert not fake.log("cancel")
+
+
 async def test_resume_reattaches_with_a_fresh_token_and_unknown_sessions_start_over(fake, mcp_server):
     fake.script([[{"text": "one"}]])
     first = await started(fake, mcp_server)

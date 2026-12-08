@@ -139,6 +139,10 @@ START_SECONDS = 60.0
 AUTH_SECONDS = 20.0
 MCP_ATTACH_SECONDS = 20.0
 CANCEL_SECONDS = 10.0
+# How long closing a session gives agy to take and answer the cancel of a turn still open (see
+# AcpSession.close). agy answers in milliseconds; a backend shutdown closes every chat at once within a few
+# seconds in all.
+CLOSE_CANCEL_SECONDS = 1.0
 REQUEST_SECONDS = 60.0
 # Removing a conversation runs agy. A closing session waits up to REMOVE_SECONDS; the
 # removals left over at startup or by a chat deletion run in the background, a few at a time.
@@ -773,6 +777,7 @@ class AcpSession:
         self._turn_open = False
         self._turn_started = 0.0
         self._cancel_requested = False
+        self._closing_turn: Optional[asyncio.Event] = None  # set when agy answers the cancel sent at close
         self._context: Optional[int] = None
         self._window: Optional[int] = None
         self._usage: dict = {}
@@ -1081,7 +1086,16 @@ class AcpSession:
     async def close(self) -> None:
         if self._closed:
             return
+        cancel_first = self._turn_open and self.alive and not self.unsafe_event
         self._closed = True
+        try:
+            if cancel_first:
+                await self._cancel_before_close()
+        finally:
+            # Torn down even when the caller gives up on the close.
+            await _await_uninterruptible(self._teardown(cancelled_first=cancel_first))
+
+    async def _teardown(self, *, cancelled_first: bool = False) -> None:
         from ai_connections import programs
 
         client, self.client = self.client, None
@@ -1092,8 +1106,11 @@ class AcpSession:
                 if proc is not None and proc.stdin is not None:
                     proc.stdin.close()
         if proc is not None and proc.returncode is None:
+            # Its turn already asked to stop, agy gets a shorter grace: the cancel and the grace together stay
+            # within the few seconds the app gives the backend to quit.
+            grace = 0.2 if self.unsafe_event else (0.5 if cancelled_first else 2)
             with suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(proc.wait(), 0.2 if self.unsafe_event else 2)
+                await asyncio.wait_for(proc.wait(), grace)
             programs.kill_tree(proc)
             with suppress(Exception):
                 await asyncio.wait_for(proc.wait(), 5)
@@ -1108,6 +1125,33 @@ class AcpSession:
             self.forgotten = await forget_session(self.spec.program, self.store, self.session_id,
                                                   self.spec.declared_env, self.spec.cwd)
         _LIVE_SESSIONS.discard(self.session_id or "")
+
+    async def _cancel_before_close(self) -> None:
+        """Cancel the open turn and wait (briefly) for agy to answer it before the process goes.
+
+        agy keeps a conversation whose process ended mid-turn as "interrupted by
+        server restart", and its next start goes on with it by itself: a model
+        call (one per worker) behind a turn Stimma already ended, and work no one
+        watches. A conversation whose turn agy answered as cancelled is left
+        alone. The answer doesn't end the turn here: the turn ends the way a
+        close always ended it (``_lost``).
+        """
+        assert self.client is not None
+        client = self.client
+        answered = self._closing_turn = asyncio.Event()
+
+        async def cancel() -> None:
+            await client.sent()
+            await client.notify("session/cancel", {"sessionId": self.session_id})
+            await answered.wait()
+
+        try:
+            # One deadline for the writes and the answer: an agy that stopped reading can't hold the close.
+            await asyncio.wait_for(cancel(), CLOSE_CANCEL_SECONDS)
+        except (SessionLost, asyncio.TimeoutError):
+            pass
+        except Exception:  # noqa: BLE001 - closing goes on whatever agy does
+            log.warning("cancelling agy's turn before closing it failed", exc_info=True)
 
     def stderr_tail(self) -> str:
         lines = self.client.stderr if self.client else getattr(self, "_stderr", [])
@@ -1469,6 +1513,9 @@ class AcpSession:
 
     def _finish(self) -> None:
         """Every prompt of the turn is answered: end it the way the last meaningful answer says."""
+        if self._closing_turn is not None:
+            self._closing_turn.set()  # the cancel sent at close is answered; close ends the turn
+            return
         outcome = self._outcome or ("stop", {"stopReason": "end_turn"})
         text = "".join(self._turn_text)
         if outcome[0] == "error":

@@ -2124,9 +2124,9 @@ class ActorRegistry:
             admission.forget(key)
 
     async def shutdown(self) -> None:
-        for actor in list(self._actors.values()):
-            with suppress(Exception):
-                await actor.close()
+        # All at once: each harness may take a moment to stop its turn cleanly, and the app gives the
+        # backend only a few seconds to quit.
+        await asyncio.gather(*(actor.close() for actor in list(self._actors.values())), return_exceptions=True)
         self._actors.clear()
 
 
