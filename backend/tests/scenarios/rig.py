@@ -184,17 +184,30 @@ def offered_name(request: RecordedRequest, bare: str) -> str:
 
 # Real agy offers its own tools and reaches every MCP tool through this one (Stimma's are all "lazy").
 AGY_MCP_PROXY = "call_mcp_tool"
+# A scripted call to the client's own tool (agy's run_command), sent by that name, never routed to Stimma's.
+BUILTIN = "builtin:"
+
+
+def builtin(name: str, **arguments: Any) -> ToolCall:
+    """A call to one of the client's own tools (``run_command``), which Stimma must refuse."""
+    return ToolCall(BUILTIN + name, arguments)
 
 
 def offered_call(request: RecordedRequest, call: ToolCall) -> ToolCall:
-    """``call`` as the request's client offers it: renamed (Claude), or through agy's MCP proxy tool."""
-    name = offered_name(request, call.name)
+    """``call`` as the request's client offers it: renamed (Claude), or through agy's MCP proxy tool.
+
+    agy's own tools share names with Stimma's (``write_file``, ``read_file``),
+    so on real agy every Stimma call goes through the proxy; :func:`builtin`
+    calls go to the client's own tool by name.
+    """
+    if call.name.startswith(BUILTIN):
+        return ToolCall(call.name[len(BUILTIN):], call.arguments, id=call.id, extra_content=call.extra_content)
     offered = request.tool_names()
-    if name not in offered and AGY_MCP_PROXY in offered:
+    if AGY_MCP_PROXY in offered:
         arguments = call.arguments if isinstance(call.arguments, dict) else json.loads(call.arguments or "{}")
         return ToolCall(AGY_MCP_PROXY, {"ServerName": "stimma", "ToolName": call.name, "Arguments": arguments},
                         id=call.id, extra_content=call.extra_content)
-    return ToolCall(name, call.arguments, id=call.id, extra_content=call.extra_content)
+    return ToolCall(offered_name(request, call.name), call.arguments, id=call.id, extra_content=call.extra_content)
 
 
 def bind(reply: Reply | Callable[[RecordedRequest], Reply]) -> Callable[[RecordedRequest], Reply]:
