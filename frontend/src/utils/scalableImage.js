@@ -1,5 +1,5 @@
 /**
- * Helpers for Scalable Images (program-backed raster images that re-render
+ * Helpers for prints (program-backed images that re-render
  * cleanly at arbitrary DPI or pixel dimensions).
  */
 
@@ -120,7 +120,7 @@ export function validateScalableExportSize(width, height, { format = 'png' } = {
 }
 
 /**
- * Pick the highest valid default preset for a Scalable Image.
+ * Pick the highest valid default preset for a print.
  */
 export function pickDefaultScalableSizeMode(source, { baseWidth, baseHeight, format = 'png' } = {}) {
   if (source?.physical) {

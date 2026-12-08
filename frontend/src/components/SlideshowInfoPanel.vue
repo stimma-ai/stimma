@@ -188,7 +188,7 @@
       </div>
 
 
-      <!-- Controls: what a Scalable Image lets you turn. First in the body: it
+      <!-- Controls: what a print lets you turn. First in the body: it
            is the one section here you do things with. On a phone this sheet
            covers the picture, so they live in the slideshow's deck instead. -->
       <ScalableControls v-if="hasControls && !isInTrash && !isCompact" :item="currentItem" class="mb-6" />
@@ -1019,7 +1019,7 @@ const fileInfoRows = computed(() => {
   const scalable = getScalableSource(m)
   if (scalable) {
     const physical = formatPhysicalSize(scalable)
-    const value = physical ? `Scalable · ${physical}` : 'Scalable'
+    const value = physical ? `${physical} print · Exports at any size` : 'Print · Exports at any size'
     const resIdx = rows.findIndex((r) => r.key === 'resolution')
     const scalableRow = { key: 'resolution', label: 'Resolution', value, mono: false, valueClass: 'text-content-secondary' }
     if (resIdx >= 0) {

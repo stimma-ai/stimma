@@ -2489,7 +2489,7 @@ async def export_scalable_image(
     request: ScalableExportOptions = ScalableExportOptions(),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Re-render a Scalable Image at target DPI, scale, or dimensions without leaking source."""
+    """Re-render a print at target DPI, scale, or dimensions without leaking source."""
     from media_actions import EXPORTED, record_and_commit
     from routes.scalable_images import load_scalable_source_or_http
     from scalable_image_bundle import merge_scalable_props
@@ -2607,14 +2607,14 @@ async def export_scalable_image(
             )
             data = await asyncio.to_thread(out_path.read_bytes)
     except ScalableImageTimeoutError as exc:
-        log.warning("Scalable image export timed out", media_id=media_id, error=str(exc))
+        log.warning("Print export timed out", media_id=media_id, error=str(exc))
         raise HTTPException(
             status_code=504,
             detail="Export timed out. Try a smaller resolution or lower DPI.",
         )
     except ScalableImageWorkerError as exc:
         log.warning(
-            "Scalable image export failed",
+            "Print export failed",
             media_id=media_id,
             error_type=exc.error_type,
             error=str(exc),
@@ -2627,7 +2627,7 @@ async def export_scalable_image(
             )
         raise HTTPException(
             status_code=422,
-            detail="Unable to render this Scalable Image with the requested export settings.",
+            detail="Unable to render this print with the requested export settings.",
         )
 
     await record_and_commit(session, EXPORTED, [media_id])

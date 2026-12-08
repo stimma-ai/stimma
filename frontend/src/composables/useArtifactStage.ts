@@ -26,7 +26,7 @@ export interface ArtifactRevision {
   file_format: string
   width?: number | null
   height?: number | null
-  /** Companion summaries of the revision's media (a Scalable Image's program and props). */
+  /** Companion summaries of the revision's media (a print's program and props). */
   sidecars?: Array<Record<string, any>>
 }
 

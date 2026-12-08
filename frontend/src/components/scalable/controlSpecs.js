@@ -1,5 +1,5 @@
 /**
- * The pure side of a Scalable Image's controls: what the program declares,
+ * The pure side of a print's controls: what the program declares,
  * how a change is described, and how fast to re-render. No Vue, no network,
  * so it can be tested on its own.
  */

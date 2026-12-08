@@ -38,7 +38,10 @@ def poster(
 @pytest.mark.asyncio
 async def test_prompt_and_sdk_help_cover_scalable_images():
     prompt = get_system_prompt()
-    assert "Scalable Image" in prompt
+    assert "create a print" in prompt
+    assert "not sending something to a printer" in prompt
+    assert "scalable image" in prompt
+    assert "Scalable Image" not in prompt
     assert "stimma.draw" in prompt
     assert "drawing" in prompt
     assert "lettering" in prompt

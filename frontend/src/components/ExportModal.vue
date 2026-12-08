@@ -197,7 +197,7 @@
         </div>
       </template>
 
-      <!-- Scalable Image resolution & depth -->
+      <!-- Print resolution & depth -->
       <template v-if="isSingleScalable">
         <div v-if="format === 'png'" :class="ROW">
           <span :class="LABEL">Bit depth</span>
@@ -605,7 +605,7 @@ const dialogSubtitle = computed(() => {
     } else if (item.width && item.height) {
       parts.push(`${item.width} × ${item.height}`)
     }
-    parts.push('Scalable')
+    parts.push('Print')
   } else if (item.width && item.height && category !== 'audio' && category !== 'package') {
     parts.push(`${item.width} × ${item.height}`)
   }

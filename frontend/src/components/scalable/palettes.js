@@ -1,5 +1,5 @@
 /**
- * Palettes for a Scalable Image's color controls.
+ * Palettes for a print's color controls.
  *
  * A palette sets whole colors. One written for the image names a color for
  * each control. One from the browser is a bare list of colors, laid onto the

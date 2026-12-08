@@ -98,10 +98,10 @@ async def load_scalable_source_or_http(
         log.warning("Scalable image missing pinned input", media_id=media_id, error=str(exc))
         raise HTTPException(
             status_code=422,
-            detail="This Scalable Image is missing a required source asset or font and cannot be rendered.",
+            detail="This print is missing a required source asset or font and cannot be rendered.",
         )
     if loaded is None:
-        raise HTTPException(status_code=400, detail="Not a scalable image")
+        raise HTTPException(status_code=400, detail="Not a print")
     if cached:
         _source_cache[key] = loaded
         while len(_source_cache) > _SOURCE_CACHE_SIZE:
@@ -119,7 +119,7 @@ def _worker_error_to_http(exc: ScalableImageWorkerError, media_id: int, what: st
         error_type=exc.error_type,
         error=str(exc),
     )
-    return HTTPException(status_code=422, detail="Unable to draw this Scalable Image with these settings.")
+    return HTTPException(status_code=422, detail="Unable to draw this print with these settings.")
 
 
 async def _get_media_or_404(session: AsyncSession, media_id: int) -> MediaItem:
@@ -386,7 +386,7 @@ async def save_scalable_revision(
     except ScalableSourceMissingInputError:
         raise HTTPException(
             status_code=422,
-            detail="This Scalable Image is missing a required source asset or font and cannot be rendered.",
+            detail="This print is missing a required source asset or font and cannot be rendered.",
         )
 
     try:

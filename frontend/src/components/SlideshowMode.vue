@@ -762,7 +762,7 @@
       </Transition>
     </div>
 
-    <!-- Phones: a Scalable Image's controls take the strip's and the bar's
+    <!-- Phones: a print's controls take the strip's and the bar's
          place under the picture, so the picture stays in view while they turn. -->
     <div
       v-if="controlsDeckOpen"

@@ -105,7 +105,7 @@ async def build_artifact_context_reminder(
 
     ``artifact_context`` comes from the chat send-message payload as
     ``{asset_id, revision_id, revision_number, unsaved_props?, unsaved_note?}``.
-    ``unsaved_props`` are the values the user has set with a Scalable Image's
+    ``unsaved_props`` are the values the user has set with a print's
     controls but not saved. Silent (returns None) when the user is viewing the
     current revision with nothing unsaved, or the revision no longer exists.
     """

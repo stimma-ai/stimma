@@ -760,7 +760,7 @@ Example:
     "draw.preview": SDKMethodHelp(
         name="draw.preview",
         signature="await stimma.draw.preview(file, props=None, *, seed=None, t=None, width=None, height=None, dpi=None, long_edge=None, region=None, only=None, out=None, fonts=None) -> DrawResult",
-        summary="Fast draft render of a workspace .py Scalable Image program to a workspace PNG (does not save to library).",
+        summary="Fast draft render of a workspace .py print program to a workspace PNG (does not save to library).",
         details="""\
 Writes a fast preview PNG (default 768px long edge) for visual inspection with view_image.
 Does NOT save a library item or attach source.
@@ -779,7 +779,7 @@ Specify "file.py:func_name" when a file defines multiple @dd.program functions."
     "draw.render": SDKMethodHelp(
         name="draw.render",
         signature="await stimma.draw.render(file, props=None, *, seed=None, t=None, width=None, height=None, dpi=None, long_edge=None, fonts=None, tags=None, palettes=None) -> DrawResult",
-        summary="Render a workspace .py Scalable Image program and save it to the library with reproducible source attached.",
+        summary="Render a workspace .py print program and save it to the library with reproducible source attached.",
         details="""\
 Renders the program in an isolated sandbox (default 150 DPI for physical sizes like 5in×7in,
 or 1280px long edge for unitless canvases), saves the PNG to the library, pins all referenced
@@ -803,9 +803,9 @@ dd.Color prop names (names up to 40 characters). Start from stimma.draw.palette_
     "draw.rerender": SDKMethodHelp(
         name="draw.rerender",
         signature="await stimma.draw.rerender(target=None, props=None, *, asset_id=None, seed=None, t=None, width=None, height=None, dpi=None, long_edge=None, tags=None, palettes=None) -> DrawResult",
-        summary="Re-render an existing Scalable Image with updated props (merged onto stored props) or resolution.",
+        summary="Re-render an existing print with updated props (merged onto stored props) or resolution.",
         details="""\
-Loads the stored program, pinned input media, and custom fonts from an existing Scalable Image
+Loads the stored program, pinned input media, and custom fonts from an existing print
 (pass a media_id / ToolResult as target, or pass asset_id=<id> explicitly to target an asset's
 current revision), merges any props overrides onto the recorded props, renders a fresh PNG, and
 saves a new media item with its source bundle and lineage. The image's named palettes carry
@@ -817,7 +817,7 @@ Follow with stimma.show(r, role="final", revises=asset_id) to publish a new revi
     "draw.fetch": SDKMethodHelp(
         name="draw.fetch",
         signature="await stimma.draw.fetch(target=None, dest=None, *, asset_id=None) -> dict",
-        summary="Extract an existing Scalable Image's .py program (and stored props/metadata) into the workspace for editing.",
+        summary="Extract an existing print's .py program (and stored props/metadata) into the workspace for editing.",
         details="""\
 Pass a media_id / ToolResult as target, or asset_id=<id> explicitly to target an asset's current
 revision. Writes the stored .py source to `dest` (or its original filename) in the workspace and returns:
@@ -845,10 +845,10 @@ Returns [] when no installed stimpack provides palettes. Sync call — no await 
     "draw.fonts": SDKMethodHelp(
         name="draw.fonts",
         signature="stimma.draw.fonts() -> list[dict]",
-        summary="List bundled font families available to Scalable Image programs.",
+        summary="List bundled font families available to print programs.",
         details="""\
 Returns a list of {"family", "styles", "source"} dicts for all fonts preloaded in the
-Scalable Image renderer (doodla bundled variable fonts + Stimma's Liberation fonts).
+print renderer (bundled variable fonts + Stimma's Liberation fonts).
 Sync call — no await needed.""",
         group="draw",
         is_async=False,
@@ -858,7 +858,7 @@ Sync call — no await needed.""",
         signature="stimma.draw.help(topic: str | None = None) -> str",
         summary="Browse drawing operations, families, exact parameter names, defaults, and examples.",
         details="""\
-Look up Scalable Image drawing operations before writing or tuning a .py program — never
+Look up drawing operations before writing or tuning a .py program — never
 guess parameter names or write probe scripts to inspect signatures.
 
   print(stimma.draw.help())              # index of all operation families
@@ -877,7 +877,7 @@ _GROUP_ORDER = ["core", "display", "draw", "library", "contact_sheets", "package
 _GROUP_LABELS = {
     "core": "Core",
     "display": "Display",
-    "draw": "Draw (Scalable Images)",
+    "draw": "Draw (prints)",
     "library": "Library",
     "contact_sheets": "Contact sheets",
     "packages": "Packages",
@@ -887,7 +887,7 @@ _GROUP_LABELS = {
 _GROUP_DESCRIPTIONS = {
     "core": "generated tools, parallel batches, progress, run times, shared project paths",
     "display": "show, show_grid",
-    "draw": "preview, render, rerender, fetch, palette_ideas, fonts, help for Scalable Images (.py programs)",
+    "draw": "preview, render, rerender, fetch, palette_ideas, fonts, help for prints (.py programs)",
     "library": "search, browse, get, by_hash, save, export, lineage, regeneration",
     "contact_sheets": "present work for review in the chat's panel and read the user's review",
     "packages": "assemble, preview, edit and save deliverable packages",
@@ -951,7 +951,7 @@ stimma quick reference (inside run_code / run_file):
     from stimma.tools.<category> import <name_from_catalog>
     r = await <name_from_catalog>(prompt="a cat", width=1024)   # r.media_id, r.path, r.seed
   stimma.show(r, role="final") commits+displays produced results ("intermediate" = display only); asyncio.gather() for parallel batches.
-  Scalable Images: write a .py file with write_file (@dd.program), then await stimma.draw.preview('file.py') / .render('file.py', props={...}) / .rerender(id, props={...}) / .fetch(id, dest='file.py'); stimma.draw.fonts() / stimma.draw.help(topic) (sync).
+  Prints: write a .py file with write_file (@dd.program), then await stimma.draw.preview('file.py') / .render('file.py', props={...}) / .rerender(id, props={...}) / .fetch(id, dest='file.py'); stimma.draw.fonts() / stimma.draw.help(topic) (sync).
   Library: await stimma.library.schema() for fields; .query(filters, limit=20, offset=0)
     returns items/total/has_more; .options('loras') discovers recorded names.
     .inspect([ids]) reads metadata/history without copying files.

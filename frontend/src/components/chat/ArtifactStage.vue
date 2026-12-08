@@ -88,7 +88,7 @@
           >
             {{ loading ? 'Setting…' : 'Set as latest' }}
           </button>
-          <!-- A Scalable Image's own controls, by the picture. -->
+          <!-- A print's own controls, by the picture. -->
           <button
             v-if="hasControls"
             type="button"

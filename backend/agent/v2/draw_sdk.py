@@ -1,4 +1,4 @@
-"""Agent SDK namespace ``stimma.draw`` for authoring and iterating on Scalable Images."""
+"""Agent SDK namespace ``stimma.draw`` for authoring and iterating on prints."""
 
 from __future__ import annotations
 
@@ -101,7 +101,7 @@ async def _snapshot_font_files(font_paths: list[Path]) -> list[tuple[str, bytes]
 
 @dataclass
 class DrawResult(ToolResult):
-    """Rendered Scalable Image result — a ``ToolResult`` plus layout facts and prop schema."""
+    """Rendered print result — a ``ToolResult`` plus layout facts and prop schema."""
 
     facts: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
@@ -561,7 +561,7 @@ def _format_family_help(family: str, family_ops: list[dict[str, Any]]) -> str:
 
 
 def _format_ops_overview(by_family: dict[str, list[dict[str, Any]]]) -> str:
-    lines = ["Scalable Image drawing operations by family:", ""]
+    lines = ["Drawing operations by family:", ""]
     for family in sorted(by_family):
         names = ", ".join(str(o["name"]) for o in by_family[family])
         lines.append(f"  {family}: {names}")
@@ -587,7 +587,7 @@ def _check_palettes_shape(palettes: Any) -> None:
 
 
 class StimmaDrawAPI:
-    """``stimma.draw`` — preview, render, re-render, and fetch Scalable Images."""
+    """``stimma.draw`` — preview, render, re-render, and fetch prints."""
 
     def __init__(self, sdk) -> None:
         self._sdk = sdk
@@ -612,7 +612,7 @@ class StimmaDrawAPI:
         try:
             ops = _load_doodla_ops()
         except ImportError:
-            return "Scalable Image drawing library is unavailable in this environment."
+            return "The drawing library is unavailable in this environment."
 
         by_family: dict[str, list[dict[str, Any]]] = {}
         by_name: dict[str, dict[str, Any]] = {}
@@ -757,7 +757,7 @@ class StimmaDrawAPI:
         tags: list[str] | None = None,
         palettes: list[dict[str, Any]] | None = None,
     ) -> DrawResult:
-        """Render a Scalable Image, save it to the library with its source bundle, and return a DrawResult."""
+        """Render a print, save it to the library with its source bundle, and return a DrawResult."""
         _check_palettes_shape(palettes)
         prog_path, display_name, program_name = _parse_program_ref(self._sdk, file)
         source = await asyncio.to_thread(prog_path.read_text, encoding="utf-8")
@@ -804,7 +804,7 @@ class StimmaDrawAPI:
         tags: list[str] | None = None,
         palettes: list[dict[str, Any]] | None = None,
     ) -> DrawResult:
-        """Re-render an existing Scalable Image with updated props, seed, or dimensions.
+        """Re-render an existing print with updated props, seed, or dimensions.
 
         ``palettes`` replaces the named palettes; left out, the source's carry forward.
         """
@@ -813,7 +813,7 @@ class StimmaDrawAPI:
             source_media_id = await _resolve_target_media_id(self._sdk, target, asset_id=asset_id)
             loaded = await load_scalable_source(self._sdk.session, source_media_id, get_current_profile())
             if loaded is None:
-                raise ValueError(f"Media {source_media_id} is not a Scalable Image.")
+                raise ValueError(f"Media {source_media_id} is not a print.")
 
             bundle = loaded.bundle
             source = str(bundle["program_source"])
@@ -874,12 +874,12 @@ class StimmaDrawAPI:
         *,
         asset_id: int | None = None,
     ) -> dict[str, Any]:
-        """Extract a Scalable Image's stored .py program and pinned fonts into the workspace for editing."""
+        """Extract a print's stored .py program and pinned fonts into the workspace for editing."""
         async with self._db_lock:
             source_media_id = await _resolve_target_media_id(self._sdk, target, asset_id=asset_id)
             loaded = await load_scalable_source(self._sdk.session, source_media_id, get_current_profile())
             if loaded is None:
-                raise ValueError(f"Media {source_media_id} is not a Scalable Image.")
+                raise ValueError(f"Media {source_media_id} is not a print.")
             source_media = await self._sdk.session.get(MediaItem, source_media_id)
 
         bundle = loaded.bundle
