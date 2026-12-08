@@ -14,6 +14,8 @@ import pytest
 from prompt_programs import vocab, vocab_source
 from prompt_programs.vocab_tool import release
 
+_real_dev_pack_vocab = vocab_source._dev_pack_vocab
+
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
@@ -23,7 +25,8 @@ def world(tmp_path, monkeypatch):
     from agent.v2 import stimpacks
     monkeypatch.setattr(app_dirs, "get_profile_dir", lambda profile_id=None: data / profile_id)
     dev = {"dir": None}
-    monkeypatch.setattr(stimpacks, "_dev_stimpacks_dir", lambda: dev["dir"])
+    monkeypatch.setattr(vocab_source, "_dev_pack_vocab",
+                        lambda: dev["dir"] / "stimma-essentials" / "vocab" if dev["dir"] else None)
     monkeypatch.delenv(vocab.ROOTS_ENV, raising=False)
     vocab.vocabulary.cache_clear()
 
@@ -114,6 +117,7 @@ def test_profiles_draw_from_their_own_packs(world):
     ("older_release", "older than the bundled"),
     ("no_manifest", "manifest"),
     ("bad_file", "doesn't load"),
+    ("bad_value", "doesn't load"),
 ])
 def test_an_unusable_installed_copy_falls_back_to_the_snapshot(world, case, expect):
     if case == "bad_hash":
@@ -127,8 +131,10 @@ def test_an_unusable_installed_copy_falls_back_to_the_snapshot(world, case, expe
     elif case == "no_manifest":
         root = world.install("p1")
         (root / "manifest.json").unlink()
-    else:
+    elif case == "bad_file":
         root = world.install("p1", lambda r: (r / "person" / "hair_color.json").write_text('{"values": [}'))
+    else:   # hash-valid but not a list the loader can read
+        root = world.install("p1", lambda r: (r / "person" / "hair_color.json").write_text('{"values": ["red"]}'))
     vocab.vocabulary.cache_clear()
     v = vocab.vocabulary("p1")
     assert v.base["from"] == "bundled" and expect in v.base["reason"]
@@ -196,3 +202,31 @@ def test_release_stamps_and_bumps_only_on_change(tmp_path):
     release(root)
     m = vocab_source.read_manifest(root)
     assert m["release"] == rel + 1 and m["tree_sha"] == vocab_source.tree_sha(root)
+
+
+def test_a_tree_without_what_a_base_needs_is_not_used(world):
+    def empty(root: Path):
+        for p in root.iterdir():
+            if p.name != "manifest.json":
+                shutil.rmtree(p) if p.is_dir() else p.unlink()
+    world.install("p1", empty)
+    v = vocab.vocabulary("p1")
+    assert v.base["from"] == "bundled" and "lacks" in v.base["reason"]
+
+
+def test_sync_refuses_the_snapshot_itself():
+    from prompt_programs.vocab_tool import sync
+    before = vocab_source.tree_sha(vocab.ROOT)
+    with pytest.raises(SystemExit):
+        sync(vocab.ROOT)
+    assert vocab_source.tree_sha(vocab.ROOT) == before
+
+
+def test_a_bare_process_reads_no_config(world, monkeypatch):
+    import config
+    import database_registry
+    monkeypatch.setattr(database_registry, "_registry", None)   # no server registry: a bare process
+    monkeypatch.setattr(config, "settings", None)
+    monkeypatch.setattr(config, "get_settings", lambda: pytest.fail("config was loaded"))
+    monkeypatch.setattr(vocab_source, "_dev_pack_vocab", _real_dev_pack_vocab)   # the world fixture stubs it
+    assert vocab.vocabulary().base["from"] == "bundled"

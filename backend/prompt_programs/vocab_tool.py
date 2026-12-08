@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import tempfile
 import shutil
 import subprocess
 import sys
@@ -21,7 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from prompt_programs.vocab import CONTEXTS_DIR, KINDS_DIR, ROOT, load
-from prompt_programs.vocab_source import MANIFEST, PACK, SCHEMA, SOURCE, data_files, read_manifest, tree_sha
+from prompt_programs.vocab_source import MANIFEST, PACK, SCHEMA, SOURCE, read_manifest, tree_sha, usable
 
 DEFAULT_PACK_VOCAB = Path(__file__).resolve().parents[3] / "stimma-skills" / PACK / "vocab"
 
@@ -42,13 +44,14 @@ def check(root: Path) -> Dict[str, Any]:
     if m.get("tree_sha") != tree_sha(root):
         raise SystemExit(f"{root}: tree_sha is stale; run `stimma vocab release`")
     v = load((root,))
+    usable(v)
     print(f"{root}: schema {m['schema']}, release {m['release']}, {len(v.leaves)} lists, {len(v.kinds)} kinds, "
           f"{len(v.tables)} tables ({v.version})")
     return m
 
 
 def release(root: Path, force: bool = False) -> None:
-    load((root,))   # raises on any problem: a release is a tree the app loads strictly
+    usable(load((root,)))   # raises on any problem: a release is a tree the app loads strictly
     m = read_manifest(root) or {"schema": SCHEMA, "release": 0}
     sha = tree_sha(root)
     if m.get("tree_sha") == sha and not force:
@@ -71,21 +74,29 @@ def _commit(root: Path) -> str:
 
 
 def sync(src: Path) -> None:
+    """Replace the app's snapshot with the pack's vocab/: staged next to it, checked, then swapped in."""
+    src, dest = src.resolve(), ROOT.resolve()
+    if src == dest or dest in src.parents or src in dest.parents:
+        raise SystemExit(f"{src}: that is (or holds) the app's own snapshot; point sync at stimma-essentials/vocab")
     m = check(src)
-    for p in data_files(ROOT):
-        p.unlink()
-    for p in [ROOT / MANIFEST, *(d for d in sorted(ROOT.rglob("*"), reverse=True) if d.is_dir())]:
-        if p.is_file():
-            p.unlink()
-        elif p.is_dir() and not any(p.iterdir()):
-            p.rmdir()
-    for p in [*data_files(src), src / MANIFEST]:
-        out = ROOT / p.relative_to(src)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(p, out)
-    source = {"pack": PACK, "release": m["release"], "tree_sha": m["tree_sha"], "commit": _commit(src)}
-    (ROOT / SOURCE).write_text(json.dumps(source, indent=2) + "\n", encoding="utf-8")
-    check(ROOT)
+    stage = Path(tempfile.mkdtemp(prefix=".vocab-sync-", dir=dest.parent))
+    old = dest.with_name(f".vocab-old-{stage.name[-8:]}")
+    try:
+        for p in sorted(src.rglob("*.json")):
+            out = stage / p.relative_to(src)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(p, out)
+        if (dest / "LICENSE").is_file():
+            shutil.copyfile(dest / "LICENSE", stage / "LICENSE")
+        source = {"pack": PACK, "release": m["release"], "tree_sha": m["tree_sha"], "commit": _commit(src)}
+        (stage / SOURCE).write_text(json.dumps(source, indent=2) + "\n", encoding="utf-8")
+        check(stage)
+        os.rename(dest, old)
+        os.rename(stage, dest)
+        shutil.rmtree(old)
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage, ignore_errors=True)
     print(f"synced {PACK} vocabulary release {m['release']} into the app's snapshot")
 
 

@@ -92,6 +92,10 @@ def current_profile() -> Optional[str]:
 
 
 def _dev_pack_vocab() -> Optional[Path]:
+    import sys
+    cfg = sys.modules.get("config")
+    if cfg is None or getattr(cfg, "settings", None) is None:
+        return None   # config not loaded: a bare process (tests, evals) never creates one here
     try:
         from agent.v2.stimpacks import _dev_stimpacks_dir
         d = _dev_stimpacks_dir()
@@ -154,32 +158,49 @@ def _fingerprint(profile_id: Optional[str]) -> Tuple[Any, ...]:
             tuple((str(r), _tree_stat(r)) for r in extra_roots()))
 
 
-def _rejected(root: Path, need_release: int) -> Optional[str]:
-    """Why an installed copy can't be the base, or None. Cached by the manifest's stat (an
-    install or update replaces the directory, so the manifest changes with it)."""
+class _Reject(Exception):
+    pass
+
+
+def usable(v: Any) -> None:
+    """Raise _Reject unless a loaded tree has what Fluent needs of a base."""
+    from prompt_programs.vocab import AGE_LIST
+    if not (v.leaves and v.kinds and v.tables and v.get(AGE_LIST) is not None):
+        raise _Reject("it lacks lists, kinds, tables or the age list a base needs")
+
+
+def _check_installed(root: Path, need_release: int) -> Dict[str, Any]:
+    """The installed copy's manifest, or _Reject with why it can't be the base. Cached by stat
+    (an install or update replaces the directory, so the manifest changes with it)."""
     key = (str(root), _stat(root), _stat(root / MANIFEST), need_release)
-    if key in _validated:
-        return _validated[key]
-    m = read_manifest(root)
-    if m is None:
-        why: Optional[str] = "no readable vocab/manifest.json"
-    elif not isinstance(m.get("schema"), int) or m["schema"] > SCHEMA:
-        why = f"schema {m.get('schema')!r} is newer than this app reads ({SCHEMA})"
-    elif not isinstance(m.get("release"), int) or m["release"] < need_release:
-        why = f"release {m.get('release')!r} is older than the bundled {need_release}"
-    elif m.get("tree_sha") != tree_sha(root):
-        why = "its files don't match its manifest's tree_sha (a partial or edited copy)"
-    else:
-        why = None
-    _validated[key] = why
-    return why
+    if key not in _validated:
+        m = read_manifest(root)
+        if m is None:
+            why: Optional[str] = "no readable vocab/manifest.json"
+        elif not isinstance(m.get("schema"), int) or m["schema"] > SCHEMA:
+            why = f"schema {m.get('schema')!r} is newer than this app reads ({SCHEMA})"
+        elif not isinstance(m.get("release"), int) or m["release"] < need_release:
+            why = f"release {m.get('release')!r} is older than the bundled {need_release}"
+        elif not isinstance(m.get("tree_sha"), str) or m["tree_sha"] != tree_sha(root):
+            why = "its files don't match its manifest's tree_sha (a partial or edited copy)"
+        else:
+            why = None
+        _validated[key] = why
+    if _validated[key] is not None:
+        raise _Reject(_validated[key])
+    return read_manifest(root) or {}
 
 
-def _load(base: Base, extras: Tuple[Path, ...], key: Tuple[Any, ...]):
+def _load(root: Path, extras: Tuple[Path, ...], key: Tuple[Any, ...], sha: Optional[str] = None):
+    """The tree loaded from root and the extras, shared by key. With `sha`, the files must still
+    hash to it after the load, so an update landing mid-read is never cached under the old hash."""
     from prompt_programs.vocab import load
     v = _loaded.get(key)
     if v is None:
-        v = load((base.root, *extras))
+        v = load((root, *extras))
+        usable(v)
+        if sha is not None and tree_sha(root) != sha:
+            raise _Reject("it changed while loading")
         _loaded[key] = v
     return v
 
@@ -192,32 +213,31 @@ def _choose(profile_id: Optional[str]) -> Tuple[Base, Any]:
     tried: List[str] = []
     dev = _dev_pack_vocab()
     if dev is not None and dev.is_dir():
-        m = read_manifest(dev)
-        if m is None:
-            tried.append("dev: no vocab/manifest.json")
-        else:
-            base = Base(dev, "dev", int(m.get("release") or 0))
-            try:
-                return base, _load(base, extras, ("dev", str(dev), _tree_stat(dev), extra_key))
-            except (ValueError, TypeError, KeyError, OSError) as e:
-                tried.append(f"dev: doesn't load ({e})")
-                _log_once(("dev", str(dev), str(e)), f"[vocab] dev essentials vocabulary at {dev} doesn't load, not used: {e}")
+        try:
+            m = read_manifest(dev)
+            if m is None:
+                raise _Reject("no vocab/manifest.json")
+            rel = m.get("release")
+            base = Base(dev, "dev", rel if isinstance(rel, int) else 0)
+            return base, _load(dev, extras, ("dev", str(dev), _tree_stat(dev), extra_key))
+        except Exception as e:
+            why = str(e) if isinstance(e, _Reject) else f"doesn't load ({e})"
+            tried.append(f"dev: {why}")
+            _log_once(("dev", str(dev), why), f"[vocab] dev {PACK} vocabulary at {dev} not used: {why}")
     inst = _installed_pack_vocab(profile_id) if profile_id else None
     if inst is not None and inst.is_dir():
-        why = _rejected(inst, bundled_rel)
-        if why is None:
-            m = read_manifest(inst) or {}
+        try:
+            m = _check_installed(inst, bundled_rel)
             base = Base(inst, "installed", int(m["release"]))
-            try:
-                return base, _load(base, extras, ("sha", m["tree_sha"], extra_key))
-            except (ValueError, TypeError, KeyError, OSError) as e:
-                why = f"doesn't load ({e})"
-        tried.append(f"installed: {why}")
-        _log_once((profile_id, str(inst), why), f"[vocab] {PACK} vocabulary in profile {profile_id} not used: {why}")
+            return base, _load(inst, extras, ("sha", m["tree_sha"], extra_key), sha=m["tree_sha"])
+        except Exception as e:
+            why = str(e) if isinstance(e, _Reject) else f"doesn't load ({e})"
+            tried.append(f"installed: {why}")
+            _log_once((profile_id, str(inst), why), f"[vocab] {PACK} vocabulary in profile {profile_id} not used: {why}")
     elif profile_id:
         tried.append(f"installed: {PACK} has no vocabulary in this profile")
     base = Base(_bundled(), "bundled", bundled_rel, "; ".join(tried))
-    return base, _load(base, extras, ("bundled", extra_key))
+    return base, _load(base.root, extras, ("bundled", extra_key))
 
 
 def vocabulary_for(profile_id: Optional[str] = None):

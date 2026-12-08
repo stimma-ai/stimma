@@ -1136,7 +1136,10 @@ def realize_and_fix_many(entry: Dict[str, Any], *, seeds: Sequence[int], pins: O
 
     eff_variety = clamp_variety(entry.get("variety") if variety is None else variety)
     # One runtime for the batch: each first draw is noted, so the next takes another variant.
-    rt = runtime_for(entry, chosen=chosen, profile_id=profile_id, project_id=project_id, variety=eff_variety)
+    from contextlib import nullcontext
+    from core.profile_context import ProfileScope
+    with ProfileScope(profile_id) if profile_id is not None else nullcontext():
+        rt = runtime_for(entry, chosen=chosen, profile_id=profile_id, project_id=project_id, variety=eff_variety)
 
     def draw_once(s: int, fx: Optional[Dict[str, Any]], ed: Optional[Dict[str, Any]]) -> Any:
         return realize(entry, seed=s, pins=pins, fixed=fx, edits=ed, profile_id=profile_id,

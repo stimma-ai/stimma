@@ -199,7 +199,16 @@ def draw_seed(seed: Any = None) -> int:
     return s % (2**31) if s >= 0 else random.randrange(0, 2**31)
 
 
-def realize(entry: Dict[str, Any], *, seed: int, pins: Optional[Dict[str, Any]] = None,
+def realize(entry: Dict[str, Any], *, seed: int, profile_id: Optional[str] = None, **kw: Any) -> RunResult:
+    """_realize under the given profile, so its vocabulary is that profile's (a worker may hold another)."""
+    if profile_id is None:
+        return _realize(entry, seed=seed, **kw)
+    from core.profile_context import ProfileScope
+    with ProfileScope(profile_id):
+        return _realize(entry, seed=seed, profile_id=profile_id, **kw)
+
+
+def _realize(entry: Dict[str, Any], *, seed: int, pins: Optional[Dict[str, Any]] = None,
             fixed: Optional[Dict[str, Any]] = None, edits: Optional[Dict[str, Any]] = None,
             profile_id: Optional[str] = None, project_id: Optional[int] = None,
             revision: Optional[Dict[str, Any]] = None, runtime: Any = None, unmask: bool = True,

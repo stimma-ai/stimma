@@ -54,9 +54,14 @@ SEED = (
 )
 
 
-def system_prompt() -> str:
+def system_prompt(profile_id: Optional[str] = None) -> str:
+    """The workspace prompt with the profile's vocabulary (default: the profile in context)."""
     from prompt_programs.unified_parse import unified_system_prompt
-    return unified_system_prompt()
+    if profile_id is None:
+        return unified_system_prompt()
+    from core.profile_context import ProfileScope
+    with ProfileScope(profile_id):
+        return unified_system_prompt()
 
 
 scoped.register(scoped.Kind(
@@ -674,7 +679,7 @@ def _get_parent_tracker(
         return tracker
     if not create:
         return None
-    sys_tok = context_budget.estimate_tokens(system_prompt())
+    sys_tok = context_budget.estimate_tokens(system_prompt(pid))
     win, win_src = context_budget.resolve_context_window_sync(profile_id=pid)
     tracker = context_budget.ContextTracker(
         system_tokens=sys_tok,
@@ -3006,7 +3011,7 @@ async def inspect_scope(
     """
     cleaned = normalize_scope_key(scope_key)
     pid = _profile(profile_id)
-    sys_prompt_text = system_prompt()
+    sys_prompt_text = system_prompt(pid)
     if not cleaned:
         return {
             "scope_key": "",

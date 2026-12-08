@@ -301,7 +301,7 @@ async def test_parent_rollover_small_local_model_32k_char_estimate(monkeypatch):
 
     monkeypatch.setattr(context_budget, "resolve_context_window", fake_window)
     monkeypatch.setattr(context_budget, "resolve_context_window_sync", lambda **_kw: (32_000, "local_config"))
-    monkeypatch.setattr(fluent_session, "system_prompt", lambda: "S" * 4_000)  # 1,000 tokens
+    monkeypatch.setattr(fluent_session, "system_prompt", lambda profile_id=None: "S" * 4_000)  # 1,000 tokens
 
     seen_chats: List[int] = []
 
