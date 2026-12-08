@@ -266,7 +266,15 @@ export function plannedLevels(policy: ResolutionPolicy, image: ImageDims | null,
   if (!allowed || !allowed.length) return []
   const hasImage = !!(image && image.width > 0 && image.height > 0)
   if (policy.followShape && hasImage) return editLevels(allowed, Math.round(image!.width), Math.round(image!.height))
-  return cropLevels(allowed, ...ratioPair(plannedRatio(policy.ratio, allowed)))
+  return shapeLevels(allowed, plannedRatio(policy.ratio, allowed))
+}
+
+/**
+ * Sizes for a shape. Native shapes are labelled with their nearest common
+ * ratio, so a native pair that is only near the shape is cropped to it too.
+ */
+function shapeLevels(allowed: [number, number][], ratio: string): SizeLevel[] {
+  return cropLevels(allowed, ...ratioPair(ratio))
 }
 
 /** The policy's shape when a list tool can make it, else the nearest shape it can. */
@@ -294,7 +302,7 @@ function resolvePlannedList(policy: ResolutionPolicy, image: ImageDims | null, a
     ratioLabel = ratioChoice ?? `~${nearestRatio(iw, ih)}`
   } else {
     const ratio = plannedRatio(policy.ratio, allowed)
-    const levels = cropLevels(allowed, ...ratioPair(ratio))
+    const levels = shapeLevels(allowed, ratio)
     if (sizeFromImage) {
       const area = image!.width * image!.height
       level = levels.reduce<SizeLevel | null>((best, l) => !best

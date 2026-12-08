@@ -283,19 +283,27 @@ export function cropWaste(p: Pair, rw: number, rh: number): number {
 }
 
 /**
- * Sizes a rw:rh image can be made at without a frame: every native pair that
- * serves the shape exactly or with a minor crop (at most 10% thrown away),
- * smallest first, deduplicated by the finished size.
+ * Sizes a rw:rh image can be made at without a frame: per size tier, the
+ * native pair that serves the shape exactly or with the least minor crop (at
+ * most 10% thrown away), smallest first, deduplicated by the finished size.
  */
 export function cropLevels(list: Pair[], rw: number, rh: number): SizeLevel[] {
   const out: SizeLevel[] = []
   const seen = new Set<string>()
-  const cands = list
+  const all = list
     .filter(p => cropWaste(p, rw, rh) <= 0.10 + EPS)
-    .map(p => cropTo(p[0], p[1], rw, rh))
-    .sort((a, b) => a.width * a.height - b.width * b.height)
-  for (const r of cands) {
-    const target: Pair = [r.width, r.height]
+    .map(p => ({ p, r: cropTo(p[0], p[1], rw, rh), waste: cropWaste(p, rw, rh) }))
+  // One level per size tier: a pair is dropped when another pair of about the
+  // same size (within 1.3×) serves the shape with less thrown away.
+  const area = (x: { r: Rect }) => x.r.width * x.r.height
+  const cands = all
+    .filter(x => !all.some(y => y !== x && y.waste < x.waste - EPS
+      && Math.max(area(x), area(y)) <= 1.3 * Math.min(area(x), area(y))))
+    .sort((a, b) => area(a) - area(b))
+  for (const { r, p } of cands) {
+    // A pair already within a hair of the shape (under 0.5%) is used as is,
+    // rather than trimmed by a pixel of rounding.
+    const target: Pair = cropWaste(p, rw, rh) < 0.005 ? [p[0], p[1]] : [r.width, r.height]
     const plan = planCrop(list, target[0], target[1])
     const final = planFinalSize(plan)
     const key = final.join('x')
