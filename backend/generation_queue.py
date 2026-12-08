@@ -24,7 +24,9 @@ from core.profile_context import get_current_profile, set_current_profile, set_t
 from core.logging import get_logger
 from providers import ProviderRegistry
 from generation_scheduler import get_scheduler
+import job_sizing
 import start_frame_crops
+from sizing import SIZING_PARAM
 import app_dirs
 from config_version import get_config_version_manager
 from pathlib import Path
@@ -3899,6 +3901,7 @@ class GenerationQueue:
         self._executing_jobs.add((profile_id, job.id))
 
         crop_path = None
+        size_plan = None
         try:
             # Update status to processing
             # started_at identifies this execution attempt; finalization only
@@ -3992,6 +3995,7 @@ class GenerationQueue:
             # should never be sent to providers.
             internal_params = {'inspired_by_media_id', '_disconnect_retries'}
             crop_shape = params.pop('_start_frame_crop_shape', None)
+            size_request = params.pop(SIZING_PARAM, None)
             exec_params = {k: v for k, v in params.items() if k not in internal_params}
 
             # Add tool_id for metadata embedding
@@ -4026,6 +4030,15 @@ class GenerationQueue:
                     log.warning("start-frame preparation failed; using original", job_id=job.id, error=str(exc))
                 else:
                     exec_params['input_images'] = [str(crop_path), *other_images]
+
+            # Fixed-size and envelope image models: request a native size,
+            # fitting the frame to it when the first image is the edit base.
+            if size_request and 'video' not in task_type and 'audio' not in task_type:
+                size_plan = await job_sizing.plan_job_size(
+                    tool_schema, size_request, exec_params, profile_id)
+                if size_plan:
+                    # The recorded size is the image the user gets.
+                    params['width'], params['height'] = size_plan.final
 
             # Structured media params (keyframes, …) join the direct-input lineage.
             nested = await self._nested_lineage(params, tool_schema, profile_id)
@@ -4197,6 +4210,9 @@ class GenerationQueue:
                     "Metadata-only tools cannot run through the generation queue."
                 )
 
+            if size_plan and size_plan.output_crop:
+                await asyncio.to_thread(job_sizing.crop_output, actual_output_path, size_plan)
+
             # Legacy compatibility: create a result-like object for post-processing
             class ResultCompat:
                 pass
@@ -4311,6 +4327,8 @@ class GenerationQueue:
         finally:
             if crop_path is not None:
                 start_frame_crops.discard(crop_path)
+            if size_plan is not None and size_plan.prepared_path is not None:
+                start_frame_crops.discard(size_plan.prepared_path)
             try:
                 await self._cleanup_consumed_upload_files(profile_id, job.id, params if "params" in locals() else None)
             except Exception as cleanup_exc:
