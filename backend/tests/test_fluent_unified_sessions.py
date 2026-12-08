@@ -618,6 +618,15 @@ async def test_stream_persistent_fork_claude_acp_and_pydantic_ai(monkeypatch, tm
     assert acp_specs[1].resume == "acp-fork-sid-1"
     assert acp_specs[1].fork is False
 
+    # The connection now declares a Gemini key: the fork made on the sign-in is never resumed under it.
+    monkeypatch.setattr(agy_provider, "chat_env", lambda _loc, _env: {"GEMINI_API_KEY": "key-b"})
+    acp_m3: Dict[str, Any] = {}
+    "".join([d async for d in forks.stream_persistent_fork(
+        "default", 22, "Turn 3", resume_fork_id=acp_state["vendor_session_id"], fork_state=acp_state, meta_out=acp_m3,
+    )])
+    assert acp_specs[2].resume != "acp-fork-sid-1"
+    assert acp_m3["fork_mode"] != "fork_resume"
+
     # --- C) Pydantic AI / local / OpenAI: Turn 1 prefix_snapshot -> Turn 2 fork_resume ---
     seen_msgs: List[List[Dict[str, str]]] = []
 

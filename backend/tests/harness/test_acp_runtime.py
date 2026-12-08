@@ -428,6 +428,48 @@ SIGN_IN_FOR_STIMMA = ("Antigravity isn't signed in for Stimma yet. Sign in to An
                       "Settings > AI connections.")
 
 
+async def test_a_declared_gemini_api_key_runs_without_a_sign_in(client, db_session, chat, events, fake, agy_plan,
+                                                                 monkeypatch):
+    """A connection that declares GEMINI_API_KEY authenticates with it (agy needs the explicit method)."""
+    monkeypatch.setitem(agy_plan.env, "GEMINI_API_KEY", "fake-gemini-key")
+    fake.script([[{"text": "on the key"}]], signed_in=False)
+    await send(client, chat, "hi")
+    stopped = await turn_ends(events, chat)
+    assert stopped[-1]["reason"] == "completed", stopped
+    methods = [r["params"].get("methodId") for r in fake.log("authenticate")]
+    assert methods == ["gemini-api-key"]
+    assert "fake-gemini-key" not in fake.log_path.read_text()  # the key travels in the environment only
+    rows = await items(db_session, chat)
+    assert [r.message_text for r in rows if r.item_type == "assistant_message"] == ["on the key"]
+
+
+async def test_a_refused_gemini_key_never_falls_back_to_the_sign_in(client, db_session, chat, events, fake, agy_plan,
+                                                                     monkeypatch):
+    """agy refusing the session on a declared key is an error card, never a turn on the personal sign-in."""
+    monkeypatch.setitem(agy_plan.env, "GEMINI_API_KEY", "fake-gemini-key")
+    fake.script([[{"text": "must not run"}]], signed_in=True, refuse_key=True)
+    await send(client, chat, "hi")
+    stopped = await turn_ends(events, chat)
+    assert stopped[-1]["reason"] == "error"
+    assert [r["params"].get("methodId") for r in fake.log("authenticate")] == ["gemini-api-key"]
+    assert not fake.log("prompt")
+    rows = await items(db_session, chat)
+    assert "Gemini API key" in [r for r in rows if r.item_type == "error"][-1].message_text
+
+
+async def test_another_gemini_key_never_resumes_the_first_keys_session(client, db_session, chat, events, fake,
+                                                                        agy_plan, monkeypatch):
+    monkeypatch.setitem(agy_plan.env, "GEMINI_API_KEY", "fake-gemini-key-a")
+    fake.script([[{"text": "on key a"}], [{"text": "on key b"}]], signed_in=False)
+    await send(client, chat, "one")
+    await turn_ends(events, chat)
+    monkeypatch.setitem(agy_plan.env, "GEMINI_API_KEY", "fake-gemini-key-b")
+    await send(client, chat, "two")
+    await turn_ends(events, chat, count=2)
+    assert not fake.log("session/resume"), "a session made on key a resumed on key b"
+    assert len(fake.log("session/new")) == 2
+
+
 async def test_s18_signed_out_card(client, db_session, chat, events, fake):
     fake.script(signed_in=False)
     await send(client, chat, "hi")

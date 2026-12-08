@@ -55,6 +55,10 @@ from .routing import chat_route
 
 log = get_logger(__name__)
 
+# Who each persistent Antigravity fork session ran as (its sign-in, or a key's digest). The forks that
+# resume by id are kept in memory too, so this lives exactly as long as they do.
+_AGY_FORK_IDENTITY: dict[str, Optional[str]] = {}
+
 FORK_TIMEOUT_SECONDS = 600.0
 
 
@@ -889,7 +893,7 @@ async def _stream_acp_fork(
         NotReady,
         _await_uninterruptible,
         chat_store,
-        known_account,
+        session_identity,
         not_gemini,
         not_installed,
     )
@@ -916,7 +920,7 @@ async def _stream_acp_fork(
     provider = next((p for p in get_settings().llm_providers if p.id == route.provider_id), None)
     declared = agy.chat_env(located, dict(getattr(provider, "env", {}) or {}))
     store = chat_store()
-    account = known_account(agy, located)
+    account = session_identity(agy, located, declared)
 
     spec = ev.SessionSpec(
         program=str(located.path),
@@ -1450,7 +1454,7 @@ async def _run_acp_fork(
         _await_uninterruptible,
         _tools_attached,
         chat_store,
-        known_account,
+        session_identity,
         not_gemini,
         not_installed,
     )
@@ -1480,7 +1484,7 @@ async def _run_acp_fork(
     provider = next((p for p in get_settings().llm_providers if p.id == route.provider_id), None)
     declared = agy.chat_env(located, dict(getattr(provider, "env", {}) or {}))
     store = chat_store()
-    account = known_account(agy, located)
+    account = session_identity(agy, located, declared)
     bind = sessions.binding(profile_id, route.provider_id,
                             f"{store.key()}|{account or 'unknown-' + uuid.uuid4().hex}")
 
@@ -1872,7 +1876,7 @@ async def _stream_acp_persistent_fork(
         Store,
         _await_uninterruptible,
         chat_store,
-        known_account,
+        session_identity,
         not_gemini,
         not_installed,
     )
@@ -1899,7 +1903,7 @@ async def _stream_acp_persistent_fork(
     provider = next((p for p in get_settings().llm_providers if p.id == route.provider_id), None)
     declared = agy.chat_env(located, dict(getattr(provider, "env", {}) or {}))
     store = chat_store()
-    account = known_account(agy, located)
+    account = session_identity(agy, located, declared)
     bind = sessions.binding(profile_id, route.provider_id,
                             f"{store.key()}|{account or 'unknown-' + uuid.uuid4().hex}")
 
@@ -1910,6 +1914,10 @@ async def _stream_acp_persistent_fork(
 
     fallback_reason: Optional[str] = None
     can_native_fork = False
+    if resume_fork_id and _AGY_FORK_IDENTITY.get(resume_fork_id, account) != account:
+        # Made under another sign-in or key: never resumed under this one; forked or seeded afresh.
+        log.info("agy fork session made under another identity; not resumed")
+        resume_fork_id = None
     if not resume_fork_id:
         if parent_busy:
             fallback_reason = "parent_busy"
@@ -1963,6 +1971,7 @@ async def _stream_acp_persistent_fork(
         nonlocal observed_child_sid
         if sid and sid != parent_sid:
             observed_child_sid = str(sid)
+            _AGY_FORK_IDENTITY[observed_child_sid] = account
             if meta_out is not None:
                 meta_out["vendor_session_id"] = observed_child_sid
 

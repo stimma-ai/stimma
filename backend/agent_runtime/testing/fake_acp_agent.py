@@ -233,6 +233,7 @@ class Agent:
         self.pending: dict[int, asyncio.Future] = {}
         self.session_id: Optional[str] = None
         self.authenticated = False
+        self.api_key = False  # authenticated with a Gemini API key: no sign-in needed
         self.links: list[McpLink] = []
         self.model = ""
         self.effort = "medium"
@@ -299,10 +300,22 @@ class Agent:
                                       "sessionCapabilities": session_caps,
                                       "auth": {"logout": {}}, "_meta": meta},
                 "agentInfo": {"name": "Antigravity ACP Server", "version": conf.get("version", "1.5.24")},
-                "authMethods": [{"id": "oauth-personal", "name": "Log in with Google"}],
+                "authMethods": [{"id": "oauth-personal", "name": "Log in with Google"},
+                                {"id": "gemini-api-key", "name": "Gemini API key"}],
             })
         elif method == "authenticate":
             log("authenticate", params=params)
+            if params.get("methodId") == "gemini-api-key":
+                # Like agy 1.5.26: the key comes from the environment (or _meta.apiKey).
+                if os.environ.get("GEMINI_API_KEY") or (params.get("_meta") or {}).get("apiKey"):
+                    self.authenticated = True
+                    self.api_key = True
+                    await self.reply(request_id, {})
+                else:
+                    await self.reply(request_id, error={"code": -32602, "message": "GEMINI_API_KEY is not set; "
+                                                        "pass an API key in _meta.apiKey or set the GEMINI_API_KEY "
+                                                        "environment variable."})
+                return
             if conf.get("signed_in", True) in (True, "after_auth") and signed_in_here():
                 self.authenticated = True
                 await self.reply(request_id, {})
@@ -315,7 +328,8 @@ class Agent:
                         "header_names": [h.get("name") for h in s.get("headers") or []]}
                        for s in params.get("mcpServers") or []]
             signed = conf.get("signed_in", True)
-            if signed is False or not signed_in_here() or (signed == "after_auth" and not self.authenticated):
+            if conf.get("refuse_key") or not self.api_key and (signed is False or not signed_in_here()
+                                                               or (signed == "after_auth" and not self.authenticated)):
                 log(method, params=safe, servers=servers, flags=FLAGS)
                 await self.reply(request_id, error={"code": -32000, "message": "Authentication required"})
                 return

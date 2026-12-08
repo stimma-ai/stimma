@@ -849,11 +849,17 @@ class AcpSession:
         self.capabilities = session_capabilities(self)
         self._opening = True
         try:
+            on_key = uses_api_key(self.spec.declared_env)
+            if on_key:
+                await self._authenticate_with_key()
             try:
                 await self._open_session()
             except AcpError as exc:
                 if exc.code != -32000:
                     raise NotReady(harness_error(exc.message)) from exc
+                if on_key:
+                    # Never fall back to a sign-in when the connection declares a key.
+                    raise NotReady(harness_error(exc.message, KEY_REFUSED)) from exc
                 await self._authenticate(exc)
                 try:
                     await self._open_session()
@@ -960,6 +966,18 @@ class AcpSession:
             if not await self._set_option(str(mode_option.get("id")), SAFE_MODE):
                 raise NotReady(unsafe_mode(str(mode_option.get("currentValue")), "refused"))
             self.mode = SAFE_MODE
+
+    async def _authenticate_with_key(self) -> None:
+        """The connection declares a Gemini API key: agy runs on it, never on a sign-in.
+
+        agy reads the key from its environment; GEMINI_API_KEY alone isn't
+        enough, the session has to ask for that method.
+        """
+        assert self.client is not None
+        try:
+            await self.client.request("authenticate", {"methodId": API_KEY_METHOD}, timeout=AUTH_SECONDS)
+        except (AcpError, asyncio.TimeoutError) as exc:
+            raise NotReady(harness_error(getattr(exc, "message", "") or "timed out", KEY_REFUSED)) from exc
 
     async def _authenticate(self, first: AcpError) -> None:
         """agy asked for a sign-in: its own saved one is loaded this way, never a new one."""
@@ -1602,6 +1620,23 @@ def chat_store() -> Store:
     return Store(home=home, gemini_dir=str(Path(home) / ".gemini"), owned=True)
 
 
+API_KEY_METHOD = "gemini-api-key"
+KEY_REFUSED = "Antigravity didn't accept the Gemini API key. Check it in Settings > AI connections."
+
+
+def uses_api_key(declared: dict) -> bool:
+    """Whether a session runs on a Gemini API key the connection declares instead of a sign-in."""
+    return bool(declared.get("GEMINI_API_KEY"))
+
+
+def session_identity(connection, located, declared: dict) -> Optional[str]:
+    """Who a session runs as: the declared key (by a digest, so another key never resumes it), else the sign-in."""
+    if uses_api_key(declared):
+        import hashlib
+        return "key-" + hashlib.sha256(declared["GEMINI_API_KEY"].encode()).hexdigest()[:16]
+    return known_account(connection, located)
+
+
 def known_account(connection, located) -> Optional[str]:
     """The sign-in the connection last reported for this agy, if it has one cached. Never asks agy."""
     cached = getattr(connection, "_status_cache", None)
@@ -1648,7 +1683,8 @@ async def attach(actor, db_session, chat, route, prior: list) -> bool:
     declared = agy.chat_env(located, dict(getattr(provider, "env", {}) or {}))
     store = chat_store()
     # Resume only on the same profile, connection, agy folder and sign-in; an unknown sign-in never matches.
-    account = known_account(agy, located)
+    # A declared API key is the identity: only the same key resumes its sessions.
+    account = session_identity(agy, located, declared)
     bind = sessions.binding(actor.profile_id, route.provider_id,
                             f"{store.key()}|{account or 'unknown-' + uuid.uuid4().hex}")
     revision = seeding.revision(prior)
