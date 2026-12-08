@@ -1679,6 +1679,12 @@ class ChatActor:
                         turn.projection.error = event.error or errors.from_turn(
                             event.result, event.api_error_status, event.subtype, turn.rate_limited, turn.limit_hit)
                     if event.taken_in is not None:
+                        # The result lists what the turn took in. Claude Code doesn't always echo
+                        # a prompt it took (a <task-notification> prompt never comes back), and an
+                        # input left unconsumed would go out again, turn after turn.
+                        for uid in event.taken_in:
+                            if uid == turn.uid or uid in turn.sent_steers:
+                                await self._accepted(session, turn, uid)
                         turn.awaiting.difference_update(event.taken_in)
                     if turn.stopped or turn.paused:
                         break
