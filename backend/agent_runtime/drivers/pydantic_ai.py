@@ -183,11 +183,32 @@ def turn_error(exc: BaseException) -> errors.TurnError:
         return errors.TurnError("context_overflow", "This conversation no longer fits this model's context window. "
                                 "Start a new chat, or choose a model with a larger window.", raw=raw)
     typed = classify_provider_http_error(exc) if isinstance(exc, Exception) else None
+    if typed is None and _unreachable(exc):
+        typed = "provider_connection_failed", "Could not reach this service."
     if typed:
         error_type, message = typed
         resets_at = _chatgpt_limit_reset() if error_type == "chatgpt_rate_limited" else None
         return errors.TurnError(error_type, message, raw=raw, resets_at=resets_at)
     return errors.TurnError("llm_error", str(exc) or type(exc).__name__, raw=raw)
+
+
+def _unreachable(exc: BaseException) -> bool:
+    """A provider SDK's own transport failure (the connection refused, dropped or timed out), not Stimma Cloud's."""
+    import httpx
+
+    seen = 0
+    while exc is not None and seen < 5:
+        if isinstance(exc, httpx.TransportError) or type(exc).__name__ in ("APIConnectionError", "APITimeoutError"):
+            try:
+                from privacy_lockdown import is_stimma_service_url
+                request = getattr(exc, "request", None)
+                if request is not None and is_stimma_service_url(str(request.url)):
+                    return False
+            except Exception:  # noqa: BLE001 - an unknown address is a provider's
+                pass
+            return True
+        exc, seen = exc.__cause__ or exc.__context__, seen + 1
+    return False
 
 
 def _is_context_overflow(exc: BaseException) -> bool:
