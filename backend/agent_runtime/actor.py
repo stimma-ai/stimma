@@ -1761,6 +1761,8 @@ class ChatActor:
             if error is not None:
                 await errors.write(session, ws, self.chat_id, error, source_item_id=turn.source_item_id)
             await self._save_session(session)
+        if not turn.paused:
+            await self._apply_chat_move(turn.driver)
         if queue_items is not None:
             await ws.broadcast("chat_queue_updated", {
                 "chat_id": self.chat_id, "items": queue_items, "queue_version": queue_version,
@@ -1775,6 +1777,27 @@ class ChatActor:
             await ws.broadcast("agent_stopped", {"chat_id": self.chat_id, "reason": "completed"})
         if requeued and not self.stopped:
             self.wake.set()
+
+    async def _apply_chat_move(self, driver: str) -> None:
+        """The move into another project the agent asked for (``library`` ``move_chat``), now its turn is over.
+
+        Not while a call of the chat still runs: it works in the chat's
+        folder, so the move waits for a later turn's end. The folder moves, so
+        a vendor's session (its working directory the old folder) starts
+        afresh next turn, seeded from the chat.
+        """
+        from agent.v2.service import apply_pending_chat_move, pending_chat_move
+
+        if pending_chat_move(self.chat_id) is None or ledger.running_for_chat(self.key):
+            return
+        try:
+            moved = await apply_pending_chat_move(self.chat_id, _ws())
+        except Exception:  # noqa: BLE001 - the turn still ends
+            log.exception("couldn't move the chat into its project", chat=self.chat_id)
+            return
+        if moved:
+            await self.close()
+            await self._start_afresh(driver)
 
     async def _start_afresh(self, driver: str) -> None:
         """The next turn starts a new vendor session (seeded from the chat), not a resume of this one.
