@@ -129,8 +129,11 @@ const {
 } = useMediaApi()
 const { slideshowActive } = useTabNavigation()
 
-// Get saved view ID from route
-const savedViewId = computed(() => parseInt(route.params.id))
+// This instance's saved view. KeepAlive caches one page per view id, so read it
+// once: following the live route would make a hidden page load whichever view
+// was opened next, and reload its own (dropping edits and scroll) on return.
+const ownViewId = parseInt(route.params.id)
+const savedViewId = computed(() => ownViewId)
 const savedViewName = ref('')
 const savedViewProjectId = ref(null)
 
@@ -281,13 +284,6 @@ watch(showSaveAsModal, (isOpen) => {
     nextTick(() => {
       saveAsInput.value?.focus()
     })
-  }
-})
-
-// Watch for route changes to reload different saved view
-watch(() => route.params.id, async (newId) => {
-  if (newId && !initializing.value && route.name === 'saved-view') {
-    await loadSavedView()
   }
 })
 

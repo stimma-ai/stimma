@@ -690,6 +690,10 @@ const slideshowItems = computed(() => (
 ))
 
 let collectionLoadSequence = 0
+// This instance's collection. KeepAlive caches one view per collection id, so
+// read it once: following the live route made a hidden collection reload
+// whatever :id the next screen had (a chat, a flow, another collection).
+const ownCollectionId = Number(route.params.id)
 
 async function loadCollection() {
   // Only show loading spinner on initial load, not on refreshes
@@ -699,7 +703,7 @@ async function loadCollection() {
   // so a slow reply for the previous collection never replaces the one now open.
   const sequence = ++collectionLoadSequence
   try {
-    const next = await getCollection(Number(route.params.id))
+    const next = await getCollection(ownCollectionId)
     if (sequence !== collectionLoadSequence) return
     collection.value = next
     editedName.value = collection.value.name || ''
@@ -1946,8 +1950,6 @@ async function createSectionFromDrop(event) {
     dragState.removeFromCollectionHover = false
   }
 }
-
-watch(() => route.params.id, loadCollection)
 
 const unsubCollectionChanged = on('collection_items_changed', (data) => {
   if (data.collection_id === collection.value?.id) loadCollection()

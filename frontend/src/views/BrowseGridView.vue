@@ -249,7 +249,7 @@
 defineOptions({
   name: 'BrowseGridView'
 })
-import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
+import { ref, computed, onMounted, onUnmounted, onActivated, nextTick, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import FilterBar from '../components/FilterBar.vue'
 import PageHeader from '../components/ui/PageHeader.vue'
@@ -2176,26 +2176,17 @@ onMounted(async () => {
   }
 })
 
-// Determine which route name this instance should respond to
-const myRouteName = computed(() => props.isTrashMode ? 'trash' : 'browse')
-
-// Watch for when this view becomes visible by watching the route
-// Skip when using external filters (e.g., SavedViewPage) - the parent manages lifecycle
-if (!useExternalFilters) {
-  watch(
-    () => route.name,
-    async (newRouteName, oldRouteName) => {
-      // Double-check: skip for external filters (belt-and-suspenders for HMR/KeepAlive)
-      if (useExternalFilters) return
-      const isNavigatingToMe = newRouteName === myRouteName.value && oldRouteName !== myRouteName.value
-
-      // Navigated TO this view - reload data
-      if (isNavigatingToMe && !initializing.value) {
-        await loadMedia()
-      }
-    }
-  )
-}
+// Coming back to a cached browser keeps it exactly as it was left: same grid,
+// scroll, loaded tiles, filters and slideshow. WebSocket events keep it current
+// while hidden; a silent refresh only catches anything they missed, and leaves
+// the grid alone when nothing changed. (A full loadMedia here unmounted the
+// grid while it refetched, which dropped every loaded tile and the scroll.)
+let activatedOnce = false
+onActivated(() => {
+  if (!activatedOnce) { activatedOnce = true; return }
+  if (useExternalFilters || initializing.value || slideshowState.active) return
+  void softReloadMedia()
+})
 
 // Handle settings loaded - reload filters now that bundle_id is available
 // This fixes the timing issue where filters are loaded before settings

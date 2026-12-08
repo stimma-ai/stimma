@@ -245,7 +245,10 @@
       <div v-scroll-guard class="flex-1 min-h-0 overflow-hidden flex flex-col relative">
         <router-view v-slot="{ Component, route }">
           <KeepAlive :max="20">
-            <component :is="Component" :key="getComponentKey(route)" />
+            <component :is="Component" v-if="!isBrowserRoute(route)" :key="getComponentKey(route)" />
+          </KeepAlive>
+          <KeepAlive :max="12">
+            <component :is="Component" v-if="isBrowserRoute(route)" :key="getComponentKey(route)" />
           </KeepAlive>
         </router-view>
         <ChatDock />
@@ -291,8 +294,14 @@
         <router-view v-slot="{ Component, route }">
           <!-- Keep views alive to preserve state when navigating between tabs -->
           <!-- Use unique keys so each tool/chat gets its own cached instance -->
+          <!-- Browser screens (Assets, Trash, saved views, collections,
+               projects) get their own cache, so a run of tool tabs, chats
+               and editors can't push them out: each stays a persistent tab. -->
           <KeepAlive :max="20">
-            <component :is="Component" :key="getComponentKey(route)" />
+            <component :is="Component" v-if="!isBrowserRoute(route)" :key="getComponentKey(route)" />
+          </KeepAlive>
+          <KeepAlive :max="12">
+            <component :is="Component" v-if="isBrowserRoute(route)" :key="getComponentKey(route)" />
           </KeepAlive>
         </router-view>
         <!-- Chats shown small: they follow you across the app -->
@@ -590,6 +599,12 @@ const contextTabIds = computed(() => allTabs.value.filter(tab => belongsToContex
 
 // Generate a unique component key for each route
 // For tools and chats, include the ID so each gets its own cached instance
+const BROWSER_ROUTES = new Set(['browse', 'trash', 'saved-view', 'collection-detail'])
+function isBrowserRoute(route) {
+  const name = typeof route.name === 'string' ? route.name : ''
+  return BROWSER_ROUTES.has(name) || name.startsWith('project-')
+}
+
 function getComponentKey(route) {
   if (route.name === 'tool') {
     const projectId = route.query.project_id
