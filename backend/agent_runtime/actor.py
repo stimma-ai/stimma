@@ -1543,9 +1543,6 @@ class ChatActor:
         if kind is None and seed_items:
             parts.append(seeding.seed_text(seed_items))
         extra = []
-        unknown = await intents.outcome_unknown(session, self.chat_id)
-        if unknown:
-            extra.append(intents.describe_unknown(unknown))
         # An approved call's result goes out with its answer, not in this list.
         approvals = {inputs.payload(r).get("job_id") for r in batch if r.kind == "answer"} - {None}
         undelivered, told = await _undelivered_receipts(session, self.chat_id, exclude=approvals)
@@ -2157,11 +2154,98 @@ async def settle_at_startup(*, queue=None) -> list[tuple[str, int]]:
                 from .scoped import settle_at_startup as settle_scoped
                 await settle_scoped(session)
             async with db.async_session_maker() as session:
-                await settle_lost_jobs(session, profile_id)
-                await intents.reconcile(session)
+                try:
+                    await _mark_unanswered(session)
+                except Exception:  # noqa: BLE001 - a missing card never blocks recovery
+                    await session.rollback()
+                    log.exception("couldn't mark messages a restart left unanswered")
+                lost = await settle_lost_jobs(session, profile_id)
+                unknown = await intents.reconcile(session)
+                try:
+                    await _tell_lost(session, lost, unknown)
+                except Exception:  # noqa: BLE001 - as above
+                    await session.rollback()
+                    log.exception("couldn't tell chats what a restart lost")
                 await inputs.requeue_all_sent(session)
                 pending += [(profile_id, chat_id) for chat_id in await inputs.chats_with_queued(session)]
     return pending
+
+
+async def _mark_unanswered(session) -> None:
+    """A turn the last process ended mid-way gets a card, so the chat doesn't just sit there.
+
+    Found by what it left last: a message the model had taken in, or a call
+    with no result (unless the chat waits on the user). The turn is gone; a
+    harness that took the message in may have recorded it, so it isn't sent
+    again on its own.
+    """
+    from database import ChatItem, RuntimeInput, RuntimeJob
+    from sqlalchemy import func, select
+
+    newest = (select(func.max(ChatItem.id)).where(ChatItem.chat_id == RuntimeInput.chat_id)
+              .correlate(RuntimeInput).scalar_subquery())
+    rows = list((await session.execute(select(RuntimeInput.chat_id, RuntimeInput.source_item_id).where(
+        RuntimeInput.state == "consumed", RuntimeInput.deleted_at.is_(None),
+        RuntimeInput.source_item_id.is_not(None), RuntimeInput.source_item_id == newest))).all())
+    last_call = (select(func.max(ChatItem.id)).where(ChatItem.chat_id == RuntimeJob.chat_id)
+                 .correlate(RuntimeJob).scalar_subquery())
+    calls = (await session.execute(select(ChatItem.chat_id, ChatItem.id).join(
+        RuntimeJob, (RuntimeJob.chat_id == ChatItem.chat_id) & (RuntimeJob.tool_use_id == ChatItem.tool_call_id)).where(
+        ChatItem.item_type == "tool_call", ChatItem.id == last_call, RuntimeJob.deleted_at.is_(None),
+        RuntimeJob.state.in_(("admitted", "running", "cancelled", "interrupted"))))).all()
+    for chat_id, item_id in calls:
+        if await admission.open_pause(session, chat_id) is None:
+            rows.append((chat_id, item_id))
+    for chat_id, item_id in dict(rows).items():
+        errors.add(session, chat_id, errors.restart_interrupted(), source_item_id=item_id)
+    if rows:
+        await session.commit()
+
+
+async def _tell_lost(session, lost_job_ids: list[int], unknown: list) -> None:
+    """What a restart lost, told once: a notification per chat, shown now and sent with its next message.
+
+    A background run's own notification will never come; a call that was
+    running has no result; a generation that was running may or may not
+    have finished (and been charged). Each chat gets one notice, held, so it
+    goes out with the next message instead of starting a turn by itself.
+    """
+    from database import RuntimeJob
+    from sqlalchemy import select
+
+    from agent.v2 import background as bg
+
+    from .chats import add_notification
+
+    jobs = (await session.execute(select(RuntimeJob).where(RuntimeJob.id.in_(lost_job_ids)))).scalars().all() \
+        if lost_job_ids else []
+    chats: dict[int, dict] = {}
+    for job in jobs:
+        entry = chats.setdefault(job.chat_id, {"parts": [], "task": None})
+        if job.bg_id:
+            try:
+                label = str((json.loads(job.args_json or "{}") or {}).get("label") or "").strip()
+            except (ValueError, TypeError, AttributeError):
+                label = ""
+            entry["parts"].append(bg.lost_notification_text(job.bg_id, label))
+            entry["task"] = entry["task"] or {"id": job.bg_id, "label": label, "state": "interrupted"}
+        else:
+            entry["parts"].append(
+                f"<task-notification>\nThe {job.tool_name} call {job.tool_use_id or ''} was interrupted: the "
+                "Stimma server restarted while it was running, and it has no result. Check what's in the chat "
+                "before running it again.\n</task-notification>")
+    by_chat: dict[int, list] = {}
+    for intent in unknown:
+        by_chat.setdefault(intent.chat_id, []).append(intent)
+    for chat_id, found in by_chat.items():
+        chats.setdefault(chat_id, {"parts": [], "task": None})["parts"].append(
+            f"<task-notification>\n{intents.describe_unknown(found)}\n</task-notification>")
+    for chat_id, entry in chats.items():
+        item, row = add_notification(session, chat_id, {"text": "\n".join(entry["parts"]), "task": entry["task"]})
+        row.state = "held"
+        await session.flush()
+        row.source_item_id = item.id
+    await session.commit()
 
 
 async def sweep_after_startup() -> None:

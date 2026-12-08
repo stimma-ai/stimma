@@ -868,18 +868,25 @@ async def test_s28_outside_start_runs_on_the_actor_and_survives_takeover(client,
 
 async def test_s35_unknown_generation_outcomes_reach_the_model_and_are_not_resubmitted(client, db_session, local_chat,
                                                                                        events, fake):
+    from agent_runtime.actor import settle_at_startup
     from database import RuntimeIntent
 
+    # Submitted when the process died; the queue no longer has the job.
     async with db_session() as session:
         session.add(RuntimeIntent(chat_id=local_chat, intent_id="gen-lost-1", generation_job_id=4242,
-                                  state="outcome_unknown"))
+                                  state="submitted"))
         await session.commit()
-    fake.script(Reply(text="I'll ask before retrying."))
+    await settle_at_startup()
+    fake.script(Reply(text="I'll ask before retrying."), Reply(text="Anything else?"))
     await send(client, local_chat, "did my render finish?")
     await turn_ends(events, local_chat)
     request = fake.main_requests()[-1]
     assert "generation jobs 4242" in request.raw and "ask before retrying" in request.raw
     assert not await jobs(db_session, local_chat)
+    # Told once: the notice is history from here on, not news on every turn.
+    await send(client, local_chat, "ok")
+    await turn_ends(events, local_chat, count=2)
+    assert fake.main_requests()[-1].raw.count("generation jobs 4242") == 1
 
 
 async def test_the_same_call_repeated_is_nudged_then_paused(client, db_session, local_chat, events, fake):

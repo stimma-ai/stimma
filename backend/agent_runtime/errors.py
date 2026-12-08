@@ -39,6 +39,11 @@ def stalled(who: str, seconds: float) -> TurnError:
                      raw=f"no activity for {int(seconds)} s")
 
 
+def restart_interrupted() -> TurnError:
+    """Stimma quit or crashed while this turn ran; the turn is gone."""
+    return TurnError("restart_interrupted", "Stimma restarted before this turn finished. Try again.")
+
+
 def call_stalled(tool_name: str, seconds: float) -> TurnError:
     """A call still running after its turn ended made no progress within its limit, so it was stopped."""
     return TurnError("call_stalled", f"A {tool_name} call was still running {int(seconds // 60)} minutes after "

@@ -289,12 +289,14 @@ ledger = Ledger()
 async def settle_lost_jobs(session: AsyncSession, profile_id: str) -> list[int]:
     """After a restart: the profile's jobs that were still running are interrupted. Returns their ids.
 
-    Their generations are reconciled separately (``intents.reconcile``); a
-    job's own receipt, if it was written, stands.
+    A job running in the background (``detached``) lived only in the old
+    process too. Their generations are reconciled separately
+    (``intents.reconcile``); a job's own receipt, if it was written, stands.
     """
     from database import RuntimeJob
     rows = (await session.execute(
-        select(RuntimeJob).where(RuntimeJob.state.in_(("admitted", "running")), RuntimeJob.deleted_at.is_(None))
+        select(RuntimeJob).where(RuntimeJob.state.in_(("admitted", "running", "detached")),
+                                 RuntimeJob.deleted_at.is_(None))
     )).scalars().all()
     for row in rows:
         if ledger.running(profile_id, row.id) is not None:
