@@ -313,6 +313,26 @@ uses the app's HTML exporter to embed the layout bundle's fonts and images.
 Include that file instead of a raw workspace HTML file with unresolved resources.
 The authored print CSS stays with the application; it does not inherit the guide.
 
+## Fluent vocabulary (`vocab/`)
+
+Fluent's lists (hair colors, lighting, rooms, the kinds of slot, the country table) are data in
+the first-party `stimma-essentials` pack's `vocab/` folder. `vocab/manifest.json` holds `schema`
+(the file format, `SCHEMA` in `prompt_programs/vocab_source.py`), `release` (a whole number,
+bumped on every change), `tree_sha` (a hash of every JSON file but the manifest) and the
+top-level `namespaces`.
+
+The app bundles a pinned snapshot in `backend/prompt_programs/vocab/`. Each profile chooses its
+base whole: the dev stimpacks copy (`stimma stimpacks dev`; live), else its installed essentials
+when the schema is one the app reads, the release is not older than the snapshot's, the files
+match `tree_sha` and the tree loads strictly, else the snapshot. `GET
+/api/prompt-programs/vocabulary` reports the choice under `base`. `STIMMA_VOCAB_ROOTS`
+(separated like PATH) adds roots after the base for development and evals.
+
+Change the lists in stimma-essentials, then `stimma vocab release <vocab dir>`, publish the pack
+(`stimmacloud stimpacks publish stimma-essentials`), and `stimma vocab sync <vocab dir>` to
+refresh the app's snapshot. Never edit the snapshot by hand; a test checks its `tree_sha`.
+Other packs' `vocab/` folders are not loaded yet.
+
 ## Developing and testing
 
 ### Without a source checkout (packaged app)

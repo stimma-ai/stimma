@@ -68,10 +68,13 @@ A list may name one of its local facets as the one it is browsed by ("browse": "
 value sits in exactly one part of it, and the chooser opens on a row per part (descent's world
 regions), each leading to its values. Its declared groups then aren't offered as chips.
 
-More roots can be added after the built-in one (roots(): STIMMA_VOCAB_ROOTS). A later root may
-add lists, values to a list ("extend": true), kinds and additions to a kind, tables and entries;
-what would replace something already there is skipped and logged (load). The schema for pack
-authors is in stimma-plans active/fluent-ship/VOCAB_SCHEMA.md.
+The lists' source of truth is the stimma-essentials stimpack's `vocab/`; `vocab/` here is the
+app's pinned snapshot of it (`stimma vocab sync`). Each profile's base is chosen whole: the dev
+stimpacks copy, else the profile's installed copy when it is complete and not older, else the
+snapshot (vocab_source.py). More roots can be added after the base (roots(): STIMMA_VOCAB_ROOTS).
+A later root may add lists, values to a list ("extend": true), kinds and additions to a kind,
+tables and entries; what would replace something already there is skipped and logged (load).
+The schema for pack authors is in stimma-plans active/fluent-ship/VOCAB_SCHEMA.md.
 """
 
 from __future__ import annotations
@@ -81,7 +84,7 @@ import json
 import random
 import re
 from dataclasses import dataclass, field, replace
-from functools import cached_property, lru_cache
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -426,6 +429,7 @@ class Vocabulary:
     kinds: Dict[str, Any] = field(default_factory=dict)               # id -> kinds.Kind (kinds/*.json)
     tables: Dict[str, Any] = field(default_factory=dict)              # id -> kinds.Table (contexts/*.json)
     problems: Tuple[str, ...] = ()                                     # what a later root had skipped (logged)
+    base: Dict[str, Any] = field(default_factory=dict)                 # where the profile's base came from (vocab_source)
 
     def kind(self, kid: Any) -> Optional[Any]:
         return self.kinds.get(str(kid or ""))
@@ -524,7 +528,7 @@ class Vocabulary:
     def to_dict(self) -> Dict[str, Any]:
         """The whole tree, for the dev browser."""
         return {
-            "version": self.version, "facets": self.facets, "defaults": self.defaults, "context": self.context,
+            "version": self.version, "base": self.base, "problems": list(self.problems), "facets": self.facets, "defaults": self.defaults, "context": self.context,
             "nodes": [vars(n) for n in sorted(self.nodes.values(), key=lambda n: n.id)],
             "leaves": [{
                 "id": lf.id, "label": lf.label, "description": lf.description, "pos": lf.pos, "frame": lf.frame,
@@ -735,16 +739,14 @@ def _browse(lid: str, leaf: Leaf, facet: str) -> str:
 
 
 KINDS_DIR, CONTEXTS_DIR = "kinds", "contexts"   # reserved folders of a root: kinds of slot and context tables
-ROOTS_ENV = "STIMMA_VOCAB_ROOTS"                # more vocabulary roots, after the built-in one (separated like PATH)
+ROOTS_ENV = "STIMMA_VOCAB_ROOTS"                # more vocabulary roots, after the base (separated like PATH)
 
 
 def roots() -> Tuple[Path, ...]:
-    """The vocabulary's roots in order: the built-in tree, then each directory STIMMA_VOCAB_ROOTS
-    lists. The one seam a pack's vocabulary goes in by (a stimpack's `vocab/` folder would be
-    added here once the vocabulary is scoped per profile)."""
-    import os
-    extra = [Path(x).expanduser() for x in os.environ.get(ROOTS_ENV, "").split(os.pathsep) if x.strip()]
-    return (ROOT, *extra)
+    """The bundled snapshot, then each directory STIMMA_VOCAB_ROOTS lists (a profile's own base
+    may be its essentials pack instead: vocabulary())."""
+    from prompt_programs.vocab_source import extra_roots
+    return (ROOT, *extra_roots())
 
 
 class _Problems:
@@ -774,8 +776,10 @@ def _read(p: Path, h: Any, rel: Path, bad: _Problems, strict: bool) -> Optional[
 
 
 def _list_files(root: Path) -> List[Path]:
+    from prompt_programs.vocab_source import MANIFEST, SOURCE
     return [p for p in sorted(root.rglob("*.json"))
-            if p.relative_to(root).parts[0] not in (KINDS_DIR, CONTEXTS_DIR) and p.relative_to(root).name != "facets.json"]
+            if p.relative_to(root).parts[0] not in (KINDS_DIR, CONTEXTS_DIR)
+            and p.relative_to(root).as_posix() not in ("facets.json", MANIFEST, SOURCE)]
 
 
 def _built(lid: str, d: Dict[str, Any]) -> Leaf:
@@ -993,9 +997,19 @@ def load(roots: Sequence[Path] = (ROOT,)) -> Vocabulary:
                       problems=tuple(bad.items))
 
 
-@lru_cache(maxsize=1)
-def vocabulary() -> Vocabulary:
-    return load(roots())
+def vocabulary(profile_id: Optional[str] = None) -> Vocabulary:
+    """The vocabulary for a profile (default: the one in context): its essentials base and the
+    STIMMA_VOCAB_ROOTS extras, cached and re-checked every couple of seconds (vocab_source)."""
+    from prompt_programs.vocab_source import vocabulary_for
+    return vocabulary_for(profile_id)
+
+
+def _cache_clear() -> None:
+    from prompt_programs.vocab_source import invalidate
+    invalidate()
+
+
+vocabulary.cache_clear = _cache_clear   # type: ignore[attr-defined]
 
 
 def given_families(cls: str, values: Sequence[str]) -> Dict[str, Tuple[str, ...]]:

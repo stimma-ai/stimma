@@ -439,6 +439,12 @@ def _invalidate_cache(profile_id: Optional[str] = None) -> None:
         _cache.pop(profile_id, None)
     else:
         _cache.clear()
+    try:
+        # Fluent's vocabulary comes from stimma-essentials: re-choose it with the packs.
+        from prompt_programs.vocab_source import invalidate
+        invalidate(profile_id)
+    except Exception:
+        pass
 
 
 def get_user_stimpacks_dir(profile_id: Optional[str] = None) -> Path:

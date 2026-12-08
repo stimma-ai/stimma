@@ -1,0 +1,4 @@
+This directory is a vendored snapshot of the vocabulary in the stimma-essentials stimpack
+(https://github.com/stimma-ai/stimma-skills, stimma-essentials/vocab), licensed under the
+Apache License, Version 2.0. SOURCE.json names the release and commit it was copied from.
+Do not edit it here: change the pack, then run `stimma vocab sync`.

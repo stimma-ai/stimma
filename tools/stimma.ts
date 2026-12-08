@@ -614,6 +614,9 @@ Commands:
   stimpacks dev --off    Clear the dev stimpacks override
   stimpacks validate PATH...  Validate stimpack directories with the real loader
                       (skills, environments, lib modules; non-zero exit on errors)
+  vocab check [PATH]  Check Fluent's vocabulary (default: sibling stimma-skills essentials)
+  vocab release [PATH]  In stimma-essentials: stamp tree_sha, bump release if it changed
+  vocab sync [PATH]   Copy essentials' vocab/ into the app's bundled snapshot
   backup          Create timestamped local snapshot (source backend must be stopped)
   lint backend    Run ruff over the backend (undefined names, syntax errors)
   lint desktop    Type-check the Electron shell
@@ -2803,6 +2806,19 @@ async function main(): Promise<void> {
     case "stimpacks": {
       await commandStimpacks(args.slice(1), bundleId, sandbox);
       break;
+    }
+
+    case "vocab": {
+      // Fluent's vocabulary: stimma-essentials' vocab/ is the source, backend/prompt_programs/vocab the snapshot.
+      const sub = args[1];
+      if (!["check", "release", "sync"].includes(sub ?? "")) {
+        console.error("Usage: stimma vocab {check|release|sync} [path to stimma-essentials/vocab]");
+        Deno.exit(1);
+      }
+      const target = args[2] ? resolve(args[2]) : join(repoRoot, "..", "stimma-skills", "stimma-essentials", "vocab");
+      const code = await run("uv", ["run", "python", "-m", "prompt_programs.vocab_tool", sub, target],
+        { cwd: join(repoRoot, "backend"), check: false });
+      Deno.exit(code);
     }
 
     case "tag": {
