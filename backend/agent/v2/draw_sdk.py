@@ -670,7 +670,7 @@ class StimmaDrawAPI:
         if key in by_family:
             return _format_family_help(key, by_family[key])
 
-        if key in _BUBBLE_TOPICS:
+        if key.removeprefix("family:").strip() in _BUBBLE_TOPICS:
             bubble_doc = _format_bubble_help()
             if bubble_doc is not None:
                 return bubble_doc

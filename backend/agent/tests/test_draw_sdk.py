@@ -1212,6 +1212,7 @@ assert "Signature: p.bubble(" in bubble_doc
 assert "Signature: dd.bubble_path(" in bubble_doc
 assert "thought" in bubble_doc
 assert stimma.draw.help("bubbles") == bubble_doc
+assert stimma.draw.help("family:bubbles") == bubble_doc
 
 miss = stimma.draw.help("smok")
 assert "Unknown drawing topic" in miss
