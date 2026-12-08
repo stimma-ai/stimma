@@ -1121,6 +1121,11 @@ class StimmaLibraryAPI:
         trim=, padding=, extrude=, scale=, power_of_two=, background=,
         image_format=, walk=, sizes=[...]). Zips are unpacked into a folder
         named after the export so the manifest sits beside the files.
+
+        Prints with a physical size and layouts also take ``"print-pdf"``: a
+        print-shop PDF at the trim size plus bleed with crop marks (options
+        ``bleed=`` in inches, default 0.125; ``crop_marks=``; ``dpi=`` 300 or
+        600 for prints).
         """
         import asyncio as _asyncio
 
@@ -1137,6 +1142,8 @@ class StimmaLibraryAPI:
         item = await self._sdk.session.get(_MediaItem, media_id)
         if item is None or item.deleted_at is not None:
             raise LookupError(f"No library media {media_id}")
+        if format == "print-pdf":
+            return [str(await self._export_print_pdf(item, **options))]
         if not is_sprite_format(item.file_format):
             raise ValueError(
                 f"export() supports sprite documents; media {media_id} is a {item.file_format}. "
@@ -1154,6 +1161,48 @@ class StimmaLibraryAPI:
         else:
             out_dir = self._sdk.workspace_dir
         return [str(p) for p in unpack_export(result, out_dir)]
+
+    async def _export_print_pdf(self, item: Any, *, bleed: float | None = None, crop_marks: bool = True,
+                                dpi: float | None = None) -> Path:
+        from core.profile_context import get_current_profile
+        from print_shop import PrintShopError
+        from print_shop_export import layout_print_pdf, scalable_print_pdf
+        from scalable_image_bundle import ScalableSourceMissingInputError, load_scalable_source
+
+        if item.file_format == "stimmalayout":
+            if dpi is not None:
+                raise ValueError("print-pdf keeps a layout as vector art; dpi= applies to prints only")
+            result = await layout_print_pdf(item, bleed_in=bleed, crop_marks=crop_marks)
+        else:
+            from scalable_image_bundle import load_print_edits
+
+            if await load_print_edits(self._sdk.session, item.id, get_current_profile()) is not None:
+                raise ValueError(
+                    "This print has edits from the image editor, so it can't be exported for a print shop yet. "
+                    "Re-render it with stimma.draw (fold the edits into the program) and export that."
+                )
+            try:
+                loaded = await load_scalable_source(self._sdk.session, item.id, get_current_profile())
+            except ScalableSourceMissingInputError as exc:
+                raise ValueError(f"This print cannot be re-rendered: {exc}") from exc
+            if loaded is None:
+                raise ValueError(
+                    f"print-pdf exports prints and layouts; media {item.id} is a plain {item.file_format} image"
+                )
+            try:
+                result = await scalable_print_pdf(self._sdk.session, item, loaded, bleed_in=bleed,
+                                                  crop_marks=crop_marks, dpi=dpi)
+            except PrintShopError as exc:
+                raise ValueError(str(exc)) from exc
+        out = self._sdk.workspace_dir / result.filename
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(result.data)
+        w, h = result.trim_in
+        print(f"[print-pdf] {out.name}: {w:g} x {h:g} in trim, {result.bleed_in:g} in bleed"
+              f"{', crop marks' if crop_marks else ''}")
+        for warning in result.warnings:
+            print(f"[print-pdf] warning: {warning}")
+        return out
 
     async def lineage(self, media_id: int | None = None, *, media_ids: list[int] | None = None,
                       direction: str = "parents", relationship: str = "derived",

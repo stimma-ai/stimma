@@ -379,7 +379,7 @@ back to by_hash when only the hash survived. Returns the same record as get().""
     "library.export": SDKMethodHelp(
         name="library.export",
         signature="await stimma.library.export(media_id: int, format: str, **options)",
-        summary="Export a sprite document for a game engine, as frames, or as a preview.",
+        summary="Export a sprite for a game engine, or a print or layout as a print-shop PDF.",
         details="""\
 Same writers as the Export dialog. Formats: atlas-hash (Phaser/Pixi), atlas-array,
 godot, unity, unreal, gamemaker, rpgmaker, defold, libgdx, cocos2d, frames,
@@ -389,7 +389,15 @@ image_format=, walk=, sizes=[...]. Files land in the workspace (zips unpacked
 into a folder with manifest.json) and the paths are returned — save them with
 library.save(path=..., sources=[sprite_media_id]) when the user wants to keep them.
 Example:
-  paths = await stimma.library.export(sprite.media_id, "godot")""",
+  paths = await stimma.library.export(sprite.media_id, "godot")
+
+Prints with a physical size and layouts: "print-pdf" is the file to send to a
+print shop: one page at the trim size plus bleed (bleed= in inches, default 0.125),
+crop marks (crop_marks=False to leave them off), RGB. Prints re-render at dpi=300
+(or 600) and draw their own bleed; a layout stays vector and its bleed repeats
+its edge. Warnings about text near the trim or art that stops at the trim are
+printed; fix the program and export again.
+  [pdf] = await stimma.library.export(card_media_id, "print-pdf")""",
         group="library",
         is_async=True,
     ),
@@ -759,7 +767,7 @@ Example:
     ),
     "draw.preview": SDKMethodHelp(
         name="draw.preview",
-        signature="await stimma.draw.preview(file, props=None, *, seed=None, t=None, width=None, height=None, dpi=None, long_edge=None, region=None, only=None, out=None, fonts=None) -> DrawResult",
+        signature="await stimma.draw.preview(file, props=None, *, seed=None, t=None, width=None, height=None, dpi=None, long_edge=None, region=None, only=None, out=None, fonts=None, bleed=None) -> DrawResult",
         summary="Fast draft render of a workspace .py print program to a workspace PNG (does not save to library).",
         details="""\
 Writes a fast preview PNG (default 768px long edge) for visual inspection with view_image.
@@ -772,7 +780,16 @@ Workflow:
   4. Iterate with edit_file + preview until it looks right, then call stimma.draw.render(...).
 
 Do not import doodla inside run_code or pass inline code strings — always pass a workspace .py path.
-Specify "file.py:func_name" when a file defines multiple @dd.program functions.""",
+Specify "file.py:func_name" when a file defines multiple @dd.program functions.
+
+Pieces that get printed and cut (cards, invitations, flyers, posters with a physical
+size) need a bleed: draw backgrounds and anything meant to run off the edge over
+p.bleed_box, not the trim (p.background() already covers it), and keep text and
+key art inside p.safe_box, 0.125 in inside the trim. bleed=True previews the
+print-shop render: the picture grows by 0.125 in on each side, and
+r.facts["print"] lists text closer to the trim than that and edges where the art
+stops at the trim (r.warnings says the same). The file for the print shop comes
+from stimma.library.export(media_id, "print-pdf") once the print is saved.""",
         group="draw",
         is_async=True,
     ),
