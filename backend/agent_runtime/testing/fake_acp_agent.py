@@ -142,7 +142,11 @@ def remember_session(session_id: str) -> None:
 
     with open(SCRIPT + ".sessions.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        Path(SCRIPT + ".sessions").write_text(json.dumps(sorted(known_sessions() | {session_id})))
+        # Replace the file whole: known_sessions() reads without the lock, and an
+        # in-place rewrite lets a parallel reader see it empty and forget every session.
+        tmp = Path(f"{SCRIPT}.sessions.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(sorted(known_sessions() | {session_id})))
+        os.replace(tmp, SCRIPT + ".sessions")
 
 
 def store_dir() -> Path:
