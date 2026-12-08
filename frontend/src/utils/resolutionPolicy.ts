@@ -12,6 +12,10 @@
  * hops all go through it so the same inputs always give the same answer.
  */
 import { detectResolutionControls, snapDimsToGrid } from './resolutionControls.ts'
+import {
+  cropLevels, cropWaste, editLevels, envelopeFromSchema, fitEnvelope, levelByTier, planEdit, planFinalSize, planJob,
+  type Pair, type SizeLevel,
+} from './sizing.ts'
 
 /**
  * One "megapixel" here is 1024×1024, the unit models are described in:
@@ -41,8 +45,11 @@ export interface ImageDims {
 }
 
 export interface ResolvedResolution {
+  /** Size to request: the target the job is planned from. */
   width: number
   height: number
+  /** Size of the finished image (after any crop). Shown to the user. */
+  output: Pair
   /** Display label for the shape ('3:4', or '~3:4' when only close). */
   ratioLabel: string
   /** Chip that should light up, if any ratio choice is within tolerance. */
@@ -66,6 +73,16 @@ export interface TierGroup {
 }
 
 type SchemaProps = Record<string, any> | null | undefined
+
+export interface ResolveOptions {
+  /**
+   * The job is an image planned by the shared sizing rules (the backend queue
+   * plans it from the target and the frame). List tools then offer shapes a
+   * minor crop can serve and size levels per shape, and the output is the
+   * planned final size. Video keeps the model's native pairs.
+   */
+  planned?: boolean
+}
 
 export function ratioValue(ratio: string): number {
   const [a, b] = ratio.split(':').map(Number)
@@ -171,8 +188,9 @@ export function megapixelBounds(props: SchemaProps, ratio: number): { min: numbe
   const hiH = Math.min(maxH, maxW / r)
   const loW = Math.max(minW, minH * r)
   const loH = Math.max(minH, minW / r)
-  const max = (hiW * hiH) / MP_UNIT
-  const min = Math.min((loW * loH) / MP_UNIT, max)
+  const env = envelopeFromSchema(p)
+  const max = Math.min((hiW * hiH), env?.maxPixels ?? Infinity) / MP_UNIT
+  const min = Math.min(Math.max(loW * loH, env?.minPixels ?? 0) / MP_UNIT, max)
   return { min, max }
 }
 
@@ -209,15 +227,120 @@ function withDefaultStep(props: SchemaProps): Record<string, any> {
   return { ...p, width: fix(p.width), height: fix(p.height) }
 }
 
+function ratioPair(ratio: string): Pair {
+  const [a, b] = ratio.split(':').map(Number)
+  return a > 0 && b > 0 ? [a, b] : [1, 1]
+}
+
+/**
+ * Shapes a fixed-size tool can make: its native shapes, plus the common
+ * shapes a minor crop (at most 10% thrown away) can serve. Narrowest first.
+ */
+export function plannedShapes(allowed: [number, number][]): string[] {
+  const shapes = new Map<string, number>()
+  for (const g of tierGroups(allowed)) shapes.set(g.ratio, g.ratioValue)
+  for (const r of RATIO_CHOICES) {
+    if (shapes.has(r)) continue
+    const [a, b] = ratioPair(r)
+    if (allowed.some(p => cropWaste(p, a, b) <= 0.10 + 1e-12)) shapes.set(r, ratioValue(r))
+  }
+  return [...shapes.entries()].sort((x, y) => x[1] - y[1]).map(([r]) => r)
+}
+
+/** Shapes a size picker offers for a tool (envelope tools only those inside their aspect bounds). */
+export function shapeChoices(props: SchemaProps, planned: boolean): readonly string[] {
+  const allowed = detectResolutionControls(props).allowedDimensions
+  if (allowed && allowed.length) return planned ? plannedShapes(allowed) : tierGroups(allowed).map(g => g.ratio)
+  const env = envelopeFromSchema(props)
+  if (!env) return RATIO_CHOICES
+  const inside = RATIO_CHOICES.filter(r => ratioValue(r) >= env.minAspect - 1e-9 && ratioValue(r) <= env.maxAspect + 1e-9)
+  return inside.length ? inside : RATIO_CHOICES
+}
+
+/**
+ * Sizes offered at the resolved shape for a planned list tool, smallest
+ * first: edit sizes when the image is the frame, else crop sizes.
+ */
+export function plannedLevels(policy: ResolutionPolicy, image: ImageDims | null, props: SchemaProps): SizeLevel[] {
+  const allowed = detectResolutionControls(props).allowedDimensions
+  if (!allowed || !allowed.length) return []
+  const hasImage = !!(image && image.width > 0 && image.height > 0)
+  if (policy.followShape && hasImage) return editLevels(allowed, Math.round(image!.width), Math.round(image!.height))
+  return shapeLevels(allowed, plannedRatio(policy.ratio, allowed))
+}
+
+/**
+ * Sizes for a shape. Native shapes are labelled with their nearest common
+ * ratio, so a native pair that is only near the shape is cropped to it too.
+ */
+function shapeLevels(allowed: [number, number][], ratio: string): SizeLevel[] {
+  return cropLevels(allowed, ...ratioPair(ratio))
+}
+
+/** The policy's shape when a list tool can make it, else the nearest shape it can. */
+function plannedRatio(ratio: string, allowed: [number, number][]): string {
+  const shapes = plannedShapes(allowed)
+  if (shapes.includes(ratio) || cropLevels(allowed, ...ratioPair(ratio)).length) return ratio
+  return nearestRatio(...ratioPair(ratio), shapes)
+}
+
+function resolvePlannedList(policy: ResolutionPolicy, image: ImageDims | null, allowed: [number, number][], hasImage: boolean): ResolvedResolution {
+  const shapeFromImage = policy.followShape && hasImage
+  const sizeFromImage = policy.followSize && hasImage
+  let level: SizeLevel | null
+  let ratioLabel: string
+  let ratioChoice: string | null
+  if (shapeFromImage) {
+    const iw = Math.round(image!.width), ih = Math.round(image!.height)
+    if (sizeFromImage) {
+      const plan = planEdit(allowed, iw, ih)
+      level = { target: [iw, ih], request: plan.request, final: planFinalSize(plan) }
+    } else {
+      level = levelByTier(editLevels(allowed, iw, ih), policy.tier)
+    }
+    ratioChoice = matchingRatio(iw, ih)
+    ratioLabel = ratioChoice ?? `~${nearestRatio(iw, ih)}`
+  } else {
+    const ratio = plannedRatio(policy.ratio, allowed)
+    const levels = shapeLevels(allowed, ratio)
+    if (sizeFromImage) {
+      const area = image!.width * image!.height
+      level = levels.reduce<SizeLevel | null>((best, l) => !best
+        || Math.abs(Math.log(l.final[0] * l.final[1] / area)) < Math.abs(Math.log(best.final[0] * best.final[1] / area)) ? l : best, null)
+    } else {
+      level = levelByTier(levels, policy.tier)
+    }
+    ratioLabel = ratio
+    ratioChoice = plannedShapes(allowed).includes(ratio) ? ratio : null
+  }
+  const target = level?.target ?? allowed[0]
+  const output = level?.final ?? allowed[0]
+  return {
+    width: target[0],
+    height: target[1],
+    output: [output[0], output[1]],
+    ratioLabel,
+    ratioChoice,
+    mp: (output[0] * output[1]) / MP_UNIT,
+    tier: Math.min(output[0], output[1]),
+    shapeFromImage,
+    sizeFromImage,
+    cropWarning: null,
+    tierMissing: false,
+  }
+}
+
 /**
  * Turn a policy into concrete dimensions.
  * `image` is the first input image (or start frame), or null.
  */
-export function resolveResolution(policy: ResolutionPolicy, image: ImageDims | null, props: SchemaProps): ResolvedResolution {
+export function resolveResolution(policy: ResolutionPolicy, image: ImageDims | null, props: SchemaProps, options: ResolveOptions = {}): ResolvedResolution {
   const allowed = detectResolutionControls(props).allowedDimensions
   const hasImage = !!(image && image.width > 0 && image.height > 0)
   const shapeFromImage = policy.followShape && hasImage
   const sizeFromImage = policy.followSize && hasImage
+
+  if (allowed && allowed.length && options.planned) return resolvePlannedList(policy, image, allowed, hasImage)
 
   if (allowed && allowed.length) {
     const groups = tierGroups(allowed)
@@ -236,6 +359,7 @@ export function resolveResolution(policy: ResolutionPolicy, image: ImageDims | n
     return {
       width: pair[0],
       height: pair[1],
+      output: [pair[0], pair[1]],
       ratioLabel: group.ratio,
       ratioChoice: group.ratio,
       mp: (pair[0] * pair[1]) / MP_UNIT,
@@ -263,10 +387,25 @@ export function resolveResolution(policy: ResolutionPolicy, image: ImageDims | n
     const mp = sizeFromImage ? (image!.width * image!.height) / MP_UNIT : policy.mp
     ;({ width, height } = dimsForMegapixels(mp, rv, props))
   }
+  // Envelope tools: the request is the target brought inside the envelope.
+  // Only a clamped shape changes the output, which is then cropped back.
+  let output: Pair = [width, height]
+  const env = envelopeFromSchema(props)
+  if (env) {
+    const fit = fitEnvelope(env, width, height)
+    if (!fit.aspectClamped) {
+      width = fit.width; height = fit.height
+      output = [width, height]
+    } else {
+      const frame: Pair | null = shapeFromImage ? [Math.round(image!.width), Math.round(image!.height)] : null
+      output = planFinalSize(planJob([Math.round(width), Math.round(height)], frame, null, env)!)
+    }
+  }
   const choice = matchingRatio(width, height)
   return {
     width,
     height,
+    output,
     ratioLabel: choice ?? `~${nearestRatio(width, height)}`,
     ratioChoice: choice,
     mp: (width * height) / MP_UNIT,

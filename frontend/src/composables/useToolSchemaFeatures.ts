@@ -13,8 +13,9 @@ const SPECIAL_PARAM_NAMES = new Set([
   'input_images', 'input_videos', 'input_audios',
   'mask',
   'loras',
-  // Resolution-related (handled by pickers)
-  'width', 'height', 'megapixels', 'aspect_ratio', 'image_size',
+  // Resolution-related (handled by pickers). A bare aspect_ratio / image_size
+  // enum is an ordinary dropdown.
+  'width', 'height', 'megapixels',
   // Video params (handled by dedicated video controls)
   'frame_count', 'fps', 'duration',
   // Audio: lyrics is prompt-like — rendered right under the main prompt, not as a generic setting

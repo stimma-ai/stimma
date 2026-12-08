@@ -7,6 +7,8 @@
 
 import axios from 'axios'
 import { toWire as keyframesToWire, lineageIds as keyframeLineageIds } from '../utils/keyframes.ts'
+import { detectResolutionControls } from '../utils/resolutionControls.ts'
+import { envelopeFromSchema, nearestAllowed, planJob, SIZING_PARAM, type Pair } from '../utils/sizing.ts'
 
 const API_BASE = '/api'
 
@@ -37,6 +39,8 @@ export interface PayloadBuilderState {
   inputImageWidth: number
   inputImageHeight: number
   finalResolution?: number
+  /** The first input image is the frame (the edit base): the output size follows its shape. */
+  sizeFrame?: boolean
 }
 
 export interface PayloadBuilderConfig {
@@ -268,23 +272,25 @@ export function extractParameters(config: PayloadBuilderConfig, state: PayloadBu
     }
   }
 
-  // Snap width/height to allowed dimensions if tool has x-allowed-dimensions
-  const widthSchema = props.width
-  const allowedDims = widthSchema?.['x-allowed-dimensions'] as [number, number][] | undefined
-  if (allowedDims && allowedDims.length > 0 && params.width && params.height) {
-    const targetRatio = params.width / params.height
-    let bestPair = allowedDims[0]
-    let bestDiff = Infinity
-    for (const pair of allowedDims) {
-      const ratio = pair[0] / pair[1]
-      const diff = Math.abs(ratio - targetRatio)
-      if (diff < bestDiff) {
-        bestDiff = diff
-        bestPair = pair
-      }
+  // Fixed-size and envelope tools: send the target the user picked (unsnapped)
+  // and whether the first input image is the frame. The backend queue plans
+  // the native request from these (trim/pad the frame, crop the output) and
+  // strips them before the provider call. width/height carry a legal size so
+  // the request is valid even before planning. Video snaps to the nearest pair.
+  const allowedDims = detectResolutionControls(props).allowedDimensions
+  const envelope = envelopeFromSchema(props)
+  if ((allowedDims || envelope) && params.width && params.height) {
+    const target: Pair = [Math.round(Number(params.width)), Math.round(Number(params.height))]
+    if (resolveEffectiveTaskType(config, state).includes('video')) {
+      if (allowedDims) [params.width, params.height] = nearestAllowed(allowedDims, target[0], target[1])
+    } else {
+      const first = activePickedImages(config, state)[0] as { path?: string; width?: number; height?: number } | undefined
+      const frame = !!state.sizeFrame && !!first?.path
+      const frameDims: Pair | null = frame && first!.width && first!.height ? [first!.width, first!.height] : null
+      const plan = planJob(target, frameDims, allowedDims, envelope)
+      if (plan) [params.width, params.height] = plan.request
+      params[SIZING_PARAM] = { target, frame }
     }
-    params.width = bestPair[0]
-    params.height = bestPair[1]
   }
 
   // Add media IDs for image inputs (lineage). A frame grabbed from a library

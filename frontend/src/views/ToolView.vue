@@ -439,16 +439,8 @@
               :has-image-input="!isFromScratch"
               :schema-props="parameterSchema?.properties"
               :size-style="outputsVideo ? 'tier' : 'mp'"
+              :planned="!outputsVideo"
               @update:policy="setResolutionPolicy"
-            />
-            <!-- Aspect ratio picker (for tools with aspect_ratio param) -->
-            <GeminiResolutionPicker
-              v-if="hasAspectRatio"
-              :aspect-ratio="modelParams.aspect_ratio || '1:1'"
-              :image-size="modelParams.image_size || '1K'"
-              :image-size-choices="imageSizeChoices"
-              @update:aspect-ratio="modelParams.aspect_ratio = $event"
-              @update:image-size="modelParams.image_size = $event"
             />
             <!-- Megapixels picker (for tools with megapixels param) -->
             <MegapixelsPicker
@@ -1437,6 +1429,7 @@ import { copyToClipboard } from '../utils/clipboard'
 import { makeGlobalKey, makeToolDbKey, makeToolProfileKey } from '../utils/storageKeys'
 import { mergeSlotItems } from '../utils/toolInputSlots'
 import { snapDimsToGrid as snapDimsToSchemaGrid } from '../utils/resolutionControls'
+import { nearestAllowed } from '../utils/sizing'
 import { getBlob, putBlob, deleteBlob } from '../utils/syncedBlobs'
 import { evictDeletedMediaFromToolState, extractDeletionIds } from '../utils/toolMediaEviction'
 import { docKeyFor, isServerMode, onNamespaceChange, syncedStorage } from '../utils/workspaceStore'
@@ -1483,7 +1476,6 @@ import { shouldPlayStageVideo } from '../utils/stageVideoPlayback'
 import { mobileAutoplayAllowed } from '../composables/useMobilePlaybackLifecycle'
 import {
   AIPromptEditor,
-  GeminiResolutionPicker,
   JobErrorModal,
   JobInfoModal,
   LoraPoolPanel,
@@ -4760,6 +4752,9 @@ const isMac = computed(() => navigator.platform.toUpperCase().indexOf('MAC') >= 
 
 
 const schemaPropsForResolution = computed(() => parameterSchema.value?.properties)
+// Image jobs are planned by the shared sizing rules (crop shapes, frame-aware
+// edits); video keeps the model's native sizes.
+const resolveOptions = computed(() => ({ planned: !outputsVideo.value }))
 
 const resolutionPolicy = computed<ResolutionPolicy>({
   get: () => {
@@ -4797,7 +4792,7 @@ function setResolutionPolicy(p: ResolutionPolicy) {
  */
 function applyResolutionPolicy() {
   if (!hasWidthHeight.value && !allowedDimensions.value) return
-  const r = resolveResolution(resolutionPolicy.value, drivingImage.value, schemaPropsForResolution.value)
+  const r = resolveResolution(resolutionPolicy.value, drivingImage.value, schemaPropsForResolution.value, resolveOptions.value)
   modelParams.value.width = r.width
   modelParams.value.height = r.height
 }
@@ -4824,7 +4819,7 @@ watch(() => [modelParams.value.width, modelParams.value.height], ([w, h]) => {
   if (!hasWidthHeight.value && !allowedDimensions.value) return
   const wn = Number(w), hn = Number(h)
   if (!(wn > 0) || !(hn > 0)) return
-  const r = resolveResolution(resolutionPolicy.value, drivingImage.value, schemaPropsForResolution.value)
+  const r = resolveResolution(resolutionPolicy.value, drivingImage.value, schemaPropsForResolution.value, resolveOptions.value)
   if (r.width === wn && r.height === hn) return
   uiState.value.resolutionPolicy = policyWithDims(resolutionPolicy.value, wn, hn)
 })
@@ -5023,7 +5018,7 @@ async function loadTool(forceReload = false, silent = false) {
   // picks the most square one).
   if (allowedDimensions.value) {
     const seed = defaultResolutionPolicy(parameterSchema.value?.properties, !isFromScratch.value)
-    const r = resolveResolution(seed, null, parameterSchema.value?.properties)
+    const r = resolveResolution(seed, null, parameterSchema.value?.properties, resolveOptions.value)
     modelParams.value.width = r.width
     modelParams.value.height = r.height
   }
@@ -5784,7 +5779,7 @@ async function handleHopToTool(targetTool: { full_tool_id: string; name: string 
       })),
       // Shape travels with the work; size stays with the target tool.
       ...((hasWidthHeight.value || allowedDimensions.value)
-        ? { size_policy: { ...carriedPolicy(resolutionPolicy.value, resolveResolution(resolutionPolicy.value, drivingImage.value, parameterSchema.value?.properties)), from: tool.value.name } }
+        ? { size_policy: { ...carriedPolicy(resolutionPolicy.value, resolveResolution(resolutionPolicy.value, drivingImage.value, parameterSchema.value?.properties, resolveOptions.value)), from: tool.value.name } }
         : {}),
       // Don't transfer sampling params - let target tool use its defaults
     }
@@ -6032,6 +6027,8 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
     inputImageWidth: inputImageWidth.value,
     inputImageHeight: inputImageHeight.value,
     finalResolution: finalResolution.value,
+    // When the size follows the first image's shape, that image is the frame.
+    sizeFrame: resolutionPolicy.value.followShape && !!drivingImage.value && !outputsVideo.value,
   }
 
   const builderConfig: PayloadBuilderConfig = {
@@ -6769,15 +6766,18 @@ function setResolution(args: { width?: number; height?: number; megapixels?: num
     else if (hasAR) targetAspect = aspectRatioToDecimal(String(args.aspect_ratio))
     if (hasMP) targetArea = Number(args.megapixels) * 1_000_000
     if (targetAspect == null && targetArea == null) return 'Provide a width/height, aspect_ratio, or megapixels.'
-    let best = dims[0], bestScore = Infinity
-    for (const [w, h] of dims) {
-      let score = 0
-      if (targetAspect != null) score += Math.abs((w / h) - targetAspect)
-      if (targetArea != null) score += (Math.abs((w * h) - targetArea) / 1_000_000) * 0.01
-      if (score < bestScore) { bestScore = score; best = [w, h] }
-    }
-    onResolutionUpdate(best[0], best[1])
-    return `Set resolution to ${best[0]}×${best[1]} (nearest supported).`
+    const curW = Number(modelParams.value.width) || dims[0][0]
+    const curH = Number(modelParams.value.height) || dims[0][1]
+    const want = hasW && hasH && !hasMP && !hasAR
+      ? { width: Number(args.width), height: Number(args.height) }
+      : dimensionsForAreaAndAspect(targetArea ?? curW * curH, targetAspect ?? curW / curH)
+    if (!want) return 'Provide a width/height, aspect_ratio, or megapixels.'
+    // Image jobs are planned from the requested size (shape kept, output
+    // cropped when needed); video takes the nearest supported pair.
+    const [w, h] = outputsVideo.value ? nearestAllowed(dims, want.width, want.height) : [want.width, want.height]
+    onResolutionUpdate(w, h)
+    const out = resolveResolution(resolutionPolicy.value, drivingImage.value, schemaPropsForResolution.value, resolveOptions.value).output
+    return `Set resolution to ${out[0]}×${out[1]} (nearest supported).`
   }
 
   // Width/height tools (the user may express size as megapixels and/or aspect).

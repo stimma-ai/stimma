@@ -1,0 +1,4457 @@
+{
+ "about": "Shared sizing vectors. Every implementation of nearestAllowed/planCrop/planEdit must reproduce these exactly. Lists are snapshots, not live tool lists.",
+ "lists": {
+  "nano-banana-3": [
+   [
+    1024,
+    1024
+   ],
+   [
+    1248,
+    832
+   ],
+   [
+    832,
+    1248
+   ],
+   [
+    1152,
+    864
+   ],
+   [
+    864,
+    1152
+   ],
+   [
+    895,
+    1120
+   ],
+   [
+    1120,
+    895
+   ],
+   [
+    756,
+    1344
+   ],
+   [
+    1344,
+    756
+   ],
+   [
+    1493,
+    640
+   ],
+   [
+    2048,
+    512
+   ],
+   [
+    512,
+    2048
+   ],
+   [
+    2816,
+    352
+   ],
+   [
+    352,
+    2816
+   ],
+   [
+    2048,
+    2048
+   ],
+   [
+    2496,
+    1664
+   ],
+   [
+    1664,
+    2496
+   ],
+   [
+    2336,
+    1752
+   ],
+   [
+    1752,
+    2336
+   ],
+   [
+    1817,
+    2272
+   ],
+   [
+    2272,
+    1817
+   ],
+   [
+    1530,
+    2720
+   ],
+   [
+    2720,
+    1530
+   ],
+   [
+    3061,
+    1312
+   ],
+   [
+    4096,
+    1024
+   ],
+   [
+    1024,
+    4096
+   ],
+   [
+    5632,
+    704
+   ],
+   [
+    704,
+    5632
+   ],
+   [
+    4096,
+    4096
+   ],
+   [
+    4992,
+    3328
+   ],
+   [
+    3328,
+    4992
+   ],
+   [
+    4672,
+    3504
+   ],
+   [
+    3504,
+    4672
+   ],
+   [
+    3634,
+    4544
+   ],
+   [
+    4544,
+    3634
+   ],
+   [
+    3060,
+    5440
+   ],
+   [
+    5440,
+    3060
+   ],
+   [
+    6122,
+    2624
+   ],
+   [
+    8192,
+    2048
+   ],
+   [
+    2048,
+    8192
+   ],
+   [
+    11264,
+    1408
+   ],
+   [
+    1408,
+    11264
+   ],
+   [
+    8192,
+    8192
+   ],
+   [
+    9984,
+    6656
+   ],
+   [
+    6656,
+    9984
+   ],
+   [
+    9344,
+    7008
+   ],
+   [
+    7008,
+    9344
+   ],
+   [
+    7268,
+    9088
+   ],
+   [
+    9088,
+    7268
+   ],
+   [
+    6120,
+    10880
+   ],
+   [
+    10880,
+    6120
+   ],
+   [
+    12244,
+    5248
+   ],
+   [
+    16384,
+    4096
+   ],
+   [
+    4096,
+    16384
+   ],
+   [
+    22528,
+    2816
+   ],
+   [
+    2816,
+    22528
+   ]
+  ],
+  "nano-banana-21": [
+   [
+    1024,
+    1024
+   ],
+   [
+    1264,
+    848
+   ],
+   [
+    848,
+    1264
+   ],
+   [
+    1200,
+    896
+   ],
+   [
+    896,
+    1200
+   ],
+   [
+    928,
+    1152
+   ],
+   [
+    1152,
+    928
+   ],
+   [
+    768,
+    1376
+   ],
+   [
+    1376,
+    768
+   ],
+   [
+    1584,
+    672
+   ],
+   [
+    2064,
+    512
+   ],
+   [
+    512,
+    2064
+   ],
+   [
+    2928,
+    352
+   ],
+   [
+    352,
+    2928
+   ],
+   [
+    2048,
+    2048
+   ],
+   [
+    2528,
+    1696
+   ],
+   [
+    1696,
+    2528
+   ],
+   [
+    2400,
+    1792
+   ],
+   [
+    1792,
+    2400
+   ],
+   [
+    1856,
+    2304
+   ],
+   [
+    2304,
+    1856
+   ],
+   [
+    1536,
+    2752
+   ],
+   [
+    2752,
+    1536
+   ],
+   [
+    3168,
+    1344
+   ],
+   [
+    4128,
+    1024
+   ],
+   [
+    1024,
+    4128
+   ],
+   [
+    5856,
+    704
+   ],
+   [
+    704,
+    5856
+   ],
+   [
+    4096,
+    4096
+   ],
+   [
+    5056,
+    3392
+   ],
+   [
+    3392,
+    5056
+   ],
+   [
+    4800,
+    3584
+   ],
+   [
+    3584,
+    4800
+   ],
+   [
+    3712,
+    4608
+   ],
+   [
+    4608,
+    3712
+   ],
+   [
+    3072,
+    5504
+   ],
+   [
+    5504,
+    3072
+   ],
+   [
+    6336,
+    2688
+   ],
+   [
+    8256,
+    2048
+   ],
+   [
+    2048,
+    8256
+   ],
+   [
+    11712,
+    1408
+   ],
+   [
+    1408,
+    11712
+   ]
+  ],
+  "flux3-image": [
+   [
+    1168,
+    496
+   ],
+   [
+    1088,
+    544
+   ],
+   [
+    1024,
+    576
+   ],
+   [
+    944,
+    624
+   ],
+   [
+    912,
+    656
+   ],
+   [
+    880,
+    672
+   ],
+   [
+    864,
+    688
+   ],
+   [
+    768,
+    768
+   ],
+   [
+    688,
+    864
+   ],
+   [
+    672,
+    880
+   ],
+   [
+    656,
+    912
+   ],
+   [
+    624,
+    944
+   ],
+   [
+    576,
+    1024
+   ],
+   [
+    544,
+    1088
+   ],
+   [
+    496,
+    1168
+   ],
+   [
+    1568,
+    672
+   ],
+   [
+    1440,
+    720
+   ],
+   [
+    1360,
+    768
+   ],
+   [
+    1248,
+    832
+   ],
+   [
+    1216,
+    864
+   ],
+   [
+    1184,
+    880
+   ],
+   [
+    1152,
+    912
+   ],
+   [
+    1024,
+    1024
+   ],
+   [
+    912,
+    1152
+   ],
+   [
+    880,
+    1184
+   ],
+   [
+    864,
+    1216
+   ],
+   [
+    832,
+    1248
+   ],
+   [
+    768,
+    1360
+   ],
+   [
+    720,
+    1440
+   ],
+   [
+    672,
+    1568
+   ],
+   [
+    3136,
+    1344
+   ],
+   [
+    2896,
+    1440
+   ],
+   [
+    2736,
+    1536
+   ],
+   [
+    2512,
+    1664
+   ],
+   [
+    2416,
+    1728
+   ],
+   [
+    2368,
+    1776
+   ],
+   [
+    2288,
+    1824
+   ],
+   [
+    2048,
+    2048
+   ],
+   [
+    1824,
+    2288
+   ],
+   [
+    1776,
+    2368
+   ],
+   [
+    1728,
+    2416
+   ],
+   [
+    1664,
+    2512
+   ],
+   [
+    1536,
+    2736
+   ],
+   [
+    1440,
+    2896
+   ],
+   [
+    1344,
+    3136
+   ],
+   [
+    6256,
+    2688
+   ],
+   [
+    5792,
+    2896
+   ],
+   [
+    5456,
+    3072
+   ],
+   [
+    5024,
+    3344
+   ],
+   [
+    4848,
+    3456
+   ],
+   [
+    4736,
+    3552
+   ],
+   [
+    4576,
+    3664
+   ],
+   [
+    4096,
+    4096
+   ],
+   [
+    3664,
+    4576
+   ],
+   [
+    3552,
+    4736
+   ],
+   [
+    3456,
+    4848
+   ],
+   [
+    3344,
+    5024
+   ],
+   [
+    3072,
+    5456
+   ],
+   [
+    2896,
+    5792
+   ],
+   [
+    2688,
+    6256
+   ]
+  ],
+  "krea-2-medium": [
+   [
+    1024,
+    1024
+   ],
+   [
+    1184,
+    896
+   ],
+   [
+    1248,
+    832
+   ],
+   [
+    1376,
+    768
+   ],
+   [
+    1568,
+    672
+   ],
+   [
+    928,
+    1152
+   ],
+   [
+    832,
+    1248
+   ],
+   [
+    768,
+    1376
+   ]
+  ],
+  "ideogram-45": [
+   [
+    2048,
+    2048
+   ],
+   [
+    1440,
+    2880
+   ],
+   [
+    2880,
+    1440
+   ],
+   [
+    1664,
+    2496
+   ],
+   [
+    2496,
+    1664
+   ],
+   [
+    1792,
+    2240
+   ],
+   [
+    2240,
+    1792
+   ],
+   [
+    1440,
+    2560
+   ],
+   [
+    2560,
+    1440
+   ],
+   [
+    1600,
+    2560
+   ],
+   [
+    2560,
+    1600
+   ],
+   [
+    1728,
+    2304
+   ],
+   [
+    2304,
+    1728
+   ],
+   [
+    1152,
+    2944
+   ],
+   [
+    2944,
+    1152
+   ],
+   [
+    1248,
+    3328
+   ],
+   [
+    3328,
+    1248
+   ],
+   [
+    1280,
+    3072
+   ],
+   [
+    3072,
+    1280
+   ],
+   [
+    1024,
+    3072
+   ],
+   [
+    3072,
+    1024
+   ],
+   [
+    1024,
+    1024
+   ],
+   [
+    896,
+    1120
+   ],
+   [
+    1120,
+    896
+   ],
+   [
+    864,
+    1152
+   ],
+   [
+    1152,
+    864
+   ],
+   [
+    832,
+    1248
+   ],
+   [
+    1248,
+    832
+   ],
+   [
+    800,
+    1280
+   ],
+   [
+    1280,
+    800
+   ]
+  ],
+  "muse-image": [
+   [
+    1600,
+    1600
+   ],
+   [
+    1920,
+    1280
+   ],
+   [
+    1280,
+    1920
+   ],
+   [
+    1792,
+    1344
+   ],
+   [
+    1344,
+    1792
+   ],
+   [
+    2048,
+    1152
+   ],
+   [
+    1152,
+    2048
+   ],
+   [
+    2352,
+    1008
+   ]
+  ],
+  "grok-imagine-image-20": [
+   [
+    1024,
+    1024
+   ],
+   [
+    864,
+    1152
+   ],
+   [
+    1152,
+    864
+   ],
+   [
+    720,
+    1280
+   ],
+   [
+    1280,
+    720
+   ],
+   [
+    832,
+    1248
+   ],
+   [
+    1248,
+    832
+   ],
+   [
+    576,
+    1248
+   ],
+   [
+    1248,
+    576
+   ],
+   [
+    576,
+    1280
+   ],
+   [
+    1280,
+    576
+   ],
+   [
+    704,
+    1408
+   ],
+   [
+    1408,
+    704
+   ],
+   [
+    2048,
+    2048
+   ],
+   [
+    1776,
+    2368
+   ],
+   [
+    2368,
+    1776
+   ],
+   [
+    1584,
+    2816
+   ],
+   [
+    2816,
+    1584
+   ],
+   [
+    1664,
+    2496
+   ],
+   [
+    2496,
+    1664
+   ],
+   [
+    1344,
+    2912
+   ],
+   [
+    2912,
+    1344
+   ],
+   [
+    1440,
+    3200
+   ],
+   [
+    3200,
+    1440
+   ],
+   [
+    1456,
+    2912
+   ],
+   [
+    2912,
+    1456
+   ]
+  ],
+  "veo-31": [
+   [
+    1280,
+    720
+   ],
+   [
+    720,
+    1280
+   ],
+   [
+    1920,
+    1080
+   ],
+   [
+    1080,
+    1920
+   ],
+   [
+    3840,
+    2160
+   ],
+   [
+    2160,
+    3840
+   ]
+  ]
+ },
+ "cases": [
+  {
+   "list": "nano-banana-3",
+   "input": [
+    1920,
+    1080
+   ],
+   "nearestAllowed": [
+    1344,
+    756
+   ],
+   "planCrop": {
+    "request": [
+     1344,
+     756
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     1344,
+     756
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2720,
+     1530
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "nano-banana-3",
+   "input": [
+    1080,
+    1920
+   ],
+   "nearestAllowed": [
+    756,
+    1344
+   ],
+   "planCrop": {
+    "request": [
+     756,
+     1344
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     756,
+     1344
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     1530,
+     2720
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "nano-banana-3",
+   "input": [
+    1000,
+    1000
+   ],
+   "nearestAllowed": [
+    1024,
+    1024
+   ],
+   "planCrop": {
+    "request": [
+     1024,
+     1024
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     1024,
+     1024
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2048,
+     2048
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "nano-banana-3",
+   "input": [
+    3000,
+    2000
+   ],
+   "nearestAllowed": [
+    2496,
+    1664
+   ],
+   "planCrop": {
+    "request": [
+     2496,
+     1664
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     2496,
+     1664
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2496,
+     1664
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "nano-banana-3",
+   "input": [
+    5000,
+    1000
+   ],
+   "nearestAllowed": [
+    4096,
+    1024
+   ],
+   "planCrop": {
+    "request": [
+     4096,
+     1024
+    ],
+    "crop": {
+     "x": 0,
+     "y": 102,
+     "width": 4096,
+     "height": 819
+    }
+   },
+   "planEdit": {
+    "request": [
+     4096,
+     1024
+    ],
+    "mode": "pad",
+    "content": {
+     "x": 0,
+     "y": 102,
+     "width": 4096,
+     "height": 819
+    },
+    "outputCrop": {
+     "x": 0,
+     "y": 102,
+     "width": 4096,
+     "height": 819
+    }
+   },
+   "planEdit4MP": {
+    "request": [
+     4096,
+     1024
+    ],
+    "mode": "pad",
+    "content": {
+     "x": 0,
+     "y": 102,
+     "width": 4096,
+     "height": 819
+    },
+    "outputCrop": {
+     "x": 0,
+     "y": 102,
+     "width": 4096,
+     "height": 819
+    }
+   }
+  },
+  {
+   "list": "nano-banana-3",
+   "input": [
+    300,
+    200
+   ],
+   "nearestAllowed": [
+    1248,
+    832
+   ],
+   "planCrop": {
+    "request": [
+     1248,
+     832
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     1248,
+     832
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2496,
+     1664
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "nano-banana-3",
+   "input": [
+    4032,
+    3024
+   ],
+   "nearestAllowed": [
+    2336,
+    1752
+   ],
+   "planCrop": {
+    "request": [
+     2336,
+     1752
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     2336,
+     1752
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2336,
+     1752
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "nano-banana-3",
+   "input": [
+    2048,
+    2048
+   ],
+   "nearestAllowed": [
+    2048,
+    2048
+   ],
+   "planCrop": {
+    "request": [
+     2048,
+     2048
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     2048,
+     2048
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2048,
+     2048
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "nano-banana-3",
+   "input": [
+    2720,
+    1530
+   ],
+   "nearestAllowed": [
+    2720,
+    1530
+   ],
+   "planCrop": {
+    "request": [
+     2720,
+     1530
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     2720,
+     1530
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2720,
+     1530
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "nano-banana-3",
+   "input": [
+    1344,
+    756
+   ],
+   "nearestAllowed": [
+    1344,
+    756
+   ],
+   "planCrop": {
+    "request": [
+     1344,
+     756
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     1344,
+     756
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2720,
+     1530
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "nano-banana-21",
+   "input": [
+    1920,
+    1080
+   ],
+   "nearestAllowed": [
+    1376,
+    768
+   ],
+   "planCrop": {
+    "request": [
+     1376,
+     768
+    ],
+    "crop": {
+     "x": 5,
+     "y": 0,
+     "width": 1365,
+     "height": 768
+    }
+   },
+   "planEdit": {
+    "request": [
+     1376,
+     768
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 0,
+     "y": 4,
+     "width": 1920,
+     "height": 1072
+    },
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2752,
+     1536
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 0,
+     "y": 4,
+     "width": 1920,
+     "height": 1072
+    },
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "nano-banana-21",
+   "input": [
+    1080,
+    1920
+   ],
+   "nearestAllowed": [
+    768,
+    1376
+   ],
+   "planCrop": {
+    "request": [
+     768,
+     1376
+    ],
+    "crop": {
+     "x": 0,
+     "y": 5,
+     "width": 768,
+     "height": 1365
+    }
+   },
+   "planEdit": {
+    "request": [
+     768,
+     1376
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 4,
+     "y": 0,
+     "width": 1072,
+     "height": 1920
+    },
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     1536,
+     2752
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 4,
+     "y": 0,
+     "width": 1072,
+     "height": 1920
+    },
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "nano-banana-21",
+   "input": [
+    1000,
+    1000
+   ],
+   "nearestAllowed": [
+    1024,
+    1024
+   ],
+   "planCrop": {
+    "request": [
+     1024,
+     1024
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     1024,
+     1024
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2048,
+     2048
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "nano-banana-21",
+   "input": [
+    3000,
+    2000
+   ],
+   "nearestAllowed": [
+    2528,
+    1696
+   ],
+   "planCrop": {
+    "request": [
+     2528,
+     1696
+    ],
+    "crop": {
+     "x": 0,
+     "y": 5,
+     "width": 2528,
+     "height": 1685
+    }
+   },
+   "planEdit": {
+    "request": [
+     2528,
+     1696
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 9,
+     "y": 0,
+     "width": 2981,
+     "height": 2000
+    },
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2528,
+     1696
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 9,
+     "y": 0,
+     "width": 2981,
+     "height": 2000
+    },
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "nano-banana-21",
+   "input": [
+    5000,
+    1000
+   ],
+   "nearestAllowed": [
+    4128,
+    1024
+   ],
+   "planCrop": {
+    "request": [
+     4128,
+     1024
+    ],
+    "crop": {
+     "x": 0,
+     "y": 99,
+     "width": 4128,
+     "height": 826
+    }
+   },
+   "planEdit": {
+    "request": [
+     4128,
+     1024
+    ],
+    "mode": "pad",
+    "content": {
+     "x": 0,
+     "y": 99,
+     "width": 4128,
+     "height": 826
+    },
+    "outputCrop": {
+     "x": 0,
+     "y": 99,
+     "width": 4128,
+     "height": 826
+    }
+   },
+   "planEdit4MP": {
+    "request": [
+     4128,
+     1024
+    ],
+    "mode": "pad",
+    "content": {
+     "x": 0,
+     "y": 99,
+     "width": 4128,
+     "height": 826
+    },
+    "outputCrop": {
+     "x": 0,
+     "y": 99,
+     "width": 4128,
+     "height": 826
+    }
+   }
+  },
+  {
+   "list": "nano-banana-21",
+   "input": [
+    300,
+    200
+   ],
+   "nearestAllowed": [
+    1264,
+    848
+   ],
+   "planCrop": {
+    "request": [
+     1264,
+     848
+    ],
+    "crop": {
+     "x": 0,
+     "y": 2,
+     "width": 1264,
+     "height": 843
+    }
+   },
+   "planEdit": {
+    "request": [
+     1264,
+     848
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 1,
+     "y": 0,
+     "width": 298,
+     "height": 200
+    },
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2528,
+     1696
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 1,
+     "y": 0,
+     "width": 298,
+     "height": 200
+    },
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "nano-banana-21",
+   "input": [
+    4032,
+    3024
+   ],
+   "nearestAllowed": [
+    2400,
+    1792
+   ],
+   "planCrop": {
+    "request": [
+     2400,
+     1792
+    ],
+    "crop": {
+     "x": 5,
+     "y": 0,
+     "width": 2389,
+     "height": 1792
+    }
+   },
+   "planEdit": {
+    "request": [
+     2400,
+     1792
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 0,
+     "y": 6,
+     "width": 4032,
+     "height": 3011
+    },
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2400,
+     1792
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 0,
+     "y": 6,
+     "width": 4032,
+     "height": 3011
+    },
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "nano-banana-21",
+   "input": [
+    2048,
+    2048
+   ],
+   "nearestAllowed": [
+    2048,
+    2048
+   ],
+   "planCrop": {
+    "request": [
+     2048,
+     2048
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     2048,
+     2048
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2048,
+     2048
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "nano-banana-21",
+   "input": [
+    2720,
+    1530
+   ],
+   "nearestAllowed": [
+    2752,
+    1536
+   ],
+   "planCrop": {
+    "request": [
+     2752,
+     1536
+    ],
+    "crop": {
+     "x": 10,
+     "y": 0,
+     "width": 2731,
+     "height": 1536
+    }
+   },
+   "planEdit": {
+    "request": [
+     2752,
+     1536
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 0,
+     "y": 6,
+     "width": 2720,
+     "height": 1518
+    },
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2752,
+     1536
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 0,
+     "y": 6,
+     "width": 2720,
+     "height": 1518
+    },
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "nano-banana-21",
+   "input": [
+    1344,
+    756
+   ],
+   "nearestAllowed": [
+    1376,
+    768
+   ],
+   "planCrop": {
+    "request": [
+     1376,
+     768
+    ],
+    "crop": {
+     "x": 5,
+     "y": 0,
+     "width": 1365,
+     "height": 768
+    }
+   },
+   "planEdit": {
+    "request": [
+     1376,
+     768
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 0,
+     "y": 3,
+     "width": 1344,
+     "height": 750
+    },
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2752,
+     1536
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 0,
+     "y": 3,
+     "width": 1344,
+     "height": 750
+    },
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "flux3-image",
+   "input": [
+    1920,
+    1080
+   ],
+   "nearestAllowed": [
+    1360,
+    768
+   ],
+   "planCrop": {
+    "request": [
+     1360,
+     768
+    ],
+    "crop": {
+     "x": 0,
+     "y": 1,
+     "width": 1360,
+     "height": 765
+    }
+   },
+   "planEdit": {
+    "request": [
+     1360,
+     768
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 3,
+     "y": 0,
+     "width": 1913,
+     "height": 1080
+    },
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2736,
+     1536
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 0,
+     "y": 1,
+     "width": 1920,
+     "height": 1078
+    },
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "flux3-image",
+   "input": [
+    1080,
+    1920
+   ],
+   "nearestAllowed": [
+    768,
+    1360
+   ],
+   "planCrop": {
+    "request": [
+     768,
+     1360
+    ],
+    "crop": {
+     "x": 1,
+     "y": 0,
+     "width": 765,
+     "height": 1360
+    }
+   },
+   "planEdit": {
+    "request": [
+     768,
+     1360
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 0,
+     "y": 3,
+     "width": 1080,
+     "height": 1913
+    },
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     1536,
+     2736
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 1,
+     "y": 0,
+     "width": 1078,
+     "height": 1920
+    },
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "flux3-image",
+   "input": [
+    1000,
+    1000
+   ],
+   "nearestAllowed": [
+    1024,
+    1024
+   ],
+   "planCrop": {
+    "request": [
+     1024,
+     1024
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     1024,
+     1024
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2048,
+     2048
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "flux3-image",
+   "input": [
+    3000,
+    2000
+   ],
+   "nearestAllowed": [
+    2512,
+    1664
+   ],
+   "planCrop": {
+    "request": [
+     2512,
+     1664
+    ],
+    "crop": {
+     "x": 8,
+     "y": 0,
+     "width": 2496,
+     "height": 1664
+    }
+   },
+   "planEdit": {
+    "request": [
+     2512,
+     1664
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 0,
+     "y": 6,
+     "width": 3000,
+     "height": 1987
+    },
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2512,
+     1664
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 0,
+     "y": 6,
+     "width": 3000,
+     "height": 1987
+    },
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "flux3-image",
+   "input": [
+    5000,
+    1000
+   ],
+   "nearestAllowed": [
+    3136,
+    1344
+   ],
+   "planCrop": {
+    "request": [
+     3136,
+     1344
+    ],
+    "crop": {
+     "x": 0,
+     "y": 358,
+     "width": 3136,
+     "height": 627
+    }
+   },
+   "planEdit": {
+    "request": [
+     3136,
+     1344
+    ],
+    "mode": "pad",
+    "content": {
+     "x": 0,
+     "y": 358,
+     "width": 3136,
+     "height": 627
+    },
+    "outputCrop": {
+     "x": 0,
+     "y": 358,
+     "width": 3136,
+     "height": 627
+    }
+   },
+   "planEdit4MP": {
+    "request": [
+     3136,
+     1344
+    ],
+    "mode": "pad",
+    "content": {
+     "x": 0,
+     "y": 358,
+     "width": 3136,
+     "height": 627
+    },
+    "outputCrop": {
+     "x": 0,
+     "y": 358,
+     "width": 3136,
+     "height": 627
+    }
+   }
+  },
+  {
+   "list": "flux3-image",
+   "input": [
+    300,
+    200
+   ],
+   "nearestAllowed": [
+    944,
+    624
+   ],
+   "planCrop": {
+    "request": [
+     944,
+     624
+    ],
+    "crop": {
+     "x": 4,
+     "y": 0,
+     "width": 936,
+     "height": 624
+    }
+   },
+   "planEdit": {
+    "request": [
+     944,
+     624
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 0,
+     "y": 1,
+     "width": 300,
+     "height": 198
+    },
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2512,
+     1664
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 0,
+     "y": 0,
+     "width": 300,
+     "height": 199
+    },
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "flux3-image",
+   "input": [
+    4032,
+    3024
+   ],
+   "nearestAllowed": [
+    2368,
+    1776
+   ],
+   "planCrop": {
+    "request": [
+     2368,
+     1776
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     2368,
+     1776
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2368,
+     1776
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "flux3-image",
+   "input": [
+    2048,
+    2048
+   ],
+   "nearestAllowed": [
+    2048,
+    2048
+   ],
+   "planCrop": {
+    "request": [
+     2048,
+     2048
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     2048,
+     2048
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2048,
+     2048
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "flux3-image",
+   "input": [
+    2720,
+    1530
+   ],
+   "nearestAllowed": [
+    2736,
+    1536
+   ],
+   "planCrop": {
+    "request": [
+     2736,
+     1536
+    ],
+    "crop": {
+     "x": 2,
+     "y": 0,
+     "width": 2731,
+     "height": 1536
+    }
+   },
+   "planEdit": {
+    "request": [
+     2736,
+     1536
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 0,
+     "y": 1,
+     "width": 2720,
+     "height": 1527
+    },
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2736,
+     1536
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 0,
+     "y": 1,
+     "width": 2720,
+     "height": 1527
+    },
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "flux3-image",
+   "input": [
+    1344,
+    756
+   ],
+   "nearestAllowed": [
+    1360,
+    768
+   ],
+   "planCrop": {
+    "request": [
+     1360,
+     768
+    ],
+    "crop": {
+     "x": 0,
+     "y": 1,
+     "width": 1360,
+     "height": 765
+    }
+   },
+   "planEdit": {
+    "request": [
+     1360,
+     768
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 2,
+     "y": 0,
+     "width": 1339,
+     "height": 756
+    },
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2736,
+     1536
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 0,
+     "y": 0,
+     "width": 1344,
+     "height": 755
+    },
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "krea-2-medium",
+   "input": [
+    1920,
+    1080
+   ],
+   "nearestAllowed": [
+    1376,
+    768
+   ],
+   "planCrop": {
+    "request": [
+     1376,
+     768
+    ],
+    "crop": {
+     "x": 5,
+     "y": 0,
+     "width": 1365,
+     "height": 768
+    }
+   },
+   "planEdit": {
+    "request": [
+     1376,
+     768
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 0,
+     "y": 4,
+     "width": 1920,
+     "height": 1072
+    },
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     1376,
+     768
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 0,
+     "y": 4,
+     "width": 1920,
+     "height": 1072
+    },
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "krea-2-medium",
+   "input": [
+    1080,
+    1920
+   ],
+   "nearestAllowed": [
+    768,
+    1376
+   ],
+   "planCrop": {
+    "request": [
+     768,
+     1376
+    ],
+    "crop": {
+     "x": 0,
+     "y": 5,
+     "width": 768,
+     "height": 1365
+    }
+   },
+   "planEdit": {
+    "request": [
+     768,
+     1376
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 4,
+     "y": 0,
+     "width": 1072,
+     "height": 1920
+    },
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     768,
+     1376
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 4,
+     "y": 0,
+     "width": 1072,
+     "height": 1920
+    },
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "krea-2-medium",
+   "input": [
+    1000,
+    1000
+   ],
+   "nearestAllowed": [
+    1024,
+    1024
+   ],
+   "planCrop": {
+    "request": [
+     1024,
+     1024
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     1024,
+     1024
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     1024,
+     1024
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "krea-2-medium",
+   "input": [
+    3000,
+    2000
+   ],
+   "nearestAllowed": [
+    1248,
+    832
+   ],
+   "planCrop": {
+    "request": [
+     1248,
+     832
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     1248,
+     832
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     1248,
+     832
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "krea-2-medium",
+   "input": [
+    5000,
+    1000
+   ],
+   "nearestAllowed": [
+    1568,
+    672
+   ],
+   "planCrop": {
+    "request": [
+     1568,
+     672
+    ],
+    "crop": {
+     "x": 0,
+     "y": 179,
+     "width": 1568,
+     "height": 314
+    }
+   },
+   "planEdit": {
+    "request": [
+     1568,
+     672
+    ],
+    "mode": "pad",
+    "content": {
+     "x": 0,
+     "y": 179,
+     "width": 1568,
+     "height": 314
+    },
+    "outputCrop": {
+     "x": 0,
+     "y": 179,
+     "width": 1568,
+     "height": 314
+    }
+   },
+   "planEdit4MP": {
+    "request": [
+     1568,
+     672
+    ],
+    "mode": "pad",
+    "content": {
+     "x": 0,
+     "y": 179,
+     "width": 1568,
+     "height": 314
+    },
+    "outputCrop": {
+     "x": 0,
+     "y": 179,
+     "width": 1568,
+     "height": 314
+    }
+   }
+  },
+  {
+   "list": "krea-2-medium",
+   "input": [
+    300,
+    200
+   ],
+   "nearestAllowed": [
+    1248,
+    832
+   ],
+   "planCrop": {
+    "request": [
+     1248,
+     832
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     1248,
+     832
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     1248,
+     832
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "krea-2-medium",
+   "input": [
+    4032,
+    3024
+   ],
+   "nearestAllowed": [
+    1184,
+    896
+   ],
+   "planCrop": {
+    "request": [
+     1184,
+     896
+    ],
+    "crop": {
+     "x": 0,
+     "y": 4,
+     "width": 1184,
+     "height": 888
+    }
+   },
+   "planEdit": {
+    "request": [
+     1184,
+     896
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 18,
+     "y": 0,
+     "width": 3996,
+     "height": 3024
+    },
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     1184,
+     896
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 18,
+     "y": 0,
+     "width": 3996,
+     "height": 3024
+    },
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "krea-2-medium",
+   "input": [
+    2048,
+    2048
+   ],
+   "nearestAllowed": [
+    1024,
+    1024
+   ],
+   "planCrop": {
+    "request": [
+     1024,
+     1024
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     1024,
+     1024
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     1024,
+     1024
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "krea-2-medium",
+   "input": [
+    2720,
+    1530
+   ],
+   "nearestAllowed": [
+    1376,
+    768
+   ],
+   "planCrop": {
+    "request": [
+     1376,
+     768
+    ],
+    "crop": {
+     "x": 5,
+     "y": 0,
+     "width": 1365,
+     "height": 768
+    }
+   },
+   "planEdit": {
+    "request": [
+     1376,
+     768
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 0,
+     "y": 6,
+     "width": 2720,
+     "height": 1518
+    },
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     1376,
+     768
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 0,
+     "y": 6,
+     "width": 2720,
+     "height": 1518
+    },
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "krea-2-medium",
+   "input": [
+    1344,
+    756
+   ],
+   "nearestAllowed": [
+    1376,
+    768
+   ],
+   "planCrop": {
+    "request": [
+     1376,
+     768
+    ],
+    "crop": {
+     "x": 5,
+     "y": 0,
+     "width": 1365,
+     "height": 768
+    }
+   },
+   "planEdit": {
+    "request": [
+     1376,
+     768
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 0,
+     "y": 3,
+     "width": 1344,
+     "height": 750
+    },
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     1376,
+     768
+    ],
+    "mode": "trim",
+    "sourceCrop": {
+     "x": 0,
+     "y": 3,
+     "width": 1344,
+     "height": 750
+    },
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "ideogram-45",
+   "input": [
+    1920,
+    1080
+   ],
+   "nearestAllowed": [
+    2560,
+    1440
+   ],
+   "planCrop": {
+    "request": [
+     1280,
+     800
+    ],
+    "crop": {
+     "x": 0,
+     "y": 40,
+     "width": 1280,
+     "height": 720
+    }
+   },
+   "planEdit": {
+    "request": [
+     2560,
+     1440
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2560,
+     1440
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "ideogram-45",
+   "input": [
+    1080,
+    1920
+   ],
+   "nearestAllowed": [
+    1440,
+    2560
+   ],
+   "planCrop": {
+    "request": [
+     800,
+     1280
+    ],
+    "crop": {
+     "x": 40,
+     "y": 0,
+     "width": 720,
+     "height": 1280
+    }
+   },
+   "planEdit": {
+    "request": [
+     1440,
+     2560
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     1440,
+     2560
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "ideogram-45",
+   "input": [
+    1000,
+    1000
+   ],
+   "nearestAllowed": [
+    1024,
+    1024
+   ],
+   "planCrop": {
+    "request": [
+     1024,
+     1024
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     1024,
+     1024
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2048,
+     2048
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "ideogram-45",
+   "input": [
+    3000,
+    2000
+   ],
+   "nearestAllowed": [
+    2496,
+    1664
+   ],
+   "planCrop": {
+    "request": [
+     2496,
+     1664
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     2496,
+     1664
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2496,
+     1664
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "ideogram-45",
+   "input": [
+    5000,
+    1000
+   ],
+   "nearestAllowed": [
+    3072,
+    1024
+   ],
+   "planCrop": {
+    "request": [
+     3072,
+     1024
+    ],
+    "crop": {
+     "x": 0,
+     "y": 205,
+     "width": 3072,
+     "height": 614
+    }
+   },
+   "planEdit": {
+    "request": [
+     3072,
+     1024
+    ],
+    "mode": "pad",
+    "content": {
+     "x": 0,
+     "y": 205,
+     "width": 3072,
+     "height": 614
+    },
+    "outputCrop": {
+     "x": 0,
+     "y": 205,
+     "width": 3072,
+     "height": 614
+    }
+   },
+   "planEdit4MP": {
+    "request": [
+     3072,
+     1024
+    ],
+    "mode": "pad",
+    "content": {
+     "x": 0,
+     "y": 205,
+     "width": 3072,
+     "height": 614
+    },
+    "outputCrop": {
+     "x": 0,
+     "y": 205,
+     "width": 3072,
+     "height": 614
+    }
+   }
+  },
+  {
+   "list": "ideogram-45",
+   "input": [
+    300,
+    200
+   ],
+   "nearestAllowed": [
+    1248,
+    832
+   ],
+   "planCrop": {
+    "request": [
+     1248,
+     832
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     1248,
+     832
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2496,
+     1664
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "ideogram-45",
+   "input": [
+    4032,
+    3024
+   ],
+   "nearestAllowed": [
+    2304,
+    1728
+   ],
+   "planCrop": {
+    "request": [
+     2304,
+     1728
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     2304,
+     1728
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2304,
+     1728
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "ideogram-45",
+   "input": [
+    2048,
+    2048
+   ],
+   "nearestAllowed": [
+    2048,
+    2048
+   ],
+   "planCrop": {
+    "request": [
+     2048,
+     2048
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     2048,
+     2048
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2048,
+     2048
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "ideogram-45",
+   "input": [
+    2720,
+    1530
+   ],
+   "nearestAllowed": [
+    2560,
+    1440
+   ],
+   "planCrop": {
+    "request": [
+     2560,
+     1440
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     2560,
+     1440
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2560,
+     1440
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "ideogram-45",
+   "input": [
+    1344,
+    756
+   ],
+   "nearestAllowed": [
+    2560,
+    1440
+   ],
+   "planCrop": {
+    "request": [
+     1280,
+     800
+    ],
+    "crop": {
+     "x": 0,
+     "y": 40,
+     "width": 1280,
+     "height": 720
+    }
+   },
+   "planEdit": {
+    "request": [
+     2560,
+     1440
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2560,
+     1440
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "muse-image",
+   "input": [
+    1920,
+    1080
+   ],
+   "nearestAllowed": [
+    2048,
+    1152
+   ],
+   "planCrop": {
+    "request": [
+     2048,
+     1152
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     2048,
+     1152
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2048,
+     1152
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "muse-image",
+   "input": [
+    1080,
+    1920
+   ],
+   "nearestAllowed": [
+    1152,
+    2048
+   ],
+   "planCrop": {
+    "request": [
+     1152,
+     2048
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     1152,
+     2048
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     1152,
+     2048
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "muse-image",
+   "input": [
+    1000,
+    1000
+   ],
+   "nearestAllowed": [
+    1600,
+    1600
+   ],
+   "planCrop": {
+    "request": [
+     1600,
+     1600
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     1600,
+     1600
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     1600,
+     1600
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "muse-image",
+   "input": [
+    3000,
+    2000
+   ],
+   "nearestAllowed": [
+    1920,
+    1280
+   ],
+   "planCrop": {
+    "request": [
+     1920,
+     1280
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     1920,
+     1280
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     1920,
+     1280
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "muse-image",
+   "input": [
+    5000,
+    1000
+   ],
+   "nearestAllowed": [
+    2352,
+    1008
+   ],
+   "planCrop": {
+    "request": [
+     2352,
+     1008
+    ],
+    "crop": {
+     "x": 0,
+     "y": 269,
+     "width": 2352,
+     "height": 470
+    }
+   },
+   "planEdit": {
+    "request": [
+     2352,
+     1008
+    ],
+    "mode": "pad",
+    "content": {
+     "x": 0,
+     "y": 269,
+     "width": 2352,
+     "height": 470
+    },
+    "outputCrop": {
+     "x": 0,
+     "y": 269,
+     "width": 2352,
+     "height": 470
+    }
+   },
+   "planEdit4MP": {
+    "request": [
+     2352,
+     1008
+    ],
+    "mode": "pad",
+    "content": {
+     "x": 0,
+     "y": 269,
+     "width": 2352,
+     "height": 470
+    },
+    "outputCrop": {
+     "x": 0,
+     "y": 269,
+     "width": 2352,
+     "height": 470
+    }
+   }
+  },
+  {
+   "list": "muse-image",
+   "input": [
+    300,
+    200
+   ],
+   "nearestAllowed": [
+    1920,
+    1280
+   ],
+   "planCrop": {
+    "request": [
+     1920,
+     1280
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     1920,
+     1280
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     1920,
+     1280
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "muse-image",
+   "input": [
+    4032,
+    3024
+   ],
+   "nearestAllowed": [
+    1792,
+    1344
+   ],
+   "planCrop": {
+    "request": [
+     1792,
+     1344
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     1792,
+     1344
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     1792,
+     1344
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "muse-image",
+   "input": [
+    2048,
+    2048
+   ],
+   "nearestAllowed": [
+    1600,
+    1600
+   ],
+   "planCrop": {
+    "request": [
+     1600,
+     1600
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     1600,
+     1600
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     1600,
+     1600
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "muse-image",
+   "input": [
+    2720,
+    1530
+   ],
+   "nearestAllowed": [
+    2048,
+    1152
+   ],
+   "planCrop": {
+    "request": [
+     2048,
+     1152
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     2048,
+     1152
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2048,
+     1152
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "muse-image",
+   "input": [
+    1344,
+    756
+   ],
+   "nearestAllowed": [
+    2048,
+    1152
+   ],
+   "planCrop": {
+    "request": [
+     2048,
+     1152
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     2048,
+     1152
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2048,
+     1152
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "grok-imagine-image-20",
+   "input": [
+    1920,
+    1080
+   ],
+   "nearestAllowed": [
+    1280,
+    720
+   ],
+   "planCrop": {
+    "request": [
+     1280,
+     720
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     1280,
+     720
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     1280,
+     720
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "grok-imagine-image-20",
+   "input": [
+    1080,
+    1920
+   ],
+   "nearestAllowed": [
+    720,
+    1280
+   ],
+   "planCrop": {
+    "request": [
+     720,
+     1280
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     720,
+     1280
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     720,
+     1280
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "grok-imagine-image-20",
+   "input": [
+    1000,
+    1000
+   ],
+   "nearestAllowed": [
+    1024,
+    1024
+   ],
+   "planCrop": {
+    "request": [
+     1024,
+     1024
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     1024,
+     1024
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2048,
+     2048
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "grok-imagine-image-20",
+   "input": [
+    3000,
+    2000
+   ],
+   "nearestAllowed": [
+    2496,
+    1664
+   ],
+   "planCrop": {
+    "request": [
+     2496,
+     1664
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     2496,
+     1664
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2496,
+     1664
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "grok-imagine-image-20",
+   "input": [
+    5000,
+    1000
+   ],
+   "nearestAllowed": [
+    3200,
+    1440
+   ],
+   "planCrop": {
+    "request": [
+     3200,
+     1440
+    ],
+    "crop": {
+     "x": 0,
+     "y": 400,
+     "width": 3200,
+     "height": 640
+    }
+   },
+   "planEdit": {
+    "request": [
+     3200,
+     1440
+    ],
+    "mode": "pad",
+    "content": {
+     "x": 0,
+     "y": 400,
+     "width": 3200,
+     "height": 640
+    },
+    "outputCrop": {
+     "x": 0,
+     "y": 400,
+     "width": 3200,
+     "height": 640
+    }
+   },
+   "planEdit4MP": {
+    "request": [
+     1280,
+     576
+    ],
+    "mode": "pad",
+    "content": {
+     "x": 0,
+     "y": 160,
+     "width": 1280,
+     "height": 256
+    },
+    "outputCrop": {
+     "x": 0,
+     "y": 160,
+     "width": 1280,
+     "height": 256
+    }
+   }
+  },
+  {
+   "list": "grok-imagine-image-20",
+   "input": [
+    300,
+    200
+   ],
+   "nearestAllowed": [
+    1248,
+    832
+   ],
+   "planCrop": {
+    "request": [
+     1248,
+     832
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     1248,
+     832
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2496,
+     1664
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "grok-imagine-image-20",
+   "input": [
+    4032,
+    3024
+   ],
+   "nearestAllowed": [
+    2368,
+    1776
+   ],
+   "planCrop": {
+    "request": [
+     2368,
+     1776
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     2368,
+     1776
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2368,
+     1776
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "grok-imagine-image-20",
+   "input": [
+    2048,
+    2048
+   ],
+   "nearestAllowed": [
+    2048,
+    2048
+   ],
+   "planCrop": {
+    "request": [
+     2048,
+     2048
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     2048,
+     2048
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     2048,
+     2048
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "grok-imagine-image-20",
+   "input": [
+    2720,
+    1530
+   ],
+   "nearestAllowed": [
+    1280,
+    720
+   ],
+   "planCrop": {
+    "request": [
+     1280,
+     720
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     1280,
+     720
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     1280,
+     720
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "grok-imagine-image-20",
+   "input": [
+    1344,
+    756
+   ],
+   "nearestAllowed": [
+    1280,
+    720
+   ],
+   "planCrop": {
+    "request": [
+     1280,
+     720
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     1280,
+     720
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     1280,
+     720
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "veo-31",
+   "input": [
+    1920,
+    1080
+   ],
+   "nearestAllowed": [
+    1920,
+    1080
+   ],
+   "planCrop": {
+    "request": [
+     1920,
+     1080
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     1920,
+     1080
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     1920,
+     1080
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "veo-31",
+   "input": [
+    1080,
+    1920
+   ],
+   "nearestAllowed": [
+    1080,
+    1920
+   ],
+   "planCrop": {
+    "request": [
+     1080,
+     1920
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     1080,
+     1920
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     1080,
+     1920
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "veo-31",
+   "input": [
+    1000,
+    1000
+   ],
+   "nearestAllowed": [
+    1280,
+    720
+   ],
+   "planCrop": {
+    "request": [
+     1280,
+     720
+    ],
+    "crop": {
+     "x": 280,
+     "y": 0,
+     "width": 720,
+     "height": 720
+    }
+   },
+   "planEdit": {
+    "request": [
+     1280,
+     720
+    ],
+    "mode": "pad",
+    "content": {
+     "x": 280,
+     "y": 0,
+     "width": 720,
+     "height": 720
+    },
+    "outputCrop": {
+     "x": 280,
+     "y": 0,
+     "width": 720,
+     "height": 720
+    }
+   },
+   "planEdit4MP": {
+    "request": [
+     1920,
+     1080
+    ],
+    "mode": "pad",
+    "content": {
+     "x": 420,
+     "y": 0,
+     "width": 1080,
+     "height": 1080
+    },
+    "outputCrop": {
+     "x": 420,
+     "y": 0,
+     "width": 1080,
+     "height": 1080
+    }
+   }
+  },
+  {
+   "list": "veo-31",
+   "input": [
+    3000,
+    2000
+   ],
+   "nearestAllowed": [
+    1920,
+    1080
+   ],
+   "planCrop": {
+    "request": [
+     1920,
+     1080
+    ],
+    "crop": {
+     "x": 150,
+     "y": 0,
+     "width": 1620,
+     "height": 1080
+    }
+   },
+   "planEdit": {
+    "request": [
+     1920,
+     1080
+    ],
+    "mode": "pad",
+    "content": {
+     "x": 150,
+     "y": 0,
+     "width": 1620,
+     "height": 1080
+    },
+    "outputCrop": {
+     "x": 150,
+     "y": 0,
+     "width": 1620,
+     "height": 1080
+    }
+   },
+   "planEdit4MP": {
+    "request": [
+     1920,
+     1080
+    ],
+    "mode": "pad",
+    "content": {
+     "x": 150,
+     "y": 0,
+     "width": 1620,
+     "height": 1080
+    },
+    "outputCrop": {
+     "x": 150,
+     "y": 0,
+     "width": 1620,
+     "height": 1080
+    }
+   }
+  },
+  {
+   "list": "veo-31",
+   "input": [
+    5000,
+    1000
+   ],
+   "nearestAllowed": [
+    1920,
+    1080
+   ],
+   "planCrop": {
+    "request": [
+     3840,
+     2160
+    ],
+    "crop": {
+     "x": 0,
+     "y": 696,
+     "width": 3840,
+     "height": 768
+    }
+   },
+   "planEdit": {
+    "request": [
+     1920,
+     1080
+    ],
+    "mode": "pad",
+    "content": {
+     "x": 0,
+     "y": 348,
+     "width": 1920,
+     "height": 384
+    },
+    "outputCrop": {
+     "x": 0,
+     "y": 348,
+     "width": 1920,
+     "height": 384
+    }
+   },
+   "planEdit4MP": {
+    "request": [
+     1920,
+     1080
+    ],
+    "mode": "pad",
+    "content": {
+     "x": 0,
+     "y": 348,
+     "width": 1920,
+     "height": 384
+    },
+    "outputCrop": {
+     "x": 0,
+     "y": 348,
+     "width": 1920,
+     "height": 384
+    }
+   }
+  },
+  {
+   "list": "veo-31",
+   "input": [
+    300,
+    200
+   ],
+   "nearestAllowed": [
+    1280,
+    720
+   ],
+   "planCrop": {
+    "request": [
+     1280,
+     720
+    ],
+    "crop": {
+     "x": 100,
+     "y": 0,
+     "width": 1080,
+     "height": 720
+    }
+   },
+   "planEdit": {
+    "request": [
+     1280,
+     720
+    ],
+    "mode": "pad",
+    "content": {
+     "x": 100,
+     "y": 0,
+     "width": 1080,
+     "height": 720
+    },
+    "outputCrop": {
+     "x": 100,
+     "y": 0,
+     "width": 1080,
+     "height": 720
+    }
+   },
+   "planEdit4MP": {
+    "request": [
+     1920,
+     1080
+    ],
+    "mode": "pad",
+    "content": {
+     "x": 150,
+     "y": 0,
+     "width": 1620,
+     "height": 1080
+    },
+    "outputCrop": {
+     "x": 150,
+     "y": 0,
+     "width": 1620,
+     "height": 1080
+    }
+   }
+  },
+  {
+   "list": "veo-31",
+   "input": [
+    4032,
+    3024
+   ],
+   "nearestAllowed": [
+    3840,
+    2160
+   ],
+   "planCrop": {
+    "request": [
+     3840,
+     2160
+    ],
+    "crop": {
+     "x": 480,
+     "y": 0,
+     "width": 2880,
+     "height": 2160
+    }
+   },
+   "planEdit": {
+    "request": [
+     3840,
+     2160
+    ],
+    "mode": "pad",
+    "content": {
+     "x": 480,
+     "y": 0,
+     "width": 2880,
+     "height": 2160
+    },
+    "outputCrop": {
+     "x": 480,
+     "y": 0,
+     "width": 2880,
+     "height": 2160
+    }
+   },
+   "planEdit4MP": {
+    "request": [
+     1920,
+     1080
+    ],
+    "mode": "pad",
+    "content": {
+     "x": 240,
+     "y": 0,
+     "width": 1440,
+     "height": 1080
+    },
+    "outputCrop": {
+     "x": 240,
+     "y": 0,
+     "width": 1440,
+     "height": 1080
+    }
+   }
+  },
+  {
+   "list": "veo-31",
+   "input": [
+    2048,
+    2048
+   ],
+   "nearestAllowed": [
+    1920,
+    1080
+   ],
+   "planCrop": {
+    "request": [
+     1920,
+     1080
+    ],
+    "crop": {
+     "x": 420,
+     "y": 0,
+     "width": 1080,
+     "height": 1080
+    }
+   },
+   "planEdit": {
+    "request": [
+     1920,
+     1080
+    ],
+    "mode": "pad",
+    "content": {
+     "x": 420,
+     "y": 0,
+     "width": 1080,
+     "height": 1080
+    },
+    "outputCrop": {
+     "x": 420,
+     "y": 0,
+     "width": 1080,
+     "height": 1080
+    }
+   },
+   "planEdit4MP": {
+    "request": [
+     1920,
+     1080
+    ],
+    "mode": "pad",
+    "content": {
+     "x": 420,
+     "y": 0,
+     "width": 1080,
+     "height": 1080
+    },
+    "outputCrop": {
+     "x": 420,
+     "y": 0,
+     "width": 1080,
+     "height": 1080
+    }
+   }
+  },
+  {
+   "list": "veo-31",
+   "input": [
+    2720,
+    1530
+   ],
+   "nearestAllowed": [
+    1920,
+    1080
+   ],
+   "planCrop": {
+    "request": [
+     1920,
+     1080
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     1920,
+     1080
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     1920,
+     1080
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  },
+  {
+   "list": "veo-31",
+   "input": [
+    1344,
+    756
+   ],
+   "nearestAllowed": [
+    1280,
+    720
+   ],
+   "planCrop": {
+    "request": [
+     1280,
+     720
+    ],
+    "crop": null
+   },
+   "planEdit": {
+    "request": [
+     1280,
+     720
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   },
+   "planEdit4MP": {
+    "request": [
+     1920,
+     1080
+    ],
+    "mode": "trim",
+    "sourceCrop": null,
+    "outputCrop": null
+   }
+  }
+ ]
+}
