@@ -113,16 +113,31 @@ test('envelope fit never leaves an aspect bound after rounding (256×4160 on a 1
 })
 
 test('envelope fit lands inside every bound across many sizes, at step 16 and step 1', () => {
+  // A 32-bit integer LCG: exact, so inputs are spread off the step grid.
   let s = 11
-  const r = () => { s = (s * 1103515245 + 12345) % 2147483648; return s }
+  const r = () => { s = (Math.imul(s, 1103515245) + 12345) >>> 0; return s >>> 8 }
+  let offGrid = 0
   for (const step of [16, 1]) {
     const e = seedream(step)
     for (let i = 0; i < 400; i++) {
       const w = 32 + r() % 12000, h = 32 + r() % 12000
+      if (step === 16 && (w % 16 || h % 16)) offGrid++
       const fit = fitEnvelope(e, w, h)
       assert.ok(inside(e, fit.width, fit.height), `step ${step}: ${w}x${h} -> ${fit.width}x${fit.height}`)
     }
   }
+  assert.ok(offGrid > 350, `only ${offGrid} of 400 inputs were off the step grid`)
+})
+
+test('envelope fit searches past the near band when only far widths are legal', () => {
+  // No width or area maximum: min 0.88 MP with heights capped at 512 needs a wide image.
+  const e = envelopeFromSchema({
+    width: { 'x-step': 16, 'x-min-pixels': 921600 },
+    height: { maximum: 512 },
+  })!
+  const fit = fitEnvelope(e, 501, 1000)
+  assert.deepEqual([fit.width, fit.height], [1808, 512])
+  assert.ok(Number.isInteger(fit.width) && Number.isInteger(fit.height))
 })
 
 // GPT Image 2.5-like envelope: up to 3:1.

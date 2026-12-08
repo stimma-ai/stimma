@@ -183,8 +183,11 @@ def _grid_pair(env: Envelope, fw: float, fh: float, ratio: float) -> Optional[Pa
     whole width range; only division and multiplication feed the comparison."""
     step = env.step
     area = fw * fh
-    w_min = math.ceil(env.min_width / step - 1e-9) * step
-    w_cap = min(env.max_width, env.max_pixels / max(env.min_height, 1))
+    # Width range any legal pair can have, from the axis, area and aspect bounds.
+    w_low = max(env.min_width, env.min_height * env.min_aspect,
+                env.min_pixels / env.max_height if math.isfinite(env.max_height) else 0)
+    w_cap = min(env.max_width, env.max_pixels / max(env.min_height, 1), env.max_height * env.max_aspect)
+    w_min = max(step, math.ceil(w_low / step - 1e-9) * step)
     w_max = math.floor(w_cap / step + 1e-9) * step if math.isfinite(w_cap) else math.inf
 
     def scan(start, stop):
@@ -206,9 +209,25 @@ def _grid_pair(env: Envelope, fw: float, fh: float, ratio: float) -> Optional[Pa
 
     near = scan(max(w_min, math.floor(fw * 0.75 / step) * step),
                 min(w_max, math.ceil(fw * 1.34 / step) * step))
-    if near or not math.isfinite(w_max):
+    if near:
         return near
-    return scan(w_min, w_max)
+    # Nothing legal near the ideal: search every width the bounds allow (or,
+    # with no upper bound at all, a wide band above the ideal).
+    stop = w_max if math.isfinite(w_max) else max(w_min, math.ceil(fw * 64 / step) * step)
+    return scan(w_min, stop)
+
+
+def _axis_pair(env: Envelope, fw: float, fh: float) -> Pair:
+    """Last resort for an envelope no pair can satisfy: whole steps, clamped per axis."""
+    step = env.step
+
+    def axis(v, lo_b, hi_b):
+        x = max(math.ceil(lo_b / step - 1e-9) * step, _js_round(v / step) * step, step)
+        if math.isfinite(hi_b):
+            x = min(max(step, math.floor(hi_b / step + 1e-9) * step), x)
+        return int(x)
+
+    return axis(fw, env.min_width, env.max_width), axis(fh, env.min_height, env.max_height)
 
 
 def fit_envelope(env: Envelope, w: float, h: float) -> Tuple[int, int, bool]:
@@ -231,8 +250,7 @@ def fit_envelope(env: Envelope, w: float, h: float) -> Tuple[int, int, bool]:
 
     # Pick the grid pair that meets every bound at once (axis, area and
     # aspect) and comes closest to the ideal shape, then size.
-    pick = _grid_pair(env, fw, fh, ratio)
-    rw, rh = pick if pick else (int(round(fw)), int(round(fh)))
+    rw, rh = _grid_pair(env, fw, fh, ratio) or _axis_pair(env, fw, fh)
     return rw, rh, clamped
 
 

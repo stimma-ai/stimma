@@ -108,3 +108,15 @@ def test_envelope_frame_edits_trim_a_sliver_but_pad_a_far_shape():
     fw, fh = sizing.plan_final_size(far)
     assert abs(fw / fh - 5) < 0.02
     assert _inside(GPT, *far["request"])
+
+
+def test_envelope_fit_searches_past_the_near_band():
+    """No width or area maximum: min 0.88 MP with heights capped at 512 needs a
+    wide image; the near band has nothing legal, 1808x512 is."""
+    e = sizing.envelope_from_schema({
+        "width": {"x-step": 16, "x-min-pixels": 921600},
+        "height": {"maximum": 512},
+    })
+    w, h, _ = sizing.fit_envelope(e, 501, 1000)
+    assert (w, h) == (1808, 512)
+    assert isinstance(w, int) and isinstance(h, int)

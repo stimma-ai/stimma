@@ -201,9 +201,7 @@ export function fitEnvelope(env: Envelope, w: number, h: number): EnvelopeFit {
 
   // Pick the grid pair that meets every bound at once (axis, area and
   // aspect) and comes closest to the ideal shape, then size.
-  const pick = gridPair(env, fw, fh, ratio)
-  const rw = pick ? pick[0] : fw
-  const rh = pick ? pick[1] : fh
+  const [rw, rh] = gridPair(env, fw, fh, ratio) ?? axisPair(env, fw, fh)
   return { width: rw, height: rh, aspectClamped }
 }
 
@@ -216,9 +214,12 @@ export function fitEnvelope(env: Envelope, w: number, h: number): EnvelopeFit {
 function gridPair(env: Envelope, fw: number, fh: number, ratio: number): Pair | null {
   const step = env.step
   const area = fw * fh
-  const wMin = Math.ceil(env.minWidth / step - 1e-9) * step
-  const wCap = Math.min(env.maxWidth, env.maxPixels / Math.max(env.minHeight, 1))
-  const wMax = Math.floor(wCap / step + 1e-9) * step
+  // Width range any legal pair can have, from the axis, area and aspect bounds.
+  const wLow = Math.max(env.minWidth, env.minHeight * env.minAspect,
+    Number.isFinite(env.maxHeight) ? env.minPixels / env.maxHeight : 0)
+  const wCap = Math.min(env.maxWidth, env.maxPixels / Math.max(env.minHeight, 1), env.maxHeight * env.maxAspect)
+  const wMin = Math.max(step, Math.ceil(wLow / step - 1e-9) * step)
+  const wMax = Number.isFinite(wCap) ? Math.floor(wCap / step + 1e-9) * step : Infinity
   const scan = (from: number, to: number): Pair | null => {
     let best: Pair | null = null
     let bestCost = Infinity
@@ -235,8 +236,21 @@ function gridPair(env: Envelope, fw: number, fh: number, ratio: number): Pair | 
     return best
   }
   const near = scan(Math.max(wMin, Math.floor((fw * 0.75) / step) * step), Math.min(wMax, Math.ceil((fw * 1.34) / step) * step))
-  if (near || !Number.isFinite(wMax)) return near
-  return scan(wMin, wMax)
+  if (near) return near
+  // Nothing legal near the ideal: search every width the bounds allow (or,
+  // with no upper bound at all, a wide band above the ideal).
+  return scan(wMin, Number.isFinite(wMax) ? wMax : Math.max(wMin, Math.ceil((fw * 64) / step) * step))
+}
+
+/** Last resort for an envelope no pair can satisfy: whole steps, clamped per axis. */
+function axisPair(env: Envelope, fw: number, fh: number): Pair {
+  const step = env.step
+  const axis = (v: number, min: number, max: number) => {
+    let x = Math.max(Math.ceil(min / step - 1e-9) * step, Math.round(v / step) * step, step)
+    if (Number.isFinite(max)) x = Math.min(Math.max(step, Math.floor(max / step + 1e-9) * step), x)
+    return x
+  }
+  return [axis(fw, env.minWidth, env.maxWidth), axis(fh, env.minHeight, env.maxHeight)]
 }
 
 /**
