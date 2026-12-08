@@ -317,6 +317,7 @@ async def start_outside_turn(session, chat, *, media_ids: Optional[list[int]] = 
 
 
 ABORT_WAIT_SECONDS = 20.0
+JOB_SETTLE_SECONDS = 5.0
 
 
 def _legacy_loop_running(chat_id: int) -> bool:
@@ -347,4 +348,11 @@ async def abort(session, chat, *, profile_id: Optional[str] = None) -> Optional[
     except TimeoutError:
         log.warning("a chat turn didn't stop after abort", chat=chat.id)
         return False
+    # Killed jobs write their receipts from their own tasks, which can finish
+    # after the turn: give them a moment so the edit or replay that follows
+    # doesn't see one still running. A slow one doesn't fail the abort.
+    from .ledger import ledger
+    jobs = [run.task for run in ledger.running_for_chat(owner.key)]
+    if jobs:
+        await asyncio.wait(jobs, timeout=JOB_SETTLE_SECONDS)
     return True
