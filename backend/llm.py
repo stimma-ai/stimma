@@ -953,7 +953,6 @@ async def llm_stream_text(
     session_id: Optional[str] = None,
     emit_thinking_heartbeat: bool = False,
     usage_out: Optional[Dict[str, Any]] = None,
-    small_call: bool = True,
 ):
     """Stream a completion's text: an async iterator of content deltas, with the same request as
     llm_complete_text (reasoning off by default, the endpoint's reasoning dialect, content policy
@@ -961,8 +960,8 @@ async def llm_stream_text(
     provider or endpoint can't stream here; the caller then asks llm_complete_text for the whole
     reply. Sets no deadline: the caller enforces its own.
 
-    On the ChatGPT plan a small call takes its turn from agent_runtime.plan_pacing as
-    llm_completion's does, and holds it until the stream ends; while it waits for the turn,
+    Every streamed call is a small call: on the ChatGPT plan it takes its turn from
+    agent_runtime.plan_pacing as llm_completion's does, and holds it until the stream ends; while it waits for the turn,
     ``emit_thinking_heartbeat`` yields ``""`` now and then (waiting on the plan is not a stall).
     ``usage_out``: filled with the reply's usage where the provider reports it."""
     from agent.v2.llm_options import agent_llm_options
@@ -983,7 +982,7 @@ async def llm_stream_text(
         kwargs["usage_out"] = usage_out
     import contextlib
     kind = getattr(config, "provider_kind", None)
-    paced = small_call and plan_pacing.paces(kind)
+    paced = plan_pacing.paces(kind)
     if paced:
         acquiring = asyncio.ensure_future(plan_pacing.acquire(kind))
         try:

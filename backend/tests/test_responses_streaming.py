@@ -324,13 +324,3 @@ async def test_a_plan_limit_on_a_stream_holds_the_plans_small_calls(monkeypatch)
     assert plan_pacing.running("chatgpt") == 0
     with pytest.raises(Exception):
         await plan_pacing.acquire("chatgpt")   # held: new small calls fail at once
-
-
-async def test_a_chat_turns_stream_takes_no_small_call_turn(monkeypatch):
-    async def fake_astream(**kw):
-        assert kw.get("plan_turn") is None
-        assert plan_pacing.running("chatgpt") == 0
-        yield "a"
-
-    monkeypatch.setattr(llm_http, "astream_chat", fake_astream)
-    assert [d async for d in llm.llm_stream_text(_plan_config(), MESSAGES, small_call=False)] == ["a"]

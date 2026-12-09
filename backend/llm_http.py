@@ -1117,11 +1117,12 @@ async def _acompletion_chatgpt(
 
         await _await_bounded(plan_pacing.attempt(), deadline=deadline, transient_on_idle=False)   # a small call's retries count against the plan's start rate
         out: dict = {}
-        async for _ in _responses_sse(
+        async with contextlib.aclosing(_responses_sse(
             url, body, _chatgpt_headers(token), deadline=deadline, label="ChatGPT",
             http_error=_chatgpt_http_error, stream_error=_chatgpt_stream_error, out=out,
-        ):
-            pass
+        )) as events:
+            async for _ in events:
+                pass
         _clear_chatgpt_limit()
         return _responses_to_chat(out["response"], model)
 

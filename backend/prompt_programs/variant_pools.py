@@ -1036,6 +1036,7 @@ class Job:
     scope_key: Optional[str] = None
     profile_id: Optional[str] = None
     session_id: Optional[str] = None
+    asked: bool = False                # queued by an explicit ask (submit(retry=True)), not by itself
 
     @property
     def high(self) -> bool:
@@ -1174,6 +1175,7 @@ class PoolWriter:
         restart is never queued again (More like these alone asks it)."""
         if job.key in self._as_written and not retry:
             return False
+        job.asked = job.asked or retry
         if job.role == "first" and self.first_written(job.key):
             return False
         if job.role == "early" and (self.store.has(job.key) or job.key in self._early):
@@ -1339,6 +1341,7 @@ class PoolWriter:
         parts = [drawn_all] if use_fork else split(drawn_all, TURN)
         out: List[str] = []
         restarted, again_note = False, ""
+        restart_after_empty, restart_at = False, -1   # the restart follows an empty turn; the turn it is
         fresh = False
         more = 0
         asked = 0
@@ -1361,7 +1364,10 @@ class PoolWriter:
                     prompt_text = messages
                 allow_whole = bool(kwargs.pop("allow_whole_fallback", False))
                 try:
-                    async for delta in fluent_session.stream_slot_fork(
+                    # Closed here, in the task reading it, the moment this ends (a cut top-up too):
+                    # left to the garbage collector, the fork would finish in another task, its
+                    # plan turn still held after the cut returned.
+                    async with contextlib.aclosing(fluent_session.stream_slot_fork(
                         str(job.scope_key),
                         job.key,
                         prompt_text,
@@ -1373,8 +1379,9 @@ class PoolWriter:
                         op="variant_write",
                         label=fork_label,
                         allow_whole_fallback=allow_whole,
-                    ):
-                        yield delta
+                    )) as fork_stream:
+                        async for delta in fork_stream:
+                            yield delta
                 except fluent_session.StaleSessionError:
                     stale_session = True
                     raise
@@ -1382,14 +1389,15 @@ class PoolWriter:
             async def _checked_fork_ask(messages: Any, project_id: Optional[int] = None,
                                         max_tokens: int = 1500, **kwargs: Any) -> str:
                 chunks: List[str] = []
-                async for delta in _checked_fork_stream(
+                async with contextlib.aclosing(_checked_fork_stream(
                     messages,
                     project_id=project_id,
                     max_tokens=max_tokens,
                     allow_whole_fallback=True,
                     **kwargs,
-                ):
-                    chunks.append(delta)
+                )) as whole_stream:
+                    async for delta in whole_stream:
+                        chunks.append(delta)
                 return "".join(chunks)
 
             _checked_fork_ask.stream = _checked_fork_stream  # type: ignore[attr-defined]
@@ -1425,6 +1433,8 @@ class PoolWriter:
             async with self._turn(job, i):
                 if not self._room(job, out, n):
                     break
+                if job.key in self._as_written and job.role != "more" and not job.asked:
+                    break   # stood as written while this write waited its turn: it asks nothing more
                 if job.role == "top_up" and not job.pins and i > 0 and \
                         len(self.store.variants(job.key)) - len(have) - len(out) >= n - len(out):
                     break   # More like these went ahead and wrote at least what this top-up had left
@@ -1604,8 +1614,8 @@ class PoolWriter:
                     if job.role == "early":
                         log.info(f"[variants] an early turn for pool {job.key} kept {len(turn.variants)}")
                         break
-                    if turn.error == EMPTY:
-                        # An empty or refused reply after the restart: asking again only repeats it, so
+                    if turn.error == EMPTY and restart_after_empty and asked == restart_at:
+                        # An empty or refused reply, and its restart too: asking again only repeats it, so
                         # the slot stands as its words and no top-up or later first write asks again.
                         self._as_written[job.key] = "the writer gave no reply (empty or refused)"
                         log.info(f"[variants] pool {job.key}: the writer's turn came back empty or refused "
@@ -1616,6 +1626,7 @@ class PoolWriter:
                 # Not appended. Once more from a fresh first turn (or conversational follow-up on a persistent fork)
                 # with fresh seeds for what is left, told what went wrong when it is something the writer can mend.
                 restarted, fresh = True, True
+                restart_after_empty, restart_at = turn.error == EMPTY, asked + 1
                 again_note = retry_note(job.slot, dict(turn.dropped), seeds)
                 left = sum(len(p.specs) for p in parts[i:])
                 again = draw_seeds(random.Random(f"{job.key}|{base}|again"), seeds, left, job.slot.words, cores,
