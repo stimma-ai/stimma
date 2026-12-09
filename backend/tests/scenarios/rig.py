@@ -166,15 +166,16 @@ def main_request(request: RecordedRequest) -> bool:
 
     Elsewhere a request with any tool is one (side calls such as titles offer
     none). Real agy offers its own tools on every request too, so a Gemini
-    request is a turn when it offers Stimma's tools (``mcp_stimma_<tool>``), or
-    its proxy tool with the stimma server listed (Stimma's tools loaded lazily).
+    request is a turn when its system prompt lists the stimma server and it
+    offers Stimma's tools (``mcp_stimma_<tool>``) or its proxy tool (Stimma's
+    tools loaded lazily). An agy whose server is gone (its backend was killed)
+    drops the listing but goes on asking with the tools it loaded: not a turn.
     """
     if request.api != "gemini":
         return has_tools(request)
     names = request.tool_names()
-    if any(name.startswith(AGY_MCP_PREFIX) for name in names):
-        return True
-    return AGY_MCP_PROXY in names and "# stimma" in request.system_text()
+    offers = AGY_MCP_PROXY in names or any(name.startswith(AGY_MCP_PREFIX) for name in names)
+    return offers and "# stimma" in request.system_text()
 
 
 # -- the scripted model --------------------------------------------------------------------------------------

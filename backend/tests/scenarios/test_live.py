@@ -157,7 +157,9 @@ def test_an_ask_user_card_answered(rig, driver):
     chat = rig.new_chat(driver)
     rig.turn(chat, "Use the ask_user tool to ask me which color I want, with exactly two options: red and blue. "
                    "When I answer, reply with just that color.",
-             Reply(tool_calls=[call("ask_user", question="Which color?", options=["red", "blue"])]))
+             Reply(tool_calls=[call("ask_user", question="Which color?",
+                                         options=[{"label": "red", "description": "Red"},
+                                                  {"label": "blue", "description": "Blue"}])]))
     rig.until(lambda: [p for p in rig.pauses(chat) if p["state"] == "open"], 120, "the card")
     rig.until(lambda: not rig.running(chat), 60, "the turn to wait on the card")
     if not rig.is_live:
