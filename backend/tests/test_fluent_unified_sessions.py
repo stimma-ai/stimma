@@ -539,7 +539,7 @@ async def test_stream_persistent_fork_claude_acp_and_pydantic_ai(monkeypatch, tm
     acp_specs: List[Any] = []
 
     class _FakeAcpSess:
-        def __init__(self, spec, *, sign_in_guard=True, store=None):
+        def __init__(self, spec, *, sign_in_guard=True, store=None, profile_id=None):
             self.spec = spec
             self.account = None
             self.forked = bool(spec.fork)
@@ -1568,7 +1568,7 @@ async def test_s9_interrupted_persistent_fork_cleans_up_new_child_session(monkey
 
     # --- B) ACP interrupted before TurnEnded ---
     class _PartialAcpSess:
-        def __init__(self, spec, *, sign_in_guard=True, store=None):
+        def __init__(self, spec, *, sign_in_guard=True, store=None, profile_id=None):
             self.spec = spec
             self.account = None
             self.forked = bool(spec.fork)

@@ -165,13 +165,17 @@ def main_request(request: RecordedRequest) -> bool:
     """Which requests consume the script: a chat's turns, which offer Stimma's tools.
 
     Elsewhere a request with any tool is one (side calls such as titles offer
-    none). Real agy offers its own tools and lists Stimma's MCP tools in its
-    system prompt for its proxy tool, so a Gemini request is a turn when it
-    offers the proxy and names the stimma server.
+    none). Real agy offers its own tools on every request too, so a Gemini
+    request is a turn when its system prompt lists the stimma server and it
+    offers Stimma's tools (``mcp_stimma_<tool>``) or its proxy tool (Stimma's
+    tools loaded lazily). An agy whose server is gone (its backend was killed)
+    drops the listing but goes on asking with the tools it loaded: not a turn.
     """
     if request.api != "gemini":
         return has_tools(request)
-    return AGY_MCP_PROXY in request.tool_names() and "# stimma" in request.system_text()
+    names = request.tool_names()
+    offers = AGY_MCP_PROXY in names or any(name.startswith(AGY_MCP_PREFIX) for name in names)
+    return offers and "# stimma" in request.system_text()
 
 
 # -- the scripted model --------------------------------------------------------------------------------------
@@ -179,6 +183,9 @@ def main_request(request: RecordedRequest) -> bool:
 def offered_name(request: RecordedRequest, bare: str) -> str:
     """The name the request offered for a bare tool name (``run_code`` → ``mcp__stimma__run_code`` on Claude)."""
     names = request.tool_names()
+    # Real agy offers its own tools by bare names Stimma's share (read_file): Stimma's own goes first.
+    if AGY_MCP_PREFIX + bare in names:
+        return AGY_MCP_PREFIX + bare
     if bare in names:
         return bare
     for name in names:
@@ -187,7 +194,23 @@ def offered_name(request: RecordedRequest, bare: str) -> str:
     return bare
 
 
-# Real agy offers its own tools and reaches every MCP tool through this one (Stimma's are all "lazy").
+# Real agy offers its own tools beside Stimma's, which it names with this prefix when they load eagerly.
+AGY_MCP_PREFIX = "mcp_stimma_"
+# The argument agy adds to every MCP tool it loads eagerly (a short summary it shows the user), required.
+AGY_SUMMARY = "toolSummary"
+
+
+def _required(request: RecordedRequest, name: str) -> list[str]:
+    """The arguments a Gemini request's tool ``name`` requires, as the client declared them."""
+    for tool in (request.body or {}).get("tools") or [] if isinstance(request.body, dict) else []:
+        for declaration in tool.get("functionDeclarations") or [] if isinstance(tool, dict) else []:
+            if isinstance(declaration, dict) and declaration.get("name") == name:
+                schema = declaration.get("parametersJsonSchema") or declaration.get("parameters") or {}
+                return list(schema.get("required") or [])
+    return []
+
+
+# agy's proxy tool for MCP tools it loads lazily (what agy does unless the session asks for them eagerly).
 AGY_MCP_PROXY = "call_mcp_tool"
 # A scripted call to the client's own tool (agy's run_command), sent by that name, never routed to Stimma's.
 BUILTIN = "builtin:"
@@ -202,12 +225,20 @@ def offered_call(request: RecordedRequest, call: ToolCall) -> ToolCall:
     """``call`` as the request's client offers it: renamed (Claude), or through agy's MCP proxy tool.
 
     agy's own tools share names with Stimma's (``write_file``, ``read_file``),
-    so on real agy every Stimma call goes through the proxy; :func:`builtin`
-    calls go to the client's own tool by name.
+    so on real agy a Stimma call goes to ``mcp_stimma_<tool>`` (or through the
+    proxy, when agy loads Stimma's tools lazily); :func:`builtin` calls go to
+    the client's own tool by name.
     """
     if call.name.startswith(BUILTIN):
         return ToolCall(call.name[len(BUILTIN):], call.arguments, id=call.id, extra_content=call.extra_content)
     offered = request.tool_names()
+    named = offered_name(request, call.name)
+    if named.startswith(AGY_MCP_PREFIX) and isinstance(call.arguments, dict) and \
+            AGY_SUMMARY in _required(request, named) and AGY_SUMMARY not in call.arguments:
+        # agy adds a required summary to every tool it loads eagerly and checks calls against it,
+        # as the real model sees in the tool's arguments.
+        return ToolCall(named, {**call.arguments, AGY_SUMMARY: "Scripted call"}, id=call.id,
+                        extra_content=call.extra_content)
     if AGY_MCP_PROXY in offered:
         arguments = call.arguments if isinstance(call.arguments, dict) else json.loads(call.arguments or "{}")
         return ToolCall(AGY_MCP_PROXY, {"ServerName": "stimma", "ToolName": call.name, "Arguments": arguments},

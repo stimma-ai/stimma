@@ -1542,7 +1542,7 @@ async def _run_acp_fork(
         fork=can_fork,
         persist=False,
     )
-    harness = AcpSession(spec, sign_in_guard=True, store=store)
+    harness = AcpSession(spec, sign_in_guard=True, store=store, profile_id=profile_id)
     harness.account = account
     used_native_fork = False
 
@@ -1977,7 +1977,8 @@ async def _stream_acp_persistent_fork(
 
     try:
         if resume_fork_id:
-            attempt = AcpSession(_build_spec(resume_sid=resume_fork_id, do_fork=False), sign_in_guard=True, store=store)
+            attempt = AcpSession(_build_spec(resume_sid=resume_fork_id, do_fork=False), sign_in_guard=True, store=store,
+                                 profile_id=profile_id)
             attempt.account = account
             try:
                 await attempt.start()
@@ -2012,6 +2013,7 @@ async def _stream_acp_persistent_fork(
                 _build_spec(resume_sid=parent_row.vendor_session_id if do_fork else None, do_fork=do_fork),
                 sign_in_guard=True,
                 store=store,
+                profile_id=profile_id,
             )
             harness.account = account
             await harness.start()

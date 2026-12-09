@@ -131,7 +131,7 @@ async def test_start_attaches_our_server_prompt_and_model_with_an_allowlisted_en
         assert init["clientCapabilities"] == {"fs": {"readTextFile": False, "writeTextFile": False},
                                               "terminal": False}
         new = fake.log("session/new")[0]
-        assert new["params"]["_meta"] == {"antigravity": {"systemPrompt": {"append": SYSTEM}}}
+        assert new["params"]["_meta"] == {"antigravity": {"systemPrompt": {"append": SYSTEM}, "eagerMcpServers": ["stimma"]}}
         assert new["params"]["disableBuiltInTools"] is True
         assert new["servers"] == [{"name": "stimma", "type": "http", "url": mcp_server.url,
                                    "header_names": ["Authorization"]}]
