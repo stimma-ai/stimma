@@ -399,8 +399,9 @@ function revealSelected() {
   list.scrollTop += r.top - l.top - (l.height - r.height) / 2
 }
 
-// The models may arrive after the menu opens: reveal the row once it renders.
-watch(filteredGroups, () => { if (isOpen.value) nextTick(revealSelected) })
+// The models, or the model this chat falls back to, may arrive after the menu
+// opens: reveal the row once it renders.
+watch([filteredGroups, effectiveSlug, resolvedEffectiveSlug], () => { if (isOpen.value) nextTick(revealSelected) })
 
 function close() {
   revealPending = false

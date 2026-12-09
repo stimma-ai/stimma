@@ -693,8 +693,8 @@ const NOT_REPLAYABLE_TOOLS = new Set(['builtin:stimma:image-editor', 'scalable_i
  * frame time, render DPI, prop values keyed by code name). Its Controls panel
  * is where people see and change them, so Lineage lists none.
  */
-/** Render settings a print stores beside its authored values; not something a user set. */
-const PRINT_INTERNAL_PARAMETERS = new Set(['t', 'program_name', 'dpi', 'seed', 'width', 'height', 'long_edge', 'bleed_in', 'region', 'only'])
+/** The engine's clock and the program and DPI a print records beside its own props. */
+const PRINT_INTERNAL_PARAMETERS = new Set(['t', 'program_name', 'dpi'])
 const PRINT_TASKS = new Set(['scalable_image'])
 
 /** Files the agent wrote in code: an edit of one source, or a new file from several (or none). */
