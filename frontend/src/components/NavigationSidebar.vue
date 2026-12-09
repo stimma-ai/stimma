@@ -63,7 +63,7 @@
           <button
             type="button"
             data-testid="sidebar-new-chat"
-            v-show="!draggedMediaInfo"
+            v-show="!dragPeek"
             :aria-label="newChatLabel"
             :title="newChatLabel"
             class="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-md text-content-secondary transition-colors hover:bg-overlay-subtle hover:text-content focus-visible:outline-none focus-visible:ring-2 ring-accent/60 coarse:h-11 coarse:w-11"
@@ -105,7 +105,7 @@
             <button
               type="button"
               data-testid="sidebar-new-chat"
-              v-show="!draggedMediaInfo"
+              v-show="!dragPeek"
               :aria-label="newChatLabel"
               :title="newChatLabel"
               class="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-md text-content-secondary transition-colors hover:bg-overlay-subtle hover:text-content focus-visible:outline-none focus-visible:ring-2 ring-accent/60 coarse:h-11 coarse:w-11"
@@ -1179,6 +1179,7 @@ import { useFlowsApi } from '../composables/useFlowsApi'
 import { flowMediaInputFields, fieldAcceptsDraggedType, type FlowMediaInputField } from '../utils/flowMediaInputs'
 import FlowStatusPill from './flow/FlowStatusPill.vue'
 import { useDragStore } from '../stores/dragStore'
+import { dragPeek } from '../composables/useSidebarFocus'
 import { getDroppedAssetRefs, getDroppedMediaIds } from '../composables/useDragPreview'
 import { isDesktop } from '../apiConfig'
 import { desktop } from '../desktop'
