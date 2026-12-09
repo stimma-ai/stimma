@@ -408,21 +408,15 @@ class TestClaudeEnvironment:
         # Commands run directly (auth status) get the same allowlist.
         assert all(r["env"]["ANTHROPIC_API_KEY"] is None for r in claude_world.runs())
 
-    async def test_the_version_check_of_the_users_own_copy_gets_the_allowlist_too(self, claude_world, tmp_path,
-                                                                                    monkeypatch):
+    async def test_a_desktop_never_runs_the_users_own_copy(self, claude_world, tmp_path, monkeypatch):
         bin_dir = tmp_path / "home" / ".local" / "bin"
         fakes.write(bin_dir / "claude", "claude", "9.2.0")
         monkeypatch.setenv("STIMMA_HARNESS_ISOLATED", "0")
         monkeypatch.setattr(programs, "headless", lambda: False)
         monkeypatch.setenv("PATH", str(bin_dir))
-        for key, value in self.PLANTED.items():
-            monkeypatch.setenv(key, value)
         located = await CLAUDE.locate()
-        assert located is not None and located.source == "own" and located.version == "9.2.0"
-        probe = next(r for r in claude_world.runs() if r["argv"] == ["--version"])
-        assert probe["planted"] == {}, "nothing planted in Stimma's environment reaches --version"
-        assert not {"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "SECRET"} & set(probe["env_names"])
-        assert all(r["planted"] == {} for r in claude_world.runs())
+        assert located == claude_world.located
+        assert claude_world.runs() == [], "the user's copy is not even asked its version"
 
     def test_environment_is_an_allowlist_plus_what_is_declared(self, monkeypatch):
         from ai_connections import claude_launch

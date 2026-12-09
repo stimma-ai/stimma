@@ -430,34 +430,39 @@ class TestClaudeRoutes:
         assert any(r["argv"] == ["auth", "logout"] for r in world.runs())
         assert not (CLAUDE.managed.home / "fake-login.json").exists()
 
-    async def test_on_a_desktop_the_users_claude_code_signs_in_to_stimmas_own_folder(self, client, world,
-                                                                                    monkeypatch):
-        """Not isolated: the user's own program runs, but only ever on Stimma's folder; theirs is never read."""
+    async def test_on_a_desktop_stimma_installs_its_own_claude_code_beside_the_users(self, client, world,
+                                                                                     monkeypatch):
+        """Not isolated: the user's own Claude Code is never run or read; Stimma installs and signs in its own."""
         from agent_runtime.testing.folder_watch import untouched
 
         monkeypatch.delenv("STIMMA_HARNESS_ISOLATED")
         monkeypatch.setenv("FAKE_BROWSER_COMPLETES", "1")
+        world.downloads.claude_release("9.2.0", fakes.script("claude", "9.2.0").encode())
         user_cfg = world.home / ".claude"
-        fakes.write(world.bin / "claude", "claude", "9.0.5")
+        fakes.write(world.bin / "claude", "claude", "9.0.5")             # on PATH
+        fakes.write(world.home / ".local" / "bin" / "claude", "claude", "9.0.6")
         user_cfg.mkdir()
         (user_cfg / "fake-login.json").write_text("{}")   # signed in to their own Claude Code
         (user_cfg / "settings.json").write_text("{}")
         with untouched(user_cfg) as watch:
             before = (await client.get("/api/ai/connections")).json()["connections"]["claude"]
-            assert before["state"] == "signed_out" and before["program"]["source"] == "own"
+            assert before["state"] == "not_installed"
             session = (await client.post("/api/ai/connections/claude/connect")).json()
             assert (await wait_phase(client, session["id"], ("done", "error")))["phase"] == "done"
             status = (await client.get("/api/ai/connections")).json()["connections"]["claude"]
-            assert status["state"] == "connected" and status["program"]["version"] == "9.0.5"
+            assert status["state"] == "connected"
+            assert status["program"]["source"] == "managed" and status["program"]["version"] == "9.2.0"
             assert (CLAUDE.managed.home / "fake-login.json").exists(), "signed in in Stimma's own folder"
             status = (await client.post("/api/ai/connections/claude/sign-out")).json()
             assert status["state"] == "signed_out"
         runs = world.runs()
+        managed = str(CLAUDE.managed.path_for("9.2.0"))
+        assert runs and all(r["program"] == managed for r in runs), "only Stimma's copy ever ran"
         assert any(r["argv"][:2] == ["auth", "login"] for r in runs), "a sign-in of its own, not the user's"
         assert any(r["argv"] == ["auth", "logout"] for r in runs), "signing out of Stimma signs its folder out"
         assert not (CLAUDE.managed.home / "fake-login.json").exists()
         assert all(r["env"]["CLAUDE_CONFIG_DIR"] == str(CLAUDE.managed.home) for r in runs)
-        assert all(r["env"]["DISABLE_UPDATES"] is None for r in runs), "the user's copy updates itself"
+        assert all(r["env"]["DISABLE_UPDATES"] == "1" for r in runs), "Stimma updates its own copy"
         assert watch.seen == [] and not watch.changed, "the user's Claude Code folder was never read or changed"
 
     def test_headless_sign_in_runs_in_a_shared_terminal(self, world, monkeypatch):

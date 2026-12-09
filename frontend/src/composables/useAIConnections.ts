@@ -16,7 +16,7 @@ export const PLAN_KINDS: PlanKind[] = ['claude', 'chatgpt', 'antigravity']
 
 export interface PlanProgram {
   name: string
-  source: 'own' | 'desktop' | 'managed' | null
+  source: 'own' | 'managed' | null
   version: string | null
   update_available?: boolean
 }

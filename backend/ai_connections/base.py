@@ -27,7 +27,7 @@ Kind = Literal["claude", "chatgpt", "antigravity"]
 KINDS: tuple[Kind, ...] = ("claude", "chatgpt", "antigravity")
 
 ConnectionState = Literal["connected", "signed_out", "not_installed", "error"]
-ProgramSource = Literal["own", "desktop", "managed"]
+ProgramSource = Literal["own", "managed"]
 SessionPhase = Literal["installing", "signing_in", "waiting_for_input", "done", "error", "cancelled"]
 
 

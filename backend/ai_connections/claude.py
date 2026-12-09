@@ -10,8 +10,8 @@ Every one of them, and every chat and small call, runs on Stimma's own Claude
 Code folder (``CLAUDE_CONFIG_DIR`` set to the managed sign-in home): its
 sign-in, sessions, settings and skills are Stimma's alone. The user's own
 folder is never used or read, so a person already signed in to Claude Code
-signs in once more for Stimma. Which program runs is separate: the user's own
-copy when there is one, otherwise Stimma's managed copy.
+signs in once more for Stimma. The program is always Stimma's managed copy,
+downloaded on first use and kept updated; a copy the user installed is never run.
 
 Downloads follow Anthropic's native installer: the version file for a release
 channel, ``<version>/manifest.json`` with a SHA-256 per platform, and the
@@ -32,7 +32,7 @@ from typing import Optional
 from core.logging import get_logger
 
 from . import claude_launch, model_series, programs, sessions
-from .base import Model, ProgramSource
+from .base import Model
 from .connection import Account, Located, ProgramConnection, wait_for_sign_in
 from .programs import ConnectionError_, ManagedProgram, Release
 from .terminal import Terminal
@@ -116,42 +116,6 @@ class ClaudeConnection(ProgramConnection):
         super().__init__()
 
     # -- finding the program -------------------------------------------------
-
-    def own_candidates(self) -> list[tuple[Path, ProgramSource]]:
-        home = Path.home()
-        found: list[tuple[Path, ProgramSource]] = []
-        on_path = programs.which("claude")
-        candidates = [on_path] if on_path else []
-        if sys.platform == "win32":
-            candidates += [home / ".local" / "bin" / "claude.exe"]
-            candidates = [c for c in candidates if c.suffix.lower() == ".exe"]
-        else:
-            candidates += [
-                home / ".local" / "bin" / "claude",
-                home / ".claude" / "local" / "claude",
-                Path("/opt/homebrew/bin/claude"),
-                Path("/usr/local/bin/claude"),
-            ]
-        for path in programs.user_paths(*candidates):
-            found.append((path, "own"))
-        if sys.platform == "darwin":
-            desktop = self._desktop_copy(home)
-            if desktop:
-                found.append((desktop, "desktop"))
-        return found
-
-    @staticmethod
-    def _desktop_copy(home: Path) -> Optional[Path]:
-        """Claude Desktop's own Claude Code, under claude-code/<version>/.../claude.app."""
-        root = home / "Library" / "Application Support" / "Claude" / "claude-code"
-        if not root.is_dir():
-            return None
-        versions = [p for p in root.iterdir() if p.is_dir() and programs.VERSION_RE.match(p.name)]
-        for vdir in sorted(versions, key=lambda p: programs.version_key(p.name), reverse=True):
-            hits = programs.user_paths(*vdir.glob("**/claude.app/Contents/MacOS/claude"), vdir / "claude")
-            if hits:
-                return hits[0]
-        return None
 
     async def latest_release(self) -> Release:
         version = (await programs.fetch_text(f"{self.download_base}/{self.channel}")).strip()
