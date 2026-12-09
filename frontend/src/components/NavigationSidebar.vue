@@ -63,6 +63,7 @@
           <button
             type="button"
             data-testid="sidebar-new-chat"
+            v-show="!draggedMediaInfo"
             :aria-label="newChatLabel"
             :title="newChatLabel"
             class="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-md text-content-secondary transition-colors hover:bg-overlay-subtle hover:text-content focus-visible:outline-none focus-visible:ring-2 ring-accent/60 coarse:h-11 coarse:w-11"
@@ -92,7 +93,7 @@
                 aria-haspopup="dialog"
                 :aria-expanded="open"
                 class="flex w-full items-start gap-2 rounded-md px-3 py-1.5 text-left transition-colors hover:bg-overlay-subtle focus-visible:outline-none focus-visible:ring-2 ring-accent/60 coarse:min-h-11"
-                :class="open ? 'bg-overlay-subtle' : ''"
+                :class="[open ? 'bg-overlay-subtle' : '', isMobile ? 'min-h-11' : '']"
                 @click="toggle($event.currentTarget)"
                 @dragenter="projectHeaderDrag.onDragEnter"
                 @dragover="projectHeaderDrag.onDragOver"
@@ -104,6 +105,7 @@
             <button
               type="button"
               data-testid="sidebar-new-chat"
+              v-show="!draggedMediaInfo"
               :aria-label="newChatLabel"
               :title="newChatLabel"
               class="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-md text-content-secondary transition-colors hover:bg-overlay-subtle hover:text-content focus-visible:outline-none focus-visible:ring-2 ring-accent/60 coarse:h-11 coarse:w-11"
