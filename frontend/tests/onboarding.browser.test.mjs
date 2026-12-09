@@ -348,6 +348,25 @@ test('headless ChatGPT: open the link on any device, then paste the address it l
   assert.deepEqual(state.inputs, ['http://127.0.0.1:1455/auth/callback?code=abc&state=s'])
 })
 
+test('ChatGPT: a plan OpenAI refuses says so and offers another account', async t => {
+  const { page } = await boot(t, { holdLast: true, sessionPhases: [
+    { phase: 'error', terminal: true, error: { code: 'plan_not_supported', message: "OpenAI doesn't allow this ChatGPT plan to be used in other apps." } },
+  ] })
+  await page.getByTestId('plan-tile-chatgpt').click()
+  const refused = page.getByTestId('chatgpt-plan-refused')
+  await expect(refused).toContainText("OpenAI doesn't allow this ChatGPT plan to be used in other apps.")
+  await expect(refused.getByRole('button', { name: 'Try another account' })).toBeVisible()
+})
+
+test('ChatGPT: a missing permission is not mistaken for a refused plan', async t => {
+  const { page } = await boot(t, { holdLast: true, sessionPhases: [
+    { phase: 'error', terminal: true, error: { code: 'plan_not_enabled', message: 'Stimma needs permission to use your ChatGPT plan. Sign in again and allow it.' } },
+  ] })
+  await page.getByTestId('plan-tile-chatgpt').click()
+  await expect(page.getByTestId('plan-setup-chatgpt')).toContainText('Stimma needs permission to use your ChatGPT plan.')
+  await expect(page.getByTestId('chatgpt-plan-refused')).toHaveCount(0)
+})
+
 test('headless Antigravity: sign in with Google on any device and paste its code here', async t => {
   const { page, state } = await boot(t, { headless: true, holdLast: true, sessionPhases: [
     { phase: 'waiting_for_input', auth_url: 'https://accounts.google.com/o/oauth2/auth?client_id=agy', input: { kind: 'code', prompt: 'Paste the code from the Google sign-in page.' } },

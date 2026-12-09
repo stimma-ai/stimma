@@ -128,6 +128,18 @@ class TestConnect:
         assert session.input is None
         assert (await provider.status()).state == "connected"
 
+    async def test_go_plan_connects(self, env, fake):
+        fake.plan = "go"
+        provider = ChatGPTProvider()
+        session = await provider.connect(headless=True)
+        sign_in = _sign_in_of(session)
+        fake.nonce = nonce_of(sign_in)
+        session = await provider.submit_input(session, callback_url(sign_in))
+        assert session.phase == "done"
+        status = await provider.status()
+        assert status.state == "connected"
+        assert status.plan == "Go"
+
     async def test_ineligible_plan(self, env, fake):
         fake.models_status = 403
         fake.models_body = {"error": {"code": "subscription_sharing_user_not_eligible"}}
@@ -139,7 +151,7 @@ class TestConnect:
         assert session.phase == "error"
         assert session.error.code == "plan_not_supported"
         assert session.error.message == (
-            "This ChatGPT plan isn't supported. Sign in with a Plus or Pro account."
+            "OpenAI doesn't allow this ChatGPT plan to be used in other apps."
         )
         assert (await provider.status()).state == "signed_out"
 

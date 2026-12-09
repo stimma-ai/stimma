@@ -105,7 +105,7 @@ onBeforeUnmount(() => {
     <template v-else-if="kind === 'chatgpt'">
       <div v-if="planRefused" class="flex flex-wrap items-center gap-3" data-testid="chatgpt-plan-refused">
         <span class="h-2 w-2 shrink-0 rounded-full bg-amber-400" />
-        <span class="min-w-0 flex-1 text-content-secondary">This ChatGPT plan isn't supported. Use a Plus or Pro account.</span>
+        <span class="min-w-0 flex-1 text-content-secondary">OpenAI doesn't allow this ChatGPT plan to be used in other apps.</span>
         <Button size="sm" variant="secondary" :loading="busy" @click="retry">Try another account</Button>
       </div>
       <div v-else-if="phase === 'input' && session?.input" class="space-y-3">

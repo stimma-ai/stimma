@@ -1,6 +1,6 @@
 <script setup lang="ts">
-// ChatGPT: OpenAI's sign-in for apps, straight into Stimma's own agent. Plus
-// and Pro plans only; nothing to install. The button's wording and the
+// ChatGPT: OpenAI's sign-in for apps, straight into Stimma's own agent. OpenAI
+// decides which plans can connect; nothing to install. The button's wording and the
 // first-connection notice follow OpenAI's brand rules.
 import { watch } from 'vue'
 import { usePlanSignIn } from '../../../composables/usePlanSignIn'
@@ -59,7 +59,7 @@ watch(() => session.value?.phase, (phase) => {
 
       <div v-if="planRefused" class="mt-6 flex items-start gap-3 border-b border-edge-subtle pb-4" data-testid="chatgpt-plan-refused">
         <span class="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-amber-400" />
-        <p class="text-[13px] text-content-secondary">This ChatGPT plan isn't supported. Sign in with a Plus or Pro account.</p>
+        <p class="text-[13px] text-content-secondary">OpenAI doesn't allow this ChatGPT plan to be used in other apps.</p>
       </div>
 
       <div v-if="!active" class="mt-6">
