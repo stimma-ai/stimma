@@ -72,9 +72,6 @@ USER_AGENT = "Stimma"
 REFRESH_SKEW_SECONDS = 120
 # How long one sign-in attempt waits for the browser to come back.
 SIGN_IN_TIMEOUT_SECONDS = 15 * 60
-# Plans that may use the ChatGPT plan from an open-source app.
-ELIGIBLE_PLANS = {"plus", "pro"}
-
 STATE_FILENAME = "chatgpt_auth.json"
 REGISTRATION_FILENAME = "chatgpt_registration.json"
 STATE_VERSION = 2
@@ -218,7 +215,7 @@ class ChatGPTAccount:
     client_id: str
     subject: str
     email: Optional[str] = None
-    plan: Optional[str] = None  # display form: "Plus", "Pro"
+    plan: Optional[str] = None  # display form: "Plus", "Business"
     scopes: list[str] = field(default_factory=list)
     connected_at: Optional[str] = None
     last_refresh: Optional[str] = None
@@ -366,7 +363,8 @@ def plan_from_claims(claims: dict[str, Any]) -> Optional[str]:
 def plan_label(plan: Optional[str]) -> Optional[str]:
     if not plan:
         return None
-    return {"plus": "Plus", "pro": "Pro"}.get(plan, plan.replace("_", " ").title())
+    # OpenAI renamed Team to Business; anything else reads fine title-cased.
+    return {"team": "Business"}.get(plan, plan.replace("_", " ").title())
 
 
 async def _fetch_jwks() -> dict[str, Any]:
@@ -802,12 +800,8 @@ async def _complete_sign_in(sign_in: SignIn, params: dict[str, str]) -> ChatGPTA
 
     raw_plan = plan_from_claims(claims)
     access_token = str(tokens.get("access_token") or "")
-    if raw_plan is not None and raw_plan not in ELIGIBLE_PLANS:
-        await _revoke(tokens.get("refresh_token"), client_id)
-        raise _plan_not_supported()
-
-    # The live model list doubles as the eligibility check: an ineligible
-    # account is refused here before anything is saved.
+    # OpenAI decides which plans may be used here. The live model list doubles
+    # as that check: a refused account fails here before anything is saved.
     models: list[dict[str, Any]] = []
     try:
         models = await fetch_models(access_token)
@@ -834,7 +828,7 @@ async def _complete_sign_in(sign_in: SignIn, params: dict[str, str]) -> ChatGPTA
 
 def _plan_not_supported() -> ChatGPTAuthError:
     return ChatGPTAuthError(
-        "This ChatGPT plan isn't supported. Sign in with a Plus or Pro account.",
+        "OpenAI doesn't allow this ChatGPT plan to be used in other apps.",
         code="plan_not_supported",
     )
 

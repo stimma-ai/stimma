@@ -21,11 +21,10 @@ export function usePlanSignIn(kind: () => PlanKind) {
   const busy = ref(false)
   const actionError = ref('')
 
-  /** ChatGPT refuses plans other than Plus and Pro. */
-  const planRefused = computed(() => {
-    const code = session.value?.phase === 'error' ? session.value.error?.code || '' : ''
-    return /plan/i.test(code)
-  })
+  /** OpenAI refused this account's ChatGPT plan for use in other apps. */
+  const planRefused = computed(() => (
+    session.value?.phase === 'error' && session.value.error?.code === 'plan_not_supported'
+  ))
   const sessionError = computed(() => (
     session.value?.phase === 'error' && !planRefused.value ? session.value.error?.message || 'Sign-in failed.' : ''
   ))

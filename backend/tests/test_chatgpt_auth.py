@@ -295,21 +295,23 @@ class TestSignInFailures:
         sign_in = await _sign_in(fake)
         assert sign_in.error.code == "plan_not_supported"
         assert sign_in.error.message == (
-            "This ChatGPT plan isn't supported. Sign in with a Plus or Pro account."
+            "OpenAI doesn't allow this ChatGPT plan to be used in other apps."
         )
         assert store.token is None
         assert chatgpt_auth.load_account() is None
 
-    async def test_free_plan_claim_is_refused_without_inference(self, store, fake):
-        fake.plan = "free"
+    @pytest.mark.parametrize("plan, label", [
+        ("go", "Go"), ("business", "Business"), ("team", "Business"),
+        ("free", "Free"), ("pro", "Pro"),
+    ])
+    async def test_any_plan_connects_when_openai_allows_it(self, store, fake, plan, label):
+        # Stimma doesn't gate plans; OpenAI's model list is the only check.
+        fake.plan = plan
         sign_in = await _sign_in(fake)
-        assert sign_in.error.code == "plan_not_supported"
-        assert not fake.calls("/v1/models")
-
-    async def test_pro_plan_label(self, store, fake):
-        fake.plan = "pro"
-        await _sign_in(fake)
-        assert chatgpt_auth.load_account().plan == "Pro"
+        assert sign_in.error is None
+        assert fake.calls("/v1/models")
+        assert chatgpt_auth.load_account().plan == label
+        assert store.token == "refresh-1"
 
     async def test_expired_code(self, store, fake):
         async def handler(request):

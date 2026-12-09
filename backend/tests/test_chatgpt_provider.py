@@ -728,7 +728,7 @@ class TestErrorCopy:
             "code": "subscription_sharing_user_not_eligible", "message": "no"}})
         code, message = llm_http.classify_provider_http_error(error)
         assert code == "chatgpt_plan_denied"
-        assert "Plus or Pro" in message
+        assert message == "OpenAI doesn't allow this ChatGPT plan to be used in other apps."
 
     async def test_invalid_user_asks_for_sign_in(self, monkeypatch):
         monkeypatch.setattr(

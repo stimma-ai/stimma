@@ -34,8 +34,8 @@ export const PLAN_VENDORS: Record<PlanKind, PlanVendor> = {
     icon: 'chatgpt',
     plan: 'ChatGPT',
     signIn: 'Continue with ChatGPT',
-    description: 'Uses your ChatGPT Plus or Pro plan.',
-    tiers: 'Plus or Pro plan',
+    description: 'Uses your ChatGPT plan.',
+    tiers: 'ChatGPT plan',
   },
   antigravity: {
     name: 'Antigravity',

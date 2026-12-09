@@ -681,7 +681,7 @@ def chatgpt_plan_error(status: int | None, code: str | None) -> tuple[str, str] 
     if code == "subscription_sharing_user_not_eligible":
         return (
             "chatgpt_plan_denied",
-            "This ChatGPT plan isn't supported. Sign in with a Plus or Pro account.",
+            "OpenAI doesn't allow this ChatGPT plan to be used in other apps.",
         )
     if code == "subscription_sharing_invalid_user" or (code is None and status == 401):
         return "chatgpt_not_signed_in", "ChatGPT sign-in expired. Sign in again in Settings."
