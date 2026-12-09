@@ -48,40 +48,6 @@
           </p>
         </div>
 
-        <!-- Default follow-up behavior when agent is busy -->
-        <div>
-          <h4 class="text-xs font-semibold text-content-secondary mb-1.5">Follow-up while busy</h4>
-          <div class="inline-flex rounded-md border border-edge bg-overlay-subtle p-0.5" role="radiogroup" aria-label="Default follow-up behavior">
-            <button
-              type="button"
-              role="radio"
-              :aria-checked="followupMode === 'steer'"
-              data-chat-followup-mode="steer"
-              class="h-7 px-3 rounded-md text-xs font-medium transition-colors"
-              :class="followupMode === 'steer' ? 'bg-surface-raised text-content shadow-xs' : 'text-content-secondary hover:text-content'"
-              @click="saveFollowupMode('steer')"
-            >
-              Steer
-            </button>
-            <button
-              type="button"
-              role="radio"
-              :aria-checked="followupMode === 'queue'"
-              data-chat-followup-mode="queue"
-              class="h-7 px-3 rounded-md text-xs font-medium transition-colors"
-              :class="followupMode === 'queue' ? 'bg-surface-raised text-content shadow-xs' : 'text-content-secondary hover:text-content'"
-              @click="saveFollowupMode('queue')"
-            >
-              Queue
-            </button>
-          </div>
-          <p class="text-[11px] text-content-muted mt-1 leading-relaxed">
-            {{ followupMode === 'steer'
-              ? `Enter steers into the active turn. ${altKeyLabel}Enter queues after it.`
-              : `Enter queues after the active turn. ${altKeyLabel}Enter steers into it.` }}
-          </p>
-        </div>
-
         <!-- Tool permissions scoped to THIS chat. Hidden when none — the default
              approval is "always" (global), so chat-scoped entries are the exception;
              an empty section here would be pure noise. -->
@@ -132,7 +98,6 @@ import TextEditorModal from './TextEditorModal.vue'
 import { useAgentPresetsApi, type AgentSettings, type ToolConfig } from '../../composables/useAgentPresetsApi'
 import { useProvidersApi, type ProviderToolSummary } from '../../composables/useProvidersApi'
 import { useWebSocket } from '../../composables/useWebSocket'
-import { useFollowupMode, type FollowupMode } from '../../composables/useFollowupMode'
 import StimpackEditorModal from '../settings/StimpackEditorModal.vue'
 import { useStimpacksApi, type StimpackDetail } from '../../composables/useStimpacksApi'
 import { formatTaskTypeLabel } from '../../utils/taskTypeIcons'
@@ -149,19 +114,6 @@ const { getChatAgentSettings, updateChatAgentSettings } = useAgentPresetsApi()
 const { listAllTools } = useProvidersApi()
 const { on: onWsEvent } = useWebSocket()
 const { getStimpack: getStimpackApi, updateStimpack: updateStimpackApi } = useStimpacksApi()
-const { followupMode, setFollowupMode } = useFollowupMode()
-const altKeyLabel = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '')
-  ? '⌥'
-  : 'Alt+'
-
-async function saveFollowupMode(mode: FollowupMode) {
-  if (followupMode.value === mode) return
-  try {
-    await setFollowupMode(mode)
-  } catch (err) {
-    reportActionError("Couldn't save follow-up behavior.", err)
-  }
-}
 
 // Tabs
 

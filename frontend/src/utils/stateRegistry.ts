@@ -89,6 +89,5 @@ export const STATE_REGISTRY = {
   /** Names in the server's user_preferences, which was never client storage. */
   serverPreference: [
     'app_updates_policy', 'app_updates_skip_version', 'app_updates_last_checked_at', 'release_notes_last_seen',
-    'chat_followup_mode',
   ],
 } as const

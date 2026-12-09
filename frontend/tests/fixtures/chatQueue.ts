@@ -1,7 +1,6 @@
 import { createApp, h, ref } from 'vue'
 import { createRouter, createMemoryHistory, RouterView } from 'vue-router'
 import ChatView from '../../src/views/ChatView.vue'
-import { setFollowupMode } from '../../src/composables/useFollowupMode'
 import { setCurrentProfileId, useProfile } from '../../src/composables/useProfile'
 import { useFlowReferences } from '../../src/composables/useFlowReferences'
 import { useWebSocket } from '../../src/composables/useWebSocket'
@@ -26,7 +25,6 @@ const dockChatId = ref<number | null>(null)
 
 ;(window as any).queueTest = {
   router,
-  setFollowupMode,
   setCurrentProfileId,
   useProfile,
   useFlowReferences,

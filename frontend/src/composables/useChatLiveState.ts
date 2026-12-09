@@ -31,34 +31,6 @@ export function isEditableQueuedMessage(msg: QueuedMessage | null | undefined): 
   return msg.mode !== 'steer' && !msg.steering
 }
 
-export function latestEditableQueuedMessage(messages: QueuedMessage[]): QueuedMessage | null {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (isEditableQueuedMessage(messages[i])) return messages[i]
-  }
-  return null
-}
-
-/**
- * Reorder only the editable follow-up messages according to ``orderedIds`` while
- * keeping non-editable pending steers anchored at the front.
- */
-export function applyEditableQueueOrder(messages: QueuedMessage[], orderedIds: string[]): QueuedMessage[] {
-  const locked = messages.filter(m => !isEditableQueuedMessage(m))
-  const editable = messages.filter(m => isEditableQueuedMessage(m))
-  const byId = new Map(editable.map(m => [m.id, m]))
-  const picked: QueuedMessage[] = []
-  const seen = new Set<string>()
-  for (const id of orderedIds) {
-    const item = byId.get(id)
-    if (item && !seen.has(id)) {
-      picked.push(item)
-      seen.add(id)
-    }
-  }
-  const rest = editable.filter(m => !seen.has(m.id))
-  return [...locked, ...picked, ...rest]
-}
-
 interface LiveState {
   queue: Ref<QueuedMessage[]>
   sending: Ref<boolean>

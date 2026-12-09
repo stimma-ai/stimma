@@ -1,6 +1,6 @@
 <script setup>
-// The picks in a chat's image collection. Docks on the composer the way
-// ChatMessageQueue does, so the screen keeps one bottom bar (§1.11).
+// The picks in a chat's image collection. Docks on the composer like the
+// other composer strips, so the screen keeps one bottom bar (§1.11).
 import { inject } from 'vue'
 import { EllipsisHorizontalIcon } from '@heroicons/vue/24/outline'
 import Button from '../ui/Button.vue'
