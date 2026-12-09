@@ -67,7 +67,9 @@ async function fixture(t) {
   t.after(() => assert.deepEqual(errors, []))
   await page.route('**/*', route => route.fulfill({ contentType: 'text/html', body: '<html data-theme="dark"><body><div id="app"></div></body></html>' }))
   await page.goto('http://pin-privacy.test/')
-  await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') })
+  // Install a second early: the fake clock ticks until paused, so pausing at the
+  // install instant fails ("Cannot fast-forward to the past") once any time passes.
+  await page.clock.install({ time: new Date('2025-12-31T23:59:59Z') })
   await page.clock.pauseAt(new Date('2026-01-01T00:00:00Z'))
   await page.addStyleTag({ content: css })
   await page.addScriptTag({ content: script })
@@ -310,7 +312,9 @@ test('mobile shell receives privacy protection state and waits for post-lock pai
   t.after(() => assert.deepEqual(errors, []))
   await page.route('**/*', route => route.fulfill({ contentType: 'text/html', body: '<html data-theme="dark"><body><div id="app"></div></body></html>' }))
   await page.goto('http://pin-privacy.test/')
-  await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') })
+  // Install a second early: the fake clock ticks until paused, so pausing at the
+  // install instant fails ("Cannot fast-forward to the past") once any time passes.
+  await page.clock.install({ time: new Date('2025-12-31T23:59:59Z') })
   await page.clock.pauseAt(new Date('2026-01-01T00:00:00Z'))
   await page.addStyleTag({ content: css })
   await page.evaluate(() => {
