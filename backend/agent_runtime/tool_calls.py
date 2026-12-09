@@ -55,12 +55,38 @@ def normalize_tool_args(fn_name: str, args: dict) -> dict:
     if fn_name == "call_tool" and isinstance(args, dict):
         from agent.v2.tools.call_tool import normalize_call_tool_args
         return normalize_call_tool_args(args)
+    if isinstance(args, dict):
+        return _path_argument(fn_name, args)
     return args
+
+
+# The names models give a tool's one file path. Stimma's tools use different ones (``read_file`` takes
+# ``file_path``, ``view_image`` takes ``path``, ``create_svg`` takes ``file``), and a model often guesses the one
+# it knows best, so a call that gives the path under another of these names means the one its tool takes.
+PATH_ARGUMENTS = ("file_path", "path", "file", "Path", "filePath")
+
+
+def _path_argument(fn_name: str, args: dict) -> dict:
+    import agent.v2.tools  # noqa: F401 - registers the tools
+    from agent.v2.tools_registry import get_tool
+
+    tool = get_tool(fn_name)
+    if tool is None:
+        return args
+    declared = [p.name for p in tool.parameters if p.name in PATH_ARGUMENTS]
+    if len(declared) != 1 or args.get(declared[0]) not in (None, ""):
+        return args
+    given = [name for name in PATH_ARGUMENTS if name != declared[0] and name in args]
+    if len(given) != 1 or not isinstance(args[given[0]], str):
+        return args
+    renamed = {k: v for k, v in args.items() if k != given[0]}
+    renamed[declared[0]] = args[given[0]]
+    return renamed
 
 
 def normalize_tool_arguments(fn_name: str, raw_arguments: Optional[str]) -> Optional[str]:
     """:func:`normalize_tool_args` for a raw JSON argument string; one that isn't a JSON object stays as it is."""
-    if fn_name != "call_tool" or not raw_arguments:
+    if not raw_arguments:
         return raw_arguments
     try:
         parsed = json.loads(raw_arguments)

@@ -19,13 +19,20 @@ Antigravity for Stimma (the connection's own sign-in, on the same folder).
 A session gets:
 
 - our MCP server only, over HTTP with the session's bearer token (the token
-  travels in the ``session/new`` request on stdin, never on the command line);
+  travels in the ``session/new`` request on stdin, never on the command line),
+  its tools loaded eagerly (``_meta.antigravity.eagerMcpServers``): since 1.5.26
+  agy otherwise offers the model one proxy tool and has it read each tool's
+  description from a file first, which left it guessing argument names;
 - Stimma's system prompt through agy's ``_meta.antigravity.systemPrompt.append``
   extension (agy keeps its own prompt; ours is appended);
 - the Agent model and its thinking level through the session's config options.
 
-Only Stimma's tools may ever run. agy's own tools (shell, file edits,
-browser...) are kept out in layers:
+Only Stimma's tools may run, and agy's own file tools (``read_file``,
+``write_file``, ``edit_file``, what its model is trained on) on the files
+Stimma's own file tools reach (``agy_files``): the chat's workspace, never a
+read-only tree, and reads of the tool descriptions agy saves for Stimma's
+server. agy's other tools (shell, browser, web, subagents...) are kept out in
+layers:
 
 - before every launch the ask-first "Tool Permission" (``strict``) is saved
   into the settings.json agy reads for the session, in Stimma's own folder;
@@ -36,7 +43,8 @@ browser...) are kept out in layers:
 - the session is put in agy's ``default`` mode at start and refused when agy
   won't stay there; in it agy asks before each of its own tools, whatever allow
   or deny rules are saved;
-- every permission request that isn't for one of Stimma's tools is refused.
+- every permission request that isn't for one of Stimma's tools, or for one of
+  agy's file tools on an allowed file, is refused.
   agy ends the turn as soon as a call is refused, without the model seeing the
   refusal, so the driver carries the turn on with a short note that points the
   model at Stimma's own tools (at most ``MAX_REFUSAL_NOTES`` times a turn); a
@@ -105,6 +113,7 @@ from .base import (
     TurnEnded,
     TurnInput,
 )
+from .agy_files import FileScope, native_path, paths_of
 from .claude import SessionLost, ToolsNotConnected
 
 log = get_logger(__name__)
@@ -125,6 +134,9 @@ ACP_ARGS = ("acp", "--process-per-session")
 # agy 1.5.24 accepts it but keeps the tools of its default agent; sent so a version that
 # honors it does.
 DISABLE_BUILT_IN_TOOLS = True
+# agy 1.5.26+ loads a client's MCP tools lazily unless asked (the model reads each one's description from a
+# file first); Stimma's are loaded eagerly so the model sees their real names and arguments.
+EAGER_MCP = True
 # How many times a turn is carried on after agy ended it on a refused tool of its own.
 MAX_REFUSAL_NOTES = 2
 # The only mode a Stimma session runs in: agy asks before every tool call.
@@ -698,11 +710,12 @@ class _Prompt:
 
 def refusal_note(ours: set[str]) -> str:
     """What the model is told after Stimma refused one of agy's own tools (agy had ended the turn there)."""
-    examples = [name for name in ("read_file", "glob", "run_code") if name in ours]
+    examples = [name for name in ("glob", "grep", "run_code") if name in ours]
     hint = f" (such as {', '.join(examples)})" if examples else ""
-    return ("That tool call was declined automatically: this app doesn't allow the built-in tools. It wasn't the "
-            f"user's choice. Use the tools of the \"{SERVER_NAME}\" MCP server instead{hint}, and carry on with "
-            "the user's request. If none of them can do it, say so.")
+    return ("That tool call was declined automatically. It wasn't the user's choice: this app allows only the "
+            "built-in read_file, write_file and edit_file, and only on files in your workspace (never .stimma/ or "
+            f"another read-only folder). Use the tools of the \"{SERVER_NAME}\" MCP server for everything "
+            f"else{hint}, and carry on with the user's request. If none of them can do it, say so.")
 
 
 class PromptRejected(SessionLost):
@@ -745,7 +758,7 @@ class AcpSession:
     capabilities = CAPABILITIES
 
     def __init__(self, spec: SessionSpec, *, sign_in_guard: bool = False, extra_args: tuple[str, ...] = (),
-                 store: Optional[Store] = None) -> None:
+                 store: Optional[Store] = None, profile_id: Optional[str] = None) -> None:
         self.spec = spec
         self.session_id: Optional[str] = None
         self.resumed = False
@@ -762,6 +775,10 @@ class AcpSession:
         home = spec.declared_env.get("HOME") or spec.declared_env.get("USERPROFILE") or str(Path.home())
         self.store = store or Store(home=home)
         self.ours = set(spec.tool_names)
+        # Where agy's own file tools may work: what Stimma's file tools reach, and agy's saved descriptions
+        # of Stimma's tools.
+        self.files = FileScope(spec.cwd, profile_id, schema_dir=settings_file(self.store) / "mcp" / SERVER_NAME)
+        self.native_allowed: list[dict] = []  # agy's own file tool calls Stimma allowed (name, paths)
         self.denied: list[dict] = []  # built-in tool requests refused (title, kind, call id)
         self.allowed: list[str] = []  # Stimma tools agy asked to run
         self.mode: Optional[str] = None  # agy's session mode, as agy last reported it
@@ -898,11 +915,10 @@ class AcpSession:
         # A session without Stimma's tools (a small call) gets no MCP server at all.
         servers = [{"type": "http", "name": SERVER_NAME, "url": spec.mcp_url,
                     "headers": [{"name": "Authorization", "value": f"Bearer {spec.mcp_token}"}]}] if spec.mcp_url else []
-        fields = {
-            "cwd": spec.cwd,
-            "mcpServers": servers,
-            "_meta": {"antigravity": {"systemPrompt": {"append": spec.system_prompt}}},
-        }
+        meta: dict = {"systemPrompt": {"append": spec.system_prompt}}
+        if servers and EAGER_MCP:
+            meta["eagerMcpServers"] = [SERVER_NAME]
+        fields = {"cwd": spec.cwd, "mcpServers": servers, "_meta": {"antigravity": meta}}
         if DISABLE_BUILT_IN_TOOLS:
             fields["disableBuiltInTools"] = True
         return fields
@@ -1364,7 +1380,7 @@ class AcpSession:
         call_id = str(update.get("toolCallId") or "")
         first = call_id not in self._calls
         info = self._calls.setdefault(call_id, {"kind": None, "title": "", "rawInput": {}, "locations": []})
-        for key in ("kind", "title"):
+        for key in ("kind", "title", "name"):
             if update.get(key):
                 info[key] = update[key]
         if isinstance(update.get("rawInput"), dict):
@@ -1386,14 +1402,23 @@ class AcpSession:
         return True
 
     def _harmless(self, info: dict) -> bool:
-        """agy's planning notes, and reads of the chat's own workspace (what Stimma's own tools can read)."""
+        """agy's planning notes, and reads of the chat's workspace or of agy's saved descriptions of Stimma's tools.
+
+        agy 1.5.27 on Windows read a saved description without asking.
+        """
         kind = info.get("kind")
         if kind == "think":
             return True
         if kind in ("read", "search"):
+            raw = info.get("rawInput") if isinstance(info.get("rawInput"), dict) else {}
+            if "CommandLine" in raw:
+                return False
             paths = [str(loc.get("path")) for loc in info.get("locations") or [] if isinstance(loc, dict)
                      and loc.get("path")]
-            return bool(paths) and all(_inside(p, self.spec.cwd) for p in paths)
+            if isinstance(raw.get("Path"), str):
+                paths.append(raw["Path"])
+            return bool(paths) and all(_inside(native_path(p) or "", self.spec.cwd)
+                                       or self.files.allows_path(p, write=False) for p in paths)
         return False
 
     def _mode_changed(self, mode: Any) -> None:
@@ -1439,6 +1464,17 @@ class AcpSession:
                 self._refused_since_prompt = 0  # agy went on after any refusal: it's running a tool of ours
                 if tool_call.get("toolCallId"):
                     self._approved.add(str(tool_call["toolCallId"]))
+                return {"outcome": {"outcome": "selected", "optionId": option}}
+        if (tool is None and self.unsafe_event is None and params.get("sessionId") == self.session_id
+                and self.files.allows(tool_call)):
+            option = _option(options, ("allow_once",))
+            if option:
+                self.native_allowed.append({"name": str(tool_call.get("name") or ""),
+                                            "paths": [str(p) for p in paths_of(tool_call)]})
+                self._refused_since_prompt = 0  # agy goes on with its own file tool, inside Stimma's limits
+                if tool_call.get("toolCallId"):
+                    self._approved.add(str(tool_call["toolCallId"]))
+                log.info("allowed one of agy's file tools", tool=str(tool_call.get("name") or ""))
                 return {"outcome": {"outcome": "selected", "optionId": option}}
         self.denied.append({"title": str(tool_call.get("title") or "")[:200], "kind": tool_call.get("kind"),
                             "toolCallId": str(tool_call.get("toolCallId") or "")})
@@ -1830,7 +1866,7 @@ async def attach(actor, db_session, chat, route, prior: list) -> bool:
             thinking=kind.thinking if kind is not None else None,
             resume=resume_id, fork=use_fork,
         )
-        h = AcpSession(sp, sign_in_guard=True, store=store)
+        h = AcpSession(sp, sign_in_guard=True, store=store, profile_id=actor.profile_id)
         h.account = account
         async def _cleanup_start() -> None:
             unclaimed = h.session_id if (h.forked or not h.resumed) else None
