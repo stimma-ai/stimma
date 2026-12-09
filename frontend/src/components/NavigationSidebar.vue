@@ -46,20 +46,29 @@
           <!-- Everything: the brand row goes home and takes drops. Inside a
                project the sidebar drills in: a way back, then the project as
                the header (its menu renames, opens settings, and switches). -->
+          <div v-if="activeProjectId == null" class="mb-1.5 flex items-center gap-1">
           <button
-            v-if="activeProjectId == null"
             @click="handleNavClick('home')"
             @dragover="handleDragOver"
             @dragenter="handleStimmaHomeDragEnter"
             @dragleave="handleStimmaHomeDragLeave"
             @drop="handleStimmaHomeDrop"
-            class="mb-1.5 flex w-full items-center gap-2 rounded border-none bg-transparent px-3 py-1.5 text-left text-sm font-medium text-content-secondary no-underline transition-all cursor-pointer whitespace-nowrap hover:bg-overlay-subtle hover:text-content [&>:first-child]:mx-1"
+            class="flex min-w-0 flex-1 items-center gap-2 rounded border-none bg-transparent px-3 py-1.5 text-left text-sm font-medium text-content-secondary no-underline transition-all cursor-pointer whitespace-nowrap hover:bg-overlay-subtle hover:text-content [&>:first-child]:mx-1"
             :class="dragHoverStimmaHome ? '!bg-accent/10 !text-content ring-1 ring-accent' : ''"
             title="Stimma (drag media here to attach)"
           >
             <img src="/logo.svg" class="w-icon-nav h-icon-nav flex-shrink-0" :class="{ 'logo-disconnected': !wsConnected }" alt="" />
             <span class="font-brand lowercase tracking-[0.12em]">stimma</span>
           </button>
+          <button
+            type="button"
+            data-testid="sidebar-new-chat"
+            :aria-label="newChatLabel"
+            :title="newChatLabel"
+            class="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-md text-content-secondary transition-colors hover:bg-overlay-subtle hover:text-content focus-visible:outline-none focus-visible:ring-2 ring-accent/60 coarse:h-11 coarse:w-11"
+            @click="createNewChat"
+          ><PencilSquareIcon class="h-icon-inline w-icon-inline" /></button>
+          </div>
           <template v-else>
             <button
               type="button"
@@ -72,6 +81,8 @@
               <span>Back to everything</span>
               <Spinner v-if="busyElsewhere" size="sm" hue="border-t-blue-500" class="ml-auto" />
             </button>
+            <div class="mb-1.5 flex items-start gap-1">
+            <div class="min-w-0 flex-1">
             <WorkingContextPicker v-slot="{ toggle, open, openForDrop }" ref="projectPicker" @selected="props.isMobile && emit('close')">
               <!-- Holding dragged media here opens the picker so its rows can take the drop. -->
               <button
@@ -80,7 +91,7 @@
                 aria-label="Working context"
                 aria-haspopup="dialog"
                 :aria-expanded="open"
-                class="mb-1.5 flex w-full items-start gap-2 rounded-md px-3 py-1.5 text-left transition-colors hover:bg-overlay-subtle focus-visible:outline-none focus-visible:ring-2 ring-accent/60 coarse:min-h-11"
+                class="flex w-full items-start gap-2 rounded-md px-3 py-1.5 text-left transition-colors hover:bg-overlay-subtle focus-visible:outline-none focus-visible:ring-2 ring-accent/60 coarse:min-h-11"
                 :class="open ? 'bg-overlay-subtle' : ''"
                 @click="toggle($event.currentTarget)"
                 @dragenter="projectHeaderDrag.onDragEnter"
@@ -89,6 +100,16 @@
                 @drop="projectHeaderDrag.onDrop"
               ><span class="min-w-0 flex-1 break-words font-brand text-base font-semibold leading-snug text-content">{{ activeProject?.name || 'Untitled project' }}</span><ChevronUpDownIcon class="mt-1.5 h-icon-inline w-icon-inline shrink-0 text-content-muted" /></button>
             </WorkingContextPicker>
+            </div>
+            <button
+              type="button"
+              data-testid="sidebar-new-chat"
+              :aria-label="newChatLabel"
+              :title="newChatLabel"
+              class="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-md text-content-secondary transition-colors hover:bg-overlay-subtle hover:text-content focus-visible:outline-none focus-visible:ring-2 ring-accent/60 coarse:h-11 coarse:w-11"
+              @click="createNewChat"
+            ><PencilSquareIcon class="h-icon-inline w-icon-inline" /></button>
+            </div>
           </template>
 
           <button @click="handleNavClick('home')" @dragover="handleDragOver" @dragenter="handleStimmaHomeDragEnter" @dragleave="handleStimmaHomeDragLeave" @drop="handleStimmaHomeDrop" class="flex w-full items-center gap-2 rounded px-3 py-1.5 text-sm text-content-secondary transition-colors hover:bg-overlay-subtle hover:text-content coarse:min-h-11 [&>:first-child]:mx-1" :class="activeTab === 'home' ? '!bg-selection/15 !text-content [&>:first-child]:text-selection' : ''"><HomeIcon class="h-icon-nav w-icon-nav flex-shrink-0" />Home</button>
@@ -1113,7 +1134,7 @@
 import ToolProviderBadge from './tools/ToolProviderBadge.vue'
 import { flowsEnabled } from '../composables/useExperimentalFlows'
 import { ref, computed, onMounted, onUnmounted, onUpdated, watch, h, nextTick } from 'vue'
-import { ArchiveBoxIcon, ArrowsRightLeftIcon, BoltIcon, BookmarkIcon, ChatBubbleLeftRightIcon, ChatBubbleOvalLeftEllipsisIcon, ChevronLeftIcon, ChevronUpDownIcon, ClockIcon, ExclamationTriangleIcon, FunnelIcon, HeartIcon, HomeIcon, PhotoIcon, PlusIcon, Squares2X2Icon, TrashIcon, WrenchScrewdriverIcon, XMarkIcon } from '@heroicons/vue/24/outline'
+import { ArchiveBoxIcon, ArrowsRightLeftIcon, BoltIcon, BookmarkIcon, ChatBubbleLeftRightIcon, ChatBubbleOvalLeftEllipsisIcon, ChevronLeftIcon, ChevronUpDownIcon, ClockIcon, ExclamationTriangleIcon, FunnelIcon, PencilSquareIcon, HeartIcon, HomeIcon, PhotoIcon, PlusIcon, Squares2X2Icon, TrashIcon, WrenchScrewdriverIcon, XMarkIcon } from '@heroicons/vue/24/outline'
 import { useMarkers } from '../composables/useMarkers'
 import { EXPIRING_MARKER_ID } from '../constants/implicitMarkers'
 import { useRouter, useRoute } from 'vue-router'
@@ -2532,6 +2553,8 @@ async function createNewCollection() {
     reportActionError("Couldn't create collection.", error)
   }
 }
+
+const newChatLabel = computed(() => activeProject.value ? `New chat in ${activeProject.value.name || 'Untitled project'}` : 'New chat')
 
 // Create new chat (from plus button)
 async function createNewChat() {
