@@ -50,7 +50,9 @@
                  A configured-but-broken model keeps the composer (and its
                  louder card) below — that user opted in and wants the remedy. -->
             <template v-if="showToolHero">
-              <StarterToolGrid v-if="heroToolPicks.length > 0" :picks="heroToolPicks" @open="openToolById" />
+              <Transition :css="fadeLateEntries" enter-from-class="opacity-0" enter-active-class="transition-opacity duration-300 ease-out">
+                <StarterToolGrid v-if="heroToolPicks.length > 0" :picks="heroToolPicks" @open="openToolById" />
+              </Transition>
               <div class="flex justify-center" :class="heroToolPicks.length > 0 ? 'mt-4' : ''">
                 <router-link
                   :to="contextRoute('all-tools', projectId)"
@@ -102,7 +104,7 @@
             <!-- Tool launchers docked to the prompt (recent tools, starter picks as cold-start fill).
                  Tools can arrive after the page shows (a provider still
                  connecting), so they fade in rather than pop. -->
-            <Transition enter-from-class="opacity-0" enter-active-class="transition-opacity duration-300 ease-out">
+            <Transition :css="fadeLateEntries" enter-from-class="opacity-0" enter-active-class="transition-opacity duration-300 ease-out">
             <div v-if="!showToolHero && !isFirstRun && launcherTools.length > 0" class="flex flex-wrap items-center justify-start gap-2 mt-4 compact:mt-2 compact:flex-nowrap compact:gap-1">
               <!-- On compact the shortcuts scroll and fade out under a soft trailing edge; All tools stays beside them, never inside the scroll. -->
               <div class="contents compact:flex compact:min-w-0 compact:flex-initial compact:gap-1.5 compact:-ml-page compact:pl-page compact:scroll-pl-page compact:pr-6 compact:overflow-x-auto compact:[mask-image:linear-gradient(to_right,#000_calc(100%-24px),transparent)] compact:overscroll-x-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
@@ -140,7 +142,7 @@
           <!-- First run: recommended starting points instead of empty sections.
                Skipped when no chat model is configured — the hero grid above
                already fills this role. -->
-          <Transition enter-from-class="opacity-0" enter-active-class="transition-opacity duration-300 ease-out">
+          <Transition :css="fadeLateEntries" enter-from-class="opacity-0" enter-active-class="transition-opacity duration-300 ease-out">
           <div v-if="!showToolHero && isFirstRun && starterTools.length > 0" class="relative w-full max-w-[var(--hub-column)] mt-12">
             <div class="flex items-center gap-4 mb-4">
               <div class="h-px flex-1 bg-edge-subtle"></div>
@@ -495,12 +497,15 @@ const showRecentsError = computed(() => Boolean(failedRecentsLabel.value))
 // Each first load the page waits for before it appears.
 const modelsSettled = ref(false)
 const toolsSettled = ref(false)
-const heroTimedOut = ref(false)
 // Latched: a later reload (project switch, retry) never hides the page again.
 const heroReady = ref(false)
 watchEffect(() => {
-  if (heroTimedOut.value || (modelsSettled.value && recentsState.value !== 'loading' && toolsSettled.value)) heroReady.value = true
+  if (modelsSettled.value && recentsState.value !== 'loading' && toolsSettled.value) heroReady.value = true
 })
+// Sections that arrive after the reveal fade in on their own; ones present
+// at the reveal ride the page's fade instead of fading twice.
+const fadeLateEntries = ref(false)
+watch(heroReady, ready => { if (ready) void nextTick(() => { fadeLateEntries.value = true }) })
 const HERO_WAIT_MS = 1500
 const dragOverCollectionId = ref(null)
 const contentWidth = ref(840)
@@ -1350,7 +1355,7 @@ function revealHeroSoon() {
   if (heroReady.value || heroTimer) return
   heroTimer = setTimeout(() => {
     heroTimer = null
-    heroTimedOut.value = true
+    heroReady.value = true
   }, HERO_WAIT_MS)
 }
 
