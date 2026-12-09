@@ -265,6 +265,7 @@ class TestClaude:
     async def test_at_most_two_run_at_once(self, world, monkeypatch):
         from llm import llm_complete_batch
 
+        monkeypatch.setattr(plan_pacing, "CONCURRENCY", 2)   # the cap's mechanism, at a small cap
         monkeypatch.setenv("FAKE_CLAUDE_DELAY", "0.4")
         monkeypatch.setattr(claude_launch, "PREFIXES", (*claude_launch.PREFIXES, "FAKE_CLAUDE_DELAY"))
         config = await fast_config()
@@ -391,9 +392,10 @@ class TestAntigravity:
         ]
         assert thought_sets == ["off"]
 
-    async def test_at_most_two_run_at_once(self, world):
+    async def test_at_most_two_run_at_once(self, world, monkeypatch):
         from llm import llm_complete_batch
 
+        monkeypatch.setattr(plan_pacing, "CONCURRENCY", 2)   # the cap's mechanism, at a small cap
         world.write({"agent": NEON, "fast": HYDROGEN})
         world.acp([[{"wait": 0.4}, {"text": f"reply {i}"}] for i in range(5)])
         results = await llm_complete_batch(await fast_config(), [f"p{i}" for i in range(5)])
@@ -624,12 +626,12 @@ def test_a_threads_next_turn_is_only_what_follows_the_last_reply():
 
 
 async def test_the_cap_is_per_plan():
-    for _ in range(2):
+    for _ in range(plan_pacing.CONCURRENCY):
         await plan_pacing.acquire("claude")
-    assert plan_pacing.running("claude") == plan_pacing.CONCURRENCY == 2
+    assert plan_pacing.running("claude") == plan_pacing.CONCURRENCY == 5
     await plan_pacing.acquire("antigravity")   # another plan's calls don't wait on Claude's
     assert plan_pacing.running("antigravity") == 1
-    for kind in ("claude", "claude", "antigravity"):
+    for kind in ["claude"] * plan_pacing.CONCURRENCY + ["antigravity"]:
         plan_pacing.release(kind)
 
 

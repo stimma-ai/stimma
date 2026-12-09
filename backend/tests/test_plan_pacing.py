@@ -22,6 +22,12 @@ from agent_runtime.small_calls import PlanCallError
 from config import LLMConfig
 
 
+@pytest.fixture(autouse=True)
+def two_at_once(monkeypatch):
+    """These tests count against a cap of two; the shipped cap is checked in test_plan_small_calls."""
+    monkeypatch.setattr(plan_pacing, "CONCURRENCY", 2)
+
+
 @pytest.fixture
 def fast_starts(monkeypatch):
     """No start-rate pause, for tests about the number running at once."""

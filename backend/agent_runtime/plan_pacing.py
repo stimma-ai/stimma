@@ -39,7 +39,7 @@ from core.logging import get_logger
 log = get_logger(__name__)
 
 PLAN_KINDS = ("claude", "antigravity", "chatgpt")
-CONCURRENCY = 2
+CONCURRENCY = 5   # a coding agent running five subagents is ordinary use
 STARTS_PER_MINUTE = 40.0
 START_BURST = 5
 HOLD_MAX = 300.0         # longest new calls fail at once after a plan limit
