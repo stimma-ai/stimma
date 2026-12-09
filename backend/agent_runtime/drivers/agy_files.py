@@ -28,6 +28,8 @@ from typing import Any, Optional
 
 # agy's own file tools, by the name its tool calls carry, and whether each writes.
 FILE_TOOLS = {"read_file": False, "write_file": True, "edit_file": True}
+# The Stimma tool a session must have for agy's own read (False) or write and edit (True) to be allowed.
+STIMMA_COUNTERPART = {False: "read_file", True: "write_file"}
 # The ACP kind agy reports for each (a read is "read", a write or edit "edit").
 _KINDS = {False: ("read",), True: ("edit",)}
 # Workspace files whose write through Stimma's own tool does more than write the file.
@@ -36,13 +38,13 @@ _DRIVE_URI = re.compile(r"^/[A-Za-z]:[\\/]")
 
 
 def native_path(raw: Any) -> Optional[str]:
-    """``raw`` as a path on this computer: ``file://`` and the ``/C:/...`` form agy uses on Windows undone."""
-    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+    """``raw`` as a path on this computer: ``file://`` undone, and on Windows the ``/C:/...`` form agy uses."""
+    if not isinstance(raw, str) or not raw or "\x00" in raw:
         return None
-    path = raw.strip()
+    path = raw
     if path.startswith("file://"):
         path = path[len("file://"):]
-    if _DRIVE_URI.match(path):
+    if os.name == "nt" and _DRIVE_URI.match(path):
         path = path[1:]
     return path
 
@@ -79,10 +81,13 @@ def _relative(path: str, workspace: str) -> Optional[str]:
 class FileScope:
     """Which of agy's own file tool calls a chat allows."""
 
-    def __init__(self, workspace: str, profile_id: Optional[str], schema_dir: Optional[Path] = None) -> None:
+    def __init__(self, workspace: str, profile_id: Optional[str], schema_dir: Optional[Path] = None,
+                 tools: Optional[set[str]] = None) -> None:
         self.workspace = workspace
         self.profile_id = profile_id
         self.schema_dir = str(schema_dir) if schema_dir is not None else None
+        # Stimma's own tools in the session: agy's read needs Stimma's read_file, a write or edit its write_file.
+        self.tools = set(tools) if tools is not None else set(STIMMA_COUNTERPART.values())
 
     def allows_path(self, raw: Any, *, write: bool) -> bool:
         path = native_path(raw)
@@ -108,7 +113,8 @@ class FileScope:
         full = path if os.path.isabs(path) else os.path.join(self.workspace, path)
         if not _same(full, str(resolved)):
             return False  # agy's file isn't the one Stimma's tool would use
-        if write and (readonly_workspace_error(rel, self.workspace) or rel in STIMMA_WRITES):
+        if write and (readonly_workspace_error(rel, self.workspace)
+                      or any(_same(full, os.path.join(self.workspace, name)) for name in STIMMA_WRITES)):
             return False
         return True
 
@@ -118,13 +124,15 @@ class FileScope:
         if name not in FILE_TOOLS:
             return False
         write = FILE_TOOLS[name]
+        if STIMMA_COUNTERPART[write] not in self.tools:
+            return False  # a session without Stimma's own file tool gets none of agy's
         kind = tool_call.get("kind")
         if kind is not None and kind not in _KINDS[write]:
             return False
         raw = tool_call.get("rawInput")
         raw = raw if isinstance(raw, dict) else {}
-        if "CommandLine" in raw:
-            return False
+        if "CommandLine" in raw or not isinstance(raw.get("Path"), str):
+            return False  # the path agy runs the tool with is the one checked; the rest must agree
         paths = paths_of(tool_call)
         return bool(paths) and all(self.allows_path(p, write=write) for p in paths)
 

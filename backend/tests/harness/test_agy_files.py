@@ -41,9 +41,11 @@ def folders(tmp_path, monkeypatch):
 
 def session_in(folders) -> acp.AcpSession:
     spec = ev.SessionSpec(program="agy", declared_env={"HOME": str(folders["home"])}, cwd=str(folders["work"]),
-                          system_prompt="", mcp_url="", mcp_token="", tool_names=["read_file", "glob"])
+                          system_prompt="", mcp_url="", mcp_token="",
+                          tool_names=["read_file", "write_file", "glob"])
     session = acp.AcpSession(spec, store=acp.Store(home=str(folders["home"])))
     session.session_id = "s1"
+    session._turn_open = True
     return session
 
 
@@ -86,6 +88,7 @@ def test_agys_file_tools_are_refused_outside_what_stimmas_file_tools_reach(folde
                                                                     "CommandLine": "cat /etc/passwd"}},
         call("run_command", str(work / "notes.md"), kind="execute"),
         {**call("read_file", str(work / "notes.md")), "locations": [], "rawInput": {}},  # no path at all
+        {**call("read_file", str(work / "notes.md")), "rawInput": {}},  # no path agy runs it with
     ]
     for tool_call in refused:
         assert answer(session, tool_call) == "deny", tool_call
@@ -97,8 +100,12 @@ def test_links_count_where_they_lead(folders):
     session = session_in(folders)
     work = folders["work"]
     (work / "escape").symlink_to(folders["outside"])
+    (work / "program.py").write_text("")
+    (work / "alias.py").symlink_to(work / "program.py")
     (work / "skills").symlink_to(folders["packs"], target_is_directory=True)
     assert answer(session, call("read_file", str(work / "escape"))) == "deny"
+    # Another name for a file Stimma's own tool must write is still that file.
+    assert answer(session, call("write_file", str(work / "alias.py"), Content="x")) == "deny"
     # The skills mount is the profile's stimpacks folder, as for Stimma's own file tools.
     assert answer(session, call("read_file", str(work / "skills" / "mine" / "SKILL.md"))) == "allow"
 
@@ -124,9 +131,14 @@ def test_agys_saved_descriptions_of_stimmas_tools_can_be_read(folders):
     assert answer(session, call("read_file", str(other))) == "deny"
 
 
-def test_paths_as_agy_writes_them_on_windows():
+def test_paths_as_agy_writes_them_on_windows(monkeypatch):
+    monkeypatch.setattr(agy_files.os, "name", "nt")
     assert agy_files.native_path("/C:/Users/me/work/a.txt") == "C:/Users/me/work/a.txt"
     assert agy_files.native_path("file:///C:/Users/me/a.txt") == "C:/Users/me/a.txt"
+    monkeypatch.setattr(agy_files.os, "name", "posix")
+    # Elsewhere it's an absolute path at the root, never one inside the workspace.
+    assert agy_files.native_path("/C:/x") == "/C:/x"
+    assert agy_files.native_path(" a.txt") == " a.txt"
     assert agy_files.native_path("file:///tmp/a.txt") == "/tmp/a.txt"
     assert agy_files.native_path("") is None and agy_files.native_path(3) is None
     assert agy_files.native_path("a\x00b") is None
@@ -160,3 +172,18 @@ def test_a_path_given_under_another_common_name_reaches_the_tool():
     assert normalize_tool_args("no_such_tool", {"path": "x"}) == {"path": "x"}
     assert normalize_tool_arguments("read_file", '{"path": "a.txt"}') == '{"file_path": "a.txt"}'
     assert normalize_tool_arguments("read_file", "not json") == "not json"
+
+
+def test_agys_file_tools_need_stimmas_own_and_an_open_turn(folders):
+    work = folders["work"]
+    session = session_in(folders)
+    session.ours.discard("write_file")
+    session.files.tools.discard("write_file")
+    assert answer(session, call("read_file", str(work / "notes.md"))) == "allow"
+    assert answer(session, call("write_file", str(work / "a.txt"), Content="x")) == "deny"
+    session = session_in(folders)
+    session._turn_open = False  # agy going on by itself between turns
+    assert answer(session, call("read_file", str(work / "notes.md"))) == "deny"
+    session = session_in(folders)
+    session._cancel_requested = True
+    assert answer(session, call("read_file", str(work / "notes.md"))) == "deny"

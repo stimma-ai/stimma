@@ -777,7 +777,8 @@ class AcpSession:
         self.ours = set(spec.tool_names)
         # Where agy's own file tools may work: what Stimma's file tools reach, and agy's saved descriptions
         # of Stimma's tools.
-        self.files = FileScope(spec.cwd, profile_id, schema_dir=settings_file(self.store) / "mcp" / SERVER_NAME)
+        self.files = FileScope(spec.cwd, profile_id, schema_dir=settings_file(self.store) / "mcp" / SERVER_NAME,
+                               tools=self.ours)
         self.native_allowed: list[dict] = []  # agy's own file tool calls Stimma allowed (name, paths)
         self.denied: list[dict] = []  # built-in tool requests refused (title, kind, call id)
         self.allowed: list[str] = []  # Stimma tools agy asked to run
@@ -1418,7 +1419,8 @@ class AcpSession:
             if isinstance(raw.get("Path"), str):
                 paths.append(raw["Path"])
             return bool(paths) and all(_inside(native_path(p) or "", self.spec.cwd)
-                                       or self.files.allows_path(p, write=False) for p in paths)
+                                       or (kind == "read" and self.files.allows_path(p, write=False))
+                                       for p in paths)
         return False
 
     def _mode_changed(self, mode: Any) -> None:
@@ -1466,7 +1468,7 @@ class AcpSession:
                     self._approved.add(str(tool_call["toolCallId"]))
                 return {"outcome": {"outcome": "selected", "optionId": option}}
         if (tool is None and self.unsafe_event is None and params.get("sessionId") == self.session_id
-                and self.files.allows(tool_call)):
+                and self._turn_open and not self._cancel_requested and self.files.allows(tool_call)):
             option = _option(options, ("allow_once",))
             if option:
                 self.native_allowed.append({"name": str(tool_call.get("name") or ""),
@@ -1810,7 +1812,8 @@ async def attach(actor, db_session, chat, route, prior: list) -> bool:
             and grants.is_live(actor.grant) and row is not None and row.id == actor.session_row_id
             and row.binding == bind and row.transcript_revision == revision and actor.route == route
             and current.spec.declared_env == declared and current.store.key() == store.key()
-            and account is not None and current.account == account)
+            and account is not None and current.account == account
+            and current.spec.cwd == workspace)  # a chat moved to another project has a new workspace
     if warm:
         await current.turn_check()
         return False
