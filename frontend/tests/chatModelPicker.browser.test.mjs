@@ -20,16 +20,17 @@ const local = route('local-1:qwen38', 'provider', { name: 'qwen38', model_vendor
 const auto = { slug: 'auto', source: 'auto', name: 'Auto: GPT-6.1 Sol', available: true, status: 'available', resolved_slug: chatgpt.slug }
 const many = Array.from({ length: 14 }, (_, i) => route(`openrouter-1:model-${i}`, 'provider', { name: `Model ${i}`, provider_id: 'openrouter-1', provider_kind: 'openrouter', provider_name: 'OpenRouter' }))
 
-async function boot(t, { modelSlug = null, roles = {}, catalogFailures = 0, extra = [], roleDefaults = {}, connections = {} } = {}) {
+async function boot(t, { modelSlug = null, roles = {}, catalogFailures = 0, extra = [], roleDefaults = {}, connections = {}, catalogDelayMs = 0 } = {}) {
   let failuresLeft = catalogFailures
   const browser = await chromium.launch()
   t.after(() => browser.close())
   const page = await browser.newPage()
-  await page.route('**/*', route => {
+  await page.route('**/*', async route => {
     const path = new URL(route.request().url()).pathname
     if (path === '/') return route.fulfill({ contentType: 'text/html', body: '<div id="app"></div><div id="settings"></div>' })
     if (path.endsWith('/models/available') && failuresLeft > 0) { failuresLeft--; return route.fulfill({ status: 502, json: { detail: 'unavailable' } }) }
     if (path.endsWith('/ai/connections/')) return route.fulfill({ json: { headless: false, connections } })
+    if (path.endsWith('/models/available') && catalogDelayMs) await new Promise(resolve => setTimeout(resolve, catalogDelayMs))
     if (path.endsWith('/models/available')) return route.fulfill({ json: { models: [auto, cloud, key, chatgpt, local, ...extra], global_default: 'auto', role_defaults: roleDefaults, cloud_status: 'available', llm_configured: true } })
     return route.fulfill({ json: {} })
   })
@@ -185,5 +186,14 @@ test('the menu opens with the chat model and its Agent tag in view, below the ot
   await expect(row).toHaveCount(1)
   await expect(row).toContainText('Model 29')
   await expect(row.locator('[data-slot-tag]')).toHaveText(['Agent'])
+  await expect(row).toBeInViewport()
+})
+
+test('a catalog that arrives after the menu opens still brings the chat model into view', async t => {
+  const longList = Array.from({ length: 30 }, (_, i) => route(`openrouter-1:model-${i}`, 'provider', { name: `Model ${i}`, provider_id: 'openrouter-1', provider_kind: 'openrouter', provider_name: 'OpenRouter' }))
+  const last = longList.at(-1)
+  const { dialog } = await openPicker(t, { extra: longList, modelSlug: last.slug, catalogDelayMs: 1500 })
+  const row = dialog.locator('[data-selected]')
+  await expect(row).toContainText('Model 29')
   await expect(row).toBeInViewport()
 })

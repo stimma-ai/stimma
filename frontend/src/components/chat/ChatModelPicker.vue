@@ -173,7 +173,7 @@
 import { reportActionError } from '../../composables/useToasts'
 import { consumeEscape, isTopmostEscapeLayer } from '../../utils/escapeLayers'
 import { useViewport } from '../../composables/useViewport'
-import { ref, computed, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
 import axios from 'axios'
 import { getApiBase } from '../../apiConfig'
 import { normalizeModelSlug, useAvailableModels } from '../../composables/useAvailableModels'
@@ -377,6 +377,7 @@ function open() {
   nextTick(() => {
     positionDropdown()
     // After the height the dropdown just got is laid out.
+    revealPending = true
     nextTick(revealSelected)
     if (allowsAutofocus.value) searchInput.value?.focus()
   })
@@ -384,17 +385,25 @@ function open() {
 
 // The chat's model (and its Agent or Fast tag) may sit below the fold, under
 // the plans: open with it in view.
+let revealPending = false
+
 function revealSelected() {
+  if (!revealPending) return
   const row = dropdown.value?.querySelector('[data-selected]')
   const list = row?.closest('[data-model-list]')
   if (!row || !list) return
+  revealPending = false
   const r = row.getBoundingClientRect()
   const l = list.getBoundingClientRect()
   if (r.top >= l.top && r.bottom <= l.bottom) return
   list.scrollTop += r.top - l.top - (l.height - r.height) / 2
 }
 
+// The models may arrive after the menu opens: reveal the row once it renders.
+watch(filteredGroups, () => { if (isOpen.value) nextTick(revealSelected) })
+
 function close() {
+  revealPending = false
   document.removeEventListener('keydown', handleKeydown)
   isOpen.value = false
   searchQuery.value = ''

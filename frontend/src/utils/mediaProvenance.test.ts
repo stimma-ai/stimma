@@ -278,7 +278,7 @@ test('editor and agent-edit steps offer no "use these settings"', () => {
   assert.equal(composed.steps[0].settings, null)
 })
 
-test('a print reads "Print", lists none of its program internals, and has no tool to reopen', () => {
+test('a print reads "Print", lists its own values but not its render internals, and has no tool to reopen', () => {
   const prov = buildProvenance({
     id: 70,
     generation_metadata: {
@@ -289,7 +289,7 @@ test('a print reads "Print", lists none of its program internals, and has no too
     },
   })
   assert.equal(prov.steps[0].tool, 'Print')
-  assert.deepEqual(prov.steps[0].facts, [])
+  assert.deepEqual(prov.steps[0].facts.map(f => f.value), ['Thank you'])
   assert.equal(prov.steps[0].settings, null)
 })
 

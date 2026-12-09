@@ -693,7 +693,9 @@ const NOT_REPLAYABLE_TOOLS = new Set(['builtin:stimma:image-editor', 'scalable_i
  * frame time, render DPI, prop values keyed by code name). Its Controls panel
  * is where people see and change them, so Lineage lists none.
  */
-const OPAQUE_PARAMETER_TASKS = new Set(['scalable_image'])
+/** Render settings a print stores beside its authored values; not something a user set. */
+const PRINT_INTERNAL_PARAMETERS = new Set(['t', 'program_name', 'dpi', 'seed', 'width', 'height', 'long_edge', 'bleed_in', 'region', 'only'])
+const PRINT_TASKS = new Set(['scalable_image'])
 
 /** Files the agent wrote in code: an edit of one source, or a new file from several (or none). */
 const AGENT_TASK_TYPES = new Set(['agent_edit', 'agent_compose'])
@@ -740,8 +742,11 @@ function buildStep(
   if (model && model.toLowerCase() !== tool.toLowerCase()) {
     facts.push({ key: 'model', label: 'Model', value: model, long: true })
   }
-  const paramsShown = !OPAQUE_PARAMETER_TASKS.has(str(source.task_type) ?? '') && !OPAQUE_PARAMETER_TASKS.has(str(source.tool_id) ?? '')
-  for (const fact of paramsShown ? paramFacts(params, { filterLabel: ctx.filterLabel }) : []) {
+  const isPrint = PRINT_TASKS.has(str(source.task_type) ?? '') || PRINT_TASKS.has(str(source.tool_id) ?? '')
+  const shownParams = isPrint
+    ? Object.fromEntries(Object.entries(params).filter(([key]) => !PRINT_INTERNAL_PARAMETERS.has(key)))
+    : params
+  for (const fact of paramFacts(shownParams, { filterLabel: ctx.filterLabel })) {
     // The item's own output size repeats the file's resolution fact.
     if (ctx.hideSize && fact.key === 'size' && fact.value === ctx.hideSize) continue
     facts.push(fact)
