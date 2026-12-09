@@ -126,6 +126,7 @@ class FileScope:
         if not _same(full, str(resolved)):
             return False  # agy's file isn't the one Stimma's tool would use
         if write and (readonly_workspace_error(rel, self.workspace)
+                      or rel.casefold() in {name.casefold() for name in STIMMA_WRITES}  # a new file, any case
                       or any(_is(full, os.path.join(self.workspace, name)) for name in STIMMA_WRITES)):
             return False
         return True

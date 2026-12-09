@@ -80,6 +80,7 @@ def test_agys_file_tools_are_refused_outside_what_stimmas_file_tools_reach(folde
         call("write_file", str(work / ".stimma" / "tools.md"), Content="x"),  # generated, read-only
         call("write_file", str(work / "program.py"), Content="x"),  # a flow's program: Stimma's tool rebuilds it
         call("edit_file", str(work / "memory" / "chat.md"), Target="a", Replacement="b"),  # the chat's settings
+        call("write_file", str(work / "memory" / "Chat.md"), Content="x"),  # the same file on a case-blind disk
         call("write_file", str(folders["schema"] / "skill.json"), Content="{}"),  # descriptions are read-only
         call("write_file", str(work)),  # the workspace folder itself
         {**call("read_file", str(work / "notes.md")), "locations": [{"path": str(folders["outside"])}]},
