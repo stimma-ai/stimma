@@ -85,15 +85,16 @@ def test_chatgpt_request_body_keeps_reasoning_none_and_strips_rejected_fields():
 
 
 @pytest.mark.asyncio
-async def test_chatgpt_stream_forked_turn_falls_back_through_variant_writer_without_trace_noise(monkeypatch):
+async def test_anthropic_stream_forked_turn_falls_back_through_variant_writer_without_trace_noise(monkeypatch):
+    """The Anthropic API answers whole here (an OpenAI key and the ChatGPT plan stream: below)."""
     from contextlib import asynccontextmanager
     from agent_runtime import forks, scoped
     from prompt_programs import variants
 
     fake_cfg = SimpleNamespace(
-        provider_kind="chatgpt",
-        get_api_base=lambda: "https://chatgpt.com/backend-api/codex",
-        get_model=lambda: "gpt-5.4",
+        provider_kind="anthropic",
+        get_api_base=lambda: "https://api.anthropic.com/v1",
+        get_model=lambda: "claude-haiku",
     )
     fake_chat = SimpleNamespace(id=77, project_id=None, scope_kind="fluent", deleted_at=None)
     fake_route = SimpleNamespace(kind="pydantic_ai", role="tool_assistant", project_id=None, model_slug="chatgpt:gpt-5.4", effort="none")
@@ -143,7 +144,7 @@ async def test_chatgpt_stream_forked_turn_falls_back_through_variant_writer_with
     monkeypatch.setattr(scoped, "run_forked_turn", fake_run_forked_turn)
 
     fluent_session.reset()
-    scope = "chatgpt-stream-fallback-test"
+    scope = "anthropic-stream-fallback-test"
     ask = fluent_session.forked_ask(
         scope,
         profile_id="default",
@@ -172,6 +173,46 @@ async def test_chatgpt_stream_forked_turn_falls_back_through_variant_writer_with
     assert len(entries) == 1
     assert entries[0]["status"] == "completed"
     assert entries[0]["op"] == "variant_write"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["chatgpt", "openai"])
+async def test_responses_api_isolated_fork_streams(monkeypatch, kind):
+    """An isolated fork on the ChatGPT plan or an OpenAI key streams its reply (llm_stream_text)
+    instead of asking for the whole of it."""
+    from contextlib import asynccontextmanager
+    from agent_runtime import forks
+
+    fake_cfg = SimpleNamespace(provider_kind=kind, get_api_base=lambda: "https://api.openai.com/v1",
+                               get_model=lambda: "gpt-6-luna")
+    fake_chat = SimpleNamespace(id=78, project_id=None, scope_kind="fluent", deleted_at=None)
+    fake_route = SimpleNamespace(kind="pydantic_ai", role="tool_assistant", project_id=None, model_slug="m", effort="none")
+
+    class _FakeDbSession:
+        async def get(self, _model, cid):
+            return fake_chat if cid == 78 else None
+
+    class _FakeDb:
+        @asynccontextmanager
+        async def async_session_maker(self):
+            yield _FakeDbSession()
+
+    async def fake_resolve(_role, _project_id=None):
+        return fake_cfg
+
+    async def fake_chat_route(_db_session, _chat):
+        return fake_route
+
+    async def fake_stream_text(config, messages, **kw):
+        yield "a"
+        yield "b"
+
+    monkeypatch.setattr(forks, "_db", lambda _pid: _FakeDb())
+    monkeypatch.setattr(forks, "chat_route", fake_chat_route)
+    monkeypatch.setattr("llm_resolver.get_effective_llm_config", fake_resolve)
+    monkeypatch.setattr("llm.llm_stream_text", fake_stream_text)
+    got = [d async for d in forks.stream_forked_turn("default", 78, "Write", system_prompt="SYS")]
+    assert got == ["a", "b"]
 
 
 # ---------------------------------------------------------------------------

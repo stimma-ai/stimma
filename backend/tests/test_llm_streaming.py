@@ -59,10 +59,10 @@ def test_an_endpoint_that_refuses_or_ignores_streaming_is_asked_whole_next_time(
         asyncio.run(_all(api_base="http://b/v1"))
 
 
-def test_native_providers_answer_whole(monkeypatch):
-    for kind in ("anthropic", "openai", "chatgpt"):
-        with pytest.raises(StreamUnsupported):
-            asyncio.run(_all(api_base="http://x/v1", provider_kind=kind))
+def test_the_anthropic_api_answers_whole(monkeypatch):
+    # An OpenAI key and the ChatGPT plan stream the Responses API (test_responses_streaming).
+    with pytest.raises(StreamUnsupported):
+        asyncio.run(_all(api_base="http://x/v1", provider_kind="anthropic"))
 
 
 def test_an_error_mid_stream_raises(monkeypatch):
