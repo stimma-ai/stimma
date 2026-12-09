@@ -2311,11 +2311,13 @@ async def write_turn(slot: Slot, drawn: Drawn, sent: List[Dict[str, Any]], *, as
                 out.descents["written"] += 1
             else:   # left out where it couldn't be true: the picker's matches stay real
                 got.pop("descent", None)
-        if spec.gender and not spec.gender_required and (
-                _seed_rejected(spec.gender, out.rejected)
-                or not all(t in tokens(fixed) for t in spec.gender_needs)):
-            got.pop("gender", None)   # left out (or rejected): the picker's gender matches stay real
-            out.genders["left out"] += 1
+        gender_unsaid = bool(spec.gender and not spec.gender_required and (
+            _seed_rejected(spec.gender, out.rejected) or not all(t in tokens(fixed) for t in spec.gender_needs)))
+        if gender_unsaid:
+            # Left out (or rejected): no gender for the picker to match, but still one drawn unasked,
+            # so an opt-in pick cleared later doesn't take over ordinary draws (variant_pools.unasked).
+            got.pop("gender", None)
+            got["unsaid"] = "gender"
         if spec.folded:
             if spec.age and _seed_rejected(spec.age, out.rejected):
                 got.pop("age", None)
@@ -2342,6 +2344,8 @@ async def write_turn(slot: Slot, drawn: Drawn, sent: List[Dict[str, Any]], *, as
                 out.dropped["not stored"] += 1
                 return
         seen.add(_norm(fixed).lower())
+        if gender_unsaid:
+            out.genders["left out"] += 1
         if spec.descent:
             out.descents["seeded"] += 1
         if idea:

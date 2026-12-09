@@ -1981,8 +1981,12 @@ def test_a_role_noun_with_its_gender_as_an_adjective_keeps_the_whole_turn():
         return reply
     b = turn_of(sl, V.person_seeds(), 4, ask=ask, drawn=drawn)
     assert len(b.variants) == 4 and not b.dropped and b.passed
-    assert all("gender" not in v["seeds"] for v in b.variants)   # left out: the picker's gender matches stay real
+    assert all("gender" not in v["seeds"] and v["seeds"]["unsaid"] == "gender" for v in b.variants)
     assert b.genders["left out"] == 4
+    # Still drawn unasked: a variant written for a trans woman pick, cleared since, stays out of ordinary draws.
+    from prompt_programs import variant_pools as P
+    trans = {"text": "trans woman barista with a buzz cut", "seeds": {"gender": "trans woman"}}
+    assert [v["text"] for v in P.drawable([*b.variants, trans], P.Choice())] == [v["text"] for v in b.variants]
     # One that says it as its own word records it.
     said = _fenced([{"n": 1, "text": f"Portuguese {drawn.specs[0].gender}, a barista with a trimmed beard", "idea": ""}])
 

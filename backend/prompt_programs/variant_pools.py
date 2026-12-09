@@ -817,9 +817,11 @@ def unasked(variants: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     from prompt_programs.variants import opt_in_who
     opt = opt_in_who()
     said = [str((v.get("seeds") or {}).get("gender") or "") for v in variants]
-    if not any(g and g not in opt for g in said):
+    # A variant that left its unasked gender unsaid (seeds "unsaid": "gender") is one drawn unasked too.
+    usual = [bool(g and g not in opt) or (v.get("seeds") or {}).get("unsaid") == "gender" for v, g in zip(variants, said)]
+    if not any(usual):
         return list(variants)
-    return [v for v, g in zip(variants, said) if g not in opt]
+    return [v for v, g, u in zip(variants, said, usual) if u or g not in opt]
 
 
 def pick(variants: Sequence[Dict[str, Any]], uses: Dict[str, int], choice: Choice, rng: random.Random, words: str,
