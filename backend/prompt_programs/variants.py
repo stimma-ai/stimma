@@ -2113,6 +2113,7 @@ async def _consume(it: Any, on_text: Callable[[str], None], t0: float,
 
     # Advance and close `it` inside one dedicated task so contextvars-backed context managers
     # (trace_call, ProfileScope, llm_correlation_context) enter and exit in the same Context.
+EMPTY = "empty reply"   # a turn whose reply held no text at all (a refusal or a blank completion)
     queue: asyncio.Queue[Tuple[str, Any]] = asyncio.Queue(maxsize=1)
 
     async def _pump() -> None:
@@ -2252,6 +2253,7 @@ async def write_turn(slot: Slot, drawn: Drawn, sent: List[Dict[str, Any]], *, as
         got = spec.seeds()
         if spec.descent:
             if has_run(fixed, spec.descent):
+    wrote = [False]   # any text at all came back (a refusal or a blank completion brings none)
                 out.descents["written"] += 1
             else:   # left out where it couldn't be true: the picker's matches stay real
                 got.pop("descent", None)
@@ -2335,12 +2337,16 @@ async def write_turn(slot: Slot, drawn: Drawn, sent: List[Dict[str, Any]], *, as
             else:   # a whole reply has nothing to keep once cut: it ends with nothing
                 reply = await _whole_or_cut(call, cut)
             out.first = round(time.monotonic() - t0, 3)
+        if delta.strip():
+            wrote[0] = True
             on_whole(str(reply or ""))
     except Deadline as e:
         out.error = str(e)
     except TimeoutError:
         out.error = "overall deadline"
     except Exception as e:   # a model slip or an unreachable model degrades: the slot stands as written
+        if reply.strip():
+            wrote[0] = True
         out.error = f"{type(e).__name__}: {e}"[:200] or "call failed"
     if out.streamed or out.error:
         on_end()
@@ -2348,7 +2354,7 @@ async def write_turn(slot: Slot, drawn: Drawn, sent: List[Dict[str, Any]], *, as
     if out.error:
         log.warning(f"[variants] a turn for {slot.words!r} ended early ({out.error}); keeping {len(out.variants)}")
     if not taken and not out.error:
-        out.error = "unreadable reply"
+        out.error = "unreadable reply" if wrote[0] else EMPTY
     if len(taken) < len(drawn.specs):
         out.dropped["missing"] += len(drawn.specs) - len(taken)
     offered = [t for t, _ in drawn.ideas]
@@ -2389,7 +2395,7 @@ def split(drawn: Drawn, size: int = TURN) -> List[Drawn]:
     return [Drawn(drawn.specs[a:b], drawn.short) for a, b in zip(bounds, bounds[1:])]
 
 
-__all__ = ["AGE", "CUT", "DEFAULT_VARIETY", "STAGE", "Ask", "Bank", "Deadline", "Drawn", "N_OTHER", "N_PERSON",
+__all__ = ["AGE", "CUT", "DEFAULT_VARIETY", "EMPTY", "STAGE", "Ask", "Bank", "Deadline", "Drawn", "N_OTHER", "N_PERSON",
            "MIN_POOL", "MORE_TURNS", "ObjectReader", "Pins", "SHORTLIST", "Seeds", "VarietyConfig", "kind_seeds",
            "system_text", "typical_text", "Session", "Slot", "Spec", "TOPUP", "TURN", "Turn", "VARIANTS_VERSION",
            "age_stages", "asked_who", "opt_in_who", "age_years", "allowed_ages", "article_before", "ask_writer", "bank",

@@ -1547,6 +1547,65 @@ def test_a_bad_first_turn_is_not_logged_and_the_session_starts_again_once(tmp_pa
     w = written(tmp_path / "2", slot_of(PROMPT, "person"), V.person_seeds(), fake)
     assert len(fake.calls) == 2 and not w.store.has(key) and w.failed(key) and w.store.session(key) == {}
 
+class Silent(FakeStreamer):
+    """Its first `empty` turns come back with no text at all (a refusal or a blank completion)."""
+
+    def __init__(self, empty: int = 99, **kw: Any):
+        super().__init__(**kw)
+        self.empty = empty
+
+    def reply(self, messages, max_tokens, temperature):
+        text = super().reply(messages, max_tokens, temperature)
+        return "" if len(self.calls) <= self.empty else text
+
+
+def test_an_empty_or_refused_reply_is_named_so_not_unreadable():
+    t = turn_of(slot_of(PROMPT, "list", "lighting", n=3), V.Seeds(), 10, ask=Silent())
+    assert t.error == V.EMPTY and not t.variants
+    t = turn_of(slot_of(PROMPT, "list", "lighting", n=3), V.Seeds(), 10, ask=Silent(empty=0, size=10**6))
+    assert not t.error   # the same turn with its text reads as before
+
+    class Prose(FakeStreamer):
+        def reply(self, messages, max_tokens, temperature):
+            return "Sure! Here are some ideas."
+    t = turn_of(slot_of(PROMPT, "list", "lighting", n=3), V.Seeds(), 10, ask=Prose())
+    assert t.error == "unreadable reply"
+
+
+def test_an_empty_turn_after_its_restart_stands_as_written_and_is_not_asked_again(tmp_path):
+    key = "a" * 32
+    fake = Silent()
+    w = written(tmp_path, slot_of(PROMPT, "person"), V.person_seeds(), fake)
+    assert len(fake.calls) == 2   # the turn, and its one restart
+    assert [t["error"] for t in tallies(w, key)] == [V.EMPTY, V.EMPTY]
+    assert not w.store.has(key) and w.state(key) == "as_written" and w.failed(key)
+
+    async def again():
+        w.attach()
+        queued = [w.submit(job_for(slot_of(PROMPT, "person"), V.person_seeds(), key=key, role=role))
+                  for role in ("first", "top_up", "early")]
+        await w.drain()
+        return queued
+    assert run(again()) == [False, False, False] and len(fake.calls) == 2   # never asked again by itself
+
+    # More like these is the user asking: it goes ahead, and a pool it writes is a pool again
+    fake.empty = 0
+
+    async def more():
+        w.attach()
+        return await w.more(job_for(slot_of(PROMPT, "person"), V.person_seeds(), key=key))
+    assert run(more()) and w.store.has(key) and w.state(key) == "ready"
+
+
+def test_an_empty_turn_is_asked_again_once(tmp_path):
+    fake = Silent(empty=1)
+    w = written(tmp_path, slot_of(PROMPT, "person"), V.person_seeds(), fake)
+    key = "a" * 32
+    assert len(w.store.variants(key)) == V.N_PERSON
+    assert tallies(w, key)[0]["error"] == V.EMPTY and all(t["logged"] for t in tallies(w, key)[1:])
+    assert w.failed(key) is None
+
+
 def test_a_later_turn_that_fails_starts_a_fresh_session_told_the_pool(tmp_path):
     class SecondBad(FakeStreamer):
         def reply(self, messages, max_tokens, temperature):

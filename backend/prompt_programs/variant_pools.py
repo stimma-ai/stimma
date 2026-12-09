@@ -50,7 +50,7 @@ from core.logging import get_logger
 from prompt_programs.store import MAX_ROOT_CACHES
 import llm_threads
 from prompt_programs.variants import (
-    AGE, CUT, DEFAULT_VARIETY, HAVE_SHOWN, MIN_POOL, MORE_TURNS, TOPUP, TURN, VARIANTS_VERSION, Ask, Pins, Seeds,
+    AGE, CUT, DEFAULT_VARIETY, EMPTY, HAVE_SHOWN, MIN_POOL, MORE_TURNS, TOPUP, TURN, VARIANTS_VERSION, Ask, Pins, Seeds,
     Session, Slot, Turn, age_stages, age_years, ask_writer, clamp_variety, draw_seeds, first_turn, fork_first_turn,
     fork_more_turn, more_turn,
     reply_text, retry_note, split, stages_of, variety_bucket, variety_mark, write_turn, year_ages,
@@ -1089,6 +1089,9 @@ class PoolWriter:
         self._inflight: Dict[str, "asyncio.Future[List[str]]"] = {}
         self._queued: List[Job] = []
         self._failed: Dict[str, Tuple[str, float]] = {}   # key -> (why, when)
+        # Pools whose turn came back empty or refused after their one restart: they stand as written,
+        # and nothing but More like these asks the writer for them again (key -> why).
+        self._as_written: Dict[str, str] = {}
         self._early: set = set()   # pools an unseeded opening turn was asked for (once each)
         self._thin: set = set()    # pools whose short first write was asked again (once each)
         self._prescore: set = set()   # background local-ONNX pre-score tasks
@@ -1137,7 +1140,7 @@ class PoolWriter:
 
     def failed(self, key: str) -> Optional[str]:
         got = self._failed.get(key)
-        return got[0] if got else None
+        return got[0] if got else self._as_written.get(key)
 
     def state(self, key: str, stand_in: Optional[str] = None) -> str:
         """ready (a pool, or a stand-in, to draw from), writing, or as_written (the writer gave
@@ -1146,7 +1149,7 @@ class PoolWriter:
             return "ready"
         if self.busy(key):
             return "writing"
-        return "as_written" if key in self._failed else "writing"
+        return "as_written" if key in self._failed or key in self._as_written else "writing"
 
     # -- queueing
     def attach(self, loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
@@ -1167,7 +1170,10 @@ class PoolWriter:
         """Queue a write unless one for its lane is queued or running (a first write for a pool
         that has variants is skipped, and so is one that failed less than RETRY_AFTER ago unless
         `retry`: a picker polling /pools never asks a failing model again and again). Returns
-        whether it was queued."""
+        whether it was queued. A pool whose writer gave an empty or refused turn again after its
+        restart is never queued again (More like these alone asks it)."""
+        if job.key in self._as_written and not retry:
+            return False
         if job.role == "first" and self.first_written(job.key):
             return False
         if job.role == "early" and (self.store.has(job.key) or job.key in self._early):
@@ -1579,6 +1585,8 @@ class PoolWriter:
                             self.store.save_session(job.key, stored.to_dict())
                 self.store.append(job.key, self._tally(job, batch, turn, logged=logged, restarted=restarted))
             if turn_written:
+                if logged:
+                    self._as_written.pop(job.key, None)
                 self._schedule_prescore(job, turn_written)
             if turn.error == CUT:
                 log.info(f"[variants] a top-up of pool {job.key} gave way to More like these, "
@@ -1596,6 +1604,13 @@ class PoolWriter:
                         log.info(f"[variants] an early turn for pool {job.key} kept {len(turn.variants)}")
                         break
                     log.info(f"[variants] pool {job.key}: a second turn kept under half; it stands as it is")
+                    if turn.error == EMPTY:
+                        # An empty or refused reply after the restart: asking again only repeats it, so
+                        # the slot stands as its words and no top-up or later first write asks again.
+                        self._as_written[job.key] = "the writer gave no reply (empty or refused)"
+                        log.info(f"[variants] pool {job.key}: the writer's turn came back empty or refused "
+                                 f"after its restart; it stands as written and isn't asked again")
+                        break
                     break
                 # Not appended. Once more from a fresh first turn (or conversational follow-up on a persistent fork)
                 # with fresh seeds for what is left, told what went wrong when it is something the writer can mend.
