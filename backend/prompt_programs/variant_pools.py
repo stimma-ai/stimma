@@ -1547,7 +1547,8 @@ class PoolWriter:
                     a = len(session.texts) + 1
                     if session.open:
                         user = {"role": "user", "content": more_turn(part, a, seeds, unseeded_start=not session.seeded,
-                                                                         fixed=session.fixed, variety=v_write)}
+                                                                         fixed=session.fixed, variety=v_write,
+                                                                         slot=job.slot)}
                         sent = session.sent(user["content"], removed)
                     else:   # a session's opening, or a fresh one over a pool that has variants already
                         a = 1
@@ -1584,9 +1585,9 @@ class PoolWriter:
                             stored.thread = {}
                             self.store.save_session(job.key, stored.to_dict())
                 self.store.append(job.key, self._tally(job, batch, turn, logged=logged, restarted=restarted))
-            if turn_written:
                 if logged:
                     self._as_written.pop(job.key, None)
+            if turn_written:
                 self._schedule_prescore(job, turn_written)
             if turn.error == CUT:
                 log.info(f"[variants] a top-up of pool {job.key} gave way to More like these, "
@@ -1603,7 +1604,6 @@ class PoolWriter:
                     if job.role == "early":
                         log.info(f"[variants] an early turn for pool {job.key} kept {len(turn.variants)}")
                         break
-                    log.info(f"[variants] pool {job.key}: a second turn kept under half; it stands as it is")
                     if turn.error == EMPTY:
                         # An empty or refused reply after the restart: asking again only repeats it, so
                         # the slot stands as its words and no top-up or later first write asks again.
@@ -1611,6 +1611,7 @@ class PoolWriter:
                         log.info(f"[variants] pool {job.key}: the writer's turn came back empty or refused "
                                  f"after its restart; it stands as written and isn't asked again")
                         break
+                    log.info(f"[variants] pool {job.key}: a second turn kept under half; it stands as it is")
                     break
                 # Not appended. Once more from a fresh first turn (or conversational follow-up on a persistent fork)
                 # with fresh seeds for what is left, told what went wrong when it is something the writer can mend.

@@ -38,7 +38,7 @@ def parse_request(messages: List[Dict[str, str]]) -> Dict[str, Any]:
     seeds: Dict[int, str] = {}
     if "Seeds, one line per variant:" in user:
         for m in re.finditer(r"^(\d+)\. (.*)$", user.split("Seeds, one line per variant:")[1], re.M):
-            seeds[int(m.group(1)) - a + 1] = m.group(2)
+            seeds[int(m.group(1)) - a + 1] = re.sub(r'^(?:"[^"]+" )+who is ', "", m.group(2))   # less the kept words leading it
     return {"n": n, "a": a, "words": words, "chunks": chunks, "seeds": seeds, "user": user, "first": first,
             "log": messages, "system": messages[0]["content"], "more": bool(more)}
 
@@ -1926,3 +1926,38 @@ def test_the_writers_fixed_line_is_kept_and_quoted_back_in_later_turns(tmp_path)
     assert V.Session.of(w.store.session(key)).fixed == "dusk, one sports car, low angle"
     assert not any("fixed" in v["text"] for v in w.store.variants(key))
     assert "You said" not in V.more_turn(V.Drawn([V.Spec()], []), 2, V.Seeds())
+
+
+# --------------------------------------------------------------------------- kept words on a person's every turn
+
+def test_a_person_slots_kept_words_lead_its_seed_lines_and_every_turn_repeats_them():
+    """A role noun ("nurse") beside a seed line's bare gender noun ("man") was dropped for it, and the
+    turn copied that shape: every turn, the later ones too, opens each such seed line with the kept
+    words and says them again after the seed lines."""
+    sl = slot_of("a photo of a <nurse> in a hospital hallway", "person")
+    drawn = V.draw_seeds(random.Random(1), V.person_seeds(), 10, sl.words)
+    assert any(s.gender_needs for s in drawn.specs)
+    reminder = 'Every variant contains these words, exactly and in order: "nurse".'
+    lead = re.compile(r'^\d+\. "nurse" who is "', re.M)
+    texts = {
+        "first": V.first_turn(sl, drawn, V.person_seeds())[1]["content"],
+        "more": V.more_turn(drawn, 11, V.person_seeds(), slot=sl),
+        "fork first": V.fork_first_turn(sl, drawn, V.person_seeds()),
+        "fork more": V.fork_more_turn(sl, drawn, 11, V.person_seeds()),
+    }
+    for name, text in texts.items():
+        assert reminder in text, name
+        assert len(lead.findall(text)) == sum(1 for s in drawn.specs if s.gender_needs), name
+    # the gender is still on the line, after the kept words
+    assert re.search(r'^11\. "nurse" who is "[^"]+"(?: \([^)]*\))?(?: \(must appear\))?, gender: "(?:man|woman)', texts["fork more"], re.M)
+
+
+def test_no_keep_reminder_where_nothing_is_kept_or_no_line_names_who():
+    lighting = slot_of(PROMPT, "list", "lighting", n=3)
+    drawn = V.draw_seeds(random.Random(1), V.Seeds(), 10, lighting.words)
+    assert V.keep_reminder(lighting, drawn) == "" and "who is" not in V.fork_more_turn(lighting, drawn, 11, V.Seeds())
+    nurse = slot_of("a photo of a <nurse> in a hospital hallway", "person")
+    drawn = V.draw_seeds(random.Random(1), V.person_seeds(), 10, nurse.words)
+    for spec in drawn.specs:   # the words say who the person is: no seed line names it
+        spec.gender_needs = ()
+    assert V.keep_reminder(nurse, drawn) == "" and "who is" not in V.fork_more_turn(nurse, drawn, 11, V.person_seeds())
