@@ -35,10 +35,12 @@ async def attach_sidecars(session, *, media, sidecars, profile_id, allow_interna
                 record.update(status="unavailable", unavailable_reason="integrity_failed")
             else:
                 try:
-                    with tempfile.NamedTemporaryFile() as staged:
-                        staged.write(item.data)
-                        staged.flush()
-                        storage = await stage_managed_object(session, source=staged.name, profile_id=profile_id,
+                    # Stage through a closed file: Windows cannot reopen a NamedTemporaryFile by name
+                    # while it is still open, which made every companion "storage_failed" there.
+                    with tempfile.TemporaryDirectory() as staging_dir:
+                        staged = Path(staging_dir) / "payload"
+                        staged.write_bytes(item.data)
+                        storage = await stage_managed_object(session, source=staged, profile_id=profile_id,
                                                              mime_type=record.get("mime_type"), expected_hash=actual_hash)
                     record.update(sha256=actual_hash, byte_size=len(item.data), status="available")
                 except (OSError, StorageServiceError):
