@@ -61,13 +61,13 @@
       </div>
 
       <template v-else>
-        <div v-if="items.length === 0 && !hasMore" class="text-content-tertiary text-center mt-8">
+        <div v-if="items.length === 0 && !hasMore && pendingMessages.length === 0" class="text-content-tertiary text-center mt-8">
           Start a conversation...
         </div>
 
       <!-- Also shown when only older history remains (e.g. every recent item
            was deleted), so the load-more sentinel can still reach it. -->
-      <div v-if="items.length > 0 || hasMore" class="mx-auto w-full" :class="chatColumnClass">
+      <div v-if="items.length > 0 || hasMore || pendingMessages.length > 0" class="mx-auto w-full" :class="chatColumnClass">
         <!-- Load more trigger (scroll-based) -->
         <div v-if="hasMore" ref="loadMoreSentinel" class="text-center mb-4 py-2">
           <span class="text-content-tertiary text-sm">Loading older messages...</span>
@@ -1182,6 +1182,12 @@
           </div>
           </div>
 
+          <PendingUserMessages
+            v-if="pendingMessages.length > 0"
+            :messages="pendingMessages"
+            @retract="retractPendingMessage"
+          />
+
           <!-- Typing indicator when agent is actively running -->
           <div v-if="showAgentTypingIndicator" class="flex justify-start">
             <div class="bg-surface text-content-tertiary rounded-lg px-4 py-3">
@@ -1253,12 +1259,6 @@
       <!-- Strips docked on the composer form one stack: rounded once at the top,
            and one hairline between every strip and above the composer. -->
       <div v-if="composerDocked" class="rounded-t-lg overflow-hidden divide-y divide-edge-subtle">
-        <!-- Unsaved control changes ride along like an attachment. -->
-        <div v-if="ridingControls" class="flex items-center gap-2 bg-surface px-3 py-2" data-testid="composer-controls">
-          <AdjustmentsHorizontalIcon class="h-4 w-4 flex-shrink-0 text-content-tertiary" />
-          <span class="min-w-0 flex-1 truncate text-xs text-content-secondary">{{ ridingControls.unsaved_note }}</span>
-          <span class="flex-shrink-0 text-[11px] text-content-muted">Unsaved</span>
-        </div>
         <AgentTimersBar
           v-if="agentTimers.length > 0"
           :timers="agentTimers"
@@ -1272,23 +1272,11 @@
           @view="mediaId => openSlideshow(mediaId)"
           @view-list="openMemberSlideshow"
         />
-        <ChatMessageQueue
-          v-if="messageQueue.length > 0"
-          :messages="messageQueue"
-          :agent-busy="showStopButton"
-          :restarting="restartingTurn"
-          @steer="steerQueuedMessage"
-          @restart="requestRestartFromQueued"
-          @save-edit="saveEditedQueuedMessage"
-          @remove="removeQueuedMessage"
-          @reorder="reorderQueuedMessages"
-        />
         <MediaSelectionBar v-if="mediaCollections.selection.selecting.value" class="rounded-t-none" />
       </div>
       <ChatInputBox
         ref="chatInputBoxRef"
         :attached-top="composerDocked"
-        :context="composerModeHint"
         :project-id="chat ? (chat.project_id ?? null) : undefined"
         :draft="composerDraft"
         :attachments="inputAttachments"
@@ -1328,28 +1316,13 @@
         </template>
         <template #actions="{ text, uploading }">
           <template v-if="showStopButton">
-            <button
+            <!-- While the agent works, a message steers into the running turn. -->
+            <SendButton
               v-if="text.trim() || inputAttachments.length > 0 || hasRecalledSelectedMedia"
-              type="button"
-              data-composer-restart
-              :disabled="uploading || restartingTurn || isChatModelUnavailable || Boolean(imageUnsupportedMessage)"
-              class="h-8 px-2.5 rounded-md border border-edge bg-surface-raised/60 text-xs font-medium text-content-secondary hover:bg-surface-raised hover:text-content transition-colors disabled:opacity-50"
-              title="Stop current turn and immediately start with this message (Shift+Alt+Enter)"
-              @click="requestRestartFromComposer()"
-            >
-              Restart
-            </button>
-            <button
-              v-if="text.trim() || inputAttachments.length > 0 || hasRecalledSelectedMedia"
-              type="button"
-              data-composer-followup
-              :disabled="uploading || sending || isChatModelUnavailable || Boolean(imageUnsupportedMessage)"
-              class="h-8 px-3 rounded-md bg-accent text-accent-on text-xs font-medium hover:bg-accent/90 transition-colors disabled:opacity-50"
-              :title="followupMode === 'steer' ? 'Steer into current turn (Enter)' : 'Queue for next turn (Enter)'"
-              @click="enqueueComposerMessage(followupMode)"
-            >
-              {{ followupMode === 'steer' ? 'Steer' : 'Queue' }}
-            </button>
+              :disabled="uploading || isChatModelUnavailable || Boolean(imageUnsupportedMessage)"
+              title="Send"
+              @click="steerComposerMessage()"
+            />
             <SendButton icon="stop" title="Stop" @click="stopAgent" />
           </template>
           <SendButton
@@ -1534,20 +1507,17 @@ import SendButton from '../components/ui/SendButton.vue'
 import Button from '../components/ui/Button.vue'
 import { manageUsageUrl, openManageUsage, useAIConnections } from '../composables/useAIConnections'
 import { formatResetTime } from '../components/settings/connections/planVendors'
-import ChatMessageQueue, { type QueuedMessage } from '../components/chat/ChatMessageQueue.vue'
+import PendingUserMessages from '../components/chat/PendingUserMessages.vue'
 import BackgroundTasksBar, { type BackgroundTask } from '../components/chat/BackgroundTasksBar.vue'
 import AgentTimersBar, { type AgentTimer } from '../components/chat/AgentTimersBar.vue'
 import StopGeneratingDialog from '../components/chat/StopGeneratingDialog.vue'
 import {
-  applyEditableQueueOrder,
   applyQueueSnapshot,
   getQueueConnectionEpoch,
   getQueueWsRevision,
-  isEditableQueuedMessage,
-  latestEditableQueuedMessage,
   useChatLiveState,
+  type QueuedMessage,
 } from '../composables/useChatLiveState'
-import { useFollowupMode } from '../composables/useFollowupMode'
 import { useChatDock, chatOnScreen, setStageIntent, takeStageIntent } from '../composables/useChatDock'
 import { useUnseenActivity } from '../composables/useUnseenActivity'
 import ChatDockHeader from '../components/chat/ChatDockHeader.vue'
@@ -1644,7 +1614,6 @@ import {
   ShieldExclamationIcon,
   SparklesIcon,
   Cog6ToothIcon,
-  AdjustmentsHorizontalIcon,
 } from '@heroicons/vue/24/outline'
 import { useScalableControls } from '../composables/useScalableControls'
 import ChatItemWrapper from '../components/chat/ChatItemWrapper.vue'
@@ -1855,39 +1824,47 @@ const selectedMediaIds = ref([]) // Media IDs selected for "that one" references
 const editingItemId = ref(null) // ID of item being edited, null if not editing
 const editingText = ref('') // Current text in inline editor
 const editingMinSize = ref({ width: 0, height: 0 }) // Original bubble size when editing started
-const messageQueue = liveState.messageQueue // Server-persisted queue & active steers (shared per chat)
-const {
-  followupMode,
-  oppositeFollowupMode,
-  formatFollowupShortcutHint,
-} = useFollowupMode()
-const restartingTurn = ref(false)
-const pendingStopAction = ref<null
-  | { type: 'stop'; chatId: number | string; scope: string }
-  | { type: 'restart_composer'; chatId: number | string; scope: string; payload: any; restore: () => void }
-  | { type: 'restart_queued'; chatId: number | string; scope: string; id: string }
->(null)
+const messageQueue = liveState.messageQueue // Server-persisted pending steers & queued follow-ups (shared per chat)
+// Steers this view sent whose request hasn't answered yet, so the bubble shows
+// the moment Enter is pressed. Dropped once the server's snapshot has them.
+const optimisticSteers = ref<{ chatId: number | string; scope: string; item: QueuedMessage }[]>([])
+// Everything heading into the conversation, shown as faded bubbles at the
+// bottom of the transcript until the agent takes it in. Queued follow-ups from
+// older clients show the same way, so nothing pending is ever invisible.
+// Input ids already in the transcript: a late queue snapshot can still list
+// one for a moment, and it must not show twice.
+const deliveredInputIds = computed(() => {
+  const ids = new Set<string>()
+  for (const item of items.value) {
+    if (item.item_type !== 'user_message' || !item.item_metadata) continue
+    const meta = getItemMetadata(item)
+    const id = meta?.steer_id || meta?.queued_input_id
+    if (id) ids.add(id)
+  }
+  return ids
+})
+const pendingMessages = computed<QueuedMessage[]>(() => {
+  const delivered = deliveredInputIds.value
+  const server = messageQueue.value.filter(m => !delivered.has(m.id))
+  const ids = new Set(server.map(m => m.id))
+  const scope = chatLiveScope()
+  const local = optimisticSteers.value
+    .filter(o => o.chatId === chatId.value && o.scope === scope && !ids.has(o.item.id) && !delivered.has(o.item.id))
+    .map(o => o.item)
+  return local.length > 0 ? [...server, ...local] : server
+})
+// A new pending bubble comes into view the way a new message does.
+watch(() => pendingMessages.value.map(m => m.id), (ids, previous) => {
+  if (viewMode.value === 'raw' || !ids.some(id => !previous?.includes(id))) return
+  nextTick(() => scrollToBottom())
+})
+const pendingStopAction = ref<null | { chatId: number | string; scope: string }>(null)
 let stopLookupEpoch = 0
 const hasRecalledSelectedMedia = computed(() => (composerDraft.value.recalledSelectedMediaIds?.length ?? 0) > 0)
-const hasEditableQueuedMessages = computed(() => messageQueue.value.some(isEditableQueuedMessage))
-const composerModeHint = computed(() => {
-  if (agentBusyForComposer()) {
-    return formatFollowupShortcutHint(followupMode.value, {
-      hasEditableQueued: hasEditableQueuedMessages.value,
-    })
-  }
-  if (hasEditableQueuedMessages.value) {
-    const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '')
-    return `${isMac ? '⌥' : 'Alt+'}↑ to edit queued`
-  }
-  return ''
-})
 // Any strip docked on top of the composer (it drops its top corners to match).
 const composerDocked = computed(() =>
-  !!ridingControls.value
-  || agentTimers.value.length > 0
+  agentTimers.value.length > 0
   || runningBackgroundTasks.value.length > 0
-  || messageQueue.value.length > 0
   || mediaCollections.selection.selecting.value)
 // uploadInput is now managed by ChatInputBox
 
@@ -3952,38 +3929,6 @@ function handleKeyDown(event) {
     return
   }
 
-  // Alt+Enter while the agent is busy inverts the configured default follow-up
-  // behavior (Steer <-> Queue) for this send.
-  if (event.key === 'Enter' && event.altKey && !event.shiftKey && !event.ctrlKey && !event.metaKey) {
-    event.preventDefault()
-    if (agentBusyForComposer()) void enqueueComposerMessage(oppositeFollowupMode(followupMode.value))
-    else sendMessage()
-    return
-  }
-
-  // Shift+Alt+Enter or Cmd/Ctrl+Shift+Enter while busy interrupts and restarts
-  // immediately with the composer message.
-  const isRestartShortcut = event.key === 'Enter' && event.shiftKey && (
-    (event.altKey && !event.ctrlKey && !event.metaKey)
-    || ((event.metaKey || event.ctrlKey) && !event.altKey)
-  )
-  if (isRestartShortcut && showStopButton.value) {
-    event.preventDefault()
-    void requestRestartFromComposer()
-    return
-  }
-
-  // Alt+Up / Option+Up pulls the latest editable queued message back into the
-  // composer for editing without reaching for the mouse.
-  if (event.key === 'ArrowUp' && event.altKey && !event.shiftKey && !event.ctrlKey && !event.metaKey) {
-    const latest = latestEditableQueuedMessage(messageQueue.value)
-    if (latest) {
-      event.preventDefault()
-      void pullQueuedMessageToComposer(latest.id)
-      return
-    }
-  }
-
   if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return
 
   const textarea = messageInputRef.value
@@ -4114,8 +4059,8 @@ async function navigateHistory(direction) {
 // that it settles into the quiet terminal look (no dot, tertiary label).
 const activityLive = computed(() => !!(agentRunning.value || agentPlanning.value))
 
-// While a turn runs (or a send is in flight), the composer adds to the queue
-// instead of sending.
+// While a turn runs (or a send is in flight), the composer steers into it
+// instead of starting a new one.
 function agentBusyForComposer() {
   return ((agentRunning.value || agentPlanning.value) && !hasActiveHITLRequest.value) || sending.value
 }
@@ -4380,22 +4325,50 @@ function restoreQueuedItemToComposer(
   }
 }
 
-// Enqueue or steer a message via the server-persisted per-chat queue.
-async function enqueueComposerMessage(mode: 'steer' | 'queue' = followupMode.value) {
+function newInputUid(): string {
+  const bytes = new Uint8Array(16)
+  crypto.getRandomValues(bytes)
+  return `q-${Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')}`
+}
+
+// Steer the composer message into the running turn. It shows at once as a
+// pending bubble at the bottom of the transcript and becomes the real message
+// when the agent takes it in.
+async function steerComposerMessage() {
   const submission = takeComposerSubmission()
   if (!submission) return
   const { sendingChatId, sendingScope, payload, restore } = submission
   const epoch = getQueueConnectionEpoch()
   const minWsRevision = getQueueWsRevision(sendingChatId, sendingScope)
+  const inputUid = newInputUid()
+  const optimistic = {
+    chatId: sendingChatId,
+    scope: sendingScope,
+    item: {
+      id: inputUid,
+      text: payload.message_text,
+      attachments: payload.attachments || [],
+      selected_media_ids: payload.selected_media_ids || [],
+      artifact_context: payload.artifact_context ?? null,
+      mode: 'steer' as const,
+      steering: true,
+      editable: false,
+    },
+  }
+  optimisticSteers.value = [...optimisticSteers.value, optimistic]
+  const dropOptimistic = () => {
+    optimisticSteers.value = optimisticSteers.value.filter(o => o.item.id !== inputUid)
+  }
   try {
     const response = await fetch(`/api/chats/${sendingChatId}/queue`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...payload, mode }),
+      body: JSON.stringify({ ...payload, mode: 'steer', input_uid: inputUid }),
     })
     if (!response.ok) {
+      dropOptimistic()
       restore()
-      reportActionError(mode === 'steer' ? "Couldn't steer message." : "Couldn't queue message.", await response.text())
+      reportActionError("Couldn't send message.", await response.text())
       return
     }
     const data = await response.json()
@@ -4404,57 +4377,35 @@ async function enqueueComposerMessage(mode: 'steer' | 'queue' = followupMode.val
       minWsRevision,
       epoch,
     })
-    if (sendingChatId === chatId.value && sendingScope === chatLiveScope() && data.status === 'sent') {
+    const sameChat = sendingChatId === chatId.value && sendingScope === chatLiveScope()
+    // The turn ended just before this landed, so the server started a new one
+    // with it: the real message replaces the bubble.
+    if (sameChat && data.status === 'sent' && data.item?.id != null && !items.value.some(i => i.id === data.item.id)) {
+      const insertIdx = items.value.findIndex(i => i.id > data.item.id)
+      if (insertIdx === -1) items.value.push(data.item)
+      else items.value.splice(insertIdx, 0, data.item)
+    }
+    dropOptimistic()
+    if (sameChat && data.status === 'sent') {
       suppressingPostStop.value = false
       agentRunning.value = true
     }
   } catch (error) {
+    dropOptimistic()
     restore()
-    reportActionError(mode === 'steer' ? "Couldn't steer message." : "Couldn't queue message.", error)
+    reportActionError("Couldn't send message.", error)
   }
 }
 
-async function saveEditedQueuedMessage({ id, text }: { id: string; text: string }) {
-  const targetChatId = chatId.value
-  const targetScope = chatLiveScope()
-  if (targetChatId == null) return
-  const epoch = getQueueConnectionEpoch()
-  const minWsRevision = getQueueWsRevision(targetChatId, targetScope)
-  try {
-    const response = await fetch(`/api/chats/${targetChatId}/queue/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message_text: text }),
-    })
-    if (response.status === 409) {
-      addToast('That queued message was already picked up.', 'info')
-      await loadQueue(targetChatId, targetScope)
-      return
-    }
-    if (response.status === 404) {
-      await loadQueue(targetChatId, targetScope)
-      return
-    }
-    if (!response.ok) {
-      reportActionError("Couldn't update queued message.", await response.text())
-      return
-    }
-    const data = await response.json()
-    applyQueueSnapshot(targetChatId, targetScope, data.items || [], {
-      version: data.queue_version,
-      minWsRevision,
-      epoch,
-    })
-  } catch (error) {
-    reportActionError("Couldn't update queued message.", error)
+// Take back a pending message the agent hasn't picked up yet.
+async function retractPendingMessage(id: string) {
+  if (messageQueue.value.find(m => m.id === id)?.held) {
+    await recallHeldMessageToComposer(id)
+    return
   }
-}
-
-async function removeQueuedMessage(id: string) {
   const targetChatId = chatId.value
   const targetScope = chatLiveScope()
   if (targetChatId == null) return
-  const targetDraftKey = makeStorageKey('chat', targetChatId, 'draft')
   const epoch = getQueueConnectionEpoch()
   const minWsRevision = getQueueWsRevision(targetChatId, targetScope)
   try {
@@ -4462,7 +4413,7 @@ async function removeQueuedMessage(id: string) {
       method: 'DELETE',
     })
     if (response.status === 409) {
-      addToast('That queued message was already picked up.', 'info')
+      addToast('That message was already picked up.', 'info')
       await loadQueue(targetChatId, targetScope)
       return
     }
@@ -4471,10 +4422,9 @@ async function removeQueuedMessage(id: string) {
       return
     }
     if (!response.ok) {
-      reportActionError("Couldn't remove queued message.", await response.text())
+      reportActionError("Couldn't take back message.", await response.text())
       return
     }
-    removeRecalledStashById(targetDraftKey, id)
     const data = await response.json()
     applyQueueSnapshot(targetChatId, targetScope, data.items || [], {
       version: data.queue_version,
@@ -4482,11 +4432,14 @@ async function removeQueuedMessage(id: string) {
       epoch,
     })
   } catch (error) {
-    reportActionError("Couldn't remove queued message.", error)
+    reportActionError("Couldn't take back message.", error)
   }
 }
 
-async function pullQueuedMessageToComposer(id: string) {
+// A follow-up a Stop paused never goes out on its own, so its × brings it back
+// to the composer to send again. Journaled before the request so a lost
+// response (reload, navigation) still recovers it exactly once.
+async function recallHeldMessageToComposer(id: string) {
   const targetChatId = chatId.value
   const targetScope = chatLiveScope()
   if (targetChatId == null) return
@@ -4496,7 +4449,7 @@ async function pullQueuedMessageToComposer(id: string) {
   const targetDraft = getChatDraft(targetChatId)
   const targetRefsApi = useFlowReferences(targetChatId, targetProfileId)
   const snapshot = messageQueue.value.find(m => m.id === id)
-  // Reuse any existing pending recall token so retrying Alt+Up after a reload
+  // Reuse any existing pending recall token so retrying after a reload
   // still matches if the earlier DELETE?recall=1 commits while the retry runs.
   const recallToken = getPendingRecallToken(targetDraftKey, id) || (
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -4518,7 +4471,7 @@ async function pullQueuedMessageToComposer(id: string) {
     })
     if (response.status === 409) {
       removeRecalledStashById(targetDraftKey, id)
-      addToast('That queued message was already picked up.', 'info')
+      addToast('That message was already picked up.', 'info')
       reconcileInFinally = true
       return
     }
@@ -4533,7 +4486,7 @@ async function pullQueuedMessageToComposer(id: string) {
       // Keep the journal intact for ambiguous failures (e.g. 502 after commit)
       // and reconcile against authoritative item_states in finally.
       reconcileInFinally = true
-      reportActionError("Couldn't pull queued message into composer.", await response.text())
+      reportActionError("Couldn't take back message.", await response.text())
       return
     }
     const data = await response.json()
@@ -4573,101 +4526,13 @@ async function pullQueuedMessageToComposer(id: string) {
     // navigation can abort the fetch after the server already committed DELETE.
     if (targetScope === chatLiveScope() && !isProfileReloading()) {
       reconcileInFinally = true
-      reportActionError("Couldn't pull queued message into composer.", error)
+      reportActionError("Couldn't take back message.", error)
     }
   } finally {
     endInFlightRecall(targetDraftKey, id)
     if (reconcileInFinally && targetScope === chatLiveScope() && !isProfileReloading()) {
       void loadQueue(targetChatId, targetScope)
     }
-  }
-}
-
-async function reorderQueuedMessages(ids: string[]) {
-  const targetChatId = chatId.value
-  const targetScope = chatLiveScope()
-  if (targetChatId == null || ids.length < 2) return
-  const previous = [...messageQueue.value]
-  const epoch = getQueueConnectionEpoch()
-  const minWsRevision = getQueueWsRevision(targetChatId, targetScope)
-  messageQueue.value = applyEditableQueueOrder(messageQueue.value, ids)
-  try {
-    const response = await fetch(`/api/chats/${targetChatId}/queue/order`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ids }),
-    })
-    if (response.status === 409) {
-      addToast('Queue changed while reordering.', 'info')
-      await loadQueue(targetChatId, targetScope)
-      return
-    }
-    if (!response.ok) {
-      if (
-        targetChatId === chatId.value
-        && targetScope === chatLiveScope()
-        && getQueueConnectionEpoch() === epoch
-        && getQueueWsRevision(targetChatId, targetScope) === minWsRevision
-      ) {
-        messageQueue.value = previous
-      }
-      reportActionError("Couldn't reorder queue.", await response.text())
-      return
-    }
-    const data = await response.json()
-    applyQueueSnapshot(targetChatId, targetScope, data.items || [], {
-      version: data.queue_version,
-      minWsRevision,
-      epoch,
-    })
-  } catch (error) {
-    if (
-      targetChatId === chatId.value
-      && targetScope === chatLiveScope()
-      && getQueueConnectionEpoch() === epoch
-      && getQueueWsRevision(targetChatId, targetScope) === minWsRevision
-    ) {
-      messageQueue.value = previous
-    }
-    reportActionError("Couldn't reorder queue.", error)
-  }
-}
-
-async function steerQueuedMessage(id: string) {
-  const targetChatId = chatId.value
-  const targetScope = chatLiveScope()
-  if (targetChatId == null) return
-  const epoch = getQueueConnectionEpoch()
-  const minWsRevision = getQueueWsRevision(targetChatId, targetScope)
-  try {
-    const response = await fetch(`/api/chats/${targetChatId}/queue/${encodeURIComponent(id)}/steer`, {
-      method: 'POST',
-    })
-    if (response.status === 409) {
-      addToast('That queued message was already picked up.', 'info')
-      await loadQueue(targetChatId, targetScope)
-      return
-    }
-    if (response.status === 404) {
-      await loadQueue(targetChatId, targetScope)
-      return
-    }
-    if (!response.ok) {
-      reportActionError("Couldn't steer message.", await response.text())
-      return
-    }
-    const data = await response.json()
-    applyQueueSnapshot(targetChatId, targetScope, data.items || [], {
-      version: data.queue_version,
-      minWsRevision,
-      epoch,
-    })
-    if (targetChatId === chatId.value && targetScope === chatLiveScope() && data.status === 'sent') {
-      suppressingPostStop.value = false
-      agentRunning.value = true
-    }
-  } catch (error) {
-    reportActionError("Couldn't steer message.", error)
   }
 }
 
@@ -4683,114 +4548,6 @@ async function getForegroundGeneratingCount(targetChatId = chatId.value): Promis
   } catch (error) {
     console.warn('Could not check for generations in progress', error)
     return 0
-  }
-}
-
-async function requestRestartFromComposer() {
-  if (restartingTurn.value) return
-  const submission = takeComposerSubmission()
-  if (!submission) return
-  const { sendingChatId, sendingScope, payload, restore } = submission
-  const lookupEpoch = ++stopLookupEpoch
-  const inProgress = await getForegroundGeneratingCount(sendingChatId)
-  if (lookupEpoch !== stopLookupEpoch || chatId.value !== sendingChatId || chatLiveScope() !== sendingScope) {
-    restore()
-    return
-  }
-  const action = { type: 'restart_composer' as const, chatId: sendingChatId, scope: sendingScope, payload, restore }
-  if (inProgress > 0) {
-    pendingStopAction.value = action
-    stopGeneratingCount.value = inProgress
-    return
-  }
-  await executeRestart(action, false)
-}
-
-async function requestRestartFromQueued(id: string) {
-  if (restartingTurn.value) return
-  const targetChatId = chatId.value
-  const targetScope = chatLiveScope()
-  if (targetChatId == null) return
-  const lookupEpoch = ++stopLookupEpoch
-  const inProgress = await getForegroundGeneratingCount(targetChatId)
-  if (lookupEpoch !== stopLookupEpoch || chatId.value !== targetChatId || chatLiveScope() !== targetScope) return
-  const action = { type: 'restart_queued' as const, chatId: targetChatId, scope: targetScope, id }
-  if (inProgress > 0) {
-    pendingStopAction.value = action
-    stopGeneratingCount.value = inProgress
-    return
-  }
-  await executeRestart(action, false)
-}
-
-async function executeRestart(
-  action:
-    | { type: 'restart_composer'; chatId: number | string; scope: string; payload: any; restore: () => void }
-    | { type: 'restart_queued'; chatId: number | string; scope: string; id: string },
-  keepGenerating: boolean,
-) {
-  const { chatId: targetChatId, scope: targetScope } = action
-  if (targetChatId == null) return
-  restartingTurn.value = true
-  const sameChat = () => targetChatId === chatId.value && targetScope === chatLiveScope()
-  const wasRunning = sameChat() && showStopButton.value
-  if (wasRunning) suppressingPostStop.value = true
-  const epoch = getQueueConnectionEpoch()
-  const minWsRevision = getQueueWsRevision(targetChatId, targetScope)
-  try {
-    const url = action.type === 'restart_composer'
-      ? `/api/chats/${targetChatId}/restart`
-      : `/api/chats/${targetChatId}/queue/${encodeURIComponent(action.id)}/restart`
-    const body = action.type === 'restart_composer'
-      ? { ...action.payload, keep_generating: keepGenerating }
-      : { keep_generating: keepGenerating }
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    })
-    if (response.status === 409) {
-      if (sameChat()) suppressingPostStop.value = false
-      if (action.type === 'restart_composer') action.restore()
-      const detail = await readErrorDetail(response)
-      addToast(
-        detail || (action.type === 'restart_queued' ? 'That queued message was already picked up.' : "Couldn't restart turn."),
-        action.type === 'restart_queued' ? 'info' : 'error',
-      )
-      await loadQueue(targetChatId, targetScope)
-      return
-    }
-    if (response.status === 504) {
-      if (sameChat()) suppressingPostStop.value = false
-      if (action.type === 'restart_composer') action.restore()
-      const detail = await readErrorDetail(response)
-      addToast(detail || 'Current turn did not stop in time.', 'error')
-      return
-    }
-    if (!response.ok) {
-      if (sameChat()) suppressingPostStop.value = false
-      if (action.type === 'restart_composer') action.restore()
-      reportActionError("Couldn't restart turn.", await readErrorDetail(response))
-      return
-    }
-    const data = await response.json()
-    applyQueueSnapshot(targetChatId, targetScope, data.items || [], {
-      version: data.queue_version,
-      minWsRevision,
-      epoch,
-    })
-    if (sameChat()) {
-      suppressingPostStop.value = false
-      agentRunning.value = true
-      await nextTick()
-      scrollToBottom()
-    }
-  } catch (error) {
-    if (sameChat()) suppressingPostStop.value = false
-    if (action.type === 'restart_composer') action.restore()
-    reportActionError("Couldn't restart turn.", error)
-  } finally {
-    restartingTurn.value = false
   }
 }
 
@@ -4967,10 +4724,9 @@ async function sendMessage() {
   const hasAttachments = inputAttachments.value.length > 0
   if (!hasMessage && !hasAttachments && !hasRecalledSelectedMedia.value) return
 
-  // If the agent is busy or a send is already in flight, route through the
-  // server-persisted queue using the configured follow-up default.
+  // If the agent is busy or a send is already in flight, steer into the turn.
   if (agentBusyForComposer()) {
-    await enqueueComposerMessage(followupMode.value)
+    await steerComposerMessage()
     return
   }
 
@@ -6265,7 +6021,7 @@ async function stopAgent() {
   const inProgress = await getForegroundGeneratingCount(targetChatId)
   if (lookupEpoch !== stopLookupEpoch || chatId.value !== targetChatId || chatLiveScope() !== targetScope) return
   if (inProgress > 0) {
-    pendingStopAction.value = { type: 'stop', chatId: targetChatId, scope: targetScope }
+    pendingStopAction.value = { chatId: targetChatId, scope: targetScope }
     stopGeneratingCount.value = inProgress
     return
   }
@@ -6274,10 +6030,8 @@ async function stopAgent() {
 
 function cancelPendingStopAction() {
   stopLookupEpoch += 1
-  const action = pendingStopAction.value
   pendingStopAction.value = null
   stopGeneratingCount.value = 0
-  if (action?.type === 'restart_composer') action.restore()
 }
 
 async function handleStopGeneratingChoice(keepGenerating: boolean) {
@@ -6285,15 +6039,8 @@ async function handleStopGeneratingChoice(keepGenerating: boolean) {
   pendingStopAction.value = null
   stopGeneratingCount.value = 0
   if (!action) return
-  if (action.chatId !== chatId.value || action.scope !== chatLiveScope()) {
-    if (action.type === 'restart_composer') action.restore()
-    return
-  }
-  if (action.type === 'stop') {
-    await sendStop(keepGenerating, action.chatId, action.scope)
-    return
-  }
-  await executeRestart(action, keepGenerating)
+  if (action.chatId !== chatId.value || action.scope !== chatLiveScope()) return
+  await sendStop(keepGenerating, action.chatId, action.scope)
 }
 
 async function sendStop(
@@ -6303,8 +6050,8 @@ async function sendStop(
 ) {
   if (targetChatId == null) return
   const sameChat = () => targetChatId === chatId.value && targetScope === chatLiveScope()
-  // Queued messages are held on the server across Stop so the user can edit,
-  // reorder, remove, or manually send them later.
+  // Pending messages are held on the server across Stop and go out with the
+  // next message.
   try {
     // Suppress stale items from in-flight operations until agent responds to stop
     if (sameChat()) suppressingPostStop.value = true
@@ -6975,6 +6722,7 @@ function setupWebSocketSubscriptions() {
     const deliveredInputId = metadata.steer_id || metadata.queued_input_id
     if (deliveredInputId) {
       messageQueue.value = messageQueue.value.filter(msg => msg.id !== deliveredInputId)
+      optimisticSteers.value = optimisticSteers.value.filter(o => o.item.id !== deliveredInputId)
     }
 
     // Handle stop event (the stop marker from the backend) or a brand new
@@ -7064,6 +6812,7 @@ function setupWebSocketSubscriptions() {
     if (data.chat_id !== chatId.value) return
     const dropped = new Set(data.steer_ids || [])
     messageQueue.value = messageQueue.value.filter(msg => !dropped.has(msg.id))
+    optimisticSteers.value = optimisticSteers.value.filter(o => !dropped.has(o.item.id))
   }))
 
   // chat_item_deleted - items removed (e.g., empty thinking-only messages)

@@ -4,12 +4,10 @@ import { ref } from 'vue'
 
 import {
   _resetChatLiveStateForTests,
-  applyEditableQueueOrder,
   applyQueueSnapshot,
   getQueueConnectionEpoch,
   getQueueWsRevision,
   isEditableQueuedMessage,
-  latestEditableQueuedMessage,
   resetAllQueueVersions,
   useChatLiveState,
   type QueuedMessage,
@@ -71,28 +69,13 @@ test('a view switching chats takes its hold with it', async () => {
   assert.equal(view.heldElsewhere(1), true)
 })
 
-test('latestEditableQueuedMessage skips in-flight steers and picks last editable item', () => {
+test('isEditableQueuedMessage: only queued follow-ups can be taken back, never steers', () => {
   const items: QueuedMessage[] = [
     { id: 's1', text: 'active steer', attachments: [], mode: 'steer', steering: true, editable: false },
-    { id: 'q1', text: 'first queued', attachments: [], mode: 'queue', steering: false, editable: true },
-    { id: 'q2', text: 'second queued', attachments: [], mode: 'queue', steering: false, editable: true },
-    { id: 's2', text: 'another steer', attachments: [], mode: 'steer', steering: true, editable: false },
+    { id: 'q1', text: 'queued', attachments: [], mode: 'queue', steering: false, editable: true },
+    { id: 'q2', text: 'picked up', attachments: [], mode: 'queue', steering: false, editable: false },
   ]
-  assert.equal(isEditableQueuedMessage(items[0]), false)
-  assert.equal(isEditableQueuedMessage(items[1]), true)
-  assert.equal(latestEditableQueuedMessage(items)?.id, 'q2')
-  assert.equal(latestEditableQueuedMessage([items[0], items[3]]), null)
-})
-
-test('applyEditableQueueOrder reorders editable items while pinning non-editable steers in place', () => {
-  const items: QueuedMessage[] = [
-    { id: 's1', text: 'steering', attachments: [], mode: 'steer', steering: true, editable: false },
-    { id: 'q1', text: 'one', attachments: [], mode: 'queue', steering: false, editable: true },
-    { id: 'q2', text: 'two', attachments: [], mode: 'queue', steering: false, editable: true },
-    { id: 'q3', text: 'three', attachments: [], mode: 'queue', steering: false, editable: true },
-  ]
-  const reordered = applyEditableQueueOrder(items, ['q3', 'q1', 'q2'])
-  assert.deepEqual(reordered.map(m => m.id), ['s1', 'q3', 'q1', 'q2'])
+  assert.deepEqual(items.map(isEditableQueuedMessage), [false, true, false])
 })
 
 test('applyQueueSnapshot rejects stale HTTP responses after newer WS updates, reconnects, and isolates scopes', () => {
