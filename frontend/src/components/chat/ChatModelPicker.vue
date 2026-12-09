@@ -401,7 +401,12 @@ function revealSelected() {
 
 // The models, or the model this chat falls back to, may arrive after the menu
 // opens: reveal the row once it renders.
-watch([filteredGroups, effectiveSlug, resolvedEffectiveSlug], () => { if (isOpen.value) nextTick(revealSelected) })
+watch(filteredGroups, () => { if (isOpen.value) nextTick(revealSelected) })
+watch([effectiveSlug, resolvedEffectiveSlug], () => {
+  if (!isOpen.value) return
+  revealPending = true
+  nextTick(revealSelected)
+})
 
 function close() {
   revealPending = false

@@ -289,10 +289,9 @@ test('a print reads "Print", lists its own values but not its render internals, 
     },
   })
   assert.equal(prov.steps[0].tool, 'Print')
-  const values = prov.steps[0].facts.map(f => f.value)
-  assert.ok(values.includes('Thank you'))
-  assert.ok(!values.includes('thank_you_card') && !values.includes('150'))
-  assert.equal(prov.steps[0].facts.filter(f => /^(t|dpi|program)/i.test(f.label)).length, 0)
+  const keys = prov.steps[0].facts.map(f => f.key)
+  assert.ok(keys.includes('message') && keys.includes('seed'))
+  for (const internal of ['t', 'program_name', 'dpi']) assert.ok(!keys.includes(internal), internal)
   assert.equal(prov.steps[0].settings, null)
 })
 
