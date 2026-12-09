@@ -53,6 +53,11 @@ def _same(a: str, b: str) -> bool:
     return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
 
 
+def _protected_name(rel: Optional[str]) -> bool:
+    """``rel`` is a protected file's name in any case (a new file, or one a link would create)."""
+    return bool(rel) and rel.casefold() in {name.casefold() for name in STIMMA_WRITES}
+
+
 def _is(a: str, b: str) -> bool:
     """``a`` and ``b`` name one file: the same path, or another name for an existing file (case, hard link)."""
     try:
@@ -126,7 +131,7 @@ class FileScope:
         if not _same(full, str(resolved)):
             return False  # agy's file isn't the one Stimma's tool would use
         if write and (readonly_workspace_error(rel, self.workspace)
-                      or rel.casefold() in {name.casefold() for name in STIMMA_WRITES}  # a new file, any case
+                      or _protected_name(rel) or _protected_name(_relative(os.path.realpath(full), self.workspace))
                       or any(_is(full, os.path.join(self.workspace, name)) for name in STIMMA_WRITES)):
             return False
         return True

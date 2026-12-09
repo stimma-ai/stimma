@@ -107,6 +107,8 @@ def test_links_count_where_they_lead(folders):
     assert answer(session, call("read_file", str(work / "escape"))) == "deny"
     # Another name for a file Stimma's own tool must write is still that file.
     assert answer(session, call("write_file", str(work / "alias.py"), Content="x")) == "deny"
+    (work / "dangling.md").symlink_to(work / "memory" / "Chat.md")  # would create the chat's settings
+    assert answer(session, call("write_file", str(work / "dangling.md"), Content="x")) == "deny"
     os.link(work / "program.py", work / "hard.py")
     assert answer(session, call("write_file", str(work / "hard.py"), Content="x")) == "deny"
     # The skills mount is the profile's stimpacks folder, as for Stimma's own file tools.
