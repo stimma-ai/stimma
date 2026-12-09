@@ -175,8 +175,30 @@ test('a late response from the previous project never replaces the new one', asy
 const homeContent = page => page.locator('main > div > div > div').first()
 const hang = () => new Promise(() => {})
 
+test('Home appears all at once, after recents settle, never piece by piece', async t => {
+  let releaseChats
+  const chatsGate = new Promise(resolve => { releaseChats = resolve })
+  const { page, counts, errors } = await openHome(t, {
+    respond: async path => {
+      if (path === '/api/chats/previews') { await chatsGate; return { items: [chat(1, 'Late chat')], total: 1 } }
+    },
+  })
+  // Model check and tools have answered; recents have not, so nothing shows
+  // yet, even well after the fade would have finished.
+  await expect.poll(() => counts.get('/api/models/available')).toBe(1)
+  await expect.poll(() => counts.get('/api/tools/providers/tools')).toBe(1)
+  await page.waitForTimeout(500)
+  await expect(recents(page)).toHaveAttribute('data-recents-state', 'loading')
+  await expect(homeContent(page)).toHaveCSS('opacity', '0')
+  releaseChats()
+  await expect(recents(page)).toHaveAttribute('data-recents-state', 'ready')
+  await expect(homeContent(page)).toHaveCSS('opacity', '1')
+  await expect(page.getByText('Late chat')).toBeVisible()
+  assert.deepEqual(errors, [])
+})
+
 test('a stalled model check does not keep Home hidden', async t => {
-  // Recents settle: Home shows at once, composer usable.
+  // Recents settle: Home shows within the bounded wait, composer usable.
   const settled = await openHome(t, { respond: path => (path === '/api/models/available' ? hang() : undefined) })
   await expect(recents(settled.page)).toHaveAttribute('data-recents-state', 'ready')
   await expect(homeContent(settled.page)).toHaveCSS('opacity', '1')

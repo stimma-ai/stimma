@@ -626,3 +626,41 @@ async def test_connect_wakes_generation_workers():
          patch("utils.websocket.ws_manager.broadcast", AsyncMock()):
         assert await mgr._connect_provider("fake") is True
     queue.wake_workers.assert_called_once()
+
+
+async def test_health_monitor_leaves_a_slow_first_connect_alone():
+    """A first connect still in flight is not retried in parallel.
+
+    A second attempt would unregister the first's tools mid-connect, so the
+    tool list would vanish and come back right after the provider was added.
+    """
+    mgr = TestSidecarProviders._manager()
+    state = ProviderState(config={"id": "slow", "type": "websocket", "url": "ws://x"})
+    mgr._providers["slow"] = state
+    release = asyncio.Event()
+    provider = MagicMock()
+
+    async def slow_connect():
+        await release.wait()
+
+    provider.connect = AsyncMock(side_effect=slow_connect)
+    provider.status = ProviderStatus.CONNECTED
+    provider.ping = AsyncMock(return_value=True)
+    provider.list_tools = AsyncMock(return_value=[])
+    provider.max_concurrent = 1
+    provider.provider_name = "slow"
+    mgr._restart_provider = AsyncMock()
+    with patch("providers.jsonrpc_manager.create_provider_from_config", return_value=provider), \
+         patch("providers.jsonrpc_manager.HEALTH_CHECK_INTERVAL_SECONDS", 0.01), \
+         patch("generation_queue.get_generation_queue", return_value=MagicMock()), \
+         patch("utils.websocket.ws_manager.broadcast", AsyncMock()):
+        connect = asyncio.create_task(mgr._connect_provider("slow"))
+        monitor = asyncio.create_task(mgr._health_monitor())
+        await asyncio.sleep(0.1)
+        mgr._restart_provider.assert_not_called()
+        release.set()
+        assert await connect is True
+        assert state.connecting is False
+        mgr._shutdown = True
+        monitor.cancel()
+        await asyncio.gather(monitor, return_exceptions=True)

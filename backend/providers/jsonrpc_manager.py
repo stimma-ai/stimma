@@ -79,6 +79,10 @@ class ProviderState:
     retry_count: int = 0
     is_healthy: bool = False
     restart_task: Optional[asyncio.Task] = None
+    # A connect attempt is in flight. A slow first connect (a remote ComfyUI
+    # can take tens of seconds) is not a failure for the health monitor to
+    # retry: a second attempt would tear down the first's registration.
+    connecting: bool = False
     # Bundled engine process this provider connects to (config['sidecar']).
     sidecar: Optional[SidecarProcess] = None
     # Error tracking - persists even when provider fails to connect
@@ -209,6 +213,13 @@ class JsonRpcProviderManager:
         state = self._providers.get(provider_id)
         if not state:
             return False
+        state.connecting = True
+        try:
+            return await self._attempt_connect(provider_id, state)
+        finally:
+            state.connecting = False
+
+    async def _attempt_connect(self, provider_id: str, state: ProviderState) -> bool:
 
         provider_type = state.config.get('type', 'stdio')
 
@@ -522,8 +533,8 @@ class JsonRpcProviderManager:
                     if self._shutdown:
                         break
 
-                    # Skip if already restarting
-                    if state.restart_task and not state.restart_task.done():
+                    # Skip if already connecting or restarting
+                    if state.connecting or (state.restart_task and not state.restart_task.done()):
                         continue
 
                     # Check health
