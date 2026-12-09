@@ -302,6 +302,20 @@ test('Claude Code already on this computer: the tile goes straight to signing in
   await expect(tile).toContainText('Connected · Pro')
 })
 
+test('Claude: a code the sign-in page shows is pasted in place', async t => {
+  const { page, state } = await boot(t, { holdLast: true, sessionPhases: [
+    { phase: 'waiting_for_input', auth_url: 'https://claude.com/cai/oauth/authorize?code=true&state=s', input: { kind: 'code', prompt: 'If the page shows a code, paste it here.' } },
+  ] })
+  await page.getByTestId('plan-tile-claude').click()
+  const steps = page.getByTestId('plan-setup-claude')
+  await expect(steps.getByTestId('plan-step-1')).toHaveAttribute('data-state', 'now')
+  await expect(steps).toContainText('If the page shows a code, paste it here.')
+  await steps.getByTestId('sign-in-paste').fill('abc#s')
+  await steps.getByRole('button', { name: 'Connect' }).click()
+  await expect(page.getByTestId('plan-tile-claude')).toContainText('Connected · Pro')
+  assert.deepEqual(state.inputs, ['abc#s'])
+})
+
 test('Antigravity: the code Google shows is pasted in place', async t => {
   const { page, state } = await boot(t, { sessionPhases: ['code'] })
   await page.getByTestId('plan-tile-antigravity').click()

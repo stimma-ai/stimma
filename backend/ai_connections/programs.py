@@ -100,10 +100,14 @@ def set_enabled(kind: str, enabled: bool) -> None:
 
 
 def _atomic_write(path: Path, text: str) -> None:
+    _atomic_write_bytes(path, text.encode())
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
-        with os.fdopen(fd, "w") as f:
-            f.write(text)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
@@ -237,40 +241,59 @@ BROWSER_OPENERS = ("xdg-open", "x-www-browser", "www-browser", "sensible-browser
                    "gnome-open", "kde-open", "wslview", "open")
 
 
-def browser_shim() -> Optional[Path]:
-    """A folder of stand-ins for the commands a program opens a browser with.
+# Claude Code honors $BROWSER on every platform. On Windows the stand-in
+# is a batch file: the address holds "&" and "%", so it goes through delayed
+# expansion, which cmd never re-parses.
+WINDOWS_RECORDER = "\r\n".join((
+    "@echo off",
+    "setlocal DisableDelayedExpansion",
+    'set "u=%~1"',
+    "if not defined STIMMA_AUTH_URL_FILE exit /b 0",
+    "setlocal EnableDelayedExpansion",
+    '>>"%STIMMA_AUTH_URL_FILE%" echo(!u!',
+    "exit /b 0",
+    "",
+))
+POSIX_RECORDER = (
+    "#!/bin/sh\n"
+    '[ -n "$STIMMA_AUTH_URL_FILE" ] && printf \'%s\\n\' "$1" >> "$STIMMA_AUTH_URL_FILE"\n'
+    "exit 0\n"
+)
+
+
+def browser_shim() -> Path:
+    """The stand-in a program opens a browser with; its folder also holds the openers' stand-ins.
 
     Stimma never opens a browser for a sign-in: the program hands the address
     to a stand-in, which appends it to ``$STIMMA_AUTH_URL_FILE`` and opens
     nothing, and the app opens it once, in the browser the person is using
-    (which may be on another device). Returns None on Windows, where the
-    address comes from the program's output.
+    (which may be on another device). On Windows only ``$BROWSER`` can be
+    replaced (the fallback, rundll32, comes from the system folder), so the
+    folder holds just the batch-file recorder.
     """
-    if sys.platform == "win32":
-        return None
     shim_dir = data_root() / "ai-connections-bin"
     shim_dir.mkdir(parents=True, exist_ok=True)
-    body = (
-        "#!/bin/sh\n"
-        '[ -n "$STIMMA_AUTH_URL_FILE" ] && printf \'%s\\n\' "$1" >> "$STIMMA_AUTH_URL_FILE"\n'
-        "exit 0\n"
-    )
+    if sys.platform == "win32":
+        shim = shim_dir / "record-browser.cmd"
+        if not shim.exists() or shim.read_bytes() != WINDOWS_RECORDER.encode():
+            _atomic_write_bytes(shim, WINDOWS_RECORDER.encode())
+        return shim
     for name in ("record-browser", *BROWSER_OPENERS):
         shim = shim_dir / name
-        if not shim.exists() or shim.read_text() != body:
-            _atomic_write(shim, body)
+        if not shim.exists() or shim.read_text() != POSIX_RECORDER:
+            _atomic_write(shim, POSIX_RECORDER)
         shim.chmod(0o755)
-    return shim_dir
+    return shim_dir / "record-browser"
 
 
 def without_browser(env: dict, url_file: Path) -> dict:
     """``env`` changed so the program records the sign-in address instead of opening a browser."""
     env = dict(env)
-    shim_dir = browser_shim()
+    recorder = browser_shim()
     env["STIMMA_AUTH_URL_FILE"] = str(url_file)
-    if shim_dir is not None:
-        env["BROWSER"] = str(shim_dir / "record-browser")
-        env["PATH"] = os.pathsep.join([str(shim_dir), env.get("PATH") or os.defpath])
+    env["BROWSER"] = str(recorder)
+    if sys.platform != "win32":
+        env["PATH"] = os.pathsep.join([str(recorder.parent), env.get("PATH") or os.defpath])
     return env
 
 

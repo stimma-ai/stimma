@@ -56,7 +56,9 @@ elif args[:2] == ["auth", "status"]:
 elif args[:2] == ["auth", "login"]:
     url = "https://claude.com/cai/oauth/authorize?code=true&state=fake"
     browser = os.environ.get("BROWSER")
-    if browser:
+    # FAKE_OPENS_BROWSER_ITSELF: the stand-in is never run (a browser opened
+    # some other way), so only the printed address is known.
+    if browser and not os.environ.get("FAKE_OPENS_BROWSER_ITSELF"):
         subprocess.call([browser, "https://claude.com/cai/oauth/authorize?redirect_uri=local&state=fake"])
     print("Opening browser to sign in...")
     print("If the browser didn't open, visit: " + url)

@@ -171,6 +171,7 @@ onBeforeUnmount(() => {
                   <Button size="sm" variant="secondary" @click="copyLink">{{ copied ? 'Copied' : 'Copy link' }}</Button>
                 </div>
                 <div v-else-if="session.auth_url && !signInPageOpened(session.auth_url)" class="text-xs"><OpenSignInPage :url="session.auth_url" /></div>
+                <div v-if="kind === 'claude'" class="text-xs text-content-tertiary">{{ session.input.prompt }}</div>
                 <div class="flex items-center gap-2">
                   <input v-model="pasted" :placeholder="kind === 'antigravity' ? '4/0AVG7fiQ…' : ''" autocomplete="off" spellcheck="false" data-testid="sign-in-paste" class="min-w-0 flex-1 rounded-md bg-field px-3 py-2 font-mono text-xs text-content outline-none placeholder:text-content-muted focus-visible:ring-2 ring-accent/60" @keydown.enter="submit" />
                   <Button size="sm" :disabled="!pasted.trim()" @click="submit">Connect</Button>

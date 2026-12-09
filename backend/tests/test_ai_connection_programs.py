@@ -277,6 +277,18 @@ class TestPrograms:
         monkeypatch.setattr(headless_runtime, "ROOT", Path("/volume"))
         assert programs.isolated() and programs.programs_root() == Path("/volume/programs")
 
+    def test_windows_records_the_address_with_a_batch_file(self, monkeypatch, tmp_path):
+        # Claude Code on Windows runs $BROWSER when set, else rundll32 (which
+        # opens the browser before Stimma sees the address).
+        monkeypatch.setattr(programs, "data_root", lambda: tmp_path)
+        monkeypatch.setattr(programs.sys, "platform", "win32")
+        env = programs.without_browser({"PATH": "C:\\Windows"}, tmp_path / "url.txt")
+        recorder = tmp_path / "ai-connections-bin" / "record-browser.cmd"
+        assert env["BROWSER"] == str(recorder) and env["PATH"] == "C:\\Windows"
+        assert env["STIMMA_AUTH_URL_FILE"] == str(tmp_path / "url.txt")
+        body = recorder.read_bytes()
+        assert body.startswith(b"@echo off\r\n") and b"echo(!u!" in body and b"\n" not in body.replace(b"\r\n", b"")
+
 
 class TestManagedInstall:
     async def test_claude_install_verifies_and_switches_atomically(self, world):
@@ -377,8 +389,11 @@ class TestClaudeRoutes:
                 break
             assert time.monotonic() < deadline, body
             await asyncio.sleep(0.05)
-        assert body["phase"] == "signing_in" and body["terminal"] is False
+        assert body["terminal"] is False
         assert body["message"] == "Complete sign-in in your browser."
+        body = await wait_phase(client, session["id"], ("waiting_for_input",))
+        assert body["input"] == {"kind": "code", "prompt": "If the page shows a code, paste it here."}
+        assert "redirect_uri=local" in body["auth_url"], "the page that returns to Claude Code stays first"
         again = (await client.post("/api/ai/connections/claude/connect")).json()
         assert again["id"] == session["id"], "one sign-in at a time"
         await client.post(f"/api/ai/connections/sessions/{session['id']}/input", json={"text": " good-code \n"})
@@ -392,6 +407,24 @@ class TestClaudeRoutes:
         assert env["BROWSER"].endswith("record-browser")
         assert env["PATH"].split(os.pathsep)[0].endswith("ai-connections-bin")
         assert not (world.tmp / "opened.txt").exists(), "Stimma never opens a browser; the app does"
+
+    async def test_sign_in_offers_the_code_box_when_the_browser_opens_another_way(self, client, world, monkeypatch):
+        # A browser opened without the stand-in: only the printed address is
+        # known, and its page always ends with a code to paste back.
+        from ai_connections import claude
+
+        monkeypatch.setattr(claude, "PRINTED_URL_GRACE", 0.2)
+        monkeypatch.setenv("FAKE_OPENS_BROWSER_ITSELF", "1")
+        install_managed(CLAUDE, "claude")
+        session = (await client.post("/api/ai/connections/claude/connect")).json()
+        body = await wait_phase(client, session["id"], ("waiting_for_input", "done", "error"))
+        assert body["phase"] == "waiting_for_input", body
+        assert body["auth_url"] == "https://claude.com/cai/oauth/authorize?code=true&state=fake"
+        assert body["input"]["kind"] == "code"
+        body = (await client.post(f"/api/ai/connections/sessions/{session['id']}/input",
+                                  json={"text": "good-code"})).json()
+        assert body["phase"] == "signing_in" and body["input"] is None
+        assert (await wait_phase(client, session["id"], ("done", "error")))["phase"] == "done"
 
     async def test_wrong_code_ends_in_a_plain_error(self, client, world):
         install_managed(CLAUDE, "claude")
