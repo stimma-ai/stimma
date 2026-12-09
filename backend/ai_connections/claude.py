@@ -32,7 +32,7 @@ from typing import Optional
 from core.logging import get_logger
 
 from . import claude_launch, model_series, programs, sessions
-from .base import Model
+from .base import Model, SessionInput
 from .connection import Account, Located, ProgramConnection, wait_for_sign_in
 from .programs import ConnectionError_, ManagedProgram, Release
 from .terminal import Terminal
@@ -56,6 +56,9 @@ AUTH_URL_HINTS = ("oauth", "authorize")
 # using the one it printed.
 PRINTED_URL_GRACE = 5.0
 URL_WATCH_SECONDS = 0.25
+# Claude Code's sign-in page either returns to it directly or shows a code to
+# paste back; it asks for the code from the start, so the box is always there.
+CODE_PROMPT = "If the page shows a code, paste it here."
 
 
 def client_app() -> str:
@@ -203,21 +206,35 @@ class ClaudeConnection(ProgramConnection):
         def printed_url() -> Optional[str]:
             return programs.find_url(output.decode("utf-8", "replace"), AUTH_URL_HINTS)
 
+        def offer_code_box() -> None:
+            # Either page may end with a code (the printed one always does);
+            # Claude Code reads it from its input whichever way the page went.
+            if (session.auth_url and not entry.state.get("code_sent") and session.input is None
+                    and re.search(r"paste", output.decode("utf-8", "replace"), re.I)):
+                session.phase = "waiting_for_input"
+                session.input = SessionInput(kind="code", prompt=CODE_PROMPT)
+                log.info("claude sign-in offers the code box")
+
         def take_output(chunk: bytes) -> None:
             output.extend(chunk)
             if headless and not session.auth_url:
                 # The printed address ends on a page with a code to paste into
                 # the terminal, which works from any device.
                 session.auth_url = printed_url()
+            if not headless:
+                offer_code_box()
 
         async def watch_shim_url() -> None:
             # The address handed to the browser returns to Claude Code directly; prefer it.
             while not session.auth_url:
                 url = programs.recorded_url(url_file, AUTH_URL_HINTS)
+                source = "browser"
                 if url is None and time.monotonic() - started > PRINTED_URL_GRACE:
-                    url = printed_url()
+                    url, source = printed_url(), "printed"
                 if url:
                     session.auth_url = url
+                    log.info("claude sign-in page found", source=source)
+                    offer_code_box()
                     return
                 await asyncio.sleep(URL_WATCH_SECONDS)
 
@@ -243,12 +260,28 @@ class ClaudeConnection(ProgramConnection):
                 entry.state["reader"] = asyncio.create_task(_pump(proc.stdout, take_output))
                 entry.state["url_watch"] = asyncio.create_task(watch_shim_url())
             await wait_for_sign_in(self, located, proc)
+        except ConnectionError_:
+            log.info("claude sign-in ended without signing in", code=proc.returncode,
+                     page_found=bool(session.auth_url), code_sent=bool(entry.state.get("code_sent")))
+            raise
         finally:
             for key in ("reader", "url_watch"):
                 task = entry.state.pop(key, None)
                 if task:
                     task.cancel()
             url_file.unlink(missing_ok=True)
+
+    async def deliver_input(self, entry: sessions.Entry, text: str) -> None:
+        session = entry.session
+        if not session.terminal:
+            code = text.strip()
+            if not code or len(code) > 4096 or "\n" in code:
+                return
+            entry.state["code_sent"] = True
+            session.phase = "signing_in"
+            session.input = None
+            session.message = "Checking the code…"
+        await super().deliver_input(entry, text)
 
     async def program_sign_out(self, located: Located) -> None:
         await programs.run([str(located.path), "auth", "logout"], env=self.env(located),
