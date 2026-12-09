@@ -13,9 +13,11 @@
 
     <!-- Main content -->
     <div v-else ref="scrollerRef" class="h-full overflow-y-auto custom-scrollbar">
-      <!-- Fades in once the model check says which hero to show; recents and
-           their artwork fill in below as they arrive. -->
-      <div class="min-h-full flex flex-col items-center px-page" :class="heroReady ? 'opacity-100' : 'opacity-0'" style="transition: opacity 0.15s ease-in">
+      <!-- The whole page materializes at once: it stays hidden until the model
+           check, recents and tool catalog have all settled (or a short wait
+           passes), so sections never pop in and out under the composer.
+           Artwork still fills in as it arrives. -->
+      <div class="min-h-full flex flex-col items-center px-page transition-opacity duration-300 ease-out" :class="heroReady ? 'opacity-100' : 'opacity-0'">
 
         <!-- Hero area — centered in space above content -->
         <!-- Spacing scale: top offset pt-20 (compact pt-8), hero to composer
@@ -48,7 +50,9 @@
                  A configured-but-broken model keeps the composer (and its
                  louder card) below — that user opted in and wants the remedy. -->
             <template v-if="showToolHero">
-              <StarterToolGrid v-if="heroToolPicks.length > 0" :picks="heroToolPicks" @open="openToolById" />
+              <Transition :css="fadeLateEntries" :appear="fadeLateEntries" enter-from-class="opacity-0" enter-active-class="transition-opacity duration-300 ease-out">
+                <StarterToolGrid v-if="heroToolPicks.length > 0" :picks="heroToolPicks" @open="openToolById" />
+              </Transition>
               <div class="flex justify-center" :class="heroToolPicks.length > 0 ? 'mt-4' : ''">
                 <router-link
                   :to="contextRoute('all-tools', projectId)"
@@ -97,7 +101,10 @@
               </ChatInputBox>
             </div>
 
-            <!-- Tool launchers docked to the prompt (recent tools, starter picks as cold-start fill) -->
+            <!-- Tool launchers docked to the prompt (recent tools, starter picks as cold-start fill).
+                 Tools can arrive after the page shows (a provider still
+                 connecting), so they fade in rather than pop. -->
+            <Transition :css="fadeLateEntries" enter-from-class="opacity-0" enter-active-class="transition-opacity duration-300 ease-out">
             <div v-if="!showToolHero && !isFirstRun && launcherTools.length > 0" class="flex flex-wrap items-center justify-start gap-2 mt-4 compact:mt-2 compact:flex-nowrap compact:gap-1">
               <!-- On compact the shortcuts scroll and fade out under a soft trailing edge; All tools stays beside them, never inside the scroll. -->
               <div class="contents compact:flex compact:min-w-0 compact:flex-initial compact:gap-1.5 compact:-ml-page compact:pl-page compact:scroll-pl-page compact:pr-6 compact:overflow-x-auto compact:[mask-image:linear-gradient(to_right,#000_calc(100%-24px),transparent)] compact:overscroll-x-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
@@ -121,6 +128,7 @@
                 All tools →
               </router-link>
             </div>
+            </Transition>
 
             <!-- With nothing else below, the retry line sits just under the
                  composer, out of flow so the hero stays centered, rather than
@@ -134,6 +142,7 @@
           <!-- First run: recommended starting points instead of empty sections.
                Skipped when no chat model is configured — the hero grid above
                already fills this role. -->
+          <Transition :css="fadeLateEntries" enter-from-class="opacity-0" enter-active-class="transition-opacity duration-300 ease-out">
           <div v-if="!showToolHero && isFirstRun && starterTools.length > 0" class="relative w-full max-w-[var(--hub-column)] mt-12">
             <div class="flex items-center gap-4 mb-4">
               <div class="h-px flex-1 bg-edge-subtle"></div>
@@ -150,6 +159,7 @@
               </router-link>
             </div>
           </div>
+          </Transition>
         </div>
 
         <!-- Content sections -->
@@ -348,7 +358,7 @@ import { fetchScopedJson } from '../utils/scopedList'
 import { fetchHomeRecents } from '../utils/homeRecents'
 import { tileColumns } from '../utils/tileGrid'
 import { useViewport } from '../composables/useViewport'
-import { ref, computed, nextTick, onMounted, onActivated, onDeactivated, onUnmounted, watch } from 'vue'
+import { ref, computed, nextTick, onMounted, onActivated, onDeactivated, onUnmounted, watch, watchEffect } from 'vue'
 import { useRouter } from 'vue-router'
 import { MediaContextMenu, MediaImage } from '../components/media'
 import EntityIcon from '../components/EntityIcon.vue'
@@ -477,15 +487,25 @@ const failedRecentsLabel = computed(() => {
   if (names.length <= 1) return names[0] || ''
   return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`
 })
-// The model check decides which hero (composer or tool grid) to show. The
-// page is revealed when it settles, when recents settle, or after a short
-// wait, whichever is first; until the check answers, the composer shows.
+// The page is revealed once, when the model check (which hero to show),
+// recents and the tool catalog have all settled, or after a short wait.
 // Failed recents retry on their own while Home is on screen, so a load that
 // failed while the connection settled does not wait for a tap or a reconnect.
 // Not forced: a failed read is never fresh, and one already under way is joined.
 const homeRetry = createLoadRetry(() => { if (active) void refreshHome() })
 const showRecentsError = computed(() => Boolean(failedRecentsLabel.value))
+// Each first load the page waits for before it appears.
+const modelsSettled = ref(false)
+const toolsSettled = ref(false)
+// Latched: a later reload (project switch, retry) never hides the page again.
 const heroReady = ref(false)
+watchEffect(() => {
+  if (modelsSettled.value && recentsState.value !== 'loading' && toolsSettled.value) heroReady.value = true
+})
+// Sections that arrive after the reveal fade in on their own; ones present
+// at the reveal ride the page's fade instead of fading twice.
+const fadeLateEntries = ref(false)
+watch(heroReady, ready => { if (ready) void nextTick(() => { fadeLateEntries.value = true }) })
 const HERO_WAIT_MS = 1500
 const dragOverCollectionId = ref(null)
 const contentWidth = ref(840)
@@ -622,7 +642,10 @@ function loadTools({ force = false } = {}) {
       console.error('Failed to load tools:', err)
       return false
     } finally {
-      if (isCurrent()) recentToolEntities.value = recentEntities(60).filter(e => e.type === 'tool')
+      if (isCurrent()) {
+        recentToolEntities.value = recentEntities(60).filter(e => e.type === 'tool')
+        toolsSettled.value = true
+      }
     }
   }, { force })
 }
@@ -1322,12 +1345,11 @@ async function checkModels() {
   try {
     await checkAgentModels(projectId.value)
   } finally {
-    heroReady.value = true
+    modelsSettled.value = true
   }
 }
 
-// Bound the wait for the model check: a stalled request must not keep the
-// page hidden once there is something to show.
+// Bound the wait: a stalled request must not keep the page hidden.
 let heroTimer = null
 function revealHeroSoon() {
   if (heroReady.value || heroTimer) return
@@ -1336,9 +1358,6 @@ function revealHeroSoon() {
     heroReady.value = true
   }, HERO_WAIT_MS)
 }
-watch(recentsState, (state) => {
-  if (state !== 'loading') heroReady.value = true
-})
 
 // Providers connect and tools appear asynchronously (login, funding, first
 // sync) — often after this screen has already rendered behind the setup
