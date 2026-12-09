@@ -74,12 +74,13 @@
             </div>
             <textarea
               v-if="spec.kind === 'text' && spec.multiline"
+              :ref="el => trackText(spec.name, el)"
               :value="values[spec.name]"
-              :rows="Math.min(8, String(values[spec.name] ?? '').split('\n').length)"
+              rows="1"
               :aria-label="spec.label"
-              class="mt-0.5 block w-full min-w-0 resize-none rounded-md border border-transparent bg-overlay-subtle px-2.5 py-1.5 text-[13px] leading-snug text-content focus:border-accent focus:outline-none focus-visible:ring-2 ring-accent/40 custom-scrollbar coarse:min-h-11"
+              class="mt-0.5 block max-h-48 w-full min-w-0 resize-none overflow-y-auto rounded-md border border-transparent bg-overlay-subtle px-2.5 py-1.5 text-[13px] leading-snug text-content focus:border-accent focus:outline-none focus-visible:ring-2 ring-accent/40 custom-scrollbar coarse:min-h-11"
               spellcheck="false"
-              @input="set(spec.name, $event.target.value)"
+              @input="set(spec.name, $event.target.value); fitText($event.target)"
               @keydown.stop
             ></textarea>
             <input
@@ -278,7 +279,7 @@
 // The controls form. Built from the kit's own controls rather than
 // FlowInputForm: controls are live (no Apply), need color, and sit in a
 // 320px panel.
-import { computed, h, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ArrowUturnLeftIcon, ArrowUturnRightIcon, ChevronDownIcon } from '@heroicons/vue/24/outline'
 import { addToast } from '../../composables/useToasts'
 import { useScalableControls } from '../../composables/useScalableControls'
@@ -358,6 +359,39 @@ function onKey(event) {
 }
 onMounted(() => window.addEventListener('keydown', onKey, true))
 onBeforeUnmount(() => window.removeEventListener('keydown', onKey, true))
+
+// Multi-line text fits its words, wrapped lines included, up to a tall box
+// that then scrolls. It refits when the words change (typing, undo, reset)
+// and when the panel's width rewraps them.
+const textAreas = new Map()
+const textWidths = new WeakMap()
+const textObserver = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(entries => {
+  for (const entry of entries) {
+    const width = entry.contentRect.width
+    if (textWidths.get(entry.target) === width) continue
+    textWidths.set(entry.target, width)
+    fitText(entry.target)
+  }
+})
+function fitText(el) {
+  if (!el) return
+  el.style.height = 'auto'
+  el.style.height = `${el.scrollHeight + el.offsetHeight - el.clientHeight}px`
+}
+function trackText(name, el) {
+  const previous = textAreas.get(name)
+  if (previous === el) return
+  if (previous) textObserver?.unobserve(previous)
+  if (!el) {
+    textAreas.delete(name)
+    return
+  }
+  textAreas.set(name, el)
+  textObserver?.observe(el)
+  fitText(el)
+}
+watch(values, () => nextTick(() => textAreas.forEach(fitText)), { deep: true })
+onBeforeUnmount(() => textObserver?.disconnect())
 
 // Browsing palettes: the same colors can also trade places.
 const browsing = ref(false)

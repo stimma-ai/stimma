@@ -723,7 +723,7 @@ class StimmaDrawAPI:
     ) -> DrawResult:
         """Render a fast workspace preview (not saved to the library) with layout facts.
 
-        ``bleed=True`` (0.125 in) or a bleed in inches previews the print-shop render:
+        ``bleed=True`` (0.125 in) or a bleed in inches previews the press-ready render:
         the picture reaches past the trim by the bleed and the facts check it."""
         if bleed is True:
             bleed = 0.125

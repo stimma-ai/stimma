@@ -43,6 +43,12 @@ BUILTIN_TOOL_METADATA: dict[str, dict[str, str]] = {
         "provider_name": "Built-in Tools",
         "provider_id": "builtin",
     },
+    # Prints (drawn by the agent) record this id; the media type is "print".
+    "scalable_image": {
+        "name": "Print",
+        "provider_name": "Stimma",
+        "provider_id": "builtin:stimma",
+    },
 }
 
 _LEGACY_TASK_SEGMENTS = frozenset(

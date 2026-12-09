@@ -278,6 +278,21 @@ test('editor and agent-edit steps offer no "use these settings"', () => {
   assert.equal(composed.steps[0].settings, null)
 })
 
+test('a print reads "Print", lists none of its program internals, and has no tool to reopen', () => {
+  const prov = buildProvenance({
+    id: 70,
+    generation_metadata: {
+      tool_id: 'scalable_image',
+      task_type: 'scalable_image',
+      seed: 0,
+      parameters: { t: 0, program_name: 'thank_you_card', dpi: 150, message: 'Thank you' },
+    },
+  })
+  assert.equal(prov.steps[0].tool, 'Print')
+  assert.deepEqual(prov.steps[0].facts, [])
+  assert.equal(prov.steps[0].settings, null)
+})
+
 test('an agent edit of one file reads "Edited by agent"', () => {
   const prov = buildProvenance({
     id: 60,

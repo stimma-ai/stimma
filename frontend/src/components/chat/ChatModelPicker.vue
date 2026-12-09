@@ -77,7 +77,7 @@
         </div>
 
         <template v-else>
-          <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain py-1">
+          <div data-model-list class="min-h-0 flex-1 overflow-y-auto overscroll-contain py-1">
             <template v-if="filteredAutoModels.length > 0">
               <button
                 v-for="model in filteredAutoModels"
@@ -85,6 +85,7 @@
                 @click="selectModel(model)"
                 class="w-full px-3 py-1.5 text-left flex items-center gap-2 transition-colors"
                 :class="modelButtonClass(model)"
+                :data-selected="isSelectedModel(model) || undefined"
               >
                 <div class="flex-1 min-w-0">
                   <div class="text-sm text-content">{{ model.name }}</div>
@@ -117,6 +118,7 @@
                 @click="selectModel(model)"
                 class="flex w-full items-center gap-2 py-2 pl-9 pr-3 text-left transition-colors"
                 :class="modelButtonClass(model)"
+                :data-selected="isSelectedModel(model) || undefined"
               >
                 <span class="min-w-0 flex-1 truncate text-sm" :class="group.warn ? 'text-content-tertiary' : 'text-content'">{{ model.name }}</span>
                 <Tag v-for="slot in slotTags[model.slug] || []" :key="slot" data-slot-tag>{{ slot }}</Tag>
@@ -374,8 +376,22 @@ function open() {
   document.addEventListener('keydown', handleKeydown)
   nextTick(() => {
     positionDropdown()
+    // After the height the dropdown just got is laid out.
+    nextTick(revealSelected)
     if (allowsAutofocus.value) searchInput.value?.focus()
   })
+}
+
+// The chat's model (and its Agent or Fast tag) may sit below the fold, under
+// the plans: open with it in view.
+function revealSelected() {
+  const row = dropdown.value?.querySelector('[data-selected]')
+  const list = row?.closest('[data-model-list]')
+  if (!row || !list) return
+  const r = row.getBoundingClientRect()
+  const l = list.getBoundingClientRect()
+  if (r.top >= l.top && r.bottom <= l.bottom) return
+  list.scrollTop += r.top - l.top - (l.height - r.height) / 2
 }
 
 function close() {

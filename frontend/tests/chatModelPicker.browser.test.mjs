@@ -175,3 +175,15 @@ test('Fast role prioritizes small subscription models above the cut and uses con
   await expect(listbox.getByRole('option', { name: /Gemini 4 Neon/ })).toHaveCount(1)
   await expect(listbox.getByRole('option', { name: /GPT-6\.1 Sol/ })).toHaveCount(1)
 })
+
+test('the menu opens with the chat model and its Agent tag in view, below the other connections', async t => {
+  const longList = Array.from({ length: 30 }, (_, i) => route(`openrouter-1:model-${i}`, 'provider', { name: `Model ${i}`, provider_id: 'openrouter-1', provider_kind: 'openrouter', provider_name: 'OpenRouter' }))
+  const last = longList.at(-1)
+  const resolved = slug => ({ resolved: { model: slug, effort: null, levels: [] } })
+  const { dialog } = await openPicker(t, { extra: longList, modelSlug: last.slug, roleDefaults: { agent: resolved(last.slug) } })
+  const row = dialog.locator('[data-selected]')
+  await expect(row).toHaveCount(1)
+  await expect(row).toContainText('Model 29')
+  await expect(row.locator('[data-slot-tag]')).toHaveText(['Agent'])
+  await expect(row).toBeInViewport()
+})

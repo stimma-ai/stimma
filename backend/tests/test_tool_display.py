@@ -107,3 +107,11 @@ async def test_provider_cache_syncs_profiles_and_retires_without_deleting(
     finally:
         for database in databases:
             await database.async_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_prints_are_named_print_in_lineage_facets(db_session):
+    async with db_session() as session:
+        resolved = await resolve_tool_display_metadata(session, ["scalable_image"])
+
+    assert resolved["scalable_image"]["name"] == "Print"

@@ -105,10 +105,10 @@
 
       <div v-else-if="availableFormats.length > 1" :class="ROW">
         <span :class="LABEL">Format</span>
-        <div :class="['grid gap-1.5', availableFormats.length === 4 ? 'grid-cols-4' : 'grid-cols-3']" role="radiogroup" aria-label="Export format">
-          <label v-for="fmt in availableFormats" :key="fmt.value" class="cursor-pointer">
+        <div :class="['grid gap-1.5', formatColumns === 4 ? 'grid-cols-4' : 'grid-cols-3']" role="radiogroup" aria-label="Export format">
+          <label v-for="fmt in availableFormats" :key="fmt.value" class="cursor-pointer" :class="fmt.wide ? 'col-span-full' : ''">
             <input v-model="format" type="radio" name="export-format" :value="fmt.value" class="peer sr-only">
-            <span :class="[availableFormats.length === 4 ? TILE_TIGHT : TILE, format === fmt.value ? TILE_ON : TILE_OFF]">{{ fmt.label }}</span>
+            <span :class="[formatColumns === 4 ? TILE_TIGHT : TILE, format === fmt.value ? TILE_ON : TILE_OFF]">{{ fmt.label }}</span>
           </label>
         </div>
       </div>
@@ -197,7 +197,7 @@
         </div>
       </template>
 
-      <!-- Print shop: page at trim plus bleed, with crop marks -->
+      <!-- Press-ready PDF: page at trim plus bleed, with crop marks -->
       <template v-if="isPrintShop">
         <div v-if="isSingleScalable" :class="ROW">
           <span :class="LABEL">Resolution</span>
@@ -532,7 +532,7 @@ const scalableCustomWidth = ref(2400)
 
 const scalableMaxEdge = computed(() => maxEdgeForFormat(format.value))
 
-// Print shop PDFs: prints with a physical size, and layouts.
+// Press-ready PDFs: prints with a physical size, and layouts.
 const PRINT_SHOP_DPIS = [
   { label: '300', value: 300 },
   { label: '600', value: 600 },
@@ -545,7 +545,7 @@ const PRINT_SHOP_BLEEDS = [
 const printShopDpi = ref(300)
 const printShopBleed = ref(0.125)
 const printShopCropMarks = ref(true)
-// An edited print replays its edits in the app, so it has no print-shop render yet.
+// An edited print replays its edits in the app, so it has no press-ready render yet.
 const offersPrintShop = computed(() => (
   !isMulti.value && (mediaCategory.value === 'layout' || (Boolean(scalableSource.value?.physical) && !scalableEdited.value))
 ))
@@ -852,7 +852,11 @@ const spriteUsesSheetOptions = computed(() => (
 ))
 const spriteUsesGeometry = computed(() => !['stills'].includes(format.value))
 
-const PRINT_SHOP_FORMAT = { label: 'Print shop', value: 'print-pdf' }
+// Its name is too long for a tile in the row, so it takes a row of its own.
+const PRINT_SHOP_FORMAT = { label: 'Press-ready PDF', value: 'print-pdf', wide: true }
+
+// Four short names share a row; otherwise three, with a wide one below.
+const formatColumns = computed(() => availableFormats.value.filter(fmt => !fmt.wide).length === 4 ? 4 : 3)
 
 const availableFormats = computed(() => {
   if (mediaCategory.value === 'vector') {
