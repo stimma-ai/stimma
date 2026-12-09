@@ -1468,7 +1468,8 @@ class AcpSession:
                     self._approved.add(str(tool_call["toolCallId"]))
                 return {"outcome": {"outcome": "selected", "optionId": option}}
         if (tool is None and self.unsafe_event is None and params.get("sessionId") == self.session_id
-                and self._turn_open and not self._cancel_requested and self.files.allows(tool_call)):
+                and self._turn_open and not self._cancel_requested and not self._closed
+                and self.files.allows(tool_call)):
             option = _option(options, ("allow_once",))
             if option:
                 self.native_allowed.append({"name": str(tool_call.get("name") or ""),

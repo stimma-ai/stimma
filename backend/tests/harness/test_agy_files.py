@@ -106,6 +106,8 @@ def test_links_count_where_they_lead(folders):
     assert answer(session, call("read_file", str(work / "escape"))) == "deny"
     # Another name for a file Stimma's own tool must write is still that file.
     assert answer(session, call("write_file", str(work / "alias.py"), Content="x")) == "deny"
+    os.link(work / "program.py", work / "hard.py")
+    assert answer(session, call("write_file", str(work / "hard.py"), Content="x")) == "deny"
     # The skills mount is the profile's stimpacks folder, as for Stimma's own file tools.
     assert answer(session, call("read_file", str(work / "skills" / "mine" / "SKILL.md"))) == "allow"
 
@@ -186,4 +188,12 @@ def test_agys_file_tools_need_stimmas_own_and_an_open_turn(folders):
     assert answer(session, call("read_file", str(work / "notes.md"))) == "deny"
     session = session_in(folders)
     session._cancel_requested = True
+    assert answer(session, call("read_file", str(work / "notes.md"))) == "deny"
+    session = session_in(folders)
+    session._closed = True
+    assert answer(session, call("read_file", str(work / "notes.md"))) == "deny"
+    # A chat without Stimma's read_file still reads agy's saved descriptions of the tools it has.
+    session = session_in(folders)
+    session.files.tools.clear()
+    assert answer(session, call("read_file", str(folders["schema"] / "skill.json"))) == "allow"
     assert answer(session, call("read_file", str(work / "notes.md"))) == "deny"

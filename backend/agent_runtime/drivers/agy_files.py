@@ -53,6 +53,16 @@ def _same(a: str, b: str) -> bool:
     return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
 
 
+def _is(a: str, b: str) -> bool:
+    """``a`` and ``b`` name one file: the same path, or another name for an existing file (case, hard link)."""
+    try:
+        if os.path.exists(b) and os.path.exists(a):
+            return os.path.samefile(a, b)
+    except OSError:
+        pass
+    return _same(a, b)
+
+
 def _within(path: str, root: str) -> bool:
     try:
         full = os.path.normcase(os.path.realpath(path))
@@ -95,6 +105,8 @@ class FileScope:
             return False
         if not write and self.schema_dir and os.path.isabs(path) and _within(path, self.schema_dir):
             return True
+        if STIMMA_COUNTERPART[write] not in self.tools:
+            return False  # a session without Stimma's own file tool gets none of agy's on the workspace
         rel = _relative(path, self.workspace)
         if not rel:
             return False  # outside the workspace, or the workspace folder itself
@@ -114,7 +126,7 @@ class FileScope:
         if not _same(full, str(resolved)):
             return False  # agy's file isn't the one Stimma's tool would use
         if write and (readonly_workspace_error(rel, self.workspace)
-                      or any(_same(full, os.path.join(self.workspace, name)) for name in STIMMA_WRITES)):
+                      or any(_is(full, os.path.join(self.workspace, name)) for name in STIMMA_WRITES)):
             return False
         return True
 
@@ -124,8 +136,6 @@ class FileScope:
         if name not in FILE_TOOLS:
             return False
         write = FILE_TOOLS[name]
-        if STIMMA_COUNTERPART[write] not in self.tools:
-            return False  # a session without Stimma's own file tool gets none of agy's
         kind = tool_call.get("kind")
         if kind is not None and kind not in _KINDS[write]:
             return False
