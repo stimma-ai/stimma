@@ -23,7 +23,7 @@ LOGGED_ENV = {logged_env!r}
 def record(extra=None):
     path = os.environ.get("FAKE_PROGRAM_LOG")
     if path:
-        entry = {{"argv": sys.argv[1:], "env": {{k: os.environ.get(k) for k in LOGGED_ENV}},
+        entry = {{"argv": sys.argv[1:], "program": sys.argv[0], "env": {{k: os.environ.get(k) for k in LOGGED_ENV}},
                  "env_names": sorted(os.environ),
                  "planted": {{k: v for k, v in os.environ.items() if "CANARY" in v}}}}
         entry.update(extra or {{}})

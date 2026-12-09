@@ -61,6 +61,5 @@ export function accountLine(status: PlanStatus | undefined): string {
 
 /** The program was found on this computer (not one Stimma installed). */
 export function programFound(status: PlanStatus | undefined): boolean {
-  const source = status?.program?.source
-  return source === 'own' || source === 'desktop'
+  return status?.program?.source === 'own'
 }

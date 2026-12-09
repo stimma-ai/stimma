@@ -1,8 +1,9 @@
 """The shared connect flow for plan connections that run a vendor program.
 
-A connection finds the program (the user's own copy, then Stimma's managed
-copy), installs the managed copy when there is none, signs in with the
-program's own sign-in, and reads status and models from the program.
+A connection finds the program (the user's own copy when the connection
+allows one, then Stimma's managed copy), installs the managed copy when
+there is none, signs in with the program's own sign-in, and reads status and
+models from the program.
 Subclasses supply the program-specific parts.
 """
 from __future__ import annotations
@@ -84,8 +85,8 @@ class ProgramConnection:
     # -- program-specific parts ------------------------------------------
 
     def own_candidates(self) -> list[tuple[Path, ProgramSource]]:
-        """The user's own copies, in preference order."""
-        raise NotImplementedError
+        """The user's own copies, in preference order. None by default: Stimma runs its managed copy."""
+        return []
 
     async def latest_release(self) -> Release:
         raise NotImplementedError
