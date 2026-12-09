@@ -50,7 +50,7 @@
                  A configured-but-broken model keeps the composer (and its
                  louder card) below — that user opted in and wants the remedy. -->
             <template v-if="showToolHero">
-              <Transition :css="fadeLateEntries" enter-from-class="opacity-0" enter-active-class="transition-opacity duration-300 ease-out">
+              <Transition :css="fadeLateEntries" :appear="fadeLateEntries" enter-from-class="opacity-0" enter-active-class="transition-opacity duration-300 ease-out">
                 <StarterToolGrid v-if="heroToolPicks.length > 0" :picks="heroToolPicks" @open="openToolById" />
               </Transition>
               <div class="flex justify-center" :class="heroToolPicks.length > 0 ? 'mt-4' : ''">
