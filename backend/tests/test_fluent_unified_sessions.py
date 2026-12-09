@@ -3288,3 +3288,48 @@ async def test_model_rotation_aborts_before_opening_replacement_if_explicit_rese
 
 
 
+
+
+@pytest.mark.asyncio
+async def test_persistent_fork_streams_on_the_responses_api(monkeypatch):
+    """An OpenAI key and the ChatGPT plan stream a persistent fork's turn (no whole-reply wait):
+    the deltas arrive as the model writes, the reply joins the fork's thread, its usage is kept."""
+    from agent_runtime import prompts as rt_prompts, seeding as rt_seeding
+
+    pyd_chat = SimpleNamespace(
+        id=34, project_id=None, scope_kind="fluent", scope_state=None, deleted_at=None, system_prompt="SYS",
+    )
+    pyd_route = SimpleNamespace(kind="pydantic_ai", role="tool_assistant", project_id=None, model_slug="m", effort="none")
+    monkeypatch.setattr(rt_seeding, "history", lambda _db, _cid: asyncio.sleep(0, result=[]))
+    monkeypatch.setattr(rt_prompts, "system_prompt", lambda _db, c: asyncio.sleep(0, result=c.system_prompt))
+    monkeypatch.setattr(forks, "_db", lambda _pid: _make_fork_stub_db(pyd_chat))
+    monkeypatch.setattr(forks, "chat_route", lambda _db, _c: asyncio.sleep(0, result=pyd_route))
+
+    streamed: List[str] = []
+
+    async def fake_stream_text(config, messages, *, usage_out=None, emit_thinking_heartbeat=False, **kw):
+        streamed.append(config.provider_kind)
+        assert emit_thinking_heartbeat is True
+        usage_out.update({"prompt_tokens": 100, "completion_tokens": 9})
+        yield '{"n": 1, '
+        yield '"text": "streamed"}'
+
+    async def no_whole(*a, **kw):
+        raise AssertionError("asked for the whole reply")
+
+    monkeypatch.setattr("llm.llm_stream_text", fake_stream_text)
+    monkeypatch.setattr("llm.llm_completion", no_whole)
+    for prov in ("chatgpt", "openai"):
+        monkeypatch.setattr(
+            "llm_resolver.get_effective_llm_config",
+            lambda _r, _p=None, pk=prov: asyncio.sleep(0, result=SimpleNamespace(provider_kind=pk, get_model=lambda: "m")),
+        )
+        fstate: Dict[str, Any] = {}
+        meta: Dict[str, Any] = {}
+        got = [d async for d in forks.stream_persistent_fork(
+            "default", 34, "Write", fork_state=fstate, meta_out=meta, allow_whole_fallback=False,
+        )]
+        assert got == ['{"n": 1, ', '"text": "streamed"}']
+        assert fstate["pydantic_messages"][-1] == {"role": "assistant", "content": '{"n": 1, "text": "streamed"}'}
+        assert meta["usage"] == {"prompt_tokens": 100, "completion_tokens": 9}
+    assert streamed == ["chatgpt", "openai"]

@@ -952,19 +952,25 @@ async def llm_stream_text(
     cacheable: bool = False,
     session_id: Optional[str] = None,
     emit_thinking_heartbeat: bool = False,
+    usage_out: Optional[Dict[str, Any]] = None,
 ):
     """Stream a completion's text: an async iterator of content deltas, with the same request as
     llm_complete_text (reasoning off by default, the endpoint's reasoning dialect, content policy
     and extra system prompt). Raises llm_http.StreamUnsupported before any delta where this
     provider or endpoint can't stream here; the caller then asks llm_complete_text for the whole
-    reply. Sets no deadline: the caller enforces its own."""
+    reply. Sets no deadline: the caller enforces its own.
+
+    Every streamed call is a small call: on the ChatGPT plan it takes its turn from
+    agent_runtime.plan_pacing as llm_completion's does, and holds it until the stream ends; while it waits for the turn,
+    ``emit_thinking_heartbeat`` yields ``""`` now and then (waiting on the plan is not a stall).
+    ``usage_out``: filled with the reply's usage where the provider reports it."""
     from agent.v2.llm_options import agent_llm_options
     from llm_http import StreamUnsupported, astream_chat
     from llm_resolver import refuse_under_lockdown
     refuse_under_lockdown(config)
     if os.environ.get("STIMMA_TEST_PROVIDER") and config.get_api_base() == _ACCEPTANCE_LLM_URL:
         raise StreamUnsupported("acceptance")
-    from agent_runtime import small_calls
+    from agent_runtime import plan_pacing, small_calls
     if small_calls.handles(config):
         raise StreamUnsupported("plan")
     kwargs = await _call_kwargs(config, _normalize_parallel_tool_history(messages), max_tokens=max_tokens,
@@ -972,10 +978,44 @@ async def llm_stream_text(
                                 **agent_llm_options(enable_thinking=enable_thinking))
     if emit_thinking_heartbeat:
         kwargs["emit_thinking_heartbeat"] = True
+    if usage_out is not None:
+        kwargs["usage_out"] = usage_out
     import contextlib
-    async with contextlib.aclosing(astream_chat(**kwargs)) as stream:
-        async for delta in stream:
-            yield delta
+    kind = getattr(config, "provider_kind", None)
+    paced = plan_pacing.paces(kind)
+    if paced:
+        acquiring = asyncio.ensure_future(plan_pacing.acquire(kind))
+        try:
+            while not acquiring.done():
+                await asyncio.wait({acquiring}, timeout=_PACED_HEARTBEAT_SECONDS)
+                if not acquiring.done() and emit_thinking_heartbeat:
+                    yield ""
+            acquiring.result()
+        except BaseException:
+            acquiring.cancel()
+            try:
+                await acquiring
+            except BaseException:
+                pass
+            else:   # the turn came while this call was going away: pass it on
+                plan_pacing.release(kind)
+            raise
+        kwargs["plan_turn"] = plan_pacing.turn_of(kind)   # each request it sends counts
+    try:
+        async with contextlib.aclosing(astream_chat(**kwargs)) as stream:
+            async for delta in stream:
+                yield delta
+    except Exception as exc:
+        if paced:
+            plan_pacing.note(kind, exc)
+        raise
+    finally:
+        if paced:
+            plan_pacing.release(kind)
+
+
+# How often a stream waiting for its plan's turn says it is alive (llm_stream_text).
+_PACED_HEARTBEAT_SECONDS = 5.0
 
 
 async def llm_complete_vision(

@@ -145,10 +145,16 @@ def end_turn(token: contextvars.Token) -> None:
     _turn.reset(token)
 
 
-async def attempt() -> None:
+def turn_of(kind: str) -> dict:
+    """One paced call on ``kind`` to hand to ``attempt`` explicitly (a stream read across tasks)."""
+    return {"kind": kind, "sent": 0}
+
+
+async def attempt(turn: Optional[dict] = None) -> None:
     """Before each request a paced call sends: the first was counted when it got its turn; each
-    retry (a refreshed sign-in, a transient failure, a malformed reply) takes a start of its own."""
-    turn = _turn.get()
+    retry (a refreshed sign-in, a transient failure, a malformed reply) takes a start of its own.
+    ``turn``: the call's own (``turn_of``); else the one marked here (``in_turn``)."""
+    turn = turn if turn is not None else _turn.get()
     if turn is None:
         return
     turn["sent"] += 1
@@ -319,5 +325,5 @@ def _chatgpt_error(code: str, message: str, status: int) -> BaseException:
 
 
 __all__ = ["BACKGROUND_CONTEXTS", "CONCURRENCY", "HOLD_MAX", "PLAN_KINDS", "START_BURST", "STARTS_PER_MINUTE",
-           "acquire", "attempt", "check", "end_turn", "in_turn", "note", "paces", "peak", "release", "reset",
+           "acquire", "attempt", "check", "end_turn", "in_turn", "turn_of", "note", "paces", "peak", "release", "reset",
            "running"]

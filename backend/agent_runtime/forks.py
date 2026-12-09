@@ -993,11 +993,11 @@ async def stream_forked_turn(
 ):
     """Stream text deltas for an isolated, tool-free single-turn fork off ``parent_chat_id``.
 
-    Streams deltas for OpenAI-compatible ``pydantic_ai`` endpoints, Claude (via
-    ``include_partial_messages``), and Antigravity (via ACP ``agent_message_chunk``).
-    Raises ``llm_http.StreamUnsupported`` before yielding any delta when the chat's
-    provider does not support streaming here (ChatGPT, native OpenAI Responses,
-    Anthropic API), so callers can fall back to ``run_forked_turn``.
+    Streams deltas for OpenAI-compatible ``pydantic_ai`` endpoints, the Responses API (an
+    OpenAI key or the ChatGPT plan), Claude (via ``include_partial_messages``), and
+    Antigravity (via ACP ``agent_message_chunk``). Raises ``llm_http.StreamUnsupported``
+    before yielding any delta when the chat's provider does not support streaming here
+    (Anthropic API), so callers can fall back to ``run_forked_turn``.
     """
     import contextlib
 
@@ -1070,8 +1070,8 @@ async def stream_forked_turn(
                 config = await get_chat_llm_config(route.model_slug, role="agent", effort=route.effort)
             else:
                 config = await get_effective_llm_config(route.role, route.project_id)
-            if getattr(config, "provider_kind", None) in ("openai", "chatgpt", "anthropic"):
-                raise StreamUnsupported(getattr(config, "provider_kind", None) or "provider")
+            if getattr(config, "provider_kind", None) == "anthropic":
+                raise StreamUnsupported("anthropic")
             messages: list[dict] = []
             if prompt:
                 messages.append({"role": "system", "content": prompt})
@@ -2271,8 +2271,11 @@ async def stream_persistent_fork(
                 return resp.content or ""
 
             with llm_correlation_context(agent_context, chat_id=parent_chat_id):
-                can_stream = getattr(config, "provider_kind", None) not in ("openai", "chatgpt", "anthropic")
+                # The Anthropic API answers whole here; everything else streams (the Responses API
+                # for an OpenAI key or the ChatGPT plan, /chat/completions for the rest).
+                can_stream = getattr(config, "provider_kind", None) != "anthropic"
                 if can_stream:
+                    usage: dict = {}
                     try:
                         async with contextlib.aclosing(
                             llm_stream_text(
@@ -2284,12 +2287,15 @@ async def stream_persistent_fork(
                                 cacheable=True,
                                 session_id=f"chat-{parent_chat_id}",
                                 emit_thinking_heartbeat=True,
+                                usage_out=usage,
                             )
                         ) as stream:
                             async for delta in stream:
                                 if delta:
                                     chunks.append(delta)
                                 yield delta
+                        if meta_out is not None and usage:
+                            meta_out["usage"] = usage
                     except StreamUnsupported:
                         if chunks or not allow_whole_fallback:
                             raise

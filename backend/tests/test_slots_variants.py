@@ -725,7 +725,7 @@ async def test_polling_the_picker_never_asks_a_failing_writer_again(monkeypatch,
     while, or an explicit retry, is the model asked again."""
     reading = {"slots": [{"n": 1, "kind": "free", "label": "Room", "lead": "", "category": "room",
                           "free": {"about": "the room", "kinds": ["den"], "instead": [], "lists": []}}], "lists": []}
-    failing = FakeWriter(["empty"] * 100)
+    failing = FakeWriter(["prose"] * 100)   # unreadable; an empty or refused one is never asked again (test_prompt_program_variants)
     rounds = 2   # a write: its first turn, and once more from a fresh one
     use(monkeypatch, FakeModel(reading), failing)
     prompt = "a cozy <room> with a crackling fireplace"

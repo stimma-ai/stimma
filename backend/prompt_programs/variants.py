@@ -59,7 +59,7 @@ from core.logging import get_logger
 
 log = get_logger(__name__)
 
-VARIANTS_VERSION = "variants-38"   # variants-38: a part the reader reads as the user's description of what to write (brief) keeps none of its words: each variant is one concrete thing that fits it, spread across the options it names, saying nothing of what it rules out; a variant that copies the whole description is dropped. variants-37: answered question notes substitute {words}; person clothes and clothes_part carry explicit writer notes; opening person turns omit unnarrowed outfits. variants-36: continuous 0.0-1.0 variety dial (temperature, tier weights, mismatch relaxation, soft frequency decay on natural-prior traits, typical share, rule phrasing), per-variant descent/age context re-weighting, N_OTHER 20, and per-variant typicality metadata. variants-35: a person whose looks the prompt states is told them on their turn (the stated question's note), keeps them and leaves them unsaid, the rest of their look still varied. variants-34: each reply opens with what the prompt fixes that a variant could contradict ({"fixed"}), variety stays inside it (details, materials, parts and textures when fitting choices run short), every later turn quotes that line back, and an idea that contradicts anything the prompt states, about the picture or this very part, is rejected, what it states about the part left out of the variant. variants-33: a person whose face is another part of the prompt (reader: face_part) develops no face and no age-showing aspect, and is told to describe none of their face; a kind's answered question may carry its own line for the writer (its "note"). variants-32 (variants-27 to -31 were unlanded drafts of it): a whole camera is one description of how the photograph was taken (its kind of photo and light drawn per variant beside a deep-focus lens, a framing or a film idea, 8 to 16 words, no stock AI-photo looks), and a face is one whole face (pieces of three or four parts per variant, said in plain words), as the lists bound to a slot may now say (vocab "writer": {"note", "pieces"}); a face's pieces no one notices (nostrils, pores) are drawn only when asked, and a young prompt's extra face pieces fit its life stage. variants-26: a kind part's variants stay members of the kind its words name, every word of them still true: a category word becomes a more specific kind of itself or stays with words of its own added, never a neighboring thing, every later turn is reminded so, and an idea that would make the part something else is rejected. variants-25: a named thing the user chose to vary is written as other real members of the kind the reader says it is one of (kind_of), each with a few words showing it, none of its words kept, one that still has its words as a run dropped, in a first write of 30; one specific thing is never a narrower kind its words don't name (a forced flesh-out of "fox" wrote "fennec fox"). variants-24: a person is only who they are and how they look: no action, pose, held thing or scene (posture and carried things are no longer aspects; hair and worn accessories are, typical dress has no gear), and a person whose clothes the picture hides is told to describe none. variants-23: one specific thing is told each variant adds words of its own (a bare name was written back 10 of 10). variants-22: a part naming one specific thing is written as that thing every time: its words kept as typed, capitals and all, no member seeds, its state, condition, angle, moment, details and surroundings varied. variants-21: trans and non-binary genders are drawn only when the words ask for them (gender shares 0); the writer's worked example seeds no gender. variants-20: a typical-dress variant develops its dress alone, from any headwear down, shown no list and no grooming aspect (a short list is dealt out across the other variants instead of shown whole), and is two thirds of a person whose role and place imply their dress; a session started again after a turn that left out gender is told so; a list shown whole has its colors filled in; a camera part whole is how the picture is taken, never a device. variants-19: a typical-dress variant puts on the headwear people like them typically wear and leaves their hair unsaid. variants-18: a young prompt's every slot drops adult-only seeds and is told a child is in the picture; a child is seeded with their age and child words. variants-17: the writer is told each kind's rules from its vocabulary data, in the kinds' order; a heritage may come with its look. variants-16: a couple, a family and a group are written as such (who a couple is drawn by its list, one shared heritage); a third of a person's variants wear what is typical for who and where they are; light is described as light; a camera part is how the picture is taken. variants-15: one streamed session per pool, a turn joins the log only when it kept half; a list too short for cores is shown whole; a fragment cut at markup is dropped; a variant's descent seed may stand inside the kept words. variants-14: a variant cut at the next slot's markup drops its copy of the words up to it ("grandmother with"). variants-13: a variant that is an article or determiner alone is dropped (stored pools hold "a"). variants-12: a free slot's idea lists are narrowed by its words (stored pools hold a tractor for "sports car"); a gender needs only the words that tell it from the others its words allow. variants-11: a descent is written in only where it can be true (a picked one still must be); look ideas come per variant on its seed line. variants-10: a/an set right when stored. variants-9: a person's look ideas fit their age. variants-8: light seeded by ideas, held to the place. variants-7: people vary their shape; age shows only where open. variants-6: worked person examples, fuller people. variants-5: a person is authored, two aspects per variant; gender must be stated; cores the pool has come last. variants-4: a variant drops its article after a determined phrase. variants-3: the writer is shown the words around the slot and continues the phrase. variants-2: an age seed only where the words leave age open; a copied single word is cut
+VARIANTS_VERSION = "variants-39"   # variants-39: on a person slot with kept words ("nurse") every turn, later ones too, says them again after its seed lines, and each seed line that names who the person is opens with them ('"nurse" who is "Japanese", gender: "man"'): a bare gender noun stood in for the role noun and the whole turn copied it. variants-38: a part the reader reads as the user's description of what to write (brief) keeps none of its words: each variant is one concrete thing that fits it, spread across the options it names, saying nothing of what it rules out; a variant that copies the whole description is dropped. variants-37: answered question notes substitute {words}; person clothes and clothes_part carry explicit writer notes; opening person turns omit unnarrowed outfits. variants-36: continuous 0.0-1.0 variety dial (temperature, tier weights, mismatch relaxation, soft frequency decay on natural-prior traits, typical share, rule phrasing), per-variant descent/age context re-weighting, N_OTHER 20, and per-variant typicality metadata. variants-35: a person whose looks the prompt states is told them on their turn (the stated question's note), keeps them and leaves them unsaid, the rest of their look still varied. variants-34: each reply opens with what the prompt fixes that a variant could contradict ({"fixed"}), variety stays inside it (details, materials, parts and textures when fitting choices run short), every later turn quotes that line back, and an idea that contradicts anything the prompt states, about the picture or this very part, is rejected, what it states about the part left out of the variant. variants-33: a person whose face is another part of the prompt (reader: face_part) develops no face and no age-showing aspect, and is told to describe none of their face; a kind's answered question may carry its own line for the writer (its "note"). variants-32 (variants-27 to -31 were unlanded drafts of it): a whole camera is one description of how the photograph was taken (its kind of photo and light drawn per variant beside a deep-focus lens, a framing or a film idea, 8 to 16 words, no stock AI-photo looks), and a face is one whole face (pieces of three or four parts per variant, said in plain words), as the lists bound to a slot may now say (vocab "writer": {"note", "pieces"}); a face's pieces no one notices (nostrils, pores) are drawn only when asked, and a young prompt's extra face pieces fit its life stage. variants-26: a kind part's variants stay members of the kind its words name, every word of them still true: a category word becomes a more specific kind of itself or stays with words of its own added, never a neighboring thing, every later turn is reminded so, and an idea that would make the part something else is rejected. variants-25: a named thing the user chose to vary is written as other real members of the kind the reader says it is one of (kind_of), each with a few words showing it, none of its words kept, one that still has its words as a run dropped, in a first write of 30; one specific thing is never a narrower kind its words don't name (a forced flesh-out of "fox" wrote "fennec fox"). variants-24: a person is only who they are and how they look: no action, pose, held thing or scene (posture and carried things are no longer aspects; hair and worn accessories are, typical dress has no gear), and a person whose clothes the picture hides is told to describe none. variants-23: one specific thing is told each variant adds words of its own (a bare name was written back 10 of 10). variants-22: a part naming one specific thing is written as that thing every time: its words kept as typed, capitals and all, no member seeds, its state, condition, angle, moment, details and surroundings varied. variants-21: trans and non-binary genders are drawn only when the words ask for them (gender shares 0); the writer's worked example seeds no gender. variants-20: a typical-dress variant develops its dress alone, from any headwear down, shown no list and no grooming aspect (a short list is dealt out across the other variants instead of shown whole), and is two thirds of a person whose role and place imply their dress; a session started again after a turn that left out gender is told so; a list shown whole has its colors filled in; a camera part whole is how the picture is taken, never a device. variants-19: a typical-dress variant puts on the headwear people like them typically wear and leaves their hair unsaid. variants-18: a young prompt's every slot drops adult-only seeds and is told a child is in the picture; a child is seeded with their age and child words. variants-17: the writer is told each kind's rules from its vocabulary data, in the kinds' order; a heritage may come with its look. variants-16: a couple, a family and a group are written as such (who a couple is drawn by its list, one shared heritage); a third of a person's variants wear what is typical for who and where they are; light is described as light; a camera part is how the picture is taken. variants-15: one streamed session per pool, a turn joins the log only when it kept half; a list too short for cores is shown whole; a fragment cut at markup is dropped; a variant's descent seed may stand inside the kept words. variants-14: a variant cut at the next slot's markup drops its copy of the words up to it ("grandmother with"). variants-13: a variant that is an article or determiner alone is dropped (stored pools hold "a"). variants-12: a free slot's idea lists are narrowed by its words (stored pools hold a tractor for "sports car"); a gender needs only the words that tell it from the others its words allow. variants-11: a descent is written in only where it can be true (a picked one still must be); look ideas come per variant on its seed line. variants-10: a/an set right when stored. variants-9: a person's look ideas fit their age. variants-8: light seeded by ideas, held to the place. variants-7: people vary their shape; age shows only where open. variants-6: worked person examples, fuller people. variants-5: a person is authored, two aspects per variant; gender must be stated; cores the pool has come last. variants-4: a variant drops its article after a determined phrase. variants-3: the writer is shown the words around the slot and continues the phrase. variants-2: an age seed only where the words leave age open; a copied single word is cut
 N_PERSON = 40          # the first write for a person
 N_OTHER = 20           # the first write for anything else (2 turns of 10; lazy top-up writes more when drawn down)
 TOPUP = 20             # a top-up, and More like these
@@ -1358,7 +1358,7 @@ def messages(slot: Slot, drawn: Drawn, seeds: Seeds, have: Sequence[str] = (), *
         lines += [f"- {t}" for t in list(have)[-HAVE_SHOWN:]]
     if any(s.line() for s in drawn.specs):
         lines += ["", "Seeds, one line per variant:"]
-        lines += [f"{i}. {s.line()}" for i, s in enumerate(drawn.specs, 1)]
+        lines += seed_lines(slot, drawn)
     if any(s.core for s in drawn.specs):
         lines += ["", CORE_NOTE]
     if seeds.folded and any(s.line() for s in drawn.specs):
@@ -1688,7 +1688,8 @@ def first_turn(slot: Slot, drawn: Drawn, seeds: Seeds, have: Sequence[str] = (),
     when a session starts again over a pool; `again`: what the turn it starts again after got
     wrong, retry_note)."""
     msgs = messages(slot, drawn, seeds, have, variety=variety)
-    msgs[1]["content"] += ("\n" + again if again else "") + "\n" + FIRST_NOTE
+    reminder = keep_reminder(slot, drawn)
+    msgs[1]["content"] += ("\n" + again if again else "") + ("\n" + reminder if reminder else "") + "\n" + FIRST_NOTE
     return msgs
 
 
@@ -1720,16 +1721,51 @@ def retry_note(slot: Slot, dropped: Dict[str, int], seeds: Optional[Seeds] = Non
     return ""
 
 
+KEEP_REMINDER = ("Every variant contains these words, exactly and in order: {keep}. A seed line says who that person "
+                 "is (their heritage, gender and age) beside those words, never in place of them.")
+
+
+def _names_who(spec: "Spec") -> bool:
+    """A seed line that says who the person is in a word of its own (gender: "man")."""
+    return bool(spec.gender and spec.gender_needs)
+
+
+def _kept_person(slot: Optional[Slot], drawn: Drawn) -> List[str]:
+    """The kept words of a slot whose seed lines name who a person is ([] for any other slot)."""
+    if slot is None or slot.one or not any(_names_who(s) for s in drawn.specs):
+        return []
+    return slot.keep()
+
+
+def keep_reminder(slot: Optional[Slot], drawn: Drawn) -> str:
+    """Every turn of a person slot with kept words ("nurse") says them again beside its seed lines: a
+    seed line's bare gender noun ("man") otherwise stands in for the role noun, and a turn copies
+    its first variant's shape, so the whole turn drops the words. "" where nothing is kept or no
+    seed line names who the person is."""
+    keep = _kept_person(slot, drawn)
+    return KEEP_REMINDER.replace("{keep}", ", ".join(f'"{k}"' for k in keep)) if keep else ""
+
+
+def seed_lines(slot: Optional[Slot], drawn: Drawn, a: int = 1) -> List[str]:
+    """A turn's numbered seed lines, from `a`. On a person slot with kept words, a line that names
+    who the person is opens with those words ('"nurse" who is "Japanese", gender: "man", ...'), so
+    the person stays what the words say and the seeds only describe them."""
+    keep = _kept_person(slot, drawn)
+    lead = " ".join(f'"{k}"' for k in keep) + " who is " if keep else ""
+    return [f"{a + i}. {lead if lead and _names_who(s) else ''}{s.line()}" for i, s in enumerate(drawn.specs)]
+
+
 LATER_REMINDER = ("Every variant stays inside that: when the clearly different choices that fit it run short, vary "
                   "details, materials, parts and textures within them, never what the prompt fixes.")
 
 
 def more_turn(drawn: Drawn, a: int, seeds: Seeds, *, unseeded_start: bool = False, fixed: str = "",
-              variety: float = DEFAULT_VARIETY) -> str:
+              variety: float = DEFAULT_VARIETY, slot: Optional[Slot] = None) -> str:
     """A later turn: write n more, numbered on from `a`, with this turn's seed lines, reminded of
     what the writer said the prompt fixes (`fixed`, the session's first "fixed" line). When the
     session opened unseeded (written while the slot's seeds were narrowed), the lists it shows
-    whole and the minors line come with the first seeded turn."""
+    whole and the minors line come with the first seeded turn. `slot`: the slot written (its kept
+    words, keep_reminder and seed_lines)."""
     n = len(drawn.specs)
     mode = variety_config(variety).rule_mode
     said = f'You said the prompt fixes: "{fixed}". ' if fixed else ""
@@ -1754,9 +1790,12 @@ def more_turn(drawn: Drawn, a: int, seeds: Seeds, *, unseeded_start: bool = Fals
                       + "; ".join(f'"{t}"' for t, _ in b.values) + "."]
     if any(s.line() for s in drawn.specs):
         lines += ["", "Seeds, one line per variant:"]
-        lines += [f"{a + i}. {s.line()}" for i, s in enumerate(drawn.specs)]
+        lines += seed_lines(slot, drawn, a)
     if any(s.core for s in drawn.specs):
         lines += ["", CORE_NOTE if unseeded_start else 'Cores that don\'t fit go under "rejected" as before.']
+    reminder = keep_reminder(slot, drawn)
+    if reminder:
+        lines += ["", reminder]
     lines += ["", "Same reply format: one JSON object per line."]
     return "\n".join(lines)
 
@@ -1885,13 +1924,16 @@ def fork_first_turn(slot: Slot, drawn: Drawn, seeds: Seeds, have: Sequence[str] 
             f"### Seed Assignments (1–{n})",
             "Use each numbered seed line to steer that variant's concrete attributes so my pool stays broad and unrepetitive:",
             "```text",
-            *[f"{i}. {s.line()}" for i, s in enumerate(drawn.specs, 1)],
+            *seed_lines(slot, drawn),
             "```",
         ]
     if any(s.core for s in drawn.specs):
         lines += ["", _fork_voice(CORE_NOTE)]
     if seeds.folded and any(s.line() for s in drawn.specs):
         lines += ["", _fork_voice(FOLDED_NARROWING_NOTE)]
+    reminder = keep_reminder(slot, drawn)
+    if reminder:
+        lines += ["", reminder]
 
     lines += [
         "",
@@ -1946,13 +1988,16 @@ def fork_more_turn(slot: Slot, drawn: Drawn, a: int, seeds: Seeds, *, fixed: str
             "",
             f"### Next Seed Assignments ({a}–{end})",
             "```text",
-            *[f"{a + i}. {s.line()}" for i, s in enumerate(drawn.specs)],
+            *seed_lines(slot, drawn, a),
             "```",
         ]
     if any(s.core for s in drawn.specs):
         lines += ["", 'If any seed cores conflict with my prompt, list them under `"rejected"` as before.']
     if seeds.folded and any(s.line() for s in drawn.specs):
         lines += ["", _fork_voice(FOLDED_NARROWING_NOTE)]
+    reminder = keep_reminder(slot, drawn)
+    if reminder:
+        lines += ["", reminder]
     lines += [
         "",
         f'Respond immediately with no deliberation or upfront planning — start the fenced `jsonl` block right away '
@@ -2068,6 +2113,7 @@ class Deadline(Exception):
 
 
 CUT = "cut for More like these"   # a background turn's error when More like these took its pool
+EMPTY = "empty reply"   # a turn whose reply held no text at all (a refusal or a blank completion)
 
 
 async def _consume(it: Any, on_text: Callable[[str], None], t0: float,
@@ -2207,6 +2253,7 @@ async def write_turn(slot: Slot, drawn: Drawn, sent: List[Dict[str, Any]], *, as
     taken: set = set()
     used: List[str] = []
     reader = ObjectReader()
+    wrote = [False]   # any text at all came back (a refusal or a blank completion brings none)
 
     def index(obj: Dict[str, Any]) -> Optional[int]:
         n = obj.get("n")
@@ -2290,12 +2337,16 @@ async def write_turn(slot: Slot, drawn: Drawn, sent: List[Dict[str, Any]], *, as
         out.variants.append(v)
 
     def on_text(delta: str) -> None:
+        if delta.strip():
+            wrote[0] = True
         for obj in reader.feed(delta):
             take(obj)
 
     def on_whole(reply: str) -> None:
         # A whole reply may be the old shape fenced more than once: an answer, talk, and another
         # answer (its last one counts), or one cut off inside its variants list (the closed ones).
+        if reply.strip():
+            wrote[0] = True
         objs = _objects(reply)
         full = [o for o in objs if isinstance(o.get("variants"), list)]
         cut = None if full else _cut_variants(reply)
@@ -2348,7 +2399,7 @@ async def write_turn(slot: Slot, drawn: Drawn, sent: List[Dict[str, Any]], *, as
     if out.error:
         log.warning(f"[variants] a turn for {slot.words!r} ended early ({out.error}); keeping {len(out.variants)}")
     if not taken and not out.error:
-        out.error = "unreadable reply"
+        out.error = "unreadable reply" if wrote[0] else EMPTY
     if len(taken) < len(drawn.specs):
         out.dropped["missing"] += len(drawn.specs) - len(taken)
     offered = [t for t, _ in drawn.ideas]
@@ -2389,12 +2440,12 @@ def split(drawn: Drawn, size: int = TURN) -> List[Drawn]:
     return [Drawn(drawn.specs[a:b], drawn.short) for a, b in zip(bounds, bounds[1:])]
 
 
-__all__ = ["AGE", "CUT", "DEFAULT_VARIETY", "STAGE", "Ask", "Bank", "Deadline", "Drawn", "N_OTHER", "N_PERSON",
+__all__ = ["AGE", "CUT", "DEFAULT_VARIETY", "EMPTY", "STAGE", "Ask", "Bank", "Deadline", "Drawn", "N_OTHER", "N_PERSON",
            "MIN_POOL", "MORE_TURNS", "ObjectReader", "Pins", "SHORTLIST", "Seeds", "VarietyConfig", "kind_seeds",
            "system_text", "typical_text", "Session", "Slot", "Spec", "TOPUP", "TURN", "Turn", "VARIANTS_VERSION",
            "age_stages", "asked_who", "opt_in_who", "age_years", "allowed_ages", "article_before", "ask_writer", "bank",
            "check", "clamp_variety", "context_words", "draw_seeds", "first_turn", "fork_first_turn", "fork_more_turn",
-           "retry_note", "gender_mark",
+           "retry_note", "gender_mark", "keep_reminder", "seed_lines",
            "gender_needs", "has_run", "kept_chunks", "list_seeds", "slot_keep", "messages", "minor_line", "minor_words",
            "minors_lines", "young_line", "more_turn", "parse_reply", "person_seeds", "repair", "reply_text", "split",
            "stages_of", "tokens", "valid_category", "variety_bucket", "variety_config", "variety_mark", "write_turn",

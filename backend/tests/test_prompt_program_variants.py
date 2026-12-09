@@ -38,7 +38,7 @@ def parse_request(messages: List[Dict[str, str]]) -> Dict[str, Any]:
     seeds: Dict[int, str] = {}
     if "Seeds, one line per variant:" in user:
         for m in re.finditer(r"^(\d+)\. (.*)$", user.split("Seeds, one line per variant:")[1], re.M):
-            seeds[int(m.group(1)) - a + 1] = m.group(2)
+            seeds[int(m.group(1)) - a + 1] = re.sub(r'^(?:"[^"]+" )+who is ', "", m.group(2))   # less the kept words leading it
     return {"n": n, "a": a, "words": words, "chunks": chunks, "seeds": seeds, "user": user, "first": first,
             "log": messages, "system": messages[0]["content"], "more": bool(more)}
 
@@ -1547,6 +1547,65 @@ def test_a_bad_first_turn_is_not_logged_and_the_session_starts_again_once(tmp_pa
     w = written(tmp_path / "2", slot_of(PROMPT, "person"), V.person_seeds(), fake)
     assert len(fake.calls) == 2 and not w.store.has(key) and w.failed(key) and w.store.session(key) == {}
 
+class Silent(FakeStreamer):
+    """Its first `empty` turns come back with no text at all (a refusal or a blank completion)."""
+
+    def __init__(self, empty: int = 99, **kw: Any):
+        super().__init__(**kw)
+        self.empty = empty
+
+    def reply(self, messages, max_tokens, temperature):
+        text = super().reply(messages, max_tokens, temperature)
+        return "" if len(self.calls) <= self.empty else text
+
+
+def test_an_empty_or_refused_reply_is_named_so_not_unreadable():
+    t = turn_of(slot_of(PROMPT, "list", "lighting", n=3), V.Seeds(), 10, ask=Silent())
+    assert t.error == V.EMPTY and not t.variants
+    t = turn_of(slot_of(PROMPT, "list", "lighting", n=3), V.Seeds(), 10, ask=Silent(empty=0, size=10**6))
+    assert not t.error   # the same turn with its text reads as before
+
+    class Prose(FakeStreamer):
+        def reply(self, messages, max_tokens, temperature):
+            return "Sure! Here are some ideas."
+    t = turn_of(slot_of(PROMPT, "list", "lighting", n=3), V.Seeds(), 10, ask=Prose())
+    assert t.error == "unreadable reply"
+
+
+def test_an_empty_turn_after_its_restart_stands_as_written_and_is_not_asked_again(tmp_path):
+    key = "a" * 32
+    fake = Silent()
+    w = written(tmp_path, slot_of(PROMPT, "person"), V.person_seeds(), fake)
+    assert len(fake.calls) == 2   # the turn, and its one restart
+    assert [t["error"] for t in tallies(w, key)] == [V.EMPTY, V.EMPTY]
+    assert not w.store.has(key) and w.state(key) == "as_written" and w.failed(key)
+
+    async def again():
+        w.attach()
+        queued = [w.submit(job_for(slot_of(PROMPT, "person"), V.person_seeds(), key=key, role=role))
+                  for role in ("first", "top_up", "early")]
+        await w.drain()
+        return queued
+    assert run(again()) == [False, False, False] and len(fake.calls) == 2   # never asked again by itself
+
+    # More like these is the user asking: it goes ahead, and a pool it writes is a pool again
+    fake.empty = 0
+
+    async def more():
+        w.attach()
+        return await w.more(job_for(slot_of(PROMPT, "person"), V.person_seeds(), key=key))
+    assert run(more()) and w.store.has(key) and w.state(key) == "ready"
+
+
+def test_an_empty_turn_is_asked_again_once(tmp_path):
+    fake = Silent(empty=1)
+    w = written(tmp_path, slot_of(PROMPT, "person"), V.person_seeds(), fake)
+    key = "a" * 32
+    assert len(w.store.variants(key)) == V.N_PERSON
+    assert tallies(w, key)[0]["error"] == V.EMPTY and all(t["logged"] for t in tallies(w, key)[1:])
+    assert w.failed(key) is None
+
+
 def test_a_later_turn_that_fails_starts_a_fresh_session_told_the_pool(tmp_path):
     class SecondBad(FakeStreamer):
         def reply(self, messages, max_tokens, temperature):
@@ -1867,3 +1926,103 @@ def test_the_writers_fixed_line_is_kept_and_quoted_back_in_later_turns(tmp_path)
     assert V.Session.of(w.store.session(key)).fixed == "dusk, one sports car, low angle"
     assert not any("fixed" in v["text"] for v in w.store.variants(key))
     assert "You said" not in V.more_turn(V.Drawn([V.Spec()], []), 2, V.Seeds())
+
+
+# --------------------------------------------------------------------------- kept words on a person's every turn
+
+def test_a_person_slots_kept_words_lead_its_seed_lines_and_every_turn_repeats_them():
+    """A role noun ("nurse") beside a seed line's bare gender noun ("man") was dropped for it, and the
+    turn copied that shape: every turn, the later ones too, opens each such seed line with the kept
+    words and says them again after the seed lines."""
+    sl = slot_of("a photo of a <nurse> in a hospital hallway", "person")
+    drawn = V.draw_seeds(random.Random(1), V.person_seeds(), 10, sl.words)
+    assert any(s.gender_needs for s in drawn.specs)
+    reminder = 'Every variant contains these words, exactly and in order: "nurse".'
+    lead = re.compile(r'^\d+\. "nurse" who is "', re.M)
+    texts = {
+        "first": V.first_turn(sl, drawn, V.person_seeds())[1]["content"],
+        "more": V.more_turn(drawn, 11, V.person_seeds(), slot=sl),
+        "fork first": V.fork_first_turn(sl, drawn, V.person_seeds()),
+        "fork more": V.fork_more_turn(sl, drawn, 11, V.person_seeds()),
+    }
+    for name, text in texts.items():
+        assert reminder in text, name
+        assert len(lead.findall(text)) == sum(1 for s in drawn.specs if s.gender_needs), name
+    # the gender is still on the line, after the kept words
+    assert re.search(r'^11\. "nurse" who is "[^"]+"(?: \([^)]*\))?(?: \(must appear\))?, gender: "(?:man|woman)', texts["fork more"], re.M)
+
+
+def test_no_keep_reminder_where_nothing_is_kept_or_no_line_names_who():
+    lighting = slot_of(PROMPT, "list", "lighting", n=3)
+    drawn = V.draw_seeds(random.Random(1), V.Seeds(), 10, lighting.words)
+    assert V.keep_reminder(lighting, drawn) == "" and "who is" not in V.fork_more_turn(lighting, drawn, 11, V.Seeds())
+    nurse = slot_of("a photo of a <nurse> in a hospital hallway", "person")
+    drawn = V.draw_seeds(random.Random(1), V.person_seeds(), 10, nurse.words)
+    for spec in drawn.specs:   # the words say who the person is: no seed line names it
+        spec.gender_needs = ()
+    assert V.keep_reminder(nurse, drawn) == "" and "who is" not in V.fork_more_turn(nurse, drawn, 11, V.person_seeds())
+
+
+# --------------------------------------------------------------------------- review round 1
+
+def test_a_cut_top_up_closes_its_fork_stream_in_its_own_task_before_it_returns(tmp_path, monkeypatch):
+    """A top-up cut while a delta waits in the buffer closes the slot fork it reads (which holds a
+    plan turn) in the task that reads it, before the cut returns: never later, from the collector."""
+    from prompt_programs import session as fluent_session
+    key = "c" * 32
+    closed: List[Any] = []
+
+    async def fake_stream_slot_fork(scope_key, pool_key, text, **kw):
+        try:
+            for i in range(50):
+                if i == 1:
+                    w._cuts[key].set()   # More like these takes the pool mid-turn
+                yield '{"n": %d, "text": "warm lamp light no%d", "idea": ""}\n' % (i + 1, i)
+        finally:
+            closed.append(asyncio.current_task())
+
+    monkeypatch.setattr(fluent_session, "stream_slot_fork", fake_stream_slot_fork)
+    monkeypatch.setattr(fluent_session, "slot_fork_state", lambda *a, **k: None)
+    monkeypatch.setattr(fluent_session, "rollover_slot_fork_if_needed", lambda *a, **k: asyncio.sleep(0, result=False))
+    w = P.PoolWriter(P.VariantStore(tmp_path), ask=V.ask_writer)
+
+    async def go():
+        w.attach()
+        job = P.Job(key=key, slot=slot_of(PROMPT, "list", "lighting", n=3), seeds=V.Seeds(), role="top_up",
+                    model="fake", scope_key="tab")
+        await w.run(job)
+        return list(closed)   # straight after the cut returns, no loop turn in between
+    got = run(go())
+    assert len(got) == 1, "the fork stream was left open when the cut top-up returned"
+
+
+def test_one_empty_turn_after_an_earlier_restart_does_not_stand_the_pool_as_written(tmp_path):
+    """Standing as written takes an empty turn and its immediate restart empty too: a prose reply
+    restarted fine, then one blank turn, ends that write but leaves the pool to later writes."""
+    class ProseThenBlank(FakeStreamer):
+        def reply(self, messages, max_tokens, temperature):
+            text = super().reply(messages, max_tokens, temperature)
+            return {1: "Sure! Here are some ideas.", 3: ""}.get(len(self.calls), text)
+    key = "a" * 32
+    w = written(tmp_path, slot_of(PROMPT, "person"), V.person_seeds(), ProseThenBlank())
+    assert [t.get("error") for t in tallies(w, key)] == ["unreadable reply", None, V.EMPTY]
+    assert key not in w._as_written
+    assert w.submit(job_for(slot_of(PROMPT, "person"), V.person_seeds(), key=key, role="top_up"))
+
+
+def test_a_top_up_waiting_on_the_pool_asks_nothing_once_it_stands_as_written(tmp_path):
+    key = "a" * 32
+    fake = Silent(first_delay=0.05)
+
+    async def go():
+        w = P.PoolWriter(P.VariantStore(tmp_path), ask=fake)
+        w.attach()
+        more = asyncio.ensure_future(w.more(job_for(slot_of(PROMPT, "person"), V.person_seeds(), key=key)))
+        await until(lambda: len(fake.calls) >= 1)
+        assert w.submit(job_for(slot_of(PROMPT, "person"), V.person_seeds(), key=key, role="top_up"))
+        await more
+        await w.drain()
+        return w
+    w = run(go())
+    assert key in w._as_written
+    assert len(fake.calls) == 2, "the queued top-up asked after the pool stood as written"
