@@ -249,3 +249,33 @@ async def test_asset_info_and_browse_include_generic_companion_facts(client, db_
     browsing = (await client.get("/api/assets/browse")).json()["items"]
     [browsed] = [r for r in browsing if r["media_id"] == media_id]
     assert browsed["sidecars"][0]["status"] == "available"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="needs /proc to see open handles")
+async def test_companion_staging_closes_its_file_before_ingest(db_session, tmp_path, monkeypatch):
+    """Windows refuses to reopen a file this process still holds open; ingest must see a closed file."""
+    import os
+
+    import media_sidecars
+    real_stage = media_sidecars.stage_managed_object
+
+    async def windows_like_stage(session, *, source, **kwargs):
+        target = os.path.realpath(source)
+        for fd in os.listdir("/proc/self/fd"):
+            try:
+                if os.readlink(f"/proc/self/fd/{fd}") == target:
+                    raise PermissionError(13, "The process cannot access the file", str(source))
+            except FileNotFoundError:
+                continue
+        return await real_stage(session, source=source, **kwargs)
+
+    monkeypatch.setattr(media_sidecars, "stage_managed_object", windows_like_stage)
+    async with db_session() as session:
+        path = tmp_path / "render.png"
+        path.write_bytes(b"render")
+        media = await create_media_item(session, file_path=path, file_hash=hashlib.sha256(b"render").hexdigest())
+        await attach_sidecars(session, media=media, sidecars=[state()], profile_id="default")
+        [record] = await companions_for_media(session, media.id, "default")
+        assert record["status"] == "available"
+        assert Path(record["file"]).read_bytes() == b"opaque state"
