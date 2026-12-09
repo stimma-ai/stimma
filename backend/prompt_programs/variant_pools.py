@@ -1271,7 +1271,8 @@ class PoolWriter:
                             dropped=dict(turn.dropped), repairs=turn.repairs, ideas=turn.ideas,
                             seconds=turn.seconds, first=turn.first, streamed=turn.streamed, logged=logged,
                             restarted=restarted, **({"error": turn.error} if turn.error else {}),
-                            **({"descents": dict(turn.descents)} if turn.descents else {}))
+                            **({"descents": dict(turn.descents)} if turn.descents else {}),
+                            **({"genders": dict(turn.genders)} if turn.genders else {}))
 
     def _quota(self, job: Job, have: Sequence[Dict[str, Any]]) -> int:
         """How many variants a write asks for."""
