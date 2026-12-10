@@ -147,8 +147,9 @@ export function useGenerationJobs(options = {}) {
     }
 
     // Include pending jobs (enhancing) in active list
+    // A pending tile whose submit failed shows with the failures, not as running.
     let active = [
-      ...pendingJobs.value,
+      ...pendingJobs.value.filter(j => j.status !== 'failed'),
       ...filteredJobs.filter(j => ['queued', 'assigned', 'processing'].includes(j.status))
     ]
     // Sort BEFORE capping (same reasoning as `completed` below): keep the
@@ -159,7 +160,10 @@ export function useGenerationJobs(options = {}) {
     if (cap && active.length > cap) {
       active = active.slice(0, cap)
     }
-    const failed = filteredJobs.filter(j => j.status === 'failed')
+    const failed = [
+      ...pendingJobs.value.filter(j => j.status === 'failed'),
+      ...filteredJobs.filter(j => j.status === 'failed'),
+    ]
     // Sort BEFORE capping: the cap must keep the most recently COMPLETED
     // jobs. Slicing in jobs.value (queue) order would let every newly queued
     // job evict a completed job from the middle of the list, silently shifting
@@ -1166,6 +1170,11 @@ export function useGenerationJobs(options = {}) {
   }
 
   function dismissJob(jobId) {
+    // A failed submit's tile only ever lived here.
+    if (typeof jobId === 'string' && jobId.startsWith('pending-')) {
+      removePendingJob(jobId)
+      return Promise.resolve(true)
+    }
     return actOnJob(`dismiss:${jobId}`, async () => {
       try {
         // A batch's rows carry its totals and settlement, so batch jobs are
@@ -1315,6 +1324,18 @@ export function useGenerationJobs(options = {}) {
     if (!job) return false
     if (job.pending_label !== label) job.pending_label = label
     if (job.status !== status) job.status = status
+    return true
+  }
+
+  // The submit behind a pending tile failed before any job was queued (e.g. the prompt
+  // improver's model errored): the tile stays, as a failed tile with the reason, until
+  // dismissed, rather than vanishing.
+  function failPendingJob(pendingId, error) {
+    const job = pendingJobs.value.find(j => j.id === pendingId)
+    if (!job) return false
+    job.status = 'failed'
+    job.error = error || 'Failed to submit job'
+    job.pending_label = null
     return true
   }
 
@@ -1688,6 +1709,7 @@ export function useGenerationJobs(options = {}) {
     setPendingJobLabel,
     setPendingJobStage,
     removePendingJob,
+    failPendingJob,
     cancelPendingJob,
     wasPendingJobCancelled,
     hasPendingJob,

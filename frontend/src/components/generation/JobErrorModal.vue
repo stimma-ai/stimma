@@ -217,12 +217,14 @@ const isScrubbed = computed(() => {
 const canRetry = computed(() => {
   if (!props.job) return false
   if (props.job.status !== 'failed' && props.job.status !== 'cancelled') return false
+  // A failed submit's tile has no job to requeue.
+  if (typeof props.job.id === 'string') return false
   return !isScrubbed.value
 })
 
 const jobDetailRows = computed<KeyValueRow[]>(() => {
   const rows: KeyValueRow[] = [
-    { label: 'Job ID', value: `#${props.job?.id ?? ''}` },
+    ...(typeof props.job?.id === 'number' ? [{ label: 'Job ID', value: `#${props.job.id}` }] : []),
     { label: 'Tool', value: props.job?.model_name || 'N/A', mono: false },
   ]
   if (!isScrubbed.value && params.value?.width && params.value?.height) {
