@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "release": 1,
-  "tree_sha": "727e885382aad04f3ff7481bb02f22f6a36a771ade166e27e58ea7efaf97cee5",
+  "release": 2,
+  "tree_sha": "dcda9261f5b4f1f56c51a63dc2d2dde74e8c6feb0cdb0964c9742c1f5f74e260",
   "namespaces": [
     "animal",
     "art",

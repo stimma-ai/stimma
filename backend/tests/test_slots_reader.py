@@ -336,10 +336,14 @@ async def test_a_category_that_isnt_a_run_of_the_parts_words_is_none(category):
     assert await _category(SILLY_PROMPT, 2, SILLY_AS_LIST, category, asks=2 if again else 1) == ""
 
 
-async def test_a_person_never_has_a_category():
+async def test_a_persons_category_is_the_readers_call():
+    """Which of a person's words a variant may say another way is the reader's call, by its kind's
+    guidance ("person" names no more than someone); only a run of the part's own words is one."""
     man = PORCH_READING["slots"][0]
-    assert await _category(PORCH_PROMPT, 1, man, "man") == ""
-    assert await _category(PORCH_PROMPT, 1, man, "elderly African man") == ""
+    assert await _category(PORCH_PROMPT, 1, man, "") == ""
+    assert await _category(PORCH_PROMPT, 1, man, "man") == "man"
+    assert await _category(PORCH_PROMPT, 1, man, "elderly woman") == ""
+    assert '"person" in "person" and in "young person"' in reader.system_text()
 
 
 async def test_a_free_parts_lists_are_real_lists_at_most_three():

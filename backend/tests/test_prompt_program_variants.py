@@ -130,7 +130,8 @@ def test_category_is_a_run_of_the_slots_own_words():
     assert V.valid_category("lighting", "lighting") == "lighting"
     assert V.valid_category("selfie camera angle", "angle of the camera") == ""   # not a run of its words
     assert V.valid_category("dog", "animal") == ""
-    assert V.valid_category("young woman", "woman", "person") == ""               # a person keeps every word
+    # which words are the category is the reader's call, its kind's guidance aside: any run of the words
+    assert V.valid_category("young person", "person", "person") == "person"
     assert V.valid_category("dog", None) == "" and V.valid_category("dog", "  ") == ""
 
 
@@ -178,7 +179,7 @@ def test_repair_cuts_copied_context_markup_and_a_doubled_article():
 def test_repair_cuts_a_label_and_the_article_of_a_phrase_the_slot_heads():
     text, did = V.repair("dominant young woman: a tall Welsh woman", [], [], words="dominant young woman")
     assert text == "a tall Welsh woman" and did == ["label"]
-    assert V.check(text, "dominant young woman", ["dominant young woman"], V.Spec()) == "words not kept"
+    assert V.check(text, "dominant young woman", ["dominant young woman"], V.Spec()) == ""   # the writer's to decide
     prompt = "a cozy <room> with a crackling fireplace"
     assert V.article_before(prompt, (7, 13))
     assert V.article_before("taking a low quality cell phone <type of selfie>", (32, 48), "type of selfie")
@@ -192,27 +193,29 @@ def test_repair_cuts_a_label_and_the_article_of_a_phrase_the_slot_heads():
 
 
 def test_check():
+    """Form only: what a variant says is the writer's to decide, never a word match."""
     spec = V.Spec(descent="Korean")
     keep = ["dominant young woman"]
     w = "dominant young woman"
     assert V.check("Korean dominant young woman with a bob", w, keep, spec) == ""
-    assert V.check("Korean young woman with a bob", w, keep, spec) == "words not kept"
-    # its own descent seed may stand inside the run, as English puts it; another word may not
-    assert V.check("dominant young Korean woman with a bob", w, keep, spec) == ""
-    assert V.check("dominant young Thai woman with a bob", w, keep, spec) == "words not kept"
-    assert V.check("dominant young tall woman", w, keep, spec) == "words not kept"
-    assert V.check("dominant young Korean trans woman", w, keep,
-                   V.Spec(descent="Korean", gender="trans woman", gender_needs=("trans",))) == ""
-    # a seeded descent may be left out where it can't be true; one the user picked must appear
-    assert V.check("dominant young woman with a bob", w, keep, spec) == ""
-    assert V.check("dominant young woman with a bob", w, keep, V.Spec(descent="Korean", descent_required=True)) == "descent missing"
+    # a kept word reworded or left out, a descent or a gender unsaid: never a drop
+    assert V.check("Korean young woman with a bob", w, keep, spec) == ""
+    assert V.check("dominant young Thai woman with a bob", w, keep, spec) == ""
+    assert V.check("dominant young woman with a bob", w, keep, V.Spec(descent="Korean", descent_required=True)) == ""
+    assert V.check("dominant young woman with a bob", w, keep,
+                   V.Spec(gender="trans woman", gender_needs=("trans",))) == ""
     assert V.check("Korean dominant young woman " + "very " * 31, w, keep, spec) == "too long"
     assert V.check("Dominant young woman", w, keep, V.Spec()) == "adds nothing"
     assert V.check("dominant young woman {red}", w, keep, V.Spec()) == "markup in text"
     assert V.check("", w, keep, V.Spec()) == "empty"
-    # with a category the rest is kept, the category word may go
+    assert V.check("the", w, keep, V.Spec()) == "fragment"
     assert V.check("a white cardigan slightly open in the front", "clothing slightly open in the front",
                    ["slightly open in the front"], V.Spec()) == ""
+    # a part naming one specific thing still names it, possessive or not
+    one = ["Golden Gate Bridge"]
+    assert V.check("close-up of the Golden Gate Bridge's main suspension cables", "Golden Gate Bridge", one,
+                   V.Spec(), exact=True) == ""
+    assert V.check("a red suspension bridge in fog", "Golden Gate Bridge", one, V.Spec(), exact=True) == "words not kept"
 
 
 # --------------------------------------------------------------------------- seeds
@@ -262,7 +265,7 @@ def test_gender_is_drawn_by_its_shares_and_narrowed_by_the_words():
     # the writer is told it per variant
     s = V.person_seeds().pinned(V.Pins(gender=("non-binary person",)))
     msg = V.messages(slot_of("a <person> in a kitchen", "person"), V.draw_seeds(random.Random(1), s, 3), s)[1]["content"]
-    assert 'gender: "non-binary"' in msg
+    assert 'gender: non-binary' in msg and 'gender: "non-binary"' not in msg   # unquoted: said in the writer's own words
 
 
 def test_a_stated_single_descent_needs_no_seed_but_a_narrowed_one_does():
@@ -487,9 +490,9 @@ def test_a_slip_degrades_never_raises():
     for slip in ("raise", "prose", "empty"):
         t = turn_of(sl, V.Seeds(), 10, ask=FakeWriter([slip]))
         assert t.variants == [] and t.error and not t.passed
+    # what a variant says is the writer's call: words it reworded or left out drop nothing
     person = turn_of(slot_of(PROMPT, "person"), V.person_seeds(), 10, ask=FakeWriter(["drop_words"]))
-    assert person.variants == [] and sum(person.dropped.values()) == 10
-    assert set(person.dropped) <= {"words not kept", "gender missing"}
+    assert len(person.variants) == 10 and not person.dropped
 
 
 def test_duplicates_and_what_the_pool_has_are_dropped():
@@ -1019,15 +1022,14 @@ def test_a_person_states_its_gender_and_develops_rotated_aspects():
     assert all(len(x.develop) == 2 and "what they wear" not in x.develop and "how their age shows" not in x.develop for x in d.specs)
     assert len({x.develop for x in d.specs}) >= 6                     # no one template
     msg = V.messages(sl, d, seeds)[1]["content"]
-    assert 'gender: "trans woman"' not in msg or trans                  # told only where it adds a word
+    assert 'gender: trans woman' not in msg or trans                    # told only where it adds a word
     if woman:
         assert all('gender:' not in ln for ln in msg.splitlines() if ln.startswith(f"{d.specs.index(woman[0]) + 1}. "))
+    # how the variant says it is the writer's call: never a drop
     spec = V.Spec(gender="trans woman", gender_needs=("trans",))
     keep = ["young woman"]
     assert V.check("a young trans woman with a cropped bob", "young woman", keep, spec) == ""
-    assert V.check("a young woman with a cropped bob", "young woman", keep, spec) == "gender missing"
-    nb = V.Spec(gender="non-binary person", gender_needs=tuple(V.tokens(V.gender_mark("non-binary person"))))
-    assert V.check("a non-binary chef in a striped apron", "chef", ["chef"], nb) == ""
+    assert V.check("a young woman with a cropped bob", "young woman", keep, spec) == ""
 
 
 def test_top_ups_build_on_the_list_values_the_pool_has_not_used_first():
@@ -1134,7 +1136,7 @@ class Skips(FakeWriter):
         out, rejected = [], []
         for i in range(1, req["n"] + 1):
             d = re.match(r'"([^"]+)"', req["seeds"].get(i, ""))
-            g = re.search(r'gender: "([^"]+)"', req["seeds"].get(i, ""))
+            g = re.search(r'gender: ([^,]+)', req["seeds"].get(i, ""))
             said = d and i % 2 == 0
             if d and not said:
                 rejected.append(d.group(1))
@@ -1143,7 +1145,7 @@ class Skips(FakeWriter):
         return json.dumps({"rejected": rejected, "variants": out})
 
 
-def test_a_variant_may_leave_its_descent_out_and_records_it_only_when_written():
+def test_a_variant_may_leave_its_descent_out_and_records_it_unless_rejected():
     sl = slot_of(PROMPT, "person")
     fake = Skips()
     t = turn_of(sl, V.person_seeds(), 10, ask=fake, rng=random.Random(3))
@@ -1155,14 +1157,19 @@ def test_a_variant_may_leave_its_descent_out_and_records_it_only_when_written():
     system = fake.calls[0]["system"]
     assert "give the person that heritage's look" in system and 'list it under "rejected"' in system
     assert "(must appear)" not in fake.calls[0]["user"]
-def test_a_picked_descent_must_still_appear():
+
+
+def test_a_picked_descent_is_asked_for_and_one_the_writer_rejects_goes_unrecorded():
     sl = slot_of(PROMPT, "person")
     fake = Skips()
     seeds = V.person_seeds().pinned(V.Pins(descent=("Korean", "Thai")))
     assert seeds.descent_pinned
     t = turn_of(sl, seeds, 10, ask=fake, rng=random.Random(3))
-    assert t.dropped["descent missing"] == 5 and len(t.variants) == 5 and t.passed
-    assert all(v["seeds"]["descent"] in ("Korean", "Thai") for v in t.variants)
+    assert len(t.variants) == 10 and not t.dropped and t.passed     # the writer's call, never a word match
+    # a rejection says the value can't be true in this prompt: no variant of the turn keeps it
+    rejected = set(t.rejected)
+    assert rejected and not any(v["seeds"].get("descent") in rejected for v in t.variants)
+    assert all(v["seeds"]["descent"] in ("Korean", "Thai") for v in t.variants if "descent" in v["seeds"])
     assert "(must appear)" in fake.calls[0]["user"]
 
 # --------------------------------------------------------------------------- ideas per variant
@@ -1293,7 +1300,7 @@ def test_a_grandmother_is_written_with_no_gender_word_and_a_trans_one_says_so():
     assert not any("gender" in ln for ln in lines)
     # a trans grandmother's seed line says so
     pinned = V.Spec(gender="trans woman", gender_needs=V.gender_needs("trans woman", sl.words, ["woman", "trans woman"]))
-    assert pinned.gender_needs == ("trans",) and 'gender: "trans woman"' in pinned.line()
+    assert pinned.gender_needs == ("trans",) and 'gender: trans woman' in pinned.line()
     reply = _fenced([{"n": 1, "text": "a Bangladeshi grandmother wearing a turquoise cotton T-shirt and straight blue jeans", "idea": ""},
                      {"n": 2, "text": "a stocky Peruvian grandmother with ear-length hair and a gentle, weathered expression", "idea": ""},
                      {"n": 3, "text": "a White American grandmother with wavy hair and a kind, smiling face", "idea": ""}])
@@ -1303,18 +1310,10 @@ def test_a_grandmother_is_written_with_no_gender_word_and_a_trans_one_says_so():
     woman = V.Drawn([V.Spec(gender="woman", gender_needs=V.gender_needs("woman", sl.words, ["woman"]))] * 3, [])
     b = turn_of(sl, seeds, 3, ask=ask, drawn=woman)
     assert len(b.variants) == 3 and not b.dropped
+    # one written for a trans grandmother that never says so is kept: the writer's call, recorded as drawn
     trans = V.Drawn([V.Spec(gender="trans woman", gender_needs=("trans",))] * 3, [])
-    assert turn_of(sl, seeds, 3, ask=ask, drawn=trans).dropped["gender missing"] == 3
-
-
-def test_what_the_seed_line_shows_of_a_gender_passes_the_check():
-    for words, fits in (("grandmother", ["woman", "trans woman"]), ("chef", None), ("young woman", ["woman", "trans woman"]),
-                        ("person", None), ("grandfather", ["man", "trans man"])):
-        for g in ("woman", "man", "trans woman", "trans man", "non-binary person"):
-            spec = V.Spec(gender=g, gender_needs=V.gender_needs(g, words, fits))
-            shown = re.search(r'gender: "([^"]+)"', spec.line())
-            text = f"tall {shown.group(1)} {words} in a coat" if shown else f"tall {words} in a coat"
-            assert V.check(text, words, [words], spec) == "", (words, g)
+    t = turn_of(sl, seeds, 3, ask=ask, drawn=trans)
+    assert not t.dropped and all(v["seeds"]["gender"] == "trans woman" for v in t.variants)
 
 
 def test_a_gender_picked_for_a_grandmother_shows_where_it_tells_her_apart():
@@ -1517,7 +1516,7 @@ def test_events_go_out_as_each_variant_lands(tmp_path, monkeypatch):
     assert t.store.has("a" * 32)
 
 class FirstBad(FakeStreamer):
-    """Its first `bad` turns copy a mistake (the kept words broken), as a session's first slip."""
+    """Its first `bad` turns copy a mistake (markup left in every variant), as a session's first slip."""
 
     def __init__(self, bad: int = 1, **kw: Any):
         super().__init__(**kw)
@@ -1526,7 +1525,7 @@ class FirstBad(FakeStreamer):
     def reply(self, messages, max_tokens, temperature):
         text = super().reply(messages, max_tokens, temperature)
         if len(self.calls) <= self.bad:
-            text = text.replace("dominant young woman", "dominant young Maori woman")
+            text = text.replace("dominant young woman", "dominant young woman {Maori}")
         return text
 
 def test_a_bad_first_turn_is_not_logged_and_the_session_starts_again_once(tmp_path):
@@ -1535,7 +1534,7 @@ def test_a_bad_first_turn_is_not_logged_and_the_session_starts_again_once(tmp_pa
     key = "a" * 32
     assert len(w.store.variants(key)) == V.N_PERSON and len(fake.calls) == V.N_PERSON // V.TURN + 1
     t = tallies(w, key)
-    assert not t[0]["logged"] and t[0]["dropped"] == {"words not kept": 10} and not t[0]["restarted"]
+    assert not t[0]["logged"] and t[0]["dropped"] == {"markup in text": 10} and not t[0]["restarted"]
     assert all(x["logged"] and x["restarted"] for x in t[1:])
     # asked again from a fresh first turn with fresh seeds, and the failed reply is in no log
     assert not fake.calls[1]["more"] and fake.calls[1]["seeds"] != fake.calls[0]["seeds"]
@@ -1631,14 +1630,14 @@ def test_only_survivors_are_logged_renumbered(tmp_path):
     class SomeBad(FakeStreamer):
         def reply(self, messages, max_tokens, temperature):
             lines = super().reply(messages, max_tokens, temperature).splitlines()
-            return "\n".join(ln.replace("dominant young woman", "a woman") if i % 3 == 0 else ln for i, ln in enumerate(lines))
+            return "\n".join(ln.replace("dominant young woman", "dominant young woman {x}") if i % 3 == 0 else ln for i, ln in enumerate(lines))
     fake = SomeBad()
     w = written(tmp_path, slot_of(PROMPT, "person"), V.person_seeds(), fake)
     s = V.Session.of(w.store.session("a" * 32))
     replies = [m["content"] for m in s.messages if m["role"] == "assistant"]
     first = [json.loads(ln) for ln in replies[0].splitlines() if ln.startswith('{"n"')]
     assert len(first) == 6 and [o["n"] for o in first] == list(range(1, 7))   # 4 of 10 dropped
-    assert all("dominant young woman" in o["text"] for r in replies for o in map(json.loads, r.splitlines()) if "text" in o)
+    assert all("{x}" not in o["text"] for r in replies for o in map(json.loads, r.splitlines()) if "text" in o)
     assert fake.calls[1]["a"] == 7   # numbered on from the survivors
 
 def test_a_waited_for_turn_goes_ahead_of_background_turns_in_the_same_session(tmp_path):
@@ -1820,8 +1819,9 @@ def test_a_fragment_cut_at_markup_is_dropped():
     assert V.check("her", "outfit", [], V.Spec()) == "fragment"
     assert V.check("a scarf borrowed from her", "outfit", [], V.Spec()) == ""
     assert V.check("a scarf borrowed from her", "outfit", [], V.Spec(), cut=True) == "fragment"
-    # and a cut variant still holds every kept run
-    assert V.check("dominant young", "dominant young woman", ["dominant young woman"], V.Spec(), cut=True) == "words not kept"
+    # and a cut variant that lost part of the kept words is a fragment of them; uncut, it is the writer's call
+    assert V.check("dominant young", "dominant young woman", ["dominant young woman"], V.Spec(), cut=True) == "fragment"
+    assert V.check("tall young woman", "dominant young woman", ["dominant young woman"], V.Spec()) == ""
 
 def test_a_session_is_read_back_only_when_whole():
     assert not V.Session.of({}).open and not V.Session.of({"v": 1, "messages": [{"role": "system", "content": "s"}]}).open
@@ -1949,7 +1949,7 @@ def test_a_person_slots_kept_words_lead_its_seed_lines_and_every_turn_repeats_th
         assert reminder in text, name
         assert len(lead.findall(text)) == sum(1 for s in drawn.specs if s.gender_needs), name
     # the gender is still on the line, after the kept words
-    assert re.search(r'^11\. "nurse" who is "[^"]+"(?: \([^)]*\))?(?: \(must appear\))?, gender: "(?:man|woman)', texts["fork more"], re.M)
+    assert re.search(r'^11\. "nurse" who is "[^"]+"(?: \([^)]*\))?(?: \(must appear\))?, gender: (?:man|woman),', texts["fork more"], re.M)
 
 
 def test_no_keep_reminder_where_nothing_is_kept_or_no_line_names_who():
@@ -1963,15 +1963,15 @@ def test_no_keep_reminder_where_nothing_is_kept_or_no_line_names_who():
     assert V.keep_reminder(nurse, drawn) == "" and "who is" not in V.fork_more_turn(nurse, drawn, 11, V.person_seeds())
 
 
-def test_a_role_noun_with_its_gender_as_an_adjective_keeps_the_whole_turn():
-    """The docs harness on a local Qwen: every seed line of <barista> named a gender ('"barista" who
-    is "Portuguese", gender: "man"'), the writer wrote "Portuguese male barista ...", and all 40 were
-    dropped for "gender missing"; the restart was told to write "man" and dropped "barista" instead,
-    so the slot showed Couldn't vary this. A gender nobody picked never drops a variant: it is kept,
-    its gender unrecorded. Every turn tells the writer the gender is its own word, never "male"."""
+def test_a_role_noun_with_its_gender_said_in_natural_english_keeps_the_whole_turn():
+    """The docs harness on a local Qwen: every seed line of <barista> named a gender ('gender: "man"'),
+    the writer wrote "Portuguese male barista ...", and all 40 were dropped for "gender missing", so
+    the slot showed Couldn't vary this. How a variant says its gender is the writer's: every variant
+    is kept and records the gender it was given, and every turn asks for it in natural English, a
+    man as plainly as a woman, never "barista man"."""
     sl = slot_of("A young <barista> laughing behind the counter of a small Lisbon café", "person")
     drawn = V.draw_seeds(random.Random(4), V.person_seeds(), 4, sl.words)
-    assert all(s.gender in ("man", "woman") and s.gender_needs and not s.gender_required for s in drawn.specs)
+    assert all(s.gender in ("man", "woman") and s.gender_needs for s in drawn.specs)
     adjective = {"man": "male", "woman": "female"}
     lines = [{"n": i + 1, "text": f"Portuguese {adjective[s.gender]} barista in a crisp white shirt and dark apron {i}",
               "idea": ""} for i, s in enumerate(drawn.specs)]
@@ -1981,33 +1981,16 @@ def test_a_role_noun_with_its_gender_as_an_adjective_keeps_the_whole_turn():
         return reply
     b = turn_of(sl, V.person_seeds(), 4, ask=ask, drawn=drawn)
     assert len(b.variants) == 4 and not b.dropped and b.passed
-    assert all("gender" not in v["seeds"] and v["seeds"]["unsaid"] == "gender" for v in b.variants)
-    assert b.genders["left out"] == 4
-    # Still drawn unasked: a variant written for a trans woman pick, cleared since, stays out of ordinary draws.
-    from prompt_programs import variant_pools as P
-    trans = {"text": "trans woman barista with a buzz cut", "seeds": {"gender": "trans woman"}}
-    assert [v["text"] for v in P.drawable([*b.variants, trans], P.Choice())] == [v["text"] for v in b.variants]
-    # One that says it as its own word records it.
-    said = _fenced([{"n": 1, "text": f"Portuguese {drawn.specs[0].gender}, a barista with a trimmed beard", "idea": ""}])
-
-    async def ask_said(*a, **k):
-        return said
-    one = V.Drawn(drawn.specs[:1], [])
-    b = turn_of(sl, V.person_seeds(), 1, ask=ask_said, drawn=one)
-    assert b.variants[0]["seeds"]["gender"] == drawn.specs[0].gender and not b.genders
-    # Every turn says how to write it, and the retry after a picked gender left out keeps the role noun.
+    assert [v["seeds"]["gender"] for v in b.variants] == [s.gender for s in drawn.specs]
+    # the seed line gives the gender unquoted, and every turn asks for natural English beside the kept words
+    assert all(re.search(r'gender: (?:man|woman)(?:,|$)', s.line()) for s in drawn.specs)
     for text in (V.first_turn(sl, drawn, V.person_seeds())[1]["content"], V.fork_first_turn(sl, drawn, V.person_seeds()),
                  V.more_turn(drawn, 5, V.person_seeds(), slot=sl), V.fork_more_turn(sl, drawn, 5, V.person_seeds())):
-        assert 'never as "male" or "female" before "barista"' in text
-    note = V.retry_note(sl, {"gender missing": 40})
-    assert '"barista"' in note and "never in their place" in note
-
-
-def test_a_picked_gender_left_out_still_drops_the_variant():
-    sl = slot_of("A young <barista> laughing behind the counter of a small Lisbon café", "person")
-    spec = V.Spec(gender="woman", gender_needs=("woman",), gender_required=True)
-    assert V.check("Portuguese female barista in a navy blouse", sl.words, ["barista"], spec) == "gender missing"
-    assert V.check("Portuguese woman, a barista in a navy blouse", sl.words, ["barista"], spec) == ""
+        assert "says the whole of the gender its line gives" in text and "never in place of them" in text
+        assert '"male"' in text and '"trans man"' in text and '"barista man" or "man barista"' in text
+    rule = next(x for x in vocabulary().kind("person").seed_rules if x.startswith("gender:"))
+    assert "a man as plainly as a woman" in rule and '"barista man"' in rule
+    assert V.retry_note(sl, {"gender missing": 40}) == ""   # no such drop any more: nothing to mend
 
 
 # --------------------------------------------------------------------------- review round 1
@@ -2073,3 +2056,26 @@ def test_a_top_up_waiting_on_the_pool_asks_nothing_once_it_stands_as_written(tmp
     w = run(go())
     assert key in w._as_written
     assert len(fake.calls) == 2, "the queued top-up asked after the pool stood as written"
+
+
+def test_a_late_rejected_line_takes_its_seed_off_variants_already_kept(tmp_path):
+    """A fork turn writes its "rejected" line last, after the variants were stored as they landed:
+    the turn takes the rejected seed off them, and the pool applies it with the stored records."""
+    sl = slot_of(PROMPT, "person")
+    drawn = V.Drawn([V.Spec(descent="Korean"), V.Spec(descent="Thai")], [])
+    reply = "\n".join([json.dumps({"n": 1, "text": "tall Korean dominant young woman", "idea": ""}),
+                       json.dumps({"n": 2, "text": "lanky dominant young woman in a blazer", "idea": ""}),
+                       json.dumps({"rejected": ["Thai"]})])
+
+    async def ask(*a, **k):
+        return reply
+    t = turn_of(sl, V.person_seeds(), 2, ask=ask, drawn=drawn)
+    assert [v["seeds"].get("descent") for v in t.variants] == ["Korean", None]
+    assert t.unseeded == {"lanky dominant young woman in a blazer": ["descent"]}
+    assert dict(t.descents) == {"seeded": 2, "written": 1}
+    store = P.VariantStore(tmp_path)
+    key = "d" * 32
+    store.append(key, {"batch": 0, "variants": [{"text": v["text"], "seeds": {"descent": d.descent}}
+                                                for v, d in zip(t.variants, drawn.specs)]})
+    store.append(key, {"batch": 0, "variants": [], "unseeded": t.unseeded})
+    assert [v["seeds"].get("descent") for v in store.variants(key)] == ["Korean", None]

@@ -105,14 +105,14 @@ def test_one_things_record_gives_plain_seeds():
 def test_the_writer_is_told_it_is_that_same_thing_with_its_words_as_typed():
     sl = slot_of(SHOP_PROMPT, kind="free", category="")
     one = V.Slot(words=sl.words, prompt=sl.prompt, span=sl.span, kind="free", one=True)
-    assert one.keep() == ["abandoned McDonald’s"] and sl.keep() == ["abandoned mcdonald's"]
+    assert one.keep() == ["abandoned McDonald’s"] and sl.keep() == ["abandoned McDonald's"]
     d = V.draw_seeds(random.Random(2), V.Seeds(one=True), 10, one.words)
     msg = V.messages(one, d, V.Seeds(one=True))[1]["content"]
     assert 'contains exactly "abandoned McDonald’s", with the same spelling and capitals' in msg
     assert "Never a substitute for it, another one of its kind" in msg and "plus a few words of its own" in msg and "Category word" not in msg
     assert "No category word" not in msg and "Seeds, one line per variant" not in msg
     kind = V.messages(sl, d, V.Seeds())[1]["content"]
-    assert "names one specific thing" not in kind and 'No category word: every variant contains exactly these words: "abandoned mcdonald\'s"' in kind
+    assert "names one specific thing" not in kind and 'No category word: every variant contains exactly these words: "abandoned McDonald\'s"' in kind
 
 
 def test_one_person_is_told_to_stay_who_they_are_and_gets_no_family_note():
@@ -143,7 +143,7 @@ def test_kept_runs_as_typed():
     assert V.kept_chunks("the Eiffel Tower", exact=True) == ["Eiffel Tower"]
     assert V.kept_chunks("Tatsumaki from OnePunchMan", exact=True) == ["Tatsumaki from OnePunchMan"]
     assert V.kept_chunks("1girl", exact=True) == ["1girl"]
-    assert V.kept_chunks("Central Park") == ["central park"]   # a kind's runs: lowercased words, as before
+    assert V.kept_chunks("Central Park") == ["Central Park"]   # a kind's runs: its words with the capitals typed
 
 
 # --------------------------------------------------------------------------- end to end
