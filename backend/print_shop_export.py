@@ -119,7 +119,7 @@ async def scalable_print_pdf(session: AsyncSession, item: MediaItem, loaded, *, 
 
     bundle = loaded.bundle
     if not bundle.get("physical"):
-        raise PrintShopError("Only prints with a physical size (inches or millimeters) export for a print shop")
+        raise PrintShopError("Only prints with a physical size (inches or millimeters) export as a press-ready PDF")
     bleed = print_shop.DEFAULT_BLEED_IN if bleed_in is None else float(bleed_in)
     print_shop.bleed_points(bleed)
     dpi = DEFAULT_PRINT_DPI if dpi is None else float(dpi)

@@ -258,6 +258,13 @@
       <ScalableControls :item="controlsItem" :columns="controlsPlace.columns" :chat-id="chatId ?? null" pin-save @saved="$emit('controls-saved', $event)" />
     </div>
     </div>
+    <!-- A print downloads the way the viewer exports it: at a size you pick. -->
+    <ExportModal
+      :show="!!exportItem"
+      :media-ids="exportItem ? [exportItem.id] : []"
+      :media-items="exportItem ? [exportItem] : []"
+      @close="exportItem = null"
+    />
   </div>
 </template>
 
@@ -287,6 +294,8 @@ import { useDesktopDownload } from '../../composables/useDesktopDownload'
 import { MediaImage } from '../media'
 import IconButton from '../ui/IconButton.vue'
 import ScalableControls from '../scalable/ScalableControls.vue'
+import ExportModal from '../ExportModal.vue'
+import { isScalableImage } from '../../utils/scalableImage'
 import { controlsPreviewUrl, useScalableControls } from '../../composables/useScalableControls'
 import ControlCompare from '../scalable/ControlCompare.vue'
 import ControlRenderBar from '../scalable/ControlRenderBar.vue'
@@ -706,6 +715,8 @@ function onOverflowClick(event?: MouseEvent) {
 }
 
 const { downloadFromResponse, downloadUrl } = useDesktopDownload()
+// The print the Export dialog is open for; null when it's closed.
+const exportItem = ref<Record<string, any> | null>(null)
 
 async function downloadRevision() {
   const rev = props.viewedRevision
@@ -730,6 +741,15 @@ async function downloadRevision() {
       if (!joined) addToast(error?.response?.data?.detail || 'Could not save', 'error')
       return
     }
+  }
+  // A print's file is a preview; it exports at full size from its program.
+  if (isScalableImage(rev)) {
+    try {
+      exportItem.value = await getMediaItem(mediaId)
+    } catch {
+      addToast('Could not open Export. Please try again.', 'error')
+    }
+    return
   }
   downloadUrl(getMediaFileUrl(mediaId), rev.filename || `${base}.${rev.file_format}`)
 }

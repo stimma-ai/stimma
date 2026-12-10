@@ -58,16 +58,18 @@ export interface ApiKeyKind {
   keyUrl: string
   /** Hundreds of models; each is checked before it can be on. */
   openCatalog: boolean
+  /** The AI a fixed service's key runs, by the name people call it ("Claude"). */
+  ai?: string
 }
 
 export const API_KEY_KINDS: ApiKeyKind[] = [
   { id: 'openrouter', name: 'OpenRouter', description: 'Hundreds of models with one key.', keyHelp: 'Create or manage keys in your OpenRouter account.', keyUrl: 'https://openrouter.ai/settings/keys', openCatalog: true },
   { id: 'together', name: 'Together AI', description: '', keyHelp: 'Create or manage keys in your Together AI account.', keyUrl: 'https://api.together.ai/settings/api-keys', openCatalog: true },
   { id: 'fireworks', name: 'Fireworks AI', description: '', keyHelp: 'Create or manage keys in your Fireworks AI account.', keyUrl: 'https://app.fireworks.ai/settings/users/api-keys', openCatalog: true },
-  { id: 'openai', name: 'OpenAI API key', description: '', keyHelp: 'Create or manage keys in the OpenAI Platform.', keyUrl: 'https://platform.openai.com/api-keys', openCatalog: false },
-  { id: 'anthropic', name: 'Anthropic API key', description: '', keyHelp: 'Create or manage keys in the Claude Console.', keyUrl: 'https://platform.claude.com/settings/keys', openCatalog: false },
-  { id: 'google', name: 'Gemini API key', description: '', keyHelp: 'Create or manage keys in Google AI Studio.', keyUrl: 'https://aistudio.google.com/app/apikey', openCatalog: false },
-  { id: 'xai', name: 'xAI API key', description: '', keyHelp: 'Create or manage keys in the xAI Console.', keyUrl: 'https://console.x.ai/', openCatalog: false },
+  { id: 'openai', name: 'OpenAI API key', description: '', keyHelp: 'Create or manage keys in the OpenAI Platform.', keyUrl: 'https://platform.openai.com/api-keys', openCatalog: false, ai: 'GPT' },
+  { id: 'anthropic', name: 'Anthropic API key', description: '', keyHelp: 'Create or manage keys in the Claude Console.', keyUrl: 'https://platform.claude.com/settings/keys', openCatalog: false, ai: 'Claude' },
+  { id: 'google', name: 'Gemini API key', description: '', keyHelp: 'Create or manage keys in Google AI Studio.', keyUrl: 'https://aistudio.google.com/app/apikey', openCatalog: false, ai: 'Gemini' },
+  { id: 'xai', name: 'xAI API key', description: '', keyHelp: 'Create or manage keys in the xAI Console.', keyUrl: 'https://console.x.ai/', openCatalog: false, ai: 'Grok' },
 ]
 
 export function apiKeyKind(kind: string): ApiKeyKind | null {

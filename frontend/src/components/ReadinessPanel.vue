@@ -98,14 +98,15 @@ const panelVisible = ref(false)
 const stepIndex = computed(() => (step.value === 'ai' ? 0 : 1))
 
 /**
- * The AI that's connected, by the name step 2 gives it: the plan, the
- * service an API key is for, or "Your AI" for local models. '' when none.
+ * The AI that's connected, by the name step 2 gives it: the plan, the AI an
+ * API key runs ("Claude" for an Anthropic key), or "Your AI" for local models
+ * and keys to services that offer many AIs. '' when none.
  */
 const aiName = computed(() => {
   const plan = PLAN_KINDS.find(kind => plans.connections[kind]?.state === 'connected')
   if (plan) return PLAN_VENDORS[plan].name
   const key = keyed.providers.find(isKeyConnected)
-  if (key) return (apiKeyKind(key.kind)?.name || key.name).replace(/ API key$/, '')
+  if (key) return apiKeyKind(key.kind)?.ai || 'Your AI'
   const localReady = local.providers.some(server => server.enabled !== false && server.models.some(model => model.enabled && model.last_test_passed && model.served !== false))
   if (localReady || readiness.value?.has_agent_llm) return 'Your AI'
   return ''

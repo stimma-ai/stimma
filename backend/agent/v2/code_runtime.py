@@ -1123,7 +1123,7 @@ class StimmaLibraryAPI:
         named after the export so the manifest sits beside the files.
 
         Prints with a physical size and layouts also take ``"print-pdf"``: a
-        print-shop PDF at the trim size plus bleed with crop marks (options
+        press-ready PDF at the trim size plus bleed with crop marks (options
         ``bleed=`` in inches, default 0.125; ``crop_marks=``; ``dpi=`` 300 or
         600 for prints).
         """
@@ -1178,7 +1178,7 @@ class StimmaLibraryAPI:
 
             if await load_print_edits(self._sdk.session, item.id, get_current_profile()) is not None:
                 raise ValueError(
-                    "This print has edits from the image editor, so it can't be exported for a print shop yet. "
+                    "This print has edits from the image editor, so it can't be exported as a press-ready PDF yet. "
                     "Re-render it with stimma.draw (fold the edits into the program) and export that."
                 )
             try:

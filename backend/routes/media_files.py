@@ -2310,7 +2310,7 @@ async def get_layout_html(
 
 
 async def _print_shop_response(session: AsyncSession, media_id: int, build) -> StreamingResponse:
-    """Builds a print-shop PDF with ``build()`` and sends it as a download."""
+    """Builds a press-ready PDF with ``build()`` and sends it as a download."""
     from media_actions import EXPORTED, record_and_commit
     from print_shop import PrintShopError
     from scalable_image_worker import ScalableImageTimeoutError, ScalableImageWorkerError
@@ -2324,7 +2324,7 @@ async def _print_shop_response(session: AsyncSession, media_id: int, build) -> S
         raise HTTPException(status_code=504, detail="Export timed out. Try a lower resolution.")
     except ScalableImageWorkerError as exc:
         log.warning("Print-shop export failed", media_id=media_id, error_type=exc.error_type, error=str(exc))
-        raise HTTPException(status_code=422, detail="Unable to render this print for a print shop.")
+        raise HTTPException(status_code=422, detail="Unable to make a press-ready PDF of this print.")
     await record_and_commit(session, EXPORTED, [media_id])
     return StreamingResponse(
         io.BytesIO(result.data),
@@ -2563,7 +2563,7 @@ async def export_scalable_image(
 
         if await load_print_edits(session, media_id, get_current_profile()) is not None:
             raise HTTPException(status_code=409, detail="This print has edits from the image editor, "
-                                                        "so it can't be exported for a print shop yet.")
+                                                        "so it can't be exported as a press-ready PDF yet.")
         loaded = await load_scalable_source_or_http(session, media_id)
         return await _print_shop_response(
             session, media_id,

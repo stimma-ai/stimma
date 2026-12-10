@@ -17,6 +17,8 @@ export const BUILTIN_TOOL_DISPLAY_NAMES: Record<string, string> = {
   'builtin:darkroom-develop': 'Develop',
   'builtin:darkroom-color-grade': 'Color Grade',
   'builtin:darkroom-lens': 'Lens & Optics',
+  // Prints (drawn by the agent) record this id; the media type is "print".
+  scalable_image: 'Print',
 }
 
 export interface ToolLikeRecord {

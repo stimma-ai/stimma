@@ -278,6 +278,23 @@ test('editor and agent-edit steps offer no "use these settings"', () => {
   assert.equal(composed.steps[0].settings, null)
 })
 
+test('a print reads "Print", lists its own values but not its render internals, and has no tool to reopen', () => {
+  const prov = buildProvenance({
+    id: 70,
+    generation_metadata: {
+      tool_id: 'scalable_image',
+      task_type: 'scalable_image',
+      seed: 0,
+      parameters: { t: 0, program_name: 'thank_you_card', dpi: 150, message: 'Thank you' },
+    },
+  })
+  assert.equal(prov.steps[0].tool, 'Print')
+  const keys = prov.steps[0].facts.map(f => f.key)
+  assert.ok(keys.includes('message') && keys.includes('seed'))
+  for (const internal of ['t', 'program_name', 'dpi']) assert.ok(!keys.includes(internal), internal)
+  assert.equal(prov.steps[0].settings, null)
+})
+
 test('an agent edit of one file reads "Edited by agent"', () => {
   const prov = buildProvenance({
     id: 60,

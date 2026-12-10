@@ -264,8 +264,22 @@ test('an API key ends on "<service> connected", with no model list', async t => 
   await expect(row).toContainText('Connected')
   await page.getByRole('button', { name: 'Done' }).click()
   await page.getByTestId('setup-continue').click()
-  await expect(page.getByTestId('setup-ready-title')).toHaveText('Together AI is ready')
-  await expect(page.getByText('Tell Together AI what you want to make.')).toBeVisible()
+  // Together AI serves many AIs, so step 2 names none of them.
+  await expect(page.getByTestId('setup-ready-title')).toHaveText('Your AI is ready')
+  await expect(page.getByText('Tell it what you want to make.')).toBeVisible()
+})
+
+test('an Anthropic key names the AI it runs, not the service', async t => {
+  const { page } = await boot(t)
+  await page.getByTestId('setup-key').click()
+  await page.getByTestId('setup-key-kind-anthropic').click()
+  await page.getByTestId('setup-key-input').fill('sk-ant-secret')
+  await page.getByTestId('setup-key-connect').click()
+  await expect(page.getByTestId('setup-key-done')).toContainText('Anthropic connected')
+  await page.getByRole('button', { name: 'Done' }).click()
+  await page.getByTestId('setup-continue').click()
+  await expect(page.getByTestId('setup-ready-title')).toHaveText('Claude is ready')
+  await expect(page.getByText('Tell Claude what you want to make.')).toBeVisible()
 })
 
 test('Claude: the tile installs, signs in and closes into a connected tile; clicking it shows Sign out', async t => {
