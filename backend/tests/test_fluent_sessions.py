@@ -528,26 +528,12 @@ class TestFoldedSeedNarrowing:
         # Folded narrowing note lives in the user turn so the system prompt stays cacheable
         assert variants.FOLDED_NARROWING_NOTE in sent[1]["content"]
 
-        # Unpinned gender and folded each seed rejected by writer -> waived when exact seed values are rejected
-        spec_unpinned = variants.Spec(
-            gender="man",
-            gender_needs=("man",),
-            gender_required=False,
-            folded=True,
-            each=(("outfit", "tuxedo", True),),
-        )
-        assert variants.check("a smiling woman barista pouring espresso", "barista", [], spec_unpinned,
+        # What a variant says of its seeds is the writer's call: the check never drops it for one,
+        # and a seed it rejected goes unrecorded (write_turn).
+        spec = variants.Spec(gender="man", gender_needs=("man",), folded=True, each=(("outfit", "tuxedo", True),))
+        assert variants.check("a smiling woman barista pouring espresso", "barista", [], spec,
                               rejected=["man", "tuxedo"]) == ""
-
-        # Pinned gender is NEVER waived even if listed in rejected
-        spec_pinned = variants.Spec(
-            gender="man",
-            gender_needs=("man",),
-            gender_required=True,
-            folded=True,
-        )
-        assert variants.check("a smiling woman barista pouring espresso", "barista", [], spec_pinned,
-                              rejected=["man"]) == "gender missing"
+        assert variants.check("a smiling woman barista pouring espresso", "barista", [], spec) == ""
 
 
 # ---------------------------------------------------------------------------

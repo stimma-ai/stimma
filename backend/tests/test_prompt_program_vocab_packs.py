@@ -205,7 +205,7 @@ def test_a_creature_draws_by_its_rules(pack, monkeypatch):
     assert "This part is a creature of the Vael's world" in user
     hide = dict((label, value) for label, value, _ in s.each)["hide"]
     assert V.check(f"{s.core} with {hide}", "mount", slot.keep(), s) == ""
-    assert V.check(f"{s.core} with a plain coat", "mount", slot.keep(), s) == "hide missing"
+    assert V.check(f"{s.core} with a plain coat", "mount", slot.keep(), s) == ""   # the writer's call, never a word match
 
 
 def test_improve_is_told_of_the_creature(pack):

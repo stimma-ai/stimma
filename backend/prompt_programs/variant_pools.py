@@ -279,11 +279,17 @@ class VariantStore:
         and local judge "judge"/"quarantined" fields); the first of two texts that differ only in
         case and spacing wins. A text the user removed is never in it."""
         seen: set = set(self.removed(key))
+        records = self.batches(key)
+        # Seeds the writer rejected after the variant landed (a turn's tally: its "unseeded").
+        unseeded: Dict[str, set] = {}
+        for rec in records:
+            for t, labels in (rec.get("unseeded") or {}).items():
+                unseeded.setdefault(t, set()).update(labels or ())
         meta = self._read_judge_meta(key)
         jscores = meta.get("scores") or {}
         qmap = meta.get("quarantined") or {}
         out: List[Dict[str, Any]] = []
-        for rec in self.batches(key):
+        for rec in records:
             turn = rec.get("turn")
             for v in rec.get("variants") or []:
                 if not isinstance(v, dict) or not isinstance(v.get("text"), str) or not v["text"].strip():
@@ -292,7 +298,8 @@ class VariantStore:
                 if n in seen:
                     continue
                 seen.add(n)
-                item: Dict[str, Any] = {"text": v["text"], "seeds": dict(v.get("seeds") or {}), "batch": rec.get("batch")}
+                seeds = {k: x for k, x in (v.get("seeds") or {}).items() if k not in unseeded.get(n.lower(), ())}
+                item: Dict[str, Any] = {"text": v["text"], "seeds": seeds, "batch": rec.get("batch")}
                 if isinstance(turn, int) and not isinstance(turn, bool):
                     item["turn"] = turn
                 if v.get("typical"):
@@ -817,11 +824,9 @@ def unasked(variants: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     from prompt_programs.variants import opt_in_who
     opt = opt_in_who()
     said = [str((v.get("seeds") or {}).get("gender") or "") for v in variants]
-    # A variant that left its unasked gender unsaid (seeds "unsaid": "gender") is one drawn unasked too.
-    usual = [bool(g and g not in opt) or (v.get("seeds") or {}).get("unsaid") == "gender" for v, g in zip(variants, said)]
-    if not any(usual):
+    if not any(g and g not in opt for g in said):
         return list(variants)
-    return [v for v, g, u in zip(variants, said, usual) if u or g not in opt]
+    return [v for v, g in zip(variants, said) if g not in opt]
 
 
 def pick(variants: Sequence[Dict[str, Any]], uses: Dict[str, int], choice: Choice, rng: random.Random, words: str,
@@ -1274,7 +1279,7 @@ class PoolWriter:
                             seconds=turn.seconds, first=turn.first, streamed=turn.streamed, logged=logged,
                             restarted=restarted, **({"error": turn.error} if turn.error else {}),
                             **({"descents": dict(turn.descents)} if turn.descents else {}),
-                            **({"genders": dict(turn.genders)} if turn.genders else {}))
+                            **({"unseeded": dict(turn.unseeded)} if turn.unseeded else {}))
 
     def _quota(self, job: Job, have: Sequence[Dict[str, Any]]) -> int:
         """How many variants a write asks for."""
