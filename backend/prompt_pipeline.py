@@ -630,6 +630,8 @@ async def _improve_with_verbatim_protection(
                 )
                 continue
             candidate = unmarked
+        if h3_task is not None:
+            candidate = _h3_drop_text_after_opening_line(candidate, h3_task)
         problem = (
             _h3_context_ir_problem(
                 candidate,
@@ -827,6 +829,24 @@ def _valid_h3_context_ir(
     return _h3_context_ir_problem(
         prompt, task, duration, reference_manifest, source_prompt=source_prompt
     ) is None
+
+
+_H3_OPENING_LINE_TASKS = {"i2va", "fl2va", "l2va"}
+
+
+def _h3_drop_text_after_opening_line(prompt: str, task: str) -> str:
+    """Keep only the opening line before integrated_multimodal_description:.
+
+    The H3 layout allows nothing between the two; whatever lands there is the
+    model copying its own instructions, so drop it rather than send it to H3."""
+    if task not in _H3_OPENING_LINE_TASKS:
+        return prompt
+    stripped = prompt.strip()
+    opening, _, rest = stripped.partition("\n")
+    field = rest.find("integrated_multimodal_description:")
+    if field < 0 or not rest[:field].strip():
+        return prompt
+    return f"{opening.rstrip()}\n\n{rest[field:]}"
 
 
 def _h3_context_ir_problem(

@@ -477,6 +477,16 @@ def _h3_pins_guidance(seconds: float, reference_manifest: Optional[List[Dict[str
     )
 
 
+def _h3_opening_line(line: str, fill: str = "") -> str:
+    """The required first line, last and set apart. Instructions written right
+    under it read as more of the line, and the model copied them into prompts."""
+    return (
+        "\n\nThe prompt you write MUST begin with the opening line below, then one blank line, then "
+        "integrated_multimodal_description:. Copy only that one line; nothing in these instructions "
+        "goes into the prompt." + (f" {fill}" if fill else "") + "\n\n" + line
+    )
+
+
 def _h3_task_guidance(
     task: Optional[str],
     duration: Optional[float],
@@ -524,33 +534,36 @@ def _h3_task_guidance(
         return guidance
     if task == "i2va":
         return (
-            "This is I2VA. The output MUST begin with this exact line, followed by one blank line:\n"
-            "For the target video, at 0.00 seconds into the target video, <Picture 1> "
-            "(from [Shot 1]) is fully referenced.\n"
-            "Picture 1 already sets the style, the subjects, the place, the colors and the composition. "
-            "Start Shot 1 from it by referring to what it shows, as in \"the woman in Picture 1\", "
-            "then describe what changes from it: action onset, continuous development, and the result "
-            "or reaction, and how the camera behaves. " + _H3_DONT_REDESCRIBE + pins
+            "This is I2VA. Picture 1 already sets the style, the subjects, the place, the colors and the "
+            "composition. Start Shot 1 from it by referring to what it shows, as in \"the woman in "
+            "Picture 1\", then describe what changes from it: action onset, continuous development, and "
+            "the result or reaction, and how the camera behaves. " + _H3_DONT_REDESCRIBE + pins
+            + _h3_opening_line(
+                "For the target video, at 0.00 seconds into the target video, <Picture 1> "
+                "(from [Shot 1]) is fully referenced."
+            )
         )
     if task == "fl2va":
         return (
-            "This is FL2VA. Prefer one continuous shot unless the user explicitly requests cuts. The "
-            "output MUST begin with an alignment line in exactly this form, followed by one blank line:\n"
-            "How the reference pictures align with the target video — Picture 1 (from Shot 1) aligns "
-            f"with the 0.00-second mark of the target video; Picture 2 (from Shot N) aligns with the {end_time}-second mark of the target video.\n"
-            "Replace N with the actual final shot number (normally 1). Describe the observable path from "
-            "Picture 1 through intermediate changes until pose, objects, composition, camera, and lighting "
-            "land on Picture 2 at the end; do not merely describe two static images. "
-            + _H3_DONT_REDESCRIBE + pins
+            "This is FL2VA. Prefer one continuous shot unless the user explicitly requests cuts. Describe "
+            "the observable path from Picture 1 through intermediate changes until pose, objects, "
+            "composition, camera, and lighting land on Picture 2 at the end; do not merely describe two "
+            "static images. " + _H3_DONT_REDESCRIBE + pins
+            + _h3_opening_line(
+                "How the reference pictures align with the target video — Picture 1 (from Shot 1) aligns "
+                f"with the 0.00-second mark of the target video; Picture 2 (from Shot N) aligns with the {end_time}-second mark of the target video.",
+                "Replace N with the actual final shot number (normally 1).",
+            )
         )
     if task == "l2va":
         return (
-            "This is L2VA. The output MUST begin with an alignment line in exactly this form, followed by one blank line:\n"
-            "How the reference pictures align with the target video — <Picture 1> (from [Shot N]) "
-            f"aligns with the {end_time}-second mark of the target video.\n"
-            "Replace N with the actual final shot number. Infer a plausible preceding state and describe "
-            "a continuous path that converges on Picture 1's exact final composition. "
-            + _H3_DONT_REDESCRIBE + pins
+            "This is L2VA. Infer a plausible preceding state and describe a continuous path that "
+            "converges on Picture 1's exact final composition. " + _H3_DONT_REDESCRIBE + pins
+            + _h3_opening_line(
+                "How the reference pictures align with the target video — <Picture 1> (from [Shot N]) "
+                f"aligns with the {end_time}-second mark of the target video.",
+                "Replace N with the actual final shot number.",
+            )
         )
     return (
         "This is T2VA. Do not add an image-alignment instruction; begin directly with "

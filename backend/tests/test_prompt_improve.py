@@ -297,6 +297,15 @@ def test_h3_task_guidance_uses_exact_alignment_and_duration():
     assert "6.50-second mark" in l2va
 
 
+@pytest.mark.parametrize("task", ["i2va", "fl2va", "l2va"])
+def test_h3_opening_line_is_the_last_line_of_the_task_guidance(task):
+    # Instructions written under the opening line were copied into prompts as
+    # if they were part of it.
+    guidance = _h3_task_guidance(task, 8)
+    last = guidance.rstrip().rsplit("\n", 1)[-1]
+    assert last.startswith(("For the target video", "How the reference pictures align"))
+
+
 def test_h3_reference_guidance_preserves_exact_model_order_and_roles():
     manifest = [
         {"label": "Picture 1", "kind": "image", "index": 0},

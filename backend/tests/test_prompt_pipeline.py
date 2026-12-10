@@ -1138,3 +1138,24 @@ class TestModelReplyFallbacks:
             {"translate": {"enabled": True, "language": "zh-Hans"}},
         )
         assert out == "a red fox in the snow"
+
+
+def test_h3_text_echoed_under_the_opening_line_is_dropped():
+    import prompt_pipeline as pp
+
+    opening = (
+        "For the target video, at 0.00 seconds into the target video, <Picture 1> "
+        "(from [Shot 1]) is fully referenced."
+    )
+    body = (
+        "integrated_multimodal_description: [Shot 1] The woman in Picture 1 turns.\n"
+        "overall_soundscape: N/A\nnon_diegetic_music: N/A"
+    )
+    echoed = (
+        f"{opening}\nPicture 1 already sets the style, the subjects, the place.\n\n"
+        "Do not describe what the pictures show.\n\n" + body
+    )
+    assert pp._h3_drop_text_after_opening_line(echoed, "i2va") == f"{opening}\n\n{body}"
+    clean = f"{opening}\n\n{body}"
+    assert pp._h3_drop_text_after_opening_line(clean, "i2va") == clean
+    assert pp._h3_drop_text_after_opening_line(body, "t2va") == body
