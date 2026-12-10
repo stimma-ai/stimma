@@ -11,6 +11,8 @@
     :src="imageSrc"
     :alt="alt"
     :contain="contain"
+    :intrinsic-width="pixelWidth"
+    :intrinsic-height="pixelHeight"
     :background-class="backgroundClass"
     :has-alpha="hasAlpha"
     :container-class="containerClass"

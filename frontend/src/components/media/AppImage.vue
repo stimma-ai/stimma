@@ -118,6 +118,13 @@ interface Props {
   alt?: string
   /** Use object-contain (fit whole image). Default is object-cover (fill, may crop). */
   contain?: boolean
+  /**
+   * Known pixel size of the picture (e.g. media width/height). Contain mode
+   * shapes its box from these until the image itself has loaded, so the
+   * first frame already has the right aspect.
+   */
+  intrinsicWidth?: number | null
+  intrinsicHeight?: number | null
   /** Override the letterbox, loading, and error matte for the hosting viewer. */
   backgroundClass?: string
   /**
@@ -237,8 +244,9 @@ function withRetryParam(src: string, attempt: number): string {
 // (and upscales small thumbnails) while preserving aspect and keeping the
 // checker exactly behind the content. Measured only in contain mode.
 const contentStyle = computed(() => {
-  const nw = naturalWidth.value
-  const nh = naturalHeight.value
+  const hinted = !naturalWidth.value || !naturalHeight.value
+  const nw = hinted ? (props.intrinsicWidth || 0) : naturalWidth.value
+  const nh = hinted ? (props.intrinsicHeight || 0) : naturalHeight.value
   const cw = containerWidth.value
   const ch = containerHeight.value
   if (nw && nh && cw && ch) {
@@ -272,7 +280,12 @@ onMounted(() => {
   })
   // Only contain mode needs container measurements; cover mode fills via
   // object-cover, so we avoid attaching observers to the (many) grid images.
-  if (!props.contain || !containerRef.value || typeof ResizeObserver === 'undefined') return
+  if (!props.contain || !containerRef.value) return
+  // Measure now so the first painted frame is sized; the observer's first
+  // callback only lands a frame later.
+  containerWidth.value = containerRef.value.clientWidth
+  containerHeight.value = containerRef.value.clientHeight
+  if (typeof ResizeObserver === 'undefined') return
   resizeObserver = new ResizeObserver((entries) => {
     const rect = entries[0]?.contentRect
     if (rect) {
@@ -353,10 +366,12 @@ watch(sourceForLoad, (nextSrc) => {
   const preload = new Image()
   preload.onload = () => {
     if (requestId !== preloadRequestId) return
-    naturalWidth.value = preload.naturalWidth
-    naturalHeight.value = preload.naturalHeight
     const finish = () => {
       if (requestId !== preloadRequestId) return
+      // The new size lands with the new picture: setting it earlier would
+      // reshape the box while the previous picture is still in it.
+      naturalWidth.value = preload.naturalWidth
+      naturalHeight.value = preload.naturalHeight
       displaySrc.value = normalizedSrc
       loaded.value = true
       error.value = false

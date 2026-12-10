@@ -8,6 +8,9 @@
         :thumbnail="false"
         :contain="true"
         :has-alpha="media.has_alpha"
+        :pixel-width="media.width"
+        :pixel-height="media.height"
+        preserve-previous-on-src-change
         container-class="w-full h-full"
       />
     </div>
