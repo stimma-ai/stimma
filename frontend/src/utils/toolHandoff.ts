@@ -160,6 +160,15 @@ export function planToolHandoff({
   return { eligible: true, taskType, mediaTypes: resolvedTypes, count: selectionCount }
 }
 
+/**
+ * Does this media record need fetching before a handoff? Views pass partial
+ * records (the Upload page's slideshow has no file_path), and the handoff
+ * reads the payload's format and path.
+ */
+export function needsFullMediaRecord(item: number | { file_format?: string; file_path?: string }): boolean {
+  return typeof item === 'number' || !item.file_format || !item.file_path
+}
+
 export class ToolHandoffError extends Error {
   constructor(message: string) {
     super(message)

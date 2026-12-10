@@ -9,7 +9,7 @@ import {
 } from '../utils/toolSchemaUtils'
 import { makeToolDbKey } from '../utils/storageKeys'
 import { getMediaType } from '../utils/mediaTypes'
-import { planToolHandoff, ToolHandoffError } from '../utils/toolHandoff'
+import { needsFullMediaRecord, planToolHandoff, ToolHandoffError } from '../utils/toolHandoff'
 import { targetedCount } from '../utils/toolInputSlots'
 import { useWorkspaceTabs, toolInstanceScopedId, toolInstanceRoute } from './useWorkspaceTabs'
 import { useProvidersApi } from './useProvidersApi'
@@ -91,7 +91,7 @@ export function useSendToTool() {
     // Normalize to an array of full MediaItem records (fetching any bare IDs).
     const fetchItem = async (v: number | MediaItem): Promise<MediaItem> => {
       const mediaId = typeof v === 'number' ? v : (v.media_id ?? v.id)
-      if (typeof v === 'number' || !v.file_format) {
+      if (needsFullMediaRecord(v)) {
         return (await axios.get(`/api/media/${mediaId}`)).data
       }
       // Asset browser projections deliberately use id=asset_id. Everything in

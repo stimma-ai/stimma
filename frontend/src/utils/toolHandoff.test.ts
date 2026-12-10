@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { planToolHandoff } from './toolHandoff.ts'
+import { needsFullMediaRecord, planToolHandoff } from './toolHandoff.ts'
 import { convertMaskPixels } from './maskFormat.ts'
 
 function tool(overrides: Record<string, unknown> = {}) {
@@ -197,4 +197,12 @@ test('an element goes to any tool with a prompt, as ToolView shows its Elements 
   // The full schema answers the same.
   assert.equal(planToolHandoff({ tool: { task_type: 'text-to-image', parameter_schema: { properties: { prompt: {} } } }, mediaTypes: ['element'], count: 1 }).eligible, true)
   assert.equal(planToolHandoff({ tool: withPrompt('text-to-image'), mediaTypes: ['element', 'image'], count: 2 }).eligible, false)
+})
+
+test('fetches the full media record when a view passes one without a path', () => {
+  // The Upload page's slideshow items carry a format but no file_path.
+  assert.equal(needsFullMediaRecord({ file_format: 'png' }), true)
+  assert.equal(needsFullMediaRecord(42), true)
+  assert.equal(needsFullMediaRecord({ file_path: '/x/a.png' }), true)
+  assert.equal(needsFullMediaRecord({ file_format: 'png', file_path: '/x/a.png' }), false)
 })
