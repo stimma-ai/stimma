@@ -1518,8 +1518,8 @@ def check(text: str, words: str, keep: Sequence[str], spec: Spec, *, cut: bool =
     tt = tokens(text)
     if tt and all(t in _DETERMINERS for t in tt):
         return "fragment"
-    if cut and (not tt or tt[-1] in _DETERMINERS):
-        return "fragment"
+    if cut and (not tt or tt[-1] in _DETERMINERS or tt[-1].endswith("'s")):
+        return "fragment"   # cut ending on a determiner or a possessive owning nothing ("the Bridge's")
     # A variant repair cut short at markup is a copy of the prompt truncated: one that lost part of
     # the slot's own words ("dominant young") is a fragment of them, not a reworded variant.
     if cut and not all(_cased_run(text, k, cased=False) for k in keep):
