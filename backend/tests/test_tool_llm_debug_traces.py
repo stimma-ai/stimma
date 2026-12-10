@@ -148,7 +148,8 @@ class TestPromptImproverTrace:
         responses = iter([
             "A sunlit cobbled alley in warm afternoon light, 35mm film grain.",
             "暖かい午後の光に包まれた石畳の路地。",
-            '{"prompt": "A sunlit cobbled alley", "style_type": "REALISTIC"}',
+            '{"high_level_description": "A sunlit cobbled alley", "style_description": {"medium": "photograph"}, '
+            '"compositional_deconstruction": {"background": "A cobbled alley.", "elements": []}}',
         ])
 
         async def fake_llm_complete_text(*, config, messages, max_tokens=None, temperature=None, **kwargs):

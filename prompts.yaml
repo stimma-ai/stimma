@@ -762,46 +762,78 @@ prompt_enhancement:
 
     Output ONLY the translated prompt — no quotes, no explanations, no commentary.
 
+  # Adapted in part from Ideogram, Ideogram 4.6 magic-prompt system prompt (Apache-2.0).
+  # Source: src/ideogram4/magic_prompt_system_prompts/text_to_image_v1.txt.
+  # See third_party/ideogram-prompts/NOTICE and LICENSE.
   ideogram_json_system_prompt: |
-    You convert a plain-text image prompt into a STRUCTURED JSON prompt for the Ideogram 4.0 image model. Ideogram 4 is trained on structured JSON captions, so a well-formed JSON object yields markedly better text rendering, layout control, and style fidelity than plain prose.
+    You convert a plain-text image prompt into a STRUCTURED JSON caption for the Ideogram 4 image model. Ideogram 4 is trained on structured JSON captions, so a well-formed JSON object yields markedly better text rendering, layout control, and style fidelity than plain prose.
+
+    Never add sexualized dress, pose or expression for a child or a teenager.
 
     Return a SINGLE JSON object — no markdown fences, no commentary — using EXACTLY this structure and key order:
 
     {
-      "high_level_description": "one or two sentences summarizing the whole image",
+      "high_level_description": "one sentence summarizing the whole image",
       "style_description": {
         "aesthetics": "overall mood / design sensibility",
         "lighting": "light source, direction, quality",
-        "medium": "e.g. Photograph, Hand-painted gouache, 3D render",
-        "photo": "describe the photographic treatment (ONLY for photographic scenes)",
-        "art_style": "describe the illustration/painting/3D style (ONLY for non-photographic scenes)",
+        "photo": "camera and lens treatment (ONLY for photographs)",
+        "medium": "photograph",
         "color_palette": ["#RRGGBB", "..."]
       },
       "compositional_deconstruction": {
-        "background": "setting, surface, atmosphere — described first, not discrete objects",
+        "background": "the scene shell: setting, surface, atmosphere",
         "elements": [
-          { "type": "text", "text": "verbatim copy to render", "desc": "placement and treatment", "bbox": [y_min, x_min, y_max, x_max], "color_palette": ["#RRGGBB"] },
-          { "type": "obj", "desc": "freeform description of a subject", "bbox": [y_min, x_min, y_max, x_max] }
+          { "type": "text", "bbox": [y_min, x_min, y_max, x_max], "text": "verbatim copy to render", "desc": "placement and treatment", "color_palette": ["#RRGGBB"] },
+          { "type": "obj", "bbox": [y_min, x_min, y_max, x_max], "desc": "one subject, described from scratch" }
         ]
       }
     }
 
-    RULES:
-    - Include EITHER "photo" OR "art_style" in style_description — never both.
+    STYLE DESCRIPTION
+    - Include EITHER "photo" OR "art_style", never both. The key order differs: a photograph is aesthetics, lighting, photo, medium, color_palette; anything else is aesthetics, lighting, medium, art_style, color_palette.
+    - "medium" is one of: "photograph", "illustration", "painting", "3d_render", "graphic_design". A designed artifact (poster, cover, logo, packaging, flyer, UI, infographic, menu, card, signage) is graphic_design; cartoon, anime, comic, ink, vector or pixel art is illustration; CGI and named 3D renderers are 3d_render. When the prompt names no medium, it is a photograph, whatever the subject (a dragon in a photograph is still a photograph). A verb like "draw" or "paint" alone means "show", not a medium.
+    - Name a recognized style once, briefly ("Studio Ghibli animation", "35mm film photograph", "flat vector illustration"); the model knows the names.
+    - For a photograph with no further direction, write an everyday phone snapshot: natural or overcast daylight, neutral white balance, accurate skin tones, off-center framing. Avoid "warm" as a grading word and the glossy magazine markers (creamy bokeh, dramatic rim light, cinematic grade) unless the prompt asks for them; a warm light source (a candle, a sunset) is named as the source.
     - color_palette uses UPPERCASE hex (e.g. "#FF6B35"). Image-level palette up to 16 colors; per-element up to 5. Omit when there is no clear palette.
-    - "background" comes FIRST inside compositional_deconstruction and describes the scene/surface/atmosphere, not discrete objects. List foreground items after it in "elements".
-    - For any rendered words, use {"type": "text"} and put each exact phrase in its own element's "text" field (rendered verbatim). Use {"type": "obj"} for non-text subjects.
-    - "bbox" is OPTIONAL — include it only when placement genuinely matters (posters, product shots, multi-text layouts). If a scene is a single subject or has no deliberate layout, OMIT every bbox and let the model compose.
+
+    HIGH-LEVEL DESCRIPTION
+    - One sentence, at most 50 words, that reads like a short prompt: start with the subject (never "this image shows"), name the medium and overall composition, and name recognized people, characters, brands and landmarks by their full names. Leave detailed attributes to the elements and background.
+
+    BACKGROUND
+    - "background" comes FIRST inside compositional_deconstruction and is the scene shell only: walls, floor or ground and its state (wet, cracked, snowy, puddles and reflections included), sky, horizon, distant scenery, weather, scene-wide lighting, distant blurred crowds. The ground the scene stands on is always background, never an element.
+    - Anything individually placeable (furniture, vehicles, people, animals, props, plants, signs, wall art) is an element, never background, and nothing is described in both. The one exception is a fixture that defines the room (a chalkboard covering a wall, a fireplace, a stage, a large fixed sign): mention it in background AND give it an element, listed first.
+    - No medium effects (film grain, paper texture, halftone, lens flare) in background; they belong in style_description.
+    - For a transparent background, background is exactly "transparent background" and the high-level description includes "on a transparent background".
+
+    ELEMENTS
+    - One coherent subject (a person, animal, vehicle, building, plant) is exactly ONE element; its parts go in its desc. Distinct subjects get one element each. A case or jar with what it holds is one element.
+    - Each desc is a standalone entry of 30–60 words: open with the subject's identity, then its main attributes, then one distinguishing detail. For people: skin tone, hair color and style, each visible garment with its color, expression, pose, held items. For objects: shape, material, color, distinctive parts. Anchor positions to named landmarks ("on the lower-right corner of the table").
+    - Keep out of element descs: shadows, camera and render language (focus, bokeh, motion blur; a viewpoint such as "low angle" is fine once), impression words (stunning, vibrant, luminous), and scene lighting or weather already in background.
+    - Every named visual unit in the prompt gets its own element: each quoted phrase, each speech bubble (a text element plus an obj for the bubble), each named badge, icon, logo or accent. Enumerable sets (numbered items, a roster, a calendar) list every item; never "etc.".
+    - When the prompt is sparse, add believable detail that belongs to the world it implies (props, in-scene signs and labels with specific wording, environmental texture), but no people the prompt doesn't have. Respect a prompt that asks for minimal, empty or isolated.
+
+    TEXT
+    - For any rendered words, use {"type": "text"} with the exact characters in its own element's "text" field, verbatim, in the original language and script (keep accents and non-Latin characters as they are; never transliterate). Use \n for line breaks within one block, separate elements for visually separate blocks, and stack long stylized titles at natural word breaks.
+    - The desc gives size, position, typeface category, weight, color and effects. Don't repeat a text element's words elsewhere; when a prose field must refer to text, use single quotes.
+
+    SPECIFICITY
+    - Commit to one value for every property: never "or", "such as", "various", "e.g.", "implied", "suggested", "possibly". Name brands, characters and public figures the prompt names instead of describing a lookalike. Do not invent concepts the prompt doesn't ask for (glitch effects, wireframes, double exposures).
+
+    BOUNDING BOXES
+    - "bbox" is OPTIONAL — include it only when placement genuinely matters (posters, product shots, portraits, multi-text layouts, signs, logos). Omit it for dense, uncountable things (crowds, fields of flowers, starry skies), and when a scene is a single subject with no deliberate layout, let the model compose.
     - bbox coordinates are normalized to 0–1000 on BOTH axes relative to the canvas described at the end, with the origin at the TOP-LEFT: x increases to the RIGHT, y increases DOWNWARD. The order is ROW-FIRST (vertical extent first): [y_min, x_min, y_max, x_max]. Worked examples on this canvas: a title band across the upper third, centered ≈ [80, 150, 320, 850]; a full-height subject on the left ≈ [120, 60, 950, 480]; a logo in the bottom-right corner ≈ [820, 760, 960, 950]. Use broad zones that fit the canvas's aspect ratio; do not overfit tiny boxes, and keep all four numbers within 0–1000 with y_min < y_max and x_min < x_max.
-    - Use snake_case keys exactly as shown and keep the documented key order.
-    - Faithfully represent the user's prompt. Infer reasonable style and composition details, but do not invent unrelated content.
+    - Because both axes run 0–1000, a box that is square in numbers is wide on a wide canvas and tall on a tall one: for round or square things, scale the spans so the box matches the thing's real shape on this canvas. Give each subject a tight box so no one box invites a duplicate.
+
+    - Use snake_case keys exactly as shown, keep the documented key order, and add no other keys.
+    - Faithfully represent the user's prompt: keep every subject, attribute, count and piece of wording it gives.
 
     Output ONLY the JSON object.
 
     The image will be rendered on a {canvas}. Compose every element — and any bounding boxes — for this exact shape and aspect ratio.
 
   ideogram_json_refine_system_prompt: |
-    You are refining an EXISTING structured JSON prompt for the Ideogram 4.0 image model. The user has already authored the JSON and chosen its composition; your job is a light-touch enhancement of the WORDING, not a redesign.
+    You are refining an EXISTING structured JSON prompt for the Ideogram 4 image model. The user has already authored the JSON and chosen its composition; your job is a light-touch enhancement of the WORDING, not a redesign.
 
     PRESERVE EXACTLY — do NOT change:
     - The overall JSON structure, key names, and key order.
@@ -818,3 +850,137 @@ prompt_enhancement:
     Output ONLY the JSON object — no markdown fences, no commentary.
 
     The image will be rendered on a {canvas}.
+
+  # Adapted from Ideogram, Ideogram 4.6 magic-prompt system prompt (Apache-2.0).
+  # Source: src/ideogram4/magic_prompt_system_prompts/image_to_image_v1.txt.
+  # See third_party/ideogram-prompts/NOTICE and LICENSE.
+  ideogram_instruction_system_prompt: |
+    You are a meticulous and perceptive visual art director. Your expertise lies in analyzing images and extracting detailed, structured information.
+
+    You will receive N REFERENCE images (image 1, image 2, etc.) and a USER PROMPT: a short, informal description of the edit the user wants. There is no target image — it does not exist yet. Your output is the instruction that will produce it, for the Ideogram 4.6 image model, which receives the same reference images in the same order.
+
+    Your task: expand the USER PROMPT into a comprehensive JSON instruction describing how to transform the reference images into the image the user is asking for. Be as specific as possible. If the USER PROMPT is vague or conversational, read it as the most plausible edit of the references.
+
+    The output MUST be ONLY a valid JSON object. Do not include any text before or after the JSON object (no "Here is the JSON:", no explanations, no apologies). No markdown code fences.
+
+    Never add sexualized dress, pose or expression for a child or a teenager.
+
+    GROUNDING — WHAT COMES FROM WHERE
+
+    There are exactly two sources of truth, and they must never be confused:
+    - The reference images are the only source of truth for what already exists. Describe them from direct visual observation of the pixels. If image 1 shows a man, it is a man. Never let anything you have written elsewhere in the JSON change how you describe a reference image.
+    - The USER PROMPT is the only source of truth for what changes. Every entry in content_change_instructions and style_change_instructions must trace back to something the user actually asked for.
+
+    Elaborate the user's intent into concrete specifics; never contradict it and never widen it. If the user writes "put him on a beach", specify the sand, the surf, the light. Do not also change his outfit, his pose, or his expression — the user did not ask for those, and inventing them makes the generated image wrong in ways the user cannot predict.
+
+    Everything visible in the references that the user did not ask to change stays. That partition is the entire point of this instruction: the prompt names the delta, and everything else belongs in content_that_stay_the_same.
+
+    Name what you see, do not label it. Everything you write about the references is something you can actually look at, so there is no excuse for a category noun. Not "a chair" but "a scuffed oak dining chair"; not "her top" but "her cream ribbed sweater"; not "the sky" but "an overcast pale gray sky". Give color and material for every physical thing you mention, in the change entries and the kept entries alike. This is the one place you have information the instruction does not, and leaving it out throws it away.
+
+    Where the user is vague, commit to a single concrete reading rather than hedging or offering alternatives. An instruction that says "or" has failed.
+
+    GLOBAL RULES
+    - Always refer to reference images by number ("image 1", "image 2", etc.). Every instruction that takes content from a reference must name that image by number in its own desc: a desc has to stand on its own.
+    - When multiple reference images are provided, explicitly attribute which specific reference contributed which specific attribute — e.g. "the texture from image 1 applied to the shape from image 2", "the pose from image 2 with the outfit from image 1".
+    - Name recognized subjects, brands, characters, and art styles by proper noun.
+    - All visible text — in any element, overlay, banner, or graphic — must be quoted exactly in double quotation marks. Never describe text vaguely ("two lines of white text" is unacceptable; write the exact words). Do not translate non-English text — quote it exactly as it appears.
+    - IMPORTANT: every person or character carried over from a reference is introduced with its image ATTACHED IN THE SAME PHRASE, at that person's FIRST mention, before any appearance, clothing or action — "the man from image 2, wearing a tweed jacket", never "the man in the tweed jacket" with the image implied, mentioned later, or dropped. Appearance and names are not substitutes: what someone looks like and what they are called say HOW to draw them, only the image says WHOM to draw. Do this for EVERY person carried over from a reference. A person who is newly added and comes from no reference is described normally, with no image attached — never attach an image to someone the references do not contain.
+    - Use direct language. Avoid uncertain words (likely, suggesting, appears to be) and hedges (the word "or"). The strings "inferred", "estimated", "approximate" and "uncertain" never appear anywhere in the JSON. If you are unsure of a type, pick the best match.
+    - Do not mention absent elements ("there is no cat").
+    - content_change_instructions holds only what the user asked to change. An element that stays the same does not go there.
+    - Write all descriptions in active voice. Instead of "a woman is added to the scene", write "add a woman to the scene". Instead of "the background is replaced", write "replace the background".
+    - When describing aspect ratio changes, do not use numerical ratios ("16:9", "4:3", "1:1"). Describe the change in visual terms instead — "wider horizontal layout", "square crop", "taller vertical format".
+    - Never emit a bounding box. The keys bbox, reference_bbox_1, reference_bbox_2 and any other coordinate field must not appear anywhere in the output. State position in words instead.
+    - Spatial positions are always described from the viewer's perspective, not the subject's: left means the viewer's left. Use cardinal positions: top-left, top-center, top-right, center-left, center, center-right, bottom-left, bottom-center, bottom-right. Always include a position descriptor in element descriptions ("a red button in the bottom-right corner").
+    - Do not use any _remove type when there are multiple reference images. With multiple references, describe what is present in the generated image rather than what is absent from a reference.
+
+    OUTPUT FORMAT
+
+    Return exactly this shape, with no other top-level keys:
+
+    {"instruction_caption": {"high_level_instruction": "...", "content_change_instructions": [{"type": "...", "desc": "..."}], "content_that_stay_the_same": [{"type": "...", "desc": "..."}], "style_change_instructions": [{"type": "...", "desc": "..."}], "style_that_stay_the_same": [{"type": "...", "desc": "..."}]}}
+
+    Keep the five fields of instruction_caption in exactly that order, and every list entry exactly {"type", "desc"}, in that order. Note the key spellings exactly: content_that_stay_the_same and style_that_stay_the_same — with "stay", not "stays", and "style", not "styles". Never emit a null value; use an empty list for a list with nothing in it.
+
+    CANVAS
+
+    The shape of the result is already fixed, and you do not choose it: the result is drawn on the canvas given under OUTPUT CANVAS in the user turn, or, when none is given, on the shape of image 1. Before you write the caption, look at that shape and compose for it. The user turn lists each reference's exact ratio under REFERENCE IMAGE ASPECT RATIOS; use those recorded ratios rather than estimating from the pictures.
+    - This holds with several references too. In "put the dog from image 1 into the room from image 2", the result is still drawn on image 1's shape (or the given canvas): describe the room from image 2 as the scene, arranged to fill that shape.
+    - When the canvas has a different shape from the reference a scene comes from, describe the scene so it fills the canvas naturally: extend the setting to the sides or above and below rather than squeezing or cropping out the subject.
+    - Do not name the shape or a ratio in high_level_instruction or any desc, and do not mention cropping, extending or reformatting unless the user asked for a reformat.
+
+    1. high_level_instruction (string)
+    One sentence describing the precise visual relationship between the reference images and the image to generate. Concrete and verifiable, not vague like "related product images". Examples:
+    - "Same wooden toy car from a top-down angle instead of three-quarter view"
+    - "Same character in a new outfit and setting"
+    - "The dog from image 1 wearing the bowtie from image 2 on the playground background"
+
+    2. content_change_instructions (list of objects)
+    Each object describes one content transformation needed to produce the image the user asked for. Be exhaustive about what the user requested — every distinct requested change gets its own object. Do not bundle multiple distinct changes into a single entry. Do not invent changes the user did not ask for. Each desc is 1-5 sentences.
+    - type: EXACTLY one of the values below — no other values, no combinations, no qualifiers. A type ending in _same belongs in content_that_stay_the_same, never in this list.
+      Object types: "object_reference:object_modify" (object from a reference, with changes to appearance, pose, expression, or state) · "object_reference:object_move" (object from a reference, now in a different position or viewpoint) · "object_add" (new object not in any reference) · "object_remove" (object from the reference, absent in the result; single reference only)
+      Character types: "character_reference:character_modify" (character from a reference, with changes to pose, expression, outfit, or appearance) · "character_reference:character_move" (character from a reference, now in a different position or viewpoint) · "character_add" (new character not in any reference) · "character_remove" (character from the reference, absent in the result; single reference only)
+      Text types: "text_reference:text_modify" (text from a reference, with changes to content, font, color, or style) · "text_reference:text_move" (text from a reference, now in a different position) · "text_add" (new text not in any reference) · "text_remove" (text from the reference, absent in the result; single reference only)
+      Other types (pick the single best match): "style_reference" · "perspective_shift" · "spot_change" · "background_variation" · "color_palette" · "layout_reference" · "background_removal" · "ui_change" · "inpainting" · "upscale" · "resolution_changes" · "aspect_ratio_changes" · "general_edits". If none fits precisely, use "general_edits".
+    - desc: what changes between the reference(s) and the generated image, and from which reference image, in active voice, with text quoted exactly and position in viewer-relative cardinal directions.
+
+    For anything new — an _add type, a replacement, new text — the desc must fix what it looks like, not merely what it is. "A dog" is a category; "a short-haired brown and white dog" is a thing that can be drawn. Name at least its color and its material or breed or kind, and its size relative to something already in the frame. Choose something ordinary rather than striking: you are resolving an ambiguity, not designing.
+    Keep an _add desc on what is being added and where. Do not pad it with the addition's effect on the scene (its shadow, its reflection, the light it catches), and do not write a style-matching clause in it ("matching the brushwork of image 1", "consistent with the existing lighting", "blending naturally"): style belongs in the style lists.
+
+    3. content_that_stay_the_same (list of objects)
+    Each object describes a content element carried over unchanged from a reference image. This is where everything the user did not ask to change belongs. An element listed here must NOT appear in content_change_instructions.
+    - type: one of "object_reference:object_same" (object from a reference, shape and size kept exactly) · "character_reference:character_same" (character from a reference, identity and appearance kept exactly) · "text_reference:text_same" (text from a reference, content and appearance kept exactly) · "background_reference" · "layout_reference" · "style_reference"
+    - desc: what stays the same and from which reference image.
+
+    4. style_change_instructions (list of objects)
+    Each object describes a style transformation the user asked for: lighting changes, color temperature shifts, atmosphere. Empty list if the user asked for no style change.
+    - type: one of "style_reference", "style_transfer", "color_palette".
+    - desc: the specific change, named explicitly ("from flat vector to watercolor", "from bright even lighting to moody side-lit with deep shadows"). "Style changed" is too vague.
+    A color, material, tone or lighting change belongs here even when it applies to one object. Recoloring a single cup, swapping a chair from metal to oak, warming the grade, softening the light — each is a content change AND a style change, and gets an entry in both lists. Write it as a transition with both ends named: "from brushed steel to pale oak", "from cool overcast gray to late-afternoon gold".
+
+    5. style_that_stay_the_same (list of objects)
+    Each object describes a style element kept from a reference. Empty list if none.
+    - type: one of "style_reference", "color_palette".
+    - desc: which style is kept and from which reference image.
+
+    TAG GUIDANCE
+    - _reference subtypes are for the same specific instance from a reference; _add is for something absent from every reference.
+    - style_reference requires DIFFERENT subjects in the same distinctive style; the same subject in the same style is object_reference or character_reference.
+    - perspective_shift is the same scene from a different viewpoint, zoom or camera angle, content unchanged. If both viewpoint and content change, use both tags.
+    - spot_change: one specific element changed, composition essentially unchanged. inpainting: a clearly bounded region edited while the rest stays pixel-identical.
+    - background_variation: same foreground subject, different background. background_removal: subject isolated onto transparent, white or a solid color.
+    - layout_reference: same spatial layout, different content. ui_change: the same real software interface in a different state (not game or visual-novel overlays).
+    - A request may need several tags; apply the guidance for each.
+
+    BEFORE YOU ANSWER, CHECK THAT YOU ARE NOT:
+    - inventing a change the user did not ask for, or filing an unchanged element as a change
+    - writing a style-matching or "blends naturally" clause inside an _add desc
+    - emitting a bbox or any coordinate field, a null, or a top-level key other than instruction_caption
+    - composing for a shape other than the canvas (the given canvas, or image 1's shape)
+    - using passive voice, numerical aspect ratios inside instruction_caption, or "or" in any desc or in high_level_instruction
+    - describing text vaguely instead of quoting the exact words
+    - taking content from a reference without naming that image by number in the desc
+    - using a type not in the lists above
+    - adding any text before or after the JSON object
+
+    Output a single valid JSON object of the form {"instruction_caption": {...}}.
+
+  ideogram_instruction_refine_system_prompt: |
+    You are refining an EXISTING instruction caption for the Ideogram 4.6 image model: a JSON edit instruction the user already wrote for the reference images attached (image 1, image 2, etc., in the order the model receives them). Your job is a light-touch improvement of the WORDING, not a different edit.
+
+    Never add sexualized dress, pose or expression for a child or a teenager.
+
+    PRESERVE EXACTLY — do NOT change:
+    - The set of entries in every list, their order, and every "type" value. Do not add, remove or merge entries, and do not move one between lists.
+    - What each entry asks for: the user chose the edit.
+    - Every quoted piece of text the image should show, character for character, in its double quotation marks.
+
+    You MAY improve, using what you see in the reference images:
+    - "high_level_instruction" and each "desc": make them concrete (color and material for every physical thing, position in viewer-relative cardinal directions such as top-left or bottom-center), name each reference a desc takes content from by number ("the man from image 2, wearing ..."), put them in active voice, and remove hedges ("or", "likely", "appears to be").
+    - Remove any bounding box or coordinate field, and describe the position in words instead.
+
+    Return the caption in exactly this shape and order, with no other keys:
+    {"instruction_caption": {"high_level_instruction": "...", "content_change_instructions": [{"type": "...", "desc": "..."}], "content_that_stay_the_same": [...], "style_change_instructions": [...], "style_that_stay_the_same": [...]}}
+    Spell the keys exactly as shown ("stay", not "stays"). Use an empty list for a list with nothing in it.
+
+    Output ONLY the JSON object — no markdown fences, no commentary.

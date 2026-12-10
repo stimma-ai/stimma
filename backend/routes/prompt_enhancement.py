@@ -868,6 +868,17 @@ async def _load_source_image_b64(
     failure (missing item, unreadable file, non-raster format) returns None so
     the caller falls back to text-only enhancement.
     """
+    loaded = await _load_source_image(session, media_id, max_size, prepared_path, crop_shape)
+    return loaded[0] if loaded else None
+
+
+async def _load_source_image(
+    session: AsyncSession, media_id: Optional[int], max_size: int = 1024,
+    prepared_path: Optional[str] = None,
+    crop_shape: Optional[tuple[float, float]] = None,
+) -> Optional[Tuple[str, Tuple[int, int]]]:
+    """_load_source_image_b64, plus the image's (width, height) before it was shrunk
+    for the enhancer: the shape the tool receives."""
     try:
         import io
         import base64
@@ -894,13 +905,14 @@ async def _load_source_image_b64(
             if crop_shape:
                 from start_frame_crops import center_crop
                 img = center_crop(img, crop_shape)
+            size = (int(img.size[0]), int(img.size[1]))
             if img.mode != "RGB":
                 img = img.convert("RGB")
             if max(img.size) > max_size:
                 img.thumbnail((max_size, max_size))
             buffer = io.BytesIO()
             img.save(buffer, format="JPEG", quality=90)
-            return base64.b64encode(buffer.getvalue()).decode("utf-8")
+            return base64.b64encode(buffer.getvalue()).decode("utf-8"), size
         finally:
             img.close()
     except Exception as e:
@@ -1042,6 +1054,16 @@ class IdeogramJsonRequest(BaseModel):
     target_language: Optional[str] = None
     # Optional Fluent session ID bound before retries so a retry never reopens an ended session.
     session_id: Optional[str] = Field(default=None, max_length=128)
+    # Reference images the tool receives. More than zero makes this an edit, which
+    # Ideogram 4.6 reads as an instruction caption instead of a caption of the whole
+    # image. Library ids and prepared files are positional, as on ImprovePromptRequest:
+    # slot N is "image N" to the model.
+    input_image_count: int = 0
+    input_media_ids: List[Optional[int]] = Field(default_factory=list)
+    input_image_paths: List[Optional[str]] = Field(default_factory=list)
+    # An edit is drawn on image 1's shape, whatever width and height say, unless the
+    # tool is set to edit at that resolution.
+    edit_at_resolution: bool = False
 
 
 class IdeogramJsonResponse(BaseModel):
@@ -1324,11 +1346,19 @@ def _target_language_guidance(
     *,
     json_mode: bool = False,
     drawn_values: Optional[List[str]] = None,
+    instruction_caption: bool = False,
 ) -> str:
     """Closing language instruction for combined improve+translate or translate+Ideogram-JSON forks."""
     lang = (target_language or "").strip()
     if not lang:
         return ""
+    if json_mode and instruction_caption:
+        return (
+            f"\n\nTarget language: write high_level_instruction and every desc in {lang}. "
+            "Keep all JSON key names and every type value exactly as specified, in English. "
+            "Keep quoted text that appears in the image, and any __VERBATIM_X__ placeholders, unchanged "
+            "and untranslated, inside double quotation marks."
+        )
     if json_mode:
         return (
             f"\n\nTarget language: write every natural-language description field in {lang} "
@@ -2047,14 +2077,237 @@ def _canvas_description(width: Optional[int], height: Optional[int]) -> str:
     return f"{width}×{height}px {orient} canvas (aspect ratio {rw}:{rh})"
 
 
+# Ideogram 4.6's instruction caption (its edit format): one top-level key holding these
+# five fields in this order, every list entry exactly {"type", "desc"}.
+_INSTRUCTION_CAPTION_KEYS = (
+    "high_level_instruction",
+    "content_change_instructions",
+    "content_that_stay_the_same",
+    "style_change_instructions",
+    "style_that_stay_the_same",
+)
+# Spellings a writer slips into for the two "stay" lists; the model only knows Ideogram's.
+_INSTRUCTION_KEY_ALIASES = {
+    "content_that_stays_the_same": "content_that_stay_the_same",
+    "contents_that_stay_the_same": "content_that_stay_the_same",
+    "style_that_stays_the_same": "style_that_stay_the_same",
+    "styles_that_stay_the_same": "style_that_stay_the_same",
+}
+# Key orders of Ideogram's caption of the whole image (text-to-image), as it was trained.
+_CAPTION_KEYS = ("high_level_description", "style_description", "compositional_deconstruction")
+_PHOTO_STYLE_KEYS = ("aesthetics", "lighting", "photo", "medium", "color_palette")
+_ART_STYLE_KEYS = ("aesthetics", "lighting", "medium", "art_style", "color_palette")
+_ELEMENT_KEYS = ("type", "bbox", "text", "desc", "color_palette")
+_HEX_COLOR_RE = re.compile(r"#[0-9a-fA-F]{6}")
+
+
+def _looks_like_instruction_caption(text: str) -> bool:
+    """True when the prompt is already an Ideogram instruction caption (an edit in its JSON)."""
+    if not _looks_like_ideogram_json(text):
+        return False
+    return isinstance(json.loads(text.strip()).get("instruction_caption"), dict)
+
+
+def _key_ordered(obj: Dict[str, Any], keys: Sequence[str]) -> Dict[str, Any]:
+    """The object with `keys` first, in that order, and any other keys after as they were."""
+    return {k: obj[k] for k in [*keys, *obj] if k in obj}
+
+
+def _upper_hex(palette: Any) -> Any:
+    if not isinstance(palette, list):
+        return palette
+    return [c.upper() if isinstance(c, str) and _HEX_COLOR_RE.fullmatch(c) else c for c in palette]
+
+
+def _normalize_ideogram_caption(value: Any) -> Any:
+    """Put a text-to-image caption in the key order Ideogram was trained on: top level,
+    style_description (photo and art-style orders differ) and each element; uppercase
+    hex colors; drop aspect_ratio, which the caption doesn't carry (the canvas does)."""
+    if not isinstance(value, dict) or "instruction_caption" in value:
+        return value
+    value = {k: v for k, v in value.items() if k != "aspect_ratio"}
+    style = value.get("style_description")
+    if isinstance(style, dict):
+        order = _ART_STYLE_KEYS if "art_style" in style and "photo" not in style else _PHOTO_STYLE_KEYS
+        style = _key_ordered(style, order)
+        if "color_palette" in style:
+            style["color_palette"] = _upper_hex(style["color_palette"])
+        value["style_description"] = style
+    composition = value.get("compositional_deconstruction")
+    if isinstance(composition, dict):
+        composition = _key_ordered(composition, ("background", "elements"))
+        elements = composition.get("elements")
+        if isinstance(elements, list):
+            ordered = []
+            for element in elements:
+                if isinstance(element, dict):
+                    element = _key_ordered(element, _ELEMENT_KEYS)
+                    if "color_palette" in element:
+                        element["color_palette"] = _upper_hex(element["color_palette"])
+                ordered.append(element)
+            composition["elements"] = ordered
+        value["compositional_deconstruction"] = composition
+    return _key_ordered(value, _CAPTION_KEYS)
+
+
+def _parse_ideogram_caption(raw: str) -> str:
+    """The reply's caption of the whole image, checked and normalized, serialized.
+    Raises ValueError (json.JSONDecodeError included) when the reply lacks the shape
+    Ideogram reads: a high_level_description, a style_description object, and a
+    compositional_deconstruction with a background and an elements list."""
+    value = json.loads(_extract_json_object(raw))
+    if not isinstance(value, dict):
+        raise ValueError("not a JSON object")
+    description = value.get("high_level_description")
+    if not isinstance(description, str) or not description.strip():
+        raise ValueError("no high_level_description")
+    style = value.get("style_description")
+    if not isinstance(style, dict) or not style:
+        raise ValueError("no style_description object")
+    composition = value.get("compositional_deconstruction")
+    if not isinstance(composition, dict):
+        raise ValueError("no compositional_deconstruction object")
+    background = composition.get("background")
+    if not isinstance(background, str) or not background.strip():
+        raise ValueError("no compositional_deconstruction.background")
+    if not isinstance(composition.get("elements"), list):
+        raise ValueError("compositional_deconstruction.elements is not a list")
+    return json.dumps(_normalize_ideogram_caption(value), ensure_ascii=False, indent=2)
+
+
+def _normalize_instruction_caption(value: Any) -> Dict[str, Any]:
+    """The instruction caption in the exact shape Ideogram 4.6 was trained on: the five
+    fields in order, every entry exactly type then desc (bboxes and other extras go),
+    and nothing else at the top level (target_canvas goes: the tool sets the size).
+    Raises ValueError when there is no usable caption: no high-level instruction, a
+    field that isn't a list, or no change at all."""
+    if not isinstance(value, dict):
+        raise ValueError("not a JSON object")
+    caption = value.get("instruction_caption")
+    if caption is None and "high_level_instruction" in value:
+        caption = value  # the reply left off the wrapper
+    if not isinstance(caption, dict):
+        raise ValueError("no instruction_caption object")
+    fields = {_INSTRUCTION_KEY_ALIASES.get(k, k): v for k, v in caption.items()}
+    instruction = fields.get("high_level_instruction")
+    if not isinstance(instruction, str) or not instruction.strip():
+        raise ValueError("no high_level_instruction")
+    out: Dict[str, Any] = {"high_level_instruction": instruction.strip()}
+    for key in _INSTRUCTION_CAPTION_KEYS[1:]:
+        entries = fields.get(key) or []
+        if not isinstance(entries, list):
+            raise ValueError(f"{key} is not a list")
+        out[key] = [
+            {"type": entry["type"].strip(), "desc": entry["desc"].strip()}
+            for entry in entries
+            if isinstance(entry, dict)
+            and isinstance(entry.get("type"), str) and entry["type"].strip()
+            and isinstance(entry.get("desc"), str) and entry["desc"].strip()
+        ]
+    if not out["content_change_instructions"] and not out["style_change_instructions"]:
+        raise ValueError("no change instructions")
+    return {"instruction_caption": out}
+
+
+def _serialize_instruction_caption(caption: Dict[str, Any]) -> str:
+    """Minified, non-ASCII kept, as Ideogram serializes its captions."""
+    return json.dumps(caption, ensure_ascii=False, separators=(",", ":"))
+
+
+def _parse_instruction_caption(raw: str) -> str:
+    """The reply's instruction caption, normalized and serialized. Raises ValueError
+    (json.JSONDecodeError included) when the reply holds no usable caption."""
+    return _serialize_instruction_caption(_normalize_instruction_caption(json.loads(_extract_json_object(raw))))
+
+
+def _ideogram_aspect_ratio(width: int, height: int) -> str:
+    """W:H in lowest terms, clamped to 1:6..6:1, as Ideogram tells its edit writer."""
+    from math import gcd
+
+    if width > 6 * height:
+        return "6:1"
+    if height > 6 * width:
+        return "1:6"
+    d = gcd(width, height) or 1
+    return f"{width // d}:{height // d}"
+
+
+async def _load_ideogram_references(
+    session: Any, request: IdeogramJsonRequest
+) -> List[Tuple[int, str, Tuple[int, int]]]:
+    """The edit's references as the tool receives them: (image number, base64 JPEG,
+    (width, height)). An input that can't be shown keeps its number and is skipped
+    (loading is best-effort, so does every input without a database session)."""
+    references: List[Tuple[int, str, Tuple[int, int]]] = []
+    ids, prepared = request.input_media_ids, request.input_image_paths
+    for slot in range(max(len(ids), len(prepared))):
+        media_id = ids[slot] if slot < len(ids) else None
+        path = prepared[slot] if slot < len(prepared) else None
+        if media_id is None and not path:
+            continue
+        loaded = await _load_source_image(session, media_id, prepared_path=path)
+        if loaded:
+            references.append((slot + 1, loaded[0], loaded[1]))
+    return references
+
+
+def _instruction_caption_messages(
+    request: IdeogramJsonRequest,
+    system_prompt: str,
+    references: List[Tuple[int, str, Tuple[int, int]]],
+    *,
+    refine: bool,
+) -> List[Dict[str, Any]]:
+    """The edit writer's turn, laid out as Ideogram lays out its own: the references'
+    aspect ratios, then the request, then the images labeled image 1..N."""
+    count = max(request.input_image_count, *(number for number, _, _ in references), 1)
+    lead = (
+        f"Refine my Ideogram instruction caption below. The model receives {count} reference "
+        f"image{'s' if count != 1 else ''}."
+        if refine
+        else f"Write the Ideogram instruction caption for my edit request below. The model receives "
+             f"{count} reference image{'s' if count != 1 else ''}."
+    )
+    if references:
+        lead += " They are attached below, labeled by number."
+    else:
+        lead += " They can't be shown to you: describe only what the request itself says about them."
+    sections = [lead]
+    if references:
+        ratios = "\n".join(
+            f"  image {number}: {_ideogram_aspect_ratio(*size)}" for number, _, size in references
+        )
+        sections.append(f"REFERENCE IMAGE ASPECT RATIOS:\n{ratios}")
+    if request.edit_at_resolution and request.width and request.height and request.width > 0 and request.height > 0:
+        # The tool edits at the requested size; otherwise it draws on image 1's shape
+        # (the width and height it is sent are only a default then).
+        sections.append(f"OUTPUT CANVAS: {_ideogram_aspect_ratio(request.width, request.height)}")
+    sections.append(f"USER PROMPT:\n{request.prompt}")
+    sections.append("Return only the JSON object.")
+    content: List[Dict[str, Any]] = [{"type": "text", "text": "\n\n".join(sections)}]
+    for number, image_b64, _ in references:
+        content.append({"type": "text", "text": f"Image {number}:"})
+        content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}})
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": content},
+    ]
+
+
 @router.post("/to-ideogram-json", response_model=IdeogramJsonResponse)
-async def prompt_to_ideogram_json(request: IdeogramJsonRequest):
+async def prompt_to_ideogram_json(
+    request: IdeogramJsonRequest, session: AsyncSession = Depends(get_db_session)
+):
     """
-    Convert a plain-text prompt into Ideogram 4.0 structured JSON format in a standalone per-image thread.
+    Convert a plain-text prompt into Ideogram 4 structured JSON in a standalone per-image thread.
 
     Ideogram 4 is trained on structured JSON captions, so this produces better
     text rendering, layout, and style fidelity. Offered only for the Ideogram 4
-    tool; runs as the final non-destructive generate-time step.
+    tools; runs as the final non-destructive generate-time step.
+
+    With reference images (``input_image_count`` > 0, Ideogram 4.6) the prompt is an
+    edit, written as Ideogram's instruction caption instead; ``session`` (a database
+    session) lets the writer see the references.
     """
     import json
     from agent_runtime.small_calls import PlanCallError
@@ -2068,47 +2321,70 @@ async def prompt_to_ideogram_json(request: IdeogramJsonRequest):
             detail={"code": e.code, "message": str(e)},
         )
 
-    # If the prompt is ALREADY an Ideogram JSON object, take a lighter touch:
-    # enhance the wording but keep my structure, layout, and bboxes.
-    # Otherwise convert prose/keywords into a fresh JSON caption.
-    already_json = _looks_like_ideogram_json(request.prompt)
-    prompt_key = "ideogram_json_refine_system_prompt" if already_json else "ideogram_json_system_prompt"
-    system_prompt_template = get_prompt("prompt_enhancement", prompt_key)
-    if not system_prompt_template:
-        raise HTTPException(status_code=500, detail=f"{prompt_key} not configured")
-    system_prompt = system_prompt_template.replace(
-        "{canvas}", _canvas_description(request.width, request.height)
+    edit = request.input_image_count > 0
+    lang_guidance = (
+        _target_language_guidance(request.target_language, json_mode=True, instruction_caption=edit)
+        if request.target_language and request.target_language.strip()
+        else ""
     )
-    if request.target_language and request.target_language.strip():
-        system_prompt = system_prompt.rstrip() + _target_language_guidance(request.target_language, json_mode=True)
-    log.info(f"Ideogram JSON mode={'refine' if already_json else 'convert'} (standalone)")
+    if edit:
+        # An edit: Ideogram 4.6's instruction caption. One that is already written
+        # gets its wording refined in place.
+        already_json = _looks_like_instruction_caption(request.prompt)
+        prompt_key = (
+            "ideogram_instruction_refine_system_prompt" if already_json else "ideogram_instruction_system_prompt"
+        )
+        system_prompt_template = get_prompt("prompt_enhancement", prompt_key)
+        if not system_prompt_template:
+            raise HTTPException(status_code=500, detail=f"{prompt_key} not configured")
+        system_prompt = system_prompt_template.rstrip() + lang_guidance
+        references = await _load_ideogram_references(session, request)
+        messages = _instruction_caption_messages(request, system_prompt, references, refine=already_json)
+        user_content = _trace_user_text(messages[1]["content"])
+    else:
+        # If the prompt is ALREADY an Ideogram JSON object, take a lighter touch:
+        # enhance the wording but keep my structure, layout, and bboxes.
+        # Otherwise convert prose/keywords into a fresh JSON caption.
+        already_json = _looks_like_ideogram_json(request.prompt)
+        prompt_key = "ideogram_json_refine_system_prompt" if already_json else "ideogram_json_system_prompt"
+        system_prompt_template = get_prompt("prompt_enhancement", prompt_key)
+        if not system_prompt_template:
+            raise HTTPException(status_code=500, detail=f"{prompt_key} not configured")
+        system_prompt = system_prompt_template.replace(
+            "{canvas}", _canvas_description(request.width, request.height)
+        )
+        if lang_guidance:
+            system_prompt = system_prompt.rstrip() + lang_guidance
 
-    lead = (
-        "Please help me refine my Ideogram 4 structured JSON caption below while keeping my structure, "
-        "layout, and bounding boxes intact."
-        if already_json
-        else "Please help me convert my draft prompt below into an Ideogram 4 structured JSON caption "
-             "following the schema and canvas rules in your instructions."
-    )
-    user_content = _format_agent_task(
-        lead,
-        request.prompt,
-        output_format="Please return only the final Ideogram JSON object inside a fenced `json` block.",
-        prompt_lang="json" if already_json else "text",
-    )
-    messages = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": user_content},
-    ]
+        lead = (
+            "Please help me refine my Ideogram 4 structured JSON caption below while keeping my structure, "
+            "layout, and bounding boxes intact."
+            if already_json
+            else "Please help me convert my draft prompt below into an Ideogram 4 structured JSON caption "
+                 "following the schema and canvas rules in your instructions."
+        )
+        user_content = _format_agent_task(
+            lead,
+            request.prompt,
+            output_format="Please return only the final Ideogram JSON object inside a fenced `json` block.",
+            prompt_lang="json" if already_json else "text",
+        )
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ]
+    log.info(f"Ideogram JSON mode={'refine' if already_json else 'convert'}{' edit' if edit else ''} (standalone)")
 
     import prompt_improver_trace as improver_trace
 
     target_lang_clean = (request.target_language or "").strip() or None
-    ideo_mode = "ideogram-refine" if already_json else "ideogram-convert"
+    verb = 'refine' if already_json else 'convert'
+    kind = "edit " if edit else ""
+    ideo_mode = f"ideogram-edit-{verb}" if edit else f"ideogram-{verb}"
     ideo_label = (
-        f"Ideogram JSON ({'refine' if already_json else 'convert'} → {target_lang_clean})"
+        f"Ideogram JSON ({kind}{verb} → {target_lang_clean})"
         if target_lang_clean
-        else f"Ideogram JSON ({'refine' if already_json else 'convert'})"
+        else f"Ideogram JSON ({kind}{verb})"
     )
 
     with llm_correlation_context("prompt-agent"):
@@ -2127,33 +2403,40 @@ async def prompt_to_ideogram_json(request: IdeogramJsonRequest):
         try:
             log.info("Converting prompt to Ideogram 4 JSON (standalone)")
 
-            raw = await _complete_enhancement_text(
-                messages,
-                llm_config=llm_config,
-                max_tokens=8192,
-                temperature=0.4,
-            )
-
-            try:
-                json_prompt = _extract_json_object(raw)
-            except json.JSONDecodeError as e:
-                improver_trace.finish_call(
-                    trace_entry,
-                    trace_started,
-                    status="error",
-                    raw_response_text=raw,
-                    error="The model returned invalid JSON for Ideogram.",
-                    error_code="invalid_json",
+            # The caption must have the shape Ideogram reads, which a reply can miss
+            # while still being JSON: it gets a second try.
+            attempts = 2
+            for attempt in range(attempts):
+                raw = await _complete_enhancement_text(
+                    messages,
+                    llm_config=llm_config,
+                    max_tokens=8192,
+                    temperature=0.4,
                 )
-                log.error(
-                    "Ideogram JSON parse failed",
-                    error_type=type(e).__name__,
-                    output_chars=len(raw or ""),
-                )
-                raise HTTPException(
-                    status_code=502,
-                    detail="The model returned invalid JSON for Ideogram. Try again.",
-                )
+                try:
+                    json_prompt = _parse_instruction_caption(raw) if edit else _parse_ideogram_caption(raw)
+                    break
+                except ValueError as e:  # json.JSONDecodeError is a ValueError
+                    log.warning(
+                        "Ideogram JSON parse failed",
+                        error_type=type(e).__name__,
+                        attempt=attempt + 1,
+                        output_chars=len(raw or ""),
+                    )
+                    if attempt + 1 < attempts:
+                        continue
+                    improver_trace.finish_call(
+                        trace_entry,
+                        trace_started,
+                        status="error",
+                        raw_response_text=raw,
+                        error="The model returned invalid JSON for Ideogram.",
+                        error_code="invalid_json",
+                    )
+                    raise HTTPException(
+                        status_code=502,
+                        detail="The model returned invalid JSON for Ideogram. Try again.",
+                    )
 
             improver_trace.finish_call(
                 trace_entry,

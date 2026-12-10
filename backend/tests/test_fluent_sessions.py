@@ -727,9 +727,12 @@ class TestCombinedFinalizeForks:
             calls.append(list(messages))
             assert "__VERBATIM_A__" in messages[-1]["content"]
             return json.dumps({
-                "prompt": "Un renard rouge dans la neige avec un panneau __VERBATIM_A__",
-                "text": "__VERBATIM_A__",
-                "style": "cinematic",
+                "high_level_description": "Un renard rouge dans la neige avec un panneau __VERBATIM_A__",
+                "style_description": {"aesthetics": "cinematic"},
+                "compositional_deconstruction": {
+                    "background": "La neige.",
+                    "elements": [{"type": "text", "text": "__VERBATIM_A__", "desc": "Un panneau."}],
+                },
             })
 
         async def fail_translate(*args, **kwargs):
@@ -754,8 +757,8 @@ class TestCombinedFinalizeForks:
         assert len(calls) == 1
         assert "French" in calls[0][0]["content"]
         parsed = json.loads(out)
-        assert 'Say "EXACT"' in parsed["prompt"]
-        assert parsed["text"] == 'Say "EXACT"'
+        assert 'Say "EXACT"' in parsed["high_level_description"]
+        assert parsed["compositional_deconstruction"]["elements"][0]["text"] == 'Say "EXACT"'
         assert "__VERBATIM_A__" not in out
 
     async def test_scoped_translate_and_ideogram_json_fallback_preserves_verbatim(
@@ -767,7 +770,7 @@ class TestCombinedFinalizeForks:
 
         async def fake_llm(config, messages, **kwargs):
             seen_users.append(messages[-1]["content"])
-            if len(seen_users) == 1:
+            if len(seen_users) <= 2:  # the caption and its one retry
                 return "not valid json at all"
             assert "__VERBATIM_A__" in messages[-1]["content"]
             return "Un panneau disant __VERBATIM_A__ sous la pluie"
@@ -788,7 +791,7 @@ class TestCombinedFinalizeForks:
             model="ideogram:4@0",
             model_vendor="ideogram",
         )
-        assert len(seen_users) == 2
+        assert len(seen_users) == 3
         assert out == "Un panneau disant OPEN LATE sous la pluie"
         assert "[" not in out and "]" not in out
 

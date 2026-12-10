@@ -116,6 +116,13 @@ def _first_slot_int(value: Any) -> Optional[int]:
     return None
 
 
+def _flag(value: Any) -> bool:
+    """A boolean tool parameter, which may arrive as a bool or its string form."""
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes")
+    return value is True
+
+
 def _optional_int(parameters: Dict[str, Any], name: str) -> Optional[int]:
     try:
         value = parameters.get(name)
@@ -253,23 +260,34 @@ def _prompt_input_media_ids(parameters: Dict[str, Any]) -> List[Optional[int]]:
 
 
 def _prompt_input_image_paths(parameters: Dict[str, Any]) -> List[Optional[str]]:
-    """The prepared file (cropped, flipped, scaled...) the tool receives for each
-    input slot, positional with input_media_ids; None where the input goes as-is.
-    The improver is shown these in place of the library originals. A ControlNet
+    """The file the improver is shown for each input slot, positional with
+    input_media_ids; None where the library original stands in (or nothing can).
+    That is the prepared file (cropped, flipped, scaled...) the tool receives in place
+    of the library original, or a plain file given by path with no library id (an
+    agent's on-disk input), which the improver has no other way to see. A ControlNet
     map (depth, edges) is not the picture, so those slots keep the original."""
     images = parameters.get("input_images")
-    originals = parameters.get("_original_input_paths")
-    if not isinstance(images, list) or not isinstance(originals, list):
+    if not isinstance(images, list):
         return []
+    originals = parameters.get("_original_input_paths")
     preprocessors = parameters.get("_input_preprocessors")
     if not isinstance(preprocessors, list):
         preprocessors = []
+    ids = _prompt_input_media_ids(parameters)
     paths: List[Optional[str]] = []
     for index, path in enumerate(images):
-        original = originals[index] if index < len(originals) else None
         mapped = index < len(preprocessors) and bool(preprocessors[index])
-        prepared = isinstance(path, str) and path and path != original and not mapped
-        paths.append(path if prepared else None)
+        if mapped or not isinstance(path, str) or not path:
+            paths.append(None)
+            continue
+        if isinstance(originals, list):
+            original = originals[index] if index < len(originals) else None
+            if path != original:
+                paths.append(path)  # prepared for the tool
+                continue
+        has_id = index < len(ids) and ids[index] is not None
+        plain_file = not has_id and os.path.isfile(path) and os.access(path, os.R_OK)
+        paths.append(path if plain_file else None)
     return paths if any(paths) else []
 
 
@@ -715,7 +733,7 @@ async def _settle_batch(generation_queue, batch_id: str, profile_id: Optional[st
         log.warning(f"Batch {batch_id}: settling failed children failed: {e}")
 
 
-_PROGRAM_UNSUPPORTED_MODES = ("minimax-h3", "ideogram", "audio", "edit", "qwen-image-2.1-edit", "flux3-klein-edit", "minimax-h3-image-edit")
+_PROGRAM_UNSUPPORTED_MODES = ("minimax-h3", "ideogram", "ideogram-edit", "audio", "edit", "qwen-image-2.1-edit", "flux3-klein-edit", "minimax-h3-image-edit")
 
 
 def prompt_enhance_context(
@@ -740,8 +758,9 @@ def prompt_enhance_context(
     h3: tuple = (None, None, [], True, [])
     if family == "minimax-h3":
         h3 = _prompt_h3_context(parameters, effective_task, audio_media_ids)
+    ideogram_json = is_ideogram4(model_vendor, model)
     input_media_ids: List[Optional[int]] = []
-    if family in ("qwen-image-2.1", "flux-3-klein", "minimax-h3-image"):
+    if family in ("qwen-image-2.1", "flux-3-klein", "minimax-h3-image") or ideogram_json:
         input_media_ids = _prompt_input_media_ids(parameters)
     is_video = "video" in effective_task
     is_audio = effective_task in _AUDIO_TASK_TYPES
@@ -750,8 +769,10 @@ def prompt_enhance_context(
     else:
         resolved_image_count = _prompt_input_image_count(parameters, schema_props, effective_task)
     mode = enhancement_mode(family, is_video=is_video, is_image_edit=resolved_image_count > 0 and not is_video, is_audio=is_audio)
-    if is_ideogram4(model_vendor, model):
-        mode = "ideogram"
+    if ideogram_json:
+        # Ideogram's JSON: a caption of the whole image, or for an edit (Ideogram 4.6
+        # with input images) its instruction caption.
+        mode = "ideogram-edit" if resolved_image_count > 0 and not is_video else "ideogram"
     return {
         "model": model,
         "model_vendor": model_vendor,
@@ -776,6 +797,9 @@ def prompt_enhance_context(
             "input_media_ids": input_media_ids,
             "input_image_paths": _prompt_input_image_paths(parameters),
             "start_frame_crop_shape": parameters.get("_start_frame_crop_shape"),
+            # An Ideogram 4.6 edit is drawn on image 1's shape unless the tool is told to
+            # edit at the requested width and height.
+            "edit_at_resolution": _flag(parameters.get("edit_at_resolution")),
             "width": _optional_int(parameters, "width"),
             "height": _optional_int(parameters, "height"),
         },
@@ -1016,7 +1040,7 @@ async def _apply_generation_prompt_pipeline(
     # Trigger words for every LoRA this run uses, at the front when missing (Fluent and
     # Direct; never Raw, and never inside a structured format). Only when no model wrote
     # the prompt: the improver works them in itself, a phrase in its own words.
-    structured = ctx["mode"] == "minimax-h3" or (ctx["mode"] == "ideogram" and enhance_on)
+    structured = ctx["mode"] == "minimax-h3" or (ctx["mode"] in ("ideogram", "ideogram-edit") and enhance_on)
     model_wrote = (outcome or {}).get("improved") == "true"
     if not raw and add_triggers and not structured and not model_wrote and isinstance(updated.get("prompt"), str):
         updated["prompt"] = prepend_missing_triggers(updated["prompt"], await lora_context_for(tool_id, updated, profile_id))
@@ -1391,10 +1415,12 @@ _NATIVE_PROMPT_FORMAT_LABELS = {
 def native_prompt_format(tool_id: str, task_type: Optional[str] = None) -> Optional[str]:
     """Name of the tool's model-specific prompt format, or None for plain prose."""
     from model_family import model_family
-    from prompt_pipeline import is_ideogram4
+    from prompt_pipeline import is_ideogram4, is_ideogram46
     from routes.prompt_enhancement import enhancement_mode
 
     model, model_vendor, effective_task, _ = _prompt_pipeline_context(tool_id, task_type, None)
+    if is_ideogram46(model_vendor, model):
+        return "Ideogram 4.6"
     if is_ideogram4(model_vendor, model):
         return "Ideogram 4"
     mode = enhancement_mode(
