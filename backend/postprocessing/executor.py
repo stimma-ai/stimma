@@ -632,7 +632,7 @@ async def _apply_prompt_pipeline(
     identical behavior to an interactive submit (prompt_pipeline.py mirrors
     useSubmissionQueue.ts): wildcard resolution first, Enhance/Translate per
     the step's promptOptions, final cleanup, then Ideogram JSON when
-    applicable. LLM failures propagate and fail the step like a failed tool
+    applicable (an instruction caption when the step edits its input). LLM failures propagate and fail the step like a failed tool
     call."""
     from prompt_pipeline import run_prompt_pipeline
 
@@ -677,6 +677,15 @@ async def _apply_prompt_pipeline(
         h3_generate_audio = params.get("generate_audio") is not False
 
     from lora_notes import lora_context_for
+    from prompt_pipeline import is_ideogram4
+
+    # Chain steps always feed exactly one input image (or none, if the
+    # tool takes no image input at all).
+    input_image_count = 1 if ("input_images" in schema_props or "input_image" in schema_props) else 0
+    # An Ideogram 4.6 edit writes its instruction caption seeing the input, as image 1.
+    input_media_ids = (
+        [input_media_id] if input_image_count and is_ideogram4(model_vendor, model) else None
+    )
 
     return await run_prompt_pipeline(
         db,
@@ -691,9 +700,8 @@ async def _apply_prompt_pipeline(
         model_vendor=model_vendor,
         is_video="video" in effective_task,
         is_audio=effective_task in _AUDIO_TASK_TYPES,
-        # Chain steps always feed exactly one input image (or none, if the
-        # tool takes no image input at all).
-        input_image_count=1 if ("input_images" in schema_props or "input_image" in schema_props) else 0,
+        input_image_count=input_image_count,
+        input_media_ids=input_media_ids,
         # Enables the image-aware cinematography path for i2v steps.
         media_id=input_media_id,
         h3_task=h3_task,
@@ -703,6 +711,8 @@ async def _apply_prompt_pipeline(
         # Ideogram JSON composes layout for the real canvas when the step sets one.
         width=_dim("width"),
         height=_dim("height"),
+        # An Ideogram 4.6 edit uses that size only when told to edit at it.
+        edit_at_resolution=str(params.get("edit_at_resolution")).strip().lower() in ("true", "1", "yes"),
         profile_id=profile_id,
         project_id=project_id,
     )

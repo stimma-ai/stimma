@@ -139,6 +139,9 @@ rsync -a "$STAGING_DIR/backend/" "$OUTPUT_DIR/backend/"
 
 echo "Copying app-level runtime files..."
 cp "$PROJECT_ROOT/prompts.yaml" "$OUTPUT_DIR/"
+# License and notice for prompts adapted from third-party sources, beside prompts.yaml.
+rm -rf "$OUTPUT_DIR/third_party"
+cp -R "$PROJECT_ROOT/third_party" "$OUTPUT_DIR/third_party"
 
 echo "Precompiling the backend startup import graph..."
 "$PYTHON_BIN" "$SCRIPT_DIR/precompile_python_startup.py" "$OUTPUT_DIR"

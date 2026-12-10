@@ -1392,6 +1392,8 @@ async function buildWindowsPortableBackend(target: string): Promise<void> {
 
   console.log("Copying app-level runtime files...");
   await Deno.copyFile(join(repoRoot, "prompts.yaml"), join(outputDir, "prompts.yaml"));
+  // License and notice for prompts adapted from third-party sources, beside prompts.yaml.
+  await copyDir(join(repoRoot, "third_party"), join(outputDir, "third_party"));
 
   // Import smoke must not introduce timestamp bytecode into the immutable
   // runtime. Only the explicit startup precompiler writes portable hash caches.

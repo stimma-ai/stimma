@@ -1,0 +1,14 @@
+Ideogram 4.6 magic-prompt system prompts
+Source: https://github.com/ideogram-oss/ideogram4.6
+Files: src/ideogram4/magic_prompt_system_prompts/text_to_image_v1.txt
+       src/ideogram4/magic_prompt_system_prompts/image_to_image_v1.txt
+Author: Ideogram
+License: Apache License, Version 2.0 (included alongside this notice).
+
+The Ideogram JSON caption and instruction caption prompts in prompts.yaml are
+adapted from these instructions. Changes condense the text-to-image guidance
+into Stimma's existing caption converter, drop the requested aspect ratio from
+the caption (Stimma passes the canvas separately), replace the instruction
+caption's choice of target canvas with the canvas the edit is drawn on, keep
+the instruction caption's key order fixed, use American spelling in prose, and
+add Stimma's canvas, language and child-safety guidance.

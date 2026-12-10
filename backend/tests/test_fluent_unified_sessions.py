@@ -670,6 +670,13 @@ async def test_stream_persistent_fork_claude_acp_and_pydantic_ai(monkeypatch, tm
 # ---------------------------------------------------------------------------
 
 
+_DOG_CAPTION = {
+    "high_level_description": "A dog in a sunny park",
+    "style_description": {"aesthetics": "bright", "medium": "photograph"},
+    "compositional_deconstruction": {"background": "A sunny park.", "elements": [{"type": "obj", "desc": "A dog."}]},
+}
+
+
 @pytest.mark.asyncio
 async def test_finalize_routes_run_standalone_even_with_scope_key_and_unwrap_fences(monkeypatch):
     standalone_calls: List[List[Dict[str, Any]]] = []
@@ -683,7 +690,7 @@ async def test_finalize_routes_run_standalone_even_with_scope_key_and_unwrap_fen
         if "translate" in user_txt.lower():
             return "```text\nun chien dans un parc ensoleillé\n```"
         if "ideogram" in user_txt.lower():
-            return '```json\n{"high_level_description": "A dog in a sunny park"}\n```'
+            return '```json\n' + json.dumps(_DOG_CAPTION) + '\n```'
         return "```text\nA scruffy terrier trotting through a sunlit city park at dusk.\n```"
 
     monkeypatch.setattr(fluent_session, "ask_forked", fail_fluent)
@@ -731,7 +738,7 @@ async def test_finalize_routes_run_standalone_even_with_scope_key_and_unwrap_fen
             "session_id": "chat:999",
         })
         assert r3.status_code == 200
-        assert json.loads(r3.json()["json_prompt"]) == {"high_level_description": "A dog in a sunny park"}
+        assert json.loads(r3.json()["json_prompt"]) == _DOG_CAPTION
 
     assert len(standalone_calls) == 3
     for msgs in standalone_calls:

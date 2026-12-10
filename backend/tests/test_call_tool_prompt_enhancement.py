@@ -187,6 +187,8 @@ async def test_call_tool_accepts_the_flag_nested_in_parameters():
         ("minimax-h3-image", None, "text-to-image", "MiniMax H3 Image"),
         ("minimax-h3-image", None, "image-to-image", "MiniMax H3 Image"),
         ("ideogram:4@0", "ideogram", "text-to-image", "Ideogram 4"),
+        ("ideogram-v4.6", "ideogram", "text-to-image", "Ideogram 4.6"),
+        ("ideogram-v4.6", "ideogram", "image-to-image", "Ideogram 4.6"),
         ("flux1-dev", None, "text-to-image", None),
         ("qwen-image-2512", None, "text-to-image", None),
         ("sdxl_base_1.0", None, "text-to-image", None),

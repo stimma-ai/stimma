@@ -2449,8 +2449,11 @@ function setForeverIdleLimit(limit: number) {
 }
 
 // True when the selected tool is Ideogram 4 — gates the prompt editor's JSON
-// mode (Ideogram 4 is trained on structured JSON captions). The Ideogram 4 tool
-// registers model_vendor 'ideogram' with model 'ideogram:4@0' / name 'Ideogram 4.0'.
+// mode (Ideogram 4 is trained on structured JSON captions). The Ideogram 4 tools
+// register model_vendor 'ideogram' with model 'ideogram:4@0' / name 'Ideogram 4.0',
+// or 'ideogram-v4.6' / 'Ideogram 4.6'. Mirrors is_ideogram4 in prompt_pipeline.py.
+// An Ideogram 4.6 edit (input images) takes its instruction caption instead of the
+// caption of the whole image: the server picks that from the inputs it receives.
 const isIdeogram4 = computed(() => {
   const t = tool.value
   if (!t) return false

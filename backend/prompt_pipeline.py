@@ -21,7 +21,9 @@ the editor:
      written; only Fluent varies them) and [verbatim], and resolve any
      wildcard syntax the LLM may have introduced.
   5. Ideogram JSON — when Enhance is on and the tool is Ideogram 4,
-     convert the fully-resolved prompt to structured JSON (final step).
+     convert the fully-resolved prompt to structured JSON (final step):
+     a caption of the whole image, or for an edit (input images, Ideogram
+     4.6) an instruction caption.
 
 All steps are non-destructive: the stored step prompt is untouched; only
 the prompt actually sent to the tool is transformed.
@@ -349,11 +351,23 @@ def _outermost_marks(text: str) -> str:
 # --- Ideogram 4 detection (mirrors isIdeogram4 in ToolView.vue) ----------------
 
 def is_ideogram4(model_vendor: Optional[str], model: Optional[str]) -> bool:
+    """The Ideogram 4 line, which reads JSON captions: Ideogram 4.0 ("ideogram:4@0")
+    and Ideogram 4.6 ("ideogram-v4.6") alike. Both take the same caption of the whole
+    image; 4.6 also edits, and an edit (input images present) takes its instruction
+    caption instead. That turns on the tool's inputs, not the version."""
     vendor = (model_vendor or "").lower()
     if vendor != "ideogram":
         return False
     m = (model or "").lower()
     return bool(re.search(r"ideogram[\s:_-]*v?4(\b|@|\.0|$)", m)) or "ideogram:4" in m
+
+
+def is_ideogram46(model_vendor: Optional[str], model: Optional[str]) -> bool:
+    """Ideogram 4.6 specifically ("ideogram-v4.6", "Ideogram 4.6"). model_family can't
+    tell it from 4.0: it strips version suffixes like "-v4.6"."""
+    if not is_ideogram4(model_vendor, model):
+        return False
+    return bool(re.search(r"ideogram[\s:_-]*v?4[._-]6(\b|@|$)", (model or "").lower()))
 
 
 # --- LLM steps (mirror improveViaApi / translateViaApi) -------------------------
@@ -1368,6 +1382,22 @@ def _lettering_placeholders(source_prompt: str, segments: List[Dict[str, str]]) 
     return [positions[i][2] for i in range(len(positions)) if is_lettering[i]]
 
 
+def _quoted_instruction_text(caption: Any) -> List[str]:
+    """The quoted spans in an instruction caption's instruction descs: where the text it
+    renders goes (high_level_instruction only summarizes)."""
+    if not isinstance(caption, dict):
+        return []
+    quoted: List[str] = []
+    for key, entries in caption.items():
+        if key == "high_level_instruction" or not isinstance(entries, list):
+            continue
+        for entry in entries:
+            desc = entry.get("desc") if isinstance(entry, dict) else None
+            if isinstance(desc, str):
+                quoted.extend(desc[start:end] for start, end in _quoted_spans(desc))
+    return quoted
+
+
 def _ideogram_json_preserves_verbatim(
     parsed: Any,
     segments: List[Dict[str, str]],
@@ -1377,7 +1407,9 @@ def _ideogram_json_preserves_verbatim(
     1. Every verbatim placeholder must survive inside the parsed JSON string values.
     2. Every identified lettering placeholder from ``source_prompt`` must appear in a rendered
        ``type == 'text'`` element's ``text`` field (rejecting outputs with zero text elements or
-       lettering tucked only into object descriptions).
+       lettering tucked only into object descriptions). An instruction caption (an edit) has
+       no text elements: it quotes the text it renders in its instructions' descs, so each
+       lettering placeholder must sit inside quotes in one of those.
     """
     if not isinstance(parsed, dict):
         return False
@@ -1385,9 +1417,12 @@ def _ideogram_json_preserves_verbatim(
     _collect_json_strings(parsed, all_strings)
     if not all(any(seg["placeholder"] in s for s in all_strings) for seg in segments):
         return False
+    lettering = _lettering_placeholders(source_prompt, segments)
+    if "instruction_caption" in parsed:
+        quoted = _quoted_instruction_text(parsed["instruction_caption"])
+        return all(any(ph in q for q in quoted) for ph in lettering)
     text_fields: List[str] = []
     _collect_text_element_values(parsed, text_fields)
-    lettering = _lettering_placeholders(source_prompt, segments)
     if lettering and not all(any(ph in tf for tf in text_fields) for ph in lettering):
         return False
     return True
@@ -1402,12 +1437,22 @@ async def _to_ideogram_json(
     scope_key: Optional[str] = None,
     target_language: Optional[str] = None,
     session_id: Optional[str] = None,
+    db=None,
+    input_image_count: int = 0,
+    input_media_ids: Optional[List[Optional[int]]] = None,
+    input_image_paths: Optional[List[Optional[str]]] = None,
+    edit_at_resolution: bool = False,
 ) -> str:
+    """The prompt as Ideogram JSON: a caption of the whole image, or with input images
+    (an Ideogram 4.6 edit) an instruction caption, written seeing the references
+    (loaded through `db`). An edit is drawn on image 1's shape, or on width x height
+    when `edit_at_resolution` is set."""
     from fastapi import HTTPException
     from prompt_programs import session as fluent_session
     from routes.prompt_enhancement import (
         IdeogramJsonRequest,
         _looks_like_ideogram_json,
+        _serialize_instruction_caption,
         prompt_to_ideogram_json,
     )
 
@@ -1438,8 +1483,16 @@ async def _to_ideogram_json(
             scope_key=cleaned_scope,
             target_language=target_language,
             session_id=bound_session_id,
+            input_image_count=max(0, int(input_image_count or 0)),
+            input_media_ids=input_media_ids or [],
+            input_image_paths=input_image_paths or [],
+            edit_at_resolution=bool(edit_at_resolution),
         )
-        candidate = (await prompt_to_ideogram_json(request)).json_prompt
+        if request.input_image_count and db is not None:
+            async with db.async_session_maker() as session:
+                candidate = (await prompt_to_ideogram_json(request, session)).json_prompt
+        else:
+            candidate = (await prompt_to_ideogram_json(request)).json_prompt
         if not segments:
             return candidate
         try:
@@ -1448,6 +1501,8 @@ async def _to_ideogram_json(
             parsed = None
         if _ideogram_json_preserves_verbatim(parsed, segments, source_prompt=prompt_to_send):
             restored = _restore_verbatim_in_json(parsed, segments)
+            if "instruction_caption" in restored:
+                return _serialize_instruction_caption(restored)
             return json.dumps(restored, ensure_ascii=False, indent=2)
         log.warning(
             f"[prompt-pipeline] Ideogram JSON attempt {attempt + 1}: verbatim placeholders missing from rendered text, retrying..."
@@ -1669,6 +1724,7 @@ async def run_prompt_pipeline(
     start_frame_crop_shape: Optional[tuple[float, float]] = None,
     width: Optional[int] = None,
     height: Optional[int] = None,
+    edit_at_resolution: bool = False,
     profile_id: Optional[str] = None,
     project_id: Optional[int] = None,
     prompt_preload: Optional[Dict[str, Any]] = None,
@@ -1726,6 +1782,13 @@ async def run_prompt_pipeline(
     translate_lang = translate.get("language") if translate.get("enabled") else None
     translate_target = PROMPT_LANGUAGE_ENGLISH_BY_CODE.get(translate_lang) if translate_lang else None
     wants_translate = bool(translate_target) and h3_task is None
+    # A prompt that is already Ideogram's JSON (a caption reused from an earlier image)
+    # goes on intact: list syntax ({a|b}) would read its {...} objects as lists and
+    # strip their braces, leaving JSON nobody can read.
+    from routes.prompt_enhancement import _looks_like_ideogram_json
+    keep_json = (
+        is_ideogram4(model_vendor, model) or auto_improve.get("mode") == "ideogram-json"
+    ) and _looks_like_ideogram_json(prompt)
 
     wildcards, segments = _profile_wildcards_and_segments(profile_id)
     source_signature = prompt_sources_signature(wildcards, segments)
@@ -1734,7 +1797,11 @@ async def run_prompt_pipeline(
     preloaded_improved: Optional[str] = None
     # A preload was enhanced without seeing the inputs, so it can't stand in for
     # a pass that is shown them (H3 frames, Qwen-Image-2.1 references).
-    sees_inputs = h3_task is not None or any(m is not None for m in (input_media_ids or []))
+    sees_inputs = (
+        h3_task is not None
+        or any(m is not None for m in (input_media_ids or []))
+        or any(input_image_paths or [])
+    )
     # A preload never saw the attached elements' instructions or a scoped Fluent session.
     if enhance_on and not ideogram_json_mode and not sees_inputs and not element_context and not effective_scope_key:
         preloaded_improved = _validated_prompt_preload(
@@ -1757,6 +1824,9 @@ async def run_prompt_pipeline(
         processed = preloaded_improved
         if outcome is not None:
             outcome["improved"] = "true"
+    elif keep_json:
+        processed = prompt
+        spans = None
     elif fixed_spans:
         # Resolving wildcards moves text, so the values travel as marks and are
         # located again afterwards.
@@ -1855,12 +1925,13 @@ async def run_prompt_pipeline(
     # by the LLM. Keep [verbatim] boundaries intact when Step 5 runs a combined
     # translate + Ideogram JSON pass (so both conversion and its fallback
     # translator protect exact lettering).
-    processed = process_final_prompt(
-        processed,
-        wildcards,
-        segments,
-        preserve_brackets=(h3_task is not None or combine_json_translate),
-    )
+    if not (keep_json and _looks_like_ideogram_json(processed)):
+        processed = process_final_prompt(
+            processed,
+            wildcards,
+            segments,
+            preserve_brackets=(h3_task is not None or combine_json_translate),
+        )
 
     # A LoRA may do little without its trigger. When the improver wrote the prompt it
     # was told the triggers and worked them in (a phrase in its own words, so there is
@@ -1881,6 +1952,15 @@ async def run_prompt_pipeline(
                 json_kwargs["target_language"] = translate_target
             if pipeline_session_id:
                 json_kwargs["session_id"] = pipeline_session_id
+            if input_image_count > 0:
+                # An edit (Ideogram 4.6): written as its instruction caption, seeing the references.
+                json_kwargs.update(
+                    db=db,
+                    input_image_count=input_image_count,
+                    input_media_ids=input_media_ids,
+                    input_image_paths=input_image_paths,
+                    edit_at_resolution=bool(edit_at_resolution),
+                )
             processed = await _to_ideogram_json(
                 processed,
                 width,
@@ -1909,7 +1989,6 @@ async def run_prompt_pipeline(
                         if not (_is_llm_unconfigured_error(te) or _is_model_reply_failure(te) or _is_fluent_session_ended(te)):
                             raise
                         log.warning(f"[prompt-pipeline] Fallback translation after Ideogram JSON failure failed: {str(te)[:200]}")
-                    from routes.prompt_enhancement import _looks_like_ideogram_json
                     if not _looks_like_ideogram_json(processed):
                         processed = unwrap_verbatim(processed)
 
