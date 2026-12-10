@@ -210,19 +210,11 @@ ask_writer.stream = stream_writer   # type: ignore[attr-defined]
 # --------------------------------------------------------------------------- words, structurally
 
 _TOKEN = re.compile(r"[\w']+")
-_POSSESSIVE = re.compile(r"(?<=\w)'s\b", re.I)
-
-
-def _plain(text: Any) -> str:
-    """A text with curly apostrophes made straight and possessives taken off ("Bridge's" ->
-    "Bridge"), so a name stands in it whether or not it owns something. Grammar only."""
-    return _POSSESSIVE.sub("", str(text).replace("’", "'"))
 
 
 def tokens(text: str) -> List[str]:
-    """A text's words, lowercased; a hyphen or any punctuation separates them, and a possessive
-    's is no part of a word."""
-    return _TOKEN.findall(_plain(text).lower())
+    """A text's words, lowercased; a hyphen or any punctuation separates them."""
+    return _TOKEN.findall(str(text).replace("’", "'").lower())
 
 
 def _run_at(hay: Sequence[str], run: Sequence[str]) -> int:
@@ -271,8 +263,8 @@ def kept_chunks(words: str, category: str = "", exact: bool = False) -> List[str
     runs = [typed] if at < 0 else [typed[:at], typed[at + len(ct):]]
     out = []
     for i, x in enumerate(runs):
-        if i == 0 and len(x) > 1 and x[0].lower() in _ARTICLES:
-            x = x[1:]
+        if i == 0 and x and x[0].lower() in _ARTICLES and (len(x) > 1 or len(runs) > 1):
+            x = x[1:]   # "a" before a category word cut out ("a person") is no word to keep
         if x:
             out.append(" ".join(x))
     return out
@@ -1482,15 +1474,20 @@ def repair(text: str, left: Sequence[str], right: Sequence[str], *, words: str =
 _MARKUP = set("<>⟦⟧{}[]\n")
 
 
-def _cased_run(text: str, run: str) -> bool:
+def _cased_run(text: str, run: str, cased: bool = True) -> bool:
     """`run` stands in `text` as consecutive words, each of its words with a capital written with
     the same capitals ("McDonald's", "Shinjuku"); its lowercase words may take a capital (at the
     start of a phrase). Structure only: the user's own letters."""
-    raw = _TOKEN.findall(_plain(text))
-    want = _TOKEN.findall(_plain(run))
+    raw = _TOKEN.findall(str(text).replace("’", "'"))
+    want = _TOKEN.findall(str(run).replace("’", "'"))
     n = len(want)
+
+    def same(h: str, w: str, last: bool) -> bool:
+        if last and h[-2:].lower() == "'s" and not w.lower().endswith("'s"):
+            h = h[:-2]   # the name owning something ("the Golden Gate Bridge's cables") is still the name
+        return h == w if cased and w != w.lower() else h.lower() == w.lower()
     for i in range(len(raw) - n + 1):
-        if all(h == w if w != w.lower() else h.lower() == w for h, w in zip(raw[i:i + n], want)):
+        if all(same(h, w, j == n - 1) for j, (h, w) in enumerate(zip(raw[i:i + n], want))):
             return True
     return not n
 
@@ -1529,7 +1526,7 @@ def check(text: str, words: str, keep: Sequence[str], spec: Spec, *, cut: bool =
         return "fragment"
     if exact:
         for k in keep:
-            if _run_at(tt, tokens(k)) < 0:
+            if not _cased_run(text, k, cased=False):
                 return "words not kept"
             if not _cased_run(text, k):
                 return "capitals not kept"
@@ -1942,7 +1939,7 @@ def fork_first_turn(slot: Slot, drawn: Drawn, seeds: Seeds, have: Sequence[str] 
         f"Respond immediately with no deliberation or upfront planning — begin the fenced `jsonl` block right away and generate each variant on the fly as you reach its seed (do not pre-plan all {n} ahead of time). Stream a single fenced `jsonl` block — one JSON object per line, in this order (do **not** repeat `ParsedPrompt` or `\"slots\"` JSON):",
         '1. First line: `{"fixed": "<concise summary of what my prompt fixes that no variant may contradict>"}`',
         f'2. Variants `1` through `{n}`: `{{"n": 1, "text": "...", "idea": "..."}}`',
-        f'3. Final optional line (after variant {n}) if any assigned seed ideas or cores conflicted with my prompt: `{{"rejected": ["..."]}}`',
+        f'3. Final optional line (after variant {n}) if any assigned seed value (an idea, a core, a heritage, a gender or an age) conflicted with my prompt and was left out: `{{"rejected": ["..."]}}`',
         "",
         "I'll follow up in this same thread if I want more variants or have feedback on this slot.",
     ]
@@ -1992,8 +1989,9 @@ def fork_more_turn(slot: Slot, drawn: Drawn, a: int, seeds: Seeds, *, fixed: str
             *seed_lines(slot, drawn, a),
             "```",
         ]
-    if any(s.core for s in drawn.specs):
-        lines += ["", 'If any seed cores conflict with my prompt, list them under `"rejected"` as before.']
+    if any(s.line() for s in drawn.specs):
+        lines += ["", 'If any assigned seed value (an idea, a core, a heritage, a gender or an age) conflicts with my '
+                      'prompt, leave it out and list it under `"rejected"` as before.']
     if seeds.folded and any(s.line() for s in drawn.specs):
         lines += ["", _fork_voice(FOLDED_NARROWING_NOTE)]
     reminder = keep_reminder(slot, drawn)

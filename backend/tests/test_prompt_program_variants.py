@@ -216,6 +216,11 @@ def test_check():
     assert V.check("close-up of the Golden Gate Bridge's main suspension cables", "Golden Gate Bridge", one,
                    V.Spec(), exact=True) == ""
     assert V.check("a red suspension bridge in fog", "Golden Gate Bridge", one, V.Spec(), exact=True) == "words not kept"
+    kings = ["King's Cross"]
+    assert V.check("King's Cross at dusk", "King's Cross", kings, V.Spec(), exact=True) == ""
+    assert V.check("King Cross at dusk", "King's Cross", kings, V.Spec(), exact=True) == "words not kept"
+    # "a person" read with category "person" keeps no lone article
+    assert V.kept_chunks("a person", "person") == [] and V.kept_chunks("a young person", "person") == ["young"]
 
 
 # --------------------------------------------------------------------------- seeds
