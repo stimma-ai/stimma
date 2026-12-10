@@ -6157,10 +6157,11 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
   // tile with the reason. A run without a tile gets a toast; the line under the controls
   // is too far down the panel to be seen.
   const showSubmitFailure = (err: any) => {
+    // The user already cancelled this run: nothing to report.
+    if (tileCancelled()) return removePendingEnhancementJob()
     const message = classifySubmissionError(err)
     submissionError.value = message
-    if (tileCancelled()) removePendingEnhancementJob()
-    else if (runTile) runTile.fail(message)
+    if (runTile) runTile.fail(message)
     // Forever mode counts its own failures and says so.
     else if (options.foreverSessionId == null) addToast(message, 'error', 8000)
   }

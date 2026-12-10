@@ -1617,7 +1617,8 @@ export function useGenerationJobs(options = {}) {
       // Clear pending jobs (enhancing) - they can't complete without a backend
       if (pendingJobs.value.length > 0) {
         console.log(`[useGenerationJobs:${taskType}] Backend disconnected - clearing ${pendingJobs.value.length} pending job(s)`)
-        pendingJobs.value = []
+        // A failed submit's tile is already settled; keep it until dismissed.
+        pendingJobs.value = pendingJobs.value.filter(j => j.status === 'failed')
       }
       clearAllJobProgress()
     }))
