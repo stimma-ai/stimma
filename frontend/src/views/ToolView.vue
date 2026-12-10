@@ -5839,7 +5839,7 @@ type ForeverSubmitOptions = {
 
 /** A run's placeholder in the strip from the click until its job is queued, with the
     sidebar's spinner. `close` is safe to call twice. */
-type RunTile = { id: string; close: () => void }
+type RunTile = { id: string; close: () => void; fail: (error: string) => void }
 function openRunTile(label: string | null, prompt: string = globalPrefs.value.prompt,
   size: { width?: any; height?: any } = modelParams.value): RunTile {
   const id = jobsManager.addPendingJob(prompt, {
@@ -5858,6 +5858,14 @@ function openRunTile(label: string | null, prompt: string = globalPrefs.value.pr
       open = false
       stagedTiles.delete(id)
       jobsManager.removePendingJob(id)
+      finish()
+    },
+    // The submit failed before a job was queued: the tile stays as a failed tile.
+    fail: (error: string) => {
+      if (!open) return
+      open = false
+      stagedTiles.delete(id)
+      if (!jobsManager.failPendingJob(id, error)) jobsManager.removePendingJob(id)
       finish()
     },
   }
@@ -6145,6 +6153,18 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
     }))
   }
   const removePendingEnhancementJob = () => runTile?.close()
+  // A submit that fails says so where the run was clicked: its tile turns into a failed
+  // tile with the reason. A run without a tile gets a toast; the line under the controls
+  // is too far down the panel to be seen.
+  const showSubmitFailure = (err: any) => {
+    // The user already cancelled this run: nothing to report.
+    if (tileCancelled()) return removePendingEnhancementJob()
+    const message = classifySubmissionError(err)
+    submissionError.value = message
+    if (runTile) runTile.fail(message)
+    // Forever mode counts its own failures and says so.
+    else if (options.foreverSessionId == null) addToast(message, 'error', 8000)
+  }
   // The tile was cancelled after its submit went out: the job it queued is cancelled.
   const tileCancelled = () => !!runTile && jobsManager.wasPendingJobCancelled(runTile.id)
 
@@ -6224,9 +6244,8 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
         clearForeverBatchSubmit()
       },
       onError: (err: any) => {
-        removePendingEnhancementJob()
         clearForeverBatchSubmit()
-        submissionError.value = classifySubmissionError(err)
+        showSubmitFailure(err)
       },
       onNoBackendSubmission: () => {
         clearForeverBatchSubmit()
@@ -6306,9 +6325,8 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
         clearForeverBatchSubmit()
       },
       onError: (err: any) => {
-        removePendingEnhancementJob()
         clearForeverBatchSubmit()
-        submissionError.value = classifySubmissionError(err)
+        showSubmitFailure(err)
       },
       onNoBackendSubmission: () => {
         clearForeverBatchSubmit()
@@ -6343,10 +6361,7 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
         if (tileCancelled() && job?.job_id != null) void jobsManager.cancelJob(job.job_id)
         removePendingEnhancementJob()
       },
-      onError: (err: any) => {
-        removePendingEnhancementJob()
-        submissionError.value = classifySubmissionError(err)
-      },
+      onError: showSubmitFailure,
       onNoBackendSubmission: () => {
         recordUnsubmittedForeverWork(options)
       },

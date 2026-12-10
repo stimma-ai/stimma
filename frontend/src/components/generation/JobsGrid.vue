@@ -464,6 +464,8 @@ function jobIsVideo(job: Job): boolean {
 }
 
 function canRetryJob(job: Job): boolean {
+  // A failed submit's tile has no job to requeue; Run again instead.
+  if (typeof job.id === 'string') return false
   if (job.inputs_scrubbed) return false
   if (typeof job.parameters === 'string' && job.parameters) {
     try {
