@@ -1522,7 +1522,7 @@ def check(text: str, words: str, keep: Sequence[str], spec: Spec, *, cut: bool =
         return "fragment"
     # A variant repair cut short at markup is a copy of the prompt truncated: one that lost part of
     # the slot's own words ("dominant young") is a fragment of them, not a reworded variant.
-    if cut and any(_run_at(tt, tokens(k)) < 0 for k in keep):
+    if cut and not all(_cased_run(text, k, cased=False) for k in keep):
         return "fragment"
     if exact:
         for k in keep:
@@ -1532,8 +1532,8 @@ def check(text: str, words: str, keep: Sequence[str], spec: Spec, *, cut: bool =
                 return "capitals not kept"
     if len(tt) - sum(len(tokens(k)) for k in keep) > (spec.room or (MAX_ADDED_PEOPLE if spec.several else MAX_ADDED_WORDS)):
         return "too long"
-    if tt == tokens(words):
-        return "adds nothing"
+    if tt == tokens(words) or (tt and tt[-1].endswith("'s") and [*tt[:-1], tt[-1][:-2]] == tokens(words)):
+        return "adds nothing"   # its own words, or them owning nothing ("Golden Gate Bridge's")
     # Its seed line's own words copied in ("Dominican family, bearing and posture and styling and
     # grooming, ..."): the aspects it was told to develop, as the line joins them, or the typical
     # aspect's wording. One such reply opens a session that copies it into every later turn.
