@@ -275,6 +275,11 @@ jobs:
 
       - name: Smoke-check portable AppImage
         timeout-minutes: 5
+        env:
+          # Extract-and-run unpacks the AppImage (1 GB+) into TMPDIR. These
+          # runners are long-lived, so keep it in the per-job temp folder the
+          # runner clears rather than a /tmp that is never emptied.
+          TMPDIR: ${{ runner.temp }}
         run: |
           set -euo pipefail
           APPIMAGE="$(find electron/out -maxdepth 1 -name '*.AppImage' -print -quit)"
@@ -310,7 +315,14 @@ jobs:
           # As above: the AppImages this lane builds and relaunches cannot mount
           # themselves on a runner without FUSE.
           APPIMAGE_EXTRACT_AND_RUN: "1"
+          TMPDIR: ${{ runner.temp }}
         run: ../scripts/run-unprivileged.sh npm run test:update-linux
+
+      - name: Remove AppImage extractions
+        if: always()
+        # The runner clears its temp folder after the job too; this makes sure
+        # a launcher killed before its own cleanup cannot leave 1 GB+ behind.
+        run: find "$RUNNER_TEMP" -maxdepth 2 -name 'appimage_extracted_*' -prune -exec rm -rf {} + || true
 
       - name: Collect build artifacts
         id: collect

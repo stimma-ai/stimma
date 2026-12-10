@@ -46,9 +46,19 @@ for dir in "$REPO_ROOT/electron/dist" "$REPO_ROOT/electron/out"; do
   [ -e "$dir" ] && chown -R "$CI_USER:$CI_USER" "$dir"
 done
 
-# A root-owned RUNNER_TEMP is not writable for the dropped user; the lanes fall
-# back to their own scratch directories under HOME.
+# Keep temp files under the caller's TMPDIR when it has one. The workflow
+# points it at RUNNER_TEMP, which the runner clears after every job; HOME
+# outlives the job, and an AppImage launched with APPIMAGE_EXTRACT_AND_RUN
+# leaves a 1 GB+ extraction behind whenever its launcher dies before cleanup.
+# RUNNER_TEMP itself is root-owned, so give the dropped user its own subfolder.
+if [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ]; then
+  CI_TMP="$(mktemp -d "$TMPDIR/unprivileged.XXXXXX")"
+  chown "$CI_USER:$CI_USER" "$CI_TMP"
+else
+  CI_TMP="$CI_HOME/tmp"
+fi
+
 # runuser resets PATH to a conservative default, which would drop the toolchain
 # the workflow put there (setup-node, uv). Carry the caller's PATH across.
 exec runuser -u "$CI_USER" -- \
-  env HOME="$CI_HOME" TMPDIR="$CI_HOME/tmp" PATH="$PATH" "$@"
+  env HOME="$CI_HOME" TMPDIR="$CI_TMP" PATH="$PATH" "$@"
