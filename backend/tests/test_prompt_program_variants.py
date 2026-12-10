@@ -1963,6 +1963,53 @@ def test_no_keep_reminder_where_nothing_is_kept_or_no_line_names_who():
     assert V.keep_reminder(nurse, drawn) == "" and "who is" not in V.fork_more_turn(nurse, drawn, 11, V.person_seeds())
 
 
+def test_a_role_noun_with_its_gender_as_an_adjective_keeps_the_whole_turn():
+    """The docs harness on a local Qwen: every seed line of <barista> named a gender ('"barista" who
+    is "Portuguese", gender: "man"'), the writer wrote "Portuguese male barista ...", and all 40 were
+    dropped for "gender missing"; the restart was told to write "man" and dropped "barista" instead,
+    so the slot showed Couldn't vary this. A gender nobody picked never drops a variant: it is kept,
+    its gender unrecorded. Every turn tells the writer the gender is its own word, never "male"."""
+    sl = slot_of("A young <barista> laughing behind the counter of a small Lisbon café", "person")
+    drawn = V.draw_seeds(random.Random(4), V.person_seeds(), 4, sl.words)
+    assert all(s.gender in ("man", "woman") and s.gender_needs and not s.gender_required for s in drawn.specs)
+    adjective = {"man": "male", "woman": "female"}
+    lines = [{"n": i + 1, "text": f"Portuguese {adjective[s.gender]} barista in a crisp white shirt and dark apron {i}",
+              "idea": ""} for i, s in enumerate(drawn.specs)]
+    reply = _fenced(lines)
+
+    async def ask(*a, **k):
+        return reply
+    b = turn_of(sl, V.person_seeds(), 4, ask=ask, drawn=drawn)
+    assert len(b.variants) == 4 and not b.dropped and b.passed
+    assert all("gender" not in v["seeds"] and v["seeds"]["unsaid"] == "gender" for v in b.variants)
+    assert b.genders["left out"] == 4
+    # Still drawn unasked: a variant written for a trans woman pick, cleared since, stays out of ordinary draws.
+    from prompt_programs import variant_pools as P
+    trans = {"text": "trans woman barista with a buzz cut", "seeds": {"gender": "trans woman"}}
+    assert [v["text"] for v in P.drawable([*b.variants, trans], P.Choice())] == [v["text"] for v in b.variants]
+    # One that says it as its own word records it.
+    said = _fenced([{"n": 1, "text": f"Portuguese {drawn.specs[0].gender}, a barista with a trimmed beard", "idea": ""}])
+
+    async def ask_said(*a, **k):
+        return said
+    one = V.Drawn(drawn.specs[:1], [])
+    b = turn_of(sl, V.person_seeds(), 1, ask=ask_said, drawn=one)
+    assert b.variants[0]["seeds"]["gender"] == drawn.specs[0].gender and not b.genders
+    # Every turn says how to write it, and the retry after a picked gender left out keeps the role noun.
+    for text in (V.first_turn(sl, drawn, V.person_seeds())[1]["content"], V.fork_first_turn(sl, drawn, V.person_seeds()),
+                 V.more_turn(drawn, 5, V.person_seeds(), slot=sl), V.fork_more_turn(sl, drawn, 5, V.person_seeds())):
+        assert 'never as "male" or "female" before "barista"' in text
+    note = V.retry_note(sl, {"gender missing": 40})
+    assert '"barista"' in note and "never in their place" in note
+
+
+def test_a_picked_gender_left_out_still_drops_the_variant():
+    sl = slot_of("A young <barista> laughing behind the counter of a small Lisbon café", "person")
+    spec = V.Spec(gender="woman", gender_needs=("woman",), gender_required=True)
+    assert V.check("Portuguese female barista in a navy blouse", sl.words, ["barista"], spec) == "gender missing"
+    assert V.check("Portuguese woman, a barista in a navy blouse", sl.words, ["barista"], spec) == ""
+
+
 # --------------------------------------------------------------------------- review round 1
 
 def test_a_cut_top_up_closes_its_fork_stream_in_its_own_task_before_it_returns(tmp_path, monkeypatch):

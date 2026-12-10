@@ -5,6 +5,7 @@ no model."""
 
 from __future__ import annotations
 
+import dataclasses
 import random
 
 from prompt_programs import reader
@@ -52,7 +53,12 @@ def test_a_couple_variant_says_who_they_are_and_needs_both_words():
     s = next(s for s in drawn.specs if s.gender == "a man and a woman")
     assert s.pair and s.gender_needs == ("man", "woman") and 'who: "a man and a woman"' in s.line()
     assert V.check("young Ugandan couple, the man in a white shirt, the woman in green", "couple", ["couple"], s) == ""
-    assert V.check("young Ugandan couple, the man in a white shirt", "couple", ["couple"], s) == "gender missing"
+    # Who a couple is, drawn and not picked, never drops a variant that leaves one of them out: it is kept,
+    # its "who" unrecorded (write_turn). Picked, it must appear.
+    assert not s.gender_required
+    assert V.check("young Ugandan couple, the man in a white shirt", "couple", ["couple"], s) == ""
+    picked = dataclasses.replace(s, gender_required=True)
+    assert V.check("young Ugandan couple, the man in a white shirt", "couple", ["couple"], picked) == "gender missing"
     women = V.Spec(gender="two women", gender_needs=("women",), pair=True)
     assert V.check("couple, two women in their thirties sharing a laugh", "couple", ["couple"], women) == ""
     assert V.gender_mark("two men") == "men" and V.gender_mark("trans woman") == "trans woman"
