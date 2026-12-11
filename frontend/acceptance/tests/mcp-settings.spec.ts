@@ -14,8 +14,9 @@ test('Direct MCP setup works without the desktop relay and can be disabled', asy
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
   await page.getByRole('button', { name: 'MCP Experimental', exact: true }).click();
   const profileEnabled = page.getByRole('switch', { name: /^Enable MCP Server(?: for this profile)?$/ });
+  const profileEnabledControl = page.locator('label').filter({ has: profileEnabled });
   await expect(profileEnabled).toBeEnabled();
-  if (!await profileEnabled.isChecked()) await profileEnabled.click({ force: true });
+  if (!await profileEnabled.isChecked()) await profileEnabledControl.click();
   const direct = page.getByTestId('mcp-direct-settings');
   await expect(direct.getByRole('switch')).toBeEnabled();
   await direct.getByRole('switch').check({ force: true });
@@ -59,7 +60,7 @@ test('Direct MCP setup works without the desktop relay and can be disabled', asy
   await expect(page.getByText('No assistants connected yet')).toBeVisible();
   await expect(profileEnabled).toBeEnabled();
   const disabled = page.waitForResponse(response => response.url().endsWith('/api/mcp/settings') && response.request().method() === 'PUT');
-  await profileEnabled.click({ force: true });
+  await profileEnabledControl.click();
   expect((await disabled).ok()).toBeTruthy();
   await expect(profileEnabled).not.toBeChecked();
   await expect(profileEnabled).toBeEnabled();
@@ -74,9 +75,10 @@ test('MCP setup exposes usable connection details without developer tooling', as
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
   await page.getByRole('button', { name: 'MCP Experimental', exact: true }).click();
   const enabled = page.getByRole('switch', { name: /^Enable MCP Server(?: for this profile)?$/ });
+  const enabledControl = page.locator('label').filter({ has: enabled });
   await expect(enabled).toBeEnabled();
   await expect(enabled).not.toBeChecked();
-  await enabled.click({ force: true });
+  await enabledControl.click();
   await expect(enabled).toBeChecked();
   await expect(page.getByText('No assistants connected yet')).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath('mcp-settings.png') });
@@ -147,6 +149,6 @@ test('MCP setup exposes usable connection details without developer tooling', as
     data: { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
   });
   expect(revoked.ok()).toBeFalsy();
-  await enabled.click({ force: true });
+  await enabledControl.click();
   await expect(enabled).not.toBeChecked();
 });
