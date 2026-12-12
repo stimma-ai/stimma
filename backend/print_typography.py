@@ -6,18 +6,17 @@ import re
 
 from doodla import _facts_text
 
-# Fixed boxes break on measured glyph clusters. For variable-width shapes
-# and auto-fitting, WORD JOINER tailors the native break opportunities.
+# Preserve native Unicode break opportunities and justification. Only tailor
+# boundaries at shaped cluster starts, never inside a decomposed syllable.
 _JOIN = "\u2060"
 _KOREAN = re.compile(r"[가-힣ㄱ-ㆎᄀ-ᇿꥠ-꥿ힰ-퟿]")
-_CJK = re.compile(r"[一-鿿ぁ-ヿ々、。！？「」～〜]")
 _KANA = re.compile(r"[ぁ-ヿ]")
 _JAPANESE_RUN = re.compile(r"[一-鿿々]+|[ァ-ヺー]+")
 _NO_START = frozenset("ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶー々ゝゞヽヾ、。，．！？：；）］】｝」』〉》〕…・～〜")
 _NO_END = frozenset("（［【｛「『〈《〔")
 
 
-def _protect(text, lang, width, advances):
+def _protect(text, lang, width, advances, tracking):
     boundaries = set()
     if _KOREAN.search(text):
         for word in re.finditer(r"\S+", text):
@@ -33,40 +32,16 @@ def _protect(text, lang, width, advances):
                     start -= 1
                 while end < len(text) and text[end] in _NO_START:
                     end += 1
-                if sum(advances[start:end]) <= width:
+                # A native line has no trailing tracking. A WORD JOINER
+                # consumes one tracking interval despite having zero ink.
+                extra = (len(run.group()) - 1) * tracking
+                if sum(advances[start:end]) + extra <= width + 1e-5:
                     boundaries.update(range(run.start() + 1, run.end()))
         for i in range(1, len(text)):
             if text[i] in _NO_START or text[i - 1] in _NO_END:
                 if not (text[i].isspace() or text[i - 1].isspace()):
                     boundaries.add(i)
     return boundaries
-
-
-def _boxed(text, width, protected, advances, clusters):
-    """Break between shaped clusters. Return the source index for each output character."""
-    pieces, offsets = [], []
-    start = 0
-    for paragraph in text.split("\n"):
-        end = start + len(paragraph)
-        line = start
-        last = start
-        used = 0
-        for i in range(start, end):
-            if i in clusters and i not in protected and i > line and (
-                text[i - 1].isspace() or _CJK.search(text[i - 1:i + 1])
-            ):
-                last = i
-            used += advances[i]
-            if used > width + 1e-5 and last > line and not text[i].isspace():
-                pieces.append(text[line:last].rstrip())
-                offsets.extend(range(line, line + len(pieces[-1])))
-                offsets.append(last)
-                used -= sum(advances[line:last])
-                line = last
-        pieces.append(text[line:end])
-        offsets.extend(range(line, end + 1))
-        start = end + 1
-    return "\n".join(pieces), offsets
 
 
 def _wrap(fn, layout):
@@ -95,24 +70,30 @@ def _wrap(fn, layout):
         style = {k: v for k, v in options.items() if k in (
             "font", "font_size", "weight", "style", "features", "axes", "tracking", "lang", "direction",
         )}
+        # Use the renderer's own soft breaks first, including slash breaks,
+        # punctuation pairs and alignment. Measure without a height limit so
+        # a clipped last line cannot hide an illegal break.
+        style.update(width=width)
+        for name in ("align", "inside", "hyphenate"):
+            if name in options:
+                style[name] = options[name]
         measured = layout(canvas, text, **style) if canvas is not None else layout(text, **style)
+        tracking = style.get("tracking", canvas.text_tracking() if canvas is not None else 0)
+        tracking = (tracking or 0) * measured["font_size"] / 1000
         advances = [0.0] * len(text)
         clusters = set()
+        starts = {}
         for glyph in measured["glyphs"]:
             index = glyph["index"]
             advances[index] += glyph["advance"]
             clusters.add(index)
-        boundaries = _protect(text, lang or "", width, advances) & clusters
-        if not boundaries:
+            starts.setdefault(glyph["line"], index)
+        boundaries = _protect(text, lang or "", width, advances, tracking) & clusters
+        if not boundaries.intersection(starts.values()) and options.get("fit", "none") == "none":
             return fn(*args, **kwargs)
 
-        if isinstance(width, (int, float)) and options.get("inside") is None and options.get("fit", "none") == "none":
-            params[key], offsets = _boxed(text, width, boundaries, advances, clusters)
-            options["wrap"] = "none"
-        else:
-            # Let native fitting and shaped flows choose their own line widths.
-            params[key] = "".join((_JOIN if i in boundaries else "") + c for i, c in enumerate(text))
-            offsets = [i for i in range(len(text)) for _ in range(1 + (i in boundaries))]
+        params[key] = "".join((_JOIN if i in boundaries else "") + c for i, c in enumerate(text))
+        offsets = [i for i in range(len(text)) for _ in range(1 + (i in boundaries))]
 
         runs = _facts_text.runs_of(canvas) if canvas is not None else None
         count = len(runs) if runs is not None else 0

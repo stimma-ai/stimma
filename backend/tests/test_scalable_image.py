@@ -2598,6 +2598,15 @@ def lettering(p):
         assert [line["text"] for line in nfd["lines"]] == decomposed.split(), nfd
         tracked = layout("簡単番号", font="Zen Maru Gothic", lang="ja", font_size=20, tracking=200, width=80)
         assert all(line["width"] <= 80 for line in tracked["lines"]), tracked
+        sentence = "ここで番号が見える。"
+        exact = layout(sentence, width=64, height=100, font_size=20, tracking=100, lang="ja")
+        assert not exact["overflow"] and "".join(line["text"] for line in exact["lines"]) == sentence, exact
+        note = layout("これは(注)です。", width=80, font_size=20, lang="ja")
+        assert all(not line["text"].endswith("(") for line in note["lines"]), note
+        mixed = layout("これは「foo/bar/baz/quux」です。", width=70, font_size=20, lang="ja")
+        assert all(line["width"] <= 70 for line in mixed["lines"]), mixed
+        justified = layout("これは長い文章です。", width=75, font_size=20, lang="ja", align="justify")
+        assert justified["lines"][0]["width"] == 75, justified
         wave = layout("あいう～かきく", width=60, font_size=20, lang="ja")
         assert all(not line["text"].startswith("～") for line in wave["lines"]), wave
         ja = layout("この番号は「きゃ！」", width=65, font_size=20, lang="ja")
