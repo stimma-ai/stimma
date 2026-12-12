@@ -20,15 +20,15 @@ async def test_delete_finished_batch_output(index, client, db_session, tmp_path)
                 model_name="model",
                 folder_path=str(tmp_path),
                 batch_id=f"delete-output-{index}",
-                status="completed" if i < 2 or index == 2 else "queued",
+                status="completed" if i < 2 else "queued",
                 batch_total=3 if i == 0 else None,
-                result_media_id=outputs[i].id if i < 2 or index == 2 else None,
+                result_media_id=outputs[i].id if i < 2 else None,
                 result_media_ids=json.dumps([mid]) if i == index == 1 else None,
                 parameters=json.dumps(
                     {
                         "_batch_presentation_only": True,
                         "prompt": "private",
-                        **({"_batch_pending_settlement": True} if i == 0 else {}),
+                        **({"_batch_pending_settlement": True} if i == 0 and index != 2 else {}),
                     }
                 ),
             )
@@ -37,6 +37,15 @@ async def test_delete_finished_batch_output(index, client, db_session, tmp_path)
         session.add_all(jobs)
         await session.commit()
         removed_id, last_id = jobs[index].id, jobs[-1].id
+
+    if index == 2:
+        # A pre-upgrade queued child commits just before deletion.
+        await GenerationQueue().cleanup_stale_jobs()
+        async with db_session() as session:
+            last = await session.get(GenerationJob, last_id)
+            last.status = "completed"
+            last.result_media_id = mid
+            await session.commit()
 
     assert (await client.delete(f"/api/media/{mid}")).is_success
     response = await client.delete(f"/api/trash/{mid}")

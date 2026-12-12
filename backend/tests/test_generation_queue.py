@@ -1865,3 +1865,64 @@ async def test_finalize_records_a_plain_note_when_stored_state_was_skipped(
     assert meta["input_usage"] == usage
     assert meta["input_usage_note"] == (
         "Stored generation state wasn't used for keyframe 2 (upload failed), so it was re-encoded from the video.")
+
+
+async def test_recover_committed_batch_before_output_set(
+    generation_queue, generation_db_session, output_folder, mock_ws
+):
+    async with generation_db_session() as session:
+        media = await _media(session, output_folder, "committed.png")
+        job = await _batch_job(session, "recover-output", status="completed", total=1,
+                               folder_path=output_folder, result_media_id=media.id)
+        job.parameters = json.dumps({"_batch_pending_settlement": True})
+        await session.commit()
+
+    await generation_queue.cleanup_stale_jobs()
+    async with generation_db_session() as session:
+        saved = await session.get(GenerationJob, job.id)
+        assert saved.batch_output_set_id and saved.result_asset_id
+        assert not json.loads(saved.parameters)["_batch_pending_settlement"]
+    assert len(_batch_completed(mock_ws, job.batch_id)) == 1
+
+
+@pytest.mark.parametrize("survives", [True, False])
+async def test_batch_worker_reconciles_deleted_result(
+    generation_queue, generation_db_session, tmp_path, monkeypatch, mock_ws, survives
+):
+    from types import SimpleNamespace
+    from generation_queue import scrub_batch_output
+    from providers.base import ExecutionResult
+    from tests.helpers.media import generate_test_image
+
+    path = tmp_path / "primary.png"
+    generate_test_image(path, width=16, height=16)
+    result = ExecutionResult(success=True, output_data=path.read_bytes(), metadata={})
+    async with generation_db_session() as session:
+        job = await _batch_job(session, f"delete-in-worker-{survives}", total=1,
+                               status="processing", output_disposition="asset")
+        job.parameters = json.dumps({"_batch_presentation_only": True, "_batch_pending_settlement": True})
+        await session.commit()
+
+    async def remove_primary(job_id, media_id, **kwargs):
+        async with generation_db_session() as session:
+            saved = await session.get(GenerationJob, job_id)
+            (await session.get(MediaItem, media_id)).deleted_at = datetime.utcnow()
+            if survives:
+                other = await _media(session, tmp_path, "other.png")
+                saved.result_media_id = other.id
+                saved.result_media_ids = json.dumps([other.id])
+            else:
+                scrub_batch_output(saved)
+            await session.commit()
+
+    monkeypatch.setattr(generation_queue, "_update_grid_with_media_id", remove_primary)
+    await generation_queue._finalize_job(job, "default", result, str(path), {}, "text-to-image", {}, result,
+                                         SimpleNamespace(provider_id="test"), datetime.utcnow())
+    if survives:
+        current = await generation_queue.get_job(job.id, "default")
+        assert current["result_media_id"]
+        assert any(data["job"]["result_media_id"] == current["result_media_id"]
+                   for _, data in mock_ws.get_broadcasts("generation_job_completed"))
+    else:
+        assert any(data["job_id"] == job.id for _, data in mock_ws.get_broadcasts("generation_job_deleted"))
+    assert len(_batch_completed(mock_ws, job.batch_id)) == 1

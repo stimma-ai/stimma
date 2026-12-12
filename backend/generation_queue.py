@@ -2872,6 +2872,13 @@ class GenerationQueue:
                         if pending is False:
                             # Settled batches can have fewer rows after permanent deletion.
                             continue
+                        if pending is None and (batch_id in affected_batches or
+                                                any(r.status == "queued" for r in rows)):
+                            # A batch submitted before upgrade can still finish on this boot.
+                            anchor = anchors[0]
+                            params = json.loads(anchor.parameters or '{}')
+                            params["_batch_pending_settlement"] = True
+                            anchor.parameters = json.dumps(params)
                         if pending and all(r.status in terminal_statuses for r in rows):
                             affected_batches.setdefault(batch_id, rows[0])
                         if len(rows) < max(r.batch_total for r in anchors):
@@ -2886,8 +2893,21 @@ class GenerationQueue:
                     with ProfileScope(profile_id):
                         await collect_settled_inputs(session, startup=True)
                     await session.commit()
-                for job in affected_batches.values():
-                    await self._handle_batch_job_completion(job, None, profile_id)
+                for batch_id, job in affected_batches.items():
+                    # The worker may have committed its result without creating
+                    # the output set. Seed it before finalizing persisted members.
+                    rows = by_batch[batch_id]
+                    media = None
+                    if not any(r.batch_output_set_id for r in rows):
+                        async with db.async_session_maker() as session:
+                            for child in rows:
+                                if child.status == "completed" and child.result_media_id:
+                                    media = await session.get(MediaItem, child.result_media_id)
+                                    if media and media.deleted_at is None:
+                                        job = child
+                                        break
+                                    media = None
+                    await self._handle_batch_job_completion(job, media, profile_id)
             except Exception:
                 log.exception(f"Failed to cleanup stale jobs for profile {profile_id}")
 
@@ -3911,7 +3931,7 @@ class GenerationQueue:
                 owner.deleted_at = released_at
             await session.execute(
                 update(GenerationJob)
-                .where(GenerationJob.batch_id == batch_id)
+                .where(GenerationJob.batch_id == batch_id, GenerationJob.result_media_id.is_not(None))
                 .values(result_asset_id=asset.id)
             )
             await session.commit()
@@ -4911,7 +4931,7 @@ class GenerationQueue:
                 select(MediaItem).where(MediaItem.id == media_item.id)
             )
             verified_media = result.scalar_one_or_none()
-            if verified_media and verified_media.file_hash:
+            if verified_media and verified_media.file_hash and verified_media.deleted_at is None:
                 media_ready = True
                 log.debug(f"Job {job.id}: Verified media item {media_item.id} has file_hash: {verified_media.file_hash}")
             else:
@@ -4925,10 +4945,24 @@ class GenerationQueue:
 
         # Only broadcast if media is fully ready with hash
         _t0 = _time.time()
-        if not media_ready and job.batch_id and not ephemeral_run_id:
-            await self._handle_batch_job_completion(job, None, profile_id)
-        if media_ready and not ephemeral_run_id:
+        if not ephemeral_run_id and (media_ready or job.batch_id):
             job_dict = await self.get_job(job.id, profile_id=profile_id)
+            if job.batch_id and (not job_dict or job_dict.get("result_media_id") != media_item.id):
+                # Permanent deletion won the race after commit. Retire the
+                # processing card or complete it with the surviving output.
+                if self._websocket_manager:
+                    instance = {"generator_instance_id": job.generator_instance_id}
+                    if job_dict and job_dict.get("result_media_id"):
+                        await self._websocket_manager.broadcast("generation_job_completed", {
+                            **instance, "job": job_dict,
+                        })
+                    else:
+                        await self._websocket_manager.broadcast("generation_job_deleted", {
+                            **instance, "job_id": job.id,
+                        })
+                await self._handle_batch_job_completion(job, media_item, profile_id)
+                return
+        if media_ready and not ephemeral_run_id:
             if self._websocket_manager:
                 await self._websocket_manager.broadcast('generation_job_completed', {
                     'job': job_dict,
