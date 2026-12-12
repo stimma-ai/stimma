@@ -355,8 +355,6 @@ class JsonRpcProviderManager:
                         self._restart_provider(provider_id)
                     )
 
-            provider._on_disconnect = on_disconnect
-
             async def on_tools_changed():
                 log.info("tools changed notification, updating registry", provider_id=provider_id)
                 # force_refresh=False: the provider already refreshed its tools
@@ -390,7 +388,10 @@ class JsonRpcProviderManager:
 
             provider._on_notification = on_notification
 
+            # Until discovery completes, the caller owns failed attempts.
+            # A disconnect must not start a competing retry during connect().
             await provider.connect()
+            provider._on_disconnect = on_disconnect
 
             # Register with provider registry
             await self._registry.register(provider)
@@ -692,7 +693,8 @@ class JsonRpcProviderManager:
         if not success:
             state = self._providers.get(provider_id)
             provider_type = config.get('type', 'stdio')
-            if state and provider_type == 'websocket':
+            # Closing the failed socket can already have scheduled a retry.
+            if state and provider_type == 'websocket' and (not state.restart_task or state.restart_task.done()):
                 log.info("starting immediate retry for failed websocket provider", provider_id=provider_id)
                 state.restart_task = asyncio.create_task(self._restart_provider(provider_id))
 

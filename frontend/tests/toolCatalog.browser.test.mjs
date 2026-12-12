@@ -538,3 +538,27 @@ test('the sidebar keeps its nav when its first reads fail, and fills in on its o
   assert.equal(count('/api/saved-views'), settled, 'no retries after success')
   assert.deepEqual(errors, [])
 })
+
+for (const action of ['close', 'Escape', 'outside']) {
+  test(`provider hint stays off tools and dismisses on ${action}`, async t => {
+    const app = await openApp(t, {
+      respond: path => path === '/api/tools/providers'
+        ? [{ ...PROVIDER, provider_name: 'ComfyUI', management_url: '/manage' }]
+        : undefined,
+    })
+    const { page } = app
+    const hint = page.locator('[data-provider-hint]')
+    await expect(hint).toBeVisible()
+    await expect(hint).toHaveCSS('z-index', '30')
+    await app.push('/tools/p:paint')
+    await expect(page.getByTestId('tool-run-button')).toBeVisible()
+    await expect(hint).toHaveCount(0)
+    await app.push('/')
+    await expect(hint).toBeVisible()
+    if (action === 'close') await hint.getByRole('button', { name: 'Dismiss hint' }).click()
+    if (action === 'Escape') await page.keyboard.press('Escape')
+    if (action === 'outside') await composer(page).click()
+    await expect(hint).toHaveCount(0)
+    assert.deepEqual(app.errors, [])
+  })
+}

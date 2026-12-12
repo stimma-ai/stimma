@@ -9,6 +9,7 @@
       <div
         v-if="panelVisible"
         data-testid="readiness-panel"
+        data-escape-layer
         class="fixed inset-0 z-top flex flex-col overflow-hidden bg-base"
       >
         <div class="absolute inset-x-0 top-0 h-10" data-window-drag-region />
@@ -23,7 +24,7 @@
               leave-to-class="-translate-y-1 opacity-0"
             >
               <ConnectAIStep v-if="step === 'ai'" key="ai" @changed="connectionsChanged" />
-              <GenerationStep v-else-if="step === 'generation'" key="generation" :ai-name="aiName" @changed="connectionsChanged" />
+              <GenerationStep v-else-if="step === 'generation'" key="generation" :ai-name="aiName" :pending-adds="pendingAdds" @changed="connectionsChanged" />
               <div v-else key="no-ai" class="text-center" data-testid="setup-no-ai">
                 <h1 class="font-brand text-[34px] font-semibold leading-[1.15] tracking-tight text-content compact:text-[28px]">Continue without AI?</h1>
                 <p class="mx-auto mt-2.5 max-w-[440px] text-[14px] leading-relaxed text-content-secondary">You can connect it anytime in Settings.</p>
@@ -95,6 +96,8 @@ const { store: keyed } = useApiKeyModels()
 
 const step = ref('ai')
 const panelVisible = ref(false)
+// Keep saves across Back until the config watcher catches up.
+const pendingAdds = new Map()
 const stepIndex = computed(() => (step.value === 'ai' ? 0 : 1))
 
 /**
@@ -148,6 +151,7 @@ watch(() => PLAN_KINDS.map(kind => plans.connections[kind]?.state).join(), conne
 
 watch(shouldShowPanel, visible => {
   if (!visible || panelVisible.value) return
+  pendingAdds.clear()
   panelVisible.value = true
   step.value = 'ai'
   track('setup_wizard_shown', stepProps({ wizardVersion: readiness.value?.wizard_version ?? 0 }), 'onboarding')

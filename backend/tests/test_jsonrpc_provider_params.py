@@ -473,3 +473,27 @@ async def test_a_run_canceled_while_its_inputs_upload_never_starts_at_the_provid
         execution_wanted.reset(token)
     assert "tools.execute" not in sent
     assert results[-1].success is False and "cancel" in results[-1].error.lower()
+
+
+@pytest.mark.asyncio
+async def test_connection_probe_waits_for_its_catalog_and_counts_only_ready_tools():
+    from providers.jsonrpc import test_provider_connection
+
+    with patch("providers.jsonrpc.WebSocketTransport") as transport:
+        socket = transport.return_value
+        socket.connect = AsyncMock()
+        socket.disconnect = AsyncMock()
+        socket.send = AsyncMock()
+        socket.receive = AsyncMock(side_effect=[
+            {"method": "provider.register", "id": "register", "params": {}},
+            {"method": "provider.state", "params": {"state": "ready"}},
+            {"method": "queue.status", "params": {}},
+            {"id": "other", "result": {"tools": []}},
+            {"id": 1, "result": {"tools": [{"id": "ready"}, {"id": "missing", "status": "needs_setup"}]}},
+        ])
+        result = await test_provider_connection("websocket", url="ws://example.test/stp-v1")
+
+    assert result.success
+    assert result.tool_count == 1
+    registration = socket.send.await_args_list[0].args[0]
+    assert registration["result"]["capabilities"]["tool_status"] is True

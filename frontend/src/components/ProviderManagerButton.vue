@@ -39,10 +39,16 @@
     <!-- First-connect hint (once). Not on phones: there is no room to hang it. -->
     <div
       v-if="!isCompact && hintFor === p.provider_id && openId !== p.provider_id"
-      class="absolute top-[calc(100%+0.75rem)] right-0 w-[240px] bg-surface-raised border border-edge-subtle rounded-lg shadow-[0_8px_16px_rgba(0,0,0,0.5)] p-3 text-xs text-content-secondary z-menu"
+      data-provider-hint data-escape-layer
+      class="absolute top-[calc(100%+0.75rem)] right-0 w-[240px] bg-surface-raised border border-edge-subtle rounded-lg shadow-[0_8px_16px_rgba(0,0,0,0.5)] p-3 text-xs text-content-secondary z-chrome"
     >
       <span class="absolute -top-[6px] right-[10px] w-[10px] h-[10px] bg-surface-raised border-l border-t border-edge-subtle rotate-45"></span>
-      <div class="text-content font-medium mb-0.5">Manage {{ shortName(p) }}</div>
+      <div class="flex items-center justify-between gap-2 mb-0.5">
+        <span class="text-content font-medium">Manage {{ shortName(p) }}</span>
+        <IconButton aria-label="Dismiss hint" class="-mr-1.5 -mt-1.5" @click.stop="dismissHint">
+          <XMarkIcon class="h-icon-nav w-icon-nav" />
+        </IconButton>
+      </div>
       <div>{{ hintBody(p) }}</div>
       <button class="mt-1.5 text-accent-hi hover:underline" @click.stop="toggle(p.provider_id)">Open {{ shortName(p) }}</button>
     </div>
@@ -92,6 +98,9 @@
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
+import { XMarkIcon } from '@heroicons/vue/24/outline'
+import IconButton from './ui/IconButton.vue'
 import { consumeEscape, isTopmostEscapeLayer } from '../utils/escapeLayers'
 import { useProvidersApi, type Provider } from '../composables/useProvidersApi'
 import { useWebSocket } from '../composables/useWebSocket'
@@ -128,8 +137,10 @@ const HINT_KEY = makeGlobalKey('providerManager', 'hintDismissed')
 const hintDismissed = ref(syncedStorage.getItem(HINT_KEY) === '1')
 
 const managed = computed(() => providers.value.filter(p => !!p.management_url))
+const route = useRoute()
 const hintFor = computed(() => {
-  if (hintDismissed.value) return null
+  // Offer the introduction on Home, away from tool and editor controls.
+  if (hintDismissed.value || route.name !== 'home') return null
   const first = managed.value.find(p => p.status === 'connected')
   return first ? first.provider_id : null
 })
@@ -212,10 +223,16 @@ function toggle(id: string, tab?: string) {
   wantedHeight.value = lastHeights.get(id) ?? null
   frameReady.value = false
   openId.value = id
-  if (hintFor.value === id) dismissHint()
+  if (!hintDismissed.value) dismissHint()
 }
 function close() { openId.value = null }
 function dismissHint() { hintDismissed.value = true; syncedStorage.setItem(HINT_KEY, '1') }
+
+function onHintOutsideClick(e: MouseEvent) {
+  if (!hintFor.value || isCompact.value) return
+  const hint = document.querySelector('[data-provider-hint]')
+  if (hint && !e.composedPath().includes(hint) && isTopmostEscapeLayer(hint)) dismissHint()
+}
 
 function onDocClick(e: MouseEvent) {
   if (isCompact.value) return // The teleported Sheet owns outside-tap dismissal.
@@ -228,6 +245,9 @@ function onKey(e: KeyboardEvent) {
   if (isTopmostEscapeLayer(document.querySelector('[data-provider-manager-layer]'))) {
     consumeEscape(e)
     close()
+  } else if (isTopmostEscapeLayer(document.querySelector('[data-provider-hint]'))) {
+    consumeEscape(e)
+    dismissHint()
   }
 }
 
@@ -276,6 +296,7 @@ onMounted(() => {
   on('provider_state_changed', handleStateChanged)
   on('provider_notification', handleNotification)
   for (const event of MANAGER_JOB_EVENTS) on(event, handleManagerJobEvent)
+  document.addEventListener('click', onHintOutsideClick, true)
   document.addEventListener('click', onDocClick)
   document.addEventListener('keydown', onKey)
   window.addEventListener('message', onFrameMessage)
@@ -287,6 +308,7 @@ onUnmounted(() => {
   off('provider_notification', handleNotification)
   for (const event of MANAGER_JOB_EVENTS) off(event, handleManagerJobEvent)
   if (managerRefreshTimer) clearTimeout(managerRefreshTimer)
+  document.removeEventListener('click', onHintOutsideClick, true)
   document.removeEventListener('click', onDocClick)
   document.removeEventListener('keydown', onKey)
 })

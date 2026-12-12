@@ -24,7 +24,7 @@ const session = (kind, phase, extra = {}) => ({ kind, id: `${kind}-1`, phase, pr
  * `failing` maps a model to the check it fails. Sign-in sessions step
  * through `sessionPhases`, one per poll.
  */
-async function boot(t, { served = [], failing = {}, profileDelayMs = 300, sessionPhases = [], comfyError = '', headless = false, holdLast = false, terminal = null, plans = {} } = {}) {
+async function boot(t, { manager = false, served = [], failing = {}, profileDelayMs = 300, sessionPhases = [], comfyError = '', headless = false, holdLast = false, terminal = null, plans = {} } = {}) {
   const browser = await chromium.launch()
   t.after(() => browser.close())
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } })
@@ -44,6 +44,7 @@ async function boot(t, { served = [], failing = {}, profileDelayMs = 300, sessio
     inputs: [],
     seenPosts: 0,
     toolCreates: [],
+    delayProvider: false,
     folderPatches: [],
     polls: 0,
   }
@@ -73,13 +74,17 @@ async function boot(t, { served = [], failing = {}, profileDelayMs = 300, sessio
       state.folderPatches.push(state.folders.map(f => f.path))
       return route.fulfill({ json: { folders: state.folders } })
     }
+    if (path.endsWith('/tools/providers')) return route.fulfill({ json: [
+      { provider_id: 'comfyui', provider_name: 'ComfyUI', status: 'connected', management_url: '/manage' },
+    ] })
+    if (path.endsWith('/tools/providers/tools')) return route.fulfill({ json: [] })
     if (path.endsWith('/tools/test-connection')) {
       return route.fulfill({ json: comfyError ? { success: false, error: comfyError } : { success: true, tool_count: 14 } })
     }
     if (path.endsWith('/settings/tool-providers') && method === 'POST') {
       const body = request.postDataJSON()
       state.toolCreates.push(body)
-      state.toolProviders.push({ ...body, enabled: true, status: 'connected', tool_count: 14 })
+      if (!state.delayProvider) state.toolProviders.push({ ...body, enabled: true, status: 'connected', tool_count: 14 })
       return route.fulfill({ json: body })
     }
     if (path.endsWith('/ai/connections/')) return route.fulfill({ json: { headless, connections: state.plans } })
@@ -147,7 +152,7 @@ async function boot(t, { served = [], failing = {}, profileDelayMs = 300, sessio
   })
   // A sign-in terminal's socket, served by the test (routed before the page loads).
   if (terminal) await page.routeWebSocket(/\/ai\/connections\/sessions\/[\w-]+\/terminal$/, terminal)
-  await page.goto('http://onboarding.test/')
+  await page.goto(manager ? 'http://onboarding.test/?manager' : 'http://onboarding.test/')
   for (const asset of output.filter(item => item.type === 'asset' && item.fileName.endsWith('.css'))) await page.addStyleTag({ content: String(asset.source) })
   await page.addScriptTag({ content: output.find(item => item.type === 'chunk').code })
   await page.evaluate(() => window.onboardingTest.start())
@@ -462,6 +467,24 @@ test('ComfyUI: one button checks the address and adds it', async t => {
   assert.deepEqual(state.toolCreates, [{ id: 'comfyui', name: 'ComfyUI', type: 'websocket', url: 'ws://renderbox:8188/stp-v1' }])
 })
 
+test('ComfyUI: a stale settings read after save keeps the confirmation and prevents another add', async t => {
+  const { page, state } = await boot(t)
+  state.delayProvider = true
+  await page.getByTestId('setup-skip').click()
+  await page.getByTestId('setup-comfy-address').fill('renderbox:8188')
+  await page.getByTestId('setup-comfy-add').dblclick()
+  const row = page.getByTestId('setup-comfy')
+  await expect(row.getByRole('status')).toHaveText('Added')
+  await expect(row).toContainText('renderbox:8188')
+  await expect(page.getByTestId('setup-comfy-add')).toHaveCount(0)
+  await page.getByTestId('setup-back').click()
+  await expect(page.getByTestId('generation-step')).toHaveCount(0)
+  await page.getByTestId('setup-skip').click()
+  await expect(row.getByRole('status')).toHaveText('Added')
+  await expect(page.getByTestId('setup-comfy-add')).toHaveCount(0)
+  assert.equal(state.toolCreates.length, 1)
+})
+
 test('ComfyUI: says to install the Stimma extension, and says so again when ComfyUI answers without it', async t => {
   const { page, state } = await boot(t, { comfyError: 'server rejected WebSocket connection: HTTP 404' })
   await page.getByTestId('setup-skip').click()
@@ -521,4 +544,15 @@ test('finishing marks setup done; the Assets coach mark adds folders through the
     return key ? localStorage.getItem(key) : null
   })
   assert.equal(seen, 'seen')
+})
+
+test('finishing setup leaves the manager hint on Home for its first interaction', async t => {
+  const { page } = await boot(t, { manager: true })
+  const hint = page.locator('[data-provider-hint]')
+  await expect(hint).toBeAttached()
+  await page.getByTestId('setup-skip').click()
+  await page.getByTestId('setup-continue').click()
+  await page.getByTestId('setup-without-ai').click()
+  await expect(page.getByTestId('readiness-panel')).toHaveCount(0)
+  await expect(hint).toBeVisible()
 })
