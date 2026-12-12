@@ -119,6 +119,30 @@ def test_config_migration_carries_fable_reasoning_to_its_successor(tmp_path):
     assert migrated["llm_reasoning_levels"] == {"stimma:claude-fable-5-2": "xhigh"}
 
 
+def test_config_migration_leaves_plan_reasoning_alone(tmp_path):
+    """A plan's saved level stays on the model its live list still offers."""
+    import yaml
+
+    from config import _migrate_legacy_llm_model_slugs
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "llm_providers:\n"
+        "  - id: plan\n"
+        "    kind: chatgpt\n"
+        "  - id: key\n"
+        "    kind: openai\n"
+        "llm_reasoning_levels:\n"
+        "  plan:gpt-6.2-astra: xhigh\n"
+        "  key:gpt-6.2-astra: high\n"
+    )
+
+    assert _migrate_legacy_llm_model_slugs(config_path) is True
+    migrated = yaml.safe_load(config_path.read_text())
+
+    assert migrated["llm_reasoning_levels"] == {"plan:gpt-6.2-astra": "xhigh", "key:gpt-6.3-astra": "high"}
+
+
 def test_config_migration_carries_own_key_reasoning_to_the_successor(tmp_path):
     """A level saved against the user's own Anthropic key follows the model."""
     import yaml

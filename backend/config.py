@@ -1005,6 +1005,11 @@ def _migrate_legacy_llm_model_slugs(config_file: Path) -> bool:
             changed = True
 
     reasoning_levels = data.get("llm_reasoning_levels")
+    # A plan's live list decides its models, so its saved levels stay put.
+    plan_ids = {
+        str(p.get("id")) for p in (data.get("llm_providers") or [])
+        if isinstance(p, dict) and p.get("kind") == "chatgpt"
+    }
     if isinstance(reasoning_levels, dict):
         for legacy_slug in list(reasoning_levels):
             # Selections made through the user's own key are saved under the
@@ -1012,7 +1017,7 @@ def _migrate_legacy_llm_model_slugs(config_file: Path) -> bool:
             provider_id, _, model_id = str(legacy_slug).rpartition(":")
             replacement = LEGACY_LLM_MODEL_SLUGS.get(legacy_slug)
             target = replacement
-            if replacement is None and provider_id:
+            if replacement is None and provider_id and provider_id not in plan_ids:
                 replacement = LEGACY_LLM_MODEL_SLUGS.get(f"stimma:{model_id}")
                 target = replacement and f"{provider_id}:{replacement.split(':', 1)[1]}"
             if not replacement:
