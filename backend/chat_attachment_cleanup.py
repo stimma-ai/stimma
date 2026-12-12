@@ -1,7 +1,7 @@
 """Reconcile chat attachment copies before their media descriptors disappear."""
 
 import asyncio
-import hashlib
+import shutil
 import json
 import tempfile
 from pathlib import Path
@@ -9,44 +9,50 @@ from pathlib import Path
 from sqlalchemy import select
 
 import app_dirs
-from agent.v2.workspace import _chat_workspace_path
+from agent.v2.workspace import _chat_workspace_path, get_legacy_chat_workspace_dir
+from utils.workspace_copy import workspace_digest
 from agent_runtime import inputs
 from core.profile_context import get_current_profile
 from database import Chat, ChatItem, MediaItem, RuntimeInput
 
 
-def _digest(path: Path) -> str:
-    with path.open("rb") as handle:
-        return hashlib.file_digest(handle, "sha256").hexdigest()
-
-
-def _clean_copy(workspace, filename, sources, *, legacy):
+def _clean_copy(chat_id, project_id, filename, sources, refs, *, legacy):
     from agent.v2.service import _workspace_safe_filename
 
     # Only regular top-level files created by the attachment copier. Element
     # checkouts and other directories are independently editable work.
     root = app_dirs.get_profile_dir(profile_id=get_current_profile())
+    workspace = _chat_workspace_path(chat_id, project_id)
+    boundary = root
+    if project_id is None and not workspace.exists():
+        workspace = get_legacy_chat_workspace_dir(chat_id)
+        boundary = app_dirs.get_cache_dir()
     path = workspace / filename
     if (
-        any(p.is_symlink() for p in path.parents if p.is_relative_to(root))
+        any(p.is_symlink() for p in path.parents if p.is_relative_to(boundary))
         or path.is_symlink()
         or not path.is_file()
     ):
         return
+    for name in refs:
+        try:
+            ref = (workspace / name).resolve(strict=True)
+            if ref.is_relative_to(workspace.resolve()) and ref.samefile(path):
+                return
+        except (OSError, RuntimeError, ValueError):
+            continue
     before = path.stat()
     if legacy:
         # Old steers have no fingerprint once the original has gone. Keep
         # possible edits recoverable, outside the agent's working directory.
         recovery = Path(tempfile.mkdtemp(prefix="recovered-attachment-", dir=root))
-        path.rename(recovery / filename)
+        shutil.move(path, recovery / filename)
         return
-    digest = _digest(path)
+    digest = workspace_digest(path)
     for source, file_hash in sources:
         if not source or _workspace_safe_filename(Path(source).name) != filename:
             continue
-        if digest != file_hash and not (
-            Path(source).is_file() and _digest(Path(source)) == digest
-        ):
+        if digest != file_hash:
             continue
         after = path.stat()
         if before.st_ino == after.st_ino and before.st_ctime_ns == after.st_ctime_ns:
@@ -59,7 +65,7 @@ async def scrub_chat_attachments(session, deleted_ids: set[int] | None = None):
     legacy = deleted_ids is None
     live = set(await session.scalars(select(MediaItem.id))) if legacy else set()
     copies = {}
-    protected = set()
+    protected = {}
 
     def deleted(mid):
         return isinstance(mid, int) and (
@@ -77,7 +83,7 @@ async def scrub_chat_attachments(session, deleted_ids: set[int] | None = None):
                 and ref.get("root", "chat") == "chat"
                 and isinstance(ref.get("path"), str)
             ):
-                protected.add((chat_id, str(Path(ref["path"]))))
+                protected.setdefault(chat_id, set()).add(ref["path"])
         for key in ("workspace_files", "attachments"):
             entries = data.get(key)
             if not isinstance(entries, list):
@@ -97,9 +103,11 @@ async def scrub_chat_attachments(session, deleted_ids: set[int] | None = None):
                     and Path(name).name == name
                 ):
                     if not deleted(mid):
-                        protected.add((chat_id, name))
+                        protected.setdefault(chat_id, set()).add(name)
                     elif not legacy or steer:
-                        copies.setdefault((chat_id, name), set()).add(mid)
+                        copies.setdefault((chat_id, name), []).append(
+                            (mid, entry.get("copy_sha256"))
+                        )
                 if deleted(mid):
                     changed = True
                     if not queue:
@@ -154,12 +162,18 @@ async def scrub_chat_attachments(session, deleted_ids: set[int] | None = None):
             )
         }
     projects = dict((await session.execute(select(Chat.id, Chat.project_id))).all())
-    for chat_id, name in copies.keys() - protected:
+    for (chat_id, name), entries in copies.items():
         if chat_id in projects:
             await asyncio.to_thread(
                 _clean_copy,
-                _chat_workspace_path(chat_id, projects[chat_id]),
+                chat_id,
+                projects[chat_id],
                 name,
-                [sources[mid] for mid in copies[chat_id, name] if mid in sources],
+                [
+                    (sources[mid][0], fingerprint or sources[mid][1])
+                    for mid, fingerprint in entries
+                    if mid in sources
+                ],
+                protected.get(chat_id, ()),
                 legacy=legacy,
             )

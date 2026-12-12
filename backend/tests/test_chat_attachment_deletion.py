@@ -5,7 +5,8 @@ from sqlalchemy import select
 
 import app_dirs
 from agent.v2.conversation import _items_to_messages
-from agent.v2.workspace import get_workspace_dir
+from agent.v2.workspace import get_workspace_dir, get_legacy_chat_workspace_dir
+from utils.workspace_copy import workspace_digest
 from agent_runtime import inputs
 from agent_runtime.actor import ChatActor
 from core.profile_context import get_current_profile
@@ -24,7 +25,9 @@ async def permanently_delete(client, mid):
     assert result["status"] == "completed"
 
 
-@pytest.mark.parametrize("copy", ["original", "edited", "shared", "symlink"])
+@pytest.mark.parametrize(
+    "copy", ["original", "edited", "shared", "symlink", "alias", "both_edited"]
+)
 async def test_delete_chat_attachments(copy, client, db_session, tmp_path):
     async with db_session() as session:
         chat = Chat(name="Attachments")
@@ -32,7 +35,9 @@ async def test_delete_chat_attachments(copy, client, db_session, tmp_path):
         await session.flush()
         source = tmp_path / "first.png"
         source.write_bytes(b"original")
-        first = await create_trashable_media(session, file_path=source)
+        first = await create_trashable_media(
+            session, file_path=source, file_hash=workspace_digest(source)
+        )
         second = await create_trashable_media(session)
         cid, mid, sibling = chat.id, first.id, second.id
         workspace = get_workspace_dir(cid)
@@ -43,11 +48,17 @@ async def test_delete_chat_attachments(copy, client, db_session, tmp_path):
             dest.symlink_to(outside)
         else:
             dest.write_bytes(b"edited" if copy == "edited" else b"original")
+        if copy == "both_edited":
+            source.write_bytes(b"edited")
+            dest.write_bytes(b"edited")
         files = [
             {"media_id": mid, "filename": source.name},
             {"media_id": sibling, "filename": "second.png", "source_media_ids": [mid]},
         ]
         meta = {"workspace_files": files, "attachments": files}
+        if copy == "alias":
+            (workspace / "alias.png").symlink_to(dest)
+            meta["workspace_refs"] = [{"root": "chat", "path": "alias.png"}]
         if copy == "shared":
             meta["workspace_refs"] = [{"root": "chat", "path": source.name}]
         item = ChatItem(
@@ -88,7 +99,7 @@ async def test_delete_chat_attachments(copy, client, db_session, tmp_path):
 
     await permanently_delete(client, mid)
     assert dest.exists() == (copy != "original")
-    if copy == "edited":
+    if copy in ("edited", "both_edited"):
         assert dest.read_bytes() == b"edited"
     if copy == "symlink":
         assert outside.read_bytes() == b"original"
@@ -119,14 +130,21 @@ async def test_delete_chat_attachments(copy, client, db_session, tmp_path):
         assert "keep this" in text and "Attached files in workspace" not in text
 
 
-async def test_already_swept_profile_reconciles_legacy_steer(client, db_session):
+@pytest.mark.parametrize("cached", [False, True])
+async def test_already_swept_profile_reconciles_legacy_steer(
+    client, db_session, cached
+):
     profile = get_current_profile()
     async with db_session() as session:
         chat = Chat(name="Old queue")
         session.add(chat)
         await session.flush()
         cid = chat.id
-        dest = get_workspace_dir(cid) / "orphan.png"
+        workspace = (
+            get_legacy_chat_workspace_dir(cid) if cached else get_workspace_dir(cid)
+        )
+        workspace.mkdir(parents=True, exist_ok=True)
+        dest = workspace / "orphan.png"
         dest.write_bytes(b"possibly edited")
         row = inputs.new(
             cid,
@@ -157,7 +175,10 @@ async def test_already_swept_profile_reconciles_legacy_steer(client, db_session)
             "workspace_files": [],
         }
     assert not dest.exists()
-    (recovered,) = app_dirs.get_profile_dir(profile_id=profile).glob(
-        "recovered-attachment-*/orphan.png"
+    assert not (get_workspace_dir(cid) / dest.name).exists()
+    recovered = list(
+        app_dirs.get_profile_dir(profile_id=profile).glob(
+            "recovered-attachment-*/orphan.png"
+        )
     )
-    assert recovered.read_bytes() == b"possibly edited"
+    assert recovered and all(p.read_bytes() == b"possibly edited" for p in recovered)
