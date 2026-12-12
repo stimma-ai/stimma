@@ -12,7 +12,7 @@ const instrument = {
     if (id.endsWith('/src/views/ChatView.vue')) {
       return source.replace(
         '</script>',
-        'const __viewHandle = { docked: Boolean(props.docked), agentRunning, messageInput, messageQueue, modelsFetched, loadQueue }; window.chatQueueViews = window.chatQueueViews || []; window.chatQueueViews.push(__viewHandle); if (!props.docked) window.chatQueueView = __viewHandle; else window.chatDockView = __viewHandle; defineExpose({})\n</script>',
+        'const __viewHandle = { docked: Boolean(props.docked), agentRunning, messageInput, messageQueue, modelsFetched, loadQueue, replayAttachments }; window.chatQueueViews = window.chatQueueViews || []; window.chatQueueViews.push(__viewHandle); if (!props.docked) window.chatQueueView = __viewHandle; else window.chatDockView = __viewHandle; defineExpose({})\n</script>',
       )
     }
   },
@@ -318,6 +318,21 @@ test('while the agent works, Enter steers: a pending bubble shows in the transcr
   assert.deepEqual(calls.at(-1), { op: 'delete', id: 'q-held', recall: true })
   await expect(textarea).toHaveValue('Paused by Stop')
   await textarea.fill('')
+
+  // Permanent deletion refreshes pending attachments and replay skips both
+  // in-memory deletion markers and persisted tombstones.
+  serverQueue[0].attachments = [{ media_id: 11, filename: 'old.png' }]
+  queueVersion += 1
+  await page.evaluate(() => window.chatQueueView.loadQueue())
+  const attachments = () => page.evaluate(() => window.chatQueueView.messageQueue.value[0]?.attachments)
+  await expect.poll(attachments).toHaveLength(1)
+  serverQueue[0].attachments = []
+  queueVersion += 1
+  await page.evaluate(() => window.__emitWsEvent('media_permanently_deleted', { media_ids: [11] }))
+  await expect.poll(attachments).toHaveLength(0)
+  assert.deepEqual(await page.evaluate(() => window.chatQueueView.replayAttachments({
+    item_metadata: { attachments: [{ media_id: 11, deleted: true }, { deleted: true }, { media_id: 12 }] },
+  })), [{ media_id: 12 }])
 
   // 9. The dock showing the same chat shows the same pending bubbles.
   await page.evaluate(() => window.queueTest.setDockChatId(1))

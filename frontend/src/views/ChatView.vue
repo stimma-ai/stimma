@@ -5115,6 +5115,10 @@ function isStopEvent(item) {
   return meta && meta.stop_event
 }
 
+function replayAttachments(item) {
+  return getMessageAttachments(item).filter(a => !a.deleted).map(a => ({ ...a }))
+}
+
 function getMessageAttachments(item) {
   const meta = getItemMetadata(item)
   if (!meta || !meta.attachments) return []
@@ -5548,7 +5552,7 @@ async function replayFromHere(item) {
   // Copy — getMessageAttachments returns the stored item's metadata array by
   // reference, and we must not alias it into the composer (composer edits would
   // mutate the historical message in place).
-  const attachments = getMessageAttachments(item).map(a => ({ ...a }))
+  const attachments = replayAttachments(item)
 
   // Abort any running agent BEFORE deleting and resending. Without this the
   // resend lands in the client-side queue behind a run whose completion event
@@ -5623,7 +5627,7 @@ async function submitEditedMessage(item) {
   const newMessage = editingText.value
   const editingChatId = chatId.value
   // Copy — see replayFromHere: don't alias the stored message's metadata array.
-  const attachments = getMessageAttachments(item).map(a => ({ ...a }))
+  const attachments = replayAttachments(item)
 
   // Abort any running agent first — see replayFromHere for why.
   if (!await cancelAgent()) return
@@ -7012,6 +7016,7 @@ function setupWebSocketSubscriptions() {
     for (const mediaId of mediaIds) {
       handleMediaPermanentDelete(mediaId)
     }
+    if (mediaIds.length) void loadQueue()
   }))
 
   // media_deleted - media was trashed (soft-deleted)
