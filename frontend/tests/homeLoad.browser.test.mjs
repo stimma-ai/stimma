@@ -865,3 +865,31 @@ test('toggling Flows refreshes Home immediately in both directions', async t => 
   await expect(page.getByText('Compact flow', { exact: true })).toBeVisible()
   assert.deepEqual(flags, ['true', 'false', 'true'])
 })
+
+test('retrying a font upload reuses the chat and successful uploads', async t => {
+  let uploads = 0
+  const { page, counts } = await openHome(t, {
+    respond: path => {
+      if (path === '/api/chats') return { id: 41 }
+      if (path === '/api/chats/41/files/font') {
+        if (++uploads === 2) return 400
+        return { root: 'chat', path: `attachments/${uploads}.ttf`, filename: 'Custom.ttf' }
+      }
+    },
+  })
+  await page.evaluate(() => window.homeLoadTest.router.addRoute({
+    name: 'chat', path: '/chat/:id', component: { render: () => null },
+  }))
+  await expect(composer(page)).toBeVisible()
+  await page.locator('input[type=file]').setInputFiles(['A.ttf', 'B.otf'].map(name => ({
+    name, mimeType: '', buffer: Buffer.from('font'),
+  })))
+  await expect(page.getByText('B.otf')).toBeVisible()
+  await composer(page).press('Enter')
+  await expect.poll(() => uploads).toBe(2)
+  await expect(composer(page)).toBeEditable()
+  await composer(page).press('Enter')
+  await expect.poll(() => page.evaluate(() => window.homeLoadTest.router.currentRoute.value.path)).toBe('/chat/41')
+  assert.equal(counts.get('/api/chats'), 1)
+  assert.equal(uploads, 3)
+})

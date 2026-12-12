@@ -985,6 +985,9 @@ async function openMediaSlideshow(index) {
 
 // ==================== Submit ====================
 
+// A failed upload leaves the new chat and earlier fonts ready for Retry.
+let fontRetry = null
+
 async function submitMessage() {
   if (agentModelUnavailable.value) return
   if (newChatImageUnsupported.value) {
@@ -998,23 +1001,29 @@ async function submitMessage() {
 
   submitting.value = true
   try {
-    const response = await fetch('/api/chats', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model_slug: selectedNewChatModel.value, project_id: projectId.value })
-    })
-    if (!response.ok) throw new Error('Failed to create chat')
-    const newChat = await response.json()
-
-    const query = {}
     const fonts = inputAttachments.value.filter(a => a.pendingFont)
-    if (fonts.length) {
-      const uploaded = []
-      for (const { pendingFont } of fonts) {
-        uploaded.push(await uploadChatFont(newChat.id, pendingFont))
-      }
-      getChatDraft(newChat.id).attachments.push(...uploaded)
+    const scope = scopeKey(homeScope(), selectedNewChatModel.value)
+    if (fontRetry?.scope !== scope) fontRetry = null
+    if (!fontRetry) {
+      const response = await fetch('/api/chats', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model_slug: selectedNewChatModel.value, project_id: projectId.value })
+      })
+      if (!response.ok) throw new Error('Failed to create chat')
+      fontRetry = { scope, chat: await response.json(), uploaded: new WeakMap() }
     }
+    const { chat: newChat, uploaded } = fontRetry
+    const query = {}
+    for (const { pendingFont } of fonts) {
+      if (!uploaded.has(pendingFont)) {
+        uploaded.set(pendingFont, await uploadChatFont(newChat.id, pendingFont))
+      }
+    }
+    if (fonts.length) {
+      getChatDraft(newChat.id).attachments.push(...fonts.map(a => uploaded.get(a.pendingFont)))
+    }
+    fontRetry = null
     if (text) query.initialMessage = text
     else if (fonts.length) query.sendDraft = '1'
     if (hasAttachments) {

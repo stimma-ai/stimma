@@ -2593,6 +2593,13 @@ def lettering(p):
         ko = layout("안녕 팻말 보여?", width=65, font_size=20, lang="ko")
         assert [line["text"] for line in ko["lines"]] == ["안녕", "팻말", "보여?"], ko
         assert all(g["text"] == "안녕 팻말 보여?"[g["index"]] for g in ko["glyphs"])
+        decomposed = "안녕 팻말 보여?"
+        nfd = layout(decomposed, width=65, font_size=20, lang="ko")
+        assert [line["text"] for line in nfd["lines"]] == decomposed.split(), nfd
+        tracked = layout("簡単番号", font="Zen Maru Gothic", lang="ja", font_size=20, tracking=200, width=80)
+        assert all(line["width"] <= 80 for line in tracked["lines"]), tracked
+        wave = layout("あいう～かきく", width=60, font_size=20, lang="ja")
+        assert all(not line["text"].startswith("～") for line in wave["lines"]), wave
         ja = layout("この番号は「きゃ！」", width=65, font_size=20, lang="ja")
         lines = [line["text"] for line in ja["lines"]]
         assert lines[0] == "この", lines
@@ -2605,7 +2612,8 @@ def lettering(p):
         assert p.text_layout(text, **opts)["glyphs"][0]["font"] == font
         p.text(text, 10 + 95*i, 30, **opts)
 """
-    await run_scalable_worker({
+    preview = await run_scalable_worker({
         "mode": "preview", "program_source": source, "filename": "lettering.py",
         "output_path": str(tmp_path / "lettering.png"),
     })
+    assert [run["text"] for run in preview["facts"]["text"]] == ["Hi!", "HEY", "この番号", "안녕 팻말"]
