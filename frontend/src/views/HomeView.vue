@@ -363,6 +363,8 @@ import { useRouter } from 'vue-router'
 import { MediaContextMenu, MediaImage } from '../components/media'
 import EntityIcon from '../components/EntityIcon.vue'
 import EntityContextMenu from '../components/EntityContextMenu.vue'
+import { getChatDraft } from '../composables/useChatDraft'
+import { uploadChatFont } from '../utils/chatFonts'
 import ChatInputBox from '../components/chat/ChatInputBox.vue'
 import SetStackPreview from '../components/chat/SetStackPreview.vue'
 import { useWorkingContext } from '../composables/useWorkingContext'
@@ -445,7 +447,7 @@ const inputText = ref(restoredDraft.text || '')
 const inputAttachments = ref(restoredDraft.attachments || [])
 const selectedNewChatModel = ref(restoredDraft.model || null)
 watch([inputText, inputAttachments, selectedNewChatModel], () => {
-  try { sessionStorage.setItem(draftKey, JSON.stringify({ text: inputText.value, attachments: inputAttachments.value, model: selectedNewChatModel.value })) } catch {}
+  try { sessionStorage.setItem(draftKey, JSON.stringify({ text: inputText.value, attachments: inputAttachments.value.filter(a => !a.pendingFont), model: selectedNewChatModel.value })) } catch {}
 }, { deep: true })
 // A model switch moves the draft's pick too, or the new chat would save the old model.
 const stopFollowingModelSwitch = useWebSocket().on('llm_providers_updated', (data) => {
@@ -457,7 +459,7 @@ const selectedNewChatModelInfo = computed(() => {
   return getSelectableModel(slug)
 })
 const newChatImageUnsupported = computed(() => {
-  if (inputAttachments.value.length === 0) return ''
+  if (!inputAttachments.value.some(a => !a.pendingFont)) return ''
   const model = selectedNewChatModelInfo.value
   if (!model || !modelRejectsImageInput(model)) return ''
   return `${model.name} can't use images. Remove the image or choose another model.`
@@ -1005,7 +1007,16 @@ async function submitMessage() {
     const newChat = await response.json()
 
     const query = {}
+    const fonts = inputAttachments.value.filter(a => a.pendingFont)
+    if (fonts.length) {
+      const uploaded = []
+      for (const { pendingFont } of fonts) {
+        uploaded.push(await uploadChatFont(newChat.id, pendingFont))
+      }
+      getChatDraft(newChat.id).attachments.push(...uploaded)
+    }
     if (text) query.initialMessage = text
+    else if (fonts.length) query.sendDraft = '1'
     if (hasAttachments) {
       query.attachmentIds = inputAttachments.value
         .filter(a => a.media_id)

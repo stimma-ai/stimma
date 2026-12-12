@@ -1278,6 +1278,7 @@
         ref="chatInputBoxRef"
         :attached-top="composerDocked"
         :project-id="chat ? (chat.project_id ?? null) : undefined"
+        :chat-id="chatId"
         :draft="composerDraft"
         :attachments="inputAttachments"
         :voice-surface="chat?.flow_id ? 'flow_chat' : 'main_chat'"

@@ -97,7 +97,7 @@
               :disabled="agentUnavailable"
               @click="openUploadPicker"
               class="w-8 h-8 coarse:w-11 coarse:h-11 flex items-center justify-center rounded-md text-content-muted hover:text-content-secondary hover:bg-overlay-subtle transition-colors disabled:pointer-events-none disabled:opacity-50"
-              title="Add image"
+              title="Add image or font"
             >
               <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" class="w-icon-nav h-icon-nav">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
@@ -136,7 +136,7 @@
     <input
       ref="uploadInputRef"
       type="file"
-      accept="image/jpeg,image/png,image/webp"
+      accept="image/jpeg,image/png,image/webp,.ttf,.otf"
       multiple
       class="hidden"
       :disabled="agentUnavailable"
@@ -149,6 +149,7 @@
 import { addToast, reportActionError } from '../../composables/useToasts'
 import { ref, computed, nextTick, onMounted, onUnmounted, watch } from 'vue'
 import axios from 'axios'
+import { isChatFont, uploadChatFont } from '../../utils/chatFonts'
 import ChatInputAttachments from './ChatInputAttachments.vue'
 import VoiceInputButton from '../voice/VoiceInputButton.vue'
 import AgentUnavailableInput from './AgentUnavailableInput.vue'
@@ -162,6 +163,7 @@ const props = defineProps({
   // Optional shared draft: only the composer reads its text during rendering.
   // The host can read/write it in event handlers without rendering history on
   // every keystroke. Existing v-model consumers retain their usual behavior.
+  chatId: Number,
   draft: { type: Object, default: null },
   placeholder: { type: String, default: 'Type a message...' },
   // Something (the message queue) is docked on top; square the top corners.
@@ -322,18 +324,19 @@ function addUploading(draft, delta) {
 
 async function uploadFilesToAttachments(files) {
   if (!files.length) return
-  const images = files.filter(file => file.type.startsWith('image/'))
-  if (images.length < files.length) addToast('Only images can be attached.', 'error')
-  if (!images.length) return
-  // Where the photos land is fixed when they are picked, even if the person
+  const accepted = files.filter(file => file.type.startsWith('image/') || isChatFont(file))
+  if (accepted.length < files.length) addToast('Attach images or fonts (.ttf or .otf).', 'error')
+  if (!accepted.length) return
+  // Where the files land is fixed when they are picked, even if the person
   // moves on to another chat or project before they finish.
   const draft = props.draft
+  const chatId = props.chatId
   const projectId = uploadProjectId.value
   let failed = 0
-  addUploading(draft, images.length)
-  const results = await Promise.all(images.map(file => limitUpload(() => uploadOne(file, projectId))
+  addUploading(draft, accepted.length)
+  const results = await Promise.all(accepted.map(file => limitUpload(() => uploadOne(file, projectId, chatId))
     .catch(error => {
-      if (++failed === 1) reportActionError(images.length > 1 ? "Couldn't upload some photos." : "Couldn't upload file.", error)
+      if (++failed === 1) reportActionError(accepted.length > 1 ? "Couldn't upload some files." : "Couldn't upload file.", error)
       return null
     })
     .finally(() => addUploading(draft, -1))))
@@ -344,7 +347,12 @@ async function uploadFilesToAttachments(files) {
   else updateAttachments([...currentAttachments(), ...added])
 }
 
-async function uploadOne(file, projectId) {
+async function uploadOne(file, projectId, chatId) {
+  if (isChatFont(file)) {
+    // Home creates the chat on Send. Keep the File in memory until then.
+    if (!chatId) return { filename: file.name, workspace_ref: {}, pendingFont: file }
+    return uploadChatFont(chatId, file)
+  }
   const formData = new FormData()
   formData.append('file', file)
   appendProjectId(formData, projectId)
@@ -409,11 +417,8 @@ async function onDrop(event) {
   // Check for files (external drag)
   const files = event.dataTransfer?.files
   if (files && files.length > 0) {
-    const images = Array.from(files).filter(f => f.type.startsWith('image/'))
-    if (images.length) {
-      await uploadFilesToAttachments(images)
-      nextTick(() => textareaRef.value?.focus())
-    }
+    await uploadFilesToAttachments(Array.from(files))
+    nextTick(() => textareaRef.value?.focus())
   }
 }
 

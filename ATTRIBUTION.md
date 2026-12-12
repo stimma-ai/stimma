@@ -635,3 +635,7 @@ license:
 - `packaging/headless/render-seccomp.json` is derived from the
   [Moby default seccomp profile](https://github.com/moby/profiles/blob/main/seccomp/default.json)
   (Apache-2.0), with user namespace creation permitted for Chromium's sandbox.
+
+- [Patrick Hand, Bangers, Zen Maru Gothic and Jua](https://github.com/google/fonts/tree/main/ofl)
+  are bundled in regular weight for Print lettering under the SIL Open Font
+  License 1.1. Each family's notice is in `backend/render_fonts/prints/*-OFL.txt`.

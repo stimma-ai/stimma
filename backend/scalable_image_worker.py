@@ -2546,6 +2546,9 @@ def _execute_request(request: dict[str, Any]) -> dict[str, Any]:
 
     import doodla as dd
     from doodla.render import ProgramError, _px, _resolve_density
+    from print_typography import install_print_wrapping
+
+    install_print_wrapping(dd)
 
     # Register Stimma's bundled fonts and any pinned fonts BEFORE installing guards.
     fonts_env = os.environ.get("STIMMA_SCALABLE_FONTS_DIR")

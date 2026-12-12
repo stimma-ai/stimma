@@ -364,3 +364,22 @@ def test_file_chip_stats_are_live_and_type_specific(tmp_path):
     Image.new("RGB", (640, 480)).save(photo)
     info = describe_file(1, "chat", photo.name, photo)
     assert (info["width"], info["height"]) == (640, 480)
+
+
+@pytest.mark.asyncio
+async def test_chat_font_upload(client, shared_workspace):
+    from routes.chats import AttachmentInfo, _attachment_metadata
+
+    session, chat, root, _ = shared_workspace
+    url = f"/api/chats/{chat.id}/files/font"
+    font = (Path(__file__).parents[1] / "render_fonts/prints/PatrickHand-Regular.ttf").read_bytes()
+    for name, data in [("../Hand.TTF", font), ("Hand.otf", font)]:
+        response = await client.post(url, files={"file": (name, data)})
+        assert response.status_code == 200, response.text
+        ref = response.json()
+        assert ref["filename"] == Path(name).name
+        meta = await _attachment_metadata(session, chat.id, [AttachmentInfo(workspace_ref=ref)])
+        path = meta["workspace_refs"][0]["path"]
+        assert resolve_file(root, path).read_bytes() == data
+    for name, data in [("bad.ttf", b"not a font"), ("script.py", font)]:
+        assert (await client.post(url, files={"file": (name, data)})).status_code == 400

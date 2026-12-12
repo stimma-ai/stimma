@@ -24,3 +24,9 @@ test('a different chat or message is not suppressed', () => {
   assert.ok(consume(8, { initialMessage: 'two' }))
   assert.equal(consume(8, { initialMessage: '' }), null)
 })
+
+test('Home can send a font-only draft once', () => {
+  const consume = createInitialMessageConsumer()
+  assert.deepEqual(consume(7, { sendDraft: '1' }), { text: '', attachmentIds: [] })
+  assert.equal(consume(7, { sendDraft: '1' }), null)
+})

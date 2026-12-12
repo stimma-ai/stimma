@@ -2573,3 +2573,39 @@ async def test_worker_renders_speech_bubbles(tmp_path):
         px = img.convert("RGB")
         dark = sum(1 for p in px.getdata() if max(p) < 80)
     assert dark > 500  # outlines and words were drawn
+
+
+@pytest.mark.asyncio
+async def test_print_lettering(tmp_path):
+    from scalable_image_bundle import list_available_fonts
+
+    assert {"Patrick Hand", "Bangers", "Zen Maru Gothic", "Jua"} <= {
+        face["family"] for face in list_available_fonts() if face["bundled"]
+    }
+    source = """
+import doodla as dd
+
+@dd.program(size=(400, 300))
+def lettering(p):
+    p.background("white")
+    p.fill("black")
+    for layout in [dd.text_layout, p.text_layout]:
+        ko = layout("안녕 팻말 보여?", width=65, font_size=20, lang="ko")
+        assert [line["text"] for line in ko["lines"]] == ["안녕", "팻말", "보여?"], ko
+        assert all(g["text"] == "안녕 팻말 보여?"[g["index"]] for g in ko["glyphs"])
+        ja = layout("この番号は「きゃ！」", width=65, font_size=20, lang="ja")
+        lines = [line["text"] for line in ja["lines"]]
+        assert lines[0] == "この", lines
+        assert all(line[0] not in "ゃ！」" and line[-1] != "「" for line in lines), lines
+        assert [l["text"] for l in layout("가나다\\n라마바", width=40, font_size=20)["lines"]] == ["가나다", "라마바"]
+        assert len(layout("팻말", width=20, font_size=20, wrap="char")["lines"]) == 2
+    for i, (font, text) in enumerate([("Patrick Hand", "Hi!"), ("Bangers", "HEY"),
+                                      ("Zen Maru Gothic", "この番号"), ("Jua", "안녕 팻말")]):
+        opts = dict(font=font, font_size=20, width=65)
+        assert p.text_layout(text, **opts)["glyphs"][0]["font"] == font
+        p.text(text, 10 + 95*i, 30, **opts)
+"""
+    await run_scalable_worker({
+        "mode": "preview", "program_source": source, "filename": "lettering.py",
+        "output_path": str(tmp_path / "lettering.png"),
+    })
