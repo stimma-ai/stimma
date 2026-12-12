@@ -1280,13 +1280,23 @@ def test_retired_api_key_selection_uses_same_provider(monkeypatch):
     import llm_resolver
     from types import SimpleNamespace
     monkeypatch.setattr(llm_resolver, "get_settings", lambda: SimpleNamespace(
-        llm_providers=[SimpleNamespace(id="key", kind="openai")]))
+        llm_providers=[SimpleNamespace(id="key", kind="openai", models=[])]))
     assert llm_resolver.normalize_model_slug("key:gpt-6.2-astra") == "key:gpt-6.3-astra"
     assert llm_resolver.normalize_model_slug("key:gpt-6-astra") == "key:gpt-6.3-astra"
     assert llm_resolver.normalize_model_slug("key:gpt-6.1-sol") == "key:gpt-6.2-sol"
     assert llm_resolver.normalize_model_slug("key:gpt-5.6-sol") == "key:gpt-6.2-sol"
     assert llm_resolver.normalize_model_slug("key:gpt-5.6-terra") == "key:gpt-6.1-terra"
     assert llm_resolver.normalize_model_slug("key:gpt-5.6-luna") == "key:gpt-6-luna"
+
+
+def test_plan_pin_stays_while_the_plan_still_lists_it(monkeypatch):
+    import llm_resolver
+    from types import SimpleNamespace
+    plan = SimpleNamespace(id="plan", kind="chatgpt", models=[SimpleNamespace(model_id="gpt-6.2-astra")])
+    monkeypatch.setattr(llm_resolver, "get_settings", lambda: SimpleNamespace(llm_providers=[plan]))
+    assert llm_resolver.normalize_model_slug("plan:gpt-6.2-astra") == "plan:gpt-6.2-astra"
+    plan.models = [SimpleNamespace(model_id="gpt-6.3-astra")]
+    assert llm_resolver.normalize_model_slug("plan:gpt-6.2-astra") == "plan:gpt-6.3-astra"
 
 
 async def test_known_output_caps_survive_cloud_catalog_and_provider_config(monkeypatch):
