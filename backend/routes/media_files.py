@@ -2561,14 +2561,12 @@ async def export_scalable_image(
         from print_shop_export import scalable_print_pdf
         from scalable_image_bundle import load_print_edits
 
-        if await load_print_edits(session, media_id, get_current_profile()) is not None:
-            raise HTTPException(status_code=409, detail="This print has edits from the image editor, "
-                                                        "so it can't be exported as a press-ready PDF yet.")
-        loaded = await load_scalable_source_or_http(session, media_id)
+        edits = await load_print_edits(session, media_id, get_current_profile())
+        loaded = None if edits else await load_scalable_source_or_http(session, media_id)
         return await _print_shop_response(
             session, media_id,
             lambda: scalable_print_pdf(session, item, loaded, bleed_in=request.bleed,
-                                       crop_marks=request.crop_marks, dpi=request.dpi),
+                                       crop_marks=request.crop_marks, dpi=request.dpi, edits=edits),
         )
     if fmt not in ("png", "jpeg", "webp"):
         raise HTTPException(status_code=400, detail=f"Unsupported export format: {request.format}")

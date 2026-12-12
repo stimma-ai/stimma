@@ -2239,7 +2239,7 @@ const compactTitle = computed(() => {
 const compactSubtitle = computed(() => {
   const n = visibleRows.value.length
   const edits = `${n} ${n === 1 ? 'edit' : 'edits'}`
-  return stack.dirtySinceSave.value ? `${edits} · unsaved` : edits
+  return editorDirty.value ? `${edits} · unsaved` : edits
 })
 
 // Opening a family on a phone raises the drawer to its controls; the stack
@@ -8199,11 +8199,13 @@ async function save(asNew = false) {
   if (!composite.value || !stack.doc.value) return
   saving.value = true
   error.value = null
+  savedNote.value = null
   savingNote.value = null
   try {
     // A print control just set belongs in this version.
-    await printControls.settle()
+    await printControls.settle({ retry: true })
     await stack.flush()
+    if (printControls.unapplied.value) throw new Error('Print changes are pending. Choose Save to retry.')
     // The version is this exact state: a print control landing mid-save must
     // not pair these pixels with a document naming another base.
     const committedDoc = JSON.parse(JSON.stringify(stack.doc.value))
@@ -8244,6 +8246,7 @@ async function save(asNew = false) {
     void stack.flush().catch((persistError) => {
       console.error('[imageStack] could not persist commit boundary', persistError)
     })
+    if (editorDirty.value) return
     if (asNew) {
       // The editor stays on the original Asset, but the current state is now
       // committed durably to the new one, so it is no longer "unsaved."
@@ -8320,10 +8323,11 @@ async function autosaveEdits(force = false) {
     // Leaving right after setting a print control still keeps it.
     await printControls.settle()
     await stack.flush()
-  } catch {
+  } catch (err) {
+    if (printControls.unapplied.value) addToast(apiErrorMessage(err, 'Print changes were not saved.'), 'error')
     return // The composition itself did not persist; the next leave retries.
   }
-  if (!stack.doc.value) return
+  if (!stack.doc.value || printControls.unapplied.value) return
   try {
     if (await discardEmptyAutosaveIfPossible()) return
   } catch (discardError) {
@@ -8947,7 +8951,9 @@ onDeactivated(() => {
 })
 
 // The sidebar entry's unsaved-edits indicator.
-watch(() => stack.dirtySinceSave.value, dirty => setEditorDirty(props.assetId, dirty), { immediate: true })
+const editorDirty = computed(() => stack.dirtySinceSave.value || printControls.unapplied.value)
+watch(printControls.unapplied, pending => { if (pending) savedNote.value = null })
+watch(editorDirty, dirty => setEditorDirty(props.assetId, dirty), { immediate: true })
 
 // The viewport only exists once loading finishes, so the observer attaches when
 // the element appears rather than at mount — otherwise the canvas is sized
@@ -9284,7 +9290,7 @@ watch(
         <template #title>Edit</template>
         <template #meta>
           <StatusDot
-            v-if="stack.dirtySinceSave.value"
+            v-if="editorDirty"
             bucket="warning"
             class="shrink-0"
             title="Unsaved edits"
@@ -9972,6 +9978,7 @@ watch(
             v-if="printBaseItem"
             :item="printBaseItem"
             :controls="printControls"
+            :inert="saving || printBaseItem.id !== stack.doc.value?.base.media_id || undefined"
             class="px-2 pb-2"
             data-testid="editor-print-controls"
           />
@@ -10391,7 +10398,7 @@ watch(
         enter-from-class="opacity-0"
         leave-to-class="opacity-0"
       >
-        <p v-if="savedNote" class="text-xs text-accent">{{ savedNote }}</p>
+        <p v-if="savedNote && !editorDirty" class="text-xs text-accent">{{ savedNote }}</p>
       </Transition>
 
       <div class="flex-1" />

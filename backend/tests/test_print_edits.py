@@ -44,7 +44,7 @@ def _document(base, edits=None):
     }
 
 
-async def _edited_print(client, db_session, tmp_path, name):
+async def _edited_print(client, db_session, tmp_path, name, *, pixels=None):
     """A print opened in the editor and saved with one edit, as the editor saves."""
     media_id, asset_id = await _make_scalable(db_session, tmp_path, name)
     opened = (await client.post("/api/image-stack/open", json={"asset_id": asset_id})).json()
@@ -54,7 +54,7 @@ async def _edited_print(client, db_session, tmp_path, name):
     assert written.status_code == 200, written.text
     response = await client.post(
         "/api/media/save-edit",
-        files={"file": ("edited.png", _png_bytes((base["width"], base["height"])), "image/png")},
+        files={"file": ("edited.png", pixels or _png_bytes((base["width"], base["height"])), "image/png")},
         data={
             "source_media_id": str(media_id),
             "asset_id": str(asset_id),
@@ -221,9 +221,10 @@ async def test_export_of_an_edited_print_renders_only_the_base_when_asked(client
     edited_media_id = made["edited"]["media_id"]
     refused = await client.post(f"/api/media/{edited_media_id}/scalable-export", json={"format": "png"})
     assert refused.status_code == 409
-    # A print-shop render would drop the edits, so it is refused too.
+    # This print has no physical trim size.
     shop = await client.post(f"/api/media/{edited_media_id}/scalable-export", json={"format": "print-pdf"})
-    assert shop.status_code == 409
+    assert shop.status_code == 400
+    assert "physical size" in shop.json()["detail"]
     base = await client.post(
         f"/api/media/{edited_media_id}/scalable-export",
         json={"format": "png", "width": 600, "print_base": True},
@@ -351,3 +352,71 @@ async def test_a_changed_print_under_an_empty_stack_is_not_discarded(client, db_
     assert response.status_code == 200, response.text
     assert response.json()["discarded"] is False
     assert response.json()["reason"] == "print_base"
+
+
+@pytest.mark.asyncio
+async def test_edited_print_pdf_keeps_saved_pixels_and_requires_matching_bleed(client, db_session, tmp_path, monkeypatch):
+    from agent.v2.code_runtime import StimmaSDK
+    from print_shop import MARK_GAP_PT, MARK_LENGTH_PT
+    from tests import test_scalable_controls
+    from tests.test_print_shop import _at, _boxes, _raster
+
+    program = test_scalable_controls.PROGRAM.replace("(300, 200)", '("3in", "2in")')
+    monkeypatch.setattr(test_scalable_controls, "PROGRAM", program)
+    art = Image.new("RGB", (300, 200), "#336699")
+    art.paste("#ff0000", (100, 50, 200, 150))
+    buf = io.BytesIO()
+    art.save(buf, format="PNG")
+    made = await _edited_print(client, db_session, tmp_path, "card", pixels=buf.getvalue())
+    url = f"/api/media/{made['edited']['media_id']}/scalable-export"
+    shop = await client.post(url, json={"format": "print-pdf"})
+    assert shop.status_code == 200, shop.text
+    assert _boxes(shop.content) == {
+        "media": (0, 0, 288, 216), "trim": (36, 36, 252, 180), "bleed": (27, 27, 261, 189),
+    }
+    page = _raster(shop.content)
+    assert tuple(_at(page, 144, 108, 216)) == (255, 0, 0)
+    assert tuple(_at(page, 30, 108, 216)) == (51, 102, 153)
+    assert _at(page, 36, 189 + MARK_GAP_PT + MARK_LENGTH_PT / 2, 216).max() < 200
+    # Without the pinned inputs the saved trim still works in both callers.
+    import scalable_image_bundle
+
+    async def missing_font(*args):
+        raise scalable_image_bundle.ScalableSourceMissingInputError("Missing font")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(scalable_image_bundle, "load_scalable_source", missing_font)
+        unavailable = await client.post(url, json={"format": "print-pdf"})
+        assert unavailable.status_code == 400
+        assert "None for bleed" in unavailable.json()["detail"]
+        trim = await client.post(url, json={"format": "print-pdf", "bleed": 0})
+        assert trim.status_code == 200, trim.text
+        async with db_session() as session:
+            sdk = StimmaSDK(session=session, chat_id=None, workspace_dir=tmp_path,
+                            project_workspace_dir=None, interrupt_checker=lambda: False)
+            [path] = await sdk.library.export(made["edited"]["media_id"], "print-pdf", bleed=0, crop_marks=False)
+            assert tuple(_at(_raster(open(path, "rb").read()), 108, 72, 144)) == (255, 0, 0)
+    wrong = await client.post(url, json={"format": "print-pdf", "dpi": 300})
+    assert wrong.status_code == 400
+    assert "saved resolution" in wrong.json()["detail"]
+
+    made = await _edited_print(client, db_session, tmp_path, "edge")
+    url = f"/api/media/{made['edited']['media_id']}/scalable-export"
+    refused = await client.post(url, json={"format": "print-pdf"})
+    assert refused.status_code == 400
+    assert "None for bleed" in refused.json()["detail"]
+    flat = await client.post(url, json={"format": "print-pdf", "bleed": 0, "crop_marks": False})
+    assert flat.status_code == 200, flat.text
+    assert set(_boxes(flat.content).values()) == {(0, 0, 216, 144)}
+    assert tuple(_at(_raster(flat.content), 108, 72, 144)) == (10, 200, 30)
+
+
+def test_edited_print_density_rounds_to_both_a4_dimensions():
+    from print_shop_export import _saved_dpi
+
+    trim = (210 / 25.4, 297 / 25.4)
+    pixels = (2480, 3508)
+    assert _saved_dpi(pixels, trim, 300, None) == 300
+    for stored in (None, 150):
+        dpi = _saved_dpi(pixels, trim, stored, None)
+        assert tuple(round(size * dpi) for size in trim) == pixels

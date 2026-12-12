@@ -9,9 +9,10 @@
  * Returns the API ScalableControls draws from, so the form is the same one
  * the slideshow and the chat show.
  */
-import { computed, ref, toValue, watch } from 'vue'
+import { computed, onScopeDispose, ref, toValue, watch } from 'vue'
 import axios from 'axios'
 import { getApiBase } from '../../apiConfig'
+import { makeStorageKey } from '../../utils/storageKeys'
 import { getScalableSource } from '../../utils/scalableImage'
 import {
   changedProps, controlChangeNote, controlSpecs, sameValue, savedProps,
@@ -35,23 +36,51 @@ export function usePrintBaseControls(baseItemSource, documentIdSource, onApply, 
   const pendingPalette = ref(null)
   const rendering = ref(false)
   const error = ref('')
+  const unapplied = ref(false)
   let timer = null
   let serial = 0
   // The render under way, so a save can wait for the change it carries.
   let inflight = null
 
-  // A new base (an applied change, or undo) outdates any render started from
-  // the old one at once, and its values are what the controls show.
-  watch(() => toValue(baseIdSource), () => {
+  // A remounted editor now owns the draft, even if our response arrives later.
+  onScopeDispose(() => {
     serial++
-    rendering.value = false
     clearTimeout(timer)
     timer = null
   })
-  watch(() => item.value?.id, () => {
-    pending.value = {}
-    pendingPalette.value = null
+
+  // Keep an unrendered change across editor eviction or a shell remount.
+  // The same document on another base must never inherit these values.
+  const draftKey = computed(() => {
+    const id = toValue(documentIdSource)
+    const base = toValue(baseIdSource)
+    return id != null && base != null ? makeStorageKey('print_controls', id, base) : null
   })
+
+  function keepDraft(key = draftKey.value) {
+    if (!key) return
+    try {
+      if (unapplied.value) {
+        sessionStorage.setItem(key, JSON.stringify({ props: pending.value, palette: pendingPalette.value }))
+      } else {
+        sessionStorage.removeItem(key)
+      }
+    } catch { /* The editor can still retry in memory. */ }
+  }
+
+  watch(draftKey, key => {
+    serial++
+    inflight = null
+    rendering.value = false
+    clearTimeout(timer)
+    timer = null
+    let draft
+    try { if (key) draft = JSON.parse(sessionStorage.getItem(key)) } catch { /* unavailable */ }
+    pending.value = draft?.props || {}
+    pendingPalette.value = draft?.palette || null
+    unapplied.value = Boolean(draft?.props)
+    error.value = unapplied.value ? 'Print changes were not saved. Choose Save to retry.' : ''
+  }, { immediate: true })
 
   const values = computed(() => ({ ...saved.value, ...pending.value }))
   const changedNames = computed(() => specs.value
@@ -66,6 +95,8 @@ export function usePrintBaseControls(baseItemSource, documentIdSource, onApply, 
     rendering.value = false
     clearTimeout(timer)
     error.value = ''
+    unapplied.value = changedNames.value.length > 0
+    keepDraft()
     timer = setTimeout(() => { timer = null; inflight = apply() }, REST_MS)
   }
 
@@ -74,18 +105,25 @@ export function usePrintBaseControls(baseItemSource, documentIdSource, onApply, 
    * control to rest, and wait for a render under way. Save and leaving call
    * this first, so the version carries the last value set.
    */
-  async function settle() {
-    // A change made while waiting starts another render: wait for that too.
-    for (let round = 0; round < 10; round++) {
+  async function settle({ retry = false } = {}) {
+    // Retry a previous failure only on explicit Save. A render that fails
+    // during this attempt must stop it, including when leaving the editor.
+    if (retry && error.value) {
+      if (!item.value || item.value.id !== toValue(baseIdSource)) {
+        throw new Error('Print controls are still loading. Choose Save to retry.')
+      }
+      schedule()
+    }
+    while (unapplied.value) {
       if (timer) {
         clearTimeout(timer)
         timer = null
         inflight = apply()
       }
       const waiting = inflight
-      if (!waiting) return
-      await waiting
-      if (!timer && inflight === waiting) return
+      if (waiting) await waiting
+      if (timer || inflight !== waiting) continue
+      if (unapplied.value) throw new Error('Print changes were not saved. Choose Save to retry.')
     }
   }
 
@@ -97,6 +135,7 @@ export function usePrintBaseControls(baseItemSource, documentIdSource, onApply, 
     // The controls still show a base the stack has left (undo): nothing to apply to.
     const baseId = toValue(baseIdSource)
     if (baseId != null && baseId !== mediaId) return
+    const key = draftKey.value
     const mine = ++serial
     rendering.value = true
     try {
@@ -107,8 +146,13 @@ export function usePrintBaseControls(baseItemSource, documentIdSource, onApply, 
       })
       if (mine !== serial) return
       onApply(data, note.value)
+      unapplied.value = false
+      keepDraft(key)
     } catch (err) {
-      if (mine === serial) error.value = err?.response?.data?.detail || 'Could not render'
+      if (mine === serial) {
+        const detail = err?.response?.data?.detail || 'Could not render the print.'
+        error.value = `${detail} Choose Save to retry.`
+      }
     } finally {
       if (mine === serial) rendering.value = false
     }
@@ -143,6 +187,9 @@ export function usePrintBaseControls(baseItemSource, documentIdSource, onApply, 
     }
     clearTimeout(timer)
     timer = null
+    error.value = ''
+    unapplied.value = false
+    keepDraft()
     // What is still changed renders on its own.
     if (Object.keys(changedProps(specs.value, saved.value, values.value)).length) schedule()
   }
@@ -150,7 +197,7 @@ export function usePrintBaseControls(baseItemSource, documentIdSource, onApply, 
   const off = computed(() => false)
   const none = () => {}
   return {
-    source, specs, saved, values, palettes, applied, changedNames, note, error, rendering,
+    source, specs, saved, values, palettes, applied, changedNames, note, error, rendering, unapplied,
     // Nothing to save or compare here: a change applies to the stack.
     dirty: off, comparing: off, saving: off, canUndo: off, canRedo: off, edited: off,
     set, setMany, reset, settle, compare: none, save: async () => null, undo: none, redo: none,

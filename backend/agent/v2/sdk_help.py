@@ -395,7 +395,8 @@ Prints with a physical size and layouts: "print-pdf" is the press-ready PDF to s
 to a print shop (Press-ready PDF in the Export dialog): one page at the trim size
 plus bleed (bleed= in inches, default 0.125), crop marks (crop_marks=False to
 leave them off), RGB. Prints re-render at dpi=300 (or 600) and draw their own
-bleed; a layout stays vector and its bleed repeats its edge. Warnings about text near the trim or art that stops at the trim are
+bleed. Image Editor versions keep their saved resolution (omit dpi) and need
+the original frame. Use bleed=0 if edits reach the edge. A layout stays vector and its bleed repeats its edge. Warnings about text near the trim or art that stops at the trim are
 printed; fix the program and export again.
   [pdf] = await stimma.library.export(card_media_id, "print-pdf")""",
         group="library",

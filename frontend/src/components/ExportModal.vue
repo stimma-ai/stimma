@@ -201,13 +201,21 @@
       <template v-if="isPrintShop">
         <div v-if="isSingleScalable" :class="ROW">
           <span :class="LABEL">Resolution</span>
-          <div>
+          <div v-if="scalableEdited" class="text-xs text-content-secondary">
+            Saved pixels · {{ Math.round(savedPrintDpi) }} DPI
+            <p v-if="savedPrintDpi < 299.5" class="mt-1 text-content-tertiary">Below 300 DPI. Check with your printer.</p>
+          </div>
+          <div v-else>
             <SegmentedControl v-model="printShopDpi" :options="printShopDpiOptions" aria-label="Resolution" />
             <p v-if="!printShopValidation.valid" role="alert" class="mt-1.5 text-xs text-red-400">
               {{ printShopValidation.error }}
             </p>
           </div>
         </div>
+        <p v-if="scalableEdited" class="text-xs text-content-secondary">
+          Keep the original frame. Undo Crop or Expand, or export PNG.
+          Bleed uses the original artwork beyond the trim. Choose None if edits reach the edge.
+        </p>
         <div :class="ROW">
           <span :class="LABEL">Bleed</span>
           <SegmentedControl v-model="printShopBleed" :options="PRINT_SHOP_BLEEDS" aria-label="Bleed" />
@@ -545,9 +553,10 @@ const PRINT_SHOP_BLEEDS = [
 const printShopDpi = ref(300)
 const printShopBleed = ref(0.125)
 const printShopCropMarks = ref(true)
-// An edited print replays its edits in the app, so it has no press-ready render yet.
+// Edited versions print their saved pixels at the original physical trim.
+const savedPrintDpi = computed(() => firstItem.value.width * (scalableSource.value.inch || 72) / scalableSource.value.document_width)
 const offersPrintShop = computed(() => (
-  !isMulti.value && (mediaCategory.value === 'layout' || (Boolean(scalableSource.value?.physical) && !scalableEdited.value))
+  !isMulti.value && (mediaCategory.value === 'layout' || Boolean(scalableSource.value?.physical))
 ))
 const isPrintShop = computed(() => format.value === 'print-pdf')
 
@@ -564,7 +573,7 @@ const printShopDpiOptions = computed(() => PRINT_SHOP_DPIS.map(option => {
   return { ...option, disabled: !check.valid, title: check.error || undefined }
 }))
 const printShopValidation = computed(() => (
-  isPrintShop.value && isSingleScalable.value ? printShopCheck(printShopDpi.value) : { valid: true, error: '' }
+  isPrintShop.value && isSingleScalable.value && !scalableEdited.value ? printShopCheck(printShopDpi.value) : { valid: true, error: '' }
 ))
 
 const scalableSizeOptions = computed(() => {
@@ -1229,18 +1238,18 @@ function printShopBody() {
 }
 
 async function produceScalableExport() {
-  if (scalableEdited.value) return produceEditedPrintExport()
   if (isPrintShop.value) {
     try {
       return await postForFile(
         `${getApiBase()}/media/${props.mediaIds[0]}/scalable-export`,
-        { ...printShopBody(), dpi: printShopDpi.value },
+        { ...printShopBody(), dpi: scalableEdited.value ? undefined : printShopDpi.value },
         'print.pdf',
       )
     } catch (error) {
       throw new Error((await errorDetail(error)) || 'Export failed. Please try again.')
     }
   }
+  if (scalableEdited.value) return produceEditedPrintExport()
   const body = { format: format.value }
   if (format.value === 'png') {
     body.bits = scalableBits.value
