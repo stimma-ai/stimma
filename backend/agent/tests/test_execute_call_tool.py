@@ -801,3 +801,17 @@ async def test_a_prompt_its_caller_already_processed_goes_out_as_given():
                 prompt_processed=True,
             )
     assert captured["params"]["prompt"] == raw
+
+
+@pytest.mark.asyncio
+async def test_references_only_does_not_take_first_images_shape():
+    reg = _video_reg({
+        "width": {"type": "integer", "default": 1024},
+        "height": {"type": "integer", "default": 1024},
+        "references_only": {"type": "boolean", "default": False},
+    }, task_types=("text-to-image", "image-to-image"))
+    p = await _submit(reg, {"prompt": "close-up", "input_images": [11, 12, 13], "references_only": True},
+                      {11: (768, 1344)}, task_type="image-to-image")
+    assert (p["width"], p["height"]) == (1024, 1024)
+    assert p["references_only"] is True
+    assert p["input_images"] == [11, 12, 13]

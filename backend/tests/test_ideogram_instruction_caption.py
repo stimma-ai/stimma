@@ -252,6 +252,20 @@ async def test_a_malformed_caption_reply_gets_one_retry_then_fails_as_a_bad_repl
     assert exc.value.status_code == 502
 
 
+async def test_references_only_writer_gets_new_composition_and_chosen_canvas(writer, no_profile_lists):
+    writer["replies"] = [json.dumps(_CAPTION)]
+    await pp.run_prompt_pipeline(
+        _db(), "Close-up of Mira and Jules in the courtyard", {"autoImprove": {"enabled": True}},
+        model="ideogram-v4.6", model_vendor="ideogram", input_image_count=3, input_media_ids=[11, 33, 44],
+        width=1536, height=1024, references_only=True,
+        element_context={"guidance": "Image 1: Jules\nImage 2: Mira\nImage 3: Courtyard",
+                         "elements": [{"name": "Courtyard", "instructions": {"enhance": "Keep the arch."}}]},
+    )
+    text = writer["messages"][0][1]["content"][0]["text"]
+    assert "Image 1: Jules\nImage 2: Mira\nImage 3: Courtyard" in text and "Keep the arch." in text
+    assert "There is no edit target" in text and "OUTPUT CANVAS: 3:2" in text
+
+
 async def test_edit_writer_is_told_the_canvas_only_when_editing_at_resolution(writer):
     writer["replies"] = [json.dumps(_CAPTION)] * 3
     request = dict(prompt="put the dog from image 1 into the room from image 2",
@@ -268,16 +282,17 @@ async def test_edit_writer_is_told_the_canvas_only_when_editing_at_resolution(wr
 
 
 @pytest.mark.parametrize("flag, expected", [(True, True), ("true", True), (False, False), (None, False)])
-def test_edit_at_resolution_flows_from_the_tool_params(monkeypatch, flag, expected):
+@pytest.mark.parametrize("key", ["edit_at_resolution", "references_only"])
+def test_edit_at_resolution_flows_from_the_tool_params(monkeypatch, flag, expected, key):
     import routes.generation as gen
 
     monkeypatch.setattr(gen, "_prompt_pipeline_context",
                         lambda *a: ("ideogram-v4.6", "ideogram", "text-to-image,image-to-image", {}))
     params = {"input_media_ids": [11], "width": 1024, "height": 1024}
     if flag is not None:
-        params["edit_at_resolution"] = flag
+        params[key] = flag
     ctx = gen.prompt_enhance_context(params, "t", None, None, input_image_count=1)
-    assert ctx["enhance"]["edit_at_resolution"] is expected
+    assert ctx["enhance"][key] is expected
 
 
 @pytest.mark.parametrize("flag", [True, False])
@@ -568,3 +583,14 @@ def test_desktop_builds_ship_third_party_prompt_licenses_beside_prompts_yaml():
     assert 'cp -R "$PROJECT_ROOT/third_party" "$OUTPUT_DIR/third_party"' in posix
     windows = (root / "tools" / "stimma.ts").read_text()
     assert 'await copyDir(join(repoRoot, "third_party"), join(outputDir, "third_party"));' in windows
+
+
+@pytest.mark.parametrize("lock", ["auto", "area"])
+async def test_reference_only_chain_keeps_the_requested_size(lock):
+    from unittest.mock import patch
+    from postprocessing.executor import _adapt_resolution_to_input
+
+    params = {"references_only": True, "width": 1024, "height": 1024}
+    with patch("providers.registry.ProviderRegistry.get_instance", side_effect=AssertionError("no adaptation")):
+        await _adapt_resolution_to_input(None, "t", {"resolutionLock": lock}, params, 11)
+    assert (params["width"], params["height"]) == (1024, 1024)

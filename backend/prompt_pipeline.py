@@ -1442,6 +1442,8 @@ async def _to_ideogram_json(
     input_media_ids: Optional[List[Optional[int]]] = None,
     input_image_paths: Optional[List[Optional[str]]] = None,
     edit_at_resolution: bool = False,
+    references_only: bool = False,
+    element_context: Optional[Dict[str, Any]] = None,
 ) -> str:
     """The prompt as Ideogram JSON: a caption of the whole image, or with input images
     (an Ideogram 4.6 edit) an instruction caption, written seeing the references
@@ -1487,6 +1489,8 @@ async def _to_ideogram_json(
             input_media_ids=input_media_ids or [],
             input_image_paths=input_image_paths or [],
             edit_at_resolution=bool(edit_at_resolution),
+            references_only=bool(references_only),
+            element_context=element_context,
         )
         if request.input_image_count and db is not None:
             async with db.async_session_maker() as session:
@@ -1725,6 +1729,7 @@ async def run_prompt_pipeline(
     width: Optional[int] = None,
     height: Optional[int] = None,
     edit_at_resolution: bool = False,
+    references_only: bool = False,
     profile_id: Optional[str] = None,
     project_id: Optional[int] = None,
     prompt_preload: Optional[Dict[str, Any]] = None,
@@ -1960,6 +1965,8 @@ async def run_prompt_pipeline(
                     input_media_ids=input_media_ids,
                     input_image_paths=input_image_paths,
                     edit_at_resolution=bool(edit_at_resolution),
+                    references_only=bool(references_only),
+                    element_context=element_context,
                 )
             processed = await _to_ideogram_json(
                 processed,

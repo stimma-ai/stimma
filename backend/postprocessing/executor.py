@@ -713,6 +713,7 @@ async def _apply_prompt_pipeline(
         height=_dim("height"),
         # An Ideogram 4.6 edit uses that size only when told to edit at it.
         edit_at_resolution=str(params.get("edit_at_resolution")).strip().lower() in ("true", "1", "yes"),
+        references_only=str(params.get("references_only")).strip().lower() in ("true", "1", "yes"),
         profile_id=profile_id,
         project_id=project_id,
     )
@@ -735,6 +736,9 @@ async def _adapt_resolution_to_input(
     budget but match the input's aspect, size = never touch. Steps saved
     before resolutionLock existed pin explicitly-set dimensions and adapt
     otherwise. Everything lands snapped to the tool's legal grid."""
+    if str(parameters.get("references_only")).strip().lower() in ("true", "1", "yes"):
+        return
+
     from agent.tools.stp_utils import nearest_aspect_choice, snap_dims_to_schema
     from providers.registry import ProviderRegistry
 

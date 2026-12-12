@@ -800,6 +800,7 @@ def prompt_enhance_context(
             # An Ideogram 4.6 edit is drawn on image 1's shape unless the tool is told to
             # edit at the requested width and height.
             "edit_at_resolution": _flag(parameters.get("edit_at_resolution")),
+            "references_only": _flag(parameters.get("references_only")),
             "width": _optional_int(parameters, "width"),
             "height": _optional_int(parameters, "height"),
         },

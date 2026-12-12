@@ -736,7 +736,7 @@ async def execute_call_tool(
         pinned_id = _pinned_frame_media_id(final_params, nested_ids)
         start_id = first_input_id if task_type == "image-to-video" else None
         locked_id = pinned_id or start_id
-        frame_id = locked_id or first_input_id
+        frame_id = locked_id or (None if final_params.get("references_only") else first_input_id)
         props = param_schema.get("properties", {})
         has_dims = "width" in props and "height" in props
         has_aspect = "aspect_ratio" in props

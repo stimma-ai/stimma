@@ -35,3 +35,23 @@ test('an element’s image alone makes it an image-to-image run', () => {
   assert.equal(resolveEffectiveTaskType(config, state([], [{ path: '/lib/2.png', mediaId: 2 }])), 'image-to-image')
   assert.equal(resolveEffectiveTaskType(config, state([], [])), 'text-to-image')
 })
+
+test('Elements alone use references only when supported, while an explicit edit keeps its target', () => {
+  const tool = { ...config.tool, parameter_schema: { properties: {
+    ...config.tool.parameter_schema!.properties, references_only: { type: 'boolean' },
+  } } }
+  const refs = [1, 2, 3].map(mediaId => ({ path: mediaId + '.png', mediaId }))
+  const run = state([], refs)
+  run.modelParams.references_only = false
+  assert.equal(extractParameters(config, run).references_only, undefined)
+  const params = extractParameters({ ...config, tool }, run)
+  assert.equal(params.references_only, true)
+  assert.deepEqual(params.input_media_ids, [1, 2, 3])
+  assert.deepEqual(params.input_images, ['1.png', '2.png', '3.png'])
+  run.globalPrefs.inputImages.push({ path: 'edit.png', mediaId: 4 })
+  const edit = extractParameters({ ...config, tool }, run)
+  assert.equal(edit.references_only, false)
+  assert.deepEqual(edit.input_media_ids, [4, 1, 2, 3])
+  run.modelParams.references_only = true
+  assert.equal(extractParameters({ ...config, tool }, run).references_only, true)
+})
