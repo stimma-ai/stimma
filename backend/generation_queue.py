@@ -47,6 +47,7 @@ _BATCH_BOOKKEEPING_PARAM_KEYS = (
     "_batch_input_set_ids",
     "_batch_presentation_only",
     "_batch_index",
+    "_batch_pending_settlement",
 )
 
 
@@ -77,15 +78,38 @@ def scrub_batch_output(job: GenerationJob) -> bool:
     return changed
 
 
-async def _remove_deleted_batch_outputs(session, jobs):
-    # Only the scrubbed completed slots have outlived their purpose.
-    for row in jobs:
-        if (row.status == "completed" and row.result_media_id is None
-                and row.result_media_ids is None and row.result_asset_id is None
-                and row.parameters == _scrubbed_batch_parameters(row.parameters)):
-            await session.delete(row)
-    if session.deleted:
-        await session.commit()
+def batch_pending_settlement(anchor: GenerationJob) -> bool | None:
+    """Legacy batches have no recorded settlement state."""
+    try:
+        params = json.loads(anchor.parameters)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(params, dict) and "_batch_pending_settlement" in params:
+        return bool(params["_batch_pending_settlement"])
+    return None
+
+
+async def _finish_batch_settlement(session, first_job):
+    # A child's status commits before its completion handler runs. Close that
+    # window and remove any slots scrubbed during the handler in one write.
+    await session.execute(
+        update(GenerationJob)
+        .where(GenerationJob.id == first_job.id, func.json_valid(GenerationJob.parameters))
+        .values(parameters=func.json_set(GenerationJob.parameters, '$._batch_pending_settlement', 0))
+        .execution_options(synchronize_session=False)
+    )
+    await session.execute(
+        delete(GenerationJob).where(
+            GenerationJob.batch_id == first_job.batch_id,
+            GenerationJob.status == "completed",
+            GenerationJob.result_media_id.is_(None),
+            GenerationJob.result_media_ids.is_(None),
+            GenerationJob.result_asset_id.is_(None),
+            func.json_extract(func.iif(func.json_valid(GenerationJob.parameters),
+                                       GenerationJob.parameters, '{}'), '$._scrubbed') == 1,
+        ).execution_options(synchronize_session=False)
+    )
+    await session.commit()
 
 
 def _scrub_cancelled_job_parameters(job: GenerationJob) -> str:
@@ -2197,6 +2221,7 @@ class GenerationQueue:
             # Store batch metadata in the flat params for use during completion (first job only)
             parameters = dict(parameters)
             if batch_id and batch_total is not None:
+                parameters["_batch_pending_settlement"] = True
                 if batch_output_title:
                     parameters["_batch_output_title"] = batch_output_title
                 if batch_input_set_ids:
@@ -2840,8 +2865,16 @@ class GenerationQueue:
                         if row.batch_id:
                             by_batch.setdefault(row.batch_id, []).append(row)
                     for batch_id, rows in by_batch.items():
-                        totals = [r.batch_total for r in rows if r.batch_total is not None]
-                        if totals and len(rows) < max(totals):
+                        anchors = [r for r in rows if r.batch_total is not None]
+                        if not anchors:
+                            continue
+                        pending = batch_pending_settlement(anchors[0])
+                        if pending is False:
+                            # Settled batches can have fewer rows after permanent deletion.
+                            continue
+                        if pending and all(r.status in terminal_statuses for r in rows):
+                            affected_batches.setdefault(batch_id, rows[0])
+                        if len(rows) < max(r.batch_total for r in anchors):
                             actual_total = len(rows)
                             for r in rows:
                                 if r.batch_total is not None:
@@ -3497,6 +3530,18 @@ class GenerationQueue:
             )
             batch_jobs = list(result.scalars().all())
 
+            # The output can disappear between the worker commit and this
+            # callback. Never append or broadcast the detached, deleted result.
+            if media_item is not None:
+                current = next((j for j in batch_jobs if j.id == job.id), None)
+                if current is None or (not current.result_media_id and
+                                       current.parameters == _scrubbed_batch_parameters(current.parameters)):
+                    media_item = None
+                else:
+                    media_item = await jobs_session.get(MediaItem, current.result_media_id or media_item.id)
+                    if media_item and media_item.deleted_at is not None:
+                        media_item = None
+
             # Find the first job (has batch_total)
             first_job = next((j for j in batch_jobs if j.batch_total is not None), None)
             if not first_job:
@@ -3572,7 +3617,7 @@ class GenerationQueue:
                             'status': batch_status,
                             'scrubbed_job_ids': scrubbed_job_ids,
                         })
-                    await _remove_deleted_batch_outputs(jobs_session, batch_jobs)
+                    await _finish_batch_settlement(jobs_session, first_job)
                 return
 
             if media_item is not None:
@@ -3728,7 +3773,7 @@ class GenerationQueue:
                         'expires_at': finalized_asset['expires_at'] if finalized_asset else None,
                         'scrubbed_job_ids': scrubbed_job_ids,
                     })
-                await _remove_deleted_batch_outputs(jobs_session, batch_jobs)
+                await _finish_batch_settlement(jobs_session, first_job)
 
     async def _try_scrub_settled_batch_jobs(
         self,
@@ -4880,6 +4925,8 @@ class GenerationQueue:
 
         # Only broadcast if media is fully ready with hash
         _t0 = _time.time()
+        if not media_ready and job.batch_id and not ephemeral_run_id:
+            await self._handle_batch_job_completion(job, None, profile_id)
         if media_ready and not ephemeral_run_id:
             job_dict = await self.get_job(job.id, profile_id=profile_id)
             if self._websocket_manager:

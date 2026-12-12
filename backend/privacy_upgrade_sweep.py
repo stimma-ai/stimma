@@ -1099,7 +1099,7 @@ def _compute_unsettled_batch_ids(
     - Legacy batch with every ``batch_total`` null and newest timestamp within
       ``FAILED_JOB_RETENTION`` (or missing timestamps).
     """
-    from generation_queue import FAILED_JOB_RETENTION
+    from generation_queue import FAILED_JOB_RETENTION, batch_pending_settlement
 
     current = _naive_utc(now) if now is not None else datetime.utcnow()
     failed_cutoff = current - FAILED_JOB_RETENTION
@@ -1114,6 +1114,14 @@ def _compute_unsettled_batch_ids(
     for bid, bj in by_batch.items():
         if any(getattr(j, "status", None) in _ACTIVE_JOB_STATUSES for j in bj):
             unsettled.add(bid)
+            continue
+        # Terminal children can still be waiting for the completion handler.
+        # Conversely a settled batch can shrink after permanent deletion.
+        anchor = next((j for j in bj if getattr(j, "batch_total", None) is not None), None)
+        pending = batch_pending_settlement(anchor) if anchor else None
+        if pending is not None:
+            if pending:
+                unsettled.add(bid)
             continue
         totals = [
             getattr(j, "batch_total", None)

@@ -8,10 +8,10 @@ from generation_queue import GenerationQueue
 from tests.test_trash import create_trashable_media, wait_for_delete_operation
 
 
-@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("index", [0, 1, 2])
 async def test_delete_finished_batch_output(index, client, db_session, tmp_path):
     async with db_session() as session:
-        outputs = [await create_trashable_media(session) for _ in range(2)]
+        outputs = [await create_trashable_media(session) for _ in range(3)]
         mid = outputs[index].id
         jobs = [
             GenerationJob(
@@ -20,12 +20,16 @@ async def test_delete_finished_batch_output(index, client, db_session, tmp_path)
                 model_name="model",
                 folder_path=str(tmp_path),
                 batch_id=f"delete-output-{index}",
-                status="completed" if i < 2 else "queued",
+                status="completed" if i < 2 or index == 2 else "queued",
                 batch_total=3 if i == 0 else None,
-                result_media_id=outputs[i].id if i < 2 else None,
+                result_media_id=outputs[i].id if i < 2 or index == 2 else None,
                 result_media_ids=json.dumps([mid]) if i == index == 1 else None,
                 parameters=json.dumps(
-                    {"_batch_presentation_only": True, "prompt": "private"}
+                    {
+                        "_batch_presentation_only": True,
+                        "prompt": "private",
+                        **({"_batch_pending_settlement": True} if i == 0 else {}),
+                    }
                 ),
             )
             for i in range(3)
@@ -50,6 +54,7 @@ async def test_delete_finished_batch_output(index, client, db_session, tmp_path)
         assert json.loads(slot.parameters) == {
             "_batch_presentation_only": True,
             "_scrubbed": True,
+            **({"_batch_pending_settlement": True} if index == 0 else {}),
         }
         last = await session.get(GenerationJob, last_id)
         last.status = "completed"
@@ -57,7 +62,14 @@ async def test_delete_finished_batch_output(index, client, db_session, tmp_path)
 
     queue = GenerationQueue()
     queue._websocket_manager = AsyncMock()
-    await queue._handle_batch_job_completion(last, None, "default")
+    await queue._handle_batch_job_completion(
+        last, outputs[2] if index == 2 else None, "default"
+    )
+    assert (
+        queue._websocket_manager.broadcast.await_args_list[0].args[1]["result_media_id"]
+        is None
+    )
+    await queue.cleanup_stale_jobs()
     events = [
         call.args[1]
         for call in queue._websocket_manager.broadcast.await_args_list
@@ -71,3 +83,6 @@ async def test_delete_finished_batch_output(index, client, db_session, tmp_path)
     )
     async with db_session() as session:
         assert await session.get(GenerationJob, removed_id) is None
+        if index != 0:
+            anchor = await session.get(GenerationJob, jobs[0].id)
+            assert not json.loads(anchor.parameters)["_batch_pending_settlement"]
