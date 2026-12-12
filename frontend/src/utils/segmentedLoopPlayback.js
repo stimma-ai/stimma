@@ -6,13 +6,14 @@ const CACHE_BYTES = 4 * 1024 * 1024
 // Audio sample clocks and MP4 timescales can round an encoded endpoint a few
 // microseconds short. Treat these as the canonical segment/loop boundary.
 const TIMESTAMP_TOLERANCE = 0.001
-// Set when full quality could not download as fast as it plays, so later
-// videos in this page session start small and climb from measured throughput.
-let slowConnection = false
+// A missed transfer budget is a temporary hint for players and prefetches.
+// The network can change even while a loop plays entirely from cache.
+const RETRY_QUALITY_MS = 30_000
+let slowUntil = 0
 
 // Players start at full quality unless this connection already proved slow.
 export function startupRendition(manifest) {
-  return manifest.renditions[slowConnection ? 0 : manifest.renditions.length - 1]
+  return manifest.renditions[performance.now() < slowUntil ? 0 : manifest.renditions.length - 1]
 }
 
 export function playbackPartUrl(base, rendition, part) {
@@ -37,7 +38,9 @@ export class SegmentedLoopPlayback {
     this.seekEpoch = 0
     this.bandwidth = 0
     this.samples = 0
-    this.degraded = slowConnection
+    this.degraded = performance.now() < slowUntil
+    this.probeAt = slowUntil
+    this.fastSegments = 0
     this.variant = null
     this.cache = new Map()
     this.cacheBytes = 0
@@ -135,6 +138,9 @@ export class SegmentedLoopPlayback {
         const measured = bytes.byteLength * 8000 / Math.max(1, performance.now() - received)
         this.bandwidth = this.bandwidth ? this.bandwidth * 0.6 + measured * 0.4 : measured
         this.samples++
+        const highest = this.manifest.renditions.at(-1)
+        this.fastSegments = measured > highest.bandwidth * 1.7 ? this.fastSegments + 1 : 0
+        if (this.fastSegments >= 2 && variant.id === highest.id) slowUntil = 0
       }
       if (bytes.byteLength <= CACHE_BYTES) {
         while (this.cache.size && this.cacheBytes + bytes.byteLength > CACHE_BYTES) {
@@ -148,7 +154,7 @@ export class SegmentedLoopPlayback {
       return bytes
     } catch (error) {
       if (timedOut && !this.destroyed && epoch === this.seekEpoch) {
-        if (transferring) slowConnection = true
+        if (transferring) slowUntil = performance.now() + RETRY_QUALITY_MS
         throw new Error('Video segment timed out')
       }
       throw error
@@ -163,9 +169,14 @@ export class SegmentedLoopPlayback {
     // Stay at full quality until a request misses its budget. After that,
     // restart from the smallest rendition and climb on measured throughput.
     const renditions = this.manifest.renditions
-    if (!this.degraded) return renditions[renditions.length - 1]
+    // Retry even when lower renditions keep supplying conservative samples. A
+    // failed probe goes through degrade() and starts a fresh cooldown.
+    if (performance.now() >= this.probeAt) this.degraded = false
+    if (!this.degraded) return renditions.at(-1)
     let selected = renditions[0]
-    if (this.samples >= 2) {
+    // A single cached segment cannot supply a second independent sample.
+    const single = this.manifest.segment_count === 1 || this.duration <= this.manifest.segment_duration
+    if (this.samples >= (single ? 1 : 2)) {
       for (const variant of renditions) {
         if (variant.bandwidth * 1.7 < this.bandwidth) selected = variant
       }
@@ -197,6 +208,8 @@ export class SegmentedLoopPlayback {
     this.bandwidth = 0
     this.samples = 0
     this.degraded = true
+    this.fastSegments = 0
+    this.probeAt = performance.now() + RETRY_QUALITY_MS
   }
 
   bufferEnd(time) {

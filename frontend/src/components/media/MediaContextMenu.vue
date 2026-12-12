@@ -2168,7 +2168,6 @@ function handleCompare() {
   contextMenu.hide()
   if (ids.length === 2) {
     trackTelemetry('compare_used')
-    // Dispatch custom event for BrowseGridView to handle
     window.dispatchEvent(new CustomEvent('media-compare', {
       detail: { leftMediaId: ids[0], rightMediaId: ids[1] }
     }))

@@ -55,7 +55,7 @@ export interface ResolvedResolution {
   /** Chip that should light up, if any ratio choice is within tolerance. */
   ratioChoice: string | null
   mp: number
-  /** Short edge of the chosen pair (list tools). */
+  /** Short edge used for saved size selection (list tools). */
   tier: number | null
   shapeFromImage: boolean
   sizeFromImage: boolean
@@ -299,7 +299,7 @@ function resolvePlannedList(policy: ResolutionPolicy, image: ImageDims | null, a
       level = levelByTier(editLevels(allowed, iw, ih), policy.tier)
     }
     ratioChoice = matchingRatio(iw, ih)
-    ratioLabel = ratioChoice ?? `~${nearestRatio(iw, ih)}`
+    ratioLabel = customRatio(iw, ih)
   } else {
     const ratio = plannedRatio(policy.ratio, allowed)
     const levels = shapeLevels(allowed, ratio)
@@ -322,7 +322,7 @@ function resolvePlannedList(policy: ResolutionPolicy, image: ImageDims | null, a
     ratioLabel,
     ratioChoice,
     mp: (output[0] * output[1]) / MP_UNIT,
-    tier: Math.min(output[0], output[1]),
+    tier: Math.min(...(level?.tierSize ?? output)),
     shapeFromImage,
     sizeFromImage,
     cropWarning: null,

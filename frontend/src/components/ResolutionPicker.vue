@@ -12,7 +12,7 @@
       class="inline-flex compact:flex compact:w-full items-center gap-2 h-9 pl-2 pr-2 max-w-full rounded-md bg-field hover:bg-overlay-light text-ctl font-medium text-content-secondary hover:text-content transition-colors duration-150 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 ring-accent/60 coarse:min-h-11"
       aria-haspopup="dialog"
       :aria-expanded="isOpen"
-      :aria-label="`Aspect and size: ${triggerValue}${lockTag ? ', ' + lockTag + ' locked to the reference image' : ''}`"
+      :aria-label="`Aspect and size: ${triggerValue}${lockTag ? ', ' + lockTag + (explanation ? '. ' + explanation : '') : ''}`"
     >
       <span class="relative flex-none w-6 h-6 grid place-items-center">
         <svg viewBox="0 0 24 24" class="w-6 h-6" fill="none" stroke="currentColor" aria-hidden="true">
@@ -20,7 +20,7 @@
           <path d="M2.5 7V3.5a1 1 0 0 1 1-1H7M17 2.5h3.5a1 1 0 0 1 1 1V7M21.5 17v3.5a1 1 0 0 1-1 1H17M7 21.5H3.5a1 1 0 0 1-1-1V17" stroke-width="1.5" stroke-linecap="round" opacity=".55" />
           <rect :x="glyph.x" :y="glyph.y" :width="glyph.w" :height="glyph.h" rx="1" fill="currentColor" fill-opacity=".22" stroke-width="1.5" />
         </svg>
-        <svg v-if="lockTag" viewBox="0 0 16 16" fill="currentColor" class="absolute -right-1 -bottom-1 w-3 h-3 rounded-full p-px bg-surface text-accent-hi" aria-hidden="true">
+        <svg v-if="lockTag && !sizeChange" viewBox="0 0 16 16" fill="currentColor" class="absolute -right-1 -bottom-1 w-3 h-3 rounded-full p-px bg-surface text-accent-hi" aria-hidden="true">
           <path d="M8 1.5a3.5 3.5 0 0 0-3.5 3.5V7H4a1.5 1.5 0 0 0-1.5 1.5v5A1.5 1.5 0 0 0 4 15h8a1.5 1.5 0 0 0 1.5-1.5v-5A1.5 1.5 0 0 0 12 7h-.5V5A3.5 3.5 0 0 0 8 1.5ZM6 5a2 2 0 1 1 4 0v2H6V5Z" />
         </svg>
       </span>
@@ -209,7 +209,7 @@ const emit = defineEmits<{
   (e: 'update:policy', policy: ResolutionPolicy): void
 }>()
 
-const followLabel = 'Match reference'
+const followLabel = computed(() => tiers.value ? 'Follow reference' : 'Match reference')
 
 // A provider may offer a compact normal range while accepting larger custom
 // dimensions. Providers without that hint keep their aspect-dependent range.
@@ -250,19 +250,19 @@ function tierLabel(shortEdge: number, pair?: [number, number]): string {
 /** Sizes offered at the current aspect, deduped by label. */
 const sizeOptions = computed(() => {
   if (!tiers.value) return []
-  let finals: [number, number][]
+  let levels: { final: [number, number]; tierSize?: [number, number] }[]
   if (props.planned) {
-    finals = plannedLevels(props.policy, props.image ?? null, props.schemaProps).map(l => l.final)
+    levels = plannedLevels(props.policy, props.image ?? null, props.schemaProps)
   } else {
     const g = tiers.value.find(x => x.ratio === resolved.value.ratioLabel)
-    finals = g ? g.pairs : []
+    levels = (g?.pairs ?? []).map(final => ({ final }))
   }
   const seen = new Set<string>()
   const out: { tier: number; label: string }[] = []
-  for (const p of finals) {
-    const tier = Math.min(p[0], p[1])
-    const label = tierLabel(tier, p)
-    if (seen.has(label)) continue
+  for (const { final, tierSize } of levels) {
+    const tier = Math.min(...(tierSize ?? final))
+    const label = tierLabel(Math.min(...final), final)
+    if (seen.has(label) || out.some(opt => opt.tier === tier)) continue
     seen.add(label)
     out.push({ tier, label })
   }
@@ -270,15 +270,22 @@ const sizeOptions = computed(() => {
 })
 const hasImage = computed(() => !!(props.image && props.image.width > 0 && props.image.height > 0))
 
-const sizeLabel = computed(() => tiers.value ? tierLabel(resolved.value.tier ?? 0, resolved.value.output) : formatMegapixels(resolved.value.mp))
+const sizeLabel = computed(() => tiers.value ? tierLabel(Math.min(...resolved.value.output), resolved.value.output) : formatMegapixels(resolved.value.mp))
 // Preset pairs have a useful shape/size name; flexible dimensions are clearer
 // as the actual output pixels, without an approximate ratio or redundant area.
-const triggerValue = computed(() => tiers.value
+const sizeChange = computed(() => {
+  if (!resolved.value.sizeFromImage || !props.image) return ''
+  const [w, h] = resolved.value.output
+  const delta = w * h - props.image.width * props.image.height
+  return delta < 0 ? 'Smaller' : delta > 0 ? 'Larger' : ''
+})
+const triggerValue = computed(() => tiers.value && !resolved.value.shapeFromImage && !resolved.value.sizeFromImage
   ? `${resolved.value.ratioLabel} · ${sizeLabel.value.replace('MP', ' MP')}`
   : `${resolved.value.output[0]} × ${resolved.value.output[1]}`)
 // The pill names the axis the reference image locks. With following armed but
 // no image yet, it has no fill.
 const lockTag = computed(() => {
+  if (sizeChange.value) return sizeChange.value
   const r = resolved.value
   const p = props.policy
   const aspect = hasImage.value ? r.shapeFromImage : props.hasImageInput && p.followShape
@@ -316,16 +323,22 @@ function tileClass(on: boolean) {
 const explanation = computed(() => {
   if (!props.hasImageInput) return ''
   const r = resolved.value
+  if (sizeChange.value && props.image) {
+    const [w, h] = r.output
+    const change = `The tool outputs ${w} × ${h}, ${sizeChange.value.toLowerCase()} than the ${props.image.width} × ${props.image.height} reference.`
+    return r.cropWarning ? `${change} ${r.cropWarning}.` : change
+  }
   if (r.cropWarning) return `${r.cropWarning}.`
   const p = props.policy
   const size = sizeLabel.value
   if (!hasImage.value) {
-    if (p.followShape && p.followSize) return 'When you add a reference image, the output will be the same size as it.'
-    if (p.followShape) return `When you add a reference image, the output will take its aspect at ${size}.`
-    if (p.followSize) return `When you add a reference image, the output will keep its pixel count at ${p.ratio}.`
+    if (p.followShape || p.followSize) return 'The tool uses the reference as a guide within its supported sizes.'
     return ''
   }
-  if (p.followShape && p.followSize) return 'Output is the same size as the reference image.'
+  if (p.followShape && p.followSize && r.output[0] === props.image?.width && r.output[1] === props.image?.height) {
+    return 'Output is the same size as the reference image.'
+  }
+  if (tiers.value && p.followShape) return `Output uses the reference aspect as a guide at ${r.output[0]} × ${r.output[1]}.`
   if (p.followShape) return `Output takes the reference image’s aspect at ${size}.`
   if (p.followSize) return `Output keeps the reference image’s pixel count at ${r.ratioLabel}.`
   return ''

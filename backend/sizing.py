@@ -106,17 +106,22 @@ def plan_crop(allowed: Sequence[Sequence[int]], tw: int, th: int) -> Dict[str, A
 
 def plan_edit(allowed: Sequence[Sequence[int]], sw: int, sh: int,
               target_area: Optional[float] = None) -> Dict[str, Any]:
-    """Frame (edit base): trim a sliver and resize when that loses at most 10% of
-    the source, else pad onto the native canvas and crop the output back."""
+    """Fit the entire edit base inside the selected native price tier."""
     k = math.sqrt(target_area / (sw * sh)) if target_area else 1.0
     P = nearest_allowed(allowed, _js_round(sw * k), _js_round(sh * k))
+    return _fit_frame(P, sw, sh, allow_trim=False)
+
+
+def _fit_frame(P: Pair, sw: int, sh: int, *, allow_trim: bool) -> Dict[str, Any]:
+    # Only envelope models may trim. Fixed lists use the same content rectangle
+    # for input placement and output extraction, including odd padding.
     t = crop_to(sw, sh, P[0], P[1])
     trimmed = 1 - t["width"] * t["height"] / (sw * sh)
-    if trimmed <= 0.10 + _EPS:
+    if sw * P[1] == sh * P[0] or (allow_trim and trimmed <= 0.10 + _EPS):
         source_crop = None if (t["width"] == sw and t["height"] == sh) else t
         return {"request": P, "mode": "trim", "sourceCrop": source_crop, "outputCrop": None}
     s = min(P[0] / sw, P[1] / sh)
-    cw, ch = _js_round(sw * s), _js_round(sh * s)
+    cw, ch = max(1, _js_round(sw * s)), max(1, _js_round(sh * s))
     content = {"x": (P[0] - cw) // 2, "y": (P[1] - ch) // 2, "width": cw, "height": ch}
     return {"request": P, "mode": "pad", "content": content, "outputCrop": content}
 
@@ -269,7 +274,7 @@ def plan_job(target: Sequence[int], frame: Optional[Sequence[int]],
     if envelope is not None:
         fw, fh, clamped = fit_envelope(envelope, tw, th)
         if frame:
-            return plan_edit([[fw, fh]], int(frame[0]), int(frame[1]))
+            return _fit_frame((fw, fh), int(frame[0]), int(frame[1]), allow_trim=True)
         if clamped:
             return plan_crop([[fw, fh]], tw, th)
         return {"request": (fw, fh), "crop": None}
@@ -289,15 +294,19 @@ def edit_levels(allowed: Sequence[Sequence[int]], sw: int, sh: int) -> List[Dict
         if plan["request"] in seen:
             continue
         seen.add(plan["request"])
-        out.append({"target": target, "request": plan["request"], "final": plan_final_size(plan)})
+        # Saved tiers used the old trim-or-pad short edge. Keep that key so
+        # padding cannot promote an existing choice to a larger native request.
+        tier_size = plan_final_size(_fit_frame(plan["request"], sw, sh, allow_trim=True))
+        out.append({"target": target, "request": plan["request"], "final": plan_final_size(plan),
+                    "tierSize": tier_size})
     return out
 
 
 def level_by_tier(levels: List[Dict[str, Pair]], tier: float) -> Optional[Dict[str, Pair]]:
-    """The level whose finished short edge is nearest ``tier`` (ties go to the smaller)."""
+    """The level whose saved short edge is nearest ``tier`` (ties go to the smaller)."""
     best, best_d = None, math.inf
     for level in levels:
-        d = abs(min(level["final"]) - tier)
+        d = abs(min(level.get("tierSize", level["final"])) - tier)
         if d < best_d:
             best, best_d = level, d
     return best

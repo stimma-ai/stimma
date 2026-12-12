@@ -533,7 +533,7 @@ function enterSlideshow(params) {
 }
 
 // Compare composable
-const { compareState, enterCompare, exitCompare, swapImages: swapCompareImages } = useCompare()
+const { compareState, enterCompare, exitCompare, swapImages: swapCompareImages } = useCompare({ contextMenu: true })
 
 // Shared media list - single source of truth for both grid and slideshow
 // This is declared early but initialized after buildFilterParams is defined
@@ -1274,12 +1274,6 @@ function handleEditImage() {
   }
 }
 
-// Handle compare from context menu (custom event)
-function handleCompareFromContextMenu(event) {
-  const { leftMediaId, rightMediaId } = event.detail
-  enterCompare({ leftMediaId, rightMediaId })
-}
-
 // Handle compare from slideshow (source image compare)
 async function handleCompareFromSlideshow({ leftMediaId, rightMediaId }) {
   // Don't exit slideshow - keep it active so we return to it when compare closes
@@ -1962,9 +1956,6 @@ onMounted(async () => {
   // Listen for markers config changes
   window.addEventListener('markers-changed', handleMarkersChanged)
 
-  // Listen for compare action from context menu
-  window.addEventListener('media-compare', handleCompareFromContextMenu)
-
   // Listen for set created event to refresh the grid
   window.addEventListener('media-set-created', handleSetCreated)
 
@@ -2285,7 +2276,6 @@ onUnmounted(() => {
   window.removeEventListener('profile-changed', handleProfileChanged)
   window.removeEventListener('settings-loaded', handleSettingsLoaded)
   window.removeEventListener('markers-changed', handleMarkersChanged)
-  window.removeEventListener('media-compare', handleCompareFromContextMenu)
   window.removeEventListener('media-set-created', handleSetCreated)
 })
 </script>

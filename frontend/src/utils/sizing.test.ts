@@ -66,7 +66,7 @@ test('envelopeFromSchema ignores list and freeform tools', () => {
   assert.equal(envelopeFromSchema({ width: { minimum: 256 } }), null)
 })
 
-import { cropLevels, editLevels, planFinalSize as finalOf } from './sizing.ts'
+import { cropLevels, editLevels, levelByTier, planFinalSize as finalOf } from './sizing.ts'
 
 test('every offered crop level plans back to the size it shows', () => {
   for (const [name, list] of Object.entries(vectors.lists) as [string, Pair[]][]) {
@@ -163,4 +163,20 @@ test('envelope frame edits trim a sliver but pad a shape far past the bound', ()
   const [fw, fh] = planFinalSize(far)
   assert.ok(Math.abs(fw / fh - 5) < 0.02, `${fw}x${fh}`)
   assert.ok(inside(gpt as any, far.request[0], far.request[1]))
+})
+
+test('fixed edits preserve the full frame without buying the next tier', () => {
+  const list = vectors.lists['nano-banana-3'] as Pair[]
+  const content = { x: 0, y: 26, width: 1248, height: 780 }
+  assert.deepEqual(planEdit(list, 1920, 1200), {
+    request: [1248, 832], mode: 'pad', content, outputCrop: content,
+  })
+  assert.deepEqual(planFinalSize(planEdit(list, 2560, 1440)), [1344, 756])
+})
+
+test('padding preserves the saved tier even when two native choices share a short edge', () => {
+  const levels = editLevels(vectors.lists['ideogram-45'], 840, 1600)
+  const level = levelByTier(levels, 1440)!
+  assert.deepEqual(level.request, [1440, 2560])
+  assert.deepEqual(level.final, [1344, 2560])
 })
