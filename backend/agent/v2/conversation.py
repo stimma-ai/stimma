@@ -451,6 +451,15 @@ def _inject_last_user_context(
             return
 
 
+def available_workspace_files(metadata: dict) -> list[dict]:
+    """Deleted attachments leave positional tombstones in historical messages."""
+    return [
+        f for f in metadata.get("workspace_files") or []
+        if isinstance(f, dict) and not f.get("deleted") and f.get("filename")
+        and (f.get("media_id") is not None or f.get("element_asset_id") is not None)
+    ]
+
+
 def _workspace_file_note(f: Dict[str, Any]) -> str:
     """One attachment's note entry, with recorded provenance when present.
 
@@ -485,9 +494,10 @@ def _item_to_message(item: ChatItem) -> Dict[str, Any] | None:
             except (json.JSONDecodeError, TypeError):
                 pass
         if metadata and metadata.get("workspace_files"):
-            files = metadata["workspace_files"]
+            files = available_workspace_files(metadata)
             file_list = ", ".join(_workspace_file_note(f) for f in files)
-            text += f"\n\n[Attached files in workspace: {file_list}. Use view_image to see them, or media_id for call_tool input_images. media_info(media_id) returns the recorded settings and full ancestor chain.]"
+            if file_list:
+                text += f"\n\n[Attached files in workspace: {file_list}. Use view_image to see them, or media_id for call_tool input_images. media_info(media_id) returns the recorded settings and full ancestor chain.]"
         if metadata and metadata.get('workspace_refs'):
             refs = json.dumps(metadata['workspace_refs'], ensure_ascii=False)
             text += f"\n\n[Attached workspace files: {refs}. Chat paths are relative to your workspace; project paths are relative to stimma.project_path(). Read these files for context.]"

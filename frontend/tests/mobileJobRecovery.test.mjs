@@ -152,3 +152,20 @@ test('a retry the page missed while away can start once the server lists it', as
   assert.equal(f.state.status.isToolStalled('p:t'), false)
   assert.deepEqual(f.state.activeJobsByInstanceId.value, { 'tool-p_t': 1 })
 })
+
+test('deleting a processing job settles its sidebar activity exactly once', async () => {
+  const f = fixture(false)
+  const generator_instance_id = 'tool-batch'
+  const job = { id: 7, status: 'processing', generator_instance_id }
+  f.emit('generation_job_started', { job })
+  f.emit('generation_job_queued', { job: { id: 8, generator_instance_id } })
+  f.setJobs([job, { id: 8, status: 'queued', generator_instance_id }])
+  const snapshot = f.state.reconcileJobs()
+  f.emit('generation_job_deleted', { job_id: 7, generator_instance_id })
+  f.emit('generation_job_deleted', { job_id: 7, generator_instance_id })
+  await snapshot
+  assert.equal(f.state.activeJobsByInstanceId.value[generator_instance_id], 1)
+  assert.equal(f.state.status.isToolStalled('batch'), true)
+  f.emit('generation_job_completed', { job: { id: 8, generator_instance_id } })
+  assert.equal(f.state.status.isToolActive('batch'), false)
+})

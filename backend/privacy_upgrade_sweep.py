@@ -1099,7 +1099,7 @@ def _compute_unsettled_batch_ids(
     - Legacy batch with every ``batch_total`` null and newest timestamp within
       ``FAILED_JOB_RETENTION`` (or missing timestamps).
     """
-    from generation_queue import FAILED_JOB_RETENTION
+    from generation_queue import FAILED_JOB_RETENTION, batch_pending_settlement
 
     current = _naive_utc(now) if now is not None else datetime.utcnow()
     failed_cutoff = current - FAILED_JOB_RETENTION
@@ -1114,6 +1114,14 @@ def _compute_unsettled_batch_ids(
     for bid, bj in by_batch.items():
         if any(getattr(j, "status", None) in _ACTIVE_JOB_STATUSES for j in bj):
             unsettled.add(bid)
+            continue
+        # Terminal children can still be waiting for the completion handler.
+        # Conversely a settled batch can shrink after permanent deletion.
+        anchor = next((j for j in bj if getattr(j, "batch_total", None) is not None), None)
+        pending = batch_pending_settlement(anchor) if anchor else None
+        if pending is not None:
+            if pending:
+                unsettled.add(bid)
             continue
         totals = [
             getattr(j, "batch_total", None)
@@ -1607,7 +1615,7 @@ async def _sweep_generation_jobs(
     managed_roots: tuple[Path, ...],
 ) -> tuple[int, int]:
     """Delete orphaned/historical generation jobs and scrub surviving job inputs."""
-    from generation_queue import _scrubbed_batch_parameters
+    from generation_queue import _scrubbed_batch_parameters, scrub_batch_output
 
     jobs = list(await session.scalars(select(GenerationJob)))
     if not jobs:
@@ -1618,26 +1626,6 @@ async def _sweep_generation_jobs(
     removed = 0
     scrubbed = 0
     deleted_ids: set[int] = set()
-
-    def _scrub_active_batch_tombstone(job: GenerationJob) -> bool:
-        changed = False
-        if job.result_media_id is not None:
-            job.result_media_id = None
-            changed = True
-        if job.result_media_ids is not None:
-            job.result_media_ids = None
-            changed = True
-        if job.result_asset_id is not None:
-            job.result_asset_id = None
-            changed = True
-        if job.batch_output_set_id is not None and job.batch_output_set_id not in live_media_ids:
-            job.batch_output_set_id = None
-            changed = True
-        new_params = _scrubbed_batch_parameters(job.parameters)
-        if new_params != job.parameters:
-            job.parameters = new_params
-            changed = True
-        return changed
 
     # Pass 1: delete orphaned completed jobs & standalone failed/cancelled jobs.
     for job in jobs:
@@ -1663,7 +1651,7 @@ async def _sweep_generation_jobs(
                 cid = _parse_positive_int(job.output_context_id)
                 if cid is not None and cid not in existing_chat_ids:
                     if in_unsettled_batch:
-                        if _scrub_active_batch_tombstone(job):
+                        if scrub_batch_output(job):
                             scrubbed += 1
                     else:
                         deleted_ids.add(job.id)
@@ -1682,7 +1670,7 @@ async def _sweep_generation_jobs(
                 primary_live = job.result_media_id is not None and job.result_media_id in live_media_ids
                 if not surviving and not primary_live:
                     if in_unsettled_batch:
-                        if _scrub_active_batch_tombstone(job):
+                        if scrub_batch_output(job):
                             scrubbed += 1
                     else:
                         deleted_ids.add(job.id)
@@ -1697,7 +1685,7 @@ async def _sweep_generation_jobs(
             elif job.result_media_id is not None:
                 if job.result_media_id not in live_media_ids:
                     if in_unsettled_batch:
-                        if _scrub_active_batch_tombstone(job):
+                        if scrub_batch_output(job):
                             scrubbed += 1
                     else:
                         deleted_ids.add(job.id)
@@ -1707,7 +1695,7 @@ async def _sweep_generation_jobs(
             elif job.result_asset_id is None and job.batch_output_set_id is None:
                 # Completed job with zero surviving outputs (e.g. legacy NULLed result_media_id).
                 if in_unsettled_batch:
-                    if _scrub_active_batch_tombstone(job):
+                    if scrub_batch_output(job):
                         scrubbed += 1
                 else:
                     deleted_ids.add(job.id)
@@ -2413,7 +2401,19 @@ async def run_privacy_upgrade_sweep_for_profile(profile_id: str) -> ProfileSweep
 
     db = registry.get_database(profile_id)
     async with db.async_session_maker() as session:
-        if await is_profile_swept(session):
+        swept = await is_profile_swept(session)
+        # Also run on installations that already finished the original sweep.
+        key = "chat_attachment_cleanup_v1"
+        if await session.get(DatabaseMeta, key) is None:
+            from chat_attachment_cleanup import scrub_chat_attachments
+
+            with ProfileScope(profile_id):
+                await scrub_chat_attachments(session)
+                session.add(DatabaseMeta(key=key, value="1"))
+                if swept:
+                    await bump_deletion_epoch(session)
+                await session.commit()
+        if swept:
             stats.skipped = True
             return stats
 

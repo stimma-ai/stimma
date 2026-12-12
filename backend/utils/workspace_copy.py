@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import ctypes
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -49,8 +51,14 @@ def _try_native_copy(source: Path, destination: Path) -> bool:
     return False
 
 
+def workspace_digest(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
 def copy_workspace_file(
-    src: str | os.PathLike, dst: str | os.PathLike, *, preserve_lock_flags: bool = True
+    src: str | os.PathLike, dst: str | os.PathLike, *, preserve_lock_flags: bool = True,
+    on_staged: Callable[[Path], None] | None = None,
 ) -> str:
     """Copy a regular file with copy2 metadata, also usable by shutil.copytree."""
     source = Path(src)
@@ -78,6 +86,8 @@ def copy_workspace_file(
         flags = staged.stat().st_flags if hasattr(os, "chflags") else 0
         if flags & blocking_flags:
             os.chflags(staged, flags & ~blocking_flags)
+        if on_staged:
+            on_staged(staged)
         os.replace(staged, destination)
         if preserve_lock_flags and flags & blocking_flags:
             os.chflags(destination, flags)

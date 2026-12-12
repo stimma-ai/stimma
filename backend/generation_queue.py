@@ -47,6 +47,7 @@ _BATCH_BOOKKEEPING_PARAM_KEYS = (
     "_batch_input_set_ids",
     "_batch_presentation_only",
     "_batch_index",
+    "_batch_pending_settlement",
 )
 
 
@@ -64,6 +65,51 @@ def _scrubbed_batch_parameters(raw_params: Optional[str]) -> str:
                 if k in parsed and parsed[k] is not None:
                     kept[k] = parsed[k]
     return json.dumps(kept, separators=(",", ":"))
+
+
+def scrub_batch_output(job: GenerationJob) -> bool:
+    """Keep a completed slot for settlement without retaining its deleted output."""
+    params = _scrubbed_batch_parameters(job.parameters)
+    changed = any(v is not None for v in (
+        job.result_media_id, job.result_media_ids, job.result_asset_id, job.error
+    )) or job.parameters != params
+    job.result_media_id = job.result_media_ids = job.result_asset_id = job.error = None
+    job.parameters = params
+    return changed
+
+
+def batch_pending_settlement(anchor: GenerationJob) -> bool | None:
+    """Legacy batches have no recorded settlement state."""
+    try:
+        params = json.loads(anchor.parameters)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(params, dict) and "_batch_pending_settlement" in params:
+        return bool(params["_batch_pending_settlement"])
+    return None
+
+
+async def _finish_batch_settlement(session, first_job):
+    # A child's status commits before its completion handler runs. Close that
+    # window and remove any slots scrubbed during the handler in one write.
+    await session.execute(
+        update(GenerationJob)
+        .where(GenerationJob.id == first_job.id, func.json_valid(GenerationJob.parameters))
+        .values(parameters=func.json_set(GenerationJob.parameters, '$._batch_pending_settlement', 0))
+        .execution_options(synchronize_session=False)
+    )
+    await session.execute(
+        delete(GenerationJob).where(
+            GenerationJob.batch_id == first_job.batch_id,
+            GenerationJob.status == "completed",
+            GenerationJob.result_media_id.is_(None),
+            GenerationJob.result_media_ids.is_(None),
+            GenerationJob.result_asset_id.is_(None),
+            func.json_extract(func.iif(func.json_valid(GenerationJob.parameters),
+                                       GenerationJob.parameters, '{}'), '$._scrubbed') == 1,
+        ).execution_options(synchronize_session=False)
+    )
+    await session.commit()
 
 
 def _scrub_cancelled_job_parameters(job: GenerationJob) -> str:
@@ -2175,6 +2221,7 @@ class GenerationQueue:
             # Store batch metadata in the flat params for use during completion (first job only)
             parameters = dict(parameters)
             if batch_id and batch_total is not None:
+                parameters["_batch_pending_settlement"] = True
                 if batch_output_title:
                     parameters["_batch_output_title"] = batch_output_title
                 if batch_input_set_ids:
@@ -2818,8 +2865,23 @@ class GenerationQueue:
                         if row.batch_id:
                             by_batch.setdefault(row.batch_id, []).append(row)
                     for batch_id, rows in by_batch.items():
-                        totals = [r.batch_total for r in rows if r.batch_total is not None]
-                        if totals and len(rows) < max(totals):
+                        anchors = [r for r in rows if r.batch_total is not None]
+                        if not anchors:
+                            continue
+                        pending = batch_pending_settlement(anchors[0])
+                        if pending is False:
+                            # Settled batches can have fewer rows after permanent deletion.
+                            continue
+                        if pending is None and (batch_id in affected_batches or
+                                                any(r.status == "queued" for r in rows)):
+                            # A batch submitted before upgrade can still finish on this boot.
+                            anchor = anchors[0]
+                            params = json.loads(anchor.parameters or '{}')
+                            params["_batch_pending_settlement"] = True
+                            anchor.parameters = json.dumps(params)
+                        if pending and all(r.status in terminal_statuses for r in rows):
+                            affected_batches.setdefault(batch_id, rows[0])
+                        if len(rows) < max(r.batch_total for r in anchors):
                             actual_total = len(rows)
                             for r in rows:
                                 if r.batch_total is not None:
@@ -2831,8 +2893,21 @@ class GenerationQueue:
                     with ProfileScope(profile_id):
                         await collect_settled_inputs(session, startup=True)
                     await session.commit()
-                for job in affected_batches.values():
-                    await self._handle_batch_job_completion(job, None, profile_id)
+                for batch_id, job in affected_batches.items():
+                    # The worker may have committed its result without creating
+                    # the output set. Seed it before finalizing persisted members.
+                    rows = by_batch[batch_id]
+                    media = None
+                    if not any(r.batch_output_set_id for r in rows):
+                        async with db.async_session_maker() as session:
+                            for child in rows:
+                                if child.status == "completed" and child.result_media_id:
+                                    media = await session.get(MediaItem, child.result_media_id)
+                                    if media and media.deleted_at is None:
+                                        job = child
+                                        break
+                                    media = None
+                    await self._handle_batch_job_completion(job, media, profile_id)
             except Exception:
                 log.exception(f"Failed to cleanup stale jobs for profile {profile_id}")
 
@@ -3475,6 +3550,18 @@ class GenerationQueue:
             )
             batch_jobs = list(result.scalars().all())
 
+            # The output can disappear between the worker commit and this
+            # callback. Never append or broadcast the detached, deleted result.
+            if media_item is not None:
+                current = next((j for j in batch_jobs if j.id == job.id), None)
+                if current is None or (not current.result_media_id and
+                                       current.parameters == _scrubbed_batch_parameters(current.parameters)):
+                    media_item = None
+                else:
+                    media_item = await jobs_session.get(MediaItem, current.result_media_id or media_item.id)
+                    if media_item and media_item.deleted_at is not None:
+                        media_item = None
+
             # Find the first job (has batch_total)
             first_job = next((j for j in batch_jobs if j.batch_total is not None), None)
             if not first_job:
@@ -3550,6 +3637,7 @@ class GenerationQueue:
                             'status': batch_status,
                             'scrubbed_job_ids': scrubbed_job_ids,
                         })
+                    await _finish_batch_settlement(jobs_session, first_job)
                 return
 
             if media_item is not None:
@@ -3705,6 +3793,7 @@ class GenerationQueue:
                         'expires_at': finalized_asset['expires_at'] if finalized_asset else None,
                         'scrubbed_job_ids': scrubbed_job_ids,
                     })
+                await _finish_batch_settlement(jobs_session, first_job)
 
     async def _try_scrub_settled_batch_jobs(
         self,
@@ -3842,7 +3931,7 @@ class GenerationQueue:
                 owner.deleted_at = released_at
             await session.execute(
                 update(GenerationJob)
-                .where(GenerationJob.batch_id == batch_id)
+                .where(GenerationJob.batch_id == batch_id, GenerationJob.result_media_id.is_not(None))
                 .values(result_asset_id=asset.id)
             )
             await session.commit()
@@ -4842,7 +4931,7 @@ class GenerationQueue:
                 select(MediaItem).where(MediaItem.id == media_item.id)
             )
             verified_media = result.scalar_one_or_none()
-            if verified_media and verified_media.file_hash:
+            if verified_media and verified_media.file_hash and verified_media.deleted_at is None:
                 media_ready = True
                 log.debug(f"Job {job.id}: Verified media item {media_item.id} has file_hash: {verified_media.file_hash}")
             else:
@@ -4856,8 +4945,24 @@ class GenerationQueue:
 
         # Only broadcast if media is fully ready with hash
         _t0 = _time.time()
-        if media_ready and not ephemeral_run_id:
+        if not ephemeral_run_id and (media_ready or job.batch_id):
             job_dict = await self.get_job(job.id, profile_id=profile_id)
+            if job.batch_id and (not job_dict or job_dict.get("result_media_id") != media_item.id):
+                # Permanent deletion won the race after commit. Retire the
+                # processing card or complete it with the surviving output.
+                if self._websocket_manager:
+                    instance = {"generator_instance_id": job.generator_instance_id}
+                    if job_dict and job_dict.get("result_media_id"):
+                        await self._websocket_manager.broadcast("generation_job_completed", {
+                            **instance, "job": job_dict,
+                        })
+                    else:
+                        await self._websocket_manager.broadcast("generation_job_deleted", {
+                            **instance, "job_id": job.id,
+                        })
+                await self._handle_batch_job_completion(job, media_item, profile_id)
+                return
+        if media_ready and not ephemeral_run_id:
             if self._websocket_manager:
                 await self._websocket_manager.broadcast('generation_job_completed', {
                     'job': job_dict,

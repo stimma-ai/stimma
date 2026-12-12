@@ -252,7 +252,7 @@ export function useGenerationStatus() {
     // settle event for a job whose queue event we never saw (queued before
     // connect, or dropped) must not eat another job's count.
     const onJobSettled = (label) => (data) => {
-      const jobId = data?.job?.id
+      const jobId = data?.job?.id ?? data?.job_id
       if (jobId != null) {
         rememberSettled(jobId)
         journal?.push({ type: 'settled', id: jobId })
@@ -267,6 +267,7 @@ export function useGenerationStatus() {
       if (jobId != null) {
         counted = countedJobs.get(jobId)
         if (!counted) {
+          if (label === 'deleted') return // Deleting an already-finished job is normal.
           console.warn(`[useGenerationStatus] Job ${label} but job was never counted: jobId=${jobId}, instanceId=${instanceId}`)
           return
         }
@@ -291,6 +292,7 @@ export function useGenerationStatus() {
     onWebSocketEvent('generation_job_completed', onJobSettled('completed'))
     onWebSocketEvent('generation_job_failed', onJobSettled('failed'))
     onWebSocketEvent('generation_job_cancelled', onJobSettled('cancelled'))
+    onWebSocketEvent('generation_job_deleted', onJobSettled('deleted'))
 
     if (mobileRecoveryEnabled) {
       window.addEventListener('profile-will-change', () => {
