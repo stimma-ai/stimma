@@ -2,6 +2,7 @@ import { computed, createApp, defineComponent, ref } from 'vue'
 import { getCurrentProfileId, setCurrentProfileId } from '../../src/composables/useProfile'
 import { usePromptProgram } from '../../src/composables/usePromptProgram'
 import { usePromptSuggestions } from '../../src/composables/usePromptSuggestions'
+import { useToasts } from '../../src/composables/useToasts'
 import { useToolElements } from '../../src/composables/useToolElements'
 
 declare global {
@@ -10,6 +11,7 @@ declare global {
       prompt: ReturnType<typeof ref<string>>
       globalPrefs: ReturnType<typeof ref<Record<string, any>>>
       program: ReturnType<typeof usePromptProgram>
+      toasts: ReturnType<typeof useToasts>['toasts']
       elements: ReturnType<typeof useToolElements>
       suggestions: ReturnType<typeof usePromptSuggestions>
       setCurrentProfileId: typeof setCurrentProfileId
@@ -68,6 +70,7 @@ const App = defineComponent({
       globalPrefs,
       program,
       elements,
+      toasts: useToasts().toasts,
       suggestions,
       setCurrentProfileId,
       getCurrentProfileId,

@@ -547,12 +547,17 @@ export function useToolElements(opts: ToolElementsOptions) {
       if (holds.held()) await waitForHolds()
       if (isInactive() || !prefs.value.attached.length || !opts.toolId()) return null
       const key = inputKey()
-      if (key === planKey.value) {
+      if (key === planKey.value && plan.value?.mode !== 'fallback') {
         if (timer) { clearTimeout(timer); timer = null }
         if (inflight && inflightKey !== key) invalidate()
         return plan.value
       }
       const result = await (inflight && inflightKey === key ? inflight : resolveNow())
+      // A fallback is safe for these inputs, but the next Run should try the assistant again.
+      if (result?.mode === 'fallback' && !isInactive() && inputKey() === key) {
+        addToast(result.warnings?.join(' ') || 'Using the main Element images because the assistant was unavailable.', 'warning')
+        return result
+      }
       if (!result && !isInactive() && inputKey() === key && !inflight) break
     }
     if (isInactive()) return null

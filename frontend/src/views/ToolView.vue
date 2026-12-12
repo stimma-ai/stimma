@@ -6015,8 +6015,35 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
     modelParams.value.seed = generateRandomSeed()
   }
 
-  // Attached elements: the run waits for the plan for the prompt as it is now, so the
-  // images and LoRAs it reads below are never stale.
+  const builderConfig: PayloadBuilderConfig = {
+    tool: tool.value as any,
+    generatorInstanceId,
+    autoDeleteDuration: autoDeleteDuration.value,
+    projectId: projectScopeId.value,
+  }
+
+  // Execute pre-upload tasks (e.g., mask upload for inpaint)
+  const uploadResults: Record<string, any> = {}
+  const preUploadTasks = getPreUploadTasks(builderConfig, {
+    globalPrefs: globalPrefs.value as PayloadBuilderState['globalPrefs'],
+    maskDataUrl: maskDataUrl.value,
+  })
+
+  for (const task of preUploadTasks) {
+    if (!shouldSubmit()) return noSubmit(options, tileCancelled())
+    try {
+      Object.assign(uploadResults, await task())
+    } catch (err: any) {
+      if (!shouldSubmit()) return noSubmit(options, tileCancelled())
+      console.error('Pre-upload task failed:', err)
+      submissionError.value = err.response?.data?.detail || 'Upload failed'
+      return noSubmit(options)
+    }
+  }
+  if (!shouldSubmit()) return noSubmit(options, tileCancelled())
+
+  // An Element can be detached while a paint layer uploads. Resolve after uploads
+  // and capture its images, LoRAs and writer instructions without another await.
   await toolElements.ensureResolved()
   if (!shouldSubmit()) return noSubmit(options, tileCancelled())
   // The fresh plan may have taken away images the run needed (an element's only pick).
@@ -6040,30 +6067,6 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
     // When the size follows the first image's shape, that image is the frame.
     sizeFrame: resolutionPolicy.value.followShape && !!drivingImage.value && !outputsVideo.value,
   }
-
-  const builderConfig: PayloadBuilderConfig = {
-    tool: tool.value as any,
-    generatorInstanceId,
-    autoDeleteDuration: autoDeleteDuration.value,
-    projectId: projectScopeId.value,
-  }
-
-  // Execute pre-upload tasks (e.g., mask upload for inpaint)
-  const uploadResults: Record<string, any> = {}
-  const preUploadTasks = getPreUploadTasks(builderConfig, builderState)
-
-  for (const task of preUploadTasks) {
-    if (!shouldSubmit()) return noSubmit(options, tileCancelled())
-    try {
-      Object.assign(uploadResults, await task())
-    } catch (err: any) {
-      if (!shouldSubmit()) return noSubmit(options, tileCancelled())
-      console.error('Pre-upload task failed:', err)
-      submissionError.value = err.response?.data?.detail || 'Upload failed'
-      return noSubmit(options)
-    }
-  }
-  if (!shouldSubmit()) return noSubmit(options, tileCancelled())
 
   // Build captured state from schema
   const capturedState = buildCapturedState(builderConfig, builderState, uploadResults)

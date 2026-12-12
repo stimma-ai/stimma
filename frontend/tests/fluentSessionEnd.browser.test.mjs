@@ -972,11 +972,14 @@ test('detaching an Element invalidates both writers immediately and failed resol
     if (path === '/') return route.fulfill({ contentType: 'text/html', body: '<div id="app"></div>' })
     if (path !== '/api/elements/resolve') return route.fulfill({ json: {} })
     calls++
-    if (offline) return route.fulfill({ status: 503, json: {} })
+    if (offline === true) return route.fulfill({ status: 503, json: {} })
     const elements = route.request().postDataJSON().elements.map(({ asset_id }) => ({
       asset_id, name: String(asset_id), instructions: { fluent: String(asset_id), enhance: String(asset_id) },
     }))
-    return route.fulfill({ json: { elements, selected_refs: [], selected_loras: [], resolved_guidance: elements.map(e => e.name).join(' ') } })
+    const fallback = offline === 'fallback'
+    return route.fulfill({ json: { elements, selected_refs: [], selected_loras: [],
+      mode: fallback ? 'fallback' : 'resolved', warnings: fallback ? ['Using main images'] : [],
+      resolved_guidance: elements.map(e => e.name).join(' ') } })
   })
   await page.goto('http://fluent-session-end.test/')
   await page.addScriptTag({ content: output.find(item => item.type === 'chunk').code })
@@ -994,13 +997,20 @@ test('detaching an Element invalidates both writers immediately and failed resol
     await elements.ensureResolved()
     return [immediate, elements.elementContext(), elements.agentState().guidance]
   }), [null, null, ''])
-  offline = false
+  offline = 'fallback'
   const failedCalls = calls
+  assert.deepEqual(await page.evaluate(async () => {
+    const { elements, toasts } = window.fluentSessionTest
+    const plan = await elements.ensureResolved()
+    return [plan.mode, elements.elementContext().guidance, toasts.value.filter(t => t.type === 'warning').map(t => t.message)]
+  }), ['fallback', '43', ['Couldn’t refresh Elements. Running without their prompt instructions.', 'Using main images']])
+  assert.equal(calls, failedCalls + 1)
+  offline = false
   assert.deepEqual(await page.evaluate(async () => {
     const { elements } = window.fluentSessionTest
     await elements.ensureResolved()
     await elements.ensureResolved()
     return [elements.elementContext().guidance, elements.fluentContext().elements.map(e => e.name)]
   }), ['43', ['43']])
-  assert.equal(calls, failedCalls + 1)
+  assert.equal(calls, failedCalls + 2)
 })

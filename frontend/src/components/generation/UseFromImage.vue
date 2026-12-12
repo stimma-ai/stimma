@@ -119,7 +119,8 @@ const parts = computed(() => props.open ? imageParts(props.open.run, {
 }) : [])
 
 // Tracks dropped rows while this menu is open, storing their prior ChoiceState so Undo restores pins too.
-const dropped = ref<Record<string, ChoiceState | null>>({})
+type Drop = { before: ChoiceState | null; removedFromPool: boolean }
+const dropped = ref<Record<string, Drop>>({})
 const busyDrop = ref<string | null>(null)
 const isDropped = (p: ImagePart) => Object.prototype.hasOwnProperty.call(dropped.value, p.key)
 
@@ -155,13 +156,15 @@ async function drop(p: ImagePart) {
   const before = program.states.value[p.key] ?? null
   busyDrop.value = p.key
   try {
-    await program.removeVariant(p.key, p.text, p.pool)
-    dropped.value = { ...dropped.value, [p.key]: before }
+    const removedFromPool = await program.removeVariant(p.key, p.text, p.pool)
+    if (typeof removedFromPool !== 'boolean') return
+    const saved = { before, removedFromPool }
+    dropped.value = { ...dropped.value, [p.key]: saved }
     flashSlot(p.key)
     const name = cap(program.slotById.value[p.key]?.words || p.label)
     addToast(`${name}: dropped ${p.text}`, 'info', 6000, {
       label: 'Undo',
-      onClick: () => { void undoDrop(p, before) },
+      onClick: () => { void undoDrop(p, saved) },
     })
   } catch {
     addToast('Couldn’t drop that option.', 'error')
@@ -170,13 +173,13 @@ async function drop(p: ImagePart) {
   }
 }
 
-async function undoDrop(p: ImagePart, savedBefore?: ChoiceState | null) {
-  if (busyDrop.value) return
+async function undoDrop(p: ImagePart, saved = dropped.value[p.key]) {
+  if (busyDrop.value || !saved) return
   const program = props.program
-  const before = savedBefore !== undefined ? savedBefore : (dropped.value[p.key] ?? null)
+  const { before, removedFromPool } = saved
   busyDrop.value = p.key
   try {
-    if (!before?.add?.includes(p.text)) await program.unremoveVariant(p.key, p.text, p.pool)
+    if (removedFromPool) await program.unremoveVariant(p.key, p.text, p.pool)
     if (Object.prototype.hasOwnProperty.call(dropped.value, p.key)) {
       const next = { ...dropped.value }
       delete next[p.key]

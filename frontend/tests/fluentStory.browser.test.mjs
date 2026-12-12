@@ -923,9 +923,9 @@ for (const theme of ['dark', 'light']) test(`descent: a region’s box picks it 
   await shot(`descent-inside-${theme}`)
 })
 
-for (const pinned of [true, false]) {
-  test(`Drop and Undo a custom option (pinned=${pinned}) keeps later edits local`, async t => {
-    const text = 'burnished sunrise'
+for (const [pinned, shared] of [[true, false], [false, false], [true, true]]) {
+  test(`Drop and Undo a custom option (pinned=${pinned}, generated=${shared}) preserves later edits`, async t => {
+    const text = shared ? LIGHTS[0] : 'burnished sunrise'
     const run = { key: 'k0', version: 'slots-3', draws: [{ id: 'light', value: text, about: 'light', pool: 'pool_light' }] }
     const { page, calls, mark } = await open(t, { start: 'lit by <light>', run })
     await expect(mark(1)).toHaveAttribute('data-slot-look', 'varying')
@@ -947,6 +947,8 @@ for (const pinned of [true, false]) {
     await expect.poll(() => page.evaluate(() => window.options().programChoices.light)).toEqual({
       add: ['later', text], values: pinned ? ['later', text] : ['later'],
     })
-    assert.deepEqual([calls.remove, calls.unremove], [[], []])
+    const expected = shared ? [text] : []
+    assert.deepEqual(calls.remove.map(r => r.text), expected)
+    assert.deepEqual(calls.unremove.map(r => r.text), expected)
   })
 }

@@ -30,7 +30,7 @@ export interface PromptProgramAgentAdapter {
   clearMode: (id: string) => void
   setState: (id: string, s: ChoiceState | null) => void
   setValues: (id: string, values: string[]) => void
-  removeVariant: (id: string, text: string) => Promise<void>
+  removeVariant: (id: string, text: string) => Promise<boolean | void>
 }
 
 export interface SerializePromptOptionsInput {

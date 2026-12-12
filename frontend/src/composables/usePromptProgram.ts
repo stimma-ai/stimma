@@ -629,8 +629,8 @@ export function usePromptProgram(o: Options) {
   }
 
   /** Remove a variant from a slot's pool for good (never drawn or listed again); one the user
-      added only leaves their own. Unpinned either way. Rejects when the server couldn't. */
-  async function removeVariant(id: string, text: string, poolKey?: string): Promise<void> {
+      added only leaves their own. Unpinned either way. Returns whether Undo needs to restore a server entry. */
+  async function removeVariant(id: string, text: string, poolKey?: string): Promise<boolean | void> {
     if (isInactive()) return
     const startKey = program.value?.key ?? null
     const startSig = signature.value
@@ -647,6 +647,7 @@ export function usePromptProgram(o: Options) {
     if (now) pools.value = { ...pools.value, [id]: poolWithout(now, text) }
     if (fresh.value[id]?.includes(text)) fresh.value = { ...fresh.value, [id]: fresh.value[id].filter(t => t !== text) }
     setState(id, dropVariant(states.value[id], text))
+    return !own
   }
 
   /** Restore a previously removed variant to a slot's pool (inverse of removeVariant). */
