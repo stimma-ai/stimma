@@ -562,3 +562,18 @@ for (const action of ['close', 'Escape', 'outside']) {
     assert.deepEqual(app.errors, [])
   })
 }
+
+test('the change button stays below scrolling tool settings', async t => {
+  const { page } = await openApp(t, { start: '/tools/p:paint' })
+  await page.setViewportSize({ width: 1280, height: 520 })
+  const ask = page.getByRole('button', { name: 'Ask for a change' })
+  await expect(ask).toBeVisible()
+  await expect(page.getByText('Add at least 1 image', { exact: true })).toBeVisible()
+  await page.locator('.cm-content').first().fill('A woodland path at dawn. '.repeat(75))
+  const settings = page.locator('.scrollbar-stable').filter({ hasText: 'Reference images' }).first()
+  await expect.poll(() => settings.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true)
+  await settings.evaluate(el => { el.scrollTop = el.scrollHeight })
+  await expect(settings).toBeVisible()
+  const box = await settings.boundingBox()
+  assert.ok(box.y + box.height <= (await ask.boundingBox()).y)
+})

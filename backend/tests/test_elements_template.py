@@ -133,10 +133,29 @@ def test_malformed_keeps_raw_text_with_warning(src):
 def test_strip_blocks_keeps_every_branch_for_reading():
     src = "# Mira\n\n{{#if lora_active}}\nLoRA owns the face.\n{{else}}\nDescribe the face.\n{{/if}}\n"
     out = strip_blocks(src)
-    assert out.valid and out.text == "# Mira\n\nLoRA owns the face.\nDescribe the face."
+    assert out.valid and out.text == "# Mira\n\n**With a LoRA**\n\nLoRA owns the face.\n\n**Without a LoRA**\n\nDescribe the face."
     assert out.referenced_vars == {"lora_active"}
 
 
 def test_check_accepts_valid_and_empty():
     assert check("") is None
     assert check("{{#if a}}x{{/if}}") is None
+
+
+def test_reading_options_are_separate_from_generation():
+    src = "{{#if refs_active or lora_active}}Use the pose.{{else}}Describe the pose.{{/if}}"
+    assert strip_blocks(src).text == (
+        "**With reference pictures or a LoRA**\n\nUse the pose.\n\n"
+        "**Without reference pictures or a LoRA**\n\nDescribe the pose."
+    )
+    assert render(src, {"refs_active": True}).text == "Use the pose."
+    assert render(src).text == "Describe the pose."
+
+
+def test_reading_options_handle_unless_and_other_conditions():
+    assert strip_blocks("{{#unless refs_active}}A{{else}}B{{/unless}}").text.startswith(
+        "**Without reference pictures**"
+    )
+    assert strip_blocks("{{#if a}}A{{#elif b}}B{{else}}C{{/if}}").text == (
+        "**Option 1**\n\nA\n\n**Option 2**\n\nB\n\n**Option 3**\n\nC"
+    )

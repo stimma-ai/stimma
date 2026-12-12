@@ -48,6 +48,7 @@ createApp({
         onNewest: viewed.value === 3, loading: false,
         onClose: () => { events.closed++ },
         'onSelect-revision': (id: number) => { viewed.value = id },
+        'onJump-newest': () => { viewed.value = asset.current_revision_id },
         'onOpen-slideshow': (id: number) => events.slideshow.push(id),
       }) : null,
       h(MediaContextMenu),

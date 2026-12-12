@@ -41,7 +41,7 @@ current_card: ContextVar[Optional[tuple["ResultCard", Optional[int]]]] = Context
     "result_card", default=None
 )
 
-_NOUNS = {"image": "images", "video": "videos", "audio": "audio clips"}
+_NOUNS = {"image": "image", "video": "video", "audio": "audio clip"}
 # How often unfinished rows ask the queue whether their job has started.
 _JOB_STATE_SECONDS = 2.0
 
@@ -225,10 +225,11 @@ class ResultCard:
         return [s for s in self.slots if s.status not in ("cancelled", "empty")]
 
     def default_title(self) -> str:
-        noun = _NOUNS.get(self.kind or "", "results")
+        noun = _NOUNS.get(self.kind or "", "result")
         if self.stream:
-            return noun.capitalize()
-        return f"{len(self._visible())} {noun}"
+            return noun.capitalize() + "s"
+        count = len(self._visible())
+        return f"{count} {noun}{'' if count == 1 else 's'}"
 
     def display_data(self) -> dict[str, Any]:
         data: dict[str, Any] = {

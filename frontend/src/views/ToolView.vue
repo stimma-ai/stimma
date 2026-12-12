@@ -172,7 +172,7 @@
        <!-- Controls are floating panels on the matte; content sits on the matte.
             The card holds the scrolling controls and, under them, the agent. -->
        <div class="flex-1 min-h-0 flex flex-col m-3 rounded-lg border border-edge-subtle bg-surface overflow-hidden roomy:mr-0">
-       <div class="flex-1 min-h-0 overflow-y-auto scrollbar-stable p-3 roomy:overscroll-contain" :class="agentCapsuleShown ? 'pb-16' : 'pb-6'">
+       <div class="flex-1 min-h-0 overflow-y-auto scrollbar-stable p-3 pb-6 roomy:overscroll-contain">
         <!-- Header (teleported full-width to #tool-header-slot) -->
         <Teleport defer to="#tool-header-slot">
           <!-- Title, then the tool's facts as meta. One 52px row. -->
@@ -776,11 +776,8 @@
         </div>
         </Teleport>
        </div>
-       <!-- The agent is rarely used, so at rest it's a small button floating over
-            the bottom of the controls, with no scrim. Opened, it becomes a bar
-            under the scroll, and it folds back to the button once it's left
-            empty. v-show, not v-if: the Teleport target stays mounted, and the
-            agent appears live once a chat model is added. -->
+       <!-- Keep the button and expanded dock below the scrolling controls.
+            v-show keeps the Teleport target mounted. -->
        <div
          v-show="!llmUnconfigured"
          ref="agentCapsuleEl"
@@ -791,7 +788,7 @@
          <button
            v-show="!agentOpen"
            type="button"
-           class="absolute bottom-full left-1/2 -translate-x-1/2 mb-3 z-10 flex items-center gap-1.5 h-9 pl-3 pr-4 rounded-full border border-edge bg-surface-raised text-ctl text-content-secondary whitespace-nowrap shadow-lg shadow-black/30 hover:text-content transition-colors"
+           class="mx-auto my-2 flex items-center gap-1.5 h-9 pl-3 pr-4 rounded-full border border-edge bg-surface-raised text-ctl text-content-secondary whitespace-nowrap hover:text-content transition-colors"
            @click="openAgent"
          >
            <AgentIcon class="w-icon-nav h-icon-nav" />
@@ -1519,13 +1516,11 @@ const { isCompact, isRoomy, isCoarsePointer } = useViewport()
 // unfolded foldable) gets side-by-side columns like the desktop.
 const roomyTool = computed(() => isCompact.value && isRoomy.value)
 const drawerMode = computed(() => isCompact.value && !isRoomy.value)
-// The agent lives at the bottom of the controls card: a floating button at
-// rest, a bar under the scroll once opened. It folds back to the button when
+// The agent folds back to the button when
 // focus leaves it with nothing typed, nothing running and settings closed.
 const agentOpen = ref(false)
 const agentCapsuleEl = ref<HTMLElement | null>(null)
 const agentChatRef = ref<InstanceType<typeof PromptAgentChat> | null>(null)
-const agentCapsuleShown = computed(() => !llmUnconfigured.value && !drawerMode.value && !agentOpen.value)
 function openAgent() {
   agentOpen.value = true
   nextTick(() => agentChatRef.value?.focus())

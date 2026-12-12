@@ -46,6 +46,15 @@
             <DocumentArrowDownIcon class="w-4 h-4 text-accent" />
             <span class="font-medium">Download PDF</span>
           </button>
+          <button
+            v-if="viewedRevision && !onNewest && heroKind !== 'sheet'"
+            type="button"
+            class="flex items-center gap-1 h-7 px-2 rounded-md text-[11px] font-medium text-accent hover:bg-overlay-subtle transition-colors"
+            @click="$emit('jump-newest')"
+          >
+            <ArrowUpIcon class="w-3.5 h-3.5" />
+            Jump to newest
+          </button>
           <!-- Version dropdown. Trigger-ghost per §7: no border, no fill; the
                off-latest state earns the accent because it is a real state, not
                decoration. -->
@@ -128,17 +137,6 @@
         No versions yet
       </div>
       <template v-else>
-        <!-- Jump to newest -->
-        <button
-          v-if="!workspaceFile && !onNewest && heroKind !== 'sheet'"
-          type="button"
-          class="absolute top-6 left-6 z-10 flex items-center gap-1.5 bg-black/55 backdrop-blur-sm text-white font-mono text-[11px] px-3 py-1.5 rounded hover:bg-black/70 transition-colors"
-          @click="$emit('jump-newest')"
-        >
-          <ArrowUpIcon class="w-3.5 h-3.5" />
-          Jump to newest
-        </button>
-
         <!-- A contact sheet is a page you read and review, not a picture. -->
         <!-- An element is read like a document: cover, instructions, what it holds. -->
         <ElementPanelViewer
