@@ -1125,7 +1125,8 @@ class StimmaLibraryAPI:
         Prints with a physical size and layouts also take ``"print-pdf"``: a
         press-ready PDF at the trim size plus bleed with crop marks (options
         ``bleed=`` in inches, default 0.125; ``crop_marks=``; ``dpi=`` 300 or
-        600 for prints).
+        600 for prints). Edited prints keep their saved resolution. Omit
+        dpi and use bleed=0 if the edits change the edges.
         """
         import asyncio as _asyncio
 
@@ -1176,22 +1177,18 @@ class StimmaLibraryAPI:
         else:
             from scalable_image_bundle import load_print_edits
 
-            if await load_print_edits(self._sdk.session, item.id, get_current_profile()) is not None:
-                raise ValueError(
-                    "This print has edits from the image editor, so it can't be exported as a press-ready PDF yet. "
-                    "Re-render it with stimma.draw (fold the edits into the program) and export that."
-                )
+            edits = await load_print_edits(self._sdk.session, item.id, get_current_profile())
             try:
-                loaded = await load_scalable_source(self._sdk.session, item.id, get_current_profile())
+                loaded = None if edits else await load_scalable_source(self._sdk.session, item.id, get_current_profile())
             except ScalableSourceMissingInputError as exc:
                 raise ValueError(f"This print cannot be re-rendered: {exc}") from exc
-            if loaded is None:
+            if loaded is None and edits is None:
                 raise ValueError(
                     f"print-pdf exports prints and layouts; media {item.id} is a plain {item.file_format} image"
                 )
             try:
                 result = await scalable_print_pdf(self._sdk.session, item, loaded, bleed_in=bleed,
-                                                  crop_marks=crop_marks, dpi=dpi)
+                                                  crop_marks=crop_marks, dpi=dpi, edits=edits)
             except PrintShopError as exc:
                 raise ValueError(str(exc)) from exc
         out = self._sdk.workspace_dir / result.filename

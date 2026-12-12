@@ -76,7 +76,7 @@ export const STATE_REGISTRY = {
     'workspace_tabs:last_library_route', 'working_context', 'last_route', 'project', 'sidebar', 'allTools',
     'browse', 'trash', 'filters', 'grid_scroll', 'chat:artifact_stage_state', 'chat:artifact_chat_width', 'dock_window_size', 'chatSettingsPanelVisible', 'home_draft',
     'flow:chat_panel_open', 'flow:chat_panel_width', 'flow_graph', 'flow.viewMode', 'flow.graphCollapseForeach', 'stimma:flow-code-monospace',
-    'imageEditor:colorPicker:tab', 'stimma_editor_sidebar', 'stimma_editor_properties', 'stimma:vim-mode',
+    'imageEditor:colorPicker:tab', 'print_controls', 'stimma_editor_sidebar', 'stimma_editor_properties', 'stimma:vim-mode',
     'stimma:vim-commands', 'stimma:monospace-font', 'slideshow', 'media_playback', 'stimma:export-last-folder',
     'stimma:export-combine-zip', 'stimma:export-bundle-as', 'terms_accepted', 'stimma_device_coachmark_seen',
     'browser_guid', 'pin_cache', 'profileId', 'stimma_bundle_id', 'stimma_sandbox', 'server_update_operation',

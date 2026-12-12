@@ -26,7 +26,7 @@ const built = await build({
 })
 const output = (Array.isArray(built) ? built : [built]).flatMap(result => result.output)
 
-async function fixture(t, { blockBase = false, journal = [] } = {}) {
+async function fixture(t, { blockBase = false, journal = [], print = false } = {}) {
   const browser = await chromium.launch()
   t.after(() => browser.close())
   const page = await browser.newPage({ viewport: { width: 1200, height: 900 } })
@@ -46,6 +46,14 @@ async function fixture(t, { blockBase = false, journal = [] } = {}) {
     const path = new URL(route.request().url()).pathname
     if (path === '/') return route.fulfill({ contentType: 'text/html', body: '<div id="app" style="height:850px"></div>' })
     if (path === '/api/image-stack/open') return route.fulfill({ json: { document_id: 'fixture', document: doc, base: doc.base, head_revision_id: 1 } })
+    if (print && /^\/api\/media\/[12]$/.test(path)) {
+      const id = Number(path.at(-1))
+      return route.fulfill({ json: { id, sidecars: [{
+        format: 'scalable_image.source', status: 'available',
+        props_schema: { title: { type: 'str', display_name: 'Title', default: 'Hello' } },
+        props: { title: id === 1 ? 'Hello' : 'Goodbye' },
+      }] } })
+    }
     if (path.endsWith('/file')) {
       baseStarted()
       if (blockBase) await held
@@ -147,5 +155,90 @@ test('a reopened stack regenerates missing head pixels and can undo its persiste
   assert.equal(headUploads[0].subdir, 'cache')
   await page.evaluate(() => { window.editorTest.stack.undo(); return window.editorTest.render() })
   assert.deepEqual((await pixels(page)).composite, { size: [240, 120], pixel: [255, 0, 0, 255] })
+  assert.deepEqual(errors, [])
+})
+
+for (const leave of [false, true]) {
+  test(`failed Print render on ${leave ? 'exit' : 'Save'} stays dirty until Save retries the new base`, async t => {
+    const { page, errors } = await fixture(t, { print: true })
+    const saves = []
+    let fail = true
+    await page.route('**/print-base', route => {
+      assert.equal(route.request().postDataJSON().props.title, 'Goodbye')
+      return fail ? route.fulfill({ status: 422, json: { detail: 'Render failed.' } })
+        : route.fulfill({ json: { media_id: 2, file_hash: 'updated' } })
+    })
+    await page.route('**/save-edit', async route => {
+      const request = route.request()
+      const form = await new Response(request.postDataBuffer(), { headers: request.headers() }).formData()
+      saves.push(form.get('source_media_id'))
+      return route.fulfill({ json: { asset_id: 1, revision_id: 2 } })
+    })
+    const field = page.getByRole('textbox', { name: 'Title' })
+    const save = page.getByTestId('editor-save').getByRole('button', { name: 'Save', exact: true })
+    await field.fill('Goodbye', { timeout: 5000 })
+    const failed = page.waitForResponse(response => response.url().endsWith('/print-base'))
+    if (leave) await page.evaluate(() => window.showEditor(false))
+    else await save.click()
+    await failed
+    if (leave) await page.evaluate(() => window.showEditor(true))
+    await expect(page.getByText('Render failed. Choose Save to retry.')).toBeVisible()
+    await expect(field).toHaveValue('Goodbye')
+    await expect(page.getByLabel('Unsaved edits')).toBeVisible()
+    await expect(page.getByText('Saved', { exact: true })).toHaveCount(0)
+    assert.deepEqual(saves, [])
+    if (leave) {
+      await page.evaluate(() => window.remountEditor())
+      await expect(field).toHaveValue('Goodbye')
+      await expect(page.getByLabel('Unsaved edits')).toBeVisible()
+      await expect(page.getByText('Print changes were not saved. Choose Save to retry.')).toBeVisible()
+    }
+    fail = false
+    await save.click()
+    await expect(page.getByText('Saved', { exact: true })).toBeVisible()
+    assert.deepEqual(saves, ['2'])
+    await expect(page.getByLabel('Unsaved edits')).toHaveCount(0)
+    assert.deepEqual(errors, [])
+  })
+}
+
+test('edited Print exports the saved version and explains how to recover from edge edits', async t => {
+  const { page, errors } = await fixture(t)
+  const requests = []
+  await page.route('**/2/scalable-export', route => {
+    requests.push(route.request().postDataJSON())
+    return route.fulfill({ status: 400, json: { detail: 'Edits reach the edge. Choose None for bleed.' } })
+  })
+  await page.evaluate(() => window.exportPrint())
+  await page.getByText('Press-ready PDF').click({ timeout: 5000 })
+  await expect(page.getByText(/Saved pixels · 120 DPI/)).toBeVisible()
+  await page.getByRole('button', { name: 'Download' }).click()
+  await expect(page.getByRole('alert')).toContainText('Choose None for bleed')
+  assert.deepEqual(requests, [{ format: 'print-pdf', bleed: 0.125, crop_marks: true }])
+  assert.deepEqual(errors, [])
+})
+
+test('a late Print render from a disposed editor cannot clear a newer draft', async t => {
+  const { page, errors } = await fixture(t, { print: true })
+  const field = page.getByRole('textbox', { name: 'Title' })
+  const save = page.getByTestId('editor-save').getByRole('button', { name: 'Save', exact: true })
+  const old = Promise.withResolvers()
+  await page.route('**/print-base', route => {
+    if (route.request().postDataJSON().props.title === 'First') return old.resolve(route)
+    return route.fulfill({ status: 422, json: { detail: 'Render failed.' } })
+  })
+  await field.fill('First')
+  await save.click()
+  const held = await old.promise
+  await page.evaluate(() => window.remountEditor())
+  await expect(field).toHaveValue('First')
+  await field.fill('Second')
+  await save.click()
+  await expect(page.getByText('Render failed. Choose Save to retry.')).toBeVisible()
+  const finished = page.waitForResponse(r => r.url().endsWith('/print-base') && r.ok())
+  await held.fulfill({ json: { media_id: 2, file_hash: 'first' } })
+  await (await finished).finished()
+  await page.evaluate(() => window.remountEditor())
+  await expect(field).toHaveValue('Second')
   assert.deepEqual(errors, [])
 })
