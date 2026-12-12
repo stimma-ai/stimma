@@ -160,7 +160,8 @@ def normalize_model_slug(model_slug: Optional[str]) -> Optional[str]:
     provider_id, model_id = normalized.split(":", 1)
     provider = next((p for p in getattr(get_settings(), "llm_providers", [])
                      if p.id == provider_id and p.kind in {"openai", "anthropic", "chatgpt"}), None)
-    if provider is not None:
+    # A pin the provider still lists stays put (a plan may not list the newer model yet).
+    if provider is not None and not any(m.model_id == model_id for m in provider.models):
         replacement = LEGACY_LLM_MODEL_SLUGS.get(f"stimma:{model_id}")
         if replacement:
             return f"{provider_id}:{replacement.split(':', 1)[1]}"

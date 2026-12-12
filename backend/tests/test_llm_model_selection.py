@@ -61,7 +61,8 @@ def test_retired_model_aliases_normalize_to_minimax(monkeypatch):
     assert llm_resolver.normalize_model_slug("default") == "stimma:minimax-m3"
     assert llm_resolver.normalize_model_slug("stimma:gpt-6.2-sol") == "stimma:gpt-6.2-sol"
     assert llm_resolver.normalize_model_slug("stimma:gpt-6.1-sol") == "stimma:gpt-6.2-sol"
-    assert llm_resolver.normalize_model_slug("stimma:gpt-6-astra") == "stimma:gpt-6.2-astra"
+    assert llm_resolver.normalize_model_slug("stimma:gpt-6.2-astra") == "stimma:gpt-6.3-astra"
+    assert llm_resolver.normalize_model_slug("stimma:gpt-6-astra") == "stimma:gpt-6.3-astra"
     # Signed in, so the Cloud model can run.
     monkeypatch.setattr("auth_storage.load_auth_state", lambda: {"credits": 5})
     assert (
@@ -116,6 +117,30 @@ def test_config_migration_carries_fable_reasoning_to_its_successor(tmp_path):
 
     assert migrated["default_model"] == "stimma:claude-fable-5-2"
     assert migrated["llm_reasoning_levels"] == {"stimma:claude-fable-5-2": "xhigh"}
+
+
+def test_config_migration_leaves_plan_reasoning_alone(tmp_path):
+    """A plan's saved level stays on the model its live list still offers."""
+    import yaml
+
+    from config import _migrate_legacy_llm_model_slugs
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "llm_providers:\n"
+        "  - id: plan\n"
+        "    kind: chatgpt\n"
+        "  - id: key\n"
+        "    kind: openai\n"
+        "llm_reasoning_levels:\n"
+        "  plan:gpt-6.2-astra: xhigh\n"
+        "  key:gpt-6.2-astra: high\n"
+    )
+
+    assert _migrate_legacy_llm_model_slugs(config_path) is True
+    migrated = yaml.safe_load(config_path.read_text())
+
+    assert migrated["llm_reasoning_levels"] == {"plan:gpt-6.2-astra": "xhigh", "key:gpt-6.3-astra": "high"}
 
 
 def test_config_migration_carries_own_key_reasoning_to_the_successor(tmp_path):
@@ -1279,12 +1304,23 @@ def test_retired_api_key_selection_uses_same_provider(monkeypatch):
     import llm_resolver
     from types import SimpleNamespace
     monkeypatch.setattr(llm_resolver, "get_settings", lambda: SimpleNamespace(
-        llm_providers=[SimpleNamespace(id="key", kind="openai")]))
-    assert llm_resolver.normalize_model_slug("key:gpt-6-astra") == "key:gpt-6.2-astra"
+        llm_providers=[SimpleNamespace(id="key", kind="openai", models=[])]))
+    assert llm_resolver.normalize_model_slug("key:gpt-6.2-astra") == "key:gpt-6.3-astra"
+    assert llm_resolver.normalize_model_slug("key:gpt-6-astra") == "key:gpt-6.3-astra"
     assert llm_resolver.normalize_model_slug("key:gpt-6.1-sol") == "key:gpt-6.2-sol"
     assert llm_resolver.normalize_model_slug("key:gpt-5.6-sol") == "key:gpt-6.2-sol"
     assert llm_resolver.normalize_model_slug("key:gpt-5.6-terra") == "key:gpt-6.1-terra"
     assert llm_resolver.normalize_model_slug("key:gpt-5.6-luna") == "key:gpt-6-luna"
+
+
+def test_plan_pin_stays_while_the_plan_still_lists_it(monkeypatch):
+    import llm_resolver
+    from types import SimpleNamespace
+    plan = SimpleNamespace(id="plan", kind="chatgpt", models=[SimpleNamespace(model_id="gpt-6.2-astra")])
+    monkeypatch.setattr(llm_resolver, "get_settings", lambda: SimpleNamespace(llm_providers=[plan]))
+    assert llm_resolver.normalize_model_slug("plan:gpt-6.2-astra") == "plan:gpt-6.2-astra"
+    plan.models = [SimpleNamespace(model_id="gpt-6.3-astra")]
+    assert llm_resolver.normalize_model_slug("plan:gpt-6.2-astra") == "plan:gpt-6.3-astra"
 
 
 async def test_known_output_caps_survive_cloud_catalog_and_provider_config(monkeypatch):
@@ -1330,7 +1366,7 @@ async def _available_models_with_cloud(monkeypatch, providers):
 
     catalog = [
         {"slug": f"stimma:{model_id}", "name": model_id, "model_vendor": "openai", "canonical_model_id": f"openai:{model_id}"}
-        for model_id in ("gpt-6.2-astra", "gpt-6.2-sol")
+        for model_id in ("gpt-6.3-astra", "gpt-6.2-sol")
     ]
     settings = _stub_settings(
         cloud=SimpleNamespace(base_url="https://cloud.example"),
@@ -1376,7 +1412,7 @@ async def test_picker_leads_with_chatgpt_then_key_then_stimma(monkeypatch):
     payload, models = await _available_models_with_cloud(monkeypatch, [
         _route_provider("openrouter", "openai/gpt-6.2-sol"),
         _route_provider("openai", "gpt-6.2-sol"),
-        _route_provider("chatgpt", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra"),
+        _route_provider("chatgpt", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra"),
     ])
 
     assert not models["chatgpt-1:gpt-6.2-sol"].get("collapsed")
@@ -1384,7 +1420,7 @@ async def test_picker_leads_with_chatgpt_then_key_then_stimma(monkeypatch):
         assert models[slug]["collapsed"] is True
         assert models[slug]["preferred_slug"] == "chatgpt-1:gpt-6.2-sol"
     # Auto lands on the route the picker leads with, not the one billed to credits.
-    assert payload["models"][0]["resolved_slug"] == "chatgpt-1:gpt-6.2-astra"
+    assert payload["models"][0]["resolved_slug"] == "chatgpt-1:gpt-6.3-astra"
 
 
 @pytest.mark.asyncio
@@ -1393,7 +1429,7 @@ async def test_key_outranks_stimma_without_chatgpt(monkeypatch):
 
     assert not models["openai-1:gpt-6.2-sol"].get("collapsed")
     assert models["stimma:gpt-6.2-sol"]["preferred_slug"] == "openai-1:gpt-6.2-sol"
-    assert payload["models"][0]["resolved_slug"] == "openai-1:gpt-6.2-astra"
+    assert payload["models"][0]["resolved_slug"] == "openai-1:gpt-6.3-astra"
 
 
 @pytest.mark.asyncio
@@ -1428,7 +1464,7 @@ async def test_cloud_chat_models_off_leave_the_picker_and_automatic(monkeypatch)
 
     assert not any(slug.startswith("stimma:") for slug in models)
     assert payload["cloud_status"] == "cloud_chat_off"
-    assert payload["models"][0]["resolved_slug"] == "openai-1:gpt-6.2-astra"
+    assert payload["models"][0]["resolved_slug"] == "openai-1:gpt-6.3-astra"
 
 
 @pytest.mark.asyncio
