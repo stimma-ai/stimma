@@ -4,6 +4,8 @@ import json
 import os
 import uuid
 import shutil
+from collections import OrderedDict
+from weakref import WeakValueDictionary
 from pathlib import Path
 from typing import Any, Awaitable, Callable, List, Optional, Dict, Tuple
 from datetime import datetime
@@ -950,6 +952,10 @@ async def _apply_generation_prompt_pipeline(
     # per-image writer must keep. Enhance off sends the prompt as typed; the elements'
     # references and LoRAs are already in the parameters either way.
     element_context = _element_context(prompt_options, fluent) if enhance_on else None
+    if element_context:
+        # Validate before the pipeline can fall back to an unenhanced prompt.
+        from elements.resolver import element_guidance_text
+        element_guidance_text(element_context)
     pipeline = dict(
         prompt_options=prompt_options,
         model=model,
@@ -2644,6 +2650,45 @@ def _as_int(value: str) -> int:
         raise HTTPException(status_code=400, detail="Invalid context root id")
 
 
+# A tile lives until the first job is queued. Its submit holds the signal through
+# prompt work. Keep a bounded set of early cancels too, since HTTP can reorder them.
+_pending_tiles = WeakValueDictionary()
+_early_cancels = OrderedDict()
+
+
+class PendingCancel(BaseModel):
+    client_ref: str = Field(min_length=1, max_length=100)
+
+
+@router.post("/cancel-pending")
+async def cancel_pending_generation(request: PendingCancel):
+    key = (get_current_profile(), request.client_ref)
+    signal = _pending_tiles.get(key)
+    if signal is not None:
+        signal.set()
+    else:
+        _early_cancels[key] = None
+        if len(_early_cancels) > 1024:
+            _early_cancels.popitem(last=False)
+    return {"status": "ok"}
+
+
+def _pending_guard(client_ref: Optional[str]) -> Callable[[], None]:
+    signal = asyncio.Event()
+    if client_ref:
+        key = (get_current_profile(), client_ref)
+        signal = _pending_tiles.setdefault(key, signal)
+        if key in _early_cancels:
+            del _early_cancels[key]
+            signal.set()
+
+    def check() -> None:
+        if signal.is_set():
+            raise HTTPException(status_code=409, detail="Generation cancelled")
+
+    return check
+
+
 @router.post("/submit")
 async def submit_generation_job(
     request: GenerationJobRequest,
@@ -2660,6 +2705,8 @@ async def submit_generation_job(
     log.info(f"Received generation request: tool_id={request.tool_id}, task_type={request.task_type}")
 
     try:
+        check_pending = _pending_guard(request.client_ref)
+        check_pending()
         disposition, context_kind, context_id = await _resolve_output_disposition(
             session, request
         )
@@ -2668,6 +2715,7 @@ async def submit_generation_job(
         parameters = dict(request.parameters) if request.parameters else {}
         from prompt_stage import for_tile
         # The tile this submit came from hears which prompt step is running (prompt_stage).
+        check_pending()
         with for_tile(request.client_ref):
             parameters = await _apply_generation_prompt_pipeline(
                 parameters,
@@ -2696,9 +2744,11 @@ async def submit_generation_job(
                 "auto_delete_configured", auto_delete_props, category="generation"
             )
 
+        check_pending()
         await _retain_generation_inputs(session, parameters)
-
+        check_pending()
         await _claim_forever_reservation(generation_queue, request, provider_id)
+        check_pending()
         reservation_handed_to_queue = True
         job_id = await generation_queue.submit_job(
             generator_name=provider_id,  # Legacy field, use provider_id
@@ -2762,6 +2812,8 @@ async def submit_batch_jobs(
     log.info(f"Received batch generation request: tool_id={request.tool_id}, task_type={request.task_type}")
 
     try:
+        check_pending = _pending_guard(request.client_ref)
+        check_pending()
         # Find all set inputs and expand them
         set_inputs = {}  # input_name -> list of media_ids
         regular_inputs = {}  # input_name -> value
@@ -2875,15 +2927,19 @@ async def submit_batch_jobs(
         # Each child is queued as soon as its own prompt is ready (_queue_children_as_ready
         # has the failure rule); the response follows once every child has a job.
         async def before_first() -> None:
-            nonlocal reservation_handed_to_queue
+            check_pending()
             await _retain_generation_inputs(session, {"input_media_ids": sorted(set(input_set_ids))})
-            await _claim_forever_reservation(generation_queue, request, provider_id)
-            reservation_handed_to_queue = True
 
         async def create(parameters: Dict[str, Any], first: bool, error: Optional[str]) -> int:
+            nonlocal reservation_handed_to_queue
             parameters = _with_request_metadata(parameters, request)
             if error is None:
                 await _retain_generation_inputs(session, parameters)
+            if first:
+                check_pending()
+                await _claim_forever_reservation(generation_queue, request, provider_id)
+                check_pending()
+                reservation_handed_to_queue = True
             fields = dict(
                 generator_name=provider_id,
                 model_name=_model_name_for_tool(request.tool_id),
@@ -2910,6 +2966,7 @@ async def submit_batch_jobs(
                 return await generation_queue.submit_batch_job(**fields)
             return await generation_queue.submit_failed_batch_job(**fields, error=error)
 
+        check_pending()
         job_ids, any_failed = await _queue_children_as_ready(
             prepared_jobs, request, create, before_first, initial_fluent_gen=initial_fluent_gen,
         )
@@ -3052,6 +3109,8 @@ async def submit_media_batch_jobs(
         )
 
     try:
+        check_pending = _pending_guard(request.client_ref)
+        check_pending()
         parameter_schema = await _get_tool_parameter_schema(request.tool_id, session)
         props = parameter_schema.get("properties") or {}
         if not props:
@@ -3180,17 +3239,21 @@ async def submit_media_batch_jobs(
         # Each child is queued as soon as its own prompt is ready (_queue_children_as_ready
         # has the failure rule); the response follows once every child has a job.
         async def before_first() -> None:
-            nonlocal reservation_handed_to_queue
+            check_pending()
             retained_ids = set(media_ids)
             retained_ids.update(request.constant_inputs.values())
             await _retain_generation_inputs(session, {"input_media_ids": sorted(retained_ids)})
-            await _claim_forever_reservation(generation_queue, request, provider_id)
-            reservation_handed_to_queue = True
 
         async def create(parameters: Dict[str, Any], first: bool, error: Optional[str]) -> int:
+            nonlocal reservation_handed_to_queue
             parameters = _with_request_metadata(parameters, request)
             if error is None:
                 await _retain_generation_inputs(session, parameters)
+            if first:
+                check_pending()
+                await _claim_forever_reservation(generation_queue, request, provider_id)
+                check_pending()
+                reservation_handed_to_queue = True
             fields = dict(
                 generator_name=provider_id,
                 model_name=model_name,
@@ -3214,6 +3277,7 @@ async def submit_media_batch_jobs(
                 return await generation_queue.submit_batch_job(**fields)
             return await generation_queue.submit_failed_batch_job(**fields, error=error)
 
+        check_pending()
         job_ids, any_failed = await _queue_children_as_ready(
             prepared_jobs, request, create, before_first, initial_fluent_gen=initial_fluent_gen,
         )

@@ -148,3 +148,16 @@ test('a feed cleaned up during its first read stays quiet, and refuses another i
   assert.equal(server.jobReads, reads)
   assert.deepEqual(errors, [])
 })
+
+test('cancel a pending tile by its client reference before a job id exists', async t => {
+  const { page } = await openFeed(t)
+  await page.waitForFunction(() => window.feedInitialized)
+  const cancel = page.waitForRequest('**/generate/cancel-pending')
+  const id = await page.evaluate(() => {
+    const feed = window.feed
+    const id = feed.addPendingJob('waiting')
+    feed.cancelPendingJob(id)
+    return feed.wasPendingJobCancelled(id) && !feed.hasPendingJob(id) && id
+  })
+  assert.deepEqual((await cancel).postDataJSON(), { client_ref: id })
+})

@@ -922,3 +922,31 @@ for (const theme of ['dark', 'light']) test(`descent: a region’s box picks it 
   await card.locator('[data-heritage="Korean"]').click()
   await shot(`descent-inside-${theme}`)
 })
+
+for (const pinned of [true, false]) {
+  test(`Drop and Undo a custom option (pinned=${pinned}) keeps later edits local`, async t => {
+    const text = 'burnished sunrise'
+    const run = { key: 'k0', version: 'slots-3', draws: [{ id: 'light', value: text, about: 'light', pool: 'pool_light' }] }
+    const { page, calls, mark } = await open(t, { start: 'lit by <light>', run })
+    await expect(mark(1)).toHaveAttribute('data-slot-look', 'varying')
+    await page.evaluate(({ text, pinned }) => {
+      window.options().programChoices = { light: { add: [text], ...(pinned ? { values: [text] } : {}) } }
+    }, { text, pinned })
+    const tile = page.locator('[data-results] .job-tile').first()
+    await tile.hover()
+    await tile.locator('[data-use-button]').click()
+    await page.locator('[data-use-row="light"]').hover()
+    await page.locator('[data-drop-part="light"]').click()
+    const undo = page.locator('[data-undo-drop="light"]')
+    await expect(undo).toBeVisible()
+    assert.deepEqual(await page.evaluate(() => window.options().programChoices ?? {}), {})
+    await page.evaluate(() => {
+      window.options().programChoices = { light: { add: ['later'], values: ['later'] } }
+    })
+    await undo.click()
+    await expect.poll(() => page.evaluate(() => window.options().programChoices.light)).toEqual({
+      add: ['later', text], values: pinned ? ['later', text] : ['later'],
+    })
+    assert.deepEqual([calls.remove, calls.unremove], [[], []])
+  })
+}

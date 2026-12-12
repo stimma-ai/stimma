@@ -185,6 +185,15 @@ export function dropVariant(s: ChoiceState | null | undefined, text: string): Ch
   return cleanState({ ...s, values: (s.values || []).filter(v => v !== text), add: (s.add || []).filter(v => v !== text) })
 }
 
+/** Undo only this drop, keeping later edits to the slot. */
+export function restoreVariant(now: ChoiceState | undefined, before: ChoiceState | null, text: string): ChoiceState | null {
+  return cleanState({
+    ...now,
+    add: before?.add?.includes(text) ? [...(now?.add || []), text] : now?.add,
+    values: before?.values?.includes(text) ? [...(now?.values || []), text] : now?.values,
+  })
+}
+
 /** A pool with one variant gone (shown at once, before /pools reads back). */
 export function poolWithout(pool: ChoicePool, text: string): ChoicePool {
   return { ...pool, ...(pool.variants ? { variants: pool.variants.filter(v => v.text !== text) } : {}), options: pool.options.filter(o => o !== text) }

@@ -5999,10 +5999,13 @@ function recordUnsubmittedForeverWork(options: ForeverSubmitOptions) {
 }
 
 async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJobResult> {
+  let runTile = options.runTile
+  const tileCancelled = () => !!runTile && jobsManager.wasPendingJobCancelled(runTile.id)
+  const shouldSubmit = () => !tileCancelled() && isForeverSubmissionCurrent(options)
   if (!tool.value || !canSubmit.value) {
     return noSubmit(options)
   }
-  if (!isForeverSubmissionCurrent(options)) return noSubmit(options, false)
+  if (!shouldSubmit()) return noSubmit(options, tileCancelled())
 
   submissionError.value = null
   submissionErrorCode.value = null
@@ -6015,7 +6018,7 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
   // Attached elements: the run waits for the plan for the prompt as it is now, so the
   // images and LoRAs it reads below are never stale.
   await toolElements.ensureResolved()
-  if (!isForeverSubmissionCurrent(options)) return noSubmit(options, false)
+  if (!shouldSubmit()) return noSubmit(options, tileCancelled())
   // The fresh plan may have taken away images the run needed (an element's only pick).
   if (!canSubmit.value || (elementRefsAllowed() && !globalPrefs.value.batchMode
     && (tool.value.parameter_schema?.required || []).includes('input_images') && !hasVideoFrames.value
@@ -6050,17 +6053,17 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
   const preUploadTasks = getPreUploadTasks(builderConfig, builderState)
 
   for (const task of preUploadTasks) {
-    if (!isForeverSubmissionCurrent(options)) return noSubmit(options, false)
+    if (!shouldSubmit()) return noSubmit(options, tileCancelled())
     try {
       Object.assign(uploadResults, await task())
     } catch (err: any) {
-      if (!isForeverSubmissionCurrent(options)) return noSubmit(options, false)
+      if (!shouldSubmit()) return noSubmit(options, tileCancelled())
       console.error('Pre-upload task failed:', err)
       submissionError.value = err.response?.data?.detail || 'Upload failed'
       return noSubmit(options)
     }
   }
-  if (!isForeverSubmissionCurrent(options)) return noSubmit(options, false)
+  if (!shouldSubmit()) return noSubmit(options, tileCancelled())
 
   // Build captured state from schema
   const capturedState = buildCapturedState(builderConfig, builderState, uploadResults)
@@ -6142,8 +6145,7 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
   )
   // A Fluent run brought its tile from the click (submitJob). The submit names its tile
   // (client_ref), so the job it queues retires this tile and no other.
-  const runTile = options.runTile
-    ?? (needsEnhancing ? openRunTile(null, prompt, capturedState.parameters || {}) : null)
+  if (!runTile && needsEnhancing) runTile = openRunTile(null, prompt, capturedState.parameters || {})
   // The tile says which step its prompt is on (Direct's too).
   if (runTile) {
     setTileStage(runTile, firstStage({
@@ -6164,8 +6166,6 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
     // Forever mode counts its own failures and says so.
     else if (options.foreverSessionId == null) addToast(message, 'error', 8000)
   }
-  // The tile was cancelled after its submit went out: the job it queued is cancelled.
-  const tileCancelled = () => !!runTile && jobsManager.wasPendingJobCancelled(runTile.id)
 
   // Media-batch: run the tool once per item in the batched slot.
   if (globalPrefs.value.batchMode) {
@@ -6227,7 +6227,7 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
         prep: Object.keys(prep).length ? prep : undefined,
         prompt_metadata: promptMetadata,
       }),
-      shouldSubmit: () => isForeverSubmissionCurrent(options),
+      shouldSubmit,
       onCancelled: () => {
         removePendingEnhancementJob()
         clearForeverBatchSubmit()
@@ -6307,7 +6307,7 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
         prompt_metadata: promptMetadata,
         // Let backend generate smart title from input set info
       }),
-      shouldSubmit: () => isForeverSubmissionCurrent(options),
+      shouldSubmit,
       onCancelled: () => {
         removePendingEnhancementJob()
         clearForeverBatchSubmit()
@@ -6354,7 +6354,7 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
         },
         prompt_metadata: promptMetadata,
       }),
-      shouldSubmit: () => isForeverSubmissionCurrent(options),
+      shouldSubmit,
       onCancelled: removePendingEnhancementJob,
       onSubmitted: (job) => {
         if (tileCancelled() && job?.job_id != null) void jobsManager.cancelJob(job.job_id)

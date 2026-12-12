@@ -960,3 +960,47 @@ test('R22-1: same-task profile switch cannot retarget queued Prepare, Suggest, S
   assert.deepEqual(leaked, [], `every queued request must stay pinned to profile-a; got ${JSON.stringify(leaked)}`)
   assert.deepEqual(errors, [])
 })
+
+test('detaching an Element invalidates both writers immediately and failed resolution retries on Run', async t => {
+  const browser = await chromium.launch()
+  t.after(() => browser.close())
+  const page = await browser.newPage()
+  let offline = false
+  let calls = 0
+  await page.route('**/*', route => {
+    const path = new URL(route.request().url()).pathname
+    if (path === '/') return route.fulfill({ contentType: 'text/html', body: '<div id="app"></div>' })
+    if (path !== '/api/elements/resolve') return route.fulfill({ json: {} })
+    calls++
+    if (offline) return route.fulfill({ status: 503, json: {} })
+    const elements = route.request().postDataJSON().elements.map(({ asset_id }) => ({
+      asset_id, name: String(asset_id), instructions: { fluent: String(asset_id), enhance: String(asset_id) },
+    }))
+    return route.fulfill({ json: { elements, selected_refs: [], selected_loras: [], resolved_guidance: elements.map(e => e.name).join(' ') } })
+  })
+  await page.goto('http://fluent-session-end.test/')
+  await page.addScriptTag({ content: output.find(item => item.type === 'chunk').code })
+  assert.equal(await page.evaluate(async () => {
+    const { globalPrefs, elements } = window.fluentSessionTest
+    globalPrefs.value.elements.attached.push({ asset_id: 43, name: '43' })
+    await elements.ensureResolved()
+    return elements.elementContext().guidance
+  }), '42 43')
+  offline = true
+  assert.deepEqual(await page.evaluate(async () => {
+    const { elements } = window.fluentSessionTest
+    elements.detach(42)
+    const immediate = elements.fluentContext()
+    await elements.ensureResolved()
+    return [immediate, elements.elementContext(), elements.agentState().guidance]
+  }), [null, null, ''])
+  offline = false
+  const failedCalls = calls
+  assert.deepEqual(await page.evaluate(async () => {
+    const { elements } = window.fluentSessionTest
+    await elements.ensureResolved()
+    await elements.ensureResolved()
+    return [elements.elementContext().guidance, elements.fluentContext().elements.map(e => e.name)]
+  }), ['43', ['43']])
+  assert.equal(calls, failedCalls + 1)
+})

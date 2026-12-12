@@ -1349,6 +1349,12 @@ export function useGenerationJobs(options = {}) {
   function cancelPendingJob(pendingId) {
     cancelledPending.add(pendingId)
     removePendingJob(pendingId)
+    // The submit may still be writing prompts, with no job id to cancel yet.
+    // ToolView also cancels returned ids if the queue won the race.
+    void axios.post(`${getAPIBase()}/generate/cancel-pending`, { client_ref: pendingId },
+      { profileId: getCurrentProfileId() ?? '' }).catch(error => {
+      console.warn('Could not cancel prompt preparation', error)
+    })
   }
 
   function wasPendingJobCancelled(pendingId) {

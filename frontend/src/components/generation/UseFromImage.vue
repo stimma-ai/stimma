@@ -97,7 +97,7 @@ import FluentIcon from '../icons/FluentIcon.vue'
 import { useAnchoredMenuPosition } from '../../composables/useContextMenuPosition'
 import { addToast } from '../../composables/useToasts'
 import { flashSlot } from '../../composables/slotFlash'
-import { addValue, cap, keptPieces } from '../../utils/programChoices'
+import { cap, keptPieces, restoreVariant } from '../../utils/programChoices'
 import { imageParts, undoUse, usedState, type Facet, type ImagePart } from '../../utils/fromImage'
 import type { ChoiceState } from '../../utils/programWire'
 import type { PromptProgram } from '../../composables/usePromptProgram'
@@ -176,14 +176,14 @@ async function undoDrop(p: ImagePart, savedBefore?: ChoiceState | null) {
   const before = savedBefore !== undefined ? savedBefore : (dropped.value[p.key] ?? null)
   busyDrop.value = p.key
   try {
-    await program.unremoveVariant(p.key, p.text, p.pool)
+    if (!before?.add?.includes(p.text)) await program.unremoveVariant(p.key, p.text, p.pool)
     if (Object.prototype.hasOwnProperty.call(dropped.value, p.key)) {
       const next = { ...dropped.value }
       delete next[p.key]
       dropped.value = next
     }
-    if (before?.values?.includes(p.text) && !program.states.value[p.key]?.values?.includes(p.text)) {
-      program.setState(p.key, addValue(program.states.value[p.key], p.text))
+    if (before?.add?.includes(p.text) || before?.values?.includes(p.text)) {
+      program.setState(p.key, restoreVariant(program.states.value[p.key], before, p.text))
     }
     flashSlot(p.key)
   } catch {
