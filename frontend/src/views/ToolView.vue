@@ -5886,6 +5886,7 @@ function handlePromptStage(data: any) {
 type SubmitJobResult = {
   submitted: boolean
   declineReservation: boolean
+  stopRun?: boolean
 }
 
 function isForeverSubmissionCurrent(options: ForeverSubmitOptions): boolean {
@@ -5986,6 +5987,10 @@ async function submitJob(options: ForeverSubmitOptions = {}): Promise<SubmitJobR
     if (!result.submitted) tile?.close()
     submitted = result.submitted || submitted
     declineReservation = result.declineReservation
+    if (result.stopRun) {
+      for (const remaining of tiles.slice(i + 1)) remaining.close()
+      break
+    }
   }
   return { submitted, declineReservation }
 }
@@ -6050,7 +6055,7 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
   if (!shouldSubmit()) return noSubmit(options, tileCancelled())
   if (mask !== maskDataUrl.value || (mask && maskTarget !== globalPrefs.value.inputImages?.[0]?.path)) {
     addToast('The mask or its image changed. Run again to use the updated mask.', 'warning')
-    return noSubmit(options)
+    return { ...noSubmit(options), stopRun: true }
   }
   // The fresh plan may have taken away images the run needed (an element's only pick).
   if (!canSubmit.value || (elementRefsAllowed() && !globalPrefs.value.batchMode

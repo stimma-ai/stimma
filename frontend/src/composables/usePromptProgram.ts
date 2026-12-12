@@ -641,7 +641,7 @@ export function usePromptProgram(o: Options) {
     if (isInactive()) return
     const current = startKey === (program.value?.key ?? null) && startSig === signature.value
     const before = current ? states.value[id] : null
-    const words = slotById.value[id]?.words
+    const start = program.value
     if (current) {
       const now = pools.value[id]
       if (now) pools.value = { ...pools.value, [id]: poolWithout(now, text) }
@@ -654,8 +654,9 @@ export function usePromptProgram(o: Options) {
         await axios.post(`${getApiBase()}/prompt-programs/unremove-variant`, body, profileConfig())
         if (!isInactive()) await fetchPools()
       }
-      if (!isInactive() && words && slotById.value[id]?.words === words && (before?.add?.includes(text) || before?.values?.includes(text))) {
-        setState(id, restoreVariant(states.value[id], before, text))
+      const here = followId(id, start, program.value)
+      if (!isInactive() && here !== null && (before?.add?.includes(text) || before?.values?.includes(text))) {
+        setState(here, restoreVariant(states.value[here], before, text))
       }
     }
   }
