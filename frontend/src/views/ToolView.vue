@@ -6024,9 +6024,11 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
 
   // Execute pre-upload tasks (e.g., mask upload for inpaint)
   const uploadResults: Record<string, any> = {}
+  const mask = maskDataUrl.value
+  const maskTarget = globalPrefs.value.inputImages?.[0]?.path
   const preUploadTasks = getPreUploadTasks(builderConfig, {
     globalPrefs: globalPrefs.value as PayloadBuilderState['globalPrefs'],
-    maskDataUrl: maskDataUrl.value,
+    maskDataUrl: mask,
   })
 
   for (const task of preUploadTasks) {
@@ -6046,6 +6048,10 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
   // and capture its images, LoRAs and writer instructions without another await.
   await toolElements.ensureResolved()
   if (!shouldSubmit()) return noSubmit(options, tileCancelled())
+  if (mask !== maskDataUrl.value || (mask && maskTarget !== globalPrefs.value.inputImages?.[0]?.path)) {
+    addToast('The mask or its image changed. Run again to use the updated mask.', 'warning')
+    return noSubmit(options)
+  }
   // The fresh plan may have taken away images the run needed (an element's only pick).
   if (!canSubmit.value || (elementRefsAllowed() && !globalPrefs.value.batchMode
     && (tool.value.parameter_schema?.required || []).includes('input_images') && !hasVideoFrames.value
