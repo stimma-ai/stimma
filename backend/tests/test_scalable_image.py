@@ -2605,6 +2605,10 @@ def lettering(p):
         assert all(not line["text"].endswith("(") for line in note["lines"]), note
         mixed = layout("これは「foo/bar/baz/quux」です。", width=70, font_size=20, lang="ja")
         assert all(line["width"] <= 70 for line in mixed["lines"]), mixed
+        tracked_mixed = layout("これは「foo/bar/baz/quux」です～。", font="Zen Maru Gothic",
+                               width=71, font_size=20, tracking=100, lang="ja")
+        assert not tracked_mixed["overflow"], tracked_mixed
+        assert all(not line["text"].startswith("～") for line in tracked_mixed["lines"])
         justified = layout("これは長い文章です。", width=75, font_size=20, lang="ja", align="justify")
         assert justified["lines"][0]["width"] == 75, justified
         wave = layout("あいう～かきく", width=60, font_size=20, lang="ja")

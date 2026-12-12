@@ -79,23 +79,39 @@ def _wrap(fn, layout):
         for name in ("align", "inside", "hyphenate"):
             if name in options:
                 style[name] = options[name]
-        measured = layout(canvas, text, **style) if canvas is not None else layout(text, **style)
+        if options.get("fit", "none") != "none":
+            style.update(fit=options["fit"], height=params.get("height"))
+
+        def measure(value):
+            return layout(canvas, value, **style) if canvas is not None else layout(value, **style)
+
+        measured = measure(text)
         tracking = style.get("tracking", canvas.text_tracking() if canvas is not None else 0)
         tracking = (tracking or 0) * measured["font_size"] / 1000
         advances = [0.0] * len(text)
         clusters = set()
-        starts = {}
         for glyph in measured["glyphs"]:
             index = glyph["index"]
             advances[index] += glyph["advance"]
             clusters.add(index)
-            starts.setdefault(glyph["line"], index)
         boundaries = _protect(text, lang or "", width, advances, tracking) & clusters
-        if not boundaries.intersection(starts.values()) and options.get("fit", "none") == "none":
+        # Tracking gives even invisible joiners width. Protect only actual
+        # bad breaks, then recheck because later lines may have shifted.
+        joined = set()
+        offsets = range(len(text))
+        while len(joined) < len(boundaries):
+            starts = {}
+            for glyph in measured["glyphs"]:
+                starts.setdefault(glyph["line"], offsets[glyph["index"]])
+            broken = (boundaries - joined).intersection(starts.values())
+            if not broken:
+                break
+            joined.update(broken)
+            params[key] = "".join((_JOIN if i in joined else "") + c for i, c in enumerate(text))
+            offsets = [i for i in range(len(text)) for _ in range(1 + (i in joined))]
+            measured = measure(params[key])
+        if not joined:
             return fn(*args, **kwargs)
-
-        params[key] = "".join((_JOIN if i in boundaries else "") + c for i, c in enumerate(text))
-        offsets = [i for i in range(len(text)) for _ in range(1 + (i in boundaries))]
 
         runs = _facts_text.runs_of(canvas) if canvas is not None else None
         count = len(runs) if runs is not None else 0
