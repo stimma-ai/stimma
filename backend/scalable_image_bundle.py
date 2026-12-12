@@ -974,8 +974,7 @@ def list_available_fonts() -> list[dict[str, Any]]:
 
     import doodla as dd
 
-    if RENDER_FONTS_DIR.is_dir():
-        dd.register_fonts(RENDER_FONTS_DIR)
+    registered = dd.register_fonts(RENDER_FONTS_DIR) if RENDER_FONTS_DIR.is_dir() else []
 
     grouped: dict[str, dict[str, Any]] = {}
     for entry in dd.fonts():
@@ -989,7 +988,7 @@ def list_available_fonts() -> list[dict[str, Any]]:
                 "styles": [],
                 "italic": False,
                 "weight_range": list(entry.get("weight_range") or [400.0, 400.0]),
-                "bundled": bool(entry.get("bundled", False)),
+                "bundled": fam in registered or bool(entry.get("bundled", False)),
             },
         )
         style = str(entry.get("style") or "Regular")

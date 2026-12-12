@@ -29,6 +29,9 @@ test('chat drafts survive navigation, repeated drops, reload and failed sends', 
     const path = new URL(route.request().url()).pathname
     if (path === '/') return route.fulfill({ contentType: 'text/html', body: '<div id="app"></div>' })
     if (/^\/api\/chats\/\d+$/.test(path)) return route.fulfill({ json: { id: Number(path.split('/').pop()), name: 'Draft test', model_slug: 'test', generation_settings: {} } })
+    if (path === '/api/chats/1/files/font') {
+      return route.fulfill({ json: { root: 'chat', filename: 'Custom.TTF', path: 'attachments/custom.ttf' } })
+    }
     if (path === '/api/generate/upload-reference') {
       await new Promise(resolve => { releaseUpload = resolve })
       return route.fulfill({ json: { media_id: 31, filename: 'upload.png' } })
@@ -65,6 +68,12 @@ test('chat drafts survive navigation, repeated drops, reload and failed sends', 
   await expect.poll(state).toEqual({ text: 'Compare these images', ids: [11, 12, 13] })
   await boot()
   await expect.poll(state).toEqual({ text: 'Compare these images', ids: [11, 12, 13] })
+  const picker = page.locator('input[type=file]')
+  await expect(picker).toHaveAttribute('accept', /\.ttf,\.otf/)
+  await picker.setInputFiles({ name: 'Custom.TTF', mimeType: '', buffer: Buffer.from('font') })
+  await expect(page.getByText('Custom.TTF')).toBeVisible()
+  assert.equal(await page.evaluate(() => window.chatDraftView.inputAttachments.value.at(-1).workspace_ref.path), 'attachments/custom.ttf')
+  await page.getByRole('button', { name: 'Remove attachment' }).last().click()
   // Upload completion must target the draft that initiated it.
   await page.locator('input[type=file]').setInputFiles({ name: 'upload.png', mimeType: 'image/png', buffer: Buffer.from('image') })
   await expect.poll(() => Boolean(releaseUpload)).toBe(true)

@@ -18,8 +18,8 @@ function first(value: unknown): string | null {
 export function createInitialMessageConsumer() {
   let consumed: string | null = null
   return function consume(chatId: unknown, query: Record<string, unknown>): InitialMessage | null {
-    const text = first(query.initialMessage)
-    if (!text) { consumed = null; return null }
+    const text = first(query.initialMessage) ?? ''
+    if (!text && first(query.sendDraft) !== '1') { consumed = null; return null }
     const attachments = first(query.attachmentIds) ?? ''
     const key = `${String(chatId)}\u0000${text}\u0000${attachments}`
     if (key === consumed) return null

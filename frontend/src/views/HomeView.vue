@@ -363,6 +363,8 @@ import { useRouter } from 'vue-router'
 import { MediaContextMenu, MediaImage } from '../components/media'
 import EntityIcon from '../components/EntityIcon.vue'
 import EntityContextMenu from '../components/EntityContextMenu.vue'
+import { getChatDraft } from '../composables/useChatDraft'
+import { uploadChatFont } from '../utils/chatFonts'
 import ChatInputBox from '../components/chat/ChatInputBox.vue'
 import SetStackPreview from '../components/chat/SetStackPreview.vue'
 import { useWorkingContext } from '../composables/useWorkingContext'
@@ -445,7 +447,7 @@ const inputText = ref(restoredDraft.text || '')
 const inputAttachments = ref(restoredDraft.attachments || [])
 const selectedNewChatModel = ref(restoredDraft.model || null)
 watch([inputText, inputAttachments, selectedNewChatModel], () => {
-  try { sessionStorage.setItem(draftKey, JSON.stringify({ text: inputText.value, attachments: inputAttachments.value, model: selectedNewChatModel.value })) } catch {}
+  try { sessionStorage.setItem(draftKey, JSON.stringify({ text: inputText.value, attachments: inputAttachments.value.filter(a => !a.pendingFont), model: selectedNewChatModel.value })) } catch {}
 }, { deep: true })
 // A model switch moves the draft's pick too, or the new chat would save the old model.
 const stopFollowingModelSwitch = useWebSocket().on('llm_providers_updated', (data) => {
@@ -457,7 +459,7 @@ const selectedNewChatModelInfo = computed(() => {
   return getSelectableModel(slug)
 })
 const newChatImageUnsupported = computed(() => {
-  if (inputAttachments.value.length === 0) return ''
+  if (!inputAttachments.value.some(a => !a.pendingFont)) return ''
   const model = selectedNewChatModelInfo.value
   if (!model || !modelRejectsImageInput(model)) return ''
   return `${model.name} can't use images. Remove the image or choose another model.`
@@ -983,6 +985,9 @@ async function openMediaSlideshow(index) {
 
 // ==================== Submit ====================
 
+// A failed upload leaves the new chat and earlier fonts ready for Retry.
+let fontRetry = null
+
 async function submitMessage() {
   if (agentModelUnavailable.value) return
   if (newChatImageUnsupported.value) {
@@ -996,16 +1001,31 @@ async function submitMessage() {
 
   submitting.value = true
   try {
-    const response = await fetch('/api/chats', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model_slug: selectedNewChatModel.value, project_id: projectId.value })
-    })
-    if (!response.ok) throw new Error('Failed to create chat')
-    const newChat = await response.json()
-
+    const fonts = inputAttachments.value.filter(a => a.pendingFont)
+    const scope = scopeKey(homeScope(), selectedNewChatModel.value)
+    if (fontRetry?.scope !== scope) fontRetry = null
+    if (!fontRetry) {
+      const response = await fetch('/api/chats', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model_slug: selectedNewChatModel.value, project_id: projectId.value })
+      })
+      if (!response.ok) throw new Error('Failed to create chat')
+      fontRetry = { scope, chat: await response.json(), uploaded: new WeakMap() }
+    }
+    const { chat: newChat, uploaded } = fontRetry
     const query = {}
+    for (const { pendingFont } of fonts) {
+      if (!uploaded.has(pendingFont)) {
+        uploaded.set(pendingFont, await uploadChatFont(newChat.id, pendingFont))
+      }
+    }
+    if (fonts.length) {
+      getChatDraft(newChat.id).attachments.push(...fonts.map(a => uploaded.get(a.pendingFont)))
+    }
+    fontRetry = null
     if (text) query.initialMessage = text
+    else if (fonts.length) query.sendDraft = '1'
     if (hasAttachments) {
       query.attachmentIds = inputAttachments.value
         .filter(a => a.media_id)

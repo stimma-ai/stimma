@@ -782,6 +782,11 @@ Workflow:
 Do not import doodla inside run_code or pass inline code strings — always pass a workspace .py path.
 Specify "file.py:func_name" when a file defines multiple @dd.program functions.
 
+For lettering on colored or textured surfaces, check contrast against the actual
+background in the preview. Aim for at least 4.5:1 for dialogue or 3:1 for large
+bold signs. Darken or lighten the lettering or add a contrasting backing.
+See stimma.draw.fonts() for comic and multilingual faces.
+
 Pieces that get printed and cut (cards, invitations, flyers, posters with a physical
 size) need a bleed: draw backgrounds and anything meant to run off the edge over
 p.bleed_box, not the trim (p.background() already covers it), and keep text and
@@ -865,7 +870,10 @@ Returns [] when no installed stimpack provides palettes. Sync call — no await 
         summary="List bundled font families available to print programs.",
         details="""\
 Returns a list of {"family", "styles", "source"} dicts for all fonts preloaded in the
-print renderer (bundled variable fonts + Stimma's Liberation fonts).
+print renderer. Try Patrick Hand for comic dialogue, Bangers for signs, Zen Maru
+Gothic for Japanese and Jua for Korean. Set lang="ja" or "ko" as appropriate.
+For a chat font attachment, pass fonts=["attachments/example.ttf"] with the
+actual workspace path to both preview and render, then use its family name.
 Sync call — no await needed.""",
         group="draw",
         is_async=False,

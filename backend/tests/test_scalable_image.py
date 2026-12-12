@@ -2573,3 +2573,66 @@ async def test_worker_renders_speech_bubbles(tmp_path):
         px = img.convert("RGB")
         dark = sum(1 for p in px.getdata() if max(p) < 80)
     assert dark > 500  # outlines and words were drawn
+
+
+@pytest.mark.asyncio
+async def test_print_lettering(tmp_path):
+    from scalable_image_bundle import list_available_fonts
+
+    assert {"Patrick Hand", "Bangers", "Zen Maru Gothic", "Jua"} <= {
+        face["family"] for face in list_available_fonts() if face["bundled"]
+    }
+    source = """
+import doodla as dd
+
+@dd.program(size=(400, 300))
+def lettering(p):
+    p.background("white")
+    p.fill("black")
+    for layout in [dd.text_layout, p.text_layout]:
+        ko = layout("안녕 팻말 보여?", width=65, font_size=20, lang="ko")
+        assert [line["text"] for line in ko["lines"]] == ["안녕", "팻말", "보여?"], ko
+        assert all(g["text"] == "안녕 팻말 보여?"[g["index"]] for g in ko["glyphs"])
+        decomposed = "안녕 팻말 보여?"
+        nfd = layout(decomposed, width=65, font_size=20, lang="ko")
+        assert [line["text"] for line in nfd["lines"]] == decomposed.split(), nfd
+        tracked = layout("簡単番号", font="Zen Maru Gothic", lang="ja", font_size=20, tracking=200, width=80)
+        assert all(line["width"] <= 80 for line in tracked["lines"]), tracked
+        sentence = "ここで番号が見える。"
+        exact = layout(sentence, width=64, height=100, font_size=20, tracking=100, lang="ja")
+        assert not exact["overflow"] and "".join(line["text"] for line in exact["lines"]) == sentence, exact
+        note = layout("これは(注)です。", width=80, font_size=20, lang="ja")
+        assert all(not line["text"].endswith("(") for line in note["lines"]), note
+        mixed = layout("これは「foo/bar/baz/quux」です。", width=70, font_size=20, lang="ja")
+        assert all(line["width"] <= 70 for line in mixed["lines"]), mixed
+        tracked_mixed = layout("これは「foo/bar/baz/quux」です～。", font="Zen Maru Gothic",
+                               width=71, font_size=20, tracking=100, lang="ja")
+        assert not tracked_mixed["overflow"], tracked_mixed
+        assert all(not line["text"].startswith("～") for line in tracked_mixed["lines"])
+        justified = layout("これは長い文章です。", width=75, font_size=20, lang="ja", align="justify")
+        assert justified["lines"][0]["width"] == 75, justified
+        wave = layout("あいう～かきく", width=60, font_size=20, lang="ja")
+        assert all(not line["text"].startswith("～") for line in wave["lines"]), wave
+        ja = layout("この番号は「きゃ！」", width=65, font_size=20, lang="ja")
+        lines = [line["text"] for line in ja["lines"]]
+        assert lines[0] == "この", lines
+        assert all(line[0] not in "ゃ！」" and line[-1] != "「" for line in lines), lines
+        assert [l["text"] for l in layout("가나다\\n라마바", width=40, font_size=20)["lines"]] == ["가나다", "라마바"]
+        assert len(layout("팻말", width=20, font_size=20, wrap="char")["lines"]) == 2
+    for i, (font, text) in enumerate([("Patrick Hand", "Hi!"), ("Bangers", "HEY"),
+                                      ("Zen Maru Gothic", "この番号"), ("Jua", "안녕 팻말")]):
+        opts = dict(font=font, font_size=20, width=65)
+        assert p.text_layout(text, **opts)["glyphs"][0]["font"] == font
+        p.text(text, 10 + 95*i, 30, **opts)
+    p.text(sentence, 10, 120, width=64, height=100, font_size=20, tracking=100, lang="ja")
+    p.text("あいう～かきく", 105, 120, width=60, font_size=20, lang="ja")
+    p.text("これは(注)です。", 200, 120, width=80, font_size=20, lang="ja")
+    p.text("안녕 팻말 보여?", 295, 120, width=65, font_size=20, lang="ko")
+"""
+    preview = await run_scalable_worker({
+        "mode": "preview", "program_source": source, "filename": "lettering.py",
+        "output_path": str(tmp_path / "lettering.png"),
+    })
+    assert [run["text"] for run in preview["facts"]["text"]] == [
+        "Hi!", "HEY", "この番号", "안녕 팻말", "ここで番号が見える。", "あいう～かきく", "これは(注)です。", "안녕 팻말 보여?",
+    ]

@@ -2,13 +2,16 @@
 
 import asyncio
 import json
+import os
+import re
+import uuid
 from utils.file_mime import guess_file_mime
 import tempfile
 from pathlib import Path
 from typing import Literal
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -46,6 +49,37 @@ async def file_context(
             raise HTTPException(404, "Library file not found")
         return chat, directory, Path(media.file_path)
     return chat, directory, resolve_file(directory, path)
+
+
+@router.post("/{chat_id}/files/font")
+async def upload_font(
+    chat_id: int, file: UploadFile, session: AsyncSession = Depends(get_db_session),
+):
+    """Keep custom type in the chat workspace, outside the image library."""
+    from scalable_image_worker import open_confined_write_fd
+
+    chat = await session.get(Chat, chat_id)
+    if not chat or chat.deleted_at is not None:
+        raise HTTPException(404, "Chat not found")
+    name = Path((file.filename or "").replace("\\", "/")).name
+    signatures = {".ttf": (b"\x00\x01\x00\x00", b"true"), ".otf": (b"OTTO", b"\x00\x01\x00\x00")}
+    if await file.read(4) not in signatures.get(Path(name).suffix.lower(), ()):
+        raise HTTPException(400, "Expected a TrueType or OpenType font")
+    limit = 32 * 1024 * 1024
+    await file.seek(0)
+    data = await file.read(limit + 1)
+    if len(data) > limit:
+        raise HTTPException(413, "Font exceeds 32 MiB")
+    workspace = get_workspace_dir(chat_id, chat.project_id)
+    stem = re.sub(r"[^\w.-]", "_", Path(name).stem)[:48]
+    path = Path("attachments") / f"{stem}-{uuid.uuid4().hex}{Path(name).suffix.lower()}"
+
+    def save():
+        with os.fdopen(open_confined_write_fd(workspace, path, exclusive=True), "wb") as target:
+            target.write(data)
+
+    await asyncio.to_thread(save)
+    return {"root": "chat", "path": path.as_posix(), "filename": name}
 
 
 @router.get("/{chat_id}/files/{root}/info")
