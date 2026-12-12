@@ -44,6 +44,7 @@ async function open(t, start) {
     if (/thumbnail|\/file$/.test(path)) return route.fulfill({ status: 404, body: '' }).catch(() => {})
     reads.push(path)
     let answer = []
+    if (path.startsWith('/api/media/')) answer = asset(Number(path.split('/').pop()))
     if (path === '/api/assets/browse' || path === '/api/trash') answer = page(url.searchParams)
     else if (path === '/api/assets/browse/ids') answer = { ids: [] }
     else if (/^\/api\/saved-views\/\d+$/.test(path)) {
@@ -111,4 +112,25 @@ test('a hidden collection never loads the next screen\'s id', async t => {
   await push('/collections/1')
   const collections = reads.filter(path => /^\/api\/collections\/\d+$/.test(path))
   assert.deepEqual(collections, ['/api/collections/1', '/api/collections/2'])
+})
+
+test('only the active grid opens Compare after repeated tab switches', async t => {
+  const { tab, reads, errors, push } = await open(t, '/browse')
+  await expect(tab.locator('[data-testid^="media-grid-item-"]').first()).toBeAttached()
+  for (let round = 0; round < 2; round++) {
+    await push('/trash')
+    await push('/saved-view/1')
+    await push('/browse')
+    reads.length = 0
+    await tab.evaluate(() => window.dispatchEvent(new CustomEvent('media-compare', {
+      detail: { leftMediaId: 599, rightMediaId: 600 },
+    })))
+    const overlays = tab.locator('[data-compare-canvas]')
+    await expect(overlays).toHaveCount(1)
+    await expect.poll(() => reads.filter(p => p.startsWith('/api/media/')).sort())
+      .toEqual(['/api/media/599', '/api/media/600'])
+    await tab.keyboard.press('Escape')
+    await expect(overlays).toHaveCount(0)
+  }
+  assert.deepEqual(errors, [])
 })

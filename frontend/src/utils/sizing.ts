@@ -129,22 +129,24 @@ export function planCrop(list: Pair[], tw: number, th: number): CropPlan {
   return { request: [p.p[0], p.p[1]], crop }
 }
 
-/**
- * Frame (edit base): fit the source to a native pair. Trim a sliver and
- * resize when that loses at most 10% of the source, else pad onto the native
- * canvas and crop the output back to the content.
- */
+/** Fit the entire edit base inside the selected native price tier. */
 export function planEdit(list: Pair[], sw: number, sh: number, targetArea?: number | null): EditPlan {
   const k = targetArea ? Math.sqrt(targetArea / (sw * sh)) : 1
   const P = nearestAllowed(list, Math.round(sw * k), Math.round(sh * k))
+  return fitFrame(P, sw, sh, false)
+}
+
+// Only envelope models may trim. Fixed lists use the same content rectangle
+// for input placement and output extraction, including odd padding.
+function fitFrame(P: Pair, sw: number, sh: number, allowTrim: boolean): EditPlan {
   const t = cropTo(sw, sh, P[0], P[1])
   const trimmed = 1 - (t.width * t.height) / (sw * sh)
-  if (trimmed <= 0.10 + EPS) {
+  if (sw * P[1] === sh * P[0] || (allowTrim && trimmed <= 0.10 + EPS)) {
     return { request: P, mode: 'trim', sourceCrop: t.width === sw && t.height === sh ? null : t, outputCrop: null }
   }
   const s = Math.min(P[0] / sw, P[1] / sh)
-  const cw = Math.round(sw * s)
-  const ch = Math.round(sh * s)
+  const cw = Math.max(1, Math.round(sw * s))
+  const ch = Math.max(1, Math.round(sh * s))
   const content = { x: Math.floor((P[0] - cw) / 2), y: Math.floor((P[1] - ch) / 2), width: cw, height: ch }
   return { request: P, mode: 'pad', content, outputCrop: content }
 }
@@ -273,7 +275,7 @@ export function planJob(
   if (envelope) {
     const fit = fitEnvelope(envelope, tw, th)
     const req: Pair = [fit.width, fit.height]
-    if (frame) return planEdit([req], frame[0], frame[1])
+    if (frame) return fitFrame(req, frame[0], frame[1], true)
     return fit.aspectClamped ? planCrop([req], tw, th) : { request: req, crop: null }
   }
   return null

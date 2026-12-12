@@ -1,5 +1,5 @@
 """The queue plans fixed-size image jobs from the user's target and the frame:
-trim or pad the frame to a native size, crop the output back, never resample it."""
+fit the frame to a native size, crop the output back, never resample it."""
 import json
 from pathlib import Path
 
@@ -87,7 +87,7 @@ async def _frame(tmp_path, session_maker, size, name="frame.png"):
 
 
 @pytest.mark.asyncio
-async def test_frame_is_trimmed_and_resized_and_the_output_used_as_is(
+async def test_close_shape_keeps_the_whole_frame_with_padding(
         tmp_path, generation_queue, generation_db_session, sized_tool):
     media = await _frame(tmp_path, generation_db_session, (1236, 800))  # ~3:2, a sliver wide
     item, size, top_left, recorded = await _run(generation_queue, generation_db_session, {
@@ -99,8 +99,8 @@ async def test_frame_is_trimmed_and_resized_and_the_output_used_as_is(
     assert call["frame"].size == (1224, 816)
     assert call["frame_path"].parent == crops.cache_dir("default")
     assert not call["frame_path"].exists()  # attempt-owned, gone after the run
-    assert size == (1224, 816) and (item.width, item.height) == size
-    assert top_left == (255, 0, 0)  # not cropped
+    assert size == (1224, 792) and (item.width, item.height) == size
+    assert top_left == (255, 255, 255)  # padding removed
     assert (recorded["width"], recorded["height"]) == size
     assert "_size_request" not in recorded
 

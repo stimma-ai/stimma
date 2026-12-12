@@ -299,7 +299,7 @@ function resolvePlannedList(policy: ResolutionPolicy, image: ImageDims | null, a
       level = levelByTier(editLevels(allowed, iw, ih), policy.tier)
     }
     ratioChoice = matchingRatio(iw, ih)
-    ratioLabel = ratioChoice ?? `~${nearestRatio(iw, ih)}`
+    ratioLabel = customRatio(iw, ih)
   } else {
     const ratio = plannedRatio(policy.ratio, allowed)
     const levels = shapeLevels(allowed, ratio)

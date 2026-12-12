@@ -164,3 +164,12 @@ test('envelope frame edits trim a sliver but pad a shape far past the bound', ()
   assert.ok(Math.abs(fw / fh - 5) < 0.02, `${fw}x${fh}`)
   assert.ok(inside(gpt as any, far.request[0], far.request[1]))
 })
+
+test('fixed edits preserve the full frame without buying the next tier', () => {
+  const list = vectors.lists['nano-banana-3'] as Pair[]
+  const content = { x: 0, y: 26, width: 1248, height: 780 }
+  assert.deepEqual(planEdit(list, 1920, 1200), {
+    request: [1248, 832], mode: 'pad', content, outputCrop: content,
+  })
+  assert.deepEqual(planFinalSize(planEdit(list, 2560, 1440)), [1344, 756])
+})

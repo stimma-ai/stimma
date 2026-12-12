@@ -249,7 +249,7 @@
 defineOptions({
   name: 'BrowseGridView'
 })
-import { ref, computed, onMounted, onUnmounted, onActivated, nextTick, watch } from 'vue'
+import { ref, computed, onMounted, onUnmounted, onActivated, onDeactivated, nextTick, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import FilterBar from '../components/FilterBar.vue'
 import PageHeader from '../components/ui/PageHeader.vue'
@@ -1951,6 +1951,18 @@ async function handleMarkersChanged() {
   }
 }
 
+// Cached grids stay mounted. Only the visible grid owns the global Compare
+// action. Register synchronously so a late marker load cannot reattach it.
+function listenForCompare() {
+  window.addEventListener('media-compare', handleCompareFromContextMenu)
+}
+onMounted(listenForCompare)
+onActivated(listenForCompare)
+onDeactivated(() => {
+  window.removeEventListener('media-compare', handleCompareFromContextMenu)
+  exitCompare()
+})
+
 onMounted(async () => {
   await Promise.all([
     getMarkers()
@@ -1961,9 +1973,6 @@ onMounted(async () => {
 
   // Listen for markers config changes
   window.addEventListener('markers-changed', handleMarkersChanged)
-
-  // Listen for compare action from context menu
-  window.addEventListener('media-compare', handleCompareFromContextMenu)
 
   // Listen for set created event to refresh the grid
   window.addEventListener('media-set-created', handleSetCreated)

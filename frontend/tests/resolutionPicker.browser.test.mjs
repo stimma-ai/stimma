@@ -90,3 +90,29 @@ test('size legend labels sit under the slider thumb', async t => {
     assert.ok(Math.abs(labelX - thumbX) <= 1.5, `${label} MP label at ${labelX.toFixed(1)} but thumb at ${thumbX.toFixed(1)}`)
   }
 })
+
+test('fixed-size edits show the finished dimensions and disclose a smaller result before Run', async t => {
+  const browser = await chromium.launch()
+  t.after(() => browser.close())
+  const page = await browser.newPage()
+  await page.setContent('<div id="app"></div>')
+  for (const asset of output.filter(item => item.type === 'asset' && item.fileName.endsWith('.css'))) await page.addStyleTag({ content: String(asset.source) })
+  await page.addScriptTag({ content: output.find(item => item.type === 'chunk').code })
+  await page.evaluate(() => {
+    const s = window.resolutionTest
+    s.schema = { width: { 'x-allowed-dimensions': [[1248, 832], [1344, 756], [2720, 1530]] }, height: {} }
+    s.image = { width: 1920, height: 1200 }
+    s.policy = { ...s.policy, followShape: true, followSize: true }
+  })
+  const trigger = page.locator('#app button')
+  await expect(trigger).toContainText('1248 × 780')
+  await expect(trigger).toContainText('Smaller')
+  await trigger.click()
+  await expect(page.getByText(/smaller than the 1920 × 1200 reference/)).toBeVisible()
+  await page.evaluate(() => { window.resolutionTest.image = { width: 2560, height: 1440 } })
+  await expect(trigger).toContainText('1344 × 756')
+  await expect(page.getByText(/smaller than the 2560 × 1440 reference/)).toBeVisible()
+  await page.evaluate(() => { window.resolutionTest.image = { width: 2720, height: 1530 } })
+  await expect(trigger).toContainText('2720 × 1530')
+  await expect(page.getByText(/same size as the reference/)).toBeVisible()
+})
