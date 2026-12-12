@@ -66,6 +66,28 @@ def _scrubbed_batch_parameters(raw_params: Optional[str]) -> str:
     return json.dumps(kept, separators=(",", ":"))
 
 
+def scrub_batch_output(job: GenerationJob) -> bool:
+    """Keep a completed slot for settlement without retaining its deleted output."""
+    params = _scrubbed_batch_parameters(job.parameters)
+    changed = any(v is not None for v in (
+        job.result_media_id, job.result_media_ids, job.result_asset_id, job.error
+    )) or job.parameters != params
+    job.result_media_id = job.result_media_ids = job.result_asset_id = job.error = None
+    job.parameters = params
+    return changed
+
+
+async def _remove_deleted_batch_outputs(session, jobs):
+    # Only the scrubbed completed slots have outlived their purpose.
+    for row in jobs:
+        if (row.status == "completed" and row.result_media_id is None
+                and row.result_media_ids is None and row.result_asset_id is None
+                and row.parameters == _scrubbed_batch_parameters(row.parameters)):
+            await session.delete(row)
+    if session.deleted:
+        await session.commit()
+
+
 def _scrub_cancelled_job_parameters(job: GenerationJob) -> str:
     """Scrub user prompts/inputs from a cancelled job's parameters.
 
@@ -3550,6 +3572,7 @@ class GenerationQueue:
                             'status': batch_status,
                             'scrubbed_job_ids': scrubbed_job_ids,
                         })
+                    await _remove_deleted_batch_outputs(jobs_session, batch_jobs)
                 return
 
             if media_item is not None:
@@ -3705,6 +3728,7 @@ class GenerationQueue:
                         'expires_at': finalized_asset['expires_at'] if finalized_asset else None,
                         'scrubbed_job_ids': scrubbed_job_ids,
                     })
+                await _remove_deleted_batch_outputs(jobs_session, batch_jobs)
 
     async def _try_scrub_settled_batch_jobs(
         self,

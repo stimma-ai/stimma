@@ -1607,7 +1607,7 @@ async def _sweep_generation_jobs(
     managed_roots: tuple[Path, ...],
 ) -> tuple[int, int]:
     """Delete orphaned/historical generation jobs and scrub surviving job inputs."""
-    from generation_queue import _scrubbed_batch_parameters
+    from generation_queue import _scrubbed_batch_parameters, scrub_batch_output
 
     jobs = list(await session.scalars(select(GenerationJob)))
     if not jobs:
@@ -1618,26 +1618,6 @@ async def _sweep_generation_jobs(
     removed = 0
     scrubbed = 0
     deleted_ids: set[int] = set()
-
-    def _scrub_active_batch_tombstone(job: GenerationJob) -> bool:
-        changed = False
-        if job.result_media_id is not None:
-            job.result_media_id = None
-            changed = True
-        if job.result_media_ids is not None:
-            job.result_media_ids = None
-            changed = True
-        if job.result_asset_id is not None:
-            job.result_asset_id = None
-            changed = True
-        if job.batch_output_set_id is not None and job.batch_output_set_id not in live_media_ids:
-            job.batch_output_set_id = None
-            changed = True
-        new_params = _scrubbed_batch_parameters(job.parameters)
-        if new_params != job.parameters:
-            job.parameters = new_params
-            changed = True
-        return changed
 
     # Pass 1: delete orphaned completed jobs & standalone failed/cancelled jobs.
     for job in jobs:
@@ -1663,7 +1643,7 @@ async def _sweep_generation_jobs(
                 cid = _parse_positive_int(job.output_context_id)
                 if cid is not None and cid not in existing_chat_ids:
                     if in_unsettled_batch:
-                        if _scrub_active_batch_tombstone(job):
+                        if scrub_batch_output(job):
                             scrubbed += 1
                     else:
                         deleted_ids.add(job.id)
@@ -1682,7 +1662,7 @@ async def _sweep_generation_jobs(
                 primary_live = job.result_media_id is not None and job.result_media_id in live_media_ids
                 if not surviving and not primary_live:
                     if in_unsettled_batch:
-                        if _scrub_active_batch_tombstone(job):
+                        if scrub_batch_output(job):
                             scrubbed += 1
                     else:
                         deleted_ids.add(job.id)
@@ -1697,7 +1677,7 @@ async def _sweep_generation_jobs(
             elif job.result_media_id is not None:
                 if job.result_media_id not in live_media_ids:
                     if in_unsettled_batch:
-                        if _scrub_active_batch_tombstone(job):
+                        if scrub_batch_output(job):
                             scrubbed += 1
                     else:
                         deleted_ids.add(job.id)
@@ -1707,7 +1687,7 @@ async def _sweep_generation_jobs(
             elif job.result_asset_id is None and job.batch_output_set_id is None:
                 # Completed job with zero surviving outputs (e.g. legacy NULLed result_media_id).
                 if in_unsettled_batch:
-                    if _scrub_active_batch_tombstone(job):
+                    if scrub_batch_output(job):
                         scrubbed += 1
                 else:
                     deleted_ids.add(job.id)

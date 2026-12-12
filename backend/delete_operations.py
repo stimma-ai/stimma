@@ -2512,17 +2512,14 @@ async def _scrub_generation_jobs(
         .values(batch_output_set_id=None)
     )
 
-    # Handle multi-output jobs (result_media_ids JSON) first so deleting one
-    # output of a multi-output job keeps the job until all its outputs are gone.
-    multi_jobs = list(
-        await session.scalars(
-            select(GenerationJob).where(GenerationJob.result_media_ids.is_not(None))
-        )
-    )
-    multi_job_ids: set[int] = set()
-    deleted_job_ids: set[int] = set()
-    for job in multi_jobs:
-        multi_job_ids.add(job.id)
+    from generation_queue import scrub_batch_output
+    from privacy_upgrade_sweep import _compute_unsettled_batch_ids
+
+    # Count the whole batch before removing any of its results, including
+    # siblings whose jobs have not yet been submitted.
+    jobs = list(await session.scalars(select(GenerationJob)))
+    unsettled = _compute_unsettled_batch_ids(jobs)
+    for job in jobs:
         try:
             ids = json.loads(job.result_media_ids) if job.result_media_ids else []
         except (json.JSONDecodeError, TypeError):
@@ -2530,32 +2527,18 @@ async def _scrub_generation_jobs(
         if not isinstance(ids, list):
             ids = []
         remaining = [mid for mid in ids if not (isinstance(mid, int) and mid in deleted_ids)]
-        if len(remaining) != len(ids) or (job.result_media_id in deleted_ids):
+        if remaining != ids or job.result_media_id in deleted_ids:
             if not remaining and (job.result_media_id is None or job.result_media_id in deleted_ids):
-                deleted_job_ids.add(job.id)
-                await session.delete(job)
-            else:
-                job.result_media_ids = json.dumps(remaining)
-                if job.result_media_id in deleted_ids:
-                    job.result_media_id = remaining[0] if remaining else None
+                if job.status == "completed" and job.batch_id in unsettled:
+                    scrub_batch_output(job)
+                else:
+                    await session.delete(job)
+                continue
+            job.result_media_ids = json.dumps(remaining)
+            if job.result_media_id in deleted_ids:
+                job.result_media_id = remaining[0] if remaining else None
 
-    # Single-output jobs whose primary result is being permanently deleted.
-    single_delete_stmt = delete(GenerationJob).where(
-        GenerationJob.result_media_id.in_(media_id_list),
-        GenerationJob.result_media_ids.is_(None),
-    )
-    await session.execute(single_delete_stmt)
-    await session.flush()
-
-    # Scrub references to deleted media from `parameters` on surviving jobs.
-    surviving_jobs = list(
-        await session.scalars(
-            select(GenerationJob).where(GenerationJob.parameters.is_not(None))
-        )
-    )
-    for job in surviving_jobs:
-        if job.id in deleted_job_ids:
-            continue
+        # Scrub references to deleted media from surviving jobs.
         raw = job.parameters
         if not raw:
             continue
