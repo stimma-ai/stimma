@@ -355,8 +355,6 @@ class JsonRpcProviderManager:
                         self._restart_provider(provider_id)
                     )
 
-            provider._on_disconnect = on_disconnect
-
             async def on_tools_changed():
                 log.info("tools changed notification, updating registry", provider_id=provider_id)
                 # force_refresh=False: the provider already refreshed its tools
@@ -390,7 +388,10 @@ class JsonRpcProviderManager:
 
             provider._on_notification = on_notification
 
+            # Until discovery completes, the caller owns failed attempts.
+            # A disconnect must not start a competing retry during connect().
             await provider.connect()
+            provider._on_disconnect = on_disconnect
 
             # Register with provider registry
             await self._registry.register(provider)

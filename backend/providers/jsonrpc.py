@@ -975,7 +975,11 @@ class JsonRpcProvider(ToolProvider):
                 if message is None:
                     log.warning("connection closed by provider")
                     self._status = ProviderStatus.DISCONNECTED
-                    # Fail any pending executions so callers don't hang
+                    # In particular, wake connect() if the socket closed
+                    # before the initial tools.list reply.
+                    for future in self._pending_requests.values():
+                        if not future.done():
+                            future.set_exception(ConnectionError("Provider connection lost"))
                     await self._fail_pending_executions("Provider connection lost")
                     # Notify manager for immediate restart
                     if self._on_disconnect:
@@ -1220,6 +1224,8 @@ class JsonRpcProvider(ToolProvider):
 
             # Request tool list
             result = await self._send_request("tools.list")
+            if self._status == ProviderStatus.DISCONNECTED:
+                raise ConnectionError("Provider disconnected during discovery")
             raw_tools = result.get("tools", [])
 
             # Detailed logging to debug empty tool lists

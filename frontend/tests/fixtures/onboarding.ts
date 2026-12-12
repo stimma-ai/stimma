@@ -1,4 +1,6 @@
 import { createApp, h } from 'vue'
+import { routeLocationKey } from 'vue-router'
+import ProviderManagerButton from '../../src/components/ProviderManagerButton.vue'
 import ReadinessPanel from '../../src/components/ReadinessPanel.vue'
 import FoldersCoachmark from '../../src/components/FoldersCoachmark.vue'
 import { useReadiness } from '../../src/composables/useReadiness'
@@ -16,7 +18,8 @@ const picker = useDirectoryPickerHost()
 createApp({
   render: () => [
     h('button', { 'data-tour': 'assets', class: 'fixed left-2 top-32 w-48 px-3 py-1.5 text-sm' }, 'Assets'),
+    location.search === '?manager' && h(ProviderManagerButton),
     h(ReadinessPanel),
     h(FoldersCoachmark),
   ],
-}).mount('#app')
+}).provide(routeLocationKey, { name: 'home' } as any).mount('#app')

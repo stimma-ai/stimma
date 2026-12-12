@@ -267,6 +267,24 @@ class TestCheckProviderHealth:
 
 
 class TestAddRemoveProvider:
+    async def test_socket_loss_during_discovery_returns_before_retry(self):
+        mgr = TestSidecarProviders._manager()
+        mgr._restart_provider = AsyncMock()
+        config = {"id": "test", "type": "websocket", "url": "ws://example.test"}
+        from providers.jsonrpc import WebSocketTransport
+        with patch.object(WebSocketTransport, "connect", AsyncMock()), \
+             patch.object(WebSocketTransport, "disconnect", AsyncMock()), \
+             patch.object(WebSocketTransport, "send", AsyncMock()), \
+             patch.object(WebSocketTransport, "is_connected", True), \
+             patch.object(WebSocketTransport, "receive", AsyncMock()) as receive:
+            receive.side_effect = [{"method": "provider.register", "id": 1}, None]
+            async with asyncio.timeout(1):
+                assert not await mgr.add_provider(config)
+        state = mgr._providers["test"]
+        assert "connection lost" in state.error_message
+        await state.restart_task
+        mgr._restart_provider.assert_awaited_once_with("test")
+
     async def test_initial_disconnect_already_scheduled_a_retry(self):
         mgr = JsonRpcProviderManager()
         retry = asyncio.get_running_loop().create_future()

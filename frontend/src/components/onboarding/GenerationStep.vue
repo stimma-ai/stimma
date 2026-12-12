@@ -23,6 +23,7 @@ import ToolProviderConnectForm from '../settings/sections/ToolProviderConnectFor
 const props = defineProps<{
   /** The AI connected in step 1, by name ("Claude", "OpenRouter"), "Your AI" for local models; '' when none. */
   aiName: string
+  pendingAdds: Map<string, ToolProviderConfig & { tool_count: number | null }>
 }>()
 const emit = defineEmits<{ changed: [] }>()
 
@@ -61,7 +62,7 @@ async function signIn() {
 }
 
 // ── ComfyUI and STP servers ──────────────────────────────────────────────
-const providers = ref<any[]>([])
+const providers = ref<any[]>([...props.pendingAdds.values()])
 const comfyAddress = ref('')
 const comfyChecking = ref(false)
 const comfyFailure = ref<ToolProviderError | null>(null)
@@ -82,7 +83,6 @@ async function openComfyGuide() {
 }
 
 // The save writes config before the watcher publishes it in settings.
-const pendingAdds = new Map<string, ToolProviderConfig & { tool_count: number | null }>()
 let loadVersion = 0
 const comfy = computed(() => providers.value.find(provider => isComfyUIProvider(provider) && provider.enabled !== false) || null)
 const comfyLine = computed(() => {
@@ -99,8 +99,8 @@ async function loadProviders() {
     const settings = await fetchSettings()
     if (version !== loadVersion) return
     const current = settings?.tool_providers || []
-    for (const provider of current) pendingAdds.delete(provider.id)
-    providers.value = [...current, ...pendingAdds.values()]
+    for (const provider of current) props.pendingAdds.delete(provider.id)
+    providers.value = [...current, ...props.pendingAdds.values()]
   } catch {
     // The rows still offer to connect.
   }
@@ -115,7 +115,7 @@ async function add(config: ToolProviderConfig, toolCount: number | null) {
     if (!providers.value.some(provider => provider.id === config.id && provider.url === config.url)) throw error
   }
   const saved = { ...config, tool_count: toolCount }
-  pendingAdds.set(config.id, saved)
+  props.pendingAdds.set(config.id, saved)
   providers.value = [...providers.value.filter(provider => provider.id !== config.id), saved]
   emit('changed')
   void loadProviders()
