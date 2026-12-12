@@ -2620,9 +2620,15 @@ def lettering(p):
         opts = dict(font=font, font_size=20, width=65)
         assert p.text_layout(text, **opts)["glyphs"][0]["font"] == font
         p.text(text, 10 + 95*i, 30, **opts)
+    p.text(sentence, 10, 120, width=64, height=100, font_size=20, tracking=100, lang="ja")
+    p.text("あいう～かきく", 105, 120, width=60, font_size=20, lang="ja")
+    p.text("これは(注)です。", 200, 120, width=80, font_size=20, lang="ja")
+    p.text("안녕 팻말 보여?", 295, 120, width=65, font_size=20, lang="ko")
 """
     preview = await run_scalable_worker({
         "mode": "preview", "program_source": source, "filename": "lettering.py",
         "output_path": str(tmp_path / "lettering.png"),
     })
-    assert [run["text"] for run in preview["facts"]["text"]] == ["Hi!", "HEY", "この番号", "안녕 팻말"]
+    assert [run["text"] for run in preview["facts"]["text"]] == [
+        "Hi!", "HEY", "この番号", "안녕 팻말", "ここで番号が見える。", "あいう～かきく", "これは(注)です。", "안녕 팻말 보여?",
+    ]

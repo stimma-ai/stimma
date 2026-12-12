@@ -58,7 +58,9 @@ def _wrap(fn, layout):
         if not isinstance(text, str) or _JOIN in text or (width is None and options.get("inside") is None):
             return fn(*args, **kwargs)
         canvas = params.get("self")
-        if not hasattr(canvas, "text_wrap"):
+        # Canvas.text delegates to Layer.text with resolved options. Only
+        # Canvas methods use the bound layout API, even on that second pass.
+        if "options" not in signature.parameters:
             canvas = None
         wrap = options.get("wrap") or (canvas.text_wrap() if canvas is not None else "word")
         if wrap != "word":
