@@ -46,6 +46,18 @@ test('a transfer timeout expires and fast segments recover playback and prefetch
   assert.equal(startupRendition(manifest).id, 'large')
   assert.equal(new SegmentedLoopPlayback(owner, manifest).chooseVariant().id, 'large')
 
+  // Transfers can keep up without meeting the conservative ABR margin.
+  const active = new SegmentedLoopPlayback(owner, manifest)
+  active.degrade()
+  fetch.mock.mockImplementation(async () => ({
+    ok: true, arrayBuffer: async () => { now += 1000; return new ArrayBuffer(1000000) },
+  }))
+  for (let i = 0; i < 30; i++) {
+    assert.equal(active.chooseVariant().id, 'small')
+    await active.fetchPart(active.chooseVariant(), `segment-${i}.m4s`, 0)
+  }
+  assert.equal(active.chooseVariant().id, 'large')
+
   // A cached fallback also needs a probe when no new measurements arrive.
   fetch.mock.mockImplementation(async () => ({
     ok: true, arrayBuffer: async () => { now += 1000; return new ArrayBuffer(240000) },

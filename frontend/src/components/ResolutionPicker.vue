@@ -250,19 +250,19 @@ function tierLabel(shortEdge: number, pair?: [number, number]): string {
 /** Sizes offered at the current aspect, deduped by label. */
 const sizeOptions = computed(() => {
   if (!tiers.value) return []
-  let finals: [number, number][]
+  let levels: { final: [number, number]; tierSize?: [number, number] }[]
   if (props.planned) {
-    finals = plannedLevels(props.policy, props.image ?? null, props.schemaProps).map(l => l.final)
+    levels = plannedLevels(props.policy, props.image ?? null, props.schemaProps)
   } else {
     const g = tiers.value.find(x => x.ratio === resolved.value.ratioLabel)
-    finals = g ? g.pairs : []
+    levels = (g?.pairs ?? []).map(final => ({ final }))
   }
   const seen = new Set<string>()
   const out: { tier: number; label: string }[] = []
-  for (const p of finals) {
-    const tier = Math.min(p[0], p[1])
-    const label = tierLabel(tier, p)
-    if (seen.has(label)) continue
+  for (const { final, tierSize } of levels) {
+    const tier = Math.min(...(tierSize ?? final))
+    const label = tierLabel(Math.min(...final), final)
+    if (seen.has(label) || out.some(opt => opt.tier === tier)) continue
     seen.add(label)
     out.push({ tier, label })
   }
@@ -270,7 +270,7 @@ const sizeOptions = computed(() => {
 })
 const hasImage = computed(() => !!(props.image && props.image.width > 0 && props.image.height > 0))
 
-const sizeLabel = computed(() => tiers.value ? tierLabel(resolved.value.tier ?? 0, resolved.value.output) : formatMegapixels(resolved.value.mp))
+const sizeLabel = computed(() => tiers.value ? tierLabel(Math.min(...resolved.value.output), resolved.value.output) : formatMegapixels(resolved.value.mp))
 // Preset pairs have a useful shape/size name; flexible dimensions are clearer
 // as the actual output pixels, without an approximate ratio or redundant area.
 const sizeChange = computed(() => {

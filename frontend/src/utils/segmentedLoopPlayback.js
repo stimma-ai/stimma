@@ -138,7 +138,6 @@ export class SegmentedLoopPlayback {
         const measured = bytes.byteLength * 8000 / Math.max(1, performance.now() - received)
         this.bandwidth = this.bandwidth ? this.bandwidth * 0.6 + measured * 0.4 : measured
         this.samples++
-        this.probeAt = performance.now() + RETRY_QUALITY_MS
         const highest = this.manifest.renditions.at(-1)
         this.fastSegments = measured > highest.bandwidth * 1.7 ? this.fastSegments + 1 : 0
         if (this.fastSegments >= 2 && variant.id === highest.id) slowUntil = 0
@@ -170,7 +169,7 @@ export class SegmentedLoopPlayback {
     // Stay at full quality until a request misses its budget. After that,
     // restart from the smallest rendition and climb on measured throughput.
     const renditions = this.manifest.renditions
-    // After a cache-only stretch, try the normal startup policy again. A
+    // Retry even when lower renditions keep supplying conservative samples. A
     // failed probe goes through degrade() and starts a fresh cooldown.
     if (performance.now() >= this.probeAt) this.degraded = false
     if (!this.degraded) return renditions.at(-1)

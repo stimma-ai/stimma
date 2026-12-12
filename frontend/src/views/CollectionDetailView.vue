@@ -1,5 +1,14 @@
 <template>
   <div class="relative flex h-full flex-col">
+    <CompareMode
+      v-if="compareState.active"
+      :left-item="compareState.leftItem"
+      :right-item="compareState.rightItem"
+      :loading="compareState.loading"
+      :error="compareState.error"
+      @close="exitCompare"
+      @swap="swapCompareImages"
+    />
     <SlideshowMode
       v-if="slideshowState.active"
       :total-count="slideshowState.totalCount"
@@ -405,6 +414,8 @@ import CollectionPicker from '../components/CollectionPicker.vue'
 import TagPickerPopover from '../components/TagPickerPopover.vue'
 import ExportModal from '../components/ExportModal.vue'
 import { MediaContextMenu, MediaImage, TileMarkers } from '../components/media'
+import CompareMode from '../components/CompareMode.vue'
+import { useCompare } from '../composables/useCompare'
 import SlideshowMode from '../components/SlideshowMode.vue'
 import { useCollectionMultiSelect } from '../composables/useCollectionMultiSelect'
 import { useMediaContextMenu } from '../composables/useMediaContextMenu'
@@ -447,6 +458,7 @@ const {
 } = useAssetApi()
 const { removeAssets } = useAssetTrash()
 const { addToast } = useToasts()
+const { compareState, exitCompare, swapImages: swapCompareImages } = useCompare({ contextMenu: true })
 const { slideshowState, enterSlideshow, exitSlideshow, updateCurrentMediaId } = useSlideshow()
 
 const markersData = ref([])

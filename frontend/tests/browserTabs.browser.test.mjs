@@ -117,10 +117,10 @@ test('a hidden collection never loads the next screen\'s id', async t => {
 test('only the active grid opens Compare after repeated tab switches', async t => {
   const { tab, reads, errors, push } = await open(t, '/browse')
   await expect(tab.locator('[data-testid^="media-grid-item-"]').first()).toBeAttached()
-  for (let round = 0; round < 2; round++) {
+  for (const destination of ['/browse', '/collections/2', '/browse']) {
     await push('/trash')
     await push('/saved-view/1')
-    await push('/browse')
+    await push(destination)
     reads.length = 0
     await tab.evaluate(() => window.dispatchEvent(new CustomEvent('media-compare', {
       detail: { leftMediaId: 599, rightMediaId: 600 },

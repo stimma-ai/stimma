@@ -249,7 +249,7 @@
 defineOptions({
   name: 'BrowseGridView'
 })
-import { ref, computed, onMounted, onUnmounted, onActivated, onDeactivated, nextTick, watch } from 'vue'
+import { ref, computed, onMounted, onUnmounted, onActivated, nextTick, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import FilterBar from '../components/FilterBar.vue'
 import PageHeader from '../components/ui/PageHeader.vue'
@@ -533,7 +533,7 @@ function enterSlideshow(params) {
 }
 
 // Compare composable
-const { compareState, enterCompare, exitCompare, swapImages: swapCompareImages } = useCompare()
+const { compareState, enterCompare, exitCompare, swapImages: swapCompareImages } = useCompare({ contextMenu: true })
 
 // Shared media list - single source of truth for both grid and slideshow
 // This is declared early but initialized after buildFilterParams is defined
@@ -1274,12 +1274,6 @@ function handleEditImage() {
   }
 }
 
-// Handle compare from context menu (custom event)
-function handleCompareFromContextMenu(event) {
-  const { leftMediaId, rightMediaId } = event.detail
-  enterCompare({ leftMediaId, rightMediaId })
-}
-
 // Handle compare from slideshow (source image compare)
 async function handleCompareFromSlideshow({ leftMediaId, rightMediaId }) {
   // Don't exit slideshow - keep it active so we return to it when compare closes
@@ -1951,18 +1945,6 @@ async function handleMarkersChanged() {
   }
 }
 
-// Cached grids stay mounted. Only the visible grid owns the global Compare
-// action. Register synchronously so a late marker load cannot reattach it.
-function listenForCompare() {
-  window.addEventListener('media-compare', handleCompareFromContextMenu)
-}
-onMounted(listenForCompare)
-onActivated(listenForCompare)
-onDeactivated(() => {
-  window.removeEventListener('media-compare', handleCompareFromContextMenu)
-  exitCompare()
-})
-
 onMounted(async () => {
   await Promise.all([
     getMarkers()
@@ -2294,7 +2276,6 @@ onUnmounted(() => {
   window.removeEventListener('profile-changed', handleProfileChanged)
   window.removeEventListener('settings-loaded', handleSettingsLoaded)
   window.removeEventListener('markers-changed', handleMarkersChanged)
-  window.removeEventListener('media-compare', handleCompareFromContextMenu)
   window.removeEventListener('media-set-created', handleSetCreated)
 })
 </script>

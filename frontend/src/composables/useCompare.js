@@ -1,4 +1,4 @@
-import { reactive, readonly } from 'vue'
+import { onMounted, onActivated, onDeactivated, onUnmounted, reactive, readonly } from 'vue'
 import { useMediaApi } from './useMediaApi'
 
 /**
@@ -10,8 +10,20 @@ import { useMediaApi } from './useMediaApi'
  * - Swap images function
  * - Slider position management
  */
-export function useCompare() {
+export function useCompare({ contextMenu = false } = {}) {
   const { getMediaItem } = useMediaApi()
+
+  // Cached browser screens stay mounted. Only the visible screen owns the
+  // context menu action, and its teleported overlay must leave with it.
+  if (contextMenu) {
+    const compare = event => enterCompare(event.detail)
+    const listen = () => window.addEventListener('media-compare', compare)
+    const stop = () => window.removeEventListener('media-compare', compare)
+    onMounted(listen)
+    onActivated(listen)
+    onDeactivated(() => { stop(); exitCompare() })
+    onUnmounted(stop)
+  }
 
   // Compare state
   const compareState = reactive({

@@ -66,7 +66,7 @@ test('envelopeFromSchema ignores list and freeform tools', () => {
   assert.equal(envelopeFromSchema({ width: { minimum: 256 } }), null)
 })
 
-import { cropLevels, editLevels, planFinalSize as finalOf } from './sizing.ts'
+import { cropLevels, editLevels, levelByTier, planFinalSize as finalOf } from './sizing.ts'
 
 test('every offered crop level plans back to the size it shows', () => {
   for (const [name, list] of Object.entries(vectors.lists) as [string, Pair[]][]) {
@@ -172,4 +172,11 @@ test('fixed edits preserve the full frame without buying the next tier', () => {
     request: [1248, 832], mode: 'pad', content, outputCrop: content,
   })
   assert.deepEqual(planFinalSize(planEdit(list, 2560, 1440)), [1344, 756])
+})
+
+test('padding preserves the saved tier even when two native choices share a short edge', () => {
+  const levels = editLevels(vectors.lists['ideogram-45'], 840, 1600)
+  const level = levelByTier(levels, 1440)!
+  assert.deepEqual(level.request, [1440, 2560])
+  assert.deepEqual(level.final, [1344, 2560])
 })

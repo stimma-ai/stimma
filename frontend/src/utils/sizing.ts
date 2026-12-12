@@ -289,6 +289,8 @@ export interface SizeLevel {
   request: Pair
   /** Size of the finished image, after any crop. */
   final: Pair
+  /** Historical trim-or-pad dimensions used only to look up saved edit tiers. */
+  tierSize?: Pair
 }
 
 function distinctAreas(list: Pair[]): number[] {
@@ -309,7 +311,9 @@ export function editLevels(list: Pair[], sw: number, sh: number): SizeLevel[] {
     const key = plan.request.join('x')
     if (seen.has(key)) continue
     seen.add(key)
-    out.push({ target, request: plan.request, final: planFinalSize(plan) })
+    // Padding must not promote a saved choice to a larger native request.
+    const tierSize = planFinalSize(fitFrame(plan.request, sw, sh, true))
+    out.push({ target, request: plan.request, final: planFinalSize(plan), tierSize })
   }
   return out
 }
@@ -352,12 +356,12 @@ export function cropLevels(list: Pair[], rw: number, rh: number): SizeLevel[] {
   return out
 }
 
-/** The level whose finished short edge is nearest `tier` (ties go to the smaller). */
+/** The level whose saved short edge is nearest `tier` (ties go to the smaller). */
 export function levelByTier(levels: SizeLevel[], tier: number): SizeLevel | null {
   let best: SizeLevel | null = null
   let bestDist = Infinity
   for (const l of levels) {
-    const d = Math.abs(Math.min(l.final[0], l.final[1]) - tier)
+    const d = Math.abs(Math.min(...(l.tierSize ?? l.final)) - tier)
     if (d < bestDist) { bestDist = d; best = l }
   }
   return best

@@ -294,15 +294,19 @@ def edit_levels(allowed: Sequence[Sequence[int]], sw: int, sh: int) -> List[Dict
         if plan["request"] in seen:
             continue
         seen.add(plan["request"])
-        out.append({"target": target, "request": plan["request"], "final": plan_final_size(plan)})
+        # Saved tiers used the old trim-or-pad short edge. Keep that key so
+        # padding cannot promote an existing choice to a larger native request.
+        tier_size = plan_final_size(_fit_frame(plan["request"], sw, sh, allow_trim=True))
+        out.append({"target": target, "request": plan["request"], "final": plan_final_size(plan),
+                    "tierSize": tier_size})
     return out
 
 
 def level_by_tier(levels: List[Dict[str, Pair]], tier: float) -> Optional[Dict[str, Pair]]:
-    """The level whose finished short edge is nearest ``tier`` (ties go to the smaller)."""
+    """The level whose saved short edge is nearest ``tier`` (ties go to the smaller)."""
     best, best_d = None, math.inf
     for level in levels:
-        d = abs(min(level["final"]) - tier)
+        d = abs(min(level.get("tierSize", level["final"])) - tier)
         if d < best_d:
             best, best_d = level, d
     return best

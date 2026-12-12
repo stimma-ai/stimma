@@ -129,3 +129,10 @@ def test_envelope_fit_floors_max_height_to_the_step():
     })
     w, h, _ = sizing.fit_envelope(e, 128, 4096)
     assert (w, h) == (1808, 512)
+
+
+def test_padding_preserves_saved_edit_tier():
+    levels = sizing.edit_levels(VECTORS["lists"]["ideogram-45"], 840, 1600)
+    level = sizing.level_by_tier(levels, 1440)
+    assert level["request"] == (1440, 2560)
+    assert level["final"] == (1344, 2560)
