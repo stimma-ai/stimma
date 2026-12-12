@@ -133,7 +133,7 @@ CURATED_TIERS: dict[str, str] = {
     "claude-sonnet-5-5": BALANCED,
     "claude-haiku-5-5": FAST,
     # OpenAI
-    "gpt-6.2-astra": DEEP,
+    "gpt-6.3-astra": DEEP,
     "gpt-6.2-sol": BALANCED,
     "gpt-6.1-terra": BALANCED,
     "gpt-6-luna": FAST,

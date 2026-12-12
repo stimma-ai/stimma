@@ -166,7 +166,7 @@ GEMINI_REASONING = _reasoning(
 
 BRANDED_MODELS: dict[str, list[dict[str, Any]]] = {
     "openai": [
-        {"model_id": "gpt-6.2-astra", "name": "GPT-6.2 Astra", "context": 1_050_000, "reasoning": ASTRA_REASONING},
+        {"model_id": "gpt-6.3-astra", "name": "GPT-6.3 Astra", "context": 1_050_000, "reasoning": ASTRA_REASONING},
         {"model_id": "gpt-6.2-sol", "name": "GPT-6.2 Sol", "context": 1_050_000, "reasoning": ASTRA_REASONING},
         {"model_id": "gpt-6.1-terra", "name": "GPT-6.1 Terra", "context": 1_050_000, "reasoning": OPENAI_REASONING},
         {"model_id": "gpt-6-luna", "name": "GPT-6 Luna", "context": 1_050_000, "reasoning": OPENAI_REASONING},
