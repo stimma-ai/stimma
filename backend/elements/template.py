@@ -369,14 +369,37 @@ def _collect_vars(nodes: list[_Node], out: set[str]) -> None:
                 _collect_vars(branch.body, out)
 
 
+def _option_labels(block: _Block) -> list[str]:
+    """The viewer has no generation context in which to choose a branch."""
+    if len(block.branches) == 2 and block.branches[1].expr is None:
+        expr = block.branches[0].expr
+        refs, lora = ("var", "refs_active"), ("var", "lora_active")
+        subject = None
+        if expr in (("or", refs, lora), ("or", lora, refs)):
+            subject = "reference pictures or a LoRA"
+        elif expr == refs:
+            subject = "reference pictures"
+        elif expr == lora:
+            subject = "a LoRA"
+        if subject:
+            labels = [f"With {subject}", f"Without {subject}"]
+            return labels if block.kind == "if" else labels[::-1]
+    return [f"Option {i + 1}" for i in range(len(block.branches))]
+
+
 def _emit(nodes: list[_Node], ev: Optional[_Eval], out: list[str]) -> None:
     for node in nodes:
         if isinstance(node, str):
             out.append(node)
             continue
         if ev is None:  # strip mode: keep every branch
-            for branch in node.branches:
+            if len(node.branches) == 1:
+                _emit(node.branches[0].body, None, out)
+                continue
+            for label, branch in zip(_option_labels(node), node.branches):
+                out.append(f"\n\n**{label}**\n\n")
                 _emit(branch.body, None, out)
+            out.append("\n\n")
             continue
         for branch in node.branches:
             if branch.expr is None:

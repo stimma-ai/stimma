@@ -59,3 +59,18 @@ test('a card saved before parameters were sent still shows its prompt', async t 
   })
   await expect(card.getByText('an old saved card')).toBeVisible()
 })
+
+test('long approvals reveal the actions above the composer and keep the full prompt readable', async t => {
+  const prompt = 'a winding path '.repeat(400)
+  const card = await open(t, {
+    _v2_tool_name: 'call_tool', tool_id: 'comfyui:flux-schnell', _provider_name: 'ComfyUI',
+    _provider_grantable: true, parameters: { prompt },
+  })
+  for (const name of ['Deny', 'Allow once', 'Always allow ComfyUI']) {
+    await expect(card.getByRole('button', { name, exact: true })).toBeInViewport({ ratio: 1, timeout: 1500 })
+  }
+  const payload = card.getByText(prompt, { exact: true })
+  assert.ok(await payload.evaluate(el => el.parentElement.scrollHeight > el.parentElement.clientHeight))
+  await card.getByText('Always allow ComfyUI').click()
+  await expect(card).toContainText('Allowed all ComfyUI tools')
+})

@@ -1092,7 +1092,7 @@
             <ChatItemWrapper
               :item-id="item.id"
               :sent-at="item.created_at"
-              :class="docked ? 'w-full min-w-0' : ''"
+              :class="docked || isCompact ? 'w-full min-w-0' : ''"
               align="left"
               :show-actions="true"
               @branch="branchFromHere(item.id)" @delete-from-here="deleteFromHere(item.id)"
@@ -1102,7 +1102,7 @@
               <!-- Active: show full interactive UI -->
               <HITLContainer
                 v-if="isActiveHITLRequest(item)"
-                :fit="docked"
+                :fit="docked || isCompact"
                 :chat-id="chat?.id ?? chatId"
                 :request-item-id="item.id"
                 :action="parseHITLAction(item)"

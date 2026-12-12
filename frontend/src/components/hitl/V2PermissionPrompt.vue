@@ -9,8 +9,8 @@
     </svg>
     <div class="min-w-0">
       <div class="text-sm leading-snug truncate">
-        <span class="text-content-muted">{{ response?.stopped ? 'Not run' : response?.approved ? 'Allowed' : response?.interrupted ? 'Canceled' : 'Denied' }}</span>
-        <span class="text-content ml-1.5">{{ response?.approved && !response?.stopped && response?.scope === 'provider' ? `all ${providerName} tools` : displayName }}</span>
+        <span class="text-content-muted">{{ response?.stopped ? 'Not run' : response?.approved ? 'Allowed' : response?.interrupted ? 'Canceled' : 'Denied' }}{{ ' ' }}</span>
+        <span class="text-content">{{ response?.approved && !response?.stopped && response?.scope === 'provider' ? `all ${providerName} tools` : displayName }}</span>
       </div>
       <div
         v-if="providerName"
@@ -57,7 +57,7 @@
     </div>
 
     <!-- Content: call_tool gets rich display -->
-    <div v-if="isCallTool" class="space-y-2">
+    <div v-if="isCallTool" class="space-y-2 max-h-[30vh] overflow-y-auto [overflow-wrap:anywhere]">
       <!-- Input image thumbnails -->
       <div v-if="inputMediaIds.length" class="space-y-2">
         <div class="text-xs font-semibold text-content-secondary">Input images</div>
@@ -79,10 +79,10 @@
       <div v-if="promptText" class="text-sm text-content-muted leading-relaxed">{{ promptText }}</div>
     </div>
 
-    <div v-else-if="!hasCodeReview && toolArgsPreview" class="bg-surface rounded-lg px-3 py-2 text-xs font-mono text-content-muted overflow-x-auto whitespace-pre-wrap break-all">{{ toolArgsPreview }}</div>
+    <div v-else-if="!hasCodeReview && toolArgsPreview" class="bg-surface rounded-lg px-3 py-2 text-xs font-mono text-content-muted max-h-[30vh] overflow-auto whitespace-pre-wrap break-all">{{ toolArgsPreview }}</div>
 
     <!-- Actions -->
-    <div class="flex flex-wrap justify-end gap-3">
+    <div ref="actions" class="flex flex-wrap justify-end gap-3 scroll-mb-4">
       <button
         @click="handleDeny"
         class="px-4 py-2 text-sm text-content-tertiary hover:text-content transition-colors"
@@ -489,7 +489,12 @@ function handleDeny() {
   emit('respond', { approved: false, scope: 'once' })
 }
 
+const actions = ref<HTMLElement | null>(null)
 onMounted(() => {
+  // The transcript can still be using the item's estimated height on insertion.
+  if (actions.value) requestAnimationFrame(() => {
+    requestAnimationFrame(() => actions.value?.scrollIntoView({ block: 'nearest' }))
+  })
   document.addEventListener('click', handleClickOutside)
   // A fixed menu would drift from its button as the chat scrolls.
   window.addEventListener('scroll', closeAllowMenu, true)

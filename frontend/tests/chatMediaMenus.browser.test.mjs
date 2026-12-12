@@ -190,3 +190,16 @@ test('on a phone the collection header stays one compact row with an icon view t
   await expect(collection.locator('[data-tile="1"]')).toBeVisible()
   assert.equal(await toggle.getAttribute('aria-label'), 'Show preview')
 })
+
+test('the newest version action stays above the artwork', async t => {
+  const page = await fixture(t)
+  const stage = page.getByTestId('artifact-stage')
+  const jump = stage.getByRole('button', { name: 'Jump to newest' })
+  const picture = stage.locator('img[alt="Artifact"]')
+  await expect(picture).toBeVisible()
+  const button = await jump.boundingBox()
+  assert.ok(button.y + button.height <= (await picture.boundingBox()).y)
+  await jump.click()
+  await expect(jump).toHaveCount(0)
+  assert.equal(await page.evaluate(() => window.chatMenus.viewed.value), 3)
+})

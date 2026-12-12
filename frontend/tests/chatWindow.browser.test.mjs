@@ -681,3 +681,24 @@ test('paging follows the newest sentinel state when a busy page batches observer
   await expect.poll(() => server.requests.filter(r => r.before != null).length).toBe(1)
   assert.deepEqual(view.errors, [])
 })
+
+test('a live approval fits above the composer in a narrow chat', async t => {
+  const view = await openChat(t, turns(8))
+  await view.page.setViewportSize({ width: 390, height: 700 })
+  view.send('chat_item_created', { item: {
+    id: 100, chat_id: 1, created_at: at, item_type: 'hitl_request',
+    item_metadata: {
+      type: 'v2_tool_permission', node_id: 'call-1', prompt: 'Approve this step',
+      v2_tool_args: {
+        _v2_tool_name: 'call_tool', tool_id: 'comfyui:flux-schnell', _provider_name: 'ComfyUI',
+        _provider_grantable: true, parameters: { prompt: 'A path through the woods. '.repeat(200) },
+      },
+    },
+  } })
+  const card = view.page.locator('[data-item-id="100"]')
+  for (const name of ['Deny', 'Allow once', 'Always allow ComfyUI']) {
+    await expect(card.getByRole('button', { name, exact: true })).toBeInViewport({ ratio: 1 })
+  }
+  assert.ok(await card.evaluate(el => el.scrollWidth <= el.clientWidth))
+  assert.deepEqual(view.errors, [])
+})

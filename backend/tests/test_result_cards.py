@@ -285,3 +285,17 @@ async def test_an_undeclared_serial_loop_has_no_card_and_no_count(db_session, ge
         await sdk._dispatch_tool("mock:gen", prompt=f"segment {n}")
     await sdk._flush_cards()
     assert sdk._cards == [] and sdk._control.progress is None
+
+
+@pytest.mark.parametrize("kind,noun", [("image", "image"), ("video", "video"), ("audio", "audio clip"), (None, "result")])
+def test_card_title_counts_visible_results(kind, noun):
+    from agent.v2.result_cards import ResultCard
+
+    card = ResultCard(total=2)
+    card.kind = kind
+    assert card.default_title() == f"2 {noun}s"
+    card.slots[0].status = "failed"
+    card.slots[1].status = "cancelled"
+    assert card.display_data()["title"] == card.summary()["title"] == f"1 {noun}"
+    card.stream = True
+    assert card.default_title() == noun.capitalize() + "s"

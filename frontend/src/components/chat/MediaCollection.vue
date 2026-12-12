@@ -466,7 +466,7 @@ onBeforeUnmount(() => {
         <span class="truncate text-[12px] font-semibold text-content">{{ title || 'Images' }}</span>
         <span class="flex-shrink-0 rounded-full border border-accent/40 px-1.5 py-px text-[9px] font-medium text-accent">in panel</span>
       </span>
-      <span class="block font-mono text-[11px] tabular-nums text-content-muted">{{ count }} images</span>
+      <span class="block font-mono text-[11px] tabular-nums text-content-muted">{{ count }} {{ count === 1 ? 'image' : 'images' }}</span>
     </span>
   </button>
 

@@ -37,7 +37,7 @@
     <!-- Progress (during generation) -->
     <div v-if="displayData.status === 'generating'" class="ml-11">
       <div class="flex items-center justify-between text-xs text-content-tertiary mb-1.5">
-        <span>Generating {{ displayData.total_cells }} images...</span>
+        <span>Generating {{ displayData.total_cells }} {{ displayData.total_cells === 1 ? 'image' : 'images' }}...</span>
         <span>{{ displayData.completed_cells }} / {{ displayData.total_cells }}</span>
       </div>
       <ProgressBar :value="progressPercent" :hue="dotClass('running')" />
@@ -56,7 +56,7 @@
         View Grid
       </button>
       <span class="ml-3 text-xs text-content-muted">
-        {{ displayData.total_cells }} images generated
+        {{ displayData.total_cells }} {{ displayData.total_cells === 1 ? 'image' : 'images' }} generated
       </span>
     </div>
 

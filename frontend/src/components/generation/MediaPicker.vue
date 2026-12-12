@@ -807,7 +807,7 @@
     </div>
     <!-- Min items validation message -->
     <div v-else-if="items.length + elementImageCount < minItems" class="text-xs text-yellow-500/70">
-      Add at least {{ minItems }} {{ accept === 'image' ? 'images' : accept === 'audio' ? 'audio files' : 'videos' }}
+      Add at least {{ minItems }} {{ accept === 'audio' ? 'audio file' : accept === 'image' ? 'image' : 'video' }}{{ minItems === 1 ? '' : 's' }}
     </div>
 
     <!-- Loading indicator: absolute overlay so it never reflows the layout -->
