@@ -1212,29 +1212,7 @@ class JsonRpcProvider(ToolProvider):
                 if isinstance(murl, str) and (murl.startswith("http://") or murl.startswith("https://")):
                     self._management_url = murl
 
-            # Send registration response. preview_frames advertises that this
-            # host understands in-flight preview frames at all; whether it
-            # wants them for a given job rides on tools.execute.
-            response = {
-                "jsonrpc": "2.0",
-                "result": {
-                    "session_id": str(uuid.uuid4()),
-                    "stp_version": "1.1",
-                    "host_version": "1.0.0",
-                    "capabilities": {
-                        "parameter_options": True,
-                        "media_sidecars": True,
-                        "preview_frames": True,
-                        # We accept needs_setup tools on the wire (and drop
-                        # them at ingestion — not-ready tools are unavailable
-                        # everywhere in Stimma; the provider's manager UI owns
-                        # setup).
-                        "tool_status": True,
-                    },
-                },
-                "id": message.get("id"),
-            }
-
+            response = _registration_response(message.get("id"))
             await self._transport.send(response)
 
             # Start message handler AFTER registration handshake
@@ -2126,6 +2104,26 @@ class TestConnectionResult:
     server: Optional[str] = None
 
 
+def _registration_response(request_id):
+    # A probe and the following persistent connection share the same host
+    # capabilities. Switching tool_status forces ComfyUI to rebuild its catalog.
+    return {
+        "jsonrpc": "2.0",
+        "result": {
+            "session_id": str(uuid.uuid4()),
+            "stp_version": "1.1",
+            "host_version": "1.0.0",
+            "capabilities": {
+                "parameter_options": True,
+                "media_sidecars": True,
+                "preview_frames": True,
+                "tool_status": True,
+            },
+        },
+        "id": request_id,
+    }
+
+
 async def test_provider_connection(
     provider_type: str,
     command: Optional[str] = None,
@@ -2269,16 +2267,7 @@ async def test_provider_connection(
         )
         provider_version = params.get("version")
 
-        # Send registration response to complete handshake
-        response = {
-            "jsonrpc": "2.0",
-            "result": {
-                "session_id": str(uuid.uuid4()),
-                "stimma_version": "1.0.0",
-            },
-            "id": message.get("id"),
-        }
-        await transport.send(response)
+        await transport.send(_registration_response(message.get("id")))
 
         # Request tool list to get tool count
         tool_count = None
@@ -2292,14 +2281,19 @@ async def test_provider_connection(
             }
             await transport.send(list_request)
 
-            # Wait for response
-            list_response = await asyncio.wait_for(
-                transport.receive(),
-                timeout=5.0,
-            )
-            if list_response and "result" in list_response:
-                tools = list_response["result"].get("tools", [])
-                tool_count = len(tools)
+            # State and queue notifications can precede the reply. Closing
+            # on one of them abandons discovery while the next client connects.
+            async with asyncio.timeout(5.0):
+                while True:
+                    reply = await transport.receive()
+                    if reply is None:
+                        break
+                    if reply.get("id") != request_id or "method" in reply:
+                        continue
+                    if "result" in reply:
+                        tools = reply["result"].get("tools", [])
+                        tool_count = sum(tool.get("status") != "needs_setup" for tool in tools)
+                    break
         except Exception:
             # Tool listing is optional - connection still succeeded
             pass

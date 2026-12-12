@@ -37,7 +37,7 @@ class FakeSocket {
 // availability, drag targets), the top bar's provider manager, and Home under
 // a KeepAlive like App.vue. The tool route opens the real ToolView.
 const router = createRouter({ history: createMemoryHistory(), routes: [
-  { path: '/', component: HomeView },
+  { path: '/', name: 'home', component: HomeView },
   { path: '/tools/:fullToolId(.*)', name: 'tool', component: ToolView, props: true },
   { path: '/elsewhere', component: { render: () => h('div', { id: 'elsewhere' }, 'Elsewhere') } },
 ] })

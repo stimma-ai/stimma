@@ -81,6 +81,9 @@ async function openComfyGuide() {
   }
 }
 
+// The save writes config before the watcher publishes it in settings.
+const pendingAdds = new Map<string, ToolProviderConfig & { tool_count: number | null }>()
+let loadVersion = 0
 const comfy = computed(() => providers.value.find(provider => isComfyUIProvider(provider) && provider.enabled !== false) || null)
 const comfyLine = computed(() => {
   const provider = comfy.value
@@ -91,9 +94,13 @@ const comfyLine = computed(() => {
 const stpAdded = computed(() => providers.value.filter(provider => addedHere.value.includes(provider.id)))
 
 async function loadProviders() {
+  const version = ++loadVersion
   try {
     const settings = await fetchSettings()
-    providers.value = settings?.tool_providers || []
+    if (version !== loadVersion) return
+    const current = settings?.tool_providers || []
+    for (const provider of current) pendingAdds.delete(provider.id)
+    providers.value = [...current, ...pendingAdds.values()]
   } catch {
     // The rows still offer to connect.
   }
@@ -107,14 +114,15 @@ async function add(config: ToolProviderConfig, toolCount: number | null) {
     await loadProviders()
     if (!providers.value.some(provider => provider.id === config.id && provider.url === config.url)) throw error
   }
-  // Shown connected at once; the list catches up with the server's copy.
-  providers.value = [...providers.value.filter(provider => provider.id !== config.id), { ...config, enabled: true, status: 'connected', tool_count: toolCount }]
+  const saved = { ...config, tool_count: toolCount }
+  pendingAdds.set(config.id, saved)
+  providers.value = [...providers.value.filter(provider => provider.id !== config.id), saved]
   emit('changed')
   void loadProviders()
 }
 
 async function addComfy() {
-  if (comfyChecking.value) return
+  if (comfyChecking.value || comfy.value) return
   comfyChecking.value = true
   comfyFailure.value = null
   const url = comfyUIStpUrl(comfyAddress.value)
@@ -230,7 +238,7 @@ onUnmounted(() => {
             <div class="text-[14px] font-semibold text-content">ComfyUI</div>
             <div class="truncate text-xs text-content-tertiary">{{ comfyLine }}</div>
           </div>
-          <span v-if="comfy" class="flex items-center gap-1.5 text-xs font-medium text-green-400"><span class="h-2 w-2 rounded-full bg-green-500" />Connected</span>
+          <span v-if="comfy" role="status" class="flex items-center gap-1.5 text-xs font-medium text-green-400"><span class="h-2 w-2 rounded-full bg-green-500" />{{ comfy.status === 'connected' ? 'Connected' : 'Added' }}</span>
         </div>
         <template v-if="!comfy">
           <p class="mt-3 pl-[52px] text-xs leading-relaxed text-content-secondary compact:pl-0" data-testid="setup-comfy-extension">

@@ -267,6 +267,20 @@ class TestCheckProviderHealth:
 
 
 class TestAddRemoveProvider:
+    async def test_initial_disconnect_already_scheduled_a_retry(self):
+        mgr = JsonRpcProviderManager()
+        retry = asyncio.get_running_loop().create_future()
+
+        async def fail_connect(provider_id):
+            mgr._providers[provider_id].restart_task = retry
+            return False
+
+        mgr._connect_provider = fail_connect
+        mgr._restart_provider = AsyncMock()
+        assert not await mgr.add_provider({"id": "p", "type": "websocket"})
+        assert mgr._providers["p"].restart_task is retry
+        retry.cancel()
+
     async def test_auth_refresh_can_block_connection_attempt(self):
         mgr = JsonRpcProviderManager()
         refresh = AsyncMock(return_value=False)

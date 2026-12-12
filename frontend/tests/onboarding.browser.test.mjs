@@ -44,6 +44,7 @@ async function boot(t, { served = [], failing = {}, profileDelayMs = 300, sessio
     inputs: [],
     seenPosts: 0,
     toolCreates: [],
+    delayProvider: false,
     folderPatches: [],
     polls: 0,
   }
@@ -79,7 +80,7 @@ async function boot(t, { served = [], failing = {}, profileDelayMs = 300, sessio
     if (path.endsWith('/settings/tool-providers') && method === 'POST') {
       const body = request.postDataJSON()
       state.toolCreates.push(body)
-      state.toolProviders.push({ ...body, enabled: true, status: 'connected', tool_count: 14 })
+      if (!state.delayProvider) state.toolProviders.push({ ...body, enabled: true, status: 'connected', tool_count: 14 })
       return route.fulfill({ json: body })
     }
     if (path.endsWith('/ai/connections/')) return route.fulfill({ json: { headless, connections: state.plans } })
@@ -460,6 +461,19 @@ test('ComfyUI: one button checks the address and adds it', async t => {
   await expect(row).toContainText('Connected')
   await expect(row).toContainText('renderbox:8188 · 14 workflows ready')
   assert.deepEqual(state.toolCreates, [{ id: 'comfyui', name: 'ComfyUI', type: 'websocket', url: 'ws://renderbox:8188/stp-v1' }])
+})
+
+test('ComfyUI: a stale settings read after save keeps the confirmation and prevents another add', async t => {
+  const { page, state } = await boot(t)
+  state.delayProvider = true
+  await page.getByTestId('setup-skip').click()
+  await page.getByTestId('setup-comfy-address').fill('renderbox:8188')
+  await page.getByTestId('setup-comfy-add').dblclick()
+  const row = page.getByTestId('setup-comfy')
+  await expect(row.getByRole('status')).toHaveText('Added')
+  await expect(row).toContainText('renderbox:8188')
+  await expect(page.getByTestId('setup-comfy-add')).toHaveCount(0)
+  assert.equal(state.toolCreates.length, 1)
 })
 
 test('ComfyUI: says to install the Stimma extension, and says so again when ComfyUI answers without it', async t => {

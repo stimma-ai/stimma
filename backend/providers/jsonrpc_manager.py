@@ -692,7 +692,8 @@ class JsonRpcProviderManager:
         if not success:
             state = self._providers.get(provider_id)
             provider_type = config.get('type', 'stdio')
-            if state and provider_type == 'websocket':
+            # Closing the failed socket can already have scheduled a retry.
+            if state and provider_type == 'websocket' and (not state.restart_task or state.restart_task.done()):
                 log.info("starting immediate retry for failed websocket provider", provider_id=provider_id)
                 state.restart_task = asyncio.create_task(self._restart_provider(provider_id))
 
