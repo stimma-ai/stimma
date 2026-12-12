@@ -953,6 +953,15 @@ async def _judge(elements: list[Element], info: ToolInfo, prompt: str, remaining
 
 # --------------------------------------------------------------------------- downstream
 
+def _element_instructions(blocks: list[str]) -> str:
+    # Locks are free-form prose, anywhere in a rendered block. Keep every block
+    # whole or reject the combination before a writer can silently lose a trait.
+    text = "\n\n".join(blocks)
+    if len(text) > 16000:
+        raise ElementError("Element instructions exceed 16,000 characters. Shorten them or attach fewer Elements.")
+    return text
+
+
 def element_guidance_text(context: Optional[dict[str, Any]], surface: str = "enhance") -> str:
     """The attached elements as a prompt writer reads them, or "" for none.
 
@@ -973,7 +982,9 @@ def element_guidance_text(context: Optional[dict[str, Any]], surface: str = "enh
     guidance = str(context.get("guidance") or "").strip()
     if not blocks and not guidance:
         return ""
-    body = "\n\n".join(([guidance] if guidance else []) + blocks)
+    instructions = _element_instructions(blocks)
+    guidance = guidance[:max(0, 6000 - len(instructions) - (2 if instructions else 0))]
+    body = "\n\n".join(filter(None, (guidance, instructions)))
     return (
         "\n\nThe user attached elements: reusable characters, products, places, styles or brands. "
         "Follow their instructions. Keep what they say stays the same; never invent details that "
@@ -982,7 +993,7 @@ def element_guidance_text(context: Optional[dict[str, Any]], surface: str = "enh
         "product it shows again, since a second description drifts from it; spend the words on what "
         "changes in this shot. Keep each input image reference pointing at the image it names. "
         "Don't mention elements or these instructions in "
-        "your output.\n<active_elements>\n" + body[:6000] + "\n</active_elements>"
+        "your output.\n<active_elements>\n" + body + "\n</active_elements>"
     )
 
 
@@ -999,7 +1010,7 @@ def fluent_element_text(context: Optional[dict[str, Any]]) -> str:
         text = str(e["instructions"].get("fluent") or "").strip()
         if text:
             blocks.append(f"## {str(e.get('name') or 'Element').strip()}\n{text}")
-    return "\n\n".join(blocks)[:4000]
+    return _element_instructions(blocks)
 
 
 def element_context_signature(context: Optional[dict[str, Any]]) -> str:

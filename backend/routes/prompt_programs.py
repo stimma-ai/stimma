@@ -68,6 +68,10 @@ def program_http_error(e: Exception, failed: str = "program_failed") -> Optional
     from prompt_programs.program import ProgramError, model_failure
     from prompt_programs.reader import ReaderFailed
 
+    from elements.bundle import ElementError
+
+    if isinstance(e, ElementError):
+        return HTTPException(status_code=422, detail={"code": failed, "message": str(e)})
     if isinstance(e, ReaderFailed):
         return HTTPException(status_code=424, detail={"code": e.code, "message": str(e)})
     e = model_failure(e) or e

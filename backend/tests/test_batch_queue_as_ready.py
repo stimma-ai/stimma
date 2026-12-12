@@ -9,6 +9,7 @@ import asyncio
 import json
 from unittest.mock import AsyncMock, patch
 
+import pytest
 from fastapi import HTTPException
 
 import routes.prompt_enhancement as pe
@@ -199,3 +200,57 @@ async def test_a_failed_child_job_is_announced_like_a_failed_job(generation_app,
     closed = next(data for event, data in ws.broadcasts if event == "batch_completed")
     assert closed["status"] == "failed"
     assert closed["total"] == 1
+
+
+@pytest.mark.parametrize("route", ["submit", "submit-batch", "submit-media-batch"])
+async def test_cancel_pending_during_prompt_writing(route, generation_client, generation_db_session):
+    queue, queued, _ = _queue()
+    payload = _submit(await _three_item_set(generation_db_session), ENHANCE)
+    payload["client_ref"] = f"pending-{route}"
+    if route != "submit-batch":
+        del payload["parameters"]["input_image"]
+    if route == "submit-media-batch":
+        async with generation_db_session() as session:
+            image = await create_media_item(session, file_format="png")
+        payload.update(tool_id="test:upscale-image:test-upscale", task_type="upscale-image",
+                       batch_input={"field": "input_images", "media_ids": [image.id]})
+
+    writing = asyncio.Event()
+    release = asyncio.Event()
+
+    async def write(parameters, **kwargs):
+        writing.set()
+        await release.wait()
+        return parameters
+
+    with (
+        patch("generation_queue.get_generation_queue", return_value=queue),
+        patch("routes.generation._apply_generation_prompt_pipeline", side_effect=write),
+    ):
+        submit = asyncio.create_task(generation_client.post(f"/api/generate/{route}", json=payload))
+        try:
+            await asyncio.wait_for(writing.wait(), 5)
+            cancel = await generation_client.post("/api/generate/cancel-pending", json={"client_ref": payload["client_ref"]})
+            assert cancel.status_code == 200
+        finally:
+            release.set()
+        response = await submit
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == "Generation cancelled"
+    assert not queued
+    queue.submit_job.assert_not_called()
+    queue.submit_failed_batch_job.assert_not_called()
+
+
+async def test_cancel_overtaking_submit_is_scoped_to_profile(generation_client):
+    from routes import generation
+
+    ref = "pending-before-submit"
+    with patch.object(generation, "get_current_profile", return_value="one"):
+        response = await generation_client.post("/api/generate/cancel-pending", json={"client_ref": ref})
+        assert response.status_code == 200
+    with patch.object(generation, "get_current_profile", return_value="two"):
+        generation._pending_guard(ref)()
+    with patch.object(generation, "get_current_profile", return_value="one"):
+        with pytest.raises(HTTPException, match="Generation cancelled"):
+            generation._pending_guard(ref)()

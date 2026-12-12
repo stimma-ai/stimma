@@ -29,6 +29,7 @@
  */
 
 import axios from 'axios'
+import { addToast } from './useToasts'
 import { computed, inject, nextTick, onUnmounted, provide, ref, watch, type InjectionKey, type Ref } from 'vue'
 import { getCurrentProfileId, useProfile } from './useProfile'
 import { makeStorageKey } from '../utils/storageKeys'
@@ -182,7 +183,7 @@ export function useToolElements(opts: ToolElementsOptions) {
   let applying = false
   let generation = 0
   // The inputs (inputKey) the current plan, and the request in flight, were made for.
-  let planKey: string | null = null
+  const planKey = ref<string | null>(null)
   let inflightKey: string | null = null
 
   function write(next: ElementsPrefs) {
@@ -465,7 +466,7 @@ export function useToolElements(opts: ToolElementsOptions) {
         apply({ mode: 'deterministic', key: '', selected_refs: [], selected_loras: [], resolved_guidance: '', warnings: [], elements: [] })
       }
       plan.value = null
-      planKey = null
+      planKey.value = null
       working.value = false
       return null
     }
@@ -476,16 +477,16 @@ export function useToolElements(opts: ToolElementsOptions) {
     const request = (async () => {
       try {
         const { data } = await axios.post('/api/elements/resolve', body, { profileId: ownerProfileId() ?? '' } as any)
-        if (isInactive() || gen !== generation) return plan.value   // the inputs moved on; Run's gate asks again
+        if (isInactive() || gen !== generation || inputKey() !== key) return null   // the inputs moved on; Run's gate asks again
         apply(data as ResolutionPlan)
-        planKey = key
+        planKey.value = key
         if ((data as ResolutionPlan).warnings?.length) console.info('[elements]', (data as ResolutionPlan).warnings.join(' '))
         return data as ResolutionPlan
       } catch (e) {
         // Resolving never blocks a run: the images stay as they are.
         console.warn('[elements] resolve failed', e)
-        if (!isInactive() && gen === generation) planKey = key
-        return plan.value
+        if (!isInactive() && gen === generation) planKey.value = null
+        return null
       } finally {
         if (gen === generation) {
           working.value = false
@@ -510,7 +511,7 @@ export function useToolElements(opts: ToolElementsOptions) {
   function resolveIfNeeded() {
     if (isInactive() || holds.held()) return
     const key = inputKey()
-    if (key === planKey) {
+    if (key === planKey.value) {
       if (inflight && inflightKey !== key) invalidate()
       return
     }
@@ -546,14 +547,23 @@ export function useToolElements(opts: ToolElementsOptions) {
       if (holds.held()) await waitForHolds()
       if (isInactive() || !prefs.value.attached.length || !opts.toolId()) return null
       const key = inputKey()
-      if (key === planKey) {
+      if (key === planKey.value && plan.value?.mode !== 'fallback') {
         if (timer) { clearTimeout(timer); timer = null }
         if (inflight && inflightKey !== key) invalidate()
         return plan.value
       }
-      await (inflight && inflightKey === key ? inflight : resolveNow())
+      const result = await (inflight && inflightKey === key ? inflight : resolveNow())
+      // A fallback is safe for these inputs, but the next Run should try the assistant again.
+      if (result?.mode === 'fallback' && !isInactive() && inputKey() === key) {
+        addToast(result.warnings?.join(' ') || 'Using the main Element images because the assistant was unavailable.', 'warning')
+        return result
+      }
+      if (!result && !isInactive() && inputKey() === key && !inflight) break
     }
-    return plan.value
+    if (isInactive()) return null
+    if (planKey.value === inputKey()) return plan.value
+    if (prefs.value.attached.length) addToast('Couldn’t refresh Elements. Running without their prompt instructions.', 'warning')
+    return null
   }
 
   // Immediate on attach/detach, checks, the tool and the user's image count (what they own
@@ -590,9 +600,16 @@ export function useToolElements(opts: ToolElementsOptions) {
 
   // --- what Run and the agent read --------------------------------------------------------------
 
+  // Keep image choices available while refreshing, but never send prose for old inputs.
+  const writerPlan = computed(() => {
+    if (!plan.value || planKey.value !== inputKey()) return null
+    const ids = new Set(prefs.value.attached.map(a => a.asset_id))
+    return { ...plan.value, elements: plan.value.elements.filter(e => ids.has(e.asset_id)) }
+  })
+
   /** What the prompt writers read (promptOptions.elementContext). */
   function elementContext(numberImages = false) {
-    const current = plan.value
+    const current = writerPlan.value
     if (!current || !current.elements.length) return null
     // A deterministic plan can have no prose guidance. The Ideogram writer
     // still needs to associate names with the checked images in submit order.
@@ -612,7 +629,7 @@ export function useToolElements(opts: ToolElementsOptions) {
 
   /** What Fluent's variant writer keeps to: each element's own instructions, no per-prompt guidance. */
   function fluentContext() {
-    const current = plan.value
+    const current = writerPlan.value
     if (!current || !current.elements.length) return null
     return { elements: current.elements.map(e => ({ name: e.name, instructions: { fluent: e.instructions?.fluent || '' } })) }
   }
@@ -632,7 +649,7 @@ export function useToolElements(opts: ToolElementsOptions) {
       const carriers: string[] = []
       if (refs.length) carriers.push('refs')
       if (loras.length || current?.selected_loras.some(l => l.element_asset_id === a.asset_id && enabled.has(l.path))) carriers.push('lora')
-      if (enhanceOn && current?.elements.some(e => e.asset_id === a.asset_id && (e.instructions?.enhance || '').trim())) carriers.push('prompt')
+      if (enhanceOn && writerPlan.value?.elements.some(e => e.asset_id === a.asset_id && (e.instructions?.enhance || '').trim())) carriers.push('prompt')
       // The user's unchecks travel with the output, so Remix leaves them unchecked.
       const unchecked = p.images.filter(c => c.element_asset_id === a.asset_id && c.state === 'off').map(c => c.key)
       return { asset_id: a.asset_id, revision_id: a.revision_id ?? null, carrier: carriers.join(',') || null, refs, loras, unchecked }
@@ -641,7 +658,7 @@ export function useToolElements(opts: ToolElementsOptions) {
 
   /** For the tool's agent: what's attached, what each put on, and the instructions it follows. */
   function agentState() {
-    const current = plan.value
+    const current = writerPlan.value
     if (!prefs.value.attached.length) return null
     return {
       guidance: guidance(current),
@@ -687,7 +704,7 @@ export function useToolElements(opts: ToolElementsOptions) {
   /** A hop or Remix starts landing: resolve once, when every handoff has called endRestore(). */
   function holdForHandoff(): number {
     if (timer) { clearTimeout(timer); timer = null }
-    planKey = null
+    planKey.value = null
     if (inflight) invalidate()
     return holds.take()
   }
@@ -699,7 +716,7 @@ export function useToolElements(opts: ToolElementsOptions) {
     setList(list)
     write({ attached: attachedList, images, loras: keep })
     // It picks again, even for the same inputs, once its handoff releases its hold.
-    planKey = null
+    planKey.value = null
     if (inflight) invalidate()
     if (!holds.held()) schedule(true, true)
   }

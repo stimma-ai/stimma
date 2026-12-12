@@ -922,3 +922,52 @@ for (const theme of ['dark', 'light']) test(`descent: a region’s box picks it 
   await card.locator('[data-heritage="Korean"]').click()
   await shot(`descent-inside-${theme}`)
 })
+
+for (const [pinned, shared] of [[true, false], [false, false], [true, true]]) {
+  test(`Drop and Undo a custom option (pinned=${pinned}, generated=${shared}) preserves later edits`, async t => {
+    const text = shared ? LIGHTS[0] : 'burnished sunrise'
+    const run = { key: 'k0', version: 'slots-3', draws: [{ id: 'light', value: text, about: 'light', pool: 'pool_light' }] }
+    const { page, calls, mark } = await open(t, { start: 'lit by <light>', run })
+    await expect(mark(1)).toHaveAttribute('data-slot-look', 'varying')
+    await page.evaluate(({ text, pinned }) => {
+      window.options().programChoices = { light: { add: [text], ...(pinned ? { values: [text] } : {}) } }
+    }, { text, pinned })
+    const tile = page.locator('[data-results] .job-tile').first()
+    await tile.hover()
+    await tile.locator('[data-use-button]').click()
+    await page.locator('[data-use-row="light"]').hover()
+    await page.locator('[data-drop-part="light"]').click()
+    const undo = page.locator('[data-undo-drop="light"]')
+    await expect(undo).toBeVisible()
+    assert.deepEqual(await page.evaluate(() => window.options().programChoices ?? {}), {})
+    await page.evaluate(() => {
+      window.options().variety = 0.99
+      window.options().programChoices = { light: { add: ['later'], values: ['later'] } }
+    })
+    await undo.click()
+    await expect.poll(() => page.evaluate(() => window.options().programChoices.light)).toEqual({
+      add: ['later', text], values: pinned ? ['later', text] : ['later'],
+    })
+    const expected = shared ? [text] : []
+    assert.deepEqual(calls.remove.map(r => r.text), expected)
+    assert.deepEqual(calls.unremove.map(r => r.text), expected)
+  })
+}
+
+test('Drop keeps Undo for the original pool when settings change during removal', async t => {
+  const run = { key: 'k0', version: 'slots-3', draws: [{ id: 'light', value: LIGHTS[0], about: 'light', pool: 'pool_light' }] }
+  const { page, calls, mark } = await open(t, { start: 'lit by <light>', run })
+  await expect(mark(1)).toHaveAttribute('data-slot-look', 'varying')
+  const tile = page.locator('[data-results] .job-tile').first()
+  await tile.hover()
+  await tile.locator('[data-use-button]').click()
+  await page.route('**/prompt-programs/remove-variant', async route => {
+    await page.evaluate(() => { window.options().variety = 0.99 })
+    await route.fallback()
+  })
+  await page.locator('[data-use-row="light"]').hover()
+  await page.locator('[data-drop-part="light"]').click()
+  await page.locator('div.pointer-events-auto').filter({ hasText: 'dropped' }).getByRole('button', { name: 'Undo' }).click({ timeout: 5000 })
+  await expect.poll(() => calls.unremove.length).toBe(1)
+  assert.deepEqual(calls.unremove, calls.remove)
+})

@@ -74,7 +74,7 @@ export function lineageMediaId(i: { mediaId?: number; _videoSource?: { mediaId?:
 // All picked images in payload order: the primary input slot first, then any
 // inpaint reference images (target = input_images[0], refs after), then the attached
 // elements' checked images, so "image 1" is always the user's own first image.
-function allPickedImages(s: PayloadBuilderState) {
+function allPickedImages(s: Pick<PayloadBuilderState, 'globalPrefs' | 'elementImages'>) {
   return [...s.globalPrefs.inputImages, ...(s.globalPrefs.inpaintRefImages ?? []), ...(s.elementImages ?? [])]
 }
 
@@ -365,7 +365,7 @@ export function extractParameters(config: PayloadBuilderConfig, state: PayloadBu
  */
 export function getPreUploadTasks(
   config: PayloadBuilderConfig,
-  state: PayloadBuilderState
+  state: Pick<PayloadBuilderState, 'globalPrefs' | 'maskDataUrl' | 'elementImages'>
 ): Array<() => Promise<PreUploadResult>> {
   const tasks: Array<() => Promise<PreUploadResult>> = []
   const props = config.tool.parameter_schema?.properties || {}

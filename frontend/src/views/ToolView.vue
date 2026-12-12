@@ -5886,6 +5886,7 @@ function handlePromptStage(data: any) {
 type SubmitJobResult = {
   submitted: boolean
   declineReservation: boolean
+  stopRun?: boolean
 }
 
 function isForeverSubmissionCurrent(options: ForeverSubmitOptions): boolean {
@@ -5986,6 +5987,10 @@ async function submitJob(options: ForeverSubmitOptions = {}): Promise<SubmitJobR
     if (!result.submitted) tile?.close()
     submitted = result.submitted || submitted
     declineReservation = result.declineReservation
+    if (result.stopRun) {
+      for (const remaining of tiles.slice(i + 1)) remaining.close()
+      break
+    }
   }
   return { submitted, declineReservation }
 }
@@ -5999,10 +6004,13 @@ function recordUnsubmittedForeverWork(options: ForeverSubmitOptions) {
 }
 
 async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJobResult> {
+  let runTile = options.runTile
+  const tileCancelled = () => !!runTile && jobsManager.wasPendingJobCancelled(runTile.id)
+  const shouldSubmit = () => !tileCancelled() && isForeverSubmissionCurrent(options)
   if (!tool.value || !canSubmit.value) {
     return noSubmit(options)
   }
-  if (!isForeverSubmissionCurrent(options)) return noSubmit(options, false)
+  if (!shouldSubmit()) return noSubmit(options, tileCancelled())
 
   submissionError.value = null
   submissionErrorCode.value = null
@@ -6012,10 +6020,43 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
     modelParams.value.seed = generateRandomSeed()
   }
 
-  // Attached elements: the run waits for the plan for the prompt as it is now, so the
-  // images and LoRAs it reads below are never stale.
+  const builderConfig: PayloadBuilderConfig = {
+    tool: tool.value as any,
+    generatorInstanceId,
+    autoDeleteDuration: autoDeleteDuration.value,
+    projectId: projectScopeId.value,
+  }
+
+  // Execute pre-upload tasks (e.g., mask upload for inpaint)
+  const uploadResults: Record<string, any> = {}
+  const mask = maskDataUrl.value
+  const maskTarget = globalPrefs.value.inputImages?.[0]?.path
+  const preUploadTasks = getPreUploadTasks(builderConfig, {
+    globalPrefs: globalPrefs.value as PayloadBuilderState['globalPrefs'],
+    maskDataUrl: mask,
+  })
+
+  for (const task of preUploadTasks) {
+    if (!shouldSubmit()) return noSubmit(options, tileCancelled())
+    try {
+      Object.assign(uploadResults, await task())
+    } catch (err: any) {
+      if (!shouldSubmit()) return noSubmit(options, tileCancelled())
+      console.error('Pre-upload task failed:', err)
+      submissionError.value = err.response?.data?.detail || 'Upload failed'
+      return noSubmit(options)
+    }
+  }
+  if (!shouldSubmit()) return noSubmit(options, tileCancelled())
+
+  // An Element can be detached while a paint layer uploads. Resolve after uploads
+  // and capture its images, LoRAs and writer instructions without another await.
   await toolElements.ensureResolved()
-  if (!isForeverSubmissionCurrent(options)) return noSubmit(options, false)
+  if (!shouldSubmit()) return noSubmit(options, tileCancelled())
+  if (mask !== maskDataUrl.value || (mask && maskTarget !== globalPrefs.value.inputImages?.[0]?.path)) {
+    addToast('The mask or its image changed. Run again to use the updated mask.', 'warning')
+    return { ...noSubmit(options), stopRun: true }
+  }
   // The fresh plan may have taken away images the run needed (an element's only pick).
   if (!canSubmit.value || (elementRefsAllowed() && !globalPrefs.value.batchMode
     && (tool.value.parameter_schema?.required || []).includes('input_images') && !hasVideoFrames.value
@@ -6037,30 +6078,6 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
     // When the size follows the first image's shape, that image is the frame.
     sizeFrame: resolutionPolicy.value.followShape && !!drivingImage.value && !outputsVideo.value,
   }
-
-  const builderConfig: PayloadBuilderConfig = {
-    tool: tool.value as any,
-    generatorInstanceId,
-    autoDeleteDuration: autoDeleteDuration.value,
-    projectId: projectScopeId.value,
-  }
-
-  // Execute pre-upload tasks (e.g., mask upload for inpaint)
-  const uploadResults: Record<string, any> = {}
-  const preUploadTasks = getPreUploadTasks(builderConfig, builderState)
-
-  for (const task of preUploadTasks) {
-    if (!isForeverSubmissionCurrent(options)) return noSubmit(options, false)
-    try {
-      Object.assign(uploadResults, await task())
-    } catch (err: any) {
-      if (!isForeverSubmissionCurrent(options)) return noSubmit(options, false)
-      console.error('Pre-upload task failed:', err)
-      submissionError.value = err.response?.data?.detail || 'Upload failed'
-      return noSubmit(options)
-    }
-  }
-  if (!isForeverSubmissionCurrent(options)) return noSubmit(options, false)
 
   // Build captured state from schema
   const capturedState = buildCapturedState(builderConfig, builderState, uploadResults)
@@ -6142,8 +6159,7 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
   )
   // A Fluent run brought its tile from the click (submitJob). The submit names its tile
   // (client_ref), so the job it queues retires this tile and no other.
-  const runTile = options.runTile
-    ?? (needsEnhancing ? openRunTile(null, prompt, capturedState.parameters || {}) : null)
+  if (!runTile && needsEnhancing) runTile = openRunTile(null, prompt, capturedState.parameters || {})
   // The tile says which step its prompt is on (Direct's too).
   if (runTile) {
     setTileStage(runTile, firstStage({
@@ -6164,8 +6180,6 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
     // Forever mode counts its own failures and says so.
     else if (options.foreverSessionId == null) addToast(message, 'error', 8000)
   }
-  // The tile was cancelled after its submit went out: the job it queued is cancelled.
-  const tileCancelled = () => !!runTile && jobsManager.wasPendingJobCancelled(runTile.id)
 
   // Media-batch: run the tool once per item in the batched slot.
   if (globalPrefs.value.batchMode) {
@@ -6227,7 +6241,7 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
         prep: Object.keys(prep).length ? prep : undefined,
         prompt_metadata: promptMetadata,
       }),
-      shouldSubmit: () => isForeverSubmissionCurrent(options),
+      shouldSubmit,
       onCancelled: () => {
         removePendingEnhancementJob()
         clearForeverBatchSubmit()
@@ -6307,7 +6321,7 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
         prompt_metadata: promptMetadata,
         // Let backend generate smart title from input set info
       }),
-      shouldSubmit: () => isForeverSubmissionCurrent(options),
+      shouldSubmit,
       onCancelled: () => {
         removePendingEnhancementJob()
         clearForeverBatchSubmit()
@@ -6354,7 +6368,7 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
         },
         prompt_metadata: promptMetadata,
       }),
-      shouldSubmit: () => isForeverSubmissionCurrent(options),
+      shouldSubmit,
       onCancelled: removePendingEnhancementJob,
       onSubmitted: (job) => {
         if (tileCancelled() && job?.job_id != null) void jobsManager.cancelJob(job.job_id)

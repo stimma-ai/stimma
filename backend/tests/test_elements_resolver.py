@@ -432,3 +432,19 @@ async def test_resolve_route_rejects_malformed_overrides(client):
     from elements.resolver import Overrides
     assert Overrides.parse({"pinned_refs": 42, "excluded_refs": None}).pinned_refs == []
     assert Overrides.parse("nonsense").user_ref_count == 0
+
+
+@pytest.mark.parametrize("writer", [fluent_element_text, element_guidance_text])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_element_locks_survive_long_instructions_and_optional_guidance(writer, reverse):
+    elements = [
+        {"name": name, "instructions": {"enhance": text, "fluent": text}}
+        for name, text in [("A", "x" * 6000 + "LOCK_A"), ("B", "LOCK_B")]
+    ]
+    if reverse:
+        elements.reverse()
+    text = writer({"elements": elements, "guidance": "optional" * 1000})
+    assert "LOCK_A" in text and "LOCK_B" in text
+    assert "optional" not in text
+    with pytest.raises(ValueError, match="Shorten"):
+        writer({"elements": elements * 3})

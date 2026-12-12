@@ -97,9 +97,8 @@ import FluentIcon from '../icons/FluentIcon.vue'
 import { useAnchoredMenuPosition } from '../../composables/useContextMenuPosition'
 import { addToast } from '../../composables/useToasts'
 import { flashSlot } from '../../composables/slotFlash'
-import { addValue, cap, keptPieces } from '../../utils/programChoices'
+import { cap, keptPieces } from '../../utils/programChoices'
 import { imageParts, undoUse, usedState, type Facet, type ImagePart } from '../../utils/fromImage'
-import type { ChoiceState } from '../../utils/programWire'
 import type { PromptProgram } from '../../composables/usePromptProgram'
 
 /** `open`: one image's run record and where the list hangs from. */
@@ -118,8 +117,8 @@ const parts = computed(() => props.open ? imageParts(props.open.run, {
   pools: props.program.pools.value,
 }) : [])
 
-// Tracks dropped rows while this menu is open, storing their prior ChoiceState so Undo restores pins too.
-const dropped = ref<Record<string, ChoiceState | null>>({})
+// Inline Undo and the toast share the same restoration, even after the menu closes.
+const dropped = ref<Record<string, () => Promise<void>>>({})
 const busyDrop = ref<string | null>(null)
 const isDropped = (p: ImagePart) => Object.prototype.hasOwnProperty.call(dropped.value, p.key)
 
@@ -152,16 +151,16 @@ function use(p: ImagePart, facet?: Facet) {
 async function drop(p: ImagePart) {
   if (busyDrop.value || isDropped(p) || p.isList) return
   const program = props.program
-  const before = program.states.value[p.key] ?? null
   busyDrop.value = p.key
   try {
-    await program.removeVariant(p.key, p.text, p.pool)
-    dropped.value = { ...dropped.value, [p.key]: before }
+    const saved = await program.removeVariant(p.key, p.text, p.pool)
+    if (!saved) return
+    dropped.value = { ...dropped.value, [p.key]: saved }
     flashSlot(p.key)
     const name = cap(program.slotById.value[p.key]?.words || p.label)
     addToast(`${name}: dropped ${p.text}`, 'info', 6000, {
       label: 'Undo',
-      onClick: () => { void undoDrop(p, before) },
+      onClick: () => { void undoDrop(p, saved) },
     })
   } catch {
     addToast('Couldn’t drop that option.', 'error')
@@ -170,20 +169,15 @@ async function drop(p: ImagePart) {
   }
 }
 
-async function undoDrop(p: ImagePart, savedBefore?: ChoiceState | null) {
-  if (busyDrop.value) return
-  const program = props.program
-  const before = savedBefore !== undefined ? savedBefore : (dropped.value[p.key] ?? null)
+async function undoDrop(p: ImagePart, saved = dropped.value[p.key]) {
+  if (busyDrop.value || !saved) return
   busyDrop.value = p.key
   try {
-    await program.unremoveVariant(p.key, p.text, p.pool)
+    await saved()
     if (Object.prototype.hasOwnProperty.call(dropped.value, p.key)) {
       const next = { ...dropped.value }
       delete next[p.key]
       dropped.value = next
-    }
-    if (before?.values?.includes(p.text) && !program.states.value[p.key]?.values?.includes(p.text)) {
-      program.setState(p.key, addValue(program.states.value[p.key], p.text))
     }
     flashSlot(p.key)
   } catch {

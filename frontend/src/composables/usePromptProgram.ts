@@ -3,7 +3,7 @@ import axios from 'axios'
 import { getApiBase } from '../apiConfig'
 import { clampVariety, pollDelay, prepareBody, prepareErrorCode, prepareSettingsSig, readPending, shownKey, type PrepareInputs } from '../utils/fluentSubmit'
 import {
-  addOwn as addOwnTo, carriedIds, carryChoices, editedIds, keptThroughEdit, cleanState, dropVariant, followId, isChanged, keptPools, listChoiceAt, lookOf, numberRepeats, optionsOf as optionsIn, poolWithout,
+  addOwn as addOwnTo, carriedIds, carryChoices, editedIds, keptThroughEdit, cleanState, dropVariant, restoreVariant, followId, isChanged, keptPools, listChoiceAt, lookOf, numberRepeats, optionsOf as optionsIn, poolWithout,
   chosenModes, clearMode as clearModeIn, modeOf as modeIn, readChoices, resetState, setMode as setModeIn, slotIdsOf, wireState, type SlotLookKind,
 } from '../utils/programChoices'
 import type { ChoicePool, ChoiceState, PoolsResponse, PreparedProgram, PrepareResponse, ProgramChoice, ProgramChoices, ProgramSlot, SlotMode } from '../utils/programWire'
@@ -628,34 +628,37 @@ export function usePromptProgram(o: Options) {
     setState(id, addOwnTo(states.value[id], text))
   }
 
-  /** Remove a variant from a slot's pool for good (never drawn or listed again); one the user
-      added only leaves their own. Unpinned either way. Rejects when the server couldn't. */
-  async function removeVariant(id: string, text: string, poolKey?: string): Promise<void> {
+  /** Drop returns an Undo for exactly the pool request that succeeded, even if the
+      prompt changed during the request and we left the new slot untouched. */
+  async function removeVariant(id: string, text: string, poolKey?: string) {
     if (isInactive()) return
     const startKey = program.value?.key ?? null
     const startSig = signature.value
-    const pool = pools.value[id]
-    const entry = pool?.variants?.find(v => v.text === text)
+    const entry = pools.value[id]?.variants?.find(v => v.text === text)
     const own = !!entry?.own || (!!states.value[id]?.add?.includes(text) && !entry)
-    if (!own) {
-      await axios.post(`${getApiBase()}/prompt-programs/remove-variant`,
-        request({ key: startKey, choice_id: id, text, ...(poolKey ? { pool_key: poolKey } : {}) }),
-        profileConfig())
-    }
-    if (isInactive() || startKey !== (program.value?.key ?? null) || startSig !== signature.value) return
-    const now = pools.value[id]
-    if (now) pools.value = { ...pools.value, [id]: poolWithout(now, text) }
-    if (fresh.value[id]?.includes(text)) fresh.value = { ...fresh.value, [id]: fresh.value[id].filter(t => t !== text) }
-    setState(id, dropVariant(states.value[id], text))
-  }
-
-  /** Restore a previously removed variant to a slot's pool (inverse of removeVariant). */
-  async function unremoveVariant(id: string, text: string, poolKey?: string): Promise<void> {
+    const body = own ? null : request({ key: startKey, choice_id: id, text, ...(poolKey ? { pool_key: poolKey } : {}) })
+    if (body) await axios.post(`${getApiBase()}/prompt-programs/remove-variant`, body, profileConfig())
     if (isInactive()) return
-    await axios.post(`${getApiBase()}/prompt-programs/unremove-variant`,
-      request({ key: program.value?.key, choice_id: id, text, ...(poolKey ? { pool_key: poolKey } : {}) }),
-      profileConfig())
-    if (!isInactive()) await fetchPools()
+    const current = startKey === (program.value?.key ?? null) && startSig === signature.value
+    const before = current ? states.value[id] : null
+    const start = program.value
+    if (current) {
+      const now = pools.value[id]
+      if (now) pools.value = { ...pools.value, [id]: poolWithout(now, text) }
+      if (fresh.value[id]?.includes(text)) fresh.value = { ...fresh.value, [id]: fresh.value[id].filter(t => t !== text) }
+      setState(id, dropVariant(before, text))
+    }
+    return async () => {
+      if (isInactive()) return
+      if (body) {
+        await axios.post(`${getApiBase()}/prompt-programs/unremove-variant`, body, profileConfig())
+        if (!isInactive()) await fetchPools()
+      }
+      const here = followId(id, start, program.value)
+      if (!isInactive() && here !== null && (before?.add?.includes(text) || before?.values?.includes(text))) {
+        setState(here, restoreVariant(states.value[here], before, text))
+      }
+    }
   }
 
   /** Try again: the parts standing as their words because their reading or their variants
@@ -978,7 +981,7 @@ export function usePromptProgram(o: Options) {
     program, status, error, unsupported, typing, doneTyping, leftSlot, slots, choices, byId, slotById, pools, fresh, states, openCard, openId, marks,
     scopeKey, sessionGeneration, sessionSuspended,
     lookup, prepare, resetSession, endSession, fetchPools, fetchSessionTrace, needsRead, ensureReady, payload, fetchProgramText, previewRuns,
-    poolOf, optionsOf, moreLikeThese, addOwn, removeVariant, unremoveVariant, modeOf, setMode, clearMode, retrySlots, retrying, unreachable, setState, setStates, setValues, reset, resetAll, lookOfSlot,
+    poolOf, optionsOf, moreLikeThese, addOwn, removeVariant, modeOf, setMode, clearMode, retrySlots, retrying, unreachable, setState, setStates, setValues, reset, resetAll, lookOfSlot,
     slotFor, toggleRow, openEditorList, openEditorSlot, close,
   }
 }
