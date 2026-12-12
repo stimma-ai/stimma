@@ -272,6 +272,12 @@ export function extractParameters(config: PayloadBuilderConfig, state: PayloadBu
     }
   }
 
+  // An Element supplies a reference, never an implicit edit target. Keep a
+  // manually picked target first and honor the switch for that case.
+  if ('references_only' in props && state.elementImages?.length && !state.globalPrefs.inputImages.some(i => i.path)) {
+    params.references_only = true
+  }
+
   // Fixed-size and envelope tools: send the target the user picked (unsnapped)
   // and whether the first input image is the frame. The backend queue plans
   // the native request from these (trim/pad the frame, crop the output) and
@@ -285,7 +291,7 @@ export function extractParameters(config: PayloadBuilderConfig, state: PayloadBu
       if (allowedDims) [params.width, params.height] = nearestAllowed(allowedDims, target[0], target[1])
     } else {
       const first = activePickedImages(config, state)[0] as { path?: string; width?: number; height?: number } | undefined
-      const frame = !!state.sizeFrame && !!first?.path
+      const frame = !params.references_only && !!state.sizeFrame && !!first?.path
       const frameDims: Pair | null = frame && first!.width && first!.height ? [first!.width, first!.height] : null
       const plan = planJob(target, frameDims, allowedDims, envelope)
       if (plan) [params.width, params.height] = plan.request

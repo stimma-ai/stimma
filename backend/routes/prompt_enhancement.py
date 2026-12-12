@@ -1064,6 +1064,8 @@ class IdeogramJsonRequest(BaseModel):
     # An edit is drawn on image 1's shape, whatever width and height say, unless the
     # tool is set to edit at that resolution.
     edit_at_resolution: bool = False
+    references_only: bool = False
+    element_context: Optional[Dict[str, Any]] = None
 
 
 class IdeogramJsonResponse(BaseModel):
@@ -2261,11 +2263,12 @@ def _instruction_caption_messages(
     """The edit writer's turn, laid out as Ideogram lays out its own: the references'
     aspect ratios, then the request, then the images labeled image 1..N."""
     count = max(request.input_image_count, *(number for number, _, _ in references), 1)
+    subject = "new scene" if request.references_only else "edit request"
     lead = (
         f"Refine my Ideogram instruction caption below. The model receives {count} reference "
         f"image{'s' if count != 1 else ''}."
         if refine
-        else f"Write the Ideogram instruction caption for my edit request below. The model receives "
+        else f"Write the Ideogram instruction caption for my {subject} below. The model receives "
              f"{count} reference image{'s' if count != 1 else ''}."
     )
     if references:
@@ -2273,12 +2276,21 @@ def _instruction_caption_messages(
     else:
         lead += " They can't be shown to you: describe only what the request itself says about them."
     sections = [lead]
+    guidance = element_guidance_text(request.element_context, "enhance")
+    if guidance:
+        sections.append(guidance.strip())
     if references:
         ratios = "\n".join(
             f"  image {number}: {_ideogram_aspect_ratio(*size)}" for number, _, size in references
         )
         sections.append(f"REFERENCE IMAGE ASPECT RATIOS:\n{ratios}")
-    if request.edit_at_resolution and request.width and request.height and request.width > 0 and request.height > 0:
+    if request.references_only:
+        sections.append(
+            "Compose a new shot using all images as references. There is no edit target. "
+            "Keep character identities and distinctive landmarks, but use the requested camera "
+            "distance and viewpoint instead of copying any reference's framing."
+        )
+    if (request.edit_at_resolution or request.references_only) and request.width and request.height and request.width > 0 and request.height > 0:
         # The tool edits at the requested size; otherwise it draws on image 1's shape
         # (the width and height it is sent are only a default then).
         sections.append(f"OUTPUT CANVAS: {_ideogram_aspect_ratio(request.width, request.height)}")

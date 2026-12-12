@@ -4772,6 +4772,7 @@ const resolutionPolicy = computed<ResolutionPolicy>({
 // reports it through suggest-resolution (non-manual) and we prefer it here.
 const drivingOverride = ref<ImageDims | null>(null)
 const drivingImage = computed<ImageDims | null>(() => {
+  if (modelParams.value.references_only) return null
   if (drivingOverride.value) return drivingOverride.value
   const src: any = hasVideoFrames.value ? videoImages.startImage : globalPrefs.value.inputImages?.[0]
   if (!src || !(src.width > 0) || !(src.height > 0)) return null
@@ -6119,7 +6120,7 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
   })
   const enhanceOn = !!promptOptions?.autoImprove?.enabled
   // What the elements tell the prompt writers, and which elements the output was made with.
-  const elementContext = toolElements.elementContext()
+  const elementContext = toolElements.elementContext(isIdeogram4.value)
   if (promptOptions && elementContext) promptOptions.elementContext = elementContext
   const jobElements = toolElements.jobElements(enhanceOn)
   if (jobElements) capturedState.parameters._elements = jobElements

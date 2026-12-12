@@ -591,11 +591,15 @@ export function useToolElements(opts: ToolElementsOptions) {
   // --- what Run and the agent read --------------------------------------------------------------
 
   /** What the prompt writers read (promptOptions.elementContext). */
-  function elementContext() {
+  function elementContext(numberImages = false) {
     const current = plan.value
     if (!current || !current.elements.length) return null
+    // A deterministic plan can have no prose guidance. The Ideogram writer
+    // still needs to associate names with the checked images in submit order.
+    const labels = numberImages ? sentRefs().map((r, i) =>
+      `Image ${userImages.value.length + i + 1}: ${resolved(r.element_asset_id)?.name}`) : []
     return {
-      guidance: guidance(current),
+      guidance: [...labels, guidance(current)].filter(Boolean).join('\n'),
       elements: current.elements.map(e => ({ asset_id: e.asset_id, name: e.name, instructions: e.instructions })),
     }
   }

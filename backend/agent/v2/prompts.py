@@ -130,7 +130,9 @@ v1 immediately.
 
 **When to pass `input_images`**: If the user approved, selected, or referenced specific images and wants them preserved \
 in the result — whether editing one image or combining several into a scene — pass them as `input_images` (image-to-image). \
-Text-to-image generates from scratch and cannot reproduce the specific appearance of existing images, only approximate via description.
+When the tool offers `references_only`, set it true for a new composition from references or Elements. \
+Describe the complete shot and camera distance. A place guides the setting. Never add a blank canvas. \
+For an actual edit, leave it off and put the target first.
 
 **Working from a past generation's parameters**: A generated image carries the exact parameters that produced it. \
 When the user wants to modify a prior generation surgically — preserving its look and changing only what they call out — \
