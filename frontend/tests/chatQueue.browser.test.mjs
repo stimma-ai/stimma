@@ -328,7 +328,7 @@ test('while the agent works, Enter steers: a pending bubble shows in the transcr
   await expect.poll(attachments).toHaveLength(1)
   serverQueue[0].attachments = []
   queueVersion += 1
-  await page.evaluate(() => window.__emitWsEvent('media_permanently_deleted', { media_ids: [11] }))
+  await page.evaluate(() => window.__emitWsEvent('media_permanently_deleted', { count: 501 }))
   await expect.poll(attachments).toHaveLength(0)
   assert.deepEqual(await page.evaluate(() => window.chatQueueView.replayAttachments({
     item_metadata: { attachments: [{ media_id: 11, deleted: true }, { deleted: true }, { media_id: 12 }] },

@@ -7016,7 +7016,7 @@ function setupWebSocketSubscriptions() {
     for (const mediaId of mediaIds) {
       handleMediaPermanentDelete(mediaId)
     }
-    if (mediaIds.length) void loadQueue()
+    void loadQueue()
   }))
 
   // media_deleted - media was trashed (soft-deleted)
