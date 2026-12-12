@@ -2393,7 +2393,19 @@ async def run_privacy_upgrade_sweep_for_profile(profile_id: str) -> ProfileSweep
 
     db = registry.get_database(profile_id)
     async with db.async_session_maker() as session:
-        if await is_profile_swept(session):
+        swept = await is_profile_swept(session)
+        # Also run on installations that already finished the original sweep.
+        key = "chat_attachment_cleanup_v1"
+        if await session.get(DatabaseMeta, key) is None:
+            from chat_attachment_cleanup import scrub_chat_attachments
+
+            with ProfileScope(profile_id):
+                await scrub_chat_attachments(session)
+                session.add(DatabaseMeta(key=key, value="1"))
+                if swept:
+                    await bump_deletion_epoch(session)
+                await session.commit()
+        if swept:
             stats.skipped = True
             return stats
 

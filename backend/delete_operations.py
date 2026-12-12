@@ -2801,6 +2801,8 @@ async def _batch_scrub_references(session, media_ids: list[int]) -> None:
     # routes/chats.py only decorates the response, which leaves the original
     # attachment / file_path / params text sitting in the DB — that violates
     # "permanent delete leaves no trace." Strip them here.
+    from chat_attachment_cleanup import scrub_chat_attachments
+    await scrub_chat_attachments(session, deleted_set)
     await _scrub_chat_item_references(session, media_ids)
 
 

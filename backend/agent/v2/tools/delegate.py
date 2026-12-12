@@ -207,7 +207,8 @@ async def _get_workspace_context(
             metadata = json.loads(user_msg.item_metadata) if isinstance(user_msg.item_metadata, str) else user_msg.item_metadata
         except (json.JSONDecodeError, TypeError):
             metadata = {}
-        workspace_files = metadata.get("workspace_files")
+        from agent.v2.conversation import available_workspace_files
+        workspace_files = available_workspace_files(metadata or {})
         if workspace_files:
             file_list = ", ".join(
                 f'{f["filename"]} (media_id={f["media_id"]})'
