@@ -202,6 +202,16 @@ class QualityProofTests(unittest.TestCase):
         self.assertEqual(nightly['stress']['uses'], './.github/workflows/stress.yml')
         self.assertEqual(workflow('ci.yml')['jobs']['quality-gate']['with']['ref'], '${{ github.sha }}')
 
+    def test_release_bake_runs_on_self_hosted_runners_and_wires_into_release_workflow(self):
+        bake = workflow('bake.yml')
+        self.assertEqual(bake['permissions']['statuses'], 'write')
+        self.assertIn('stimma-test', bake['jobs']['plan']['runs-on'])
+        self.assertIn('stimma-test', bake['jobs']['verdict']['runs-on'])
+        release_jobs = workflow('release.yml')['jobs']
+        self.assertEqual(release_jobs['bake']['uses'], './.github/workflows/bake.yml')
+        self.assertIn("channel == 'beta'", release_jobs['bake']['if'])
+        self.assertIn("channel == 'production'", release_jobs['verify-feeds']['if'])
+
 
 class PublicationTests(unittest.TestCase):
     def test_ci_workflows_use_the_same_tested_tool_versions(self):
@@ -437,7 +447,7 @@ class PublicationTests(unittest.TestCase):
                                ('commit.gpgsign', 'false'), ('tag.gpgsign', 'false')]:
                 subprocess.run(['git', 'config', key, value], cwd=repo, check=True)
             (repo / 'tools').mkdir()
-            for name in ['stimma', 'stimma.ts', 'release-tags.ts', 'desktop-identity.ts']:
+            for name in ['stimma', 'stimma.ts', 'release-tags.ts', 'desktop-identity.ts', 'bake-gate.ts']:
                 shutil.copy2(ROOT / 'tools' / name, repo / 'tools' / name)
             subprocess.run(['git', 'add', '.'], cwd=repo, check=True)
             subprocess.run(['git', 'commit', '-m', 'Release tooling fixture'], cwd=repo, check=True, capture_output=True)

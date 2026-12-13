@@ -1,0 +1,386 @@
+name: Release Bake
+run-name: Release Bake - ${{ inputs.channel || 'beta' }} ${{ inputs.version || 'latest' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Channel to bake
+        type: choice
+        options: [beta, canary, production]
+        default: beta
+      version:
+        description: Expected version (empty = latest published on channel)
+        required: false
+        default: ""
+        type: string
+      ref:
+        description: Git ref (commit/tag) whose status receives the verdict
+        required: false
+        default: main
+        type: string
+      from_channel:
+        description: Baseline channel for upgrade hops
+        type: choice
+        options: [production, beta, canary]
+        default: production
+      stages:
+        description: Comma-separated stages (empty = full default suite)
+        required: false
+        default: ""
+        type: string
+      platforms:
+        description: Comma-separated platforms or 'all'
+        required: false
+        default: all
+        type: string
+  workflow_call:
+    inputs:
+      channel:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+      ref:
+        required: true
+        type: string
+      from_channel:
+        required: false
+        default: production
+        type: string
+      stages:
+        required: false
+        default: ""
+        type: string
+      platforms:
+        required: false
+        default: all
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+  statuses: write
+
+concurrency:
+  group: release-bake-${{ inputs.channel || 'beta' }}-${{ inputs.version || 'latest' }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Resolve bake targets
+    runs-on: [self-hosted, linux, x64, stimma-test]
+    outputs:
+      commit: ${{ steps.resolve.outputs.commit }}
+      channel: ${{ steps.resolve.outputs.channel }}
+      version: ${{ steps.resolve.outputs.version }}
+      from_channel: ${{ steps.resolve.outputs.from_channel }}
+      stages: ${{ steps.resolve.outputs.stages }}
+      desktop_matrix: ${{ steps.resolve.outputs.desktop_matrix }}
+      headless_matrix: ${{ steps.resolve.outputs.headless_matrix }}
+      expected_platforms: ${{ steps.resolve.outputs.expected_platforms }}
+      run_desktop: ${{ steps.resolve.outputs.run_desktop }}
+      run_headless: ${{ steps.resolve.outputs.run_headless }}
+      can_post_gate_status: ${{ steps.resolve.outputs.can_post_gate_status }}
+      beta_tag: ${{ steps.resolve.outputs.beta_tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+      - id: resolve
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel || 'beta' }}
+          INPUT_VERSION: ${{ inputs.version || '' }}
+          INPUT_FROM_CHANNEL: ${{ inputs.from_channel || 'production' }}
+          INPUT_STAGES: ${{ inputs.stages || '' }}
+          INPUT_PLATFORMS: ${{ inputs.platforms || 'all' }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess
+
+          commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+          channel = os.environ['INPUT_CHANNEL']
+          version = os.environ['INPUT_VERSION'].strip()
+          stages = os.environ['INPUT_STAGES'].strip()
+          requested = [p.strip() for p in os.environ['INPUT_PLATFORMS'].split(',') if p.strip()]
+
+          # Windows NSIS customInit always installs to %LOCALAPPDATA%\<ProductName>,
+          # so run windows-x64 on a clean disposable Windows VM rather than mutating
+          # any persistent self-hosted Windows user profile.
+          all_desktop = [
+              {'platform': 'linux-x64', 'runs_on': ['self-hosted', 'linux', 'x64', 'stimma-build-fast']},
+              {'platform': 'linux-arm64', 'runs_on': ['self-hosted', 'linux', 'arm64', 'spark']},
+              {'platform': 'windows-x64', 'runs_on': 'windows-latest'},
+              {'platform': 'macos-arm64', 'runs_on': ['self-hosted', 'macOS', 'ARM64']},
+          ]
+          all_headless = [
+              {'platform': 'headless-amd64', 'runs_on': ['self-hosted', 'linux', 'x64', 'stimma-headless']},
+              {'platform': 'headless-arm64', 'runs_on': ['self-hosted', 'linux', 'arm64', 'stimma-headless']},
+          ]
+          select_all = not requested or 'all' in requested
+          desktop = all_desktop if select_all else [row for row in all_desktop if row['platform'] in requested]
+          headless = all_headless if select_all else [row for row in all_headless if row['platform'] in requested]
+          expected = ['feed'] + [r['platform'] for r in desktop] + [r['platform'] for r in headless]
+
+          # Only a full 6-platform beta bake whose explicit beta tag points at
+          # this exact commit may post the gating `stimma/bake` commit status.
+          beta_tag = ''
+          can_post = False
+          if channel == 'beta' and select_all and not stages and re.fullmatch(r'\d+\.\d+\.\d+-beta\.\d+', version):
+              tag_name = f'v{version}'
+              check = subprocess.run(
+                  ['git', 'rev-parse', '--verify', f'refs/tags/{tag_name}^{{commit}}'],
+                  capture_output=True, text=True,
+              )
+              if check.returncode == 0 and check.stdout.strip() == commit:
+                  beta_tag = tag_name
+                  can_post = True
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              out.write(f"commit={commit}\n")
+              out.write(f"channel={channel}\n")
+              out.write(f"version={version}\n")
+              out.write(f"from_channel={os.environ['INPUT_FROM_CHANNEL']}\n")
+              out.write(f"stages={stages}\n")
+              out.write(f"desktop_matrix={json.dumps({'include': desktop})}\n")
+              out.write(f"headless_matrix={json.dumps({'include': headless})}\n")
+              out.write(f"expected_platforms={','.join(expected)}\n")
+              out.write(f"run_desktop={'true' if desktop else 'false'}\n")
+              out.write(f"run_headless={'true' if headless else 'false'}\n")
+              out.write(f"can_post_gate_status={'true' if can_post else 'false'}\n")
+              out.write(f"beta_tag={beta_tag}\n")
+          PY
+
+  feed:
+    name: Bake (feed integrity)
+    needs: plan
+    runs-on: [self-hosted, linux, x64, stimma-test]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22.23.4'
+      - name: Verify published R2 feeds and blockmaps
+        env:
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
+          CAN_POST_GATE_STATUS: ${{ needs.plan.outputs.can_post_gate_status }}
+          STIMMA_UPDATE_BASE_URL: ${{ vars.STIMMA_UPDATE_BASE_URL || 'https://updates.stimma.ai' }}
+        run: |
+          args=(--channel "$CHANNEL" --out bake-out/feed --no-fail-exit)
+          if [ -n "$VERSION" ]; then args+=(--version "$VERSION"); fi
+          if [ "$CAN_POST_GATE_STATUS" = "true" ]; then args+=(--revision "$COMMIT"); fi
+          node bake/run-feed-check.mjs "${args[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bake-part-feed
+          path: bake-out/feed/
+          retention-days: 7
+
+  desktop:
+    name: Bake (${{ matrix.platform }})
+    needs: plan
+    if: needs.plan.outputs.run_desktop == 'true'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.desktop_matrix) }}
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22.23.4'
+          cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
+          cache-dependency-path: frontend/package-lock.json
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: '0.13.7'
+          enable-cache: ${{ runner.environment == 'github-hosted' }}
+      - name: Setup Python fixture dependencies
+        working-directory: backend
+        run: uv sync --python 3.11 --locked --extra dev
+      - name: Install Playwright CDP driver
+        working-directory: frontend
+        run: npm ci
+      - name: Run desktop bake
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          FROM_CHANNEL: ${{ needs.plan.outputs.from_channel }}
+          STAGES: ${{ needs.plan.outputs.stages }}
+          STIMMA_UPDATE_BASE_URL: ${{ vars.STIMMA_UPDATE_BASE_URL || 'https://updates.stimma.ai' }}
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          mkdir -p "bake-out/$PLATFORM"
+          args=(--platform "$PLATFORM" --channel "$CHANNEL" --from-channel "$FROM_CHANNEL" --out "bake-out/$PLATFORM" --no-fail-exit)
+          if [ -n "$VERSION" ]; then args+=(--version "$VERSION"); fi
+          if [ -n "$STAGES" ]; then args+=(--stages "$STAGES"); fi
+          if [[ "$PLATFORM" == linux-* ]]; then
+            chmod 0777 "bake-out/$PLATFORM"
+            scripts/run-unprivileged.sh node bake/run-desktop.mjs "${args[@]}"
+          else
+            node bake/run-desktop.mjs "${args[@]}"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bake-part-${{ matrix.platform }}
+          path: bake-out/${{ matrix.platform }}/
+          retention-days: 7
+
+  headless:
+    name: Bake (${{ matrix.platform }})
+    needs: plan
+    if: needs.plan.outputs.run_headless == 'true'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.headless_matrix) }}
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22.23.4'
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: '0.13.7'
+          enable-cache: ${{ runner.environment == 'github-hosted' }}
+      - name: Setup Python fixture dependencies
+        working-directory: backend
+        run: uv sync --python 3.11 --locked --extra dev
+      - name: Install Playwright for web UI update click
+        working-directory: frontend
+        run: npm ci
+      - name: Prepare Chromium for web UI update click
+        uses: ./.github/actions/setup-playwright
+        continue-on-error: true
+      - name: Run headless Docker bake
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
+          CAN_POST_GATE_STATUS: ${{ needs.plan.outputs.can_post_gate_status }}
+          FROM_CHANNEL: ${{ needs.plan.outputs.from_channel }}
+          STAGES: ${{ needs.plan.outputs.stages }}
+          STIMMA_UPDATE_BASE_URL: ${{ vars.STIMMA_UPDATE_BASE_URL || 'https://updates.stimma.ai' }}
+        run: |
+          args=(--platform "$PLATFORM" --channel "$CHANNEL" --from-channel "$FROM_CHANNEL" --out "bake-out/$PLATFORM" --no-fail-exit)
+          if [ -n "$VERSION" ]; then args+=(--version "$VERSION"); fi
+          if [ "$CAN_POST_GATE_STATUS" = "true" ]; then args+=(--revision "$COMMIT"); fi
+          if [ -n "$STAGES" ]; then args+=(--stages "$STAGES"); fi
+          node bake/run-headless.mjs "${args[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bake-part-${{ matrix.platform }}
+          path: bake-out/${{ matrix.platform }}/
+          retention-days: 7
+
+  verdict:
+    name: Bake verdict
+    if: always()
+    needs: [plan, feed, desktop, headless]
+    runs-on: [self-hosted, linux, x64, stimma-test]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22.23.4'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          pattern: bake-part-*
+          path: bake-parts
+      - name: Evaluate combined verdict
+        id: verdict
+        continue-on-error: true
+        env:
+          EXPECTED: ${{ needs.plan.outputs.expected_platforms }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
+          STAGES: ${{ needs.plan.outputs.stages }}
+        run: |
+          set +e
+          verdict_args=(
+            --reports bake-parts
+            --out bake-report
+            --expected "$EXPECTED"
+            --channel "$CHANNEL"
+            --version "$VERSION"
+            --commit "$COMMIT"
+          )
+          if [ -z "$STAGES" ]; then
+            verdict_args+=(--require-full-stages)
+          fi
+          node bake/lib/verdict.mjs "${verdict_args[@]}"
+          code=$?
+          set -e
+          verdict=$(node -e "console.log(JSON.parse(require('fs').readFileSync('bake-report/verdict.json','utf8')).verdict)")
+          echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          exit "$code"
+      - name: Post stimma/bake commit status (verified full beta runs only)
+        if: always() && needs.plan.outputs.can_post_gate_status == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
+          BETA_TAG: ${{ needs.plan.outputs.beta_tag }}
+          VERDICT: ${{ steps.verdict.outputs.verdict || 'blocked' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          verdict = os.environ['VERDICT']
+          state = 'success' if verdict in ('safe', 'known_only') else 'failure'
+          desc = f"{os.environ['BETA_TAG']}: {verdict} (full 6-platform bake)"[:140]
+          payload = json.dumps({
+              'state': state,
+              'context': 'stimma/bake',
+              'description': desc,
+              'target_url': os.environ['RUN_URL'],
+          }).encode('utf-8')
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/statuses/{os.environ['COMMIT']}",
+              data=payload,
+              method='POST',
+              headers={
+                  'Authorization': f"Bearer {os.environ['GITHUB_TOKEN']}",
+                  'Accept': 'application/vnd.github+json',
+                  'Content-Type': 'application/json',
+              },
+          )
+          with urllib.request.urlopen(req, timeout=15) as resp:
+              print(f"Posted stimma/bake={state} ({desc}) on {os.environ['COMMIT']} (HTTP {resp.status})")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bake-report-${{ needs.plan.outputs.channel }}-${{ needs.plan.outputs.version || 'latest' }}
+          path: bake-report/
+          retention-days: 14
+      - name: Require passing verdict
+        if: always()
+        env:
+          VERDICT: ${{ steps.verdict.outputs.verdict || 'blocked' }}
+        run: |
+          test "$VERDICT" = "safe" || test "$VERDICT" = "known_only"

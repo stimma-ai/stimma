@@ -26,6 +26,7 @@ on:
 permissions:
   actions: read
   contents: write
+  statuses: write
 
 # Releases must not overlap: concurrent runs race on the self-hosted macOS
 # signer — one run's keychain cleanup strips the other's active signing
@@ -267,3 +268,46 @@ jobs:
       wait_for_quality_gate: true
       publication_gate: Release publication permitted
     secrets: inherit
+
+  bake:
+    name: Post-beta release bake
+    needs:
+      - release-ref
+      - macos
+      - windows
+      - linux
+      - linux-arm64
+      - headless
+    if: ${{ !inputs.validate_only && needs.release-ref.outputs.channel == 'beta' }}
+    uses: ./.github/workflows/bake.yml
+    with:
+      channel: beta
+      version: ${{ needs.release-ref.outputs.version }}
+      ref: ${{ needs.release-ref.outputs.ref }}
+      from_channel: production
+    secrets: inherit
+
+  verify-feeds:
+    name: Verify production feeds
+    needs:
+      - release-ref
+      - macos
+      - windows
+      - linux
+      - linux-arm64
+      - headless
+    if: ${{ !inputs.validate_only && needs.release-ref.outputs.channel == 'production' }}
+    runs-on: [self-hosted, linux, x64, stimma-test]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-ref.outputs.ref }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22.23.4'
+      - name: Verify published production manifests and blockmaps
+        env:
+          VERSION: ${{ needs.release-ref.outputs.version }}
+          STIMMA_UPDATE_BASE_URL: ${{ vars.STIMMA_UPDATE_BASE_URL || 'https://updates.stimma.ai' }}
+        run: node bake/run-feed-check.mjs --channel production --version "$VERSION"
