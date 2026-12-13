@@ -104,7 +104,7 @@ test.describe('project world', () => {
     await page.goto(`/chat/${chat.id}`);
     await expectContext(page, q.name);
     const composerUpload = page.waitForResponse(r => r.url().includes('/api/generate/upload-reference') && r.request().method() === 'POST');
-    await page.locator('input[type="file"][accept="image/jpeg,image/png,image/webp"]').last()
+    await page.locator('input[type="file"][accept^="image/jpeg,image/png,image/webp"]').last()
       .setInputFiles(await uniqueImage(testInfo));
     const composerResponse = await composerUpload;
     expect(composerResponse.ok()).toBe(true);
