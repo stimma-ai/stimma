@@ -1040,7 +1040,7 @@ def load_stimpack(name: str, profile_id: Optional[str] = None) -> Optional[Stimp
 # ---------------------------------------------------------------------------
 
 def _split_shadowed(
-    packs: list[StimpackInfo],
+    packs: list[StimpackInfo], profile_id: Optional[str] = None,
 ) -> tuple[list[SkillInfo], list[tuple[SkillInfo, SkillInfo]]]:
     """Apply skill-level precedence: local (user/agent) beats marketplace by slug.
 
@@ -1052,7 +1052,10 @@ def _split_shadowed(
     Two *local* skills with one slug are not a fork — both stay visible and
     bare-name lookup stays ambiguous.
     """
-    all_skills = [skill for pack in packs for skill in pack.skills]
+    from skill_workspace import settings
+    disabled = set(settings(profile_id or get_current_profile()).get("disabled", []))
+    all_skills = [skill for pack in packs for skill in pack.skills
+                  if skill.qualified_name not in disabled]
     # A pack with an unreadable sidecar is an install, not a fork: it never
     # shadows, and it yields to any readable install or dev skill of its slug.
     installed_slugs = {
@@ -1065,12 +1068,12 @@ def _split_shadowed(
     ]
     forks_by_slug: dict[str, list[SkillInfo]] = {}
     for skill in all_skills:
-        if not skill.pack_is_marketplace and not skill.pack_sidecar_unreadable:
+        if skill.is_local:
             forks_by_slug.setdefault(skill.slug, []).append(skill)
     visible: list[SkillInfo] = []
     hidden: list[tuple[SkillInfo, SkillInfo]] = []
     for skill in all_skills:
-        forks = forks_by_slug.get(skill.slug) if skill.pack_is_marketplace else None
+        forks = forks_by_slug.get(skill.slug) if skill.pack_is_marketplace or skill.pack_is_dev else None
         if forks:
             fork = forks[0]
             if fork.overrides is None:
@@ -1087,13 +1090,13 @@ def list_skills(profile_id: Optional[str] = None) -> list[SkillInfo]:
     A local skill shadows a marketplace skill of the same slug (see
     ``_split_shadowed``); the shadowed one is omitted here.
     """
-    visible, _ = _split_shadowed(list_installed_stimpacks(profile_id=profile_id))
+    visible, _ = _split_shadowed(list_installed_stimpacks(profile_id=profile_id), profile_id)
     return visible
 
 
 def shadowed_skills(profile_id: Optional[str] = None) -> list[tuple[SkillInfo, SkillInfo]]:
     """(marketplace skill, local fork) pairs where the fork hides the original."""
-    _, hidden = _split_shadowed(list_installed_stimpacks(profile_id=profile_id))
+    _, hidden = _split_shadowed(list_installed_stimpacks(profile_id=profile_id), profile_id)
     return hidden
 
 
@@ -1110,7 +1113,7 @@ def find_skill(
         return None
     packs = list_installed_stimpacks(profile_id=profile_id)
     packs_by_name = {pack.name: pack for pack in packs}
-    visible, hidden = _split_shadowed(packs)
+    visible, hidden = _split_shadowed(packs, profile_id)
 
     def _pair(skill: SkillInfo) -> tuple[StimpackInfo, SkillInfo]:
         return packs_by_name[skill.pack_name], skill
@@ -1221,7 +1224,7 @@ def list_overrides(profile_id: Optional[str] = None) -> list[dict]:
     """Local skills that replace a built-in (marketplace) skill, for Settings and logs."""
     packs = list_installed_stimpacks(profile_id=profile_id)
     packs_by_name = {pack.name: pack for pack in packs}
-    _, hidden = _split_shadowed(packs)
+    _, hidden = _split_shadowed(packs, profile_id)
     out = []
     for original, fork in hidden:
         fork_pack = packs_by_name.get(fork.pack_name)
@@ -1263,7 +1266,7 @@ def reset_override(name: str, profile_id: Optional[str] = None) -> Optional[Path
         profile_id = get_current_profile()
     packs = list_installed_stimpacks(profile_id=profile_id)
     packs_by_name = {pack.name: pack for pack in packs}
-    _, hidden = _split_shadowed(packs)
+    _, hidden = _split_shadowed(packs, profile_id)
     for original, fork in hidden:
         if name not in (fork.qualified_name, original.qualified_name):
             continue

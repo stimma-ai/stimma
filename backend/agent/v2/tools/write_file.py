@@ -59,8 +59,10 @@ async def write_file(file_path: str | None = None, content: str | None = None, *
         except (UnicodeDecodeError, OSError):
             original_file = None
 
-    resolved.parent.mkdir(parents=True, exist_ok=True)
-    resolved.write_text(content, encoding="utf-8")
+    from ._workspace_files import save_workspace_text
+    error = await save_workspace_text(resolved, content, kwargs.get("chat_id"), original_file)
+    if error:
+        return error
 
     # Build structured patch
     if is_update and original_file is not None:

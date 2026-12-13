@@ -369,6 +369,8 @@ async def test_app(temp_appdata_dir: Path):
         from routes.lora_notes import router as lora_notes_router
         from routes.preferences import router as preferences_router
         app.include_router(media.router)
+        from routes import skills
+        app.include_router(skills.router)
         app.include_router(assets.router)
         app.include_router(media_files.router)
         app.include_router(svg_media.router)

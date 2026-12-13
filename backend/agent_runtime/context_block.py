@@ -27,7 +27,7 @@ async def body(session, chat, workspace_dir: str, model_slug: Optional[str],
     from .dispatch import _enabled_skills
 
     parts: list[str] = []
-    invoked = set(await _enabled_skills(session, chat.id))
+    invoked = set(await _enabled_skills(session, chat.id, manual=parts))
     skills = build_skills_reminder(list_skills(), invoked, environment="flow" if chat.flow_id is not None else "chat")
     if skills:
         parts.append(skills)

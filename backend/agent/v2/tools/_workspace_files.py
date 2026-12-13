@@ -303,3 +303,21 @@ async def maybe_announce_memory_edit(chat_id: int | None, file_path: str, resolv
         })
     except Exception:
         _log.debug("chat memory broadcast failed", exc_info=True)
+
+
+async def save_workspace_text(resolved: Path, content: str, chat_id, previous: str | None) -> str | None:
+    """Skill edits share the editor's conflict checks, history and chat links."""
+    import asyncio
+    from fastapi import HTTPException
+
+    root = skills_mount_target()
+    if chat_id and root and resolved.is_relative_to(root):
+        from skill_workspace import chat_write
+        try:
+            await asyncio.to_thread(chat_write, resolved, content, chat_id, previous)
+        except HTTPException as exc:
+            return f"Error: {exc.detail}"
+    else:
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        resolved.write_text(content, encoding="utf-8")
+    return None

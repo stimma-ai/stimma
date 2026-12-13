@@ -85,7 +85,10 @@ async def edit_file(
         new_content = original.replace(old_string, new_string, 1)
         replaced_count = 1
 
-    resolved.write_text(new_content, encoding="utf-8")
+    from ._workspace_files import save_workspace_text
+    error = await save_workspace_text(resolved, new_content, kwargs.get("chat_id"), original)
+    if error:
+        return error
 
     # Build structured patch for metadata
     structured_patch = _build_structured_patch(original, new_content)

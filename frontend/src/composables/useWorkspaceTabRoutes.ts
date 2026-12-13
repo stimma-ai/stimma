@@ -44,7 +44,7 @@ export function installWorkspaceTabRoutes(route: RouteLocationNormalizedLoaded, 
       const name = current.name as string
       const params = current.params as Record<string, string>
 
-      if (['browse', 'trash', 'saved-view', 'collections', 'chats', 'flows', 'all-tools', 'projects', 'workspace'].includes(name) || name?.startsWith('project-')) {
+      if (['browse', 'trash', 'saved-view', 'collections', 'chats', 'flows', 'all-tools', 'skills', 'projects', 'workspace'].includes(name) || name?.startsWith('project-')) {
         setLastLibraryRoute(route.fullPath)
       }
 

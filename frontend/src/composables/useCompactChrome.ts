@@ -24,6 +24,7 @@ const HUB_TITLES: Record<string, string> = {
   chats: 'Chats',
   workspace: 'Open',
   'all-tools': 'Tools',
+  skills: 'Skills',
   flows: 'Flows',
   projects: 'Projects',
 }
@@ -46,7 +47,7 @@ export function hubForRoute(name: unknown): HubId | null {
     case 'browse': case 'trash': case 'saved-view': case 'upload': return 'library'
     // Search belongs to no hub: it rides on whichever hub opened it.
     // Studio hub: tools, flows, collections, projects, and every detail of those.
-    case 'workspace': case 'all-tools': case 'flows': case 'tool': case 'flow':
+    case 'workspace': case 'all-tools': case 'skills': case 'flows': case 'tool': case 'flow':
     case 'edit-image': case 'lineage': case 'projects':
     case 'collections': case 'collection-detail': return 'workspace'
     case 'chats': case 'chat': return 'chats'

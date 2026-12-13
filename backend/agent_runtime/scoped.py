@@ -192,6 +192,7 @@ def kind(name: Optional[str]) -> Optional[Kind]:
     if not _builtins_loaded:
         _builtins_loaded = True
         import prompt_assistant  # noqa: F401 - registers the tool screen's kind
+        import skill_conversation  # noqa: F401 - registers the skill editor
         import prompt_programs.session  # noqa: F401 - registers the fluent session kind
     return _kinds.get(name) if name else None
 
