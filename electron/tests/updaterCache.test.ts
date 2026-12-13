@@ -86,12 +86,12 @@ test('updaterCacheDirName is read out of app-update.yml', () => {
       'provider: generic',
       'url: https://updates.example.test/stimma/canary/linux-x86_64',
       'channel: canary',
-      'updaterCacheDirName: stimma-shell-updater',
+      'updaterCacheDirName: stimma-canary-shell-updater',
       '',
     ].join('\n'),
   )
 
-  assert.equal(readUpdaterCacheDirName(yml), 'stimma-shell-updater')
+  assert.equal(readUpdaterCacheDirName(yml), 'stimma-canary-shell-updater')
   assert.equal(readUpdaterCacheDirName(path.join(dir, 'missing.yml')), null)
 })
 

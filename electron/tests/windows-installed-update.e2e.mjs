@@ -22,10 +22,17 @@ const electronBinary = createRequire(path.join(electronRoot, 'package.json'))('e
 const installedExe = process.argv[2]
 const feedDir = process.argv[3]
 const expectedVersion = process.argv[4]
-const updaterCacheDirName = process.env.STIMMA_TEST_UPDATER_CACHE_DIR || 'stimma-shell-updater'
 if (!installedExe || !feedDir || !expectedVersion) {
   throw new Error('usage: node windows-installed-update.e2e.mjs <installed.exe> <feed-dir> <expected-version>')
 }
+// The cache directory is per channel; read the one the installed build uses.
+function installedUpdaterCacheDirName() {
+  const yml = readFileSync(path.join(path.dirname(installedExe), 'resources', 'app-update.yml'), 'utf8')
+  const match = /^updaterCacheDirName:[ \t]*(.+?)[ \t]*$/m.exec(yml)
+  if (!match) throw new Error('installed app-update.yml has no updaterCacheDirName')
+  return match[1].replace(/^['"]|['"]$/g, '')
+}
+const updaterCacheDirName = process.env.STIMMA_TEST_UPDATER_CACHE_DIR || installedUpdaterCacheDirName()
 
 const work = mkdtempSync(path.join(os.tmpdir(), 'stimma-windows-update-'))
 const dataDir = path.join(work, 'data')

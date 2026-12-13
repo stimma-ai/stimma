@@ -187,6 +187,7 @@ async function buildAppImage(version, label) {
     directories: { ...baseConfig.directories, output },
     extraMetadata: {
       ...baseConfig.extraMetadata,
+      name: 'stimma-update-test-shell',
       version,
       productName: 'Stimma Update Test',
       stimmaBundleId: 'ai.stimma.stimma.update-test',

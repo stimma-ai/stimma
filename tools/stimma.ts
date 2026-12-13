@@ -1,5 +1,6 @@
 import { dirname, fromFileUrl, join, resolve } from "https://deno.land/std@0.220.0/path/mod.ts";
 import { betaTagName, requireExpectedTag } from "./release-tags.ts";
+import { channelAppIdentity } from "./desktop-identity.ts";
 
 const scriptDir = dirname(Deno.realPathSync(fromFileUrl(import.meta.url)));
 const repoRoot = dirname(scriptDir);
@@ -1502,22 +1503,6 @@ async function builtDesktopAppPath(): Promise<string> {
   return appImages[0];
 }
 
-function channelAppIdentity(channel: string): { bundleId: string; productName: string } {
-  // Mirrors the release-workflow identity mapping for local packaged builds.
-  switch (channel) {
-    case "production":
-      return { bundleId: "ai.stimma.stimma", productName: "Stimma" };
-    case "beta":
-      return { bundleId: "ai.stimma.stimma.beta", productName: "Stimma Beta" };
-    case "canary":
-      return { bundleId: "ai.stimma.stimma.canary", productName: "Stimma Canary" };
-    default:
-      // Matches the release-workflow mapping (sandbox/debug builds are
-      // "Stimma Debug"); update continuity depends on identical bundle names.
-      return { bundleId: "ai.stimma.stimma.debug", productName: "Stimma Debug" };
-  }
-}
-
 /** The system interpreter for the repo's helper scripts: Windows ships `python`, not `python3`. */
 const pythonCommand = Deno.build.os === "windows" ? "python" : "python3";
 
@@ -1557,7 +1542,7 @@ async function appBuildElectron(polishedInstaller: boolean, channel: string): Pr
   const electronDir = join(repoRoot, "electron");
   await run("npm", ["run", "build"], { cwd: electronDir });
 
-  const { bundleId, productName } = channelAppIdentity(channel);
+  const { bundleId, productName, packageName } = channelAppIdentity(channel);
   const shellPackage = JSON.parse(await Deno.readTextFile(join(repoRoot, "electron", "package.json")));
   const version = Deno.env.get("STIMMA_APP_VERSION") || shellPackage.version;
 
@@ -1601,6 +1586,8 @@ async function appBuildElectron(polishedInstaller: boolean, channel: string): Pr
     files: ["dist/**/*", "package.json"],
     npmRebuild: false,
     extraMetadata: {
+      // Sets the channel's own updater cache directory (see desktop-identity.ts).
+      name: packageName,
       version,
       productName,
       stimmaBundleId: bundleId,
@@ -1663,6 +1650,9 @@ async function appBuildElectron(polishedInstaller: boolean, channel: string): Pr
       icon: "../packaging/desktop/icons/icon.png",
       category: "Graphics",
       syncDesktopName: true,
+      // Pin the binary inside the AppImage; it would otherwise follow the
+      // per-channel package name.
+      executableName: "stimma-shell",
     },
     win: {
       target: ["nsis"],
@@ -2547,7 +2537,7 @@ async function main(): Promise<void> {
 
     case "test": {
       if (sub === "release-pipeline") {
-        await run(Deno.execPath(), ["test", "tools/tests/release-tags.test.ts"], { cwd: repoRoot });
+        await run(Deno.execPath(), ["test", "tools/tests/release-tags.test.ts", "tools/tests/desktop-identity.test.ts"], { cwd: repoRoot });
         await run("uv", ["run", "--no-project", "--python", "3.11", "--with", "pyyaml==6.0.3", "python", "-m", "unittest",
           "discover", "-s", "tools/tests", "-p", "test_release_pipeline.py", ...rest], { cwd: repoRoot });
       } else if (sub === "ci-runner") {
