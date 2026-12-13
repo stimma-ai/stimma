@@ -207,12 +207,14 @@ jobs:
           version: '0.13.7'
           enable-cache: ${{ runner.environment == 'github-hosted' }}
       - name: Setup Python fixture dependencies
+        if: runner.os != 'Linux'
         working-directory: backend
         run: uv sync --python 3.11 --locked --extra dev
       - name: Install Playwright CDP driver
         working-directory: frontend
         run: npm ci
-      - name: Run desktop bake
+      - name: Run desktop bake (Linux)
+        if: runner.os == 'Linux'
         shell: bash
         env:
           PLATFORM: ${{ matrix.platform }}
@@ -221,18 +223,54 @@ jobs:
           FROM_CHANNEL: ${{ needs.plan.outputs.from_channel }}
           STAGES: ${{ needs.plan.outputs.stages }}
           STIMMA_UPDATE_BASE_URL: ${{ vars.STIMMA_UPDATE_BASE_URL || 'https://updates.stimma.ai' }}
-          TMPDIR: ${{ runner.temp }}
+        run: |
+          mkdir -p "bake-out/$PLATFORM"
+          chmod 0777 "bake-out/$PLATFORM"
+          scripts/run-unprivileged.sh bash -e -c '
+            export UV_PROJECT_ENVIRONMENT="$HOME/bake-venv"
+            export UV_PYTHON_INSTALL_DIR="$HOME/.cache/uv-python"
+            export UV_CACHE_DIR="$HOME/.cache/uv"
+            uv sync --project backend --python 3.11 --locked --extra dev
+            export STIMMA_BAKE_PYTHON="$HOME/bake-venv/bin/python3"
+            args=(--platform "$PLATFORM" --channel "$CHANNEL" --from-channel "$FROM_CHANNEL" --out "bake-out/$PLATFORM" --no-fail-exit)
+            if [ -n "$VERSION" ]; then args+=(--version "$VERSION"); fi
+            if [ -n "$STAGES" ]; then args+=(--stages "$STAGES"); fi
+            env -u WAYLAND_DISPLAY ELECTRON_OZONE_PLATFORM_HINT=x11 \
+              xvfb-run -a node bake/run-desktop.mjs "${args[@]}"
+          '
+      - name: Run desktop bake (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          FROM_CHANNEL: ${{ needs.plan.outputs.from_channel }}
+          STAGES: ${{ needs.plan.outputs.stages }}
+          STIMMA_UPDATE_BASE_URL: ${{ vars.STIMMA_UPDATE_BASE_URL || 'https://updates.stimma.ai' }}
         run: |
           mkdir -p "bake-out/$PLATFORM"
           args=(--platform "$PLATFORM" --channel "$CHANNEL" --from-channel "$FROM_CHANNEL" --out "bake-out/$PLATFORM" --no-fail-exit)
           if [ -n "$VERSION" ]; then args+=(--version "$VERSION"); fi
           if [ -n "$STAGES" ]; then args+=(--stages "$STAGES"); fi
-          if [[ "$PLATFORM" == linux-* ]]; then
-            chmod 0777 "bake-out/$PLATFORM"
-            scripts/run-unprivileged.sh node bake/run-desktop.mjs "${args[@]}"
-          else
-            node bake/run-desktop.mjs "${args[@]}"
-          fi
+          node bake/run-desktop.mjs "${args[@]}"
+      - name: Run desktop bake (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          FROM_CHANNEL: ${{ needs.plan.outputs.from_channel }}
+          STAGES: ${{ needs.plan.outputs.stages }}
+          STIMMA_UPDATE_BASE_URL: ${{ vars.STIMMA_UPDATE_BASE_URL || 'https://updates.stimma.ai' }}
+        run: |
+          New-Item -ItemType Directory -Force -Path "bake-out/$env:PLATFORM" | Out-Null
+          $argsList = @('--platform', $env:PLATFORM, '--channel', $env:CHANNEL, '--from-channel', $env:FROM_CHANNEL, '--out', "bake-out/$env:PLATFORM", '--no-fail-exit')
+          if ($env:VERSION) { $argsList += @('--version', $env:VERSION) }
+          if ($env:STAGES) { $argsList += @('--stages', $env:STAGES) }
+          & node bake/run-desktop.mjs @argsList
+          exit $LASTEXITCODE
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
