@@ -280,6 +280,17 @@
             <span>Tools</span>
           </button>
 
+          <!-- Skills landing link -->
+          <button
+            @click="handleNavClick('skills')"
+            data-testid="sidebar-skills"
+            class="flex items-center gap-2 px-3 py-1.5 rounded text-content-secondary no-underline text-sm font-normal transition-all cursor-pointer whitespace-nowrap relative hover:bg-overlay-subtle hover:text-content border-none bg-transparent w-full text-left coarse:min-h-11 [&>:first-child]:mx-1"
+            :class="activeTab === 'skills' ? '!bg-selection/15 !text-content [&>:first-child]:text-selection' : ''"
+          >
+            <BookOpenIcon class="w-icon-nav h-icon-nav flex-shrink-0" />
+            <span>Skills</span>
+          </button>
+
           <!-- Trash closes the nav run, where trash conventionally lives. It is
                a plain row: last in the list is emphasis enough, and the
                Assets fold stays for saved views alone. -->
@@ -1136,7 +1147,7 @@
 import ToolProviderBadge from './tools/ToolProviderBadge.vue'
 import { flowsEnabled } from '../composables/useExperimentalFlows'
 import { ref, computed, onMounted, onUnmounted, onUpdated, watch, h, nextTick } from 'vue'
-import { ArchiveBoxIcon, ArrowsRightLeftIcon, BoltIcon, BookmarkIcon, ChatBubbleLeftRightIcon, ChatBubbleOvalLeftEllipsisIcon, ChevronLeftIcon, ChevronUpDownIcon, ClockIcon, ExclamationTriangleIcon, FunnelIcon, PencilSquareIcon, HeartIcon, HomeIcon, PhotoIcon, PlusIcon, Squares2X2Icon, TrashIcon, WrenchScrewdriverIcon, XMarkIcon } from '@heroicons/vue/24/outline'
+import { ArchiveBoxIcon, ArrowsRightLeftIcon, BoltIcon, BookmarkIcon, ChatBubbleLeftRightIcon, ChatBubbleOvalLeftEllipsisIcon, ChevronLeftIcon, ChevronUpDownIcon, ClockIcon, ExclamationTriangleIcon, FunnelIcon, PencilSquareIcon, HeartIcon, HomeIcon, PhotoIcon, PlusIcon, Squares2X2Icon, TrashIcon, BookOpenIcon, WrenchScrewdriverIcon, XMarkIcon } from '@heroicons/vue/24/outline'
 import { useMarkers } from '../composables/useMarkers'
 import { EXPIRING_MARKER_ID } from '../constants/implicitMarkers'
 import { useRouter, useRoute } from 'vue-router'
@@ -3038,7 +3049,7 @@ watch(
     const params = current.params
 
     // Track library routes for "close last tab" navigation
-    if (['browse', 'trash', 'saved-view', 'collections', 'chats', 'flows', 'all-tools', 'projects'].includes(name) || name?.startsWith('project-')) {
+    if (['browse', 'trash', 'saved-view', 'collections', 'chats', 'flows', 'all-tools', 'skills', 'projects'].includes(name) || name?.startsWith('project-')) {
       setLastLibraryRoute(route.fullPath)
     }
 

@@ -1,0 +1,503 @@
+"""The unit of editing is a discovered skill folder. Only the loader supplies roots."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import tempfile
+import threading
+import uuid
+from pathlib import Path
+
+import yaml
+from fastapi import HTTPException
+
+import app_dirs
+from config_writer import atomic_write
+
+ROOT = "SKILL.md"
+MAX_BYTES = 64 * 1024 * 1024
+MAX_ENTRIES = 2048
+LOCK = threading.RLock()
+Tree = dict[str, bytes | None]  # directories, including empty ones, have value None
+
+
+def require(ok, message, status=400):
+    if not ok:
+        raise HTTPException(status, message)
+
+
+def preferences(profile):
+    return app_dirs.get_profile_dir(profile) / "skill-editor.json"
+
+
+def settings(profile):
+    try:
+        return json.loads(preferences(profile).read_text("utf-8"))
+    except FileNotFoundError:
+        return {}
+
+
+def update(profile, change):
+    with LOCK:
+        data = settings(profile)
+        change(data)
+        preferences(profile).parent.mkdir(parents=True, exist_ok=True)
+        with atomic_write(preferences(profile)) as stream:
+            json.dump(data, stream)
+
+
+def catalog(profile):
+    from agent.v2 import stimpacks as sp
+
+    return [s for p in sp.list_installed_stimpacks(profile) for s in p.skills]
+
+
+def lookup(profile, key, writable=False):
+    from agent.v2 import stimpacks as sp
+
+    found = [s for s in catalog(profile) if s.qualified_name == key]
+    require(len(found) == 1, "Skill missing or ambiguous", 404)
+    skill = found[0]
+    require(not writable or skill.is_local, "Copy this skill to Personal first", 403)
+    base = (
+        sp._dev_stimpacks_dir()
+        if skill.pack_is_dev
+        else sp.get_user_stimpacks_dir(profile)
+    )
+    path = skill.dir_path
+    require(
+        base
+        and path.is_relative_to(base)
+        and path != base
+        and skill.skill_md == path / ROOT,
+        "Unsupported skill layout",
+    )
+    relative = path.relative_to(base)
+    require(
+        ".." not in relative.parts and path.resolve() == base.resolve() / relative,
+        "Linked folders cannot be edited",
+    )
+    return skill
+
+
+def valid(path):
+    require(
+        isinstance(path, str)
+        and path
+        and len(path) <= 500
+        and not re.search(r"[\\:\x00-\x1f]", path)
+        and all(
+            p and not p.startswith(".") and not p.endswith((" ", "."))
+            for p in path.split("/")
+        ),
+        "Choose a relative path without hidden files or parent folders",
+    )
+    require(
+        path.lower() != "stimpack.json" and path.split("/")[0].lower() != "skills",
+        "Reserved pack path",
+    )
+    return path
+
+
+def scan(root):
+    tree = {}
+    size = 0
+
+    # Path.rglob can silently skip unreadable subtrees. A partial snapshot
+    # must never become the basis for a replacement.
+    def walk(folder):
+        for path in folder.iterdir():
+            yield path
+            if stat.S_ISDIR(path.lstat().st_mode):
+                yield from walk(path)
+
+    for path in walk(root):
+        mode = path.lstat().st_mode
+        require(
+            stat.S_ISDIR(mode) or stat.S_ISREG(mode),
+            "Linked or special files cannot be edited",
+        )
+        name = path.relative_to(root).as_posix()
+        if stat.S_ISDIR(mode):
+            tree[name] = None
+        else:
+            size += path.stat().st_size
+            require(size <= MAX_BYTES, "Skill exceeds 64 MiB")
+            tree[name] = path.read_bytes()
+        require(len(tree) <= MAX_ENTRIES, "Too many files in this skill")
+    return tree
+
+
+def editable(name):
+    try:
+        valid(name)
+        return "__pycache__" not in name.split("/")
+    except HTTPException:
+        return False
+
+
+def change(tree, op, path, dest="", content=None):
+    valid(path)
+    require(op in ("write", "mkdir", "move", "remove", "add"), "Unknown operation")
+    require(path == ROOT or path.lower() != ROOT.lower(), "Reserved filename")
+    if op in ("move", "remove"):
+        require(
+            path in tree and path != ROOT,
+            "Select an existing supporting file or folder",
+        )
+        children = [p for p in tree if p == path or p.startswith(path + "/")]
+        require(all(editable(p) for p in children), "Folder contains protected files")
+        if op == "move":
+            valid(dest)
+            require(
+                dest not in tree and not dest.startswith(path + "/"),
+                "Invalid destination or name in use",
+            )
+        for p in children:
+            value = tree.pop(p)
+            if op == "move":
+                tree[dest + p[len(path) :]] = value
+        if op == "remove":
+            return
+        path = dest
+    else:
+        require(
+            path not in tree or (op == "write" and tree[path] is not None),
+            "Name already in use",
+        )
+        require(op == "mkdir" or isinstance(content, bytes), "Missing content")
+        tree[path] = None if op == "mkdir" else content
+    for parent in Path(path).parents:
+        if parent != Path("."):
+            require(
+                tree.setdefault(parent.as_posix(), None) is None, "Parent is a file"
+            )
+    require(
+        len(tree) <= MAX_ENTRIES
+        and sum(len(v or b"") for v in tree.values()) <= MAX_BYTES,
+        "Skill exceeds file or size limit",
+    )
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def version(tree):
+    return digest(
+        json.dumps(
+            {p: digest(v) if v is not None else None for p, v in tree.items()},
+            sort_keys=True,
+        ).encode()
+    )
+
+
+def cache(profile, key):
+    return app_dirs.get_cache_dir() / "skill-undo" / digest(f"{profile}:{key}".encode())
+
+
+def history(profile, key, token):
+    store = cache(profile, key)
+    try:
+        data = json.loads((store / "index.json").read_text("utf-8"))
+        if data["current"] == token:
+            return data
+    except (OSError, ValueError, KeyError):
+        pass
+    return {"past": [], "future": [], "current": token}
+
+
+def snapshot(store, tree):
+    result = {}
+    for name, value in tree.items():
+        if value is None:
+            result[name] = None
+            continue
+        blob = digest(value)
+        if not (store / blob).exists():
+            with atomic_write(store / blob, "wb") as stream:
+                stream.write(value)
+        result[name] = blob
+    return result
+
+
+def restore(store, manifest):
+    result = {}
+    for name, blob in manifest.items():
+        require(
+            not Path(name).is_absolute() and ".." not in Path(name).parts,
+            "Invalid undo path",
+        )
+        require(
+            blob is None or re.fullmatch("[0-9a-f]{64}", blob), "Invalid undo cache"
+        )
+        try:
+            value = None if blob is None else (store / blob).read_bytes()
+        except FileNotFoundError:
+            raise HTTPException(409, "Undo history expired")
+        require(value is None or digest(value) == blob, "Undo cache is incomplete")
+        result[name] = value
+    return result
+
+
+def validate(tree, before):
+    require(ROOT in tree and tree[ROOT] is not None, "Keep SKILL.md in the skill")
+    if tree[ROOT] == before.get(ROOT):
+        return
+    try:
+        text = tree[ROOT].decode()
+        parts = text.split("---", 2)
+        if text.startswith("---"):
+            require(len(parts) == 3, "Close the SKILL.md header with ---")
+        fm = yaml.safe_load(parts[1]) if text.startswith("---") else {}
+        require(
+            isinstance(fm, dict)
+            and all(
+                isinstance(fm.get(k, ""), str)
+                for k in ("name", "display_name", "description")
+            )
+            and isinstance(fm.get("provides", []), list)
+            and all(isinstance(x, str) for x in fm.get("provides", [])),
+            "Invalid SKILL.md header",
+        )
+        if before:
+            from agent.v2.stimpacks import _parse_frontmatter
+
+            old = _parse_frontmatter(before[ROOT].decode(), Path("skill/SKILL.md"))[0]
+            require(
+                fm.get("name", "skill") == old.get("name", "skill"),
+                "Rename with display_name. Keep name unchanged.",
+            )
+    except (UnicodeError, yaml.YAMLError, IndexError):
+        raise HTTPException(400, "Invalid SKILL.md header")
+
+
+def materialize(root, tree, original=None):
+    for name, value in tree.items():
+        path = root / name
+        if value is None:
+            path.mkdir(parents=True, exist_ok=True)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("xb") as stream:
+                stream.write(value)
+            if original and (original / name).is_file():
+                shutil.copymode(original / name, path)
+
+
+def commit(profile, key, token, tree, direction=None, group=None):
+    from agent.v2 import stimpacks as sp
+
+    with LOCK, sp._install_lock:
+        skill = lookup(profile, key, True)
+        root = skill.dir_path
+        current = scan(root)
+        require(
+            version(current) == token,
+            "Skill changed elsewhere. Reload before saving.",
+            409,
+        )
+        data = history(profile, key, token)
+        store = cache(profile, key)
+        store.mkdir(parents=True, exist_ok=True)
+        if direction:
+            stack = data[direction]
+            require(stack, "History is empty", 409)
+            tree = restore(store, stack.pop())
+        else:
+            data["future"] = []
+        if tree == current:
+            return
+        validate(tree, current)
+        dest = data["future" if direction == "past" else "past"]
+        if not group or group != data.get("group"):
+            dest.append(snapshot(store, current))
+        data["group"] = group
+        del dest[:-30]
+        data["current"] = version(tree)
+        with tempfile.TemporaryDirectory(dir=root.parent, prefix=".skill-") as temp:
+            stage = Path(temp) / "new"
+            stage.mkdir()
+            materialize(stage, tree, root)
+            require(
+                scan(root) == current,
+                "Skill changed elsewhere. Reload before saving.",
+                409,
+            )
+            sp._swap_into_place(stage, root)
+        sp._invalidate_cache(profile)
+        with atomic_write(store / "index.json") as stream:
+            json.dump(data, stream)
+        used = {
+            blob for step in data["past"] + data["future"] for blob in step.values()
+        }
+        for path in store.iterdir():
+            if path.name not in used and re.fullmatch("[0-9a-f]{64}", path.name):
+                path.unlink(missing_ok=True)
+
+
+def create(profile, source=None):
+    from agent.v2 import stimpacks as sp
+
+    with LOCK, sp._install_lock:
+        packs = sp.get_user_stimpacks_dir(profile)
+        name = "personal-" + uuid.uuid4().hex[:10]
+        if source:
+            original = lookup(profile, source)
+            require(not original.is_local, "Already personal")
+            slug = valid(original.slug)
+            require(
+                "/" not in slug
+                and not any(s.slug == slug and s.is_local for s in catalog(profile)),
+                "A personal skill with this name already exists",
+            )
+            tree = {p: v for p, v in scan(original.dir_path).items() if editable(p)}
+        else:
+            slug = name
+            tree = {
+                ROOT: f"---\nname: {name}\ndisplay_name: Untitled\ndescription: Describe when to use this skill\n---\n\n## Instructions\n".encode()
+            }
+        require(ROOT in tree, "Missing skill instructions")
+        with tempfile.TemporaryDirectory(dir=packs, prefix=".create-") as tmp:
+            staged = Path(tmp) / name
+            folder = staged / "skills" / slug if source else staged
+            folder.mkdir(parents=True)
+            if source:
+                (staged / "stimpack.json").write_text(
+                    json.dumps({"name": name, "display_name": "Personal"}), "utf-8"
+                )
+            materialize(folder, tree)
+            staged.rename(packs / name)
+        sp._invalidate_cache(profile)
+        return name + "/" + slug if source else name
+
+
+def toggle(profile, key, enabled):
+    with LOCK:
+        skill = lookup(profile, key)
+
+        def apply(data):
+            disabled = set(data.get("disabled", []))
+            if enabled:
+                disabled.discard(key)
+                if not skill.is_local:
+                    disabled.update(
+                        s.qualified_name
+                        for s in catalog(profile)
+                        if s.slug == skill.slug and s.is_local
+                    )
+            else:
+                disabled.add(key)
+                # Turning off the active copy should leave both versions off.
+                if skill.is_local:
+                    disabled.update(
+                        s.qualified_name
+                        for s in catalog(profile)
+                        if s.slug == skill.slug and not s.is_local
+                    )
+            data["disabled"] = sorted(disabled)
+
+        update(profile, apply)
+
+
+def archive(profile, key, token):
+    from agent.v2 import stimpacks as sp
+
+    with LOCK, sp._install_lock:
+        skill = lookup(profile, key, True)
+        require(version(scan(skill.dir_path)) == token, "Reload before deleting", 409)
+        folder = skill.dir_path
+        require(
+            not (folder / "stimpack.json").exists() or folder.parent.name == "skills",
+            "Remove this multi-resource pack in Settings",
+        )
+        if (
+            folder.parent.name == "skills"
+            and re.fullmatch(r"personal-[0-9a-f]{10}", folder.parent.parent.name)
+            and {p.name for p in folder.parent.parent.iterdir()}
+            == {"skills", "stimpack.json"}
+            and list(folder.parent.iterdir()) == [folder]
+        ):
+            folder = folder.parent.parent
+        sp._archive_path(folder, profile, "deleted-skill")
+
+        def forget(data):
+            data.get("chats", {}).pop(key, None)
+            data["disabled"] = [
+                name for name in data.get("disabled", []) if name != key
+            ]
+
+        update(profile, forget)
+        shutil.rmtree(cache(profile, key), ignore_errors=True)
+        sp._invalidate_cache(profile)
+
+
+def link(profile, key, chat_id, created=False):
+    def apply(data):
+        links = data.setdefault("chats", {}).setdefault(key, {})
+        links.setdefault(str(chat_id), "created" if created else "edited")
+
+    update(profile, apply)
+
+
+def chat_write(path, content, chat_id, previous):
+    """Keep ordinary chat edits to an existing skill on the same undo stack."""
+    from agent.v2 import stimpacks as sp
+    from agent_runtime.actor import current_turn
+
+    profile = sp.get_current_profile()
+    base = sp.get_user_stimpacks_dir(profile).resolve()
+    require(path.is_relative_to(base), "Invalid skill path")
+
+    def owner():
+        return next(
+            (
+                s
+                for s in catalog(profile)
+                if s.is_local and path.is_relative_to(s.dir_path.resolve())
+            ),
+            None,
+        )
+
+    with LOCK:
+        if path.exists():
+            require(
+                previous is not None and path.read_text("utf-8") == previous,
+                "File changed. Read it again.",
+                409,
+            )
+        else:
+            require(
+                previous is None, "File was removed. Read the directory again.", 409
+            )
+        skill = owner()
+        created = not path.exists() and path.name == ROOT
+        if skill and editable(path.relative_to(skill.dir_path.resolve()).as_posix()):
+            tree = scan(skill.dir_path)
+            token = version(tree)
+            change(
+                tree,
+                "write",
+                path.relative_to(skill.dir_path.resolve()).as_posix(),
+                content=content.encode(),
+            )
+            turn = current_turn(profile, chat_id)
+            commit(
+                profile,
+                skill.qualified_name,
+                token,
+                tree,
+                group=f"{chat_id}:{turn.uid}" if turn else None,
+            )
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+            if created:
+                skill = owner()
+        if skill:
+            link(profile, skill.qualified_name, chat_id, created)

@@ -33,6 +33,12 @@
       @open-small="openSmall"
     />
 
+    <button v-if="!embedded && !docked && chat?.generation_settings?.editing_skill"
+      class="mx-page flex w-fit max-w-full items-center gap-2 rounded-md px-2 py-1.5 text-ctl text-accent hover:bg-overlay-subtle"
+      @click="router.push({ name: 'skills', query: { skill: chat.generation_settings.editing_skill } })">
+      <BookOpenIcon class="size-4" />Back to skill
+    </button>
+
     <!-- Content area: artifact stage (standalone only) + chat column.
          Docked as a row, the chat stays mounted (live status, attention, its
          queue) but shows only the dock header. -->
@@ -290,6 +296,12 @@
                 <span v-if="getActivityGroupSummary(getActivityGroup(item.id)).hasFailed && !getActivityGroupSummary(getActivityGroup(item.id)).isRunning && isLastActivityGroup(getActivityGroup(item.id))" :class="ACTIVITY_FAILED_BADGE_CLASS">failed</span>
                 <span v-if="getActivityGroup(item.id).id === partialActivityGroupId" class="text-content-tertiary" data-partial-group>earlier steps not loaded</span>
               </div>
+
+              <button v-for="folder in writtenSkills(getActivityGroup(item.id))" :key="folder"
+                class="my-1 flex items-center gap-2 rounded-md bg-surface-raised px-3 py-2 text-ctl text-content hover:bg-surface-hover"
+                @click="router.push({ name: 'skills', query: { folder } })">
+                <BookOpenIcon class="h-icon-nav w-icon-nav text-accent" />Open skill · {{ folder.split('/').pop() }}
+              </button>
 
               <!-- Expanded timeline -->
               <div v-if="isActivityGroupExpanded(getActivityGroup(item.id).id)" class="activity-timeline">
@@ -1497,6 +1509,7 @@ import { setCompactTitle, setCompactMenu } from '../composables/useCompactChrome
 import RenameSheet from '../components/compact/RenameSheet.vue'
 import Sheet from '../components/ui/Sheet.vue'
 import ProjectPickerSubmenu from '../components/ProjectPickerSubmenu.vue'
+import { BookOpenIcon } from '@heroicons/vue/24/outline'
 import { useRoute, useRouter } from 'vue-router'
 import ChatMarkdown from '../components/chat/ChatMarkdown.vue'
 import ChatControlStrip from '../components/chat/ChatControlStrip.vue'
@@ -2711,6 +2724,18 @@ const activityGroupInfo = computed(() => {
 
   return map
 })
+
+function writtenSkills(group) {
+  const folders = new Set<string>()
+  for (const item of group.items) {
+    if (!['write_file', 'edit_file'].includes(item.tool_name) || getToolCallStatus(item) !== 'completed') continue
+    const path = item.tool_args?.file_path
+    if (typeof path !== 'string') continue
+    const match = path.match(/^(?:\.\/)?skills\/([^/]+(?:\/skills\/[^/]+)?)\/SKILL\.md$/)
+    if (match) folders.add(match[1])
+  }
+  return [...folders]
+}
 
 function getActivityGroup(itemId) {
   return activityGroupInfo.value.get(itemId)

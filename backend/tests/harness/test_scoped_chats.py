@@ -1064,3 +1064,30 @@ async def test_antigravity_fresh_start_opens_a_new_session_from_the_seed(client,
     async with asyncio.timeout(30):
         while not ours <= {i for r in agy.log("clean") for i in r["ids"]}:
             await asyncio.sleep(0.1)
+
+
+async def test_skill_edit_promotes_same_transcript(client, fake, fast_slot):
+    key = (await client.post("/api/skills", json={})).json()["key"]
+
+    async def tree():
+        return (await client.get("/api/skills/tree", params={"key": key})).json()
+
+    start = await tree()
+    fake.script(Reply(tool_calls=[
+        ToolCall("edit_skill_file", {"operation":"write", "path":"lib/a.py", "text":"value = 1"}),
+        ToolCall("edit_skill_file", {"operation":"write", "path":"a.json", "text":"{}"}),
+    ]), Reply(text="Added both files."))
+    body = dict(key=key, version=start["version"], focus="SKILL.md", text="Add two files")
+    r = await client.post("/api/skills/conversation", json=body)
+    assert r.status_code == 200, r.text
+    chat_id = r.json()["chat_id"]
+    assert len((await tree())["files"]) == 4
+    r = await client.get("/api/skills/messages", params=dict(key=key, chat_id=chat_id))
+    assert [x["text"] for x in r.json()] == ["Add two files", "Added both files."]
+    r = await client.post("/api/skills/edit", json=dict(key=key, version=(await tree())["version"], action="undo"))
+    assert r.is_success and (await tree())["version"] == start["version"]
+    body.update(chat_id=chat_id, promote=True)
+    assert (await client.post("/api/skills/conversation", json=body)).is_success
+    related = (await client.get("/api/skills/chats", params={"key":key})).json()
+    assert related[0]["id"] == chat_id and not related[0]["quick"]
+    assert (await client.post("/api/skills/conversation", json=body)).status_code == 409

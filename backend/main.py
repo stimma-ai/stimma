@@ -172,6 +172,7 @@ from routes import (
     elements as element_routes,
     contact_sheets,
     stimpack_marketplace,
+    skills,
     svg_media,
     tags,
     telemetry,
@@ -249,6 +250,7 @@ app.include_router(mask_assistant.router)
 app.include_router(presets.router)
 app.include_router(share.router)
 app.include_router(stimpack_marketplace.router)
+app.include_router(skills.router)
 app.include_router(telemetry.router)
 app.include_router(feedback.router)
 app.include_router(filesystem.router)

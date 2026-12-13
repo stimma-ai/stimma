@@ -195,6 +195,12 @@ const routes = [
     component: SavedViewPage
   },
   {
+    path: '/skills',
+    name: 'skills',
+    meta: { surface: 'hub' },
+    component: () => import('../views/SkillsView.vue')
+  },
+  {
     path: '/tools',
     name: 'all-tools',
     meta: { surface: 'hub' },
