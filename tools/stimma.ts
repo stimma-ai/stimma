@@ -1,6 +1,7 @@
 import { dirname, fromFileUrl, join, resolve } from "https://deno.land/std@0.220.0/path/mod.ts";
 import { betaTagName, requireExpectedTag } from "./release-tags.ts";
 import { channelAppIdentity } from "./desktop-identity.ts";
+import { BAKE_STATUS_CONTEXT, evaluateBakeGate, type CommitStatusEntry } from "./bake-gate.ts";
 
 const scriptDir = dirname(Deno.realPathSync(fromFileUrl(import.meta.url)));
 const repoRoot = dirname(scriptDir);
@@ -646,6 +647,7 @@ Commands:
                       audit for overflow + hit targets, screenshot per route
   test cv2-parity Run cv2 parity proof (uses optional cv2-parity extra)
   headless package|image|test|smoke|publish  Build and verify the headless distribution
+  bake run|status|feed  Run or inspect the self-hosted 6-platform release bake
   mobile ios package|build|run|device|test|test-ui|lint|doctor|screenshot  Build, run, and sign the iOS shell
   mobile android doctor|build|run|test|test-ui|lint|screenshot  Build and run the Android shell
   doctor assets     Read-only Asset/Media integrity audit
@@ -667,6 +669,7 @@ Commands:
                       --dry-run prints the next tag without creating or pushing it
                       --expected-tag TAG refuses to tag if the planned version changed
   promote production  Promote the latest beta's commit to a production release
+                      (--skip-bake bypasses the required stimma/bake status gate)
                       [--ref REF] hotfix override: promote an explicit git ref
                       [--yes] skip the confirmation prompt
   releases cleanup [--report FILE]  Preview expired R2 release artifacts
@@ -864,20 +867,22 @@ async function commandPromote(args: string[]): Promise<void> {
   const rest = args.slice(1);
   let ref: string | null = null;
   let yes = false;
+  let skipBake = false;
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
     if (a === "--yes" || a === "-y") yes = true;
+    else if (a === "--skip-bake") skipBake = true;
     else if (a === "--ref") ref = rest[++i] ?? null;
     else if (a.startsWith("--ref=")) ref = a.slice("--ref=".length);
     else {
       console.error(`Unknown argument: ${a}`);
-      console.error("Usage: stimma promote production [--ref REF] [--yes]");
+      console.error("Usage: stimma promote production [--ref REF] [--yes] [--skip-bake]");
       Deno.exit(1);
     }
   }
 
   if (target !== "production" || (ref !== null && !ref.trim())) {
-    console.error("Usage: stimma promote production [--ref REF] [--yes]");
+    console.error("Usage: stimma promote production [--ref REF] [--yes] [--skip-bake]");
     Deno.exit(1);
   }
 
@@ -924,6 +929,39 @@ async function commandPromote(args: string[]): Promise<void> {
     console.error(`Release notes missing: releasenotes/${prodName}.md`);
     console.error("Write them (user-facing, markdown), commit to main, and re-run.");
     Deno.exit(1);
+  }
+
+  if (!skipBake) {
+    const statusRes = await runCapture(
+      "gh",
+      ["api", `repos/stimma-ai/stimma/commits/${commit}/statuses`],
+      { cwd: repoRoot },
+    );
+    if (statusRes.code !== 0) {
+      console.error(`Could not query '${BAKE_STATUS_CONTEXT}' commit status for ${commit}.`);
+      console.error("Ensure gh is authenticated as stimmant, or pass --skip-bake for an emergency bypass.");
+      Deno.exit(1);
+    }
+    let statuses: CommitStatusEntry[] = [];
+    try {
+      statuses = JSON.parse(statusRes.stdout);
+    } catch {
+      console.error("Malformed GitHub commit status response while checking bake gate.");
+      Deno.exit(1);
+    }
+    const expectedBetaForGate = ref ? null : betaName;
+    const decision = evaluateBakeGate(statuses, expectedBetaForGate);
+    if (!decision.ok) {
+      console.error(`Refusing to promote ${prodName}: bake gate is '${decision.state}'.`);
+      console.error(`  ${decision.description}`);
+      if (decision.targetUrl) console.error(`  run: ${decision.targetUrl}`);
+      console.error(`Run a full 6-platform bake first: stimma bake run --channel beta --version ${betaName.slice(1)} --ref ${commit}`);
+      console.error("(Pass --skip-bake only for an explicit emergency bypass.)");
+      Deno.exit(1);
+    }
+    console.log(`Bake gate verified: ${decision.description}`);
+  } else {
+    console.log("  note: --skip-bake passed; bypassing required stimma/bake status check.");
   }
 
   console.log(`Promoting ${ref ? `ref '${ref}'` : betaName} to ${prodName}`);
@@ -2357,6 +2395,63 @@ async function main(): Promise<void> {
       await run("python3", [join(repoRoot, "tools", "headless.py"), ...args.slice(1)]);
       break;
     }
+    case "bake": {
+      if (sub === "feed") {
+        await run("node", [join(repoRoot, "bake", "run-feed-check.mjs"), ...rest], { cwd: repoRoot });
+      } else if (sub === "status") {
+        const refArg = rest[0] || "HEAD";
+        const resolved = await runCapture("git", ["rev-parse", "--verify", `${refArg}^{commit}`], { cwd: repoRoot });
+        if (resolved.code !== 0) {
+          console.error(`Cannot resolve '${refArg}' to a commit.`);
+          Deno.exit(1);
+        }
+        const sha = resolved.stdout.trim();
+        const statusRes = await runCapture("gh", ["api", `repos/stimma-ai/stimma/commits/${sha}/statuses`], { cwd: repoRoot });
+        if (statusRes.code !== 0) {
+          console.error(statusRes.stderr || "Failed to query commit statuses.");
+          Deno.exit(1);
+        }
+        const decision = evaluateBakeGate(JSON.parse(statusRes.stdout));
+        console.log(`${sha.slice(0, 8)}  ${BAKE_STATUS_CONTEXT}=${decision.state}  ${decision.description}`);
+        if (decision.targetUrl) console.log(`  ${decision.targetUrl}`);
+        if (!decision.ok) Deno.exit(1);
+      } else if (sub === "run") {
+        let bakeChannel = "beta";
+        let bakeVersion = "";
+        let bakeRef = "main";
+        let bakePlatforms = "all";
+        let bakeStages = "";
+        let bakeFrom = "production";
+        for (let i = 0; i < rest.length; i++) {
+          const a = rest[i];
+          if (a === "--channel") bakeChannel = rest[++i] ?? bakeChannel;
+          else if (a === "--version") bakeVersion = rest[++i] ?? "";
+          else if (a === "--ref") bakeRef = rest[++i] ?? bakeRef;
+          else if (a === "--platforms") bakePlatforms = rest[++i] ?? bakePlatforms;
+          else if (a === "--stages") bakeStages = rest[++i] ?? "";
+          else if (a === "--from-channel") bakeFrom = rest[++i] ?? bakeFrom;
+          else {
+            console.error(`Unknown bake run option: ${a}`);
+            Deno.exit(1);
+          }
+        }
+        const ghArgs = [
+          "workflow", "run", "bake.yml",
+          "--repo", "stimma-ai/stimma",
+          "-f", `channel=${bakeChannel}`,
+          "-f", `ref=${bakeRef}`,
+          "-f", `platforms=${bakePlatforms}`,
+          "-f", `from_channel=${bakeFrom}`,
+        ];
+        if (bakeVersion) ghArgs.push("-f", `version=${bakeVersion}`);
+        if (bakeStages) ghArgs.push("-f", `stages=${bakeStages}`);
+        await run("gh", ghArgs, { cwd: repoRoot });
+      } else {
+        console.error("Usage: stimma bake <run|status|feed> [options]");
+        Deno.exit(1);
+      }
+      break;
+    }
     case "dev": {
       if (sub === "killall") {
         await killAllDevSessions();
@@ -2537,7 +2632,16 @@ async function main(): Promise<void> {
 
     case "test": {
       if (sub === "release-pipeline") {
-        await run(Deno.execPath(), ["test", "tools/tests/release-tags.test.ts", "tools/tests/desktop-identity.test.ts"], { cwd: repoRoot });
+        await run(Deno.execPath(), [
+          "test",
+          "--allow-read",
+          "--allow-write",
+          "--allow-env",
+          "tools/tests/release-tags.test.ts",
+          "tools/tests/desktop-identity.test.ts",
+          "tools/tests/bake-gate.test.ts",
+          "bake/tests/bake.test.mjs",
+        ], { cwd: repoRoot });
         await run("uv", ["run", "--no-project", "--python", "3.11", "--with", "pyyaml==6.0.3", "python", "-m", "unittest",
           "discover", "-s", "tools/tests", "-p", "test_release_pipeline.py", ...rest], { cwd: repoRoot });
       } else if (sub === "ci-runner") {

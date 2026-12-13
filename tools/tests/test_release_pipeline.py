@@ -188,7 +188,7 @@ class QualityProofTests(unittest.TestCase):
         self.assertEqual(canary['linux-ready']['needs'], ['version', 'linux', 'linux-arm64'])
         self.assertIn('acceptance_runs_on', quality['canary-gate']['runs-on'])
         backend = quality['backend-tests']
-        self.assertEqual(backend['strategy']['matrix']['shard'], ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10'])
+        self.assertEqual(backend['strategy']['matrix']['shard'], [str(i) for i in range(1, 13)])
         self.assertEqual(backend['timeout-minutes'], '4')
         run_step = next(s for s in backend['steps'] if s.get('name') == 'Run backend tests')
         self.assertIn('not darkroom and not stress', run_step['run'])
@@ -201,6 +201,16 @@ class QualityProofTests(unittest.TestCase):
         self.assertEqual(nightly['updater']['with']['publish_updates'], 'false')
         self.assertEqual(nightly['stress']['uses'], './.github/workflows/stress.yml')
         self.assertEqual(workflow('ci.yml')['jobs']['quality-gate']['with']['ref'], '${{ github.sha }}')
+
+    def test_release_bake_runs_on_self_hosted_runners_and_wires_into_release_workflow(self):
+        bake = workflow('bake.yml')
+        self.assertEqual(bake['permissions']['statuses'], 'write')
+        self.assertIn('stimma-test', bake['jobs']['plan']['runs-on'])
+        self.assertIn('stimma-test', bake['jobs']['verdict']['runs-on'])
+        release_jobs = workflow('release.yml')['jobs']
+        self.assertEqual(release_jobs['bake']['uses'], './.github/workflows/bake.yml')
+        self.assertIn("channel == 'beta'", release_jobs['bake']['if'])
+        self.assertIn("channel == 'production'", release_jobs['verify-feeds']['if'])
 
 
 class PublicationTests(unittest.TestCase):
@@ -437,7 +447,7 @@ class PublicationTests(unittest.TestCase):
                                ('commit.gpgsign', 'false'), ('tag.gpgsign', 'false')]:
                 subprocess.run(['git', 'config', key, value], cwd=repo, check=True)
             (repo / 'tools').mkdir()
-            for name in ['stimma', 'stimma.ts', 'release-tags.ts', 'desktop-identity.ts']:
+            for name in ['stimma', 'stimma.ts', 'release-tags.ts', 'desktop-identity.ts', 'bake-gate.ts']:
                 shutil.copy2(ROOT / 'tools' / name, repo / 'tools' / name)
             subprocess.run(['git', 'add', '.'], cwd=repo, check=True)
             subprocess.run(['git', 'commit', '-m', 'Release tooling fixture'], cwd=repo, check=True, capture_output=True)

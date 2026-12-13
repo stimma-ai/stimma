@@ -2,7 +2,7 @@
   "tests/test_image_ops.py": 73.6,
   "tests/test_file_sources.py": 72.4,
   "tests/test_lora_notes.py": 55.7,
-  "tests/test_image_variants.py": 53.3,
+  "tests/test_image_variants.py": 78.0,
   "tests/harness/test_pydantic_runtime.py": 41.7,
   "tests/harness/test_acp_runtime.py": 37.0,
   "tests/harness/test_acp_driver.py": 26.6,
