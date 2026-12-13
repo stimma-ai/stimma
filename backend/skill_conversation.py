@@ -8,9 +8,8 @@ from pathlib import Path
 
 from fastapi import HTTPException
 from agent_runtime import hosts, scoped
-from agent_runtime.actor import actors
 from database import Chat
-from database_registry import get_database_registry
+import database_registry
 import skill_workspace as ws
 
 KIND = "skill_editor"
@@ -41,7 +40,7 @@ def tools(tree, profile):
     async def search(args):
         from agent.v2.tools.library import _search
 
-        db = get_database_registry().get_database(profile)
+        db = database_registry.get_database_registry().get_database(profile)
         async with db.async_session_maker() as session:
             return await _search(session, args.get("query"), "all", 10)
 
@@ -49,7 +48,7 @@ def tools(tree, profile):
         from sqlalchemy import select
         from database import Asset, AssetRevision, MediaItem
 
-        db = get_database_registry().get_database(profile)
+        db = database_registry.get_database_registry().get_database(profile)
         async with db.async_session_maker() as session:
             path = await session.scalar(
                 select(MediaItem.file_path)
@@ -160,6 +159,7 @@ def tools(tree, profile):
 
 
 async def run(profile, skill, scope, request, tree):
+    from agent_runtime.actor import actors
     from agent.v2.stimpacks import get_user_stimpacks_dir
     from fastapi.responses import JSONResponse
     from utils.websocket import ws_manager
@@ -168,7 +168,7 @@ async def run(profile, skill, scope, request, tree):
     lock = locks.setdefault((profile, key), asyncio.Lock())
     ws.require(not lock.locked(), "An edit is already running", 409)
     async with lock:
-        db = get_database_registry().get_database(profile)
+        db = database_registry.get_database_registry().get_database(profile)
         if scope:
             chat_id = await scoped.chat_for(profile, KIND, scope)
             ws.require(chat_id == request.chat_id, "Conversation changed", 409)
