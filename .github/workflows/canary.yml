@@ -80,6 +80,7 @@ jobs:
       runs_on: '["self-hosted","linux","x64","stimma-test"]'
       acceptance_runs_on: '["self-hosted","linux","x64","stimma-test-fast"]'
       reuse_ci: true
+      emit_canary_gate: true
 
   macos:
     if: ${{ github.event_name == 'push' || !inputs.linux_only }}
@@ -92,8 +93,8 @@ jobs:
       channel: canary
       version: ${{ needs.version.outputs.version }}
       publish_updates: ${{ github.event_name == 'push' || inputs.publish_updates }}
-      wait_for_quality_gate: true
-      publication_gate: Compute canary version
+      wait_for_quality_gate: ${{ github.event_name == 'push' || inputs.publish_updates }}
+      publication_gate: Canary gate passed
       publish_github_release: false
     secrets: inherit
 
@@ -107,8 +108,8 @@ jobs:
       channel: canary
       version: ${{ needs.version.outputs.version }}
       publish_updates: ${{ github.event_name == 'push' || inputs.publish_updates }}
-      wait_for_quality_gate: true
-      publication_gate: Compute canary version
+      wait_for_quality_gate: ${{ github.event_name == 'push' || inputs.publish_updates }}
+      publication_gate: Canary gate passed
       publish_github_release: false
     secrets: inherit
 
@@ -122,8 +123,8 @@ jobs:
       channel: canary
       version: ${{ needs.version.outputs.version }}
       publish_updates: ${{ github.event_name == 'push' || inputs.publish_updates }}
-      wait_for_quality_gate: true
-      publication_gate: Compute canary version
+      wait_for_quality_gate: ${{ github.event_name == 'push' || inputs.publish_updates }}
+      publication_gate: Canary gate passed
       publish_github_release: false
       arch: aarch64
       runs_on: '["self-hosted","linux","arm64","spark"]'
@@ -140,8 +141,8 @@ jobs:
       channel: canary
       version: ${{ needs.version.outputs.version }}
       publish_updates: ${{ github.event_name == 'push' || inputs.publish_updates }}
-      wait_for_quality_gate: true
-      publication_gate: Compute canary version
+      wait_for_quality_gate: ${{ github.event_name == 'push' || inputs.publish_updates }}
+      publication_gate: Canary gate passed
       publish_github_release: false
     secrets: inherit
 
@@ -155,8 +156,8 @@ jobs:
       channel: canary
       version: ${{ needs.version.outputs.version }}
       publish_updates: ${{ github.event_name == 'push' || inputs.publish_updates }}
-      wait_for_quality_gate: true
-      publication_gate: Compute canary version
+      wait_for_quality_gate: ${{ github.event_name == 'push' || inputs.publish_updates }}
+      publication_gate: Canary gate passed
     secrets: inherit
 
   linux-ready:
@@ -171,4 +172,8 @@ jobs:
           PUBLISHED: ${{ github.event_name == 'push' || inputs.publish_updates }}
         run: |
           printf 'Linux builds ready: %s (%s), published=%s\n' "$VERSION" "$COMMIT" "$PUBLISHED" >> "$GITHUB_STEP_SUMMARY"
-          echo 'Acceptance/regression feedback and macOS are independent of canary readiness.' >> "$GITHUB_STEP_SUMMARY"
+          if [ "$PUBLISHED" = "true" ]; then
+            echo 'Canary publication waited for the fast canary gate; broad backend/frontend shards and macOS finish independently.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Validation-only build (not published); broad checks and macOS finish independently.' >> "$GITHUB_STEP_SUMMARY"
+          fi

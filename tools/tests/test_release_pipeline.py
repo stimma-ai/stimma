@@ -152,28 +152,54 @@ class QualityProofTests(unittest.TestCase):
 
     def test_gate_allows_reuse_or_all_success_but_never_partial_checks(self):
         step = workflow('quality-gate.yml')['jobs']['passed']['steps'][0]
-        base = dict(os.environ, EVIDENCE='success', REUSED='false', BACKEND='success', FRONTEND='success',
+        base = dict(os.environ, EVIDENCE='success', REUSED='false', BACKEND_FAST='success',
+                    BACKEND='success', FRONTEND='success', ACCEPTANCE='success',
+                    DESKTOP='success', RELEASE_CLEANUP='success')
+        def check(**values):
+            return subprocess.run(['bash', '-c', step['run']], env=base | values).returncode
+        self.assertEqual(check(), 0)
+        self.assertEqual(check(REUSED='true', BACKEND_FAST='skipped', BACKEND='skipped', ACCEPTANCE='skipped'), 0)
+        for key in ['BACKEND_FAST', 'BACKEND', 'FRONTEND', 'ACCEPTANCE', 'DESKTOP', 'RELEASE_CLEANUP', 'EVIDENCE']:
+            self.assertNotEqual(check(**{key: 'failure'}), 0)
+        self.assertNotEqual(check(REUSED='true', EVIDENCE='failure'), 0)
+
+    def test_canary_gate_requires_fast_checks_or_reuse_and_fails_closed(self):
+        step = workflow('quality-gate.yml')['jobs']['canary-gate']['steps'][0]
+        base = dict(os.environ, EVIDENCE='success', REUSED='false', BACKEND_FAST='success',
                     ACCEPTANCE='success', DESKTOP='success', RELEASE_CLEANUP='success')
         def check(**values):
             return subprocess.run(['bash', '-c', step['run']], env=base | values).returncode
         self.assertEqual(check(), 0)
-        self.assertEqual(check(REUSED='true', BACKEND='skipped', ACCEPTANCE='skipped'), 0)
-        for key in ['BACKEND', 'FRONTEND', 'ACCEPTANCE', 'DESKTOP', 'RELEASE_CLEANUP', 'EVIDENCE']:
+        self.assertEqual(check(REUSED='true', BACKEND_FAST='skipped', ACCEPTANCE='skipped'), 0)
+        for key in ['BACKEND_FAST', 'ACCEPTANCE', 'DESKTOP', 'RELEASE_CLEANUP', 'EVIDENCE']:
             self.assertNotEqual(check(**{key: 'failure'}), 0)
         self.assertNotEqual(check(REUSED='true', EVIDENCE='failure'), 0)
 
-    def test_canaries_publish_independently_but_releases_keep_full_checks(self):
+    def test_canaries_use_fast_gate_and_backend_shards_enforce_four_minute_cap(self):
         canary = workflow('canary.yml')['jobs']
+        quality = workflow('quality-gate.yml')['jobs']
+        self.assertEqual(canary['quality-gate']['with']['emit_canary_gate'], 'true')
         for name in ['linux', 'linux-arm64', 'macos', 'windows', 'headless']:
-            self.assertEqual(canary[name]['with']['publication_gate'], canary['version']['name'])
+            self.assertEqual(canary[name]['with']['publication_gate'], quality['canary-gate']['name'])
+            self.assertEqual(
+                canary[name]['with']['wait_for_quality_gate'],
+                "${{ github.event_name == 'push' || inputs.publish_updates }}",
+            )
         self.assertEqual(canary['linux-ready']['needs'], ['version', 'linux', 'linux-arm64'])
+        self.assertIn('acceptance_runs_on', quality['canary-gate']['runs-on'])
+        backend = quality['backend-tests']
+        self.assertEqual(backend['strategy']['matrix']['shard'], ['1', '2', '3', '4', '5', '6', '7', '8'])
+        self.assertEqual(backend['timeout-minutes'], '4')
+        run_step = next(s for s in backend['steps'] if s.get('name') == 'Run backend tests')
+        self.assertIn('not darkroom and not stress', run_step['run'])
         self.assertEqual(workflow('release.yml')['jobs']['quality-gate']['with'].get('acceptance_suite', 'smoke'), 'smoke')
         linux = workflow('linux-appimage.yml')
         update = next(s for s in linux['jobs']['linux-appimage']['steps'] if s.get('name') == 'Test packaged AppImage update cycle')
         self.assertEqual(update['if'], "inputs.channel != 'canary' || inputs.run_updater_tests")
-        nightly = workflow('nightly.yml')['jobs']['updater']['with']
-        self.assertEqual(nightly['run_updater_tests'], 'true')
-        self.assertEqual(nightly['publish_updates'], 'false')
+        nightly = workflow('nightly.yml')['jobs']
+        self.assertEqual(nightly['updater']['with']['run_updater_tests'], 'true')
+        self.assertEqual(nightly['updater']['with']['publish_updates'], 'false')
+        self.assertEqual(nightly['stress']['uses'], './.github/workflows/stress.yml')
         self.assertEqual(workflow('ci.yml')['jobs']['quality-gate']['with']['ref'], '${{ github.sha }}')
 
 

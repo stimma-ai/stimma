@@ -1,0 +1,15 @@
+{
+  "tests/test_image_variants.py": 85.0,
+  "tests/harness/test_pydantic_runtime.py": 45.0,
+  "tests/harness/test_acp_runtime.py": 40.0,
+  "tests/test_trash.py": 35.0,
+  "tests/test_agent_runtime.py": 35.0,
+  "tests/test_assets_api.py": 35.0,
+  "tests/test_agent_v2_long_runs.py": 25.0,
+  "tests/test_bulk_routes_bind_limit.py": 20.0,
+  "tests/test_headless_runtime.py": 20.0,
+  "tests/test_scalable_image.py": 20.0,
+  "tests/test_plan_threads.py": 20.0,
+  "tests/test_home_recents.py": 18.0,
+  "tests/test_mcp_server.py": 15.0
+}

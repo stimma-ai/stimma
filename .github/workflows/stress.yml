@@ -1,0 +1,70 @@
+name: Backend Stress Tests
+run-name: Backend Stress Tests - ${{ inputs.ref || github.ref_name || 'manual' }}
+
+on:
+  pull_request:
+    paths:
+      - 'backend/delete_operations.py'
+      - 'backend/trash_service.py'
+      - 'backend/utils/sql_chunks.py'
+      - 'backend/routes/assets.py'
+      - 'backend/tests/test_trash.py'
+      - 'backend/tests/test_bulk_routes_bind_limit.py'
+      - '.github/workflows/stress.yml'
+  workflow_call:
+    inputs:
+      ref:
+        description: Git ref to test
+        required: false
+        default: ""
+        type: string
+      runs_on:
+        description: Runner pool (JSON)
+        required: false
+        default: '"ubuntu-24.04"'
+        type: string
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git ref to test
+        required: false
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stress-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  stress:
+    name: Backend stress suite
+    runs-on: ${{ fromJSON(inputs.runs_on || '"ubuntu-24.04"') }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: '0.13.7'
+          enable-cache: ${{ runner.environment == 'github-hosted' }}
+          cache-local-path: ~/.cache/uv
+
+      - name: Install backend deps
+        working-directory: backend
+        run: uv sync --all-extras --locked
+
+      - name: Prepare test scratch
+        run: python3 scripts/ci-test-scratch.py
+
+      - name: Run stress tests
+        run: tools/stimma test backend -m stress -vv -rA --durations=15
+
+      - name: Clean test scratch
+        if: always()
+        run: python3 scripts/ci-test-scratch.py cleanup
