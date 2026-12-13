@@ -411,7 +411,7 @@ class PublicationTests(unittest.TestCase):
                                ('commit.gpgsign', 'false'), ('tag.gpgsign', 'false')]:
                 subprocess.run(['git', 'config', key, value], cwd=repo, check=True)
             (repo / 'tools').mkdir()
-            for name in ['stimma', 'stimma.ts', 'release-tags.ts']:
+            for name in ['stimma', 'stimma.ts', 'release-tags.ts', 'desktop-identity.ts']:
                 shutil.copy2(ROOT / 'tools' / name, repo / 'tools' / name)
             subprocess.run(['git', 'add', '.'], cwd=repo, check=True)
             subprocess.run(['git', 'commit', '-m', 'Release tooling fixture'], cwd=repo, check=True, capture_output=True)
