@@ -1,1 +1,10 @@
-[]
+[
+  {
+    "id": "pre-override-baseline-1-0-18",
+    "issue": "1.0.19-transition",
+    "platforms": ["linux-x64", "linux-arm64", "windows-x64", "macos-arm64"],
+    "stage": "update",
+    "match": "prior release 1.0.18 (production) predates update-feed-override.txt seam",
+    "note": "Production 1.0.18 predates the sandbox-only update-feed-override.txt seam introduced in 1.0.19; cross-channel desktop upgrade verification activates automatically for 1.0.20 once 1.0.19 is promoted."
+  }
+]
