@@ -92,7 +92,8 @@ def run_migrations_for_profile(profile_id: str, db_path: str, *, exclusive_acces
                     try:
                         with closing(sqlite3.connect(temporary)) as destination:
                             source.backup(destination)
-                        with open(temporary, "rb") as handle:
+                        # Windows can only flush handles opened for writing.
+                        with open(temporary, "r+b") as handle:
                             os.fsync(handle.fileno())
                         os.replace(temporary, snapshot_path)
                     finally:

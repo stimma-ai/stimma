@@ -1684,7 +1684,7 @@ def rekey_managed_object(
             destination.parent.mkdir(parents=True, exist_ok=True)
             # The receipt lets the next apply finish cleanup after either side of the commit.
             for member in payload_members(staged):
-                with member.open("rb") as handle:
+                with member.open("r+b") as handle:  # Windows only flushes writable handles.
                     os.fsync(handle.fileno())
             os.replace(staged, destination)
             for directory in (destination.parent, destination.parent.parent, destination.parent.parent.parent):

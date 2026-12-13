@@ -202,3 +202,50 @@ def downgrade():
     finally:
         migrations.get_alembic_config = original_config
 
+
+
+def test_snapshot_flushes_through_a_writable_handle(tmp_path, monkeypatch):
+    # Windows rejects fsync on read-only handles (EBADF), which stopped every
+    # migrating Windows profile from starting. Model that rule on any OS.
+    import fcntl
+    import os
+
+    import utils.migrations as migrations
+
+    real_fsync = os.fsync
+
+    def windows_fsync(fd):
+        if fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY:
+            raise OSError(9, "Bad file descriptor")
+        real_fsync(fd)
+
+    scripts = tmp_path / "alembic"
+    (scripts / "versions").mkdir(parents=True)
+    (scripts / "env.py").write_text((Path(__file__).parents[1] / "alembic" / "env.py").read_text())
+    path = tmp_path / "profile.db"
+    config = get_alembic_config(str(path))
+    config.set_main_option("script_location", str(scripts))
+    (scripts / "versions" / "base.py").write_text('''
+from alembic import op
+revision = "flush_base"
+down_revision = None
+def upgrade():
+    op.execute("CREATE TABLE retained (value TEXT)")
+def downgrade():
+    pass
+''')
+    command.upgrade(config, "head")
+    (scripts / "versions" / "next.py").write_text('''
+from alembic import op
+revision = "flush_next"
+down_revision = "flush_base"
+def upgrade():
+    op.execute("CREATE TABLE added (id INTEGER)")
+def downgrade():
+    pass
+''')
+    monkeypatch.setattr(migrations, "get_alembic_config", lambda db_path: config)
+    monkeypatch.setattr(migrations.os, "fsync", windows_fsync)
+    run_migrations_for_profile("test", str(path), exclusive_access=True)
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("flush_next",)
