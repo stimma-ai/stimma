@@ -4004,6 +4004,7 @@ async def invoke_skill_in_chat(
         message_text=loaded.injection_text(),
         item_metadata=json.dumps({
             "skill_name": qualified,
+            "manual": True,
             "skill_display_name": loaded.skill.display_name,
         }),
     )

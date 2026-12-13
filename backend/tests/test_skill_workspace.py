@@ -74,6 +74,7 @@ async def test_copy_and_switch(client, tmp_path, monkeypatch):
         "---\nname: press-test\nprovides: [ink]\n---\nProof"
     )
     (skill / "lib" / "ink.py").write_text("ink = 1")
+    (skill / "lib" / "ink.py").chmod(0o755)
     monkeypatch.setattr(sp, "_dev_stimpacks_dir", lambda: tmp_path)
     original = "press/press-test"
 
@@ -91,6 +92,21 @@ async def test_copy_and_switch(client, tmp_path, monkeypatch):
     assert sp.find_skill(original, "default")[1].qualified_name == key
     copy = sp.find_skill(key, "default")[1].dir_path
     assert (copy / "lib" / "ink.py").read_text() == "ink = 1"
+    import skill_workspace as ws
+
+    tree = ws.scan(copy)
+    token = ws.version(tree)
+    cache = copy / "lib" / "__pycache__"
+    cache.mkdir(exist_ok=True)
+    (cache / "ink.pyc").write_bytes(b"bytecode")
+    assert ws.version(ws.scan(copy)) == token
+    ws.change(tree, "move", "lib", "helpers")
+    ws.commit("default", key, token, tree)
+    assert (copy / "helpers" / "ink.py").stat().st_mode & 0o111 == (
+        skill / "lib" / "ink.py"
+    ).stat().st_mode & 0o111
+    ws.commit("default", key, ws.version(ws.scan(copy)), {}, direction="past")
+    assert ws.version(ws.scan(copy)) == token
     for target in (original, key):
         assert (
             await client.post(

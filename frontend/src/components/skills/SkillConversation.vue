@@ -80,6 +80,11 @@ async function send(promote = false) {
     emit('changed')
     await refresh()
   } catch (error) {
+    if (axios.isAxiosError(error) && error.response?.data?.chat_id) {
+      drafts.delete(current.value)
+      current.value = error.response.data.chat_id
+      opened.value = true
+    }
     reportActionError("Couldn’t complete the skill request.", error)
     sync()
   } finally {

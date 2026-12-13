@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import shutil
 import stat
@@ -23,7 +22,15 @@ ROOT = "SKILL.md"
 MAX_BYTES = 64 * 1024 * 1024
 MAX_ENTRIES = 2048
 LOCK = threading.RLock()
-Tree = dict[str, bytes | None]  # directories, including empty ones, have value None
+
+
+class FileBytes(bytes):
+    """Carry file permissions with contents through tree edits and cached undo."""
+
+    def __new__(cls, data, mode):
+        value = super().__new__(cls, data)
+        value.mode = mode & 0o777
+        return value
 
 
 def require(ok, message, status=400):
@@ -92,7 +99,10 @@ def valid(path):
         and len(path) <= 500
         and not re.search(r"[\\:\x00-\x1f]", path)
         and all(
-            p and not p.startswith(".") and not p.endswith((" ", "."))
+            p
+            and p != "__pycache__"
+            and not p.startswith(".")
+            and not p.endswith((" ", "."))
             for p in path.split("/")
         ),
         "Choose a relative path without hidden files or parent folders",
@@ -112,6 +122,15 @@ def scan(root):
     # must never become the basis for a replacement.
     def walk(folder):
         for path in folder.iterdir():
+            if (
+                path.name == "__pycache__"
+                and stat.S_ISDIR(path.lstat().st_mode)
+                and all(
+                    f.suffix == ".pyc" and stat.S_ISREG(f.lstat().st_mode)
+                    for f in path.iterdir()
+                )
+            ):
+                continue
             yield path
             if stat.S_ISDIR(path.lstat().st_mode):
                 yield from walk(path)
@@ -128,7 +147,7 @@ def scan(root):
         else:
             size += path.stat().st_size
             require(size <= MAX_BYTES, "Skill exceeds 64 MiB")
-            tree[name] = path.read_bytes()
+            tree[name] = FileBytes(path.read_bytes(), mode)
         require(len(tree) <= MAX_ENTRIES, "Too many files in this skill")
     return tree
 
@@ -136,7 +155,7 @@ def scan(root):
 def editable(name):
     try:
         valid(name)
-        return "__pycache__" not in name.split("/")
+        return True
     except HTTPException:
         return False
 
@@ -171,6 +190,8 @@ def change(tree, op, path, dest="", content=None):
             "Name already in use",
         )
         require(op == "mkdir" or isinstance(content, bytes), "Missing content")
+        if isinstance(tree.get(path), FileBytes):
+            content = FileBytes(content, tree[path].mode)
         tree[path] = None if op == "mkdir" else content
     for parent in Path(path).parents:
         if parent != Path("."):
@@ -188,10 +209,18 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def file_id(value):
+    return (
+        f"{value.mode:03o}-{digest(value)}"
+        if isinstance(value, FileBytes)
+        else digest(value)
+    )
+
+
 def version(tree):
     return digest(
         json.dumps(
-            {p: digest(v) if v is not None else None for p, v in tree.items()},
+            {p: file_id(v) if v is not None else None for p, v in tree.items()},
             sort_keys=True,
         ).encode()
     )
@@ -218,7 +247,7 @@ def snapshot(store, tree):
         if value is None:
             result[name] = None
             continue
-        blob = digest(value)
+        blob = file_id(value)
         if not (store / blob).exists():
             with atomic_write(store / blob, "wb") as stream:
                 stream.write(value)
@@ -234,13 +263,16 @@ def restore(store, manifest):
             "Invalid undo path",
         )
         require(
-            blob is None or re.fullmatch("[0-9a-f]{64}", blob), "Invalid undo cache"
+            blob is None or re.fullmatch("[0-7]{3}-[0-9a-f]{64}", blob),
+            "Invalid undo cache",
         )
         try:
             value = None if blob is None else (store / blob).read_bytes()
         except FileNotFoundError:
             raise HTTPException(409, "Undo history expired")
-        require(value is None or digest(value) == blob, "Undo cache is incomplete")
+        if value is not None:
+            value = FileBytes(value, int(blob[:3], 8))
+        require(value is None or file_id(value) == blob, "Undo cache is incomplete")
         result[name] = value
     return result
 
@@ -277,7 +309,7 @@ def validate(tree, before):
         raise HTTPException(400, "Invalid SKILL.md header")
 
 
-def materialize(root, tree, original=None):
+def materialize(root, tree):
     for name, value in tree.items():
         path = root / name
         if value is None:
@@ -286,8 +318,8 @@ def materialize(root, tree, original=None):
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("xb") as stream:
                 stream.write(value)
-            if original and (original / name).is_file():
-                shutil.copymode(original / name, path)
+            if isinstance(value, FileBytes):
+                path.chmod(value.mode)
 
 
 def commit(profile, key, token, tree, direction=None, group=None):
@@ -311,7 +343,7 @@ def commit(profile, key, token, tree, direction=None, group=None):
             tree = restore(store, stack.pop())
         else:
             data["future"] = []
-        if tree == current:
+        if version(tree) == token:
             return
         validate(tree, current)
         dest = data["future" if direction == "past" else "past"]
@@ -319,13 +351,13 @@ def commit(profile, key, token, tree, direction=None, group=None):
             dest.append(snapshot(store, current))
         data["group"] = group
         del dest[:-30]
-        data["current"] = version(tree)
         with tempfile.TemporaryDirectory(dir=root.parent, prefix=".skill-") as temp:
             stage = Path(temp) / "new"
             stage.mkdir()
-            materialize(stage, tree, root)
+            materialize(stage, tree)
+            data["current"] = version(scan(stage))
             require(
-                scan(root) == current,
+                version(scan(root)) == token,
                 "Skill changed elsewhere. Reload before saving.",
                 409,
             )
@@ -337,7 +369,9 @@ def commit(profile, key, token, tree, direction=None, group=None):
             blob for step in data["past"] + data["future"] for blob in step.values()
         }
         for path in store.iterdir():
-            if path.name not in used and re.fullmatch("[0-9a-f]{64}", path.name):
+            if path.name not in used and re.fullmatch(
+                "[0-7]{3}-[0-9a-f]{64}", path.name
+            ):
                 path.unlink(missing_ok=True)
 
 

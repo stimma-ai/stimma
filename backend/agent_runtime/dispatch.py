@@ -111,19 +111,22 @@ def _with_active_jobs(receipt: Receipt, chat_id: int) -> Receipt:
     return Receipt(content=[*receipt.content, {"type": "text", "text": note}], is_error=receipt.is_error)
 
 
-async def _enabled_skills(session, chat_id: int) -> list[str]:
+async def _enabled_skills(session, chat_id: int, *, manual: Optional[list[str]] = None) -> list[str]:
     from sqlalchemy import select
 
     from database import ChatItem
 
     names = set()
-    rows = await session.execute(select(ChatItem.item_metadata).where(
-        ChatItem.chat_id == chat_id, ChatItem.item_type == "stimpack_injection"))
-    for (meta,) in rows:
+    rows = await session.execute(select(ChatItem.item_metadata, ChatItem.message_text).where(
+        ChatItem.chat_id == chat_id, ChatItem.item_type == "stimpack_injection").order_by(ChatItem.id))
+    for meta, text in rows:
         try:
             data = json.loads(meta) if isinstance(meta, str) else (meta or {})
         except (TypeError, ValueError):
             continue
+        # Agent-invoked skills already reach the harness in the tool receipt.
+        if manual is not None and data.get("manual") and text:
+            manual.append(text)
         name = data.get("skill_name") or data.get("stimpack_name")
         if name:
             names.add(name)

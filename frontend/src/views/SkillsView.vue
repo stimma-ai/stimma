@@ -145,16 +145,21 @@ function open(path: string) {
   if (!canLeave()) return
   run(() => loadFile(path, ++sequence))
 }
+function catalogChanged() {
+  window.dispatchEvent(new CustomEvent('stimpacks-changed'))
+}
 function create(from?: string) {
   run(async () => {
     const { data } = await axios.post(endpoint(), { source: from })
     working.value = false
+    catalogChanged()
     navigate(data.key)
   })
 }
 function edit(changes: Change[], next = file.value, action = 'edit', key = skill.value!.key) {
   run(async () => {
     await axios.post(endpoint() + '/edit', { key, version: tree.value?.version || '', changes, action })
+    catalogChanged()
     if (action === 'delete') {
       working.value = false
       navigate()
@@ -279,7 +284,7 @@ function testSkill() {
           <ReadOnlyCode v-else-if="source !== null" :key="file + editing" :text="source" :name="file" :editable="editing" :wrap="file.endsWith('.md')" @change="draft = $event"/>
           <p v-else class="text-sm text-content-muted">No preview available</p>
         </div>
-        <SkillConversation v-if="skill.personal" :key="skill.key" :skill="skill" :version="tree.version" :focus="file" :disabled="working || editing" @busy="sending = $event" @changed="refresh()"/>
+        <SkillConversation v-if="skill.personal" :key="skill.key" :skill="skill" :version="tree.version" :focus="file" :disabled="working || editing" @busy="sending = $event" @changed="catalogChanged(); refresh()"/>
       </section>
     </div>
     <ConfirmDialog :show="confirmDelete" title="Delete personal skill?" :message="skill?.name" confirm-label="Delete" danger @cancel="confirmDelete=false" @confirm="confirmDelete=false; edit([],root,'delete')" />

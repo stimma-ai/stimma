@@ -161,6 +161,7 @@ def tools(tree, profile):
 
 async def run(profile, skill, scope, request, tree):
     from agent.v2.stimpacks import get_user_stimpacks_dir
+    from fastapi.responses import JSONResponse
     from utils.websocket import ws_manager
 
     key = request.key
@@ -224,12 +225,24 @@ async def run(profile, skill, scope, request, tree):
                 )
                 await asyncio.to_thread(ws.commit, profile, key, request.version, tree)
             except scoped.TurnFailed as exc:
-                raise HTTPException(409, exc.result.error or "The edit did not finish")
+                return JSONResponse(
+                    {
+                        "chat_id": chat_id,
+                        "detail": exc.result.error or "The edit did not finish",
+                    },
+                    409,
+                )
+            except HTTPException as exc:
+                return JSONResponse(
+                    {"chat_id": chat_id, "detail": exc.detail}, exc.status_code
+                )
             except (TimeoutError, asyncio.CancelledError) as exc:
                 await actors.forget(profile, chat_id)
                 if isinstance(exc, asyncio.CancelledError):
                     raise
-                raise HTTPException(504, "Skill edit timed out")
+                return JSONResponse(
+                    {"chat_id": chat_id, "detail": "Skill edit timed out"}, 504
+                )
             finally:
                 hosts.forget_chat(profile, chat_id)
         return {"chat_id": chat_id}

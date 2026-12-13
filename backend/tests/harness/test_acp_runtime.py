@@ -253,6 +253,16 @@ async def test_route_is_the_acp_driver(db_session, chat):
     assert (route.kind, route.model_id) == ("antigravity", MODEL_ID)
 
 
+async def test_manual_skill_reaches_first_prompt(client, chat, events, fake):
+    key = (await client.post("/api/skills", json={})).json()["key"]
+    activated = await client.post(f"/api/chats/{chat}/invoke-skill", json={"name": key})
+    assert activated.is_success, activated.text
+    fake.script([[{"text": "Ready."}]])
+    await send(client, chat, "test this")
+    await turn_ends(events, chat)
+    assert "## Instructions" in fake.log("prompt")[0]["text"]
+
+
 async def test_s01_plain_reply_with_our_prompt_server_and_context(client, db_session, chat, events, fake):
     fake.script([[{"thought": "Short answer."}, {"text": "Hello from Antigravity."}]])
     await send(client, chat, "hi there")
