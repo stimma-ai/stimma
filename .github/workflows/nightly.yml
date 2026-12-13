@@ -1,8 +1,7 @@
 name: Nightly regressions
+# Triggered on demand via workflow_dispatch (including by the overnight ops run
+# when main has advanced) instead of an unmonitored daily cron.
 on:
-  schedule:
-    # 3 AM ET in winter, 4 AM ET in summer.
-    - cron: '0 8 * * *'
   workflow_dispatch:
 permissions:
   contents: read
