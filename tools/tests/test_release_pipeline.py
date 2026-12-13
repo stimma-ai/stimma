@@ -188,7 +188,7 @@ class QualityProofTests(unittest.TestCase):
         self.assertEqual(canary['linux-ready']['needs'], ['version', 'linux', 'linux-arm64'])
         self.assertIn('acceptance_runs_on', quality['canary-gate']['runs-on'])
         backend = quality['backend-tests']
-        self.assertEqual(backend['strategy']['matrix']['shard'], ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10'])
+        self.assertEqual(backend['strategy']['matrix']['shard'], [str(i) for i in range(1, 13)])
         self.assertEqual(backend['timeout-minutes'], '4')
         run_step = next(s for s in backend['steps'] if s.get('name') == 'Run backend tests')
         self.assertIn('not darkroom and not stress', run_step['run'])
