@@ -121,6 +121,9 @@ async function downloadFile(url, dest) {
 }
 
 function resolvePython() {
+  if (process.env.STIMMA_BAKE_PYTHON && fs.existsSync(process.env.STIMMA_BAKE_PYTHON)) {
+    return process.env.STIMMA_BAKE_PYTHON
+  }
   const winVenv = path.join(REPO_ROOT, 'backend', '.venv', 'Scripts', 'python.exe')
   if (fs.existsSync(winVenv)) return winVenv
   const unixVenv = path.join(REPO_ROOT, 'backend', '.venv', 'bin', 'python3')
@@ -129,14 +132,16 @@ function resolvePython() {
 }
 
 function makeScratchRoot() {
-  // On Linux under run-unprivileged.sh, TMPDIR is owned by the dropped user
-  // while RUNNER_TEMP may be root-owned. On macOS, avoid /tmp -> /private/tmp.
+  // Keep scratch short and disk-backed on Linux/macOS so Electron's
+  // SingletonSocket (<TMPDIR>/org.chromium.Chromium.XXXXXX/SingletonSocket)
+  // stays well under Linux's 107-byte AF_UNIX path limit and macOS avoids
+  // /tmp -> /private/tmp symlinks.
   const base =
-    process.platform === 'darwin'
-      ? path.join(os.homedir(), '.cache', 'stimma', 'bake-scratch')
-      : process.env.TMPDIR || process.env.RUNNER_TEMP || os.tmpdir()
+    process.platform === 'win32'
+      ? process.env.TMPDIR || process.env.RUNNER_TEMP || os.tmpdir()
+      : path.join(os.homedir(), '.cache', 'sb')
   fs.mkdirSync(base, { recursive: true })
-  return fs.mkdtempSync(path.join(base, `stimma-desktop-${runId}-`))
+  return fs.mkdtempSync(path.join(base, 'r-'))
 }
 
 function productNameForChannel(ch) {
@@ -697,6 +702,35 @@ async function runUiCdpSmoke(cdpPort, expectedVer, stageName) {
   }
 }
 
+function attachOutputCapture(child) {
+  const cap = { stdout: '', stderr: '' }
+  const append = (key, chunk) => {
+    cap[key] = (cap[key] + String(chunk)).slice(-8192)
+  }
+  child.stdout?.on('data', (chunk) => append('stdout', chunk))
+  child.stderr?.on('data', (chunk) => append('stderr', chunk))
+  child._bakeOutput = cap
+  return child
+}
+
+function formatChildDiagnostics(child, shellLogPath) {
+  const parts = []
+  if (fs.existsSync(shellLogPath)) {
+    const tail = fs.readFileSync(shellLogPath, 'utf8').slice(-1500).trim()
+    if (tail) parts.push(`shellLog:\n${tail}`)
+  } else {
+    parts.push('(no shell log)')
+  }
+  if (child?.exitCode !== null && child?.exitCode !== undefined) {
+    parts.push(`exitCode=${child.exitCode}`)
+  }
+  const stderr = child?._bakeOutput?.stderr?.trim()
+  const stdout = child?._bakeOutput?.stdout?.trim()
+  if (stderr) parts.push(`stderr:\n${stderr.slice(-1500)}`)
+  if (stdout) parts.push(`stdout:\n${stdout.slice(-1000)}`)
+  return parts.join('\n')
+}
+
 function launchPackaged(binary, dataDir, cacheDir, homeDir, sandboxName, cdpPort) {
   const env = { ...process.env }
   delete env.ELECTRON_RUN_AS_NODE
@@ -711,7 +745,7 @@ function launchPackaged(binary, dataDir, cacheDir, homeDir, sandboxName, cdpPort
     // Isolate ~/Library/Caches so electron-updater never touches the runner's real home cache.
     env.HOME = homeDir
     fs.mkdirSync(path.join(homeDir, 'Library', 'Caches'), { recursive: true })
-    return spawn(binary, appArgs, { env, stdio: ['ignore', 'pipe', 'pipe'] })
+    return attachOutputCapture(spawn(binary, appArgs, { env, stdio: ['ignore', 'pipe', 'pipe'] }))
   }
   if (platform.startsWith('linux-')) {
     // Isolate OS user cache (electron-updater writes pending updates under XDG_CACHE_HOME).
@@ -722,12 +756,18 @@ function launchPackaged(binary, dataDir, cacheDir, homeDir, sandboxName, cdpPort
     fs.mkdirSync(env.XDG_CACHE_HOME, { recursive: true })
     fs.mkdirSync(env.XDG_DATA_HOME, { recursive: true })
     fs.mkdirSync(env.XDG_CONFIG_HOME, { recursive: true })
+    const linuxTmp = path.join(path.dirname(dataDir), 't')
+    fs.mkdirSync(linuxTmp, { recursive: true })
     env.APPIMAGE_EXTRACT_AND_RUN = '1'
     env.ELECTRON_OZONE_PLATFORM_HINT = 'x11'
-    env.TMPDIR = path.dirname(dataDir)
-    return spawn('xvfb-run', ['-a', binary, ...appArgs], { env, stdio: ['ignore', 'pipe', 'pipe'] })
+    env.TMPDIR = linuxTmp
+    // Reuse an outer xvfb-run DISPLAY when provided (avoid nested xvfb-run).
+    if (process.env.DISPLAY) {
+      return attachOutputCapture(spawn(binary, appArgs, { env, stdio: ['ignore', 'pipe', 'pipe'] }))
+    }
+    return attachOutputCapture(spawn('xvfb-run', ['-a', binary, ...appArgs], { env, stdio: ['ignore', 'pipe', 'pipe'] }))
   }
-  return spawn(binary, appArgs, { env, stdio: ['ignore', 'pipe', 'pipe'] })
+  return attachOutputCapture(spawn(binary, appArgs, { env, stdio: ['ignore', 'pipe', 'pipe'] }))
 }
 
 async function gracefulQuit(child, installed, cdpPort, dataDir = '') {
@@ -884,8 +924,7 @@ try {
     try {
       const portLog = await waitForLog(shellLog, 'Detected port:', child, 120_000)
       if (!portLog) {
-        const tail = fs.existsSync(shellLog) ? fs.readFileSync(shellLog, 'utf8').slice(-1500) : '(no shell log)'
-        record('install', 'packaged app booted backend', 'fail', tail)
+        record('install', 'packaged app booted backend', 'fail', formatChildDiagnostics(child, shellLog))
       } else {
         const port = Number(portLog.match(/Detected port: (\d+)/)?.[1] || '0')
         record('install', 'packaged app booted backend', port > 0 ? 'pass' : 'fail', `port=${port}`)

@@ -1,7 +1,23 @@
+import path from 'node:path'
+
 const ARCHIVE_RE = /^stimma-python-runtime-([a-f0-9]{64})\.tar\.xz$/
 
 export function parsePythonRuntimeArchive(name: string): string | null {
   return ARCHIVE_RE.exec(name)?.[1] ?? null
+}
+
+/**
+ * Prefer Windows's built-in bsdtar (System32\tar.exe) over any bare `tar.exe`
+ * on PATH, because Git Bash / MSYS2 ship GNU tar which treats `C:\...` paths
+ * as remote SSH hosts (`tar: Cannot connect to C: resolve failed`).
+ */
+export function resolveWindowsTarExecutable(
+  env: NodeJS.ProcessEnv = process.env,
+  exists: (filePath: string) => boolean = () => true,
+): string {
+  const systemRoot = env.SystemRoot || env.SYSTEMROOT || 'C:\\Windows'
+  const systemTar = path.win32.join(systemRoot, 'System32', 'tar.exe')
+  return exists(systemTar) ? systemTar : 'tar.exe'
 }
 
 export function selectPythonRuntimeArchive(names: string[], expected?: string): { name: string; sha256: string } | null {

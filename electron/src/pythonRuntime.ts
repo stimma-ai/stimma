@@ -4,7 +4,11 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { readPackagedMetadata, type AppIdentity } from './identity'
 import { log } from './log'
-import { parsePythonRuntimeArchive, selectPythonRuntimeArchive } from './pythonRuntimeName'
+import {
+  parsePythonRuntimeArchive,
+  resolveWindowsTarExecutable,
+  selectPythonRuntimeArchive,
+} from './pythonRuntimeName'
 
 const LOCK_STALE_MS = 10 * 60 * 1000
 const LOCK_WAIT_MS = 10 * 60 * 1000
@@ -60,8 +64,9 @@ async function isComplete(directory: string, sha256: string): Promise<boolean> {
 }
 
 async function extractArchive(archive: string, destination: string): Promise<void> {
+  const tarExecutable = resolveWindowsTarExecutable(process.env, fs.existsSync)
   await new Promise<void>((resolve, reject) => {
-    const child = spawn('tar.exe', ['-xf', archive, '-C', destination], {
+    const child = spawn(tarExecutable, ['-xf', archive, '-C', destination], {
       windowsHide: true,
       stdio: ['ignore', 'ignore', 'pipe'],
     })

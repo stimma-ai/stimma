@@ -296,11 +296,58 @@ async function triggerUpdateViaWebUi(port) {
     const page = await browser.newPage()
     const errors = []
     page.on('pageerror', (err) => errors.push(err.message))
-    await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded', timeout: 30_000 })
-    const btn = page.getByRole('button', { name: /Update server/i }).first()
-    await btn.waitFor({ state: 'visible', timeout: 30_000 })
-    await btn.click()
-    return { clicked: true, errors }
+    const baseURL = `http://127.0.0.1:${port}`
+    await page.addLocatorHandler(page.getByTestId('readiness-dismiss'), async (dismiss) => {
+      await dismiss.click()
+    })
+    // Seed onboarding and setup-wizard completion identically to the acceptance
+    // suite so a fresh browser lands on /browse instead of redirecting to /onboarding.
+    await page.goto(baseURL, { waitUntil: 'domcontentloaded', timeout: 30_000 })
+    await page.waitForFunction(() => localStorage.getItem('profileId') !== null, null, { timeout: 30_000 })
+    await page.waitForFunction(() => localStorage.getItem('stimma_bundle_id'), null, { timeout: 30_000 })
+    const setupProfileId = await page.evaluate(() => {
+      const bundleId = localStorage.getItem('stimma_bundle_id') || ''
+      const sandbox = localStorage.getItem('stimma_sandbox') || 'default'
+      const profileId = localStorage.getItem('profileId') || ''
+      const prefix = bundleId ? `stimma_${bundleId}_${sandbox}` : 'stimma'
+      localStorage.setItem(`${prefix}_global_onboarding_completed`, '1')
+      localStorage.setItem(`${prefix}_${profileId}_last_route`, '/browse')
+      return profileId
+    })
+    if (setupProfileId) {
+      await page.request
+        .post(`${baseURL}/api/settings/setup-wizard-seen`, {
+          headers: { 'X-Profile-ID': setupProfileId },
+        })
+        .catch(() => {})
+    }
+    await page.goto(`${baseURL}/browse`, { waitUntil: 'domcontentloaded', timeout: 30_000 })
+    const topbarBtn = page.locator('[data-update-controls]').getByRole('button', { name: /Update server/i }).first()
+    try {
+      await topbarBtn.waitFor({ state: 'visible', timeout: 25_000 })
+      await topbarBtn.click()
+      return { clicked: true, errors }
+    } catch {
+      // Fallback for Settings -> Stimma server card when topbar pill isn't shown yet.
+      const settingsBtn = page.getByRole('button', { name: 'Settings', exact: true }).first()
+      if (await settingsBtn.isVisible().catch(() => false)) {
+        await settingsBtn.click()
+        const serverTab = page.getByRole('button', { name: /Stimma server/i }).first()
+        if (await serverTab.isVisible().catch(() => false)) {
+          await serverTab.click()
+          const cardBtn = page.getByRole('button', { name: /Update server/i }).first()
+          await cardBtn.waitFor({ state: 'visible', timeout: 15_000 })
+          await cardBtn.click()
+          return { clicked: true, errors }
+        }
+      }
+      const btnTexts = await page
+        .locator('button')
+        .allInnerTexts()
+        .then((texts) => texts.map((t) => t.trim()).filter(Boolean).slice(0, 15))
+        .catch(() => [])
+      throw new Error(`Update server button not visible at ${page.url()} (buttons: ${btnTexts.join(', ')})`)
+    }
   } finally {
     await browser.close().catch(() => {})
   }
