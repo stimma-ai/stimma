@@ -27,6 +27,12 @@ jobs:
       runs_on: '["self-hosted","linux","x64","stimma-test"]'
       acceptance_runs_on: '["self-hosted","linux","x64","stimma-test-fast"]'
       acceptance_suite: full
+  stress:
+    needs: source
+    uses: ./.github/workflows/stress.yml
+    with:
+      ref: ${{ needs.source.outputs.ref }}
+      runs_on: '["self-hosted","linux","x64","stimma-test"]'
   updater:
     needs: source
     permissions:
