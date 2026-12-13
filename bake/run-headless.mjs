@@ -300,27 +300,48 @@ async function triggerUpdateViaWebUi(port) {
     await page.addLocatorHandler(page.getByTestId('readiness-dismiss'), async (dismiss) => {
       await dismiss.click()
     })
-    // Seed onboarding and setup-wizard completion identically to the acceptance
-    // suite so a fresh browser lands on /browse instead of redirecting to /onboarding.
-    await page.goto(baseURL, { waitUntil: 'domcontentloaded', timeout: 30_000 })
-    await page.waitForFunction(() => localStorage.getItem('profileId') !== null, null, { timeout: 30_000 })
-    await page.waitForFunction(() => localStorage.getItem('stimma_bundle_id'), null, { timeout: 30_000 })
-    const setupProfileId = await page.evaluate(() => {
-      const bundleId = localStorage.getItem('stimma_bundle_id') || ''
-      const sandbox = localStorage.getItem('stimma_sandbox') || 'default'
-      const profileId = localStorage.getItem('profileId') || ''
-      const prefix = bundleId ? `stimma_${bundleId}_${sandbox}` : 'stimma'
-      localStorage.setItem(`${prefix}_global_onboarding_completed`, '1')
-      localStorage.setItem(`${prefix}_${profileId}_last_route`, '/browse')
-      return profileId
-    })
-    if (setupProfileId) {
+    // Resolve the live profile and settings namespace directly from the backend
+    // before loading /browse (no localStorage wait race; handles empty bundle_id
+    // on headless servers as well as namespaced prefixes on newer builds).
+    let profileId = ''
+    let bundleId = ''
+    let sandbox = 'default'
+    const profilesResp = await page.request.get(`${baseURL}/api/profiles`)
+    if (profilesResp.ok()) {
+      const data = await profilesResp.json()
+      const profiles = Array.isArray(data?.profiles) ? data.profiles : []
+      const target = profiles.find((p) => p.name === 'Default') || profiles[0]
+      if (target?.id) profileId = String(target.id)
+    }
+    if (profileId) {
+      const settingsResp = await page.request.get(`${baseURL}/api/settings`, {
+        headers: { 'X-Profile-ID': profileId },
+      })
+      if (settingsResp.ok()) {
+        const settings = await settingsResp.json()
+        bundleId = String(settings?.bundle_id || '')
+        sandbox = String(settings?.sandbox || 'default')
+      }
       await page.request
         .post(`${baseURL}/api/settings/setup-wizard-seen`, {
-          headers: { 'X-Profile-ID': setupProfileId },
+          headers: { 'X-Profile-ID': profileId },
         })
         .catch(() => {})
     }
+    await page.addInitScript(
+      ({ pid, bid, sb }) => {
+        if (pid) localStorage.setItem('profileId', pid)
+        localStorage.setItem('stimma_bundle_id', bid)
+        localStorage.setItem('stimma_sandbox', sb)
+        const prefixes = new Set(['stimma'])
+        if (bid) prefixes.add(`stimma_${bid}_${sb}`)
+        for (const prefix of prefixes) {
+          localStorage.setItem(`${prefix}_global_onboarding_completed`, '1')
+          if (pid) localStorage.setItem(`${prefix}_${pid}_last_route`, '/browse')
+        }
+      },
+      { pid: profileId, bid: bundleId, sb: sandbox },
+    )
     await page.goto(`${baseURL}/browse`, { waitUntil: 'domcontentloaded', timeout: 30_000 })
     const topbarBtn = page.locator('[data-update-controls]').getByRole('button', { name: /Update server/i }).first()
     try {
