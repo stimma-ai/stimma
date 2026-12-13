@@ -21,8 +21,28 @@ test('a personal skill keeps nested edits and its conversation across files', as
   await expect(page.locator('.cm-line')).toContainText('return 42')
 
   const input = page.getByPlaceholder('Ask about or edit this skill…')
+  // Simulate another editor saving between the first turn and its commit.
+  let chatId: number | undefined
+  await page.route('**/api/skills/conversation', async route => {
+    const { key, version } = route.request().postDataJSON()
+    const first = await route.fetch()
+    chatId = (await first.json()).chat_id
+    const edit = await route.fetch({
+      url: route.request().url().replace('/conversation', '/edit'),
+      postData: { key, version, changes: [{ op: 'mkdir', path: 'concurrent' }] },
+    })
+    expect(edit.ok()).toBeTruthy()
+    await route.fulfill({ status: 409, json: { chat_id: chatId, detail: 'Skill changed elsewhere.' } })
+  }, { times: 1 })
   await input.fill('Which file is focused?')
   await button('Send').click()
+  await expect(page.getByText('concurrent', { exact: true })).toBeVisible({ timeout: 20000 })
+  await expect(input).toHaveValue('Which file is focused?')
+  const retry = page.waitForRequest('**/api/skills/conversation')
+  await button('Send').click()
+  expect(chatId).toBeTruthy()
+  expect((await retry).postDataJSON().chat_id).toBe(chatId)
+  await expect(input).toHaveValue('', { timeout: 20000 })
   await expect(button('Continue in Chats')).toBeEnabled({ timeout: 20000 })
   await button('SKILL.md').click()
   await expect(page.getByText('Which file is focused?', { exact: true }).last()).toBeVisible()

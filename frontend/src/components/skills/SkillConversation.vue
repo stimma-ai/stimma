@@ -85,6 +85,7 @@ async function send(promote = false) {
       current.value = error.response.data.chat_id
       opened.value = true
     }
+    if (axios.isAxiosError(error) && error.response?.status === 409) emit('changed')
     reportActionError("Couldn’t complete the skill request.", error)
     sync()
   } finally {
