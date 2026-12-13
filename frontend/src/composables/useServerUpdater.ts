@@ -28,6 +28,10 @@ const KEY = makeInstallKey('server_update_operation')
 const server = ref<ServerStatus | null>(null)
 const operation = ref<ServerOperation | null>(null)
 const error = ref('')
+// The last status read failed. Whatever the server said before is stale: a
+// server that never came back must not read as still downloading.
+const unreachable = ref(false)
+let stalled = ''
 const now = ref(Date.now())
 let started = false
 let polling = false
@@ -44,16 +48,17 @@ const pending = computed(() => operation.value?.deviceId === device.activeDevice
   && !serverOperationExpired(operation.value, now.value) ? operation.value : null)
 const connected = computed(() => device.connectionState.value === 'ready')
 const visibleServer = computed(() => connected.value ? server.value : null)
+const reachableServer = computed(() => unreachable.value ? null : visibleServer.value)
 const restartExpected = computed(() => Boolean(pending.value && !pending.value.serverFinished
   && now.value - pending.value.startedAt < SERVER_RESTART_GRACE_MS))
 const restartTakingLonger = computed(() => Boolean(pending.value && now.value - pending.value.startedAt > 3 * 60_000))
 const machineLabel = THIS_MACHINE_LABEL.replace('This ', 'this ')
 const machineAvailable = computed(() => !privacyLockdownActive.value && (app.hasUpdate.value || app.pendingRestart.value))
-const serverAvailable = computed(() => !privacyLockdownActive.value && Boolean(visibleServer.value?.availableVersion
-  && visibleServer.value.availableVersion !== visibleServer.value.version))
-const baseRequired = computed(() => Boolean(visibleServer.value?.bootstrapUpdateRequired))
-const baseAvailable = computed(() => Boolean(visibleServer.value?.bootstrapUpdateAvailable))
-const serverBusy = computed(() => Boolean(pending.value || (visibleServer.value && !['ready', 'error', 'waiting_for_idle'].includes(visibleServer.value.status))))
+const serverAvailable = computed(() => !privacyLockdownActive.value && Boolean(reachableServer.value?.availableVersion
+  && reachableServer.value.availableVersion !== reachableServer.value.version))
+const baseRequired = computed(() => Boolean(reachableServer.value?.bootstrapUpdateRequired))
+const baseAvailable = computed(() => Boolean(reachableServer.value?.bootstrapUpdateAvailable))
+const serverBusy = computed(() => Boolean(pending.value || (reachableServer.value && !['ready', 'error', 'waiting_for_idle'].includes(reachableServer.value.status))))
 const busy = computed(() => serverBusy.value || app.isDownloading.value)
 const installableCount = computed(() => Number(machineAvailable.value) + Number(serverAvailable.value && !baseRequired.value))
 const updateCount = computed(() => Number(machineAvailable.value) + Number(serverAvailable.value) + Number(baseAvailable.value || baseRequired.value))
@@ -61,6 +66,10 @@ const serverName = computed(() => pending.value?.name || device.activeDeviceName
 const statusLabel = computed(() => {
   if (pending.value?.serverFinished) return `Updating ${machineLabel}…`
   if (!connected.value && restartExpected.value) return `Restarting ${serverName.value}…`
+  if (connected.value && unreachable.value) {
+    if (!pending.value) return `Can't reach ${serverName.value}`
+    return restartTakingLonger.value ? `Still waiting for ${serverName.value}…` : `Restarting ${serverName.value}…`
+  }
   const status = visibleServer.value?.status
   if (pending.value && status === 'ready') return `${pending.value.action === 'restart' ? 'Restarting' : 'Updating'} ${serverName.value}…`
   return ({ checking: 'Checking for updates…', downloading: 'Downloading update…', restarting: 'Restarting…', starting: 'Starting…',
@@ -105,10 +114,13 @@ async function refresh(): Promise<boolean | undefined> {
     const response = await fetch(`${getApiBase()}/headless/status`, { signal: AbortSignal.timeout(10_000) })
     if (id !== device.activeDeviceId.value) return
     if (response.status === 404) { server.value = null; return }
-    if (!response.ok) return false
+    if (!response.ok) { markUnreachable(id); return false }
     const data: ServerStatus = await response.json()
     if (id !== device.activeDeviceId.value) return
     answered = true
+    unreachable.value = false
+    if (stalled && error.value === stalled) error.value = ''
+    stalled = ''
     server.value = data.headless ? data : null
     // Reconcile even an expired operation: the server may have finished it
     // while this client was suspended.
@@ -129,6 +141,7 @@ async function refresh(): Promise<boolean | undefined> {
     } else if (result === 'unchanged') clearOperation() // The ordinary update pill remains available.
   } catch {
     // Status is unavailable during restarts; keep the operation across reconnects.
+    if (id === device.activeDeviceId.value) markUnreachable(id)
     return false
   }
   finally {
@@ -141,6 +154,17 @@ async function refresh(): Promise<boolean | undefined> {
       const op = resume
       void Promise.resolve().then(() => resumeMachine(op))
     }
+  }
+}
+
+function markUnreachable(id: string) {
+  unreachable.value = true
+  // An update that has outlasted its grace period without the server coming
+  // back has failed as far as anyone here can tell; say so instead of spinning.
+  const op = operation.value
+  if (op?.deviceId === id && op.action === 'update' && !op.serverFinished && serverOperationExpired(op, Date.now()) && !stalled) {
+    stalled = `${op.name || 'The server'} hasn't come back from its update. Check the server's Docker logs.`
+    error.value = stalled
   }
 }
 
@@ -272,5 +296,5 @@ export function stopServerUpdater() {
 export function useServerUpdater() {
   return { server: visibleServer, pending, error, connected, serverName, machineLabel, machineAvailable,
     serverAvailable, baseRequired, baseAvailable, serverBusy, busy, installableCount, updateCount,
-    restartExpected, restartTakingLonger, statusLabel, refresh: wakeStatus, act, updateMachine, updateAll }
+    restartExpected, restartTakingLonger, statusLabel, unreachable, refresh: wakeStatus, act, updateMachine, updateAll }
 }

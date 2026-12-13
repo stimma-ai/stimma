@@ -211,6 +211,24 @@ def snapshot_skips(name: str, at_root: bool) -> bool:
     return not at_root and name in SNAPSHOT_SKIPPED_DIRS
 
 
+# The server marks a database while a schema upgrade may have left it partly
+# migrated (backend/utils/migrations.py); the marker is cleared once the
+# upgrade finishes or is rolled back.
+MIGRATING_SUFFIX = '.migrating'
+
+
+def migration_in_progress(state: Path) -> bool:
+    def unreadable(error):
+        raise error
+
+    for directory, subdirs, files in os.walk(state, onerror=unreadable):
+        relative = Path(directory).relative_to(state)
+        subdirs[:] = [name for name in subdirs if not snapshot_skips(name, not relative.parts)]
+        if any(name.endswith(MIGRATING_SUFFIX) for name in files):
+            return True
+    return False
+
+
 def control(action: str, **payload):
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(20)
@@ -457,6 +475,9 @@ class Supervisor:
         link.symlink_to(release.relative_to(APP))
         os.replace(link, APP / 'current')
         self.start_child(release, finish_on_stop=True)
+        self.finish_activation(release, previous)
+
+    def finish_activation(self, release, previous):
         (APP / 'activation.json').unlink()
         retained = {release, previous}
         for candidate in (APP / 'releases' / BRANCH).iterdir():
@@ -466,6 +487,32 @@ class Supervisor:
         for backup in backups[3:]:
             if backup.is_dir():
                 shutil.rmtree(backup)
+
+    def resume_activation(self):
+        """Finish an update that stopped before its server became ready.
+
+        An older supervisor can leave the profile databases open after its
+        pre-update snapshot. The new server then refuses to migrate, startup
+        fails and that supervisor exits with the activation record in place.
+        In a fresh container nothing else has the databases open, so the new
+        release can start again, provided no database was left partly
+        migrated. Anything else, or a second failure, still needs a person.
+        """
+        refusal = 'Interrupted or failed activation: inspect app/activation.json and restore its backup before restarting'
+        try:
+            record = json.loads((APP / 'activation.json').read_text())
+            candidate = Path(record['candidate'])
+            resumable = (not record.get('resumed') and self.current() == candidate.resolve()
+                         and not migration_in_progress(Path(os.environ.get('STIMMA_DATA_DIR', str(ROOT / 'state')))))
+        except Exception as error:
+            raise RuntimeError(refusal) from error
+        if not resumable:
+            raise RuntimeError(refusal)
+        atomic_json(APP / 'activation.json', dict(record, resumed=True))
+        print(f'[stimma] Finishing the update to {candidate.name}', flush=True)
+        self.start_child(candidate, finish_on_stop=True)
+        previous = Path(record['previous']) if record.get('previous') else None
+        self.finish_activation(candidate, previous)
 
     def drain(self, scheduled=False):
         self.status(status='waiting_for_idle')
@@ -544,7 +591,7 @@ class Supervisor:
             signal.signal(sig, lambda *_: setattr(self, 'stopping', True))
         try:
             if (APP / 'activation.json').exists():
-                raise RuntimeError('Interrupted or failed activation: inspect app/activation.json and restore its backup before restarting')
+                self.resume_activation()
             try:
                 self.check()
                 self.activate(self.stage())

@@ -23,6 +23,31 @@ from config import get_settings
 log = get_logger(__name__)
 
 _EXCLUSIVE_ACCESS_TIMEOUT_SECONDS = 10.0
+# Present while a schema upgrade may have changed the database and not yet
+# finished or been rolled back. The headless supervisor only finishes an
+# interrupted update by itself when no database carries one.
+MIGRATING_SUFFIX = ".migrating"
+
+
+def _sync_directory(path: Path) -> None:
+    """Best effort: some platforms (Windows) cannot flush a directory."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _mark_migrating(marker: Path) -> None:
+    with open(marker, "w") as handle:
+        handle.flush()
+        os.fsync(handle.fileno())
+    _sync_directory(marker.parent)
 
 
 def get_alembic_config(db_path: str) -> AlembicConfig:
@@ -63,6 +88,7 @@ def run_migrations_for_profile(profile_id: str, db_path: str, *, exclusive_acces
     """Run pending migrations; existing DBs require quiescent startup access."""
     path = Path(db_path)
     # Both the app and ingestion process can discover a new profile together.
+    marker = path.with_name(path.name + MIGRATING_SUFFIX)
     with FileLock(f"{db_path}.migration.lock"):
         snapshot = None
         try:
@@ -75,6 +101,7 @@ def run_migrations_for_profile(profile_id: str, db_path: str, *, exclusive_acces
                     current = {row[0] for row in source.execute("SELECT version_num FROM alembic_version")} if has_version else set()
                     if current == set(ScriptDirectory.from_config(config).get_heads()):
                         path.with_name(path.name + ".pre-migration").unlink(missing_ok=True)
+                        marker.unlink(missing_ok=True)
                         return
                     # Page count includes committed pages still resident in WAL.
                     size = source.execute("PRAGMA page_count").fetchone()[0] * source.execute("PRAGMA page_size").fetchone()[0]
@@ -103,6 +130,10 @@ def run_migrations_for_profile(profile_id: str, db_path: str, *, exclusive_acces
                 _require_exclusive_access(path, exclusive_access)
 
             log.info(f"MIGRATIONS [{profile_id}]: Upgrading '{db_path}'...")
+            # Nothing above changes the database. From here until the upgrade
+            # finishes or is rolled back, it may be partly migrated.
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _mark_migrating(marker)
             try:
                 command.upgrade(config, "head")
             except BaseException:
@@ -114,9 +145,12 @@ def run_migrations_for_profile(profile_id: str, db_path: str, *, exclusive_acces
                     # These files belong to the failed schema, not the snapshot.
                     Path(f"{db_path}-wal").unlink(missing_ok=True)
                     Path(f"{db_path}-shm").unlink(missing_ok=True)
+                    _sync_directory(path.parent)
+                    marker.unlink(missing_ok=True)
                 raise
             if snapshot is not None:
                 snapshot.unlink(missing_ok=True)
+            marker.unlink(missing_ok=True)
             log.info(f"MIGRATIONS [{profile_id}]: Up to date")
         except Exception as e:
             log.error(f"MIGRATIONS [{profile_id}]: Failed: {e}", exc_info=True)

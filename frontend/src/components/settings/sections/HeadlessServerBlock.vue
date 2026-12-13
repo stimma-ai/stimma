@@ -11,7 +11,7 @@
     </div>
     <div class="mt-5 flex items-center gap-2 text-sm text-content">
       <Spinner v-if="serverBusy" size="sm" />
-      <StatusDot v-else bucket="done" />
+      <StatusDot v-else :bucket="unreachable ? 'failed' : 'done'" />
       <span>{{ statusLabel }}</span>
     </div>
     <div class="mt-3 flex flex-wrap gap-x-5 gap-y-2 text-xs text-content-secondary">
@@ -42,7 +42,7 @@ import UpdatePill from '../../ui/UpdatePill.vue'
 import Spinner from '../../ui/Spinner.vue'
 import StatusDot from '../../ui/StatusDot.vue'
 import ConfirmDialog from '../../ui/ConfirmDialog.vue'
-const { server, connected, serverName, serverAvailable, serverBusy, baseRequired, baseAvailable, statusLabel, error, act } = useServerUpdater()
+const { server, connected, serverName, serverAvailable, serverBusy, baseRequired, baseAvailable, statusLabel, error, act, unreachable } = useServerUpdater()
 const showDocker = ref(false)
 const confirmRestart = ref(false)
 let automaticCheckStarted = false

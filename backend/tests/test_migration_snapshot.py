@@ -249,3 +249,80 @@ def downgrade():
     run_migrations_for_profile("test", str(path), exclusive_access=True)
     with closing(sqlite3.connect(path)) as connection:
         assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("flush_next",)
+
+
+def _two_step_scripts(tmp_path, second_body):
+    scripts = tmp_path / "alembic"
+    (scripts / "versions").mkdir(parents=True)
+    (scripts / "env.py").write_text((Path(__file__).parents[1] / "alembic" / "env.py").read_text())
+    path = tmp_path / "profile.db"
+    config = get_alembic_config(str(path))
+    config.set_main_option("script_location", str(scripts))
+    (scripts / "versions" / "base.py").write_text('''
+from alembic import op
+revision = "marker_base"
+down_revision = None
+def upgrade():
+    op.execute("CREATE TABLE retained (value TEXT)")
+def downgrade():
+    pass
+''')
+    command.upgrade(config, "head")
+    (scripts / "versions" / "next.py").write_text(f'''
+from alembic import op
+from pathlib import Path
+revision = "marker_next"
+down_revision = "marker_base"
+def upgrade():
+    Path({str(tmp_path / "saw_marker")!r}).write_text(str(Path({str(path) + ".migrating"!r}).exists()))
+{second_body}
+def downgrade():
+    pass
+''')
+    return path, config
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_schema_upgrade_is_marked_only_while_it_may_be_partial(tmp_path, monkeypatch, fails):
+    import utils.migrations as migrations
+    body = '    op.execute("INSERT INTO nonexistent VALUES (1)")' if fails else '    op.execute("CREATE TABLE added (id INTEGER)")'
+    path, config = _two_step_scripts(tmp_path, body)
+    monkeypatch.setattr(migrations, "get_alembic_config", lambda db_path: config)
+    if fails:
+        with pytest.raises(Exception, match="nonexistent"):
+            run_migrations_for_profile("test", str(path), exclusive_access=True)
+    else:
+        run_migrations_for_profile("test", str(path), exclusive_access=True)
+    assert (tmp_path / "saw_marker").read_text() == "True"
+    # Finished or rolled back: nothing is left partly migrated.
+    assert not Path(f"{path}.migrating").exists()
+
+
+def test_refusing_an_open_database_leaves_it_unmarked(tmp_path, monkeypatch):
+    import utils.migrations as migrations
+    path, config = _two_step_scripts(tmp_path, '    op.execute("CREATE TABLE added (id INTEGER)")')
+    monkeypatch.setattr(migrations, "get_alembic_config", lambda db_path: config)
+    monkeypatch.setattr(migrations, "_EXCLUSIVE_ACCESS_TIMEOUT_SECONDS", 0.2)
+    holder = sqlite3.connect(path)
+    holder.execute("PRAGMA journal_mode=WAL")
+    holder.execute("SELECT 1 FROM retained").fetchall()
+    try:
+        with pytest.raises(RuntimeError, match="Cannot safely migrate"):
+            run_migrations_for_profile("test", str(path), exclusive_access=True)
+    finally:
+        holder.close()
+    assert not (tmp_path / "saw_marker").exists()
+    assert not Path(f"{path}.migrating").exists()
+    run_migrations_for_profile("test", str(path), exclusive_access=True)
+    assert (tmp_path / "saw_marker").read_text() == "True"
+    assert not Path(f"{path}.migrating").exists()
+
+
+def test_stale_marker_is_cleared_once_the_schema_is_current(tmp_path, monkeypatch):
+    import utils.migrations as migrations
+    path, config = _two_step_scripts(tmp_path, '    op.execute("CREATE TABLE added (id INTEGER)")')
+    monkeypatch.setattr(migrations, "get_alembic_config", lambda db_path: config)
+    run_migrations_for_profile("test", str(path), exclusive_access=True)
+    Path(f"{path}.migrating").write_bytes(b"")
+    run_migrations_for_profile("test", str(path))
+    assert not Path(f"{path}.migrating").exists()

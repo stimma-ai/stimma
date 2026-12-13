@@ -394,3 +394,62 @@ def test_snapshot_refuses_a_database_still_in_use(monkeypatch, tmp_path):
     finally:
         holder.close()
     supervisor.Supervisor().snapshot()
+
+
+def _failed_activation(monkeypatch, tmp_path, **record):
+    """A volume left by an older supervisor whose new server failed to start."""
+    monkeypatch.setattr(supervisor, 'APP', tmp_path / 'app')
+    monkeypatch.setattr(supervisor, 'ROOT', tmp_path)
+    monkeypatch.setattr(supervisor, 'BRANCH', 'production')
+    monkeypatch.setenv('STIMMA_DATA_DIR', str(tmp_path / 'state'))
+    previous, release = _fake_release(tmp_path / 'app', 'old'), _fake_release(tmp_path / 'app', 'new')
+    stale = _fake_release(tmp_path / 'app', 'older')
+    (tmp_path / 'app/current').symlink_to(release.relative_to(tmp_path / 'app'))
+    profile = tmp_path / 'state/profile-a'
+    profile.mkdir(parents=True)
+    (profile / 'stimma_v1.db').write_bytes(b'')
+    supervisor.atomic_json(tmp_path / 'app/activation.json', {
+        'previous': str(previous), 'candidate': str(release), 'backup': str(tmp_path / 'backups/1'), **record})
+    instance = supervisor.Supervisor()
+    start = Mock()
+    monkeypatch.setattr(instance, 'start_child', start)
+    return instance, start, release, previous, stale
+
+
+def test_untouched_failed_activation_finishes_on_next_start(monkeypatch, tmp_path):
+    instance, start, release, previous, stale = _failed_activation(monkeypatch, tmp_path)
+    states = []
+    start.side_effect = lambda *_, **__: states.append(json.loads((tmp_path / 'app/activation.json').read_text()))
+    instance.resume_activation()
+    start.assert_called_once_with(release, finish_on_stop=True)
+    assert states[0]['resumed'] is True  # a second failure is left for a person
+    assert not (tmp_path / 'app/activation.json').exists()
+    assert previous.exists() and release.exists() and not stale.exists()
+
+
+@pytest.mark.parametrize('case', ['migrating', 'resumed', 'not_switched', 'unreadable'])
+def test_failed_activation_stays_closed_unless_safe_to_retry(monkeypatch, tmp_path, case):
+    instance, start, release, previous, _ = _failed_activation(
+        monkeypatch, tmp_path, **({'resumed': True} if case == 'resumed' else {}))
+    if case == 'migrating':
+        (tmp_path / 'state/profile-a/stimma_v1.db.migrating').write_bytes(b'')
+    elif case == 'not_switched':
+        (tmp_path / 'app/current').unlink()
+        (tmp_path / 'app/current').symlink_to(previous.relative_to(tmp_path / 'app'))
+    elif case == 'unreadable':
+        (tmp_path / 'app/activation.json').write_text('{')
+    before = (tmp_path / 'app/activation.json').read_text()
+    with pytest.raises(RuntimeError, match='Interrupted or failed activation'):
+        instance.resume_activation()
+    start.assert_not_called()
+    assert (tmp_path / 'app/activation.json').read_text() == before
+
+
+def test_retried_activation_that_fails_again_keeps_the_record(monkeypatch, tmp_path):
+    instance, start, *_ = _failed_activation(monkeypatch, tmp_path)
+    start.side_effect = RuntimeError('Server startup failed; retained package and data for recovery')
+    with pytest.raises(RuntimeError, match='startup failed'):
+        instance.resume_activation()
+    assert json.loads((tmp_path / 'app/activation.json').read_text())['resumed'] is True
+    with pytest.raises(RuntimeError, match='Interrupted or failed activation'):
+        instance.resume_activation()
