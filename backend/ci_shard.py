@@ -2,17 +2,36 @@
 
 Loaded explicitly with pytest -p ci_shard. Local test execution is unchanged.
 Every shard collects the same suite and applies the same deterministic mapping.
+Modules listed in ``ci_shard_weights.json`` use observed wall-clock seconds so
+heavy modules spread across shards instead of piling onto one worker.
 """
 
 from collections import Counter
+import json
 import os
+from pathlib import Path
 
 import pytest
 
+_DEFAULT_SECONDS_PER_TEST = 0.2
+_WEIGHTS_PATH = Path(__file__).with_name('ci_shard_weights.json')
 
-def module_assignments(nodeids, count):
-    weights = Counter(nodeid.split('::', 1)[0] for nodeid in nodeids)
-    loads = [0] * count
+
+def load_module_weights(path: Path = _WEIGHTS_PATH) -> dict[str, float]:
+    if not path.is_file():
+        return {}
+    raw = json.loads(path.read_text(encoding='utf-8'))
+    return {str(name): float(weight) for name, weight in raw.items() if float(weight) > 0}
+
+
+def module_assignments(nodeids, count, module_weights: dict[str, float] | None = None):
+    counts = Counter(nodeid.split('::', 1)[0] for nodeid in nodeids)
+    weights_map = load_module_weights() if module_weights is None else module_weights
+    weights = {
+        module: max(float(weights_map.get(module, 0.0)), item_count * _DEFAULT_SECONDS_PER_TEST)
+        for module, item_count in counts.items()
+    }
+    loads = [0.0] * count
     assignments = {}
     for module in sorted(weights, key=lambda name: (-weights[name], name)):
         shard = min(range(count), key=lambda index: (loads[index], index))

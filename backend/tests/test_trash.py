@@ -1934,6 +1934,69 @@ async def test_asset_queue_checkpoint_completes_more_operations_than_bind_limit(
     assert completed == count
 
 
+async def test_permanent_delete_of_selection_chunks_across_in_slices(
+    client: AsyncClient, db_session
+):
+    """Batch permanent delete exceeding SQL_IN_CHUNK_SIZE chunks cleanly across IN lists."""
+    from sqlalchemy import insert
+    from utils.sql_chunks import SQL_IN_CHUNK_SIZE
+
+    count = SQL_IN_CHUNK_SIZE * 2 + 50
+    now = datetime.utcnow()
+    async with db_session() as session:
+        first_id = (await session.scalar(select(text("max(id)")).select_from(Asset)) or 0) + 1
+        await session.execute(
+            insert(Asset),
+            [
+                {
+                    "asset_type": "image",
+                    "state": "trashed",
+                    "created_at": now,
+                    "updated_at": now,
+                    "deleted_at": now,
+                }
+                for _ in range(count)
+            ],
+        )
+        await session.commit()
+        asset_ids = list(
+            await session.scalars(
+                select(Asset.id).where(Asset.id >= first_id, Asset.state == "trashed")
+            )
+        )
+    assert len(asset_ids) == count
+
+    with patch("delete_operations.ensure_delete_worker_started"):
+        from sqlalchemy import event
+
+        max_binds = 0
+        chunked_statements = 0
+        sync_engine = db_session.kw["bind"].sync_engine
+
+        def track_binds(_conn, _cursor, statement, parameters, _context, executemany):
+            nonlocal max_binds, chunked_statements
+            if executemany:
+                return
+            param_count = len(parameters) if isinstance(parameters, (list, tuple, dict)) else 0
+            if param_count > max_binds:
+                max_binds = param_count
+            if " IN (" in statement.upper() and param_count > 1:
+                chunked_statements += 1
+
+        event.listen(sync_engine, "before_cursor_execute", track_binds)
+        try:
+            response = await client.post(
+                "/api/assets/batch/permanent", json={"asset_ids": asset_ids}
+            )
+        finally:
+            event.remove(sync_engine, "before_cursor_execute", track_binds)
+    assert response.status_code == 202, response.text
+    assert response.json()["accepted"] == count
+    assert chunked_statements >= 3
+    assert max_binds <= SQL_IN_CHUNK_SIZE + 20
+
+
+@pytest.mark.stress
 async def test_permanent_delete_of_selection_larger_than_bind_limit(
     client: AsyncClient, db_session
 ):

@@ -27,6 +27,11 @@ on:
         required: false
         default: smoke
         type: string
+      emit_canary_gate:
+        description: Emit a fast Canary gate passed job once lint, desktop unit, migration, and acceptance checks pass
+        required: false
+        default: false
+        type: boolean
   workflow_dispatch:
     inputs:
       ref:
@@ -49,7 +54,7 @@ permissions:
 jobs:
   evidence:
     name: Resolve test evidence
-    runs-on: ${{ fromJSON(inputs.runs_on || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON(inputs.acceptance_runs_on || inputs.runs_on || '"ubuntu-24.04"') }}
     outputs:
       reused: ${{ steps.proof.outputs.reused }}
       ref: ${{ steps.proof.outputs.ref }}
@@ -76,7 +81,7 @@ jobs:
     needs: evidence
     if: needs.evidence.outputs.reused != 'true'
     name: Release tooling tests
-    runs-on: ${{ fromJSON(inputs.runs_on || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON(inputs.acceptance_runs_on || inputs.runs_on || '"ubuntu-24.04"') }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -97,7 +102,7 @@ jobs:
     needs: evidence
     if: needs.evidence.outputs.reused != 'true'
     name: Electron type check and unit tests
-    runs-on: ${{ fromJSON(inputs.runs_on || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON(inputs.acceptance_runs_on || inputs.runs_on || '"ubuntu-24.04"') }}
     timeout-minutes: 10
     steps:
       - name: Checkout
@@ -119,16 +124,42 @@ jobs:
       - name: Run shell unit tests
         run: tools/stimma test desktop --unit
 
+  backend-fast:
+    needs: evidence
+    if: needs.evidence.outputs.reused != 'true'
+    name: Backend lint and migration checks
+    runs-on: ${{ fromJSON(inputs.acceptance_runs_on || inputs.runs_on || '"ubuntu-24.04"') }}
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.evidence.outputs.ref }}
+      - name: Setup uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: '0.13.7'
+          enable-cache: ${{ runner.environment == 'github-hosted' }}
+          cache-local-path: ~/.cache/uv
+      - name: Install backend deps
+        working-directory: backend
+        run: uv sync --all-extras --locked
+      - name: Lint backend
+        run: tools/stimma lint backend
+      - name: Run migration tests
+        working-directory: backend
+        run: ../tools/stimma test backend tests/*migration*.py -q
+
   backend-tests:
     needs: evidence
     if: needs.evidence.outputs.reused != 'true'
-    name: Backend tests (${{ matrix.shard }}/4)
+    name: Backend tests (${{ matrix.shard }}/10)
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     runs-on: ${{ fromJSON(inputs.runs_on || '"ubuntu-24.04"') }}
-    timeout-minutes: 15
+    timeout-minutes: 4
 
     steps:
       - name: Checkout
@@ -147,12 +178,9 @@ jobs:
         working-directory: backend
         run: uv sync --all-extras --locked
 
-      - name: Lint backend
-        run: tools/stimma lint backend
-
       # Video tests need a modern FFmpeg; self-hosted images ship an old one.
       - name: Install FFmpeg
-        timeout-minutes: 6
+        timeout-minutes: 2
         uses: ./.github/actions/setup-ffmpeg
 
       - name: Prepare test scratch
@@ -160,10 +188,12 @@ jobs:
 
       - name: Run backend tests
         env:
-          STIMMA_TEST_SHARD: ${{ matrix.shard }}/4
-        # -m "not darkroom": the Darkroom tool tests cover rarely-changing
-        # vendored code; run them locally or explicitly with -m darkroom.
-        run: tools/stimma test backend -p ci_shard -vv -rA --durations=15 --maxfail=1 -m "not darkroom"
+          STIMMA_TEST_SHARD: ${{ matrix.shard }}/10
+        # -m "not darkroom and not stress": Darkroom tests cover rarely-changing
+        # vendored code; stress tests cover high-volume workloads (run via
+        # stress.yml on path-matched PRs and nightly) so each CI shard stays
+        # strictly under the 4-minute job cap.
+        run: tools/stimma test backend -p ci_shard -vv -rA --durations=15 --maxfail=1 -m "not darkroom and not stress"
 
       - name: Clean test scratch
         if: always()
@@ -312,22 +342,41 @@ jobs:
         if: always()
         run: python3 scripts/ci-test-scratch.py cleanup
 
+  canary-gate:
+    name: Canary gate passed
+    if: always() && inputs.emit_canary_gate
+    needs: [evidence, release-cleanup-tests, desktop-tests, backend-fast, acceptance-tests]
+    # Run on the fast acceptance pool so the canary gate never queues behind
+    # broad backend/frontend shards on the main test pool.
+    runs-on: ${{ fromJSON(inputs.acceptance_runs_on || inputs.runs_on || '"ubuntu-24.04"') }}
+    steps:
+      - name: Require fast canary checks
+        env:
+          EVIDENCE: ${{ needs.evidence.result }}
+          REUSED: ${{ needs.evidence.outputs.reused }}
+          BACKEND_FAST: ${{ needs.backend-fast.result }}
+          ACCEPTANCE: ${{ needs.acceptance-tests.result }}
+          DESKTOP: ${{ needs.desktop-tests.result }}
+          RELEASE_CLEANUP: ${{ needs.release-cleanup-tests.result }}
+        run: test "$EVIDENCE" = success && { test "$REUSED" = true || { test "$BACKEND_FAST" = success && test "$ACCEPTANCE" = success && test "$DESKTOP" = success && test "$RELEASE_CLEANUP" = success; }; }
+
   passed:
     name: Quality gate passed
     if: always()
-    needs: [evidence, backend-tests, frontend-tests, acceptance-tests, desktop-tests, release-cleanup-tests]
+    needs: [evidence, backend-fast, backend-tests, frontend-tests, acceptance-tests, desktop-tests, release-cleanup-tests]
     runs-on: ${{ fromJSON(inputs.runs_on || '"ubuntu-24.04"') }}
     steps:
       - name: Require every test shard
         env:
           EVIDENCE: ${{ needs.evidence.result }}
           REUSED: ${{ needs.evidence.outputs.reused }}
+          BACKEND_FAST: ${{ needs.backend-fast.result }}
           BACKEND: ${{ needs.backend-tests.result }}
           FRONTEND: ${{ needs.frontend-tests.result }}
           ACCEPTANCE: ${{ needs.acceptance-tests.result }}
           DESKTOP: ${{ needs.desktop-tests.result }}
           RELEASE_CLEANUP: ${{ needs.release-cleanup-tests.result }}
-        run: test "$EVIDENCE" = success && { test "$REUSED" = true || { test "$BACKEND" = success && test "$FRONTEND" = success && test "$ACCEPTANCE" = success && test "$DESKTOP" = success && test "$RELEASE_CLEANUP" = success; }; }
+        run: test "$EVIDENCE" = success && { test "$REUSED" = true || { test "$BACKEND_FAST" = success && test "$BACKEND" = success && test "$FRONTEND" = success && test "$ACCEPTANCE" = success && test "$DESKTOP" = success && test "$RELEASE_CLEANUP" = success; }; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.evidence.outputs.ref }}
