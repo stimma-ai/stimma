@@ -5,7 +5,8 @@
  * Exercises real published headless tarballs against both the fielded older
  * bootstrap image (default 1.0.9) and latest, verifies published minisign
  * signatures against the release public key before local re-signing, runs real
- * old-schema Alembic migrations, drives upgrades via the web UI, and proves
+ * old-schema Alembic migrations, verifies mobile-ui bundle serving, drives
+ * upgrades via the headless HTTP API (`POST /api/headless/update`), and proves
  * corrupt-update errors surface cleanly without losing the running server.
  */
 
@@ -16,7 +17,6 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { DEFAULT_UPDATE_BASE_URL, TARGET_SPEC, verifyMinisignEnvelope } from './lib/feeds.mjs'
 
@@ -256,6 +256,13 @@ post_req = urllib.request.Request(
 )
 with urllib.request.urlopen(post_req, timeout=15) as resp:
     assert resp.status in (200, 201), f'write status {resp.status}'
+with urllib.request.urlopen(f'http://127.0.0.1:${port}/api/mobile-ui/manifest', timeout=15) as resp:
+    assert resp.status == 200, f'mobile-ui manifest status {resp.status}'
+    ui_manifest = json.loads(resp.read().decode('utf-8'))
+    assert ui_manifest.get('hash'), f'mobile-ui manifest missing hash: {ui_manifest}'
+with urllib.request.urlopen(f"http://127.0.0.1:${port}/api/mobile-ui/packages/{ui_manifest['hash']}.tar.gz", timeout=15) as resp:
+    assert resp.status == 200 and len(resp.read()) > 0, f'mobile-ui package status {resp.status}'
+
 print('OK')
 `
   const res = runCmd(
@@ -283,94 +290,22 @@ print('OK')
   }
 }
 
-async function triggerUpdateViaWebUi(port) {
-  let browser
-  try {
-    const req = createRequire(path.join(REPO_ROOT, 'frontend', 'package.json'))
-    const playwright = req('playwright')
-    browser = await playwright.chromium.launch({ headless: true })
-  } catch (err) {
-    return { clicked: false, reason: `playwright/chromium unavailable: ${String(err?.message || err).split('\n')[0]}` }
+async function triggerUpdateViaHttpApi(port, expectedVer) {
+  const baseURL = `http://127.0.0.1:${port}`
+  const statusRes = await fetch(`${baseURL}/api/headless/status`)
+  if (!statusRes.ok) {
+    throw new Error(`GET /api/headless/status returned HTTP ${statusRes.status}`)
   }
-  try {
-    const page = await browser.newPage()
-    const errors = []
-    page.on('pageerror', (err) => errors.push(err.message))
-    const baseURL = `http://127.0.0.1:${port}`
-    await page.addLocatorHandler(page.getByTestId('readiness-dismiss'), async (dismiss) => {
-      await dismiss.click()
-    })
-    // Resolve the live profile and settings namespace directly from the backend
-    // before loading /browse (no localStorage wait race; handles empty bundle_id
-    // on headless servers as well as namespaced prefixes on newer builds).
-    let profileId = ''
-    let bundleId = ''
-    let sandbox = 'default'
-    const profilesResp = await page.request.get(`${baseURL}/api/profiles`)
-    if (profilesResp.ok()) {
-      const data = await profilesResp.json()
-      const profiles = Array.isArray(data?.profiles) ? data.profiles : []
-      const target = profiles.find((p) => p.name === 'Default') || profiles[0]
-      if (target?.id) profileId = String(target.id)
-    }
-    if (profileId) {
-      const settingsResp = await page.request.get(`${baseURL}/api/settings`, {
-        headers: { 'X-Profile-ID': profileId },
-      })
-      if (settingsResp.ok()) {
-        const settings = await settingsResp.json()
-        bundleId = String(settings?.bundle_id || '')
-        sandbox = String(settings?.sandbox || 'default')
-      }
-      await page.request
-        .post(`${baseURL}/api/settings/setup-wizard-seen`, {
-          headers: { 'X-Profile-ID': profileId },
-        })
-        .catch(() => {})
-    }
-    await page.addInitScript(
-      ({ pid, bid, sb }) => {
-        if (pid) localStorage.setItem('profileId', pid)
-        localStorage.setItem('stimma_bundle_id', bid)
-        localStorage.setItem('stimma_sandbox', sb)
-        const prefixes = new Set(['stimma'])
-        if (bid) prefixes.add(`stimma_${bid}_${sb}`)
-        for (const prefix of prefixes) {
-          localStorage.setItem(`${prefix}_global_onboarding_completed`, '1')
-          if (pid) localStorage.setItem(`${prefix}_${pid}_last_route`, '/browse')
-        }
-      },
-      { pid: profileId, bid: bundleId, sb: sandbox },
+  const status = await statusRes.json()
+  if (!status?.headless || status.availableVersion !== expectedVer) {
+    throw new Error(
+      `GET /api/headless/status unexpected payload: headless=${status?.headless} availableVersion=${status?.availableVersion} expected=${expectedVer}`,
     )
-    await page.goto(`${baseURL}/browse`, { waitUntil: 'domcontentloaded', timeout: 30_000 })
-    const topbarBtn = page.locator('[data-update-controls]').getByRole('button', { name: /Update server/i }).first()
-    try {
-      await topbarBtn.waitFor({ state: 'visible', timeout: 25_000 })
-      await topbarBtn.click()
-      return { clicked: true, errors }
-    } catch {
-      // Fallback for Settings -> Stimma server card when topbar pill isn't shown yet.
-      const settingsBtn = page.getByRole('button', { name: 'Settings', exact: true }).first()
-      if (await settingsBtn.isVisible().catch(() => false)) {
-        await settingsBtn.click()
-        const serverTab = page.getByRole('button', { name: /Stimma server/i }).first()
-        if (await serverTab.isVisible().catch(() => false)) {
-          await serverTab.click()
-          const cardBtn = page.getByRole('button', { name: /Update server/i }).first()
-          await cardBtn.waitFor({ state: 'visible', timeout: 15_000 })
-          await cardBtn.click()
-          return { clicked: true, errors }
-        }
-      }
-      const btnTexts = await page
-        .locator('button')
-        .allInnerTexts()
-        .then((texts) => texts.map((t) => t.trim()).filter(Boolean).slice(0, 15))
-        .catch(() => [])
-      throw new Error(`Update server button not visible at ${page.url()} (buttons: ${btnTexts.join(', ')})`)
-    }
-  } finally {
-    await browser.close().catch(() => {})
+  }
+  const updateRes = await fetch(`${baseURL}/api/headless/update`, { method: 'POST' })
+  if (!updateRes.ok) {
+    const body = await updateRes.text().catch(() => '')
+    throw new Error(`POST /api/headless/update returned HTTP ${updateRes.status}: ${body.slice(0, 300)}`)
   }
 }
 
@@ -720,13 +655,8 @@ try {
             60_000,
           )
 
-          const uiResult = await triggerUpdateViaWebUi(port)
-          if (uiResult.clicked) {
-            record('update', `bootstrap ${boot.tag}: clicked web UI "Update server"`, 'pass')
-          } else {
-            record('update', `bootstrap ${boot.tag}: web UI click`, 'warn', `${uiResult.reason}; fell back to control socket`)
-            docker('exec', cname, 'stimma-server', 'update')
-          }
+          await triggerUpdateViaHttpApi(port, candidateFeed.payload.version)
+          record('update', `bootstrap ${boot.tag}: triggered update via POST /api/headless/update`, 'pass')
 
           await waitForStatus(
             cname,
