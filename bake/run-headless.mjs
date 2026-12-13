@@ -61,6 +61,10 @@ if (!spec || spec.kind !== 'headless') {
   console.error(`Unsupported headless platform: ${platform}`)
   process.exit(2)
 }
+if (oldBootstrapTag === latestBootstrapTag) {
+  console.error(`--old-bootstrap (${oldBootstrapTag}) must differ from --latest-bootstrap (${latestBootstrapTag})`)
+  process.exit(2)
+}
 
 const started = Date.now()
 const runId = `bake-${process.pid}-${Date.now()}`
@@ -179,15 +183,22 @@ function seedFixtureIntoVolume(volumeName, image, scratchDir) {
   return JSON.parse(fs.readFileSync(path.join(hostState, 'bake-fixture-manifest.json'), 'utf8'))
 }
 
-async function waitForStatus(containerName, predicate, label, timeoutMs = 240_000) {
+async function waitForStatus(
+  containerName,
+  predicate,
+  label,
+  timeoutMs = 240_000,
+  { allowSingleRestart = false } = {},
+) {
   const deadline = Date.now() + timeoutMs
   let lastState = null
+  let restarts = 0
   while (Date.now() < deadline) {
     const res = runCmd('docker', ['exec', containerName, 'stimma-server', 'status'], { allowFailure: true })
     if (res.status === 0) {
       try {
         lastState = JSON.parse(res.stdout.trim())
-        if (predicate(lastState)) return lastState
+        if (predicate(lastState)) return { ...lastState, _bakeRestarts: restarts }
       } catch {
         // supervisor still initializing
       }
@@ -197,7 +208,22 @@ async function waitForStatus(containerName, predicate, label, timeoutMs = 240_00
       }).stdout.trim()
       if (running !== 'true') {
         const logs = runCmd('docker', ['logs', '--tail', '80', containerName], { allowFailure: true })
-        throw new Error(`Container exited before ${label}: ${logs.stdout}\n${logs.stderr}`)
+        const combined = `${logs.stdout}\n${logs.stderr}`
+        // Older bootstrap supervisors (<= 1.0.9) leave snapshot SQLite handles open
+        // until container exit; Docker Compose (`restart: unless-stopped`) restarts
+        // the container once so the new supervisor finishes migration cleanly.
+        const isExpectedOldBootstrapHandoff =
+          allowSingleRestart &&
+          restarts === 0 &&
+          combined.includes('Cannot safely migrate or restore an open profile database') &&
+          combined.includes('Server startup failed; retained package and data for recovery')
+        if (isExpectedOldBootstrapHandoff) {
+          restarts += 1
+          docker('start', containerName)
+          await new Promise((r) => setTimeout(r, 2000))
+          continue
+        }
+        throw new Error(`Container exited before ${label}: ${combined}`)
       }
     }
     await new Promise((r) => setTimeout(r, 2000))
@@ -578,9 +604,9 @@ try {
     if (oldFeed && oldFeed.payload.version !== candidateFeed.payload.version) {
       const oldImage = `ghcr.io/stimma-ai/stimma-server:${oldBootstrapTag}`
       const pullRes = runCmd('docker', ['pull', oldImage], { allowFailure: true })
-      const bootstrapList = [{ tag: latestBootstrapTag, image: latestImage }]
+      const bootstrapList = [{ tag: latestBootstrapTag, image: latestImage, allowSingleRestart: false }]
       if (pullRes.status === 0) {
-        bootstrapList.unshift({ tag: oldBootstrapTag, image: oldImage })
+        bootstrapList.unshift({ tag: oldBootstrapTag, image: oldImage, allowSingleRestart: true })
       } else {
         record(
           'update',
@@ -658,15 +684,18 @@ try {
           await triggerUpdateViaHttpApi(port, candidateFeed.payload.version)
           record('update', `bootstrap ${boot.tag}: triggered update via POST /api/headless/update`, 'pass')
 
-          await waitForStatus(
+          const postState = await waitForStatus(
             cname,
             (s) => s.status === 'ready' && s.version === candidateFeed.payload.version,
             `bootstrap ${boot.tag} upgraded to ${candidateFeed.payload.version}`,
+            240_000,
+            { allowSingleRestart: boot.allowSingleRestart },
           )
           record(
             'update',
             `bootstrap ${boot.tag}: ${oldFeed.payload.version} -> ${candidateFeed.payload.version} ready`,
             'pass',
+            postState._bakeRestarts > 0 ? `recovered after ${postState._bakeRestarts} container restart` : 'in-place',
           )
           verifyMigrationsAndData(cname, port, 'update', fixture)
         } catch (err) {
