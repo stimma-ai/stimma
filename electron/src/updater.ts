@@ -27,7 +27,7 @@ import { shutdownHelper } from './helper'
 import { readPackagedMetadata } from './identity'
 import { log } from './log'
 import { beginUpdateInstall } from './updaterLifecycle'
-import { updaterFeedConfiguration } from './updaterFeed'
+import { resolveUpdaterFeed, updaterFeedConfiguration } from './updaterFeed'
 import { UpdaterState } from './updaterState'
 import {
   hasStagedPackage,
@@ -52,8 +52,17 @@ function stagingDir(): string | null {
 
 let autoUpdaterModule: typeof import('electron-updater') | null = null
 
+function resolvedFeed() {
+  const packagedUrl = readPackagedMetadata(app.getAppPath()).stimmaUpdateUrl || null
+  const dataDir = process.env.STIMMA_DATA_DIR || path.dirname(app.getPath('userData'))
+  return resolveUpdaterFeed(packagedUrl, {
+    dataDir,
+    sandbox: process.env.STIMMA_SANDBOX,
+  })
+}
+
 function feedUrl(): string | null {
-  return readPackagedMetadata(app.getAppPath()).stimmaUpdateUrl || null
+  return resolvedFeed()?.url || null
 }
 
 function getAutoUpdater() {
@@ -77,9 +86,15 @@ function getAutoUpdater() {
       error: (m: unknown) => log.error('updater', String(m)),
       debug: (m: unknown) => log.debug('updater', String(m)),
     }
-    const url = feedUrl()
-    if (url) {
-      autoUpdater.setFeedURL(updaterFeedConfiguration(url))
+    const feed = resolvedFeed()
+    if (feed) {
+      if (feed.overridden) {
+        log.info('updater', `Using sandbox feed override: ${feed.url}`)
+        if (feed.allowPrerelease) {
+          autoUpdater.allowPrerelease = true
+        }
+      }
+      autoUpdater.setFeedURL(updaterFeedConfiguration(feed.url))
     }
     autoUpdater.on('update-downloaded', (info) => {
       const version = info.version || state.available?.version
