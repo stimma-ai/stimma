@@ -1,5 +1,5 @@
 <template>
-  <div class="relative min-w-0 global-search-box">
+  <div ref="rootRef" class="relative min-w-0 global-search-box">
     <!-- Search field -->
     <div
       class="flex items-center gap-1.5 h-[34px] w-full min-w-0 rounded-lg border pl-2.5 pr-1 transition-colors"
@@ -246,6 +246,7 @@ import { flowsEnabled } from '../../composables/useExperimentalFlows'
 import { useSearchTasks } from '../../composables/useSearchTasks'
 import { withReadDeadline } from '../../utils/readDeadline'
 import Button from '../ui/Button.vue'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 import { ref, computed, inject, nextTick, watch, onBeforeUnmount, type ComputedRef } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { ArchiveBoxIcon } from '@heroicons/vue/24/outline'
@@ -714,16 +715,11 @@ function closeDropdown() {
   isOpen.value = false
 }
 
-function handleClickOutside(event: MouseEvent) {
-  if (!(event.target as HTMLElement).closest('.global-search-box')) closeDropdown()
-}
-
-watch(isOpen, open => {
-  if (open) {
-    setTimeout(() => document.addEventListener('click', handleClickOutside, true), 0)
-  } else {
-    document.removeEventListener('click', handleClickOutside, true)
-  }
+const rootRef = ref<HTMLElement | null>(null)
+useLightDismiss({
+  isOpen: () => isOpen.value,
+  inside: () => [rootRef.value],
+  close: closeDropdown,
 })
 
 // Keep the keyboard selection visible in the scrollable dropdown.
@@ -893,7 +889,6 @@ onBeforeUnmount(() => {
   searchSeq++
   cancelSearch()
   if (debounceTimer) clearTimeout(debounceTimer)
-  document.removeEventListener('click', handleClickOutside, true)
 })
 </script>
 

@@ -122,3 +122,13 @@ test('a menu left open in a cached tab does not eat clicks in the next tab', asy
   await page.evaluate(() => window.lightDismiss.switchTab())
   await expect(page.getByRole('menu', { name: 'Cached' })).toHaveCount(0)
 })
+
+test('a dismissing press does not focus the field under it', async t => {
+  const page = await fixture(t)
+  await page.getByRole('button', { name: 'First', exact: true }).click()
+  await page.getByRole('textbox', { name: 'Search' }).click()
+  await expect(page.getByRole('menu', { name: 'First' })).toHaveCount(0)
+  await expect(page.getByRole('textbox', { name: 'Search' })).not.toBeFocused()
+  await page.getByRole('textbox', { name: 'Search' }).click()
+  await expect(page.getByRole('textbox', { name: 'Search' })).toBeFocused()
+})

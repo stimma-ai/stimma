@@ -170,12 +170,17 @@ export function useMediaContextMenuHost(onEvent: (name: HostEventName, ...args: 
   const id = Symbol('mediaContextMenuHost')
   const claim = () => { hostStack.value = [...hostStack.value.filter(host => host !== id), id] }
   const release = () => { hostStack.value = hostStack.value.filter(host => host !== id) }
+  const isRenderer = computed(() => hostStack.value[hostStack.value.length - 1] === id)
   onMounted(claim)
   onActivated(claim)
-  onDeactivated(release)
+  // A menu open in a view being put away closes with it rather than passing
+  // to the next host, where it would sit over a view it wasn't opened on.
+  onDeactivated(() => {
+    if (isRenderer.value) useMediaContextMenu().hide()
+    release()
+  })
   onBeforeUnmount(release)
   watch(hostEvent, (event) => { if (event) onEvent(event.name, ...event.args) })
-  const isRenderer = computed(() => hostStack.value[hostStack.value.length - 1] === id)
   return { isRenderer }
 }
 

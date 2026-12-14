@@ -37,6 +37,8 @@ function swallowPressEvent(event: PointerEvent | MouseEvent) {
   if (swallowPointer === null) return
   if ('pointerId' in event && event.pointerId !== swallowPointer) return
   event.stopPropagation()
+  // No focus, text selection or native drag from the dismissing press.
+  if (event.type === 'mousedown') event.preventDefault()
 }
 
 function onPointerEnd(event: PointerEvent) {

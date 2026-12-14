@@ -76,6 +76,7 @@ createApp({ render: () => h('div', [
   // A canvas starts its stroke on pointerdown.
   h('div', { 'data-canvas': '', style: 'width:200px;height:80px;margin:8px;background:#444',
     onPointerdown: () => { canvasPresses.value++ } }, 'Canvas'),
+  h('input', { 'aria-label': 'Search' }),
   h('div', { 'data-toast-stack': '', style: 'position:fixed;right:8px;bottom:8px' },
     h('button', { onClick: () => { toastClicks.value++ } }, 'Undo')),
   h(ActionMenu, { visible: actionMenu.value, x: 400, y: 20,
