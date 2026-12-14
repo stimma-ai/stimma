@@ -719,7 +719,14 @@ const rootRef = ref<HTMLElement | null>(null)
 useLightDismiss({
   isOpen: () => isOpen.value,
   inside: () => [rootRef.value],
-  close: closeDropdown,
+  close: () => {
+    closeDropdown()
+    // The press is used up, so it doesn't blur the field; do it here so the
+    // next click into the field opens the results again.
+    inputRef.value?.blur()
+  },
+  // With nothing showing yet there is nothing to dismiss; let the press act.
+  consume: () => !!dropdownRef.value,
 })
 
 // Keep the keyboard selection visible in the scrollable dropdown.

@@ -15,7 +15,7 @@ export interface LightDismissOptions {
    * Whether a dismissing press is used up (default true). A popover that opens
    * on hover passes false, since the user never asked for it.
    */
-  consume?: boolean
+  consume?: boolean | (() => boolean)
   /**
    * For a submenu: the menu it opened from. A press there closes the submenu
    * and still acts on the parent menu.
@@ -111,7 +111,8 @@ export function useLightDismiss(options: LightDismissOptions) {
     // often teleported) or in a toast leaves this menu open.
     if (!inParent && (isInsideMenu(event.target, [], OWN_LAYERS) || insideOtherOpenMenu(event.target))) return
     options.close(event)
-    if (event.button !== 0 || options.consume === false || inParent) return
+    const consume = typeof options.consume === 'function' ? options.consume() : options.consume !== false
+    if (event.button !== 0 || !consume || inParent) return
     swallowPointer = event.pointerId
     swallowClick = true
     event.stopPropagation()
