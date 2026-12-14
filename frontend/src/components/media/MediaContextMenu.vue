@@ -184,7 +184,7 @@
         <!-- Collections -->
         <div
           class="relative"
-          @mouseenter="!isCoarsePointer && openSubmenu('collection', $event)"
+          @mouseenter="hoverSubmenu('collection', $event)"
           @click.stop="openSubmenu('collection', $event)"
           @mouseleave="closeSubmenuDelayed"
         >
@@ -267,7 +267,7 @@
         <!-- Projects -->
         <div
           class="relative"
-          @mouseenter="!isCoarsePointer && openSubmenu('project', $event)"
+          @mouseenter="hoverSubmenu('project', $event)"
           @click.stop="openSubmenu('project', $event)"
           @mouseleave="closeSubmenuDelayed"
         >
@@ -384,7 +384,7 @@
         <div
           v-if="!isMultiple && !isGrid && !isSprite && !isPackage && !isElement"
           class="relative"
-          @mouseenter="!isCoarsePointer && openSubmenu('generate', $event)"
+          @mouseenter="hoverSubmenu('generate', $event)"
           @click.stop="openSubmenu('generate', $event)"
           @mouseleave="closeSubmenuDelayed"
         >
@@ -546,7 +546,7 @@
           type="button"
           data-testid="menu-group-send"
           @click.stop="openGroup('send', $event)"
-          @mouseenter="!isCoarsePointer && openGroup('send', $event)"
+          @mouseenter="hoverGroup('send', $event)"
           @mouseleave="closeSubmenuDelayed"
           class="w-full px-3 py-2 text-left text-xs text-content hover:bg-overlay-subtle flex items-center gap-2"
         >
@@ -558,7 +558,7 @@
         <Teleport to="body" :disabled="!groupedSend">
         <div
           v-if="!groupedSend || activeGroup === 'send'"
-          ref="groupSheetRef"
+          :ref="el => setGroupEl('send', el)"
           v-show="!groupedSend || !isCoarsePointer || !activeSubmenu"
           v-bind="groupBind(groupedSend)"
         >
@@ -571,7 +571,7 @@
         <div
           v-if="!hasGridInSelection"
           class="relative"
-          @mouseenter="!isCoarsePointer && openSubmenu('tool', $event)"
+          @mouseenter="hoverSubmenu('tool', $event)"
           @click.stop="openSubmenu('tool', $event)"
           @mouseleave="closeSubmenuDelayed"
         >
@@ -626,7 +626,7 @@
         <!-- Send to Chat - with submenu -->
         <div
           class="relative"
-          @mouseenter="!isCoarsePointer && openSubmenu('chat', $event)"
+          @mouseenter="hoverSubmenu('chat', $event)"
           @click.stop="openSubmenu('chat', $event)"
           @mouseleave="closeSubmenuDelayed"
         >
@@ -691,7 +691,7 @@
         <div
           v-if="flowsEnabled"
           class="relative"
-          @mouseenter="!isCoarsePointer && openSubmenu('flow', $event)"
+          @mouseenter="hoverSubmenu('flow', $event)"
           @click.stop="openSubmenu('flow', $event)"
           @mouseleave="closeSubmenuDelayed"
         >
@@ -730,7 +730,7 @@
             <template v-else>
               <button
                 @click="sendToNewFlow"
-                @mouseenter="!isCoarsePointer && clearFlowDestination()"
+                @mouseenter="hoverClearFlowDestination($event)"
                 :class="['w-full px-3 py-2 text-left text-xs text-content hover:bg-overlay-subtle flex items-center gap-2', flows.length > 0 ? 'border-b border-edge-subtle' : '']"
               >
                 <PlusIcon class="w-3.5 h-3.5 flex-shrink-0 text-content-tertiary" :stroke-width="1.75" />
@@ -739,7 +739,7 @@
               <div
                 v-for="flow in flows"
                 :key="flow.id"
-                @mouseenter="!isCoarsePointer && openFlowDestination(flow, $event)"
+                @mouseenter="hoverFlowDestination(flow, $event)"
                 @click.stop="openFlowDestination(flow, $event)"
               >
                 <button class="w-full px-3 py-2 text-left text-xs text-content hover:bg-overlay-subtle flex items-center gap-2">
@@ -801,7 +801,7 @@
           type="button"
           data-testid="menu-group-explore"
           @click.stop="openGroup('explore', $event)"
-          @mouseenter="!isCoarsePointer && openGroup('explore', $event)"
+          @mouseenter="hoverGroup('explore', $event)"
           @mouseleave="closeSubmenuDelayed"
           class="w-full px-3 py-2 text-left text-xs text-content hover:bg-overlay-subtle flex items-center gap-2"
         >
@@ -813,7 +813,7 @@
         <Teleport to="body" :disabled="!groupedExplore">
         <div
           v-if="!groupedExplore || activeGroup === 'explore'"
-          :ref="groupedExplore ? 'groupSheetRef' : undefined"
+          :ref="el => setGroupEl('explore', groupedExplore ? el : null)"
           v-show="!groupedExplore || !isCoarsePointer || !activeSubmenu"
           v-bind="groupBind(groupedExplore)"
         >
@@ -884,7 +884,7 @@
           type="button"
           data-testid="menu-group-share"
           @click.stop="openGroup('share', $event)"
-          @mouseenter="!isCoarsePointer && openGroup('share', $event)"
+          @mouseenter="hoverGroup('share', $event)"
           @mouseleave="closeSubmenuDelayed"
           class="w-full px-3 py-2 text-left text-xs text-content hover:bg-overlay-subtle flex items-center gap-2"
         >
@@ -896,7 +896,7 @@
         <Teleport to="body" :disabled="!groupedShare">
         <div
           v-if="!groupedShare || activeGroup === 'share'"
-          :ref="groupedShare ? 'groupSheetRef' : undefined"
+          :ref="el => setGroupEl('share', groupedShare ? el : null)"
           v-show="!groupedShare || !isCoarsePointer || !activeSubmenu"
           v-bind="groupBind(groupedShare)"
         >
@@ -1024,10 +1024,11 @@ import { flowsEnabled } from '../../composables/useExperimentalFlows'
 import { useAssetTrash } from '../../composables/useAssetTrash'
 import { isPermanentDeleteEvent, usePermanentDeleteHover } from '../../composables/usePermanentDeleteModifier'
 import { consumeEscape, isTopmostEscapeLayer } from '../../utils/escapeLayers'
-import { ref, computed, onMounted, onUnmounted, onUpdated, watch, nextTick } from 'vue'
+import { ref, shallowReactive, computed, onMounted, onUnmounted, onUpdated, watch, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import { useMediaContextMenu, useMediaContextMenuHost, broadcastMediaContextMenuEvent, mediaMenuActions, type MediaMenuAction } from '../../composables/useMediaContextMenu'
 import { setPendingMedia } from '../../composables/usePendingMedia'
+import { createMenuAim, AIM_RECHECK_MS } from '../../utils/menuAim'
 import { useContextMenuPosition, useSubmenuPosition, computeSubmenuX, computeBridgeStyle, computeSubmenuStyle, measureMenu, SHEET_MENU_STYLE } from '../../composables/useContextMenuPosition'
 import { useMediaApi } from '../../composables/useMediaApi'
 import { useAssetApi } from '../../composables/useAssetApi'
@@ -1151,14 +1152,24 @@ const collectionSubmenuRef = ref<HTMLElement | null>(null)
 const projectSubmenuRef = ref<HTMLElement | null>(null)
 const projectTriggerRef = ref<HTMLElement | null>(null)
 
-const activeSubmenu = ref<'generate' | 'tool' | 'chat' | 'flow' | 'collection' | 'project' | null>(null)
+type SubmenuName = 'generate' | 'tool' | 'chat' | 'flow' | 'collection' | 'project'
+const activeSubmenu = ref<SubmenuName | null>(null)
+// Hover openers may run after the event has finished dispatching (see
+// hoverOpen), so they take just the trigger element.
+type TriggerEvent = { currentTarget: EventTarget | null }
 
 // Touch sheets fold related destinations behind one named row (a second sheet,
 // and the destination's own list a third). Elsewhere the groups are transparent
 // wrappers and every row stays where it was.
 type MenuGroup = 'send' | 'explore' | 'share'
 const activeGroup = ref<MenuGroup | null>(null)
-const groupSheetRef = ref<HTMLElement | null>(null)
+// One element per group: a shared template ref would be nulled by whichever
+// group unmounts last, even while another group's panel is open.
+const groupEls = shallowReactive<Partial<Record<MenuGroup, HTMLElement | null>>>({})
+function setGroupEl(group: MenuGroup, el: unknown) {
+  groupEls[group] = el instanceof HTMLElement ? el : null
+}
+const groupSheetRef = computed(() => (activeGroup.value && groupEls[activeGroup.value]) || null)
 // On a desktop pointer the same groups are hover submenus beside the menu: a
 // group panel opens next to the root menu and its destinations (Collections,
 // Tool, Chat...) open as the usual submenus beside the panel.
@@ -1168,7 +1179,7 @@ const groupedExplore = computed(() => exploreRowCount.value >= 2)
 const groupedShare = computed(() => isCoarsePointer.value || shareRowCount.value >= 2)
 const groupTriggerRect = ref<DOMRect | null>(null)
 const groupPosition = ref<Record<string, string>>({ top: '0px', left: '0px' })
-function openGroup(group: MenuGroup, event?: MouseEvent) {
+function openGroup(group: MenuGroup, event?: TriggerEvent) {
   if (!isCoarsePointer.value) {
     cancelSubmenuClose()
     const target = event?.currentTarget as HTMLElement | null
@@ -1208,6 +1219,73 @@ const lastMousePos = ref({ x: 0, y: 0 })
 
 function trackMouse(e: MouseEvent) {
   lastMousePos.value = { x: e.clientX, y: e.clientY }
+  menuAim.track(e.clientX, e.clientY)
+}
+
+// Cascading-menu aim: while the pointer travels toward an open submenu, the
+// sibling rows it crosses on the way neither replace nor close that submenu.
+const menuAim = createMenuAim()
+let pendingHover: number | null = null
+
+function cancelPendingHover() {
+  if (pendingHover !== null) {
+    clearTimeout(pendingHover)
+    pendingHover = null
+  }
+}
+
+// The open layer beside the menu that holds `trigger`.
+function openChildOf(trigger: HTMLElement): HTMLElement | null {
+  if (flowSubmenuRef.value?.contains(trigger)) return activeFlowDestination.value ? flowDestinationSubmenuRef.value : null
+  if (activeGroup.value && groupSheetRef.value?.contains(trigger)) return getActiveSubmenuEl()
+  return activeGroup.value ? groupSheetRef.value : getActiveSubmenuEl()
+}
+
+function openLayers(): HTMLElement[] {
+  return [groupSheetRef.value, getActiveSubmenuEl(), activeFlowDestination.value ? flowDestinationSubmenuRef.value : null]
+    .filter((el): el is HTMLElement => !!el && el.isConnected)
+}
+
+function hoverOpen(event: MouseEvent, open: (event: TriggerEvent) => void) {
+  if (isCoarsePointer.value) return
+  const trigger = event.currentTarget as HTMLElement | null
+  if (!trigger) return
+  cancelPendingHover()
+  const run = () => {
+    pendingHover = null
+    // The pointer moved on to something else while we waited.
+    if (!isMouseOverElement(trigger)) return
+    const child = openChildOf(trigger)
+    if (child && !child.contains(trigger) && menuAim.aimingAt(child.getBoundingClientRect())) {
+      pendingHover = window.setTimeout(run, AIM_RECHECK_MS)
+      return
+    }
+    open({ currentTarget: trigger })
+  }
+  const child = openChildOf(trigger)
+  if (child && menuAim.aimingAt(child.getBoundingClientRect())) {
+    // Keep the open submenu alive while the pointer is still on its way.
+    cancelSubmenuClose()
+    pendingHover = window.setTimeout(run, AIM_RECHECK_MS)
+    return
+  }
+  open({ currentTarget: trigger })
+}
+
+function hoverSubmenu(menu: SubmenuName, event: MouseEvent) {
+  hoverOpen(event, e => openSubmenu(menu, e))
+}
+
+function hoverGroup(group: MenuGroup, event: MouseEvent) {
+  hoverOpen(event, e => openGroup(group, e))
+}
+
+function hoverFlowDestination(flow: Flow, event: MouseEvent) {
+  hoverOpen(event, e => openFlowDestination(flow, e))
+}
+
+function hoverClearFlowDestination(event: MouseEvent) {
+  hoverOpen(event, () => clearFlowDestination())
 }
 
 function isMouseOverElement(el: HTMLElement | null): boolean {
@@ -1946,7 +2024,7 @@ function handleMarkersChanged() {
   loadMarkers(true)
 }
 
-function openSubmenu(menu: 'generate' | 'tool' | 'chat' | 'flow' | 'collection' | 'project', event: MouseEvent) {
+function openSubmenu(menu: SubmenuName, event: TriggerEvent) {
   cancelSubmenuClose()
 
   // Capture the trigger element's position for submenu positioning
@@ -1984,7 +2062,7 @@ function openSubmenu(menu: 'generate' | 'tool' | 'chat' | 'flow' | 'collection' 
   }
 }
 
-function openFlowDestination(flow: Flow, event: MouseEvent) {
+function openFlowDestination(flow: Flow, event: TriggerEvent) {
   cancelSubmenuClose()
   const target = event.currentTarget as HTMLElement
   if (target) flowDestinationTriggerRect.value = target.getBoundingClientRect()
@@ -2000,9 +2078,18 @@ function closeSubmenuDelayed() {
   // Touch submenus stay open until a choice, outside tap, or Escape. The
   // synthetic mouseleave from opening a stacked sheet is not a dismissal.
   if (isCoarsePointer.value) return
+  // Leaving nested rows fires several mouseleaves at once; one timer, so a
+  // later mouseenter can always cancel it.
+  cancelSubmenuClose()
   submenuCloseTimeout.value = window.setTimeout(() => {
+    submenuCloseTimeout.value = null
     // Guard: don't close if a recent click happened (content may have resized)
     if (Date.now() < submenuClickLockUntil.value) return
+    // Guard: the pointer is still on its way to an open submenu
+    if (openLayers().some(el => menuAim.aimingAt(el.getBoundingClientRect()))) {
+      closeSubmenuDelayed()
+      return
+    }
     // Guard: don't close if mouse is still over any submenu
     const overSubmenu = (
       isMouseOverElement(generateSubmenuRef.value) ||
@@ -2026,15 +2113,22 @@ function lockSubmenuOpen() {
 }
 
 function cancelSubmenuClose() {
+  cancelPendingHover()
   if (submenuCloseTimeout.value) {
     clearTimeout(submenuCloseTimeout.value)
     submenuCloseTimeout.value = null
   }
 }
 
-// Close on click outside
-function handleClickOutside(event: MouseEvent) {
-  if (!isRenderer.value || !contextMenu.state.value.visible) return
+// Light dismiss: a press outside the menu closes it and is used up, so the
+// click does not also act on what was under the pointer (open a slideshow,
+// select a tile). Capture phase, because grid tiles stop their clicks.
+let swallowClick = false
+
+function handlePointerDownOutside(event: PointerEvent) {
+  swallowClick = false
+  // A right-click elsewhere retargets the menu instead of closing it.
+  if (event.button !== 0 || !isRenderer.value || !contextMenu.state.value.visible) return
   const target = event.target as Element
   if (menuRef.value?.contains(target)) return
   // Check all submenu refs (they live in Teleport, outside menuRef)
@@ -2051,6 +2145,19 @@ function handleClickOutside(event: MouseEvent) {
   contextMenu.hide()
   activeSubmenu.value = null
   activeGroup.value = null
+  swallowClick = true
+}
+
+function handlePointerUp() {
+  // The click, if any, dispatches right after pointerup; drop the flag after it.
+  if (swallowClick) setTimeout(() => { swallowClick = false }, 0)
+}
+
+function handleClickCapture(event: MouseEvent) {
+  if (!swallowClick) return
+  swallowClick = false
+  event.preventDefault()
+  event.stopPropagation()
 }
 
 // Close on escape
@@ -2074,14 +2181,19 @@ function handleKeyDown(event: KeyboardEvent) {
 }
 
 onMounted(() => {
-  document.addEventListener('click', handleClickOutside)
+  document.addEventListener('pointerdown', handlePointerDownOutside, true)
+  document.addEventListener('pointerup', handlePointerUp, true)
+  document.addEventListener('click', handleClickCapture, true)
   document.addEventListener('keydown', handleKeyDown)
   document.addEventListener('mousemove', trackMouse)
   window.addEventListener('markers-changed', handleMarkersChanged)
 })
 
 onUnmounted(() => {
-  document.removeEventListener('click', handleClickOutside)
+  document.removeEventListener('pointerdown', handlePointerDownOutside, true)
+  document.removeEventListener('pointerup', handlePointerUp, true)
+  document.removeEventListener('click', handleClickCapture, true)
+  cancelPendingHover()
   document.removeEventListener('keydown', handleKeyDown)
   document.removeEventListener('mousemove', trackMouse)
   window.removeEventListener('markers-changed', handleMarkersChanged)

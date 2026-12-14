@@ -203,3 +203,68 @@ test('the newest version action stays above the artwork', async t => {
   await expect(jump).toHaveCount(0)
   assert.equal(await page.evaluate(() => window.chatMenus.viewed.value), 3)
 })
+
+test('a click outside the menu only closes it, even on something that stops its clicks', async t => {
+  const page = await fixture(t)
+  const art = page.getByTestId('artifact-stage').locator('img[alt="Artifact"]')
+  await art.click({ button: 'right' })
+  // Toggle a control inside the menu first: the menu stays up.
+  await page.getByTestId('menu-group-send').click()
+  assert.equal((await menuState(page)).visible, true)
+  await art.click({ position: { x: 5, y: 5 } })
+  assert.equal((await menuState(page)).visible, false)
+  assert.deepEqual(await page.evaluate(() => window.chatMenus.events.slideshow), [])
+  // The next click acts normally.
+  await art.click({ position: { x: 5, y: 5 } })
+  assert.deepEqual(await page.evaluate(() => window.chatMenus.events.slideshow), [501])
+})
+
+// Moves the pointer in small timed steps, like a hand does.
+async function glide(page, from, to, ms = 200) {
+  const steps = Math.max(2, Math.round(ms / 16))
+  for (let i = 1; i <= steps; i++) {
+    await page.mouse.move(from.x + (to.x - from.x) * i / steps, from.y + (to.y - from.y) * i / steps)
+    await page.waitForTimeout(16)
+  }
+  return to
+}
+const centerOf = async locator => { const b = await locator.boundingBox(); return { x: b.x + b.width / 2, y: b.y + b.height / 2, box: b } }
+
+async function openSendTo(page) {
+  const art = page.getByTestId('artifact-stage').locator('img[alt="Artifact"]')
+  await art.click({ button: 'right', position: { x: 5, y: 5 } })
+  const box = await art.boundingBox()
+  let at = { x: box.x + 5, y: box.y + 5 }
+  const send = await centerOf(page.getByTestId('menu-group-send'))
+  at = await glide(page, at, send)
+  const tool = await centerOf(page.getByRole('button', { name: 'Send to tool' }))
+  at = await glide(page, at, tool)
+  await page.waitForTimeout(350)
+  return { at, send, tool }
+}
+
+test('crossing a sibling row on the way to a submenu keeps that submenu', async t => {
+  const page = await fixture(t)
+  const { at, tool } = await openSendTo(page)
+  const chat = await centerOf(page.getByRole('button', { name: 'Send to chat' }))
+  // Diagonally through the Chat row, into the Tool submenu beside the panel
+  // (whichever side it opened on).
+  const submenu = await page.locator('[data-escape-layer]').filter({ hasText: 'No compatible tools' }).boundingBox()
+  const opensLeft = submenu.x < tool.box.x
+  const target = { x: opensLeft ? submenu.x + submenu.width - 25 : submenu.x + 25, y: Math.min(chat.y + 20, submenu.y + submenu.height - 5) }
+  await glide(page, at, target, 250)
+  await page.waitForTimeout(400)
+  assert.equal(await page.getByRole('button', { name: 'New chat' }).count(), 0)
+  // Resting on a sibling still switches to its submenu.
+  await glide(page, target, chat, 80)
+  await expect(page.getByRole('button', { name: 'New chat' })).toBeVisible()
+})
+
+test('returning from a submenu row to the group\'s own row keeps the group open', async t => {
+  // Wide enough that every layer opens to the right, clear of the menu's rows.
+  const page = await fixture(t, '', { width: 1800, height: 900 })
+  const { at, send } = await openSendTo(page)
+  await glide(page, at, send, 120)
+  await page.waitForTimeout(800)
+  await expect(page.getByRole('button', { name: 'Send to tool' })).toBeVisible()
+})
