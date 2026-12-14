@@ -35,6 +35,7 @@ import { consumeEscape, isTopmostEscapeLayer } from '../utils/escapeLayers'
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { sanitizeSvg } from '../utils/sanitizeHtml'
 import { useContextMenuPosition } from '../composables/useContextMenuPosition'
+import { useLightDismiss } from '../composables/useLightDismiss'
 
 const props = defineProps({
   visible: {
@@ -91,11 +92,11 @@ function handleAction(action) {
   emit('close')
 }
 
-function handleClickOutside(event) {
-  if (props.visible && menuRef.value && !menuRef.value.contains(event.target)) {
-    emit('close')
-  }
-}
+useLightDismiss({
+  isOpen: () => props.visible,
+  inside: () => [menuRef.value],
+  close: () => emit('close'),
+})
 
 function handleEscape(event) {
   if (!event.defaultPrevented && event.key === 'Escape' && props.visible && isTopmostEscapeLayer(menuRef.value)) {
@@ -105,14 +106,10 @@ function handleEscape(event) {
 }
 
 onMounted(() => {
-  document.addEventListener('click', handleClickOutside)
-  document.addEventListener('contextmenu', handleClickOutside)
   document.addEventListener('keydown', handleEscape)
 })
 
 onUnmounted(() => {
-  document.removeEventListener('click', handleClickOutside)
-  document.removeEventListener('contextmenu', handleClickOutside)
   document.removeEventListener('keydown', handleEscape)
 })
 </script>

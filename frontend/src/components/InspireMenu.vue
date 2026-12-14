@@ -154,7 +154,7 @@
 
 <script setup lang="ts">
 import { useViewport } from '../composables/useViewport'
-import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
+import { ref, computed, nextTick, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import axios from 'axios'
 import { isStimmaCloudTool } from '../utils/stimmaCloud'
@@ -162,6 +162,7 @@ import ToolIcon from './tools/ToolIcon.vue'
 import ToolProviderLabel from './tools/ToolProviderLabel.vue'
 import { makeStorageKey } from '../utils/storageKeys'
 import { useAnchoredMenuPosition } from '../composables/useContextMenuPosition'
+import { useLightDismiss } from '../composables/useLightDismiss'
 import { useWorkingContext } from '../composables/useWorkingContext'
 import { useWorkspaceTabs, toolTabRoute, type WorkspaceTab } from '../composables/useWorkspaceTabs'
 import { syncedStorage } from '../utils/workspaceStore'
@@ -338,20 +339,9 @@ function sendToToolInstance(row: { tab: WorkspaceTab; tool: RemixTool }) {
   emit('sent')
 }
 
-// Close menu when clicking outside
-function handleClickOutside(event: MouseEvent) {
-  if (!showMenu.value) return
-  const target = event.target as Element
-  if (containerRef.value?.contains(target)) return
-  if (menuRef.value?.contains(target)) return
-  showMenu.value = false
-}
-
-onMounted(() => {
-  document.addEventListener('click', handleClickOutside)
-})
-
-onUnmounted(() => {
-  document.removeEventListener('click', handleClickOutside)
+useLightDismiss({
+  isOpen: () => showMenu.value,
+  inside: () => [containerRef.value, menuRef.value],
+  close: () => { showMenu.value = false },
 })
 </script>

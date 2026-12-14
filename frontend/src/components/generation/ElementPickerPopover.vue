@@ -25,6 +25,7 @@ import Sheet from '../ui/Sheet.vue'
 import ElementPickerBody from './ElementPickerBody.vue'
 import { useViewport } from '../../composables/useViewport'
 import { consumeEscape, isTopmostEscapeLayer } from '../../utils/escapeLayers'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 
 export interface PickedElement {
   asset_id: number
@@ -69,6 +70,15 @@ function position() {
     panelStyle.value = { top: `${top}px`, left: `${left}px` }
   })
 }
+// Mounted only while open. The phone's sheet dismisses itself; the panel's
+// own dropdowns are teleported, so they count as inside.
+useLightDismiss({
+  isOpen: () => !isCompact.value,
+  inside: () => [panel.value],
+  insideSelector: '[data-settings-dropdown]',
+  close: () => emit('close'),
+})
+
 function onKeydown(e: KeyboardEvent) {
   if (isCompact.value) return  // the sheet handles its own Escape
   if (e.key === 'Escape' && isTopmostEscapeLayer(panel.value)) { consumeEscape(e); emit('close') }

@@ -126,6 +126,7 @@
 <script setup>
 import { consumeEscape, isTopmostEscapeLayer } from '../../../utils/escapeLayers'
 import { ref, watch, onMounted, onUnmounted } from 'vue'
+import { useLightDismiss } from '../../../composables/useLightDismiss'
 import MarkerPicker from '../MarkerPicker.vue'
 import ConfirmModal from '../../ConfirmModal.vue'
 
@@ -202,16 +203,13 @@ function handleRemove() {
   }
 }
 
-// Close menu when clicking outside
-function handleClickOutside(event) {
-  if (openMenuIndex.value !== null) {
-    const menuButton = event.target.closest('[title="More options"]')
-    const menuDropdown = event.target.closest('[data-marker-menu]')
-    if (!menuButton && !menuDropdown) {
-      closeMarkerMenu()
-    }
-  }
-}
+// The row buttons toggle and switch the menu themselves.
+useLightDismiss({
+  isOpen: () => openMenuIndex.value !== null,
+  inside: () => [],
+  insideSelector: '[data-marker-menu]',
+  close: closeMarkerMenu,
+})
 
 function handleEscapeKey(event) {
   if (!event.defaultPrevented && event.key === 'Escape' && openMenuIndex.value !== null
@@ -222,12 +220,10 @@ function handleEscapeKey(event) {
 }
 
 onMounted(() => {
-  document.addEventListener('click', handleClickOutside)
   document.addEventListener('keydown', handleEscapeKey)
 })
 
 onUnmounted(() => {
-  document.removeEventListener('click', handleClickOutside)
   document.removeEventListener('keydown', handleEscapeKey)
 })
 

@@ -108,6 +108,7 @@ import { useRealtimeTopic } from '../composables/useRealtimeTopic'
 import { useTheme } from '../composables/useTheme'
 import { useViewport } from '../composables/useViewport'
 import { useToasts } from '../composables/useToasts'
+import { useLightDismiss } from '../composables/useLightDismiss'
 import { getApiBase } from '../apiConfig'
 import { isComfyUIProvider } from '../utils/toolProviderBrands'
 import { makeGlobalKey } from '../utils/storageKeys'
@@ -234,12 +235,13 @@ function onHintOutsideClick(e: MouseEvent) {
   if (hint && !e.composedPath().includes(hint) && isTopmostEscapeLayer(hint)) dismissHint()
 }
 
-function onDocClick(e: MouseEvent) {
-  if (isCompact.value) return // The teleported Sheet owns outside-tap dismissal.
-  const t = e.target as HTMLElement | null
-  if (t && t.closest && t.closest('.provider-manager')) return
-  close()
-}
+useLightDismiss({
+  // On compact screens the teleported Sheet owns outside-tap dismissal.
+  isOpen: () => !!openId.value && !isCompact.value,
+  inside: () => [],
+  insideSelector: '.provider-manager',
+  close,
+})
 function onKey(e: KeyboardEvent) {
   if (isCompact.value || e.defaultPrevented || e.key !== 'Escape') return
   if (isTopmostEscapeLayer(document.querySelector('[data-provider-manager-layer]'))) {
@@ -297,7 +299,6 @@ onMounted(() => {
   on('provider_notification', handleNotification)
   for (const event of MANAGER_JOB_EVENTS) on(event, handleManagerJobEvent)
   document.addEventListener('click', onHintOutsideClick, true)
-  document.addEventListener('click', onDocClick)
   document.addEventListener('keydown', onKey)
   window.addEventListener('message', onFrameMessage)
 })
@@ -309,7 +310,6 @@ onUnmounted(() => {
   for (const event of MANAGER_JOB_EVENTS) off(event, handleManagerJobEvent)
   if (managerRefreshTimer) clearTimeout(managerRefreshTimer)
   document.removeEventListener('click', onHintOutsideClick, true)
-  document.removeEventListener('click', onDocClick)
   document.removeEventListener('keydown', onKey)
 })
 watch(resolvedTheme, (t) => {

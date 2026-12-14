@@ -8,6 +8,7 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { consumeEscape, isTopmostEscapeLayer } from '../../utils/escapeLayers'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 import Tooltip from '../../components/ui/Tooltip.vue'
 import ToolIcon from './ToolIcon.vue'
 import { PAINT_ENGINES, PAINT_FILL_ENGINES } from '../stack/toolFamilies'
@@ -94,11 +95,12 @@ function onButtonClick(event: MouseEvent) {
   if (event.detail === 0) choose(visible.value.id)
 }
 
-function onOutsidePointerDown(event: PointerEvent) {
-  if (!open.value) return
-  const target = event.target as HTMLElement | null
-  if (!target?.closest('[data-paint-fill-group]')) open.value = false
-}
+useLightDismiss({
+  isOpen: () => open.value,
+  inside: () => [],
+  insideSelector: '[data-paint-fill-group]',
+  close: () => { open.value = false },
+})
 
 function onKeydown(event: KeyboardEvent) {
   if (!event.defaultPrevented && event.key === 'Escape' && open.value
@@ -109,12 +111,10 @@ function onKeydown(event: KeyboardEvent) {
 }
 
 onMounted(() => {
-  window.addEventListener('pointerdown', onOutsidePointerDown)
   document.addEventListener('keydown', onKeydown)
 })
 onBeforeUnmount(() => {
   cancelPress()
-  window.removeEventListener('pointerdown', onOutsidePointerDown)
   document.removeEventListener('keydown', onKeydown)
 })
 </script>

@@ -397,6 +397,7 @@ import { consumeEscape, hasEscapeLayer, isTopmostEscapeLayer } from '../utils/es
 import { computed, nextTick, onMounted, onUnmounted, onActivated, onDeactivated, reactive, ref, watch } from 'vue'
 import { setCompactTitle, setCompactMenu } from '../composables/useCompactChrome'
 import { useViewport } from '../composables/useViewport'
+import { useLightDismiss } from '../composables/useLightDismiss'
 import { useGlobalKeyboardShortcuts } from '../composables/useGlobalKeyboardShortcuts'
 import RenameSheet from '../components/compact/RenameSheet.vue'
 import Sheet from '../components/ui/Sheet.vue'
@@ -987,12 +988,11 @@ async function handleCollectionMenuDeleteCollection() {
   await deleteCurrentCollection()
 }
 
-function handleDocumentClick(event) {
-  const target = event.target
-  if (collectionMenuOpen.value && !collectionMenuRef.value?.contains(target) && !(collectionMenuButtonRef.value?.$el ?? collectionMenuButtonRef.value)?.contains(target)) {
-    collectionMenuOpen.value = false
-  }
-}
+useLightDismiss({
+  isOpen: () => collectionMenuOpen.value,
+  inside: () => [collectionMenuRef.value, collectionMenuButtonRef.value?.$el ?? collectionMenuButtonRef.value],
+  close: () => { collectionMenuOpen.value = false },
+})
 
 function handleWindowKeydown(event) {
   if (event.defaultPrevented) return
@@ -2009,7 +2009,6 @@ onMounted(async () => {
   await loadCollection()
   markersData.value = await getMarkers()
   measureWidth()
-  document.addEventListener('mousedown', handleDocumentClick)
   window.addEventListener('resize', measureWidth)
   await nextTick()
   measureWidth()
@@ -2036,7 +2035,6 @@ onUnmounted(() => {
   }
   sectionResizeObserver?.disconnect()
   scrollerResizeObserver?.disconnect()
-  document.removeEventListener('mousedown', handleDocumentClick)
   window.removeEventListener('resize', measureWidth)
 })
 

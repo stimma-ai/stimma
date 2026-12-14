@@ -52,6 +52,7 @@ import { ArrowsPointingInIcon, ArrowsPointingOutIcon, CheckIcon, ChevronDownIcon
 import { slotWays } from '../../utils/programChoices'
 import type { PromptProgram } from '../../composables/usePromptProgram'
 import { WAY_NAMES } from '../../utils/promptSuggestions'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 
 const props = defineProps<{
   program: PromptProgram; id: string
@@ -97,12 +98,8 @@ function choose(w: 'detail' | 'any') {
 
 // A press anywhere but the menu or its button closes it; so does scrolling it out from under,
 // and Escape (which then goes no further: the row stays open).
-function onOutside(e: Event) {
-  const t = e.target as Node | null
-  if (!open.value || (t && (menu.value?.contains(t) || btn.value?.contains(t)))) return
-  open.value = false
-}
 function close() { open.value = false }
+useLightDismiss({ isOpen: () => open.value, inside: () => [menu.value, btn.value], close })
 function onKey(e: KeyboardEvent) {
   if (e.key !== 'Escape' || !open.value) return
   e.preventDefault()
@@ -115,13 +112,11 @@ watch(() => props.id, () => { open.value = false })
 // open, whichever of the two listeners runs first.
 onMounted(() => {
   window.addEventListener('keydown', onKey, true)
-  document.addEventListener('pointerdown', onOutside, true)
   window.addEventListener('scroll', close, true)
   window.addEventListener('resize', close)
 })
 onUnmounted(() => {
   window.removeEventListener('keydown', onKey, true)
-  document.removeEventListener('pointerdown', onOutside, true)
   window.removeEventListener('scroll', close, true)
   window.removeEventListener('resize', close)
 })

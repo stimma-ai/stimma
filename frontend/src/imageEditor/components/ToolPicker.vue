@@ -7,7 +7,8 @@
  * question is only "which tool does this inpaint". What is reused is the ROW —
  * icon, name, provider label — so a tool reads the same here as everywhere.
  */
-import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
+import { computed, ref } from 'vue'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 import ToolIcon from '../../components/tools/ToolIcon.vue'
 import ToolProviderLabel from '../../components/tools/ToolProviderLabel.vue'
 import { isStimmaCloudTool } from '../../utils/stimmaCloud'
@@ -20,6 +21,8 @@ const props = withDefaults(defineProps<{
   /** Optional compatible tasks, ordered from best match to fallback. */
   compatibleTaskTypes?: string[]
   selectedId?: string | null
+  /** Inside a sheet the picker isn't floating; the sheet handles dismissal. */
+  inSheet?: boolean
   /**
    * Width. A fixed 320px is right under a toolbar with the whole window to
    * spill into; in the right-hand sidebar it hangs off the edge of the screen,
@@ -59,11 +62,11 @@ function isCloud(tool: any): boolean {
   return isStimmaCloudTool(tool)
 }
 
-function onDocumentPointerDown(event: PointerEvent) {
-  if (!root.value?.contains(event.target as Node)) emit('close')
-}
-onMounted(() => document.addEventListener('pointerdown', onDocumentPointerDown, true))
-onBeforeUnmount(() => document.removeEventListener('pointerdown', onDocumentPointerDown, true))
+useLightDismiss({
+  isOpen: () => !props.inSheet,
+  inside: () => [root.value],
+  close: () => emit('close'),
+})
 </script>
 
 <template>

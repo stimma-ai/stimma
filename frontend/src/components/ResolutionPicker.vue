@@ -158,6 +158,7 @@
 
 <script setup lang="ts">
 import { consumeEscape, isTopmostEscapeLayer } from '../utils/escapeLayers'
+import { useLightDismiss } from '../composables/useLightDismiss'
 import { ref, computed, watch, nextTick, onUnmounted } from 'vue'
 import {
   resolveResolution,
@@ -403,6 +404,11 @@ function close() {
   window.removeEventListener('scroll', position, true)
   document.removeEventListener('keydown', onKeydown)
 }
+useLightDismiss({
+  isOpen: () => isOpen.value,
+  inside: () => [panelRef.value],
+  close: () => close(),
+})
 function onKeydown(e: KeyboardEvent) {
   if (!e.defaultPrevented && e.key === 'Escape' && isTopmostEscapeLayer(panelRef.value)) {
     consumeEscape(e)

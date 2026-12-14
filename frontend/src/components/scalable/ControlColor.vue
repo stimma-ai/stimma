@@ -14,6 +14,7 @@
     <template v-if="open">
       <div class="fixed inset-0 z-menu" @click="open = false" @contextmenu.prevent="open = false"></div>
       <div
+        ref="panel"
         class="editor-picker fixed z-submenu w-64 rounded-lg border border-edge-subtle bg-surface p-3 shadow-lg"
         :style="style"
         @keydown.escape.stop="open = false"
@@ -30,6 +31,7 @@
 // behind it. Program colors are opaque hex strings.
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import ColorPicker from '../../imageEditor/ported/ColorPicker.vue'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 
 const props = defineProps({
   modelValue: { type: String, required: true },
@@ -41,6 +43,13 @@ const emit = defineEmits(['update:modelValue'])
 const anchor = ref(null)
 const open = ref(false)
 const style = ref({})
+const panel = ref(null)
+
+useLightDismiss({
+  isOpen: () => open.value,
+  inside: () => [panel.value],
+  close: () => { open.value = false },
+})
 
 // Escape closes the picker and nothing behind it (the slideshow listens too).
 function onKey(event) {

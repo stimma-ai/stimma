@@ -7,6 +7,7 @@ import { CheckIcon, ChevronLeftIcon, EllipsisHorizontalIcon, MagnifyingGlassIcon
 import { useContextSwitch, useWorkingContext, type WorkingProject } from '../composables/useWorkingContext'
 import { useMediaApi } from '../composables/useMediaApi'
 import { useContextMenuPosition } from '../composables/useContextMenuPosition'
+import { useLightDismiss } from '../composables/useLightDismiss'
 import { useDragStore } from '../stores/dragStore'
 import { useProjectDrop } from '../composables/useProjectDrop'
 import { useProjectDeletion } from '../composables/useProjectDeletion'
@@ -195,12 +196,11 @@ async function confirmDelete() {
     if (await deleteProjectAndCleanUp(deleting.value.id)) deleting.value = null
   } finally { busy.value = false }
 }
-function outside(event: MouseEvent) {
-  // Inline management replaces the clicked row before this document listener
-  // runs. The original event path still identifies a click inside the picker.
-  const path = event.composedPath()
-  if (open.value && !path.includes(menu.value!) && !(trigger.value && path.includes(trigger.value))) close()
-}
+useLightDismiss({
+  isOpen: () => open.value,
+  inside: () => [menu.value, trigger.value],
+  close: () => close(),
+})
 function keyboard(event: KeyboardEvent) {
   if (event.defaultPrevented || !open.value) return
   if (event.key === 'Escape') {
@@ -227,10 +227,10 @@ function dragEnded() {
 }
 watch(open, shown => {
   if (shown) {
-    document.addEventListener('click', outside); document.addEventListener('keydown', keyboard)
+    document.addEventListener('keydown', keyboard)
     document.addEventListener('dragend', dragEnded); document.addEventListener('drop', dragEnded)
   } else {
-    document.removeEventListener('click', outside); document.removeEventListener('keydown', keyboard)
+    document.removeEventListener('keydown', keyboard)
     document.removeEventListener('dragend', dragEnded); document.removeEventListener('drop', dragEnded)
   }
 })
@@ -246,7 +246,7 @@ watch(() => route.query.projects, async value => {
   await router.replace({ query: rest })
 }, { immediate: true })
 onBeforeUnmount(() => {
-  document.removeEventListener('click', outside); document.removeEventListener('keydown', keyboard)
+  document.removeEventListener('keydown', keyboard)
   document.removeEventListener('dragend', dragEnded); document.removeEventListener('drop', dragEnded)
 })
 defineExpose({ toggle, manage, openForDrop })

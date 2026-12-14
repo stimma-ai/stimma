@@ -179,7 +179,8 @@ import IconButton from '../ui/IconButton.vue'
 import OverflowButton from '../ui/OverflowButton.vue'
 import Button from '../ui/Button.vue'
 import { ArrowsPointingInIcon, ArrowUturnLeftIcon, BugAntIcon, FolderOpenIcon } from '@heroicons/vue/24/outline'
-import { ref, nextTick, onMounted, onUnmounted } from 'vue'
+import { ref, nextTick } from 'vue'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 import { devModeRef } from '../../appConfig'
 import { useMultiDevice } from '../../composables/useMultiDevice'
 
@@ -287,18 +288,9 @@ function handleDelete() {
   emit('delete')
 }
 
-// Close menu when clicking outside
-function handleClickOutside(event: MouseEvent) {
-  if (showMenu.value && menuContainerRef.value && !menuContainerRef.value.contains(event.target as Node)) {
-    showMenu.value = false
-  }
-}
-
-onMounted(() => {
-  document.addEventListener('click', handleClickOutside)
-})
-
-onUnmounted(() => {
-  document.removeEventListener('click', handleClickOutside)
+useLightDismiss({
+  isOpen: () => showMenu.value,
+  inside: () => [menuContainerRef.value],
+  close: () => { showMenu.value = false },
 })
 </script>

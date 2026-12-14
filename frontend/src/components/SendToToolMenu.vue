@@ -40,11 +40,12 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { useProvidersApi, type ProviderToolSummary } from '../composables/useProvidersApi'
 import { useSendToTool } from '../composables/useSendToTool'
 import type { WorkspaceTab } from '../composables/useWorkspaceTabs'
 import { useAnchoredMenuPosition } from '../composables/useContextMenuPosition'
+import { useLightDismiss } from '../composables/useLightDismiss'
 import type { MediaType } from '../utils/mediaTypes'
 import TaskTypeToolList from './TaskTypeToolList.vue'
 import { addToast } from '../composables/useToasts'
@@ -137,24 +138,9 @@ async function handleSelectInstance(tab: WorkspaceTab, tool: ProviderToolSummary
   }
 }
 
-// Close menu when clicking outside
-// Use mousedown instead of click: when clicking a category inside TaskTypeToolList,
-// the component re-renders and removes the clicked element from the DOM before the
-// click event bubbles to the document. At that point contains() returns false
-// because the target is detached, causing the menu to close prematurely.
-function handleClickOutside(event: MouseEvent) {
-  if (!showMenu.value) return
-  const target = event.target as Element
-  if (containerRef.value?.contains(target)) return
-  if (menuRef.value?.contains(target)) return
-  showMenu.value = false
-}
-
-onMounted(() => {
-  document.addEventListener('mousedown', handleClickOutside)
-})
-
-onUnmounted(() => {
-  document.removeEventListener('mousedown', handleClickOutside)
+useLightDismiss({
+  isOpen: () => showMenu.value,
+  inside: () => [containerRef.value, menuRef.value],
+  close: () => { showMenu.value = false },
 })
 </script>

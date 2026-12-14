@@ -18,6 +18,7 @@
     <template v-if="open">
       <div class="fixed inset-0 z-menu" @click="open = false" @contextmenu.prevent="open = false"></div>
       <div
+        ref="panel"
         class="fixed z-submenu flex w-64 flex-col overflow-hidden rounded-lg border border-edge-subtle bg-surface shadow-lg"
         :style="style"
         role="listbox"
@@ -66,6 +67,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { CheckIcon, ChevronDownIcon, ChevronRightIcon, Squares2X2Icon } from '@heroicons/vue/24/outline'
 import { matchPalette } from './palettes'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 
 const props = defineProps({
   // The color controls, in the program's order.
@@ -82,6 +84,13 @@ const emit = defineEmits(['apply', 'browse'])
 const anchor = ref(null)
 const open = ref(false)
 const style = ref({})
+const panel = ref(null)
+
+useLightDismiss({
+  isOpen: () => open.value,
+  inside: () => [panel.value],
+  close: () => { open.value = false },
+})
 
 const current = computed(() => matchPalette(props.applied?.name ? [...props.palettes, props.applied] : props.palettes, props.specs, props.values))
 

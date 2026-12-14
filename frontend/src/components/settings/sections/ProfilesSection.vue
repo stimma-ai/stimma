@@ -449,7 +449,8 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, nextTick } from 'vue'
+import { useLightDismiss } from '../../../composables/useLightDismiss'
 import { getApiBase } from '../../../apiConfig'
 import { cachePin, getCachedPin, rejectCachedPin, syncPinTimeouts } from '../../../composables/usePinLock'
 import { mediaCacheCoordinator } from '../../../composables/useMediaCacheSync'
@@ -566,19 +567,12 @@ async function moveProfile(profileId, direction) {
   }
 }
 
-// Close menu when clicking outside
-function handleClickOutside(event) {
-  if (openMenuId.value && !event.target.closest('[data-profile-menu]')) {
-    closeMenu()
-  }
-}
-
-onMounted(() => {
-  document.addEventListener('click', handleClickOutside)
-})
-
-onUnmounted(() => {
-  document.removeEventListener('click', handleClickOutside)
+// The row buttons toggle and switch the menu themselves.
+useLightDismiss({
+  isOpen: () => !!openMenuId.value,
+  inside: () => [],
+  insideSelector: '[data-profile-menu]',
+  close: closeMenu,
 })
 const showCreateModal = ref(false)
 const newProfileName = ref('')

@@ -17,6 +17,7 @@ import StatusDot from '../ui/StatusDot.vue'
 import { useChatDock, selectionBarUp, visibleOpen, windowSizeFor, setWindowSize } from '../../composables/useChatDock'
 import { useViewport } from '../../composables/useViewport'
 import { consumeEscape, isTopmostEscapeLayer } from '../../utils/escapeLayers'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 import { textClass } from '../../utils/statusColors'
 import { DOCK_SIZES, clampWindowSize, fitDock } from '../../utils/chatDockState'
 
@@ -107,22 +108,18 @@ function openHidden(chatId: number) {
   moreOpen.value = false
   dock.open(chatId, { front: true })
 }
-function onDocPointer(e: PointerEvent) {
-  if (moreOpen.value && moreRef.value && !moreRef.value.contains(e.target as Node)) moreOpen.value = false
-}
+useLightDismiss({
+  isOpen: () => moreOpen.value,
+  inside: () => [moreRef.value],
+  close: () => { moreOpen.value = false },
+})
 function onKey(e: KeyboardEvent) {
   if (e.key !== 'Escape' || !moreOpen.value || !morePanel.value || !isTopmostEscapeLayer(morePanel.value)) return
   moreOpen.value = false
   consumeEscape(e)
 }
-onMounted(() => {
-  document.addEventListener('pointerdown', onDocPointer, true)
-  document.addEventListener('keydown', onKey, true)
-})
-onBeforeUnmount(() => {
-  document.removeEventListener('pointerdown', onDocPointer, true)
-  document.removeEventListener('keydown', onKey, true)
-})
+onMounted(() => document.addEventListener('keydown', onKey, true))
+onBeforeUnmount(() => document.removeEventListener('keydown', onKey, true))
 
 // Phone: one button for the whole dock.
 const anyBusy = computed(() => dock.docked.value.some(e => dock.presence.get(e.chatId)?.busy))

@@ -3,6 +3,7 @@
     <template v-if="target">
       <div class="fixed inset-0 z-menu" :class="coarse ? 'bg-overlay-backdrop' : ''" @click="close" />
       <div
+        ref="panel"
         class="fixed z-menu flex w-[300px] flex-col rounded-lg border border-edge-subtle bg-surface shadow-lg compact:inset-x-0 compact:bottom-0 compact:w-auto compact:rounded-b-none compact:pb-safe"
         :style="position"
         role="dialog"
@@ -59,6 +60,7 @@ import IconButton from '../ui/IconButton.vue'
 import { MediaImage } from '../media'
 import { useViewport } from '../../composables/useViewport'
 import { useSheetContext } from './useContactSheet'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 
 const sheet = useSheetContext()
 const { isCoarsePointer: coarse, isCompact } = useViewport()
@@ -79,6 +81,15 @@ const position = computed(() => {
     : { left: `${left}px`, top: `${Math.min(t.y, window.innerHeight - 280)}px` }
 })
 function close() { sheet.commentFor.value = null }
+
+// A popover with a pointer; on touch it is a dimmed sheet that closes on a tap
+// of its backdrop.
+const panel = ref<HTMLElement | null>(null)
+useLightDismiss({
+  isOpen: () => !!target.value && !coarse.value,
+  inside: () => [panel.value],
+  close,
+})
 async function post() {
   const t = target.value
   if (!t || !text.value.trim()) return

@@ -225,6 +225,7 @@
 import { formatRelativeShort } from '../utils/timeFormat'
 import { consumeEscape, hasEscapeLayer, isTopmostEscapeLayer } from '../utils/escapeLayers'
 import { useEntityMove } from '../composables/useEntityMove'
+import { useLightDismiss } from '../composables/useLightDismiss'
 import { fetchScopedJson } from '../utils/scopedList'
 import { ref, computed, onMounted, onActivated, onDeactivated, onUnmounted, nextTick, watch } from 'vue'
 import { setCompactPrimaryAction } from '../composables/useCompactChrome'
@@ -539,12 +540,11 @@ function handleKeyDown(event) {
   }
 }
 
-// Close empty context menu on click outside
-function handleEmptyMenuClickOutside(event) {
-  if (!emptyContextMenuVisible.value) return
-  if (emptyMenuRef.value?.contains(event.target)) return
-  emptyContextMenuVisible.value = false
-}
+useLightDismiss({
+  isOpen: () => emptyContextMenuVisible.value,
+  inside: () => [emptyMenuRef.value],
+  close: () => { emptyContextMenuVisible.value = false },
+})
 
 let chatsLoadSequence = 0
 let chatsLoaded = false
@@ -671,13 +671,11 @@ onActivated(() => {
   loadChats()
   if (allowsAutofocus.value) searchInputRef.value?.focusQuietly()
   document.addEventListener('keydown', handleKeyDown)
-  document.addEventListener('click', handleEmptyMenuClickOutside)
 })
 
 onDeactivated(() => {
   chatsVisible = false
   document.removeEventListener('keydown', handleKeyDown)
-  document.removeEventListener('click', handleEmptyMenuClickOutside)
   emptyContextMenuVisible.value = false
   clearSelection()
 })
@@ -685,7 +683,6 @@ onDeactivated(() => {
 onUnmounted(() => {
   for (const unsubscribe of wsUnsubscribes) unsubscribe()
   document.removeEventListener('keydown', handleKeyDown)
-  document.removeEventListener('click', handleEmptyMenuClickOutside)
 })
 
 // Compact header: the hub's create action is the header plus button.

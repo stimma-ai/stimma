@@ -127,6 +127,7 @@
 <script setup>
 import { formatRelativeTime } from '../utils/timeFormat'
 import { useEntityMove } from '../composables/useEntityMove'
+import { useLightDismiss } from '../composables/useLightDismiss'
 import { computed, onMounted, onUnmounted, ref, watch, onActivated } from 'vue'
 import { setCompactPrimaryAction } from '../composables/useCompactChrome'
 import { useRoute, useRouter } from 'vue-router'
@@ -377,11 +378,11 @@ function selectSort(value) {
   sortDropdownOpen.value = false
 }
 
-function handleDocumentClick(event) {
-  const target = event.target
-  if (sortDropdownRef.value?.contains(target)) return
-  sortDropdownOpen.value = false
-}
+useLightDismiss({
+  isOpen: () => sortDropdownOpen.value,
+  inside: () => [sortDropdownRef.value],
+  close: () => { sortDropdownOpen.value = false },
+})
 
 function formatCollectionMeta(collection) {
   const assetCount = collection.asset_count || 0
@@ -396,9 +397,6 @@ async function createNewCollection() {
 }
 
 onMounted(loadCollections)
-onMounted(() => {
-  document.addEventListener('mousedown', handleDocumentClick)
-})
 
 unsubscribers.push(on('collection_created', (data) => {
   if (!data.collection) return
@@ -427,7 +425,6 @@ unsubscribers.push(on('collection_restored', (data) => {
 }))
 
 onUnmounted(() => {
-  document.removeEventListener('mousedown', handleDocumentClick)
   unsubscribers.forEach((unsubscribe) => unsubscribe?.())
 })
 

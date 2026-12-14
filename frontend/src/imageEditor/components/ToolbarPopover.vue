@@ -14,6 +14,7 @@
  * unreachable. A popover belongs above the layout, not inside it.
  */
 import { consumeEscape, isTopmostEscapeLayer } from '../../utils/escapeLayers'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 import { ref, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
 
 const props = withDefaults(defineProps<{
@@ -112,17 +113,16 @@ watch(() => props.disabled, disabled => {
   if (disabled) open.value = false
 })
 
-function onDocumentPointerDown(event: PointerEvent) {
-  if (!open.value) return
-  const target = event.target as Node
-  if (root.value?.contains(target) || panel.value?.contains(target)) return
+useLightDismiss({
+  isOpen: () => open.value,
+  inside: () => [root.value, panel.value],
   // A picker launched from this panel may promote itself to a real modal
   // (the LoRA catalog does). That modal is still owned by the popover even
   // though both are teleported to body; closing the popover here would unmount
   // the modal on its first click.
-  if ((target as Element).closest?.('[data-modal-layer]')) return
-  open.value = false
-}
+  insideSelector: '[data-modal-layer]',
+  close: () => { open.value = false },
+})
 
 function onKeydown(event: KeyboardEvent) {
   if (!event.defaultPrevented && event.key === 'Escape' && open.value && isTopmostEscapeLayer(panel.value)) {
@@ -146,13 +146,11 @@ function onViewportChange() {
 }
 
 onMounted(() => {
-  document.addEventListener('pointerdown', onDocumentPointerDown, true)
   document.addEventListener('keydown', onKeydown)
   window.addEventListener('resize', onViewportChange)
   window.addEventListener('scroll', onViewportChange, true)
 })
 onBeforeUnmount(() => {
-  document.removeEventListener('pointerdown', onDocumentPointerDown, true)
   document.removeEventListener('keydown', onKeydown)
   window.removeEventListener('resize', onViewportChange)
   window.removeEventListener('scroll', onViewportChange, true)

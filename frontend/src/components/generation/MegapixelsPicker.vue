@@ -15,6 +15,7 @@
     <!-- Dropdown Menu -->
     <div
       v-if="showDropdown"
+      ref="dropdownRef"
       class="fixed bg-surface border border-edge-subtle rounded-lg shadow-lg z-menu p-3 space-y-3"
       :style="dropdownStyle"
       @click.stop
@@ -54,7 +55,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch, onMounted, onUnmounted } from 'vue'
+import { ref, watch } from 'vue'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 
 interface Props {
   modelValue?: number
@@ -76,6 +78,7 @@ const emit = defineEmits<{
 
 const showDropdown = ref(false)
 const buttonRef = ref<HTMLElement | null>(null)
+const dropdownRef = ref<HTMLElement | null>(null)
 const dropdownStyle = ref({})
 const megapixels = ref(props.modelValue ?? 1.0)
 
@@ -117,19 +120,9 @@ function updateMegapixels() {
   emit('update:modelValue', megapixels.value)
 }
 
-// Close dropdown when clicking outside
-function handleClickOutside(event: MouseEvent) {
-  const target = event.target as Element
-  if (showDropdown.value && buttonRef.value && !buttonRef.value.contains(target)) {
-    showDropdown.value = false
-  }
-}
-
-onMounted(() => {
-  document.addEventListener('click', handleClickOutside)
-})
-
-onUnmounted(() => {
-  document.removeEventListener('click', handleClickOutside)
+useLightDismiss({
+  isOpen: () => showDropdown.value,
+  inside: () => [buttonRef.value, dropdownRef.value],
+  close: () => { showDropdown.value = false },
 })
 </script>

@@ -191,9 +191,10 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
+import { ref, computed, onMounted, watch, nextTick } from 'vue'
 import { hasBackOverride, consumeBackOverride } from '../composables/useBackOverride'
 import { useTelemetry } from '../composables/useTelemetry'
+import { useLightDismiss } from '../composables/useLightDismiss'
 import { useRouter, useRoute } from 'vue-router'
 import { useWebSocket } from '../composables/useWebSocket'
 import { useProfile, openProfileWindow, reloadToProfile } from '../composables/useProfile'
@@ -351,26 +352,18 @@ const currentProfileName = computed(() => {
 
 function closeProfileMenu() {
   profileMenuOpen.value = false
-  document.removeEventListener('click', handleProfileClickOutside)
 }
 
 function toggleProfileMenu() {
   profileMenuOpen.value = !profileMenuOpen.value
-  if (profileMenuOpen.value) {
-    setTimeout(() => {
-      document.addEventListener('click', handleProfileClickOutside)
-    }, 0)
-  } else {
-    document.removeEventListener('click', handleProfileClickOutside)
-  }
 }
 
-function handleProfileClickOutside(event) {
-  const menu = event.target.closest('.profile-menu')
-  if (!menu && profileMenuOpen.value) {
-    closeProfileMenu()
-  }
-}
+useLightDismiss({
+  isOpen: () => profileMenuOpen.value,
+  inside: () => [],
+  insideSelector: '.profile-menu',
+  close: closeProfileMenu,
+})
 
 const { track: trackTelemetry } = useTelemetry()
 
@@ -416,25 +409,16 @@ const isExpanded = ref(false)
 function toggleExpanded(event) {
   event.stopPropagation()
   isExpanded.value = !isExpanded.value
-  if (isExpanded.value) {
-    // Use capture phase to ensure we always get the event
-    setTimeout(() => {
-      document.addEventListener('click', handleClickOutside, true)
-    }, 0)
-  } else {
-    document.removeEventListener('click', handleClickOutside, true)
-  }
 }
 
-function handleClickOutside(event) {
-  // Clicks inside the widget (including the failed-items modal it opens,
-  // which teleports to body) keep it open.
-  const inside = event.target.closest('.processing-indicator') || event.target.closest('[data-modal-layer]')
-  if (!inside && isExpanded.value) {
-    isExpanded.value = false
-    document.removeEventListener('click', handleClickOutside, true)
-  }
-}
+// Presses inside the widget (including the failed-items modal it opens,
+// which teleports to body) keep it open.
+useLightDismiss({
+  isOpen: () => isExpanded.value,
+  inside: () => [],
+  insideSelector: '.processing-indicator, [data-modal-layer]',
+  close: () => { isExpanded.value = false },
+})
 
 onMounted(() => {
   // Seed navigation history with current route
@@ -454,10 +438,6 @@ watch(wsConnected, (connected, wasConnected) => {
   }
 })
 
-onBeforeUnmount(() => {
-  document.removeEventListener('click', handleClickOutside, true)
-  document.removeEventListener('click', handleProfileClickOutside)
-})
 </script>
 
 <style scoped>

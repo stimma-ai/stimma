@@ -53,6 +53,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useMarkers } from '../../composables/useMarkers'
 import { sanitizeSvg } from '../../utils/sanitizeHtml'
 import { consumeEscape } from '../../utils/escapeLayers'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 
 const props = defineProps<{ mediaId: number; narrow?: boolean }>()
 
@@ -68,16 +69,16 @@ const inlineMarkers = computed(() => (folded.value ? availableMarkers.value.slic
 const hiddenActive = computed(() => folded.value && availableMarkers.value.slice(FOLD_TO).some((m: any) => hasMarker(props.mediaId, m.id)))
 watch(folded, f => { if (!f) open.value = false })
 
-function onDocumentClick(e: MouseEvent) {
-  if (open.value && rootRef.value && !rootRef.value.contains(e.target as Node)) open.value = false
-}
+useLightDismiss({
+  isOpen: () => open.value,
+  inside: () => [rootRef.value],
+  close: () => { open.value = false },
+})
 function onDocumentKeydown(e: KeyboardEvent) {
   if (open.value && e.key === 'Escape') { consumeEscape(e); open.value = false }
 }
-document.addEventListener('click', onDocumentClick)
 document.addEventListener('keydown', onDocumentKeydown, true)
 onBeforeUnmount(() => {
-  document.removeEventListener('click', onDocumentClick)
   document.removeEventListener('keydown', onDocumentKeydown, true)
 })
 </script>

@@ -293,6 +293,7 @@ import { CheckIcon, LanguageIcon } from '@heroicons/vue/24/solid'
 import { ArrowPathIcon, Bars3BottomLeftIcon, BookOpenIcon, CodeBracketIcon, CodeBracketSquareIcon, QuestionMarkCircleIcon } from '@heroicons/vue/24/outline'
 import SegmentedControl from '../ui/SegmentedControl.vue'
 import SettingsDropdown from '../ui/SettingsDropdown.vue'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 import { usePeopleFrom } from '../../composables/usePeopleFrom'
 import { ANYWHERE, placeOptions } from '../../utils/peopleFrom'
 import Toggle from '../ui/Toggle.vue'
@@ -513,6 +514,14 @@ function toggle() {
   }
   menuOpen.value = !menuOpen.value
 }
+
+// The languages dropdown and the menu's own dropdowns sit outside menuEl.
+useLightDismiss({
+  isOpen: () => menuOpen.value,
+  inside: () => [menuEl.value],
+  insideSelector: '[data-fluent-languages], [data-settings-dropdown]',
+  close: () => { menuOpen.value = false },
+})
 
 // Teleported to the end of the page, so focus moves in when the menu opens, Tab stays
 // inside it, and focus goes back to the chip when it closes.

@@ -103,6 +103,7 @@
     <template v-if="open && !isCoarsePointer">
       <div class="fixed inset-0 z-menu" @click="open = false" @contextmenu.prevent="open = false"></div>
       <div
+        ref="popoverRef"
         class="editor-picker fixed z-submenu w-64 bg-surface border border-edge-subtle rounded-lg shadow-lg p-3"
         :style="popoverStyle"
         @keydown.escape.stop="open = false"
@@ -142,6 +143,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watchEffect } from 'vue'
 import { useViewport } from '../../composables/useViewport'
 import Sheet from './Sheet.vue'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 
 const { isCoarsePointer } = useViewport()
 
@@ -172,6 +174,14 @@ const anchorRef = ref<HTMLElement | null>(null)
 const inputRef = ref<HTMLInputElement | null>(null)
 const sliderRef = ref<HTMLInputElement | null>(null)
 const popoverStyle = ref<Record<string, string>>({})
+const popoverRef = ref<HTMLElement | null>(null)
+
+// The touch sheet dismisses itself.
+useLightDismiss({
+  isOpen: () => open.value && !isCoarsePointer.value,
+  inside: () => [popoverRef.value],
+  close: () => { open.value = false },
+})
 
 function fmt(v: number): string {
   if (props.format) return props.format(v)

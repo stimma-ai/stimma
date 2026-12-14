@@ -108,6 +108,7 @@ import { useEditorShelf } from '../composables/useEditorShelf'
 import type { WorkspaceTab } from '../composables/useWorkspaceTabs'
 import { orderByRecency, orderForDisplay, shelfColumns, splitShelf, CHIP_TOUCH_PX, SHELF_ROWS, type ShelfEntry } from '../utils/editorShelf'
 import { useViewport } from '../composables/useViewport'
+import { useLightDismiss } from '../composables/useLightDismiss'
 
 const props = defineProps<{
   tabs: readonly WorkspaceTab[]
@@ -204,19 +205,18 @@ function onDrop(e: DragEvent) {
   emit('mediaDrop', e)
 }
 
-function onDocumentClick() { flyoutOpen.value = false }
+useLightDismiss({
+  isOpen: () => flyoutOpen.value,
+  inside: () => [flyoutEl.value, moreEl.value],
+  close: () => { flyoutOpen.value = false },
+})
+
 function onKeydown(e: KeyboardEvent) {
   if (!e.defaultPrevented && e.key === 'Escape' && isTopmostEscapeLayer(flyoutEl.value)) {
     consumeEscape(e)
     flyoutOpen.value = false
   }
 }
-onMounted(() => {
-  document.addEventListener('click', onDocumentClick)
-  document.addEventListener('keydown', onKeydown)
-})
-onBeforeUnmount(() => {
-  document.removeEventListener('click', onDocumentClick)
-  document.removeEventListener('keydown', onKeydown)
-})
+onMounted(() => document.addEventListener('keydown', onKeydown))
+onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown))
 </script>

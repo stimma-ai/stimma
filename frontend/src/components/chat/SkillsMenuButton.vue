@@ -20,6 +20,7 @@
       <div v-if="open" class="fixed inset-0 z-menu" @click="open = false"></div>
       <div
         v-if="open"
+        ref="menuRef"
         data-skills-menu
         class="fixed w-80 z-menu bg-surface border border-edge rounded-lg shadow-2xl overflow-hidden flex flex-col"
         :style="menuPosition"
@@ -71,6 +72,7 @@
 import { computed, ref } from 'vue'
 import { BookOpenIcon } from '@heroicons/vue/24/outline'
 import StatusDot from '../ui/StatusDot.vue'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 
 interface SkillEntry {
   qualified_name: string
@@ -102,9 +104,16 @@ defineEmits<{ (e: 'activate', qualifiedName: string): void }>()
 
 const open = ref(false)
 const buttonRef = ref<HTMLElement | null>(null)
+const menuRef = ref<HTMLElement | null>(null)
 const menuPosition = ref<Record<string, string>>({})
 
 const MENU_WIDTH = 320 // w-80
+
+useLightDismiss({
+  isOpen: () => open.value,
+  inside: () => [menuRef.value],
+  close: () => { open.value = false },
+})
 
 function toggle() {
   if (!open.value && buttonRef.value) {

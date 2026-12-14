@@ -181,7 +181,8 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, onMounted } from 'vue'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 import * as SolidIcons from '@heroicons/vue/24/solid'
 import { ChevronDownIcon } from '@heroicons/vue/20/solid'
 
@@ -488,23 +489,12 @@ function apply() {
   isOpen.value = false
 }
 
-// Close on click outside
-function handleClickOutside(event) {
-  if (container.value && !container.value.contains(event.target)) {
-    const dropdowns = document.querySelectorAll('.fixed.z-menu')
-    for (const dropdown of dropdowns) {
-      if (dropdown.contains(event.target)) return
-    }
-    isOpen.value = false
-  }
-}
-
-onMounted(() => {
-  document.addEventListener('click', handleClickOutside)
-})
-
-onUnmounted(() => {
-  document.removeEventListener('click', handleClickOutside)
+// The dropdown teleports to body; any floating menu layer counts as inside.
+useLightDismiss({
+  isOpen: () => isOpen.value,
+  inside: () => [container.value],
+  insideSelector: '.fixed.z-menu',
+  close: () => { isOpen.value = false },
 })
 </script>
 

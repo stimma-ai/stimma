@@ -143,6 +143,7 @@ import axios from 'axios'
 import { ChevronDownIcon } from '@heroicons/vue/24/outline'
 import { getApiBase } from '../../apiConfig'
 import { useMediaApi } from '../../composables/useMediaApi'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 import { makeProfileKey } from '../../utils/storageKeys'
 import { syncedStorage } from '../../utils/workspaceStore'
 
@@ -283,11 +284,11 @@ const imageStyle = computed(() => ({
   height: `${renderHeight.value}px`,
 }))
 
-function onDocumentClick(event) {
-  if (scaleMenuRef.value && !scaleMenuRef.value.contains(event.target)) {
-    showScaleMenu.value = false
-  }
-}
+useLightDismiss({
+  isOpen: () => showScaleMenu.value,
+  inside: () => [scaleMenuRef.value],
+  close: () => { showScaleMenu.value = false },
+})
 
 onMounted(() => {
   try {
@@ -304,12 +305,10 @@ onMounted(() => {
     }
   })
   if (containerRef.value) resizeObserver.observe(containerRef.value)
-  document.addEventListener('click', onDocumentClick)
 })
 
 onBeforeUnmount(() => {
   resizeObserver?.disconnect()
-  document.removeEventListener('click', onDocumentClick)
 })
 
 async function loadInfo() {

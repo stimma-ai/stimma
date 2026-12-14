@@ -152,10 +152,11 @@
 
 <script setup lang="ts">
 import { useViewport } from '../../composables/useViewport'
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { useProvidersApi, type ProviderToolSummary } from '../../composables/useProvidersApi'
 import { isStimmaCloudTool } from '../../utils/stimmaCloud'
 import { formatTaskTypeLabel } from '../../utils/taskTypeIcons'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 
 const { allowsAutofocus } = useViewport()
 
@@ -276,15 +277,19 @@ function toggleDropdown() {
   }
 }
 
-function handleClickOutside(e: MouseEvent) {
-  if (dropdownRef.value && !dropdownRef.value.contains(e.target as Node)) {
+useLightDismiss({
+  isOpen: () => dropdownOpen.value,
+  inside: () => [dropdownRef.value],
+  close: () => {
     dropdownOpen.value = false
     toolSearch.value = ''
-  }
-  if (allowMenuRef.value && !allowMenuRef.value.contains(e.target as Node)) {
-    allowMenuOpen.value = false
-  }
-}
+  },
+})
+useLightDismiss({
+  isOpen: () => allowMenuOpen.value,
+  inside: () => [allowMenuRef.value],
+  close: () => { allowMenuOpen.value = false },
+})
 
 function handleAllow(scope: PermissionScope) {
   if (!selectedToolId.value) return
@@ -306,10 +311,5 @@ function handleDeny() {
 // Load tools on mount
 onMounted(() => {
   loadTools()
-  document.addEventListener('click', handleClickOutside)
-})
-
-onUnmounted(() => {
-  document.removeEventListener('click', handleClickOutside)
 })
 </script>

@@ -300,7 +300,7 @@
             <div v-if="jobsManager && isFromScratch" class="relative flex items-center">
               <OverflowButton size="lg" label="Queue options" :active="stageMenuOpen" @click="stageMenuOpen = !stageMenuOpen" />
               <div v-if="stageMenuOpen" class="fixed inset-0 z-menu" @click="stageMenuOpen = false"></div>
-              <div v-if="stageMenuOpen" class="absolute right-0 top-full mt-2 z-menu bg-surface border border-edge-subtle rounded-md shadow-lg min-w-[160px] overflow-hidden py-1" @click.stop>
+              <div v-if="stageMenuOpen" ref="stageMenuEl" class="absolute right-0 top-full mt-2 z-menu bg-surface border border-edge-subtle rounded-md shadow-lg min-w-[160px] overflow-hidden py-1" @click.stop>
                 <template v-if="isFromScratch">
                   <button
                     @click="setImageMode('fit'); stageMenuOpen = false"
@@ -1350,6 +1350,7 @@ import { flowsEnabled } from '../composables/useExperimentalFlows'
 import { ref, reactive, computed, onMounted, onUnmounted, onActivated, onDeactivated, onBeforeUnmount, watch, nextTick, provide } from 'vue'
 import { consumeEscape, isTopmostEscapeLayer } from '../utils/escapeLayers'
 import { useViewport } from '../composables/useViewport'
+import { useLightDismiss } from '../composables/useLightDismiss'
 import { claimCompactHeader, compactHeaderOwner, releaseCompactHeader, setCompactTitle } from '../composables/useCompactChrome'
 import ToolDrawer from '../components/compact/ToolDrawer.vue'
 import ToolRunControl from '../components/compact/ToolRunControl.vue'
@@ -1606,6 +1607,12 @@ const queueThumbnailSize = computed(() => layoutMode.value === 'stage' ? 512 : 1
 // by clicking a thumbnail in the queue strip). null pin = follow newest.
 const stagePinnedMediaId = ref<number | null>(null)
 const stageMenuOpen = ref(false)
+const stageMenuEl = ref<HTMLElement | null>(null)
+useLightDismiss({
+  isOpen: () => stageMenuOpen.value,
+  inside: () => [stageMenuEl.value],
+  close: () => { stageMenuOpen.value = false },
+})
 
 // Live-preview hero: the processing job whose in-flight diffusion preview the
 // hero shows full-size. Set by follow-on-generate (job starts sampling while
