@@ -261,6 +261,7 @@ import { flowsEnabled } from '../composables/useExperimentalFlows'
 import { consumeEscape, hasEscapeLayer, isTopmostEscapeLayer } from '../utils/escapeLayers'
 import { ref, computed, nextTick, onMounted, onUnmounted, onActivated, onDeactivated, watch } from 'vue'
 import { useGlobalKeyboardShortcuts } from '../composables/useGlobalKeyboardShortcuts'
+import { useLightDismiss } from '../composables/useLightDismiss'
 import { useRoute, useRouter } from 'vue-router'
 import { FunnelIcon, MagnifyingGlassIcon, XMarkIcon } from '@heroicons/vue/24/outline'
 import { useViewport } from '../composables/useViewport'
@@ -961,12 +962,11 @@ onDeactivated(() => {
   closeToolMenu()
 })
 
-function handleClickOutside(e) {
-  // Close the per-tool menu when clicking outside it.
-  if (toolMenu.value.visible && toolMenuRef.value && !toolMenuRef.value.contains(e.target)) {
-    closeToolMenu()
-  }
-}
+useLightDismiss({
+  isOpen: () => toolMenu.value.visible,
+  inside: () => [toolMenuRef.value],
+  close: () => closeToolMenu(),
+})
 
 onMounted(() => {
   loadProviders()
@@ -979,9 +979,6 @@ onMounted(() => {
 
   // Focus search input on mount (wide only: on a phone that pops the keyboard)
   if (allowsAutofocus.value) searchInputRef.value?.focusQuietly()
-
-  // Listen for click outside to close dropdown
-  document.addEventListener('click', handleClickOutside)
 })
 
 onActivated(() => {
@@ -995,9 +992,6 @@ onUnmounted(() => {
     unsubscribeFromProviderChanges()
     unsubscribeFromProviderChanges = null
   }
-
-  // Clean up click outside listener
-  document.removeEventListener('click', handleClickOutside)
 
   // Clean up profile-changed listener
   window.removeEventListener('profile-changed', handleProfileChanged)

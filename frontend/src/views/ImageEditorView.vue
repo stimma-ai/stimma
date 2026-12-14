@@ -95,6 +95,7 @@ import { applyAdjust, applyAnnotations } from '../imageEditor/stack/opExecutors'
 import { useProvidersApi, isFullTool } from '../composables/useProvidersApi'
 import { useMediaApi } from '../composables/useMediaApi'
 import { useAssetApi } from '../composables/useAssetApi'
+import { useLightDismiss } from '../composables/useLightDismiss'
 import { useMarkers } from '../composables/useMarkers'
 import { useOwnerProject } from '../composables/useProjectScope'
 import { appendProjectId } from '../utils/projectScope'
@@ -8161,23 +8162,11 @@ function noteSaved(message: string) {
 const saveMenuOpen = ref(false)
 const saveMenuRef = ref<HTMLElement | null>(null)
 
-function onSaveMenuClickOutside(ev: MouseEvent) {
-  if (saveMenuRef.value && !saveMenuRef.value.contains(ev.target as Node)) {
-    saveMenuOpen.value = false
-  }
-}
-
-// Soft-dismiss on any click outside the split control. Deferred so the click
-// that opened the menu does not immediately close it.
-watch(saveMenuOpen, (open) => {
-  if (open) {
-    setTimeout(() => document.addEventListener('mousedown', onSaveMenuClickOutside), 0)
-  } else {
-    document.removeEventListener('mousedown', onSaveMenuClickOutside)
-  }
+useLightDismiss({
+  isOpen: () => saveMenuOpen.value,
+  inside: () => [saveMenuRef.value],
+  close: () => { saveMenuOpen.value = false },
 })
-
-onBeforeUnmount(() => document.removeEventListener('mousedown', onSaveMenuClickOutside))
 
 // -- save ------------------------------------------------------------------
 
@@ -10517,6 +10506,7 @@ watch(
         :task-type="activeTaskType"
         :compatible-task-types="activeCompatibleTaskTypes"
         :selected-id="activeToolId"
+        in-sheet
         width-class="w-full"
         class="!border-0 !shadow-none !rounded-none !max-h-none"
         @select="chooseTool"

@@ -168,6 +168,7 @@
 <script setup>
 import { consumeEscape, isTopmostEscapeLayer } from '../../../utils/escapeLayers'
 import { ref, onMounted, onUnmounted } from 'vue'
+import { useLightDismiss } from '../../../composables/useLightDismiss'
 import { useMarkers } from '../../../composables/useMarkers'
 import ConfirmModal from '../../ConfirmModal.vue'
 import { chooseFolder, newFolderEntry } from '../../../composables/useLibraryFolders'
@@ -299,16 +300,13 @@ function handleFolderSettingsSave(updates) {
   folderToEditIndex.value = null
 }
 
-// Close menu when clicking outside
-function handleClickOutside(event) {
-  if (openMenuIndex.value !== null) {
-    const menuButton = event.target.closest('[title="More options"]')
-    const menuDropdown = event.target.closest('[data-folder-menu]')
-    if (!menuButton && !menuDropdown) {
-      closeFolderMenu()
-    }
-  }
-}
+// The row buttons toggle and switch the menu themselves.
+useLightDismiss({
+  isOpen: () => openMenuIndex.value !== null,
+  inside: () => [],
+  insideSelector: '[title="More options"], [data-folder-menu]',
+  close: closeFolderMenu,
+})
 
 function handleEscapeKey(event) {
   if (!event.defaultPrevented && event.key === 'Escape' && openMenuIndex.value !== null
@@ -319,12 +317,10 @@ function handleEscapeKey(event) {
 }
 
 onMounted(() => {
-  document.addEventListener('click', handleClickOutside)
   document.addEventListener('keydown', handleEscapeKey)
 })
 
 onUnmounted(() => {
-  document.removeEventListener('click', handleClickOutside)
   document.removeEventListener('keydown', handleEscapeKey)
 })
 

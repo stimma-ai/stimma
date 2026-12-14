@@ -52,7 +52,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed } from 'vue'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 
 interface Model {
   name: string
@@ -109,18 +110,9 @@ function selectModel(generator: string, model: string) {
   isOpen.value = false
 }
 
-// Close dropdown when clicking outside
-function handleClickOutside(event: MouseEvent) {
-  if (containerRef.value && !containerRef.value.contains(event.target as Node)) {
-    isOpen.value = false
-  }
-}
-
-onMounted(() => {
-  document.addEventListener('click', handleClickOutside)
-})
-
-onUnmounted(() => {
-  document.removeEventListener('click', handleClickOutside)
+useLightDismiss({
+  isOpen: () => isOpen.value,
+  inside: () => [containerRef.value],
+  close: () => { isOpen.value = false },
 })
 </script>

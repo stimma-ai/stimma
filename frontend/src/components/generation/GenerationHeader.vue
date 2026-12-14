@@ -41,7 +41,7 @@
       />
 
       <!-- Options Menu -->
-      <div class="relative">
+      <div ref="optionsMenuRef" class="relative">
         <button
           @click="showOptionsMenu = !showOptionsMenu"
           class="p-2 hover:bg-overlay-light rounded transition-colors"
@@ -75,7 +75,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed } from 'vue'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 import AutoDeletePicker from '../AutoDeletePicker.vue'
 import ToolMenu from '../ToolMenu.vue'
 import { useToolAutoDeleteDuration } from '../../composables/useToolAutoDeleteDuration'
@@ -114,6 +115,7 @@ const { autoDeleteDuration, setAutoDeleteDuration } = useToolAutoDeleteDuration(
 
 // Options menu state
 const showOptionsMenu = ref(false)
+const optionsMenuRef = ref<HTMLElement | null>(null)
 
 function handleRevertDefaults() {
   showOptionsMenu.value = false
@@ -140,20 +142,10 @@ function handleDelete() {
   emit('delete')
 }
 
-// Close menu when clicking outside
-function handleClickOutside(event: MouseEvent) {
-  const target = event.target as HTMLElement
-  if (!target.closest('.relative')) {
-    showOptionsMenu.value = false
-  }
-}
-
-onMounted(() => {
-  window.addEventListener('click', handleClickOutside)
-})
-
-onUnmounted(() => {
-  window.removeEventListener('click', handleClickOutside)
+useLightDismiss({
+  isOpen: () => showOptionsMenu.value,
+  inside: () => [optionsMenuRef.value],
+  close: () => { showOptionsMenu.value = false },
 })
 
 // OS Detection for keyboard shortcuts

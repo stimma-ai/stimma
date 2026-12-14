@@ -320,6 +320,7 @@ import { useVideoTransport } from '../../composables/useVideoTransport'
 import { useMediaPlayback, useManagedMediaElement } from '../../composables/useMediaPlayback'
 import { mobileAutoplayAllowed } from '../../composables/useMobilePlaybackLifecycle'
 import { MseLoopPlayback } from '../../utils/mseLoopPlayback'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 
 const props = defineProps<{
   active?: boolean
@@ -412,12 +413,11 @@ const showVersionMenu = ref(false)
 const versionMenuRef = ref<HTMLElement | null>(null)
 const overflowButtonRef = ref<HTMLElement | null>(null)
 
-function onDocumentClick(e: MouseEvent) {
-  const target = e.target as Node
-  if (versionMenuRef.value && !versionMenuRef.value.contains(target)) showVersionMenu.value = false
-}
-document.addEventListener('click', onDocumentClick)
-onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
+useLightDismiss({
+  isOpen: () => showVersionMenu.value,
+  inside: () => [versionMenuRef.value],
+  close: () => { showVersionMenu.value = false },
+})
 
 const reversedRevisions = computed(() => [...props.revisions].reverse())
 

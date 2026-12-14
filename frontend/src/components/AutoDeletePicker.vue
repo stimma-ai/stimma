@@ -1,7 +1,6 @@
 <template>
-  <div class="relative">
+  <div ref="rootRef" class="relative">
     <button
-      ref="buttonRef"
       @click="toggleDropdown"
       :class="buttonClasses"
       :title="modelValue === 'never' ? 'Auto-delete disabled' : `Auto-delete after ${modelValue}`"
@@ -66,7 +65,8 @@ export const AUTO_DELETE_OPTIONS = [
 </script>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed } from 'vue'
+import { useLightDismiss } from '../composables/useLightDismiss'
 
 interface Props {
   modelValue: string
@@ -97,7 +97,7 @@ const emit = defineEmits<{
 }>()
 
 const showDropdown = ref(false)
-const buttonRef = ref<HTMLElement | null>(null)
+const rootRef = ref<HTMLElement | null>(null)
 
 const options = AUTO_DELETE_OPTIONS
 
@@ -110,19 +110,9 @@ function selectOption(value: string) {
   showDropdown.value = false
 }
 
-// Close dropdown when clicking outside
-function handleClickOutside(event: MouseEvent) {
-  const target = event.target as Element
-  if (showDropdown.value && buttonRef.value && !buttonRef.value.contains(target)) {
-    showDropdown.value = false
-  }
-}
-
-onMounted(() => {
-  document.addEventListener('click', handleClickOutside)
-})
-
-onUnmounted(() => {
-  document.removeEventListener('click', handleClickOutside)
+useLightDismiss({
+  isOpen: () => showDropdown.value,
+  inside: () => [rootRef.value],
+  close: () => { showDropdown.value = false },
 })
 </script>

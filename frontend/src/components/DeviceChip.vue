@@ -85,12 +85,13 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { useMultiDevice, THIS_MACHINE_LABEL } from '../composables/useMultiDevice'
 import { useViewport } from '../composables/useViewport'
 import DeviceMenuList from './DeviceMenuList.vue'
 import Sheet from './ui/Sheet.vue'
 import Tooltip from './ui/Tooltip.vue'
+import { useLightDismiss } from '../composables/useLightDismiss'
 
 const props = defineProps({
   /** `footer`: sidebar-footer icon with a presence dot, menu opens upward.
@@ -136,16 +137,14 @@ function setMenuOpen(open) {
 
 defineExpose({ openMenu: () => setMenuOpen(true) })
 
-function onDocumentClick(event) {
-  // The teleported Sheet owns outside-tap dismissal; its backdrop is outside
-  // .device-menu and must not double as a close for the menu it belongs to.
-  if (isCompact.value) return
-  if (!event.target.closest('.device-menu')) menuOpen.value = false
-}
-
-onMounted(() => {
-  document.addEventListener('click', onDocumentClick)
-  void refresh()
+// The teleported Sheet owns outside-tap dismissal on compact screens; its
+// backdrop is outside .device-menu and must not double as a close.
+useLightDismiss({
+  isOpen: () => menuOpen.value && !isCompact.value,
+  inside: () => [],
+  insideSelector: '.device-menu',
+  close: () => { menuOpen.value = false },
 })
-onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
+
+onMounted(() => { void refresh() })
 </script>

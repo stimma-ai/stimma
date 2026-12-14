@@ -11,6 +11,7 @@
  * which lands the preset grid under the pen.
  */
 import { consumeEscape, isTopmostEscapeLayer } from '../../utils/escapeLayers'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 import { ref, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
 
 const props = withDefaults(defineProps<{
@@ -73,11 +74,12 @@ async function measureAndPlace() {
 
 watch(() => [props.x, props.y], () => { void measureAndPlace() })
 
-function onDocumentPointerDown(event: PointerEvent) {
-  const target = event.target as Node
-  if (panel.value?.contains(target)) return
-  emit('close')
-}
+// Mounted only while open.
+useLightDismiss({
+  isOpen: () => true,
+  inside: () => [panel.value],
+  close: () => emit('close'),
+})
 
 function onKeydown(event: KeyboardEvent) {
   if (!event.defaultPrevented && event.key === 'Escape' && isTopmostEscapeLayer(panel.value)) {
@@ -88,12 +90,10 @@ function onKeydown(event: KeyboardEvent) {
 
 onMounted(() => {
   void measureAndPlace()
-  document.addEventListener('pointerdown', onDocumentPointerDown, true)
   document.addEventListener('keydown', onKeydown)
   window.addEventListener('resize', place)
 })
 onBeforeUnmount(() => {
-  document.removeEventListener('pointerdown', onDocumentPointerDown, true)
   document.removeEventListener('keydown', onKeydown)
   window.removeEventListener('resize', place)
 })

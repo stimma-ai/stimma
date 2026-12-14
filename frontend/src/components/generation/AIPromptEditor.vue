@@ -266,6 +266,7 @@ import { carryAdds, insertAdd, NO_SUGGESTIONS, usePromptSuggestions, WAY_NAMES, 
 import { findSlots, parseSlotInner, slotAt, slotWrapRange, usableVaryPhrases } from '../../utils/promptSyntax'
 import { useAgentModelAvailability } from '../../composables/useAgentModelAvailability'
 import { useViewport } from '../../composables/useViewport'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 import { PROMPT_LANGUAGES, promptLanguageByCode, DEFAULT_TRANSLATE_LANGUAGE } from './promptLanguages'
 
 interface PromptOptionSetting {
@@ -836,27 +837,22 @@ function setPromptText(text: string) {
   setContent(text)
 }
 
-// Click-outside handler for the popover menus
-function handleClickOutside(event: MouseEvent) {
-  // The menu and help are teleported to <body>: check them alongside the button.
-  // By attribute, not ref: a menu item's own click may already have unmounted it.
-  const path = event.composedPath()
-  const inside = (!!helpPopoverContainer.value && path.includes(helpPopoverContainer.value))
-    || path.some(n => n instanceof Element && n.hasAttribute('data-prompt-editor-menu'))
-  if ((showHelp.value || showEditorMenu.value) && !inside) {
+// The editor menu, help and translate menu are teleported to <body>, so they
+// count as inside alongside their buttons.
+useLightDismiss({
+  isOpen: () => showHelp.value || showEditorMenu.value,
+  inside: () => [helpPopoverContainer.value],
+  insideSelector: '[data-prompt-editor-menu]',
+  close: () => {
     showHelp.value = false
     showEditorMenu.value = false
-  }
-  // The menu is teleported to <body>, so check the button and the menu element
-  // separately (it's no longer a DOM descendant of the chip container).
-  if (
-    showTranslateMenu.value &&
-    !translateButton.value?.contains(event.target as Node) &&
-    !translateMenuEl.value?.contains(event.target as Node)
-  ) {
-    showTranslateMenu.value = false
-  }
-}
+  },
+})
+useLightDismiss({
+  isOpen: () => showTranslateMenu.value,
+  inside: () => [translateButton.value, translateMenuEl.value],
+  close: () => { showTranslateMenu.value = false },
+})
 
 // Sync external modelValue changes into CM6 editor
 watch(() => props.modelValue, (newVal) => {
@@ -865,14 +861,12 @@ watch(() => props.modelValue, (newVal) => {
 
 onMounted(() => {
   showMarks()
-  document.addEventListener('click', handleClickOutside)
   // The Add Detail / Add Variety offer floats over the text: anything scrolling moves the words out from under it.
   window.addEventListener('scroll', hideOffer, true)
   window.addEventListener('resize', placeOffer)
 })
 
 onUnmounted(() => {
-  document.removeEventListener('click', handleClickOutside)
   window.removeEventListener('scroll', hideOffer, true)
   window.removeEventListener('resize', placeOffer)
 })

@@ -175,6 +175,7 @@ import { consumeEscape, isTopmostEscapeLayer } from '../utils/escapeLayers'
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useWorkspaceTabsContextMenu } from '../composables/useWorkspaceTabsContextMenu'
+import { useLightDismiss } from '../composables/useLightDismiss'
 import { useWorkspaceTabs, toolTabRoute, toolInstanceRoute, toolRouteTabId, editorTabRoute, editorRouteTabId } from '../composables/useWorkspaceTabs'
 import { useProjectRoute } from '../composables/useProjectRoute'
 import { useMediaApi } from '../composables/useMediaApi'
@@ -421,7 +422,11 @@ function openProjectSubmenu() {
 }
 
 function hideProjectSubmenuDelayed() {
+  // One pending close at a time: each mouseleave replaces the last, so a
+  // stray timer can't close the submenu under a resting pointer.
+  cancelHideProjectSubmenu()
   hideProjectTimeout.value = setTimeout(() => {
+    hideProjectTimeout.value = null
     showProjectSubmenu.value = false
   }, 300)
 }
@@ -433,14 +438,11 @@ function cancelHideProjectSubmenu() {
   }
 }
 
-// Close on click outside
-function handleClickOutside(event: MouseEvent) {
-  if (!contextMenu.state.value.visible) return
-  const target = event.target as Element
-  if (menuRef.value?.contains(target)) return
-  if (projectSubmenuRef.value?.contains(target)) return
-  contextMenu.hide()
-}
+useLightDismiss({
+  isOpen: () => contextMenu.state.value.visible,
+  inside: () => [menuRef.value, projectSubmenuRef.value],
+  close: () => contextMenu.hide(),
+})
 
 // Close on escape
 function handleKeyDown(event: KeyboardEvent) {
@@ -462,12 +464,10 @@ watch(() => contextMenu.state.value.visible, (visible) => {
 })
 
 onMounted(() => {
-  document.addEventListener('click', handleClickOutside)
   document.addEventListener('keydown', handleKeyDown)
 })
 
 onUnmounted(() => {
-  document.removeEventListener('click', handleClickOutside)
   document.removeEventListener('keydown', handleKeyDown)
 })
 </script>

@@ -113,7 +113,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { ref, computed, watch } from 'vue'
+import { useLightDismiss } from '../composables/useLightDismiss'
 
 interface Props {
   isActive: boolean
@@ -198,19 +199,9 @@ function handleIdleLimitChange() {
   emit('update:idleLimit', localIdleLimit.value)
 }
 
-// Close popover when clicking outside
-function handleClickOutside(event: MouseEvent) {
-  const target = event.target as Element
-  if (showPopover.value && containerRef.value && !containerRef.value.contains(target)) {
-    showPopover.value = false
-  }
-}
-
-onMounted(() => {
-  document.addEventListener('click', handleClickOutside)
-})
-
-onUnmounted(() => {
-  document.removeEventListener('click', handleClickOutside)
+useLightDismiss({
+  isOpen: () => showPopover.value,
+  inside: () => [containerRef.value],
+  close: () => { showPopover.value = false },
 })
 </script>

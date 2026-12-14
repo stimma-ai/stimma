@@ -801,6 +801,7 @@ import RenameSheet from '../components/compact/RenameSheet.vue'
 import Sheet from '../components/ui/Sheet.vue'
 import ProjectPickerSubmenu from '../components/ProjectPickerSubmenu.vue'
 import { useEntityMove } from '../composables/useEntityMove'
+import { useLightDismiss } from '../composables/useLightDismiss'
 import { useViewport } from '../composables/useViewport'
 import { useRoute, useRouter } from 'vue-router'
 import axios from 'axios'
@@ -1040,14 +1041,11 @@ function handleFreezeDeleted() {
   fetchProvidersAndTools(true).catch(() => {})
 }
 
-// Close the link menu on outside click.
-function onLinkMenuOutside(e: MouseEvent) {
-  if (linkMenuOpen.value && linkMenuRef.value && !linkMenuRef.value.contains(e.target as Node)) {
-    linkMenuOpen.value = false
-  }
-}
-onMounted(() => document.addEventListener('click', onLinkMenuOutside))
-onUnmounted(() => document.removeEventListener('click', onLinkMenuOutside))
+useLightDismiss({
+  isOpen: () => linkMenuOpen.value,
+  inside: () => [linkMenuRef.value],
+  close: () => { linkMenuOpen.value = false },
+})
 
 function isVisibleFlowEquation(eq: FlowEquation): boolean {
   if (eq.is_scaffolding && eq.status !== 'failed') return false
@@ -1384,26 +1382,23 @@ function copyStateBadge(state: string): string {
   return `${bgClass(bucket)} ${textClass(bucket)}`
 }
 
-function onDocumentClick(e: MouseEvent) {
-  const target = e.target
-  if (!(target instanceof Node)) return
-  if (copiesOpen.value) {
-    const root = copiesRootEl.value
-    if (root && !root.contains(target)) copiesOpen.value = false
-  }
-  if (showMenu.value) {
-    const root = menuContainerRef.value
-    if (root && !root.contains(target)) showMenu.value = false
-  }
-  if (showChatMenu.value) {
-    const root = chatMenuContainerRef.value
-    if (root && !root.contains(target)) showChatMenu.value = false
-  }
-}
+useLightDismiss({
+  isOpen: () => copiesOpen.value,
+  inside: () => [copiesRootEl.value],
+  close: () => { copiesOpen.value = false },
+})
+useLightDismiss({
+  isOpen: () => showMenu.value,
+  inside: () => [menuContainerRef.value],
+  close: () => { showMenu.value = false },
+})
+useLightDismiss({
+  isOpen: () => showChatMenu.value,
+  inside: () => [chatMenuContainerRef.value],
+  close: () => { showChatMenu.value = false },
+})
 
-onMounted(() => document.addEventListener('click', onDocumentClick))
 onUnmounted(() => {
-  document.removeEventListener('click', onDocumentClick)
   stopFlowSlideshowListWatch?.()
   stopFlowSlideshowListWatch = null
 })

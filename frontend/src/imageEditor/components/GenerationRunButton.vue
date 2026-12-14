@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue'
+import { ref } from 'vue'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 import Spinner from '../../components/ui/Spinner.vue'
 
 const props = defineProps<{
@@ -24,12 +25,11 @@ function choose(count: number) {
   emit('update:count', count)
 }
 
-function closeOutside(event: MouseEvent) {
-  if (open.value && root.value && !root.value.contains(event.target as Node)) open.value = false
-}
-
-onMounted(() => document.addEventListener('click', closeOutside))
-onUnmounted(() => document.removeEventListener('click', closeOutside))
+useLightDismiss({
+  isOpen: () => open.value,
+  inside: () => [root.value],
+  close: () => { open.value = false },
+})
 </script>
 
 <template>

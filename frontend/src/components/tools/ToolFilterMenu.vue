@@ -5,11 +5,12 @@
 // sit inside the app column's stacking context, under the shared sheet
 // backdrop, and no tap would ever reach it). Rows toggle and the menu stays
 // open; groups are separated by a hairline and may carry a sentence-case label.
-import { onBeforeUnmount, onMounted, ref, type Component } from 'vue'
+import { ref, type Component } from 'vue'
 import { CheckIcon } from '@heroicons/vue/24/outline'
 import Select from '../ui/Select.vue'
 import Sheet from '../ui/Sheet.vue'
 import { useViewport } from '../../composables/useViewport'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 
 export interface FilterOption {
   id: string
@@ -43,12 +44,12 @@ const open = ref(false)
 const root = ref<HTMLElement | null>(null)
 
 // The Sheet teleports to body (outside `root`) and dismisses itself; treating
-// its taps as outside clicks would close it on every pick.
-function onDocumentClick(event: MouseEvent) {
-  if (!asSheet() && root.value && !root.value.contains(event.target as Node)) open.value = false
-}
-onMounted(() => document.addEventListener('click', onDocumentClick))
-onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
+// its taps as outside presses would close it on every pick.
+useLightDismiss({
+  isOpen: () => open.value && !asSheet(),
+  inside: () => [root.value],
+  close: () => { open.value = false },
+})
 </script>
 
 <template>

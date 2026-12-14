@@ -2,7 +2,7 @@
   <div class="w-52 flex-shrink-0 border-r border-edge py-3 flex flex-col overflow-y-auto">
     <nav class="flex flex-col gap-0.5 px-3 flex-1">
       <!-- Profile header with dropdown -->
-      <div class="relative mb-2">
+      <div ref="profileSwitcherRef" class="relative mb-2">
         <button
           @click="showProfileDropdown = !showProfileDropdown"
           class="flex items-center gap-1.5 px-3 py-1 text-xs font-semibold text-content-secondary hover:text-content-tertiary transition-colors"
@@ -99,7 +99,8 @@
 </template>
 
 <script setup>
-import { ref, computed, h, onMounted, onUnmounted } from 'vue'
+import { ref, computed, h } from 'vue'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 import { devModeRef } from '../../appConfig'
 import { ChatBubbleBottomCenterTextIcon, WrenchScrewdriverIcon } from '@heroicons/vue/24/outline'
 // Monochrome Stimma pinwheel (logo.svg as a currentColor mask), matching the
@@ -160,19 +161,11 @@ function sectionNeedsSetup(sectionId) {
   return false
 }
 
-// Close dropdown when clicking outside
-function handleClickOutside(e) {
-  if (showProfileDropdown.value && !e.target.closest('.relative')) {
-    showProfileDropdown.value = false
-  }
-}
-
-onMounted(() => {
-  document.addEventListener('click', handleClickOutside)
-})
-
-onUnmounted(() => {
-  document.removeEventListener('click', handleClickOutside)
+const profileSwitcherRef = ref(null)
+useLightDismiss({
+  isOpen: () => showProfileDropdown.value,
+  inside: () => [profileSwitcherRef.value],
+  close: () => { showProfileDropdown.value = false },
 })
 
 // Icon components as render functions

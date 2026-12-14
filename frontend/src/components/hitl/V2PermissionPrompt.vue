@@ -200,6 +200,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { formatTaskTypeLabel } from '../../utils/taskTypeIcons'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 import { isStimmaCloudTool, toolProviderDisplayName } from '../../utils/stimmaCloud'
 import { MediaImage } from '../media'
 import Modal from '../ui/Modal.vue'
@@ -474,11 +475,11 @@ const highlightedCodeHtml = computed(() => {
     .join('')
 })
 
-function handleClickOutside(e: MouseEvent) {
-  const target = e.target as Node
-  if (allowMenuRef.value?.contains(target) || allowMenuPanelRef.value?.contains(target)) return
-  allowMenuOpen.value = false
-}
+useLightDismiss({
+  isOpen: () => allowMenuOpen.value,
+  inside: () => [allowMenuRef.value, allowMenuPanelRef.value],
+  close: () => { allowMenuOpen.value = false },
+})
 
 function handleAllow(scope: PermissionScope) {
   allowMenuOpen.value = false
@@ -495,7 +496,6 @@ onMounted(() => {
   if (actions.value) requestAnimationFrame(() => {
     requestAnimationFrame(() => actions.value?.scrollIntoView({ block: 'nearest' }))
   })
-  document.addEventListener('click', handleClickOutside)
   // A fixed menu would drift from its button as the chat scrolls.
   window.addEventListener('scroll', closeAllowMenu, true)
   window.addEventListener('resize', closeAllowMenu)
@@ -503,7 +503,6 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
-  document.removeEventListener('click', handleClickOutside)
   window.removeEventListener('scroll', closeAllowMenu, true)
   window.removeEventListener('resize', closeAllowMenu)
   document.removeEventListener('keydown', handleEscape)

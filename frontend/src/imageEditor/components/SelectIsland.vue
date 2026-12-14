@@ -23,6 +23,7 @@
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { consumeEscape, hasEscapeLayer } from '../../utils/escapeLayers'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 import { XMarkIcon } from '@heroicons/vue/24/outline'
 import Spinner from '../../components/ui/Spinner.vue'
 import Tooltip from '../../components/ui/Tooltip.vue'
@@ -208,15 +209,11 @@ function onGroupButtonClick(id: SelectToolId, event: MouseEvent) {
   if (event.detail === 0) chooseGroupTool(id)
 }
 
-function onOutsidePointerDown(event: PointerEvent) {
-  const target = event.target as HTMLElement | null
-  if (
-    openGroup.value
-    && !target?.closest(`[data-select-group="${openGroup.value}"]`)
-  ) {
-    openGroup.value = null
-  }
-}
+useLightDismiss({
+  isOpen: () => openGroup.value !== null,
+  inside: () => Array.from(document.querySelectorAll(`[data-select-group="${openGroup.value}"]`)),
+  close: () => { openGroup.value = null },
+})
 
 function onWindowKeydown(event: KeyboardEvent) {
   if (event.defaultPrevented || event.key !== 'Escape' || hasEscapeLayer()) return
@@ -236,12 +233,10 @@ function onWindowKeydown(event: KeyboardEvent) {
 }
 
 onMounted(() => {
-  window.addEventListener('pointerdown', onOutsidePointerDown)
   window.addEventListener('keydown', onWindowKeydown, true)
 })
 onBeforeUnmount(() => {
   cancelGroupPress()
-  window.removeEventListener('pointerdown', onOutsidePointerDown)
   window.removeEventListener('keydown', onWindowKeydown, true)
 })
 

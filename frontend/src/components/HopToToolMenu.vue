@@ -117,12 +117,13 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, nextTick, onMounted, onUnmounted } from 'vue'
+import { ref, computed, nextTick } from 'vue'
 import { useProvidersApi, type ProviderToolSummary } from '../composables/useProvidersApi'
 import { useWorkingContext } from '../composables/useWorkingContext'
 import { useWorkspaceTabs, type WorkspaceTab } from '../composables/useWorkspaceTabs'
 import { isStimmaCloudTool } from '../utils/stimmaCloud'
 import { useAnchoredMenuPosition } from '../composables/useContextMenuPosition'
+import { useLightDismiss } from '../composables/useLightDismiss'
 import ToolIcon from './tools/ToolIcon.vue'
 import ToolProviderLabel from './tools/ToolProviderLabel.vue'
 import {
@@ -282,20 +283,9 @@ function cancelRename() {
   editingName.value = null
 }
 
-// Close menu when clicking outside
-function handleClickOutside(event: MouseEvent) {
-  if (!showMenu.value) return
-  const target = event.target as Element
-  if (containerRef.value?.contains(target)) return
-  if (menuRef.value?.contains(target)) return
-  showMenu.value = false
-}
-
-onMounted(() => {
-  document.addEventListener('click', handleClickOutside)
-})
-
-onUnmounted(() => {
-  document.removeEventListener('click', handleClickOutside)
+useLightDismiss({
+  isOpen: () => showMenu.value,
+  inside: () => [containerRef.value, menuRef.value],
+  close: () => { showMenu.value = false },
 })
 </script>

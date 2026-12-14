@@ -123,8 +123,8 @@
               </p>
             </div>
           </div>
-          <div class="relative shrink-0">
-            <button type="button" class="flex h-7 w-7 items-center justify-center rounded-md text-content-tertiary hover:bg-overlay-subtle hover:text-content" :aria-label="`Options for ${client.name}`" aria-haspopup="menu" :aria-expanded="menuFor === client.id" @click.stop="menuFor = menuFor === client.id ? '' : client.id">
+          <div class="relative shrink-0" data-mcp-client-menu>
+            <button type="button" class="flex h-7 w-7 items-center justify-center rounded-md text-content-tertiary hover:bg-overlay-subtle hover:text-content" :aria-label="`Options for ${client.name}`" aria-haspopup="menu" :aria-expanded="menuFor === client.id" @click="menuFor = menuFor === client.id ? '' : client.id">
               <svg class="h-4 w-4" viewBox="0 0 20 20" fill="currentColor"><circle cx="4" cy="10" r="1.6" /><circle cx="10" cy="10" r="1.6" /><circle cx="16" cy="10" r="1.6" /></svg>
             </button>
             <div v-if="menuFor === client.id" role="menu" class="absolute right-0 top-8 z-menu min-w-[170px] rounded-lg border border-edge bg-surface p-1 shadow-xl">
@@ -168,6 +168,7 @@
 <script setup>
 import { formatDate as formatDateValue } from '../../../utils/timeFormat'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useLightDismiss } from '../../../composables/useLightDismiss'
 import axios from 'axios'
 import { getApiBase, getBackendOrigin } from '../../../apiConfig'
 import { useMultiDevice } from '../../../composables/useMultiDevice'
@@ -356,13 +357,18 @@ function formatRelative(iso) {
   if (days < 7) return `${days} days ago`
   return formatDate(iso)
 }
-function closeMenu() { menuFor.value = '' }
+// Each row's button and menu count as inside, so the buttons toggle and switch.
+useLightDismiss({
+  isOpen: () => !!menuFor.value,
+  inside: () => [],
+  insideSelector: '[data-mcp-client-menu]',
+  close: () => { menuFor.value = '' },
+})
 onMounted(async () => {
-  window.addEventListener('click', closeMenu)
   try { await refresh() }
   catch { error.value = 'Could not load MCP settings. Reopen this page to try again.' }
   finally { loading.value = false }
   if (!disposed) timer = setInterval(() => { if (!busy.value) refresh().catch(() => {}) }, 10000)
 })
-onUnmounted(() => { disposed = true; window.removeEventListener('click', closeMenu); clearInterval(timer); clearTimeout(copiedTimer) })
+onUnmounted(() => { disposed = true; clearInterval(timer); clearTimeout(copiedTimer) })
 </script>

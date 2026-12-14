@@ -787,6 +787,7 @@ import SettingsDropdown from './ui/SettingsDropdown.vue'
 import ToolModal from './ToolModal.vue'
 import Modal from './ui/Modal.vue'
 import Button from './ui/Button.vue'
+import { useLightDismiss } from '../composables/useLightDismiss'
 
 const props = defineProps({
   promptQuery: String,
@@ -2092,14 +2093,16 @@ function handleMoveDown() {
   emit('move-down')
 }
 
-function handleClickOutside(event) {
-  if (savedViewMenuRef.value && !savedViewMenuRef.value.contains(event.target)) {
-    showSavedViewMenu.value = false
-  }
-  if (browseMenuRef.value && !browseMenuRef.value.contains(event.target)) {
-    showBrowseMenu.value = false
-  }
-}
+useLightDismiss({
+  isOpen: () => showSavedViewMenu.value,
+  inside: () => [savedViewMenuRef.value],
+  close: () => { showSavedViewMenu.value = false },
+})
+useLightDismiss({
+  isOpen: () => showBrowseMenu.value,
+  inside: () => [browseMenuRef.value],
+  close: () => { showBrowseMenu.value = false },
+})
 
 // Open facet queries (loading happens inside the modal now)
 
@@ -2333,9 +2336,6 @@ async function handleProfileChanged() {
 }
 
 onMounted(async () => {
-  // Click outside handler for saved view menu
-  document.addEventListener('click', handleClickOutside)
-
   // Always load unfiltered count immediately for "X of Y" display
   loadUnfilteredCount()
 
@@ -2371,7 +2371,6 @@ onUnmounted(() => {
   clearTimeout(filterCountsDebounceTimer)
   filterCountsRequestGate.invalidate()
   window.removeEventListener('profile-changed', handleProfileChanged)
-  document.removeEventListener('click', handleClickOutside)
 })
 
 // Expose methods for parent components to call

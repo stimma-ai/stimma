@@ -775,6 +775,7 @@
 <script setup>
 import { consumeEscape, isTopmostEscapeLayer } from '../../../utils/escapeLayers'
 import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
+import { useLightDismiss } from '../../../composables/useLightDismiss'
 import { ExclamationCircleIcon } from '@heroicons/vue/24/outline'
 import Spinner from '../../ui/Spinner.vue'
 import ProviderRow from '../ProviderRow.vue'
@@ -1240,24 +1241,19 @@ watch(showModal, async (isOpen) => {
   }
 })
 
-// Close menus when clicking outside
-function handleClickOutside(event) {
-  if (openMenuProvider.value) {
-    // Check if click is outside the menu button and dropdown
-    const menuButton = event.target.closest('[title="More options"]')
-    const menuDropdown = event.target.closest('[data-provider-menu]')
-    if (!menuButton && !menuDropdown) {
-      closeProviderMenu()
-    }
-  }
-  if (showCloudMenu.value) {
-    const cloudMenuButton = event.target.closest('[title="More options"]')
-    const cloudMenuDropdown = event.target.closest('[data-cloud-menu]')
-    if (!cloudMenuButton && !cloudMenuDropdown) {
-      closeCloudMenu()
-    }
-  }
-}
+// The row buttons toggle and switch the menus themselves.
+useLightDismiss({
+  isOpen: () => !!openMenuProvider.value,
+  inside: () => [],
+  insideSelector: '[title="More options"], [data-provider-menu]',
+  close: closeProviderMenu,
+})
+useLightDismiss({
+  isOpen: () => showCloudMenu.value,
+  inside: () => [],
+  insideSelector: '[title="More options"], [data-cloud-menu]',
+  close: closeCloudMenu,
+})
 
 function handleEscapeKey(event) {
   if (!event.defaultPrevented && event.key === 'Escape') {
@@ -1272,14 +1268,12 @@ function handleEscapeKey(event) {
 }
 
 onMounted(() => {
-  document.addEventListener('click', handleClickOutside)
   document.addEventListener('keydown', handleEscapeKey)
   // Initialize cloud account info
   initCloudAccount()
 })
 
 onUnmounted(() => {
-  document.removeEventListener('click', handleClickOutside)
   document.removeEventListener('keydown', handleEscapeKey)
   // Clear logs auto-refresh if active
   if (logsRefreshInterval.value) {

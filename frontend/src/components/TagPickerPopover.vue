@@ -86,6 +86,7 @@ import { consumeEscape, isTopmostEscapeLayer } from '../utils/escapeLayers'
 import { useViewport } from '../composables/useViewport'
 import { ref, computed, watch, nextTick, onBeforeUnmount } from 'vue'
 import { useAnchoredMenuPosition, useSubmenuPosition } from '../composables/useContextMenuPosition'
+import { useLightDismiss } from '../composables/useLightDismiss'
 import { useMediaApi } from '../composables/useMediaApi'
 import { useAssetApi } from '../composables/useAssetApi'
 import { shouldShowTagInPicker } from '../utils/tagPickerOptions'
@@ -309,9 +310,12 @@ function scrollHighlightIntoView() {
   })
 }
 
-function onDocMousedown(e) {
-  if (menuRef.value && !menuRef.value.contains(e.target)) emit('close')
-}
+useLightDismiss({
+  isOpen: () => props.visible,
+  inside: () => [menuRef.value],
+  close: () => emit('close'),
+})
+
 function onDocKeydown(e) {
   // Escape when focus has strayed from the input
   if (!e.defaultPrevented && e.key === 'Escape' && isTopmostEscapeLayer(menuRef.value)) {
@@ -324,17 +328,14 @@ watch(() => props.visible, (v) => {
   if (v) {
     open()
     nextTick(() => {
-      document.addEventListener('mousedown', onDocMousedown)
       document.addEventListener('keydown', onDocKeydown)
     })
   } else {
-    document.removeEventListener('mousedown', onDocMousedown)
     document.removeEventListener('keydown', onDocKeydown)
   }
 })
 
 onBeforeUnmount(() => {
-  document.removeEventListener('mousedown', onDocMousedown)
   document.removeEventListener('keydown', onDocKeydown)
 })
 </script>

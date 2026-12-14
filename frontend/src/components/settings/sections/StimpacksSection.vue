@@ -146,7 +146,7 @@
     <Teleport to="body">
       <div
         v-if="menuStimpack && menuPosition"
-        @mousedown.stop
+        ref="menuRef"
         class="fixed z-menu min-w-[176px] rounded-lg border border-edge-subtle bg-surface py-1 shadow-lg"
         :style="{ top: menuPosition.top + 'px', left: menuPosition.left + 'px' }"
       >
@@ -412,7 +412,8 @@
 
 <script setup lang="ts">
 import { flowsEnabled } from '../../../composables/useExperimentalFlows'
-import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, computed, onMounted } from 'vue'
+import { useLightDismiss } from '../../../composables/useLightDismiss'
 import { useStimpacksApi, type Stimpack, type SkillOverride, type MarketplaceStimpack, type StimpackValidation, type StimpackValidationSkill } from '../../../composables/useStimpacksApi'
 import { getApiBase, isDesktop } from '../../../apiConfig'
 import { getCurrentProfileId } from '../../../composables/useProfile'
@@ -725,6 +726,13 @@ function closeMenu() {
   menuPosition.value = null
 }
 
+const menuRef = ref<HTMLElement | null>(null)
+useLightDismiss({
+  isOpen: () => !!openContextMenu.value,
+  inside: () => [menuRef.value],
+  close: closeMenu,
+})
+
 // File upload / drag-drop
 async function handleFileUpload(event: Event) {
   const input = event.target as HTMLInputElement
@@ -757,18 +765,8 @@ async function doUpload(file: File) {
   }
 }
 
-// Click outside handler for context menus
-function handleClickOutside() {
-  if (openContextMenu.value) closeMenu()
-}
-
 onMounted(() => {
   loadStimpacks()
   loadCatalog()
-  document.addEventListener('mousedown', handleClickOutside)
-})
-
-onUnmounted(() => {
-  document.removeEventListener('mousedown', handleClickOutside)
 })
 </script>

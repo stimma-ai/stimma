@@ -100,7 +100,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted } from 'vue'
+import { ref } from 'vue'
+import { useLightDismiss } from '../composables/useLightDismiss'
 
 const MIN = 1
 const MAX = 8
@@ -144,13 +145,9 @@ function togglePopover() {
   showPopover.value = !showPopover.value
 }
 
-function handleClickOutside(event: MouseEvent) {
-  const target = event.target as Element
-  if (showPopover.value && containerRef.value && !containerRef.value.contains(target)) {
-    showPopover.value = false
-  }
-}
-
-onMounted(() => document.addEventListener('click', handleClickOutside))
-onUnmounted(() => document.removeEventListener('click', handleClickOutside))
+useLightDismiss({
+  isOpen: () => showPopover.value,
+  inside: () => [containerRef.value],
+  close: () => { showPopover.value = false },
+})
 </script>

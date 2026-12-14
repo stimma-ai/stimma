@@ -335,6 +335,7 @@ const vScrollGuard = {
 import NavigationSidebar from './components/NavigationSidebar.vue'
 import FitToSpace from './components/FitToSpace.vue'
 import { useViewport } from './composables/useViewport'
+import { useLightDismiss } from './composables/useLightDismiss'
 import { isDrawerEdgeTouch } from './utils/drawerGesture'
 import { makeProfileKey } from './utils/storageKeys'
 import { connectionFailure, pinVerificationError } from './utils/proxyFailure'
@@ -513,7 +514,6 @@ function handleLockScreenKeydown(e) {
   } else if (key === 'Escape') {
     if (lockScreenProfileDropdownOpen.value) {
       lockScreenProfileDropdownOpen.value = false
-      document.removeEventListener('click', handleLockScreenProfileClickOutside)
     } else {
       lockScreenError.value = ''
       lockScreenPin.value = ''
@@ -569,22 +569,14 @@ watch(showConnectionScreen, (show) => {
 
 function toggleLockScreenProfileDropdown() {
   lockScreenProfileDropdownOpen.value = !lockScreenProfileDropdownOpen.value
-  if (lockScreenProfileDropdownOpen.value) {
-    setTimeout(() => {
-      document.addEventListener('click', handleLockScreenProfileClickOutside)
-    }, 0)
-  } else {
-    document.removeEventListener('click', handleLockScreenProfileClickOutside)
-  }
 }
 
-function handleLockScreenProfileClickOutside(event) {
-  const dropdown = event.target.closest('.lock-screen-profile-dropdown')
-  if (!dropdown && lockScreenProfileDropdownOpen.value) {
-    lockScreenProfileDropdownOpen.value = false
-    document.removeEventListener('click', handleLockScreenProfileClickOutside)
-  }
-}
+useLightDismiss({
+  isOpen: () => lockScreenProfileDropdownOpen.value,
+  inside: () => [],
+  insideSelector: '.lock-screen-profile-dropdown',
+  close: () => { lockScreenProfileDropdownOpen.value = false },
+})
 
 const lockedProfileName = computed(() => {
   const profile = profiles.value.find(p => p.id === currentProfileId.value)
@@ -1023,7 +1015,6 @@ const { track: trackTelemetry } = useTelemetry()
 async function switchToProfileFromLockScreen(profile) {
   // Close dropdown
   lockScreenProfileDropdownOpen.value = false
-  document.removeEventListener('click', handleLockScreenProfileClickOutside)
 
   // If clicking current profile, do nothing
   if (profile.id === currentProfileId.value) return

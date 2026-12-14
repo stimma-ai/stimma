@@ -157,9 +157,10 @@
 
 <script setup lang="ts">
 import { reportActionError } from '../../composables/useToasts'
-import { ref, onMounted, nextTick, watch, onUnmounted, computed } from 'vue'
+import { ref, nextTick, watch, computed } from 'vue'
 import { usePresetsApi, type Preset, type PresetState } from '../../composables/usePresetsApi'
 import Modal from '../ui/Modal.vue'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 
 const props = defineProps<{
   toolId: string  // Full tool ID (provider:tool format)
@@ -310,23 +311,10 @@ async function confirmSavePreset() {
   }
 }
 
-// Close dropdown when clicking outside
-function handleClickOutside(event: MouseEvent) {
-  const target = event.target as Element
-  // Check if click is inside the button or the dropdown
-  const isInsideButton = buttonRef.value?.contains(target)
-  const isInsideDropdown = dropdownRef.value?.contains(target)
-  if (!isInsideButton && !isInsideDropdown) {
-    closeDropdown()
-  }
-}
-
-onMounted(() => {
-  document.addEventListener('click', handleClickOutside)
-})
-
-onUnmounted(() => {
-  document.removeEventListener('click', handleClickOutside)
+useLightDismiss({
+  isOpen: () => showDropdown.value,
+  inside: () => [buttonRef.value, dropdownRef.value],
+  close: closeDropdown,
 })
 
 // Load presets when tool changes

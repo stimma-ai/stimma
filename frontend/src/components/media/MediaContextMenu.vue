@@ -1068,6 +1068,7 @@ import { useFlowsApi, type Flow } from '../../composables/useFlowsApi'
 import { flowMediaInputFields, fieldAcceptsDraggedType, type FlowMediaInputField } from '../../utils/flowMediaInputs'
 import { syncedStorage } from '../../utils/workspaceStore'
 import MenuAskRow from './MenuAskRow.vue'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 
 const { track: trackTelemetry } = useTelemetry()
 
@@ -2122,45 +2123,20 @@ function cancelSubmenuClose() {
   }
 }
 
-// Light dismiss: a press outside the menu closes it and is used up, so the
-// click does not also act on what was under the pointer (open a slideshow,
-// select a tile). Capture phase, because grid tiles stop their clicks.
-let swallowClick = false
-
-function handlePointerDownOutside(event: PointerEvent) {
-  swallowClick = false
-  // A right-click elsewhere retargets the menu instead of closing it.
-  if (event.button !== 0 || !isRenderer.value || !contextMenu.state.value.visible) return
-  const target = event.target as Element
-  if (menuRef.value?.contains(target)) return
-  // Check all submenu refs (they live in Teleport, outside menuRef)
-  if (generateSubmenuRef.value?.contains(target)) return
-  if (toolSubmenuRef.value?.contains(target)) return
-  if (chatSubmenuRef.value?.contains(target)) return
-  if (flowSubmenuRef.value?.contains(target)) return
-  if (flowDestinationSubmenuRef.value?.contains(target)) return
-  if (collectionSubmenuRef.value?.contains(target)) return
-  if (projectSubmenuRef.value?.contains(target)) return
-  if (groupSheetRef.value?.contains(target)) return
-  // The tag picker submenu lives in its own Teleport
-  if (target.closest?.('[data-tag-picker]')) return
-  contextMenu.hide()
-  activeSubmenu.value = null
-  activeGroup.value = null
-  swallowClick = true
-}
-
-function handlePointerUp() {
-  // The click, if any, dispatches right after pointerup; drop the flag after it.
-  if (swallowClick) setTimeout(() => { swallowClick = false }, 0)
-}
-
-function handleClickCapture(event: MouseEvent) {
-  if (!swallowClick) return
-  swallowClick = false
-  event.preventDefault()
-  event.stopPropagation()
-}
+// Light dismiss: a press outside the menu and its submenus closes it and is
+// used up. The tag picker submenu lives in its own Teleport.
+useLightDismiss({
+  isOpen: () => isRenderer.value && contextMenu.state.value.visible,
+  inside: () => [menuRef.value, generateSubmenuRef.value, toolSubmenuRef.value,
+    chatSubmenuRef.value, flowSubmenuRef.value, flowDestinationSubmenuRef.value,
+    collectionSubmenuRef.value, projectSubmenuRef.value, groupSheetRef.value],
+  insideSelector: '[data-tag-picker]',
+  close: () => {
+    contextMenu.hide()
+    activeSubmenu.value = null
+    activeGroup.value = null
+  },
+})
 
 // Close on escape
 function handleKeyDown(event: KeyboardEvent) {
@@ -2184,18 +2160,12 @@ function handleKeyDown(event: KeyboardEvent) {
 }
 
 onMounted(() => {
-  document.addEventListener('pointerdown', handlePointerDownOutside, true)
-  document.addEventListener('pointerup', handlePointerUp, true)
-  document.addEventListener('click', handleClickCapture, true)
   document.addEventListener('keydown', handleKeyDown)
   document.addEventListener('mousemove', trackMouse)
   window.addEventListener('markers-changed', handleMarkersChanged)
 })
 
 onUnmounted(() => {
-  document.removeEventListener('pointerdown', handlePointerDownOutside, true)
-  document.removeEventListener('pointerup', handlePointerUp, true)
-  document.removeEventListener('click', handleClickCapture, true)
   cancelPendingHover()
   document.removeEventListener('keydown', handleKeyDown)
   document.removeEventListener('mousemove', trackMouse)

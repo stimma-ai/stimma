@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import Button from '../components/ui/Button.vue'
 import Spinner from '../components/ui/Spinner.vue'
 import { mobileNative as native } from '../desktop/mobileNative'
+import { useLightDismiss } from '../composables/useLightDismiss'
 
 interface Device { deviceId: string; name: string; serving: boolean; online?: boolean }
 interface ConnectionInfo {
@@ -31,9 +32,11 @@ async function toggleMenu(event: MouseEvent) {
   await nextTick()
   if (menuOpen.value && event.detail === 0) menuRoot.value?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus()
 }
-function dismissMenu(event: PointerEvent) {
-  if (event.target instanceof Node && !menuRoot.value?.contains(event.target)) closeMenu()
-}
+useLightDismiss({
+  isOpen: () => menuOpen.value,
+  inside: () => [menuRoot.value],
+  close: () => closeMenu(),
+})
 function menuKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape') { event.preventDefault(); closeMenu(true); return }
   if (!menuOpen.value || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
@@ -159,7 +162,6 @@ function openLegal(page: 'terms' | 'privacy') {
 
 onMounted(async () => {
   mounted = true
-  document.addEventListener('pointerdown', dismissMenu)
   window.addEventListener('stimma:connection-info', readInfo)
   window.visualViewport?.addEventListener('resize', resizeViewport)
   window.addEventListener('resize', resizeViewport)
@@ -169,7 +171,6 @@ onMounted(async () => {
 })
 onUnmounted(() => {
   mounted = false
-  document.removeEventListener('pointerdown', dismissMenu)
   window.removeEventListener('stimma:connection-info', readInfo)
   window.visualViewport?.removeEventListener('resize', resizeViewport)
   window.removeEventListener('resize', resizeViewport)

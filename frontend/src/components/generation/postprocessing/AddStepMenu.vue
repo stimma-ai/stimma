@@ -78,7 +78,8 @@
 
 <script setup lang="ts">
 import { useViewport } from '../../../composables/useViewport'
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useLightDismiss } from '../../../composables/useLightDismiss'
+import { computed, onMounted, ref } from 'vue'
 import type { ProviderToolSummary } from '../../../composables/useProvidersApi'
 import type { ChainFilterDef } from '../../../utils/filterDefs'
 import ToolIcon from '../../tools/ToolIcon.vue'
@@ -173,19 +174,16 @@ const toolGroups = computed(() => {
   return [...buckets, other].filter(g => g.tools.length)
 })
 
-function onClickOutside(ev: MouseEvent) {
-  if (menuRef.value && !menuRef.value.contains(ev.target as Node)) {
-    emit('close')
-  }
-}
-
-onMounted(() => {
-  // Defer so the click that opened the menu doesn't immediately close it.
-  setTimeout(() => document.addEventListener('mousedown', onClickOutside), 0)
-  if (allowsAutofocus.value) searchInput.value?.focus()
+// Mounted only while open.
+useLightDismiss({
+  isOpen: () => true,
+  inside: () => [menuRef.value],
+  close: () => emit('close'),
 })
 
-onBeforeUnmount(() => document.removeEventListener('mousedown', onClickOutside))
+onMounted(() => {
+  if (allowsAutofocus.value) searchInput.value?.focus()
+})
 </script>
 
 <style scoped>

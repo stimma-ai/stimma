@@ -207,14 +207,6 @@ async function handleToolConfigUpdate(config: ToolConfig) {
   }
 }
 
-function handleClickOutsideStimpackMenu(event: MouseEvent) {
-  const target = event.target as Element
-  // Close stimpack menu if clicking outside
-  if (openStimpackMenu.value && !target.closest?.('[data-stimpack-menu]')) {
-    openStimpackMenu.value = null
-  }
-}
-
 async function handleRemoveTool(toolId: string) {
   // Remove from both allowed and denied lists - create new object for reactivity
   const current = localToolConfig.value
@@ -236,12 +228,6 @@ function formatTaskType(taskType: string): string {
 // Stimpack editor modal state
 const editingStimpack = ref<StimpackDetail | null>(null)
 const showStimpackEditor = ref(false)
-const openStimpackMenu = ref<string | null>(null)
-
-function toggleStimpackMenu(name: string) {
-  openStimpackMenu.value = openStimpackMenu.value === name ? null : name
-}
-
 async function openStimpackEditor(name: string) {
   try {
     editingStimpack.value = await getStimpackApi(name)
@@ -303,11 +289,9 @@ watch(() => props.chatId, () => {
 onMounted(() => {
   loadTools()
   setupWebSocketSubscriptions()
-  document.addEventListener('mousedown', handleClickOutsideStimpackMenu)
 })
 
 onUnmounted(() => {
   cleanupWebSocketSubscriptions()
-  document.removeEventListener('mousedown', handleClickOutsideStimpackMenu)
 })
 </script>

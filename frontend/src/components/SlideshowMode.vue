@@ -1429,6 +1429,7 @@ import { createMobileKeepAwakeLease, isMobileShell } from '../desktop/mobileBrid
 import { createScreenWakeLock } from '../utils/screenWakeLock'
 import { useViewport } from '../composables/useViewport'
 import { useBackOverride } from '../composables/useBackOverride'
+import { useLightDismiss } from '../composables/useLightDismiss'
 import { consumeEscape, isTopmostEscapeLayer } from '../utils/escapeLayers'
 import { useRouter } from 'vue-router'
 import { useMediaApi } from '../composables/useMediaApi'
@@ -4241,12 +4242,11 @@ function handleVolumeInput(event) {
   }
 }
 
-function closeVolumeSlider(event) {
-  if (!showVolumeSlider.value) return
-  if (volumeSliderRef.value?.contains(event.target)) return
-  if (volumeButtonRef.value?.contains(event.target)) return
-  showVolumeSlider.value = false
-}
+useLightDismiss({
+  isOpen: () => showVolumeSlider.value,
+  inside: () => [volumeSliderRef.value, volumeButtonRef.value],
+  close: () => { showVolumeSlider.value = false },
+})
 
 // --- Video transport (filmstrip scrubber) ---
 
@@ -6659,7 +6659,6 @@ onMounted(async () => {
   window.addEventListener('markers-changed', fetchMarkers)
 
   // Close volume popup on click outside
-  document.addEventListener('mousedown', closeVolumeSlider)
 
   // NOTE: WebSocket handlers were registered at the top of onMounted (before awaits)
   // Register remaining WS handlers that are less critical (OK if they miss initial events)
@@ -6703,7 +6702,6 @@ onUnmounted(() => {
   // Clean up markers-changed listener
   window.removeEventListener('markers-changed', fetchMarkers)
   // Clean up volume popup click-outside listener
-  document.removeEventListener('mousedown', closeVolumeSlider)
 })
 
 // Also clean up focus mode when deactivated by KeepAlive (e.g., navigating away)
