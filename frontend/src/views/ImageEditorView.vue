@@ -284,6 +284,12 @@ watch(docSheetOpen, open => {
   else window.removeEventListener('keydown', onDocMenuKeydown)
 })
 onBeforeUnmount(() => window.removeEventListener('keydown', onDocMenuKeydown))
+const docMenuEl = ref<HTMLElement | null>(null)
+useLightDismiss({
+  isOpen: () => isCompact.value && docSheetOpen.value,
+  inside: () => [docMenuEl.value],
+  close: () => { docSheetOpen.value = false },
+})
 
 // -- the phone deck (DESIGN.md §3.6a) -------------------------------------
 //
@@ -10434,6 +10440,7 @@ watch(
       @click.self="docSheetOpen = false"
     >
       <div
+        ref="docMenuEl"
         class="absolute right-3 w-64 max-w-[calc(100%-1.5rem)] bg-surface border border-edge-subtle rounded-lg shadow-lg py-1"
         :style="{ top: 'calc(var(--safe-top, 0px) + 58px)' }"
         role="menu"

@@ -172,6 +172,7 @@
 
 <script setup lang="ts">
 import { consumeEscape, isTopmostEscapeLayer } from '../../utils/escapeLayers'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 import { ref, reactive, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import { useRoute } from 'vue-router'
 import { MagnifyingGlassIcon, FolderIcon, PlusIcon, ArrowsRightLeftIcon } from '@heroicons/vue/24/outline'
@@ -583,6 +584,15 @@ function onPick(tile: Tile) {
 // --- Positioning: below the anchor, clamped to the viewport; above if roomier ---
 const panel = ref<HTMLElement | null>(null)
 const panelStyle = ref<Record<string, string>>({ visibility: 'hidden' })
+
+// Mounted only while open. Its sort and filter dropdowns are teleported, so
+// they count as inside.
+useLightDismiss({
+  isOpen: () => true,
+  inside: () => [panel.value],
+  insideSelector: '[data-settings-dropdown]',
+  close: () => emit('close'),
+})
 
 function position() {
   if (!props.anchorEl || !panel.value) return

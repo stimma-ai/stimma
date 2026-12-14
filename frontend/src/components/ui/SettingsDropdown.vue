@@ -40,12 +40,13 @@
       <div
         v-if="isOpen"
         class="fixed inset-0 z-menu"
+        data-settings-dropdown
         @click="close"
       />
       <Transition name="menu">
       <div
         v-if="isOpen"
-        ref="dropdown" data-escape-layer
+        ref="dropdown" data-escape-layer data-settings-dropdown
         class="fixed z-menu flex max-w-[calc(100vw-1rem)] flex-col overflow-hidden rounded-lg border border-edge bg-surface py-1 shadow-lg"
         :style="dropdownStyle"
         role="listbox"
@@ -167,6 +168,7 @@
 <script setup lang="ts">
 import { consumeEscape, isTopmostEscapeLayer } from '../../utils/escapeLayers'
 import { useViewport } from '../../composables/useViewport'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 import { ref, computed, watch, nextTick, onUnmounted } from 'vue'
 import ModelVendorIcon from '../models/ModelVendorIcon.vue'
 import Caret from './Caret.vue'
@@ -330,6 +332,14 @@ function close() {
   isOpen.value = false
   stopPreview()
 }
+
+// The dropdown and its backdrop carry data-settings-dropdown so a menu that
+// hosts this one can count them as its own (insideSelector).
+useLightDismiss({
+  isOpen: () => isOpen.value,
+  inside: () => [dropdown.value],
+  close: () => close(),
+})
 
 function select(value: string) {
   const option = allOptions.value.find(candidate => candidate.value === value)

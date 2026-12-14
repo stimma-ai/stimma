@@ -207,7 +207,7 @@ function handleRemove() {
 useLightDismiss({
   isOpen: () => openMenuIndex.value !== null,
   inside: () => [],
-  insideSelector: '[title="More options"], [data-marker-menu]',
+  insideSelector: '[data-marker-menu]',
   close: closeMarkerMenu,
 })
 

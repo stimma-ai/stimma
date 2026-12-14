@@ -123,11 +123,11 @@
               </p>
             </div>
           </div>
-          <div class="relative shrink-0" data-mcp-client-menu>
+          <div class="relative shrink-0">
             <button type="button" class="flex h-7 w-7 items-center justify-center rounded-md text-content-tertiary hover:bg-overlay-subtle hover:text-content" :aria-label="`Options for ${client.name}`" aria-haspopup="menu" :aria-expanded="menuFor === client.id" @click="menuFor = menuFor === client.id ? '' : client.id">
               <svg class="h-4 w-4" viewBox="0 0 20 20" fill="currentColor"><circle cx="4" cy="10" r="1.6" /><circle cx="10" cy="10" r="1.6" /><circle cx="16" cy="10" r="1.6" /></svg>
             </button>
-            <div v-if="menuFor === client.id" role="menu" class="absolute right-0 top-8 z-menu min-w-[170px] rounded-lg border border-edge bg-surface p-1 shadow-xl">
+            <div v-if="menuFor === client.id" role="menu" data-mcp-client-menu class="absolute right-0 top-8 z-menu min-w-[170px] rounded-lg border border-edge bg-surface p-1 shadow-xl">
               <button type="button" role="menuitem" class="block w-full rounded px-2.5 py-1.5 text-left text-sm text-content hover:bg-surface-hover" @click="startRename(client)">Rename…</button>
               <div class="my-1 border-t border-edge-subtle" />
               <button type="button" role="menuitem" class="block w-full rounded px-2.5 py-1.5 text-left text-sm text-red-400 hover:bg-red-500/10" @click="disconnect(client.id)">Remove connection</button>

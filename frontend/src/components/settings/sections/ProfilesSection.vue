@@ -570,7 +570,7 @@ async function moveProfile(profileId, direction) {
 // The row buttons toggle and switch the menu themselves.
 useLightDismiss({
   isOpen: () => !!openMenuId.value,
-  inside: () => Object.values(menuButtonRefs.value),
+  inside: () => [],
   insideSelector: '[data-profile-menu]',
   close: closeMenu,
 })

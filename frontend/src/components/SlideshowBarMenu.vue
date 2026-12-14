@@ -5,6 +5,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import Sheet from './ui/Sheet.vue'
 import { useAnchoredMenuPosition } from '../composables/useContextMenuPosition'
 import { consumeEscape, isTopmostEscapeLayer } from '../utils/escapeLayers'
+import { useLightDismiss } from '../composables/useLightDismiss'
 
 const props = defineProps({
   // The button it hangs from, or null when closed.
@@ -31,6 +32,13 @@ watch(floating, value => {
   else window.removeEventListener('keydown', onKeydown, true)
 })
 onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown, true))
+
+// The phone's sheet dismisses itself.
+useLightDismiss({
+  isOpen: () => floating.value,
+  inside: () => [menuRef.value],
+  close: () => emit('close'),
+})
 </script>
 
 <template>

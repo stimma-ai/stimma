@@ -95,6 +95,7 @@ import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { TrashIcon } from '@heroicons/vue/24/outline'
 import FluentIcon from '../icons/FluentIcon.vue'
 import { useAnchoredMenuPosition } from '../../composables/useContextMenuPosition'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 import { addToast } from '../../composables/useToasts'
 import { flashSlot } from '../../composables/slotFlash'
 import { cap, keptPieces } from '../../utils/programChoices'
@@ -109,6 +110,11 @@ const menuRef = ref<HTMLElement | null>(null)
 const anchorRect = computed(() => props.open?.anchor ?? null)
 const visible = computed(() => !!props.open)
 const { menuStyle } = useAnchoredMenuPosition(menuRef, anchorRect, visible, { gap: 6 })
+useLightDismiss({
+  isOpen: () => visible.value,
+  inside: () => [menuRef.value],
+  close: () => emit('close'),
+})
 
 const parts = computed(() => props.open ? imageParts(props.open.run, {
   slots: props.program.slots.value,

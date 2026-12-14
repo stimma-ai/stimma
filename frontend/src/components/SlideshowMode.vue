@@ -4246,6 +4246,8 @@ useLightDismiss({
   isOpen: () => showVolumeSlider.value,
   inside: () => [volumeSliderRef.value, volumeButtonRef.value],
   close: () => { showVolumeSlider.value = false },
+  // It opens on hover, so pressing elsewhere (Pause) must still act.
+  consume: false,
 })
 
 // --- Video transport (filmstrip scrubber) ---

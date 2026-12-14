@@ -304,7 +304,7 @@ function handleFolderSettingsSave(updates) {
 useLightDismiss({
   isOpen: () => openMenuIndex.value !== null,
   inside: () => [],
-  insideSelector: '[title="More options"], [data-folder-menu]',
+  insideSelector: '[data-folder-menu]',
   close: closeFolderMenu,
 })
 

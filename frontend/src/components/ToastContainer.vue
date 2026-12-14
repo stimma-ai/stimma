@@ -1,6 +1,6 @@
 <template>
   <!-- Above the chat dock's rows when there are any (desktop). -->
-  <div class="fixed right-4 z-toast flex flex-col gap-2 pointer-events-none" :class="liftForDock ? 'bottom-16' : 'bottom-4'">
+  <div data-toast-stack class="fixed right-4 z-toast flex flex-col gap-2 pointer-events-none" :class="liftForDock ? 'bottom-16' : 'bottom-4'">
     <TransitionGroup name="toast">
       <div
         v-for="toast in toasts"

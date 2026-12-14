@@ -173,6 +173,7 @@
 import { reportActionError } from '../../composables/useToasts'
 import { consumeEscape, isTopmostEscapeLayer } from '../../utils/escapeLayers'
 import { useViewport } from '../../composables/useViewport'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 import { ref, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
 import axios from 'axios'
 import { getApiBase } from '../../apiConfig'
@@ -414,6 +415,12 @@ function close() {
   isOpen.value = false
   searchQuery.value = ''
 }
+
+useLightDismiss({
+  isOpen: () => isOpen.value,
+  inside: () => [dropdown.value],
+  close: () => close(),
+})
 
 async function selectModel(model) {
   if (!getSelectableModel(model.slug)) return

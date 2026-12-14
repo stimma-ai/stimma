@@ -59,6 +59,7 @@
       @click="showHelp = false"
     >
       <div
+        ref="helpPopoverRef"
         class="absolute p-4 bg-surface border border-edge rounded-lg shadow-xl w-80"
         :style="helpPopoverStyle"
         @click.stop
@@ -83,6 +84,7 @@ import { ref, nextTick } from 'vue'
 import { useCodeMirrorPrompt } from '../../../composables/useCodeMirrorPrompt'
 import PromptTipSections from '../../generation/PromptTipSections.vue'
 import { classicTips } from '../../generation/promptTips'
+import { useLightDismiss } from '../../../composables/useLightDismiss'
 
 const props = defineProps<{
   modelValue: string
@@ -96,6 +98,12 @@ const editorMount = ref<HTMLElement | null>(null)
 const showHelp = ref(false)
 const helpBtnRef = ref<HTMLElement | null>(null)
 const helpPopoverStyle = ref<Record<string, string>>({})
+const helpPopoverRef = ref<HTMLElement | null>(null)
+useLightDismiss({
+  isOpen: () => showHelp.value,
+  inside: () => [helpPopoverRef.value],
+  close: () => { showHelp.value = false },
+})
 
 const { vimEnabled, monospaceEnabled, toggleVim, toggleMonospace } = useCodeMirrorPrompt({
   mountRef: editorMount,

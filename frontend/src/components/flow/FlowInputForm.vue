@@ -339,6 +339,7 @@
       <template v-if="listEditor">
         <div class="fixed inset-0 z-menu" @click="closeListEditor" @contextmenu.prevent="closeListEditor"></div>
         <div
+          ref="listEditorEl"
           class="fixed z-submenu w-80 bg-surface border border-edge-subtle rounded-lg shadow-lg flex flex-col"
           :style="listEditorStyle"
           @keydown.escape.stop="closeListEditor"
@@ -438,6 +439,7 @@ import { recordMediaInputUse, type RecentInputKind } from '../../composables/use
 import { getMediaType } from '../../utils/mediaTypes'
 import { useOwnerProject } from '../../composables/useProjectScope'
 import { appendProjectId } from '../../utils/projectScope'
+import { useLightDismiss } from '../../composables/useLightDismiss'
 
 interface Props {
   schema: Record<string, any> | null | undefined
@@ -800,6 +802,7 @@ const listEntryText = ref('')
 const listEntryInput = ref<HTMLInputElement | null>(null)
 const listDragIdx = ref<number | null>(null)
 const listDropIdx = ref<number | null>(null)
+const listEditorEl = ref<HTMLElement | null>(null)
 
 const listEditorField = computed<Field | null>(() =>
   listEditor.value ? fields.value.find(f => f.name === listEditor.value!.field) || null : null)
@@ -825,6 +828,12 @@ function closeListEditor() {
   listDragIdx.value = null
   listDropIdx.value = null
 }
+
+useLightDismiss({
+  isOpen: () => !!listEditor.value,
+  inside: () => [listEditorEl.value],
+  close: () => closeListEditor(),
+})
 
 function commitListEntry() {
   const f = listEditorField.value

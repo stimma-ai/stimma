@@ -1245,13 +1245,13 @@ watch(showModal, async (isOpen) => {
 useLightDismiss({
   isOpen: () => !!openMenuProvider.value,
   inside: () => [],
-  insideSelector: '[title="More options"], [data-provider-menu]',
+  insideSelector: '[data-provider-menu]',
   close: closeProviderMenu,
 })
 useLightDismiss({
   isOpen: () => showCloudMenu.value,
   inside: () => [],
-  insideSelector: '[title="More options"], [data-cloud-menu]',
+  insideSelector: '[data-cloud-menu]',
   close: closeCloudMenu,
 })
 

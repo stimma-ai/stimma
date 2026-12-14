@@ -80,3 +80,45 @@ test('the shared action menu light-dismisses the same way', async t => {
   assert.equal(await page.evaluate(() => window.lightDismiss.actionMenuOpen()), false)
   assert.equal(await tileClicks(page), 0)
 })
+
+test('a dismissing press is used up whole, so a canvas does not start a stroke', async t => {
+  const page = await fixture(t)
+  await page.getByRole('button', { name: 'First', exact: true }).click()
+  await page.locator('[data-canvas]').click()
+  await expect(page.getByRole('menu', { name: 'First' })).toHaveCount(0)
+  assert.equal(await page.evaluate(() => window.lightDismiss.canvasPresses()), 0)
+  await page.locator('[data-canvas]').click()
+  assert.equal(await page.evaluate(() => window.lightDismiss.canvasPresses()), 1)
+})
+
+test('a submenu keeps its parent open, and a press on the parent closes only the submenu and still acts', async t => {
+  const page = await fixture(t)
+  await page.getByRole('button', { name: 'First', exact: true }).click()
+  await page.getByRole('button', { name: 'First more' }).click()
+  await page.getByRole('button', { name: 'Sub item' }).click()
+  await expect(page.getByRole('menu', { name: 'First' })).toBeVisible()
+  await expect(page.getByRole('menu', { name: 'Submenu' })).toBeVisible()
+  await page.getByRole('button', { name: 'First item' }).click()
+  await expect(page.getByRole('menu', { name: 'Submenu' })).toHaveCount(0)
+  await expect(page.getByRole('menu', { name: 'First' })).toBeVisible()
+  assert.deepEqual(await page.evaluate(() => window.lightDismiss.picked()), ['sub', 'First'])
+})
+
+test('a toast works while a menu is open', async t => {
+  const page = await fixture(t)
+  await page.getByRole('button', { name: 'First', exact: true }).click()
+  await page.getByRole('button', { name: 'Undo' }).click()
+  assert.equal(await page.evaluate(() => window.lightDismiss.toastClicks()), 1)
+  await expect(page.getByRole('menu', { name: 'First' })).toBeVisible()
+})
+
+test('a menu left open in a cached tab does not eat clicks in the next tab', async t => {
+  const page = await fixture(t)
+  await page.getByRole('button', { name: 'Cached', exact: true }).click()
+  await expect(page.getByRole('menu', { name: 'Cached' })).toBeVisible()
+  await page.evaluate(() => window.lightDismiss.switchTab())
+  await page.locator('[data-tile]').click()
+  assert.equal(await tileClicks(page), 1)
+  await page.evaluate(() => window.lightDismiss.switchTab())
+  await expect(page.getByRole('menu', { name: 'Cached' })).toHaveCount(0)
+})

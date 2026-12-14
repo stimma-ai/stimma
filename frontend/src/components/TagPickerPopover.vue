@@ -313,6 +313,7 @@ function scrollHighlightIntoView() {
 useLightDismiss({
   isOpen: () => props.visible,
   inside: () => [menuRef.value],
+  parent: () => props.submenuOf,
   close: () => emit('close'),
 })
 
