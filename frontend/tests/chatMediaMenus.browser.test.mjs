@@ -255,6 +255,19 @@ test('crossing a sibling row on the way to a submenu keeps that submenu', async 
   await glide(page, at, target, 250)
   await page.waitForTimeout(400)
   assert.equal(await page.getByRole('button', { name: 'New chat' }).count(), 0)
+  // Down inside the Tool row, then turning toward the submenu on the very
+  // step that enters Chat (mouseenter arrives before that step's mousemove).
+  await page.keyboard.press('Escape')
+  await page.waitForTimeout(100)
+  await glide(page, target, tool, 150)
+  await page.waitForTimeout(350)
+  const edge = { x: tool.x, y: tool.box.y + tool.box.height - 3 }
+  await glide(page, tool, edge, 100)
+  await page.mouse.move(opensLeft ? chat.box.x + 12 : chat.box.x + chat.box.width - 12, chat.box.y + 6, { steps: 1 })
+  await page.mouse.move(target.x, target.y, { steps: 2 })
+  await page.waitForTimeout(400)
+  assert.equal(await page.getByRole('button', { name: 'New chat' }).count(), 0)
+  await expect(page.locator('[data-escape-layer]').filter({ hasText: 'No compatible tools' })).toBeVisible()
   // Resting on a sibling still switches to its submenu.
   await glide(page, target, chat, 80)
   await expect(page.getByRole('button', { name: 'New chat' })).toBeVisible()

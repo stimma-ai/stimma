@@ -57,10 +57,6 @@ export function createMenuAim(now: () => number = () => Date.now()) {
     if (history.length > 4) history.shift()
   }
 
-  function last(): Point | null {
-    return history.length ? history[history.length - 1] : null
-  }
-
   function aimingAt(target: Rect | null | undefined): boolean {
     if (!target || history.length < 2) return false
     const to = history[history.length - 1]
@@ -68,5 +64,5 @@ export function createMenuAim(now: () => number = () => Date.now()) {
     return isAimingAt(history[0], to, target)
   }
 
-  return { track, last, aimingAt }
+  return { track, aimingAt }
 }

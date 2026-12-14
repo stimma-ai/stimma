@@ -1250,6 +1250,8 @@ function hoverOpen(event: MouseEvent, open: (event: TriggerEvent) => void) {
   if (isCoarsePointer.value) return
   const trigger = event.currentTarget as HTMLElement | null
   if (!trigger) return
+  // mouseenter fires before the mousemove that crossed into the row.
+  trackMouse(event)
   cancelPendingHover()
   const run = () => {
     pendingHover = null
@@ -2163,6 +2165,7 @@ function handleClickCapture(event: MouseEvent) {
 // Close on escape
 function handleKeyDown(event: KeyboardEvent) {
   if (event.defaultPrevented || !isRenderer.value || event.key !== 'Escape') return
+  cancelPendingHover()
   const submenus = [generateSubmenuRef, toolSubmenuRef, chatSubmenuRef,
     flowSubmenuRef, flowDestinationSubmenuRef, collectionSubmenuRef, projectSubmenuRef]
   if (submenus.some(menu => isTopmostEscapeLayer(menu.value))) {
