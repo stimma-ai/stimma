@@ -1436,7 +1436,7 @@ import { convertMaskDataUrl } from '../utils/maskFormat'
 import { getToolDefaults } from '../utils/generationDefaults'
 import { createSlideshowSwipe } from '../utils/slideshowSwipe'
 import { isDrawerEdgeTouch } from '../utils/drawerGesture'
-import { parseGenerationConfig, type GenerationConfigUpdate } from '../utils/parseGenerationConfig'
+import { parseGenerationConfig, hopCarriedParams, type GenerationConfigUpdate } from '../utils/parseGenerationConfig'
 import type { PromptMetadata } from '../types/generationMetadata'
 import { STIMMA_TOOL_PROVIDER_DISPLAY_NAME, isStimmaCloudTool as isStimmaCloud } from '../utils/stimmaCloud'
 import { sanitizeSvg } from '../utils/sanitizeHtml'
@@ -5430,6 +5430,7 @@ async function loadPendingGeneration() {
       hasDuration: hasDuration.value,
       hasResolution: hasResolution.value,
       hasVideoFrames: hasVideoFrames.value,
+      paramNames: Object.keys(parameterSchema.value?.properties || {}),
     })
     if (!update) return
 
@@ -5787,7 +5788,9 @@ async function handleHopToTool(targetTool: { full_tool_id: string; name: string 
       ...((hasWidthHeight.value || allowedDimensions.value)
         ? { size_policy: { ...carriedPolicy(resolutionPolicy.value, resolveResolution(resolutionPolicy.value, drivingImage.value, parameterSchema.value?.properties, resolveOptions.value)), from: tool.value.name } }
         : {}),
-      // Don't transfer sampling params - let target tool use its defaults
+      // Don't transfer sampling params - let target tool use its defaults.
+      // Params that describe the work (outpaint expand edges) carry by name.
+      carried_params: hopCarriedParams(Object.keys(parameterSchema.value?.properties || {}), modelParams.value),
     }
 
     // Carry forward inspiration source if set
