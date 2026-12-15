@@ -1414,7 +1414,7 @@
 
 <script setup>
 import { reconcileSlideshowCollection } from '../utils/slideshowCollection'
-import { useResultTrashTarget } from '../composables/useSaveAsVersion'
+import { useResultTrashTarget, VERSION_SPLIT_EVENT } from '../composables/useSaveAsVersion'
 import { ref, computed, onMounted, onUnmounted, onActivated, onDeactivated, watch, nextTick, unref } from 'vue'
 import { createSlideshowSwipe } from '../utils/slideshowSwipe'
 import { isDrawerEdgeTouch } from '../utils/drawerGesture'
@@ -1754,6 +1754,25 @@ const volumeButtonRef = ref(null)
 const { removeAssets } = useAssetTrash()
 const trashAsset = (assetId, permanent = false) => removeAssets([assetId], permanent)
 const resultTrashTarget = useResultTrashTarget()
+
+// A version became an item of its own: entries showing its Media now belong
+// to the new item, so that item's trash or update events find them.
+function handleVersionSplit(event) {
+  const mediaId = Number(event?.detail?.mediaId)
+  const assetId = Number(event?.detail?.assetId)
+  if (!mediaId || !assetId) return
+  let next = null
+  for (const [index, item] of itemsCache.value.entries()) {
+    if (itemPayloadId(item) !== mediaId || assetIdOf(item) === assetId) continue
+    next ??= new Map(itemsCache.value)
+    next.set(index, { ...item, asset_id: assetId })
+  }
+  if (next) itemsCache.value = next
+  if (displayItem.value && itemPayloadId(displayItem.value) === mediaId) {
+    displayItem.value = { ...displayItem.value, asset_id: assetId }
+  }
+}
+window.addEventListener(VERSION_SPLIT_EVENT, handleVersionSplit)
 const { isCompact: slideshowCompact, isRoomy: slideshowRoomy, allowsAutofocus } = useViewport()
 // Phones always take the whole screen: inline embedding (chat, tool, flow) is a desktop layout.
 const fullscreen = computed(() => !props.inline || slideshowCompact.value)
@@ -6687,6 +6706,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  window.removeEventListener(VERSION_SPLIT_EVENT, handleVersionSplit)
   resetGalleryDrag()
   stopImageRecovery?.()
   window.removeEventListener('stimma:media-reconnected', recoverVideoAfterResume)

@@ -10,6 +10,9 @@ import { getApiBase } from '../apiConfig'
  */
 export const RESULT_TRASH_TARGET: InjectionKey<(mediaId: number | null | undefined, assetId: number) => Promise<number | null>> = Symbol('resultTrashTarget')
 
+/** Fired on window when a version becomes an item of its own: { mediaId, assetId }. */
+export const VERSION_SPLIT_EVENT = 'stimma:version-split'
+
 export function useResultTrashTarget() {
   return inject(RESULT_TRASH_TARGET, null)
 }
@@ -135,6 +138,9 @@ export function useSaveAsVersion(
     if (revision.revision_number <= 1) return assetId
     const { data } = await axios.post(`${getApiBase()}/assets/${assetId}/revisions/${revision.id}/split`)
     const newAssetId = Number(data?.asset?.id ?? data?.asset?.asset_id)
+    // Views showing this Media under its old item (the slideshow's cache) now
+    // know it as the new one, so the new item's events reach them.
+    window.dispatchEvent(new CustomEvent(VERSION_SPLIT_EVENT, { detail: { mediaId, assetId: newAssetId } }))
     void loadRevisions(assetId)
     if (target.value?.assetId === assetId) void resolveTarget()
     return newAssetId
