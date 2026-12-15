@@ -26,8 +26,10 @@
         <span v-else class="text-xs opacity-70 font-normal">{{ isMac ? '⌘↵' : 'Ctrl+↵' }}</span>
       </button>
 
-      <!-- Caret: opens batch-size popover -->
+      <!-- Caret: opens batch-size popover. Gone while results become
+           versions: each run makes one result per input. -->
       <button
+        v-if="!single"
         @click.stop="togglePopover"
         class="px-2 py-2 text-accent-on cursor-pointer transition-colors hover:bg-accent/90 flex items-center border-l border-edge-subtle"
         title="Batch size"
@@ -112,6 +114,8 @@ interface Props {
   disabled?: boolean
   isMac?: boolean
   mediaBatchCount?: number
+  /** One result per input (results become versions): no batch size. */
+  single?: boolean
 }
 const props = withDefaults(defineProps<Props>(), {
   mediaBatchCount: 0,

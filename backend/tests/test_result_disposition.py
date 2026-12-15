@@ -261,3 +261,145 @@ async def test_show_final_grid_commits_one_asset_with_embedded_cells(
             )
         ))
         assert live_chat_owners == []
+
+
+async def _asset_with_versions(session, count: int):
+    """An image Asset with ``count`` versions, each made from the one before."""
+    from asset_service import commit_revision, create_asset_from_media
+
+    asset = await create_asset_from_media(session, media_id=(await create_media_item(session)).id)
+    for _ in range(count - 1):
+        await commit_revision(
+            session, asset_id=asset.id, media_id=(await create_media_item(session)).id
+        )
+    revisions = list(
+        await session.scalars(
+            select(AssetRevision)
+            .where(AssetRevision.asset_id == asset.id)
+            .order_by(AssetRevision.revision_number)
+        )
+    )
+    return asset, revisions
+
+
+@pytest.mark.asyncio
+async def test_revision_result_becomes_the_named_assets_next_version(db_session):
+    async with db_session() as session:
+        asset, (original,) = await _asset_with_versions(session, 1)
+        assets_before = await session.scalar(select(func.count()).select_from(Asset))
+        media = await create_media_item(session)
+        job = _job(
+            output_disposition="revision",
+            output_context_kind="asset",
+            output_context_id=str(asset.id),
+        )
+        session.add(job)
+        await session.flush()
+
+        first = await finalize_generation_output(session, job=job, media=media)
+        retried = await finalize_generation_output(session, job=job, media=media)
+        await session.commit()
+
+        assert first == retried == asset.id == job.result_asset_id
+        await session.refresh(asset)
+        current = await session.get(AssetRevision, asset.current_revision_id)
+        assert current.primary_media_id == media.id
+        assert current.revision_number == 2
+        assert current.parent_revision_id == original.id
+        assert await session.scalar(select(func.count()).select_from(Asset)) == assets_before
+
+
+@pytest.mark.asyncio
+async def test_revision_result_is_kept_as_new_when_the_asset_is_gone(db_session):
+    async with db_session() as session:
+        asset, _ = await _asset_with_versions(session, 1)
+        asset.state = "trashed"
+        media = await create_media_item(session)
+        extra = await create_media_item(session)
+        job = _job(
+            output_disposition="revision",
+            output_context_kind="asset",
+            output_context_id=str(asset.id),
+        )
+        session.add(job)
+        await session.flush()
+
+        result = await finalize_generation_output(session, job=job, media=media)
+        await session.commit()
+
+        assert result is not None and result != asset.id
+        assert job.result_asset_id == result
+
+        # Only the first output can be a version; the others are new Assets.
+        asset.state = "active"
+        job2 = _job(
+            output_disposition="revision",
+            output_context_kind="asset",
+            output_context_id=str(asset.id),
+        )
+        session.add(job2)
+        await session.flush()
+        other = await finalize_generation_output(
+            session, job=job2, media=extra, output_index=1
+        )
+        assert other not in (None, asset.id)
+
+
+def test_revision_disposition_must_name_an_asset():
+    validate_output_disposition("revision", "asset", "1")
+    with pytest.raises(AssetServiceError):
+        validate_output_disposition("revision", None, None)
+    with pytest.raises(AssetServiceError):
+        validate_output_disposition("revision", "working_document", "1")
+
+
+@pytest.mark.asyncio
+async def test_split_current_version_moves_it_to_a_new_asset(db_session):
+    from asset_service import split_revision_to_asset
+
+    async with db_session() as session:
+        asset, (v1, v2, v3) = await _asset_with_versions(session, 3)
+        job = _job(status="completed", result_media_id=v3.primary_media_id, result_asset_id=asset.id)
+        session.add(job)
+        await session.flush()
+
+        split = await split_revision_to_asset(session, asset_id=asset.id, revision_id=v3.id)
+        await session.commit()
+
+        await session.refresh(asset)
+        assert asset.current_revision_id == v2.id
+        assert split.current_revision_id == v3.id
+        await session.refresh(v3)
+        assert (v3.asset_id, v3.revision_number, v3.parent_revision_id) == (split.id, 1, None)
+        await session.refresh(job)
+        assert job.result_asset_id == split.id
+        # The Media keeps its one owner: the revision that moved.
+        owners = list(await session.scalars(select(MediaOwner).where(
+            MediaOwner.media_id == v3.primary_media_id, MediaOwner.deleted_at.is_(None))))
+        assert [(o.root_kind, o.root_id) for o in owners] == [("asset_revision", str(v3.id))]
+
+
+@pytest.mark.asyncio
+async def test_split_middle_version_keeps_later_history_connected(db_session):
+    from asset_service import split_revision_to_asset
+
+    async with db_session() as session:
+        asset, (v1, v2, v3) = await _asset_with_versions(session, 3)
+
+        await split_revision_to_asset(session, asset_id=asset.id, revision_id=v2.id)
+        await session.commit()
+
+        await session.refresh(asset)
+        await session.refresh(v3)
+        assert asset.current_revision_id == v3.id
+        assert v3.parent_revision_id == v1.id
+
+
+@pytest.mark.asyncio
+async def test_only_version_cannot_be_split(db_session):
+    from asset_service import split_revision_to_asset
+
+    async with db_session() as session:
+        asset, (v1,) = await _asset_with_versions(session, 1)
+        with pytest.raises(AssetServiceError):
+            await split_revision_to_asset(session, asset_id=asset.id, revision_id=v1.id)

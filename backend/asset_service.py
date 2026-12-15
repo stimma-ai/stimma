@@ -474,6 +474,80 @@ async def commit_artifact_revision(
     )
 
 
+async def split_revision_to_asset(
+    session: AsyncSession,
+    *,
+    asset_id: int,
+    revision_id: int,
+) -> Asset:
+    """Move one version out of an Asset into a new Asset of its own.
+
+    The revision row itself moves, so its Media keeps its owner and identity.
+    The Asset it leaves falls back to the version it was made from when it
+    was current, and later versions skip over it in their history.
+    """
+    from container_service import CONTAINER_TYPES
+    from database import GenerationJob
+
+    asset = await session.get(Asset, asset_id)
+    if asset is None or asset.deleted_at is not None or asset.state != "active":
+        raise AssetServiceError("Asset is unavailable")
+    if asset.asset_type in CONTAINER_TYPES:
+        raise AssetServiceError("Only a single image, video or audio version can be split off")
+    revision = await session.get(AssetRevision, revision_id)
+    if revision is None or revision.deleted_at is not None or revision.asset_id != asset_id:
+        raise AssetServiceError("Revision does not belong to this Asset")
+    remaining = (
+        await session.scalars(
+            select(AssetRevision)
+            .where(
+                AssetRevision.asset_id == asset_id,
+                AssetRevision.id != revision_id,
+                AssetRevision.deleted_at.is_(None),
+            )
+            .order_by(AssetRevision.revision_number.desc())
+        )
+    ).all()
+    if not remaining:
+        raise AssetServiceError("An Asset's only version can't be split off")
+
+    if asset.current_revision_id == revision.id:
+        by_id = {r.id: r for r in remaining}
+        fallback = by_id.get(revision.parent_revision_id) or next(
+            (r for r in remaining if not r.autosave), remaining[0]
+        )
+        asset.current_revision_id = fallback.id
+    await session.execute(
+        update(AssetRevision)
+        .where(AssetRevision.parent_revision_id == revision.id)
+        .values(parent_revision_id=revision.parent_revision_id)
+        .execution_options(synchronize_session="fetch")
+    )
+
+    split = Asset(
+        asset_type=asset.asset_type,
+        state="active",
+        origin_type="revision_split",
+        origin_id=str(asset_id),
+    )
+    session.add(split)
+    await session.flush()
+    revision.asset_id = split.id
+    revision.revision_number = 1
+    revision.parent_revision_id = None
+    split.current_revision_id = revision.id
+    asset.updated_at = datetime.utcnow()
+    # A Tool View result that made this version now shows the new Asset.
+    await session.execute(
+        update(GenerationJob)
+        .where(GenerationJob.result_media_id == revision.primary_media_id)
+        .values(result_asset_id=split.id)
+        .execution_options(synchronize_session="fetch")
+    )
+    await session.flush()
+    return split
+
+
 async def restore_revision_as_latest(
     session: AsyncSession,
     *,

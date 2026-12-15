@@ -48,3 +48,14 @@ test('returns the same cache when the Asset is absent', () => {
   const cache = new Map([[0, { id: 13, asset_id: 13, file_hash: 'other' }]])
   assert.equal(replaceAssetHeadInCache(cache, 12, { file_hash: 'new' }), cache)
 })
+
+test('an exact version entry keeps its own payload when its Asset moves on', () => {
+  const head = { id: 12, asset_id: 12, revision_id: 6, media_id: 60, file_hash: 'v3' }
+  const version = { id: 50, asset_id: 12, revision_id: 5, media_id: 50, file_hash: 'v2', _exactPayload: true }
+  const cache = new Map([[0, head], [1, version]])
+
+  const next = replaceAssetHeadInCache(cache, 12, { asset_id: 12, revision_id: 7, media_id: 70, file_hash: 'v4' })
+
+  assert.equal(next.get(0)?.media_id, 70)
+  assert.equal(next.get(1), version)
+})

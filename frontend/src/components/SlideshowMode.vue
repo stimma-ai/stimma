@@ -1414,6 +1414,7 @@
 
 <script setup>
 import { reconcileSlideshowCollection } from '../utils/slideshowCollection'
+import { useResultTrashTarget, VERSION_SPLIT_EVENT } from '../composables/useSaveAsVersion'
 import { ref, computed, onMounted, onUnmounted, onActivated, onDeactivated, watch, nextTick, unref } from 'vue'
 import { createSlideshowSwipe } from '../utils/slideshowSwipe'
 import { isDrawerEdgeTouch } from '../utils/drawerGesture'
@@ -1752,6 +1753,26 @@ const volumeSliderRef = ref(null)
 const volumeButtonRef = ref(null)
 const { removeAssets } = useAssetTrash()
 const trashAsset = (assetId, permanent = false) => removeAssets([assetId], permanent)
+const resultTrashTarget = useResultTrashTarget()
+
+// A version became an item of its own: entries showing its Media now belong
+// to the new item, so that item's trash or update events find them.
+function handleVersionSplit(event) {
+  const mediaId = Number(event?.detail?.mediaId)
+  const assetId = Number(event?.detail?.assetId)
+  if (!mediaId || !assetId) return
+  let next = null
+  for (const [index, item] of itemsCache.value.entries()) {
+    if (itemPayloadId(item) !== mediaId || assetIdOf(item) === assetId) continue
+    next ??= new Map(itemsCache.value)
+    next.set(index, { ...item, asset_id: assetId })
+  }
+  if (next) itemsCache.value = next
+  if (displayItem.value && itemPayloadId(displayItem.value) === mediaId) {
+    displayItem.value = { ...displayItem.value, asset_id: assetId }
+  }
+}
+window.addEventListener(VERSION_SPLIT_EVENT, handleVersionSplit)
 const { isCompact: slideshowCompact, isRoomy: slideshowRoomy, allowsAutofocus } = useViewport()
 // Phones always take the whole screen: inline embedding (chat, tool, flow) is a desktop layout.
 const fullscreen = computed(() => !props.inline || slideshowCompact.value)
@@ -2407,7 +2428,8 @@ const baseCurrentItem = computed(() => {
 
 function withAssetHeadOverride(item) {
   if (!item) return item
-  const head = hasAssetIdentity(item) ? assetHeadOverrides.value.get(assetIdOf(item)) : null
+  // An exact version (a Tool View result saved as a version) keeps its own payload.
+  const head = hasAssetIdentity(item) && !item._exactPayload ? assetHeadOverrides.value.get(assetIdOf(item)) : null
   const resolved = head ? { ...item, ...head } : item
   const updates = props.items && directItemUpdates.value.get(itemPayloadId(resolved))
   return updates ? { ...resolved, ...updates } : resolved
@@ -2847,7 +2869,7 @@ function applyAssetHeadToLocalState(assetId, projection) {
   // pageProvider and mediaList caches now drive currentItem. A direct display
   // write closes the remaining frame between that reactive update and Vue's
   // watcher, and also covers a slideshow backed by a fixed `items` prop.
-  if (!isViewingSource.value && itemIdentity(currentItem.value) === assetId) {
+  if (!isViewingSource.value && itemIdentity(currentItem.value) === assetId && !currentItem.value._exactPayload) {
     applyDisplayItem({ ...currentItem.value, ...normalized })
   }
 }
@@ -2903,7 +2925,7 @@ function handleAssetCurrentRevisionChanged(data) {
 
 watch(
   () => {
-    if (isViewingSource.value || !currentItem.value || !hasAssetIdentity(currentItem.value)) return null
+    if (isViewingSource.value || !currentItem.value || !hasAssetIdentity(currentItem.value) || currentItem.value._exactPayload) return null
     return [
       assetIdOf(currentItem.value),
       currentItem.value.revision_id,
@@ -5471,7 +5493,22 @@ async function handleDeleteCurrentItem({ permanent = false } = {}) {
     return
   }
 
-  const deletedId = itemIdentity(currentItem.value)
+  // In the Tool View a result that became a version is trashed as that
+  // version: it leaves its item as an item of its own first.
+  const item = currentItem.value
+  if (resultTrashTarget && hasAssetIdentity(item)) {
+    let target
+    try {
+      target = await resultTrashTarget(itemPayloadId(item), assetIdOf(item))
+    } catch {
+      target = null
+    }
+    if (target == null) return
+    // Name the result by the item it is now, so only it is removed below.
+    if (target !== assetIdOf(item)) item.asset_id = target
+  }
+
+  const deletedId = itemIdentity(item)
   if (trashInFlightIds.has(deletedId)) return
   trashInFlightIds.add(deletedId)
   const removedIds = new Set([deletedId])
@@ -5481,8 +5518,8 @@ async function handleDeleteCurrentItem({ permanent = false } = {}) {
     deletingItemIds.value.add(deletedId)
 
     // Delete the item via API
-    if (currentAssetId.value) await trashAsset(currentAssetId.value, permanent)
-    else await deleteMedia(currentPayloadId.value)
+    if (hasAssetIdentity(item)) await trashAsset(assetIdOf(item), permanent)
+    else await deleteMedia(itemPayloadId(item))
 
     // Mark as locally removed so strip skips it
     localRemovedIds.value = new Set([...localRemovedIds.value, deletedId])
@@ -6669,6 +6706,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  window.removeEventListener(VERSION_SPLIT_EVENT, handleVersionSplit)
   resetGalleryDrag()
   stopImageRecovery?.()
   window.removeEventListener('stimma:media-reconnected', recoverVideoAfterResume)

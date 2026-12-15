@@ -518,6 +518,7 @@ async def test_revision_history_can_restore_an_old_version_as_a_new_latest_versi
     assert history.json()["current_revision_id"] == second_revision.id
     assert [item["revision_number"] for item in items] == [2, 1]
     assert items[1]["media"]["file_hash"] == "first-version"
+    assert history.json()["next_revision_number"] == 3
 
     restored = await client.post(
         f"/api/assets/{asset_id}/revisions/{first_revision_id}/restore"
@@ -532,6 +533,32 @@ async def test_revision_history_can_restore_an_old_version_as_a_new_latest_versi
     }
     assert payload["asset"]["file_hash"] == "first-version"
     assert payload["asset"]["revision_count"] == 3
+
+
+@pytest.mark.asyncio
+async def test_a_version_can_be_split_off_as_its_own_asset(client, db_session):
+    async with db_session() as session:
+        first = await create_media_item(session, file_hash="split-original")
+        second = await create_media_item(session, file_hash="split-upscaled")
+        asset = await create_asset_from_media(session, media_id=first.id)
+        second_revision = await commit_revision(session, asset_id=asset.id, media_id=second.id)
+        asset_id = asset.id
+        await session.commit()
+
+    response = await client.post(
+        f"/api/assets/{asset_id}/revisions/{second_revision.id}/split"
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["original"]["file_hash"] == "split-original"
+    assert payload["original"]["revision_count"] == 1
+    assert payload["asset"]["file_hash"] == "split-upscaled"
+    assert payload["asset"]["revision_count"] == 1
+
+    again = await client.post(
+        f"/api/assets/{asset_id}/revisions/{second_revision.id}/split"
+    )
+    assert again.status_code == 400
 
 
 @pytest.mark.asyncio
