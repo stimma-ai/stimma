@@ -48,8 +48,9 @@ export function isVersionJob(job: any): boolean {
 
 export function useSaveAsVersion(
   inputMediaId: Ref<number | null>,
-  /** What the tool makes: a version must be the same kind of thing as its item. */
-  outputType: Ref<'image' | 'video' | 'audio'>,
+  /** What the tool makes: a version must be the same kind of thing as its item.
+   *  Null for tools that make whatever they're given (filters). */
+  outputType: Ref<'image' | 'video' | 'audio' | null>,
 ) {
   const target = ref<VersionTarget | null>(null)
   // Per Asset: result Media id -> its version number.
@@ -88,7 +89,7 @@ export function useSaveAsVersion(
       if (seq !== resolveSeq) return
       const usable = data && data.state === 'active'
         && !CONTAINER_TYPES.has(data.asset_type || '')
-        && data.asset_type === outputType.value
+        && (outputType.value == null || data.asset_type === outputType.value)
         && data.next_revision_number != null
       target.value = usable
         ? { mediaId, assetId, nextVersion: data!.next_revision_number! }
@@ -117,12 +118,16 @@ export function useSaveAsVersion(
     return known.get(job.result_media_id) ?? null
   }
 
-  /** Save a result that became a version as its own Asset. Returns the new Asset id. */
-  async function splitOff(job: any): Promise<number> {
-    const assetId = Number(job.result_asset_id)
+  /**
+   * When a result's Media is a later version of its Asset (a result made as a
+   * version), save that version as its own Asset and return the new id.
+   * Otherwise the result is the Asset itself: return its id unchanged.
+   */
+  async function splitIfVersion(assetId: number, mediaId: number): Promise<number> {
     const revisions = await loadRevisions(assetId)
-    const revision = revisions?.items?.find(r => r.primary_media_id === job.result_media_id) as any
-    if (!revision?.id) throw new Error('That version is no longer part of the item')
+    if (!revisions) throw new Error('Couldn’t read the item’s versions')
+    const revision = revisions.items?.find(r => r.primary_media_id === mediaId) as any
+    if (!revision?.id || revision.revision_number <= 1) return assetId
     const { data } = await axios.post(`${getApiBase()}/assets/${assetId}/revisions/${revision.id}/split`)
     const newAssetId = Number(data?.asset?.id ?? data?.asset?.asset_id)
     void loadRevisions(assetId)
@@ -134,7 +139,7 @@ export function useSaveAsVersion(
     // Only ever the target for the input in the slot right now.
     target: computed(() => (target.value?.mediaId === inputMediaId.value ? target.value : null)),
     versionOf,
-    splitOff,
+    splitIfVersion,
     assetChanged,
   }
 }

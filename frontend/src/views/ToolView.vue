@@ -1037,7 +1037,7 @@
             class="inline-flex h-9 flex-none items-center gap-1.5 rounded-md px-2 font-mono text-xs tabular-nums leading-none whitespace-nowrap text-accent-hi transition-colors duration-150 hover:bg-overlay-subtle focus-visible:outline-none focus-visible:ring-2 ring-accent/60 coarse:h-11"
             :title="`Version ${stageVersionNumber} · click to save as its own item`"
             :aria-label="`Version ${stageVersionNumber}. Save as its own item`"
-            @click.stop="splitVersion(stageCurrentJob)"
+            @click.stop="splitVersion(stageCurrentJob.result_asset_id, stageCurrentJob.result_media_id)"
           >
             <Square2StackIcon class="w-icon-nav h-icon-nav" aria-hidden="true" />
             v{{ stageVersionNumber }}
@@ -1485,7 +1485,7 @@ import {
   type ImageDims,
 } from '../utils/resolutionPolicy'
 import AutoOutputRow from '../components/generation/AutoOutputRow.vue'
-import { isVersionJob, RESULT_TRASH_TARGET, useSaveAsVersion } from '../composables/useSaveAsVersion'
+import { RESULT_TRASH_TARGET, useSaveAsVersion } from '../composables/useSaveAsVersion'
 import ForeverModeButton from '../components/ForeverModeButton.vue'
 import BatchRunButton from '../components/BatchRunButton.vue'
 import ConnectionError from '../components/ConnectionError.vue'
@@ -4196,8 +4196,9 @@ const versionInputMediaId = computed<number | null>(() => {
   const id = Number(items[0]?.mediaId)
   return Number.isFinite(id) && id > 0 ? id : null
 })
-const versionOutputType = computed<'image' | 'video' | 'audio'>(() =>
-  outputsVideo.value ? 'video' : outputsAudio.value ? 'audio' : 'image')
+const versionOutputType = computed<'image' | 'video' | 'audio' | null>(() =>
+  tool.value?.task_type === 'filter' ? null
+    : outputsVideo.value ? 'video' : outputsAudio.value ? 'audio' : 'image')
 const saveAsVersion = useSaveAsVersion(versionInputMediaId, versionOutputType)
 const versionTarget = saveAsVersion.target
 const isUpscaleTool = computed(() => {
@@ -4215,19 +4216,32 @@ const versioningNow = computed(() =>
 const stageVersionNumber = computed<number | null>(() =>
   stageCurrentJob.value ? saveAsVersion.versionOf(stageCurrentJob.value) : null)
 
+/** The submit fields that make a result this Asset's next version. */
+function versionPayload(assetId: number | null) {
+  return assetId == null ? {} : {
+    auto_marker_ids: undefined,
+    output_disposition: 'revision',
+    output_context_kind: 'asset',
+    output_context_id: String(assetId),
+  }
+}
+
 /** What trashing a result trashes: a version leaves its item, then goes. */
 async function resultTrashTarget(mediaId: number | null | undefined, assetId: number): Promise<number | null> {
-  const job = mediaId == null ? null
-    : (jobsManager?.sortedCompletedJobs.value || []).find((j: any) => j.result_media_id === mediaId)
-  return job && isVersionJob(job) ? splitVersion(job) : assetId
+  return mediaId == null ? assetId : splitVersion(assetId, mediaId)
 }
 provide(RESULT_TRASH_TARGET, resultTrashTarget)
 
-/** Save a result that became a version as its own item. */
-async function splitVersion(job: any): Promise<number | null> {
+/** Save a result that became a version as its own item (the result's id when it's
+ *  an item of its own already). */
+async function splitVersion(assetId: number, mediaId: number): Promise<number | null> {
   try {
-    const newAssetId = await saveAsVersion.splitOff(job)
-    Object.assign(job, { result_asset_id: newAssetId })
+    const newAssetId = await saveAsVersion.splitIfVersion(assetId, mediaId)
+    if (newAssetId !== assetId) {
+      for (const job of jobsManager?.sortedCompletedJobs.value || []) {
+        if (job.result_media_id === mediaId) Object.assign(job, { result_asset_id: newAssetId })
+      }
+    }
     return newAssetId
   } catch (err) {
     console.error('Failed to save the version as its own item:', err)
@@ -6121,10 +6135,11 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
     autoDeleteDuration: versioningNow.value ? undefined : autoDeleteDuration.value,
     projectId: projectScopeId.value,
   }
-  // The result becomes this item's next version (see versioningNow).
-  const versionAssetId = versioningNow.value && !options.foreverBackendName
-    ? versionTarget.value?.assetId ?? null
-    : null
+  // The result becomes this item's next version (see versioningNow), as long as
+  // that item is still the input once the submit's preparation is done.
+  const versionFor = versioningNow.value && !options.foreverBackendName ? versionTarget.value : null
+  const versionAssetId = () =>
+    versionFor && versionInputMediaId.value === versionFor.mediaId ? versionFor.assetId : null
 
   // Execute pre-upload tasks (e.g., mask upload for inpaint)
   const uploadResults: Record<string, any> = {}
@@ -6466,12 +6481,7 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
           ...(toolHasPrompt ? { prompt: processedPrompt } : {}),  // Override with processed prompt
         },
         prompt_metadata: promptMetadata,
-        ...(versionAssetId != null ? {
-          auto_marker_ids: undefined,
-          output_disposition: 'revision',
-          output_context_kind: 'asset',
-          output_context_id: String(versionAssetId),
-        } : {}),
+        ...versionPayload(versionAssetId()),
       }),
       shouldSubmit,
       onCancelled: removePendingEnhancementJob,

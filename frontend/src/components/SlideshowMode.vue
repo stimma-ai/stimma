@@ -5473,6 +5473,19 @@ async function handleDeleteCurrentItem({ permanent = false } = {}) {
     return
   }
 
+  // In the Tool View a result that became a version is trashed as that
+  // version: it leaves its item as an item of its own first.
+  if (resultTrashTarget && currentAssetId.value) {
+    let target
+    try {
+      target = await resultTrashTarget(currentPayloadId.value, currentAssetId.value)
+    } catch {
+      target = null
+    }
+    if (target == null) return
+    if (target !== currentAssetId.value) currentItem.value.asset_id = target
+  }
+
   const deletedId = itemIdentity(currentItem.value)
   if (trashInFlightIds.has(deletedId)) return
   trashInFlightIds.add(deletedId)
@@ -5483,14 +5496,7 @@ async function handleDeleteCurrentItem({ permanent = false } = {}) {
     deletingItemIds.value.add(deletedId)
 
     // Delete the item via API
-    if (currentAssetId.value) {
-      // In the Tool View a result that became a version is trashed as that version.
-      const target = resultTrashTarget
-        ? await resultTrashTarget(currentPayloadId.value, currentAssetId.value)
-        : currentAssetId.value
-      if (target == null) return
-      await trashAsset(target, permanent)
-    }
+    if (currentAssetId.value) await trashAsset(currentAssetId.value, permanent)
     else await deleteMedia(currentPayloadId.value)
 
     // Mark as locally removed so strip skips it
