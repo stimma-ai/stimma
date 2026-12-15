@@ -119,15 +119,20 @@ export function useSaveAsVersion(
   }
 
   /**
-   * When a result's Media is a later version of its Asset (a result made as a
-   * version), save that version as its own Asset and return the new id.
-   * Otherwise the result is the Asset itself: return its id unchanged.
+   * The Asset to act on for a result's Media. The server says which Asset owns
+   * it now (a version split off earlier has its own). When that Media is a
+   * later version of its Asset, it's saved as its own Asset first and the new
+   * id comes back; otherwise the owning Asset's id does.
    */
-  async function splitIfVersion(assetId: number, mediaId: number): Promise<number> {
+  async function splitIfVersion(mediaId: number): Promise<number> {
+    const media = (await axios.get(`${getApiBase()}/media/${mediaId}`)).data
+    const assetId = Number(media?.asset_id)
+    if (!assetId) throw new Error('That result is no longer in the library')
     const revisions = await loadRevisions(assetId)
     if (!revisions) throw new Error('Couldn’t read the item’s versions')
     const revision = revisions.items?.find(r => r.primary_media_id === mediaId) as any
-    if (!revision?.id || revision.revision_number <= 1) return assetId
+    if (!revision?.id) throw new Error('That version is no longer part of the item')
+    if (revision.revision_number <= 1) return assetId
     const { data } = await axios.post(`${getApiBase()}/assets/${assetId}/revisions/${revision.id}/split`)
     const newAssetId = Number(data?.asset?.id ?? data?.asset?.asset_id)
     void loadRevisions(assetId)

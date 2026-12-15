@@ -5475,18 +5475,20 @@ async function handleDeleteCurrentItem({ permanent = false } = {}) {
 
   // In the Tool View a result that became a version is trashed as that
   // version: it leaves its item as an item of its own first.
-  if (resultTrashTarget && currentAssetId.value) {
+  const item = currentItem.value
+  if (resultTrashTarget && hasAssetIdentity(item)) {
     let target
     try {
-      target = await resultTrashTarget(currentPayloadId.value, currentAssetId.value)
+      target = await resultTrashTarget(itemPayloadId(item), assetIdOf(item))
     } catch {
       target = null
     }
     if (target == null) return
-    if (target !== currentAssetId.value) currentItem.value.asset_id = target
+    // Name the result by the item it is now, so only it is removed below.
+    if (target !== assetIdOf(item)) item.asset_id = target
   }
 
-  const deletedId = itemIdentity(currentItem.value)
+  const deletedId = itemIdentity(item)
   if (trashInFlightIds.has(deletedId)) return
   trashInFlightIds.add(deletedId)
   const removedIds = new Set([deletedId])
@@ -5496,8 +5498,8 @@ async function handleDeleteCurrentItem({ permanent = false } = {}) {
     deletingItemIds.value.add(deletedId)
 
     // Delete the item via API
-    if (currentAssetId.value) await trashAsset(currentAssetId.value, permanent)
-    else await deleteMedia(currentPayloadId.value)
+    if (hasAssetIdentity(item)) await trashAsset(assetIdOf(item), permanent)
+    else await deleteMedia(itemPayloadId(item))
 
     // Mark as locally removed so strip skips it
     localRemovedIds.value = new Set([...localRemovedIds.value, deletedId])

@@ -1037,7 +1037,7 @@
             class="inline-flex h-9 flex-none items-center gap-1.5 rounded-md px-2 font-mono text-xs tabular-nums leading-none whitespace-nowrap text-accent-hi transition-colors duration-150 hover:bg-overlay-subtle focus-visible:outline-none focus-visible:ring-2 ring-accent/60 coarse:h-11"
             :title="`Version ${stageVersionNumber} · click to save as its own item`"
             :aria-label="`Version ${stageVersionNumber}. Save as its own item`"
-            @click.stop="splitVersion(stageCurrentJob.result_asset_id, stageCurrentJob.result_media_id)"
+            @click.stop="splitVersion(stageCurrentJob.result_media_id)"
           >
             <Square2StackIcon class="w-icon-nav h-icon-nav" aria-hidden="true" />
             v{{ stageVersionNumber }}
@@ -4220,6 +4220,7 @@ const stageVersionNumber = computed<number | null>(() =>
 function versionPayload(assetId: number | null) {
   return assetId == null ? {} : {
     auto_marker_ids: undefined,
+    auto_delete_duration: undefined,
     output_disposition: 'revision',
     output_context_kind: 'asset',
     output_context_id: String(assetId),
@@ -4228,21 +4229,19 @@ function versionPayload(assetId: number | null) {
 
 /** What trashing a result trashes: a version leaves its item, then goes. */
 async function resultTrashTarget(mediaId: number | null | undefined, assetId: number): Promise<number | null> {
-  return mediaId == null ? assetId : splitVersion(assetId, mediaId)
+  return mediaId == null ? assetId : splitVersion(mediaId)
 }
 provide(RESULT_TRASH_TARGET, resultTrashTarget)
 
 /** Save a result that became a version as its own item (the result's id when it's
  *  an item of its own already). */
-async function splitVersion(assetId: number, mediaId: number): Promise<number | null> {
+async function splitVersion(mediaId: number): Promise<number | null> {
   try {
-    const newAssetId = await saveAsVersion.splitIfVersion(assetId, mediaId)
-    if (newAssetId !== assetId) {
-      for (const job of jobsManager?.sortedCompletedJobs.value || []) {
-        if (job.result_media_id === mediaId) Object.assign(job, { result_asset_id: newAssetId })
-      }
+    const assetId = await saveAsVersion.splitIfVersion(mediaId)
+    for (const job of jobsManager?.sortedCompletedJobs.value || []) {
+      if (job.result_media_id === mediaId) Object.assign(job, { result_asset_id: assetId })
     }
-    return newAssetId
+    return assetId
   } catch (err) {
     console.error('Failed to save the version as its own item:', err)
     addToast('Couldn’t save that version as its own item', 'error')
@@ -6132,7 +6131,7 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
   const builderConfig: PayloadBuilderConfig = {
     tool: tool.value as any,
     generatorInstanceId,
-    autoDeleteDuration: versioningNow.value ? undefined : autoDeleteDuration.value,
+    autoDeleteDuration: autoDeleteDuration.value,
     projectId: projectScopeId.value,
   }
   // The result becomes this item's next version (see versioningNow), as long as
