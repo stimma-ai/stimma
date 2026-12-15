@@ -36,7 +36,8 @@ export function normalizeAssetHead(
 
 /**
  * Replace an Asset projection wherever it appears in an indexed slideshow
- * cache. Returns the original Map when the Asset is not present.
+ * cache. Returns the original Map when the Asset is not present. Entries
+ * marked `_exactPayload` show one exact version and keep it.
  */
 export function replaceAssetHeadInCache<T extends AssetProjection>(
   cache: ReadonlyMap<number, T>,
@@ -46,7 +47,7 @@ export function replaceAssetHeadInCache<T extends AssetProjection>(
   let next: Map<number, T> | null = null
   const normalized = normalizeAssetHead(assetId, projection)
   for (const [index, item] of cache.entries()) {
-    if ((item.asset_id ?? item.id) !== assetId) continue
+    if ((item.asset_id ?? item.id) !== assetId || item._exactPayload) continue
     next ??= new Map(cache)
     next.set(index, { ...item, ...normalized } as T)
   }

@@ -2409,7 +2409,8 @@ const baseCurrentItem = computed(() => {
 
 function withAssetHeadOverride(item) {
   if (!item) return item
-  const head = hasAssetIdentity(item) ? assetHeadOverrides.value.get(assetIdOf(item)) : null
+  // An exact version (a Tool View result saved as a version) keeps its own payload.
+  const head = hasAssetIdentity(item) && !item._exactPayload ? assetHeadOverrides.value.get(assetIdOf(item)) : null
   const resolved = head ? { ...item, ...head } : item
   const updates = props.items && directItemUpdates.value.get(itemPayloadId(resolved))
   return updates ? { ...resolved, ...updates } : resolved
@@ -2849,7 +2850,7 @@ function applyAssetHeadToLocalState(assetId, projection) {
   // pageProvider and mediaList caches now drive currentItem. A direct display
   // write closes the remaining frame between that reactive update and Vue's
   // watcher, and also covers a slideshow backed by a fixed `items` prop.
-  if (!isViewingSource.value && itemIdentity(currentItem.value) === assetId) {
+  if (!isViewingSource.value && itemIdentity(currentItem.value) === assetId && !currentItem.value._exactPayload) {
     applyDisplayItem({ ...currentItem.value, ...normalized })
   }
 }
@@ -2905,7 +2906,7 @@ function handleAssetCurrentRevisionChanged(data) {
 
 watch(
   () => {
-    if (isViewingSource.value || !currentItem.value || !hasAssetIdentity(currentItem.value)) return null
+    if (isViewingSource.value || !currentItem.value || !hasAssetIdentity(currentItem.value) || currentItem.value._exactPayload) return null
     return [
       assetIdOf(currentItem.value),
       currentItem.value.revision_id,

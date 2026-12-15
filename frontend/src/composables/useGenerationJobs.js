@@ -1,3 +1,4 @@
+import { isVersionJob } from './useSaveAsVersion'
 import { mobileRecoveryEnabled } from './useMobileRecovery.js'
 import { sharedRead } from '../utils/sharedRead.js'
 import { ref, reactive, computed, unref, watch, onMounted, onUnmounted } from 'vue'
@@ -1401,6 +1402,9 @@ export function useGenerationJobs(options = {}) {
       ...media,
       asset_id: job.result_asset_id ?? media.asset_id ?? null,
       expires_at: job.expires_at ?? null,
+      // A result saved as its input's version shows that version, not
+      // whichever version the item is on now.
+      ...(isVersionJob(job) ? { _exactPayload: true } : {}),
     }
   }
 
