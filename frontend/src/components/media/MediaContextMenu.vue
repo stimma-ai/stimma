@@ -1024,6 +1024,7 @@ import { flowsEnabled } from '../../composables/useExperimentalFlows'
 import { useAssetTrash } from '../../composables/useAssetTrash'
 import { isPermanentDeleteEvent, usePermanentDeleteHover } from '../../composables/usePermanentDeleteModifier'
 import { consumeEscape, isTopmostEscapeLayer } from '../../utils/escapeLayers'
+import { useResultTrashTarget } from '../../composables/useSaveAsVersion'
 import { ref, shallowReactive, computed, onMounted, onUnmounted, onUpdated, watch, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import { useMediaContextMenu, useMediaContextMenuHost, broadcastMediaContextMenuEvent, mediaMenuActions, type MediaMenuAction } from '../../composables/useMediaContextMenu'
@@ -2682,11 +2683,13 @@ async function handleKeepInAllAssets() {
   }
 }
 
+const resultTrashTarget = useResultTrashTarget()
 async function handleMoveToTrash(event) {
   const ids = [...targetIds.value]
   const assetIds = [...targetAssetIds.value]
   const member = memberOf.value
   const permanent = canSkipTrash.value && isPermanentDeleteEvent(event)
+  const mediaId = contextMenu.state.value.mediaId
   contextMenu.hide()
   if (ids.length === 0) return
   if (member?.onDelete && ids.length === 1) {
@@ -2695,6 +2698,11 @@ async function handleMoveToTrash(event) {
   }
 
   try {
+    if (assetIds.length === 1 && resultTrashTarget) {
+      const target = await resultTrashTarget(mediaId, assetIds[0])
+      if (target == null) return
+      assetIds[0] = target
+    }
     if (assetIds.length > 0) {
       await removeAssets(assetIds, permanent)
     } else if (ids.length > 1) {

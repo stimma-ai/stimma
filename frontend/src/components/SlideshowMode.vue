@@ -1414,6 +1414,7 @@
 
 <script setup>
 import { reconcileSlideshowCollection } from '../utils/slideshowCollection'
+import { useResultTrashTarget } from '../composables/useSaveAsVersion'
 import { ref, computed, onMounted, onUnmounted, onActivated, onDeactivated, watch, nextTick, unref } from 'vue'
 import { createSlideshowSwipe } from '../utils/slideshowSwipe'
 import { isDrawerEdgeTouch } from '../utils/drawerGesture'
@@ -1752,6 +1753,7 @@ const volumeSliderRef = ref(null)
 const volumeButtonRef = ref(null)
 const { removeAssets } = useAssetTrash()
 const trashAsset = (assetId, permanent = false) => removeAssets([assetId], permanent)
+const resultTrashTarget = useResultTrashTarget()
 const { isCompact: slideshowCompact, isRoomy: slideshowRoomy, allowsAutofocus } = useViewport()
 // Phones always take the whole screen: inline embedding (chat, tool, flow) is a desktop layout.
 const fullscreen = computed(() => !props.inline || slideshowCompact.value)
@@ -5481,7 +5483,14 @@ async function handleDeleteCurrentItem({ permanent = false } = {}) {
     deletingItemIds.value.add(deletedId)
 
     // Delete the item via API
-    if (currentAssetId.value) await trashAsset(currentAssetId.value, permanent)
+    if (currentAssetId.value) {
+      // In the Tool View a result that became a version is trashed as that version.
+      const target = resultTrashTarget
+        ? await resultTrashTarget(currentPayloadId.value, currentAssetId.value)
+        : currentAssetId.value
+      if (target == null) return
+      await trashAsset(target, permanent)
+    }
     else await deleteMedia(currentPayloadId.value)
 
     // Mark as locally removed so strip skips it

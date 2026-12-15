@@ -1485,7 +1485,7 @@ import {
   type ImageDims,
 } from '../utils/resolutionPolicy'
 import AutoOutputRow from '../components/generation/AutoOutputRow.vue'
-import { isVersionJob, useSaveAsVersion } from '../composables/useSaveAsVersion'
+import { isVersionJob, RESULT_TRASH_TARGET, useSaveAsVersion } from '../composables/useSaveAsVersion'
 import ForeverModeButton from '../components/ForeverModeButton.vue'
 import BatchRunButton from '../components/BatchRunButton.vue'
 import ConnectionError from '../components/ConnectionError.vue'
@@ -4188,13 +4188,17 @@ const {
 // While it's on, each Run makes one result (no batch size, no Forever), and the
 // result skips auto-markers and auto-delete: the item keeps its own.
 const versionInputMediaId = computed<number | null>(() => {
-  if (globalPrefs.value.batchMode) return null
+  // A post-processing chain makes its own outputs after the run; versions
+  // are for the run's result alone.
+  if (globalPrefs.value.batchMode || toolChain.value.enabled) return null
   const items = (mediaInputItems.value || []) as any[]
   if (items.length !== 1) return null
   const id = Number(items[0]?.mediaId)
   return Number.isFinite(id) && id > 0 ? id : null
 })
-const saveAsVersion = useSaveAsVersion(versionInputMediaId)
+const versionOutputType = computed<'image' | 'video' | 'audio'>(() =>
+  outputsVideo.value ? 'video' : outputsAudio.value ? 'audio' : 'image')
+const saveAsVersion = useSaveAsVersion(versionInputMediaId, versionOutputType)
 const versionTarget = saveAsVersion.target
 const isUpscaleTool = computed(() => {
   const types = tool.value?.task_types?.length ? tool.value.task_types : [tool.value?.task_type]
@@ -4210,6 +4214,14 @@ const versioningNow = computed(() =>
 // The version number a result became, when it became one.
 const stageVersionNumber = computed<number | null>(() =>
   stageCurrentJob.value ? saveAsVersion.versionOf(stageCurrentJob.value) : null)
+
+/** What trashing a result trashes: a version leaves its item, then goes. */
+async function resultTrashTarget(mediaId: number | null | undefined, assetId: number): Promise<number | null> {
+  const job = mediaId == null ? null
+    : (jobsManager?.sortedCompletedJobs.value || []).find((j: any) => j.result_media_id === mediaId)
+  return job && isVersionJob(job) ? splitVersion(job) : assetId
+}
+provide(RESULT_TRASH_TARGET, resultTrashTarget)
 
 /** Save a result that became a version as its own item. */
 async function splitVersion(job: any): Promise<number | null> {
@@ -5624,13 +5636,9 @@ async function handleTrashMedia({ mediaId, assetId, permanent = false }: { media
     // A result that became a version is part of its input's item: trashing it
     // removes that version (as an item of its own, so it can be restored) and
     // leaves the item and its other versions alone.
-    const job = (jobsManager?.sortedCompletedJobs.value || []).find((j: any) => j.result_media_id === mediaId)
-    if (job && isVersionJob(job)) {
-      const splitId = await splitVersion(job)
-      if (splitId == null) return
-      assetId = splitId
-    }
-    await trashAsset(assetId, permanent)
+    const target = await resultTrashTarget(mediaId, assetId)
+    if (target == null) return
+    await trashAsset(target, permanent)
   } catch (err) {
     console.error('Failed to move to trash:', err)
     addToast('Failed to move Asset to Trash', 'error')

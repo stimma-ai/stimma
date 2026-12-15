@@ -2751,7 +2751,9 @@ async def submit_generation_job(
         # A new version keeps its Asset's own markers and is never auto-deleted.
         versioning = disposition == "revision"
         auto_delete_duration = None if versioning else request.auto_delete_duration
-        if request.auto_marker_ids and not versioning:
+        if versioning:
+            parameters.pop("auto_marker_ids", None)
+        elif request.auto_marker_ids:
             parameters["auto_marker_ids"] = request.auto_marker_ids
 
         if auto_delete_duration is not None:

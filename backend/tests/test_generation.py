@@ -734,7 +734,7 @@ class TestSubmitOutputDisposition:
                 "tool_id": "test:text-to-image:test-model",
                 "folder_path": output_folder,
                 "task_type": "text-to-image",
-                "parameters": {"prompt": "better", "width": 64, "height": 64, "seed": 4},
+                "parameters": {"prompt": "better", "width": 64, "height": 64, "seed": 4, "auto_marker_ids": [1]},
                 "auto_marker_ids": [1],
                 "auto_delete_duration": "1h",
                 "output_disposition": "revision",

@@ -1,6 +1,18 @@
 import axios from 'axios'
-import { computed, reactive, ref, watch, type Ref } from 'vue'
+import { computed, inject, reactive, ref, watch, type InjectionKey, type Ref } from 'vue'
 import { getApiBase } from '../apiConfig'
+
+/**
+ * Where trashing a result really goes. The Tool View provides it so every way
+ * of trashing a result (its trash button, the right-click menu, the slideshow)
+ * removes just the version when the result became one, never the whole item.
+ * Resolves to the Asset to trash, or null to stop.
+ */
+export const RESULT_TRASH_TARGET: InjectionKey<(mediaId: number | null | undefined, assetId: number) => Promise<number | null>> = Symbol('resultTrashTarget')
+
+export function useResultTrashTarget() {
+  return inject(RESULT_TRASH_TARGET, null)
+}
 
 /**
  * "New version": a Tool View run whose result becomes its input's next version
@@ -10,6 +22,8 @@ import { getApiBase } from '../apiConfig'
  */
 
 export interface VersionTarget {
+  /** The input Media this target was resolved for. */
+  mediaId: number
   assetId: number
   nextVersion: number
 }
@@ -32,7 +46,11 @@ export function isVersionJob(job: any): boolean {
     && String(job.result_asset_id) === String(job.output_context_id)
 }
 
-export function useSaveAsVersion(inputMediaId: Ref<number | null>) {
+export function useSaveAsVersion(
+  inputMediaId: Ref<number | null>,
+  /** What the tool makes: a version must be the same kind of thing as its item. */
+  outputType: Ref<'image' | 'video' | 'audio'>,
+) {
   const target = ref<VersionTarget | null>(null)
   // Per Asset: result Media id -> its version number.
   const numbers = reactive(new Map<number, Map<number, number>>())
@@ -58,7 +76,9 @@ export function useSaveAsVersion(inputMediaId: Ref<number | null>) {
   async function resolveTarget(): Promise<void> {
     const seq = ++resolveSeq
     const mediaId = inputMediaId.value
-    if (mediaId == null) { target.value = null; return }
+    // A target belongs to one input; never let the last input's linger.
+    if (target.value?.mediaId !== mediaId) target.value = null
+    if (mediaId == null) return
     try {
       const media = (await axios.get(`${getApiBase()}/media/${mediaId}`)).data
       const assetId = Number(media?.asset_id)
@@ -66,15 +86,18 @@ export function useSaveAsVersion(inputMediaId: Ref<number | null>) {
       if (!assetId) { target.value = null; return }
       const data = await loadRevisions(assetId)
       if (seq !== resolveSeq) return
-      const usable = data && data.state === 'active' && !CONTAINER_TYPES.has(data.asset_type || '')
+      const usable = data && data.state === 'active'
+        && !CONTAINER_TYPES.has(data.asset_type || '')
+        && data.asset_type === outputType.value
+        && data.next_revision_number != null
       target.value = usable
-        ? { assetId, nextVersion: data!.next_revision_number ?? ((data!.items?.length ?? 0) + 1) }
+        ? { mediaId, assetId, nextVersion: data!.next_revision_number! }
         : null
     } catch {
       if (seq === resolveSeq) target.value = null
     }
   }
-  watch(inputMediaId, () => { void resolveTarget() }, { immediate: true })
+  watch([inputMediaId, outputType], () => { void resolveTarget() }, { immediate: true })
 
   /** A version changed on some Asset: refresh what depends on it. */
   function assetChanged(assetId: number): void {
@@ -108,7 +131,8 @@ export function useSaveAsVersion(inputMediaId: Ref<number | null>) {
   }
 
   return {
-    target: computed(() => target.value),
+    // Only ever the target for the input in the slot right now.
+    target: computed(() => (target.value?.mediaId === inputMediaId.value ? target.value : null)),
     versionOf,
     splitOff,
     assetChanged,
