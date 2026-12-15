@@ -22,6 +22,7 @@ export interface LoraConfig {
 }
 
 import type { RecordedChainStep } from './postProcessingChain'
+import { OUTPAINT_EXPAND_FIELDS } from './taskTypeValidation.ts'
 import type { CarriedSizePolicy } from './resolutionPolicy'
 
 export interface GenerationConfigUpdate {
@@ -60,6 +61,25 @@ export interface GenerationConfigUpdate {
   sizePolicy?: CarriedSizePolicy
 }
 
+/**
+ * Params a tool hop carries by name when the target tool declares the same
+ * one. These describe the work (how far to grow the canvas), not one tool's
+ * sampling, so they travel; everything else stays at the target's defaults.
+ */
+export const HOP_CARRIED_PARAMS: readonly string[] = [...OUTPAINT_EXPAND_FIELDS]
+
+/** The HOP_CARRIED_PARAMS the source tool declares, with their current values. */
+export function hopCarriedParams(
+  sourceParamNames: readonly string[],
+  values: Record<string, any>,
+): Record<string, any> {
+  const carried: Record<string, any> = {}
+  for (const name of HOP_CARRIED_PARAMS) {
+    if (sourceParamNames.includes(name) && values[name] !== undefined) carried[name] = values[name]
+  }
+  return carried
+}
+
 export interface ParseOptions {
   /** Whether the tool supports prompts (prompt in parameter_schema) */
   hasPrompt: boolean
@@ -71,6 +91,8 @@ export interface ParseOptions {
   hasResolution: boolean
   /** Whether the tool uses video frames (start_image in parameter_schema) */
   hasVideoFrames: boolean
+  /** The target tool's declared param names (parameter_schema properties). */
+  paramNames?: readonly string[]
 }
 
 /**
@@ -159,6 +181,16 @@ export function parseGenerationConfig(
   // Upscale specific (tools with resolution param)
   if (options.hasResolution) {
     if (data.resolution !== undefined) result.modelParams.resolution = data.resolution
+  }
+
+  // Same-named params a tool hop carried (see HOP_CARRIED_PARAMS), kept
+  // only where the target tool declares them.
+  if (data.carried_params && typeof data.carried_params === 'object') {
+    for (const [name, value] of Object.entries(data.carried_params)) {
+      if (HOP_CARRIED_PARAMS.includes(name) && options.paramNames?.includes(name)) {
+        result.modelParams[name] = value
+      }
+    }
   }
 
   // --- Post-processing chain ---
