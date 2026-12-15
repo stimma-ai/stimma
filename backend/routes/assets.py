@@ -2348,10 +2348,19 @@ async def list_asset_revisions(
 
     media_ids = [media.id for _, media in rows]
     sidecars_map = await summaries_by_media(session, media_ids) if media_ids else {}
+    # Counts every row, hidden autosaves included, as commit_revision does.
+    highest_number = await session.scalar(
+        select(func.max(AssetRevision.revision_number)).where(
+            AssetRevision.asset_id == asset_id
+        )
+    )
     return {
         # Legacy shape (descending, nested media) — kept for existing consumers
         # (ImageEditorView, SlideshowInfoPanel version pickers).
         "current_revision_id": asset.current_revision_id,
+        "asset_type": asset.asset_type,
+        "state": asset.state,
+        "next_revision_number": (highest_number or 0) + 1,
         "items": [
             {
                 **revision.to_dict(),
@@ -2397,6 +2406,38 @@ async def restore_asset_revision_route(
     if restored_media is not None:
         revision_payload.update(_revision_entry(revision, restored_media))
     return {"revision": revision_payload, "asset": item}
+
+
+@router.post("/{asset_id}/revisions/{revision_id}/split")
+async def split_asset_revision_route(
+    asset_id: int,
+    revision_id: int,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Save one version as its own Asset; the original keeps its other versions."""
+    from asset_service import split_revision_to_asset
+
+    try:
+        split = await split_revision_to_asset(
+            session, asset_id=asset_id, revision_id=revision_id
+        )
+    except AssetServiceError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    moved = await session.get(AssetRevision, revision_id)
+    media_id = moved.primary_media_id
+    current_revision_id = (await session.get(Asset, asset_id)).current_revision_id
+    await session.commit()
+    original = await get_asset_browser_item(asset_id, session=session)
+    item = await get_asset_browser_item(split.id, session=session)
+    await ws_manager.broadcast(
+        "asset_current_revision_changed",
+        {"asset_id": asset_id, "revision_id": current_revision_id, "asset": original},
+    )
+    await ws_manager.broadcast(
+        "asset_created",
+        {"asset_id": split.id, "revision_id": revision_id, "media_id": media_id},
+    )
+    return {"asset": item, "original": original}
 
 
 @router.get("/{asset_id}/deletion-preview")

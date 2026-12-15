@@ -122,6 +122,9 @@ export interface UIState {
   // tool saved the old blanket default of 50; an unpicked 50 reads as null.
   generateForeverIdleLimitChosen?: boolean
   batchSize: number  // Images queued per Run click (1-8). 1 = single generation.
+  // Results become the input's next version instead of new items. Null = the
+  // tool's default (on for upscalers; see ToolView).
+  saveAsVersion: boolean | null
   imageMode: string
   layoutMode: 'studio' | 'stage'  // 'stage' = image primary (default), 'studio' = controls primary
   // Output-size policy for the resolution picker (shape/size, follow-image
@@ -182,6 +185,7 @@ export function useGenerationPreferences(options: UseGenerationPreferencesOption
     generateForeverConcurrency: 2,
     generateForeverIdleLimit: null,  // The tool's default; resolved in ToolView
     batchSize: 1,
+    saveAsVersion: null,
     imageMode: 'fit',
     layoutMode: 'stage',
     resolutionPolicy: null,
@@ -214,6 +218,7 @@ export function useGenerationPreferences(options: UseGenerationPreferencesOption
           ) ? data.generateForeverIdleLimit : null,
           generateForeverIdleLimitChosen: data.generateForeverIdleLimitChosen === true,
           batchSize: Math.min(8, Math.max(1, data.batchSize ?? 1)),
+          saveAsVersion: typeof data.saveAsVersion === 'boolean' ? data.saveAsVersion : null,
           imageMode: data.imageMode ?? 'fit',
           layoutMode: data.layoutMode === 'studio' ? 'studio' : 'stage',
           resolutionPolicy: isResolutionPolicy(data.resolutionPolicy) ? data.resolutionPolicy : null,
@@ -374,6 +379,7 @@ export function useGenerationPreferences(options: UseGenerationPreferencesOption
       generateForeverConcurrency: 2,
       generateForeverIdleLimit: null,
       batchSize: 1,
+      saveAsVersion: null,
       imageMode: 'fit',
       layoutMode: 'stage',
       resolutionPolicy: null,

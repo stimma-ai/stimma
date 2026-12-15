@@ -4971,10 +4971,14 @@ class GenerationQueue:
                 })
 
                 if job_dict.get('result_asset_id'):
-                    await self._websocket_manager.broadcast('asset_created', {
-                        'asset_id': job_dict['result_asset_id'],
-                        'media_id': media_item.id,
-                    })
+                    became_version = (
+                        job_dict.get('output_disposition') == 'revision'
+                        and str(job_dict['result_asset_id']) == str(job_dict.get('output_context_id'))
+                    )
+                    await self._websocket_manager.broadcast(
+                        'asset_current_revision_changed' if became_version else 'asset_created',
+                        {'asset_id': job_dict['result_asset_id'], 'media_id': media_item.id},
+                    )
 
                 for other, asset_id in additional_media:
                     if asset_id:

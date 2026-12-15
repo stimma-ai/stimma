@@ -159,8 +159,10 @@ class GenerationJobRequest(BaseModel):
 
     # Where the generated Media lands. Defaults to a library Asset. The editor
     # submits candidates with 'context' rooted at its working document so they
-    # are durable and reachable without ever becoming library Assets. The route
-    # restricts which roots a client may name — see submit_generation_job.
+    # are durable and reachable without ever becoming library Assets. The Tool
+    # View submits 'revision' rooted at an 'asset' to make the result that
+    # Asset's next version. The route restricts which roots a client may name —
+    # see submit_generation_job.
     output_disposition: Optional[str] = None
     output_context_kind: Optional[str] = None
     output_context_id: Optional[str] = None

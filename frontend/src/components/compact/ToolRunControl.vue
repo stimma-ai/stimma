@@ -32,6 +32,8 @@ const props = withDefaults(defineProps<{
   markers?: Marker[]
   autoMarkerIds?: number[]
   autoDelete?: string
+  /** One result per input (results become versions): no batch size or Forever. */
+  single?: boolean
 }>(), { isMac: false, outputSettings: false, markers: () => [], autoMarkerIds: () => [], autoDelete: 'never' })
 
 const emit = defineEmits<{
@@ -54,6 +56,7 @@ let longPressed = false
 
 function onPointerDown() {
   longPressed = false
+  if (props.single) return
   pressTimer = window.setTimeout(() => { longPressed = true; sheetOpen.value = true }, 450)
 }
 function cancelPress() {
@@ -99,12 +102,12 @@ const IDLE = [10, 20, 50, 100, 250, 500, 1000].map((n) => ({ label: `${n} images
       @click="onClick"
     >
       <span
-        class="flex h-9 items-center justify-center gap-1.5 rounded-l-md max-[389px]:rounded-md bg-accent pl-3.5 pr-2.5 max-[389px]:pr-3.5 text-[15px] font-semibold text-accent-on group-focus-visible:ring-2 group-focus-visible:ring-accent/60"
-        :class="!canSubmit ? 'opacity-45' : ''"
+        class="flex h-9 items-center justify-center gap-1.5 bg-accent pl-3.5 text-[15px] font-semibold text-accent-on group-focus-visible:ring-2 group-focus-visible:ring-accent/60"
+        :class="[!canSubmit ? 'opacity-45' : '', single ? 'rounded-md pr-3.5' : 'rounded-l-md max-[389px]:rounded-md pr-2.5 max-[389px]:pr-3.5']"
       >
         <span>Run</span>
         <!-- Trailing marks live inside the fill so Run keeps one clean outline. -->
-        <span v-if="batchSize > 1" class="font-mono text-[12.5px] font-medium opacity-70">×{{ batchSize }}</span>
+        <span v-if="batchSize > 1 && !single" class="font-mono text-[12.5px] font-medium opacity-70">×{{ batchSize }}</span>
         <svg
           v-if="outputSettingOn"
           class="h-4 w-4 opacity-70"
@@ -116,6 +119,7 @@ const IDLE = [10, 20, 50, 100, 250, 500, 1000].map((n) => ({ label: `${n} images
     <!-- Under 390px the header has no room for the caret; long-press opens the sheet. -->
     <button
       type="button"
+      v-if="!single"
       data-testid="tool-run-options"
       class="group h-11 flex-none flex items-center border-none bg-transparent p-0 select-none touch-manipulation focus-visible:outline-none max-[389px]:hidden"
       aria-label="Run options"
@@ -132,6 +136,7 @@ const IDLE = [10, 20, 50, 100, 250, 500, 1000].map((n) => ({ label: `${n} images
     </button>
     <button
       type="button"
+      v-if="!single"
       data-testid="tool-forever-button"
       class="group h-11 w-11 max-[389px]:w-10 flex-none flex items-center justify-end border-none bg-transparent pl-1 pr-0 select-none touch-manipulation focus-visible:outline-none"
       :aria-label="foreverActive ? 'Stop forever mode' : 'Start forever mode'"

@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from fastapi import UploadFile
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from database import Asset, AssetRevision, GenerationJob, MediaItem, MediaOwner
 from providers.test_provider import TestToolConfig
@@ -702,6 +702,91 @@ class TestSubmitOutputDisposition:
             },
         )
         assert response.status_code == 404
+
+    async def test_revision_output_becomes_the_assets_next_version(
+        self,
+        generation_client: httpx.AsyncClient,
+        generation_db_session,
+        generation_queue,
+        output_folder: str,
+    ):
+        """A result saved as a new version joins the input's Asset, without
+        auto-markers or auto-delete."""
+        first = await generation_client.post(
+            "/api/generate/submit",
+            json={
+                "tool_id": "test:text-to-image:test-model",
+                "folder_path": output_folder,
+                "task_type": "text-to-image",
+                "parameters": {"prompt": "original", "width": 64, "height": 64, "seed": 3},
+            },
+        )
+        first_id = first.json()["job_id"]
+        await process_job(generation_queue, first_id)
+        async with generation_db_session() as session:
+            asset_id = (await session.get(GenerationJob, first_id)).result_asset_id
+            expires_before = (await session.get(Asset, asset_id)).expires_at
+        assert asset_id is not None
+
+        response = await generation_client.post(
+            "/api/generate/submit",
+            json={
+                "tool_id": "test:text-to-image:test-model",
+                "folder_path": output_folder,
+                "task_type": "text-to-image",
+                "parameters": {"prompt": "better", "width": 64, "height": 64, "seed": 4},
+                "auto_marker_ids": [1],
+                "auto_delete_duration": "1h",
+                "output_disposition": "revision",
+                "output_context_kind": "asset",
+                "output_context_id": str(asset_id),
+            },
+        )
+        assert response.status_code == 200
+        job_id = response.json()["job_id"]
+        await process_job(generation_queue, job_id)
+
+        async with generation_db_session() as session:
+            job = await session.get(GenerationJob, job_id)
+            assert job.status == "completed"
+            assert job.result_asset_id == asset_id
+            assert job.auto_delete_duration is None
+            assert "auto_marker_ids" not in json.loads(job.parameters)
+            asset = await session.get(Asset, asset_id)
+            # The version leaves the Asset's own expiration alone.
+            assert asset.expires_at == expires_before
+            current = await session.get(AssetRevision, asset.current_revision_id)
+            assert current.primary_media_id == job.result_media_id
+            assert current.revision_number == 2
+            assert await session.scalar(
+                select(func.count()).select_from(AssetRevision).where(AssetRevision.asset_id == asset_id)
+            ) == 2
+
+    @pytest.mark.parametrize(
+        "kind,context_id,status",
+        [("asset", None, 400), ("working_document", "1", 400), ("asset", "999999", 404)],
+    )
+    async def test_revision_output_needs_a_live_asset(
+        self,
+        generation_client: httpx.AsyncClient,
+        output_folder: str,
+        kind,
+        context_id,
+        status,
+    ):
+        response = await generation_client.post(
+            "/api/generate/submit",
+            json={
+                "tool_id": "test:text-to-image:test-model",
+                "folder_path": output_folder,
+                "task_type": "text-to-image",
+                "parameters": {"prompt": "x"},
+                "output_disposition": "revision",
+                "output_context_kind": kind,
+                "output_context_id": context_id,
+            },
+        )
+        assert response.status_code == status
 
     @pytest.mark.parametrize(
         "disposition,kind,context_id",

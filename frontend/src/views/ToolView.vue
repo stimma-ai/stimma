@@ -277,16 +277,18 @@
               </IconButton>
             </div>
             <BatchRunButton
-              :batch-size="uiState.batchSize"
+              :batch-size="versioningNow ? 1 : uiState.batchSize"
               :disabled="!canSubmit"
               :is-mac="isMac"
               :media-batch-count="globalPrefs.batchMode ? mediaInputItems.length : 0"
               @run="submitJob"
               @update:batch-size="uiState.batchSize = $event"
+              :single="versioningNow"
             />
             <!-- Forever mode keeps its own solid magenta while it runs; it is
                  the feature's signature, so it is never dressed down. -->
             <ForeverModeButton
+              v-if="!versioningNow"
               :is-active="uiState.generateForeverMode"
               :concurrency="uiState.generateForeverConcurrency"
               :idle-limit="foreverIdleLimit"
@@ -754,6 +756,10 @@
           :auto-delete="autoDeleteDuration"
           @update:auto-delete="setAutoDeleteDuration"
           @configure="runControlRef?.openSheet()"
+          :next-version="versionTarget?.nextVersion ?? null"
+          :version-mode="versionMode"
+          :version-locked="uiState.generateForeverMode"
+          @update:version-mode="versionMode = $event"
         />
 
         <div v-if="submissionError" class="mt-6 p-3 bg-red-500/10 border border-red-500/30 rounded-md text-red-500 text-sm flex items-center justify-between gap-3">
@@ -879,12 +885,13 @@
                 <!-- Compact has Run in the dock; a second one here is noise. -->
                 <div class="compact:hidden">
                 <BatchRunButton
-                  :batch-size="uiState.batchSize"
+                  :batch-size="versioningNow ? 1 : uiState.batchSize"
                   :disabled="!canSubmit"
                   :is-mac="isMac"
                   :media-batch-count="globalPrefs.batchMode ? mediaInputItems.length : 0"
                   @run="submitJob"
                   @update:batch-size="uiState.batchSize = $event"
+                  :single="versioningNow"
                 />
                 </div>
               </template>
@@ -1019,6 +1026,21 @@
           >
             <ClockIcon class="w-icon-nav h-icon-nav" aria-hidden="true" />
             {{ stageAutoDeleteTime }}
+          </button>
+
+          <!-- This result became its input's version N; click to save it as
+               its own item instead. -->
+          <button
+            v-if="stageVersionNumber != null"
+            type="button"
+            data-testid="result-version"
+            class="inline-flex h-9 flex-none items-center gap-1.5 rounded-md px-2 font-mono text-xs tabular-nums leading-none whitespace-nowrap text-accent-hi transition-colors duration-150 hover:bg-overlay-subtle focus-visible:outline-none focus-visible:ring-2 ring-accent/60 coarse:h-11"
+            :title="`Version ${stageVersionNumber} · click to save as its own item`"
+            :aria-label="`Version ${stageVersionNumber}. Save as its own item`"
+            @click.stop="splitVersion(stageCurrentJob)"
+          >
+            <Square2StackIcon class="w-icon-nav h-icon-nav" aria-hidden="true" />
+            v{{ stageVersionNumber }}
           </button>
 
           <span class="flex-1"></span>
@@ -1157,12 +1179,13 @@
                 </template>
                 <template #action>
                   <BatchRunButton
-                    :batch-size="uiState.batchSize"
+                    :batch-size="versioningNow ? 1 : uiState.batchSize"
                     :disabled="!canSubmit"
                     :is-mac="isMac"
                     :media-batch-count="globalPrefs.batchMode ? mediaInputItems.length : 0"
                     @run="submitJob"
                     @update:batch-size="uiState.batchSize = $event"
+                    :single="versioningNow"
                   />
                 </template>
               </EmptyState>
@@ -1213,7 +1236,8 @@
             @stop-forever="stopForeverMode"
             @update:concurrency="uiState.generateForeverConcurrency = $event"
             @update:idle-limit="setForeverIdleLimit($event)"
-            :output-settings="isCompact"
+            :output-settings="isCompact && !versioningNow"
+            :single="versioningNow"
             :markers="jobsManager?.availableMarkers.value || []"
             :auto-marker-ids="globalPrefs.autoMarkerIds"
             :auto-delete="autoDeleteDuration"
@@ -1373,7 +1397,7 @@ const props = defineProps<{
 
 import { useRouter, useRoute } from 'vue-router'
 import axios from 'axios'
-import { ArchiveBoxIcon, ArrowsPointingOutIcon, BugAntIcon, PencilIcon, PhotoIcon, SparklesIcon } from '@heroicons/vue/24/outline'
+import { ArchiveBoxIcon, ArrowsPointingOutIcon, BugAntIcon, PencilIcon, PhotoIcon, SparklesIcon, Square2StackIcon } from '@heroicons/vue/24/outline'
 import { ClockIcon, InformationCircleIcon } from '@heroicons/vue/24/solid'
 import FluentIcon from '../components/icons/FluentIcon.vue'
 import { keepAsset } from '../utils/keepAsset'
@@ -1461,6 +1485,7 @@ import {
   type ImageDims,
 } from '../utils/resolutionPolicy'
 import AutoOutputRow from '../components/generation/AutoOutputRow.vue'
+import { isVersionJob, useSaveAsVersion } from '../composables/useSaveAsVersion'
 import ForeverModeButton from '../components/ForeverModeButton.vue'
 import BatchRunButton from '../components/BatchRunButton.vue'
 import ConnectionError from '../components/ConnectionError.vue'
@@ -3667,6 +3692,7 @@ watch(toolLoras, resetForeverModeIdleCount, { deep: true })
 // Shared auto-delete duration
 const { autoDeleteDuration, setAutoDeleteDuration } = useToolAutoDeleteDuration()
 
+
 // Slideshow state
 const slideshowState = reactive({
   active: false,
@@ -4155,6 +4181,48 @@ const {
   tool,
   availableLoras,
 })
+
+// New version: with one library item in the tool's media slot, a result can
+// become that item's next version instead of a new item. It's on by default for
+// upscalers, the tools that make what you have better rather than something new.
+// While it's on, each Run makes one result (no batch size, no Forever), and the
+// result skips auto-markers and auto-delete: the item keeps its own.
+const versionInputMediaId = computed<number | null>(() => {
+  if (globalPrefs.value.batchMode) return null
+  const items = (mediaInputItems.value || []) as any[]
+  if (items.length !== 1) return null
+  const id = Number(items[0]?.mediaId)
+  return Number.isFinite(id) && id > 0 ? id : null
+})
+const saveAsVersion = useSaveAsVersion(versionInputMediaId)
+const versionTarget = saveAsVersion.target
+const isUpscaleTool = computed(() => {
+  const types = tool.value?.task_types?.length ? tool.value.task_types : [tool.value?.task_type]
+  return types.some((t: any) => t === 'upscale-image' || t === 'upscale-video')
+})
+const versionMode = computed<boolean>({
+  get: () => uiState.value.saveAsVersion ?? isUpscaleTool.value,
+  set: (on) => { uiState.value.saveAsVersion = on },
+})
+// Forever never makes versions; the choice waits until it stops.
+const versioningNow = computed(() =>
+  !!versionTarget.value && versionMode.value && !uiState.value.generateForeverMode)
+// The version number a result became, when it became one.
+const stageVersionNumber = computed<number | null>(() =>
+  stageCurrentJob.value ? saveAsVersion.versionOf(stageCurrentJob.value) : null)
+
+/** Save a result that became a version as its own item. */
+async function splitVersion(job: any): Promise<number | null> {
+  try {
+    const newAssetId = await saveAsVersion.splitOff(job)
+    Object.assign(job, { result_asset_id: newAssetId })
+    return newAssetId
+  } catch (err) {
+    console.error('Failed to save the version as its own item:', err)
+    addToast('Couldn’t save that version as its own item', 'error')
+    return null
+  }
+}
 
 // Elements ---------------------------------------------------------------------------
 // Attached elements send their checked images after the user's and add their LoRAs to the
@@ -5553,6 +5621,15 @@ async function loadPresetFromQuery() {
 async function handleTrashMedia({ mediaId, assetId, permanent = false }: { mediaId: number, assetId?: number, permanent?: boolean }) {
   try {
     if (!assetId) throw new Error(`Generated Media ${mediaId} has no Asset identity`)
+    // A result that became a version is part of its input's item: trashing it
+    // removes that version (as an item of its own, so it can be restored) and
+    // leaves the item and its other versions alone.
+    const job = (jobsManager?.sortedCompletedJobs.value || []).find((j: any) => j.result_media_id === mediaId)
+    if (job && isVersionJob(job)) {
+      const splitId = await splitVersion(job)
+      if (splitId == null) return
+      assetId = splitId
+    }
     await trashAsset(assetId, permanent)
   } catch (err) {
     console.error('Failed to move to trash:', err)
@@ -5955,7 +6032,7 @@ async function submitJob(options: ForeverSubmitOptions = {}): Promise<SubmitJobR
     return noSubmit(options)
   }
 
-  const count = options.foreverBackendName
+  const count = options.foreverBackendName || versioningNow.value
     ? 1
     : Math.min(8, Math.max(1, options.countOverride ?? uiState.value.batchSize ?? 1))
   // A Fluent run's tiles go up now, one per image, saying which prompt step each is on until
@@ -6033,9 +6110,13 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
   const builderConfig: PayloadBuilderConfig = {
     tool: tool.value as any,
     generatorInstanceId,
-    autoDeleteDuration: autoDeleteDuration.value,
+    autoDeleteDuration: versioningNow.value ? undefined : autoDeleteDuration.value,
     projectId: projectScopeId.value,
   }
+  // The result becomes this item's next version (see versioningNow).
+  const versionAssetId = versioningNow.value && !options.foreverBackendName
+    ? versionTarget.value?.assetId ?? null
+    : null
 
   // Execute pre-upload tasks (e.g., mask upload for inpaint)
   const uploadResults: Record<string, any> = {}
@@ -6377,6 +6458,12 @@ async function submitOneJob(options: ForeverSubmitOptions = {}): Promise<SubmitJ
           ...(toolHasPrompt ? { prompt: processedPrompt } : {}),  // Override with processed prompt
         },
         prompt_metadata: promptMetadata,
+        ...(versionAssetId != null ? {
+          auto_marker_ids: undefined,
+          output_disposition: 'revision',
+          output_context_kind: 'asset',
+          output_context_id: String(versionAssetId),
+        } : {}),
       }),
       shouldSubmit,
       onCancelled: removePendingEnhancementJob,
@@ -8382,6 +8469,10 @@ onMounted(async () => {
   // singleton that survives HMR, so we must hold the unsubscribers and tear
   // them down on unmount or stale handlers accumulate across reloads.
   foreverModeUnsubscribers = [
+    onWebSocketEvent('asset_current_revision_changed', (data: any) => {
+      const id = Number(data?.asset_id)
+      if (id) saveAsVersion.assetChanged(id)
+    }),
     onWebSocketEvent('generation_request_work', handleWorkRequest),
     onWebSocketEvent('generation_job_completed', handleForeverModeJobCompleted),
     onWebSocketEvent('generation_job_failed', handleForeverModeJobFailed),

@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from database import MediaItem, MediaLineage, GenerationJob, Tool, CachedProviderTool, WorkingDocument
+from database import Asset, MediaItem, MediaLineage, GenerationJob, Tool, CachedProviderTool, WorkingDocument
 from database_registry import get_database_registry
 from core.dependencies import get_db_session
 from core.profile_context import get_current_profile, set_current_profile
@@ -2614,6 +2614,24 @@ async def _resolve_output_disposition(
             )
         return "asset", None, None
 
+    if disposition == "revision":
+        # The result becomes the named Asset's next version.
+        from container_service import CONTAINER_TYPES
+
+        if kind != "asset" or not context_id:
+            raise HTTPException(
+                status_code=400, detail="revision output must name an Asset"
+            )
+        asset = await session.get(Asset, _as_int(context_id))
+        if (
+            asset is None
+            or asset.state != "active"
+            or asset.deleted_at is not None
+            or asset.asset_type in CONTAINER_TYPES
+        ):
+            raise HTTPException(status_code=404, detail="Asset not found")
+        return "revision", "asset", str(asset.id)
+
     if disposition != "context":
         raise HTTPException(
             status_code=400,
@@ -2730,13 +2748,16 @@ async def submit_generation_job(
             )
         if request.prompt_metadata:
             parameters["prompt_metadata"] = request.prompt_metadata.model_dump()
-        if request.auto_marker_ids:
+        # A new version keeps its Asset's own markers and is never auto-deleted.
+        versioning = disposition == "revision"
+        auto_delete_duration = None if versioning else request.auto_delete_duration
+        if request.auto_marker_ids and not versioning:
             parameters["auto_marker_ids"] = request.auto_marker_ids
 
-        if request.auto_delete_duration is not None:
+        if auto_delete_duration is not None:
             from generation_queue import parse_duration
             from telemetry import get_telemetry_client
-            delta = parse_duration(request.auto_delete_duration)
+            delta = parse_duration(auto_delete_duration)
             auto_delete_props = {"enabled": delta is not None}
             if delta is not None:
                 auto_delete_props["durationMinutes"] = int(delta.total_seconds() // 60)
@@ -2755,7 +2776,7 @@ async def submit_generation_job(
             model_name=_model_name_for_tool(request.tool_id),
             folder_path=request.folder_path,
             parameters=parameters,
-            auto_delete_duration=request.auto_delete_duration,
+            auto_delete_duration=auto_delete_duration,
             generator_instance_id=request.generator_instance_id,
             backend_name=provider_id,  # Use provider_id as backend_name
             task_type=request.task_type,

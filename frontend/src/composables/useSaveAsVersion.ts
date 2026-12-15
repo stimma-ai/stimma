@@ -1,0 +1,116 @@
+import axios from 'axios'
+import { computed, reactive, ref, watch, type Ref } from 'vue'
+import { getApiBase } from '../apiConfig'
+
+/**
+ * "New version": a Tool View run whose result becomes its input's next version
+ * (an Asset revision) instead of a new Asset. This resolves the input's Asset
+ * and the number the next version would get, knows which results became
+ * versions (and which number), and splits a version back out as its own Asset.
+ */
+
+export interface VersionTarget {
+  assetId: number
+  nextVersion: number
+}
+
+interface RevisionsResponse {
+  items?: Array<{ revision_number: number; primary_media_id: number }>
+  asset_type?: string
+  state?: string
+  next_revision_number?: number
+}
+
+// Containers keep their members on revision rows; versioning them from a tool
+// run isn't supported (the server refuses too).
+const CONTAINER_TYPES = new Set(['set', 'grid', 'sprite', 'package', 'sheet', 'element'])
+
+/** True when the job's result was saved as a version of the Asset it named. */
+export function isVersionJob(job: any): boolean {
+  return job?.output_disposition === 'revision'
+    && job.result_asset_id != null
+    && String(job.result_asset_id) === String(job.output_context_id)
+}
+
+export function useSaveAsVersion(inputMediaId: Ref<number | null>) {
+  const target = ref<VersionTarget | null>(null)
+  // Per Asset: result Media id -> its version number.
+  const numbers = reactive(new Map<number, Map<number, number>>())
+  const loading = new Map<number, Promise<RevisionsResponse | null>>()
+
+  async function loadRevisions(assetId: number): Promise<RevisionsResponse | null> {
+    let pending = loading.get(assetId)
+    if (!pending) {
+      pending = axios.get<RevisionsResponse>(`${getApiBase()}/assets/${assetId}/revisions`)
+        .then(r => r.data)
+        .catch(() => null)
+        .finally(() => loading.delete(assetId))
+      loading.set(assetId, pending)
+    }
+    const data = await pending
+    if (data) {
+      numbers.set(assetId, new Map((data.items || []).map(r => [r.primary_media_id, r.revision_number])))
+    }
+    return data
+  }
+
+  let resolveSeq = 0
+  async function resolveTarget(): Promise<void> {
+    const seq = ++resolveSeq
+    const mediaId = inputMediaId.value
+    if (mediaId == null) { target.value = null; return }
+    try {
+      const media = (await axios.get(`${getApiBase()}/media/${mediaId}`)).data
+      const assetId = Number(media?.asset_id)
+      if (seq !== resolveSeq) return
+      if (!assetId) { target.value = null; return }
+      const data = await loadRevisions(assetId)
+      if (seq !== resolveSeq) return
+      const usable = data && data.state === 'active' && !CONTAINER_TYPES.has(data.asset_type || '')
+      target.value = usable
+        ? { assetId, nextVersion: data!.next_revision_number ?? ((data!.items?.length ?? 0) + 1) }
+        : null
+    } catch {
+      if (seq === resolveSeq) target.value = null
+    }
+  }
+  watch(inputMediaId, () => { void resolveTarget() }, { immediate: true })
+
+  /** A version changed on some Asset: refresh what depends on it. */
+  function assetChanged(assetId: number): void {
+    if (target.value?.assetId === assetId) void resolveTarget()
+    else if (numbers.has(assetId)) void loadRevisions(assetId)
+  }
+
+  /** The version number a result became, when it became one. */
+  function versionOf(job: any): number | null {
+    if (!isVersionJob(job)) return null
+    const assetId = Number(job.result_asset_id)
+    const known = numbers.get(assetId)
+    if (!known) {
+      void loadRevisions(assetId)
+      return null
+    }
+    return known.get(job.result_media_id) ?? null
+  }
+
+  /** Save a result that became a version as its own Asset. Returns the new Asset id. */
+  async function splitOff(job: any): Promise<number> {
+    const assetId = Number(job.result_asset_id)
+    const revisions = await loadRevisions(assetId)
+    const revision = revisions?.items?.find(r => r.primary_media_id === job.result_media_id) as any
+    if (!revision?.id) throw new Error('That version is no longer part of the item')
+    const { data } = await axios.post(`${getApiBase()}/assets/${assetId}/revisions/${revision.id}/split`)
+    const newAssetId = Number(data?.asset?.id ?? data?.asset?.asset_id)
+    void loadRevisions(assetId)
+    if (target.value?.assetId === assetId) void resolveTarget()
+    return newAssetId
+  }
+
+  return {
+    target: computed(() => target.value),
+    versionOf,
+    splitOff,
+    assetChanged,
+  }
+}
