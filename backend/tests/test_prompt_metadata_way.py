@@ -10,4 +10,3 @@ def test_prompt_way_is_kept_in_the_stored_metadata():
 
 def test_older_clients_without_a_way_still_submit():
     assert PromptMetadata(original_prompt="a cat").model_dump()["prompt_way"] is None
-
