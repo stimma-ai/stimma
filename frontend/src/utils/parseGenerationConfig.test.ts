@@ -65,6 +65,15 @@ test('a remix restores the prompt way its source recorded', () => {
   assert.equal(update?.promptOptions?.autoImprove?.enabled, true)
 })
 
+test('a remix restores the recorded way even with an empty prompt', () => {
+  const update = parseGenerationConfig(
+    { prompt_metadata: { original_prompt: '', prompt_way: 'raw' } },
+    baseOptions,
+  )
+
+  assert.equal(update?.promptOptions?.way, 'raw')
+})
+
 test('a source made before the way was recorded leaves the way alone', () => {
   const update = parseGenerationConfig(
     { prompt_metadata: { original_prompt: 'a cat', auto_improve_enabled: false } },

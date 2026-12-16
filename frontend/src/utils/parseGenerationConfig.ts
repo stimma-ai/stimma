@@ -133,11 +133,12 @@ export function parseGenerationConfig(
         }
       }
     }
-    const way = recordedWay(promptMetadata.prompt_way)
-    if (way) result.promptOptions = { ...result.promptOptions, way }
   } else if (data.prompt && options.hasPrompt) {
     result.prompt = data.prompt
   }
+  // The way it was made with (Fluent, Direct, Raw), even with an empty prompt.
+  const way = recordedWay(promptMetadata?.prompt_way)
+  if (way) result.promptOptions = { ...result.promptOptions, way }
 
   // Negative prompt
   if (data.negative_prompt !== undefined) {
