@@ -39,6 +39,8 @@ export interface PromptMetadata {
   auto_improve_instructions?: string
   translate_enabled?: boolean
   translate_language?: string
+  /** Fluent, Direct or Raw as chosen; absent on images made before it was recorded. */
+  prompt_way?: 'fluent' | 'direct' | 'raw'
 }
 
 /**

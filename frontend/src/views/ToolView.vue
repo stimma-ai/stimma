@@ -408,7 +408,7 @@
               @translate="(code) => globalPrefs.promptOptions = { ...globalPrefs.promptOptions, translate: { enabled: !!code, language: code ?? globalPrefs.promptOptions?.translate?.language ?? 'zh-Hans' } }"
               @variety="(v) => globalPrefs.promptOptions = { ...globalPrefs.promptOptions, variety: v }"
               @lora="(key, on) => globalPrefs.promptOptions = { ...globalPrefs.promptOptions, [key]: on ? undefined : false }"
-              @way="(w) => globalPrefs.promptOptions = { ...globalPrefs.promptOptions, raw: w === 'raw' || undefined, direct: w === 'direct' || undefined }"
+              @way="(w) => globalPrefs.promptOptions = { ...globalPrefs.promptOptions, ...wayOptions(w) }"
               @mode="setDetailLevel"
               @help="(anchor) => openHelp(anchor)"
             /></template>
@@ -3631,7 +3631,7 @@ import ToolElements from '../components/generation/ToolElements.vue'
 import { useToolElements, provideToolElements, withoutElementInputs } from '../composables/useToolElements'
 import FluentControl from '../components/generation/FluentControl.vue'
 import { PROMPT_BRAND } from '../components/generation/promptBrand'
-import { firstStage, promptVaries, promptWrites, stageTile, type PromptStage, fallbackNotice, isPrepareFailureCode, isSubmissionCurrent, programRunActions, shapePromptOptions } from '../utils/fluentSubmit'
+import { firstStage, promptVaries, promptWrites, stageTile, type PromptStage, fallbackNotice, isPrepareFailureCode, isSubmissionCurrent, programRunActions, shapePromptOptions, recordedWay, wayOptions } from '../utils/fluentSubmit'
 import { serializePromptOptions, serializePromptChoices, runSetPrompting, runSetChoice, runSetSlot, runRemoveSlotVariant } from '../utils/promptAgentFluent'
 import { useWildcards, useSegments } from '../composables/useWildcards'
 import UseFromImage from '../components/generation/UseFromImage.vue'
@@ -3831,12 +3831,18 @@ function startAgentConversationOver(): Promise<void> {
 }
 
 // Use the remix source's original prompt. The intent is to reproduce the source,
-// so restore the enhance + translate settings it was generated with (when known).
+// so restore the way (Fluent, Direct, Raw) and the enhance + translate settings it
+// was generated with. The original prompt keeps its slots, which only Fluent reads,
+// so an image that didn't record its way comes back in Fluent.
 function handleRemixUsePrompt() {
   if (!remixSource.value) return
   startAgentConversationOver()
   globalPrefs.value.prompt = remixSource.value.promptSnippet
   const meta = remixSource.value.promptMetadata
+  globalPrefs.value.promptOptions = {
+    ...globalPrefs.value.promptOptions,
+    ...wayOptions(recordedWay(meta?.prompt_way) ?? 'fluent'),
+  }
   if (meta) {
     globalPrefs.value.promptOptions = {
       ...globalPrefs.value.promptOptions,
@@ -5397,6 +5403,13 @@ function applyAdaptedConfig(update: GenerationConfigUpdate): string {
     globalPrefs.value.promptOptions = {
       ...globalPrefs.value.promptOptions,
       autoImprove: update.promptOptions.autoImprove
+    }
+  }
+  // The way the source was made with (Fluent, Direct, Raw), when it recorded one.
+  if (update.promptOptions?.way) {
+    globalPrefs.value.promptOptions = {
+      ...globalPrefs.value.promptOptions,
+      ...wayOptions(update.promptOptions.way),
     }
   }
 

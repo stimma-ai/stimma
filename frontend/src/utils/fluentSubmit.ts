@@ -16,6 +16,21 @@ export function effectiveWay(o: { raw: boolean; direct: boolean; llmUnconfigured
   return 'fluent'
 }
 
+/** The way the prompt menu has chosen, whatever runs (no chat model runs Fluent as Direct). */
+export function chosenWay(o: { raw?: boolean; direct?: boolean } | null | undefined): PromptWay {
+  return o?.raw ? 'raw' : o?.direct ? 'direct' : 'fluent'
+}
+
+/** The saved prompt options that choose `way`, as the prompt menu writes them. */
+export function wayOptions(way: PromptWay): { raw: true | undefined; direct: true | undefined } {
+  return { raw: way === 'raw' || undefined, direct: way === 'direct' || undefined }
+}
+
+/** A recorded way from an image's prompt_metadata, or null when it predates recording. */
+export function recordedWay(v: unknown): PromptWay | null {
+  return v === 'fluent' || v === 'direct' || v === 'raw' ? v : null
+}
+
 export interface PromptOptionsContext {
   /** No chat model at all: the run is Direct whatever is saved. */
   llmUnconfigured: boolean

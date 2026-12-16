@@ -53,3 +53,23 @@ test('a tool hop packs only the expand edges the source tool declares', () => {
 
   assert.deepEqual(carried, { expand_top_pct: 30, expand_bottom_pct: 0 })
 })
+
+test('a remix restores the prompt way its source recorded', () => {
+  const update = parseGenerationConfig(
+    { prompt_metadata: { original_prompt: 'a {cat|dog}', auto_improve_enabled: true, prompt_way: 'fluent' } },
+    baseOptions,
+  )
+
+  assert.equal(update?.prompt, 'a {cat|dog}')
+  assert.equal(update?.promptOptions?.way, 'fluent')
+  assert.equal(update?.promptOptions?.autoImprove?.enabled, true)
+})
+
+test('a source made before the way was recorded leaves the way alone', () => {
+  const update = parseGenerationConfig(
+    { prompt_metadata: { original_prompt: 'a cat', auto_improve_enabled: false } },
+    baseOptions,
+  )
+
+  assert.equal(update?.promptOptions?.way, undefined)
+})

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { DEFAULT_VARIETY, clampVariety, varietyBucket, effectiveWay, firstStage, promptVaries, promptWrites, stageTile, isPrepareFailureCode, isSubmissionCurrent, pollDelay, prepareBody, fallbackNotice, prepareErrorCode, prepareSettingsSig, readPending, shownKey, WORDS_AS_WRITTEN, programRunActions, shapePromptOptions, type PrepareInputs, type PromptOptionsContext } from './fluentSubmit.ts'
+import { DEFAULT_VARIETY, clampVariety, varietyBucket, effectiveWay, firstStage, promptVaries, promptWrites, stageTile, isPrepareFailureCode, isSubmissionCurrent, pollDelay, prepareBody, fallbackNotice, prepareErrorCode, prepareSettingsSig, readPending, shownKey, WORDS_AS_WRITTEN, programRunActions, shapePromptOptions, chosenWay, wayOptions, recordedWay, type PrepareInputs, type PromptOptionsContext } from './fluentSubmit.ts'
 
 const saved = (extra: Record<string, any> = {}) => ({
   autoImprove: { enabled: true, instructions: '' },  // a new tool: Detail level High
@@ -314,4 +314,14 @@ test('R15-3: isSubmissionCurrent blocks manual and forever submits after tab clo
   assert.equal(isSubmissionCurrent({ ...live, foreverSessionId: 7, activeForeverMode: false, activeForeverSessionId: 7 }), false)
   assert.equal(isSubmissionCurrent({ ...live, foreverSessionId: 7, activeForeverMode: true, activeForeverSessionId: 8 }), false)
   assert.equal(isSubmissionCurrent({ ...live, tabClosed: true, foreverSessionId: 7, activeForeverMode: true, activeForeverSessionId: 7 }), false)
+})
+
+test('the chosen way round-trips through saved prompt options', () => {
+  for (const way of ['fluent', 'direct', 'raw'] as const) {
+    assert.equal(chosenWay({ ...saved(), direct: true, ...wayOptions(way) }), way)
+  }
+  assert.equal(chosenWay(undefined), 'fluent')
+  assert.equal(recordedWay('direct'), 'direct')
+  assert.equal(recordedWay(undefined), null)
+  assert.equal(recordedWay('vary'), null)
 })
