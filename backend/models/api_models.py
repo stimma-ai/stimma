@@ -1,5 +1,5 @@
 """Pydantic models for API requests and responses."""
-from typing import Any, Dict, Optional, List
+from typing import Any, Dict, Literal, Optional, List
 from pydantic import BaseModel, Field
 
 
@@ -124,6 +124,9 @@ class PromptMetadata(BaseModel):
     translate_enabled: Optional[bool] = False
     translate_language: Optional[str] = None
     json_mode_enabled: Optional[bool] = False
+    # How the prompt was read, as chosen in Tool View: Fluent, Direct or Raw. Remix
+    # restores it. Absent on images made before it was recorded.
+    prompt_way: Optional[Literal["fluent", "direct", "raw"]] = None
 
 
 class GenerationJobRequest(BaseModel):

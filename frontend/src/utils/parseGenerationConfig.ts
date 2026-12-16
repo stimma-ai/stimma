@@ -3,6 +3,8 @@
  * Used by "generate more like this" and "go to tool" features.
  */
 
+import { recordedWay, type PromptWay } from './fluentSubmit.ts'
+
 export interface SourceInput {
   path: string
   mediaId?: number
@@ -34,6 +36,8 @@ export interface GenerationConfigUpdate {
       enabled: boolean
       instructions: string
     }
+    /** Fluent, Direct or Raw, when the source recorded which it was made with. */
+    way?: PromptWay
   }
 
   // Model parameters (keyed by param name)
@@ -132,6 +136,9 @@ export function parseGenerationConfig(
   } else if (data.prompt && options.hasPrompt) {
     result.prompt = data.prompt
   }
+  // The way it was made with (Fluent, Direct, Raw), even with an empty prompt.
+  const way = recordedWay(promptMetadata?.prompt_way)
+  if (way) result.promptOptions = { ...result.promptOptions, way }
 
   // Negative prompt
   if (data.negative_prompt !== undefined) {

@@ -1,5 +1,6 @@
 import axios from 'axios'
 import { getApiBase } from '../apiConfig'
+import { chosenWay, type PromptWay } from '../utils/fluentSubmit.ts'
 
 function getAPIBase() {
   return getApiBase()
@@ -58,6 +59,8 @@ export interface SubmitPromptOptions {
     mediaId?: number | null
   }
   translate?: { enabled: boolean; language?: string | null }
+  raw?: boolean
+  direct?: boolean
 }
 
 /** Target output canvas, so JSON mode can compose layout for the real aspect ratio. */
@@ -78,6 +81,7 @@ export interface PromptMetadata {
   translate_enabled?: boolean
   translate_language?: string
   json_mode_enabled?: boolean
+  prompt_way?: PromptWay
 }
 
 /** Build the restore-on-"generate more" metadata from prompt options. */
@@ -91,6 +95,8 @@ function buildPromptMetadata(prompt: string, promptOptions: SubmitPromptOptions 
     translate_language: promptOptions?.translate?.language || undefined,
     // Derived: JSON ran iff Enhance was on for an Ideogram tool.
     json_mode_enabled: !!(ai?.enabled && ai.mode === 'ideogram-json'),
+    // The way chosen (not what ran without a chat model), so Remix can choose it again.
+    prompt_way: chosenWay(promptOptions),
   }
 }
 
