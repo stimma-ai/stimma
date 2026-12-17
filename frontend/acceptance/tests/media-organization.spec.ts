@@ -209,7 +209,7 @@ test.describe('media organization acceptance', () => {
     const prompt = `acceptance browse open ${Date.now()}`;
     const media = await generateMedia(page, prompt);
 
-    await openMediaFromBrowse(page, media.id);
+    await openMediaFromBrowse(page, media);
   });
 
   test('batch generation creates multiple media items', async ({ page }) => {

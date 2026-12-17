@@ -1287,3 +1287,48 @@ async def test_draw_sdk_named_palettes_render_rerender_fetch_and_media_info(sess
     )
     assert "not a color prop" in bad
     assert "ground" in bad and "ink" in bad
+
+
+@pytest.mark.asyncio
+async def test_draw_sdk_show_revises_survives_live_display_flush(session, test_chat, tmp_path):
+    """Live display flushes mid-run must use the run's own database engine, not the global registry."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "poster.py").write_text(POSTER_SOURCE, encoding="utf-8")
+
+    receipt1 = await run_code(
+        code=(
+            'first = await stimma.draw.render("poster.py", {"title": "V1"})\n'
+            'stimma.show(first, role="final")\n'
+            'print(json.dumps({"media_id": first.media_id}))\n'
+        ),
+        session=session,
+        chat_id=test_chat.id,
+        workspace_dir=workspace,
+    )
+    first_id = json.JSONDecoder().raw_decode(receipt1.lstrip())[0]["media_id"]
+    rev = await session.scalar(
+        select(AssetRevision).where(AssetRevision.primary_media_id == first_id)
+    )
+    assert rev is not None
+
+    # Sleep past the 0.5s live-display flush interval after stimma.show(..., revises=...)
+    # so _flush_display_live drains the pending show while run_code is still active.
+    receipt2 = await run_code(
+        code=(
+            "import asyncio\n"
+            f'second = await stimma.draw.rerender(asset_id={rev.asset_id}, props={{"title": "V2"}})\n'
+            f'stimma.show(second, role="final", revises={rev.asset_id})\n'
+            "await asyncio.sleep(0.7)\n"
+            'print(json.dumps({"media_id": second.media_id}))\n'
+        ),
+        session=session,
+        chat_id=test_chat.id,
+        workspace_dir=workspace,
+    )
+    assert "[show] Error:" not in receipt2
+    revs = (await session.scalars(
+        select(AssetRevision).where(AssetRevision.asset_id == rev.asset_id)
+    )).all()
+    assert len(revs) == 2
+

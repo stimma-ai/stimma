@@ -87,7 +87,7 @@ test.describe('phone lane: media touch paths', () => {
 
     await page.goto('/browse');
     await settleAnyViewport(page);
-    const tile = `[data-testid="media-grid-item-${media.id}"]`;
+    const tile = `[data-testid="media-grid-item-${media.asset_id ?? media.id}"]`;
     await expect(page.locator(tile)).toBeVisible({ timeout: 30000 });
 
     // Long-press selects the tile (selection mode); a second long-press on

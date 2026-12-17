@@ -489,27 +489,44 @@ function isWindowsUpdaterRunning(cacheDirs) {
   return { ok: true, running: false }
 }
 
-function stopUnixMatchingPath(prefixPath) {
-  if (process.platform === 'win32' || !prefixPath) return
-  try {
-    const lines = execSync('ps -axo pid=,args=', { encoding: 'utf8' }).trim().split('\n')
-    const pids = []
-    for (const line of lines) {
-      const m = line.trim().match(/^(\d+)\s+(.*)$/)
-      if (!m) continue
-      const pid = Number(m[1])
-      if (pid === process.pid) continue
-      if (m[2].includes(prefixPath)) pids.push(pid)
-    }
-    for (const pid of pids) {
-      try {
-        process.kill(pid, 'SIGTERM')
-      } catch {
-        // gone
+async function stopUnixMatchingPaths(prefixes) {
+  const list = (Array.isArray(prefixes) ? prefixes : [prefixes]).filter(Boolean)
+  if (process.platform === 'win32' || list.length === 0) return
+  const findPids = () => {
+    try {
+      const lines = execSync('ps -axo pid=,args=', { encoding: 'utf8' }).trim().split('\n')
+      const pids = []
+      for (const line of lines) {
+        const m = line.trim().match(/^(\d+)\s+(.*)$/)
+        if (!m) continue
+        const pid = Number(m[1])
+        if (pid === process.pid) continue
+        if (list.some((prefix) => m[2].includes(prefix))) pids.push(pid)
       }
+      return pids
+    } catch {
+      return []
     }
-  } catch {
-    // best-effort
+  }
+  const initial = findPids()
+  for (const pid of initial) {
+    try {
+      process.kill(pid, 'SIGTERM')
+    } catch {
+      // gone
+    }
+  }
+  if (initial.length === 0) return
+  const deadline = Date.now() + 5_000
+  while (Date.now() < deadline && findPids().length > 0) {
+    await new Promise((r) => setTimeout(r, 250))
+  }
+  for (const pid of findPids()) {
+    try {
+      process.kill(pid, 'SIGKILL')
+    } catch {
+      // gone
+    }
   }
 }
 
@@ -685,6 +702,11 @@ async function runUiCdpSmoke(cdpPort, expectedVer, stageName) {
     const pageErrors = []
     page.on('pageerror', (e) => pageErrors.push(e.message))
     const appVersion = await page.evaluate(() => window.stimmaDesktop.getAppVersion())
+    await page
+      .waitForFunction(() => Boolean(document.body && document.body.innerText.trim().length > 0), undefined, {
+        timeout: 15_000,
+      })
+      .catch(() => {})
     const bodyLen = await page.evaluate(() => document.body.innerText.trim().length)
     const verOk = !expectedVer || appVersion === expectedVer
     record(
@@ -1136,7 +1158,11 @@ try {
               updDataDir,
             ])
           } else {
-            stopUnixMatchingPath(targetInstalled.bundle || targetInstalled.root)
+            await stopUnixMatchingPaths([
+              targetInstalled.bundle || targetInstalled.root,
+              path.join(path.dirname(updDataDir), 't'),
+              updDataDir,
+            ])
           }
           await new Promise((r) => setTimeout(r, 2000))
 
@@ -1145,10 +1171,18 @@ try {
           relaunchedChild = launchPackaged(targetInstalled.binary, updDataDir, updCacheDir, updHomeDir, `${runId}-upd`, postCdpPort)
 
           const postPortLog = await waitForLog(updLog, 'Detected port:', relaunchedChild, 120_000, postOffset)
-          if (!postPortLog) throw new Error('Updated candidate failed to start backend after relaunch')
+          if (!postPortLog) {
+            throw new Error(
+              `Updated candidate failed to start backend after relaunch\n${formatChildDiagnostics(relaunchedChild, updLog)}`,
+            )
+          }
           const postBackendPort = Number(postPortLog.match(/Detected port: (\d+)/)?.[1] || '0')
           const postHealthLog = await waitForLog(updLog, 'Health check response: 200', relaunchedChild, 120_000, postOffset)
-          if (!postHealthLog) throw new Error('Updated candidate renderer health check did not return 200')
+          if (!postHealthLog) {
+            throw new Error(
+              `Updated candidate renderer health check did not return 200\n${formatChildDiagnostics(relaunchedChild, updLog)}`,
+            )
+          }
 
           await runUiCdpSmoke(postCdpPort, dlMeta.version, 'update')
           if (postBackendPort > 0) {
