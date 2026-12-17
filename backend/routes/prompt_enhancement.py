@@ -2156,7 +2156,8 @@ def _parse_ideogram_caption(raw: str) -> str:
     """The reply's caption of the whole image, checked and normalized, serialized.
     Raises ValueError (json.JSONDecodeError included) when the reply lacks the shape
     Ideogram reads: a high_level_description, a style_description object, and a
-    compositional_deconstruction with a background and an elements list."""
+    compositional_deconstruction with a background and an elements list whose entries
+    are objects with a type (text elements with their text)."""
     value = json.loads(_extract_json_object(raw))
     if not isinstance(value, dict):
         raise ValueError("not a JSON object")
@@ -2172,8 +2173,18 @@ def _parse_ideogram_caption(raw: str) -> str:
     background = composition.get("background")
     if not isinstance(background, str) or not background.strip():
         raise ValueError("no compositional_deconstruction.background")
-    if not isinstance(composition.get("elements"), list):
+    elements = composition.get("elements")
+    if not isinstance(elements, list):
         raise ValueError("compositional_deconstruction.elements is not a list")
+    for element in elements:
+        if not isinstance(element, dict):
+            raise ValueError("an element is not an object")
+        kind = element.get("type")
+        if not isinstance(kind, str) or not kind.strip():
+            raise ValueError("an element has no type")
+        text = element.get("text")
+        if kind.strip() == "text" and (not isinstance(text, str) or not text.strip()):
+            raise ValueError("a text element has no text")
     return json.dumps(_normalize_ideogram_caption(value), ensure_ascii=False, indent=2)
 
 

@@ -232,6 +232,12 @@ _WHOLE_IMAGE = {
     {**_WHOLE_IMAGE, "compositional_deconstruction": {"elements": []}},
     {**_WHOLE_IMAGE, "compositional_deconstruction": {"background": "snow"}},
     {**_WHOLE_IMAGE, "compositional_deconstruction": {"background": "snow", "elements": "a fox"}},
+    {**_WHOLE_IMAGE, "compositional_deconstruction": {"background": "snow", "elements": ["SALE"]}},
+    {**_WHOLE_IMAGE, "compositional_deconstruction": {"background": "snow", "elements": [{"desc": "A fox."}]}},
+    {**_WHOLE_IMAGE, "compositional_deconstruction": {"background": "snow",
+                                                      "elements": [{"type": "text", "desc": "Bold title."}]}},
+    {**_WHOLE_IMAGE, "compositional_deconstruction": {"background": "snow",
+                                                      "elements": [{"type": "text", "text": " ", "desc": "Title."}]}},
     ["not", "an", "object"],
 ])
 def test_a_caption_of_the_whole_image_missing_its_structure_is_unusable(bad):
