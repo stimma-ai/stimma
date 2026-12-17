@@ -70,7 +70,7 @@ class TestLoraChoices:
 class TestTriggerWordsAreOptIn:
     """Builds without Fluent (and the agent) send no loraTriggers: nothing is added."""
 
-    async def _run(self, monkeypatch, prompt_options, improved=None):
+    async def _run(self, monkeypatch, prompt_options, improved=None, mode="prose", prompt="a woman"):
         import routes.generation as gen
 
         async def fake_pipeline(db, prompt, options, **kw):
@@ -84,13 +84,21 @@ class TestTriggerWordsAreOptIn:
         monkeypatch.setattr("prompt_pipeline.run_prompt_pipeline", fake_pipeline)
         monkeypatch.setattr("lora_notes.lora_context_for", fake_context)
         monkeypatch.setattr(gen, "prompt_enhance_context", lambda *a, **k: {
-            "model": "m", "model_vendor": None, "schema_props": {}, "mode": "prose", "program_supported": True, "enhance": {}})
+            "model": "m", "model_vendor": None, "schema_props": {}, "mode": mode, "program_supported": True, "enhance": {}})
         monkeypatch.setattr(gen, "get_database_registry", lambda: type("R", (), {"get_database": lambda self, p: None})())
         monkeypatch.setattr(gen, "get_current_profile", lambda: "p")
         out = await gen._apply_generation_prompt_pipeline(
-            {"prompt": "a woman", "loras": [{"lora": "wc.safetensors", "weight": 1}]},
+            {"prompt": prompt, "loras": [{"lora": "wc.safetensors", "weight": 1}]},
             tool_id="t", task_type=None, prompt_options=prompt_options, prompt_preload=None)
         return out["prompt"]
+
+    async def test_never_in_front_of_a_reused_ideogram_json_caption(self, monkeypatch):
+        caption = '{"summary": "a woman", "elements": []}'
+        for mode in ("ideogram", "ideogram-edit"):
+            out = await self._run(monkeypatch, {"loraTriggers": True}, mode=mode, prompt=caption)
+            assert out == caption
+        # Prose on Ideogram with Enhance off still gets them.
+        assert await self._run(monkeypatch, {"loraTriggers": True}, mode="ideogram") == "wolfcut, a woman"
 
     async def test_absent_adds_nothing(self, monkeypatch):
         assert await self._run(monkeypatch, {"autoImprove": {"enabled": False}}) == "a woman"
