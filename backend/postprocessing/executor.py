@@ -822,10 +822,18 @@ async def _run_tool_step(
         # Telemetry only: ties this step's tool_* events to the base pipeline.
         parameters["_run_id"] = run_id
 
+    # The input media is only known now — adapt the step's canvas to it, the
+    # same way ToolView reacts to a newly-set reference image. Before the
+    # prompt pipeline, so a writer told the canvas sees the one this step renders.
+    try:
+        await _adapt_resolution_to_input(db, tool_id, step, parameters, input_media_id)
+    except Exception as e:
+        log.warning(f"[postproc] Resolution adaptation failed for {tool_id}: {e}")
+
     # The stored prompt goes through the SAME generate-time pipeline as an
     # interactive submit (wildcards first, Enhance/Translate per
-    # step.promptOptions, final cleanup, then Ideogram JSON) before any other
-    # parameter resolution. Final processing runs even with no promptOptions —
+    # step.promptOptions, final cleanup, then Ideogram JSON) before the rest of
+    # the parameter resolution. Final processing runs even with no promptOptions —
     # a chain-step prompt must behave exactly like one typed in the editor.
     if isinstance(parameters.get("prompt"), str) and parameters["prompt"].strip():
         parameters["prompt"] = await _apply_prompt_pipeline(
@@ -839,13 +847,6 @@ async def _run_tool_step(
             profile_id=profile_id,
             project_id=project_id,
         )
-
-    # The input media is only known now — adapt the step's canvas to it, the
-    # same way ToolView reacts to a newly-set reference image.
-    try:
-        await _adapt_resolution_to_input(db, tool_id, step, parameters, input_media_id)
-    except Exception as e:
-        log.warning(f"[postproc] Resolution adaptation failed for {tool_id}: {e}")
 
     # Relative upscale: the step stores scale_factor because the input isn't
     # known at config time. Resolve it against the actual input here — same

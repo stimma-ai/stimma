@@ -519,6 +519,27 @@ class TestChainStepResolutionAdaptation:
         seen = await self._run_step(generation_db_session, monkeypatch, tmp_path, step)
         assert (seen["width"], seen["height"]) == (640, 960)
 
+    @pytest.mark.parametrize("lock", ["auto", "area"])
+    async def test_prompt_writer_sees_the_adapted_canvas(self, generation_app, generation_db_session, monkeypatch,
+                                                        tmp_path, lock):
+        # An edit at resolution tells the writer the canvas: it must be the one the step
+        # renders (adapted to the portrait input), not the landscape size saved with it.
+        import postprocessing.executor as executor_mod
+
+        self._patch_tool(monkeypatch, self.WH_SCHEMA)
+        told = {}
+
+        async def fake_prompt_pipeline(db, *, prompt, parameters, **kwargs):
+            told["dims"] = (parameters.get("width"), parameters.get("height"))
+            return prompt
+
+        monkeypatch.setattr(executor_mod, "_apply_prompt_pipeline", fake_prompt_pipeline)
+        step = {"kind": "tool", "tool_id": "test:i2v", "task_type": "image-to-image", "resolutionLock": lock,
+                "settings": {"prompt": "make it winter", "edit_at_resolution": True, "width": 1536, "height": 1024}}
+        seen = await self._run_step(generation_db_session, monkeypatch, tmp_path, step)
+        assert told["dims"] == (seen["width"], seen["height"])
+        assert seen["width"] < seen["height"]
+
     async def test_wh_lock_size_never_touched(self, generation_app, generation_db_session, monkeypatch, tmp_path):
         self._patch_tool(monkeypatch, self.WH_SCHEMA)
         step = {"kind": "tool", "tool_id": "test:i2v", "task_type": "image-to-video",
