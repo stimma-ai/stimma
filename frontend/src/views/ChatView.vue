@@ -2730,10 +2730,13 @@ const activityGroupInfo = computed(() => {
 const skillNames = ref({})
 const skillNamesAsked = new Set()
 const skillWritesSeen = new Set()
+let skillNamesTicket = 0
 function skillName(folder) {
   if (!(folder in skillNames.value) && !skillNamesAsked.has(folder)) {
     skillNamesAsked.add(folder)
+    const ticket = ++skillNamesTicket
     axios.get(getApiBase() + '/skills').then(({ data }) => {
+      if (ticket !== skillNamesTicket) return
       skillNames.value = Object.fromEntries(data.filter(s => s.files_path).map(s => [s.files_path, s.name]))
     }).catch(() => { skillNamesAsked.delete(folder) })
   }

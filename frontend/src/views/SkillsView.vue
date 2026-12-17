@@ -164,10 +164,14 @@ function edit(changes: Change[], next = file.value, action = 'edit', key = skill
       const original = landing
       landing = undefined
       working.value = false
-      if (data?.restore) addToast(`Deleted ${name}`, 'info', 8000, { label: 'Undo', onClick: () => restore(data.restore) })
-      if (original && skills.value.find(s => s.key === original)?.enabled === false)
-        await axios.post(endpoint() + '/edit', { key: original, version: '', changes: [], action: 'enable' })
-      navigate(original)
+      let undone = false
+      let enabling: Promise<unknown> = Promise.resolve()
+      if (data?.restore) addToast(`Deleted ${name}`, 'info', 8000, { label: 'Undo', onClick: () => { undone = true; enabling.finally(() => restore(data.restore)) } })
+      if (original && skills.value.find(s => s.key === original)?.enabled === false) {
+        enabling = axios.post(endpoint() + '/edit', { key: original, version: '', changes: [], action: 'enable' })
+        await enabling
+      }
+      if (!undone) navigate(original)
     } else if (action === 'keep') {
       await refresh()
     } else {
@@ -176,6 +180,10 @@ function edit(changes: Change[], next = file.value, action = 'edit', key = skill
       if (changes.length === 1 && changes[0].op === 'add' && changes[0].content === '') editing.value = true
     }
   })
+}
+// A copy's original: the recorded source, or by name for copies made before sources were recorded.
+function originalOf(item: Skill) {
+  return skills.value.find(s => s.key === (item.original ?? item.other))
 }
 async function restore(token: string) {
   try {
@@ -248,7 +256,7 @@ function testSkill() {
                 <span class="rounded-md bg-surface-raised p-2.5 text-content-secondary"><BookOpenIcon class="size-5"/></span>
                 <span class="min-w-0">
                   <span class="text-sm font-medium group-hover:text-accent">{{ item.name }}</span>
-                  <span v-if="item.other" class="ml-2 text-xs text-selection">{{ item.personal ? (item.original_updated ? 'Original updated' : 'Copied from ' + skills.find(s => s.key === (item.original || item.other))?.pack) : skills.find(s => s.key === item.other)?.enabled ? 'Using personal copy' : 'Personal copy available' }}</span>
+                  <span v-if="item.other" class="ml-2 text-xs text-selection">{{ item.personal ? (item.original_updated ? 'Original updated' : (originalOf(item) ? 'Copied from ' + originalOf(item)!.pack : 'Personal copy')) : skills.find(s => s.key === item.other)?.enabled ? 'Using personal copy' : 'Personal copy available' }}</span>
                   <span class="mt-0.5 line-clamp-2 text-ctl text-content-secondary">{{ item.description }}</span>
                   <span v-if="item.personal && item.edited" class="mt-0.5 block text-xs text-content-tertiary">Edited {{ day(item.edited) }}</span>
                 </span>
@@ -269,7 +277,7 @@ function testSkill() {
             <Toggle :model-value="skill.enabled" :disabled="locked || editing" label="Enable skill" @update:model-value="toggle(skill)" />
           </div>
           <div>{{ skill.personal ? 'Personal · This profile' : skill.pack }}</div>
-          <button v-if="skill.other" class="text-left text-accent hover:underline" @click="navigate((skill.personal && skill.original) || skill.other)">{{ skill.personal ? 'View original' : 'Open personal copy' }}</button>
+          <button v-if="skill.personal ? originalOf(skill) : skill.other" class="text-left text-accent hover:underline" @click="navigate(skill.personal ? originalOf(skill)!.key : skill.other!)">{{ skill.personal ? 'View original' : 'Open personal copy' }}</button>
           <div>Edited {{ day(tree.edited) }}</div>
         </div>
       </aside>
