@@ -78,7 +78,9 @@ def last_user_text(request) -> str:
 def test_steer_while_a_tool_runs_is_taken_in_once(rig, driver):
     chat = rig.new_chat(driver)
     steer = new_canary("steer")
-    rig.script(Reply(tool_calls=[code(held_render("steer1"))]), Reply(text="Done, and noted."))
+    native = rig.steers_natively(driver)
+    rig.script(Reply(tool_calls=[code(held_render("steer1"))]), Reply(text="Done, and noted."),
+               *([] if native else [Reply(text="Noted.")]))
     rig.send(chat, "render a lighthouse")
     rig.job_state(chat, "run_code", "running")
     assert rig.steer(chat, steer, steer_id="steer-1") == {"accepted": True}
@@ -95,11 +97,13 @@ def test_steer_while_a_tool_runs_is_taken_in_once(rig, driver):
     seen = carrying(rig, steer)
     assert len(seen) == 1, f"the steer reached {len(seen)} requests"
     assert seen[0].raw.count(steer) == 1, "the steer went out twice in one request"
-    # The turn went on: the tool finished, the model answered after the steer, nothing else.
-    assert len(mains(rig)) == 2
+    # The turn went on: the tool finished, the model answered after the steer, nothing else. Where the
+    # steer can't reach the running turn, it goes out once as the next turn.
+    assert len(mains(rig)) == (2 if native else 3)
+    assert seen[0] is mains(rig)[-1]
     run = next(j for j in rig.jobs(chat) if j["tool_name"] == "run_code")
     assert run["state"] == "done", run
-    assert replies(rig, chat) == ["Done, and noted."]
+    assert replies(rig, chat) == (["Done, and noted."] if native else ["Done, and noted.", "Noted."])
     assert rig.visible(chat, "assistant_message")[-1]["id"] > steered[0]["id"]
     assert not leftover(rig, chat) and not rig.errors(chat)
 
@@ -107,7 +111,9 @@ def test_steer_while_a_tool_runs_is_taken_in_once(rig, driver):
 def test_two_steers_in_a_row_each_arrive_once_in_order(rig, driver):
     chat = rig.new_chat(driver)
     first, second = new_canary("first"), new_canary("second")
-    rig.script(Reply(tool_calls=[code(held_render("steer2"))]), Reply(text="Got both."))
+    native = rig.steers_natively(driver)
+    rig.script(Reply(tool_calls=[code(held_render("steer2"))]), *([] if native else [Reply(text="Done.")]),
+               Reply(text="Got both."))
     rig.send(chat, "render a lighthouse")
     rig.job_state(chat, "run_code", "running")
     assert rig.steer(chat, first, steer_id="s-a") == {"accepted": True}
@@ -122,11 +128,12 @@ def test_two_steers_in_a_row_each_arrive_once_in_order(rig, driver):
     rows = [i for i in rig.inputs(chat) if i["kind"] == "steer"]
     assert [r["state"] for r in rows] == ["consumed", "consumed"], rows
     requests = mains(rig)
-    assert len(requests) == 2, f"{len(requests)} model requests"
+    assert len(requests) == (2 if native else 3), f"{len(requests)} model requests"
+    assert len(carrying(rig, first)) == 1 and len(carrying(rig, second)) == 1
     last = requests[-1].raw
     assert last.count(first) == 1 and last.count(second) == 1
     assert last.index(first) < last.index(second)
-    assert replies(rig, chat) == ["Got both."]
+    assert replies(rig, chat) == (["Got both."] if native else ["Done.", "Got both."])
     assert not leftover(rig, chat) and not rig.errors(chat)
 
 

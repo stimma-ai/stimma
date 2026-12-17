@@ -170,7 +170,7 @@ def agy_plan(test_app, sandbox):
     original = agy.locate
 
     async def locate():
-        return Located(path=sandbox.program, source="own", version="1.5.24")
+        return Located(path=sandbox.program, source="own", version="1.6.0")
 
     agy.locate = locate
     yield entry
@@ -184,7 +184,7 @@ def signed_in_as(sandbox, account: str | None) -> None:
     from ai_connections.antigravity import provider as agy
     from ai_connections.connection import Account
 
-    agy._status_cache = (time.monotonic(), (str(sandbox.program), "1.5.24", False),
+    agy._status_cache = (time.monotonic(), (str(sandbox.program), "1.6.0", False),
                          Account(signed_in=True, account=account))
 
 
@@ -361,7 +361,7 @@ async def test_s07_a_steer_waits_for_the_turn_and_goes_out_as_the_next_one(clien
 async def test_a_steer_joins_the_running_turn_on_a_confirmed_version(client, db_session, chat, events, fake, monkeypatch):
     from agent_runtime.drivers import acp
 
-    monkeypatch.setattr(acp, "STEER_TESTED_VERSIONS", ("1.5.24",))
+    monkeypatch.setattr(acp, "STEER_TESTED_VERSIONS", ("1.6.0",))
     fake.script([[{"text": "First."}, {"wait": 1.5}], [{"text": "Second, with your note."}]], mid_prompt="steer")
     await send(client, chat, "start")
     await fake.wait("prompt")

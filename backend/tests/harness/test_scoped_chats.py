@@ -1007,11 +1007,11 @@ def agy(providers, sandbox, monkeypatch, fast_slot):
     found = Agy(sandbox)
 
     async def locate():
-        return Located(path=found.program, source="own", version="1.5.24")
+        return Located(path=found.program, source="own", version="1.6.0")
 
     monkeypatch.setattr(agy_connection, "locate", locate)
     monkeypatch.setattr(acp, "chats_home", lambda: sandbox / "agy-own")
-    agy_connection._status_cache = (time.monotonic(), (str(found.program), "1.5.24", False),
+    agy_connection._status_cache = (time.monotonic(), (str(found.program), "1.6.0", False),
                                     Account(signed_in=True, account=ACCOUNT))
     fast_slot(f"{AGY}:{AGY_MODEL}")
     yield found
