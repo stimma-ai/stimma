@@ -1,4 +1,4 @@
-import { estimateTimeLeft } from '../utils/runTime'
+import { estimateTimeLeft, nextProgressAnchor } from '../utils/runTime'
 import { isVersionJob } from './useSaveAsVersion'
 import { mobileRecoveryEnabled } from './useMobileRecovery.js'
 import { sharedRead } from '../utils/sharedRead.js'
@@ -535,10 +535,8 @@ export function useGenerationJobs(options = {}) {
 
     const prev = jobProgress.value[job_id]
     const previewUrl = prev?.previewUrl || null
-    // Time left: measured from the first report of real work (past model
-    // load), so the estimate is the run's own pace.
     const now = Date.now()
-    const anchor = prev?.anchor || (progress > 0 ? { t: now, p: progress } : null)
+    const anchor = nextProgressAnchor(prev, progress, now)
     // Progress/stage apply immediately; the frame swaps in only once decoded.
     jobProgress.value = {
       ...jobProgress.value,

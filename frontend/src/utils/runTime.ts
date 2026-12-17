@@ -11,11 +11,13 @@ export function formatClipLength(seconds: number | null | undefined): string {
   return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`
 }
 
-/** Time left on a run, in the app's countdown style: "29m", "1h 12m". */
-export function formatTimeLeft(seconds: number | null | undefined): string {
+/** Time left on a run, in the app's countdown style: "29m", "1h 12m".
+ *  `short` keeps it to whole hours past the first: "29m", "1h", "12h". */
+export function formatTimeLeft(seconds: number | null | undefined, { short = false } = {}): string {
   if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return ''
   const minutes = Math.max(1, Math.ceil(seconds / 60))
   if (minutes < 60) return `${minutes}m`
+  if (short) return `${Math.round(minutes / 60)}h`
   const h = Math.floor(minutes / 60)
   const m = minutes % 60
   return m ? `${h}h ${m}m` : `${h}h`
@@ -27,6 +29,19 @@ const MIN_WATCH_MS = 30_000
 const MIN_PROGRESS = 0.01
 
 export interface ProgressAnchor { t: number, p: number }
+
+/** Where to measure a run's pace from, given its last progress report.
+ *  It starts the first time progress moves, so a provider's "started" report
+ *  and the model loading before the first real tick don't count. Progress
+ *  going backwards is a new attempt (a retry reuses the job): start over. */
+export function nextProgressAnchor(
+  prev: { progress?: number | null, anchor?: ProgressAnchor | null } | null | undefined,
+  progress: number,
+  now: number,
+): ProgressAnchor | null {
+  if (prev?.progress == null || progress < prev.progress) return null
+  return prev.anchor || (progress > prev.progress ? { t: now, p: progress } : null)
+}
 
 /** Seconds left, from where the run was first seen working to now, or null. */
 export function estimateTimeLeft(anchor: ProgressAnchor | null | undefined, progress: number, now: number): number | null {

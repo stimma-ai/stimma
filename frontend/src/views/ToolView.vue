@@ -2085,7 +2085,8 @@ const stageAutoDeleteTime = computed<string | null>(() => {
   return formatRemainingTime(expiresAt)
 })
 const stageVideoLength = computed<string>(() => {
-  if (!outputsVideo.value || stageCurrentMediaId.value == null) return ''
+  // Only video and audio carry a length; it follows the result, not the tool.
+  if (stageCurrentMediaId.value == null) return ''
   return formatClipLength(jobsManager?.mediaDurations.value?.[stageCurrentMediaId.value])
 })
 const stageOnNewest = computed(() => {

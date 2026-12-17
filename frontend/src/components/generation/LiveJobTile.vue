@@ -56,8 +56,8 @@
          the spinner's place. -->
     <TileChip
       v-if="timeLeftLabel && (status === 'processing' || status === 'enhancing')"
-      class="absolute bottom-1.5 left-1.5 z-chrome pointer-events-none compact:!inline-flex narrow:bottom-auto narrow:left-1/2 narrow:top-1/2 narrow:-translate-x-1/2 narrow:-translate-y-1/2"
-    >{{ timeLeftLabel }}<span class="narrow:hidden">left</span></TileChip>
+      class="absolute bottom-1.5 left-1.5 z-chrome pointer-events-none compact:!inline-flex narrow:bottom-auto narrow:left-1/2 narrow:top-1/2 narrow:-translate-x-1/2 narrow:-translate-y-1/2 narrow:px-1"
+     ><span class="narrow:hidden">{{ timeLeftLabel }} left</span><span class="hidden narrow:inline">{{ timeLeftShort }}</span></TileChip>
 
     <!-- Forming, not finished: a softly pulsing status hairline frames the
          tile the whole time it's live — the cue for why this item doesn't
@@ -150,6 +150,8 @@ const shownProgress = computed(() => {
 })
 
 const timeLeftLabel = computed(() => formatTimeLeft(props.timeLeft))
+// A portrait tile in the phone strip is under 30px wide: three characters at most.
+const timeLeftShort = computed(() => formatTimeLeft(props.timeLeft, { short: true }))
 
 const menu = reactive({ visible: false, x: 0, y: 0 })
 const menuActions = computed(() => [

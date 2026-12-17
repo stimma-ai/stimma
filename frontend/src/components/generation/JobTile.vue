@@ -90,9 +90,10 @@
         small
         class="absolute bottom-1 right-1 z-chrome pointer-events-none"
       />
-      <!-- A video's length, as library tiles show it (Stage's hero bar shows it there) -->
+      <!-- A clip's length, as library tiles show it (Stage's hero bar shows it there).
+           Only video and audio carry one; it follows the result, not the tool. -->
       <TileChip
-        v-if="isVideo && !compactOverlays && videoLength"
+        v-if="!compactOverlays && videoLength"
         class="absolute top-1.5 right-1.5 z-chrome pointer-events-none"
       >{{ videoLength }}</TileChip>
       <div class="absolute bottom-0 left-0 right-0 p-4 bg-gradient-to-t from-black/80 to-transparent opacity-0 hover:opacity-100 transition-opacity pointer-events-none">
