@@ -12,7 +12,7 @@ Environment:
 
 - ``FAKE_ACP_SCRIPT``: a JSON file, read at every request::
 
-    {"version": "1.5.24", "signed_in": true | "after_auth" | false, "keyring": true,
+    {"version": "1.6.0", "signed_in": true | "after_auth" | false, "keyring": true,
      "append_prompt": true, "models": [...], "efforts": [...],
      "mid_prompt": "steer" | "queue" | "replace" | "reject" | [one per mid-turn prompt],
      "skip_mcp": false, "mode": "default", "modes": [...], "refuse_set_mode": false,
@@ -304,7 +304,7 @@ class Agent:
                                                                                   "embeddedContext": True},
                                       "sessionCapabilities": session_caps,
                                       "auth": {"logout": {}}, "_meta": meta},
-                "agentInfo": {"name": "Antigravity ACP Server", "version": conf.get("version", "1.5.24")},
+                "agentInfo": {"name": "Antigravity ACP Server", "version": conf.get("version", "1.6.0")},
                 "authMethods": [{"id": "oauth-personal", "name": "Log in with Google"},
                                 {"id": "gemini-api-key", "name": "Gemini API key"}],
             })
@@ -840,7 +840,7 @@ def main(argv: list[str]) -> int:
     if rest[:1] == ["usage"]:
         return usage()
     if rest[:1] == ["--version"]:
-        print(script().get("version", "1.5.24"))
+        print(script().get("version", "1.6.0"))
         return 0
     return 2
 

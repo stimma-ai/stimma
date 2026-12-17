@@ -273,10 +273,10 @@ def providers_setup(test_app, fake_server, claude_sandbox, agy_sandbox):
     orig_agy_locate = agy.locate
 
     async def agy_locate():
-        return Located(path=agy_sandbox.program, source="own", version="1.5.24")
+        return Located(path=agy_sandbox.program, source="own", version="1.6.0")
 
     agy.locate = agy_locate
-    agy._status_cache = (time.monotonic(), (str(agy_sandbox.program), "1.5.24", False),
+    agy._status_cache = (time.monotonic(), (str(agy_sandbox.program), "1.6.0", False),
                          Account(signed_in=True, account=ACCOUNT))
     yield
     claude.locate = orig_claude_locate

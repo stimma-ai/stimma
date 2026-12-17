@@ -112,7 +112,7 @@ async def test_start_attaches_our_server_prompt_and_model_with_an_allowlisted_en
     fake.script(models=["gemini-4-neon", "gemini-4-hydrogen"], efforts=["low", "medium", "high"])
     session = await started(fake, mcp_server, model="gemini-4-hydrogen")
     try:
-        assert session.version == "1.5.24"
+        assert session.version == "1.6.0"
         assert session.capabilities.steer == "next_turn"
         argv = fake.log("argv")[0]
         # No --settings: agy 1.5.24 doesn't apply it to ``agy acp``.
@@ -368,7 +368,7 @@ async def test_a_message_mid_turn_waits_for_the_next_turn_on_an_unconfirmed_vers
 
 
 async def test_a_message_mid_turn_steers_natively_on_a_confirmed_version(fake, mcp_server, monkeypatch):
-    monkeypatch.setattr(acp, "STEER_TESTED_VERSIONS", ("1.5.24",))
+    monkeypatch.setattr(acp, "STEER_TESTED_VERSIONS", ("1.6.0",))
     fake.script([[{"text": "First part."}, {"wait": 1.0}], [{"text": "Took your note."}]], mid_prompt="steer")
     session = await started(fake, mcp_server)
     try:
@@ -400,7 +400,7 @@ async def test_signed_out_is_a_typed_card_and_a_saved_sign_in_is_loaded(fake, mc
         await session.close()
 
 
-@pytest.mark.parametrize("conf", [{"version": "1.4.9"}, {"version": "1.5.0"}, {"append_prompt": False}])
+@pytest.mark.parametrize("conf", [{"version": "1.4.9"}, {"version": "1.5.0"}, {"version": "1.5.27"}, {"append_prompt": False}])
 async def test_an_old_agy_is_refused_before_any_session(fake, mcp_server, conf):
     fake.script(**conf)
     with pytest.raises(acp.NotReady) as raised:
@@ -780,7 +780,7 @@ async def test_only_gemini_models_run_on_antigravity(fake, mcp_server, model):
 
 async def test_a_steer_counts_only_when_agy_answers_that_steer(fake, mcp_server, monkeypatch):
     # The original turn ends, steer A is refused, steer B is still waiting: only B, once answered, is taken in.
-    monkeypatch.setattr(acp, "STEER_TESTED_VERSIONS", ("1.5.24",))
+    monkeypatch.setattr(acp, "STEER_TESTED_VERSIONS", ("1.6.0",))
     fake.script([[{"text": "First."}, {"wait": 1.0}], [{"text": "From B."}]], mid_prompt=["reject", "queue"])
     session = await started(fake, mcp_server)
     try:
@@ -803,7 +803,7 @@ async def test_a_steer_counts_only_when_agy_answers_that_steer(fake, mcp_server,
 
 
 async def test_a_steer_still_waiting_at_stop_is_not_taken_in(fake, mcp_server, monkeypatch):
-    monkeypatch.setattr(acp, "STEER_TESTED_VERSIONS", ("1.5.24",))
+    monkeypatch.setattr(acp, "STEER_TESTED_VERSIONS", ("1.6.0",))
     fake.script([[{"text": "Working."}, {"wait_cancel": True}], [{"wait": 3.0}, {"text": "late"}]], mid_prompt="queue")
     session = await started(fake, mcp_server)
     try:

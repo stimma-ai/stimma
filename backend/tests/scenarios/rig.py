@@ -414,8 +414,20 @@ class Rig:
 
     # -- setup -----------------------------------------------------------------------------------------------
 
+    def steers_natively(self, driver: Driver) -> bool:
+        """A steer reaches the running turn; on agy only on a live-checked version, else it waits for the next turn."""
+        if driver.harness != "acp":
+            return True
+        from agent_runtime.drivers import acp
+        if driver.name in REAL_ONLY:
+            found = real_binary("agy")
+            version = found[0] if found else ""
+        else:
+            version = json.loads(self.acp_script.read_text()).get("version", "")
+        return version in acp.STEER_TESTED_VERSIONS
+
     def write_acp_script(self, **extra: Any) -> None:
-        script = {"version": "1.5.24", "signed_in": True,
+        script = {"version": "1.6.0", "signed_in": True,
                   "model": {"base_url": self.model.openai_base_url, "api_key": FAKE_KEY}, **extra}
         self.acp_root.mkdir(parents=True, exist_ok=True)
         self.acp_script.write_text(json.dumps(script))

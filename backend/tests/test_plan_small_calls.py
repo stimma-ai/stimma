@@ -96,7 +96,7 @@ def world(tmp_path, monkeypatch):
         return Located(claude_bin, "own", "9.1.0")
 
     async def locate_agy():
-        return Located(agy_bin, "own", "1.5.24")
+        return Located(agy_bin, "own", "1.6.0")
 
     monkeypatch.setattr(claude, "locate", locate_claude)
     monkeypatch.setattr(agy, "locate", locate_agy)

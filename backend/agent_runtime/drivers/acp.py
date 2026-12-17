@@ -121,8 +121,10 @@ log = get_logger(__name__)
 DRIVER = "antigravity"
 PROTOCOL_VERSION = 1
 # agy 1.5.1 serves every ACP client (not only allowlisted editors) and appends
-# a client's system prompt; older versions can't run a Stimma chat.
-MIN_VERSION = (1, 5, 1)
+# a client's system prompt; older versions can't run a Stimma chat. Before 1.5.28,
+# every agy process that started re-ran any turn still in flight in the shared agy
+# folder, including another live chat's (duplicate model calls on the user's plan).
+MIN_VERSION = (1, 5, 28)
 # Versions the live check (tests/harness/agy_live_probe.py) has passed on.
 TESTED_VERSIONS: tuple[str, ...] = ("1.5.24",)
 # Versions on which the live check saw a prompt sent mid-turn steer the running

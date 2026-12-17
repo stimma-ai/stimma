@@ -449,7 +449,7 @@ async def test_tool_free_scoped_acp_attach_skips_mcp(monkeypatch, tmp_path):
             captured_specs.append(spec)
             self.spec = spec
             self.session_id = "acp-fluent-parent"
-            self.version = "1.5.24"
+            self.version = "1.6.0"
             self.store = acp.Store(home=str(tmp_path), owned=True)
             self.account = None
             self.forked = False
