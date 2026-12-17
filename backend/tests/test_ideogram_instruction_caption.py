@@ -487,6 +487,33 @@ async def test_translated_edit_restores_protected_text_and_stays_minified(monkey
     assert 'Ajoute \\"WINTER SALE\\" en haut.' in out
 
 
+async def test_translated_edit_without_a_fluent_scope_still_checks_its_lettering(monkeypatch, no_profile_lists):
+    # A chain step's translated edit runs with no Fluent scope: the writer must still get
+    # the lettering protected, so a caption that drops it is retried, never sent.
+    seen = []
+
+    async def fake_translate(*args, **kwargs):
+        raise AssertionError("translated in the caption writer, not before it")
+
+    async def fake_json(request, session=None):
+        seen.append((request.prompt, request.target_language))
+        token = next(t for t in request.prompt.split() if t.startswith("__VERBATIM_"))
+        caption = json.loads(json.dumps(_CAPTION))
+        desc = f'Ajoute "{token}" en haut.' if len(seen) > 1 else "Ajoute une banderole."
+        caption["instruction_caption"]["content_change_instructions"][0]["desc"] = desc
+        return pe.IdeogramJsonResponse(json_prompt=pe._serialize_instruction_caption(caption))
+
+    monkeypatch.setattr(pp, "_translate_with_verbatim_protection", fake_translate)
+    monkeypatch.setattr(pe, "prompt_to_ideogram_json", fake_json)
+    out = await pp.run_prompt_pipeline(
+        _db(), "add a banner that says [WINTER SALE]",
+        {"autoImprove": {"enabled": True}, "translate": {"enabled": True, "language": "fr"}},
+        model="ideogram-v4.6", model_vendor="ideogram", input_image_count=1, input_media_ids=[11],
+    )
+    assert len(seen) == 2 and all(lang == "French" and "[" not in prompt for prompt, lang in seen)
+    assert 'Ajoute \\"WINTER SALE\\" en haut.' in out
+
+
 def test_verbatim_check_on_an_instruction_caption_needs_no_text_elements():
     segments = [{"placeholder": "__VERBATIM_A__", "original": "OPEN"}]
     caption = json.loads(json.dumps(_CAPTION))
