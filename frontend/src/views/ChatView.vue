@@ -2729,6 +2729,7 @@ const activityGroupInfo = computed(() => {
 // and again after skills change.
 const skillNames = ref({})
 const skillNamesAsked = new Set()
+const skillWritesSeen = new Set()
 function skillName(folder) {
   if (!(folder in skillNames.value) && !skillNamesAsked.has(folder)) {
     skillNamesAsked.add(folder)
@@ -2753,6 +2754,12 @@ function writtenSkills(group) {
     if (typeof path !== 'string') continue
     const match = path.match(/^(?:\.\/)?skills\/([^/]+(?:\/skills\/[^/]+)?)\/SKILL\.md$/)
     if (match) folders.add(match[1])
+    // A newly finished write may have renamed the skill.
+    if (match && !skillWritesSeen.has(item.id)) {
+      skillWritesSeen.add(item.id)
+      skillNamesAsked.delete(match[1])
+      if (match[1] in skillNames.value) skillNames.value = Object.fromEntries(Object.entries(skillNames.value).filter(([k]) => k !== match[1]))
+    }
   }
   return [...folders]
 }
