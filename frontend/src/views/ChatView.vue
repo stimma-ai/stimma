@@ -300,7 +300,7 @@
               <button v-for="folder in writtenSkills(getActivityGroup(item.id))" :key="folder"
                 class="my-1 flex items-center gap-2 rounded-md bg-surface-raised px-3 py-2 text-ctl text-content hover:bg-surface-hover"
                 @click="router.push({ name: 'skills', query: { folder } })">
-                <BookOpenIcon class="h-icon-nav w-icon-nav text-accent" />Open skill · {{ folder.split('/').pop() }}
+                <BookOpenIcon class="h-icon-nav w-icon-nav text-accent" />Open skill · {{ skillName(folder) }}
               </button>
 
               <!-- Expanded timeline -->
@@ -2724,6 +2724,19 @@ const activityGroupInfo = computed(() => {
 
   return map
 })
+
+// Skill links name the skill, not its folder: look up each new folder once.
+const skillNames = ref({})
+const skillNamesAsked = new Set()
+function skillName(folder) {
+  if (!(folder in skillNames.value) && !skillNamesAsked.has(folder)) {
+    skillNamesAsked.add(folder)
+    axios.get(getApiBase() + '/skills').then(({ data }) => {
+      skillNames.value = Object.fromEntries(data.filter(s => s.files_path).map(s => [s.files_path, s.name]))
+    }).catch(() => {})
+  }
+  return skillNames.value[folder] || folder.split('/').pop()
+}
 
 function writtenSkills(group) {
   const folders = new Set<string>()

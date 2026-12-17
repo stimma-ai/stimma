@@ -2952,6 +2952,7 @@ class StimpackResponse(BaseModel):
     marketplace_author: str | None = None  # marketplace author username
     marketplace_author_avatar_key: str | None = None
     skills: list[SkillResponse] = []
+    personal_skill: bool = False  # one personal skill, managed on the Skills page
 
 
 class StimpackDetailResponse(StimpackResponse):
@@ -3000,6 +3001,19 @@ def _stimpack_info_to_response(s) -> StimpackResponse:
         marketplace_author=s.marketplace.author if s.marketplace else None,
         marketplace_author_avatar_key=s.marketplace.author_avatar_key if s.marketplace and s.marketplace.author_avatar_key else None,
         skills=[_skill_info_to_response(sk) for sk in s.skills],
+        personal_skill=_is_personal_skill_pack(s),
+    )
+
+
+def _is_personal_skill_pack(s) -> bool:
+    """A local pack that only holds one skill: the Skills page owns it."""
+    import skill_workspace as ws
+
+    return (
+        s.tier == "local"
+        and not getattr(s, "is_dev", False)
+        and len(s.skills) == 1
+        and ws.single_skill_folder(s.dir_path, s.skills[0].dir_path) is not None
     )
 
 
