@@ -390,7 +390,8 @@ def create(profile, source=None):
                 and not any(s.slug == slug and s.is_local for s in catalog(profile)),
                 "A personal skill with this name already exists",
             )
-            tree = {p: v for p, v in scan(original.dir_path).items() if editable(p)}
+            full = scan(original.dir_path)
+            tree = {p: v for p, v in full.items() if editable(p)}
         else:
             slug = name
             tree = {
@@ -408,7 +409,38 @@ def create(profile, source=None):
             materialize(folder, tree)
             staged.rename(packs / name)
         sp._invalidate_cache(profile)
-        return name + "/" + slug if source else name
+        key = name + "/" + slug if source else name
+        if source:
+            stamp = {"source": source, "version": version(full)}
+            update(profile, lambda data: data.setdefault("copies", {}).__setitem__(key, stamp))
+        return key
+
+
+def original_updated(stamp, skills):
+    """The shipped skill this personal copy came from has changed since the copy."""
+    original = next(
+        (s for s in skills if stamp and s.qualified_name == stamp["source"]), None
+    )
+    if original is None:
+        return False
+    try:
+        return version(scan(original.dir_path)) != stamp["version"]
+    except (HTTPException, OSError):
+        return False
+
+
+def keep_copy(profile, key):
+    """The user has seen the updated original and keeps their copy."""
+    lookup(profile, key, True)
+    stamp = settings(profile).get("copies", {}).get(key)
+    require(stamp is not None, "This skill has no original")
+    current = version(scan(lookup(profile, stamp["source"]).dir_path))
+    update(
+        profile,
+        lambda data: data.setdefault("copies", {}).__setitem__(
+            key, dict(stamp, version=current)
+        ),
+    )
 
 
 def toggle(profile, key, enabled):
@@ -450,25 +482,96 @@ def archive(profile, key, token):
             not (folder / "stimpack.json").exists() or folder.parent.name == "skills",
             "Remove this multi-resource pack in Settings",
         )
-        if (
-            folder.parent.name == "skills"
-            and re.fullmatch(r"personal-[0-9a-f]{10}", folder.parent.parent.name)
-            and {p.name for p in folder.parent.parent.iterdir()}
-            == {"skills", "stimpack.json"}
-            and list(folder.parent.iterdir()) == [folder]
-        ):
-            folder = folder.parent.parent
-        sp._archive_path(folder, profile, "deleted-skill")
+        folder = single_skill_folder(folder.parent.parent, folder) or folder
+        packs = sp.get_user_stimpacks_dir(profile)
+        place = (
+            folder.relative_to(packs).as_posix() if folder.is_relative_to(packs) else None
+        )
+        dest = sp._archive_path(folder, profile, "deleted-skill")
+        kept = {}
 
         def forget(data):
-            data.get("chats", {}).pop(key, None)
+            kept.update(
+                chats=data.get("chats", {}).pop(key, None),
+                copy=data.get("copies", {}).pop(key, None),
+                disabled=key in data.get("disabled", []),
+            )
             data["disabled"] = [
                 name for name in data.get("disabled", []) if name != key
             ]
 
         update(profile, forget)
+        (dest.parent / (dest.name + ".skill.json")).write_text(
+            json.dumps(dict(kept, key=key, place=place)), "utf-8"
+        )
         shutil.rmtree(cache(profile, key), ignore_errors=True)
         sp._invalidate_cache(profile)
+        return dest.relative_to(sp._archive_root(profile)).as_posix()
+
+
+def unarchive(profile, token):
+    """Put a just-deleted skill back where it was, with its chats and state."""
+    from agent.v2 import stimpacks as sp
+
+    with LOCK, sp._install_lock:
+        root = sp._archive_root(profile).resolve()
+        source = (root / token).resolve()
+        require(
+            source.is_relative_to(root)
+            and source.parent.parent == root
+            and source.parent.name.startswith("deleted-skill-")
+            and source.is_dir(),
+            "Nothing to restore",
+            404,
+        )
+        record = source.parent / (source.name + ".skill.json")
+        try:
+            kept = json.loads(record.read_text("utf-8"))
+        except (OSError, ValueError):
+            require(False, "Nothing to restore", 404)
+        require(bool(kept.get("place")), "Nothing to restore", 404)
+        packs = sp.get_user_stimpacks_dir(profile)
+        target = (packs / kept["place"]).resolve()
+        require(target.is_relative_to(packs.resolve()), "Invalid skill path")
+        require(not target.exists(), "A skill already uses this name", 409)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(source), str(target))
+        record.unlink(missing_ok=True)
+        try:
+            source.parent.rmdir()
+        except OSError:
+            pass
+        key = kept["key"]
+
+        def remember(data):
+            if kept.get("chats"):
+                data.setdefault("chats", {})[key] = kept["chats"]
+            if kept.get("copy"):
+                data.setdefault("copies", {})[key] = kept["copy"]
+            if kept.get("disabled"):
+                data["disabled"] = sorted(set(data.get("disabled", [])) | {key})
+
+        update(profile, remember)
+        sp._invalidate_cache(profile)
+        return key
+
+
+def single_skill_folder(pack, skill):
+    """The folder that holds exactly one skill: the skill itself, or a copy's pack."""
+    if pack == skill:
+        return None if (skill / "stimpack.json").exists() else skill
+    try:
+        if (
+            skill.parent.name == "skills"
+            and skill.parent.parent == pack
+            and re.fullmatch(r"personal-[0-9a-f]{10}", pack.name)
+            and {p.name for p in pack.iterdir()} == {"skills", "stimpack.json"}
+            and list(skill.parent.iterdir()) == [skill]
+        ):
+            return pack
+    except OSError:
+        pass
+    return None
 
 
 def link(profile, key, chat_id, created=False):

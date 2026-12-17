@@ -121,6 +121,78 @@ async def test_copy_and_switch(client, tmp_path, monkeypatch):
     (copy / "link").unlink()
 
 
+async def test_copy_tracks_original_and_delete_can_be_undone(
+    client, tmp_path, monkeypatch
+):
+    from agent.v2 import stimpacks as sp
+
+    pack = tmp_path / "redo"
+    skill = pack / "skills" / "press-redo"
+    skill.mkdir(parents=True)
+    (pack / "stimpack.json").write_text(json.dumps({"name": "redo"}))
+    (skill / "SKILL.md").write_text("---\nname: press-redo\n---\nProof")
+    monkeypatch.setattr(sp, "_dev_stimpacks_dir", lambda: tmp_path)
+    key = (
+        await client.post("/api/skills", json={"source": "redo/press-redo"})
+    ).json()["key"]
+
+    async def mine():
+        return next(
+            (s for s in (await client.get("/api/skills")).json() if s["key"] == key),
+            None,
+        )
+
+    async def edit(action, version=""):
+        response = await client.post(
+            "/api/skills/edit", json=dict(key=key, version=version, action=action)
+        )
+        response.raise_for_status()
+        return response.json()
+
+    copy = await mine()
+    assert not copy["original_updated"] and copy["edited"]
+    personal = {
+        p["name"]: p["personal_skill"]
+        for p in (await client.get("/api/settings/stimpacks")).json()
+    }
+    assert personal[key.split("/")[0]] is True
+    imported = sp.get_user_stimpacks_dir("default") / "imported-note"
+    imported.mkdir()
+    (imported / "stimpack.json").write_text(json.dumps({"name": "imported-note"}))
+    (imported / "SKILL.md").write_text("---\nname: imported-note\n---\nNote")
+    sp._invalidate_cache("default")
+    personal = {
+        p["name"]: p["personal_skill"]
+        for p in (await client.get("/api/settings/stimpacks")).json()
+    }
+    assert personal["imported-note"] is False
+
+    (skill / "SKILL.md").write_text("---\nname: press-redo\n---\nProof, revised")
+    sp._invalidate_cache("default")
+    assert (await mine())["original_updated"]
+    await edit("keep")
+    assert not (await mine())["original_updated"]
+
+    (skill / "SKILL.md").write_text("---\nname: press-redo\n---\nProof, again")
+    sp._invalidate_cache("default")
+    await edit("disable")
+    version = (await client.get("/api/skills/tree", params={"key": key})).json()[
+        "version"
+    ]
+    token = (await edit("delete", version))["restore"]
+    assert await mine() is None
+    response = await client.post("/api/skills/restore", json={"restore": token})
+    assert response.json()["key"] == key
+    restored = await mine()
+    assert restored["original_updated"] and not restored["enabled"]
+    assert (
+        await client.post("/api/skills/restore", json={"restore": token})
+    ).status_code == 404
+    assert (
+        await client.post("/api/skills/restore", json={"restore": "../x"})
+    ).status_code == 404
+
+
 async def test_ordinary_chat_creates_then_edits_skill(
     client, db_session, tmp_path, monkeypatch
 ):

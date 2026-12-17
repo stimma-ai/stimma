@@ -200,7 +200,7 @@
 
               <!-- Developer Section -->
               <template v-else-if="activeSection === 'stimpacks'">
-                <StimpacksSection />
+                <StimpacksSection @close-settings="close" />
               </template>
               <template v-else-if="activeSection === 'developer'">
                 <DeveloperSection

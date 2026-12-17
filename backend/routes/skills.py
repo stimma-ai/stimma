@@ -25,6 +25,14 @@ def library():
     profile = get_current_profile()
     skills = ws.catalog(profile)
     active = {s.qualified_name for s in sp.list_skills(profile)}
+    copies = ws.settings(profile).get("copies", {})
+
+    def edited(s):
+        try:
+            return s.dir_path.stat().st_mtime
+        except OSError:
+            return None
+
     return [
         dict(
             key=s.qualified_name,
@@ -34,6 +42,9 @@ def library():
             pack=s.pack_display_name,
             enabled=s.qualified_name in active,
             testable=s.environments.chat,
+            edited=edited(s),
+            original=(copies.get(s.qualified_name) or {}).get("source"),
+            original_updated=ws.original_updated(copies.get(s.qualified_name), skills),
             files_path=s.dir_path.relative_to(
                 sp.get_user_stimpacks_dir(profile)
             ).as_posix()
@@ -113,7 +124,7 @@ class Operation(BaseModel):
 class Edit(BaseModel):
     key: str
     version: str
-    action: Literal["edit", "undo", "redo", "enable", "disable", "delete"] = "edit"
+    action: Literal["edit", "undo", "redo", "enable", "disable", "delete", "keep"] = "edit"
     changes: list[Operation] = Field(default_factory=list, max_length=ws.MAX_ENTRIES)
 
 
@@ -124,7 +135,9 @@ def edit(request: Edit):
     if request.action in ("enable", "disable"):
         ws.toggle(profile, key, request.action == "enable")
     elif request.action == "delete":
-        ws.archive(profile, key, request.version)
+        return {"ok": True, "restore": ws.archive(profile, key, request.version)}
+    elif request.action == "keep":
+        ws.keep_copy(profile, key)
     else:
         _, tree, _ = load(profile, key, True)
         for op in request.changes:
@@ -145,6 +158,15 @@ def edit(request: Edit):
             {"undo": "past", "redo": "future"}.get(request.action),
         )
     return {"ok": True}
+
+
+class Restore(BaseModel):
+    restore: str
+
+
+@router.post("/restore")
+def restore(request: Restore):
+    return {"key": ws.unarchive(get_current_profile(), request.restore)}
 
 
 @router.get("/chats")

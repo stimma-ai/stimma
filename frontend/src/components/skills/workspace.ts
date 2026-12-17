@@ -11,6 +11,9 @@ export interface Skill {
   testable: boolean
   other: string | null
   files_path: string | null
+  edited: number | null
+  original: string | null
+  original_updated: boolean
 }
 
 export type Entry = { path: string; folder: boolean; size: number }

@@ -63,6 +63,8 @@ export interface Stimpack {
   marketplace_author: string | null
   marketplace_author_avatar_key: string | null
   skills: Skill[]
+  /** One personal skill: the Skills page manages it, not Settings. */
+  personal_skill?: boolean
 }
 
 /** A user's own version of a built-in skill; it replaces the built-in one. */

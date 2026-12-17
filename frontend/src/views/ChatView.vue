@@ -300,7 +300,7 @@
               <button v-for="folder in writtenSkills(getActivityGroup(item.id))" :key="folder"
                 class="my-1 flex items-center gap-2 rounded-md bg-surface-raised px-3 py-2 text-ctl text-content hover:bg-surface-hover"
                 @click="router.push({ name: 'skills', query: { folder } })">
-                <BookOpenIcon class="h-icon-nav w-icon-nav text-accent" />Open skill · {{ folder.split('/').pop() }}
+                <BookOpenIcon class="h-icon-nav w-icon-nav text-accent" />Open skill · {{ skillName(folder) }}
               </button>
 
               <!-- Expanded timeline -->
@@ -2725,6 +2725,30 @@ const activityGroupInfo = computed(() => {
   return map
 })
 
+// Skill links name the skill, not its folder: look up each new folder once,
+// and again after skills change.
+const skillNames = ref({})
+const skillNamesAsked = new Set()
+const skillWritesSeen = new Set()
+let skillNamesTicket = 0
+function skillName(folder) {
+  if (!(folder in skillNames.value) && !skillNamesAsked.has(folder)) {
+    skillNamesAsked.add(folder)
+    const ticket = ++skillNamesTicket
+    axios.get(getApiBase() + '/skills').then(({ data }) => {
+      if (ticket !== skillNamesTicket) return
+      skillNames.value = Object.fromEntries(data.filter(s => s.files_path).map(s => [s.files_path, s.name]))
+    }).catch(() => { skillNamesAsked.delete(folder) })
+  }
+  return skillNames.value[folder] || folder.split('/').pop()
+}
+function forgetSkillNames() {
+  skillNames.value = {}
+  skillNamesAsked.clear()
+}
+window.addEventListener('stimpacks-changed', forgetSkillNames)
+onUnmounted(() => window.removeEventListener('stimpacks-changed', forgetSkillNames))
+
 function writtenSkills(group) {
   const folders = new Set<string>()
   for (const item of group.items) {
@@ -2733,6 +2757,12 @@ function writtenSkills(group) {
     if (typeof path !== 'string') continue
     const match = path.match(/^(?:\.\/)?skills\/([^/]+(?:\/skills\/[^/]+)?)\/SKILL\.md$/)
     if (match) folders.add(match[1])
+    // A newly finished write may have renamed the skill.
+    if (match && !skillWritesSeen.has(item.id)) {
+      skillWritesSeen.add(item.id)
+      skillNamesAsked.delete(match[1])
+      if (match[1] in skillNames.value) skillNames.value = Object.fromEntries(Object.entries(skillNames.value).filter(([k]) => k !== match[1]))
+    }
   }
   return [...folders]
 }

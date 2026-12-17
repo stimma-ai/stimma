@@ -9,7 +9,6 @@ import PageHeader from '../components/ui/PageHeader.vue'
 import SearchField from '../components/ui/SearchField.vue'
 import SegmentedControl from '../components/ui/SegmentedControl.vue'
 import Toggle from '../components/ui/Toggle.vue'
-import ConfirmDialog from '../components/ui/ConfirmDialog.vue'
 import ReadOnlyCode from '../components/viewers/ReadOnlyCode.vue'
 import AppImage from '../components/media/AppImage.vue'
 import SkillConversation from '../components/skills/SkillConversation.vue'
@@ -21,6 +20,8 @@ import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 
 const route = useRoute()
+const dateFormat = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
+const day = (seconds: number) => dateFormat.format(new Date(seconds * 1000))
 const router = useRouter()
 const skills = ref<Skill[]>([])
 const skill = computed(() => skills.value.find(s => s.key === route.query.skill))
@@ -46,13 +47,12 @@ const working = ref(false)
 const sending = ref(false)
 const locked = computed(() => working.value || sending.value)
 const errorText = ref('')
-const confirmDelete = ref(false)
 const drawer = ref(false)
 const image = ref('')
 const markdown = computed(() => {
-  let text = (source.value || '').replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '')
-  const heading = text.match(/^# (.+)\r?\n/)
-  if (file.value === root && heading?.[1].trim() === skill.value?.name) text = text.slice(heading[0].length)
+  let text = (source.value || '').replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '').replace(/^\s+/, '')
+  const heading = text.match(/^# (.+)(?:\r?\n|$)/)
+  if (file.value === root && heading?.[1].trim().toLowerCase() === skill.value?.name.trim().toLowerCase()) text = text.slice(heading[0].length)
   return DOMPurify.sanitize(marked.parse(text, { async: false }), {
     ALLOWED_TAGS: ['p','h1','h2','h3','h4','pre','code','strong','em','ul','ol','li','blockquote','br','table','thead','tr','th','tbody','td','hr'],
     ALLOWED_ATTR: [],
@@ -126,7 +126,6 @@ watch(() => route.fullPath, () => {
   tree.value = undefined
   clearFile()
   drawer.value = false
-  confirmDelete.value = false
   refresh(root)
 }, { immediate: true })
 onActivated(() => { if (!editing.value && !locked.value && route.name === 'skills') refresh() })
@@ -158,17 +157,45 @@ function create(from?: string) {
 }
 function edit(changes: Change[], next = file.value, action = 'edit', key = skill.value!.key) {
   run(async () => {
-    await axios.post(endpoint() + '/edit', { key, version: tree.value?.version || '', changes, action })
+    const { data } = await axios.post(endpoint() + '/edit', { key, version: tree.value?.version || '', changes, action })
     catalogChanged()
     if (action === 'delete') {
+      const name = skills.value.find(s => s.key === key)?.name || 'skill'
+      const original = landing
+      landing = undefined
       working.value = false
-      navigate()
+      let undone = false
+      let enabling: Promise<unknown> = Promise.resolve()
+      if (data?.restore) addToast(`Deleted ${name}`, 'info', 8000, { label: 'Undo', onClick: () => { undone = true; enabling.finally(() => restore(data.restore)) } })
+      if (original && skills.value.find(s => s.key === original)?.enabled === false) {
+        enabling = axios.post(endpoint() + '/edit', { key: original, version: '', changes: [], action: 'enable' })
+        await enabling
+      }
+      if (!undone) navigate(original)
+    } else if (action === 'keep') {
+      await refresh()
     } else {
       editing.value = false
       await refresh(next)
       if (changes.length === 1 && changes[0].op === 'add' && changes[0].content === '') editing.value = true
     }
   })
+}
+// A copy's original: the recorded source, or by name for copies made before sources were recorded.
+function originalOf(item: Skill) {
+  return skills.value.find(s => s.key === (item.original ?? item.other))
+}
+async function restore(token: string) {
+  try {
+    const { data } = await axios.post(endpoint() + '/restore', { restore: token })
+    catalogChanged()
+    navigate(data.key)
+  } catch (error) { failure(error) }
+}
+let landing: string | undefined
+function remove(next?: string | null) {
+  landing = next || undefined
+  edit([], root, 'delete')
 }
 function toggle(item: Skill) {
   edit([], file.value, item.enabled ? 'disable' : 'enable', item.key)
@@ -191,7 +218,7 @@ function testSkill() {
   <div class="flex h-full flex-col bg-base text-content">
     <PageHeader :rule="false">
       <template #title>
-        <span v-if="!skill">Skills</span>
+        <span v-if="!skill" class="compact:hidden">Skills</span>
         <span v-else class="flex items-center gap-2">
           <button class="flex items-center gap-1 font-sans text-ctl font-normal text-content-secondary hover:text-content" @click="navigate()">
             <ChevronLeftIcon class="size-4" />Skills
@@ -205,7 +232,7 @@ function testSkill() {
           <Button v-if="skill.testable && skill.enabled" size="sm" variant="secondary" :disabled="locked || editing" @click="testSkill()">
             <PlayIcon class="size-4"/>Test<span class="hidden sm:inline"> skill</span>
           </Button>
-          <IconButton v-if="skill.personal" title="Delete skill" aria-label="Delete skill" :disabled="locked || editing || !tree" @click="confirmDelete = true"><TrashIcon class="h-icon-nav w-icon-nav"/></IconButton>
+          <IconButton v-if="skill.personal" title="Delete skill" aria-label="Delete skill" :disabled="locked || editing || !tree" @click="remove()"><TrashIcon class="h-icon-nav w-icon-nav"/></IconButton>
         </template>
       </template>
     </PageHeader>
@@ -229,8 +256,9 @@ function testSkill() {
                 <span class="rounded-md bg-surface-raised p-2.5 text-content-secondary"><BookOpenIcon class="size-5"/></span>
                 <span class="min-w-0">
                   <span class="text-sm font-medium group-hover:text-accent">{{ item.name }}</span>
-                  <span v-if="item.other" class="ml-2 text-xs text-selection">{{ item.personal ? 'Copied from ' + skills.find(s => s.key === item.other)?.pack : skills.find(s => s.key === item.other)?.enabled ? 'Using personal copy' : 'Personal copy available' }}</span>
+                  <span v-if="item.other" class="ml-2 text-xs text-selection">{{ item.personal ? (item.original_updated ? 'Original updated' : (originalOf(item) ? 'Copied from ' + originalOf(item)!.pack : 'Personal copy')) : skills.find(s => s.key === item.other)?.enabled ? 'Using personal copy' : 'Personal copy available' }}</span>
                   <span class="mt-0.5 line-clamp-2 text-ctl text-content-secondary">{{ item.description }}</span>
+                  <span v-if="item.personal && item.edited" class="mt-0.5 block text-xs text-content-tertiary">Edited {{ day(item.edited) }}</span>
                 </span>
               </button>
               <Toggle :label="'Enable ' + item.name" :model-value="item.enabled" :disabled="locked" @update:model-value="toggle(item)"/>
@@ -249,8 +277,8 @@ function testSkill() {
             <Toggle :model-value="skill.enabled" :disabled="locked || editing" label="Enable skill" @update:model-value="toggle(skill)" />
           </div>
           <div>{{ skill.personal ? 'Personal · This profile' : skill.pack }}</div>
-          <button v-if="skill.other" class="text-left text-accent hover:underline" @click="navigate(skill.other)">{{ skill.personal ? 'View original' : 'Open personal copy' }}</button>
-          <div>Edited <span class="font-mono">{{ new Date(tree.edited * 1000).toLocaleDateString() }}</span></div>
+          <button v-if="skill.personal ? originalOf(skill) : skill.other" class="text-left text-accent hover:underline" @click="navigate(skill.personal ? originalOf(skill)!.key : skill.other!)">{{ skill.personal ? 'View original' : 'Open personal copy' }}</button>
+          <div>Edited {{ day(tree.edited) }}</div>
         </div>
       </aside>
       <section class="mx-auto min-w-0 max-w-4xl flex-1 flex-col px-page sm:flex" :class="drawer ? 'hidden' : 'flex'">
@@ -266,6 +294,12 @@ function testSkill() {
             <IconButton :disabled="locked || !tree.redo" title="Redo" aria-label="Redo" @click="edit([],file,'redo')"><ArrowUturnRightIcon class="size-4"/></IconButton>
             <SegmentedControl v-if="source !== null" model-value="preview" :options="[{value:'preview', label:'Preview'}, {value:'edit', label:'Edit', disabled:locked}]" @update:model-value="editing = $event === 'edit'"/>
           </template>
+        </div>
+        <div v-if="skill.personal && skill.original_updated && skill.original" class="mb-4 flex flex-wrap items-center gap-3 rounded-lg bg-surface p-3 text-ctl text-content-secondary">
+          <span class="min-w-32 flex-1">{{ skills.find(s => s.key === skill!.original)?.pack }} updated the original since you copied it.</span>
+          <Button size="sm" variant="secondary" @click="navigate(skill.original!)">View original</Button>
+          <Button size="sm" variant="secondary" :disabled="locked || editing" @click="remove(skill.original)">Use original</Button>
+          <Button size="sm" variant="ghost" :disabled="locked || editing" @click="edit([], file, 'keep')">Keep mine</Button>
         </div>
         <div v-if="!skill.personal" class="mb-4 flex flex-wrap items-center gap-3 rounded-lg bg-surface p-3 text-ctl text-content-secondary">
           <span class="min-w-32 flex-1">{{ skill.other ? skill.pack : 'Copying enables your copy and disables this version.' }}</span>
@@ -287,6 +321,5 @@ function testSkill() {
         <SkillConversation v-if="skill.personal" :key="skill.key" :skill="skill" :version="tree.version" :focus="file" :disabled="working || editing" @busy="sending = $event" @changed="catalogChanged(); refresh()"/>
       </section>
     </div>
-    <ConfirmDialog :show="confirmDelete" title="Delete personal skill?" :message="skill?.name" confirm-label="Delete" danger @cancel="confirmDelete=false" @confirm="confirmDelete=false; edit([],root,'delete')" />
   </div>
 </template>
