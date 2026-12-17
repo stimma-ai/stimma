@@ -1047,7 +1047,12 @@ async def _apply_generation_prompt_pipeline(
     # Trigger words for every LoRA this run uses, at the front when missing (Fluent and
     # Direct; never Raw, and never inside a structured format). Only when no model wrote
     # the prompt: the improver works them in itself, a phrase in its own words.
-    structured = ctx["mode"] == "minimax-h3" or (ctx["mode"] in ("ideogram", "ideogram-edit") and enhance_on)
+    # An Ideogram JSON caption reused with Enhance off is structured too: a trigger word in
+    # front of it would make it invalid JSON.
+    from routes.prompt_enhancement import _looks_like_ideogram_json
+    ideogram_mode = ctx["mode"] in ("ideogram", "ideogram-edit")
+    reused_caption = isinstance(updated.get("prompt"), str) and _looks_like_ideogram_json(updated["prompt"])
+    structured = ctx["mode"] == "minimax-h3" or (ideogram_mode and (enhance_on or reused_caption))
     model_wrote = (outcome or {}).get("improved") == "true"
     if not raw and add_triggers and not structured and not model_wrote and isinstance(updated.get("prompt"), str):
         updated["prompt"] = prepend_missing_triggers(updated["prompt"], await lora_context_for(tool_id, updated, profile_id))

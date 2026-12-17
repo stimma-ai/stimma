@@ -1905,9 +1905,10 @@ async def run_prompt_pipeline(
     # H3 Base's Context-IR field names and prose must remain English; the H3
     # enhancer itself preserves dialogue/lyrics and visible text in their source
     # language. A generic translation pass would corrupt that required schema.
-    # When scoped to a Fluent session with Ideogram JSON, translation is folded
-    # into the Ideogram JSON throwaway fork in step 5 instead of running twice.
-    combine_json_translate = bool(effective_scope_key) and ideogram_json_mode and wants_translate
+    # With Ideogram JSON, translation is folded into the caption writer in step 5
+    # (a throwaway fork when scoped to a Fluent session) instead of running twice,
+    # so the writer gets [verbatim] text protected and its lettering is checked.
+    combine_json_translate = ideogram_json_mode and wants_translate
     if wants_translate and not translated_already and not combine_json_translate:
         try:
             from prompt_stage import say

@@ -232,6 +232,12 @@ _WHOLE_IMAGE = {
     {**_WHOLE_IMAGE, "compositional_deconstruction": {"elements": []}},
     {**_WHOLE_IMAGE, "compositional_deconstruction": {"background": "snow"}},
     {**_WHOLE_IMAGE, "compositional_deconstruction": {"background": "snow", "elements": "a fox"}},
+    {**_WHOLE_IMAGE, "compositional_deconstruction": {"background": "snow", "elements": ["SALE"]}},
+    {**_WHOLE_IMAGE, "compositional_deconstruction": {"background": "snow", "elements": [{"desc": "A fox."}]}},
+    {**_WHOLE_IMAGE, "compositional_deconstruction": {"background": "snow",
+                                                      "elements": [{"type": "text", "desc": "Bold title."}]}},
+    {**_WHOLE_IMAGE, "compositional_deconstruction": {"background": "snow",
+                                                      "elements": [{"type": "text", "text": " ", "desc": "Title."}]}},
     ["not", "an", "object"],
 ])
 def test_a_caption_of_the_whole_image_missing_its_structure_is_unusable(bad):
@@ -478,6 +484,33 @@ async def test_translated_edit_restores_protected_text_and_stays_minified(monkey
         target_language="French", db=_db(), input_image_count=1, input_media_ids=[11],
     )
     assert out.startswith('{"instruction_caption":{')
+    assert 'Ajoute \\"WINTER SALE\\" en haut.' in out
+
+
+async def test_translated_edit_without_a_fluent_scope_still_checks_its_lettering(monkeypatch, no_profile_lists):
+    # A chain step's translated edit runs with no Fluent scope: the writer must still get
+    # the lettering protected, so a caption that drops it is retried, never sent.
+    seen = []
+
+    async def fake_translate(*args, **kwargs):
+        raise AssertionError("translated in the caption writer, not before it")
+
+    async def fake_json(request, session=None):
+        seen.append((request.prompt, request.target_language))
+        token = next(t for t in request.prompt.split() if t.startswith("__VERBATIM_"))
+        caption = json.loads(json.dumps(_CAPTION))
+        desc = f'Ajoute "{token}" en haut.' if len(seen) > 1 else "Ajoute une banderole."
+        caption["instruction_caption"]["content_change_instructions"][0]["desc"] = desc
+        return pe.IdeogramJsonResponse(json_prompt=pe._serialize_instruction_caption(caption))
+
+    monkeypatch.setattr(pp, "_translate_with_verbatim_protection", fake_translate)
+    monkeypatch.setattr(pe, "prompt_to_ideogram_json", fake_json)
+    out = await pp.run_prompt_pipeline(
+        _db(), "add a banner that says [WINTER SALE]",
+        {"autoImprove": {"enabled": True}, "translate": {"enabled": True, "language": "fr"}},
+        model="ideogram-v4.6", model_vendor="ideogram", input_image_count=1, input_media_ids=[11],
+    )
+    assert len(seen) == 2 and all(lang == "French" and "[" not in prompt for prompt, lang in seen)
     assert 'Ajoute \\"WINTER SALE\\" en haut.' in out
 
 
