@@ -21,6 +21,7 @@
     <div v-else class="w-full h-full flex flex-col items-center justify-center gap-2 text-content-muted">
       <Spinner
         v-if="status === 'processing'"
+        :class="timeLeftLabel ? 'narrow:hidden' : ''"
         size="md"
         :hue="spinnerHue('running')"
       />
@@ -49,6 +50,14 @@
         class="absolute inset-0 animate-shimmer bg-gradient-to-r from-transparent via-blue-400/50 to-transparent bg-[length:300%_100%]"
       ></span>
     </div>
+
+    <!-- Time left, once the run has gone long enough to tell. The phone's
+         strip hides its tiles' text; this one fact stays, without the word, in
+         the spinner's place. -->
+    <TileChip
+      v-if="timeLeftLabel && (status === 'processing' || status === 'enhancing')"
+      class="absolute bottom-1.5 left-1.5 z-chrome pointer-events-none compact:!inline-flex narrow:bottom-auto narrow:left-1/2 narrow:top-1/2 narrow:-translate-x-1/2 narrow:-translate-y-1/2"
+    >{{ timeLeftLabel }}<span class="narrow:hidden">left</span></TileChip>
 
     <!-- Forming, not finished: a softly pulsing status hairline frames the
          tile the whole time it's live — the cue for why this item doesn't
@@ -92,6 +101,8 @@ import { computed, reactive } from 'vue'
 import Spinner from '../ui/Spinner.vue'
 import ActionMenu from '../ActionMenu.vue'
 import LivePreviewImage from './LivePreviewImage.vue'
+import TileChip from '../media/TileChip.vue'
+import { formatTimeLeft } from '../../utils/runTime'
 import { dotClass, ringClass, spinnerHue } from '../../utils/statusColors'
 
 const props = withDefaults(defineProps<{
@@ -116,6 +127,8 @@ const props = withDefaults(defineProps<{
   /** Preview-capable tool that hasn't produced its first frame yet: the
       reported fraction is a floor, not real progress, so hide it. */
   awaitingFirstPreview?: boolean
+  /** Seconds left on the run, once it can be estimated. */
+  timeLeft?: number | null
 }>(), {
   status: 'processing',
   aspect: null,
@@ -135,6 +148,8 @@ const shownProgress = computed(() => {
   if (props.awaitingFirstPreview) return null
   return props.progress
 })
+
+const timeLeftLabel = computed(() => formatTimeLeft(props.timeLeft))
 
 const menu = reactive({ visible: false, x: 0, y: 0 })
 const menuActions = computed(() => [

@@ -1,3 +1,4 @@
+import { estimateTimeLeft } from '../utils/runTime'
 import { isVersionJob } from './useSaveAsVersion'
 import { mobileRecoveryEnabled } from './useMobileRecovery.js'
 import { sharedRead } from '../utils/sharedRead.js'
@@ -71,6 +72,8 @@ export function useGenerationJobs(options = {}) {
   })
   const mediaMarkers = ref({})
   const mediaGenerationTimes = ref({})
+  // A video or audio result's length in seconds, by media id.
+  const mediaDurations = ref({})
   const availableMarkers = ref([])
   const dismissedJobs = ref(new Set())
   const failedMediaLoads = ref(new Set())
@@ -286,6 +289,9 @@ export function useGenerationJobs(options = {}) {
             [mediaId]: response.data.markers
           }
         }
+        if (response.data.duration) {
+          mediaDurations.value = { ...mediaDurations.value, [mediaId]: response.data.duration }
+        }
         // Extract generation time from generation_metadata JSON
         if (response.data.generation_metadata) {
           try {
@@ -365,6 +371,7 @@ export function useGenerationJobs(options = {}) {
         mediaData.value = {}
         mediaMarkers.value = {}
         mediaGenerationTimes.value = {}
+        mediaDurations.value = {}
         failedMediaLoads.value = new Set()
         dismissedJobs.value = new Set()
         dismissedBatches.value = new Set()
@@ -432,6 +439,10 @@ export function useGenerationJobs(options = {}) {
 
           if (job.result_generation_time) {
             mediaGenerationTimes.value[job.result_media_id] = job.result_generation_time
+          }
+
+          if (job.result_duration) {
+            mediaDurations.value[job.result_media_id] = job.result_duration
           }
         }
       }
@@ -524,6 +535,10 @@ export function useGenerationJobs(options = {}) {
 
     const prev = jobProgress.value[job_id]
     const previewUrl = prev?.previewUrl || null
+    // Time left: measured from the first report of real work (past model
+    // load), so the estimate is the run's own pace.
+    const now = Date.now()
+    const anchor = prev?.anchor || (progress > 0 ? { t: now, p: progress } : null)
     // Progress/stage apply immediately; the frame swaps in only once decoded.
     jobProgress.value = {
       ...jobProgress.value,
@@ -531,6 +546,8 @@ export function useGenerationJobs(options = {}) {
         progress,
         stage,
         previewUrl,
+        anchor,
+        timeLeft: estimateTimeLeft(anchor, progress, now),
       },
     }
 
@@ -813,6 +830,7 @@ export function useGenerationJobs(options = {}) {
       const nextData = { ...mediaData.value }
       const nextMarkers = { ...mediaMarkers.value }
       const nextTimes = { ...mediaGenerationTimes.value }
+      const nextDurations = { ...mediaDurations.value }
       const nextHasAlpha = { ...mediaHasAlpha.value }
       let mapsChanged = false
 
@@ -822,6 +840,7 @@ export function useGenerationJobs(options = {}) {
         if (mediaId in nextData) { delete nextData[mediaId]; mapsChanged = true }
         if (mediaId in nextMarkers) { delete nextMarkers[mediaId]; mapsChanged = true }
         if (mediaId in nextTimes) { delete nextTimes[mediaId]; mapsChanged = true }
+        if (mediaId in nextDurations) { delete nextDurations[mediaId]; mapsChanged = true }
         if (mediaId in nextHasAlpha) { delete nextHasAlpha[mediaId]; mapsChanged = true }
       }
 
@@ -830,6 +849,7 @@ export function useGenerationJobs(options = {}) {
         mediaData.value = nextData
         mediaMarkers.value = nextMarkers
         mediaGenerationTimes.value = nextTimes
+        mediaDurations.value = nextDurations
         mediaHasAlpha.value = nextHasAlpha
       }
     }
@@ -1284,6 +1304,7 @@ export function useGenerationJobs(options = {}) {
     delete mediaData.value[mediaId]
     delete mediaMarkers.value[mediaId]
     delete mediaGenerationTimes.value[mediaId]
+    delete mediaDurations.value[mediaId]
   }
 
   // Add a pending job (shown while enhancing prompt via LLM). `label` replaces the
@@ -1681,6 +1702,7 @@ export function useGenerationJobs(options = {}) {
     mediaHasAlpha,
     mediaMarkers,
     mediaGenerationTimes,
+    mediaDurations,
     availableMarkers,
     dismissedJobs,
     dismissedBatchCells,

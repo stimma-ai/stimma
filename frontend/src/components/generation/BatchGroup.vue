@@ -31,6 +31,7 @@
             :media-hashes="mediaHashes"
             :media-has-alpha="mediaHasAlpha"
             :media-generation-times="mediaGenerationTimes"
+            :media-durations="mediaDurations"
             :current-media-id="currentMediaId"
             :compact-overlays="compactOverlays"
             :thumbnail-size="thumbnailSize"
@@ -53,6 +54,7 @@
             :media-hashes="mediaHashes"
             :media-has-alpha="mediaHasAlpha"
             :media-generation-times="mediaGenerationTimes"
+            :media-durations="mediaDurations"
             :current-media-id="currentMediaId"
             :compact-overlays="compactOverlays"
             :thumbnail-size="thumbnailSize"
@@ -121,6 +123,7 @@ const props = withDefaults(defineProps<{
   mediaHashes?: Record<number, string>
   mediaHasAlpha?: Record<number, boolean>
   mediaGenerationTimes?: Record<number, number>
+  mediaDurations?: Record<number, number>
   // Full media records by id — a member's tile type follows its ACTUAL media
   // (an i2v post-processing chain turns an image job's result into a video).
   mediaData?: Record<number, any>

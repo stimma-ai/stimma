@@ -90,6 +90,11 @@
         small
         class="absolute bottom-1 right-1 z-chrome pointer-events-none"
       />
+      <!-- A video's length, as library tiles show it (Stage's hero bar shows it there) -->
+      <TileChip
+        v-if="isVideo && !compactOverlays && videoLength"
+        class="absolute top-1.5 right-1.5 z-chrome pointer-events-none"
+      >{{ videoLength }}</TileChip>
       <div class="absolute bottom-0 left-0 right-0 p-4 bg-gradient-to-t from-black/80 to-transparent opacity-0 hover:opacity-100 transition-opacity pointer-events-none">
         <div class="text-xs text-white line-clamp-2">{{ getJobPrompt(job) }}</div>
       </div>
@@ -179,6 +184,8 @@
 </template>
 
 <script setup lang="ts">
+import TileChip from '../media/TileChip.vue'
+import { formatClipLength } from '../../utils/runTime'
 import { isPermanentDeleteEvent, usePermanentDeleteHover } from '../../composables/usePermanentDeleteModifier'
 import { ref, computed, inject, nextTick, onBeforeUnmount, onDeactivated } from 'vue'
 import { RESULT_USE } from '../../composables/resultUse'
@@ -216,6 +223,7 @@ const props = withDefaults(defineProps<{
   mediaHashes?: Record<number, string>
   mediaHasAlpha?: Record<number, boolean>
   mediaGenerationTimes?: Record<number, number>
+  mediaDurations?: Record<number, number>
   currentMediaId?: number | null
   compactOverlays?: boolean
   thumbnailSize?: number
@@ -231,11 +239,13 @@ const props = withDefaults(defineProps<{
   mediaHashes: () => ({}),
   mediaHasAlpha: () => ({}),
   mediaGenerationTimes: () => ({}),
+  mediaDurations: () => ({}),
   currentMediaId: null,
   compactOverlays: false,
   thumbnailSize: 256,
   mediaData: () => ({}),
 })
+const videoLength = computed(() => formatClipLength(props.job.result_media_id ? props.mediaDurations[props.job.result_media_id] : null))
 
 // Phone strip (the results filmstrip): the current tile wears the shared strip
 // ring, the others a restrained dim. Desktop tiles keep their inset ring overlay.

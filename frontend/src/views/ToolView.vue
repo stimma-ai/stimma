@@ -1043,6 +1043,13 @@
             v{{ stageVersionNumber }}
           </button>
 
+          <!-- A video's length: a plain fact, like the time on a library tile. -->
+          <span
+            v-if="stageVideoLength"
+            class="inline-flex h-9 flex-none items-center px-2 font-mono text-xs tabular-nums leading-none text-content-tertiary coarse:h-11"
+            data-testid="result-length"
+          >{{ stageVideoLength }}</span>
+
           <span class="flex-1"></span>
 
           <!-- The one fact: generation time, a quiet mono readout; it opens the details,
@@ -1130,6 +1137,7 @@
           :media-has-alpha="jobsManager.mediaHasAlpha.value"
           :media-markers="jobsManager.mediaMarkers.value"
           :media-generation-times="jobsManager.mediaGenerationTimes.value"
+          :media-durations="jobsManager.mediaDurations.value"
           :media-data="jobsManager.mediaData.value"
           :batch-jobs="jobsManager.batchJobs.value"
           :active-chain-runs="jobsManager.activeChainRuns.value"
@@ -1396,6 +1404,7 @@ const props = defineProps<{
 }>()
 
 import { useRouter, useRoute } from 'vue-router'
+import { formatClipLength } from '../utils/runTime'
 import axios from 'axios'
 import { ArchiveBoxIcon, ArrowsPointingOutIcon, BugAntIcon, PencilIcon, PhotoIcon, SparklesIcon, Square2StackIcon } from '@heroicons/vue/24/outline'
 import { ClockIcon, InformationCircleIcon } from '@heroicons/vue/24/solid'
@@ -2074,6 +2083,10 @@ const stageAutoDeleteTime = computed<string | null>(() => {
   const expiresAt = stageCurrentJob.value?.expires_at
   if (!expiresAt) return null
   return formatRemainingTime(expiresAt)
+})
+const stageVideoLength = computed<string>(() => {
+  if (!outputsVideo.value || stageCurrentMediaId.value == null) return ''
+  return formatClipLength(jobsManager?.mediaDurations.value?.[stageCurrentMediaId.value])
 })
 const stageOnNewest = computed(() => {
   const list = stageCompletedJobs.value
