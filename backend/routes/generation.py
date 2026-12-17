@@ -1049,22 +1049,14 @@ async def _apply_generation_prompt_pipeline(
     # the prompt: the improver works them in itself, a phrase in its own words.
     # An Ideogram JSON caption reused with Enhance off is structured too: a trigger word in
     # front of it would make it invalid JSON.
+    from routes.prompt_enhancement import _looks_like_ideogram_json
     ideogram_mode = ctx["mode"] in ("ideogram", "ideogram-edit")
-    structured = ctx["mode"] == "minimax-h3" or (ideogram_mode and (enhance_on or _is_json_object(updated.get("prompt"))))
+    reused_caption = isinstance(updated.get("prompt"), str) and _looks_like_ideogram_json(updated["prompt"])
+    structured = ctx["mode"] == "minimax-h3" or (ideogram_mode and (enhance_on or reused_caption))
     model_wrote = (outcome or {}).get("improved") == "true"
     if not raw and add_triggers and not structured and not model_wrote and isinstance(updated.get("prompt"), str):
         updated["prompt"] = prepend_missing_triggers(updated["prompt"], await lora_context_for(tool_id, updated, profile_id))
     return updated
-
-
-def _is_json_object(text: Any) -> bool:
-    """Whether a prompt is a JSON object (an Ideogram caption), as sent."""
-    if not isinstance(text, str) or not text.strip().startswith("{"):
-        return False
-    try:
-        return isinstance(json.loads(text), dict)
-    except ValueError:
-        return False
 
 
 async def _remix_elements(db: AsyncSession, media_id: int) -> List[Dict[str, Any]]:
