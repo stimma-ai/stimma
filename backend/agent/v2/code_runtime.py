@@ -2014,10 +2014,12 @@ class StimmaSDK:
 
     def _fresh_session_maker(self):
         """Return an async session factory bound to the same DB as ``self.session``."""
-        if self._control.session_maker is not None:
-            return self._control.session_maker
-        bind = getattr(self.session, "bind", None)
-        if isinstance(self.session, AsyncSession) and bind is not None:
+        control = getattr(self, "_control", None)
+        if control is not None and control.session_maker is not None:
+            return control.session_maker
+        session = getattr(self, "session", None)
+        bind = getattr(session, "bind", None)
+        if isinstance(session, AsyncSession) and bind is not None:
             from sqlalchemy.ext.asyncio import async_sessionmaker
             return async_sessionmaker(bind, expire_on_commit=False)
         from database_registry import get_database_registry
