@@ -390,7 +390,8 @@ def create(profile, source=None):
                 and not any(s.slug == slug and s.is_local for s in catalog(profile)),
                 "A personal skill with this name already exists",
             )
-            tree = {p: v for p, v in scan(original.dir_path).items() if editable(p)}
+            full = scan(original.dir_path)
+            tree = {p: v for p, v in full.items() if editable(p)}
         else:
             slug = name
             tree = {
@@ -410,28 +411,36 @@ def create(profile, source=None):
         sp._invalidate_cache(profile)
         key = name + "/" + slug if source else name
         if source:
-            stamp = version(scan(original.dir_path))
+            stamp = {"source": source, "version": version(full)}
             update(profile, lambda data: data.setdefault("copies", {}).__setitem__(key, stamp))
         return key
 
 
-def original_version(skill):
-    """The current version of the shipped skill a personal copy replaces."""
+def original_updated(stamp, skills):
+    """The shipped skill this personal copy came from has changed since the copy."""
+    original = next(
+        (s for s in skills if stamp and s.qualified_name == stamp["source"]), None
+    )
+    if original is None:
+        return False
     try:
-        return version(scan(skill.dir_path))
+        return version(scan(original.dir_path)) != stamp["version"]
     except (HTTPException, OSError):
-        return None
+        return False
 
 
 def keep_copy(profile, key):
     """The user has seen the updated original and keeps their copy."""
-    skill = lookup(profile, key, True)
-    original = next(
-        (s for s in catalog(profile) if s.slug == skill.slug and not s.is_local), None
+    lookup(profile, key, True)
+    stamp = settings(profile).get("copies", {}).get(key)
+    require(stamp is not None, "This skill has no original")
+    current = version(scan(lookup(profile, stamp["source"]).dir_path))
+    update(
+        profile,
+        lambda data: data.setdefault("copies", {}).__setitem__(
+            key, dict(stamp, version=current)
+        ),
     )
-    require(original is not None, "This skill has no original")
-    stamp = original_version(original)
-    update(profile, lambda data: data.setdefault("copies", {}).__setitem__(key, stamp))
 
 
 def toggle(profile, key, enabled):
@@ -550,7 +559,7 @@ def unarchive(profile, token):
 def single_skill_folder(pack, skill):
     """The folder that holds exactly one skill: the skill itself, or a copy's pack."""
     if pack == skill:
-        return skill
+        return None if (skill / "stimpack.json").exists() else skill
     try:
         if (
             skill.parent.name == "skills"

@@ -27,17 +27,6 @@ def library():
     active = {s.qualified_name for s in sp.list_skills(profile)}
     copies = ws.settings(profile).get("copies", {})
 
-    def original_updated(s):
-        if not s.is_local or s.qualified_name not in copies:
-            return False
-        original = next(
-            (t for t in skills if t.slug == s.slug and not t.is_local), None
-        )
-        if original is None:
-            return False
-        current = ws.original_version(original)
-        return current is not None and current != copies[s.qualified_name]
-
     def edited(s):
         try:
             return s.dir_path.stat().st_mtime
@@ -54,7 +43,8 @@ def library():
             enabled=s.qualified_name in active,
             testable=s.environments.chat,
             edited=edited(s),
-            original_updated=original_updated(s),
+            original=(copies.get(s.qualified_name) or {}).get("source"),
+            original_updated=ws.original_updated(copies.get(s.qualified_name), skills),
             files_path=s.dir_path.relative_to(
                 sp.get_user_stimpacks_dir(profile)
             ).as_posix()

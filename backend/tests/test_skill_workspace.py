@@ -156,6 +156,16 @@ async def test_copy_tracks_original_and_delete_can_be_undone(
         for p in (await client.get("/api/settings/stimpacks")).json()
     }
     assert personal[key.split("/")[0]] is True
+    imported = sp.get_user_stimpacks_dir("default") / "imported-note"
+    imported.mkdir()
+    (imported / "stimpack.json").write_text(json.dumps({"name": "imported-note"}))
+    (imported / "SKILL.md").write_text("---\nname: imported-note\n---\nNote")
+    sp._invalidate_cache("default")
+    personal = {
+        p["name"]: p["personal_skill"]
+        for p in (await client.get("/api/settings/stimpacks")).json()
+    }
+    assert personal["imported-note"] is False
 
     (skill / "SKILL.md").write_text("---\nname: press-redo\n---\nProof, revised")
     sp._invalidate_cache("default")

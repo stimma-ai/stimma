@@ -162,6 +162,8 @@ function edit(changes: Change[], next = file.value, action = 'edit', key = skill
     if (action === 'delete') {
       const name = skills.value.find(s => s.key === key)?.name || 'skill'
       working.value = false
+      if (landing && skills.value.find(s => s.key === landing)?.enabled === false)
+        await axios.post(endpoint() + '/edit', { key: landing, version: '', changes: [], action: 'enable' })
       navigate(landing)
       landing = undefined
       if (data?.restore) addToast(`Deleted ${name}`, 'info', 8000, { label: 'Undo', onClick: () => restore(data.restore) })
@@ -174,13 +176,12 @@ function edit(changes: Change[], next = file.value, action = 'edit', key = skill
     }
   })
 }
-function restore(token: string) {
-  run(async () => {
+async function restore(token: string) {
+  try {
     const { data } = await axios.post(endpoint() + '/restore', { restore: token })
-    working.value = false
     catalogChanged()
     navigate(data.key)
-  })
+  } catch (error) { failure(error) }
 }
 let landing: string | undefined
 function remove(next?: string | null) {
@@ -285,10 +286,10 @@ function testSkill() {
             <SegmentedControl v-if="source !== null" model-value="preview" :options="[{value:'preview', label:'Preview'}, {value:'edit', label:'Edit', disabled:locked}]" @update:model-value="editing = $event === 'edit'"/>
           </template>
         </div>
-        <div v-if="skill.personal && skill.original_updated && skill.other" class="mb-4 flex flex-wrap items-center gap-3 rounded-lg bg-surface p-3 text-ctl text-content-secondary">
-          <span class="min-w-32 flex-1">{{ skills.find(s => s.key === skill!.other)?.pack }} updated the original since you copied it.</span>
-          <Button size="sm" variant="secondary" @click="navigate(skill.other)">View original</Button>
-          <Button size="sm" variant="secondary" :disabled="locked || editing" @click="remove(skill.other)">Use original</Button>
+        <div v-if="skill.personal && skill.original_updated && skill.original" class="mb-4 flex flex-wrap items-center gap-3 rounded-lg bg-surface p-3 text-ctl text-content-secondary">
+          <span class="min-w-32 flex-1">{{ skills.find(s => s.key === skill!.original)?.pack }} updated the original since you copied it.</span>
+          <Button size="sm" variant="secondary" @click="navigate(skill.original!)">View original</Button>
+          <Button size="sm" variant="secondary" :disabled="locked || editing" @click="remove(skill.original)">Use original</Button>
           <Button size="sm" variant="ghost" :disabled="locked || editing" @click="edit([], file, 'keep')">Keep mine</Button>
         </div>
         <div v-if="!skill.personal" class="mb-4 flex flex-wrap items-center gap-3 rounded-lg bg-surface p-3 text-ctl text-content-secondary">

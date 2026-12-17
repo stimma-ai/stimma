@@ -12,6 +12,7 @@ export interface Skill {
   other: string | null
   files_path: string | null
   edited: number | null
+  original: string | null
   original_updated: boolean
 }
 

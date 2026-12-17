@@ -2725,7 +2725,8 @@ const activityGroupInfo = computed(() => {
   return map
 })
 
-// Skill links name the skill, not its folder: look up each new folder once.
+// Skill links name the skill, not its folder: look up each new folder once,
+// and again after skills change.
 const skillNames = ref({})
 const skillNamesAsked = new Set()
 function skillName(folder) {
@@ -2733,10 +2734,16 @@ function skillName(folder) {
     skillNamesAsked.add(folder)
     axios.get(getApiBase() + '/skills').then(({ data }) => {
       skillNames.value = Object.fromEntries(data.filter(s => s.files_path).map(s => [s.files_path, s.name]))
-    }).catch(() => {})
+    }).catch(() => { skillNamesAsked.delete(folder) })
   }
   return skillNames.value[folder] || folder.split('/').pop()
 }
+function forgetSkillNames() {
+  skillNames.value = {}
+  skillNamesAsked.clear()
+}
+window.addEventListener('stimpacks-changed', forgetSkillNames)
+onUnmounted(() => window.removeEventListener('stimpacks-changed', forgetSkillNames))
 
 function writtenSkills(group) {
   const folders = new Set<string>()
