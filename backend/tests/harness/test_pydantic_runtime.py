@@ -476,6 +476,9 @@ async def test_stop_keep_generating_detaches(client, db_session, local_chat, eve
             return bool((await session.execute(select(RuntimeInput).where(
                 RuntimeInput.chat_id == local_chat, RuntimeInput.kind == "notification"))).scalars().all())
     await wait_until(noted, 20)
+    # Wait for the notification's wake turn to finish before tearing down, so
+    # deliver_notification cannot race actors.forget and consume the next test's script.
+    await events.wait(lambda: "noted" in replies(events, local_chat), 20)
 
 
 async def test_ask_user_ends_the_turn_and_the_answer_starts_the_next(client, db_session, local_chat, events, fake):

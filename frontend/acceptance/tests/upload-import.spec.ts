@@ -47,10 +47,10 @@ test.describe('upload import acceptance', () => {
       return media.some((item) => item.id === uploaded.id) ? media : null;
     }, 30000);
 
-    await openMediaFromBrowse(page, uploaded.id);
+    await openMediaFromBrowse(page, uploaded);
     await goToBrowse(page);
     await page.reload();
-    await expect(page.getByTestId(`media-grid-item-${uploaded.id}`)).toBeVisible({ timeout: 30000 });
+    await expect(page.getByTestId(`media-grid-item-${uploaded.asset_id ?? uploaded.id}`)).toBeVisible({ timeout: 30000 });
   });
 
   test('uploaded image can be marked, boarded, and trashed', async ({ page }, testInfo) => {
@@ -89,7 +89,7 @@ test.describe('upload import acceptance', () => {
     expect(projectMedia.some((item) => item.id === uploaded.id)).toBe(true);
 
     await page.goto(`/projects/${project.id}/assets`);
-    await expect(page.getByTestId(`media-grid-item-${uploaded.id}`)).toBeVisible({ timeout: 30000 });
+    await expect(page.getByTestId(`media-grid-item-${uploaded.asset_id ?? uploaded.id}`)).toBeVisible({ timeout: 30000 });
   });
 
   test('uploaded image can be handed to image-to-image as a source input', async ({ page }, testInfo) => {

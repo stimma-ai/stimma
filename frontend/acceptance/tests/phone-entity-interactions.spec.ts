@@ -100,7 +100,7 @@ test('gallery follows the finger before release, advances smoothly, and cancels 
   const newest = await generate(page, 'gallery second');
   await page.goto('/browse');
   await settleAnyViewport(page);
-  await page.locator(`[data-testid="media-grid-item-${newest.id}"]`).tap();
+  await page.locator(`[data-testid="media-grid-item-${newest.asset_id ?? newest.id}"]`).tap();
   const hero = page.locator('[data-gallery-picture]');
   await expect(hero).toBeVisible();
   const image = hero.locator('img');

@@ -2012,6 +2012,17 @@ class StimmaSDK:
         # the in-run permission gate so repeat calls in this run don't re-prompt.
         self._tool_perm_cache: dict[str, bool] = {}
 
+    def _fresh_session_maker(self):
+        """Return an async session factory bound to the same DB as ``self.session``."""
+        if self._control.session_maker is not None:
+            return self._control.session_maker
+        bind = getattr(self.session, "bind", None)
+        if isinstance(self.session, AsyncSession) and bind is not None:
+            from sqlalchemy.ext.asyncio import async_sessionmaker
+            return async_sessionmaker(bind, expire_on_commit=False)
+        from database_registry import get_database_registry
+        return get_database_registry().get_database(get_current_profile()).async_session_maker
+
     @property
     def has_project_workspace(self) -> bool:
         return self.project_workspace_dir is not None
@@ -2467,9 +2478,7 @@ class StimmaSDK:
             from .tools.library import resolve_params_from
             # Every gather() branch reaches this at t=0, so use a fresh,
             # short-lived session rather than the shared SDK session.
-            from database_registry import get_database_registry
-            params_db = get_database_registry().get_database(get_current_profile())
-            async with params_db.async_session_maker() as params_session:
+            async with self._fresh_session_maker()() as params_session:
                 kwargs = await resolve_params_from(params_session, tool_id, params_from, kwargs)
                 # Varying an image that was itself varied starts from its prompt as
                 # written (and its detail level), so the rest of it really varies.
@@ -2786,7 +2795,6 @@ class StimmaSDK:
         if tracker._item_id is not None:
             return
         from database import ChatItem
-        from database_registry import get_database_registry
         from utils.websocket import ws_manager
 
         display_data = tracker._build_state()["display_data"]
@@ -2795,8 +2803,7 @@ class StimmaSDK:
             item_type="progress_display",
             item_metadata=json.dumps({"display_data": display_data}),
         )
-        db = get_database_registry().get_database(get_current_profile())
-        async with db.async_session_maker() as session:
+        async with self._fresh_session_maker()() as session:
             session.add(chat_item)
             await session.commit()
             tracker._item_id = chat_item.id
@@ -2815,11 +2822,9 @@ class StimmaSDK:
         previews can't live only in WebSocket broadcasts.
         """
         from database import ChatItem
-        from database_registry import get_database_registry
         from sqlalchemy import select
 
-        db = get_database_registry().get_database(get_current_profile())
-        async with db.async_session_maker() as session:
+        async with self._fresh_session_maker()() as session:
             result = await session.execute(
                 select(ChatItem).where(ChatItem.id == tracker._item_id)
             )
@@ -3296,14 +3301,12 @@ class StimmaSDK:
 
     async def _show_into_card(self, card, payload: dict, media_ids: list[int]) -> str:
         from database import MediaItem
-        from database_registry import get_database_registry
         from utils.websocket import ws_manager
         from .result_cards import shown_receipt
         from .tools.show import _apply_show_disposition
 
         role = payload["role"]
-        db = get_database_registry().get_database(get_current_profile())
-        async with db.async_session_maker() as session:
+        async with self._fresh_session_maker()() as session:
             asset_ids = await _apply_show_disposition(
                 session=session, chat_id=self.chat_id, media_ids=media_ids, role=role)
             formats = dict((await session.execute(
@@ -3331,14 +3334,12 @@ class StimmaSDK:
 
     async def _write_card_locked(self, card) -> None:
         from database import ChatItem
-        from database_registry import get_database_registry
         from utils.websocket import ws_manager
         from .result_cards import card_item_fields
 
         card.dirty = False
         fields = card_item_fields(card)
-        db = get_database_registry().get_database(get_current_profile())
-        async with db.async_session_maker() as session:
+        async with self._fresh_session_maker()() as session:
             if card.item_id is None:
                 item = ChatItem(chat_id=self.chat_id, item_type="media_display", **fields)
                 session.add(item)
@@ -3364,12 +3365,11 @@ class StimmaSDK:
 
     async def _flush_cards(self, finish: str | None = None) -> None:
         """Bring every live result card up to date; ``finish`` ends them."""
-        from database_registry import get_database_registry
         from .result_cards import run_progress
 
         if not self._cards:
             return
-        session_maker = get_database_registry().get_database(get_current_profile()).async_session_maker
+        session_maker = self._fresh_session_maker()
         for card in self._cards:
             if finish is not None and (card.status == "in_progress" or any(
                     slot.status in ("pending", "generating") for slot in card.slots)):
@@ -3421,9 +3421,7 @@ class StimmaSDK:
             self._pending_display_calls.clear()
         if not ready:
             return
-        from database_registry import get_database_registry
-        db = get_database_registry().get_database(get_current_profile())
-        async with db.async_session_maker() as session:
+        async with self._fresh_session_maker()() as session:
             for payload in ready:
                 paths = payload.get("paths") or []
                 created: dict[str, int] = {}

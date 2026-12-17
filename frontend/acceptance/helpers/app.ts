@@ -178,9 +178,10 @@ export async function waitForQueueImage(page: Page) {
     .waitFor({ state: 'visible', timeout: 30000 });
 }
 
-export async function openMediaFromBrowse(page: Page, mediaId: number) {
+export async function openMediaFromBrowse(page: Page, media: Pick<MediaItem, 'id' | 'asset_id'>) {
   await goToBrowse(page);
-  const gridItem = page.getByTestId(`media-grid-item-${mediaId}`);
+  const assetId = media.asset_id ?? media.id;
+  const gridItem = page.getByTestId(`media-grid-item-${assetId}`);
   await expect(gridItem).toBeVisible({ timeout: 30000 });
   await gridItem.click();
   await expect(page.getByTestId('media-info-panel')).toBeVisible({ timeout: 10000 });
