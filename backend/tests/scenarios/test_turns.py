@@ -129,6 +129,7 @@ def test_two_steers_in_a_row_each_arrive_once_in_order(rig, driver):
     assert [r["state"] for r in rows] == ["consumed", "consumed"], rows
     requests = mains(rig)
     assert len(requests) == (2 if native else 3), f"{len(requests)} model requests"
+    assert len(carrying(rig, first)) == 1 and len(carrying(rig, second)) == 1
     last = requests[-1].raw
     assert last.count(first) == 1 and last.count(second) == 1
     assert last.index(first) < last.index(second)
