@@ -115,21 +115,37 @@ class UploadService:
             log.warning(f"Failed to sanitize uploaded SVG: {e}")
             return file_content, (DEFAULT_SIZE, DEFAULT_SIZE)
 
-    def _get_video_dimensions(self, file_path: Path) -> Tuple[int, int]:
-        """Get video dimensions using ffprobe."""
+    def _get_video_dimensions(self, file_path: Path) -> Tuple[int, int, Optional[float]]:
+        """Get video width, height and length in seconds using ffprobe.
+
+        The length comes from the video stream, or from the container when the
+        stream doesn't carry one (common for WebM/MKV).
+        """
+        import json
         import subprocess
         try:
             result = subprocess.run(
                 ['ffprobe', '-v', 'error', '-select_streams', 'v:0',
-                 '-show_entries', 'stream=width,height', '-of', 'csv=p=0', str(file_path)],
+                 '-show_entries', 'stream=width,height,duration:format=duration',
+                 '-of', 'json', str(file_path)],
                 capture_output=True, text=True, timeout=10
             )
             if result.returncode == 0 and result.stdout.strip():
-                parts = result.stdout.strip().split(',')
-                return int(parts[0]), int(parts[1])
+                probe = json.loads(result.stdout)
+                stream = (probe.get('streams') or [{}])[0]
+                duration = None
+                for raw in (stream.get('duration'), (probe.get('format') or {}).get('duration')):
+                    try:
+                        duration = float(raw)
+                        if duration > 0:
+                            break
+                        duration = None
+                    except (TypeError, ValueError):
+                        continue
+                return int(stream.get('width') or 0), int(stream.get('height') or 0), duration
         except Exception as e:
             log.warning(f"Failed to get video dimensions for {file_path}: {e}")
-        return 0, 0
+        return 0, 0, None
 
     def _compute_content_hash(self, content: bytes) -> str:
         """Compute SHA256 hash of content bytes."""
@@ -227,7 +243,7 @@ class UploadService:
                     log.warning(f"Failed to extract audio metadata from upload {dest_path}: {e}")
                 has_alpha = False
             elif is_video:
-                width, height = self._get_video_dimensions(dest_path)
+                width, height, duration = self._get_video_dimensions(dest_path)
                 has_alpha = False
             elif is_vector:
                 # Size came from the sanitize pass above. Uploads set

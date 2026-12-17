@@ -2601,6 +2601,8 @@ class GenerationQueue:
                 # Add inline media data if media exists
                 if media:
                     job_dict['result_file_hash'] = media.file_hash
+                    if media.duration:
+                        job_dict['result_duration'] = media.duration
 
                     # Extract generation_time from generation_metadata
                     if media.generation_metadata:

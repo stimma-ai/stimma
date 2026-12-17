@@ -125,7 +125,7 @@
                 muted
                 playsinline
                 preload="auto"
-                @loadedmetadata="onVideoLoaded($event)"
+                @loadedmetadata="onVideoLoaded($event, item)"
                 @mouseenter="($event.target as HTMLVideoElement).play()"
                 @mouseleave="onVideoLeave($event)"
                 @error="onVideoError($event, item)"
@@ -234,6 +234,12 @@
                 </svg>
                 <span class="text-[10px] font-semibold text-white leading-none">{{ formatFrameTime(item._frameTime) }}</span>
               </div>
+
+              <!-- A video's length, as library tiles show it -->
+              <TileChip
+                v-if="accept === 'video' && !item.isSet && videoLengths[item.path]"
+                class="absolute bottom-1.5 left-1.5 z-chrome pointer-events-none"
+              >{{ formatClipLength(videoLengths[item.path]) }}</TileChip>
 
             </div>
 
@@ -898,6 +904,8 @@ import { getCurrentProfileId } from '../../composables/useProfile'
 import { getCachedPin } from '../../composables/usePinLock'
 import { getApiBase } from '../../apiConfig'
 import { makeProfileKey } from '../../utils/storageKeys'
+import TileChip from '../media/TileChip.vue'
+import { formatClipLength } from '../../utils/runTime'
 import { useVideoFrameExtraction, type FramePosition } from '../../composables/useVideoFrameExtraction'
 import { createDragPreview, handleDragEnd as clearDragPreview } from '../../composables/useDragPreview'
 import { addToast, reportActionError } from '../../composables/useToasts'
@@ -1123,6 +1131,8 @@ const fileInput = ref<HTMLInputElement | null>(null)
 const isUploading = ref(false)
 const isDragging = ref(false)
 const videoErrors = ref<Record<string, boolean>>({})
+// Each input video's length in seconds, read off its preview once it loads.
+const videoLengths = ref<Record<string, number>>({})
 
 // Per-image controlnet preprocessing state
 type ProcessingReason = 'flip' | 'crop' | 'scale' | 'preprocess' | 'extend' | 'paint'
@@ -1441,8 +1451,9 @@ function onItemClick(item: MediaItem) {
 }
 
 // Video-specific handlers
-function onVideoLoaded(event: Event) {
+function onVideoLoaded(event: Event, item: MediaItem) {
   const video = event.target as HTMLVideoElement
+  if (Number.isFinite(video.duration) && video.duration > 0) videoLengths.value[item.path] = video.duration
   video.currentTime = 0.1
 }
 
