@@ -315,6 +315,7 @@
 <script setup>
 import { initPrintReplay } from './imageEditor/stack/printReplayResponder'
 import { flowsEnabled, loadFlowsPreference } from './composables/useExperimentalFlows'
+import { loadProductionsPreference } from './production/useExperimentalProductions'
 import { mobileRecoveryStatus, mobileRecoveryVisible } from './composables/useMobileRecovery.js'
 
 import { useTelemetry } from './composables/useTelemetry'
@@ -1044,6 +1045,7 @@ async function loadAppSettings() {
   const settings = await fetchSettings({ reuse: true })
   // Flows stay hidden until this resolves; feature discovery must not delay startup.
   void loadFlowsPreference().catch(err => console.error('Failed to load Flows preference:', err))
+  void loadProductionsPreference().catch(err => console.error('Failed to load video timeline preference:', err))
   setAppModifier(settings.bundle_id, settings.sandbox)
   // App modifier is now set, so localStorage key prefix is stable — purge
   // legacy masks/paint (now in IndexedDB) and the old tool-descriptor cache.

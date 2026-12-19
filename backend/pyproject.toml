@@ -99,7 +99,7 @@ select = ["E9", "F63", "F7", "F82"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "module"
-testpaths = ["tests", "agent/tests"]
+testpaths = ["tests", "agent/tests", "productions/tests"]
 markers = [
     "darkroom: built-in Darkroom tool tests — rarely-changing code, excluded from the CI quality gate (run with -m darkroom or by default locally)",
     "stress: high-volume / large-library stress tests — excluded from the 4-minute CI shard budget (run with -m stress, on path-matched PRs via stress.yml, or on demand)",

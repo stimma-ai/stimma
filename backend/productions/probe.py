@@ -1,0 +1,109 @@
+"""Media facts for a production take: kind, length, picture size, frame rate, sound."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+from pathlib import Path
+
+IMAGE_CODECS = {"png", "mjpeg", "jpegls", "webp", "gif", "bmp", "tiff", "jpeg2000", "jpegxl", "avif", "heif",
+                "qoi", "pam", "ppm", "pgm", "pbm", "sgi", "targa", "dpx", "exr"}
+IMAGE_FORMATS = ("image2", "png_pipe", "jpeg_pipe", "webp_pipe", "bmp_pipe", "tiff_pipe", "gif_pipe",
+                 "jpegxl_pipe", "qoi_pipe", "pam_pipe", "ppm_pipe", "pgm_pipe", "pbm_pipe", "j2k_pipe")
+
+
+class ProbeError(Exception):
+    pass
+
+
+def ffprobe_path() -> str | None:
+    return shutil.which("ffprobe")
+
+
+def _rate(value: str | None) -> float | None:
+    if not value or value in ("0/0", "0"):
+        return None
+    try:
+        if "/" in value:
+            n, d = value.split("/", 1)
+            return float(n) / float(d) if float(d) else None
+        return float(value)
+    except ValueError:
+        return None
+
+
+def _float(value) -> float | None:
+    try:
+        v = float(value)
+        return v if v > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _rotation(stream: dict) -> int:
+    for side in stream.get("side_data_list") or []:
+        if "rotation" in side:
+            try:
+                return int(round(float(side["rotation"])))
+            except (TypeError, ValueError):
+                pass
+    try:
+        return int((stream.get("tags") or {}).get("rotate", 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def facts_from_probe(info: dict) -> dict:
+    """Interpret ffprobe JSON (-show_streams -show_format)."""
+    streams = info.get("streams") or []
+    fmt = info.get("format") or {}
+    video = next((s for s in streams if s.get("codec_type") == "video"
+                  and not (s.get("disposition") or {}).get("attached_pic")), None)
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    duration = _float(fmt.get("duration"))
+    if video is None and audio is None:
+        raise ProbeError("no picture or sound in the file")
+    if video is None:
+        return {"kind": "audio", "duration": duration or _float(audio.get("duration")), "width": None,
+                "height": None, "fps": None, "has_audio": True}
+    width, height = int(video.get("width") or 0), int(video.get("height") or 0)
+    if abs(_rotation(video)) % 180 == 90:
+        width, height = height, width
+    format_name = fmt.get("format_name") or ""
+    frames = video.get("nb_frames")
+    is_image = (video.get("codec_name") in IMAGE_CODECS and
+                (any(f in format_name.split(",") for f in IMAGE_FORMATS) or frames in ("1", 1)))
+    if video.get("codec_name") == "gif" and (frames not in ("1", 1)) and duration and duration > 0.1:
+        is_image = False
+    if is_image:
+        return {"kind": "still", "duration": None, "width": width, "height": height, "fps": None,
+                "has_audio": False}
+    fps = _rate(video.get("avg_frame_rate")) or _rate(video.get("r_frame_rate"))
+    if fps is not None and not (0 < fps <= 1000):
+        fps = None
+    return {"kind": "clip", "duration": duration or _float(video.get("duration")), "width": width,
+            "height": height, "fps": round(fps, 4) if fps else None, "has_audio": audio is not None}
+
+
+async def probe_media(path: Path) -> dict:
+    """{"kind": "clip"|"still"|"audio", "duration", "width", "height", "fps", "has_audio"}."""
+    ffprobe = ffprobe_path()
+    if not ffprobe:
+        raise ProbeError("ffprobe is not installed")
+    proc = await asyncio.create_subprocess_exec(
+        ffprobe, "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=60)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        raise ProbeError("ffprobe timed out") from None
+    if proc.returncode != 0:
+        raise ProbeError((err or b"").decode("utf-8", "replace").strip()[-500:] or "ffprobe failed")
+    try:
+        info = json.loads(out.decode("utf-8", "replace"))
+    except ValueError as e:
+        raise ProbeError(f"unreadable ffprobe output: {e}") from e
+    return facts_from_probe(info)

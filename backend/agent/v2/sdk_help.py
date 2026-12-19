@@ -997,3 +997,8 @@ stimma quick reference (inside run_code / run_file):
     face_similarity/find_faces_like (same person?), clip_similarity/find_similar/pairwise_similarity (looks alike?),
     await stimma.ffmpeg(...) / stimma.ffprobe(...) for workspace-jailed video/audio processing.
 NOT available in run_code (use as agent tools outside run_code): create_layout, bash, view_image, ask_user, browse_web, skill"""
+
+
+# Experimental video timeline (productions/SEAMS.md): mentions stimma.video only while it is switched on.
+from productions.help import gate_sdk_help  # noqa: E402
+get_sdk_quick_ref, get_sdk_method_help, get_sdk_overview = gate_sdk_help(get_sdk_quick_ref, get_sdk_method_help, get_sdk_overview)

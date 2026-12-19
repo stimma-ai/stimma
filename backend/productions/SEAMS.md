@@ -1,0 +1,23 @@
+# Seams: every edit outside `backend/productions/` and `frontend/src/production/`
+
+Videos built from clips with a small program are an experiment. Everything lives in
+`backend/productions/` and `frontend/src/production/`; the lines below are the only edits
+elsewhere. To remove the feature, revert these lines and delete the two folders. Takes are
+ordinary media and every version is an ordinary mp4, so nothing is stranded.
+
+## Backend
+
+- `backend/scalable_image_bundle.py` — adds `"production.source"` to `SCALABLE_INTERNAL_FORMATS` — keeps the program sidecar away from providers, portable manifests and imports, and carries it (with its take pins) when an older version is restored.
+- `backend/agent/v2/code_runtime.py` (`StimmaSDK.__init__`) — `self.video = StimmaSDK.NAMESPACES["video"](self)` — gives agent code `stimma.video`.
+- `backend/agent/v2/code_runtime.py` (end of module) — `import productions.sdk` — the module registers `StimmaVideoAPI` in `StimmaSDK.NAMESPACES` (code linter, SDK bridge).
+- `backend/agent/v2/sdk_help.py` (end of module) — wraps `get_sdk_quick_ref`, `get_sdk_method_help`, `get_sdk_overview` with `productions.help.gate_sdk_help` — mentions `stimma.video` only while the switch is on; off, the wrapped functions' output is returned unchanged.
+- `backend/agent_runtime/context_block.py` (`body`) — appends `await video_reminder(session, chat)` — tells the agent about `stimma.video` while the switch is on; it is `""` (dropped) when off.
+- `backend/agent/v2/service.py` (`_run_agentic_loop_inner`) — the same reminder for the older agent loop, added only when non-empty.
+- `backend/main.py` — `include_router(productions.routes.router)` — serves `/api/productions`.
+- `backend/pyproject.toml` — adds `productions/tests` to `testpaths` — local runs and CI shards collect the feature's tests.
+
+Not seams, but worth knowing: take pins reuse the print ownership edge (`MediaOwner.root_kind =
+"scalable_image_media"`, `role = "take"`, `root_id` = the rendered mp4's media id), so media
+deletion releases them and version restore carries them with no further edits. Drafts of hand
+edits are `user_preferences` rows keyed `production_draft:<asset_id>`; the switch is the row
+`experimental_productions`.

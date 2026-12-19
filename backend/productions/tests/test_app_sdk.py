@@ -1,0 +1,172 @@
+"""``stimma.video`` through the agent's code runner: check, save + show, save(base=) + show(revises=), fetch."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+
+import pytest
+from sqlalchemy import select
+
+from database import Asset, AssetRevision, Chat, MediaLineage, MediaOwner, UserPreference
+from productions import bundle as B
+from productions.tests.app_support import (  # noqa: F401  (fixtures)
+    PROGRAM,
+    clip_media,
+    client,
+    db_session,
+    delete_worker_test_lifetime,
+    event_loop,
+    fake_render,
+    fresh_plan_pacing,
+    has_real_renderer,
+    make_clip,
+    switch_on,
+    temp_appdata_dir,
+    test_app,
+)
+
+
+async def _run(db_session, code: str, workspace, chat_id: int) -> str:
+    from agent.v2.tools.run_code import run_code
+
+    async with db_session() as session:
+        return await run_code(code=code, session=session, chat_id=chat_id, workspace_dir=workspace)
+
+
+def _payload(receipt: str) -> dict:
+    payload, _ = json.JSONDecoder().raw_decode(receipt.lstrip())
+    return payload
+
+
+async def _setup(db_session, tmp_path, name: str):
+    workspace = tmp_path / f"ws-{name}"
+    workspace.mkdir()
+    (workspace / "video.py").write_text(PROGRAM, encoding="utf-8")
+    async with db_session() as session:
+        chat = Chat(name=f"Video {name}")
+        session.add(chat)
+        clips = [await clip_media(session, tmp_path, f"{name}-{i}", color=c)
+                 for i, c in enumerate(("red", "blue", "green"))]
+        await session.commit()
+        return workspace, chat.id, [c.id for c in clips]
+
+
+@pytest.mark.asyncio
+async def test_check_save_show_then_revise_with_hand_edits_and_new_takes(db_session, tmp_path, switch_on, fake_render):
+    workspace, chat_id, (a, b, b2) = await _setup(db_session, tmp_path, "flow")
+
+    receipt = await _run(db_session, f"""\
+summary = await stimma.video.check("video.py", slots={{"a": [{a}], "b": [{{"media": {b}, "label": "Blue"}}]}})
+r = await stimma.video.save("video.py", slots={{"a": [{a}], "b": [{{"media": {b}, "label": "Blue"}}]}}, title="Test reel")
+stimma.show(r, role="final", artifact=True, title="Test reel")
+print(json.dumps({{"items": [i["id"] for i in summary["items"]], "duration": summary["duration"],
+                  "media_id": r.media_id, "path": str(r.path), "text": str(r), "check": str(summary)}}))
+""", workspace, chat_id)
+    first = _payload(receipt)
+    assert first["items"][:2] == ["intro", "title"] and {"a", "b", "cap-b"} <= set(first["items"])
+    assert first["path"] == "Test_reel.mp4" and (workspace / "Test_reel.mp4").is_file()
+    assert "Timeline: length" in first["text"] and "artifact=True, title='Test reel'" in first["text"]
+    assert "b [V1 clip]" in first["text"] and "take t1 'Blue'" in first["text"]
+    assert "title [text]" in first["check"] and "a [V1 clip]" in first["check"]
+
+    async with db_session() as session:
+        revision = await session.scalar(select(AssetRevision).where(AssetRevision.primary_media_id == first["media_id"]))
+        assert revision is not None and revision.revision_number == 1
+        asset_id = revision.asset_id
+        assert (await session.get(Asset, asset_id)).title == "Test reel"
+        stored = await B.load_production_source(session, first["media_id"], "default")
+        assert stored["program_source"] == PROGRAM and stored["filename"] == "video.py"
+        assert [t["media_id"] for t in stored["slots"]["b"]["takes"]] == [b]
+        lineage = set(await session.scalars(select(MediaLineage.source_media_id).where(
+            MediaLineage.media_id == first["media_id"])))
+        assert {a, b} <= lineage
+        pins = set(await session.scalars(select(MediaOwner.media_id).where(
+            MediaOwner.root_id == str(first["media_id"]), MediaOwner.role == "take")))
+        assert pins == {a, b}
+        # The person trims shot "b" by hand and leaves it unsaved.
+        await B.put_draft(session, asset_id, {"overrides": {"b": {"out_delta": -0.5}}, "params": {"pace": 1.5}})
+        await session.commit()
+
+    receipt = await _run(db_session, f"""\
+r = await stimma.video.save("video.py", base={asset_id}, slots={{"b": [{b2}]}}, choose={{"b": "t2"}})
+stimma.show(r, role="final", revises={asset_id}, revision_note="Green take for b")
+print(json.dumps({{"media_id": r.media_id, "text": str(r)}}))
+""", workspace, chat_id)
+    second = _payload(receipt)
+    assert f"revises={asset_id}" in second["text"]
+
+    async with db_session() as session:
+        asset = await session.get(Asset, asset_id)
+        current = await session.get(AssetRevision, asset.current_revision_id)
+        assert current.primary_media_id == second["media_id"] and current.revision_number == 2
+        stored = await B.load_production_source(session, second["media_id"], "default")
+        assert [(t["id"], t["media_id"]) for t in stored["slots"]["b"]["takes"]] == [("t1", b), ("t2", b2)]
+        assert stored["slots"]["a"]["takes"][0]["media_id"] == a
+        assert stored["edits"] == {"overrides": {"b": {"out_delta": -0.5}}, "takes": {"b": "t2"},
+                                   "params": {"pace": 1.5}}
+        # The draft row stays until it is read against the new version, which already holds it.
+        kept = await B.get_draft(session, asset_id)
+        assert kept is not None and not B.has_edits(B.prune_draft(stored["edits"], kept))
+        pins = set(await session.scalars(select(MediaOwner.media_id).where(
+            MediaOwner.root_id == str(second["media_id"]), MediaOwner.role == "take")))
+        assert pins == {a, b, b2}
+
+    (workspace / "video.py").unlink()
+    receipt = await _run(db_session, f"""\
+info = await stimma.video.fetch(asset_id={asset_id})
+print(json.dumps({{"path": info.path, "slots": info["slots"], "edits": info["edits"], "draft": info["draft"],
+                  "items": [i["id"] for i in info["timeline"]["items"]]}}))
+""", workspace, chat_id)
+    fetched = _payload(receipt)
+    assert fetched["path"] == "video.py" and (workspace / "video.py").read_text() == PROGRAM
+    assert fetched["slots"]["b"]["chosen"] == "t2"
+    assert [t["id"] for t in fetched["slots"]["b"]["takes"]] == ["t1", "t2"]
+    assert fetched["slots"]["b"]["takes"][0]["label"] == "Blue"
+    assert fetched["edits"]["params"] == {"pace": 1.5} and fetched["draft"] is None
+    assert "b" in fetched["items"]
+
+
+@pytest.mark.asyncio
+async def test_program_errors_name_the_line_and_the_switch_gates_the_api(db_session, tmp_path, switch_on, fake_render):
+    workspace, chat_id, (a, _, _) = await _setup(db_session, tmp_path, "errors")
+    (workspace / "broken.py").write_text(
+        '@production(width=320, height=180, fps=24)\ndef build(p):\n    p.shot("a", "a")\n    p.shot("a", "a")\n',
+        encoding="utf-8",
+    )
+    out = await _run(db_session, f'await stimma.video.check("broken.py", slots={{"a": [{a}]}})', workspace, chat_id)
+    assert "VideoProgramError" in out and "broken.py line 4" in out
+
+    out = await _run(db_session, f'await stimma.video.check("missing.py", slots={{"a": [{a}]}})', workspace, chat_id)
+    assert "FileNotFoundError" in out
+
+    async with db_session() as session:
+        await session.delete(await session.get(UserPreference, "experimental_productions"))
+        await session.commit()
+    out = await _run(db_session, f'await stimma.video.check("video.py", slots={{"a": [{a}]}})', workspace, chat_id)
+    assert "turned off" in out
+    out = await _run(db_session, 'print(stimma.video.help("program")[:40])', workspace, chat_id)
+    assert "The program" in out
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not has_real_renderer(), reason="the renderer has not landed")
+async def test_end_to_end_through_the_real_renderer(db_session, tmp_path, switch_on):
+    workspace, chat_id, (a, b, _) = await _setup(db_session, tmp_path, "real")
+    receipt = await _run(db_session, f"""\
+r = await stimma.video.save("video.py", slots={{"a": [{a}], "b": [{b}]}})
+stimma.show(r, role="final", artifact=True)
+print(json.dumps({{"media_id": r.media_id, "path": str(r.path), "duration": r.duration}}))
+""", workspace, chat_id)
+    result = _payload(receipt)
+    out = workspace / result["path"]
+    probe = json.loads(subprocess.run(
+        ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(out)],
+        check=True, capture_output=True, text=True).stdout)
+    video = next(s for s in probe["streams"] if s["codec_type"] == "video")
+    assert (video["width"], video["height"], video["codec_name"]) == (320, 180, "h264")
+    assert any(s["codec_type"] == "audio" for s in probe["streams"])
+    # intro 0.5 + a 2.0 + b 1.0 - 0.25 dissolve overlap
+    assert float(probe["format"]["duration"]) == pytest.approx(3.25, abs=0.15)
+    assert result["duration"] == pytest.approx(3.25, abs=0.05)
+

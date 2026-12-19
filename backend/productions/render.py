@@ -1,0 +1,557 @@
+"""Render a production timeline to an mp4 with one ffmpeg run.
+
+The renderer reads only the timeline document (and the media and text pictures it names), and
+does exactly what the player does:
+
+* Pictures. Each item's source window is retimed by ``speed`` (or one frame is held), the
+  ``crop`` rect of the source frame is scaled to exactly fill ``box``, and items stack in track
+  order: V1 items in order, then V2 layers, then dips, then text. A V1 item owns the whole frame,
+  so its uncovered area shows ``background``; a V2 layer shows only its box.
+* Transitions. A dissolve fades the incoming item in (opacity ramps linearly over its overlap
+  with the previous item); a wipe reveals it left to right over the overlap; a dip fades a color
+  in over the last ``duration`` seconds of the previous item, then cuts. A layer follows the
+  transition of the item it follows.
+* Sound. Clip sound follows the retime with pitch kept, is silent on a held frame, crossfades
+  linearly over a dissolve or wipe overlap and fades out over a dip. Audio items take
+  ``gain_db`` plus the envelope (linear in dB between points, constant outside them) and linear
+  fades at both ends. Layers are silent unless unmuted, and then have no fades of their own.
+
+Output: H.264 yuv420p + AAC, constant frame rate, exactly the timeline's size and fps, with
+faststart, and always an audio stream.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import os
+import shutil
+import tempfile
+import time
+from pathlib import Path
+
+SAMPLE_RATE = 48000
+PREROLL = 0.5  # seconds decoded before a source window, so seeks never land past the last frame
+EPS = 1e-4
+MAX_STDERR_BYTES = 64 * 1024
+INLINE_GRAPH_LIMIT = 24000
+
+
+class ProductionRenderError(Exception):
+    pass
+
+
+def ffmpeg_path() -> str | None:
+    return shutil.which("ffmpeg")
+
+
+def _hex(color: str | None, default: str = "000000") -> str:
+    s = (color or "").lstrip("#")
+    if len(s) == 3:
+        s = "".join(c * 2 for c in s)
+    if len(s) != 6 or any(c not in "0123456789abcdefABCDEF" for c in s):
+        s = default
+    return "0x" + s.upper()
+
+
+def _f(v: float) -> str:
+    """A number for a filter argument: plain decimal, no exponent."""
+    out = f"{float(v):.6f}".rstrip("0").rstrip(".")
+    return out if out not in ("", "-0") else "0"
+
+
+def _visible(box: dict, crop: dict, width: int, height: int):
+    """The part of an item's box inside the frame, in whole pixels, and the crop that maps to it."""
+    bx, by, bw, bh = float(box["x"]), float(box["y"]), float(box["w"]), float(box["h"])
+    if bw <= 0 or bh <= 0:
+        return None
+    x0, y0 = max(0, round(bx)), max(0, round(by))
+    x1, y1 = min(width, round(bx + bw)), min(height, round(by + bh))
+    if x1 - x0 < 1 or y1 - y0 < 1:
+        return None
+    cx, cy, cw, ch = (float(crop.get(k, d)) for k, d in (("x", 0), ("y", 0), ("w", 1), ("h", 1)))
+    ncx = cx + cw * (x0 - bx) / bw
+    ncy = cy + ch * (y0 - by) / bh
+    ncw = cw * (x1 - x0) / bw
+    nch = ch * (y1 - y0) / bh
+    ncx, ncy = min(max(ncx, 0.0), 1.0), min(max(ncy, 0.0), 1.0)
+    ncw, nch = max(1e-4, min(ncw, 1.0 - ncx)), max(1e-4, min(nch, 1.0 - ncy))
+    return x0, y0, x1 - x0, y1 - y0, {"x": ncx, "y": ncy, "w": ncw, "h": nch}
+
+
+def _atempo(speed: float) -> list[str]:
+    out = []
+    s = speed
+    while s > 2.0:
+        out.append("atempo=2")
+        s /= 2.0
+    while s < 0.5:
+        out.append("atempo=0.5")
+        s /= 0.5
+    if abs(s - 1.0) > 1e-6:
+        out.append(f"atempo={_f(s)}")
+    return out
+
+
+def _envelope_expr(gain_db: float, envelope: list[dict], start: float) -> str:
+    """dB at local time t: gain plus the envelope, linear between points, constant outside."""
+    pts = [(float(e["t"]) - start, float(e["db"])) for e in envelope or []]
+    if not pts:
+        return _f(gain_db)
+    expr = _f(pts[-1][1])
+    for i in range(len(pts) - 1, 0, -1):
+        (t0, d0), (t1, d1) = pts[i - 1], pts[i]
+        if t1 - t0 <= 1e-9:
+            seg = _f(d1)
+        else:
+            seg = f"({_f(d0)}+(t-({_f(t0)}))*({_f((d1 - d0) / (t1 - t0))}))"
+        expr = f"if(lt(t\\,{_f(t1)})\\,{seg}\\,{expr})"
+    expr = f"if(lt(t\\,{_f(pts[0][0])})\\,{_f(pts[0][1])}\\,{expr})"
+    return f"{_f(gain_db)}+{expr}"
+
+
+class _Graph:
+    def __init__(self, width: int, height: int, fps: float, frames: int):
+        self.width, self.height, self.fps, self.frames = width, height, fps, frames
+        self.duration = frames / fps
+        self.inputs: list[list[str]] = []
+        self.chains: list[str] = []
+        self.n = 0
+        self.item_inputs: dict[str, tuple[int, Path, float]] = {}
+        # Sound channels per source file, when known (None: assume a sound stream exists).
+        self.channels: dict[str, int] | None = None
+
+    def sound_layout(self, path: Path) -> str | None:
+        """Filters that bring a source's sound to 48 kHz stereo, or None when it has no sound."""
+        ch = None if self.channels is None else self.channels.get(str(path), 0)
+        if ch == 0:
+            return None
+        # Mono plays at full level on both sides, the way a browser plays it.
+        mono = "pan=stereo|c0=c0|c1=c0," if ch == 1 else ""
+        return f"aresample={SAMPLE_RATE},{mono}aformat=sample_fmts=fltp:sample_rates={SAMPLE_RATE}:channel_layouts=stereo"
+
+    def label(self, prefix: str) -> str:
+        self.n += 1
+        return f"{prefix}{self.n}"
+
+    def add_input(self, args: list[str]) -> int:
+        self.inputs.append(args)
+        return len(self.inputs) - 1
+
+
+def _alpha_fx(g: _Graph, src: str, kind: str, duration: float, offset: float, vx: int, vw: int, vh: int,
+              length: float) -> str:
+    """Apply a dissolve (fade) or wipe (reveal) to a yuva stream that starts at local time 0.
+
+    `offset` is when the transition starts in the stream's own time (a layer that starts before
+    the item it follows waits for it).
+    """
+    if duration <= EPS or kind not in ("dissolve", "wipe"):
+        return src
+    out = g.label("fx")
+    if kind == "dissolve":
+        g.chains.append(f"[{src}]fade=t=in:st={_f(offset)}:d={_f(duration)}:alpha=1[{out}]")
+        return out
+    # Wipe: a mask strip [white | black] slides so the opaque part ends at p * frame width.
+    W, F = g.width, g.fps
+    mlen = min(length, offset + duration + 2.0 / F)
+    m1, m2, mask = g.label("mw"), g.label("mb"), g.label("mask")
+    g.chains.append(f"color=c=white:s={W}x{vh}:r={_f(F)}:d={_f(mlen)},format=gray[{m1}]")
+    g.chains.append(f"color=c=black:s={W}x{vh}:r={_f(F)}:d={_f(mlen)},format=gray[{m2}]")
+    p = f"min(1\\,max(0\\,(t-{_f(offset)})/{_f(duration)}))"
+    g.chains.append(f"[{m1}][{m2}]hstack=inputs=2,crop=w={vw}:h={vh}:x='{W}*(1-{p})+{vx}':y=0[{mask}]")
+    g.chains.append(f"[{src}][{mask}]alphamerge[{out}]")
+    return out
+
+
+def _picture_stream(g: _Graph, item: dict, path: Path, *, full_frame: bool, background: str,
+                    fx: tuple[str, float, float]) -> tuple[str, int, int] | None:
+    """A stream of the item's picture with timestamps on the timeline, and where it overlays."""
+    W, H, F = g.width, g.height, g.fps
+    vis = _visible(item["box"], item.get("crop") or {}, W, H)
+    if vis is None:
+        return None
+    vx, vy, vw, vh, crop = vis
+    D = float(item["duration"])
+    start = float(item["start"])
+    hold = bool(item.get("hold")) or item.get("kind") == "still"
+    geometry = (f"crop=w='max(1\\,trunc(iw*{_f(crop['w'])}))':h='max(1\\,trunc(ih*{_f(crop['h'])}))'"
+                f":x='trunc(iw*{_f(crop['x'])})':y='trunc(ih*{_f(crop['y'])})':exact=1,"
+                f"scale={vw}:{vh}:flags=bicubic,setsar=1,format=yuva444p")
+    frames = max(1, math.ceil(D * F - 1e-6)) + 1
+    if hold:
+        pic = g.label("pic")
+        if item.get("kind") == "clip":
+            # tpad comes first on purpose: after setpts the stream has no frame rate, and ffmpeg 7
+            # then clones nothing.
+            # Seek a little early and clone the last frame past the end, so a frame asked for
+            # at (or past) the very end of the video stream still shows its last frame.
+            src_in = float(item.get("src_in") or 0.0)
+            preroll = min(src_in, PREROLL)
+            idx = g.add_input(["-ss", _f(src_in - preroll), "-t", _f(preroll + 1.0), "-i", str(path)])
+            g.chains.append(f"[{idx}:v]tpad=stop_mode=clone:stop_duration=2,setpts=PTS-STARTPTS,"
+                            f"trim=start={_f(max(0.0, preroll - 0.001))},setpts=PTS-STARTPTS,trim=end_frame=1,"
+                            f"{geometry}[{pic}]")
+        else:
+            idx = g.add_input(["-i", str(path)])
+            g.chains.append(f"[{idx}:v]trim=end_frame=1,setpts=PTS-STARTPTS,{geometry}[{pic}]")
+        if full_frame:
+            bg, flat = g.label("bg"), g.label("flat")
+            g.chains.append(f"color=c={background}:s={W}x{H}:r={_f(F)}:d=1,format=yuva444p[{bg}]")
+            g.chains.append(f"[{bg}][{pic}]overlay=x={vx}:y={vy}:format=yuv444:shortest=1,"
+                            f"trim=end_frame=1,format=yuva444p[{flat}]")
+            pic, ox, oy = flat, 0, 0
+        else:
+            ox, oy = vx, vy
+        looped = g.label("loop")
+        g.chains.append(f"[{pic}]loop=loop={frames - 1}:size=1:start=0,setpts=N/({_f(F)}*TB),"
+                        f"trim=end={_f(D)}[{looped}]")
+        stream = looped
+    else:
+        src_in, src_out = float(item["src_in"]), float(item["src_out"])
+        speed = float(item.get("speed") or 1.0) or 1.0
+        window = src_out - src_in
+        preroll = min(src_in, PREROLL)
+        args = ["-ss", _f(src_in - preroll)] if src_in > 0 else []
+        args += ["-t", _f(preroll + window + 0.25)]
+        idx = g.add_input(args + ["-i", str(path)])
+        g.item_inputs[item["id"]] = (idx, path, preroll)
+        clip = g.label("clip")
+        pad = ""
+        if full_frame and (vx, vy, vw, vh) != (0, 0, W, H):
+            pad = f",pad={W}:{H}:{vx}:{vy}:color={background}"
+        # The input starts a little before the window (so a window past the last video frame still
+        # finds one) and a source that runs short holds its last frame, as a video element does.
+        g.chains.append(
+            f"[{idx}:v]tpad=stop_mode=clone:stop_duration={_f(window + 1.0)},setpts=PTS-STARTPTS,"
+            f"trim=start={_f(max(0.0, preroll - 0.001))}:end={_f(preroll + window)},setpts=PTS-STARTPTS,"
+            f"setpts=PTS/{_f(speed)},"
+            f"fps={_f(F)}:start_time=0,tpad=stop_mode=clone:stop_duration={_f(D + 1.0 / F)},"
+            f"trim=end={_f(D)},{geometry}{pad}[{clip}]")
+        stream = clip
+        ox, oy = (0, 0) if full_frame else (vx, vy)
+    if full_frame:
+        vx, vw, vh = 0, W, H
+    kind, tdur, offset = fx
+    stream = _alpha_fx(g, stream, kind, tdur, offset, vx, vw, vh, D)
+    # After the transition: a wipe's mask replaces alpha, opacity scales whatever alpha is left.
+    opacity = float(item.get("opacity", 1.0))
+    if opacity < 1.0 - EPS:
+        op = g.label("op")
+        g.chains.append(f"[{stream}]lutyuv=a='val*{_f(max(0.0, opacity))}'[{op}]")
+        stream = op
+    timed = g.label("at")
+    g.chains.append(f"[{stream}]setpts=PTS+{_f(start)}/TB[{timed}]")
+    return timed, ox, oy
+
+
+def _overlay(g: _Graph, base: str, top: str, x: int, y: int, start: float, end: float) -> str:
+    out = g.label("v")
+    half = 0.5 / g.fps
+    g.chains.append(f"[{base}][{top}]overlay=x={x}:y={y}:format=yuv444:eof_action=pass:repeatlast=0:"
+                    f"enable='gte(t\\,{_f(start - half)})*lt(t\\,{_f(end - half)})'[{out}]")
+    return out
+
+
+def _clip_sound(g: _Graph, item: dict, fade_in: float, fade_out: float) -> str | None:
+    if item.get("kind") != "clip" or item.get("hold") or item.get("mute") or not item.get("has_audio"):
+        return None
+    if item["id"] not in g.item_inputs:
+        return None
+    idx, path, preroll = g.item_inputs[item["id"]]
+    layout = g.sound_layout(path)
+    if layout is None:
+        return None
+    D = float(item["duration"])
+    if D < 0.01:
+        return None
+    window = float(item["src_out"]) - float(item["src_in"])
+    speed = float(item.get("speed") or 1.0) or 1.0
+    parts = [f"[{idx}:a]asetpts=PTS-STARTPTS", f"atrim=start={_f(preroll)}:end={_f(preroll + window)}",
+             "asetpts=PTS-STARTPTS", layout]
+    parts += _atempo(speed)
+    parts += [f"apad=whole_dur={_f(D)}", f"atrim=end={_f(D)}"]
+    vol = float(item.get("volume_db") or 0.0)
+    if abs(vol) > 1e-6:
+        parts.append(f"volume={_f(vol)}dB")
+    if fade_in > EPS:
+        parts.append(f"afade=t=in:st=0:d={_f(fade_in)}:curve=tri")
+    if fade_out > EPS:
+        parts.append(f"afade=t=out:st={_f(max(0.0, D - fade_out))}:d={_f(fade_out)}:curve=tri")
+    parts.append(f"adelay=delays={int(round(float(item['start']) * 1000))}:all=1")
+    out = g.label("ca")
+    g.chains.append(",".join(parts) + f"[{out}]")
+    return out
+
+
+def _audio_item(g: _Graph, item: dict, path: Path) -> str | None:
+    length = float(item["duration"])
+    layout = g.sound_layout(path)
+    if length < 0.01 or layout is None:
+        return None
+    args = []
+    if float(item["src_in"]) > 0:
+        args += ["-ss", _f(item["src_in"])]
+    args += ["-t", _f(length + 0.1)]
+    idx = g.add_input(args + ["-i", str(path)])
+    start = float(item["start"])
+    gain = _envelope_expr(float(item.get("gain_db") or 0.0), item.get("envelope") or [], start)
+    parts = [f"[{idx}:a]asetpts=PTS-STARTPTS", layout, f"apad=whole_dur={_f(length)}",
+             f"atrim=end={_f(length)}", f"volume='pow(10\\,({gain})/20)':eval=frame"]
+    fi, fo = float(item.get("fade_in") or 0), float(item.get("fade_out") or 0)
+    if fi > EPS:
+        parts.append(f"afade=t=in:st=0:d={_f(fi)}:curve=tri")
+    if fo > EPS:
+        parts.append(f"afade=t=out:st={_f(max(0.0, length - fo))}:d={_f(fo)}:curve=tri")
+    parts.append(f"adelay=delays={int(round(start * 1000))}:all=1")
+    out = g.label("aa")
+    g.chains.append(",".join(parts) + f"[{out}]")
+    return out
+
+
+async def _channel_count(path: Path) -> int:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return 2
+    proc = await asyncio.create_subprocess_exec(
+        ffprobe, "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channels", "-of", "csv=p=0",
+        str(path), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=60)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return 2
+    try:
+        return int((out or b"").decode().strip().split(",")[0] or 0)
+    except ValueError:
+        return 0
+
+
+async def _sound_channels(timeline: dict, media_paths: dict) -> dict[str, int]:
+    """Sound channel counts of every source whose sound the render may use."""
+    wanted: set[str] = set()
+    for track in timeline.get("tracks") or []:
+        for item in track.get("items") or []:
+            if item.get("kind") == "audio" or (item.get("kind") == "clip" and item.get("has_audio")
+                                               and not item.get("hold") and not item.get("mute")):
+                path = media_paths.get(item.get("media_id"))
+                if path is not None:
+                    wanted.add(str(path))
+    counts = {}
+    for path in sorted(wanted):
+        counts[path] = await _channel_count(Path(path))
+    return counts
+
+
+def _track(timeline: dict, track_id: str) -> list[dict]:
+    for t in timeline.get("tracks") or []:
+        if t.get("id") == track_id:
+            return list(t.get("items") or [])
+    return []
+
+
+def build_graph(timeline: dict, *, media_paths: dict[int, Path], text_dir: Path,
+                channels: dict[str, int] | None = None) -> _Graph:
+    """The ffmpeg inputs and filter graph for a timeline (pure; nothing runs).
+
+    `channels` maps a source path to its number of sound channels (0: no sound stream).
+    """
+    W, H = int(timeline["width"]), int(timeline["height"])
+    F = float(timeline["fps"])
+    if W < 2 or H < 2 or W % 2 or H % 2:
+        raise ProductionRenderError(f"the frame size must be even, got {W}x{H}")
+    if not 0 < F <= 240:
+        raise ProductionRenderError(f"unsupported frame rate {F}")
+    frames = max(1, round(float(timeline.get("duration") or 0.0) * F))
+    g = _Graph(W, H, F, frames)
+    g.channels = channels
+    background = _hex(timeline.get("background"))
+    D = g.duration
+    half_frame = 0.5 / F
+
+    def media(item: dict) -> Path:
+        mid = item.get("media_id")
+        path = media_paths.get(mid) if mid is not None else None
+        if path is None and mid is not None:
+            path = media_paths.get(str(mid))  # type: ignore[call-overload]
+        if path is None:
+            raise ProductionRenderError(f"the media for '{item['id']}' (media {mid}) is not available")
+        return Path(path)
+
+    g.chains.append(f"color=c={background}:s={W}x{H}:r={_f(F)}:d={_f(D)},format=yuv444p[base]")
+    cur = "base"
+    sounds: list[str] = []
+    v1 = [i for i in _track(timeline, "V1") if float(i.get("duration") or 0) >= half_frame]
+    by_id = {i["id"]: i for t in timeline.get("tracks") or [] for i in t.get("items") or []}
+
+    for n, item in enumerate(v1):
+        start, dur = float(item["start"]), float(item["duration"])
+        if start >= D:
+            continue
+        tr = item.get("transition") or {}
+        kind, tdur = tr.get("kind", "cut"), float(tr.get("duration") or 0.0)
+        if item.get("kind") == "card":
+            card = g.label("card")
+            g.chains.append(f"color=c={_hex(item.get('color'))}:s={W}x{H}:r={_f(F)}:d={_f(dur)},format=yuva444p[{card}]")
+            s = _alpha_fx(g, card, kind, tdur, 0.0, 0, W, H, dur)
+            timed = g.label("at")
+            g.chains.append(f"[{s}]setpts=PTS+{_f(start)}/TB[{timed}]")
+            cur = _overlay(g, cur, timed, 0, 0, start, start + dur)
+            continue
+        placed = _picture_stream(g, item, media(item), full_frame=True, background=background,
+                                 fx=(kind, tdur, 0.0))
+        if placed is None:
+            # Nothing of the picture is inside the frame: the item still owns the frame.
+            bg = g.label("card")
+            g.chains.append(f"color=c={background}:s={W}x{H}:r={_f(F)}:d={_f(dur)},format=yuva444p[{bg}]")
+            s = _alpha_fx(g, bg, kind, tdur, 0.0, 0, W, H, dur)
+            timed = g.label("at")
+            g.chains.append(f"[{s}]setpts=PTS+{_f(start)}/TB[{timed}]")
+            cur = _overlay(g, cur, timed, 0, 0, start, start + dur)
+        else:
+            stream, x, y = placed
+            cur = _overlay(g, cur, stream, x, y, start, start + dur)
+        fade_in = tdur if kind in ("dissolve", "wipe") else 0.0
+        nxt = v1[n + 1] if n + 1 < len(v1) else None
+        fade_out = 0.0
+        if nxt is not None:
+            ntr = nxt.get("transition") or {}
+            if ntr.get("kind") in ("dissolve", "wipe"):
+                fade_out = float(ntr.get("duration") or 0.0)
+        out = item.get("out") or {}
+        if out.get("kind") == "dip":
+            fade_out = max(fade_out, float(out.get("duration") or 0.0))
+        snd = _clip_sound(g, item, fade_in, fade_out)
+        if snd:
+            sounds.append(snd)
+
+    for item in _track(timeline, "V2"):
+        start, dur = float(item["start"]), float(item["duration"])
+        if dur < half_frame or start >= D:
+            continue
+        main = by_id.get(item.get("follows")) or item
+        tr = main.get("transition") or {}
+        kind, tdur = tr.get("kind", "cut"), float(tr.get("duration") or 0.0)
+        offset = max(0.0, float(main.get("start", start)) - start)
+        placed = _picture_stream(g, item, media(item), full_frame=False, background=background,
+                                 fx=(kind, tdur, offset))
+        if placed is not None:
+            stream, x, y = placed
+            cur = _overlay(g, cur, stream, x, y, start, start + dur)
+        snd = _clip_sound(g, item, 0.0, 0.0)
+        if snd:
+            sounds.append(snd)
+
+    for item in v1:
+        out = item.get("out") or {}
+        if out.get("kind") != "dip":
+            continue
+        ddur = float(out.get("duration") or 0.0)
+        if ddur < half_frame:
+            continue
+        end = float(item["start"]) + float(item["duration"])
+        s = end - ddur
+        dip, timed = g.label("dip"), g.label("at")
+        g.chains.append(f"color=c={_hex(out.get('color'))}:s={W}x{H}:r={_f(F)}:d={_f(ddur)},format=yuva444p,"
+                        f"fade=t=in:st=0:d={_f(ddur)}:alpha=1[{dip}]")
+        g.chains.append(f"[{dip}]setpts=PTS+{_f(s)}/TB[{timed}]")
+        cur = _overlay(g, cur, timed, 0, 0, s, end)
+
+    for item in _track(timeline, "text"):
+        start, dur = float(item["start"]), float(item["duration"])
+        if dur < half_frame or start >= D:
+            continue
+        image = item.get("image") or {}
+        key = image.get("key")
+        if not key:
+            raise ProductionRenderError(f"text '{item['id']}' has no rendered picture")
+        path = Path(text_dir) / f"{key}.png"
+        if not path.is_file():
+            raise ProductionRenderError(f"the picture for text '{item['id']}' is missing")
+        idx = g.add_input(["-i", str(path)])
+        count = max(1, math.ceil(dur * F - 1e-6)) + 1
+        t, timed = g.label("txt"), g.label("at")
+        g.chains.append(f"[{idx}:v]format=yuva444p,scale={W}:{H},loop=loop={count - 1}:size=1:start=0,"
+                        f"setpts=N/({_f(F)}*TB),trim=end={_f(dur)}[{t}]")
+        g.chains.append(f"[{t}]setpts=PTS+{_f(start)}/TB[{timed}]")
+        cur = _overlay(g, cur, timed, 0, 0, start, start + dur)
+
+    g.chains.append(f"[{cur}]trim=end_frame={frames},format=yuv420p[vout]")
+
+    for item in _track(timeline, "audio"):
+        if float(item["start"]) >= D:
+            continue
+        if item.get("media_id") is None:
+            continue
+        snd = _audio_item(g, item, media(item))
+        if snd:
+            sounds.append(snd)
+    g.chains.append(f"anullsrc=r={SAMPLE_RATE}:cl=stereo,atrim=end={_f(D)},aformat=sample_fmts=fltp[silence]")
+    if sounds:
+        ins = "[silence]" + "".join(f"[{s}]" for s in sounds)
+        g.chains.append(f"{ins}amix=inputs={len(sounds) + 1}:duration=first:normalize=0:dropout_transition=0,"
+                        f"atrim=end={_f(D)}[aout]")
+    else:
+        g.chains.append("[silence]anull[aout]")
+    return g
+
+
+async def render_timeline(timeline: dict, *, media_paths: dict[int, Path], text_dir: Path, out_path: Path,
+                          timeout: float = 900.0) -> dict:
+    """Render the timeline to out_path with one ffmpeg run."""
+    ffmpeg = ffmpeg_path()
+    if not ffmpeg:
+        raise ProductionRenderError("ffmpeg is not installed")
+    texts = [i for i in _track(timeline, "text") if float(i.get("duration") or 0) > 0]
+    if any(not (i.get("image") or {}).get("key") or not (Path(text_dir) / f"{i['image']['key']}.png").is_file()
+           for i in texts):
+        from productions.text import ensure_text_images
+
+        ensure_text_images(timeline, Path(text_dir))
+    channels = await _sound_channels(timeline, media_paths)
+    g = build_graph(timeline, media_paths=media_paths, text_dir=text_dir, channels=channels)
+    graph = ";\n".join(g.chains)
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = out_path.with_name(f".{out_path.stem}.{os.getpid()}.rendering.mp4")
+    started = time.perf_counter()
+    with tempfile.TemporaryDirectory(prefix="stimma-production-render-") as tmp:
+        args = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+        for inp in g.inputs:
+            args += inp
+        if len(graph) > INLINE_GRAPH_LIMIT:
+            script = Path(tmp) / "graph.txt"
+            script.write_text(graph, encoding="utf-8")
+            args += ["-/filter_complex", str(script)]
+        else:
+            args += ["-filter_complex", graph]
+        args += ["-map", "[vout]", "-map", "[aout]",
+                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+                 "-r", _f(g.fps), "-frames:v", str(g.frames),
+                 "-c:a", "aac", "-b:a", "192k", "-ar", str(SAMPLE_RATE), "-ac", "2",
+                 "-movflags", "+faststart", "-f", "mp4", str(tmp_out)]
+        kwargs: dict = {"stdout": asyncio.subprocess.DEVNULL, "stderr": asyncio.subprocess.PIPE,
+                        "stdin": asyncio.subprocess.DEVNULL}
+        if os.name == "posix":
+            kwargs["start_new_session"] = True
+        proc = await asyncio.create_subprocess_exec(*args, **kwargs)
+        try:
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            tmp_out.unlink(missing_ok=True)
+            raise ProductionRenderError(f"rendering took longer than {timeout:g}s and was stopped") from None
+        except BaseException:
+            proc.kill()
+            await proc.wait()
+            tmp_out.unlink(missing_ok=True)
+            raise
+    if proc.returncode != 0 or not tmp_out.is_file():
+        tmp_out.unlink(missing_ok=True)
+        tail = (stderr or b"")[-MAX_STDERR_BYTES:].decode("utf-8", "replace").strip()
+        raise ProductionRenderError(f"ffmpeg failed (exit {proc.returncode}): {tail[-2000:]}")
+    os.replace(tmp_out, out_path)
+    return {"duration": round(g.frames / g.fps, 4), "width": g.width, "height": g.height,
+            "fps": timeline["fps"], "ms": round((time.perf_counter() - started) * 1000, 1)}

@@ -1,0 +1,574 @@
+"""``stimma.video``: the agent builds a video from clips with a small program.
+
+``check`` runs the program and reports the timeline; ``save`` also renders it
+and saves the mp4 with its program and takes; ``fetch`` brings a saved video's
+program back into the workspace. The result of ``save`` is shown like any
+other result: ``stimma.show(r, role="final", artifact=True)`` the first time,
+``revises=<asset id>`` after that.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import tempfile
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from core.profile_context import get_current_profile
+from database import MediaItem
+
+from agent.v2.code_runtime import MediaRecord, ToolResult
+from productions import bundle as B
+
+_TIMEOUT_CHECK = 5.0
+
+
+class VideoProgramError(Exception):
+    """The video program failed; the message names the program line."""
+
+    def __init__(self, message: str, *, line: int | None = None, filename: str = "video.py"):
+        self.line = line
+        self.filename = filename
+        where = f"{filename} line {line}: " if line else f"{filename}: "
+        super().__init__(where + message)
+
+
+@dataclass(repr=False)
+class VideoResult(ToolResult):
+    """A saved video: a ``ToolResult`` plus its timeline summary and leftover hand edits."""
+
+    duration: float | None = None
+    fps: float | None = None
+    summary: dict[str, Any] = field(default_factory=dict)
+    orphans: list[dict[str, Any]] = field(default_factory=list)
+    base_asset_id: int | None = None
+    program: str | None = None
+    title: str | None = None
+
+    def text(self) -> str:
+        size = f"{self.width}x{self.height}" if self.width and self.height else "unknown size"
+        length = f"{self.duration:.2f} s" if isinstance(self.duration, (int, float)) else "unknown length"
+        rate = f" at {self.fps:g} fps" if isinstance(self.fps, (int, float)) else ""
+        lines = [f"Video saved: media_id={self.media_id}, {length}, {size}{rate}, file {Path(self.path).as_posix()!r}."]
+        lines.extend(format_summary(self.summary))
+        lines.extend(format_orphans(self.orphans))
+        if self.base_asset_id is not None:
+            lines.append(
+                f'Show it as the next version: stimma.show(r, role="final", revises={self.base_asset_id}, '
+                'revision_note="what changed").'
+            )
+        else:
+            named = f", title={self.title!r}" if self.title else ""
+            lines.append(f'Show it: stimma.show(r, role="final", artifact=True{named}).')
+        return "\n".join(lines)
+
+    def __repr__(self) -> str:
+        return self.text()
+
+    __str__ = __repr__
+
+
+# ---------------------------------------------------------------------------
+# Plain-text forms the agent reads
+# ---------------------------------------------------------------------------
+
+
+def _num(value: Any) -> str:
+    return f"{value:.2f}" if isinstance(value, (int, float)) and not isinstance(value, bool) else str(value)
+
+
+def format_summary(summary: dict[str, Any]) -> list[str]:
+    """A timeline summary as short lines the agent reads."""
+    if not isinstance(summary, dict) or not summary:
+        return []
+    lines: list[str] = []
+    size = summary.get("size")
+    head = [f"length {_num(summary.get('duration'))} s"] if summary.get("duration") is not None else []
+    if isinstance(size, (list, tuple)) and len(size) == 2 and all(size):
+        head.append(f"{size[0]}x{size[1]}")
+    if summary.get("fps"):
+        head.append(f"{summary['fps']:g} fps" if isinstance(summary["fps"], (int, float)) else f"{summary['fps']} fps")
+    if head:
+        lines.append("Timeline: " + ", ".join(head))
+    for item in summary.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        start = item.get("start")
+        length = item.get("length", item.get("duration"))
+        where = " ".join(dict.fromkeys(str(x) for x in (item.get("track"), item.get("kind")) if x))
+        text = f"  {item.get('id')} [{where}]"
+        text += f" at {_num(start)} s for {_num(length)} s"
+        extras = []
+        if item.get("slot"):
+            label = item.get("take_label")
+            take = f"take {item.get('take')}" + (f" '{label}'" if label and not re.fullmatch(r"Take \d+", label) else "")
+            extras.append(f"slot {item['slot']}, {take}")
+        if item.get("src"):
+            extras.append(f"source {_num(item['src'][0])}-{_num(item['src'][1])} s")
+        if item.get("hold"):
+            extras.append("held frame")
+        if item.get("transition"):
+            extras.append(f"{item['transition']} in")
+        if item.get("text"):
+            extras.append(repr(item["text"]))
+        if item.get("edited"):
+            extras.append("changed by hand: " + ", ".join(map(str, item["edited"])))
+        if item.get("line"):
+            extras.append(f"line {item['line']}")
+        if extras:
+            text += " (" + "; ".join(extras) + ")"
+        lines.append(text)
+    knobs = summary.get("knobs") or summary.get("params")
+    if isinstance(knobs, list) and knobs:
+        lines.append("Knobs: " + ", ".join(
+            f"{k.get('name')}={k.get('value')!r}" for k in knobs if isinstance(k, dict)
+        ))
+    slots = summary.get("slots")
+    if isinstance(slots, dict) and slots:
+        parts = []
+        for name, info in slots.items():
+            info = info if isinstance(info, dict) else {}
+            part = f"{name}: {info.get('chosen') or '-'} of {info.get('takes', 0)} take(s)"
+            if info.get("used") is False:
+                part += ", not used"
+            parts.append(part)
+        lines.append("Slots: " + "; ".join(parts))
+    for warning in summary.get("warnings") or []:
+        lines.append(f"Warning: {warning}")
+    for entry in summary.get("log") or []:
+        lines.append(f"Printed: {entry}")
+    if not lines:
+        lines.append(json.dumps(summary, ensure_ascii=False, default=str))
+    return lines
+
+
+class VideoCheck(MediaRecord):
+    """What ``check`` returns: the timeline summary as a dict that prints as plain lines."""
+
+    def __repr__(self) -> str:
+        return "\n".join(format_summary(dict(self)) + format_orphans(self.get("orphans"))) or "Empty timeline."
+
+    __str__ = __repr__
+
+
+def format_orphans(orphans: list[dict[str, Any]] | None) -> list[str]:
+    if not orphans:
+        return []
+    names = ", ".join(
+        f"{o.get('id')} ({', '.join(map(str, o.get('keys') or []))})" for o in orphans if isinstance(o, dict)
+    )
+    return [
+        "Hand edits that no longer match anything in the program (an item id changed or was removed): "
+        f"{names}. Keep the old id to keep the edit, or tell the person it was dropped."
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Workspace helpers
+# ---------------------------------------------------------------------------
+
+
+def _slug(text: str, fallback: str = "video") -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", str(text or "")).strip("._-")[:60] or fallback
+
+
+def _workspace_root(sdk) -> Path:
+    return Path(sdk.workspace_dir).resolve()
+
+
+def _rel(sdk, path: Path) -> str:
+    try:
+        return path.resolve().relative_to(_workspace_root(sdk)).as_posix()
+    except ValueError:
+        return path.name
+
+
+def _read_program(sdk, file: str | os.PathLike[str]) -> tuple[str, str]:
+    """``(source, display name)`` of a workspace program file."""
+    from agent.v2.draw_sdk import _resolve_read_path
+
+    raw = os.fspath(file) if isinstance(file, (str, os.PathLike)) else None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("Pass the workspace path of the program file, e.g. stimma.video.check('video.py').")
+    if "\n" in raw or "@production" in raw or "def " in raw:
+        raise ValueError(
+            "Pass a workspace .py file path (e.g. 'video.py'), not the program itself. "
+            "Write the program with write_file first."
+        )
+    path = _resolve_read_path(sdk, raw.strip())
+    if not path.is_file():
+        raise FileNotFoundError(f"Program file not found: {raw.strip()}")
+    if path.suffix.lower() != ".py":
+        raise ValueError(f"The program must be a .py file, got '{path.name}'")
+    return path.read_text(encoding="utf-8"), _rel(sdk, path)
+
+
+def _reserve(sdk, root_fd, stem: str, suffix: str) -> Path:
+    """Create an empty, new workspace file ``<stem><suffix>`` (or a unique variant); return its relative path."""
+    from scalable_image_worker import open_confined_write_fd
+
+    safe = _slug(stem)
+    for rel in [Path(f"{safe}{suffix}")] + [Path(f"{safe}_{uuid.uuid4().hex[:8]}{suffix}") for _ in range(32)]:
+        try:
+            fd = open_confined_write_fd(None, rel, mode=0o600, root_fd=root_fd, exclusive=True)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        return rel
+    raise RuntimeError(f"Could not find a free workspace name for '{safe}{suffix}'")
+
+
+# ---------------------------------------------------------------------------
+# The namespace
+# ---------------------------------------------------------------------------
+
+
+class StimmaVideoAPI:
+    """``stimma.video`` — check, save and fetch videos built from clips with a program."""
+
+    def __init__(self, sdk) -> None:
+        self._sdk = sdk
+        self._db_lock = asyncio.Lock()
+
+    # -- help ---------------------------------------------------------------
+
+    def help(self, topic: str | None = None) -> str:
+        """How to build a video from clips with a program (sync)."""
+        from productions.help import video_help
+
+        return video_help(topic)
+
+    # -- shared steps -------------------------------------------------------
+
+    async def _require_on(self) -> None:
+        from productions.switch import productions_enabled
+
+        if not await productions_enabled(self._sdk.session):
+            raise RuntimeError("Building videos from clips with a program is turned off in Settings.")
+
+    async def _media_for(self, value: Any) -> MediaItem:
+        from agent.v2.draw_sdk import _ingest_input_file, _resolve_read_path
+
+        session = self._sdk.session
+        if isinstance(value, ToolResult):
+            if value.media_id is not None:
+                value = int(value.media_id)
+            else:
+                path = _resolve_read_path(self._sdk, value.path)
+                if not path.is_file():
+                    raise FileNotFoundError(f"Clip file not found: {value.path}")
+                value = await _ingest_input_file(self._sdk, path)
+        elif isinstance(value, (str, os.PathLike)) and not (isinstance(value, str) and value.isdigit()):
+            path = _resolve_read_path(self._sdk, value)
+            if not path.is_file():
+                raise FileNotFoundError(f"Clip file not found: {value}")
+            value = await _ingest_input_file(self._sdk, path)
+        elif isinstance(value, str):
+            value = int(value)
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError(
+                f"A take is a tool result, a media id, or {{'media': ..., 'label': ..., 'marks': {{...}}}}; "
+                f"got {type(value).__name__}"
+            )
+        media = await session.get(MediaItem, value)
+        if media is None or media.deleted_at is not None or not media.file_path or not Path(media.file_path).is_file():
+            raise ValueError(f"Media {value} is not available as a take")
+        return media
+
+    async def _resolve_take(self, value: Any) -> tuple[MediaItem, str | None, Any]:
+        label = marks = None
+        if isinstance(value, dict) and not isinstance(value, MediaRecord) and "media" in value:
+            label, marks, value = value.get("label"), value.get("marks"), value["media"]
+        elif isinstance(value, dict) and "media_id" in value:
+            label, marks, value = value.get("label"), value.get("marks"), value["media_id"]
+        return await self._media_for(value), label, marks
+
+    async def _apply_slots(self, slots: dict[str, Any], requested: dict[str, Any] | None) -> dict[str, Any]:
+        out = dict(slots)
+        for name, spec in (requested or {}).items():
+            if not isinstance(name, str) or not name:
+                raise ValueError("Slot names must be non-empty strings")
+            replace = False
+            if isinstance(spec, dict) and set(spec) == {"replace"}:
+                replace, spec = True, spec["replace"]
+            entries = list(spec) if isinstance(spec, (list, tuple)) else [spec]
+            resolved = [await self._resolve_take(entry) for entry in entries]
+            out[name] = await B.add_takes(out.get(name), resolved, replace=replace)
+        return out
+
+    @staticmethod
+    def _apply_choose(edits: dict[str, Any], slots: dict[str, Any], choose: dict[str, Any] | None) -> None:
+        for name, which in (choose or {}).items():
+            ids = B.take_ids(slots, name)
+            if not ids:
+                raise ValueError(f"choose: no slot named {name!r} with takes")
+            if isinstance(which, int) and not isinstance(which, bool):
+                if not -len(ids) <= which < len(ids):
+                    raise ValueError(f"choose: slot {name!r} has {len(ids)} takes; index {which} is out of range")
+                take_id = ids[which]
+            elif str(which) in ids:
+                take_id = str(which)
+            else:
+                raise ValueError(f"choose: slot {name!r} has takes {', '.join(ids)}; no {which!r}")
+            edits.setdefault("takes", {})[name] = take_id
+
+    async def _prepare(self, *, slots, base, choose) -> dict[str, Any]:
+        """Slots, effective edits and the base version for a run (holds the lock)."""
+        profile = get_current_profile()
+        session = self._sdk.session
+        state: dict[str, Any] = {"slots": {}, "edits": B.empty_edits(), "base_asset_id": None,
+                                 "base_media_id": None, "had_draft": False}
+        if base is not None:
+            if isinstance(base, bool) or not isinstance(base, int):
+                raise TypeError("base must be the asset id of the video being changed")
+            base_media_id = await B.current_media_id(session, base)
+            try:
+                stored = await B.load_production_source(session, base_media_id, profile)
+            except B.ProductionSourceMissing:
+                raise ValueError(f"Asset {base} is not a video made with stimma.video") from None
+            draft = await B.get_draft(session, base)
+            state.update(
+                slots=dict(stored.get("slots") or {}),
+                edits=B.merged_edits(stored.get("edits"), draft),
+                base_asset_id=int(base),
+                base_media_id=base_media_id,
+                had_draft=draft is not None,
+            )
+        state["slots"] = await self._apply_slots(state["slots"], slots)
+        B.drop_stale_take_choices(state["edits"], state["slots"])
+        self._apply_choose(state["edits"], state["slots"], choose)
+        return state
+
+    @staticmethod
+    async def _run(source: str, filename: str, slots: dict[str, Any], edits: dict[str, Any]) -> dict[str, Any]:
+        from productions import runner
+
+        try:
+            return await runner.run_program(
+                program_source=source, filename=Path(filename).name, slots=slots, edits=edits, timeout=_TIMEOUT_CHECK,
+            )
+        except runner.ProductionProgramError as exc:
+            raise VideoProgramError(str(getattr(exc, "message", None) or exc), line=getattr(exc, "line", None),
+                                    filename=filename) from None
+
+    @staticmethod
+    def _summary(timeline: dict[str, Any]) -> dict[str, Any]:
+        from productions import runner
+
+        summary = dict(runner.summarize_timeline(timeline) or {})
+        summary.setdefault("orphans", list(timeline.get("orphans") or []))
+        return summary
+
+    # -- public -------------------------------------------------------------
+
+    async def check(
+        self,
+        file: str | os.PathLike[str],
+        *,
+        slots: dict[str, Any] | None = None,
+        base: int | None = None,
+        choose: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Run the program and summarize the timeline (duration, items, takes, knobs, warnings). Renders nothing."""
+        await self._require_on()
+        source, filename = _read_program(self._sdk, file)
+        async with self._db_lock:
+            state = await self._prepare(slots=slots, base=base, choose=choose)
+        timeline = await self._run(source, filename, state["slots"], state["edits"])
+        return VideoCheck(self._summary(timeline))
+
+    async def save(
+        self,
+        file: str | os.PathLike[str],
+        *,
+        slots: dict[str, Any] | None = None,
+        base: int | None = None,
+        choose: dict[str, Any] | None = None,
+        title: str | None = None,
+        tags: list[str] | None = None,
+    ) -> VideoResult:
+        """Run the program, render the video and save it with its program and takes."""
+        from agent.v2.draw_sdk import _write_bytes_confined
+        from agent.v2.tools.library import save_workspace_file
+        from productions import render
+        from scalable_image_worker import close_confined_root, open_confined_root_fd, run_with_dup_fd, unlink_confined_path
+
+        await self._require_on()
+        source, filename = _read_program(self._sdk, file)
+        session = self._sdk.session
+        async with self._db_lock:
+            state = await self._prepare(slots=slots, base=base, choose=choose)
+        slots_now, edits = state["slots"], state["edits"]
+        timeline = await self._run(source, filename, slots_now, edits)
+        await B.fill_text_images(timeline)
+        used = B.used_take_media(timeline)
+        async with self._db_lock:
+            media_paths = await B.resolve_media_paths(session, [mid for _, mid in used])
+
+        with tempfile.TemporaryDirectory(prefix="video-render-") as tmp:
+            out_tmp = Path(tmp) / "out.mp4"
+            facts = await render.render_timeline(
+                timeline, media_paths=media_paths, text_dir=B.text_cache_dir(), out_path=out_tmp,
+            )
+            data = await asyncio.to_thread(out_tmp.read_bytes)
+
+        meta = {"width": timeline.get("width"), "height": timeline.get("height"), "fps": timeline.get("fps")}
+        source_inputs = [{"media_id": mid, "role": f"take:{slot}"} for slot, mid in used]
+        input_ids = [mid for _, mid in used]
+        if state["base_media_id"] is not None and state["base_media_id"] not in input_ids:
+            source_inputs.append({"media_id": state["base_media_id"], "role": "rerender_source"})
+            input_ids.append(state["base_media_id"])
+        params = {p.get("name"): p.get("value") for p in timeline.get("params") or [] if isinstance(p, dict)}
+        provenance = {
+            "tool_id": B.TOOL_ID,
+            "task_type": B.TOOL_ID,
+            "parameters": {"program": filename, **params},
+            "source_inputs": source_inputs,
+            "source_media_ids": input_ids,
+        }
+
+        async def _attach(db_session, media_item: MediaItem) -> None:
+            await B.attach_production_source(
+                db_session, media=media_item, profile_id=get_current_profile(),
+                program_source=source, filename=filename, meta=meta,
+                edits=edits, slots=slots_now, timeline=timeline,
+            )
+
+        root_fd = open_confined_root_fd(self._sdk.workspace_dir)
+        rel: Path | None = None
+        try:
+            rel = _reserve(self._sdk, root_fd, title or Path(filename).stem, ".mp4")
+            try:
+                await run_with_dup_fd(_write_bytes_confined, root_fd, rel, data)
+                async with self._db_lock:
+                    saved_raw = await save_workspace_file(
+                        session=session,
+                        path=str(_workspace_root(self._sdk) / rel),
+                        workspace_dir=self._sdk.workspace_dir,
+                        save_tags=tags,
+                        provenance=provenance,
+                        project_id=self._sdk.project_id,
+                        metadata_source="agent_v2_video",
+                        materialize_asset=False,
+                        sources=input_ids or None,
+                        chat_id=self._sdk.chat_id,
+                        before_commit=_attach,
+                        source_bytes=data,
+                    )
+                if saved_raw.startswith("Error:"):
+                    raise RuntimeError(saved_raw)
+                media_id = int(json.loads(saved_raw)["media_id"])
+            except BaseException:
+                unlink_confined_path(root_fd, rel)
+                raise
+        finally:
+            close_confined_root(root_fd)
+
+        summary = self._summary(timeline)
+        result = VideoResult(
+            path=rel,
+            width=int(facts.get("width") or timeline.get("width") or 0) or None,
+            height=int(facts.get("height") or timeline.get("height") or 0) or None,
+            tool_name=B.TOOL_ID,
+            parameters=provenance["parameters"],
+            duration_ms=int(facts.get("ms") or 0),
+            media_id=media_id,
+            task_type=B.TOOL_ID,
+            input_media_ids=input_ids,
+            duration=facts.get("duration", timeline.get("duration")),
+            fps=facts.get("fps", timeline.get("fps")),
+            summary=summary,
+            orphans=list(timeline.get("orphans") or []),
+            base_asset_id=state["base_asset_id"],
+            program=filename,
+            title=title,
+        )
+        self._sdk._tool_results.append(result)
+        return result
+
+    async def fetch(self, *, asset_id: int, dest: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+        """Write a saved video's program into the workspace; return its slots, takes, edits, draft and timeline."""
+        from agent.v2.draw_sdk import _resolve_write_path
+
+        await self._require_on()
+        if isinstance(asset_id, bool) or not isinstance(asset_id, int):
+            raise TypeError("asset_id must be an int")
+        session = self._sdk.session
+        async with self._db_lock:
+            media_id = await B.current_media_id(session, asset_id)
+            try:
+                stored = await B.load_production_source(session, media_id, get_current_profile())
+            except B.ProductionSourceMissing:
+                raise ValueError(f"Asset {asset_id} is not a video made with stimma.video") from None
+            draft = await B.get_draft(session, asset_id)
+            if draft is not None:  # only what the current version has not already saved
+                draft = B.prune_draft(stored.get("edits"), draft)
+                draft = draft if B.has_edits(draft) else None
+        source = str(stored.get("program_source") or "")
+
+        root = _workspace_root(self._sdk)
+        if dest is not None:
+            path = _resolve_write_path(self._sdk, dest)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(source, encoding="utf-8")
+        else:
+            name = B.safe_program_name(stored.get("filename"))
+            candidates = [root / name, root / f"{Path(name).stem}_{asset_id}.py"]
+            path = None
+            for cand in candidates:
+                if cand.is_symlink():
+                    continue
+                if not cand.exists():
+                    cand.write_text(source, encoding="utf-8")
+                    path = cand
+                    break
+                if cand.is_file() and cand.read_text(encoding="utf-8") == source:
+                    path = cand
+                    break
+            if path is None:
+                path = root / f"{Path(name).stem}_{asset_id}_{uuid.uuid4().hex[:6]}.py"
+                path.write_text(source, encoding="utf-8")
+
+        slots = stored.get("slots") or {}
+        effective = B.merged_edits(stored.get("edits"), draft)
+        out: dict[str, Any] = {
+            "path": _rel(self._sdk, path),
+            "asset_id": int(asset_id),
+            "media_id": media_id,
+            "slots": {
+                name: {
+                    "kind": slot.get("kind"),
+                    "chosen": (effective.get("takes") or {}).get(name)
+                    or next((t.get("id") for t in slot.get("takes") or []), None),
+                    "takes": [
+                        {k: t.get(k) for k in ("id", "label", "media_id", "kind", "duration", "width", "height", "has_audio")}
+                        for t in slot.get("takes") or []
+                    ],
+                }
+                for name, slot in slots.items()
+            },
+            "edits": stored.get("edits"),
+            "draft": draft,
+        }
+        try:
+            timeline = await self._run(source, out["path"], slots, effective)
+            out["timeline"] = self._summary(timeline)
+        except VideoProgramError as exc:
+            out["timeline"] = None
+            out["error"] = str(exc)
+        return MediaRecord(out)
+
+
+def _register() -> None:
+    """Make ``stimma.video`` a namespace of the SDK (read by the code linter and the SDK bridge)."""
+    from agent.v2.code_runtime import StimmaSDK
+
+    StimmaSDK.NAMESPACES["video"] = StimmaVideoAPI
+
+
+_register()

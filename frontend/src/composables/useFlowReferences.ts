@@ -17,7 +17,7 @@ export function injectFlowChatIdRef(): Ref<string | number | null> {
 // Kinds match the granularities the flow UI exposes: a whole phase, a
 // single equation / step, a collapsed iteration group, or one iteration.
 // Inputs/Outputs cards are treated as phases for simplicity.
-export type FlowRefKind = 'phase' | 'equation' | 'iteration-group' | 'iteration'
+export type FlowRefKind = 'phase' | 'equation' | 'iteration-group' | 'iteration' | 'shot'
 
 export interface FlowReference {
   kind: FlowRefKind
@@ -139,6 +139,7 @@ function kindToHeaderLabel(kind: FlowRefKind): string {
     case 'phase': return 'Phase'
     case 'iteration-group': return 'Steps'
     case 'iteration': return 'Iteration'
+    case 'shot': return 'Video item'
     default: return 'Step'
   }
 }
@@ -148,6 +149,7 @@ function headerLabelToKind(label: string): FlowRefKind {
     case 'Phase': return 'phase'
     case 'Steps': return 'iteration-group'
     case 'Iteration': return 'iteration'
+    case 'Video item': return 'shot'
     default: return 'equation'
   }
 }
@@ -162,7 +164,7 @@ export interface ParsedMessage {
 }
 
 const REF_HEADER_LINE = /^> \*\*Referring to:\*\*\s*$/
-const REF_ITEM_LINE = /^> - (Phase|Step|Steps|Iteration) · \*\*(.+?)\*\*(?: — in "(.+?)")? `(.+?)`\s*$/
+const REF_ITEM_LINE = /^> - (Phase|Step|Steps|Iteration|Video item) · \*\*(.+?)\*\*(?: — in "(.+?)")? `(.+?)`\s*$/
 
 export function parseMessageReferences(msg: string | null | undefined): ParsedMessage {
   const src = msg ?? ''

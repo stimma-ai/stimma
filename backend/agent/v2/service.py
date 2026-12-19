@@ -1881,6 +1881,7 @@ async def _run_agentic_loop_inner(
             artifact_reminder = await build_artifact_context_reminder(session, artifact_context)
             if artifact_reminder:
                 system_reminders.append(artifact_reminder)
+        from productions.help import video_reminder; system_reminders.extend(r for r in [await video_reminder(session, chat)] if r)  # productions/SEAMS.md
 
         # Resolve LLM config first so build_messages knows the window size and
         # we don't leave a dangling "thinking.." if no model is configured.

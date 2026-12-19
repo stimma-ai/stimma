@@ -1303,7 +1303,7 @@
         @keydown="handleKeyDown"
       >
         <template #context-header>
-          <slot name="context-header" />
+          <slot name="context-header"><ProductionRefTray :chat-id="chatId" /></slot>
         </template>
         <template #toolbar-extra>
           <SkillsMenuButton
@@ -1445,6 +1445,7 @@
             @open-slideshow="openArtifactSlideshow"
             @open-members="openMemberSlideshow"
             @controls-saved="onControlsSaved"
+            @refer-item="useFlowReferences(chatId).add($event)"
           />
         </Transition>
       </template>
@@ -1579,6 +1580,7 @@ import ElementChatChip from '../components/elements/ElementChatChip.vue'
 import ElementAttachmentTile from '../components/elements/ElementAttachmentTile.vue'
 import { fileUrl, type WorkspaceFile } from '../utils/fileRefs'
 import ArtifactStage from '../components/chat/ArtifactStage.vue'
+import ProductionRefTray from '../production/ProductionRefTray.vue'
 import ArtifactVersionChip from '../components/chat/ArtifactVersionChip.vue'
 import SheetChatChip from '../components/sheets/SheetChatChip.vue'
 import SheetReviewMessage from '../components/sheets/SheetReviewMessage.vue'

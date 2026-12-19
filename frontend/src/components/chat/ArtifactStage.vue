@@ -171,6 +171,7 @@
           class="flex-1 min-h-0 !bg-transparent"
           @select-cell="onGridCellSelect"
         />
+        <ProductionStage v-else-if="production && active !== false" ref="productionRef" :key="'production-' + viewedRevision.media_id" :media-id="viewedRevision.media_id" :asset-id="asset?.id ?? null" :chat-id="chatId ?? null" :title="asset?.title" @saved="$emit('controls-saved', $event)" @refer="$emit('refer-item', $event)" />
         <div
           v-else
           class="relative flex-1 min-h-0 rounded-media overflow-hidden"
@@ -234,7 +235,7 @@
 
         <!-- Chip bar beneath the hero. The vector viewer reports the document's
              own size in its control row, so this would just say it twice. -->
-        <div v-if="showDimensionChip" class="flex-none flex items-center gap-1.5 py-2">
+        <div v-if="showDimensionChip && !production" class="flex-none flex items-center gap-1.5 py-2">
           <div class="h-7 flex items-center px-2.5 bg-black/55 backdrop-blur-sm rounded text-[11px] font-mono text-white/80">
             {{ viewedRevision.width }} × {{ viewedRevision.height }}
           </div>
@@ -321,6 +322,8 @@ import { useMediaPlayback, useManagedMediaElement } from '../../composables/useM
 import { mobileAutoplayAllowed } from '../../composables/useMobilePlaybackLifecycle'
 import { MseLoopPlayback } from '../../utils/mseLoopPlayback'
 import { useLightDismiss } from '../../composables/useLightDismiss'
+import ProductionStage from '../../production/ProductionStage.vue'
+import { useProductionHero } from '../../production/stageSeam'
 
 const props = defineProps<{
   active?: boolean
@@ -348,7 +351,9 @@ const emit = defineEmits<{
   'open-slideshow': [mediaId: number]
   'open-members': [mediaIds: number[], index: number]
   'controls-saved': [result: Record<string, unknown>]
+  'refer-item': [reference: Record<string, unknown>]
 }>()
+const { production, productionRef } = useProductionHero(() => props.viewedRevision)
 
 const { getThumbnailUrl, getMediaFileUrl, getMseLoopUrls, getMediaItem, getImageTierUrl } = useMediaApi()
 // The viewed version carries the program's props in its sidecars.
@@ -667,7 +672,8 @@ function onKeydown(event: KeyboardEvent) {
     stepRevision(event.key === 'ArrowLeft' ? -1 : 1)
   } else if (event.key === ' ' && heroKind.value === 'video' && !target?.closest?.('button,a,summary')) {
     event.preventDefault()
-    videoTransport.togglePlayback()
+    if (productionRef.value) productionRef.value.togglePlayback()
+    else videoTransport.togglePlayback()
   } else if (event.key === 'Enter' && canOpenSlideshow.value && !target?.closest?.('button,a,summary')) {
     event.preventDefault()
     stopAudition()
