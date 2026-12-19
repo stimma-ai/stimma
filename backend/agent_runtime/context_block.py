@@ -45,6 +45,7 @@ async def body(session, chat, workspace_dir: str, model_slug: Optional[str],
         artifact = await build_artifact_context_reminder(session, artifact_context)
         if artifact:
             parts.append(artifact)
+    from productions.help import video_reminder; parts.append(await video_reminder(session, chat))  # productions/SEAMS.md
     parts.extend(extra or [])
     return "\n".join(p for p in parts if p)
 

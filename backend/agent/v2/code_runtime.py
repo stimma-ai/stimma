@@ -1990,6 +1990,7 @@ class StimmaSDK:
         self.contact_sheets = StimmaContactSheetsAPI(self)
         from .draw_sdk import StimmaDrawAPI
         self.draw = StimmaDrawAPI(self)
+        self.video = StimmaSDK.NAMESPACES["video"](self)  # experimental: productions/SEAMS.md
         self._display_lock = threading.Lock()
         self._pending_display_calls: list[dict[str, Any]] = []
         self._display_receipts: list[str] = []
@@ -4161,3 +4162,4 @@ from .draw_sdk import StimmaDrawAPI  # noqa: E402
 StimmaSDK.NAMESPACES = {"library": StimmaLibraryAPI, "packages": StimmaPackagesAPI,
                         "contact_sheets": StimmaContactSheetsAPI, "draw": StimmaDrawAPI,
                         "tasks": StimmaTasksAPI, "timers": StimmaTimersAPI}
+import productions.sdk  # noqa: E402,F401  registers stimma.video (experimental: productions/SEAMS.md)

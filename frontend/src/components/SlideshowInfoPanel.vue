@@ -583,6 +583,7 @@ import Tooltip from './ui/Tooltip.vue'
 import { getApiBase, isDesktop } from '../apiConfig'
 import { formatRelativeTime, getRemainingTimeColor } from '../utils/timeFormat'
 import { formatPhysicalSize, getScalableSource, isScalableInternalSidecar } from '../utils/scalableImage'
+import { isProductionSidecar } from '../production/detect'
 import { controlSpecs } from '../composables/useScalableControls'
 import { useViewport } from '../composables/useViewport'
 import ScalableControls from './scalable/ScalableControls.vue'
@@ -1028,7 +1029,7 @@ const fileInfoRows = computed(() => {
       rows.push(scalableRow)
     }
   }
-  const companions = (m.sidecars || []).filter((c) => !isScalableInternalSidecar(c))
+  const companions = (m.sidecars || []).filter((c) => !isScalableInternalSidecar(c) && !isProductionSidecar(c))
   if (companions.length) {
     const labels = [...new Set(companions.map((c) => c.display_label || c.format))].join(', ')
     const status = companions.every((c) => c.status === 'available') ? 'available' : 'some unavailable'

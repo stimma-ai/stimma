@@ -38,7 +38,8 @@ SCALABLE_SOURCE_FORMAT = "scalable_image.source"
 SCALABLE_FONT_FORMAT = "scalable_image.font"
 # An edited print: pixels from the image editor's stack over a print base.
 SCALABLE_EDITS_FORMAT = "scalable_image.edits"
-SCALABLE_INTERNAL_FORMATS = frozenset({SCALABLE_SOURCE_FORMAT, SCALABLE_FONT_FORMAT, SCALABLE_EDITS_FORMAT})
+SCALABLE_INTERNAL_FORMATS = frozenset({SCALABLE_SOURCE_FORMAT, SCALABLE_FONT_FORMAT, SCALABLE_EDITS_FORMAT,
+                                       "production.source"})  # experimental video timeline: productions/SEAMS.md
 SCALABLE_SOURCE_VERSION = 1
 SCALABLE_OWNER_ROOT_KIND = "scalable_image_media"
 

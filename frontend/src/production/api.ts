@@ -1,0 +1,54 @@
+// The video timeline's server routes. JSON calls go through axios, which adds
+// the profile and PIN headers; picture URLs carry the profile in the query
+// because an <img> cannot send headers.
+import axios from 'axios'
+import { getApiBase } from '../apiConfig'
+import { getCurrentProfileId } from '../composables/useProfile'
+import { getCachedPin } from '../composables/usePinLock'
+import type { Edits, TimelineResult } from './types'
+import { normalizeEdits } from './edits'
+
+const base = () => `${getApiBase()}/productions`
+
+export async function fetchTimeline(mediaId: number, edits: Edits, signal?: AbortSignal): Promise<TimelineResult> {
+  const { data } = await axios.post(`${base()}/media/${mediaId}/timeline`, { edits }, { signal })
+  return data as TimelineResult
+}
+
+export async function fetchDraft(assetId: number): Promise<Edits> {
+  try {
+    const { data } = await axios.get(`${base()}/assets/${assetId}/draft`)
+    return normalizeEdits(data?.edits)
+  } catch (error: any) {
+    if (error?.response?.status === 404) return normalizeEdits(null)
+    throw error
+  }
+}
+
+export async function saveDraft(assetId: number, edits: Edits): Promise<void> {
+  await axios.put(`${base()}/assets/${assetId}/draft`, { edits })
+}
+
+export async function deleteDraft(assetId: number): Promise<void> {
+  await axios.delete(`${base()}/assets/${assetId}/draft`)
+}
+
+export interface SavedVersion { asset_id: number; revision_id: number; media_id: number; revision_number: number }
+
+export async function saveVersion(mediaId: number, body: { edits: Edits; note: string; chat_id: number | string | null }): Promise<SavedVersion> {
+  const { data } = await axios.post(`${base()}/media/${mediaId}/revision`, body)
+  return data as SavedVersion
+}
+
+export async function fetchProgram(mediaId: number): Promise<{ filename: string; source: string }> {
+  const { data } = await axios.get(`${base()}/media/${mediaId}/program`)
+  return data
+}
+
+/** The server's picture of a text item, transparent, the size of the frame. */
+export function textImageUrl(key: string): string {
+  const params = new URLSearchParams({ profile: getCurrentProfileId() || '' })
+  const pin = getCachedPin(getCurrentProfileId())
+  if (pin) params.set('pin', pin)
+  return `${base()}/text/${encodeURIComponent(key)}.png?${params}`
+}

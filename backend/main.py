@@ -229,6 +229,8 @@ app.include_router(package_media.router)
 app.include_router(element_routes.router)
 app.include_router(contact_sheets.router)
 app.include_router(preferences.router)
+from productions.routes import router as productions_router  # noqa: E402  experimental: productions/SEAMS.md
+app.include_router(productions_router)
 app.include_router(projects.router)
 app.include_router(flows.router)
 app.include_router(flow_tasks.router)

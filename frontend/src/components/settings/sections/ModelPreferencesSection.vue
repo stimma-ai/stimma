@@ -71,6 +71,7 @@
           </template>
           <Toggle :model-value="flowsEnabled" :disabled="savingFlowsPreference" label="Enable Flows" @update:model-value="updateFlows" />
         </SettingRow>
+        <ProductionsSettingRow />
         <SettingRow v-if="devModeRef" :label="`${PROMPT_BRAND} judge`" :divider="true">
           <div class="flex items-center gap-2" data-fluent-judge>
             <span v-if="judge.status === 'downloading' && judge.percent != null" class="text-xs text-content-tertiary tabular-nums">{{ judge.percent }}%</span>
@@ -90,6 +91,7 @@ import { useSettingsApi } from '../../../composables/useSettingsApi'
 import { flowsEnabled, setFlowsEnabled, savingFlowsPreference } from '../../../composables/useExperimentalFlows'
 import Toggle from '../../ui/Toggle.vue'
 import SettingRow from '../SettingRow.vue'
+import ProductionsSettingRow from '../../../production/ProductionsSettingRow.vue'
 import StatusDot from '../../ui/StatusDot.vue'
 import axios from 'axios'
 import { onMounted, ref } from 'vue'
