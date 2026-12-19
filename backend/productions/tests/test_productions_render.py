@@ -125,7 +125,7 @@ async def test_cuts_dissolve_wipe_dip_and_layers(media, tmp_path):
         "    b = p.shot('b', 'blue', src=(0, 2), transition=('wipe', 0.5))\n"  # 3.0 .. 5.0
         "    p.layer('l', 'quad', over=b, crop={'x': 0.5, 'y': 0, 'w': 0.5, 'h': 0.5},\n"
         "            box={'x': 10, 'y': 10, 'w': 50, 'h': 50}, opacity=0.5)\n"
-        "    p.shot('s', 'quad', dur=1.0, transition=('dip', 0.5, '#FFFFFF'))\n"  # dip 4.5 .. 5.0, still 5 .. 6
+        "    p.shot('s', 'quad', dur=1.0, transition=('dip', 0.5, '#FFFFFF'))\n"  # dip 4.75 .. 5.25, still 5 .. 6
     )
     tl, result, out = await _render(media, tmp_path, body)
     assert tl["duration"] == 6.0
@@ -148,9 +148,13 @@ async def test_cuts_dissolve_wipe_dip_and_layers(media, tmp_path):
     # Layer: the lime quadrant at half opacity over blue, only inside its box.
     assert near(px(frames, 90, 35, 35), (0, 128, 128), tol=18)
     assert near(px(frames, 90, 100, 100), BLUE)
-    # Dip: frame 114 is t=4.75, halfway through the dip to white (layers are dipped too).
-    assert near(px(frames, 114, 160, 90), (128, 128, 255), tol=18)
-    assert near(px(frames, 114, 35, 35), (128, 191, 191), tol=22)
+    # Dip: b fades to white over its last 0.25 s; frame 117 (t=4.875) is halfway (layers are
+    # dipped too). The still fades up from white over its first 0.25 s; frame 123 is halfway.
+    assert near(px(frames, 113, 160, 90), BLUE)
+    assert near(px(frames, 117, 160, 90), (128, 128, 255), tol=18)
+    assert near(px(frames, 117, 35, 35), (128, 191, 191), tol=22)
+    assert near(px(frames, 120, 80, 45), WHITE)
+    assert near(px(frames, 123, 80, 45), (255, 128, 128), tol=18)
     # After the dip: the four-color still fills the 16:9 frame (cropped top and bottom).
     assert near(px(frames, 130, 80, 45), RED) and near(px(frames, 130, 240, 45), LIME)
     assert near(px(frames, 130, 80, 135), BLUE) and near(px(frames, 130, 240, 135), WHITE)
@@ -287,3 +291,13 @@ async def test_a_frame_asked_for_past_the_last_frame_shows_the_last_frame(media,
     frames = _frames(out)
     assert len(frames) == 24
     assert near(px(frames, 6, 160, 90), BLUE) and near(px(frames, 18, 160, 90), BLUE)
+
+
+async def test_clip_sound_follows_speed_and_is_silent_during_a_freeze(media, tmp_path):
+    body = "    p.shot('a', 'red', src=(0, 2))\n    p.shot('b', 'red', src=(0, 2))\n"
+    edits = {"overrides": {"a": {"freeze": 1.0}, "b": {"speed": 2.0}}}
+    tl, _, out = await _render(media, tmp_path, body, edits=edits)
+    assert tl["duration"] == 4.0  # a: 2 s + 1 s held; b: 1 s at 2x
+    assert _peak_db(out, 0.2, 1.8) > -19.5
+    assert _peak_db(out, 2.1, 2.9) < -60
+    assert _peak_db(out, 3.1, 3.9) > -19.5

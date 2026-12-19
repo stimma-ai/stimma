@@ -54,7 +54,7 @@ async def test_forbidden_things_are_refused_with_their_line(line_src, error_type
 
 async def test_math_is_the_one_import():
     tl = await run("import math\n" + HEAD + "    p.card('c', dur=math.pi, color='#000000')\n")
-    assert tl["duration"] == pytest.approx(3.1416)
+    assert tl["duration"] == pytest.approx(3.125)  # pi seconds, on the 24 fps frame grid
 
 
 async def test_syntax_error_reports_its_line():

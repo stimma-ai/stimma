@@ -85,7 +85,9 @@ print(json.dumps({{"items": [i["id"] for i in summary["items"]], "duration": sum
             MediaOwner.root_id == str(first["media_id"]), MediaOwner.role == "take")))
         assert pins == {a, b}
         # The person trims shot "b" by hand and leaves it unsaved.
-        await B.put_draft(session, asset_id, {"overrides": {"b": {"out_delta": -0.5}}, "params": {"pace": 1.5}})
+        # The person trims shot "b" by hand, moves it before "a", and leaves it unsaved.
+        await B.put_draft(session, asset_id, {"overrides": {"b": {"out_delta": -0.5}}, "params": {"pace": 1.5},
+                                              "order": ["b", "a"]})
         await session.commit()
 
     receipt = await _run(db_session, f"""\
@@ -95,6 +97,7 @@ print(json.dumps({{"media_id": r.media_id, "text": str(r)}}))
 """, workspace, chat_id)
     second = _payload(receipt)
     assert f"revises={asset_id}" in second["text"]
+    assert "Shot order set by hand: intro, b, a." in second["text"]
 
     async with db_session() as session:
         asset = await session.get(Asset, asset_id)
@@ -104,7 +107,7 @@ print(json.dumps({{"media_id": r.media_id, "text": str(r)}}))
         assert [(t["id"], t["media_id"]) for t in stored["slots"]["b"]["takes"]] == [("t1", b), ("t2", b2)]
         assert stored["slots"]["a"]["takes"][0]["media_id"] == a
         assert stored["edits"] == {"overrides": {"b": {"out_delta": -0.5}}, "takes": {"b": "t2"},
-                                   "params": {"pace": 1.5}}
+                                   "params": {"pace": 1.5}, "order": ["b", "a"]}
         # The draft row stays until it is read against the new version, which already holds it.
         kept = await B.get_draft(session, asset_id)
         assert kept is not None and not B.has_edits(B.prune_draft(stored["edits"], kept))
@@ -124,7 +127,8 @@ print(json.dumps({{"path": info.path, "slots": info["slots"], "edits": info["edi
     assert [t["id"] for t in fetched["slots"]["b"]["takes"]] == ["t1", "t2"]
     assert fetched["slots"]["b"]["takes"][0]["label"] == "Blue"
     assert fetched["edits"]["params"] == {"pace": 1.5} and fetched["draft"] is None
-    assert "b" in fetched["items"]
+    assert fetched["edits"]["order"] == ["b", "a"]
+    assert fetched["items"].index("b") < fetched["items"].index("a")
 
 
 @pytest.mark.asyncio

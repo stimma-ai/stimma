@@ -1,0 +1,268 @@
+"""Hand edits over the program: framing, speed, freeze, takes, text, sound, removal and order."""
+
+import textwrap
+
+import pytest
+
+from productions.runner import merge_edits, run_program, summarize_timeline
+from productions.sdk import format_summary
+
+
+def take(tid, media_id, *, duration=5.0, width=1280, height=720, fps=24.0, has_audio=True):
+    return {"id": tid, "media_id": media_id, "media_hash": f"h{media_id}", "label": tid, "duration": duration,
+            "width": width, "height": height, "fps": fps, "has_audio": has_audio, "marks": {}}
+
+
+SLOTS = {
+    # Two takes of a different length and shape.
+    "a": {"kind": "clip", "takes": [take("a1", 1), take("a2", 2, duration=2.0, width=720, height=1280)]},
+    "b": {"kind": "clip", "takes": [take("b1", 3)]},
+    "c": {"kind": "clip", "takes": [take("c1", 4)]},
+    "sq": {"kind": "still", "takes": [take("s1", 5, duration=None, width=1000, height=1000, fps=None,
+                                           has_audio=False)]},
+    "m": {"kind": "audio", "takes": [take("m1", 6, duration=60.0, width=None, height=None, fps=None)]},
+}
+
+PROGRAM = textwrap.dedent('''\
+    @production(width=1280, height=720, fps=24)
+    def build(p):
+        a = p.shot("a", "a", src=(0, 2))
+        p.layer("pip", "b", over=a, box={"x": 0, "y": 0, "w": 320, "h": 180})
+        b = p.shot("b", "b", src=(0, 2), transition=("dissolve", 0.5))
+        p.text("tb", "B", over=b)
+        c = p.shot("c", "c", src=(0, 2), transition=("dip", 0.5))
+        p.text("tbc", "BC", over=[b, c])
+        p.text("cap", "inside c", at=c.start + 0.5, dur=1)
+        p.audio("music", "m", at=0, src=(0, p.now), fade_out=1)
+''')
+
+
+async def run(edits=None, src=PROGRAM):
+    return await run_program(program_source=src, slots=SLOTS, edits=edits)
+
+
+def items(tl):
+    return {i["id"]: i for t in tl["tracks"] for i in t["items"]}
+
+
+def main_ids(tl):
+    return [i["id"] for i in next(t for t in tl["tracks"] if t["id"] == "V1")["items"]]
+
+
+def program(body):
+    return "@production(width=1280, height=720, fps=24)\ndef build(p):\n" + textwrap.indent(
+        textwrap.dedent(body).strip("\n") + "\n", "    ")
+
+
+# ---- framing --------------------------------------------------------------------------------
+
+async def test_frame_resolves_against_the_chosen_take_and_the_area():
+    src = program('p.shot("a", "a", src=(0, 1), box={"x": 100, "y": 100, "w": 400, "h": 400})')
+    it = items(await run(src=src))["a"]
+    # A 16:9 picture filling a square area: its sides are cut, its box is the area.
+    assert it["area"] == it["box"] == {"x": 100.0, "y": 100.0, "w": 400.0, "h": 400.0}
+    assert it["crop"]["w"] == pytest.approx(0.5625) and it["crop"]["x"] == pytest.approx(0.21875)
+    assert it["frame"] == {"mode": "fill", "zoom": 1.0, "x": 0.0, "y": 0.0}
+    assert it["source_crop"] == {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}
+
+    frame = {"mode": "fill", "zoom": 2, "x": 1, "y": -1}
+    for chosen in ("a1", "a2"):
+        tl = await run({"takes": {"a": chosen}, "overrides": {"a": {"frame": frame}}}, src=src)
+        it = items(tl)["a"]
+        assert it["frame"] == {"mode": "fill", "zoom": 2.0, "x": 1.0, "y": -1.0}
+        assert it["edited"] == ["frame"] and it["box"] == it["area"]
+        # The same values give the same picture whatever the take: the right edge and the top.
+        assert it["crop"]["x"] + it["crop"]["w"] == pytest.approx(1.0) and it["crop"]["y"] == 0.0
+        cw, ch = it["crop"]["w"] * it["media_width"], it["crop"]["h"] * it["media_height"]
+        assert cw / ch == pytest.approx(1.0, abs=1e-3)
+        assert tl["warnings"] == []
+
+    # Fit: the whole picture inside the area, its shape kept.
+    it = items(await run({"overrides": {"a": {"frame": {"mode": "fit"}}}}, src=src))["a"]
+    assert it["box"] == {"x": 100.0, "y": 187.5, "w": 400.0, "h": 225.0} and it["crop"]["w"] == 1.0
+    # Out-of-range values are clamped, junk is set aside with a warning.
+    tl = await run({"overrides": {"a": {"frame": {"zoom": 99, "x": "left", "mode": "stretch"}}}}, src=src)
+    assert items(tl)["a"]["frame"] == {"mode": "fill", "zoom": 8.0, "x": 0.0, "y": 0.0}
+    assert sum("framing" in w for w in tl["warnings"]) == 2
+
+
+async def test_a_still_shot_and_a_layer_take_frame_but_cards_do_not():
+    src = program('''
+        s = p.shot("s", "sq", dur=1.0)
+        p.layer("l", "sq", over=s, box={"x": 0, "y": 0, "w": 640, "h": 360})
+        p.card("k", dur=1.0)
+    ''')
+    tl = await run({"overrides": {"l": {"frame": {"mode": "fill"}}, "k": {"frame": {"zoom": 2}}}}, src=src)
+    it = items(tl)
+    assert it["s"]["box"] == {"x": 0.0, "y": 0.0, "w": 1280.0, "h": 720.0}
+    assert it["l"]["box"] == {"x": 0.0, "y": 0.0, "w": 640.0, "h": 360.0} and it["l"]["frame"]["mode"] == "fill"
+    assert any("'k'" in w and "frame" in w for w in tl["warnings"])
+
+
+# ---- trims, takes, speed, freeze ----------------------------------------------------------------
+
+async def test_trims_belong_to_their_take():
+    ov = {"in_delta": 0.5, "out_delta": 1.0, "freeze": 1.0, "trim_take": "a1"}
+    it = items(await run({"overrides": {"a": ov}}))["a"]
+    assert (it["src_in"], it["src_out"], it["freeze"]) == (0.5, 3.0, 1.0)
+    assert it["duration"] == 3.5 and set(it["edited"]) == {"in_delta", "out_delta", "freeze"}
+    # Another take shows untrimmed (clamped to its length), with a warning and no stray edits.
+    tl = await run({"overrides": {"a": ov}, "takes": {"a": "a2"}})
+    it = items(tl)["a"]
+    assert (it["src_in"], it["src_out"], it["freeze"], it["duration"]) == (0.0, 2.0, 0.0, 2.0)
+    assert it["edited"] == [] and tl["orphans"] == []
+    assert any("made on take 'a1'" in w for w in tl["warnings"])
+    assert not any("do not apply" in w for w in tl["warnings"])
+    # Without trim_take a trim applies to any take.
+    it = items(await run({"overrides": {"a": {"in_delta": 0.5}}, "takes": {"a": "a2"}}))["a"]
+    assert it["src_in"] == 0.5
+
+
+async def test_speed_and_freeze_by_hand():
+    tl = await run({"overrides": {"b": {"speed": 2.0, "freeze": 0.75}}})
+    b = items(tl)["b"]
+    assert b["speed"] == 2.0 and b["freeze"] == 0.75 and b["duration"] == pytest.approx(1.75)
+    assert (b["src_in"], b["src_out"]) == (0.0, 2.0)
+    # Clamped to the allowed range; the length follows window / speed.
+    b = items(await run({"overrides": {"b": {"speed": 100, "freeze": 60}}}))["b"]
+    assert b["speed"] == 4.0 and b["freeze"] == 10.0 and b["duration"] == pytest.approx(10.5)
+    # A held frame's in point moves by hand.
+    src = program('p.shot("h", "a", src=(1.0, 1.0), hold=True, dur=1.0)')
+    h = items(await run({"overrides": {"h": {"in_delta": 0.5}}}, src=src))["h"]
+    assert h["src_in"] == h["src_out"] == 1.5 and h["edited"] == ["in_delta"] and h["duration"] == 1.0
+
+
+async def test_frame_grid_snaps_lengths_and_keeps_speed():
+    src = program('''
+        p.shot("x", "a", src=(0.01, 1.03))
+        p.shot("y", "a", src=(0, 1), dur=1.01)
+        p.card("z", dur=0.33)
+    ''')
+    it = items(await run(src=src))
+    # At speed 1 the out point moves to the grid; a retimed shot keeps its window and adjusts speed.
+    assert it["x"]["speed"] == 1.0 and it["x"]["duration"] == pytest.approx(24 / 24)
+    assert it["x"]["src_out"] == pytest.approx(0.01 + 1.0)
+    assert it["y"]["duration"] == pytest.approx(1.0) and it["y"]["speed"] == pytest.approx(1.0)
+    assert it["y"]["src_out"] == 1.0
+    assert it["z"]["duration"] == pytest.approx(8 / 24)
+    # A clip never runs past its take to reach the grid.
+    src = program('p.shot("t", "a", src=(3.97, 5.0))')  # 24.7 frames
+    t = items(await run(src=src))["t"]
+    assert t["src_out"] <= 5.0 and t["duration"] == 1.0
+
+
+async def test_transition_records_what_was_asked_when_shortened():
+    src = program('''
+        p.shot("a", "a", src=(0, 1))
+        p.shot("b", "b", transition=("dissolve", 3.0))
+    ''')
+    tl = await run(src=src)
+    assert items(tl)["b"]["transition"] == {"kind": "dissolve", "duration": 0.791667, "asked": 3.0}
+    assert summarize_timeline(tl)["items"][1]["transition"] == "dissolve 0.79s (shortened from 3s to fit)"
+
+
+# ---- text ------------------------------------------------------------------------------------
+
+async def test_text_fades_with_its_shots_and_by_hand():
+    it = items(await run())
+    # Over b: in with b's dissolve, out with the dip into c (its first half).
+    assert (it["tb"]["fade_in"], it["tb"]["fade_out"]) == (0.5, 0.25)
+    assert (it["tbc"]["fade_in"], it["tbc"]["fade_out"]) == (0.5, 0.0)
+    assert (it["cap"]["fade_in"], it["cap"]["fade_out"]) == (0.0, 0.0)
+    assert it["tb"]["size"] == 1.0 and it["tb"]["font_size"] == round(0.052 * 720)
+    assert it["tb"]["position"] is None
+    edits = {"overrides": {"tb": {"fade": 0.4, "size": 2.0, "position": [0.25, 0.75]},
+                           "cap": {"fade": 9, "size": 0.01}}}
+    it = items(await run(edits))
+    assert (it["tb"]["fade_in"], it["tb"]["fade_out"]) == (0.4, 0.4)
+    assert it["tb"]["size"] == 2.0 and it["tb"]["font_size"] == 2 * round(0.052 * 720)
+    assert it["tb"]["position"] == [0.25, 0.75]
+    assert set(it["tb"]["edited"]) == {"fade", "size", "position"}
+    # Clamped: at most 2 s, and never more than half the text's time on screen.
+    assert (it["cap"]["fade_in"], it["cap"]["fade_out"]) == (0.5, 0.5)
+    assert it["cap"]["size"] == 0.4
+    # fade= in the program.
+    src = program('''
+        a = p.shot("a", "a", src=(0, 2))
+        p.text("t", "Hi", over=a, fade=0.3)
+    ''')
+    assert items(await run(src=src))["t"]["fade_in"] == 0.3
+
+
+async def test_sound_fades_by_hand():
+    it = items(await run({"overrides": {"music": {"fade_in": 2.0, "fade_out": 0.5}}}))["music"]
+    assert (it["fade_in"], it["fade_out"]) == (2.0, 0.5)
+    assert it["base"]["fade_out"] == 1.0 and set(it["edited"]) == {"fade_in", "fade_out"}
+
+
+# ---- removal and order -----------------------------------------------------------------------
+
+async def test_removing_a_shot_takes_what_is_over_it_and_keeps_the_rest():
+    tl = await run({"overrides": {"b": {"hidden": True, "speed": 2.0}, "a": {"volume_db": -6}}})
+    it = items(tl)
+    assert main_ids(tl) == ["a", "c"]
+    assert tl["removed"] == [{"id": "b", "label": "B", "kind": "clip", "line": 5, "media_id": 3}]
+    assert "tb" not in it  # text over b goes with it
+    # Text over b and c stays on c, and fades with c's dip.
+    assert (it["tbc"]["start"], it["tbc"]["duration"], it["tbc"]["fade_in"]) == (2.0, 2.0, 0.25)
+    assert it["a"]["out"] == {"kind": "dip", "duration": 0.25, "color": "#000000"}
+    # Text inside c moves with c; music that ran to the end of the shots still does.
+    assert it["cap"]["start"] == 2.5
+    assert it["music"]["duration"] == 4.0 and it["music"]["fade_out"] == 1.0
+    assert tl["duration"] == 4.0
+    assert tl["order"] == {"program": ["a", "b", "c"], "hand": False}
+    # The removed shot's edits are stored, not stray.
+    assert tl["orphans"] == [] and tl["warnings"] == []
+    s = summarize_timeline(tl)
+    assert s["removed"] == ["b"]
+    assert any(line.startswith("Removed by hand: b.") for line in format_summary(s))
+
+
+async def test_hand_order_moves_transitions_layers_and_text_with_their_shots():
+    tl = await run({"order": ["c", "a"]})
+    it = items(tl)
+    # b is not mentioned, so it stays after a, the item it follows in the program.
+    assert main_ids(tl) == ["c", "a", "b"]
+    assert tl["order"] == {"program": ["a", "b", "c"], "hand": True}
+    # The first item has no transition in (its own is kept for later); b keeps its dissolve.
+    assert it["c"]["transition"] == {"kind": "cut", "duration": 0.0} and it["c"]["base"]["transition"]["kind"] == "dip"
+    assert it["a"]["start"] == 2.0 and it["b"]["start"] == 3.5 and it["b"]["transition"]["kind"] == "dissolve"
+    assert it["pip"]["start"] == 2.0 and it["pip"]["follows"] == "a"
+    # Text over b and c, which are no longer next to each other, stays on b.
+    assert (it["tbc"]["start"], it["tbc"]["duration"], it["tbc"]["fade_in"]) == (3.5, 2.0, 0.5)
+    assert it["tb"]["start"] == 3.5
+    assert it["cap"]["start"] == 0.5  # inside c, so it moves with c
+    assert tl["warnings"] == ["'tbc' was shown over 'b', 'c', which the hand order no longer keeps together, "
+                              "so it is shown over 'b' only"]
+    assert it["music"]["start"] == 0.0 and it["music"]["duration"] == 5.5  # a bed stays put
+    s = summarize_timeline(tl)
+    assert s["hand_order"] == ["c", "a", "b"]
+    assert any(line.startswith("Shot order set by hand: c, a, b.") for line in format_summary(s))
+    # c back in the middle: its dip comes back.
+    it = items(await run({"order": ["a", "c", "b"]}))
+    assert it["c"]["transition"]["kind"] == "dip" and it["a"]["out"]["kind"] == "dip"
+    # Unknown ids are ignored, and the program's own order is no hand order.
+    tl = await run({"order": ["gone", "a", "b", "c"]})
+    assert tl["order"]["hand"] is False and tl["warnings"] == []
+    tl = await run({"order": "c,a"})
+    assert main_ids(tl) == ["a", "b", "c"] and any("hand order" in w for w in tl["warnings"])
+
+
+async def test_frozen_and_sped_up_shots_read_plainly_in_the_summary():
+    s = summarize_timeline(await run({"overrides": {"b": {"speed": 2.0, "freeze": 1.0}}}))
+    row = next(r for r in s["items"] if r["id"] == "b")
+    assert row["speed"] == 2.0 and row["freeze"] == 1.0
+    line = next(line for line in format_summary(s) if line.startswith("  b "))
+    assert "plays at 2x speed" in line and "last frame held 1.00 s" in line
+
+
+def test_merge_edits_carries_the_hand_order():
+    saved = {"overrides": {}, "takes": {}, "params": {}, "order": ["b", "a"]}
+    assert merge_edits(saved, None)["order"] == ["b", "a"]
+    assert merge_edits(saved, {"order": ["a", "b"]})["order"] == ["a", "b"]
+    assert "order" not in merge_edits(saved, {"order": None})
+    assert "order" not in merge_edits({"overrides": {}}, {"params": {"x": 1}})
+    assert "order" not in merge_edits(saved, {"order": "b,a"})
+    # Round 1 shapes are unchanged.
+    assert merge_edits({"overrides": {"a": {"mute": True}}}, {}) == {
+        "overrides": {"a": {"mute": True}}, "takes": {}, "params": {}}

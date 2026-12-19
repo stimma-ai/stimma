@@ -1,11 +1,15 @@
 // One editor's state: the last good timeline, the person's hand edits, the
 // selection and the playhead. Every hand edit updates the draft at once,
 // asks the server for the timeline it makes (the newest request wins), and
-// saves the draft a moment later.
-import { computed, inject, provide, reactive, shallowRef, type InjectionKey } from 'vue'
+// saves the draft a moment later. Each gesture is one step of undo; the
+// playhead, the selection and the steps live in the video's session, so they
+// outlast this editor.
+import { computed, inject, provide, reactive, shallowRef, watch, type InjectionKey } from 'vue'
 import type { Edits, Timeline, TimelineItem } from './types'
-import { emptyEdits, editsSince, hasEdits, mergeEdits, sameEdits } from './edits'
-import { allItems } from './timeline'
+import { emptyEdits, editsSince, hasEdits, mergeEdits, sameEdits, setOrder, setOverride, undoOverride, type EditPath } from './edits'
+import { allItems, frameFloor, itemEnd, moveTo, nextCut, orderEdit, rowsOf, stepFrames as stepFramesFrom, transitionOf } from './timeline'
+import { record, redoStep, rebaseHistory, undoStep } from './history'
+import { sessionFor, sessionKey } from './session'
 import * as api from './api'
 import type { Player } from './player'
 
@@ -18,6 +22,7 @@ export interface EditorOptions {
 }
 
 export function createProductionEditor(opts: EditorOptions) {
+  const session = sessionFor(sessionKey(opts.assetId(), opts.mediaId()))
   const state = reactive({
     timeline: null as Timeline | null,
     /** The program could not make a timeline; the last good one stays up. */
@@ -28,10 +33,11 @@ export function createProductionEditor(opts: EditorOptions) {
     loading: true,
     updating: false,
     saving: false,
-    selected: null as string | null,
-    focus: null as 'transition' | null,
-    t: 0,
+    selected: session.selected,
+    focus: session.focus,
+    t: session.t,
     playing: false,
+    loop: false,
     muted: false,
   })
   const player = shallowRef<Player | null>(null)
@@ -39,6 +45,11 @@ export function createProductionEditor(opts: EditorOptions) {
   const items = computed(() => allItems(state.timeline))
   const selectedItem = computed<TimelineItem | null>(() => items.value.find(i => i.id === state.selected) || null)
   const dirty = computed(() => hasEdits(state.draft))
+  const canUndo = computed(() => session.history.undo.length > 0)
+  const canRedo = computed(() => session.history.redo.length > 0)
+
+  watch(() => state.t, t => { session.t = t })
+  watch(() => [state.selected, state.focus] as const, ([selected, focus]) => { session.selected = selected; session.focus = focus })
 
   // ---- the timeline --------------------------------------------------------------------
 
@@ -83,7 +94,28 @@ export function createProductionEditor(opts: EditorOptions) {
       state.focus = null
     }
     if (state.t > doc.duration) state.t = doc.duration
-    player.value?.setTimeline(doc)
+    const p = player.value
+    if (p) {
+      p.setTimeline(doc)
+      if (!p.playing) p.seek(state.t)
+    }
+    if (reveal) {
+      const id = reveal
+      reveal = null
+      revealItem(id)
+    }
+  }
+
+  /** Bring the playhead into an item, unless it is already there. */
+  let reveal: string | null = null
+  function revealItem(id: string) {
+    const it = allItems(state.timeline).find(i => i.id === id)
+    if (!it) return
+    const lead = it.kind === 'text' ? it.fade_in || 0 : transitionOf(it).duration
+    if (state.t >= it.start + lead && state.t < itemEnd(it)) return
+    player.value?.pause()
+    const fps = state.timeline?.fps || 24
+    seek(frameFloor(Math.min(it.start + lead + 0.5 / fps, itemEnd(it) - 0.5 / fps), fps))
   }
 
   // ---- the draft -----------------------------------------------------------------------
@@ -96,11 +128,16 @@ export function createProductionEditor(opts: EditorOptions) {
     const assetId = opts.assetId()
     editedDuringLoad = emptyEdits()
     try {
-      if (assetId != null) {
+      if (session.draft && session.draftMedia === opts.mediaId()) {
+        // This editor was built again: the draft it had is newer than the stored one.
+        state.draft = mergeEdits(session.draft, editedDuringLoad)
+      } else if (assetId != null) {
         const fetched = await api.fetchDraft(assetId)
         if (disposed) return
         // Edits made before the saved draft arrived win over it.
         state.draft = mergeEdits(fetched, editedDuringLoad)
+        session.draft = state.draft
+        session.draftMedia = opts.mediaId()
       }
     } catch {
       /* No draft to resume: start clean. */
@@ -127,22 +164,89 @@ export function createProductionEditor(opts: EditorOptions) {
     draftTimer = setTimeout(storeDraft, DRAFT_SAVE_DELAY)
   }
 
-  /** Apply one hand edit: instant locally, then the timeline, then the stored draft. */
-  function edit(change: (e: Edits) => Edits) {
+  /** The value in effect for one stored path, as the timeline shows it (null: the program's). */
+  function valueOf(p: EditPath): unknown {
+    const doc = state.timeline
+    if (!doc) return null
+    if (p[0] === 'o') {
+      const it = allItems(doc).find(i => i.id === p[1])
+      const v = (it?.ov as Record<string, unknown> | undefined)?.[p[2]]
+      return v === undefined ? null : v
+    }
+    if (p[0] === 't') return doc.slots?.[p[1]]?.chosen ?? null
+    if (p[0] === 'p') return doc.params.find(x => x.name === p[1])?.value ?? null
+    return doc.order?.hand ? rowsOf(doc).main.map(m => m.id) : null
+  }
+
+  /**
+   * Apply one hand edit: instant locally, then the timeline, then the stored
+   * draft. Changes with the same `group` in quick succession are one undo
+   * step; `reveal` brings the playhead into that item once the timeline is back.
+   */
+  function edit(change: (e: Edits) => Edits, opts: { group?: string; reveal?: string | null } = {}) {
     const before = state.draft
     const next = change(before)
     if (sameEdits(before, next)) return
-    state.draft = next
+    session.history = record(session.history, before, next, { group: opts.group, valueOf })
+    commit(next)
     if (editedDuringLoad) editedDuringLoad = change(editedDuringLoad)
+    if (opts.reveal) reveal = opts.reveal
+  }
+
+  function commit(next: Edits) {
+    state.draft = next
+    session.draft = next
+    session.draftMedia = opts.mediaId()
     void refresh()
     scheduleDraftSave()
   }
 
+  function undo() {
+    const r = undoStep(session.history, state.draft)
+    if (!r) return
+    session.history = r.history
+    commit(r.draft)
+  }
+
+  function redo() {
+    const r = redoStep(session.history, state.draft)
+    if (!r) return
+    session.history = r.history
+    commit(r.draft)
+  }
+
   function reset() {
     if (!hasEdits(state.draft)) return
-    state.draft = emptyEdits()
-    void refresh()
-    storeDraft()
+    edit(() => emptyEdits())
+  }
+
+  /** Take a main-track item out of the video, by hand. */
+  function remove(id: string) {
+    const doc = state.timeline
+    const main = rowsOf(doc).main
+    const i = main.findIndex(m => m.id === id)
+    if (i < 0) return
+    const neighbor = main[i + 1] || main[i - 1] || null
+    edit(e => setOverride(e, id, 'hidden', true))
+    select(neighbor ? neighbor.id : null)
+  }
+
+  /** Put a removed item back. */
+  function restore(id: string) {
+    edit(e => undoOverride(e, id, ['hidden']), { reveal: id })
+    select(id)
+  }
+
+  /** Move a main-track item to `index` in the order (an index among the others). */
+  function moveItem(id: string, index: number) {
+    const doc = state.timeline
+    if (!doc) return
+    const ids = rowsOf(doc).main.map(m => m.id)
+    if (!ids.includes(id)) return
+    const next = moveTo(ids, id, index)
+    if (next.every((x, i) => x === ids[i])) return
+    const order = orderEdit(doc, next, state.draft.order !== undefined)
+    edit(e => setOrder(e, order), { reveal: id })
   }
 
   async function saveVersion(note = ''): Promise<api.SavedVersion | null> {
@@ -155,6 +259,9 @@ export function createProductionEditor(opts: EditorOptions) {
       // The server cleared the draft. Edits made while it rendered belong to the new version.
       const later = editsSince(state.draft, submitted)
       state.draft = later
+      session.history = rebaseHistory(session.history, submitted)
+      session.draft = later
+      session.draftMedia = saved.media_id
       const assetId = opts.assetId()
       if (hasEdits(later) && assetId != null) await api.saveDraft(assetId, later).catch(() => {})
       return saved
@@ -167,6 +274,7 @@ export function createProductionEditor(opts: EditorOptions) {
     // Changes still waiting to be stored are stored now.
     if (draftTimer) storeDraft()
     disposed = true
+    stopShuttle()
     player.value?.destroy()
     player.value = null
   }
@@ -183,7 +291,63 @@ export function createProductionEditor(opts: EditorOptions) {
     if (!player.value?.playing) state.t = Math.max(0, Math.min(t, state.timeline?.duration || 0))
   }
 
-  function togglePlayback() { player.value?.toggle() }
+  function togglePlayback() {
+    stopShuttle()
+    player.value?.toggle()
+  }
+
+  /** Paused, n frames from the frame the playhead is in. */
+  function stepFrames(n: number) {
+    stopShuttle()
+    player.value?.pause()
+    const fps = state.timeline?.fps || 24
+    seek(stepFramesFrom(state.t, fps, n))
+  }
+
+  function stepSeconds(s: number) {
+    stopShuttle()
+    player.value?.pause()
+    const fps = state.timeline?.fps || 24
+    seek(frameFloor(Math.max(0, state.t + s), fps))
+  }
+
+  function jumpCut(dir: 1 | -1) {
+    stopShuttle()
+    player.value?.pause()
+    seek(nextCut(state.timeline, state.t, dir))
+  }
+
+  // J plays backward by stepping the paused picture: the clips cannot run in reverse.
+  let shuttleRaf = 0
+  function shuttleBack() {
+    player.value?.pause()
+    if (shuttleRaf) return
+    let last = performance.now()
+    const step = (now: number) => {
+      const t = Math.max(0, state.t - (now - last) / 1000)
+      last = now
+      seek(t)
+      shuttleRaf = t > 0 ? requestAnimationFrame(step) : 0
+    }
+    shuttleRaf = requestAnimationFrame(step)
+  }
+  function stopShuttle() {
+    if (shuttleRaf) cancelAnimationFrame(shuttleRaf)
+    shuttleRaf = 0
+  }
+  function play() {
+    stopShuttle()
+    void player.value?.play()
+  }
+  function pause() {
+    stopShuttle()
+    player.value?.pause()
+  }
+
+  function setLoop(value: boolean) {
+    state.loop = value
+    if (player.value) player.value.loop = value
+  }
 
   function setMuted(value: boolean) {
     state.muted = value
@@ -191,8 +355,9 @@ export function createProductionEditor(opts: EditorOptions) {
   }
 
   return {
-    state, player, items, selectedItem, dirty,
-    load, refresh, edit, reset, saveVersion, dispose, select, seek, togglePlayback, setMuted,
+    state, session, player, items, selectedItem, dirty, canUndo, canRedo,
+    load, refresh, edit, undo, redo, reset, remove, restore, moveItem, revealItem, saveVersion, dispose, select, seek,
+    togglePlayback, setMuted, setLoop, stepFrames, stepSeconds, jumpCut, shuttleBack, stopShuttle, play, pause,
   }
 }
 

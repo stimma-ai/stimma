@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
-  chooseTake, discardOrphans, editsSince, emptyEdits, hasEdits, mergeEdits, normalizeEdits, sameEdits, setOverride,
-  setParam, undoOverride,
+  chooseTake, diffPaths, discardOrphans, editsSince, emptyEdits, hasEdits, mergeEdits, normalizeEdits, patchEdits, rebaseEdits,
+  sameEdits, setOrder, setOverride, setParam, undoOverride,
 } from './edits.ts'
 
 test('a draft from the wire is always well formed', () => {
@@ -59,4 +59,50 @@ test('edits made while a version saves are what remain after it', () => {
   assert.deepEqual(editsSince(later, submitted), { overrides: { a: { mute: true } }, takes: { s: 't2' }, params: { pace: 1.3 } })
   assert.equal(hasEdits(editsSince(submitted, submitted)), false)
   assert.ok(sameEdits({ overrides: {}, takes: {}, params: { a: 1, b: 2 } }, { params: { b: 2, a: 1 }, takes: {}, overrides: {} }))
+})
+
+test('the order by hand is part of the draft', () => {
+  assert.deepEqual(normalizeEdits({ order: ['b', 'a', 3] }).order, ['b', 'a'])
+  assert.equal(normalizeEdits({ order: null }).order, null)
+  assert.equal('order' in normalizeEdits({}), false)
+  const e = setOrder(emptyEdits(), ['b', 'a'])
+  assert.equal(hasEdits(e), true)
+  assert.equal(hasEdits(setOrder(e, undefined)), false)
+  // null takes a stored order back to the program's: still a change.
+  assert.equal(hasEdits(setOrder(emptyEdits(), null)), true)
+  assert.deepEqual(mergeEdits(setOrder(emptyEdits(), ['a', 'b']), setOrder(emptyEdits(), ['b', 'a'])).order, ['b', 'a'])
+  assert.deepEqual(mergeEdits(setOrder(emptyEdits(), ['a', 'b']), emptyEdits()).order, ['a', 'b'])
+  assert.equal(sameEdits(setOrder(emptyEdits(), ['a', 'b']), setOrder(emptyEdits(), ['b', 'a'])), false)
+  assert.deepEqual(editsSince(setOrder(emptyEdits(), ['b', 'a']), emptyEdits()).order, ['b', 'a'])
+  assert.equal('order' in editsSince(setOrder(emptyEdits(), ['b', 'a']), setOrder(emptyEdits(), ['b', 'a'])), false)
+})
+
+test('new keys merge and undo like the others', () => {
+  const saved = { overrides: { a: { frame: { mode: 'fit' }, hidden: true } }, takes: {}, params: {} } as any
+  const draft = setOverride(emptyEdits(), 'a', 'speed', 2)
+  assert.deepEqual(mergeEdits(saved, draft).overrides.a, { frame: { mode: 'fit' }, hidden: true, speed: 2 })
+  // Putting a shot back that was removed in the saved version.
+  assert.deepEqual(undoOverride(draft, 'a', ['hidden']).overrides.a, { speed: 2, hidden: null })
+  assert.deepEqual(discardOrphans(setOverride(emptyEdits(), 'x', 'freeze', 1), [{ id: 'x', keys: ['freeze'] }]).overrides, {})
+})
+
+test('a step is patched onto whatever the draft is now', () => {
+  const before = setOverride(emptyEdits(), 'a', 'mute', true)
+  const after = setOrder(setOverride(before, 'a', 'speed', 2), ['b', 'a'])
+  assert.deepEqual(diffPaths(before, after).map(p => p.join('.')).sort(), ['o.a.speed', 'order'])
+  // Something else changed since: it stays.
+  const now = setParam(after, 'pace', 1.2)
+  assert.deepEqual(patchEdits(now, after, before), setParam(before, 'pace', 1.2))
+})
+
+test('a draft is restated over a saved version', () => {
+  // Saved: a.out_delta -1 (made on top of a program value), and the order. Before it: a.mute only.
+  const submitted = setOrder(setOverride(setOverride(emptyEdits(), 'a', 'out_delta', -1), 'a', 'mute', true), ['b', 'a'])
+  const older = setOverride(emptyEdits(), 'a', 'mute', true)
+  const base = { '["o","a","out_delta"]': null, '["order"]': null }
+  // Over the new version, getting back to `older` means taking out_delta and the order back to the program.
+  assert.deepEqual(rebaseEdits(older, submitted, base), { overrides: { a: { out_delta: null } }, takes: {}, params: {}, order: null })
+  // A key the old version had saved goes back to that value, not the program's.
+  assert.deepEqual(rebaseEdits(emptyEdits(), setParam(emptyEdits(), 'pace', 1.3), { '["p","pace"]': 1.1 }).params, { pace: 1.1 })
+  assert.equal(hasEdits(rebaseEdits(submitted, submitted, base)), false)
 })

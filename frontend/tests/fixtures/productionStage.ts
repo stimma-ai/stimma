@@ -7,28 +7,43 @@ import { useMarkers } from '../../src/composables/useMarkers'
 import '../../src/style.css'
 
 // The chat's split view showing a video built from clips, inside a box whose
-// width the test changes. Refer in chat goes where ChatView sends it.
+// width the test changes. Refer in chat goes where ChatView sends it; a saved
+// version becomes the viewed one, as in the chat. `remount` builds the stage
+// again, as the chat view does across a width breakpoint.
 const width = ref(1100)
 const height = ref(700)
+const generation = ref(0)
 const referred: unknown[] = []
 const saved: unknown[] = []
-const revision = {
-  id: 1, media_id: 100, media_hash: 'hash-100', file_format: 'mp4', revision_number: 1, width: 320, height: 180,
+const revision = (id: number, mediaId: number) => ({
+  id, media_id: mediaId, media_hash: `hash-${mediaId}`, file_format: 'mp4', revision_number: id, width: 320, height: 180,
   sidecars: [{ format: 'production.source', status: 'available' }],
-}
+})
+const revisions = ref([revision(1, 100)])
+const viewed = ref(revisions.value[0])
 const refs = useFlowReferences(1)
-;(window as any).stage = { width, height, referred, saved, message: () => formatReferencesForMessage(refs.items.value) }
+;(window as any).stage = {
+  width, height, referred, saved,
+  message: () => formatReferencesForMessage(refs.items.value),
+  remount: () => { generation.value++ },
+}
 useMarkers().init()
 void loadProductionsPreference().then(() => createApp({
   setup: () => () => h('div', { style: `display: flex; flex-direction: column; height: ${height.value}px; width: ${width.value}px` }, [
     h('div', { style: 'flex: none' }, [h(ProductionRefTray, { chatId: 1 })]),
     h('div', { style: 'display: flex; flex: 1; min-height: 0' }, [
       h(ArtifactStage, {
+        key: generation.value,
         active: true, chatId: 1, projectId: null,
-        asset: { id: 1, title: 'Night market', current_revision_id: 1 }, revisions: [revision],
-        viewedRevision: revision, viewedRevisionId: 1, latestRevisionId: 1, onNewest: true, loading: false,
+        asset: { id: 1, title: 'Night market', current_revision_id: viewed.value.id }, revisions: revisions.value,
+        viewedRevision: viewed.value, viewedRevisionId: viewed.value.id, latestRevisionId: viewed.value.id, onNewest: true, loading: false,
         onReferItem: (r: any) => { referred.push(r); refs.add(r) },
-        onControlsSaved: (r: unknown) => saved.push(r),
+        onControlsSaved: (r: any) => {
+          saved.push(r)
+          const next = revision(r.revision_id, r.media_id)
+          revisions.value = [...revisions.value, next]
+          viewed.value = next
+        },
       }),
     ]),
   ]),

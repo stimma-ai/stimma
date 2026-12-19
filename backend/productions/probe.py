@@ -1,4 +1,9 @@
-"""Media facts for a production take: kind, length, picture size, frame rate, sound."""
+"""Media facts for a production take: kind, length, picture size, frame rate, sound.
+
+The picture size is the display size: a clip with non-square pixels reports the width it is
+shown at, so everything computed from it (and the render, which scales the crop to its box)
+works on display pixels.
+"""
 
 from __future__ import annotations
 
@@ -41,6 +46,16 @@ def _float(value) -> float | None:
         return None
 
 
+def _sar(value: str | None) -> float | None:
+    if not value or ":" not in str(value):
+        return None
+    try:
+        n, d = (float(x) for x in str(value).split(":", 1))
+    except ValueError:
+        return None
+    return n / d if n > 0 and d > 0 else None
+
+
 def _rotation(stream: dict) -> int:
     for side in stream.get("side_data_list") or []:
         if "rotation" in side:
@@ -68,6 +83,10 @@ def facts_from_probe(info: dict) -> dict:
         return {"kind": "audio", "duration": duration or _float(audio.get("duration")), "width": None,
                 "height": None, "fps": None, "has_audio": True}
     width, height = int(video.get("width") or 0), int(video.get("height") or 0)
+    # Non-square pixels: report the size the picture is shown at.
+    sar = _sar(video.get("sample_aspect_ratio"))
+    if sar and abs(sar - 1.0) > 1e-3 and width:
+        width = max(1, round(width * sar))
     if abs(_rotation(video)) % 180 == 90:
         width, height = height, width
     format_name = fmt.get("format_name") or ""

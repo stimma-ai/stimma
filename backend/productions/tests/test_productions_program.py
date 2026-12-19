@@ -65,27 +65,43 @@ async def test_example_lays_out_the_timeline():
     assert it["title-card"]["kind"] == "card" and it["title-card"]["start"] == 0.0
     assert it["title"]["start"] == 0.0 and it["title"]["duration"] == 2.0
     assert it["arrive"]["start"] == 2.0 and it["arrive"]["duration"] == 5.0
-    # A dissolve overlaps the incoming shot with the previous one by its length.
-    assert it["stalls"]["start"] == pytest.approx(6.6)
-    assert it["stalls"]["transition"] == {"kind": "dissolve", "duration": 0.4}
+    # A dissolve overlaps the incoming shot with the previous one by its length, in whole frames
+    # (0.4 s is 9.6 frames at 24 fps, so 10).
+    assert it["stalls"]["start"] == pytest.approx(7.0 - 10 / 24)
+    assert it["stalls"]["transition"] == {"kind": "dissolve", "duration": round(10 / 24, 6)}
     assert it["stalls"]["src_in"] == 0.5 and it["stalls"]["src_out"] == 4.0
     assert it["cap-stalls"]["start"] == it["stalls"]["start"]
     assert it["cap-stalls"]["over"] == ["stalls"]
-    # A dip marks the previous shot's tail and cuts in.
-    assert it["lantern"]["start"] == pytest.approx(10.1)
-    assert it["stalls"]["out"] == {"kind": "dip", "duration": 0.3, "color": "#000000"}
+    # A dip fades the previous shot out over its first half and this one in over the second, so
+    # nothing overlaps. Its length is an even number of frames (0.3 s is 7.2 frames, so 8).
+    end_stalls = 7.0 - 10 / 24 + 3.5
+    assert it["lantern"]["start"] == pytest.approx(end_stalls)
+    assert it["lantern"]["transition"] == {"kind": "dip", "duration": round(8 / 24, 6), "color": "#000000"}
+    assert it["stalls"]["out"] == {"kind": "dip", "duration": round(4 / 24, 6), "color": "#000000"}
     assert it["lantern"]["speed"] == pytest.approx(5.0 / 3.0, abs=1e-4)
-    assert it["music"]["duration"] == pytest.approx(13.1)
-    assert tl["duration"] == pytest.approx(13.1)
+    assert it["music"]["duration"] == pytest.approx(end_stalls + 3.0)
+    assert tl["duration"] == pytest.approx(end_stalls + 3.0)
+    assert tl["order"] == {"program": ["title-card", "arrive", "stalls", "lantern"], "hand": False}
+    assert tl["removed"] == []
     assert (tl["width"], tl["height"], tl["fps"], tl["background"]) == (1280, 720, 24, "#000000")
     # Lines are the program lines that declared each item and knob.
     assert it["title-card"]["line"] == 6 and it["stalls"]["line"] == 10 and it["music"]["line"] == 15
     assert [(p["name"], p["line"]) for p in tl["params"]] == [("pace", 3), ("music", 4)]
     assert tl["slots"]["arrive"]["chosen"] == "a1" and tl["slots"]["arrive"]["used"] is True
     assert tl["orphans"] == [] and tl["warnings"] == []
-    # A portrait clip filling a landscape frame is cropped by its box, not distorted.
-    box = it["lantern"]["box"]
-    assert box["w"] == pytest.approx(1280) and box["h"] == pytest.approx(1280 * 1280 / 720, abs=0.01)
+    # A portrait clip filling a landscape frame keeps its shape: its crop is the middle band that
+    # covers the frame, and its box is the frame.
+    lantern = it["lantern"]
+    assert lantern["box"] == {"x": 0.0, "y": 0.0, "w": 1280.0, "h": 720.0}
+    assert lantern["area"] == {"x": 0.0, "y": 0.0, "w": 1280.0, "h": 720.0}
+    assert lantern["crop"]["w"] == 1.0 and lantern["crop"]["h"] == pytest.approx(720 * 720 / 1280 / 1280, abs=1e-5)
+    assert lantern["crop"]["y"] == pytest.approx((1 - lantern["crop"]["h"]) / 2, abs=1e-5)
+    assert lantern["frame"] == {"mode": "fill", "zoom": 1.0, "x": 0.0, "y": 0.0}
+    assert (lantern["media_width"], lantern["media_height"], lantern["freeze"]) == (720, 1280, 0.0)
+    # Every start and duration is a whole number of frames.
+    for item in it.values():
+        for key in ("start", "duration"):
+            assert abs(item[key] * 24 - round(item[key] * 24)) < 1e-4, (item["id"], key, item[key])
     assert it["lantern"]["media_id"] == 4 and it["lantern"]["media_hash"] == "hash4"
 
 
@@ -97,7 +113,7 @@ async def test_knob_edits_reshape_the_program():
     assert {p["name"]: p["value"] for p in tl["params"]} == {"pace": 1.5, "music": False}
     # Out of range clamps; the wrong type is set aside with a warning.
     tl = await run(edits={"params": {"pace": 9.0, "music": "yes"}})
-    assert items(tl)["title-card"]["duration"] == pytest.approx(3.2)
+    assert items(tl)["title-card"]["duration"] == pytest.approx(round(3.2 * 24) / 24)
     assert any("music" in w for w in tl["warnings"])
 
 
@@ -173,7 +189,7 @@ async def test_transition_text_and_sound_overrides():
         "music": {"gain_db": -3.0, "in_delta": 1.0},
     }}
     it = items(await run(edits=edits))
-    assert it["stalls"]["transition"] == {"kind": "wipe", "duration": 0.6}
+    assert it["stalls"]["transition"] == {"kind": "wipe", "duration": 0.583333}  # 14 frames
     assert it["stalls"]["base"]["transition"] == {"kind": "dissolve", "duration": 0.4}
     assert it["stalls"]["volume_db"] == -6.0 and it["stalls"]["mute"] is True
     assert set(it["stalls"]["edited"]) == {"transition", "volume_db", "mute"}
@@ -280,12 +296,15 @@ async def test_cards_layers_text_and_fit():
     pip = it["pip"]
     assert pip["track"] == "V2" and pip["follows"] == "still" and pip["over"] == ["still", "arrive"]
     assert pip["start"] == 0.5 and pip["duration"] == pytest.approx(it["arrive"]["start"] + 2.0 - 0.5)
-    assert pip["speed"] == pytest.approx(2.0 / pip["duration"], abs=1e-4)
+    # A layer plays at normal speed and holds its last frame when its clip is shorter.
+    assert pip["speed"] == 1.0 and pip["src_out"] == 2.0
+    assert pip["freeze"] == pytest.approx(pip["duration"] - 2.0)
     assert pip["opacity"] == 0.5 and pip["box"] == {"x": 10.0, "y": 20.0, "w": 90.0, "h": 160.0}
     assert pip["mute"] is True  # layers are silent unless a hand edit turns them on
     held = it["held"]
     assert held["hold"] and held["speed"] == 0.0 and held["src_in"] == 2.5 and held["src_out"] == 2.5
-    assert it["label"]["over"] == [] and it["label"]["size"] == round(0.036 * 720)
+    assert it["label"]["over"] == [] and it["label"]["font_size"] == round(0.036 * 720)
+    assert it["label"]["size"] == 1.0
     assert it["arrive"]["transition"]["kind"] == "wipe"
     assert tl["duration"] == pytest.approx(it["arrive"]["start"] + 2.0)
 
@@ -296,7 +315,7 @@ async def test_transition_is_shortened_to_fit_and_warns():
         p.shot("b", "stalls", transition=("dissolve", 3.0))
     ''')
     tl = await run(src)
-    assert items(tl)["b"]["transition"]["duration"] == pytest.approx(0.8)
+    assert items(tl)["b"]["transition"] == {"kind": "dissolve", "duration": 0.791667, "asked": 3.0}  # 19 frames
     assert any("shortened" in w for w in tl["warnings"])
 
 
@@ -368,9 +387,9 @@ def test_merge_edits():
 async def test_summary_is_compact():
     tl = await run(edits={"overrides": {"gone": {"dur_delta": 1}}})
     s = summarize_timeline(tl)
-    assert s["duration"] == pytest.approx(13.1) and s["size"] == [1280, 720] and s["fps"] == 24
+    assert s["duration"] == pytest.approx(13.08) and s["size"] == [1280, 720] and s["fps"] == 24
     rows = {r["id"]: r for r in s["items"]}
-    assert rows["stalls"]["transition"] == "dissolve 0.4s"
+    assert rows["stalls"]["transition"] == "dissolve 0.42s"
     assert rows["stalls"]["src"] == [0.5, 4.0] and rows["stalls"]["take"] == "s1"
     assert rows["cap-stalls"]["text"] == "Every stall has a story"
     assert [k["name"] for k in s["knobs"]] == ["pace", "music"]

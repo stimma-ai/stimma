@@ -21,7 +21,10 @@ export function normalizeEdits(raw: unknown): Edits {
   }
   const takes: Record<string, string> = {}
   if (isObject(src.takes)) for (const [slot, take] of Object.entries(src.takes)) if (typeof take === 'string') takes[slot] = take
-  return { overrides, takes, params: isObject(src.params) ? { ...src.params } : {} }
+  const out: Edits = { overrides, takes, params: isObject(src.params) ? { ...src.params } : {} }
+  if (Array.isArray(src.order)) out.order = src.order.filter((id: unknown): id is string => typeof id === 'string')
+  else if (src.order === null) out.order = null
+  return out
 }
 
 export function hasEdits(e: Edits | null | undefined): boolean {
@@ -29,6 +32,7 @@ export function hasEdits(e: Edits | null | undefined): boolean {
   return Object.values(e.overrides).some(ov => Object.keys(ov).length > 0)
     || Object.keys(e.takes).length > 0
     || Object.keys(e.params).length > 0
+    || e.order !== undefined
 }
 
 function withOverride(e: Edits, id: string, change: (ov: Override) => Override): Edits {
@@ -69,6 +73,14 @@ export function chooseTake(e: Edits, slot: string, takeId: string | undefined): 
   return { ...e, takes }
 }
 
+/** Set the main track's order by hand: a list, null for the program's, undefined to drop it from the draft. */
+export function setOrder(e: Edits, order: string[] | null | undefined): Edits {
+  const next = { ...e }
+  if (order === undefined) delete next.order
+  else next.order = order === null ? null : [...order]
+  return next
+}
+
 export function setParam(e: Edits, name: string, value: unknown): Edits {
   const params = { ...e.params }
   if (value === undefined) delete params[name]
@@ -93,11 +105,14 @@ export function mergeEdits(base: Edits, over: Edits): Edits {
     const merged = { ...(base.overrides[id] || {}), ...(over.overrides[id] || {}) }
     if (Object.keys(merged).length) overrides[id] = merged
   }
-  return {
+  const out: Edits = {
     overrides,
     takes: { ...base.takes, ...over.takes },
     params: { ...base.params, ...over.params },
   }
+  const order = over.order !== undefined ? over.order : base.order
+  if (order !== undefined) out.order = order
+  return out
 }
 
 export function sameEdits(a: Edits, b: Edits): boolean {
@@ -123,5 +138,74 @@ export function editsSince(current: Edits, submitted: Edits): Edits {
   }
   const takes = Object.fromEntries(Object.entries(current.takes).filter(([k, v]) => submitted.takes[k] !== v))
   const params = Object.fromEntries(Object.entries(current.params).filter(([k, v]) => stableJson(v) !== stableJson(submitted.params[k])))
-  return { overrides, takes, params }
+  const out: Edits = { overrides, takes, params }
+  if (current.order !== undefined && stableJson(current.order) !== stableJson(submitted.order)) out.order = current.order
+  return out
+}
+
+// ---- paths: one stored value each --------------------------------------------------------
+
+/** One stored value in a draft: an item's property, a slot's take, a knob, or the order. */
+export type EditPath = readonly ['o', string, string] | readonly ['t', string] | readonly ['p', string] | readonly ['order']
+
+export const pathKey = (p: EditPath) => JSON.stringify(p)
+
+export function getPath(e: Edits, p: EditPath): unknown {
+  if (p[0] === 'o') return (e.overrides[p[1]] as Record<string, unknown> | undefined)?.[p[2]]
+  if (p[0] === 't') return e.takes[p[1]]
+  if (p[0] === 'p') return e.params[p[1]]
+  return e.order
+}
+
+/** Set one stored value; undefined drops it from the draft. */
+export function setPath(e: Edits, p: EditPath, value: unknown): Edits {
+  if (p[0] === 'o') return setOverride(e, p[1], p[2] as OverrideKey, value as any)
+  if (p[0] === 't') {
+    const takes = { ...e.takes }
+    if (value === undefined) delete takes[p[1]]
+    else takes[p[1]] = value as string
+    return { ...e, takes }
+  }
+  if (p[0] === 'p') return setParam(e, p[1], value)
+  return setOrder(e, value as string[] | null | undefined)
+}
+
+export function pathsOf(e: Edits): EditPath[] {
+  const out: EditPath[] = []
+  for (const [id, ov] of Object.entries(e.overrides)) for (const k of Object.keys(ov)) out.push(['o', id, k])
+  for (const slot of Object.keys(e.takes)) out.push(['t', slot])
+  for (const name of Object.keys(e.params)) out.push(['p', name])
+  if (e.order !== undefined) out.push(['order'])
+  return out
+}
+
+/** The stored values that differ between two drafts. */
+export function diffPaths(a: Edits, b: Edits): EditPath[] {
+  const seen = new Map<string, EditPath>()
+  for (const p of [...pathsOf(a), ...pathsOf(b)]) seen.set(pathKey(p), p)
+  return [...seen.values()].filter(p => stableJson(getPath(a, p)) !== stableJson(getPath(b, p)))
+}
+
+/** `current` with what changed from `from` to `to` applied: undo and redo of one step. */
+export function patchEdits(current: Edits, from: Edits, to: Edits): Edits {
+  let next = current
+  for (const p of diffPaths(from, to)) next = setPath(next, p, getPath(to, p))
+  return next
+}
+
+/**
+ * A draft made over the old saved edits, restated over the new ones after
+ * `submitted` was saved into a version. `base` holds, for paths the draft
+ * added, the value in effect before it did (null: the program's).
+ */
+export function rebaseEdits(draft: Edits, submitted: Edits, base: Readonly<Record<string, unknown>>): Edits {
+  let next = draft
+  for (const p of pathsOf(submitted)) {
+    if (getPath(next, p) === undefined) {
+      const was = base[pathKey(p)]
+      next = setPath(next, p, was === undefined ? null : was)
+    }
+    if (stableJson(getPath(next, p)) === stableJson(getPath(submitted, p))) next = setPath(next, p, undefined)
+  }
+  return next
 }

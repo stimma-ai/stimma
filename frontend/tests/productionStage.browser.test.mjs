@@ -48,7 +48,14 @@ function makeMedia() {
 }
 
 // ---- the fake server's program --------------------------------------------------------
+// Builds timeline documents the way the server does: frame-quantized lengths,
+// rippled trims, transitions shortened to fit, a dip split over the join,
+// removal, a hand order, held last frames and framing.
 
+const FPS = 24
+// The frame: landscape unless a test asks for a portrait video.
+let W = 320
+let H = 180
 const SLOTS = {
   arrive: { kind: 'clip', takes: [
     { id: 'a1', media_id: 11, media_hash: 'h11', label: 'Take 1', duration: 3, width: 320, height: 180, fps: 24, has_audio: true },
@@ -57,6 +64,27 @@ const SLOTS = {
   stalls: { kind: 'clip', takes: [{ id: 's1', media_id: 13, media_hash: 'h13', label: 'Take 1', duration: 3, width: 320, height: 180, fps: 24, has_audio: true }] },
   lantern: { kind: 'still', takes: [{ id: 'l1', media_id: 14, media_hash: 'h14', label: 'Take 1', duration: null, width: 320, height: 180, fps: null, has_audio: false }] },
   music: { kind: 'audio', takes: [{ id: 'm1', media_id: 15, media_hash: 'h15', label: 'Take 1', duration: 10, has_audio: true }] },
+}
+const IDS = ['title-card', 'arrive', 'stalls', 'lantern', 'pip', 'title', 'caption', 'music']
+const snap = v => Math.round(v * FPS) / FPS
+const r6 = v => Math.round(v * 1e6) / 1e6
+const clampN = (v, lo, hi) => Math.min(hi, Math.max(lo, v))
+
+/** Saved edits with a draft over them: a null takes a key back to the program's. */
+function mergeEdits(saved, draft) {
+  const out = { overrides: {}, takes: { ...(saved.takes || {}) }, params: { ...(saved.params || {}) } }
+  for (const [id, ov] of Object.entries(saved.overrides || {})) out.overrides[id] = { ...ov }
+  for (const [id, ov] of Object.entries(draft?.overrides || {})) {
+    const merged = { ...(out.overrides[id] || {}) }
+    for (const [k, v] of Object.entries(ov)) { if (v === null) delete merged[k]; else merged[k] = v }
+    if (Object.keys(merged).length) out.overrides[id] = merged
+    else delete out.overrides[id]
+  }
+  for (const [k, v] of Object.entries(draft?.takes || {})) { if (v === null) delete out.takes[k]; else out.takes[k] = v }
+  for (const [k, v] of Object.entries(draft?.params || {})) { if (v === null) delete out.params[k]; else out.params[k] = v }
+  const order = draft && 'order' in draft ? draft.order : saved.order
+  if (Array.isArray(order)) out.order = order
+  return out
 }
 
 function makeTimeline(edits) {
@@ -67,45 +95,117 @@ function makeTimeline(edits) {
   const chosen = slot => edits.takes?.[slot] || SLOTS[slot].takes[0].id
   const take = slot => SLOTS[slot].takes.find(t => t.id === chosen(slot))
   const keys = o => Object.keys(o).filter(k => o[k] != null)
+  const warnings = []
+  const picture = (it, o) => {
+    const f = { mode: o.frame?.mode ?? 'fill', zoom: o.frame?.zoom ?? 1, x: o.frame?.x ?? 0, y: o.frame?.y ?? 0 }
+    const area = { x: 0, y: 0, w: W, h: H }
+    const bw = W * f.zoom
+    const bh = H * f.zoom
+    const box = { x: area.x + (area.w - bw) * (f.x + 1) / 2, y: area.y + (area.h - bh) * (f.y + 1) / 2, w: bw, h: bh }
+    return { ...it, frame: f, area, box, crop: { x: 0, y: 0, w: 1, h: 1 }, media_width: 320, media_height: 180 }
+  }
+  const program = [
+    { id: 'title-card', label: 'Title card', kind: 'card', color: '#203040', line: 6, dur: 1 * pace, tr: { kind: 'cut', duration: 0 } },
+    { id: 'arrive', slot: 'arrive', kind: 'clip', src: [0, 3], line: 9, tr: { kind: 'cut', duration: 0 } },
+    { id: 'stalls', slot: 'stalls', kind: 'clip', src: [0.5, 3], line: 10, tr: { kind: 'dissolve', duration: 0.4 } },
+    { id: 'lantern', slot: 'lantern', kind: 'still', line: 12, dur: 2 * pace, tr: { kind: 'dip', duration: 0.3, color: '#000000' } },
+  ]
+  const resolved = {}
+  for (const d of program) {
+    const o = ov(d.id)
+    const base = { transition: d.tr }
+    let it
+    if (d.kind === 'card') {
+      it = { id: d.id, label: d.label, kind: 'card', color: d.color, duration: snap(d.dur + (o.dur_delta || 0)) }
+    } else if (d.kind === 'still') {
+      it = picture({ id: d.id, label: 'Lantern', kind: 'still', slot: d.slot, take: 'l1', media_id: 14, media_hash: 'h14', src_in: 0, src_out: 0, speed: 0, hold: true,
+        opacity: 1, media_duration: null, has_audio: false, freeze: 0, duration: snap(d.dur + (o.dur_delta || 0)) }, o)
+    } else {
+      const t = take(d.slot)
+      const mine = !o.trim_take || o.trim_take === t.id
+      const frame = 1 / t.fps
+      const srcIn = clampN(d.src[0] + (mine ? o.in_delta || 0 : 0), 0, t.duration - frame)
+      const srcOut = clampN(d.src[1] + (mine ? o.out_delta || 0 : 0), srcIn + frame, t.duration)
+      const speed = o.speed ?? 1
+      const freeze = mine ? clampN(o.freeze || 0, 0, 10) : 0
+      it = picture({ id: d.id, label: d.id[0].toUpperCase() + d.id.slice(1), kind: 'clip', slot: d.slot, take: t.id, media_id: t.media_id, media_hash: t.media_hash,
+        src_in: r6(srcIn), src_out: r6(srcOut), speed, hold: false, opacity: 1, media_duration: t.duration, has_audio: true,
+        volume_db: o.volume_db ?? 0, mute: o.mute ?? false, freeze: r6(freeze), duration: snap((srcOut - srcIn) / speed + freeze) }, o)
+    }
+    Object.assign(it, { track: 'V1', line: d.line, ov: o, edited: keys(o), base, asked: o.transition || d.tr })
+    resolved[d.id] = it
+  }
+  // Removed by hand, and the order by hand.
+  const removed = program.filter(d => ov(d.id).hidden === true)
+  const visible = program.filter(d => ov(d.id).hidden !== true).map(d => d.id)
+  let order = (edits.order || []).filter(id => visible.includes(id))
+  for (const id of visible) {
+    if (order.includes(id)) continue
+    const before = program.map(d => d.id).slice(0, program.findIndex(d => d.id === id)).reverse().find(p => order.includes(p))
+    order.splice(before ? order.indexOf(before) + 1 : 0, 0, id)
+  }
+  // Lay out the main track.
   const main = []
   let now = 0
-  const card = { id: 'title-card', label: 'Title card', kind: 'card', track: 'V1', color: '#203040', line: 6, start: 0, duration: 1 * pace + (ov('title-card').dur_delta || 0), transition: { kind: 'cut', duration: 0 }, ov: ov('title-card'), edited: keys(ov('title-card')) }
-  main.push(card); now = card.start + card.duration
-  const shot = (id, slot, src, transition) => {
-    const o = ov(id)
-    const t = take(slot)
-    const tr = o.transition || transition
-    const srcIn = src[0] + (o.in_delta || 0)
-    const srcOut = src[1] + (o.out_delta || 0)
-    const overlap = tr.kind === 'dissolve' || tr.kind === 'wipe' ? tr.duration : 0
-    const it = { id, label: id[0].toUpperCase() + id.slice(1), kind: 'clip', track: 'V1', slot, take: t.id, media_id: t.media_id, media_hash: t.media_hash,
-      src_in: srcIn, src_out: srcOut, speed: 1, hold: false, crop: { x: 0, y: 0, w: 1, h: 1 }, box: { x: 0, y: 0, w: 320, h: 180 }, opacity: 1,
-      media_duration: t.duration, has_audio: true, volume_db: o.volume_db ?? 0, mute: o.mute ?? false, transition: tr,
-      start: now - overlap, duration: srcOut - srcIn, line: 9, ov: o, edited: keys(o), base: { in: src[0], out: src[1] } }
-    if (tr.kind === 'dip' && main.length) main[main.length - 1].out = { kind: 'dip', duration: tr.duration, color: tr.color || '#000000' }
-    main.push(it); now = it.start + it.duration
-    return it
+  for (const id of order) {
+    const it = resolved[id]
+    const prev = main[main.length - 1]
+    let tr = prev ? { ...it.asked } : { kind: 'cut', duration: 0 }
+    if (tr.kind !== 'cut') {
+      const asked = tr.duration
+      const spare = prev.transition.kind === 'dissolve' || prev.transition.kind === 'wipe' ? prev.duration - prev.transition.duration : prev.duration
+      let limit = 0.8 * spare
+      if (tr.kind !== 'dip') limit = Math.min(limit, 0.8 * it.duration)
+      const want = Math.round(asked * FPS)
+      const room = Math.floor(limit * FPS + 1e-6)
+      const d = Math.min(want, room) / FPS
+      if (room < want) warnings.push(`the ${tr.kind} into '${id}' was shortened from ${asked}s to ${r6(d)}s to fit the shots around it`)
+      tr = d > 0 ? { ...tr, duration: r6(d), ...(room < want ? { asked } : {}) } : { kind: 'cut', duration: 0 }
+    }
+    it.transition = tr
+    it.out = null
+    it.start = r6(tr.kind === 'dissolve' || tr.kind === 'wipe' ? now - tr.duration : now)
+    if (prev && tr.kind === 'dip') prev.out = { kind: 'dip', duration: r6(tr.duration / 2), color: tr.color || '#000000' }
+    delete it.asked
+    main.push(it)
+    now = it.start + it.duration
   }
-  shot('arrive', 'arrive', [0, 3], { kind: 'cut', duration: 0 })
-  const stalls = shot('stalls', 'stalls', [0.5, 3], { kind: 'dissolve', duration: 0.4 })
-  const lo = ov('lantern')
-  const ltr = lo.transition || { kind: 'dip', duration: 0.3, color: '#000000' }
-  main[main.length - 1].out = ltr.kind === 'dip' ? { kind: 'dip', duration: ltr.duration, color: ltr.color || '#000000' } : undefined
-  const lantern = { id: 'lantern', label: 'Lantern', kind: 'still', track: 'V1', slot: 'lantern', take: 'l1', media_id: 14, media_hash: 'h14', src_in: 0, src_out: 0, speed: 0, hold: false,
-    crop: { x: 0, y: 0, w: 1, h: 1 }, box: { x: 0, y: 0, w: 320, h: 180 }, opacity: 1, media_duration: null, has_audio: false, transition: ltr,
-    start: now, duration: 2 * pace + (lo.dur_delta || 0), line: 12, ov: lo, edited: keys(lo) }
-  main.push(lantern); now = lantern.start + lantern.duration
-  const pip = { id: 'pip', label: 'Corner', kind: 'still', track: 'V2', slot: 'lantern', take: 'l1', media_id: 14, media_hash: 'h14', src_in: 0, src_out: 0, speed: 0, hold: false,
-    crop: { x: 0, y: 0, w: 1, h: 1 }, box: { x: 224, y: 12, w: 84, h: 47 }, opacity: 0.9, follows: 'stalls', start: stalls.start, duration: stalls.duration, line: 11, ov: {}, edited: [] }
-  const text = [
-    { id: 'title', label: 'Title', kind: 'text', track: 'text', text: ov('title').text ?? 'Night market', style: 'title', over: ['title-card'], start: 0, duration: card.duration,
-      image: { key: 'title-key', width: 320, height: 180 }, line: 7, ov: ov('title'), edited: keys(ov('title')), base: { text: 'Night market' } },
-  ]
-  const audio = music ? [{ id: 'music', label: 'Music', kind: 'audio', track: 'audio', slot: 'music', take: 'm1', media_id: 15, media_hash: 'h15', src_in: 0, src_out: now,
-    gain_db: ov('music').gain_db ?? -8, fade_in: 0.5, fade_out: 1, envelope: [], media_duration: 10, start: 0, duration: now, line: 15, ov: ov('music'), edited: keys(ov('music')) }] : []
+  const at = Object.fromEntries(main.map(m => [m.id, m]))
+  const overlay = []
+  if (at.stalls) overlay.push(picture({ id: 'pip', label: 'Corner', kind: 'still', track: 'V2', slot: 'lantern', take: 'l1', media_id: 14, media_hash: 'h14', src_in: 0, src_out: 0, speed: 0, hold: true,
+    opacity: 0.9, follows: 'stalls', over: ['stalls'], start: at.stalls.start, duration: at.stalls.duration, line: 11, ov: {}, edited: [], freeze: 0 }, {}))
+  // Overlays keep their own box: a small picture in the corner.
+  if (overlay[0]) Object.assign(overlay[0], { area: { x: 224, y: 12, w: 84, h: 47 }, box: { x: 224, y: 12, w: 84, h: 47 } })
+  const fadeOf = (item, o) => {
+    if (o.fade != null) return [o.fade, o.fade]
+    const tr = item?.transition
+    const fin = tr && (tr.kind === 'dissolve' || tr.kind === 'wipe') ? tr.duration : tr?.kind === 'dip' ? tr.duration / 2 : 0
+    return [r6(fin), r6(item?.out?.kind === 'dip' ? item.out.duration : 0)]
+  }
+  const textItem = (id, words, over, line) => {
+    const o = ov(id)
+    const host = at[over]
+    if (!host) return null
+    const text = o.text ?? words
+    const size = o.size ?? 1
+    const position = o.position ?? [0.5, 0.53]
+    const px = 22 * size
+    const bw = text.length * px * 0.55
+    const bh = px * 1.25
+    const [fin, fout] = fadeOf(host, o)
+    return { id, label: id === 'title' ? 'Title' : 'Caption', kind: 'text', track: 'text', text, style: 'title', over: [over], start: host.start, duration: host.duration,
+      fade_in: fin, fade_out: fout, size, position,
+      image: { key: encodeURIComponent(JSON.stringify([text, px, position])), width: W, height: H, bbox: { x: position[0] * W - bw / 2, y: position[1] * H - bh / 2, w: bw, h: bh } },
+      line, ov: o, edited: keys(o), base: { text: words } }
+  }
+  const text = [textItem('title', 'Night market', 'title-card', 7), textItem('caption', 'Every stall', 'stalls', 8)].filter(Boolean)
+  const mo = ov('music')
+  const audio = music ? [{ id: 'music', label: 'Music', kind: 'audio', track: 'audio', slot: 'music', take: 'm1', media_id: 15, media_hash: 'h15', src_in: 0, src_out: r6(now),
+    gain_db: mo.gain_db ?? -8, fade_in: mo.fade_in ?? 0.5, fade_out: mo.fade_out ?? 1, envelope: [], media_duration: 10, start: 0, duration: r6(now), line: 15, ov: mo, edited: keys(mo) }] : []
   const slots = Object.fromEntries(Object.entries(SLOTS).map(([k, s]) => [k, { ...s, chosen: chosen(k) }]))
+  const programOrder = program.map(d => d.id)
   return {
-    width: 320, height: 180, fps: 24, background: '#000000', duration: now,
+    width: W, height: H, fps: FPS, background: '#000000', duration: r6(now),
     params: [
       { name: 'pace', kind: 'number', label: 'Pace', default: 1, value: pace, min: 0.6, max: 1.6, step: 0.05, line: 3 },
       { name: 'music', kind: 'toggle', label: 'Music', default: true, value: music, line: 4 },
@@ -114,12 +214,15 @@ function makeTimeline(edits) {
     ],
     tracks: [
       { id: 'text', kind: 'text', items: text },
-      { id: 'V2', kind: 'video', items: [pip] },
+      { id: 'V2', kind: 'video', items: overlay },
       { id: 'V1', kind: 'video', items: main },
       { id: 'audio', kind: 'audio', items: audio },
     ],
     slots,
-    orphans: Object.keys(edits.overrides || {}).filter(id => !['title-card', 'arrive', 'stalls', 'lantern', 'title', 'music'].includes(id)).map(id => ({ id, keys: Object.keys(edits.overrides[id]) })),
+    removed: removed.map(d => ({ id: d.id, label: resolved[d.id].label, kind: d.kind === 'card' ? 'card' : 'shot', media_id: resolved[d.id].media_id ?? null, line: d.line })),
+    order: { program: programOrder, hand: order.join() !== programOrder.filter(id => visible.includes(id)).join() },
+    warnings,
+    orphans: Object.keys(edits.overrides || {}).filter(id => !IDS.includes(id)).map(id => ({ id, keys: Object.keys(edits.overrides[id]) })),
   }
 }
 
@@ -127,13 +230,17 @@ const icon = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg>'
 const catalog = ['Favorite', 'Star'].map((name, i) => ({ id: i + 1, name, color: '#f43f5e', icon_svg: icon }))
 let media = null
 
-async function boot(t, { width = 1100, height = 700, enabled = true } = {}) {
+async function boot(t, { width = 1100, height = 700, enabled = true, portrait = false } = {}) {
   media ??= makeMedia()
+  ;[W, H] = portrait ? [180, 320] : [320, 180]
   const browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required'] })
   t.after(() => browser.close())
   const page = await browser.newPage({ viewport: { width: Math.max(width + 40, 400), height: height + 40 }, colorScheme: 'dark' })
   page.setDefaultTimeout(8000)
-  const calls = { timeline: [], draftPuts: [], draftDeletes: 0, revisions: [] }
+  const calls = { timeline: [], draftPuts: [], draftDeletes: 0, revisions: [], frames: 0 }
+  // What each version has saved, as the server keeps it.
+  const versions = { 100: { overrides: {}, takes: {}, params: {} } }
+  let stored = null
   const errors = []
   page.on('pageerror', error => errors.push(error.message))
   t.after(() => assert.deepEqual(errors, []))
@@ -144,24 +251,45 @@ async function boot(t, { width = 1100, height = 700, enabled = true } = {}) {
     const method = request.method()
     if (path === '/') return route.fulfill({ contentType: 'text/html', body: '<div id="app"></div>' })
     if (path.endsWith('/preferences/experimental_productions')) return route.fulfill({ json: { value: { enabled } } })
-    if (path === '/api/productions/media/100/timeline') {
+    const live = path.match(/^\/api\/productions\/media\/(\d+)\/timeline$/)
+    if (live && versions[live[1]]) {
       const edits = request.postDataJSON().edits
       calls.timeline.push(edits)
       if (edits.params?.pace === 9) return route.fulfill({ json: { ok: false, error: 'pace is too high', line: 3 } })
-      return route.fulfill({ json: { ok: true, timeline: makeTimeline(edits) } })
+      return route.fulfill({ json: { ok: true, timeline: makeTimeline(mergeEdits(versions[live[1]], edits)) } })
+    }
+    const frames = path.match(/^\/api\/productions\/media\/(\d+)\/frames$/)
+    if (frames) {
+      calls.frames++
+      const count = Number(url.searchParams.get('count')) || 8
+      const fh = Number(url.searchParams.get('height')) || 48
+      const fw = Math.round(fh * 16 / 9)
+      const rgb = COLORS[frames[1]] || [90, 90, 90]
+      const rects = Array.from({ length: count }, (_, i) => {
+        const k = 0.45 + 0.55 * (i / Math.max(1, count - 1))
+        return `<rect x="${i * fw}" width="${fw}" height="${fh}" fill="rgb(${rgb.map(v => Math.round(v * k))})"/><rect x="${i * fw + fw / 2 - 1}" y="${fh * 0.3}" width="2" height="${fh * 0.4}" fill="white" opacity="0.5"/>`
+      }).join('')
+      return route.fulfill({ contentType: 'image/svg+xml', body: `<svg xmlns="http://www.w3.org/2000/svg" width="${fw * count}" height="${fh}">${rects}</svg>` })
     }
     if (path === '/api/productions/assets/1/draft') {
-      if (method === 'PUT') calls.draftPuts.push(request.postDataJSON().edits)
-      if (method === 'DELETE') calls.draftDeletes++
-      return route.fulfill({ json: method === 'GET' ? { edits: { overrides: {}, takes: {}, params: {} } } : {} })
+      if (method === 'PUT') { calls.draftPuts.push(request.postDataJSON().edits); stored = request.postDataJSON().edits }
+      if (method === 'DELETE') { calls.draftDeletes++; stored = null }
+      return route.fulfill({ json: method === 'GET' ? { edits: stored || { overrides: {}, takes: {}, params: {} } } : {} })
     }
-    if (path === '/api/productions/media/100/revision') {
-      calls.revisions.push(request.postDataJSON())
-      return route.fulfill({ json: { asset_id: 1, revision_id: 2, media_id: 101, revision_number: 2 } })
+    const rev = path.match(/^\/api\/productions\/media\/(\d+)\/revision$/)
+    if (rev) {
+      const body = request.postDataJSON()
+      calls.revisions.push(body)
+      const n = calls.revisions.length + 1
+      versions[100 + n - 1] = mergeEdits(versions[rev[1]], body.edits)
+      stored = null
+      return route.fulfill({ json: { asset_id: 1, revision_id: n, media_id: 100 + n - 1, revision_number: n } })
     }
-    if (path === '/api/productions/media/100/program') return route.fulfill({ json: { filename: 'video.py', source: '@production(width=320, height=180, fps=24)\ndef build(p):\n    ...\n' } })
+    if (/^\/api\/productions\/media\/\d+\/program$/.test(path)) return route.fulfill({ json: { filename: 'video.py', source: '@production(width=320, height=180, fps=24)\ndef build(p):\n    ...\n' } })
     if (path.startsWith('/api/productions/text/')) {
-      return route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><text x="160" y="96" fill="white" font-size="22" text-anchor="middle" font-family="sans-serif">Night market</text></svg>' })
+      const [words, px, [cx, cy]] = JSON.parse(decodeURIComponent(decodeURIComponent(path.slice('/api/productions/text/'.length).replace(/\.png$/, ''))))
+      const esc = String(words).replace(/[<&>]/g, c => ({ '<': '&lt;', '&': '&amp;', '>': '&gt;' }[c]))
+      return route.fulfill({ contentType: 'image/svg+xml', body: `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><text x="${cx * 320}" y="${cy * 180 + px * 0.35}" fill="white" font-size="${px}" text-anchor="middle" font-family="sans-serif">${esc}</text></svg>` })
     }
     if (path.endsWith('/markers')) return route.fulfill({ json: catalog })
     if (path.endsWith('/markers/batch-get')) return route.fulfill({ json: {} })
@@ -186,7 +314,7 @@ async function boot(t, { width = 1100, height = 700, enabled = true } = {}) {
     await expect(stage).toBeVisible()
     await expect(page.locator('[data-item="arrive"]')).toBeVisible()
   }
-  return { page, calls, stage }
+  return { page, calls, stage, versions }
 }
 
 /** The color at a point of the picture, as the person sees it. */
@@ -267,12 +395,12 @@ test('hand edits update the draft and ask for the timeline again', { timeout: 60
   // Trim: drag the end of a clip; one request on release, then the draft is kept.
   await page.locator('[data-item="arrive"]').click()
   let before = requests()
-  const end = page.locator('[data-item="arrive"] [data-edge="end"]')
+  const end = page.locator('[data-edge-of="arrive"][data-edge="end"]')
   const eb = await end.boundingBox()
   await page.mouse.move(eb.x + eb.width / 2, eb.y + eb.height / 2)
   await page.mouse.down()
   await page.mouse.move(eb.x - 20, eb.y + eb.height / 2, { steps: 4 })
-  await expect(page.locator('[data-item="arrive"]')).toContainText(/\d\.\d+ s/)
+  await expect(page.getByTestId('production-readout')).toContainText(/\d\.\d+ s/)
   assert.equal(requests(), before)
   await page.mouse.move(eb.x - 40, eb.y + eb.height / 2, { steps: 4 })
   await page.mouse.up()
@@ -280,23 +408,25 @@ test('hand edits update the draft and ask for the timeline again', { timeout: 60
   const trimmed = calls.timeline.at(-1).overrides.arrive.out_delta
   assert.ok(trimmed < -0.1 && trimmed > -3, `trimmed ${trimmed}`)
   await expect.poll(() => calls.draftPuts.at(-1)?.overrides?.arrive?.out_delta).toBe(trimmed)
-  await expect(page.getByTestId('production-changes')).toContainText('Trim')
+  await expect(page.getByTestId('production-changes')).toContainText('End')
   await expect(page.getByTestId('production-save')).toBeVisible()
 
-  // Choosing a take: the green take now plays in that shot.
+  // The end goes back to the program's from its chip; the take it was made on goes with it.
+  before = requests()
+  await page.getByRole('button', { name: 'Back to the original end' }).click()
+  await expect.poll(requests).toBe(before + 1)
+  assert.equal(calls.timeline.at(-1).overrides.arrive?.out_delta, undefined)
+  assert.equal(calls.timeline.at(-1).overrides.arrive?.trim_take, undefined)
+
+  // Choosing a take: the green take now plays in that shot, and the playhead goes to it.
+  await seekTo(page, 0.5)
   before = requests()
   await page.locator('[data-take="a2"]').click()
   await expect.poll(requests).toBe(before + 1)
   assert.equal(calls.timeline.at(-1).takes.arrive, 'a2')
   await expect.poll(() => calls.draftPuts.at(-1)?.takes?.arrive).toBe('a2')
-  await seekTo(page, 2)
+  await expect.poll(() => timeNow(page)).toBeGreaterThan(0.9)
   await expect.poll(async () => near(await colorAt(page), COLORS[12])).toBe(true)
-
-  // Undo the trim from its chip.
-  before = requests()
-  await page.getByRole('button', { name: 'Undo trim' }).click()
-  await expect.poll(requests).toBe(before + 1)
-  assert.equal(calls.timeline.at(-1).overrides.arrive?.out_delta, undefined)
 
   // Knobs: a toggle and a number.
   const controls = page.getByTestId('production-controls')
@@ -355,9 +485,9 @@ test('refer in chat puts the item, by its id, into the message', { timeout: 6000
   await expect(page.getByTestId('production-transition').locator('[aria-checked="true"]')).toHaveText('Dissolve')
 })
 
-for (const width of [320, 560, 1100]) {
+for (const width of [296, 320, 560, 1100]) {
   test(`at ${width}px nothing overflows sideways`, { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
-    const { page, stage } = await boot(t, { width, height: width === 320 ? 640 : 700 })
+    const { page, stage } = await boot(t, { width, height: width <= 320 ? 640 : 700 })
     await page.locator('[data-item="stalls"]').click()
     await seekTo(page, 4.8)
     const report = await page.evaluate(() => {
@@ -381,3 +511,378 @@ for (const width of [320, 560, 1100]) {
     await expect(stage).toBeVisible()
   })
 }
+
+// ---- trimming, keys, undo, state that survives, reorder, the viewer --------------------------
+
+const ARRIVE_START = 1
+const shot = async (page, name) => {
+  if (!SHOTS) return
+  mkdirSync(SHOTS, { recursive: true })
+  await page.locator('[data-testid="artifact-stage"]').screenshot({ path: join(SHOTS, `${name}.png`) })
+}
+const box = async (page, id) => page.locator(`[data-item="${id}"]`).boundingBox()
+const lastEdits = calls => calls.timeline.at(-1)
+async function dragBy(page, locator, dx, dy = 0, { release = true, steps = 8 } = {}) {
+  const b = await locator.boundingBox()
+  const x = b.x + b.width / 2
+  const y = b.y + b.height / 2
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await page.mouse.move(x + dx, y + dy, { steps })
+  if (release) await page.mouse.up()
+}
+
+test('a trim shows its result while dragging, and lands exactly there', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t)
+  await seekTo(page, 0.5)
+  const card0 = await box(page, 'title-card')
+  const arrive0 = await box(page, 'arrive')
+  const stalls0 = await box(page, 'stalls')
+  const lantern0 = await box(page, 'lantern')
+  const before = calls.timeline.length
+  await dragBy(page, page.locator('[data-edge-of="arrive"][data-edge="end"]'), -60, 0, { release: false })
+  // While dragging: the shot is shorter and everything after it has moved up by as much.
+  const arriveD = await box(page, 'arrive')
+  const stallsD = await box(page, 'stalls')
+  const lanternD = await box(page, 'lantern')
+  const shrink = arrive0.width - arriveD.width
+  assert.ok(shrink > 45 && shrink < 75, `shrank ${shrink}`)
+  assert.ok(Math.abs(arriveD.x - arrive0.x) < 0.5)
+  assert.ok(Math.abs(stalls0.x - stallsD.x - shrink) <= 1, `stalls moved ${stalls0.x - stallsD.x}`)
+  assert.ok(Math.abs(lantern0.x - lanternD.x - shrink) <= 1, `lantern moved ${lantern0.x - lanternD.x}`)
+  await expect(page.getByTestId('production-readout')).toContainText('−')
+  // The picture shows the trimmed shot's edge, though the playhead is on the title card.
+  await expect.poll(async () => near(await colorAt(page), COLORS[11])).toBe(true)
+  assert.equal(calls.timeline.length, before)
+  await shot(page, 'trim-drag')
+  await page.mouse.up()
+  await expect.poll(() => calls.timeline.length).toBe(before + 1)
+  const out = lastEdits(calls).overrides.arrive.out_delta
+  assert.equal(lastEdits(calls).overrides.arrive.trim_take, 'a1')
+  // On whole frames.
+  assert.ok(Math.abs(out * 24 - Math.round(out * 24)) < 1e-3, `out_delta ${out}`)
+  // After the server answers, nothing moves: the scale is the same and the blocks are where the preview put them.
+  await page.waitForTimeout(250)
+  const card1 = await box(page, 'title-card')
+  assert.ok(Math.abs(card1.width - card0.width) < 0.5)
+  assert.ok(Math.abs((await box(page, 'arrive')).width - arriveD.width) <= 1)
+  assert.ok(Math.abs((await box(page, 'stalls')).x - stallsD.x) <= 1)
+  assert.ok(Math.abs((await box(page, 'lantern')).x - lanternD.x) <= 1)
+  // The playhead is inside the trimmed shot, at its new end.
+  const end = ARRIVE_START + 3 + out
+  const now = await timeNow(page)
+  assert.ok(now <= end && now >= end - 0.1, `playhead at ${now}, end ${end}`)
+
+  // A drag that changes nothing records nothing.
+  const n = calls.timeline.length
+  const handle = page.locator('[data-edge-of="arrive"][data-edge="end"]')
+  const hb = await handle.boundingBox()
+  await page.mouse.move(hb.x + hb.width / 2, hb.y + hb.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(hb.x + hb.width / 2 - 2, hb.y + hb.height / 2, { steps: 2 })
+  await page.mouse.move(hb.x + hb.width / 2, hb.y + hb.height / 2, { steps: 2 })
+  await page.mouse.up()
+  await page.waitForTimeout(300)
+  assert.equal(calls.timeline.length, n, JSON.stringify(calls.timeline.slice(n - 1)))
+  assert.equal(calls.draftPuts.at(-1)?.overrides?.arrive?.out_delta, out)
+})
+
+test('each join has two handles of its own, whatever is selected', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t)
+  await page.locator('[data-item="stalls"]').click()
+  const out = await page.locator('[data-edge-of="arrive"][data-edge="end"]').boundingBox()
+  const into = await page.locator('[data-edge-of="stalls"][data-edge="start"]').boundingBox()
+  // Side by side, never on top of each other.
+  assert.ok(into.x + into.width <= out.x + 0.5 || out.x + out.width <= into.x + 0.5, `${JSON.stringify(out)} ${JSON.stringify(into)}`)
+  // The dissolve is drawn over the join, as long as it lasts.
+  const marker = page.locator('[data-join="stalls"]')
+  await expect(marker).toHaveAttribute('data-kind', 'dissolve')
+  const mb = await marker.boundingBox()
+  const pps = (await box(page, 'arrive')).width / 3
+  assert.ok(Math.abs(mb.width - Math.max(10, 0.4 * pps)) < 2, `marker ${mb.width}`)
+  // With Stalls selected, the outgoing handle still trims Arrive.
+  const before = calls.timeline.length
+  await dragBy(page, page.locator('[data-edge-of="arrive"][data-edge="end"]'), -30)
+  await expect.poll(() => calls.timeline.length).toBe(before + 1)
+  assert.ok(lastEdits(calls).overrides.arrive.out_delta < 0)
+  assert.equal(lastEdits(calls).overrides.stalls?.in_delta, undefined)
+  // And the incoming handle trims Stalls' start; the rest closes up.
+  await dragBy(page, page.locator('[data-edge-of="stalls"][data-edge="start"]'), 25)
+  await expect.poll(() => lastEdits(calls).overrides.stalls?.in_delta > 0).toBe(true)
+  assert.equal(lastEdits(calls).overrides.stalls.trim_take, 's1')
+})
+
+test('an end dragged past its clip holds the last frame', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t)
+  await page.getByTestId('production-fit').click()
+  await dragBy(page, page.locator('[data-edge-of="stalls"][data-edge="end"]'), 50, 0, { release: false })
+  await expect(page.getByTestId('production-readout')).toContainText('last frame held')
+  await expect(page.locator('[data-item="stalls"] [data-frozen]')).toBeVisible()
+  await page.mouse.up()
+  await expect.poll(() => lastEdits(calls).overrides.stalls?.freeze > 0).toBe(true)
+  const freeze = lastEdits(calls).overrides.stalls.freeze
+  assert.ok(Math.abs(freeze * 24 - Math.round(freeze * 24)) < 1e-3)
+  await expect(page.locator('[data-item="stalls"] [data-frozen]')).toBeVisible()
+  await page.locator('[data-item="stalls"]').click()
+  await expect(page.getByTestId('production-timing')).toContainText('Last frame held')
+  await shot(page, 'frozen')
+})
+
+test('a dragged edge snaps to the playhead', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t)
+  await seekTo(page, 2.9)
+  const playhead = await page.getByTestId('production-playhead').boundingBox()
+  const at = await timeNow(page)
+  const handle = page.locator('[data-edge-of="arrive"][data-edge="end"]')
+  const hb = await handle.boundingBox()
+  await page.mouse.move(hb.x + hb.width / 2, hb.y + hb.height / 2)
+  await page.mouse.down()
+  // The end edge is the handle's right side: bring it to 3px past the playhead.
+  const dx = playhead.x + playhead.width / 2 + 3 - (hb.x + hb.width)
+  await page.mouse.move(hb.x + hb.width / 2 + dx, hb.y + hb.height / 2, { steps: 8 })
+  await page.mouse.up()
+  await expect.poll(() => lastEdits(calls).overrides.arrive?.out_delta != null).toBe(true)
+  const end = ARRIVE_START + 3 + lastEdits(calls).overrides.arrive.out_delta
+  assert.ok(Math.abs(end - at) <= 1 / 24, `end ${end}, playhead ${at}`)
+})
+
+test('undo and redo take back every hand edit, one gesture at a time', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t)
+  await page.locator('[data-item="arrive"]').click()
+  await dragBy(page, page.locator('[data-edge-of="arrive"][data-edge="end"]'), -40)
+  await expect.poll(() => lastEdits(calls).overrides.arrive?.out_delta < 0).toBe(true)
+  await page.getByTestId('production-sound').locator('[role="switch"]').click()
+  await expect.poll(() => lastEdits(calls).overrides.arrive?.mute).toBe(true)
+  const mod = process.platform === 'darwin' ? 'Meta' : 'Control'
+  await page.keyboard.press(`${mod}+z`)
+  await expect.poll(() => lastEdits(calls).overrides.arrive?.mute).toBe(undefined)
+  assert.ok(lastEdits(calls).overrides.arrive.out_delta < 0)
+  await page.keyboard.press(`${mod}+z`)
+  await expect.poll(() => lastEdits(calls).overrides.arrive?.out_delta).toBe(undefined)
+  await expect(page.getByTestId('production-undo')).toBeDisabled()
+  await page.keyboard.press(`${mod}+Shift+z`)
+  await expect.poll(() => lastEdits(calls).overrides.arrive?.out_delta < 0).toBe(true)
+  await page.keyboard.press('Control+y')
+  await expect.poll(() => lastEdits(calls).overrides.arrive?.mute).toBe(true)
+  await expect(page.getByTestId('production-redo')).toBeDisabled()
+  await page.getByTestId('production-undo').click()
+  await expect.poll(() => lastEdits(calls).overrides.arrive?.mute).toBe(undefined)
+  await page.getByTestId('production-redo').click()
+  await expect.poll(() => lastEdits(calls).overrides.arrive?.mute).toBe(true)
+
+  // A burst of typing is one step.
+  await page.locator('[data-item="title"]').click()
+  const words = page.getByTestId('production-words')
+  await words.click()
+  await words.press('End')
+  await page.keyboard.type(' late', { delay: 20 })
+  await page.waitForTimeout(450)
+  await page.keyboard.type(' at night', { delay: 20 })
+  await expect.poll(() => lastEdits(calls).overrides.title?.text).toBe('Night market late at night')
+  // In a field the keys are the field's: this undoes typing in the box, not an edit.
+  const n = calls.timeline.length
+  await page.getByTestId('production-undo').click()
+  await expect.poll(() => lastEdits(calls).overrides.title?.text).toBe(undefined)
+  assert.equal(calls.timeline.length, n + 1)
+  await expect(words).toHaveValue('Night market')
+})
+
+test('the keys move through the video, never while typing', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t)
+  await page.getByTestId('production-ruler').hover()
+  await page.keyboard.press('Home')
+  await expect.poll(() => timeNow(page)).toBe(0)
+  await page.keyboard.press('ArrowRight')
+  await expect(page.getByTestId('production-time')).toContainText('0:00.04')
+  await page.keyboard.press('Shift+ArrowRight')
+  await expect(page.getByTestId('production-time')).toContainText('0:01.04')
+  await page.keyboard.press('ArrowDown')
+  await expect(page.getByTestId('production-time')).toContainText('0:03.58')
+  await page.keyboard.press('ArrowUp')
+  await expect(page.getByTestId('production-time')).toContainText('0:01.00')
+  await page.keyboard.press('ArrowLeft')
+  await expect(page.getByTestId('production-time')).toContainText('0:00.96')
+  await page.keyboard.press('End')
+  await expect(page.getByTestId('production-time')).toContainText('0:08.08 /')
+  await page.keyboard.press('Home')
+  await page.keyboard.press('l')
+  await expect(page.getByRole('button', { name: 'Pause' })).toBeVisible()
+  await page.keyboard.press('k')
+  await expect(page.getByRole('button', { name: 'Play' })).toBeVisible()
+
+  // Space on a focused strip button plays once; it does not also click the button.
+  await page.keyboard.press('Home')
+  await page.locator('[data-item="lantern"]').focus()
+  await page.keyboard.press('Space')
+  await expect(page.getByRole('button', { name: 'Pause' })).toBeVisible()
+  await page.waitForTimeout(300)
+  await expect(page.getByRole('button', { name: 'Pause' })).toBeVisible()
+  assert.equal(await page.evaluate(() => document.querySelector('[data-testid="production-selection"]').textContent.includes('Lantern')), false)
+  await page.keyboard.press('k')
+
+  // Typing in a field keeps its keys.
+  await page.locator('[data-item="title"]').click()
+  const t0 = await timeNow(page)
+  await page.getByTestId('production-words').click()
+  await page.keyboard.press('ArrowLeft')
+  await page.keyboard.press('Home')
+  await page.keyboard.press('Delete')
+  await expect.poll(() => lastEdits(calls).overrides.title?.text).toBe('ight market')
+  assert.equal(await timeNow(page), t0)
+
+  // Delete removes the selected shot; the panel lists it to put back.
+  await page.locator('[data-item="stalls"]').click()
+  await page.getByTestId('production-strip').hover()
+  await page.keyboard.press('Delete')
+  await expect.poll(() => lastEdits(calls).overrides.stalls?.hidden).toBe(true)
+  await expect(page.locator('[data-item="stalls"]')).toHaveCount(0)
+  await expect(page.getByTestId('production-removed')).toContainText('Stalls')
+  await page.getByTestId('production-removed').getByRole('button', { name: 'Put back' }).click()
+  await expect.poll(() => lastEdits(calls).overrides.stalls?.hidden).toBe(undefined)
+  await expect(page.locator('[data-item="stalls"]')).toHaveCount(1)
+})
+
+test('the place, the zoom and undo survive a rebuild and a saved version', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t, { width: 760 })
+  await page.locator('[data-item="arrive"]').click()
+  await dragBy(page, page.locator('[data-edge-of="arrive"][data-edge="end"]'), -40)
+  await expect.poll(() => lastEdits(calls).overrides.arrive?.out_delta < 0).toBe(true)
+  await page.getByRole('button', { name: 'Zoom in' }).click()
+  await page.getByRole('button', { name: 'Zoom in' }).click()
+  await page.locator('[data-item="stalls"]').click()
+  await page.getByTestId('production-strip').evaluate(el => { el.scrollLeft = 140 })
+  await page.getByTestId('production-strip').hover()
+  await page.keyboard.press('ArrowRight')
+  const read = async () => ({
+    time: await page.getByTestId('production-time').innerText(),
+    selected: await page.getByTestId('production-selection').locator('.text-sm').first().innerText(),
+    width: Math.round((await box(page, 'arrive')).width),
+    scroll: await page.getByTestId('production-strip').evaluate(el => el.scrollLeft),
+  })
+  const was = await read()
+  assert.equal(was.selected, 'Stalls')
+  const viewer = await page.getByTestId('production-viewer').elementHandle()
+  await page.evaluate(() => window.stage.remount())
+  await expect.poll(() => page.getByTestId('production-viewer').evaluate((el, old) => el !== old, viewer)).toBe(true)
+  await expect(page.locator('[data-item="arrive"]')).toBeVisible()
+  await expect.poll(read).toEqual(was)
+  await expect(page.getByTestId('production-undo')).toBeEnabled()
+
+  // Saving a version moves the editor to the new media; the place and the steps come along.
+  await page.getByTestId('production-save').click()
+  await expect.poll(() => page.evaluate(() => window.stage.saved.length)).toBe(1)
+  await expect.poll(() => calls.timeline.length > 0 && page.evaluate(() => document.querySelector('[data-testid="production-save-row"]') === null)).toBe(true)
+  await expect.poll(read).toEqual(was)
+  // Undo after saving takes the trim back to the program's, over the new version.
+  await page.getByTestId('production-undo').click()
+  await expect.poll(() => lastEdits(calls).overrides.arrive?.out_delta).toBe(null)
+  await expect.poll(async () => Math.round((await box(page, 'arrive')).width)).toBeGreaterThan(was.width)
+  await expect(page.getByTestId('production-save')).toBeVisible()
+})
+
+test('dragging a shot along the strip changes the order', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t)
+  const arrive0 = await box(page, 'arrive')
+  const stalls0 = await box(page, 'stalls')
+  const dx = (arrive0.x + arrive0.width / 2 - 10) - (stalls0.x + stalls0.width / 2)
+  await dragBy(page, page.locator('[data-item="stalls"]'), dx, 0, { release: false, steps: 12 })
+  await expect(page.getByTestId('production-insert')).toBeVisible()
+  // Arrive makes room: it now starts after Stalls would end.
+  assert.ok((await box(page, 'arrive')).x > arrive0.x + 20)
+  await shot(page, 'reorder-drag')
+  await page.mouse.up()
+  await expect.poll(() => lastEdits(calls).order).toEqual(['title-card', 'stalls', 'arrive', 'lantern'])
+  await expect.poll(async () => (await box(page, 'stalls')).x < (await box(page, 'arrive')).x).toBe(true)
+  await expect(page.getByTestId('production-insert')).toHaveCount(0)
+  // Move later puts it back where the program had it: no order by hand.
+  await page.getByTestId('production-later').click()
+  await expect.poll(() => lastEdits(calls).order).toBe(null)
+  await expect.poll(async () => (await box(page, 'stalls')).x > (await box(page, 'arrive')).x).toBe(true)
+})
+
+test('the picture and the words can be dragged into place in the viewer', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t)
+  // The caption: outlined where it is drawn; dragging it places it.
+  await page.locator('[data-item="caption"]').click()
+  await seekTo(page, 4.8)
+  const outline = page.getByTestId('production-text-outline')
+  await expect(outline).toBeVisible()
+  await shot(page, 'text-selected')
+  await dragBy(page, outline, 30, -20)
+  await expect.poll(() => lastEdits(calls).overrides.caption?.position != null).toBe(true)
+  const [x, y] = lastEdits(calls).overrides.caption.position
+  assert.ok(x > 0.52 && y < 0.51, `placed at ${x}, ${y}`)
+  // A click without a drag still plays.
+  await page.getByTestId('production-viewer').click({ position: { x: 10, y: 10 } })
+  await expect(page.getByRole('button', { name: 'Pause' })).toBeVisible()
+  await page.getByRole('button', { name: 'Pause' }).click()
+
+  // Zoomed in, a shot's picture moves with the pointer.
+  await page.locator('[data-item="arrive"]').click()
+  await page.getByTestId('production-picture').locator('[role="button"]').click()
+  const input = page.locator('.editor-picker input[type="text"]')
+  await input.fill('2')
+  await input.press('Enter')
+  await expect.poll(() => lastEdits(calls).overrides.arrive?.frame?.zoom).toBe(2)
+  // Once the zoomed picture is back, it can be grabbed.
+  await expect(page.getByTestId('production-viewer')).toHaveClass(/cursor-grab/)
+  await dragBy(page, page.getByTestId('production-viewer'), 40, 0)
+  await expect.poll(() => lastEdits(calls).overrides.arrive?.frame?.x < 0).toBe(true)
+  assert.equal(lastEdits(calls).overrides.arrive.frame.zoom, 2)
+  await expect(page.getByRole('button', { name: 'Play' })).toBeVisible()
+})
+
+test('the wheel scrolls the strip, and zooms toward the pointer with Ctrl', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page } = await boot(t)
+  const strip = page.getByTestId('production-strip')
+  const stalls0 = await box(page, 'stalls')
+  const sb = await strip.boundingBox()
+  const px = stalls0.x + stalls0.width / 2
+  await page.mouse.move(px, stalls0.y + 10)
+  await page.keyboard.down('Control')
+  await page.mouse.wheel(0, -300)
+  await page.keyboard.up('Control')
+  await expect.poll(async () => (await box(page, 'stalls')).width).toBeGreaterThan(stalls0.width * 1.5)
+  // The time under the pointer stays under it.
+  const stalls1 = await box(page, 'stalls')
+  const frac0 = (px - stalls0.x) / stalls0.width
+  const frac1 = (px - stalls1.x) / stalls1.width
+  assert.ok(Math.abs(frac0 - frac1) < 0.03, `${frac0} vs ${frac1}`)
+  // A plain wheel scrolls sideways.
+  const scroll = await strip.evaluate(el => el.scrollLeft)
+  await page.mouse.move(sb.x + 40, sb.y + 40)
+  await page.mouse.wheel(0, 120)
+  await expect.poll(() => strip.evaluate(el => el.scrollLeft)).toBeGreaterThan(scroll)
+  // Fit shows the whole video again.
+  await page.getByTestId('production-fit').click()
+  await expect.poll(() => strip.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+})
+
+test('a transition keeps its length through a cut and back, and says when it was shortened', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t)
+  await page.locator('[data-join="stalls"]').click()
+  const tr = page.getByTestId('production-transition')
+  await tr.locator('[data-segment="cut"]').click()
+  await expect.poll(() => lastEdits(calls).overrides.stalls?.transition?.kind).toBe('cut')
+  await tr.locator('[data-segment="dissolve"]').click()
+  await expect.poll(() => lastEdits(calls).overrides.stalls?.transition).toEqual({ kind: 'dissolve', duration: 0.4 })
+  // Lantern's dip has room for 0.3 s; Arrive shortened to almost nothing leaves Stalls' dissolve no room.
+  await page.locator('[data-item="lantern"]').click()
+  await expect(page.getByTestId('production-shortened')).toHaveCount(0)
+  await dragBy(page, page.locator('[data-edge-of="stalls"][data-edge="end"]'), -400)
+  await page.locator('[data-join="lantern"]').click()
+  await expect(page.getByTestId('production-shortened')).toContainText('too short for a dip')
+  await page.locator('[data-join="stalls"]').click()
+  await expect(page.getByTestId('production-shortened')).toContainText('Shortened to fit')
+  await expect(page.getByTestId('production-warnings')).toContainText('“Lantern”')
+})
+
+test('a portrait video keeps the panel beside it and the picture large', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page } = await boot(t, { width: 760, height: 700, portrait: true })
+  await expect(page.getByTestId('production-stage')).toHaveAttribute('data-placement', 'beside')
+  const v = await page.getByTestId('production-viewer').boundingBox()
+  // Exactly the video's shape.
+  assert.ok(Math.abs(v.width / v.height - 180 / 320) < 0.002, `${v.width}x${v.height}`)
+  assert.ok(v.height > 380, `picture ${v.height} tall`)
+  await shot(page, 'portrait-760')
+})

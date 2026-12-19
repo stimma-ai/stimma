@@ -34,6 +34,7 @@ TOOL_ID = "video_program"
 TAKE_ROLE = "take"
 DRAFT_KEY_PREFIX = "production_draft:"
 TEXT_CACHE_SUBDIR = "video-text"
+FRAMES_CACHE_SUBDIR = "video-frames"
 
 _TAKE_ID_RE = re.compile(r"^t(\d+)$")
 
@@ -56,18 +57,34 @@ def empty_edits() -> dict[str, Any]:
 
 
 def normalize_edits(edits: Any) -> dict[str, Any]:
-    """``{"overrides", "takes", "params"}``, each a dict, whatever came in."""
+    """``{"overrides", "takes", "params"}``, each a dict, whatever came in, plus ``order`` when given.
+
+    ``order`` (the main track's order by hand) is a list of item ids; in a draft it may also be
+    None, which takes back a saved order.
+    """
+    from productions.runner import valid_order
+
     out = empty_edits()
     if isinstance(edits, dict):
         for key in out:
             value = edits.get(key)
             if isinstance(value, dict):
                 out[key] = copy.deepcopy(value)
+        if "order" in edits and (edits["order"] is None or valid_order(edits["order"])):
+            out["order"] = copy.deepcopy(edits["order"])
     return out
 
 
 def has_edits(edits: Any) -> bool:
-    return any(normalize_edits(edits).values())
+    clean = normalize_edits(edits)
+    return "order" in clean or any(clean.values())
+
+
+def drop_program_order(edits: dict[str, Any], timeline: dict[str, Any]) -> dict[str, Any]:
+    """Forget a hand order that the program's own order already gives."""
+    if "order" in edits and not (timeline.get("order") or {}).get("hand"):
+        edits.pop("order")
+    return edits
 
 
 def merged_edits(saved: Any, draft: Any) -> dict[str, Any]:
@@ -410,8 +427,11 @@ def prune_draft(saved: Any, draft: Any) -> dict[str, Any]:
         kept = _prune_flat(saved["overrides"].get(item_id), ov) if isinstance(ov, dict) else {}
         if kept:
             overrides[item_id] = kept
-    return {"overrides": overrides, "takes": _prune_flat(saved["takes"], draft["takes"]),
-            "params": _prune_flat(saved["params"], draft["params"])}
+    out = {"overrides": overrides, "takes": _prune_flat(saved["takes"], draft["takes"]),
+           "params": _prune_flat(saved["params"], draft["params"])}
+    if "order" in draft and draft["order"] != saved.get("order"):
+        out["order"] = draft["order"]
+    return out
 
 
 async def put_draft(session: AsyncSession, asset_id: int, edits: Any) -> dict[str, Any]:
@@ -446,6 +466,15 @@ def text_cache_dir() -> Path:
     import app_dirs
 
     path = Path(app_dirs.get_cache_dir()) / TEXT_CACHE_SUBDIR
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def frames_cache_dir() -> Path:
+    """Where the server keeps strips of clip frames (under the app's cache dir)."""
+    import app_dirs
+
+    path = Path(app_dirs.get_cache_dir()) / FRAMES_CACHE_SUBDIR
     path.mkdir(parents=True, exist_ok=True)
     return path
 

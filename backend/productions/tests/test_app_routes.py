@@ -163,3 +163,73 @@ async def test_save_version_commits_next_revision_with_edits_and_clears_draft(
     items = _items(live.json()["timeline"])
     assert items["intro"]["duration"] == pytest.approx(0.75)
     assert items["b"]["src_out"] == pytest.approx(0.5)
+
+
+@pytest.mark.asyncio
+async def test_hand_order_and_removal_through_the_live_timeline_and_save(
+    client, db_session, tmp_path, productions_routes, fake_render,
+):
+    async with db_session() as session:
+        media_id, _, _, _ = await make_video(session, tmp_path, name="order")
+
+    resp = await client.post(f"/api/productions/media/{media_id}/timeline",
+                             json={"edits": {"order": ["b", "a"], "overrides": {"intro": {"hidden": True}}}})
+    timeline = resp.json()["timeline"]
+    v1 = next(t for t in timeline["tracks"] if t["id"] == "V1")["items"]
+    assert [i["id"] for i in v1] == ["b", "a"]
+    assert timeline["order"] == {"program": ["intro", "a", "b"], "hand": True}
+    assert [r["id"] for r in timeline["removed"]] == ["intro"] and "title" not in _items(timeline)
+
+    # The program's own order is saved as no order; a hand order is saved as given.
+    resp = await client.post(f"/api/productions/media/{media_id}/revision",
+                             json={"edits": {"order": ["intro", "a", "b"]}})
+    v2 = resp.json()
+    async with db_session() as session:
+        assert "order" not in (await B.load_production_source(session, v2["media_id"], "default"))["edits"]
+    resp = await client.post(f"/api/productions/media/{v2['media_id']}/revision", json={"edits": {"order": ["b", "intro"]}})
+    v3 = resp.json()
+    async with db_session() as session:
+        stored = await B.load_production_source(session, v3["media_id"], "default")
+    assert stored["edits"]["order"] == ["b", "intro"]
+    live = (await client.post(f"/api/productions/media/{v3['media_id']}/timeline", json={})).json()["timeline"]
+    assert [i["id"] for i in next(t for t in live["tracks"] if t["id"] == "V1")["items"]] == ["b", "intro", "a"]
+    # A draft order of None takes it back.
+    live = (await client.post(f"/api/productions/media/{v3['media_id']}/timeline",
+                              json={"edits": {"order": None}})).json()["timeline"]
+    assert live["order"]["hand"] is False
+
+
+@pytest.mark.asyncio
+async def test_frames_sprite(client, db_session, tmp_path, productions_routes):
+    from PIL import Image
+
+    from productions.tests.app_support import clip_media
+
+    async with db_session() as session:
+        clip = await clip_media(session, tmp_path, "sprite", color="red", seconds=2.0)
+        await session.commit()
+        clip_id, digest = clip.id, clip.file_hash
+    resp = await client.get(f"/api/productions/media/{clip_id}/frames?count=4&height=36")
+    assert resp.status_code == 200 and resp.headers["content-type"] == "image/jpeg"
+    img = Image.open(__import__("io").BytesIO(resp.content))
+    assert img.size == (4 * 64, 36)
+    r, g, b = img.convert("RGB").getpixel((100, 18))
+    assert r > 200 and g < 60 and b < 60
+    cached = B.frames_cache_dir() / f"{digest}-4-36.jpg"
+    assert cached.is_file()
+    # Clamped to 1..64 frames and 24..160 pixels tall.
+    big = await client.get(f"/api/productions/media/{clip_id}/frames?count=500&height=1")
+    assert Image.open(__import__("io").BytesIO(big.content)).size == (64 * 43, 24)
+    assert (B.frames_cache_dir() / f"{digest}-64-24.jpg").is_file()
+    assert (await client.get("/api/productions/media/999999/frames")).status_code == 404
+
+    async with db_session() as session:
+        from tests.helpers.media import create_media_item
+
+        png = tmp_path / "still.png"
+        Image.new("RGB", (8, 8)).save(png)
+        still = await create_media_item(session, file_path=png, file_hash="0" * 64, file_format="png", width=8,
+                                        height=8, file_size=png.stat().st_size)
+        await session.commit()
+        still_id = still.id
+    assert (await client.get(f"/api/productions/media/{still_id}/frames")).status_code == 404

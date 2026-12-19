@@ -1,5 +1,13 @@
 <template>
-  <div ref="rootRef" class="flex min-h-0 min-w-0 flex-1 overflow-hidden" :class="place.beside ? 'flex-row' : 'flex-col'" data-testid="production-stage" :data-placement="place.beside ? 'beside' : 'below'">
+  <div
+    ref="rootRef"
+    class="flex min-h-0 min-w-0 flex-1 overflow-hidden"
+    :class="place.beside ? 'flex-row' : 'flex-col'"
+    data-testid="production-stage"
+    :data-placement="place.beside ? 'beside' : 'below'"
+    @pointerenter="pointerInside = true"
+    @pointerleave="pointerInside = false"
+  >
     <div class="flex min-h-0 min-w-0 flex-col" :class="place.beside ? 'flex-1' : 'flex-none'">
       <ProductionViewer :class="place.beside ? 'flex-1' : 'flex-none'" :style="place.beside ? null : { height: place.viewer + 'px' }" />
       <ProductionTransport class="flex-none pt-1" />
@@ -30,6 +38,27 @@
         </div>
 
         <SelectionPanel :title="title" @refer="emit('refer', $event)" />
+
+        <section v-if="removed.length" class="space-y-1" data-testid="production-removed">
+          <div class="text-xs font-semibold text-content-secondary">Removed</div>
+          <div class="divide-y divide-edge-subtle">
+            <div v-for="r in removed" :key="r.id" class="flex items-center gap-2 py-1.5" :data-removed="r.id">
+              <div v-if="r.media_id" class="h-6 w-10 flex-none overflow-hidden rounded-media bg-matte">
+                <MediaImage :media-id="r.media_id" :thumbnail-size="128" :enable-context-menu="false" :draggable="false" container-class="w-full h-full" img-class="object-cover" />
+              </div>
+              <span class="min-w-0 flex-1 truncate text-xs text-content-secondary">{{ r.label || 'Shot' }}</span>
+              <Button variant="ghost" size="sm" class="flex-none" @click="editor.restore(r.id)">Put back</Button>
+            </div>
+          </div>
+        </section>
+
+        <section v-if="warnings.length" class="space-y-1" data-testid="production-warnings">
+          <div class="text-xs font-semibold text-content-secondary">Notes</div>
+          <ul class="space-y-1 text-xs text-content-tertiary">
+            <li v-for="(w, i) in warnings" :key="i">{{ w }}</li>
+          </ul>
+        </section>
+
         <ControlsPanel />
 
         <details class="text-xs" @toggle="onCodeToggle">
@@ -50,7 +79,9 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import Button from '../components/ui/Button.vue'
 import Spinner from '../components/ui/Spinner.vue'
+import { MediaImage } from '../components/media'
 import { addToast } from '../composables/useToasts'
+import { hasEscapeLayer } from '../utils/escapeLayers'
 import ProductionViewer from './ProductionViewer.vue'
 import ProductionTransport from './ProductionTransport.vue'
 import ProductionTimeline from './ProductionTimeline.vue'
@@ -59,7 +90,7 @@ import ControlsPanel from './ControlsPanel.vue'
 import { createProductionEditor, provideEditor } from './useProductionEditor'
 import { discardOrphans } from './edits'
 import { fetchProgram, type SavedVersion } from './api'
-import type { referenceFor } from './timeline'
+import { readableWarnings, rowsOf, type referenceFor } from './timeline'
 
 const props = defineProps<{
   mediaId: number
@@ -99,7 +130,9 @@ onMounted(() => {
 onBeforeUnmount(() => observer?.disconnect())
 
 // The panel goes where the picture loses least: beside a picture that leaves
-// the width free, under the strip when the stage is narrow or tall.
+// the width free, under the strip when the stage is narrow. Below, the picture
+// comes first and the panel scrolls in what is left; a tall or square video
+// prefers the panel beside it.
 const place = computed(() => {
   const { width, height } = box
   const doc = state.timeline
@@ -107,15 +140,19 @@ const place = computed(() => {
   const chrome = 200 // transport and strip
   if (!width || !height) return { beside: false, viewer: 180 }
   const fitted = (w: number, h: number) => Math.max(0, Math.min(w, h * aspect))
-  const deck = Math.max(180, height * 0.3)
-  const beside = width - PANEL >= 360 && fitted(width - PANEL, height - chrome) * 1.1 >= fitted(width, height - chrome - deck)
-  const viewer = Math.round(Math.max(120, Math.min(width / aspect, height - chrome - 160, height * 0.55)))
+  // Below, the panel keeps enough height to show the first rows of every group.
+  const panel = Math.min(260, Math.max(112, height * 0.26))
+  const viewer = Math.round(Math.max(120, Math.min(width / aspect, height - chrome - panel)))
+  const room = width - PANEL >= 280 && height - chrome >= 160
+  const beside = room && (aspect <= 1.15 || fitted(width - PANEL, height - chrome) * 1.1 >= fitted(width, viewer))
   return { beside, viewer }
 })
 
 // ---- actions ---------------------------------------------------------------------------
 
 const orphans = computed(() => state.timeline?.orphans || [])
+const removed = computed(() => state.timeline?.removed || [])
+const warnings = computed(() => readableWarnings(state.timeline))
 function discardStray() {
   const list = orphans.value
   editor.edit(e => discardOrphans(e, list))
@@ -145,6 +182,82 @@ async function onCodeToggle(event: Event) {
     code.loading = false
   }
 }
+
+// ---- keys ------------------------------------------------------------------------------
+// The editor's keys work while the pointer or the focus is in it, and never
+// while a field has the focus (the chat's composer shares the page). Handled
+// keys are taken before the split view sees them, so Space and the arrows
+// act once, here.
+
+const pointerInside = ref(false)
+const FIELD = 'input,textarea,select,[contenteditable]:not([contenteditable="false"])'
+let spaceTaken = false
+
+function ours(e: KeyboardEvent): boolean {
+  const root = rootRef.value
+  if (!root || e.defaultPrevented || e.altKey || hasEscapeLayer()) return false
+  const target = e.target as HTMLElement | null
+  if (target?.closest?.(FIELD)) return false
+  const active = document.activeElement as HTMLElement | null
+  if (active && root.contains(active)) return true
+  // The pointer is over the editor and the focus is nowhere in particular, or around it.
+  return pointerInside.value && (!active || active === document.body || active.contains(root))
+}
+
+function onKeydown(e: KeyboardEvent) {
+  if (!ours(e)) return
+  const mod = e.ctrlKey || e.metaKey
+  const key = e.key.length === 1 ? e.key.toLowerCase() : e.key
+  const take = () => { e.preventDefault(); e.stopPropagation() }
+  const doc = state.timeline
+  if (mod) {
+    if (key === 'z') { take(); if (e.shiftKey) editor.redo(); else editor.undo() }
+    else if (key === 'y' && e.ctrlKey) { take(); editor.redo() }
+    return
+  }
+  if (!doc) return
+  const target = e.target as HTMLElement | null
+  // A control in the panel keeps Space and Enter for itself.
+  const panelControl = !!target?.closest?.('[data-testid="production-panel"] button, [data-testid="production-panel"] [role="button"], summary')
+  switch (key) {
+    case ' ':
+      if (panelControl) return
+      take(); spaceTaken = true; editor.togglePlayback(); break
+    case 'ArrowLeft': take(); if (e.shiftKey) editor.stepSeconds(-1); else editor.stepFrames(-1); break
+    case 'ArrowRight': take(); if (e.shiftKey) editor.stepSeconds(1); else editor.stepFrames(1); break
+    case 'ArrowUp': take(); editor.jumpCut(-1); break
+    case 'ArrowDown': take(); editor.jumpCut(1); break
+    case 'Home': take(); editor.pause(); editor.seek(0); break
+    case 'End': take(); editor.pause(); editor.seek(doc.duration); break
+    case 'j': take(); editor.shuttleBack(); break
+    case 'k': take(); editor.pause(); break
+    case 'l': take(); editor.play(); break
+    case 'Delete':
+    case 'Backspace': {
+      const id = state.selected
+      if (!id || !rowsOf(doc).main.some(m => m.id === id)) return
+      take(); editor.remove(id); break
+    }
+  }
+}
+
+// A focused button would also click on Space's release.
+function onKeyup(e: KeyboardEvent) {
+  if (e.key === ' ' && spaceTaken) {
+    spaceTaken = false
+    e.preventDefault()
+    e.stopPropagation()
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', onKeydown, true)
+  window.addEventListener('keyup', onKeyup, true)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown, true)
+  window.removeEventListener('keyup', onKeyup, true)
+})
 
 defineExpose({ togglePlayback: () => editor.togglePlayback() })
 </script>

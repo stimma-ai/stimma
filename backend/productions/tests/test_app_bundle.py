@@ -220,3 +220,21 @@ def test_prune_draft_drops_what_the_version_already_saved():
         "params": {},
     }
     assert not B.has_edits(B.prune_draft(saved, saved))
+
+
+def test_hand_order_travels_with_the_edits():
+    assert B.normalize_edits({"order": ["b", "a"], "junk": 1}) == {"overrides": {}, "takes": {}, "params": {},
+                                                                   "order": ["b", "a"]}
+    assert B.normalize_edits({"order": [1, 2]}) == B.empty_edits()
+    # In a draft, None takes back a saved order; it is an edit of its own.
+    assert B.normalize_edits({"order": None})["order"] is None and B.has_edits({"order": None})
+    saved = {"order": ["b", "a"]}
+    assert B.prune_draft(saved, {"order": ["b", "a"]}) == B.empty_edits()
+    assert B.prune_draft(saved, {"order": None})["order"] is None
+    assert B.prune_draft({}, {"order": None}) == B.empty_edits()
+    assert B.prune_draft(saved, {"order": ["a", "b"]})["order"] == ["a", "b"]
+    assert B.merged_edits(saved, {"order": None}) == B.empty_edits()
+    assert B.merged_edits(saved, None)["order"] == ["b", "a"]
+    edits = {"order": ["a", "b"]}
+    assert B.drop_program_order(edits, {"order": {"program": ["a", "b"], "hand": False}}) == {}
+    assert B.drop_program_order({"order": ["b", "a"]}, {"order": {"hand": True}}) == {"order": ["b", "a"]}
