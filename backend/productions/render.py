@@ -182,12 +182,14 @@ def _picture_stream(g: _Graph, item: dict, path: Path, *, full_frame: bool, back
     if hold:
         pic = g.label("pic")
         if item.get("kind") == "clip":
+            # tpad comes first on purpose: after setpts the stream has no frame rate, and ffmpeg 7
+            # then clones nothing.
             # Seek a little early and clone the last frame past the end, so a frame asked for
             # at (or past) the very end of the video stream still shows its last frame.
             src_in = float(item.get("src_in") or 0.0)
             preroll = min(src_in, PREROLL)
             idx = g.add_input(["-ss", _f(src_in - preroll), "-t", _f(preroll + 1.0), "-i", str(path)])
-            g.chains.append(f"[{idx}:v]setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=2,"
+            g.chains.append(f"[{idx}:v]tpad=stop_mode=clone:stop_duration=2,setpts=PTS-STARTPTS,"
                             f"trim=start={_f(max(0.0, preroll - 0.001))},setpts=PTS-STARTPTS,trim=end_frame=1,"
                             f"{geometry}[{pic}]")
         else:
@@ -221,7 +223,7 @@ def _picture_stream(g: _Graph, item: dict, path: Path, *, full_frame: bool, back
         # The input starts a little before the window (so a window past the last video frame still
         # finds one) and a source that runs short holds its last frame, as a video element does.
         g.chains.append(
-            f"[{idx}:v]setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration={_f(window + 1.0)},"
+            f"[{idx}:v]tpad=stop_mode=clone:stop_duration={_f(window + 1.0)},setpts=PTS-STARTPTS,"
             f"trim=start={_f(max(0.0, preroll - 0.001))}:end={_f(preroll + window)},setpts=PTS-STARTPTS,"
             f"setpts=PTS/{_f(speed)},"
             f"fps={_f(F)}:start_time=0,tpad=stop_mode=clone:stop_duration={_f(D + 1.0 / F)},"
