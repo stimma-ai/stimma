@@ -112,6 +112,10 @@ def format_summary(summary: dict[str, Any]) -> list[str]:
             extras.append(f"source {_num(item['src'][0])}-{_num(item['src'][1])} s")
         if item.get("hold"):
             extras.append("held frame")
+        if item.get("speed"):
+            extras.append(f"plays at {item['speed']:g}x speed")
+        if item.get("freeze"):
+            extras.append(f"last frame held {_num(item['freeze'])} s")
         if item.get("transition"):
             extras.append(f"{item['transition']} in")
         if item.get("text"):
@@ -138,6 +142,18 @@ def format_summary(summary: dict[str, Any]) -> list[str]:
                 part += ", not used"
             parts.append(part)
         lines.append("Slots: " + "; ".join(parts))
+    removed = summary.get("removed")
+    if removed:
+        lines.append(
+            f"Removed by hand: {', '.join(map(str, removed))}. The person took these out; keep them in the "
+            "program and do not put them back unless they ask."
+        )
+    hand_order = summary.get("hand_order")
+    if hand_order:
+        lines.append(
+            f"Shot order set by hand: {', '.join(map(str, hand_order))}. Keep it; do not reorder the shots "
+            "in the program unless they ask."
+        )
     for warning in summary.get("warnings") or []:
         lines.append(f"Warning: {warning}")
     for entry in summary.get("log") or []:
@@ -405,6 +421,7 @@ class StimmaVideoAPI:
             state = await self._prepare(slots=slots, base=base, choose=choose)
         slots_now, edits = state["slots"], state["edits"]
         timeline = await self._run(source, filename, slots_now, edits)
+        B.drop_program_order(edits, timeline)
         await B.fill_text_images(timeline)
         used = B.used_take_media(timeline)
         async with self._db_lock:

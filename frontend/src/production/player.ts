@@ -3,10 +3,14 @@
 // with CSS, transitions are opacity and clipping, text is the server's own
 // picture of it, and sound is scheduled on the Web Audio clock, which is also
 // the master clock while playing (the page clock stands in when the browser
-// will not start audio). A clip that is slow to load shows its poster; the
-// clock never waits for it.
-import type { AudioItem, CardItem, TextItem, Timeline, TimelineItem, VisualItem } from './types'
-import { clamp, dbToGain, gainAt, gainPoints, rowsOf, sourceTime, transitionOf } from './timeline'
+// will not start audio). A clip that is slow to load shows its poster, or the
+// picture it replaces; the clock never waits for it.
+//
+// Paused, the picture is the one the rendered file has at that frame: the
+// timeline time falls to its frame, and each clip shows the source frame on
+// screen at its source time, sought in the middle of that frame.
+import type { AudioItem, CardItem, Rect, TextItem, Timeline, TimelineItem, VisualItem } from './types'
+import { clamp, dbToGain, frameFloor, gainAt, gainPoints, rowsOf, seekTarget, sourceTime, takeFps, transitionOf } from './timeline'
 
 export interface PlayerSources {
   /** The take's original file (Range-capable). */
@@ -19,10 +23,14 @@ export interface PlayerSources {
 
 interface Layer {
   key: string
+  /** The item it shows, whatever take: a new take's layer replaces the old one when ready. */
+  owner: string
   el: HTMLDivElement
+  area: HTMLDivElement | null
   box: HTMLDivElement | null
   media: HTMLVideoElement | HTMLImageElement | null
   poster: HTMLImageElement | null
+  ready: boolean
   sig: string
 }
 
@@ -30,6 +38,7 @@ interface Placed { item: VisualItem | CardItem; z: number; main: boolean }
 
 const pct = (v: number) => `${v * 100}%`
 const FULL = { x: 0, y: 0, w: 1, h: 1 }
+const PEAKS_PER_SECOND = 60
 
 export class Player {
   private stage: HTMLElement
@@ -41,8 +50,11 @@ export class Player {
   private texts: TextItem[] = []
   private audio: AudioItem[] = []
   private byId: Record<string, TimelineItem> = {}
+  /** Each main-track item's successor, whose transition in is its way out. */
+  private nextOf: Record<string, VisualItem | CardItem> = {}
   private layers = new Map<string, Layer>()
   private buffers = new Map<number, Promise<AudioBuffer | null>>()
+  private peakCache = new Map<number, Promise<Float32Array | null>>()
   private voices: Array<{ src: AudioBufferSourceNode; gain: GainNode }> = []
   private gen = 0
   private ctx: AudioContext | null
@@ -57,7 +69,11 @@ export class Player {
   private t0 = 0
   private c0 = 0
   private _muted = false
+  private preview: { id: string; src: number; until?: number | null } | null = null
+  private boxes = new Map<string, Rect>()
+  private textShift = new Map<string, [number, number]>()
   playing = false
+  loop = false
 
   constructor(stage: HTMLElement, sources: PlayerSources, handlers: { onTime?: (t: number) => void; onState?: (playing: boolean) => void } = {}) {
     this.stage = stage
@@ -94,6 +110,7 @@ export class Player {
     this.dipEl.remove()
     this.textRoot.remove()
     this.buffers.clear()
+    this.peakCache.clear()
     void this.ctx?.close().catch(() => {})
     this.ctx = null
     this.master = null
@@ -112,6 +129,8 @@ export class Player {
     this.texts = rows.text.filter((t): t is TextItem => t.kind === 'text')
     this.audio = rows.audio
     this.byId = Object.fromEntries(rows.main.concat(rows.overlay as any).map(it => [it.id, it]))
+    this.nextOf = {}
+    for (let i = 0; i + 1 < rows.main.length; i++) this.nextOf[rows.main[i].id] = rows.main[i + 1]
     for (const a of this.audio) void this.buffer(a.media_id)
     this.t = Math.min(this.t, doc.duration)
     if (this.playing) {
@@ -180,6 +199,59 @@ export class Player {
     if (this.master) this.master.gain.value = value ? 0 : 1
   }
 
+  // ---- editing aids --------------------------------------------------------------------
+
+  /**
+   * Show one item alone at one source time (a trim's edge), or go back to
+   * the timeline with null.
+   */
+  setPreview(p: { id: string; src: number; until?: number | null } | null) {
+    this.preview = p
+  }
+
+  /** Draw an item's picture at another rect while it is dragged; null puts it back. */
+  setDragBox(id: string, box: Rect | null) {
+    if (box) this.boxes.set(id, box)
+    else this.boxes.delete(id)
+    for (const L of this.layers.values()) if (L.owner.endsWith(`|${id}`)) L.sig = ''
+  }
+
+  /** Move a text item's picture by a fraction of the frame while it is dragged. */
+  setTextShift(id: string, shift: [number, number] | null) {
+    if (shift) this.textShift.set(id, shift)
+    else this.textShift.delete(id)
+  }
+
+  /** The loudness outline of a take, `PEAKS_PER_SECOND` values a second, 0..1. */
+  peaks(mediaId: number): Promise<Float32Array | null> {
+    let p = this.peakCache.get(mediaId)
+    if (!p) {
+      p = this.buffer(mediaId).then(buf => {
+        if (!buf) return null
+        const n = Math.max(1, Math.ceil(buf.duration * PEAKS_PER_SECOND))
+        const out = new Float32Array(n)
+        const per = buf.length / n
+        for (let c = 0; c < buf.numberOfChannels; c++) {
+          const data = buf.getChannelData(c)
+          for (let i = 0; i < n; i++) {
+            let m = out[i]
+            const end = Math.min(data.length, Math.floor((i + 1) * per))
+            for (let j = Math.floor(i * per); j < end; j++) {
+              const v = data[j] < 0 ? -data[j] : data[j]
+              if (v > m) m = v
+            }
+            out[i] = m
+          }
+        }
+        return out
+      })
+      this.peakCache.set(mediaId, p)
+    }
+    return p
+  }
+
+  static readonly PEAKS_PER_SECOND = PEAKS_PER_SECOND
+
   // ---- sound ---------------------------------------------------------------------------
 
   private buffer(mediaId: number) {
@@ -237,31 +309,43 @@ export class Player {
 
   private layerFor(p: Placed): Layer {
     const it = p.item
-    const key = it.kind === 'card' ? `${it.track}|${it.id}|card` : `${it.track}|${it.id}|${it.media_id}`
+    const owner = `${it.track}|${it.id}`
+    const key = it.kind === 'card' ? `${owner}|card` : `${owner}|${it.media_id}`
     let L = this.layers.get(key)
     if (!L) {
+      // A new take of an item already on screen: the old picture stays until this one has a frame.
+      const replacing = [...this.layers.values()].some(o => o.owner === owner && o.ready)
       const el = this.div('position:absolute;inset:0')
+      let area: HTMLDivElement | null = null
       let box: HTMLDivElement | null = null
       let media: HTMLVideoElement | HTMLImageElement | null = null
       let poster: HTMLImageElement | null = null
+      const layer: Layer = { key, owner, el, area: null, box: null, media: null, poster: null, ready: it.kind === 'card', sig: '' }
       if (it.kind !== 'card') {
+        area = this.div('position:absolute;overflow:hidden')
         box = this.div('position:absolute;overflow:hidden')
-        poster = document.createElement('img')
-        poster.decoding = 'async'
-        poster.draggable = false
-        poster.alt = ''
-        poster.src = this.sources.poster(it.media_id)
-        poster.style.cssText = 'position:absolute;display:block;max-width:none'
-        box.append(poster)
+        if (it.kind === 'clip' && !replacing) {
+          poster = document.createElement('img')
+          poster.decoding = 'async'
+          poster.draggable = false
+          poster.alt = ''
+          poster.src = this.sources.poster(it.media_id)
+          poster.style.cssText = 'position:absolute;display:block;max-width:none;object-fit:fill'
+          box.append(poster)
+        }
         if (it.kind === 'clip') {
           const v = document.createElement('video')
           v.muted = true
           v.playsInline = true
           v.preload = 'auto'
           v.src = this.sources.file(it.media_id)
-          v.style.cssText = 'position:absolute;display:block;max-width:none;opacity:0'
-          // The first frame paints over the poster; until then the poster shows.
-          v.addEventListener('loadeddata', () => { v.style.opacity = '1' })
+          v.style.cssText = 'position:absolute;display:block;max-width:none;object-fit:fill;opacity:0'
+          // The first frame paints over the poster, which then goes for good.
+          v.addEventListener('loadeddata', () => {
+            v.style.opacity = '1'
+            layer.ready = true
+            if (layer.poster) { layer.poster.remove(); layer.poster = null }
+          })
           try { v.currentTime = it.src_in } catch { /* before metadata */ }
           media = v
         } else {
@@ -269,19 +353,23 @@ export class Player {
           img.decoding = 'async'
           img.draggable = false
           img.alt = ''
-          img.style.cssText = 'position:absolute;display:block;max-width:none'
+          img.style.cssText = 'position:absolute;display:block;max-width:none;object-fit:fill'
+          img.addEventListener('load', () => { layer.ready = true })
           img.src = this.sources.file(it.media_id)
           media = img
         }
         box.append(media)
-        el.append(box)
+        area.append(box)
+        el.append(area)
       }
+      Object.assign(layer, { area, box, media, poster })
       this.layerRoot.append(el)
-      L = { key, el, box, media, poster, sig: '' }
+      L = layer
       this.layers.set(key, L)
     }
     const doc = this.doc!
-    const sig = JSON.stringify([it.kind === 'card' ? it.color : [it.box, it.crop, it.opacity], p.z, p.main, doc.width, doc.height])
+    const dragBox = this.boxes.get(it.id)
+    const sig = JSON.stringify([it.kind === 'card' ? it.color : [dragBox || it.box, it.crop, it.area, it.opacity], p.z, p.main, L.ready, doc.width, doc.height])
     if (sig !== L.sig) {
       L.sig = sig
       L.el.style.zIndex = String(p.z)
@@ -289,13 +377,20 @@ export class Player {
         L.el.style.background = it.color || '#000'
       } else {
         // A main-track picture owns the frame: a dissolve into it covers what was there.
-        L.el.style.background = p.main ? (doc.background || '#000') : 'transparent'
-        const b = it.box || { x: 0, y: 0, w: doc.width, h: doc.height }
-        const c = it.crop || FULL
-        Object.assign(L.box!.style, { left: pct(b.x / doc.width), top: pct(b.y / doc.height), width: pct(b.w / doc.width), height: pct(b.h / doc.height) })
+        // Until it has a frame, what it replaces shows through.
+        L.el.style.background = p.main && L.ready ? (doc.background || '#000') : 'transparent'
+        const W = doc.width
+        const H = doc.height
+        // The picture fills its box exactly; the area it was fitted to clips it.
+        const a = it.area || { x: 0, y: 0, w: W, h: H }
+        // While it is dragged, the whole picture is placed and the area crops it.
+        const b = dragBox || it.box || a
+        const c = (dragBox ? it.source_crop : it.crop) || FULL
+        Object.assign(L.area!.style, { left: pct(a.x / W), top: pct(a.y / H), width: pct(a.w / W), height: pct(a.h / H) })
+        Object.assign(L.box!.style, { left: pct((b.x - a.x) / a.w), top: pct((b.y - a.y) / a.h), width: pct(b.w / a.w), height: pct(b.h / a.h) })
         const place = { width: pct(1 / c.w), height: pct(1 / c.h), left: pct(-c.x / c.w), top: pct(-c.y / c.h) }
         Object.assign(L.media!.style, place)
-        Object.assign(L.poster!.style, place)
+        if (L.poster) Object.assign(L.poster.style, place)
       }
     }
     return L
@@ -315,7 +410,7 @@ export class Player {
       img.src = this.sources.text(it.image.key)
       el.append(img)
       this.textRoot.append(el)
-      L = { key, el, box: null, media: img, poster: null, sig: '' }
+      L = { key, owner: `text|${it.id}`, el, area: null, box: null, media: img, poster: null, ready: true, sig: '' }
       this.layers.set(key, L)
     }
     return L
@@ -334,6 +429,7 @@ export class Player {
     this.layers.delete(key)
   }
 
+  /** How far through its transition in an item is at t: opacity and clipping. */
   private fx(it: VisualItem | CardItem, t: number) {
     const main = (it.kind !== 'card' && it.follows ? this.byId[it.follows] : null) || it
     const tr = transitionOf(main)
@@ -343,6 +439,24 @@ export class Player {
     return { opacity: 1, clip: 'none' }
   }
 
+  /** A clip's own sound level at t: in with its transition in, out with the next item's. */
+  private soundFade(it: VisualItem, t: number): number {
+    const main = (it.follows ? this.byId[it.follows] : null) || it
+    let g = 1
+    const tr = transitionOf(main)
+    if (tr.duration > 0) {
+      const span = tr.kind === 'dip' ? tr.duration / 2 : tr.duration
+      g *= clamp((t - main.start) / span, 0, 1)
+    }
+    const end = main.start + main.duration
+    const next = this.nextOf[main.id]
+    const ntr = next ? transitionOf(next) : null
+    if (ntr && (ntr.kind === 'dissolve' || ntr.kind === 'wipe') && ntr.duration > 0) g *= clamp((end - t) / ntr.duration, 0, 1)
+    const out = (main as VisualItem | CardItem).out
+    if (out && out.kind === 'dip' && out.duration > 0) g *= clamp((end - t) / out.duration, 0, 1)
+    return g
+  }
+
   private tick() {
     if (this.destroyed) return
     this.raf = requestAnimationFrame(() => this.tick())
@@ -350,18 +464,43 @@ export class Player {
     if (!doc) return
     let t = this.time
     if (this.playing && t >= doc.duration) {
-      this.pause()
-      this.t = doc.duration
-      t = doc.duration
+      if (this.loop && doc.duration > 0) {
+        this.seek(0)
+        t = 0
+      } else {
+        this.pause()
+        this.t = doc.duration
+        t = doc.duration
+      }
     }
     this.onTime(t)
-    // At the very end, keep showing the last frame.
-    const tv = Math.min(t, Math.max(0, doc.duration - 1e-3))
+    // At the very end, keep showing the last frame. Paused, the frame the file shows there.
+    const fps = doc.fps || 24
+    let tv = Math.min(t, Math.max(0, doc.duration - 1e-3))
+    if (!this.playing) tv = Math.min(frameFloor(tv, fps), Math.max(0, doc.duration - 1 / fps))
     const lead = this.playing ? 2.5 : 0.6
-
     const want = new Set<string>()
+    const preview = this.preview ? this.byId[this.preview.id] as VisualItem | CardItem | undefined : undefined
+
     for (const p of this.visual) {
       const it = p.item
+      if (preview) {
+        if (it !== preview) {
+          // Kept loaded behind the preview, so nothing has to load again after it.
+          if (tv < it.start - lead || tv >= it.start + it.duration) continue
+          const L = this.layerFor(p)
+          want.add(L.key)
+          L.el.style.opacity = '0'
+          if (L.media instanceof HTMLVideoElement) { if (!L.media.paused) L.media.pause(); L.media.muted = true }
+          continue
+        }
+        const L = this.layerFor({ ...p, z: 1500 })
+        want.add(L.key)
+        L.el.style.opacity = String(it.kind !== 'card' && it.opacity != null && !p.main ? it.opacity : 1)
+        L.el.style.clipPath = 'none'
+        if (it.kind === 'clip' && L.media instanceof HTMLVideoElement) this.showFrame(L.media, it, this.preview!.src, this.preview!.until ?? null)
+        continue
+      }
       const end = it.start + it.duration
       if (tv < it.start - lead || tv >= end) continue
       const L = this.layerFor(p)
@@ -374,7 +513,7 @@ export class Player {
         if (L.media instanceof HTMLVideoElement && it.kind === 'clip') {
           if (!L.media.paused) L.media.pause()
           L.media.muted = true
-          if (!L.media.seeking && L.media.readyState >= 1 && Math.abs(L.media.currentTime - it.src_in) > 0.05) L.media.currentTime = it.src_in
+          this.showFrame(L.media, it, it.src_in)
         }
         continue
       }
@@ -382,46 +521,80 @@ export class Player {
       const opacity = fx.opacity * (it.kind !== 'card' && it.opacity != null ? it.opacity : 1)
       L.el.style.opacity = String(opacity)
       L.el.style.clipPath = fx.clip
-      if (it.kind === 'clip' && L.media instanceof HTMLVideoElement) this.sync(L.media, it, tv, fx.opacity)
+      if (it.kind === 'clip' && L.media instanceof HTMLVideoElement) this.sync(L.media, it, tv)
     }
 
     for (const it of this.texts) {
-      if (tv < it.start - lead || tv >= it.start + it.duration) continue
+      const end = it.start + it.duration
+      if (tv < it.start - lead || tv >= end) continue
       const L = this.textLayer(it)
       if (!L) continue
       want.add(L.key)
-      L.el.style.opacity = tv >= it.start ? '1' : '0'
+      let o = tv >= it.start && !preview ? 1 : 0
+      if (o && it.fade_in && it.fade_in > 0) o = Math.min(o, clamp((tv - it.start) / it.fade_in, 0, 1))
+      if (o && it.fade_out && it.fade_out > 0) o = Math.min(o, clamp((end - tv) / it.fade_out, 0, 1))
+      L.el.style.opacity = String(o)
+      const shift = this.textShift.get(it.id)
+      L.el.style.transform = shift ? `translate(${pct(shift[0])}, ${pct(shift[1])})` : ''
     }
 
-    for (const key of [...this.layers.keys()]) if (!want.has(key)) this.dropLayer(key)
+    // An item's old take keeps its picture until the new one has a frame.
+    const waiting = new Set([...this.layers.values()].filter(L => want.has(L.key) && !L.ready).map(L => L.owner))
+    for (const [key, L] of [...this.layers]) {
+      if (want.has(key)) continue
+      if (waiting.has(L.owner) && L.ready) {
+        // Still on screen, but no longer playing or heard.
+        if (L.media instanceof HTMLVideoElement) { if (!L.media.paused) L.media.pause(); L.media.muted = true }
+        continue
+      }
+      this.dropLayer(key)
+    }
 
-    // Dip to a color at the tail of a main-track item.
+    // Dip to a color: the outgoing item fades to it, the incoming one fades up from it.
     let dip = 0
     let dipColor = '#000'
-    for (const { item: it } of this.visual) {
-      const out = it.out
-      if (!out || out.kind !== 'dip' || !(out.duration > 0)) continue
-      const end = it.start + it.duration
-      if (tv >= end - out.duration && tv < end) {
-        dip = (tv - (end - out.duration)) / out.duration
-        dipColor = out.color || '#000'
+    if (!preview) {
+      for (const { item: it, main } of this.visual) {
+        if (!main) continue
+        const out = it.out
+        const end = it.start + it.duration
+        if (out && out.kind === 'dip' && out.duration > 0 && tv >= end - out.duration && tv < end) {
+          dip = (tv - (end - out.duration)) / out.duration
+          dipColor = out.color || '#000'
+        }
+        const tr = transitionOf(it)
+        const half = tr.duration / 2
+        if (tr.kind === 'dip' && half > 0 && tv >= it.start && tv < it.start + half) {
+          dip = 1 - (tv - it.start) / half
+          dipColor = tr.color || '#000'
+        }
       }
     }
     this.dipEl.style.opacity = String(dip)
     this.dipEl.style.background = dipColor
   }
 
-  private sync(v: HTMLVideoElement, it: VisualItem, t: number, fade: number) {
+  /** Paused on the source frame on screen at source time `s`. */
+  private showFrame(v: HTMLVideoElement, it: VisualItem, s: number, until: number | null = it.hold ? null : it.src_out) {
+    if (!v.paused) v.pause()
+    if (!v.muted) v.muted = true
+    const target = seekTarget(s, takeFps(this.doc, it), until, it.media_duration)
+    if (!v.seeking && v.readyState >= 1 && Math.abs(v.currentTime - target) > 0.25 / takeFps(this.doc, it)) v.currentTime = target
+  }
+
+  private sync(v: HTMLVideoElement, it: VisualItem, t: number) {
     const lt = sourceTime(it, t)
-    // A clip's own sound: its volume and mute, silent when it holds a frame.
-    const silent = this._muted || !this.playing || it.hold || !!it.mute || it.has_audio === false
+    // Past the end of its window the clip holds its last frame.
+    const window = it.hold || !it.speed ? 0 : (it.src_out - it.src_in) / it.speed
+    const held = it.hold || (t - it.start) >= window - 1e-4
+    const silent = this._muted || !this.playing || held || !!it.mute || it.has_audio === false
     if (v.muted !== silent) v.muted = silent
     if (!silent) {
-      const vol = clamp(dbToGain(it.volume_db || 0) * fade, 0, 1)
+      const vol = clamp(dbToGain(it.volume_db || 0) * this.soundFade(it, t), 0, 1)
       if (Math.abs(v.volume - vol) > 0.005) v.volume = vol
     }
-    if (this.playing && !it.hold) {
-      const rate = clamp(it.speed || 1, 0.1, 8)
+    if (this.playing && !held) {
+      const rate = clamp(it.speed || 1, 0.0625, 16)
       if (v.playbackRate !== rate) v.playbackRate = rate
       if (v.paused) {
         if (!v.seeking && Math.abs(v.currentTime - lt) > 0.05) v.currentTime = lt
@@ -430,8 +603,7 @@ export class Player {
         v.currentTime = lt
       }
     } else {
-      if (!v.paused) v.pause()
-      if (!v.seeking && v.readyState >= 1 && Math.abs(v.currentTime - lt) > 0.012) v.currentTime = lt
+      this.showFrame(v, it, lt)
     }
   }
 }

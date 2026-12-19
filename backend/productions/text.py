@@ -53,22 +53,36 @@ def text_key(item: dict, width: int, height: int) -> str:
     spec = {
         "v": RENDER_VERSION, "w": int(width), "h": int(height),
         "text": item.get("text") or "", "style": item.get("style") or "caption",
-        "size": item.get("size"), "color": item.get("color") or "#FFFFFF",
+        "size": _font_size(item, height), "color": item.get("color") or "#FFFFFF",
         "align": item.get("align") or "center", "position": item.get("position"),
         "font": item.get("font") or DEFAULT_FONT,
     }
     return hashlib.sha256(json.dumps(spec, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:32]
 
 
+def _font_size(item: dict, height: int) -> int:
+    """The text's size in output pixels (older documents carried it as ``size``)."""
+    px = item.get("font_size") or item.get("size")
+    return int(px) if px else max(8, round(0.052 * height))
+
+
 def ensure_text_images(timeline: dict, cache_dir: Path) -> None:
-    """Render every text item's picture into cache_dir (if missing) and set item["image"]."""
+    """Render every text item's picture into cache_dir (if missing) and set item["image"].
+
+    Also sets where the words landed: ``image.bbox`` (the rect of the words in output pixels)
+    and ``position`` (the center of that rect as fractions of the frame).
+    """
     cache_dir = Path(cache_dir)
     width, height = int(timeline["width"]), int(timeline["height"])
     for track in timeline.get("tracks") or []:
         for item in track.get("items") or []:
             if item.get("kind") != "text":
                 continue
+            done = item.get("image") or {}
+            if done.get("bbox") and done.get("key") and text_image_path(cache_dir, done["key"]).is_file():
+                continue
             key = text_key(item, width, height)
+            box = layout_box(item, width, height)
             path = text_image_path(cache_dir, key)
             if not path.is_file():
                 cache_dir.mkdir(parents=True, exist_ok=True)
@@ -76,7 +90,8 @@ def ensure_text_images(timeline: dict, cache_dir: Path) -> None:
                 tmp = path.with_suffix(f".{os.getpid()}.tmp")
                 image.save(tmp, format="PNG", optimize=False, compress_level=3)
                 os.replace(tmp, path)
-            item["image"] = {"key": key, "width": width, "height": height}
+            item["image"] = {"key": key, "width": width, "height": height, "bbox": box}
+            item["position"] = [round((box["x"] + box["w"] / 2) / width, 4), round((box["y"] + box["h"] / 2) / height, 4)]
 
 
 # ---- drawing -------------------------------------------------------------------------------
@@ -198,12 +213,10 @@ def _rgb(color: str) -> tuple[int, int, int]:
         return 255, 255, 255
 
 
-def render_text_image(item: dict, width: int, height: int):
-    """A transparent frame-sized RGBA picture of one text item."""
-    from PIL import Image, ImageDraw, ImageFilter
-
+def _layout(item: dict, width: int, height: int):
+    """``(lines, widths, left, top, block width, block height, size, font name, align)``."""
     style = item.get("style") or "caption"
-    size = int(item.get("size") or max(8, round(0.052 * height)))
+    size = _font_size(item, height)
     name = item.get("font") or DEFAULT_FONT
     if name not in _font_files():
         name = DEFAULT_FONT
@@ -230,7 +243,21 @@ def render_text_image(item: dict, width: int, height: int):
             left = margin
         elif align == "right":
             left = width - margin - block_w
+    return lines, widths, left, top, block_w, block_h, size, name, align
 
+
+def layout_box(item: dict, width: int, height: int) -> dict:
+    """The rect of the item's words in output pixels."""
+    _, _, left, top, block_w, block_h, _, _, _ = _layout(item, width, height)
+    return {"x": round(left, 2), "y": round(top, 2), "w": round(block_w, 2), "h": round(block_h, 2)}
+
+
+def render_text_image(item: dict, width: int, height: int):
+    """A transparent frame-sized RGBA picture of one text item."""
+    from PIL import Image, ImageDraw, ImageFilter
+
+    lines, widths, left, top, block_w, block_h, size, name, align = _layout(item, width, height)
+    line_h = size * LINE_HEIGHT
     fill = _rgb(item.get("color") or "#FFFFFF") + (255,)
     stroke = max(1, round(size * 0.035))
     text_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))

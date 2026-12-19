@@ -9,6 +9,7 @@ the asset, the way a print's "save version" does.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 import tempfile
 from collections import OrderedDict
@@ -32,6 +33,8 @@ router = APIRouter(prefix="/api/productions", tags=["productions"])
 
 DEFAULT_SAVE_NOTE = "Changed by hand"
 _TEXT_KEY_RE = re.compile(r"^[0-9a-f]{1,64}$")
+MAX_SPRITE_FRAMES = 64
+MIN_SPRITE_HEIGHT, MAX_SPRITE_HEIGHT = 24, 160
 
 # A version's stored program and takes never change, so the live timeline,
 # called on every hand edit, reads each one once.
@@ -107,6 +110,40 @@ async def live_timeline(media_id: int, body: Optional[TimelineRequest] = None,
 async def program_source(media_id: int, session: AsyncSession = Depends(get_db_session)):
     stored = await _bundle(session, media_id)
     return {"filename": stored.get("filename") or "video.py", "source": stored.get("program_source") or ""}
+
+
+@router.get("/media/{media_id}/frames")
+async def frames_sprite(media_id: int, count: int = 12, height: int = 64,
+                        session: AsyncSession = Depends(get_db_session)):
+    """A JPEG strip of ``count`` frames of a clip, evenly spaced, each ``height`` pixels tall."""
+    from productions import probe, render
+    from utils.query_builder import VIDEO_FORMATS
+
+    count = min(max(int(count), 1), MAX_SPRITE_FRAMES)
+    height = min(max(int(height), MIN_SPRITE_HEIGHT), MAX_SPRITE_HEIGHT)
+    media = await session.get(MediaItem, media_id)
+    if (media is None or media.deleted_at is not None or str(media.file_format or "").lower() not in VIDEO_FORMATS
+            or not media.file_path or not Path(media.file_path).is_file()):
+        raise HTTPException(status_code=404, detail="Not a video")
+    digest = str(media.file_hash or "")
+    if not _TEXT_KEY_RE.match(digest):
+        digest = hashlib.sha256(f"{media.id}:{digest}".encode()).hexdigest()
+    out = B.frames_cache_dir() / f"{digest}-{count}-{height}.jpg"
+    if not out.is_file():
+        try:
+            facts = await probe.probe_media(Path(media.file_path))
+        except Exception:
+            raise HTTPException(status_code=404, detail="Not a video")
+        if facts.get("kind") != "clip" or not facts.get("duration"):
+            raise HTTPException(status_code=404, detail="Not a video")
+        try:
+            await render.render_frames_sprite(
+                Path(media.file_path), out, duration=float(facts["duration"]), width=facts.get("width") or 0,
+                height=facts.get("height") or 0, count=count, frame_height=height)
+        except render.ProductionRenderError as exc:
+            log.warning("Video frames failed", media_id=media_id, error=str(exc))
+            raise HTTPException(status_code=422, detail="Unable to read frames from this clip.")
+    return FileResponse(out, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=31536000, immutable"})
 
 
 @router.get("/text/{key}.png")
@@ -239,6 +276,7 @@ async def save_revision(media_id: int, body: RevisionRequest, session: AsyncSess
     stored = await _bundle(session, media_id)
     edits = B.merged_edits(stored.get("edits"), body.edits)
     data, timeline, _facts = await _render(stored, edits, session, media_id)
+    edits = B.drop_program_order(edits, timeline)
     new_media_id = await _upload_mp4(data, source_item)
     note = (body.note or "").strip() or DEFAULT_SAVE_NOTE
     asset_id = int(source_asset.id)

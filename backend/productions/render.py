@@ -3,18 +3,25 @@
 The renderer reads only the timeline document (and the media and text pictures it names), and
 does exactly what the player does:
 
-* Pictures. Each item's source window is retimed by ``speed`` (or one frame is held), the
-  ``crop`` rect of the source frame is scaled to exactly fill ``box``, and items stack in track
-  order: V1 items in order, then V2 layers, then dips, then text. A V1 item owns the whole frame,
-  so its uncovered area shows ``background``; a V2 layer shows only its box.
+* Time. Every start and length is a whole number of timeline frames. At timeline frame k of an
+  item the picture is the source frame on screen at ``src_in + (k / fps - start) * speed``: the
+  last frame whose timestamp is at or before that time. A held frame shows the frame on screen
+  at ``src_in``. During a ``freeze`` (after the window's last frame) that last frame stays; a
+  source that runs out goes on showing its last frame.
+* Pictures. The ``crop`` rect of the source frame (cut in 4:4:4) is scaled to exactly fill
+  ``box``, which always has the crop's shape. Items stack in track order: V1 items in order, then
+  V2 layers, then dips, then text. A V1 item owns the whole frame, so its uncovered area shows
+  ``background``; a V2 layer shows only its box.
 * Transitions. A dissolve fades the incoming item in (opacity ramps linearly over its overlap
-  with the previous item); a wipe reveals it left to right over the overlap; a dip fades a color
-  in over the last ``duration`` seconds of the previous item, then cuts. A layer follows the
-  transition of the item it follows.
-* Sound. Clip sound follows the retime with pitch kept, is silent on a held frame, crossfades
-  linearly over a dissolve or wipe overlap and fades out over a dip. Audio items take
-  ``gain_db`` plus the envelope (linear in dB between points, constant outside them) and linear
-  fades at both ends. Layers are silent unless unmuted, and then have no fades of their own.
+  with the previous item); a wipe reveals it left to right over the overlap; a dip of length d
+  fades the color in over the last d/2 of the previous item and out over the first d/2 of the
+  next. A layer follows the transition of the item it follows. Text fades in and out over its
+  ``fade_in`` and ``fade_out``.
+* Sound. Clip sound follows the retime with pitch kept, is silent on a held frame and during a
+  freeze, crossfades linearly over a dissolve or wipe overlap and fades out and back in over a
+  dip. Audio items take ``gain_db`` plus the envelope (linear in dB between points, constant
+  outside them) and linear fades at both ends. Layers are silent unless unmuted, and then have
+  no fades of their own.
 
 Output: H.264 yuv420p + AAC, constant frame rate, exactly the timeline's size and fps, with
 faststart, and always an audio stream.
@@ -32,6 +39,7 @@ from pathlib import Path
 
 SAMPLE_RATE = 48000
 PREROLL = 0.5  # seconds decoded before a source window, so seeks never land past the last frame
+FRAME_TOLERANCE = 0.001  # a frame stamped this little after a time counts as on screen at it
 EPS = 1e-4
 MAX_STDERR_BYTES = 64 * 1024
 INLINE_GRAPH_LIMIT = 24000
@@ -164,6 +172,41 @@ def _alpha_fx(g: _Graph, src: str, kind: str, duration: float, offset: float, vx
     return out
 
 
+def _source_frames(g: _Graph, item: dict, path: Path, frames: int) -> tuple[int, str, float]:
+    """``(input index, filters, preroll)``: the item's source as timeline frames 0..frames-1.
+
+    At local timeline time t the picture is the source frame on screen at source time
+    ``src_in + t * speed``: the last frame whose timestamp is at or before it (a frame within
+    ``FRAME_TOLERANCE`` after it counts as on screen, so timestamps rounded by the container
+    still land on their own frame). A held frame is that frame at ``src_in``. During a freeze
+    the last frame played stays, and a source that runs out goes on showing its last frame.
+    """
+    F = g.fps
+    src_in = float(item.get("src_in") or 0.0)
+    hold = bool(item.get("hold"))
+    speed = 1.0 if hold else (float(item.get("speed") or 1.0) or 1.0)
+    window = 0.0 if hold else max(0.0, float(item.get("src_out") or src_in) - src_in)
+    media_duration = item.get("media_duration")
+    # Seek a little early so the frame on screen at src_in is decoded, but never so late that
+    # nothing is left (a held frame asked for past the end shows the last frame).
+    seek_from = min(src_in, float(media_duration)) if media_duration else src_in
+    seek = max(0.0, seek_from - PREROLL)
+    preroll = src_in - seek
+    args = ["-ss", _f(seek)] if seek > 0 else []
+    args += ["-t", _f(preroll + window + 1.0)]
+    idx = g.add_input(args + ["-i", str(path)])
+    # A source that runs out before the window ends goes on showing its last frame. tpad comes
+    # first on purpose: after setpts the stream has no frame rate, and ffmpeg 7 then clones nothing.
+    shift = (f"tpad=stop_mode=clone:stop_duration={_f(preroll + window + 0.5)},"
+             f"settb=AVTB,setpts='(PTS-{_f(preroll + FRAME_TOLERANCE)}/TB)/{_f(speed)}'")
+    if hold:
+        timing = f"{shift},fps={_f(F)}:start_time=0:round=up,trim=end_frame=1"
+    else:
+        played = max(1, frames - round(float(item.get("freeze") or 0.0) * F))
+        timing = f"{shift},fps={_f(F)}:start_time=0:round=up,trim=end_frame={played}"
+    return idx, timing, preroll
+
+
 def _picture_stream(g: _Graph, item: dict, path: Path, *, full_frame: bool, background: str,
                     fx: tuple[str, float, float]) -> tuple[str, int, int] | None:
     """A stream of the item's picture with timestamps on the timeline, and where it overlays."""
@@ -174,27 +217,23 @@ def _picture_stream(g: _Graph, item: dict, path: Path, *, full_frame: bool, back
     vx, vy, vw, vh, crop = vis
     D = float(item["duration"])
     start = float(item["start"])
-    hold = bool(item.get("hold")) or item.get("kind") == "still"
-    geometry = (f"crop=w='max(1\\,trunc(iw*{_f(crop['w'])}))':h='max(1\\,trunc(ih*{_f(crop['h'])}))'"
-                f":x='trunc(iw*{_f(crop['x'])})':y='trunc(ih*{_f(crop['y'])})':exact=1,"
-                f"scale={vw}:{vh}:flags=bicubic,setsar=1,format=yuva444p")
-    frames = max(1, math.ceil(D * F - 1e-6)) + 1
+    frames = max(1, round(D * F))
+    still = item.get("kind") == "still"
+    hold = bool(item.get("hold")) or still
+    # Crop in 4:4:4, so the edges land where the player puts them (no half chroma sample shift).
+    cx, cy, cw, ch = (_f(crop[k]) for k in ("x", "y", "w", "h"))
+    geometry = (f"format=yuva444p,crop=w='max(1\\,min(iw-round(iw*{cx})\\,round(iw*{cw})))'"
+                f":h='max(1\\,min(ih-round(ih*{cy})\\,round(ih*{ch})))'"
+                f":x='round(iw*{cx})':y='round(ih*{cy})':exact=1,"
+                f"scale={vw}:{vh}:flags=bicubic,setsar=1")
     if hold:
         pic = g.label("pic")
-        if item.get("kind") == "clip":
-            # tpad comes first on purpose: after setpts the stream has no frame rate, and ffmpeg 7
-            # then clones nothing.
-            # Seek a little early and clone the last frame past the end, so a frame asked for
-            # at (or past) the very end of the video stream still shows its last frame.
-            src_in = float(item.get("src_in") or 0.0)
-            preroll = min(src_in, PREROLL)
-            idx = g.add_input(["-ss", _f(src_in - preroll), "-t", _f(preroll + 1.0), "-i", str(path)])
-            g.chains.append(f"[{idx}:v]tpad=stop_mode=clone:stop_duration=2,setpts=PTS-STARTPTS,"
-                            f"trim=start={_f(max(0.0, preroll - 0.001))},setpts=PTS-STARTPTS,trim=end_frame=1,"
-                            f"{geometry}[{pic}]")
-        else:
+        if still:
             idx = g.add_input(["-i", str(path)])
             g.chains.append(f"[{idx}:v]trim=end_frame=1,setpts=PTS-STARTPTS,{geometry}[{pic}]")
+        else:
+            idx, timing, _ = _source_frames(g, item, path, frames)
+            g.chains.append(f"[{idx}:v]{timing},{geometry}[{pic}]")
         if full_frame:
             bg, flat = g.label("bg"), g.label("flat")
             g.chains.append(f"color=c={background}:s={W}x{H}:r={_f(F)}:d=1,format=yuva444p[{bg}]")
@@ -205,29 +244,18 @@ def _picture_stream(g: _Graph, item: dict, path: Path, *, full_frame: bool, back
             ox, oy = vx, vy
         looped = g.label("loop")
         g.chains.append(f"[{pic}]loop=loop={frames - 1}:size=1:start=0,setpts=N/({_f(F)}*TB),"
-                        f"trim=end={_f(D)}[{looped}]")
+                        f"trim=end_frame={frames}[{looped}]")
         stream = looped
     else:
-        src_in, src_out = float(item["src_in"]), float(item["src_out"])
-        speed = float(item.get("speed") or 1.0) or 1.0
-        window = src_out - src_in
-        preroll = min(src_in, PREROLL)
-        args = ["-ss", _f(src_in - preroll)] if src_in > 0 else []
-        args += ["-t", _f(preroll + window + 0.25)]
-        idx = g.add_input(args + ["-i", str(path)])
+        idx, timing, preroll = _source_frames(g, item, path, frames)
         g.item_inputs[item["id"]] = (idx, path, preroll)
         clip = g.label("clip")
         pad = ""
         if full_frame and (vx, vy, vw, vh) != (0, 0, W, H):
             pad = f",pad={W}:{H}:{vx}:{vy}:color={background}"
-        # The input starts a little before the window (so a window past the last video frame still
-        # finds one) and a source that runs short holds its last frame, as a video element does.
         g.chains.append(
-            f"[{idx}:v]tpad=stop_mode=clone:stop_duration={_f(window + 1.0)},setpts=PTS-STARTPTS,"
-            f"trim=start={_f(max(0.0, preroll - 0.001))}:end={_f(preroll + window)},setpts=PTS-STARTPTS,"
-            f"setpts=PTS/{_f(speed)},"
-            f"fps={_f(F)}:start_time=0,tpad=stop_mode=clone:stop_duration={_f(D + 1.0 / F)},"
-            f"trim=end={_f(D)},{geometry}{pad}[{clip}]")
+            f"[{idx}:v]{timing},{geometry}{pad},"
+            f"tpad=stop_mode=clone:stop_duration={_f(D + 1.0 / F)},trim=end_frame={frames}[{clip}]")
         stream = clip
         ox, oy = (0, 0) if full_frame else (vx, vy)
     if full_frame:
@@ -251,6 +279,16 @@ def _overlay(g: _Graph, base: str, top: str, x: int, y: int, start: float, end: 
     g.chains.append(f"[{base}][{top}]overlay=x={x}:y={y}:format=yuv444:eof_action=pass:repeatlast=0:"
                     f"enable='gte(t\\,{_f(start - half)})*lt(t\\,{_f(end - half)})'[{out}]")
     return out
+
+
+def _dip(g: _Graph, base: str, color: str | None, start: float, length: float, direction: str) -> str:
+    """The dip color over the whole frame from `start` for `length`, fading in or out."""
+    W, H, F = g.width, g.height, g.fps
+    dip, timed = g.label("dip"), g.label("at")
+    g.chains.append(f"color=c={_hex(color)}:s={W}x{H}:r={_f(F)}:d={_f(length)},format=yuva444p,"
+                    f"fade=t={direction}:st=0:d={_f(length)}:alpha=1[{dip}]")
+    g.chains.append(f"[{dip}]setpts=PTS+{_f(start)}/TB[{timed}]")
+    return _overlay(g, base, timed, 0, 0, start, start + length)
 
 
 def _clip_sound(g: _Graph, item: dict, fade_in: float, fade_out: float) -> str | None:
@@ -412,7 +450,7 @@ def build_graph(timeline: dict, *, media_paths: dict[int, Path], text_dir: Path,
         else:
             stream, x, y = placed
             cur = _overlay(g, cur, stream, x, y, start, start + dur)
-        fade_in = tdur if kind in ("dissolve", "wipe") else 0.0
+        fade_in = tdur if kind in ("dissolve", "wipe") else (tdur / 2 if kind == "dip" else 0.0)
         nxt = v1[n + 1] if n + 1 < len(v1) else None
         fade_out = 0.0
         if nxt is not None:
@@ -443,20 +481,17 @@ def build_graph(timeline: dict, *, media_paths: dict[int, Path], text_dir: Path,
         if snd:
             sounds.append(snd)
 
+    # A dip fades the outgoing item to its color over the first half, and the incoming item up
+    # from it over the second half. Layers under it are dipped too; text fades on its own.
     for item in v1:
         out = item.get("out") or {}
-        if out.get("kind") != "dip":
-            continue
-        ddur = float(out.get("duration") or 0.0)
-        if ddur < half_frame:
-            continue
-        end = float(item["start"]) + float(item["duration"])
-        s = end - ddur
-        dip, timed = g.label("dip"), g.label("at")
-        g.chains.append(f"color=c={_hex(out.get('color'))}:s={W}x{H}:r={_f(F)}:d={_f(ddur)},format=yuva444p,"
-                        f"fade=t=in:st=0:d={_f(ddur)}:alpha=1[{dip}]")
-        g.chains.append(f"[{dip}]setpts=PTS+{_f(s)}/TB[{timed}]")
-        cur = _overlay(g, cur, timed, 0, 0, s, end)
+        if out.get("kind") == "dip" and float(out.get("duration") or 0.0) >= half_frame:
+            half = float(out["duration"])
+            end = float(item["start"]) + float(item["duration"])
+            cur = _dip(g, cur, out.get("color"), end - half, half, "in")
+        tr = item.get("transition") or {}
+        if tr.get("kind") == "dip" and float(tr.get("duration") or 0.0) / 2 >= half_frame:
+            cur = _dip(g, cur, tr.get("color"), float(item["start"]), float(tr["duration"]) / 2, "out")
 
     for item in _track(timeline, "text"):
         start, dur = float(item["start"]), float(item["duration"])
@@ -472,8 +507,14 @@ def build_graph(timeline: dict, *, media_paths: dict[int, Path], text_dir: Path,
         idx = g.add_input(["-i", str(path)])
         count = max(1, math.ceil(dur * F - 1e-6)) + 1
         t, timed = g.label("txt"), g.label("at")
+        fades = ""
+        fi, fo = float(item.get("fade_in") or 0.0), float(item.get("fade_out") or 0.0)
+        if fi > EPS:
+            fades += f",fade=t=in:st=0:d={_f(fi)}:alpha=1"
+        if fo > EPS:
+            fades += f",fade=t=out:st={_f(max(0.0, dur - fo))}:d={_f(fo)}:alpha=1"
         g.chains.append(f"[{idx}:v]format=yuva444p,scale={W}:{H},loop=loop={count - 1}:size=1:start=0,"
-                        f"setpts=N/({_f(F)}*TB),trim=end={_f(dur)}[{t}]")
+                        f"setpts=N/({_f(F)}*TB),trim=end={_f(dur)}{fades}[{t}]")
         g.chains.append(f"[{t}]setpts=PTS+{_f(start)}/TB[{timed}]")
         cur = _overlay(g, cur, timed, 0, 0, start, start + dur)
 
@@ -555,3 +596,48 @@ async def render_timeline(timeline: dict, *, media_paths: dict[int, Path], text_
     os.replace(tmp_out, out_path)
     return {"duration": round(g.frames / g.fps, 4), "width": g.width, "height": g.height,
             "fps": timeline["fps"], "ms": round((time.perf_counter() - started) * 1000, 1)}
+
+
+async def render_frames_sprite(path: Path, out_path: Path, *, duration: float, width: int, height: int,
+                               count: int, frame_height: int, timeout: float = 120.0) -> None:
+    """A JPEG of `count` frames side by side, each `frame_height` tall at the clip's display shape.
+
+    Frame i is the frame on screen at ``(i + 0.5) * duration / count``.
+    """
+    ffmpeg = ffmpeg_path()
+    if not ffmpeg:
+        raise ProductionRenderError("ffmpeg is not installed")
+    fw = max(2, round(frame_height * width / height)) if width and height else frame_height
+    g = _Graph(fw, frame_height, 24.0, 1)
+    labels = []
+    for i in range(count):
+        t = (i + 0.5) * duration / count
+        idx, timing, _ = _source_frames(g, {"src_in": t, "hold": True, "media_duration": duration}, Path(path), 1)
+        label = g.label("f")
+        g.chains.append(f"[{idx}:v]{timing},scale={fw}:{frame_height}:flags=bicubic,setsar=1,format=yuvj444p[{label}]")
+        labels.append(label)
+    if count > 1:
+        g.chains.append("".join(f"[{x}]" for x in labels) + f"hstack=inputs={count},format=yuvj420p[out]")
+    else:
+        g.chains.append(f"[{labels[0]}]format=yuvj420p[out]")
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = out_path.with_name(f".{out_path.stem}.{os.getpid()}.{time.monotonic_ns()}.jpg")
+    args = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+    for inp in g.inputs:
+        args += inp
+    args += ["-filter_complex", ";".join(g.chains), "-map", "[out]", "-frames:v", "1", "-q:v", "4", str(tmp_out)]
+    proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.DEVNULL,
+                                                stderr=asyncio.subprocess.PIPE, stdin=asyncio.subprocess.DEVNULL)
+    try:
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except BaseException:
+        proc.kill()
+        await proc.wait()
+        tmp_out.unlink(missing_ok=True)
+        raise
+    if proc.returncode != 0 or not tmp_out.is_file():
+        tmp_out.unlink(missing_ok=True)
+        tail = (stderr or b"")[-2000:].decode("utf-8", "replace").strip()
+        raise ProductionRenderError(f"ffmpeg failed (exit {proc.returncode}): {tail}")
+    os.replace(tmp_out, out_path)

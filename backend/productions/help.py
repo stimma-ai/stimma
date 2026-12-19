@@ -68,13 +68,17 @@ More takes for a shot
 
 What the person can change by hand
   In the side panel the person can pick a take for a shot, trim either end of
-  a shot, change its length, its transition, its volume or mute it, change the
-  words of a text item, and turn the knobs your program declares. Those
-  changes are tied to item ids, so keep every item's id the same when you
-  rewrite the program, and the person's changes stay on it. They are kept
+  a shot, change its length, speed, transition, volume or mute it, hold its
+  last frame longer, fit or fill the picture and zoom or move it, change the
+  words, size, place and fade of a text item, change the fades of a sound,
+  remove a shot, reorder the shots, and turn the knobs your program declares.
+  Those changes are tied to item ids, so keep every item's id the same when
+  you rewrite the program, and the person's changes stay on it. They are kept
   automatically when you save again with base=. If an id disappears, its
   changes cannot apply; save reports them as hand edits that no longer match,
   so keep the old id or tell the person.
+  When check or save reports shots removed or reordered by hand, leave them
+  that way: do not put a shot back or re-sort the program unless asked.
 
 When the person refers to a shot
   Their message starts with a "Referring to:" block, one line per part of a
@@ -104,6 +108,9 @@ stable across rewrites, because the person's hand changes are tied to it. Each
 item call returns an item with .id, .start, .duration and .end.
 
 Knobs (the person can turn these; the value is their setting, else the default)
+  Name a knob so that turning it up gives more of what its name says (a
+  "Length" knob makes the video longer, not shorter), and give it a step that
+  suits its range.
   p.number(name, default, *, min, max, step=0.05, label=None) -> float
   p.toggle(name, default, *, label=None) -> bool
   p.choice(name, default, *, options, label=None) -> value
@@ -127,27 +134,35 @@ The main track (one item after another)
       src=(a, b) is the part of the take to use (default: all of it).
       dur retimes that part to this length (default: its own length).
       hold=True shows the frame at src[0] for dur. A still needs dur.
-      crop is a rect in fractions of the source frame (default FULL); box is
-      where it lands in output pixels; without box, fit decides ("fill" covers
-      the frame, "fit" letterboxes).
+      crop is a rect in fractions of the source frame (default FULL). box is
+      the area for the picture in output pixels (default: the whole frame).
+      The picture always keeps its shape: fit="fill" covers the area and cuts
+      off what falls outside it, fit="fit" fits it inside the area.
       transition into this shot: ("cut", 0), ("dissolve", seconds),
       ("wipe", seconds) or ("dip", seconds, "#000000"). Dissolve and wipe
-      overlap this shot with the one before by their length; dip fades the one
-      before out to the color and cuts in.
+      overlap this shot with the one before by their length; a dip fades the
+      one before out to the color and this one back in from it, half the
+      length each, so it does not change the video's length.
+      Times snap to whole frames.
   p.card(id, *, dur, color="#000000", transition=None, label=None)
       a solid color on the main track
 
 Above the main track
-  p.layer(id, slot, *, over, src=None, hold=False, crop=None, box=None,
-          fit="fit", opacity=1.0, label=None)
+  p.layer(id, slot, *, over, src=None, dur=None, hold=False, crop=None,
+          box=None, fit="fit", opacity=1.0, label=None)
       a second picture for exactly as long as over (an item or a list of
-      items) runs, e.g. picture in picture
+      items) runs, e.g. picture in picture. The clip plays at normal speed and
+      holds its last frame if it is shorter; dur= retimes it to that length.
+      box is its area; the picture fits inside it (or fills it with
+      fit="fill").
   p.text(id, text, *, over=None, at=None, dur=None, style="caption", size=None,
-         color="#FFFFFF", align="center", position=None, font=None, label=None)
+         color="#FFFFFF", align="center", position=None, font=None, fade=None,
+         label=None)
       words above everything, for as long as over runs, or from at for dur.
       style: "title" (large, centered), "caption" (lower third), "label" (small,
       upper left). position=(x, y) puts the text's center at fractions of the
-      frame.
+      frame. Text over items fades in and out with their dissolves and dips;
+      fade=seconds sets its fade in and out instead.
 
 Sound
   p.audio(id, slot, *, at, src=None, gain_db=0.0, fade_in=0.0, fade_out=0.0,
@@ -170,16 +185,17 @@ options), write the program, check it, save it, show it.
   # video.py
   @production(width=1280, height=720, fps=24, background="#000000")
   def build(p):
-      pace = p.number("pace", 1.0, min=0.6, max=1.6, label="Pace")
+      length = p.number("length", 1.0, min=0.6, max=1.6, step=0.1, label="Length")
       music_on = p.toggle("music", True, label="Music")
 
-      p.card("title-card", dur=2.0 * pace, color="#0B0D11")
+      p.card("title-card", dur=2.0 * length, color="#0B0D11")
       p.text("title", "Night market", over=p.last, style="title")
 
       a = p.shot("arrive", "arrive")
       b = p.shot("stalls", "stalls", src=(0.5, 4.0), transition=("dissolve", 0.4))
       p.text("cap-stalls", "Every stall has a story", over=b, style="caption")
-      c = p.shot("lantern", "lantern", dur=3.0, transition=("dip", 0.3, "#000000"))
+      c = p.shot("lantern", "lantern", dur=3.0 * length,
+                 transition=("dip", 0.5, "#000000"))
 
       if music_on:
           p.audio("music", "music", at=0, src=(0, p.now), gain_db=-8,

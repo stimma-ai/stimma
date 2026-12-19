@@ -158,11 +158,17 @@ def _merge_flat(saved: dict | None, draft: dict | None) -> dict:
     return out
 
 
+def valid_order(order: Any) -> bool:
+    """A hand order of the main track: a list of item ids."""
+    return isinstance(order, list) and all(isinstance(i, str) for i in order)
+
+
 def merge_edits(saved: dict | None, draft: dict | None) -> dict:
     """Effective edits: the draft merged over the saved edits.
 
     Overrides merge per item id and key; takes and params merge per key. A draft value of None
-    removes that key (an item id set to None removes all of that item's overrides).
+    removes that key (an item id set to None removes all of that item's overrides). A draft
+    ``order`` replaces the saved one whole; a draft ``order`` of None removes it.
     """
     saved = saved or {}
     draft = draft or {}
@@ -178,11 +184,15 @@ def merge_edits(saved: dict | None, draft: dict | None) -> dict:
             overrides[item_id] = merged
         else:
             overrides.pop(item_id, None)
-    return {
+    out = {
         "overrides": overrides,
         "takes": _merge_flat(saved.get("takes"), draft.get("takes")),
         "params": _merge_flat(saved.get("params"), draft.get("params")),
     }
+    order = draft["order"] if "order" in draft else saved.get("order")
+    if valid_order(order):
+        out["order"] = list(order)
+    return out
 
 
 # ---- summary for the agent -----------------------------------------------------------------
@@ -211,11 +221,17 @@ def summarize_timeline(timeline: dict) -> dict:
                 row["src"] = [_s(it.get("src_in")), _s(it.get("src_out"))]
             if it.get("hold") and it.get("kind") == "clip":
                 row["hold"] = True
+            elif it.get("kind") == "clip" and track["id"] == "V1" and abs(float(it.get("speed") or 1.0) - 1.0) > 1e-3:
+                row["speed"] = round(float(it["speed"]), 3)
+            if it.get("freeze"):
+                row["freeze"] = _s(it["freeze"])
             if it.get("kind") == "text":
                 row["text"] = it.get("text")
             tr = it.get("transition")
             if tr and tr.get("kind") not in (None, "cut"):
-                row["transition"] = f"{tr['kind']} {tr.get('duration', 0):g}s"
+                row["transition"] = f"{tr['kind']} {round(float(tr.get('duration') or 0), 2):g}s"
+                if tr.get("asked"):
+                    row["transition"] += f" (shortened from {round(float(tr['asked']), 2):g}s to fit)"
             if it.get("label") and it["label"] != it["id"]:
                 row["label"] = it["label"]
             if it.get("edited"):
@@ -239,6 +255,13 @@ def summarize_timeline(timeline: dict) -> dict:
         "orphans": list(timeline.get("orphans") or []),
         "warnings": list(timeline.get("warnings") or []),
     }
+    removed = [r.get("id") for r in timeline.get("removed") or [] if isinstance(r, dict)]
+    if removed:
+        out["removed"] = removed
+    order = timeline.get("order") or {}
+    if order.get("hand"):
+        out["hand_order"] = [it["id"] for track in timeline.get("tracks") or [] if track.get("id") == "V1"
+                             for it in track.get("items") or []]
     if timeline.get("log"):
         out["log"] = list(timeline["log"])[:50]
     return out
