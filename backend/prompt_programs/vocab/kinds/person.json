@@ -39,7 +39,7 @@
     "type": "stated",
     "store": "always",
     "ask": "how the prompt or the notes say this person looks, read anywhere in the prompt, not only in their own words: for each person detail below that is stated of them, the words that state it, copied exactly (\"elderly African man\": {\"age\": \"elderly\", \"descent\": \"African\"}; \"⟨1: woman⟩, long wavy red hair, pale skin, slim\": {\"hair\": \"long\", \"hair_texture\": \"wavy\", \"hair_color\": \"red\", \"skin\": \"pale skin\", \"build\": \"slim\"}). Each detail on its own: hair is only how long it is, hair_texture only its texture, hair_color only its color, hairstyle only how it is worn (a braid, a ponytail, bangs, a bun); words that state one of them leave the others unstated, and words that state two of them are split between them (\"braided platinum hair\": {\"hair_color\": \"platinum\", \"hairstyle\": \"braided\"}), never given whole to one. skin is only its tone or color, build only the shape and size of the body, eyes only their color, age only how old they are; words about anything else (body hair, fangs, sweat, a scar, makeup) state no detail. Only what is said of this very person, never of someone else in the prompt; nothing guessed, nothing implied by who they are, their role or the style of the picture. {} when nothing is said, which is common.",
-    "note": "The prompt already says how this person looks: {looks}. Every variant keeps all of that exactly as the prompt says it, never changing or contradicting any of it, and leaves it unsaid; the rest of how they look still varies from variant to variant, including what the prompt leaves open about their hair (its texture or style when only its length is said)."
+    "note": "The prompt already says how this person looks: {looks}. Every variant keeps all of that exactly as the prompt says it, never changing or contradicting any of it, and leaves it unsaid; the rest of how they look still varies from variant to variant. When the prompt says anything about their hair, all of their hair is the prompt's: write nothing more about it (no length, color, texture, cut or style, nothing worn in it), and spend the words on the rest of how they look."
    },
    {
     "key": "vary",
@@ -418,19 +418,23 @@
   },
   "hair": {
    "list": "person.hair_length",
-   "about": "hair length"
+   "about": "hair length",
+   "group": "hair"
   },
   "hair_texture": {
    "list": "person.hair_texture",
-   "about": "hair texture"
+   "about": "hair texture",
+   "group": "hair"
   },
   "hair_color": {
    "list": "person.hair_color",
-   "about": "hair color"
+   "about": "hair color",
+   "group": "hair"
   },
   "hairstyle": {
    "list": "person.hairstyle",
-   "about": "hairstyle"
+   "about": "hairstyle",
+   "group": "hair"
   },
   "eyes": {
    "list": "person.eye_color",
@@ -697,6 +701,9 @@
    },
    "hair and how it is worn": {
     "answered": [
+     "stated_hair",
+     "stated_hair_texture",
+     "stated_hair_color",
      "stated_hairstyle"
     ]
    }
@@ -732,10 +739,11 @@
  "writer": {
   "examples": [
    "\"a ⟦young woman⟧ in a kitchen\" (keep \"young woman\") -> \"freckled young woman with a short black bob\"",
-   "\"a ⟦dominant young woman⟧ in a living room\", three variants with their seed lines (\"Tunisian\", develop: face and expression / \"Korean\", develop: styling and grooming and jewelry, glasses and other things they wear / \"Peruvian\", develop: build and what they wear, ideas: \"tall\") -> \"dominant young woman of Tunisian heritage, strong dark brows and a sharp jaw, a cool, level stare that dares the camera to look away\", \"dominant young woman, Korean, hair slicked straight back, a dark lip, heavy silver rings stacked on every finger\", \"tall, broad-shouldered dominant young woman, Peruvian, in a fitted black blazer worn over bare skin, sleeves pushed up\""
+   "\"a ⟦dominant young woman⟧ in a living room\", three variants with their seed lines (\"Tunisian\", develop: face and expression / \"Korean\", develop: styling and grooming and jewelry, glasses and other things they wear / \"Peruvian\", develop: build and what they wear, ideas: \"tall\") -> \"dominant young woman of Tunisian heritage, strong dark brows and a sharp jaw, a cool, level stare that dares the camera to look away\", \"dominant young woman, Korean, sharp winged liner and a dark lip, heavy silver rings stacked on every finger\", \"tall, broad-shouldered dominant young woman, Peruvian, in a fitted black blazer worn over bare skin, sleeves pushed up\""
   ],
   "rules": [
    "A person variant says only who they are and how they look: their age, heritage, build, face, hair, expression, grooming and what they wear. Never what they are doing, how they stand, sit or hold themselves, a gesture, anything they hold or carry, or anything else in the scene (other people, animals, furniture, the place): the rest of the prompt owns those. When the prompt's own words give them an action or a thing (\"a man reading\"), leave it to the prompt and add none of your own.",
+   "Jewelry, piercings, glasses and other small things worn on the body: name each one plainly, what it is, what it is made of and exactly where it sits (\"small gold hoops in both earlobes\", \"a thin silver chain at the throat\", \"round tortoiseshell glasses\"), or leave it out. Never a bare or vague word for them (\"studs\", \"piercings\", \"rings\", \"hardware\", \"metal accents\"). No piercing on the face (nose, lip, brow, tongue, cheek) unless the prompt asks for one.",
    "A person: 12 to 25 words beyond the marked words. Write each variant as an authored take on who this is, leaning into the marked words themselves: for \"dominant young woman\", how her dominance shows in her face, expression and styling, and in what she wears when the prompt leaves that open. Each variant develops the aspects its seed line names, so the set differs in far more than hair. No shared template: vary how each variant is phrased and where things fall in it (the marked words first in some, after a detail in others: \"broad-shouldered Peruvian dominant young woman in a fitted blazer\"; the descent before the words, after them, or as \"of Tunisian heritage\"), and weave its seeds in where they read naturally, never as a list or a prefix. Never describe what another part of the prompt owns (a clothing part elsewhere owns the clothes)."
   ],
   "seed_rules": [

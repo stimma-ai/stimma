@@ -34,7 +34,7 @@ from prompt_programs import variants as V
 
 log = get_logger(__name__)
 
-SEEDS_VERSION = "seeds-10"   # seeds-10: scene-narrowed lists and scene givers see the full prompt (all lines and notes); opening person records mark pending banks/scene so early_job omits unnarrowed outfits. seeds-9: a person's stated look draws no seed (but age and descent, which narrow their lists as before), and stated skin with no stated descent narrows the heritage list. seeds-8: a named thing the user chose to vary (reader: kind_of) seeds no member lists: its writer names other members of that kind. seeds-7: a part naming one specific thing seeds no member of its kind (a person: only their age, for the minors rules). seeds-6: a person carries whether their role and place imply their dress (the typical share). seeds-5: a person is pinned child, teenager or adult by the natural reading of the whole prompt (ages.py), and one young flag holds for every slot of the prompt; a child or teenager draws their stage's ages, child words and no build. seeds-4: ages under 18 count only after the model says yes, the prompt's own words make this person a child or a teenager. seeds-3: kinds and their draw rules are vocabulary data; a heritage's place is its table's. seeds-2: groups, heritage, scene-narrowed clothes, hairstyle and light
+SEEDS_VERSION = "seeds-11"   # seeds-11: a person's stated hair, any of its length, texture, color or style, draws no hair seed at all (a detail's group goes whole). seeds-10: scene-narrowed lists and scene givers see the full prompt (all lines and notes); opening person records mark pending banks/scene so early_job omits unnarrowed outfits. seeds-9: a person's stated look draws no seed (but age and descent, which narrow their lists as before), and stated skin with no stated descent narrows the heritage list. seeds-8: a named thing the user chose to vary (reader: kind_of) seeds no member lists: its writer names other members of that kind. seeds-7: a part naming one specific thing seeds no member of its kind (a person: only their age, for the minors rules). seeds-6: a person carries whether their role and place imply their dress (the typical share). seeds-5: a person is pinned child, teenager or adult by the natural reading of the whole prompt (ages.py), and one young flag holds for every slot of the prompt; a child or teenager draws their stage's ages, child words and no build. seeds-4: ages under 18 count only after the model says yes, the prompt's own words make this person a child or a teenager. seeds-3: kinds and their draw rules are vocabulary data; a heritage's place is its table's. seeds-2: groups, heritage, scene-narrowed clothes, hairstyle and light
 
 # A draw rule's role as the bank records it (the roles' older names, which stored records and the picker use).
 BANK_ROLE = {"heritage": "descent", "who": "gender", "age": "age", "core": "core", "each": "each", "idea": "idea"}
@@ -139,7 +139,11 @@ def kind_plan(kind: Any, reading: Dict[str, Any], words: str) -> Dict[str, Any]:
         # What the prompt states of how a person looks draws no seed (a seed for it could only
         # contradict it), except age and descent, which narrow their lists by the stated words.
         # vary is never left empty: an empty list draws every detail (no rule draws "face").
-        vary = [d for d in vary or list(kind.details) if d not in looks or d in STATED_DRAWN] or ["face"]
+        # A detail in a group (a person's hair: length, texture, color, style) goes with the whole
+        # group: a seed for the hair's style beside the prompt's "long red hair" contradicts it.
+        said = {kind.details[d].group for d in looks if d in kind.details and kind.details[d].group}
+        vary = [d for d in vary or list(kind.details)
+                if (d not in looks and not (d in kind.details and kind.details[d].group in said)) or d in STATED_DRAWN] or ["face"]
         if skin_only:
             stated["descent"] = looks["skin"]   # the heritages that fit the stated skin, never named by it
     banks: List[Dict[str, Any]] = []

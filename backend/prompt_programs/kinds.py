@@ -118,6 +118,7 @@ class Detail:
     about: str = ""
     reader: bool = True            # listed in the reader's prompt
     needs: Dict[str, str] = field(default_factory=dict)   # {"answered": key, "unless_varied": detail}
+    group: str = ""                # details stated as one: any of them stated draws none of them (a person's hair)
 
 
 @dataclass(frozen=True)
@@ -366,7 +367,8 @@ def parse_kind(d: Any, where: str) -> Kind:
         if not _NAME.match(str(name)) or not isinstance(x, dict) or not isinstance(x.get("list"), str):
             raise Bad(f"{w}: detail {name!r} needs a plain name and a list")
         details[name] = Detail(name, x["list"], _str(x, "about", w), x.get("reader", True) is not False,
-                               {str(k): str(v) for k, v in _dict(x, "needs", w).items()})
+                               {str(k): str(v) for k, v in _dict(x, "needs", w).items()},
+                               str(x.get("group") or ""))
     ex = r.get("example")
     if ex is not None and not isinstance(ex, dict):
         raise Bad(f"{w}: reader.example must be an object")

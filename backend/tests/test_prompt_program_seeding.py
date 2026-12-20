@@ -145,11 +145,23 @@ def _person(**got):
 def test_a_stated_look_draws_no_seed_but_age_and_descent_narrow_as_before():
     p = _person(stated={"hair": "long", "hair_color": "pink", "build": "slim", "age": "young", "descent": "Korean"})
     ideas = [b["list"] for b in p["banks"] if b["role"] == "idea"]
-    assert "person.hair_texture" in ideas
     assert not {"person.hair_length", "person.hair_color", "person.build"} & set(ideas)
     assert ("descent", "person.ethnicity", "Korean") in roles(p) and p["stated_descent"] is True
     assert next(b for b in p["banks"] if b["role"] == "age")["phrase"] == "young, woman"
     assert p["answers"]["stated_hair"] == "long" and p["answers"]["stated_build"] == "slim"
+
+
+def test_any_stated_hair_detail_draws_no_hair_seed_and_drops_the_hair_aspect():
+    # "long red hair" in the prompt: a hairstyle or texture seed beside it could only contradict it
+    p = _person(vary=["age", "descent", "build", "hair", "hair_texture", "hair_color", "hairstyle"],
+                stated={"hair_color": "red"})
+    ideas = [b["list"] for b in p["banks"] if b["role"] == "idea"]
+    assert not {"person.hair_length", "person.hair_texture", "person.hair_color", "person.hairstyle"} & set(ideas)
+    assert "person.build" in ideas   # the rest of their look still varies
+    s = seeds_of({"kind": "person", "banks": p["banks"], "answers": p["answers"]})
+    assert "hair and how it is worn" in s.dropped
+    line = next(n for n in s.notes if n.startswith("The prompt already says how this person looks"))
+    assert "write nothing more about it" in line
 
 
 def test_a_person_whose_every_varied_detail_is_stated_still_draws_no_detail():
@@ -173,8 +185,7 @@ def test_a_stated_build_or_hairstyle_drops_its_aspect_and_the_writer_is_told_the
     line = next(n for n in s.notes if n.startswith("The prompt already says how this person looks"))
     assert line.startswith('The prompt already says how this person looks: hair length "long"; hair color "pink"; '
                            'build "slim"; hairstyle "braided". Every variant keeps all of that')
-    assert line.endswith("the rest of how they look still varies from variant to variant, including what the prompt "
-                         "leaves open about their hair (its texture or style when only its length is said).")
+    assert line.endswith("and spend the words on the rest of how they look.")
     plain = seeds_of({"kind": "person", "banks": _person()["banks"], "answers": _person()["answers"]})
     assert not any("already says how this person looks" in n for n in plain.notes)
     assert "build" not in plain.dropped and "hair and how it is worn" not in plain.dropped

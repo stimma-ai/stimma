@@ -1,6 +1,6 @@
 {
   "pack": "stimma-essentials",
-  "release": 2,
-  "tree_sha": "dcda9261f5b4f1f56c51a63dc2d2dde74e8c6feb0cdb0964c9742c1f5f74e260",
-  "commit": "d60cf4422002e6b5035f4899efcc8410cacb0821"
+  "release": 3,
+  "tree_sha": "c520c2c5ca5103d65dd8bb43570cba2d9796c7d0d5b9dbcf7043835e6e01de4b",
+  "commit": "c6694f32be2573bab0e9642588bcdcd00f91aba7"
 }
