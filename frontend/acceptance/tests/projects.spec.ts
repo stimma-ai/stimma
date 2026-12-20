@@ -36,7 +36,7 @@ test.describe('projects acceptance', () => {
     }, 30000);
 
     const loadedCollection = await getCollection(page, collection.id);
-    expect(loadedCollection.sections.some((section) => section.items.some((item) => item.id === media.id))).toBe(true);
+    expect(loadedCollection.sections.some((section) => section.items.some((item) => (item.media_id ?? item.id) === media.id))).toBe(true);
 
     await page.goto(`/projects/${project.id}/assets`);
     await expect(page.locator('img').first()).toBeVisible({ timeout: 30000 });
