@@ -701,7 +701,7 @@ async def test_a_server_enforcing_less_than_it_advertises_is_learned(
     await send(client, local_chat, "hello")
     await turn_ends(events, local_chat)
     assert 262_144 in pydantic_ai.CONTEXT_CAPS.values()
-    assert [_sent_max_tokens(r) for r in fake.main_requests()[before:]] == [131_072, 32_000]
+    assert [_sent_max_tokens(r) for r in fake.main_requests()[before:]] == [131_072, 32_768]
     assert replies(events, local_chat)[-1] == "Done."
 
 

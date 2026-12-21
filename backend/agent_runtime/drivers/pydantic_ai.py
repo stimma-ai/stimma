@@ -1115,10 +1115,9 @@ class PydanticSession:
                     output_limit = getattr(config, "max_output_tokens", None)
                     # The prompt fits `window`; output may use the server's whole window,
                     # unless the server has shown it enforces less.
-                    output_window = (
-                        window if CONTEXT_CAPS.get(key)
-                        else max(window, getattr(config, "server_context_tokens", None) or 0)
-                    )
+                    output_window = max(window, getattr(config, "server_context_tokens", None) or 0)
+                    if CONTEXT_CAPS.get(key):
+                        output_window = min(output_window, CONTEXT_CAPS[key])
                     budget = max_output_tokens(output_window, output_limit, reasoning=self._reasoning(config))
                     eff_max_tokens = (
                         min(self._max_tokens, budget)
