@@ -1113,7 +1113,13 @@ class PydanticSession:
                 self._going_out()
                 try:
                     output_limit = getattr(config, "max_output_tokens", None)
-                    budget = max_output_tokens(window, output_limit, reasoning=self._reasoning(config))
+                    # The prompt fits `window`; output may use the server's whole window,
+                    # unless the server has shown it enforces less.
+                    output_window = (
+                        window if CONTEXT_CAPS.get(key)
+                        else max(window, getattr(config, "server_context_tokens", None) or 0)
+                    )
+                    budget = max_output_tokens(output_window, output_limit, reasoning=self._reasoning(config))
                     eff_max_tokens = (
                         min(self._max_tokens, budget)
                         if (self._max_tokens is not None and self._max_tokens > 0)
@@ -1126,7 +1132,10 @@ class PydanticSession:
                         session_id=f"chat-{self.chat_id}", small_call=False,
                         **agent_llm_options(enable_thinking=self.thinking))
                     # A fork keeps to its own budget; a chat turn may grow into the window's free room.
-                    ceiling = budget if self._max_tokens is not None else thinking_retry_ceiling(window, output_limit)
+                    ceiling = (
+                        budget if (self._max_tokens is not None or self.ephemeral)
+                        else thinking_retry_ceiling(output_window, output_limit)
+                    )
                     retry_budget = thinking_retry_budget(resp, eff_max_tokens, ceiling)
                     if retry_budget:
                         log.info("reply ran out while thinking; asking again with more room",

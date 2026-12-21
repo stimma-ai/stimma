@@ -1980,7 +1980,7 @@ async def _profile_endpoint(config) -> "tuple[dict, Optional[LLMDetected]]":
             except Exception:
                 pass
         if not message:
-            message = str(exc)
+            message = getattr(exc, "upstream_message", None) or str(exc)
         lower = message.lower().replace("reasoning_effort", "reasoning effort")
         if "reasoning effort" not in lower:
             return []

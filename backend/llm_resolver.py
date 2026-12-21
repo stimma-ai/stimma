@@ -1048,6 +1048,7 @@ def _get_provider_model_config(
                 model=model.model_id,
                 api_key=provider.api_key,
                 max_context_tokens=min(MAX_CONTEXT_CAP, model.max_context_tokens),
+                server_context_tokens=model.max_context_tokens,
                 max_output_tokens=model.max_output_tokens,
                 content_policy_enabled=model.content_policy_enabled,
                 extra_system_prompt=model.extra_system_prompt.strip(),

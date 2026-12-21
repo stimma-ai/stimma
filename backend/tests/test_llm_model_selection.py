@@ -1473,3 +1473,17 @@ async def test_kept_cloud_chat_models_are_tagged_legacy(monkeypatch):
 
     assert models["stimma:gpt-6.2-sol"]["legacy"] is True
     assert "legacy" not in models["openai-1:gpt-6.2-sol"]
+
+
+def test_local_model_keeps_its_whole_window_for_output_budgeting(monkeypatch):
+    from config import LLMProviderConfig, LLMProviderModelConfig
+    from agent.v2.conversation import max_output_tokens
+    import llm_resolver
+
+    model = LLMProviderModelConfig(id='local:big', model_id='big', name='Big', max_context_tokens=1_048_576)
+    provider = LLMProviderConfig(id='local', kind='local', name='Local', base_url='http://big.example/v1', models=[model])
+    monkeypatch.setattr(llm_resolver, 'get_settings', lambda: _stub_settings(llm_providers=[provider]))
+    config = llm_resolver._get_provider_model_config('local:big')
+    assert config.max_context_tokens == llm_resolver.MAX_CONTEXT_CAP
+    assert config.server_context_tokens == 1_048_576
+    assert max_output_tokens(config.server_context_tokens, reasoning=True) == 131_072
