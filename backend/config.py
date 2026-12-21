@@ -209,6 +209,9 @@ class LLMEndpointConfig(BaseModel):
     max_context_tokens: int = 128_000
     # None means the provider has not advertised an output cap.
     max_output_tokens: Optional[int] = Field(default=None, gt=0)
+    # The server's own window when max_context_tokens was clamped below it.
+    # Prompts still fit the clamped window; output may use the room beyond it.
+    server_context_tokens: Optional[int] = None
 
     # --- Local-endpoint extras (ignored for Stimma Cloud configs) ---
     # Include Stimma's content policy in the system prompt. Helps aligned

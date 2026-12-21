@@ -659,6 +659,52 @@ async def test_context_overflow_is_a_typed_card(client, db_session, local_chat, 
     assert 8192 in pydantic_ai.CONTEXT_CAPS.values()
 
 
+@pytest.fixture
+def big_reasoner(providers):
+    """The local connection as a 1M-window model reasoning at high effort."""
+    from config import LLMReasoningConfig
+
+    model = providers["chat"].models[0]
+    saved = (model.max_context_tokens, model.reasoning)
+    model.max_context_tokens = 1_048_576
+    model.reasoning = LLMReasoningConfig(mode="optional", levels=["off", "high"], default="high",
+                                         quick_task="off", control="openai_effort",
+                                         wire_levels={"off": "none", "high": "high"})
+    yield model
+    model.max_context_tokens, model.reasoning = saved
+
+
+def _sent_max_tokens(request) -> int:
+    return request.body.get("max_tokens") or request.body.get("max_completion_tokens")
+
+
+async def test_a_reply_that_runs_out_while_thinking_asks_again_with_more_room(
+        client, db_session, local_chat, events, fake, big_reasoner):
+    before = len(fake.main_requests())
+    fake.script(Reply(thinking="still working it out", fault="truncated"), Reply(text="Done."))
+    await send(client, local_chat, "hello")
+    await turn_ends(events, local_chat)
+    sent = [_sent_max_tokens(r) for r in fake.main_requests()[before:]]
+    # An eighth of the server's whole window, though prompts fit the clamped 256k; then 15%.
+    assert sent == [131_072, 157_286]
+    assert replies(events, local_chat)[-1] == "Done."
+
+
+async def test_a_server_enforcing_less_than_it_advertises_is_learned(
+        client, db_session, local_chat, events, fake, big_reasoner):
+    from agent_runtime.drivers import pydantic_ai
+
+    before = len(fake.main_requests())
+    fake.script(Reply(fault="error", status=400, error_type="invalid_request_error",
+                      error_message="This model's maximum context length is 262144 tokens."),
+                Reply(text="Done."))
+    await send(client, local_chat, "hello")
+    await turn_ends(events, local_chat)
+    assert 262_144 in pydantic_ai.CONTEXT_CAPS.values()
+    assert [_sent_max_tokens(r) for r in fake.main_requests()[before:]] == [131_072, 32_768]
+    assert replies(events, local_chat)[-1] == "Done."
+
+
 # -- runtime scenarios on the in-process driver -----------------------------------------
 
 

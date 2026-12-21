@@ -774,6 +774,56 @@ async def test_profile_retries_provider_advertised_effort_when_high_is_unsupport
     assert {"reasoning_effort": "none"} in calls
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lists_levels", [True, False])
+async def test_profile_asks_a_server_that_accepts_high_for_its_other_levels(monkeypatch, lists_levels):
+    import llm
+
+    async def completion(*_args, **kwargs):
+        extra = kwargs.get("extra_body") or {}
+        if extra.get("reasoning_effort") == "stimma-probe" and lists_levels:
+            request = httpx.Request("POST", "http://flare.local/v1/chat/completions")
+            response = httpx.Response(400, request=request, json={"error": {"message": (
+                "reasoning_effort must be an integer from 1 through 100 or none, "
+                "minimal, low, medium, high, xhigh, or max")}})
+            raise httpx.HTTPStatusError("rejected", request=request, response=response)
+        thinking = "worked it out" if extra.get("reasoning_effort") not in (None, "none") else None
+        tool_calls = [SimpleNamespace(name="get_weather")] if kwargs.get("tools") else []
+        msgs = kwargs.get("messages") or []
+        is_json_probe = any('{"ok": true}' in str(m.get("content", "")) for m in msgs)
+        return SimpleNamespace(
+            content='{"ok": true}' if is_json_probe else "answer",
+            thinking=thinking, tool_calls=tool_calls,
+            _raw=None, usage=SimpleNamespace(prompt_tokens=10),
+        )
+
+    monkeypatch.setattr(llm, "llm_completion", completion)
+    _, detected = await settings_route._profile_endpoint(
+        LLMEndpointConfig(url="http://flare.local/v1", model="m", max_context_tokens=1024)
+    )
+
+    assert detected.reasoning_method == "reasoning_effort"
+    assert detected.reasoning_levels == (
+        ["minimal", "low", "medium", "high", "xhigh", "max"] if lists_levels else ["high"]
+    )
+
+
+def test_local_profile_defaults_to_high_when_more_levels_are_offered():
+    passed = SimpleNamespace(passed=True)
+    model = LLMProviderModelConfig(id="local:m", model_id="m", name="M")
+    models_route._apply_local_profile(
+        model,
+        {"tools": passed, "vision": passed},
+        SimpleNamespace(
+            reasoning_method="reasoning_effort",
+            reasoning_mode="toggleable",
+            reasoning_levels=["minimal", "low", "medium", "high", "xhigh", "max"],
+        ),
+    )
+    assert model.reasoning.levels == ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+    assert model.reasoning.default == "high"
+
+
 @pytest.mark.parametrize(
     ("kind", "model_id", "expected"),
     [

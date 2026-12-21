@@ -41,15 +41,33 @@ def response_reserve(max_context_tokens: int) -> int:
     return max(2_048, min(8_192, max_context_tokens // 10))
 
 
-def max_output_tokens(max_context_tokens: int, model_output_limit: int | None = None) -> int:
+def max_output_tokens(
+    max_context_tokens: int, model_output_limit: int | None = None, reasoning: bool = False,
+) -> int:
     """Allow larger tool arguments when the window has spare output room.
 
     Keep the prompt reserve independent: its 80% budget already leaves enough
-    headroom for 16k output on windows of 128k or larger. Respect a known
-    model output cap, including caps smaller than the prompt reserve.
+    headroom for 16k output on windows of 128k or larger. A reasoning turn's
+    thinking counts against the same limit, and high effort can think past
+    16k before it says anything, so it gets an eighth of a large window.
+    Respect a known model output cap, including caps smaller than the prompt
+    reserve.
     """
-    allowance = 16_384 if max_context_tokens >= 128_000 else response_reserve(max_context_tokens)
+    if max_context_tokens >= 128_000:
+        allowance = max(16_384, max_context_tokens // 8) if reasoning else 16_384
+    else:
+        allowance = response_reserve(max_context_tokens)
     return min(allowance, model_output_limit) if model_output_limit else allowance
+
+
+def thinking_retry_ceiling(max_context_tokens: int, model_output_limit: int | None = None) -> int:
+    """Most output a retry may ask for after a reply ran out while still thinking.
+
+    History is fitted to 80% of the window, so 15% stays clear of the prompt
+    even when the token estimate runs a little low.
+    """
+    ceiling = max(2_048, max_context_tokens * 3 // 20)
+    return min(ceiling, model_output_limit) if model_output_limit else ceiling
 
 
 def compute_history_budget(max_context_tokens: int, system_tokens: int, overhead_tokens: int = 0) -> int:

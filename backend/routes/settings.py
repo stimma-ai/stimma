@@ -1980,11 +1980,17 @@ async def _profile_endpoint(config) -> "tuple[dict, Optional[LLMDetected]]":
             except Exception:
                 pass
         if not message:
-            message = str(exc)
-        lower = message.lower()
-        if "reasoning effort" not in lower or "supported" not in lower:
+            message = getattr(exc, "upstream_message", None) or str(exc)
+        lower = message.lower().replace("reasoning_effort", "reasoning effort")
+        if "reasoning effort" not in lower:
             return []
-        lower = lower.split("supported", 1)[1]
+        # vLLM: "... supported: low, high"; others: "must be ... none, low, ..., or max".
+        for marker in ("supported", "must be", "should be", "one of"):
+            if marker in lower:
+                lower = lower.split(marker, 1)[1]
+                break
+        else:
+            return []
         order = ["minimal", "low", "medium", "high", "xhigh", "max"]
         return [level for level in order if re.search(rf"\b{level}\b", lower)]
 
@@ -2006,6 +2012,15 @@ async def _profile_endpoint(config) -> "tuple[dict, Optional[LLMDetected]]":
         reasoning_on = bool(on.thinking)
         if reasoning_on:
             reasoning_method = "reasoning_effort"
+            if not detected_reasoning_levels and is_local and not is_openrouter:
+                # Accepting "high" says nothing about the other levels. A value no
+                # server accepts makes many of them list the ones they do.
+                try:
+                    await _think_probe({"reasoning_effort": "stimma-probe"})
+                except Exception as listed:
+                    detected_reasoning_levels = _advertised_reasoning_efforts(listed)
+                if requested_effort not in detected_reasoning_levels:
+                    detected_reasoning_levels = []
             if not detected_reasoning_levels:
                 detected_reasoning_levels = [requested_effort]
         elif on.content and is_fireworks:
