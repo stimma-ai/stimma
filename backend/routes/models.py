@@ -497,7 +497,7 @@ def _apply_local_profile(
     if mode == "always":
         if control == "openai_effort" and detected_levels:
             levels = list(detected_levels)
-            default = levels[-1]
+            default = "high" if "high" in levels else levels[-1]
             model.reasoning = LLMReasoningConfig(
                 mode="required",
                 levels=levels,
@@ -514,7 +514,7 @@ def _apply_local_profile(
     elif mode == "toggleable":
         if control == "openai_effort" and detected_levels:
             levels = ["off", *detected_levels]
-            default = detected_levels[-1]
+            default = "high" if "high" in detected_levels else detected_levels[-1]
             model.reasoning = LLMReasoningConfig(
                 mode="optional", levels=levels, default=default, quick_task="off",
                 control=control,

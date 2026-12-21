@@ -55,6 +55,29 @@ def test_agent_output_limit_is_separate_from_prompt_reserve(window, expected):
     assert response_reserve(window) <= 8192
 
 
+@pytest.mark.parametrize('window,limit,expected', [
+    (128000, None, 16384), (200000, None, 25000), (1048576, None, 131072),
+    (1048576, 65536, 65536), (32768, None, 3276),
+])
+def test_reasoning_turns_get_room_to_think(window, limit, expected):
+    from agent.v2.conversation import max_output_tokens
+    assert max_output_tokens(window, limit, reasoning=True) == expected
+
+
+@pytest.mark.parametrize('content,tool_calls,finish,sent,ceiling,expected', [
+    (None, None, 'length', 16384, 157286, 65536),     # thinking only, cut off: ask again with more room
+    (None, None, 'length', 131072, 157286, 157286),   # never past the window's free room
+    (None, None, 'length', 16384, 16384, None),       # a fork already at its own budget
+    ('Hi', None, 'length', 16384, 157286, None),      # said something already
+    (None, None, 'stop', 16384, 157286, None),
+])
+def test_thinking_cutoff_retry_budget(content, tool_calls, finish, sent, ceiling, expected):
+    from types import SimpleNamespace
+    from agent_runtime.drivers.pydantic_ai import thinking_retry_budget
+    resp = SimpleNamespace(content=content, tool_calls=tool_calls, thinking='hmm', finish_reason=finish)
+    assert thinking_retry_budget(resp, sent, ceiling) == expected
+
+
 @pytest.mark.parametrize('output_cap', [None, 4096])
 async def test_truncated_tool_batch_is_paired_and_never_executed(db_session, tmp_path, monkeypatch, output_cap):
     from agent.v2.conversation import build_messages

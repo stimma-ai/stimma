@@ -377,6 +377,19 @@ def _usage_of(resp) -> RequestUsage:
                         details={"reasoning_tokens": int(usage.reasoning_tokens or 0)})
 
 
+def thinking_retry_budget(resp, sent: int, ceiling: int) -> Optional[int]:
+    """A larger max_tokens for a reply that ran out while still thinking, or None.
+
+    Only a reply with thinking and nothing else qualifies: one with text or
+    tool calls already said something, and asking again would repeat it.
+    """
+    finish = getattr(resp.finish_reason, "value", str(resp.finish_reason))
+    if resp.content or resp.tool_calls or not resp.thinking or finish != "length":
+        return None
+    retry = min(ceiling, max(2048, sent * 4))
+    return retry if retry > sent else None
+
+
 def to_response(resp, model_name: str) -> ModelResponse:
     parts: list = []
     if resp.thinking:
@@ -648,6 +661,11 @@ class PydanticSession:
         """The steers as parts of the next request; they count as taken in once it goes out."""
         self._unsent.extend(steers)
         return [UserPromptPart(content=f"{steer.text}\n\n{STEER_REMINDER}") for steer in steers]
+
+    def _reasoning(self, config) -> bool:
+        """Whether this turn asks the model to reason at some effort above off."""
+        level = getattr(config, "reasoning_level", None) or getattr(config, "reasoning_default", None)
+        return bool(self.thinking) and level not in (None, "off")
 
     def _going_out(self) -> None:
         """A request is about to go out. Nothing goes out once the chat is fenced (a pause or Stop);
@@ -1049,7 +1067,7 @@ class PydanticSession:
     async def complete(self, messages: list[ModelMessage]) -> ModelResponse:
         from contextlib import nullcontext
 
-        from agent.v2.conversation import max_output_tokens
+        from agent.v2.conversation import max_output_tokens, thinking_retry_ceiling
         from agent.v2.llm_options import agent_llm_options
         from llm import is_auto_tool_choice_unsupported_error, llm_completion
         from llm_resolver import ephemeral_plan_pacing, get_chat_llm_config
@@ -1094,7 +1112,8 @@ class PydanticSession:
                 _limit_images(outgoing, image_cap)
                 self._going_out()
                 try:
-                    budget = max_output_tokens(window, getattr(config, "max_output_tokens", None))
+                    output_limit = getattr(config, "max_output_tokens", None)
+                    budget = max_output_tokens(window, output_limit, reasoning=self._reasoning(config))
                     eff_max_tokens = (
                         min(self._max_tokens, budget)
                         if (self._max_tokens is not None and self._max_tokens > 0)
@@ -1106,22 +1125,19 @@ class PydanticSession:
                         temperature=self._temperature,
                         session_id=f"chat-{self.chat_id}", small_call=False,
                         **agent_llm_options(enable_thinking=self.thinking))
-                    if (
-                        self._max_tokens is not None
-                        and not resp.content
-                        and not resp.tool_calls
-                        and resp.thinking
-                        and getattr(resp.finish_reason, "value", str(resp.finish_reason)) == "length"
-                    ):
-                        retry_budget = min(budget, max(2048, eff_max_tokens * 4))
-                        if retry_budget > eff_max_tokens:
-                            self._going_out()
-                            resp = await llm_completion(
-                                config, outgoing, tools=tools, cacheable=True,
-                                max_tokens=retry_budget,
-                                temperature=self._temperature,
-                                session_id=f"chat-{self.chat_id}", small_call=False,
-                                **agent_llm_options(enable_thinking=self.thinking))
+                    # A fork keeps to its own budget; a chat turn may grow into the window's free room.
+                    ceiling = budget if self._max_tokens is not None else thinking_retry_ceiling(window, output_limit)
+                    retry_budget = thinking_retry_budget(resp, eff_max_tokens, ceiling)
+                    if retry_budget:
+                        log.info("reply ran out while thinking; asking again with more room",
+                                 chat=self.chat_id, max_tokens=eff_max_tokens, retry_max_tokens=retry_budget)
+                        self._going_out()
+                        resp = await llm_completion(
+                            config, outgoing, tools=tools, cacheable=True,
+                            max_tokens=retry_budget,
+                            temperature=self._temperature,
+                            session_id=f"chat-{self.chat_id}", small_call=False,
+                            **agent_llm_options(enable_thinking=self.thinking))
                 except Exception as exc:
                     if self.ephemeral and provider_kind == "chatgpt":
                         from .. import plan_pacing
