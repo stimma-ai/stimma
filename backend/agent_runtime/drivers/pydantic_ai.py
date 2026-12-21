@@ -1157,13 +1157,13 @@ class PydanticSession:
                         self.tools_enabled = False
                         continue
                     reported = reported_context_limit(exc)
-                    if reported and reported < window and not learned:
+                    if reported and reported < output_window and not learned:
                         # The server enforces a smaller window than its setting says: remember it, fit the
                         # request to it and ask once more.
                         CONTEXT_CAPS[key] = reported
                         log.warning("the model's server enforces a smaller context window; fitting to it",
-                                    chat=self.chat_id, configured=window, enforced=reported)
-                        window, learned = reported, True
+                                    chat=self.chat_id, configured=output_window, enforced=reported)
+                        window, learned = min(window, reported), True
                         continue
                     allowed = reported_image_limit(exc)
                     if allowed is not None and allowed < image_cap and not image_learned:
