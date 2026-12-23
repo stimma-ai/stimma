@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
-  askedTransition, cutPoints, dropIndex, formatClock, formatShort, frameFloor, gainAt, gainPoints, isEdited, itemChanges, layoutMain,
+  askedTransition, cutPoints, dropIndex, formatClock, formatShort, frameFloor, gainAt, gainPoints, holdsTime, isEdited, itemChanges, layoutMain,
   lengthEdit, moveTo, nextCut, orderEdit, planTrim, previewLayout, readableWarnings, referenceFor, rowsOf, rulerLabel, rulerStep,
-  seekTarget, snapToFrame, sourceTime, stepFrames, transitionOf, trimLimits,
+  seekTarget, sharesTake, shotAt, snapToFrame, sourceTime, stepFrames, transitionOf, trimLimits,
 } from './timeline.ts'
 
 const clip = (over: Record<string, any> = {}) => ({
@@ -227,4 +227,29 @@ test('hand changes group the override keys as the person names them', () => {
   assert.equal(rulerLabel(61, 1), '1:01')
   assert.equal(rulerLabel(1.5, 0.5), '0:01.5')
   assert.equal(rulerLabel(2, 0.5), '0:02.0')
+})
+
+test('a time rounded a hair under its frame is on that frame', () => {
+  assert.equal(frameFloor(4.041666, 24), 4.041667)
+  assert.equal(frameFloor(4.0416, 24), 4)
+})
+
+test('the shot on screen, and who else plays its clip', () => {
+  const doc = { duration: 7, slots: {}, tracks: [
+    { id: 'V1', kind: 'video', items: [
+      clip({ id: 'a', start: 0, duration: 3 }), clip({ id: 'b', start: 2.5, duration: 2.5, slot: 'other' }), clip({ id: 'c', start: 5, duration: 2 }),
+    ] },
+  ] } as any
+  const [a, b, c] = rowsOf(doc).main
+  // In a transition both are on screen; the one coming in is the one to pick.
+  assert.equal(holdsTime(a, 2.7, 7), true)
+  assert.equal(holdsTime(a, 3, 7), false)
+  assert.equal(shotAt(doc, 2.7)?.id, 'b')
+  assert.equal(shotAt(doc, 5)?.id, 'c')
+  // The video's very end is still its last shot.
+  assert.equal(holdsTime(c, 7, 7), true)
+  assert.equal(holdsTime(b, 7, 7), false)
+  assert.equal(shotAt(null, 0), null)
+  assert.deepEqual(sharesTake(doc, a).map(i => i.id), ['c'])
+  assert.deepEqual(sharesTake(doc, b), [])
 })

@@ -129,6 +129,25 @@ export function gainPoints(a: AudioItem, from: number): number[] {
   return [...new Set(points.filter(p => p > from && p <= end))].sort((x, y) => x - y)
 }
 
+/** The playhead is in an item: from its start up to its end, and at the video's very end in the last one. */
+export function holdsTime(item: TimelineItem, t: number, duration: number): boolean {
+  const end = itemEnd(item)
+  return t >= item.start - 1e-4 && (t < end - 1e-4 || (t >= duration - 1e-4 && end >= duration - 1e-4))
+}
+
+/** The main-track item on screen at t; in a transition, the one coming in. */
+export function shotAt(doc: Timeline | null | undefined, t: number): TimelineItem | null {
+  const main = rowsOf(doc).main
+  for (let i = main.length - 1; i >= 0; i--) if (t >= main[i].start - 1e-4) return main[i]
+  return main[0] || null
+}
+
+/** The other items that play the same slot, so a take picked for one changes them too. */
+export function sharesTake(doc: Timeline | null | undefined, item: TimelineItem): TimelineItem[] {
+  const slot = 'slot' in item ? item.slot : null
+  return slot ? allItems(doc).filter(i => i.id !== item.id && 'slot' in i && i.slot === slot) : []
+}
+
 // ---- cuts --------------------------------------------------------------------------------
 
 /** Where the main track changes shot, with the start and the end. */
@@ -158,10 +177,10 @@ export function snapToFrame(t: number, fps: number): number {
   return r6(Math.round(t * f) / f)
 }
 
-/** The start of the frame on screen at time t. */
+/** The start of the frame on screen at time t. Times come rounded to a microsecond, so one that is a hair under a frame is on it. */
 export function frameFloor(t: number, fps: number): number {
   const f = fps > 0 ? fps : 24
-  return r6(Math.floor(t * f + EPS) / f)
+  return r6(Math.floor(t * f + 1e-3) / f)
 }
 
 /** One frame earlier or later than the frame t is in. */

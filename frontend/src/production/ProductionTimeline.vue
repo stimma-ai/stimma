@@ -1,16 +1,11 @@
 <template>
-  <div class="flex min-w-0 select-none" data-testid="production-timeline">
-    <!-- Zoom: the scale stays put while editing; Fit shows the whole video again. -->
-    <div class="flex flex-none flex-col items-center gap-0.5 pr-1 pt-0.5">
-      <IconButton title="Zoom in" aria-label="Zoom in" :disabled="pps >= maxPps - 1e-6" @click="zoomBy(1.6)">
-        <MagnifyingGlassPlusIcon class="h-icon-nav w-icon-nav" />
-      </IconButton>
-      <IconButton title="Zoom out" aria-label="Zoom out" :disabled="pps <= minPps + 1e-6" @click="zoomBy(1 / 1.6)">
-        <MagnifyingGlassMinusIcon class="h-icon-nav w-icon-nav" />
-      </IconButton>
-      <IconButton title="Show the whole video" aria-label="Fit" data-testid="production-fit" @click="fitAll">
-        <ArrowsPointingInIcon class="h-icon-nav w-icon-nav" />
-      </IconButton>
+  <div class="flex min-w-0 select-none gap-1.5" data-testid="production-timeline">
+    <!-- What each track holds. -->
+    <div class="flex w-6 flex-none flex-col items-center gap-1 text-content-tertiary" aria-hidden="true">
+      <div class="flex-none" :style="{ height: RULER + 'px' }" />
+      <div v-for="lane in lanes" :key="lane.id" class="flex w-full flex-none items-center justify-center" :style="{ height: lane.height + 'px' }" :title="lane.name">
+        <component :is="lane.icon" class="h-icon-nav w-icon-nav" />
+      </div>
     </div>
 
     <div
@@ -20,161 +15,180 @@
       @scroll="onScroll"
       @wheel="onWheel"
     >
-      <div class="relative isolate" :style="{ width: innerWidth + 'px' }">
+      <div class="relative isolate flex flex-col gap-1" :style="{ width: innerWidth + 'px' }">
         <!-- Ruler: click or drag to move the playhead. -->
-        <div class="relative h-5 cursor-ew-resize touch-none overflow-hidden" data-testid="production-ruler" @pointerdown="onRulerDown">
+        <div
+          class="relative flex-none cursor-ew-resize touch-none overflow-hidden rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/60"
+          :style="{ height: RULER + 'px' }"
+          role="slider"
+          tabindex="0"
+          aria-label="Position"
+          :aria-valuemin="0"
+          :aria-valuemax="Math.round(duration * 10) / 10"
+          :aria-valuenow="Math.round(state.t * 10) / 10"
+          :aria-valuetext="formatClock(state.t)"
+          data-testid="production-ruler"
+          @pointerdown="onRulerDown"
+        >
+          <i v-for="s in minorTicks" :key="'m' + s" class="absolute bottom-0 h-1 w-px bg-edge-strong/50" :style="{ left: x(s) + 'px' }" />
           <span
             v-for="tick in ticks"
             :key="tick.s"
-            class="absolute top-0 h-5 whitespace-nowrap border-l border-edge-strong/40 pl-1 font-mono text-[10px] leading-5 tabular-nums text-content-muted"
+            class="absolute bottom-0 top-0 whitespace-nowrap border-l border-edge-strong pl-1 font-mono text-[10.5px] leading-4 tabular-nums text-content-tertiary"
             :style="{ left: x(tick.s) + 'px' }"
           >{{ tick.label }}</span>
         </div>
 
-        <div v-if="rows.overlay.length" class="relative mt-1 h-[22px]" data-row="overlay">
-          <button
-            v-for="it in rows.overlay"
-            :key="it.id"
-            type="button"
-            :class="[blockClass(it), 'bg-selection/20']"
-            :style="blockStyle(it)"
-            :title="label(it)"
-            :data-item="it.id"
-            @click="pick(it)"
-          >
-            <span class="truncate px-1.5 text-[10.5px] leading-[22px] text-content">{{ label(it) }}</span>
-            <i v-if="isEdited(it)" class="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-accent-hi" />
-          </button>
-        </div>
+        <!-- One lane per track. An empty stretch of a lane moves the playhead, like the ruler. -->
+        <div
+          v-for="lane in lanes"
+          :key="lane.id"
+          class="relative flex-none rounded-md bg-overlay-light"
+          :style="{ height: lane.height + 'px' }"
+          :data-row="lane.id"
+          @pointerdown.self="onRulerDown"
+        >
+          <template v-if="lane.id === 'main'">
+            <button
+              v-for="(it, i) in rows.main"
+              :key="it.id"
+              type="button"
+              class="flex flex-col"
+              :class="[
+                blockClass(it),
+                drag?.kind === 'move' && drag.id === it.id ? 'cursor-grabbing opacity-80 shadow-lg' : 'cursor-pointer',
+              ]"
+              :style="[blockStyle(it), { zIndex: drag?.kind === 'move' && drag.id === it.id ? 150 : isSelected(it) ? 100 : i + 1 }]"
+              :title="`${label(it)} · ${formatSeconds(place(it).duration)}`"
+              :aria-pressed="isSelected(it)"
+              :data-item="it.id"
+              @pointerdown="onBodyDown($event, it)"
+              @click="onBodyClick(it)"
+              @contextmenu.prevent.stop="openMenu($event, it)"
+            >
+              <span class="flex w-full flex-none items-center gap-1.5 overflow-hidden text-[11px] font-medium" :class="barClass(it)" :style="barStyle(it, i)" data-bar>
+                <span class="min-w-0 truncate">{{ label(it) }}</span>
+                <span v-if="takeCount(it) > 1 && place(it).duration * pps > 110" class="flex flex-none items-center gap-0.5 font-mono text-[10px] tabular-nums opacity-80" :title="`Take ${takeNumber(it)} of ${takeCount(it)}`" data-takes>
+                  <Square2StackIcon class="h-3 w-3" />{{ takeNumber(it) }}/{{ takeCount(it) }}
+                </span>
+                <i v-if="isEdited(it)" class="h-1.5 w-1.5 flex-none rounded-full" :class="isSelected(it) ? 'bg-accent-on' : 'bg-accent-hi'" title="Changed by hand" />
+                <span class="ml-auto flex-none font-mono text-[10px] font-normal tabular-nums opacity-70" :class="place(it).duration * pps < 130 ? 'hidden' : ''">{{ formatSeconds(place(it).duration) }}</span>
+              </span>
+              <span class="relative w-full flex-1 overflow-hidden" :style="mainBackground(it)">
+                <!-- Frames along the shot, from where its window starts. -->
+                <span v-if="tiles(it).length" class="pointer-events-none absolute inset-0 flex overflow-hidden" aria-hidden="true">
+                  <span v-for="(tile, j) in tiles(it)" :key="j" class="h-full flex-none" :style="tile" />
+                </span>
+                <!-- The last frame held past the end of the clip. -->
+                <span
+                  v-if="frozen(it) > 0"
+                  class="pointer-events-none absolute inset-y-0 right-0 bg-[repeating-linear-gradient(135deg,rgb(var(--color-matte-rgb)/0.6)_0_3px,transparent_3px_7px)]"
+                  :style="{ width: Math.min(frozen(it) * pps, place(it).duration * pps) + 'px' }"
+                  data-frozen
+                />
+              </span>
+              <!-- Above the frames, or they would cover it. -->
+              <i v-if="isSelected(it)" class="pointer-events-none absolute inset-0 rounded-md border-2 border-selection" data-selected />
+            </button>
 
-        <div class="relative mt-1 h-12 coarse:h-14" data-row="main">
-          <button
-            v-for="(it, i) in rows.main"
-            :key="it.id"
-            type="button"
-            :class="[
-              blockClass(it),
-              drag?.id === it.id ? 'ring-2 ring-inset ring-content' : '',
-              drag?.kind === 'move' && drag.id === it.id ? 'cursor-grabbing opacity-80 shadow-lg' : 'cursor-pointer',
-            ]"
-            :style="[blockStyle(it), { zIndex: drag?.kind === 'move' && drag.id === it.id ? 150 : i + 1 }, mainBackground(it)]"
-            :title="`${label(it)} · ${formatSeconds(place(it).duration)}`"
-            :data-item="it.id"
-            @pointerdown="onBodyDown($event, it)"
-            @click="onBodyClick(it)"
-          >
-            <!-- Frames along the shot, from where its window starts. -->
-            <span v-if="tiles(it).length" class="pointer-events-none absolute inset-0 flex overflow-hidden" aria-hidden="true">
-              <span v-for="(tile, j) in tiles(it)" :key="j" class="h-full flex-none" :style="tile" />
-            </span>
-            <!-- The last frame held past the end of the clip. -->
-            <span
-              v-if="frozen(it) > 0"
-              class="pointer-events-none absolute inset-y-0 right-0 bg-[repeating-linear-gradient(135deg,rgb(var(--color-matte-rgb)/0.6)_0_3px,transparent_3px_7px)]"
-              :style="{ width: Math.min(frozen(it) * pps, place(it).duration * pps) + 'px' }"
-              data-frozen
-            />
-            <span class="absolute bottom-1 left-1 max-w-[calc(100%-8px)] truncate rounded bg-matte/75 px-1 text-[10.5px] leading-4 text-content">{{ label(it) }}</span>
-            <i v-if="isEdited(it)" class="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-accent-hi" />
-          </button>
-
-          <!-- Where a dragged shot will land. -->
-          <i
-            v-if="drag?.kind === 'move' && drag.order"
-            class="pointer-events-none absolute -bottom-0.5 -top-0.5 w-0.5 -translate-x-1/2 rounded-full bg-selection"
-            :style="{ left: x(drag.layout.at[drag.id]?.start ?? 0) + 'px', zIndex: 260 }"
-            data-testid="production-insert"
-          />
-
-          <!-- Two handles at every join: the end of the shot going out, the start of the one coming in. -->
-          <span
-            v-for="h in handles"
-            :key="h.key"
-            class="group absolute inset-y-0 flex cursor-ew-resize touch-none coarse:hidden"
-            :class="h.side === 'end' ? 'justify-end' : 'justify-start'"
-            :style="{ left: h.left + 'px', width: h.width + 'px', zIndex: 210 }"
-            :title="h.side === 'end' ? `End of ${h.label}` : `Start of ${h.label}`"
-            :data-edge="h.side"
-            :data-edge-of="h.id"
-            @pointerdown="onTrimDown($event, h.id, h.side)"
-            @click.stop
-          >
+            <!-- Where a dragged shot will land. -->
             <i
-              class="my-1 w-[3px] rounded-full transition-colors duration-150"
-              :class="drag?.kind === 'trim' && drag.id === h.id && drag.side === h.side ? 'bg-content' : 'bg-transparent group-hover:bg-content/70'"
+              v-if="drag?.kind === 'move' && drag.order"
+              class="pointer-events-none absolute -bottom-1 -top-1 w-1 -translate-x-1/2 rounded-full bg-selection"
+              :style="{ left: x(drag.layout.at[drag.id]?.start ?? 0) + 'px', zIndex: 260 }"
+              data-testid="production-insert"
             />
-          </span>
 
-          <!-- Transitions: each drawn over its join, as long as it lasts. Cuts are a dot. -->
-          <button
-            v-for="m in markers"
-            :key="'join-' + m.id"
-            type="button"
-            class="absolute top-0 h-2.5 rounded-full border border-matte transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
-            :class="[
-              m.kind === 'cut' ? 'w-2.5 -translate-x-1/2 bg-surface-hover hover:bg-surface-active'
-              : m.kind === 'dip' ? 'bg-gradient-to-r from-content/80 via-matte to-content/80 hover:from-content hover:to-content'
-              : m.kind === 'wipe' ? 'bg-content/80 hover:bg-content'
-              : 'bg-gradient-to-r from-content/30 to-content/90 hover:to-content',
-              state.selected === m.id && state.focus === 'transition' ? 'ring-2 ring-selection' : '',
-            ]"
-            :style="{ left: m.left + 'px', width: m.kind === 'cut' ? undefined : m.width + 'px', zIndex: 220 }"
-            :title="m.title"
-            :aria-label="m.title"
-            :data-join="m.id"
-            :data-kind="m.kind"
-            @click.stop="pick(byId[m.id], 'transition')"
-          />
-
-          <!-- What the drag does, at the edge being dragged. -->
-          <span
-            v-if="readout"
-            class="pointer-events-none absolute top-3 whitespace-nowrap rounded bg-matte/90 px-1.5 font-mono text-[10.5px] leading-4 tabular-nums text-content"
-            :style="readout.style"
-            data-testid="production-readout"
-          >{{ readout.text }}</span>
-        </div>
-
-        <div v-if="rows.text.length" class="relative mt-1 h-[22px]" data-row="text">
-          <button
-            v-for="it in rows.text"
-            :key="it.id"
-            type="button"
-            :class="[blockClass(it), 'bg-overlay-medium']"
-            :style="blockStyle(it)"
-            :title="label(it)"
-            :data-item="it.id"
-            @click="pick(it)"
-          >
-            <span class="truncate px-1.5 text-[10.5px] leading-[22px] text-content">{{ label(it) }}</span>
-            <i v-if="isEdited(it)" class="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-accent-hi" />
-          </button>
-        </div>
-
-        <div v-if="rows.audio.length" class="relative mt-1 h-7" data-row="audio">
-          <button
-            v-for="it in rows.audio"
-            :key="it.id"
-            type="button"
-            :class="[blockClass(it), 'bg-accent/15']"
-            :style="blockStyle(it)"
-            :title="label(it)"
-            :data-item="it.id"
-            @click="pick(it)"
-          >
-            <svg v-if="wave(it)" class="pointer-events-none absolute inset-0 h-full w-full text-accent/60" :viewBox="`0 0 ${wave(it)!.w} 28`" preserveAspectRatio="none" aria-hidden="true" data-wave>
-              <path :d="wave(it)!.d" stroke="currentColor" stroke-width="1.5" fill="none" />
+            <!-- Each transition, over the stretch both shots are on screen. -->
+            <svg
+              v-for="m in spans"
+              :key="'span-' + m.id"
+              class="pointer-events-none absolute bottom-0 overflow-visible"
+              :class="joinSelected(m.id) ? 'text-selection' : 'text-content'"
+              :style="{ left: m.left + 'px', width: m.width + 'px', top: BAR + 'px', height: frameHeight + 'px', zIndex: 205 }"
+              viewBox="0 0 10 10"
+              preserveAspectRatio="none"
+              aria-hidden="true"
+              :data-join-span="m.id"
+            >
+              <rect width="10" height="10" fill="rgb(var(--color-matte-rgb))" fill-opacity="0.45" />
+              <path :d="JOIN_SHAPES[m.kind]" fill="currentColor" fill-opacity="0.35" />
+              <rect width="10" height="10" fill="none" stroke="currentColor" stroke-opacity="0.9" stroke-width="1" vector-effect="non-scaling-stroke" />
             </svg>
-            <span class="relative flex items-center gap-1 truncate px-1.5 text-[10.5px] leading-7 text-content">
-              <MusicalNoteIcon class="h-icon-inline w-icon-inline flex-none text-content-secondary" />
-              <span class="truncate">{{ label(it) }}</span>
+
+            <!-- Two handles at every join: the end of the shot going out, the start of the one coming in. The selected shot shows its own. -->
+            <span
+              v-for="h in handles"
+              :key="h.key"
+              class="group absolute inset-y-0 flex cursor-ew-resize touch-none coarse:hidden"
+              :class="h.side === 'end' ? 'justify-end' : 'justify-start'"
+              :style="{ left: h.left + 'px', width: h.width + 'px', zIndex: 210 }"
+              :title="h.side === 'end' ? `End of ${h.label}` : `Start of ${h.label}`"
+              :data-edge="h.side"
+              :data-edge-of="h.id"
+              @pointerdown="onTrimDown($event, h.id, h.side)"
+              @click.stop
+            >
+              <i
+                class="flex h-full items-center justify-center transition-colors duration-150"
+                :class="gripClass(h)"
+              ><b class="h-4 w-0.5 rounded-full" :class="gripShown(h) ? 'bg-accent-on' : 'bg-transparent'" /></i>
             </span>
-            <i v-if="isEdited(it)" class="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-accent-hi" />
-          </button>
+
+            <!-- The transition at each join: click to change it. -->
+            <button
+              v-for="m in markers"
+              :key="'join-' + m.id"
+              type="button"
+              class="absolute bottom-1 flex h-[18px] w-[18px] -translate-x-1/2 items-center justify-center rounded border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 coarse:h-7 coarse:w-7"
+              :class="joinSelected(m.id) ? 'border-selection bg-selection text-accent-on' : ['border-edge-strong bg-surface hover:bg-surface-hover hover:text-content', m.kind === 'cut' ? 'text-content-muted' : 'text-content']"
+              :style="{ left: m.at + 'px', zIndex: 220 }"
+              :title="m.title"
+              :aria-label="m.title"
+              :aria-pressed="joinSelected(m.id)"
+              :data-join="m.id"
+              :data-kind="m.kind"
+              @click.stop="pick(byId[m.id], 'transition')"
+            >
+              <svg viewBox="0 0 10 10" class="h-2.5 w-2.5" aria-hidden="true"><path :d="JOIN_SHAPES[m.kind]" fill="currentColor" /></svg>
+            </button>
+
+            <!-- What the drag does, at the edge being dragged. -->
+            <span
+              v-if="readout"
+              class="pointer-events-none absolute whitespace-nowrap rounded bg-matte px-1.5 font-mono text-[11px] leading-5 tabular-nums text-content"
+              :style="[readout.style, { top: BAR + 6 + 'px' }]"
+              data-testid="production-readout"
+            >{{ readout.text }}</span>
+          </template>
+
+          <template v-else>
+            <button
+              v-for="it in lane.items"
+              :key="it.id"
+              type="button"
+              :class="[blockClass(it), isSelected(it) ? 'bg-selection text-accent-on' : lane.id === 'audio' ? 'bg-accent/25 text-content hover:bg-accent/35' : 'bg-surface-active/70 text-content hover:bg-surface-active']"
+              :style="[blockStyle(it), { zIndex: isSelected(it) ? 100 : 1 }]"
+              :title="label(it)"
+              :aria-pressed="isSelected(it)"
+              :data-item="it.id"
+              @click="pick(it)"
+              @contextmenu.prevent.stop="openMenu($event, it)"
+            >
+              <svg v-if="wave(it)" class="pointer-events-none absolute inset-0 h-full w-full" :class="isSelected(it) ? 'text-accent-on/50' : 'text-accent/60'" :viewBox="`0 0 ${wave(it)!.w} 28`" preserveAspectRatio="none" aria-hidden="true" data-wave>
+                <path :d="wave(it)!.d" stroke="currentColor" stroke-width="1.5" fill="none" />
+              </svg>
+              <span class="relative flex h-full items-center gap-1.5 px-2 text-[11px] font-medium">
+                <span class="truncate">{{ label(it) }}</span>
+                <i v-if="isEdited(it)" class="h-1.5 w-1.5 flex-none rounded-full" :class="isSelected(it) ? 'bg-accent-on' : 'bg-accent-hi'" title="Changed by hand" />
+              </span>
+            </button>
+          </template>
         </div>
 
-        <div class="pointer-events-none absolute inset-y-0 w-px bg-content" :style="{ left: x(state.t) + 'px', zIndex: 300 }" data-testid="production-playhead">
-          <i class="absolute -left-[3px] top-0 h-[7px] w-[7px] rounded-full bg-content" />
+        <!-- The playhead: a flag in the ruler and a line down every track. -->
+        <div class="pointer-events-none absolute inset-y-0 w-0.5 -translate-x-1/2 bg-content shadow-[0_0_0_1px_rgb(var(--color-matte-rgb)/0.7)]" :style="{ left: x(state.t) + 'px', zIndex: 300 }" data-testid="production-playhead">
+          <svg viewBox="0 0 12 14" class="absolute left-1/2 top-0 h-3.5 w-3 -translate-x-1/2 text-content" aria-hidden="true"><path d="M1 0h10a1 1 0 0 1 1 1v7l-6 6-6-6V1a1 1 0 0 1 1-1z" fill="currentColor" /></svg>
         </div>
       </div>
     </div>
@@ -187,12 +201,12 @@
 // rest of the video following live and the picture showing the edge frame;
 // dragging a shot's body moves it along the main track.
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
-import { ArrowsPointingInIcon, MagnifyingGlassMinusIcon, MagnifyingGlassPlusIcon, MusicalNoteIcon } from '@heroicons/vue/24/outline'
-import IconButton from '../components/ui/IconButton.vue'
+import { FilmIcon, MusicalNoteIcon, Square2StackIcon, Square3Stack3DIcon } from '@heroicons/vue/24/outline'
 import { useMediaApi } from '../composables/useMediaApi'
+import TextIcon from './TextIcon.vue'
 import type { AudioItem, Override, OverrideKey, TimelineItem, VisualItem } from './types'
 import {
-  dropIndex, formatSeconds, frameFloor, isEdited, itemLabel, moveTo, planTrim, previewLayout, rowsOf, rulerLabel, rulerStep,
+  dropIndex, formatClock, formatSeconds, frameFloor, isEdited, itemLabel, moveTo, planTrim, previewLayout, rowsOf, rulerLabel, rulerStep,
   sourceTime, transitionOf, type Layout, type Side, type TrimPlan,
 } from './timeline'
 import { setOverride } from './edits'
@@ -200,9 +214,17 @@ import { framesUrl } from './api'
 import { Player } from './player'
 import { useEditor } from './useProductionEditor'
 
+const props = withDefaults(defineProps<{
+  /** There is height to spare: the shots' frames are drawn larger. */
+  tall?: boolean
+}>(), { tall: false })
+const emit = defineEmits<{ menu: [at: { x: number; y: number; id: string }] }>()
+
 const PAD = 8
-const HANDLE = 8
-const ROW = 48
+const HANDLE = 10
+const RULER = 24
+/** The bar with a shot's name, over its frames. */
+const BAR = 18
 const SNAP_PX = 6
 const editor = useEditor()
 const state = editor.state
@@ -212,6 +234,14 @@ const { getThumbnailUrl } = useMediaApi()
 const scrollerRef = ref<HTMLElement | null>(null)
 const viewWidth = ref(300)
 const rows = computed(() => rowsOf(state.timeline))
+const frameHeight = computed(() => (props.tall ? 64 : 44))
+/** The tracks in use, top layer first, as they are stacked in the picture; sound last. */
+const lanes = computed(() => [
+  { id: 'text', name: 'Text', icon: TextIcon, height: props.tall ? 26 : 22, items: rows.value.text },
+  { id: 'overlay', name: 'Picture on top', icon: Square3Stack3DIcon, height: props.tall ? 26 : 22, items: rows.value.overlay as TimelineItem[] },
+  { id: 'main', name: 'Shots', icon: FilmIcon, height: BAR + frameHeight.value, items: rows.value.main as TimelineItem[] },
+  { id: 'audio', name: 'Sound', icon: MusicalNoteIcon, height: props.tall ? 34 : 28, items: rows.value.audio as TimelineItem[] },
+].filter(l => l.items.length > 0))
 const byId = computed<Record<string, TimelineItem>>(() => Object.fromEntries(rows.value.main.map(m => [m.id, m])))
 const fps = computed(() => state.timeline?.fps || 24)
 const duration = computed(() => Math.max(0.1, state.timeline?.duration || 0.1))
@@ -316,6 +346,22 @@ const ticks = computed(() => {
   return out
 })
 
+/** Small marks between the labels, where they have room. */
+const minorTicks = computed(() => {
+  const step = rulerStep(pps.value)
+  const minor = step / 5
+  if (minor * pps.value < 7) return []
+  const out: number[] = []
+  for (let i = 0; i * minor <= shownDuration.value + 1e-6 && i < 2000; i++) if (i % 5) out.push(Math.round(i * minor * 1000) / 1000)
+  return out
+})
+
+defineExpose({
+  zoomBy, fitAll,
+  canZoomIn: computed(() => pps.value < maxPps.value - 1e-6),
+  canZoomOut: computed(() => pps.value > minPps.value + 1e-6),
+})
+
 // Keep the playhead in view while playing.
 watch(() => state.t, (t) => {
   const el = scrollerRef.value
@@ -332,6 +378,7 @@ function timeAt(clientX: number) {
   return (clientX - r.left + el.scrollLeft - PAD) / pps.value
 }
 function onRulerDown(e: PointerEvent) {
+  if (e.button !== 0) return
   const target = e.currentTarget as HTMLElement
   target.setPointerCapture?.(e.pointerId)
   editor.seek(timeAt(e.clientX))
@@ -477,7 +524,10 @@ function onBodyDown(e: PointerEvent, it: TimelineItem) {
   listen(target, e.pointerId, ev => {
     const dx = ev.clientX + el.scrollLeft - x0
     if (!drag.value && Math.abs(dx) < 4) return
-    if (!drag.value) editor.player.value?.pause()
+    if (!drag.value) {
+      editor.player.value?.pause()
+      editor.select(it.id)
+    }
     // Near either end of the strip, it scrolls along.
     const r = el.getBoundingClientRect()
     if (ev.clientX > r.right - 24) el.scrollLeft += 8
@@ -494,6 +544,7 @@ function onBodyDown(e: PointerEvent, it: TimelineItem) {
     swallowClick()
     editor.select(it.id)
     if (d.order) editor.moveItem(it.id, d.index)
+    else editor.revealItem(it.id)
   })
 }
 function onBodyClick(it: TimelineItem) {
@@ -503,16 +554,61 @@ function onBodyClick(it: TimelineItem) {
 // ---- drawing --------------------------------------------------------------------------
 
 const label = (it: TimelineItem) => itemLabel(it)
+const isSelected = (it: TimelineItem) => state.selected === it.id && state.focus !== 'transition'
+const joinSelected = (id: string) => state.selected === id && state.focus === 'transition'
+const takesOf = (it: TimelineItem) => ('slot' in it && it.slot ? state.timeline?.slots?.[it.slot]?.takes || [] : [])
+const takeCount = (it: TimelineItem) => takesOf(it).length
+const takeNumber = (it: TimelineItem) => takesOf(it).findIndex(t => 'take' in it && t.id === it.take) + 1
+
+/** The marks for a join, on a 10×10 field: drawn small on its button and stretched over the time it takes. */
+const JOIN_SHAPES: Record<string, string> = {
+  cut: 'M0 0H4V10H0ZM6 0H10V10H6Z',
+  dissolve: 'M0 0L5 5L0 10ZM10 0L5 5L10 10Z',
+  wipe: 'M0 0H10L0 10Z',
+  dip: 'M0 0L5 10L10 0Z',
+}
+
+function openMenu(e: MouseEvent, it: TimelineItem) {
+  editor.select(it.id)
+  editor.revealItem(it.id)
+  emit('menu', { x: e.clientX, y: e.clientY, id: it.id })
+}
 function blockStyle(it: TimelineItem) {
   const s = place(it)
   return { left: `${x(s.start)}px`, width: `${Math.max(3, s.duration * pps.value)}px` }
 }
 function blockClass(it: TimelineItem) {
   return [
-    'absolute inset-y-0 overflow-hidden rounded-media text-left transition-[box-shadow] duration-150',
-    'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/60',
-    state.selected === it.id && state.focus !== 'transition' ? 'ring-2 ring-inset ring-selection' : 'shadow-[inset_0_0_0_1px_rgb(var(--color-matte-rgb))]',
+    'absolute inset-y-0 overflow-hidden rounded-md text-left transition-colors duration-150',
+    'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent',
+    isSelected(it) ? '' : 'shadow-[inset_0_0_0_1px_rgb(var(--color-matte-rgb)/0.6)]',
   ]
+}
+function barClass(it: TimelineItem) {
+  return isSelected(it) ? 'bg-selection text-accent-on' : 'bg-surface-hover text-content'
+}
+/** A name keeps clear of the grips, and of the part of the bar a neighbor lies over. */
+function barStyle(it: TimelineItem, i: number) {
+  const main = rows.value.main
+  const p = place(it)
+  const over = (n: TimelineItem | undefined, side: Side) => {
+    if (!n) return 0
+    const q = place(n)
+    const px = side === 'start' ? q.start + q.duration - p.start : p.start + p.duration - q.start
+    // The selected shot is on top; between two others, the later one is.
+    return isSelected(n) || side === 'end' ? Math.max(0, px * pps.value) : 0
+  }
+  const own = isSelected(it)
+  const pad = (n: TimelineItem | undefined, side: Side) => `${own ? HANDLE + 4 : 6 + over(n, side)}px`
+  return { height: `${BAR}px`, paddingLeft: pad(main[i - 1], 'start'), paddingRight: pad(main[i + 1], 'end') }
+}
+type Handle = { id: string; side: Side }
+const dragging = (h: Handle) => drag.value?.kind === 'trim' && drag.value.id === h.id && drag.value.side === h.side
+const gripShown = (h: Handle) => dragging(h) || (state.selected === h.id && state.focus !== 'transition')
+function gripClass(h: Handle) {
+  const round = h.side === 'end' ? 'rounded-r-md' : 'rounded-l-md'
+  if (gripShown(h)) return ['w-full bg-selection', round]
+  return ['w-1 bg-transparent group-hover:bg-content/80', round]
 }
 function mainBackground(it: TimelineItem) {
   if (it.kind === 'card') return { background: it.color || '#000' }
@@ -558,6 +654,7 @@ watch(() => rows.value.main, (main) => {
 }, { immediate: true })
 
 function tiles(it: TimelineItem): Array<Record<string, string>> {
+  const ROW = frameHeight.value
   if (it.kind !== 'clip' || it.hold || !spriteOk(it.media_id) || !it.media_duration) return []
   const doc = state.timeline!
   const mw = it.media_width || doc.slots?.[it.slot]?.takes?.find(t => t.id === it.take)?.width || doc.width
@@ -622,6 +719,11 @@ function wave(it: TimelineItem): { w: number; d: string } | null {
   return { w, d: parts.join('') }
 }
 
+/** Where two close edges part their handles: at the selected shot's own edge, else halfway. */
+function joinAt(out: TimelineItem, into: TimelineItem, end: number, start: number) {
+  return isSelected(out) ? end : isSelected(into) ? start : (start + end) / 2
+}
+
 /** The grab areas at each join, kept apart where shots overlap by little or nothing. */
 const handles = computed(() => {
   const main = rows.value.main
@@ -636,33 +738,35 @@ const handles = computed(() => {
     // Start: at a join where the two edges are close, it sits just after the join's middle.
     if (prev) {
       const pe = x(place(prev).start + place(prev).duration)
-      const c = pe - start < HANDLE * 2 ? (start + pe) / 2 : start
+      const c = pe - start < HANDLE * 2 ? joinAt(prev, it, pe, start) : start
       out.push({ key: `${it.id}:start`, id: it.id, side: 'start', left: c, width: narrow, label: label(it) })
     } else out.push({ key: `${it.id}:start`, id: it.id, side: 'start', left: start, width: narrow, label: label(it) })
     if (next) {
       const ns = x(place(next).start)
-      const c = end - ns < HANDLE * 2 ? (ns + end) / 2 : end
+      const c = end - ns < HANDLE * 2 ? joinAt(it, next, end, ns) : end
       out.push({ key: `${it.id}:end`, id: it.id, side: 'end', left: c - narrow, width: narrow, label: label(it) })
     } else out.push({ key: `${it.id}:end`, id: it.id, side: 'end', left: end - narrow, width: narrow, label: label(it) })
   })
   return out
 })
 
-/** Each join's transition, drawn over the time it takes. */
+/** Each join's transition: where its button sits and the time it takes. */
 const markers = computed(() => {
   const d = drag.value
   const main = rows.value.main
+  // On the way to another place, the joins are in flux.
+  if (d?.kind === 'move') return []
   return main.slice(1).map(it => {
     const p = place(it)
     const tr = d && d.kind === 'trim' ? (d.layout.main.find(m => m.id === it.id)?.transition || transitionOf(it)) : transitionOf(it)
     const kinds: Record<string, string> = { cut: 'Cut', dissolve: 'Dissolve', wipe: 'Wipe', dip: 'Dip' }
-    const title = tr.kind === 'cut' ? `Into ${label(it)}` : `${kinds[tr.kind]} into ${label(it)}, ${formatSeconds(tr.duration)}`
-    if (tr.kind === 'cut') return { id: it.id, kind: tr.kind, left: x(p.start), width: 10, title }
+    const title = tr.kind === 'cut' ? `Cut into ${label(it)}` : `${kinds[tr.kind]} into ${label(it)}, ${formatSeconds(tr.duration)}`
+    if (tr.kind === 'cut') return { id: it.id, kind: tr.kind, at: x(p.start), left: x(p.start), width: 0, title }
     const [a, b] = tr.kind === 'dip' ? [p.start - tr.duration / 2, p.start + tr.duration / 2] : [p.start, p.start + tr.duration]
-    const width = Math.max(10, (b - a) * pps.value)
-    return { id: it.id, kind: tr.kind, left: x((a + b) / 2) - width / 2, width, title }
+    return { id: it.id, kind: tr.kind, at: x((a + b) / 2), left: x(a), width: (b - a) * pps.value, title }
   })
 })
+const spans = computed(() => markers.value.filter(m => m.width > 0))
 
 const readout = computed(() => {
   const d = drag.value
