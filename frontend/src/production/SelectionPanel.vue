@@ -311,8 +311,13 @@ function setMute(value: boolean) {
 function pickTake(takeId: string) {
   const i = it.value
   const s = i && 'slot' in i ? i.slot : null
-  if (!i || !s || slot.value?.chosen === takeId) return
-  editor.edit(e => chooseTake(e, s, takeId), { reveal: i.id })
+  if (!i || !s) return
+  // Playing, a take is seen from its start, the current one too; stopped, the playhead stays put.
+  if (slot.value?.chosen === takeId) {
+    if (state.playing) editor.playFrom(i.id)
+    return
+  }
+  editor.edit(e => chooseTake(e, s, takeId), { reveal: i.id, replay: i.id })
 }
 
 function openMenu(e: MouseEvent) {

@@ -528,6 +528,28 @@ test('the panel is about the shot on screen, and its block is plainly marked', {
   assert.equal(calls.draftPuts.length, 0)
 })
 
+test('while playing, a picked take plays from its start', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t)
+  const pause = page.getByRole('button', { name: 'Pause' })
+  await seekTo(page, 2)
+  await page.getByRole('button', { name: 'Play', exact: true }).click()
+  await expect.poll(() => timeNow(page)).toBeGreaterThan(2.4)
+  await page.locator('[data-take="a2"]').click()
+  await expect.poll(() => lastEdits(calls).takes.arrive).toBe('a2')
+  // Back to the shot's start at 1 s, and on from there, in the new take.
+  await expect.poll(() => timeNow(page), { intervals: [30] }).toBeLessThan(1.8)
+  assert.ok(await timeNow(page) >= ARRIVE_START)
+  await expect(pause).toBeVisible()
+  await expect.poll(() => timeNow(page)).toBeGreaterThan(1.9)
+  assert.ok(near(await colorAt(page), COLORS[12]))
+  // The take that is already playing starts over too, and nothing is edited.
+  const n = calls.timeline.length
+  await page.locator('[data-take="a2"]').click()
+  await expect.poll(() => timeNow(page), { intervals: [30] }).toBeLessThan(1.6)
+  await expect(pause).toBeVisible()
+  assert.equal(calls.timeline.length, n)
+})
+
 test('a slider in the panel edits, and undo works right after it', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
   const { page, calls } = await boot(t)
   await page.locator('[data-item="arrive"]').click()

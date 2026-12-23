@@ -114,12 +114,24 @@ export function createProductionEditor(opts: EditorOptions) {
       p.setTimeline(doc)
       if (!p.playing) p.seek(state.t)
     }
-    if (reveal) {
+    const from = replay
+    replay = null
+    if (from && state.playing) {
+      reveal = null
+      playFrom(from)
+    } else if (reveal) {
       const id = reveal
       reveal = null
       revealItem(id)
     } else if (!state.playing && state.selected && !onScreen(selectedItem.value)) revealItem(state.selected)
     followPlayhead()
+  }
+
+  /** While playing, go on from an item's start: a take just picked is seen from its beginning. */
+  let replay: string | null = null
+  function playFrom(id: string) {
+    const it = allItems(state.timeline).find(i => i.id === id)
+    if (it) seek(it.start)
   }
 
   /** Bring the playhead into an item, unless it is already there. */
@@ -199,9 +211,10 @@ export function createProductionEditor(opts: EditorOptions) {
   /**
    * Apply one hand edit: instant locally, then the timeline, then the stored
    * draft. Changes with the same `group` in quick succession are one undo
-   * step; `reveal` brings the playhead into that item once the timeline is back.
+   * step; `reveal` brings the playhead into that item once the timeline is back, and
+   * `replay` plays on from its start if the video is playing then.
    */
-  function edit(change: (e: Edits) => Edits, opts: { group?: string; reveal?: string | null } = {}) {
+  function edit(change: (e: Edits) => Edits, opts: { group?: string; reveal?: string | null; replay?: string | null } = {}) {
     const before = state.draft
     const next = change(before)
     if (sameEdits(before, next)) return
@@ -209,6 +222,7 @@ export function createProductionEditor(opts: EditorOptions) {
     commit(next)
     if (editedDuringLoad) editedDuringLoad = change(editedDuringLoad)
     if (opts.reveal) reveal = opts.reveal
+    if (opts.replay) replay = opts.replay
   }
 
   function commit(next: Edits) {
@@ -374,7 +388,7 @@ export function createProductionEditor(opts: EditorOptions) {
 
   return {
     state, session, player, items, selectedItem, dirty, canUndo, canRedo,
-    load, refresh, edit, undo, redo, reset, remove, restore, moveItem, revealItem, saveVersion, dispose, select, seek,
+    load, refresh, edit, undo, redo, reset, remove, restore, moveItem, revealItem, playFrom, saveVersion, dispose, select, seek,
     togglePlayback, setMuted, setLoop, stepFrames, stepSeconds, jumpCut, shuttleBack, stopShuttle, play, pause,
   }
 }
