@@ -1,21 +1,25 @@
 """Face and CLIP similarity for the run_code ``stimma`` SDK.
 
-Library media reads the embeddings background indexing already stored; only
-workspace files and text are embedded live, and never written to the library.
-Every query uses a fresh short-lived session so polling sees the indexer's
-commits and the run's own session transaction is left alone.
+Library media reads the embeddings background indexing already stored. Faces the
+indexer hasn't reached are detected right here and stored, so asking for faces
+never races it. CLIP vectors it hasn't reached are waited for. Workspace files
+and text are embedded live and never written to the library.
+Every query uses a fresh short-lived session so it sees the indexer's commits
+and the run's own session transaction is left alone.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 import numpy as np
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from core.logging import get_logger
@@ -31,12 +35,17 @@ POLL_INTERVAL = 0.5
 # Upper bound on pairwise_similarity targets (N×N comparisons, live embeds).
 MAX_PAIRWISE_TARGETS = 64
 MAX_SEARCH_LIMIT = 500
+# Unscanned library images find_faces_like scans before it searches, newest first.
+MAX_SCAN_BEFORE_SEARCH = 64
+
+# Live face detection. Each inference is already multithreaded, so a big gather
+# queues here instead of starting one inference per image at once.
+_face_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="agent-faces")
 
 _IMAGE_SUFFIXES = {
     ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".heif", ".avif",
 }
 _PHASES = {
-    "face": ("face_detection_status", "face detection"),
     "clip": ("clip_status", "image embedding"),
 }
 
@@ -49,12 +58,13 @@ class _Ref:
     path: Path | None = None
     label: str | None = None  # the path as the caller wrote it
     text: str | None = None
+    entry: Mapping[str, Any] | None = None  # a detect_faces entry with no stored id
 
     def describe(self) -> dict[str, Any]:
         if self.kind == "media":
             return {"media_id": self.media_id}
         if self.kind == "face":
-            return {"face_id": self.face_id}
+            return {"face_id": self.face_id} if self.entry is None else {}
         if self.kind == "path":
             return {"path": self.label}
         return {"text": self.text}
@@ -106,6 +116,8 @@ def _parse_ref(sdk: "StimmaSDK", value: Any, *, kind: str) -> _Ref:
             face_id = value["id"]  # an entry from detect_faces
         if face_id is not None and kind == "face":
             return _Ref("face", face_id=int(face_id))
+        if kind == "face" and "bbox" in value and "embedding" in value:
+            return _Ref("face", entry=value)
         if value.get("media_id") is not None:
             return _Ref("media", media_id=int(value["media_id"]))
         if value.get("path") is not None:
@@ -155,7 +167,7 @@ def _wake_indexer() -> None:
 
 
 async def _wait_until_indexed(
-    sdk: "StimmaSDK", media_id: int, phase: str, *, wait: bool, timeout: float
+    sdk: "StimmaSDK", media_id: int, phase: str, *, timeout: float
 ) -> str:
     """Block until ``phase`` is done for the media; return its final status.
 
@@ -185,11 +197,6 @@ async def _wait_until_indexed(
                 f"Media {media_id} is not indexed by the library (it is a run intermediate "
                 "or deleted). Pass its workspace file path to embed it directly."
             )
-        if not wait:
-            raise RuntimeError(
-                f"{label.capitalize()} is still pending for media {media_id}. "
-                "Try again shortly, or pass wait=True."
-            )
         if not woke:
             _wake_indexer()
             woke = True
@@ -216,12 +223,47 @@ def _face_entry(face: Face) -> dict[str, Any]:
     }
 
 
-async def detect_faces(
-    sdk: "StimmaSDK", media_id: int, *, wait: bool = True, timeout: float = 60
-) -> list[dict[str, Any]]:
-    status = await _wait_until_indexed(sdk, media_id, "face", wait=wait, timeout=timeout)
-    if status == "skipped":
-        return []
+async def _run_face_model(path: Path, settings) -> list[dict[str, Any]]:
+    from face_detection_service import get_face_detection_service
+    from media_scanner import VIDEO_EXTENSIONS
+
+    def detect() -> list[dict[str, Any]]:
+        limits = {"min_confidence": settings.min_confidence, "max_faces": settings.max_faces}
+        service = get_face_detection_service()
+        if path.suffix.lower() not in VIDEO_EXTENSIONS:
+            return service.detect_faces(path, **limits)
+        from utils.video_frames import extract_frame_to_image
+
+        frame = extract_frame_to_image(path)[0]
+        with frame.convert("RGB") as image:
+            return service.detect_faces(image, **limits)
+
+    return await asyncio.get_running_loop().run_in_executor(_face_executor, detect)
+
+
+def _live_entries(detected: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Faces that aren't stored in the library, so they have no id."""
+    entries = []
+    for face in sorted(detected, key=lambda f: -f["confidence"]):
+        bbox = {k: float(v) for k, v in face["bbox"].items()}
+        embedding = face.get("embedding")
+        entries.append({
+            "id": None,
+            "bbox": bbox,
+            "area": bbox["width"] * bbox["height"],
+            "confidence": float(face["confidence"]),
+            "embedding": [float(x) for x in embedding] if embedding is not None else None,
+        })
+    return entries
+
+
+async def _detect_live(path: Path) -> list[dict[str, Any]]:
+    from config import get_settings
+
+    return _live_entries(await _run_face_model(path, get_settings().face_detection))
+
+
+async def _stored_faces(sdk: "StimmaSDK", media_id: int) -> list[dict[str, Any]]:
     async with _sessions(sdk)() as session:
         faces = (await session.execute(
             select(Face).where(Face.media_id == media_id).order_by(Face.confidence.desc())
@@ -238,28 +280,93 @@ async def detect_faces(
     return out
 
 
+async def _media_faces(sdk: "StimmaSDK", media_id: int) -> list[dict[str, Any]] | None:
+    """Every face in a library item, detecting them now if that hasn't happened yet.
+
+    None means the item isn't an image or video. An empty list always means the
+    image was looked at and has no faces.
+    """
+    async with _sessions(sdk)() as session:
+        row = (await session.execute(
+            select(
+                MediaItem.face_detection_status, MediaItem.file_path,
+                MediaItem.ephemeral_run_id, MediaItem.deleted_at,
+            ).where(MediaItem.id == media_id)
+        )).first()
+    if row is None:
+        raise ValueError(f"Media item {media_id} not found")
+    if row.face_detection_status == "completed":
+        return await _stored_faces(sdk, media_id)
+
+    from config import get_settings
+    from config_version import face_detection_version
+    from media_scanner import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, get_file_extension
+
+    path = Path(row.file_path)
+    if get_file_extension(path) not in IMAGE_EXTENSIONS | VIDEO_EXTENSIONS:
+        return None
+    if not path.is_file():
+        raise FileNotFoundError(f"The file for media {media_id} is missing, so its faces can't be read.")
+    settings = get_settings()
+    detected = await _run_face_model(path, settings.face_detection)
+
+    # "skipped" images (run intermediates, contact sheets) stay out of the index.
+    if (
+        row.face_detection_status == "skipped"
+        or row.ephemeral_run_id is not None
+        or row.deleted_at is not None
+    ):
+        return _live_entries(detected)
+
+    from face_index import store_faces
+
+    try:
+        await store_faces(_sessions(sdk), media_id, detected, face_detection_version(settings))
+    except OperationalError as exc:  # busy database: the faces are still good
+        log.warning(f"Could not store faces for media {media_id}: {exc}")
+        return _live_entries(detected)
+    # Read back rather than return ours: the indexer may have stored its own first.
+    return await _stored_faces(sdk, media_id)
+
+
+async def detect_faces(sdk: "StimmaSDK", target: Any) -> list[dict[str, Any]]:
+    ref = _parse_ref(sdk, target, kind="face")
+    if ref.kind == "path":
+        return await _detect_live(ref.path)
+    if ref.kind == "face":
+        raise TypeError("detect_faces takes a media id or a workspace image path, not a face")
+    return await _media_faces(sdk, ref.media_id) or []
+
+
 @dataclass
 class _FaceVector:
     vector: np.ndarray | None
     info: dict[str, Any]  # reference description, plus face_id/bbox/area or error
 
 
-async def _face_vector(sdk: "StimmaSDK", ref: _Ref, *, timeout: float) -> _FaceVector:
+def _largest_face(ref: _Ref, info: dict[str, Any], faces: list[dict[str, Any]]) -> _FaceVector:
+    faces = [f for f in faces if f["embedding"] is not None]
+    if not faces:
+        return _FaceVector(None, {**info, "error": f"No face found in {ref.name()}."})
+    largest = max(faces, key=lambda f: f["area"])
+    if largest["id"] is not None:
+        info = {**info, "face_id": largest["id"]}
+    return _FaceVector(
+        np.asarray(largest["embedding"], dtype=np.float32),
+        {**info, "bbox": largest["bbox"], "area": largest["area"]},
+    )
+
+
+async def _face_vector(sdk: "StimmaSDK", ref: _Ref) -> _FaceVector:
     info = ref.describe()
     if ref.kind == "path":
-        from face_detection_service import get_face_detection_service
+        return _largest_face(ref, info, await _detect_live(ref.path))
 
-        service = get_face_detection_service()
-        detected = await asyncio.to_thread(service.detect_faces, ref.path)
-        detected = [f for f in detected if f.get("embedding") is not None]
-        if not detected:
-            return _FaceVector(None, {**info, "error": f"No face found in {ref.name()}."})
-        largest = max(detected, key=lambda f: f["bbox"]["width"] * f["bbox"]["height"])
-        bbox = {k: float(v) for k, v in largest["bbox"].items()}
-        return _FaceVector(
-            np.asarray(largest["embedding"], dtype=np.float32),
-            {**info, "bbox": bbox, "area": bbox["width"] * bbox["height"]},
-        )
+    if ref.kind == "face" and ref.entry is not None:
+        info = {"bbox": dict(ref.entry["bbox"]), "area": ref.entry.get("area")}
+        if ref.entry["embedding"] is None:
+            return _FaceVector(None, {**info, "error": "That face has no identity embedding."})
+        return _FaceVector(np.asarray(ref.entry["embedding"], dtype=np.float32), info)
 
     if ref.kind == "face":
         async with _sessions(sdk)() as session:
@@ -272,17 +379,10 @@ async def _face_vector(sdk: "StimmaSDK", ref: _Ref, *, timeout: float) -> _FaceV
             return _FaceVector(None, {**info, "error": f"Face {face.id} has no identity embedding."})
         return _FaceVector(embedding, info)
 
-    status = await _wait_until_indexed(sdk, ref.media_id, "face", wait=True, timeout=timeout)
-    if status == "skipped":
+    faces = await _media_faces(sdk, ref.media_id)
+    if faces is None:
         return _FaceVector(None, {**info, "error": f"Media {ref.media_id} is not an image or video."})
-    async with _sessions(sdk)() as session:
-        faces = (await session.execute(
-            select(Face).where(Face.media_id == ref.media_id, Face.auraface_embedding.isnot(None))
-        )).scalars().all()
-    if not faces:
-        return _FaceVector(None, {**info, "error": f"No face found in {ref.name()}."})
-    largest = max(faces, key=lambda f: f.bbox_width * f.bbox_height)
-    return _FaceVector(largest.get_embedding(), {**info, "face_id": largest.id, **_face_entry(largest)})
+    return _largest_face(ref, info, faces)
 
 
 def _cosine(a: np.ndarray, b: np.ndarray) -> float:
@@ -290,9 +390,9 @@ def _cosine(a: np.ndarray, b: np.ndarray) -> float:
     return round(cosine_similarity(a, b), 4)
 
 
-async def face_similarity(sdk: "StimmaSDK", a: Any, b: Any, *, timeout: float = 60) -> dict[str, Any]:
-    fa = await _face_vector(sdk, _parse_ref(sdk, a, kind="face"), timeout=timeout)
-    fb = await _face_vector(sdk, _parse_ref(sdk, b, kind="face"), timeout=timeout)
+async def face_similarity(sdk: "StimmaSDK", a: Any, b: Any) -> dict[str, Any]:
+    fa = await _face_vector(sdk, _parse_ref(sdk, a, kind="face"))
+    fb = await _face_vector(sdk, _parse_ref(sdk, b, kind="face"))
     result: dict[str, Any] = {"similarity": None, "a": fa.info, "b": fb.info}
     errors = [f.info["error"] for f in (fa, fb) if f.vector is None]
     if errors:
@@ -330,9 +430,28 @@ def _unit(vector: np.ndarray) -> np.ndarray:
     return vector / norm if norm else vector
 
 
+async def _scan_before_search(sdk: "StimmaSDK") -> int:
+    """Scan the newest unscanned library images; return how many are left unscanned."""
+    unscanned = (MediaItem.face_detection_status.in_(("pending", "processing")), *_population())
+    async with _sessions(sdk)() as session:
+        media_ids = (await session.execute(
+            select(MediaItem.id).where(*unscanned)
+            .order_by(MediaItem.indexed_date.desc()).limit(MAX_SCAN_BEFORE_SEARCH)
+        )).scalars().all()
+    if not media_ids:
+        return 0
+    results = await asyncio.gather(
+        *(_media_faces(sdk, media_id) for media_id in media_ids), return_exceptions=True
+    )
+    for media_id, outcome in zip(media_ids, results):
+        if isinstance(outcome, Exception):
+            log.warning(f"Could not scan media {media_id} for faces before a search: {outcome}")
+    async with _sessions(sdk)() as session:
+        return (await session.execute(select(func.count(MediaItem.id)).where(*unscanned))).scalar_one()
+
+
 async def find_faces_like(
     sdk: "StimmaSDK", ref: Any, *, limit: int = 50, min_similarity: float | None = None,
-    timeout: float = 60,
 ) -> dict[str, Any]:
     from config import get_settings
     from utils.similarity import DEFAULT_FACE_SIMILARITY_THRESHOLD
@@ -341,12 +460,15 @@ async def find_faces_like(
     threshold = float(min_similarity) if min_similarity is not None else getattr(
         get_settings().face_detection, "similarity_threshold", DEFAULT_FACE_SIMILARITY_THRESHOLD
     )
-    reference = await _face_vector(sdk, _parse_ref(sdk, ref, kind="face"), timeout=timeout)
+    reference = await _face_vector(sdk, _parse_ref(sdk, ref, kind="face"))
     result: dict[str, Any] = {"reference": reference.info, "min_similarity": threshold, "matches": []}
     if reference.vector is None:
         result["error"] = reference.info["error"]
         return result
 
+    not_searched = await _scan_before_search(sdk)
+    if not_searched:
+        result["not_searched"] = not_searched
     exclude_media = reference.info.get("media_id")
     async with _sessions(sdk)() as session:
         rows = (await session.execute(
@@ -412,7 +534,7 @@ async def _clip_vector(sdk: "StimmaSDK", ref: _Ref, *, timeout: float) -> np.nda
     deadline = loop.time() + max(0.0, float(timeout))
     while True:
         remaining = max(0.0, deadline - loop.time())
-        status = await _wait_until_indexed(sdk, ref.media_id, "clip", wait=True, timeout=remaining)
+        status = await _wait_until_indexed(sdk, ref.media_id, "clip", timeout=remaining)
         if status == "skipped":
             raise ValueError(f"Media {ref.media_id} is not an image or video, so it has no CLIP embedding.")
         async with _sessions(sdk)() as session:
@@ -513,7 +635,7 @@ async def pairwise_similarity(
     infos: list[dict[str, Any]] = []
     for target in targets:
         if kind == "face":
-            face = await _face_vector(sdk, _parse_ref(sdk, target, kind="face"), timeout=timeout)
+            face = await _face_vector(sdk, _parse_ref(sdk, target, kind="face"))
             vectors.append(face.vector)
             infos.append(face.info)
         else:

@@ -15,7 +15,6 @@ from database import (
     AssetRevision,
     AssetMarker,
     DeleteOperation,
-    Face,
     Marker,
     MediaItem,
     MediaMarker,
@@ -1848,6 +1847,11 @@ class MediaIngestion:
                 item = result.scalar_one_or_none()
                 if not item or item.face_detection_status == 'processing':
                     return  # Already being processed or deleted
+                if (
+                    item.face_detection_status == 'completed'
+                    and item.face_detection_config_version == current_version
+                ):
+                    return  # An agent asked for these faces first
 
                 file_path = item.file_path
                 file_path_obj = Path(file_path)
@@ -1891,45 +1895,11 @@ class MediaIngestion:
                 if video_frame is not None:
                     video_frame.close()
 
-            # Delete old face detections for this media item
-            async with db.async_session_maker() as session:
-                from sqlalchemy import delete
-                await session.execute(
-                    delete(Face).where(Face.media_id == item_id)
-                )
-                await session.commit()
-
-            # Store new face detections
-            if faces and len(faces) > 0:
-                async with db.async_session_maker() as session:
-                    for face_data in faces:
-                        face = Face(
-                            media_id=item_id,
-                            bbox_x=face_data['bbox']['x'],
-                            bbox_y=face_data['bbox']['y'],
-                            bbox_width=face_data['bbox']['width'],
-                            bbox_height=face_data['bbox']['height'],
-                            confidence=face_data['confidence'],
-                            landmarks=face_data.get('landmarks')
-                        )
-                        # Set embedding if available
-                        if face_data.get('embedding') is not None:
-                            face.set_embedding(face_data['embedding'])
-
-                        session.add(face)
-                    await session.commit()
-
-            # Update result
-            async with db.async_session_maker() as session:
-                result = await session.execute(select(MediaItem).where(MediaItem.id == item_id))
-                item = result.scalar_one_or_none()
-                if item:
-                    item.face_detection_status = 'completed'
-                    item.face_detection_config_version = current_version
-                    item.face_detection_processed_at = datetime.utcnow()
-                    item.face_detection_error = None
-                    await session.commit()
-                    log.debug(f"FACE DETECTION: ✓ {file_path} ({len(faces)} faces)")
+            from face_index import store_faces
+            if await store_faces(db.async_session_maker, item_id, faces, current_version):
+                log.debug(f"FACE DETECTION: ✓ {file_path} ({len(faces)} faces)")
+            else:
+                log.debug(f"FACE DETECTION: {file_path} was already done or removed")
 
         except Exception as e:
             log.error(f"FACE DETECTION: ✗ {file_path}: {e}")
