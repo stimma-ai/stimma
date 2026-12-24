@@ -6,12 +6,13 @@ from datetime import datetime
 import numpy as np
 import pytest
 from PIL import Image
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from agent.v2 import embeddings
 from agent.v2.code_runtime import StimmaSDK
 from clip_service import CLIP_EMBEDDING_DIM, CLIP_MODEL_VERSION
 from database import Asset, AssetRevision, Face, MediaItem
+from face_index import store_faces
 from tests.helpers.media import create_media_item
 
 FACE_DIM = 512
@@ -54,7 +55,7 @@ class _FakeFaces:
         self.faces_by_name = faces_by_name
         self.calls = []
 
-    def detect_faces(self, image):
+    def detect_faces(self, image, **limits):
         self.calls.append(image)
         return self.faces_by_name.get(image.name, [])
 
@@ -110,36 +111,122 @@ async def test_detect_faces_reads_cache_sorted_with_area(db_session, workspace, 
     assert len(faces[0]["embedding"]) == FACE_DIM
 
 
-async def test_detect_faces_waits_for_pending_and_wakes_indexer(db_session, workspace, monkeypatch):
-    woken = asyncio.Event()
-
-    class _Event:
-        def set(self):
-            woken.set()
-
-    monkeypatch.setattr("core.app.get_process_pending_event", lambda: _Event())
+@pytest.mark.parametrize("status", ["pending", "processing", "failed"])
+async def test_detect_faces_scans_what_the_indexer_has_not(db_session, workspace, monkeypatch, status):
+    """No indexer is running here, so only an on-demand scan can answer."""
+    model = _FakeFaces({"a.png": [_detected(_unit(FACE_DIM, (2, 1)), 0.3)]})
+    monkeypatch.setattr("face_detection_service.get_face_detection_service", lambda *a, **k: model)
     async with db_session() as session:
-        item = await create_media_item(session, face_detection_status="pending", materialize_asset=True)
-        media_id = item.id
-
-    async def finish_indexing():
-        await woken.wait()
-        await asyncio.sleep(0.05)
-        async with db_session() as writer:
-            _add_face(writer, media_id, _unit(FACE_DIM, (2, 1)))
-            row = await writer.get(MediaItem, media_id)
-            row.face_detection_status = "completed"
-            await writer.commit()
-
-    async with db_session() as session:
+        item = await create_media_item(
+            session, file_path=workspace / "a.png", face_detection_status=status, materialize_asset=True,
+        )
+        empty = await create_media_item(
+            session, file_path=workspace / "empty.png", face_detection_status=status, materialize_asset=True,
+        )
         sdk = _sdk(session, workspace)
-        with pytest.raises(RuntimeError, match="still pending"):
-            await sdk.detect_faces(media_id, wait=False)
-        indexer = asyncio.create_task(finish_indexing())
-        faces = await sdk.detect_faces(media_id, timeout=5)
-        await indexer
 
-    assert len(faces) == 1
+        faces = await sdk.detect_faces(media_id=item.id, wait=False, timeout=0)
+        assert len(faces) == 1 and faces[0]["id"] is not None
+        assert faces[0]["embedding"][2] == pytest.approx(1.0)
+        assert await sdk.detect_faces(empty.id) == []
+
+        # Stored: asking again reads the same faces without running the model.
+        assert await sdk.detect_faces(item.id) == faces
+        assert await sdk.detect_faces(empty.id) == []
+        assert len(model.calls) == 2
+
+    async with db_session() as check:
+        row = await check.get(MediaItem, item.id)
+        assert row.face_detection_status == "completed"
+        assert row.face_detection_config_version
+
+
+async def test_run_intermediates_have_faces_but_are_not_indexed(db_session, workspace, monkeypatch):
+    person = _unit(FACE_DIM, (3, 1))
+    model = _FakeFaces({"a.png": [_detected(person, 0.3)]})
+    monkeypatch.setattr("face_detection_service.get_face_detection_service", lambda *a, **k: model)
+    async with db_session() as session:
+        item = await create_media_item(
+            session, file_path=workspace / "a.png", face_detection_status="skipped",
+        )
+        item.ephemeral_run_id = "run-1"
+        await session.commit()
+        before = await _row_counts(session)
+        sdk = _sdk(session, workspace)
+
+        [face] = await sdk.detect_faces(item.id)
+        [from_path] = await sdk.detect_faces("a.png")
+        assert face["id"] is None and from_path == face
+        assert (await sdk.face_similarity(face, item.id))["similarity"] == pytest.approx(1.0)
+        assert await _row_counts(session) == before
+
+
+async def test_non_visual_media_has_no_faces(db_session, workspace, monkeypatch):
+    monkeypatch.setattr("face_detection_service.get_face_detection_service", lambda *a, **k: _Forbidden())
+    async with db_session() as session:
+        item = await create_media_item(session, file_format="mp3", face_detection_status="skipped")
+        sdk = _sdk(session, workspace)
+        assert await sdk.detect_faces(item.id) == []
+        assert "not an image" in (await sdk.face_similarity(item.id, item.id))["error"]
+
+
+async def test_first_stored_faces_win(db_session):
+    """The indexer finishing second must not replace faces an agent already holds."""
+    async with db_session() as session:
+        item = await create_media_item(session, face_detection_status="processing", materialize_asset=True)
+
+    first = [_detected(_unit(FACE_DIM, (4, 1)), 0.3)]
+    assert await store_faces(db_session, item.id, first, "v1")
+    async with db_session() as session:
+        face_id = (await session.execute(select(Face.id).where(Face.media_id == item.id))).scalar_one()
+
+    assert not await store_faces(db_session, item.id, first * 2, "v1")
+    async with db_session() as session:
+        assert (await session.execute(select(Face.id).where(Face.media_id == item.id))).scalar_one() == face_id
+
+    # New detection settings do replace them.
+    assert await store_faces(db_session, item.id, first * 2, "v2")
+    async with db_session() as session:
+        assert len((await session.execute(select(Face.id).where(Face.media_id == item.id))).all()) == 2
+
+
+async def test_find_faces_like_scans_fresh_images_first(db_session, workspace, monkeypatch):
+    person = _unit(FACE_DIM, (60, 1))
+    model = _FakeFaces({"a.png": [_detected(person, 0.3)], "b.png": [_detected(person, 0.3)]})
+    monkeypatch.setattr("face_detection_service.get_face_detection_service", lambda *a, **k: model)
+    monkeypatch.setattr(embeddings, "MAX_SCAN_BEFORE_SEARCH", 1)
+    async with db_session() as session:
+        await session.execute(update(MediaItem).values(face_detection_status="completed"))
+        old = await create_media_item(
+            session, file_path=workspace / "empty.png", materialize_asset=True)
+        old.indexed_date = datetime(2020, 1, 1)
+        fresh = await create_media_item(session, file_path=workspace / "b.png", materialize_asset=True)
+        fresh.indexed_date = datetime(2021, 1, 1)
+        # Newer, but neither may take the one scan slot; only the failed image counts as left out.
+        await create_media_item(
+            session, file_path=workspace / "a.png", face_detection_status="failed", materialize_asset=True)
+        await create_media_item(
+            session, file_path=workspace / "s.mp3", file_format="mp3", materialize_asset=True)
+        await session.commit()
+
+        result = await _sdk(session, workspace).find_faces_like("a.png")
+    assert [m["media_id"] for m in result["matches"]] == [fresh.id]
+    assert result["not_searched"] == 2
+
+
+async def test_library_get_says_when_faces_are_not_scanned(db_session, workspace):
+    async with db_session() as session:
+        pending = await create_media_item(session, file_path=workspace / "a.png")
+        done = await create_media_item(
+            session, file_path=workspace / "b.png", face_detection_status="completed")
+        import json
+        from agent.v2.tools.library import get_media_for_workspace
+
+        raw = json.loads(await get_media_for_workspace(session, pending.id, None))
+        assert raw["faces"] is None
+        assert f"detect_faces({pending.id})" in raw["faces_note"]
+        raw = json.loads(await get_media_for_workspace(session, done.id, None))
+        assert raw["faces"] == [] and "faces_note" not in raw
 
 
 async def test_pending_wait_times_out_with_a_way_forward(db_session, workspace):
@@ -342,3 +429,92 @@ def test_similarity_help_lists_every_method():
                  "clip_similarity", "find_similar", "pairwise_similarity"):
         assert f"stimma.{name}(" in group
         assert hasattr(StimmaSDK, name)
+
+
+async def test_indexer_keeps_faces_an_agent_stored_meanwhile(db_session, workspace):
+    """The worker is mid-detection when an agent's own scan of the same image lands."""
+    from types import SimpleNamespace
+
+    from ingestion import MediaIngestion
+
+    async with db_session() as session:
+        item = await create_media_item(session, file_path=workspace / "a.png", materialize_asset=True)
+    loop = asyncio.get_running_loop()
+    found = [_detected(_unit(FACE_DIM, (7, 1)), 0.3)]
+
+    class _SlowModel:
+        calls = 0
+
+        def detect_faces(self, image, **limits):
+            self.calls += 1
+            asyncio.run_coroutine_threadsafe(store_faces(db_session, item.id, found, "v1"), loop).result(10)
+            return found
+
+    async def get_db(_profile_id):
+        return SimpleNamespace(async_session_maker=db_session)
+
+    worker = SimpleNamespace(
+        _get_profile_db=get_db,
+        config_mgr=SimpleNamespace(get_version=lambda _phase: "v1"),
+        settings=SimpleNamespace(face_detection=SimpleNamespace(min_confidence=0.5, max_faces=10)),
+        face_detection_service=_SlowModel(),
+    )
+    await MediaIngestion._process_one_face_detection(worker, "p", item.id)
+    # Selected again from a stale read: already done, so it doesn't run the model.
+    await MediaIngestion._process_one_face_detection(worker, "p", item.id)
+
+    assert worker.face_detection_service.calls == 1
+    async with db_session() as session:
+        assert len((await session.execute(select(Face.id).where(Face.media_id == item.id))).all()) == 1
+        assert (await session.get(MediaItem, item.id)).face_detection_status == "completed"
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_indexer_never_takes_back_finished_faces(db_session, workspace, fails):
+    """The agent's scan lands after the worker's read, or while the worker's model fails."""
+    from types import SimpleNamespace
+
+    from ingestion import MediaIngestion
+
+    async with db_session() as session:
+        item = await create_media_item(session, file_path=workspace / "a.png", materialize_asset=True)
+    loop = asyncio.get_running_loop()
+    found = [_detected(_unit(FACE_DIM, (7, 1)), 0.3)]
+
+    class _FailingModel:
+        def detect_faces(self, image, **limits):
+            assert fails, "the claim should have been refused"
+            asyncio.run_coroutine_threadsafe(store_faces(db_session, item.id, found, "v1"), loop).result(10)
+            raise RuntimeError("model failed")
+
+    class _Sessions:
+        """Lets the agent's scan land right after the worker's first read."""
+
+        def __call__(self):
+            session = db_session()
+            execute = session.execute
+
+            async def read_then_agent(statement, *args, **kwargs):
+                result = await execute(statement, *args, **kwargs)
+                if statement.is_select and not fails:
+                    await session.commit()
+                    await store_faces(db_session, item.id, found, "v1")
+                return result
+
+            session.execute = read_then_agent
+            return session
+
+    async def get_db(_profile_id):
+        return SimpleNamespace(async_session_maker=_Sessions())
+
+    worker = SimpleNamespace(
+        _get_profile_db=get_db,
+        config_mgr=SimpleNamespace(get_version=lambda _phase: "v1"),
+        settings=SimpleNamespace(face_detection=SimpleNamespace(min_confidence=0.5, max_faces=10)),
+        face_detection_service=_FailingModel(),
+    )
+    await MediaIngestion._process_one_face_detection(worker, "p", item.id)
+
+    async with db_session() as session:
+        assert (await session.get(MediaItem, item.id)).face_detection_status == "completed"
+        assert len((await session.execute(select(Face.id).where(Face.media_id == item.id))).all()) == 1

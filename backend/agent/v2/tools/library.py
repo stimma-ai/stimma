@@ -1408,15 +1408,21 @@ async def get_media_for_workspace(
         face_rows = (await session.execute(
             select(Face).where(Face.media_id == media_id).order_by(Face.confidence.desc())
         )).scalars().all()
-        if face_rows:
-            result_data["faces"] = [
-                {
-                    "x": f.bbox_x, "y": f.bbox_y,
-                    "width": f.bbox_width, "height": f.bbox_height,
-                    "confidence": round(f.confidence, 3),
-                }
-                for f in face_rows
-            ]
+        result_data["faces"] = [
+            {
+                "x": f.bbox_x, "y": f.bbox_y,
+                "width": f.bbox_width, "height": f.bbox_height,
+                "confidence": round(f.confidence, 3),
+            }
+            for f in face_rows
+        ]
+    elif item.face_detection_status != "skipped":
+        # Say so: a missing key reads as "this image has no faces".
+        result_data["faces"] = None
+        result_data["faces_note"] = (
+            "Not scanned for faces yet. In run_code, "
+            f"await stimma.detect_faces({item.id}) scans it now."
+        )
 
     return json.dumps(result_data, default=str)
 

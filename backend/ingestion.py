@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from typing import Optional, List
 from datetime import datetime, timedelta
-from sqlalchemy import select, and_, or_
+from sqlalchemy import select, and_, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from concurrent.futures import ThreadPoolExecutor
 import random
@@ -15,7 +15,6 @@ from database import (
     AssetRevision,
     AssetMarker,
     DeleteOperation,
-    Face,
     Marker,
     MediaItem,
     MediaMarker,
@@ -33,6 +32,7 @@ from config_version import get_config_version_manager
 from core.logging import get_logger
 from PIL import Image
 from background_work_filters import media_eligible_for_background_work
+from face_index import needs_faces, store_faces
 
 log = get_logger(__name__)
 
@@ -1860,9 +1860,19 @@ class MediaIngestion:
                     log.debug(f"FACE DETECTION: Skipping non-visual media: {file_path}")
                     return
 
-                item.face_detection_status = 'processing'
-                item.face_detection_processed_at = datetime.utcnow()
+                # Conditional, because an agent may have stored these faces since the read
+                claimed = await session.execute(
+                    update(MediaItem)
+                    .where(needs_faces(item_id, current_version))
+                    .values(
+                        face_detection_status='processing',
+                        face_detection_processed_at=datetime.utcnow(),
+                    )
+                    .execution_options(synchronize_session=False)
+                )
                 await session.commit()
+                if not claimed.rowcount:
+                    return
 
             # Process (outside session to avoid holding locks)
 
@@ -1891,57 +1901,27 @@ class MediaIngestion:
                 if video_frame is not None:
                     video_frame.close()
 
-            # Delete old face detections for this media item
-            async with db.async_session_maker() as session:
-                from sqlalchemy import delete
-                await session.execute(
-                    delete(Face).where(Face.media_id == item_id)
-                )
-                await session.commit()
-
-            # Store new face detections
-            if faces and len(faces) > 0:
-                async with db.async_session_maker() as session:
-                    for face_data in faces:
-                        face = Face(
-                            media_id=item_id,
-                            bbox_x=face_data['bbox']['x'],
-                            bbox_y=face_data['bbox']['y'],
-                            bbox_width=face_data['bbox']['width'],
-                            bbox_height=face_data['bbox']['height'],
-                            confidence=face_data['confidence'],
-                            landmarks=face_data.get('landmarks')
-                        )
-                        # Set embedding if available
-                        if face_data.get('embedding') is not None:
-                            face.set_embedding(face_data['embedding'])
-
-                        session.add(face)
-                    await session.commit()
-
-            # Update result
-            async with db.async_session_maker() as session:
-                result = await session.execute(select(MediaItem).where(MediaItem.id == item_id))
-                item = result.scalar_one_or_none()
-                if item:
-                    item.face_detection_status = 'completed'
-                    item.face_detection_config_version = current_version
-                    item.face_detection_processed_at = datetime.utcnow()
-                    item.face_detection_error = None
-                    await session.commit()
-                    log.debug(f"FACE DETECTION: ✓ {file_path} ({len(faces)} faces)")
+            if await store_faces(db.async_session_maker, item_id, faces, current_version):
+                log.debug(f"FACE DETECTION: ✓ {file_path} ({len(faces)} faces)")
+            else:
+                log.debug(f"FACE DETECTION: {file_path} was already done or removed")
 
         except Exception as e:
             log.error(f"FACE DETECTION: ✗ {file_path}: {e}")
             async with db.async_session_maker() as session:
-                result = await session.execute(select(MediaItem).where(MediaItem.id == item_id))
-                item = result.scalar_one_or_none()
-                if item:
-                    item.face_detection_status = 'failed'
-                    item.face_detection_error = str(e)
-                    item.face_detection_retry_count += 1
-                    item.face_detection_processed_at = datetime.utcnow()
-                    await session.commit()
+                # Only while still ours: an agent may have stored the faces meanwhile
+                await session.execute(
+                    update(MediaItem)
+                    .where(MediaItem.id == item_id, MediaItem.face_detection_status == 'processing')
+                    .values(
+                        face_detection_status='failed',
+                        face_detection_error=str(e),
+                        face_detection_retry_count=MediaItem.face_detection_retry_count + 1,
+                        face_detection_processed_at=datetime.utcnow(),
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                await session.commit()
 
     async def _extract_video_frame(self, video_path: Path) -> Image.Image:
         """Extract first frame from video."""

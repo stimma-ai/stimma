@@ -135,7 +135,7 @@ identity embedding for every detected face. The `stimma` SDK exposes both in
 
 | Method | Answers |
 |---|---|
-| `detect_faces(media_id, *, wait=True, timeout=60)` | Faces in an image: `id`, `bbox`, `area`, `confidence`, `embedding`, most confident first |
+| `detect_faces(target)` | Faces in an image (media id or workspace path): `id`, `bbox`, `area`, `confidence`, `embedding`, most confident first |
 | `face_similarity(a, b)` | Same person? Cosine plus which faces were compared |
 | `find_faces_like(ref, *, limit=50, min_similarity=None)` | Every library shot of this person, best face per image |
 | `clip_embedding(target)` | The CLIP vector, `dim` and `model` for a media id, workspace path or text |
@@ -153,11 +153,20 @@ embedded live with the loaded models and never inserted into the library.
 For CLIP, a string naming an image file is a path and any other string is
 text. Search results are dicts with `media_id`, so they can be passed back in.
 
-Cache first. Media that is still pending indexing is waited on (the indexer is
-woken, then the status is polled) up to `timeout`; `wait=False` raises
-immediately. Failed indexing, non-visual media, and run intermediates raise
-with a message naming the workaround (copy the file into the workspace and
-pass the path). A media id whose CLIP vector came from an older model is
+Faces on demand. Stored faces are returned as they are. Anything the indexer
+hasn't finished (pending, processing, failed) is detected in the app process
+during the call and stored, so a face call never waits on the indexer's queue
+and an empty result always means the image was looked at. The indexer and the
+app both store through `face_index.store_faces`: one transaction, first result
+wins, so face ids already handed out stay valid. Run intermediates are detected
+but not stored. `find_faces_like` first scans up to 64 of the newest unscanned
+images and reports any others as `not_searched`. `library.get` doesn't scan: for
+an unscanned image `faces` is null, with a `faces_note` naming `detect_faces`.
+
+CLIP waits. Media whose CLIP vector is still pending is waited on (the indexer is
+woken, then the status is polled) for up to 60 seconds. Failed indexing,
+non-visual media, and run intermediates raise with a message naming the
+workaround (copy the file into the workspace and pass the path). A media id whose CLIP vector came from an older model is
 rescheduled for indexing and waited on, and the library-wide search
 reschedules stale candidates the same way as the HTTP similar search.
 

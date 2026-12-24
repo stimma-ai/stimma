@@ -2354,11 +2354,16 @@ class StimmaSDK:
         return result
 
     async def detect_faces(
-        self, media_id: int, *, wait: bool = True, timeout: float = 60
+        self, target: Any = None, *, media_id: int | None = None,
+        wait: bool = True, timeout: float | None = None,
     ) -> list[dict[str, Any]]:
-        """Faces in a library image, most confident first, with bbox, area and embedding."""
+        """Faces in an image, most confident first, with bbox, area and embedding.
+
+        ``media_id``, ``wait`` and ``timeout`` are accepted because saved scripts
+        and skills written for the older version pass them. The last two do nothing.
+        """
         from . import embeddings
-        return await embeddings.detect_faces(self, media_id, wait=wait, timeout=timeout)
+        return await embeddings.detect_faces(self, media_id if target is None else target)
 
     async def face_similarity(self, a: Any, b: Any) -> dict[str, Any]:
         """Identity similarity between two faces (media id, face, or workspace path)."""

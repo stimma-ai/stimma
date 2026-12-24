@@ -489,14 +489,20 @@ busy).""",
     ),
     "detect_faces": SDKMethodHelp(
         name="detect_faces",
-        signature="await stimma.detect_faces(media_id, *, wait=True, timeout=60) -> list[dict]",
-        summary="Faces in a library image: id, bbox, area, confidence, embedding.",
+        signature="await stimma.detect_faces(target) -> list[dict]",
+        summary="Faces in an image, with identity embeddings: id, bbox, area, confidence, embedding.",
         details="""\
-Faces come from the library's index, most confident first. bbox is x, y,
-width, height as fractions of the image; area is width*height, so the
-largest area is usually the subject. If the image hasn't been indexed yet
-this waits up to `timeout` seconds; wait=False raises instead.
-Returns [] for media that isn't an image or video.
+target is a media id or a workspace image path. The result is always final:
+an image that hasn't been scanned yet, such as one generated a moment ago,
+is scanned during the call, so there is nothing to poll or retry. []
+means no faces were found, or the media isn't an image or video. For a
+batch, use asyncio.gather. A video is judged by its first frame.
+
+Faces come most confident first. bbox is x, y, width, height as fractions
+of the image; area is width*height, so the largest area is usually the
+subject. embedding is the identity vector. id is None for faces that aren't
+in the library's index, such as those from a path; pass the whole entry to
+face_similarity and it works either way.
 
 Example — crop the main face:
   faces = await stimma.detect_faces(42)
@@ -511,8 +517,8 @@ Example — crop the main face:
         details="""\
 a and b are each a media id, a face (an entry from detect_faces or
 find_faces_like, or {"face_id": n}), or a workspace image path. A media id
-uses its largest face. A path is analysed on the fly and is not added to
-the library. Returns {"similarity", "a", "b"}, where a and b say which face
+uses its largest face, and is scanned during the call if it hasn't been
+yet. A path is analyzed on the fly and is not added to the library. Returns {"similarity", "a", "b"}, where a and b say which face
 was compared (face_id, bbox, area). If a side has no face, similarity is
 None and "error" says which.
 
@@ -539,7 +545,9 @@ trash or intermediate results) and returns {"reference", "matches",
 "min_similarity", "total_compared"}. Each match has media_id, face_id,
 similarity, bbox and area, best face per image, highest first. The
 reference image itself is left out. ref is interpreted as in
-face_similarity.
+face_similarity. Recent images that haven't been scanned yet are scanned
+first; if the library has more than that, "not_searched" says how many
+images were left out.
 
 min_similarity defaults to the library's face-match setting (0.55 unless
 the user changed it), which favors precision. Pass about 0.35 to catch

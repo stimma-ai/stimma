@@ -9,6 +9,24 @@ from config import get_settings
 log = get_logger(__name__)
 
 
+def _hash_values(*values: str) -> str:
+    combined = "|".join(str(v) for v in values)
+    return hashlib.sha256(combined.encode()).hexdigest()[:16]
+
+
+def face_detection_version(settings) -> str:
+    """Version of the face results these settings produce.
+
+    Face detection version: model + min_confidence + max_faces (all affect output).
+    Model name is hardcoded in face_detection_service.py - update here if changed.
+    """
+    return _hash_values(
+        'auraface',  # Model name - changing this triggers re-processing
+        str(settings.face_detection.min_confidence),
+        str(settings.face_detection.max_faces),
+    )
+
+
 class ConfigVersionManager:
     """Manages config versions for each processing phase."""
 
@@ -19,8 +37,7 @@ class ConfigVersionManager:
 
     def _compute_hash(self, *values: str) -> str:
         """Compute SHA256 hash of concatenated values."""
-        combined = "|".join(str(v) for v in values)
-        return hashlib.sha256(combined.encode()).hexdigest()[:16]
+        return _hash_values(*values)
 
     def _compute_versions(self):
         """Compute current config version for each phase."""
@@ -44,13 +61,7 @@ class ConfigVersionManager:
             log.info(f"  {phase}: {version}")
 
     def _compute_face_detection_version(self):
-        # Face detection version: model + min_confidence + max_faces (all affect output)
-        # Model name is hardcoded in face_detection_service.py - update here if changed
-        self._version_cache['face_detection'] = self._compute_hash(
-            'auraface',  # Model name - changing this triggers re-processing
-            str(self.settings.face_detection.min_confidence),
-            str(self.settings.face_detection.max_faces)
-        )
+        self._version_cache['face_detection'] = face_detection_version(self.settings)
 
     def apply_face_detection_settings(self, settings) -> None:
         """Adopt reloaded face-detection settings (they apply live, no restart)."""
