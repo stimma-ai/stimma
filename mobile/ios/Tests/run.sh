@@ -3,6 +3,7 @@ set -euo pipefail
 mobile_tests_dir="$(cd "$(dirname "$0")" && pwd)"
 mobile_test_build="$(mktemp -d "${TMPDIR:-/tmp}/stimma-mobile-tests.XXXXXX")"
 trap 'rm -rf "$mobile_test_build"' EXIT
+python3 "$mobile_tests_dir/info_plist_checks.py"
 xcrun swiftc -swift-version 5 -parse-as-library "$mobile_tests_dir/../Sources/MobilePresence.swift" "$mobile_tests_dir/PresenceChecks.swift" -o "$mobile_test_build/presence-checks"
 python3 "$mobile_tests_dir/presence_fixture.py" "$mobile_test_build/presence-checks"
 xcrun swiftc -swift-version 5 "$mobile_tests_dir/../Sources/DevServerAddress.swift" "$mobile_tests_dir/DevServerChecks.swift" -o "$mobile_test_build/dev-server-checks"
