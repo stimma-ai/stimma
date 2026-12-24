@@ -943,6 +943,7 @@
               muted
               playsinline
               draggable="true"
+              data-touch-drag
               @dragstart.stop="onHeroDragStart($event)"
               @dragend="handleHeroDragEnd"
               @contextmenu="handleStageContextMenu"

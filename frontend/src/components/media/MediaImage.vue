@@ -20,6 +20,7 @@
     :object-position="objectPosition"
     :loading="loading"
     :draggable="draggable"
+    :data-touch-drag="mediaId && draggable !== false && draggable !== 'false' ? '' : undefined"
     :retry-on-error="thumbnail || isAudio"
     :queued="effectiveQueued"
     :preserve-previous-on-src-change="preservePreviousOnSrcChange"

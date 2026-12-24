@@ -236,9 +236,9 @@ export function useMultiSelect(options = {}) {
   function createKeyboardHandler() {
     return (event) => {
       if (event.defaultPrevented || hasEscapeLayer()) return false
-      // Escape - Clear selection when selection bar is visible
+      // Escape (and Android's Back) - leave selection, even with nothing picked yet
       if (event.key === 'Escape') {
-        if (multiSelectMode.value && selectedItemIds.value.length > 0) {
+        if (multiSelectMode.value) {
           event.preventDefault()
           selectNone()
           return true  // Handled

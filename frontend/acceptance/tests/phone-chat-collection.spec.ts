@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { expect, test } from '../helpers/testbed';
 import { apiJSON, createChat, waitForShell } from '../helpers/app';
 
-// Tap opens, long-press selects, a swipe pages the picture (DESIGN.md §1.11).
+// Tap opens, press and hold brings the menu, a swipe pages the picture (DESIGN.md §1.11).
 test('a chat collection works by touch on a phone', async ({ page, context }) => {
   await page.goto('/browse');
   await waitForShell(page);
@@ -52,10 +52,9 @@ test('a chat collection works by touch on a phone', async ({ page, context }) =>
   await touch('touchStart', tile.x + tile.width / 2, tile.y + tile.height / 2);
   await page.waitForTimeout(550);
   await touch('touchEnd');
+  await page.getByTestId('menu-select').tap();
   const bar = page.getByTestId('media-selection-bar');
   await expect(bar).toContainText('1 selected');
-  // A finger taps it, as on a phone. After a long-press, Chromium sends no click
-  // on release, so a mouse click here would be the one the long-press swallows.
   await bar.getByRole('button', { name: 'Add to message' }).tap();
   await expect(page.locator('.chat-attachments > div')).toHaveCount(1);
 

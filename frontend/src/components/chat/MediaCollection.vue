@@ -22,6 +22,9 @@ import { sanitizeSvg } from '../../utils/sanitizeHtml'
 import { MediaImage } from '../media'
 import { CHAT_MEDIA_COLLECTIONS } from '../../composables/useChatMediaCollections'
 import { useMediaContextMenu } from '../../composables/useMediaContextMenu'
+import { isTouchHeld } from '../../utils/longPress'
+import { carryPickedMedia } from '../../composables/useDragPreview'
+import { useSlideSelect } from '../../composables/useSlideSelect'
 import { useMediaState } from '../../composables/useMediaState'
 import { useViewport } from '../../composables/useViewport'
 import { getMediaType } from '../../utils/mediaTypes'
@@ -78,6 +81,11 @@ const universe = computed(() => props.rows
 const activePickable = computed(() => universe.value.includes(activeMediaId.value))
 const activeSelected = computed(() => selection.owner.value === props.itemId && selection.ids.has(activeMediaId.value))
 const selecting = computed(() => selection.selecting.value && selection.owner.value === props.itemId)
+const slideSelect = useSlideSelect({
+  active: () => selecting.value,
+  isSelected: id => selection.ids.has(id),
+  toggle: id => selection.toggle(props.itemId, id, universe.value),
+})
 const hasLabels = computed(() => props.rows.some(row => row.input?.label))
 const runningCount = computed(() => props.rows.filter(row => ['pending', 'generating'].includes(row.output?.status)).length)
 const doneCount = computed(() => props.rows.filter(row => row.output?.status === 'complete').length)
@@ -369,6 +377,8 @@ function onHeroPointerDown(event) {
 }
 function onHeroPointerMove(event) {
   if (!swipe) return
+  // Held: the finger is dragging the picture out, not paging.
+  if (isTouchHeld()) { swipe = null; swipeX.value = 0; return }
   const dx = event.clientX - swipe.x
   const dy = event.clientY - swipe.y
   if (!swipe.axis && Math.hypot(dx, dy) > 8) swipe.axis = Math.abs(dx) > Math.abs(dy) ? 'x' : 'y'
@@ -388,29 +398,25 @@ function onHeroClickCapture(event) {
   event.stopPropagation()
 }
 function onHeroContextCapture(event) {
-  // The previous picture is still on screen: a menu or long-press pick would
-  // act on the next one.
+  // The previous picture is still on screen: a menu would act on the next one.
   if (event.target.closest?.('[data-swap-pending]')) {
     event.preventDefault()
     event.stopPropagation()
-    return
-  }
-  if (event.stimmaSynthetic && activePickable.value && !activeSelected.value) {
-    event.preventDefault()
-    event.stopPropagation()
-    togglePickActive()
     return
   }
   // The picture's own menu; the hero's controls and inputs keep theirs.
   if (!activeMediaId.value || activeRow.value?.output?.deleted) return
   if (event.target.closest?.('button,input,textarea,select,a,[data-testid="media-collection-toolbar"]')) return
   event.stopPropagation()
-  contextMenu.show({ event, ...collections.menuTarget(props.itemId, activeMediaId.value) })
+  contextMenu.show({
+    event,
+    ...collections.menuTarget(props.itemId, activeMediaId.value),
+    onSelect: activePickable.value && !activeSelected.value ? () => togglePickActive() : undefined,
+  })
 }
 function onHeroDragStart(event) {
   if (!activeSelected.value || selection.ids.size < 2) return
-  const items = [...new Set(universe.value)].filter(id => selection.ids.has(id)).map(media_id => ({ media_id }))
-  event.dataTransfer?.setData('application/x-stimma-assets', JSON.stringify({ items }))
+  carryPickedMedia(event, [...new Set(universe.value)].filter(id => selection.ids.has(id)))
 }
 
 watch(activeIndex, () => nextTick(centerActiveInStrip))
@@ -561,7 +567,7 @@ onBeforeUnmount(() => {
 
       <div class="flex min-h-0 flex-1 flex-col" :class="inPanel ? '' : ['overflow-hidden rounded-b-lg', hasHeader ? '' : 'rounded-t-lg']">
         <!-- Grid: one matte wall with 2px gutters -->
-        <div v-if="view === 'grid'" ref="gridRef" class="min-h-0 flex-1 bg-matte" :class="inPanel ? 'custom-scrollbar scrollbar-stable overflow-y-auto' : ''">
+        <div v-if="view === 'grid'" ref="gridRef" v-bind="slideSelect.attrs.value" v-on="slideSelect.on" class="min-h-0 flex-1 bg-matte" :class="inPanel ? 'custom-scrollbar scrollbar-stable overflow-y-auto' : ''">
           <div class="relative" :style="{ height: gridHeight + 'px' }">
             <MediaCollectionTile
               v-for="(row, index) in rows.slice(0, visible)"

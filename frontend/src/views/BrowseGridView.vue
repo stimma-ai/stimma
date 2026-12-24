@@ -91,6 +91,8 @@
       :inProjectScope="projectId != null"
       :project-id="projectId"
       @update="loadMedia"
+      :selecting="multiSelectMode"
+      @select="toggleMultiSelectMode"
       @upload="goToUpload"
       @clear-similar="clearSimilarSearch"
       @shuffle="handleShuffle"
@@ -158,7 +160,7 @@
 
     <!-- Multi-select action bar -->
     <MultiSelectActionBar
-      :visible="multiSelectMode && selectedItemIds.length > 0"
+      :visible="multiSelectMode && (selectedItemIds.length > 0 || isCoarsePointer)"
       :selected-count="selectedItemIds.length"
       :total-count="totalCount"
       :markers="markers"
@@ -277,6 +279,7 @@ import { useBrowseFilters } from '../composables/useBrowseFilters'
 import { useSlideshow } from '../composables/useSlideshow'
 import { useTabNavigation } from '../composables/useTabNavigation'
 import { useMultiSelect } from '../composables/useMultiSelect'
+import { useViewport } from '../composables/useViewport'
 import { useVirtualGrid } from '../composables/useVirtualGrid'
 import { useUrlState } from '../composables/useUrlState'
 import { usePrint } from '../composables/usePrint'
@@ -752,6 +755,8 @@ const gridStorageKey = computed(() => {
   if (props.projectId != null) return `project-${props.projectId}`
   return 'browse'
 })
+
+const { isCoarsePointer } = useViewport()
 
 // Multi-select composable
 const {

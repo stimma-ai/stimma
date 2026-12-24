@@ -15,7 +15,14 @@
           />
         </Transition>
       </div>
-      <div class="action-bar-content flex items-center relative gap-4 px-5 py-3 compact:gap-2 compact:px-3 compact:py-2 compact:overflow-x-auto">
+      <!-- Selecting by touch, nothing picked yet: how to start, and the way out. -->
+      <div v-if="selectedCount === 0" class="flex items-center gap-2 px-3 py-2" data-testid="selection-empty">
+        <IconButton aria-label="Stop selecting" title="Stop selecting" @click="handleSelectNone">
+          <XMarkIcon class="h-icon-nav w-icon-nav" aria-hidden="true" />
+        </IconButton>
+        <span class="flex-1 text-sm text-content-secondary">Tap or slide to select</span>
+      </div>
+      <div v-else class="action-bar-content flex items-center relative gap-4 px-5 py-3 compact:gap-2 compact:px-3 compact:py-2 compact:overflow-x-auto">
         <!-- Selection controls (left) -->
         <div class="selection-info flex-shrink-0 flex items-center gap-2">
           <!-- Clear selection button (X) -->
@@ -270,6 +277,8 @@
 </template>
 
 <script setup>
+import { XMarkIcon } from '@heroicons/vue/24/outline'
+import IconButton from './ui/IconButton.vue'
 import { ref, computed, watch, onUnmounted } from 'vue'
 import { useMediaContextMenu } from '../composables/useMediaContextMenu'
 import { sanitizeSvg } from '../utils/sanitizeHtml'

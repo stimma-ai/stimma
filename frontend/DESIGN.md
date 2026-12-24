@@ -515,8 +515,19 @@ that a desktop-sized window never trips.
   coarse pointers hover-revealed controls render visible or move into the
   row's context sheet.
 - **Drag is an accelerator.** Every drag/drop action has a menu twin: Send
-  to collection / chat / flow / tool, reorder by long-press. Never a drag-only
-  path. Touch drag is not attempted.
+  to collection / chat / flow / tool. Never a drag-only path.
+- **Press and hold picks media up.** One gesture on every library picture
+  (browser, collections, chat, results, slideshow): hold, then let go for its
+  menu, or move to drag it. Nothing opens while the finger is down. A hold
+  never selects and never enters a mode. Mark a source with `data-touch-drag`;
+  `utils/longPress` and `utils/touchDrag` replay the finger as the ordinary
+  drag events, so a drop target written for the mouse already works. A drag
+  held at the left edge opens the drawer. Pop-outs that appear during a drag
+  stay beside the row and never become sheets.
+- **Selecting on touch is asked for.** It starts from Select in an item's menu
+  or the library toolbar. While selecting: a tap toggles, a sideways slide
+  picks across tiles (`useSlideSelect`), a hold on a picked tile acts on or
+  drags all of them. X, Back or unpicking the last one leaves.
 - **Menus and modals.** The ContextMenu shell renders a bottom sheet on
   coarse pointers; submenus stack as a second sheet with a back caret.
   Modal renders as a full-screen sheet on compact. Both keep their z-tier.
@@ -591,7 +602,7 @@ that a desktop-sized window never trips.
   of the filter strip, never a floating button over the grid.
 - **Composite previews.** Set and grid covers are baked server-side on the matte (`set_bg`/`grid_bg` in `THEME_PALETTES` equal the matte token values: #07080a dark, #eae9e6 light), so the tile shows no second frame. Change a matte value and the palette together, and bump the container's `CONTAINER_PREVIEW_VERSIONS` entry so cached previews rebake.
 - **Media grids.** Square tiles, 2px gutters, on matte; `rounded-media` and
-  the selection ring unchanged. Tap = open, long-press = select. Column count
+  the selection ring unchanged. Tap = open, press and hold = pick up (menu or drag). Column count
   follows the pane's width, never the layout tier (see Tile grids, §3).
 - **The sidebar inside a project** keeps the global rail's rows and wears two
   extra rows above them in the same top slot the stimma wordmark holds
@@ -1267,7 +1278,7 @@ the media menu stay in one place.
   centre starts normal playback without opening the slideshow. It appears on
   hover, keyboard focus and touch, and stays visible during explicit playback.
   The neutral film glyph identifies video. Touch swipes the picture and
-  long-presses to select (§1.11).
+  selects from the item's menu (§1.11).
 - **Panel.** A collection can move into the artifact panel (full screen on
   compact). A chip holds its place in the transcript, and the panel's previous
   contents return when it leaves.
@@ -1303,7 +1314,7 @@ the media menu stay in one place.
   or selection bar docked on top uses the same fill. The control row has two groups:
   the model picker on the left; attach, skills and voice as one cluster on the
   right with send standing apart from it. A collection's selection checkbox shows
-  on hover or in selection mode only; touch selects by long press.
+  on hover or in selection mode only; touch selects from the item's menu.
 - **Send is one control** (`ui/SendButton.vue`, used by the chat, flow and
   prompt-agent composers): a 32px `rounded-md` shape, never a disc, inside a
   target that grows to 44px on coarse pointers. Enabled = `bg-accent

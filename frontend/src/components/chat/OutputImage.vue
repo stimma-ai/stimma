@@ -128,6 +128,7 @@
         data-video-surface
         class="absolute inset-0"
         draggable="true"
+        data-touch-drag
         @dragstart="onVideoDragStart"
         @dragend="handleDragEnd"
         @contextmenu.prevent="openVideoMenu"

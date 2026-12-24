@@ -1290,6 +1290,10 @@ textarea,
   font-size: var(--sheet-font);
 }
 
+/* Library media picked up by a finger (utils/longPress). */
+[data-touch-drag] { -webkit-touch-callout: none; }
+[data-touch-held] { transform: scale(0.94) !important; opacity: 0.7; transition: transform 120ms ease-out, opacity 120ms ease-out; }
+
 /* Every backdrop at the menu tier is tappable on touch (iOS only synthesises
    click on elements that look clickable). */
 [data-pointer="coarse"] .z-menu.fixed.inset-0,

@@ -16,6 +16,7 @@ export interface MediaContextMenuState {
   inProject?: boolean     // Whether viewing a project
   projectId?: number | null // The caller's project; null = explicit top level, omitted = active project
   memberOf?: ContainerMemberMenu | null // The item is shown as a member of a set, grid or built document
+  onSelect?: () => void // Start selecting with this item (touch, which has no checkbox to hover)
 }
 
 /**
@@ -56,8 +57,9 @@ export function useMediaContextMenu() {
     inProject?: boolean
     projectId?: number | null
     memberOf?: ContainerMemberMenu | null
+    onSelect?: () => void
   }) {
-    const { event, mediaId, assetId, fileHash, mediaIds, assetIds, selectedItems, inCollection, collectionSectionId, inProject, projectId, memberOf } = options
+    const { event, mediaId, assetId, fileHash, mediaIds, assetIds, selectedItems, inCollection, collectionSectionId, inProject, projectId, memberOf, onSelect } = options
 
     // Prevent default browser context menu
     event.preventDefault()
@@ -81,7 +83,8 @@ export function useMediaContextMenu() {
       collectionSectionId,
       inProject: inProject || false,
       projectId,
-      memberOf: memberOf || null
+      memberOf: memberOf || null,
+      onSelect
     }
   }
 
