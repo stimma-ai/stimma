@@ -60,6 +60,14 @@ export function getDroppedMediaIds(dataTransfer: DataTransfer | null): number[] 
   return []
 }
 
+/** Make a drag that began on one picked item carry every pick. */
+export function carryPickedMedia(event: DragEvent, mediaIds: number[]): void {
+  if (!event.dataTransfer || mediaIds.length < 2) return
+  event.dataTransfer.setData('application/x-media-ids', JSON.stringify(mediaIds))
+  event.dataTransfer.setData('application/x-stimma-assets', JSON.stringify({ items: mediaIds.map(media_id => ({ media_id })) }))
+  setDraggedMedia({ mediaId: mediaIds[0], fileFormat: '', isVideo: false, mediaIds })
+}
+
 export interface DroppedAssetRef {
   asset_id: number
   revision_id: number | null

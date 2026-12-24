@@ -114,6 +114,17 @@ test('press and hold brings the menu, and selecting starts only when asked', asy
   await tile.tap();
   await tileOf(page, items[2].asset).tap();
   await expect(page.locator('.multi-select-action-bar')).toBeHidden();
+
+  // The same hold on the open picture.
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await tile.tap();
+  const picture = await centre(page.locator('img[fetchpriority="high"]').first());
+  await finger.down(picture);
+  await page.waitForTimeout(HOLD_MS);
+  await finger.up();
+  await expect(menuOf(page)).toBeVisible();
+  expect(errors).toEqual([]);
 });
 
 for (const [name, viewport] of [['phone', null], ['fold', FOLD]] as const) {
@@ -222,4 +233,20 @@ test('a chat image drags into the message', async ({ page, context }) => {
   await shot(page, 'chat');
   await finger.up();
   await expect(page.locator('.chat-attachments > div')).toHaveCount(1);
+
+  // Picked images leave together, for any target: the sidebar reads media ids.
+  await finger.down(hero);
+  await page.waitForTimeout(HOLD_MS);
+  await finger.up();
+  await page.getByTestId('menu-select').tap();
+  await page.getByTestId('media-collection').locator('[data-tile="1"]').tap();
+  await expect(page.getByTestId('media-selection-bar')).toContainText('2 selected');
+  await page.evaluate(() => window.addEventListener('dragover', e => {
+    (window as any).carried = e.dataTransfer!.getData('application/x-media-ids');
+  }, true));
+  await finger.down(hero);
+  await page.waitForTimeout(HOLD_MS);
+  await finger.move(hero, [hero[0] + 30, hero[1] + 60]);
+  await expect.poll(() => page.evaluate(() => JSON.parse((window as any).carried || '[]'))).toEqual([items[0].media, items[1].media]);
+  await finger.up();
 });

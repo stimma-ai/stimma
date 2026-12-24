@@ -728,6 +728,8 @@ function cancelDragEdge() {
   if (dragEdgeTimer) { clearTimeout(dragEdgeTimer); dragEdgeTimer = null }
 }
 function onCompactMediaDragOver(e) {
+  // Finger drags are synthetic (utils/touchDrag); a mouse drag stays as it was.
+  if (e.isTrusted) return
   if (!isCompact.value || sidebarDocked.value || sidebarOpen.value || e.clientX > DRAG_EDGE_PX || !carriesMedia(e)) { cancelDragEdge(); return }
   if (dragEdgeTimer) return
   dragEdgeTimer = setTimeout(() => {

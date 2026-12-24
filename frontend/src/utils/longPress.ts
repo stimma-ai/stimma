@@ -63,7 +63,7 @@ function pickUp() {
   source.closest('[data-touch-drag]')?.setAttribute('data-touch-held', '')
   // Swipes, pans and drawers that were watching this touch let go of it.
   handingOver = true
-  target.dispatchEvent(new Event('touchcancel', { bubbles: true }))
+  target.dispatchEvent(new TouchEvent('touchcancel', { bubbles: true }))
   handingOver = false
   buzz()
 }

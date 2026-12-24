@@ -22,6 +22,8 @@ import { sanitizeSvg } from '../../utils/sanitizeHtml'
 import { MediaImage } from '../media'
 import { CHAT_MEDIA_COLLECTIONS } from '../../composables/useChatMediaCollections'
 import { useMediaContextMenu } from '../../composables/useMediaContextMenu'
+import { isTouchHeld } from '../../utils/longPress'
+import { carryPickedMedia } from '../../composables/useDragPreview'
 import { useSlideSelect } from '../../composables/useSlideSelect'
 import { useMediaState } from '../../composables/useMediaState'
 import { useViewport } from '../../composables/useViewport'
@@ -375,6 +377,8 @@ function onHeroPointerDown(event) {
 }
 function onHeroPointerMove(event) {
   if (!swipe) return
+  // Held: the finger is dragging the picture out, not paging.
+  if (isTouchHeld()) { swipe = null; swipeX.value = 0; return }
   const dx = event.clientX - swipe.x
   const dy = event.clientY - swipe.y
   if (!swipe.axis && Math.hypot(dx, dy) > 8) swipe.axis = Math.abs(dx) > Math.abs(dy) ? 'x' : 'y'
@@ -412,8 +416,7 @@ function onHeroContextCapture(event) {
 }
 function onHeroDragStart(event) {
   if (!activeSelected.value || selection.ids.size < 2) return
-  const items = [...new Set(universe.value)].filter(id => selection.ids.has(id)).map(media_id => ({ media_id }))
-  event.dataTransfer?.setData('application/x-stimma-assets', JSON.stringify({ items }))
+  carryPickedMedia(event, [...new Set(universe.value)].filter(id => selection.ids.has(id)))
 }
 
 watch(activeIndex, () => nextTick(centerActiveInStrip))

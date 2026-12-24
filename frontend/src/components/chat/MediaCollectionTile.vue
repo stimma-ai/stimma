@@ -12,6 +12,7 @@ import { useMediaState } from '../../composables/useMediaState'
 import { MediaImage, AppImage } from '../media'
 import OutputImage from './OutputImage.vue'
 import { CHAT_MEDIA_COLLECTIONS } from '../../composables/useChatMediaCollections'
+import { carryPickedMedia } from '../../composables/useDragPreview'
 import { useMediaContextMenu } from '../../composables/useMediaContextMenu'
 import { workspaceMediaUrl } from '../../utils/workspaceMediaUrl'
 
@@ -105,11 +106,10 @@ function onKeydown(event) {
   emit('expand')
 }
 
-// Dragging a picked tile carries the whole selection to the composer.
+// Dragging a picked tile carries the whole selection.
 function onDragStart(event) {
   if (!selected.value || selection.ids.size < 2) return
-  const items = [...new Set(props.universe)].filter(id => selection.ids.has(id)).map(media_id => ({ media_id }))
-  event.dataTransfer?.setData('application/x-stimma-assets', JSON.stringify({ items }))
+  carryPickedMedia(event, [...new Set(props.universe)].filter(id => selection.ids.has(id)))
 }
 </script>
 

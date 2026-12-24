@@ -21,7 +21,6 @@
           <XMarkIcon class="h-icon-nav w-icon-nav" aria-hidden="true" />
         </IconButton>
         <span class="flex-1 text-sm text-content-secondary">Tap or slide to select</span>
-        <Button variant="ghost" size="sm" class="coarse:min-h-11" @click="$emit('select-all')">Select all</Button>
       </div>
       <div v-else class="action-bar-content flex items-center relative gap-4 px-5 py-3 compact:gap-2 compact:px-3 compact:py-2 compact:overflow-x-auto">
         <!-- Selection controls (left) -->
@@ -279,7 +278,6 @@
 
 <script setup>
 import { XMarkIcon } from '@heroicons/vue/24/outline'
-import Button from './ui/Button.vue'
 import IconButton from './ui/IconButton.vue'
 import { ref, computed, watch, onUnmounted } from 'vue'
 import { useMediaContextMenu } from '../composables/useMediaContextMenu'

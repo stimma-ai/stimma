@@ -23,7 +23,16 @@ export function useSlideSelect(options: {
     if (tile && Number.isFinite(id) && options.isSelected(id) !== stroke!.picking) options.toggle(id)
   }
 
-  const end = (event: PointerEvent) => { if (stroke?.id === event.pointerId) stroke = null }
+  // A slide short enough for the browser to call a tap must not also be one.
+  const swallowClick = (event: MouseEvent) => { event.preventDefault(); event.stopImmediatePropagation() }
+  const end = (event: PointerEvent) => {
+    if (stroke?.id !== event.pointerId) return
+    if (stroke.picking !== null) {
+      window.addEventListener('click', swallowClick, true)
+      setTimeout(() => window.removeEventListener('click', swallowClick, true), 50)
+    }
+    stroke = null
+  }
   const on = {
     pointerdown(event: PointerEvent) {
       stroke = event.pointerType === 'touch' && event.isPrimary && options.active()
