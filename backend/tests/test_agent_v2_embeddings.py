@@ -125,7 +125,7 @@ async def test_detect_faces_scans_what_the_indexer_has_not(db_session, workspace
         )
         sdk = _sdk(session, workspace)
 
-        faces = await sdk.detect_faces(item.id, wait=False, timeout=0)
+        faces = await sdk.detect_faces(media_id=item.id, wait=False, timeout=0)
         assert len(faces) == 1 and faces[0]["id"] is not None
         assert faces[0]["embedding"][2] == pytest.approx(1.0)
         assert await sdk.detect_faces(empty.id) == []
@@ -201,11 +201,17 @@ async def test_find_faces_like_scans_fresh_images_first(db_session, workspace, m
             session, file_path=workspace / "empty.png", materialize_asset=True)
         old.indexed_date = datetime(2020, 1, 1)
         fresh = await create_media_item(session, file_path=workspace / "b.png", materialize_asset=True)
+        fresh.indexed_date = datetime(2021, 1, 1)
+        # Newer, but neither may take the one scan slot; only the failed image counts as left out.
+        await create_media_item(
+            session, file_path=workspace / "a.png", face_detection_status="failed", materialize_asset=True)
+        await create_media_item(
+            session, file_path=workspace / "s.mp3", file_format="mp3", materialize_asset=True)
         await session.commit()
 
         result = await _sdk(session, workspace).find_faces_like("a.png")
     assert [m["media_id"] for m in result["matches"]] == [fresh.id]
-    assert result["not_searched"] == 1
+    assert result["not_searched"] == 2
 
 
 async def test_library_get_says_when_faces_are_not_scanned(db_session, workspace):
@@ -461,3 +467,54 @@ async def test_indexer_keeps_faces_an_agent_stored_meanwhile(db_session, workspa
     async with db_session() as session:
         assert len((await session.execute(select(Face.id).where(Face.media_id == item.id))).all()) == 1
         assert (await session.get(MediaItem, item.id)).face_detection_status == "completed"
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_indexer_never_takes_back_finished_faces(db_session, workspace, fails):
+    """The agent's scan lands after the worker's read, or while the worker's model fails."""
+    from types import SimpleNamespace
+
+    from ingestion import MediaIngestion
+
+    async with db_session() as session:
+        item = await create_media_item(session, file_path=workspace / "a.png", materialize_asset=True)
+    loop = asyncio.get_running_loop()
+    found = [_detected(_unit(FACE_DIM, (7, 1)), 0.3)]
+
+    class _FailingModel:
+        def detect_faces(self, image, **limits):
+            assert fails, "the claim should have been refused"
+            asyncio.run_coroutine_threadsafe(store_faces(db_session, item.id, found, "v1"), loop).result(10)
+            raise RuntimeError("model failed")
+
+    class _Sessions:
+        """Lets the agent's scan land right after the worker's first read."""
+
+        def __call__(self):
+            session = db_session()
+            execute = session.execute
+
+            async def read_then_agent(statement, *args, **kwargs):
+                result = await execute(statement, *args, **kwargs)
+                if statement.is_select and not fails:
+                    await session.commit()
+                    await store_faces(db_session, item.id, found, "v1")
+                return result
+
+            session.execute = read_then_agent
+            return session
+
+    async def get_db(_profile_id):
+        return SimpleNamespace(async_session_maker=_Sessions())
+
+    worker = SimpleNamespace(
+        _get_profile_db=get_db,
+        config_mgr=SimpleNamespace(get_version=lambda _phase: "v1"),
+        settings=SimpleNamespace(face_detection=SimpleNamespace(min_confidence=0.5, max_faces=10)),
+        face_detection_service=_FailingModel(),
+    )
+    await MediaIngestion._process_one_face_detection(worker, "p", item.id)
+
+    async with db_session() as session:
+        assert (await session.get(MediaItem, item.id)).face_detection_status == "completed"
+        assert len((await session.execute(select(Face.id).where(Face.media_id == item.id))).all()) == 1

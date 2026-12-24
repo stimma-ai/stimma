@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from typing import Optional, List
 from datetime import datetime, timedelta
-from sqlalchemy import select, and_, or_
+from sqlalchemy import select, and_, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from concurrent.futures import ThreadPoolExecutor
 import random
@@ -32,6 +32,7 @@ from config_version import get_config_version_manager
 from core.logging import get_logger
 from PIL import Image
 from background_work_filters import media_eligible_for_background_work
+from face_index import needs_faces, store_faces
 
 log = get_logger(__name__)
 
@@ -1847,11 +1848,6 @@ class MediaIngestion:
                 item = result.scalar_one_or_none()
                 if not item or item.face_detection_status == 'processing':
                     return  # Already being processed or deleted
-                if (
-                    item.face_detection_status == 'completed'
-                    and item.face_detection_config_version == current_version
-                ):
-                    return  # An agent asked for these faces first
 
                 file_path = item.file_path
                 file_path_obj = Path(file_path)
@@ -1864,9 +1860,19 @@ class MediaIngestion:
                     log.debug(f"FACE DETECTION: Skipping non-visual media: {file_path}")
                     return
 
-                item.face_detection_status = 'processing'
-                item.face_detection_processed_at = datetime.utcnow()
+                # Conditional, because an agent may have stored these faces since the read
+                claimed = await session.execute(
+                    update(MediaItem)
+                    .where(needs_faces(item_id, current_version))
+                    .values(
+                        face_detection_status='processing',
+                        face_detection_processed_at=datetime.utcnow(),
+                    )
+                    .execution_options(synchronize_session=False)
+                )
                 await session.commit()
+                if not claimed.rowcount:
+                    return
 
             # Process (outside session to avoid holding locks)
 
@@ -1895,7 +1901,6 @@ class MediaIngestion:
                 if video_frame is not None:
                     video_frame.close()
 
-            from face_index import store_faces
             if await store_faces(db.async_session_maker, item_id, faces, current_version):
                 log.debug(f"FACE DETECTION: ✓ {file_path} ({len(faces)} faces)")
             else:
@@ -1904,14 +1909,19 @@ class MediaIngestion:
         except Exception as e:
             log.error(f"FACE DETECTION: ✗ {file_path}: {e}")
             async with db.async_session_maker() as session:
-                result = await session.execute(select(MediaItem).where(MediaItem.id == item_id))
-                item = result.scalar_one_or_none()
-                if item:
-                    item.face_detection_status = 'failed'
-                    item.face_detection_error = str(e)
-                    item.face_detection_retry_count += 1
-                    item.face_detection_processed_at = datetime.utcnow()
-                    await session.commit()
+                # Only while still ours: an agent may have stored the faces meanwhile
+                await session.execute(
+                    update(MediaItem)
+                    .where(MediaItem.id == item_id, MediaItem.face_detection_status == 'processing')
+                    .values(
+                        face_detection_status='failed',
+                        face_detection_error=str(e),
+                        face_detection_retry_count=MediaItem.face_detection_retry_count + 1,
+                        face_detection_processed_at=datetime.utcnow(),
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                await session.commit()
 
     async def _extract_video_frame(self, video_path: Path) -> Image.Image:
         """Extract first frame from video."""

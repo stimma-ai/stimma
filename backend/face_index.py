@@ -13,6 +13,18 @@ from sqlalchemy import and_, delete, not_, update
 from database import Face, MediaItem
 
 
+def needs_faces(media_id: int, version: str):
+    """The media, unless it already has results for this config version."""
+    return and_(
+        MediaItem.id == media_id,
+        not_(and_(
+            MediaItem.face_detection_status == "completed",
+            MediaItem.face_detection_config_version.is_not(None),
+            MediaItem.face_detection_config_version == version,
+        )),
+    )
+
+
 async def store_faces(
     session_maker, media_id: int, faces: Sequence[Mapping[str, Any]], version: str
 ) -> bool:
@@ -26,14 +38,7 @@ async def store_faces(
         # and the writes below can't interleave with the other process.
         claimed = await session.execute(
             update(MediaItem)
-            .where(
-                MediaItem.id == media_id,
-                not_(and_(
-                    MediaItem.face_detection_status == "completed",
-                    MediaItem.face_detection_config_version.is_not(None),
-                    MediaItem.face_detection_config_version == version,
-                )),
-            )
+            .where(needs_faces(media_id, version))
             .values(
                 face_detection_status="completed",
                 face_detection_config_version=version,

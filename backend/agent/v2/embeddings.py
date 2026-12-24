@@ -432,11 +432,19 @@ def _unit(vector: np.ndarray) -> np.ndarray:
 
 async def _scan_before_search(sdk: "StimmaSDK") -> int:
     """Scan the newest unscanned library images; return how many are left unscanned."""
-    unscanned = (MediaItem.face_detection_status.in_(("pending", "processing")), *_population())
+    from media_scanner import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
+
+    unscanned = (
+        MediaItem.face_detection_status.in_(("pending", "processing", "failed")),
+        MediaItem.file_format.in_([ext.lstrip(".") for ext in IMAGE_EXTENSIONS | VIDEO_EXTENSIONS]),
+        *_population(),
+    )
     async with _sessions(sdk)() as session:
         media_ids = (await session.execute(
             select(MediaItem.id).where(*unscanned)
-            .order_by(MediaItem.indexed_date.desc()).limit(MAX_SCAN_BEFORE_SEARCH)
+            # Failed ones last, so unreadable files can't crowd out fresh images.
+            .order_by(MediaItem.face_detection_status == "failed", MediaItem.indexed_date.desc())
+            .limit(MAX_SCAN_BEFORE_SEARCH)
         )).scalars().all()
     if not media_ids:
         return 0
