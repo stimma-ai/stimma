@@ -77,7 +77,7 @@
       </template>
     </PageHeader>
 
-    <div v-show="!slideshowState.active" ref="scrollerRef" class="flex-1 overflow-y-auto py-section compact:pt-0" :class="[{ 'pb-24': multiSelectMode && selectedItemIds.length > 0 }, loneSection ? '!pt-0' : '']">
+    <div v-show="!slideshowState.active" ref="scrollerRef" data-own-drag-scroll v-bind="slideSelect.attrs.value" v-on="slideSelect.on" class="flex-1 overflow-y-auto py-section compact:pt-0" :class="[{ 'pb-24': multiSelectMode && selectedItemIds.length > 0 }, loneSection ? '!pt-0' : '']">
       <div v-if="loading" class="px-page py-20 text-center text-content-muted">Loading collection...</div>
       <div v-else-if="!collection" class="px-page py-20 text-center text-content-muted">Collection not found.</div>
       <TransitionGroup v-else tag="div" class="space-y-section">
@@ -202,6 +202,8 @@
                   @dragstart.stop="!item.__placeholder && onItemDragStart(section, item, $event)"
                   @dragend.stop="onItemDragEnd()"
                   :draggable="!item.__placeholder"
+                  :data-touch-drag="item.__placeholder ? undefined : ''"
+                  :data-slide-select="item.__placeholder ? undefined : item.id"
                 >
                   <div
                     :data-collection-item="item.__placeholder ? undefined : 'true'"
@@ -418,6 +420,7 @@ import { MediaContextMenu, MediaImage, TileMarkers } from '../components/media'
 import CompareMode from '../components/CompareMode.vue'
 import { useCompare } from '../composables/useCompare'
 import SlideshowMode from '../components/SlideshowMode.vue'
+import { useSlideSelect } from '../composables/useSlideSelect'
 import { useCollectionMultiSelect } from '../composables/useCollectionMultiSelect'
 import { useMediaContextMenu } from '../composables/useMediaContextMenu'
 import { useMediaApi } from '../composables/useMediaApi'
@@ -550,6 +553,11 @@ const {
 } = useCollectionMultiSelect({ collection, markers: markersData })
 
 const multiSelectKeyboardHandler = createKeyboardHandler()
+const slideSelect = useSlideSelect({
+  active: () => multiSelectMode.value,
+  isSelected: id => selectedItemIds.value.includes(id),
+  toggle: id => handleToggleSelection(id),
+})
 
 function logCollectionDnD(eventName, payload = {}) {
   const timestamp = new Date().toISOString()
@@ -870,6 +878,11 @@ function handleCheckboxClick(section, item, event) {
 }
 
 function handleItemClick(section, item, event) {
+  // A finger has no modifier keys: while selecting, a tap always toggles.
+  if (isCoarsePointer.value && multiSelectMode.value) {
+    handleToggleSelection(item.id)
+    return
+  }
   const handled = handleMultiSelectClick(section, item, event)
   if (!handled) {
     openItemSlideshow(item.id)
@@ -891,7 +904,8 @@ function handleItemContextMenu(section, item, event) {
     selectedItems: items,
     fileHash: item.file_hash,
     inCollection: true,
-    collectionSectionId: section.id
+    collectionSectionId: section.id,
+    onSelect: selectedItemIds.value.includes(item.id) ? undefined : () => handleToggleSelection(item.id)
   })
 }
 
@@ -2038,7 +2052,7 @@ onUnmounted(() => {
   window.removeEventListener('resize', measureWidth)
 })
 
-const { isCompact } = useViewport()
+const { isCompact, isCoarsePointer } = useViewport()
 const renameOpen = ref(false)
 async function renameCollection(name) {
   if (!collection.value) return

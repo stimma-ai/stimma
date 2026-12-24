@@ -600,6 +600,7 @@
           data-gallery-picture
           ref="videoElement"
           draggable="true"
+          data-touch-drag
           @dragstart="handleDragStart"
           @dragend="handleDragEnd"
           @loadedmetadata="handleMediaLoad"
@@ -623,6 +624,7 @@
             ref="liveEditorCanvasElement"
             class="w-full h-full select-none"
             draggable="true"
+            data-touch-drag
             @dragstart="handleDragStart"
             @dragend="handleDragEnd"
           />
@@ -634,6 +636,7 @@
             fetchpriority="high"
             :class="['w-full h-full select-none', hasExactDimensions ? '' : 'object-contain']"
             draggable="true"
+            data-touch-drag
             @dragstart="handleDragStart"
             @dragend="handleDragEnd"
             @load="handleMediaLoad"

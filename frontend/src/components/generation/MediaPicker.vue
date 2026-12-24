@@ -48,6 +48,7 @@
                 dropIndex === index && dropIndex !== dragIndex ? 'ring-2 ring-accent' : ''
               ]"
               :draggable="!!dragMediaId(item) && !batchMode"
+              :data-touch-drag="dragMediaId(item) && !batchMode ? '' : undefined"
               @dragstart="dragMediaId(item) && !batchMode && onReorderDragStart($event, item)"
               @dragend="onReorderDragEnd()"
               @dragover.prevent.stop="onTileDragOver($event, index)"

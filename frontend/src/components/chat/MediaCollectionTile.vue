@@ -77,17 +77,8 @@ function onClickCapture(event) {
   }
 }
 
-// Tap = open, long-press = select (DESIGN.md §1.11). The press arrives as the
-// synthetic contextmenu from utils/longPress. A real right-click, or a press on
-// a tile that is already selected, reaches the media menu.
 // A picked tile's menu acts on every pick, as in the browser grid.
 function onContextMenuCapture(event) {
-  if (event.stimmaSynthetic && pickable.value && !selected.value) {
-    event.preventDefault()
-    event.stopPropagation()
-    toggle()
-    return
-  }
   if (event.target.closest?.('button,input,textarea,select,a')) return
   if (props.overflow) {
     // "+N" stands for the rest of the collection, not the picture under it.
@@ -97,7 +88,11 @@ function onContextMenuCapture(event) {
   }
   if (mediaId.value == null || props.row.output?.deleted) return
   event.stopPropagation()
-  contextMenu.show({ event, ...collections.menuTarget(props.itemId, mediaId.value) })
+  contextMenu.show({
+    event,
+    ...collections.menuTarget(props.itemId, mediaId.value),
+    onSelect: pickable.value && !selected.value ? () => toggle() : undefined,
+  })
 }
 
 // "+N" is a button that shows the rest; its keys never reach the hidden image.
@@ -124,6 +119,7 @@ function onDragStart(event) {
     :class="variant === 'strip' ? 'flex-none' : ''"
     :style="rect ? { position: 'absolute', left: rect.x + 'px', top: rect.y + 'px', width: rect.w + 'px', height: rect.h + 'px' } : pixelSize ? { width: pixelSize + 'px' } : null"
     :data-tile="index"
+    :data-slide-select="pickable && variant === 'grid' ? mediaId : undefined"
     role="button"
     :tabindex="tabbable ? 0 : -1"
     :aria-label="description"

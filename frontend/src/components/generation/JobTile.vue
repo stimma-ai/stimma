@@ -22,6 +22,7 @@
       v-if="isVideo && getMediaHash(job.result_media_id)"
       class="absolute inset-0"
       draggable="true"
+      data-touch-drag
       @mouseenter="activateVideo"
       @mouseleave="releaseVideo"
       @dragstart="onDragStart($event, job.result_media_id)"

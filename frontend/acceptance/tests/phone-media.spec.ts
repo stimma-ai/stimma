@@ -6,7 +6,7 @@ import { auditHitTargets, auditHorizontalOverflow, expectNoOverflow, settleAnyVi
 /**
  * Phone lane, media interactions: generate one image through the compact
  * tool view, then exercise the touch paths that have no desktop equivalent:
- * long-press → context sheet, tap → slideshow, swipe up → info sheet, the
+ * press and hold → context sheet, tap → slideshow, swipe up → info sheet, the
  * Library filter sheet. Screenshots land next to the hub shots.
  */
 
@@ -90,12 +90,10 @@ test.describe('phone lane: media touch paths', () => {
     const tile = `[data-testid="media-grid-item-${media.asset_id ?? media.id}"]`;
     await expect(page.locator(tile)).toBeVisible({ timeout: 30000 });
 
-    // Long-press selects the tile (selection mode); a second long-press on
-    // the selected tile opens the media context menu as a bottom sheet.
+    // Press and hold, then let go: the media menu as a bottom sheet. The hold
+    // itself selects nothing.
     await longPress(page, tile);
-    await expect(page.locator(tile)).toHaveClass(/\bselected\b/, { timeout: 5000 });
-    await expect(page.locator('[data-context-menu][data-sheet-menu]')).toHaveCount(0);
-    await longPress(page, tile);
+    await expect(page.locator(tile)).not.toHaveClass(/\bselected\b/);
     const menu = page.locator('[data-context-menu][data-sheet-menu]');
     await expect(menu).toBeVisible({ timeout: 5000 });
     await shot(page, 'context-sheet');
@@ -105,12 +103,6 @@ test.describe('phone lane: media touch paths', () => {
     expect(hits.small, `context sheet rows under 44px: ${hits.small.map((s) => `${s.el} ${s.w}×${s.h}`).join(', ')}`).toHaveLength(0);
     await page.keyboard.press('Escape');
     await expect(menu).toBeHidden({ timeout: 5000 });
-    // One layer per Escape (DESIGN.md §1.8a): the menu went first; a second
-    // Escape clears the selection, so the next tap navigates.
-    await expect(page.locator(tile)).toHaveClass(/\bselected\b/);
-    await page.keyboard.press('Escape');
-    await expect(page.locator(tile)).not.toHaveClass(/\bselected\b/);
-
     // Tap → slideshow, no info panel, header hidden.
     await page.locator(tile).tap();
     await expect(page.locator('[data-testid="media-info-panel"]')).toHaveCount(0);

@@ -208,6 +208,7 @@ export function cleanupDragPreview(): void {
   if (dragPreviewElement) {
     dragPreviewElement.remove()
     dragPreviewElement = null
+    dragPreviewImg = null
   }
 }
 

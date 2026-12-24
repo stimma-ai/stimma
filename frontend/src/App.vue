@@ -350,7 +350,7 @@ import Spinner from './components/ui/Spinner.vue'
 import { useWorkingContext } from './composables/useWorkingContext'
 import { belongsToContext, contextRoute, contextSection, projectIdFrom } from './utils/workingContext'
 import TopBar from './components/TopBar.vue'
-import { dragPeek, focusSidebarOpen, setFocusSidebarOpen, installDragPeek } from './composables/useSidebarFocus'
+import { carriesMedia, dragPeek, focusSidebarOpen, setFocusSidebarOpen, installDragPeek } from './composables/useSidebarFocus'
 import ToastContainer from './components/ToastContainer.vue'
 import ChatDock from './components/chat/ChatDock.vue'
 import MediaDetailsModal from './components/media/MediaDetailsModal.vue'
@@ -717,6 +717,39 @@ function openSidebar() {
 function closeSidebar() {
   sidebarOpen.value = false
 }
+
+// Holding dragged media at the left edge opens the drawer, whose rows take the
+// drop. Opened that way, it leaves again when the drag ends.
+const DRAG_EDGE_PX = 28
+const DRAG_EDGE_DWELL_MS = 250
+let dragEdgeTimer = null
+let drawerOpenedByDrag = false
+function cancelDragEdge() {
+  if (dragEdgeTimer) { clearTimeout(dragEdgeTimer); dragEdgeTimer = null }
+}
+function onCompactMediaDragOver(e) {
+  if (!isCompact.value || sidebarDocked.value || sidebarOpen.value || e.clientX > DRAG_EDGE_PX || !carriesMedia(e)) { cancelDragEdge(); return }
+  if (dragEdgeTimer) return
+  dragEdgeTimer = setTimeout(() => {
+    dragEdgeTimer = null
+    drawerOpenedByDrag = true
+    openSidebar()
+  }, DRAG_EDGE_DWELL_MS)
+}
+function onCompactMediaDragEnd() {
+  cancelDragEdge()
+  if (drawerOpenedByDrag) closeSidebar()
+  drawerOpenedByDrag = false
+}
+onMounted(() => {
+  window.addEventListener('dragover', onCompactMediaDragOver, true)
+  window.addEventListener('dragend', onCompactMediaDragEnd, true)
+})
+onUnmounted(() => {
+  cancelDragEdge()
+  window.removeEventListener('dragover', onCompactMediaDragOver, true)
+  window.removeEventListener('dragend', onCompactMediaDragEnd, true)
+})
 
 // The drawer follows the finger: a horizontal drag anywhere on the app
 // reveals it (right) or puts it away (left); on release it snaps by distance

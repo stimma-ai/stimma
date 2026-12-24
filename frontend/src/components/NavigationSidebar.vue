@@ -1045,7 +1045,8 @@
     <Teleport to="body">
       <div
         v-if="flowDropTargets"
-        class="fixed z-menu w-48 bg-surface border border-edge rounded-lg shadow-xl p-1.5 space-y-1.5"
+        class="fixed w-48 bg-surface border border-edge rounded-lg shadow-xl p-1.5 space-y-1.5"
+        :class="dropPanelTier"
         :style="{ left: flowDropTargets.left + 'px', top: flowDropTargets.top + 'px' }"
         @dragenter.prevent="cancelFlowTargetsHide"
         @dragover.prevent="onFlowTargetsPanelDragOver"
@@ -1079,7 +1080,8 @@
       <div
         v-if="toolDropTargets"
         data-tool-drop-targets
-        class="fixed z-menu w-56 bg-surface border border-edge rounded-lg shadow-xl p-1.5 space-y-1.5"
+        class="fixed w-56 bg-surface border border-edge rounded-lg shadow-xl p-1.5 space-y-1.5"
+        :class="dropPanelTier"
         :style="{ left: toolDropTargets.left + 'px', top: toolDropTargets.top + 'px' }"
         @dragenter.prevent="cancelFlowTargetsHide"
         @dragover.prevent="onFlowTargetsPanelDragOver"
@@ -1191,6 +1193,7 @@ import { flowMediaInputFields, fieldAcceptsDraggedType, type FlowMediaInputField
 import FlowStatusPill from './flow/FlowStatusPill.vue'
 import { useDragStore } from '../stores/dragStore'
 import { dragPeek } from '../composables/useSidebarFocus'
+import { useViewport } from '../composables/useViewport'
 import { getDroppedAssetRefs, getDroppedMediaIds } from '../composables/useDragPreview'
 import { isDesktop } from '../apiConfig'
 import { desktop } from '../desktop'
@@ -2151,11 +2154,19 @@ async function maybeShowFlowDropTargets(tab: WorkspaceTab, el: HTMLElement) {
     tabId: tab.id,
     flowId,
     // Overlap the sidebar edge by 2px — no dead strip to stall the pull.
-    left: rect.right - 2,
+    left: dropPanelLeft(rect, 192),
     top: Math.max(8, Math.min(rect.top + rect.height / 2 - approxHeight / 2, window.innerHeight - approxHeight - 8)),
     zones,
   }
   cancelFlowTargetsHide()
+}
+
+// The menu tier becomes a bottom sheet on touch; these pop-outs stay beside
+// the row the finger is on.
+const { isCoarsePointer } = useViewport()
+const dropPanelTier = computed(() => isCoarsePointer.value ? 'z-confirm' : 'z-menu')
+function dropPanelLeft(row: DOMRect, width: number) {
+  return Math.max(8, Math.min(row.right - 2, window.innerWidth - width - 8))
 }
 
 function cancelFlowTargetsHide() {
@@ -2325,7 +2336,7 @@ function showToolDropTargets(tab: WorkspaceTab, el: HTMLElement) {
     tabId: tab.id,
     tab,
     // Overlap the sidebar edge by 2px, like the flow panel.
-    left: rect.right - 2,
+    left: dropPanelLeft(rect, 224),
     top: Math.max(8, Math.min(rect.top + rect.height / 2 - approxHeight / 2, window.innerHeight - approxHeight - 8)),
     slots: shownSlots,
     filled: known ? slots.length : null,

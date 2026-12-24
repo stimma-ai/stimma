@@ -25,6 +25,8 @@
       class="flex-1 min-w-0 overflow-y-scroll overflow-x-hidden media-grid-container custom-scrollbar pt-[2px] bg-matte"
       @scroll="handleScroll"
       @contextmenu.prevent="handleContainerContextMenu"
+      v-bind="slideSelect.attrs.value"
+      v-on="slideSelect.on"
       key-field="id"
     >
       <template v-slot="{ item, index }">
@@ -50,6 +52,8 @@
                 { 'context-target ring-2 ring-selection/40': contextTargetId === assetIdOf(rowItem) && !isSelected(assetIdOf(rowItem)) }
               ]"
               draggable="true"
+              data-touch-drag
+              :data-slide-select="assetIdOf(rowItem)"
               @click.stop="handleItemClick(assetIdOf(rowItem), rowItem._gridIndex, $event)"
               @contextmenu.stop.prevent="handleRightClick(rowItem, $event)"
               @mousedown="handleMouseDown(assetIdOf(rowItem), rowItem._gridIndex)"
@@ -253,6 +257,7 @@ import EmptyState from './EmptyState.vue'
 import { useMediaContextMenu } from '../composables/useMediaContextMenu'
 import { useExpirationClock } from '../composables/useExpirationClock'
 import { noteFastScroll } from '../composables/useThumbnailQueue'
+import { useSlideSelect } from '../composables/useSlideSelect'
 import { createDragPreview, preloadDragPreview, handleDragEnd as dragPreviewHandleDragEnd } from '../composables/useDragPreview'
 import { getMediaType, isVideo as isVideoType, isAudio, getBadgeConfig, formatDuration as formatMediaDuration } from '../utils/mediaTypes'
 import { makeProfileKey } from '../utils/storageKeys'
@@ -974,6 +979,12 @@ function handleMouseLeave(event, item) {
   }
 }
 
+const slideSelect = useSlideSelect({
+  active: () => props.multiSelectMode,
+  isSelected: id => isSelected(id),
+  toggle: id => emit('toggle-selection', id),
+})
+
 // Multi-select helpers
 function isSelected(itemId) {
   return selectedItemIdSet.value.has(itemId)
@@ -1033,16 +1044,6 @@ function handleRightClick(item, event) {
     // Check if clicked item is in the current selection
     const inSelection = props.selectedItemIds.includes(assetId)
 
-    // Touch: a long-press (the synthetic contextmenu from utils/longPress)
-    // selects the tile and enters selection mode; a tap is navigation. A
-    // long-press on a tile that is already selected opens the sheet for the
-    // selection, so every action stays one press away.
-    if (event?.stimmaSynthetic && !inSelection) {
-      emit('toggle-selection', assetId, item._gridIndex)
-      lastClickedIndex.value = item._gridIndex
-      return
-    }
-
     contextTargetId.value = assetId  // Track which Asset is being targeted
 
     if (inSelection && props.selectedItemIds.length > 1) {
@@ -1070,6 +1071,10 @@ function handleRightClick(item, event) {
         mediaId,
         mediaIds: mediaId ? [mediaId] : [],
         selectedItems: [item],
+        onSelect: inSelection ? undefined : () => {
+          emit('toggle-selection', assetId, item._gridIndex)
+          lastClickedIndex.value = item._gridIndex
+        },
         inCollection: props.inCollection,
         collectionSectionId: props.collectionSectionId,
         inProject: props.inProject,

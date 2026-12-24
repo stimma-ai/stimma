@@ -227,6 +227,20 @@
             </button>
           </div>
         </div>
+        <!-- Touch has no checkbox to hover: this starts a selection with nothing
+             picked, for when you know you want several. -->
+        <IconButton
+          v-if="isCoarsePointer && totalCount > 0"
+          size="lg"
+          toggle
+          :active="selecting"
+          aria-label="Select"
+          title="Select"
+          data-testid="browse-select"
+          @click="emit('select')"
+        >
+          <CheckCircleIcon class="h-icon-nav w-icon-nav" aria-hidden="true" />
+        </IconButton>
         <!-- Upload: the browse toolbar's one primary (the view's add action), at
              every layout; on a phone a glyph in a 44px target with a 36px fill. -->
         <button
@@ -761,7 +775,7 @@ import { ref, watch, onMounted, onUnmounted, computed, nextTick } from 'vue'
 import axios from 'axios'
 import { useViewport } from '../composables/useViewport'
 import { MagnifyingGlassCircleIcon } from '@heroicons/vue/24/solid'
-import { ArchiveBoxIcon, ArrowUpTrayIcon, FunnelIcon, MagnifyingGlassIcon } from '@heroicons/vue/24/outline'
+import { ArchiveBoxIcon, ArrowUpTrayIcon, CheckCircleIcon, FunnelIcon, MagnifyingGlassIcon } from '@heroicons/vue/24/outline'
 import Caret from './ui/Caret.vue'
 import SearchField from './ui/SearchField.vue'
 import IconButton from './ui/IconButton.vue'
@@ -790,6 +804,7 @@ import Button from './ui/Button.vue'
 import { useLightDismiss } from '../composables/useLightDismiss'
 
 const props = defineProps({
+  selecting: { type: Boolean, default: false },
   promptQuery: String,
   mediaTypes: Array,
   excludedMediaTypes: Array,
@@ -833,6 +848,7 @@ const props = defineProps({
 
 const emit = defineEmits([
   'upload',
+  'select',
   'update:promptQuery',
   'update:mediaTypes',
   'update:excludedMediaTypes',
@@ -1009,7 +1025,7 @@ const dateRanges = [
 let debounceTimer = null
 
 // Check if any filters are active
-const { isCompact } = useViewport()
+const { isCompact, isCoarsePointer } = useViewport()
 const hasActiveFilters = computed(() => {
   return !!(
     localPromptQuery.value ||

@@ -30,6 +30,16 @@
 
       <!-- Trash View Actions -->
       <template v-else-if="isTrashed">
+        <button
+          v-if="isCoarsePointer && contextMenu.state.value.onSelect"
+          @click="handleSelect"
+          class="w-full px-3 py-2 text-left text-xs text-content hover:bg-overlay-subtle flex items-center gap-2"
+          data-testid="menu-select"
+        >
+          <CheckCircleIcon class="w-4 h-4 flex-shrink-0 text-content-tertiary" :stroke-width="1.75" />
+          <span>Select</span>
+        </button>
+
         <!-- Find Similar (works for trashed items too, up to 3 items) -->
         <button
           v-if="hasClipEmbedding && targetCount <= 3"
@@ -143,6 +153,16 @@
           </button>
         </div>
         </div>
+
+        <button
+          v-if="isCoarsePointer && contextMenu.state.value.onSelect"
+          @click="handleSelect"
+          class="w-full px-3 py-2 text-left text-xs text-content hover:bg-overlay-subtle flex items-center gap-2"
+          data-testid="menu-select"
+        >
+          <CheckCircleIcon class="w-4 h-4 flex-shrink-0 text-content-tertiary" :stroke-width="1.75" />
+          <span>Select</span>
+        </button>
 
         <!-- Edit (single image only): opens the asset's own edit mode, the
              Darkroom. Editing is a primary action on an image, not a routing
@@ -2354,6 +2374,12 @@ async function handleToggleMarker(marker: Marker) {
 }
 
 // Tags handler — opens the tag picker as a submenu; the parent menu stays up
+function handleSelect() {
+  const select = contextMenu.state.value.onSelect
+  contextMenu.hide()
+  select?.()
+}
+
 function handleEditTags(event: MouseEvent) {
   tagPickerAnchor.value = event.currentTarget as HTMLElement
   showTagEditor.value = true
