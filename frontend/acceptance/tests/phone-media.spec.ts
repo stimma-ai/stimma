@@ -56,7 +56,7 @@ test.describe('phone lane: media touch paths', () => {
     const run = page.locator('#compact-header-actions').getByTestId('tool-run-button');
     await expect(run).toBeEnabled({ timeout: 15000 });
     await run.click();
-    const [media] = await waitForGeneratedMedia(page, {});
+    const [media] = await waitForGeneratedMedia(page, { prompt });
     await shot(page, 'tool-after-run');
 
     // Drawer: tap the handle to half, drag to full; the handle and a slice of
