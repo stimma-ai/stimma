@@ -241,9 +241,7 @@
       <div v-if="sidebarOpen && !sidebarDocked" class="absolute inset-0 z-modal" aria-hidden="true" @click="closeSidebar"></div>
       <!-- v-show, not v-if, under the slideshow: views teleport controls into
            this header, and a remount would strand them in the old element. -->
-      <CompactHeader v-if="!compactOverlay" v-show="!slideshowActive && !typingOnRoomyTool" :sidebar-docked="sidebarDocked" :sidebar-dockable="sidebarDockable" @open-settings="openSettings($event)" @open-menu="onCompactMenu" />
-      <!-- The header's status-bar inset stays while the header steps aside. -->
-      <div v-if="typingOnRoomyTool && !compactOverlay" class="flex-none pt-safe bg-surface" aria-hidden="true"></div>
+      <CompactHeader v-if="!compactOverlay" v-show="!slideshowActive" :sidebar-docked="sidebarDocked" :sidebar-dockable="sidebarDockable" @open-settings="openSettings($event)" @open-menu="onCompactMenu" />
       <div v-scroll-guard class="flex-1 min-h-0 overflow-hidden flex flex-col relative">
         <router-view v-slot="{ Component, route }">
           <KeepAlive :max="20">
@@ -649,11 +647,7 @@ function getComponentKey(route) {
 // wide = sidebar + top bar exactly as before; compact = the sidebar becomes
 // an overlay and the compact chrome takes over. On a desktop-sized window
 // isCompact is false and nothing here changes.
-const { isCompact, isRoomy, width: viewportWidth, fitsRailBesideDetail, keyboardOpen } = useViewport()
-// Typing in a tool on a roomy screen (an unfolded foldable): the keyboard takes
-// most of the height, so the header steps aside and the prompt gets the rest.
-// Tapping away closes the keyboard and brings it (and Run) back.
-const typingOnRoomyTool = computed(() => isRoomy.value && keyboardOpen.value && route.name === 'tool')
+const { isCompact, isRoomy, width: viewportWidth, fitsRailBesideDetail } = useViewport()
 const isMobile = isCompact
 
 // Roomy compact chrome (unfolded foldable, tablet in the phone shell) can

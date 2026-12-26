@@ -31,10 +31,9 @@
  * detail screen still has a useful width with the sidebar docked beside it.
  *
  * `keyboardOpen` is true while the software keyboard covers part of the
- * window. iOS does not resize the page for the keyboard the way Android's
- * adjustResize does; it overlays it and pans the page. So the visible height
- * is mirrored onto <html> as `--app-height` and the compact shell sizes to
- * it, which gives both platforms the same "the window got shorter" model.
+ * window. iOS overlays the keyboard instead of resizing the page the way
+ * Android's adjustResize does; see "Keyboard tracking" for how a field stays
+ * in view.
  *
  * On a desktop-sized window every flag is false and every code path is the
  * one that existed before mobile work started. That is the regression
@@ -170,12 +169,100 @@ function editingText(): boolean {
  * the window without a keyboard; a text field with focus and a visible height
  * well under it means the keyboard is up. A width change (rotation, folding)
  * starts over.
+ *
+ * Where the field is decides what moves, as in a native iOS app:
+ * - In a scrolling area (tool controls, settings), the layout stays still and
+ *   the keyboard covers the bottom of the screen. That area gets room under
+ *   its content for the keyboard and scrolls just enough to keep the caret in
+ *   view. Nothing resizes or reflows under the caret.
+ * - Where scrolling can't bring it into view (a composer pinned to the bottom),
+ *   the shell lifts instead: `--app-height` becomes the visible height and the
+ *   compact shell sizes to it.
+ * iOS pans the whole page to show the field; the shell undoes that pan.
  */
 let fullHeight = 0
 let fullWidth = 0
+let lifted = false
+const CARET_MARGIN = 16
+// Scrolling areas given room for the keyboard: the element and its own bottom padding.
+const padded = new Map<HTMLElement, string>()
+
 function visibleHeight(): number {
   return Math.round(window.visualViewport?.height ?? window.innerHeight)
 }
+function visibleBottom(): number {
+  const vv = window.visualViewport
+  return vv ? (vv.offsetTop || 0) + vv.height : window.innerHeight
+}
+
+/** Where the caret is on screen: the selection in an editable, else the field itself. */
+function caretRect(field: HTMLElement): { top: number, bottom: number } | null {
+  if (field.isContentEditable) {
+    const sel = document.getSelection?.()
+    if (sel && sel.rangeCount && field.contains(sel.focusNode)) {
+      const range = sel.getRangeAt(0).cloneRange()
+      range.collapse(sel.anchorNode === sel.focusNode && sel.anchorOffset > sel.focusOffset)
+      const rect = range.getClientRects?.()[0] ?? range.getBoundingClientRect()
+      if (rect && (rect.height || rect.top)) return rect
+      const node = sel.focusNode?.nodeType === 1 ? sel.focusNode as Element : sel.focusNode?.parentElement
+      if (node) return node.getBoundingClientRect()
+    }
+  }
+  const rect = field.getBoundingClientRect()
+  // A tall textarea: the caret is somewhere inside; keep its first lines in view.
+  return { top: rect.top, bottom: Math.min(rect.bottom, rect.top + 64) }
+}
+
+/** Scrolling areas around the field, outermost last. A code editor's own scroller doesn't count. */
+function scrollersAround(field: HTMLElement): HTMLElement[] {
+  const out: HTMLElement[] = []
+  let el = (field.closest('.cm-editor') as HTMLElement | null ?? field).parentElement
+  while (el && el !== document.body) {
+    if (/(auto|scroll)/.test(getComputedStyle(el).overflowY)) out.push(el)
+    el = el.parentElement
+  }
+  return out
+}
+
+function unpad() {
+  for (const [el, padding] of padded) el.style.paddingBottom = padding
+  padded.clear()
+}
+
+function setLifted(next: boolean) {
+  lifted = next
+  const root = document.documentElement
+  if (next) root.style?.setProperty('--app-height', `${visibleHeight()}px`)
+  else root.style?.removeProperty?.('--app-height')
+}
+
+/** Keep the caret above the keyboard by scrolling the area it sits in; lift the shell if that can't. */
+function keepCaretVisible() {
+  const field = document.activeElement as HTMLElement | null
+  if (!liveKeyboard.value || !field) return
+  if (lifted) { setLifted(true); return }
+  const bottom = visibleBottom()
+  for (const scroller of scrollersAround(field)) {
+    const box = scroller.getBoundingClientRect()
+    const covered = Math.max(0, Math.round(box.bottom - bottom))
+    if (!padded.has(scroller)) padded.set(scroller, scroller.style.paddingBottom)
+    const base = padded.get(scroller)!
+    scroller.style.paddingBottom = base
+    if (covered) {
+      const own = parseFloat(getComputedStyle(scroller).paddingBottom) || 0
+      scroller.style.paddingBottom = `${own + covered}px`
+    }
+    const caret = caretRect(field)
+    if (!caret) return
+    const limit = Math.min(box.bottom, bottom) - CARET_MARGIN
+    const top = Math.max(box.top, window.visualViewport?.offsetTop || 0) + CARET_MARGIN
+    if (caret.bottom > limit) scroller.scrollTop += caret.bottom - limit
+    else if (caret.top < top) scroller.scrollTop -= top - caret.top
+  }
+  const caret = caretRect(field)
+  if (caret && caret.top > bottom - CARET_MARGIN) setLifted(true)
+}
+
 function refreshKeyboard() {
   const h = visibleHeight()
   const w = window.innerWidth
@@ -186,12 +273,17 @@ function refreshKeyboard() {
     fullHeight = editing ? Math.max(h, fullHeight) : h
   }
   liveKeyboard.value = editing && h < fullHeight - KEYBOARD_MIN
-  const root = document.documentElement
-  root.style?.setProperty('--app-height', `${h}px`)
-  root.toggleAttribute?.('data-keyboard', liveKeyboard.value)
-  // iOS pans the whole page to bring a field above the keyboard. The shell is
-  // already the visible height, so there is nothing to pan to: undo it.
+  document.documentElement.toggleAttribute?.('data-keyboard', liveKeyboard.value)
+  // The shell never scrolls itself; whatever needs to move is a scroller inside it.
   if (editing && (window.scrollY !== 0 || window.scrollX !== 0)) window.scrollTo?.(0, 0)
+  if (liveKeyboard.value) keepCaretVisible()
+  else { unpad(); if (lifted) setLifted(false) }
+}
+
+let caretFrame = 0
+function onCaretMove() {
+  if (!liveKeyboard.value || caretFrame) return
+  caretFrame = requestAnimationFrame(() => { caretFrame = 0; keepCaretVisible() })
 }
 
 if (hasWindow) {
@@ -199,9 +291,17 @@ if (hasWindow) {
   window.visualViewport?.addEventListener('scroll', refreshKeyboard)
   window.addEventListener?.('resize', refreshKeyboard)
   // Focus moves before the keyboard animates; blur may not resize at all when
-  // focus jumps between two fields, so re-read after the move settles.
-  document.addEventListener?.('focusin', () => requestAnimationFrame(refreshKeyboard))
+  // focus jumps between two fields, so re-read after the move settles. A new
+  // field starts over: it may sit in a scroller where the last one didn't.
+  document.addEventListener?.('focusin', () => {
+    unpad()
+    if (lifted) setLifted(false)
+    requestAnimationFrame(refreshKeyboard)
+  })
   document.addEventListener?.('focusout', () => setTimeout(refreshKeyboard, 0))
+  // Typing, a new line, a tap elsewhere in the text: the caret moved.
+  document.addEventListener?.('selectionchange', onCaretMove)
+  document.addEventListener?.('input', onCaretMove, true)
   // The phone shell hides the keyboard's Done row, so a tap on empty space
   // (nothing that takes a tap itself) closes the keyboard.
   document.addEventListener?.('pointerup', (event) => {

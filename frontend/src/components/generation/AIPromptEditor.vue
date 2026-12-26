@@ -348,7 +348,7 @@ const emit = defineEmits<{
 // Box height. Desktop rests at ~5 lines and grows to 408px; phones give the
 // prompt a few lines (more on a roomy inner screen) and let it grow a little,
 // so the parameters stay in view. 21px is one 14px line at 1.5.
-const { isCompact, isRoomy, keyboardOpen } = useViewport()
+const { isCompact, isRoomy } = useViewport()
 const sizeVars = computed(() => {
   // Desktop rests at about five lines and grows with the text up to the
   // editor's own cap; the controls below stay close to the placeholder.
@@ -358,12 +358,7 @@ const sizeVars = computed(() => {
     '--prompt-min-h': `${lines * 21 + 8}px`,
     // A phone with the keyboard up is short: the box scrolls inside before the drawer
     // has to push the hero and the queue strip away.
-    // Typing on a roomy screen (the header steps aside, see App): the box may take
-    // what the keyboard leaves, less the card and the prompt's own toolbar, so the
-    // whole text stays in view and scrolls inside the box.
-    '--prompt-max-h': isRoomy.value
-      ? (keyboardOpen.value ? 'max(84px, calc(var(--app-height, 100dvh) - 120px))' : '260px')
-      : 'min(160px, 30dvh)',
+    '--prompt-max-h': isRoomy.value ? '260px' : 'min(160px, 30dvh)',
   }
 })
 

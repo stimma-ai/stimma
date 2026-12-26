@@ -784,10 +784,8 @@
        </div>
        <!-- Keep the button and expanded dock below the scrolling controls.
             v-show keeps the Teleport target mounted. -->
-       <!-- Typing the prompt on a roomy screen, the keyboard leaves little height:
-            the "Ask for a change" pill steps aside until it closes. -->
        <div
-         v-show="!llmUnconfigured && !(roomyTool && keyboardOpen && !agentOpen)"
+         v-show="!llmUnconfigured"
          ref="agentCapsuleEl"
          class="relative flex-none"
          @focusout="onAgentFocusOut"
@@ -1549,7 +1547,7 @@ import { useCloudAccount } from '../composables/useCloudAccount'
 const API_BASE = '/api'
 const router = useRouter()
 const route = useRoute()
-const { isCompact, isRoomy, isCoarsePointer, keyboardOpen } = useViewport()
+const { isCompact, isRoomy, isCoarsePointer } = useViewport()
 // Phone layouts: a narrow phone gets the bottom drawer; a roomy one (an
 // unfolded foldable) gets side-by-side columns like the desktop.
 const roomyTool = computed(() => isCompact.value && isRoomy.value)

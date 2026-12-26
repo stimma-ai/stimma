@@ -3,10 +3,11 @@ import test from 'node:test'
 import 'vue'
 
 // iOS overlays the software keyboard instead of resizing the page: only the
-// visual viewport shrinks. The viewport module turns that into keyboardOpen and
-// the --app-height the compact shell sizes to. An iPhone Duo's inner screen.
+// visual viewport shrinks. A field in a scrolling area keeps the layout still
+// and scrolls above the keyboard; a field scrolling can't reach lifts the
+// shell (--app-height). An iPhone Duo's inner screen.
 async function fixture(t, { width = 951, height = 669 } = {}) {
-  const originals = ['window', 'document'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)])
+  const originals = ['window', 'document', 'getComputedStyle'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)])
   t.after(() => {
     for (const [key, descriptor] of originals) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor)
@@ -22,11 +23,14 @@ async function fixture(t, { width = 951, height = 669 } = {}) {
     activeElement: null,
     documentElement: {
       setAttribute() {},
-      style: { setProperty(k, v) { style[k] = v } },
+      style: { setProperty(k, v) { style[k] = v }, removeProperty(k) { delete style[k] } },
       toggleAttribute(name, on) { if (on) attrs.add(name); else attrs.delete(name) },
     },
     addEventListener(type, fn) { (docListeners[type] ??= []).push(fn) },
   }
+  const body = { parentElement: null }
+  doc.body = body
+  Object.defineProperty(globalThis, 'getComputedStyle', { configurable: true, value: (el) => el.computed ?? { overflowY: 'visible', paddingBottom: '0px' } })
   Object.defineProperty(globalThis, 'window', { configurable: true, value: {
     screen: { width, height }, innerWidth: width, innerHeight: height, scrollX: 0, scrollY: 0,
     visualViewport: visual, location: { search: '' },
@@ -51,25 +55,60 @@ async function fixture(t, { width = 951, height = 669 } = {}) {
     viewport: useViewport(),
     style, attrs,
     focusTextarea() { doc.activeElement = { tagName: 'TEXTAREA' } },
+    // A field at y=top in the content of a scroller filling the screen below a header.
+    focusInScroller(top) {
+      const scroller = {
+        parentElement: body, scrollTop: 0, scrollHeight: 900, clientHeight: 609,
+        style: { paddingBottom: '' },
+        get computed() { return { overflowY: 'auto', paddingBottom: this.style.paddingBottom || '24px' } },
+        getBoundingClientRect: () => ({ top: 60, bottom: 669 }),
+      }
+      const field = {
+        tagName: 'TEXTAREA', parentElement: scroller, closest: () => null,
+        getBoundingClientRect: () => ({ top: top - scroller.scrollTop, bottom: top - scroller.scrollTop + 100 }),
+      }
+      doc.activeElement = field
+      return scroller
+    },
+    // A composer pinned to the bottom, outside any scroller.
+    focusPinned() {
+      doc.activeElement = { tagName: 'TEXTAREA', parentElement: body, closest: () => null, getBoundingClientRect: () => ({ top: 600, bottom: 650 }) }
+    },
     blur() { doc.activeElement = null },
     visible(h) { visual.height = h; vvListeners.forEach(fn => fn()) },
   }
 }
 
-test('a keyboard over a focused field is open; the shell gets the visible height', async (t) => {
+test('a field in a scrolling area: the layout stays, the area scrolls the field above the keyboard', async (t) => {
   const f = await fixture(t)
-  assert.equal(f.style['--app-height'], '669px')
-  assert.equal(f.viewport.keyboardOpen.value, false)
-  f.focusTextarea()
+  assert.equal(f.style['--app-height'], undefined)
+  const scroller = f.focusInScroller(400)
   f.visible(669)
   f.visible(300)
   assert.equal(f.viewport.keyboardOpen.value, true)
-  assert.equal(f.style['--app-height'], '300px')
   assert.ok(f.attrs.has('data-keyboard'))
+  assert.equal(f.style['--app-height'], undefined, 'nothing resizes')
+  // Room for the keyboard under the content: 669 - 300 covered, on top of its own 24px.
+  assert.equal(scroller.style.paddingBottom, '393px')
+  // The field's first lines (64px) end 16px above the keyboard.
+  assert.equal(scroller.scrollTop, 400 + 64 - (300 - 16))
   f.blur()
   f.visible(669)
   assert.equal(f.viewport.keyboardOpen.value, false)
   assert.ok(!f.attrs.has('data-keyboard'))
+  assert.equal(scroller.style.paddingBottom, '', 'its own padding comes back')
+})
+
+test('a field scrolling cannot reach lifts the shell to the visible height', async (t) => {
+  const f = await fixture(t)
+  f.focusPinned()
+  f.visible(669)
+  f.visible(300)
+  assert.equal(f.viewport.keyboardOpen.value, true)
+  assert.equal(f.style['--app-height'], '300px')
+  f.blur()
+  f.visible(669)
+  assert.equal(f.style['--app-height'], undefined)
 })
 
 test('a smaller window without a focused field is not a keyboard', async (t) => {

@@ -318,6 +318,15 @@ final class ShellModel: ObservableObject {
 
     func restore() async {
         let generation = connectionGeneration
+        #if DEBUG
+        // Layout checks on a debug build: open a live Vite server without the menu.
+        if let index = ProcessInfo.processInfo.arguments.firstIndex(of: "--dev-server"),
+           ProcessInfo.processInfo.arguments.indices.contains(index + 1) {
+            do { try await connectDevServer(ProcessInfo.processInfo.arguments[index + 1]) }
+            catch { message = error.localizedDescription; restoring = false }
+            return
+        }
+        #endif
         #if DEBUG && targetEnvironment(simulator)
         let arguments = ProcessInfo.processInfo.arguments
         if arguments.contains("--auth-network-check") {
@@ -334,12 +343,6 @@ final class ShellModel: ObservableObject {
                 message = "Keychain check passed"
             } catch { message = error.localizedDescription }
             restoring = false
-            return
-        }
-        // Simulator layout checks: open a live Vite server without the menu.
-        if let index = arguments.firstIndex(of: "--dev-server"), arguments.indices.contains(index + 1) {
-            do { try await connectDevServer(arguments[index + 1]) }
-            catch { message = error.localizedDescription; restoring = false }
             return
         }
         if let index = arguments.firstIndex(of: "--local-backend-port"),
