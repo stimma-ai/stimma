@@ -1314,6 +1314,10 @@ textarea,
 /* Phone drawer (DESIGN.md §1.11 Chrome): one curve for the drawer and the
    pushed app, both riding --drawer-x; no transition while a finger drags. */
 .compact-shell { --drawer-ease: cubic-bezier(0.32, 0.72, 0, 1); --drawer-ms: 340ms; }
+/* The shell is the visible height, not the layout viewport: iOS overlays the
+   software keyboard instead of resizing the page (useViewport sets
+   --app-height from the visual viewport). */
+.compact-shell { height: var(--app-height, 100dvh); }
 /* The track is drawer + app side by side, 276px wider than the screen; it is
    the one element that moves. */
 .compact-track {

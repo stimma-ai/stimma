@@ -26,6 +26,15 @@
  * "Roomy" (`isRoomy`) is compact chrome with medium-or-wider width: the
  * compact shell stays mounted (no remount on fold/unfold) and individual
  * surfaces open up inside it — a docked sidebar, side-by-side tool columns.
+ * A wide band is not a tablet: the iPhone Duo's inner screen is 951×669 in
+ * the phone shell. `fitsRailBesideDetail` (1100px and up) says whether a
+ * detail screen still has a useful width with the sidebar docked beside it.
+ *
+ * `keyboardOpen` is true while the software keyboard covers part of the
+ * window. iOS does not resize the page for the keyboard the way Android's
+ * adjustResize does; it overlays it and pans the page. So the visible height
+ * is mirrored onto <html> as `--app-height` and the compact shell sizes to
+ * it, which gives both platforms the same "the window got shorter" model.
  *
  * On a desktop-sized window every flag is false and every code path is the
  * one that existed before mobile work started. That is the regression
@@ -52,6 +61,11 @@ const MEDIUM_MAX = 1023
 const NARROW_MAX = 599
 const MEDIUM_WIDTH_MAX = 839
 const SHORT_MAX = 499
+const DETAIL_RAIL_MIN = 1100
+// The visible height has to drop by at least this much for it to be a keyboard
+// and not a browser toolbar sliding away.
+const KEYBOARD_MIN = 120
+const TAP_TARGETS = 'input, textarea, select, button, a, label, [contenteditable], [role], [tabindex], [draggable="true"]'
 
 const hasWindow = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
 // A landscape phone is still a phone. Changing chrome tiers would destroy
@@ -66,11 +80,14 @@ const narrowQuery = hasWindow ? window.matchMedia(`(max-width: ${NARROW_MAX}px)`
 const mediumWidthQuery = hasWindow ? window.matchMedia(`(min-width: ${NARROW_MAX + 1}px) and (max-width: ${MEDIUM_WIDTH_MAX}px)`) : null
 // A landscape phone: wide enough to be roomy, too short for docked extras.
 const shortQuery = hasWindow ? window.matchMedia(`(max-height: ${SHORT_MAX}px)`) : null
+const detailRailQuery = hasWindow ? window.matchMedia(`(min-width: ${DETAIL_RAIL_MIN}px)`) : null
 
 const liveTier = ref<ViewportTier>(readTier())
 const liveWidth = ref<ViewportWidth>(readWidth())
 const livePointer = ref<PointerKind>(coarseQuery?.matches ? 'coarse' : 'fine')
 const liveShort = ref(!!shortQuery?.matches)
+const liveDetailRail = ref(!!detailRailQuery?.matches)
+const liveKeyboard = ref(false)
 
 interface Override { tier?: ViewportTier; pointer?: PointerKind; width?: ViewportWidth }
 const override = ref<Override>(readOverride())
@@ -123,6 +140,7 @@ if (hasWindow) {
   narrowQuery?.addEventListener('change', refreshWidth)
   mediumWidthQuery?.addEventListener('change', refreshWidth)
   shortQuery?.addEventListener('change', refreshShort)
+  detailRailQuery?.addEventListener('change', (e) => { liveDetailRail.value = e.matches })
   // A window that grew back (the keyboard closed) re-reads it once nothing is being typed.
   window.addEventListener?.('resize', refreshShort)
 }
@@ -147,6 +165,53 @@ function editingText(): boolean {
   return el.tagName === 'INPUT' && !NON_TEXT_INPUTS.has((el as HTMLInputElement).type)
 }
 
+/**
+ * Keyboard tracking. The tallest visible height seen at the current width is
+ * the window without a keyboard; a text field with focus and a visible height
+ * well under it means the keyboard is up. A width change (rotation, folding)
+ * starts over.
+ */
+let fullHeight = 0
+let fullWidth = 0
+function visibleHeight(): number {
+  return Math.round(window.visualViewport?.height ?? window.innerHeight)
+}
+function refreshKeyboard() {
+  const h = visibleHeight()
+  const w = window.innerWidth
+  const editing = editingText()
+  if (w !== fullWidth || !editing || h > fullHeight) {
+    // Without a focused field the window is whatever it is now.
+    fullWidth = w
+    fullHeight = editing ? Math.max(h, fullHeight) : h
+  }
+  liveKeyboard.value = editing && h < fullHeight - KEYBOARD_MIN
+  const root = document.documentElement
+  root.style?.setProperty('--app-height', `${h}px`)
+  root.toggleAttribute?.('data-keyboard', liveKeyboard.value)
+  // iOS pans the whole page to bring a field above the keyboard. The shell is
+  // already the visible height, so there is nothing to pan to: undo it.
+  if (editing && (window.scrollY !== 0 || window.scrollX !== 0)) window.scrollTo?.(0, 0)
+}
+
+if (hasWindow) {
+  window.visualViewport?.addEventListener('resize', refreshKeyboard)
+  window.visualViewport?.addEventListener('scroll', refreshKeyboard)
+  window.addEventListener?.('resize', refreshKeyboard)
+  // Focus moves before the keyboard animates; blur may not resize at all when
+  // focus jumps between two fields, so re-read after the move settles.
+  document.addEventListener?.('focusin', () => requestAnimationFrame(refreshKeyboard))
+  document.addEventListener?.('focusout', () => setTimeout(refreshKeyboard, 0))
+  // The phone shell hides the keyboard's Done row, so a tap on empty space
+  // (nothing that takes a tap itself) closes the keyboard.
+  document.addEventListener?.('pointerup', (event) => {
+    if (!liveKeyboard.value || !(event.target instanceof Element)) return
+    if (event.target.closest(TAP_TARGETS)) return
+    ;(document.activeElement as HTMLElement | null)?.blur?.()
+  }, true)
+  refreshKeyboard()
+}
+
 const tier = computed<ViewportTier>(() => override.value.tier ?? liveTier.value)
 const width = computed<ViewportWidth>(() => override.value.width ?? liveWidth.value)
 const pointer = computed<PointerKind>(() => override.value.pointer ?? livePointer.value)
@@ -159,6 +224,10 @@ const isCoarsePointer = computed(() => pointer.value === 'coarse')
 /** Under 500px tall (a landscape phone): keep docked extras behind a button. The keyboard
     opening over a text field doesn't count (see refreshShort). */
 const isShort = computed(() => liveShort.value)
+/** A detail screen (tool, chat) keeps a useful width with the sidebar docked beside it. */
+const fitsRailBesideDetail = computed(() => liveDetailRail.value)
+/** The software keyboard is up over a text field. */
+const keyboardOpen = computed(() => liveKeyboard.value)
 /** Browsing a touch surface should never summon the software keyboard. */
 const allowsAutofocus = computed(() => !isCompact.value && !isCoarsePointer.value)
 const hasOverride = computed(() => !!(override.value.tier || override.value.pointer || override.value.width))
@@ -203,6 +272,8 @@ export function useViewport() {
     isWide,
     isRoomy,
     isShort,
+    fitsRailBesideDetail,
+    keyboardOpen,
     isCoarsePointer,
     hasOverride,
     allowsAutofocus,

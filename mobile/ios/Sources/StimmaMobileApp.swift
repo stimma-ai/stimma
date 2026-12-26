@@ -336,6 +336,12 @@ final class ShellModel: ObservableObject {
             restoring = false
             return
         }
+        // Simulator layout checks: open a live Vite server without the menu.
+        if let index = arguments.firstIndex(of: "--dev-server"), arguments.indices.contains(index + 1) {
+            do { try await connectDevServer(arguments[index + 1]) }
+            catch { message = error.localizedDescription; restoring = false }
+            return
+        }
         if let index = arguments.firstIndex(of: "--local-backend-port"),
            arguments.indices.contains(index + 1), let port = Int(arguments[index + 1]),
            (1024...65535).contains(port) {

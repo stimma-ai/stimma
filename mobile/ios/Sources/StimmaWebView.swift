@@ -1,5 +1,6 @@
 import SwiftUI
 import WebKit
+import os
 
 struct StimmaWebView: UIViewRepresentable {
     @ObservedObject var model: ShellModel
@@ -24,6 +25,13 @@ struct StimmaWebView: UIViewRepresentable {
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         webView.scrollView.contentInsetAdjustmentBehavior = .never
+        // The interface is an app, not a document: no pinch or double-tap zoom.
+        // Pictures zoom with their own gestures. The viewport script below covers
+        // UI packages from before index.html said so itself.
+        webView.scrollView.bouncesZoom = false
+        // The prev/next/Done row WebKit puts over the keyboard is a form-filling
+        // aid; on a short screen it costs a line of the prompt being typed.
+        FormAccessoryBar.hide(in: webView)
         webView.isInspectable = _isDebugAssertConfiguration()
         webView.allowsBackForwardNavigationGestures = true
         context.coordinator.webView = webView
@@ -190,12 +198,41 @@ struct StimmaWebView: UIViewRepresentable {
                 // Native pausing covers subframes and does not depend on the JS
                 // event being delivered before the WebContent process suspends.
                 webView?.pauseAllMediaPlayback(completionHandler: nil)
+                privacyWatch?.cancel()
             } else {
                 resumeAnswerPending = true
                 revisionAtResume = model.transportRevision
                 restoreTerminatedPageIfReady()
             }
             dispatchAppActive(active)
+            if active { watchPrivacyResume() }
+        }
+
+        private var privacyWatch: Task<Void, Never>?
+
+        /// The privacy cover lifts only when the page confirms it has rechecked
+        /// its PIN and painted. A resume event evaluated while the WebContent
+        /// process was still waking can be lost, and then nothing would ever
+        /// confirm: the cover stayed up until the app was force-quit. So ask
+        /// again (the page's resume handling is idempotent), and if the page
+        /// still says nothing, reload it once. A reloaded page starts from its
+        /// own PIN state, which is the same as what a relaunch gave.
+        func watchPrivacyResume(allowReload: Bool = true) {
+            privacyWatch?.cancel()
+            guard !connectionScreen else { return }
+            privacyWatch = Task { @MainActor [weak self] in
+                let delays = [600, 900, 1200, 1500, 2000, 2500]
+                for delay in delays {
+                    try? await Task.sleep(for: .milliseconds(delay))
+                    guard !Task.isCancelled, let self, self.model.appActive, self.model.privacyCoverVisible else { return }
+                    self.dispatchAppActive(true)
+                }
+                guard allowReload else { return }
+                try? await Task.sleep(for: .milliseconds(2500))
+                guard !Task.isCancelled, let self, self.model.appActive, self.model.privacyCoverVisible else { return }
+                Logger(subsystem: "ai.stimma.mobile", category: "privacy").notice("resume_unconfirmed reload")
+                self.webView?.reload()
+            }
         }
 
         @objc private func pauseForInterruption() {
@@ -216,6 +253,7 @@ struct StimmaWebView: UIViewRepresentable {
             // process recovery cannot replay the WebView's original preferences.
             controller.removeAllUserScripts()
             controller.addUserScript(WKUserScript(source: nativeFeaturesScript(), injectionTime: .atDocumentStart, forMainFrameOnly: true))
+            controller.addUserScript(WKUserScript(source: fixedScaleScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
             if let source {
                 controller.addUserScript(WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true))
             }
@@ -288,6 +326,8 @@ struct StimmaWebView: UIViewRepresentable {
                             // prompt it with the current activation token to confirm.
                             if !connectionScreen && model.privacyCoverVisible && model.appActive {
                                 dispatchAppActive(true)
+                                // Ask again if it is lost, but never reload in a loop.
+                                watchPrivacyResume(allowReload: false)
                             }
                         }
                         result = NSNull()
@@ -540,5 +580,41 @@ struct StimmaWebView: UIViewRepresentable {
             }
             return nil
         }
+    }
+}
+
+/// Pins the page scale at 1 whatever viewport tag the loaded package carries.
+private let fixedScaleScript = """
+(() => {
+  let meta = document.querySelector('meta[name="viewport"]');
+  if (!meta) { meta = document.createElement('meta'); meta.name = 'viewport'; document.head.appendChild(meta); }
+  const keep = (meta.content || 'width=device-width, initial-scale=1.0, viewport-fit=cover')
+    .split(',').map((part) => part.trim())
+    .filter((part) => part && !/^(maximum-scale|minimum-scale|user-scalable)=/.test(part));
+  meta.content = keep.concat(['maximum-scale=1', 'user-scalable=no']).join(', ');
+})();
+"""
+
+/// Removes WebKit's input accessory row by giving the page's content view a
+/// subclass whose `inputAccessoryView` is nil (the approach Capacitor's
+/// keyboard plugin ships). Only that one view changes class.
+enum FormAccessoryBar {
+    static func hide(in webView: WKWebView) {
+        guard let content = webView.scrollView.subviews.first(where: {
+            NSStringFromClass(type(of: $0)).hasPrefix("WKContent")
+        }) else { return }
+        let base: AnyClass = type(of: content)
+        let name = NSStringFromClass(base) + "_StimmaNoAccessory"
+        if let existing = NSClassFromString(name) {
+            object_setClass(content, existing)
+            return
+        }
+        guard let subclass = objc_allocateClassPair(base, name, 0) else { return }
+        let selector = #selector(getter: UIResponder.inputAccessoryView)
+        guard let method = class_getInstanceMethod(UIView.self, selector) else { return }
+        let none: @convention(block) (AnyObject) -> AnyObject? = { _ in nil }
+        class_addMethod(subclass, selector, imp_implementationWithBlock(none), method_getTypeEncoding(method))
+        objc_registerClassPair(subclass)
+        object_setClass(content, subclass)
     }
 }

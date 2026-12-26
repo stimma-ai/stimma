@@ -201,7 +201,7 @@
   <div
     v-else-if="isCompact"
     v-scroll-guard
-    class="compact-shell w-full h-[100dvh] overflow-hidden bg-black relative"
+    class="compact-shell w-full overflow-hidden bg-black relative"
     :class="{ 'is-dragging': drawerDragging }"
     :style="{ '--drawer-x': `${drawerX}px` }"
   >
@@ -241,7 +241,9 @@
       <div v-if="sidebarOpen && !sidebarDocked" class="absolute inset-0 z-modal" aria-hidden="true" @click="closeSidebar"></div>
       <!-- v-show, not v-if, under the slideshow: views teleport controls into
            this header, and a remount would strand them in the old element. -->
-      <CompactHeader v-if="!compactOverlay" v-show="!slideshowActive" :sidebar-docked="sidebarDocked" :sidebar-dockable="sidebarDockable" @open-settings="openSettings($event)" @open-menu="onCompactMenu" />
+      <CompactHeader v-if="!compactOverlay" v-show="!slideshowActive && !typingOnRoomyTool" :sidebar-docked="sidebarDocked" :sidebar-dockable="sidebarDockable" @open-settings="openSettings($event)" @open-menu="onCompactMenu" />
+      <!-- The header's status-bar inset stays while the header steps aside. -->
+      <div v-if="typingOnRoomyTool && !compactOverlay" class="flex-none pt-safe bg-surface" aria-hidden="true"></div>
       <div v-scroll-guard class="flex-1 min-h-0 overflow-hidden flex flex-col relative">
         <router-view v-slot="{ Component, route }">
           <KeepAlive :max="20">
@@ -647,7 +649,11 @@ function getComponentKey(route) {
 // wide = sidebar + top bar exactly as before; compact = the sidebar becomes
 // an overlay and the compact chrome takes over. On a desktop-sized window
 // isCompact is false and nothing here changes.
-const { isCompact, isRoomy, width: viewportWidth } = useViewport()
+const { isCompact, isRoomy, width: viewportWidth, fitsRailBesideDetail, keyboardOpen } = useViewport()
+// Typing in a tool on a roomy screen (an unfolded foldable): the keyboard takes
+// most of the height, so the header steps aside and the prompt gets the rest.
+// Tapping away closes the keyboard and brings it (and Run) back.
+const typingOnRoomyTool = computed(() => isRoomy.value && keyboardOpen.value && route.name === 'tool')
 const isMobile = isCompact
 
 // Roomy compact chrome (unfolded foldable, tablet in the phone shell) can
@@ -670,7 +676,10 @@ const sidebarDockable = computed(() => {
   if (!isRoomy.value || slideshowActive.value) return false
   const surface = route.meta?.surface
   if (surface === 'overlay') return false
-  return surface === 'hub' || viewportWidth.value === 'wide'
+  // A wide band alone is not enough for a detail: the iPhone Duo's inner
+  // screen is 951px wide, and a tool's two columns beside a rail there were
+  // cramped. Details dock only where the rail leaves a tablet's worth of room.
+  return surface === 'hub' || (viewportWidth.value === 'wide' && fitsRailBesideDetail.value)
 })
 const sidebarDocked = computed(() => sidebarDockable.value && (sidebarPinned.value ?? viewportWidth.value === 'wide'))
 watch(sidebarDocked, (docked) => { if (docked) sidebarOpen.value = false })
@@ -1552,8 +1561,13 @@ onUnmounted(() => {
 </script>
 
 <style>
-/* Docked drawer in the medium band (an unfolded foldable): a narrower rail (208px, 28% of 752) so
-   hub content keeps more of the width. Wide roomy windows keep the full 276px. */
+/* The docked rail is narrower than the drawer: it shares the screen with the
+   content. 232px in the wide band (an iPhone Duo's 951px inner screen keeps
+   ~720px), 208px in the medium band (28% of a 752px fold). */
+.compact-track.is-docked .compact-drawer {
+  width: 232px;
+  flex-basis: 232px;
+}
 .compact-track.is-docked-medium .compact-drawer {
   width: 208px;
   flex-basis: 208px;
