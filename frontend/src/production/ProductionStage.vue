@@ -1,7 +1,8 @@
 <template>
+  <!-- Out to the split view's edges: the editor has bars of its own. -->
   <div
     ref="rootRef"
-    class="flex min-h-0 min-w-0 flex-1 overflow-hidden"
+    class="-mx-3 -mt-3 flex min-h-0 min-w-0 flex-1 overflow-hidden"
     :class="place.beside ? 'flex-row' : 'flex-col'"
     data-testid="production-stage"
     :data-placement="place.beside ? 'beside' : 'below'"
@@ -10,16 +11,35 @@
   >
     <div class="flex min-h-0 min-w-0 flex-col" :class="place.beside ? 'flex-1' : 'flex-none'">
       <ProductionViewer :class="place.beside ? 'flex-1' : 'flex-none'" :style="place.beside ? null : { height: place.viewer + 'px' }" />
-      <ProductionTransport class="flex-none pt-1" />
-      <ProductionTimeline class="flex-none pt-1" />
+      <div ref="chromeRef" class="flex-none bg-surface">
+        <ProductionTransport :class="tall ? 'py-1.5' : 'py-0.5'" />
+        <div class="border-t border-edge-subtle px-2 pb-1" :class="tall ? 'space-y-1.5 pt-1.5' : 'space-y-0.5 pt-0.5'">
+          <TimelineToolbar
+            :can-zoom-in="stripRef?.canZoomIn ?? false"
+            :can-zoom-out="stripRef?.canZoomOut ?? false"
+            @zoom="stripRef?.zoomBy($event)"
+            @fit="stripRef?.fitAll()"
+          />
+          <ProductionTimeline ref="stripRef" :tall="tall" @menu="menu = $event" />
+        </div>
+      </div>
     </div>
     <div
-      class="custom-scrollbar min-h-0 min-w-0 overflow-y-auto overflow-x-hidden bg-surface px-3 py-3"
-      :class="place.beside ? 'w-72 flex-none border-l border-edge-subtle' : 'flex-1 border-t border-edge-subtle'"
+      ref="panelRef"
+      class="custom-scrollbar flex min-h-0 min-w-0 flex-col overflow-y-auto overflow-x-hidden bg-surface"
+      :class="place.beside ? 'w-80 flex-none border-l border-edge-subtle' : 'flex-1 border-t border-edge-subtle'"
       data-testid="production-panel"
     >
-      <div class="space-y-4">
-        <!-- What needs attention first: a failed run, changes that no longer fit, unsaved changes. -->
+      <!-- Always in reach: keeping or dropping what was changed. -->
+      <div v-if="editor.dirty.value || state.saving" class="sticky top-0 z-10 flex flex-none items-center gap-2 border-b border-edge-subtle bg-surface px-4 py-2" data-testid="production-save-row">
+        <span class="min-w-0 flex-1 truncate text-xs text-content-secondary">Unsaved changes</span>
+        <Spinner v-if="state.updating && !state.saving" size="sm" class="text-content-muted" />
+        <Button variant="ghost" size="sm" :disabled="state.saving || !editor.dirty.value" @click="editor.reset()">Discard</Button>
+        <Button variant="primary" size="sm" :loading="state.saving" :disabled="state.saving || !editor.dirty.value" data-testid="production-save" @click="save">Save version</Button>
+      </div>
+
+      <div class="space-y-4 px-4 py-4">
+        <!-- What needs attention first: a failed run, changes that no longer fit. -->
         <div v-if="state.error" class="space-y-0.5 text-xs" role="alert" data-testid="production-error" :title="state.error.line ? `Line ${state.error.line}` : undefined">
           <div class="font-medium text-red-400">Couldn't update the video</div>
           <div class="break-words font-mono text-[11px] text-content-secondary">{{ state.error.error }}</div>
@@ -31,16 +51,17 @@
           <Button variant="ghost" size="sm" class="flex-none" @click="discardStray">Discard</Button>
         </div>
 
-        <div v-if="editor.dirty.value || state.saving" class="flex flex-wrap items-center gap-2" data-testid="production-save-row">
-          <Button variant="primary" size="sm" :loading="state.saving" :disabled="state.saving || !editor.dirty.value" data-testid="production-save" @click="save">Save version</Button>
-          <Button variant="ghost" size="sm" :disabled="state.saving || !editor.dirty.value" @click="editor.reset()">Reset</Button>
-          <Spinner v-if="state.updating && !state.saving" size="sm" class="text-content-muted" />
-        </div>
+        <SelectionPanel :title="title" @refer="emit('refer', $event)" @menu="menu = $event" />
+      </div>
 
-        <SelectionPanel :title="title" @refer="emit('refer', $event)" />
+      <!-- What belongs to no one shot. -->
+      <section class="space-y-3 border-t border-edge-subtle px-4 py-4" data-testid="production-whole">
+        <div class="text-sm font-semibold text-content">Whole video</div>
+        <div class="columns-[15rem] gap-x-10 [&>*]:mb-4 [&>*]:break-inside-avoid">
+        <ControlsPanel />
 
         <section v-if="removed.length" class="space-y-1" data-testid="production-removed">
-          <div class="text-xs font-semibold text-content-secondary">Removed</div>
+          <div class="text-xs font-semibold text-content">Removed shots</div>
           <div class="divide-y divide-edge-subtle">
             <div v-for="r in removed" :key="r.id" class="flex items-center gap-2 py-1.5" :data-removed="r.id">
               <div v-if="r.media_id" class="h-6 w-10 flex-none overflow-hidden rounded-media bg-matte">
@@ -53,13 +74,11 @@
         </section>
 
         <section v-if="warnings.length" class="space-y-1" data-testid="production-warnings">
-          <div class="text-xs font-semibold text-content-secondary">Notes</div>
+          <div class="text-xs font-semibold text-content">Notes</div>
           <ul class="space-y-1 text-xs text-content-tertiary">
             <li v-for="(w, i) in warnings" :key="i">{{ w }}</li>
           </ul>
         </section>
-
-        <ControlsPanel />
 
         <details class="text-xs" @toggle="onCodeToggle">
           <summary class="cursor-pointer select-none text-content-tertiary hover:text-content">Code</summary>
@@ -67,8 +86,10 @@
           <div v-else-if="code.failed" class="mt-2 text-content-muted">Couldn't load the code.</div>
           <pre v-else-if="code.source" class="custom-scrollbar mt-2 max-h-72 overflow-auto rounded-md bg-field p-2 font-mono text-[11px] leading-relaxed text-content-secondary">{{ code.source }}</pre>
         </details>
-      </div>
+        </div>
+      </section>
     </div>
+    <ActionMenu v-if="menu" :x="menu.x" :y="menu.y" :actions="menuActions" @close="menu = null" />
   </div>
 </template>
 
@@ -76,7 +97,8 @@
 // A video built from clips, opened as a live timeline: the picture, the transport and the
 // strip, with the selection and the knobs beside the picture when there is room for both,
 // under the strip when there is not.
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import ActionMenu from '../components/ActionMenu.vue'
 import Button from '../components/ui/Button.vue'
 import Spinner from '../components/ui/Spinner.vue'
 import { MediaImage } from '../components/media'
@@ -84,13 +106,14 @@ import { addToast } from '../composables/useToasts'
 import { hasEscapeLayer } from '../utils/escapeLayers'
 import ProductionViewer from './ProductionViewer.vue'
 import ProductionTransport from './ProductionTransport.vue'
+import TimelineToolbar from './TimelineToolbar.vue'
 import ProductionTimeline from './ProductionTimeline.vue'
 import SelectionPanel from './SelectionPanel.vue'
 import ControlsPanel from './ControlsPanel.vue'
 import { createProductionEditor, provideEditor } from './useProductionEditor'
 import { discardOrphans } from './edits'
 import { fetchProgram, type SavedVersion } from './api'
-import { readableWarnings, rowsOf, type referenceFor } from './timeline'
+import { allItems, readableWarnings, referenceFor, rowsOf } from './timeline'
 
 const props = defineProps<{
   mediaId: number
@@ -115,17 +138,23 @@ onBeforeUnmount(() => editor.dispose())
 
 // ---- layout ----------------------------------------------------------------------------
 
-const PANEL = 288
+const PANEL = 320
 const rootRef = ref<HTMLElement | null>(null)
-const box = reactive({ width: 0, height: 0 })
+const chromeRef = ref<HTMLElement | null>(null)
+const stripRef = ref<InstanceType<typeof ProductionTimeline> | null>(null)
+const box = reactive({ width: 0, height: 0, chrome: 230 })
+const tall = computed(() => box.height >= 780)
 let observer: ResizeObserver | null = null
 onMounted(() => {
   if (typeof ResizeObserver === 'undefined' || !rootRef.value) return
-  observer = new ResizeObserver(([entry]) => {
-    box.width = entry.contentRect.width
-    box.height = entry.contentRect.height
+  observer = new ResizeObserver(() => {
+    box.width = rootRef.value?.clientWidth || 0
+    box.height = rootRef.value?.clientHeight || 0
+    // The bars and the strip: as tall as the tracks the video has.
+    box.chrome = chromeRef.value?.offsetHeight || box.chrome
   })
   observer.observe(rootRef.value)
+  if (chromeRef.value) observer.observe(chromeRef.value)
 })
 onBeforeUnmount(() => observer?.disconnect())
 
@@ -134,10 +163,9 @@ onBeforeUnmount(() => observer?.disconnect())
 // comes first and the panel scrolls in what is left; a tall or square video
 // prefers the panel beside it.
 const place = computed(() => {
-  const { width, height } = box
+  const { width, height, chrome } = box
   const doc = state.timeline
   const aspect = doc && doc.width > 0 && doc.height > 0 ? doc.width / doc.height : 16 / 9
-  const chrome = 200 // transport and strip
   if (!width || !height) return { beside: false, viewer: 180 }
   const fitted = (w: number, h: number) => Math.max(0, Math.min(w, h * aspect))
   // Below, the panel keeps enough height to show the first rows of every group.
@@ -146,6 +174,33 @@ const place = computed(() => {
   const room = width - PANEL >= 280 && height - chrome >= 160
   const beside = room && (aspect <= 1.15 || fitted(width - PANEL, height - chrome) * 1.1 >= fitted(width, viewer))
   return { beside, viewer }
+})
+
+// ---- a part's menu: the way to do by tap what a drag or a key does ----------------------
+
+const menu = ref<{ x: number; y: number; id: string } | null>(null)
+const menuActions = computed(() => {
+  const id = menu.value?.id
+  const it = allItems(state.timeline).find(i => i.id === id)
+  if (!id || !it) return []
+  const main = rowsOf(state.timeline).main
+  const at = main.findIndex(m => m.id === id)
+  const refer = { id: 'refer', label: 'Refer in chat', action: () => emit('refer', referenceFor(it, props.title)) }
+  if (at < 0) return [refer]
+  return [
+    refer,
+    { id: 'divider' },
+    { id: 'left', label: 'Move left', disabled: at === 0, action: () => editor.moveItem(id, at - 1) },
+    { id: 'right', label: 'Move right', disabled: at === main.length - 1, action: () => editor.moveItem(id, at + 1) },
+    { id: 'divider' },
+    { id: 'remove', label: 'Remove from the video', shortcut: 'Del', danger: true, action: () => editor.remove(id) },
+  ]
+})
+
+// Another part starts at the top of its panel, where its name is; a transition scrolls to its own group.
+const panelRef = ref<HTMLElement | null>(null)
+watch(() => state.selected, () => {
+  if (state.focus !== 'transition') panelRef.value?.scrollTo({ top: 0 })
 })
 
 // ---- actions ---------------------------------------------------------------------------
@@ -190,7 +245,7 @@ async function onCodeToggle(event: Event) {
 // act once, here.
 
 const pointerInside = ref(false)
-const FIELD = 'input,textarea,select,[contenteditable]:not([contenteditable="false"])'
+const FIELD = 'input:not([type="range"]),textarea,select,[contenteditable]:not([contenteditable="false"])'
 let spaceTaken = false
 
 function ours(e: KeyboardEvent): boolean {
@@ -219,6 +274,8 @@ function onKeydown(e: KeyboardEvent) {
   const target = e.target as HTMLElement | null
   // A control in the panel keeps Space and Enter for itself.
   const panelControl = !!target?.closest?.('[data-testid="production-panel"] button, [data-testid="production-panel"] [role="button"], summary')
+  // A focused slider keeps the arrows, Home and End; the rest of the keys are the editor's.
+  if (target?.matches?.('input[type="range"]') && /^(Arrow|Home$|End$|Page)/.test(key)) return
   switch (key) {
     case ' ':
       if (panelControl) return

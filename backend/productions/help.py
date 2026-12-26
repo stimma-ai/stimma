@@ -40,7 +40,9 @@ Steps
      revision_note="what changed").
 
 Slots and takes
-  A slot is a named place for the clips one shot can use. slots= maps a slot
+  A slot is a named place for the clips one shot can use. Its takes are
+  alternatives for the same moment: any of them could play there. A clip that
+  shows something else belongs to another shot, so give it a slot of its own. slots= maps a slot
   name to a list of takes; a take is a tool result, a media id, or
   {"media": <result or id>, "label": "Wide", "marks": {"door": 2.4}}.
   In each slot the takes get ids t1, t2, ... in the order given, and an id

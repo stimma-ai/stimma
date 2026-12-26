@@ -7,7 +7,7 @@
 import { computed, inject, provide, reactive, shallowRef, watch, type InjectionKey } from 'vue'
 import type { Edits, Timeline, TimelineItem } from './types'
 import { emptyEdits, editsSince, hasEdits, mergeEdits, sameEdits, setOrder, setOverride, undoOverride, type EditPath } from './edits'
-import { allItems, frameFloor, itemEnd, moveTo, nextCut, orderEdit, rowsOf, stepFrames as stepFramesFrom, transitionOf } from './timeline'
+import { allItems, frameFloor, holdsTime, itemEnd, moveTo, nextCut, orderEdit, rowsOf, shotAt, stepFrames as stepFramesFrom, transitionOf } from './timeline'
 import { record, redoStep, rebaseHistory, undoStep } from './history'
 import { sessionFor, sessionKey } from './session'
 import * as api from './api'
@@ -50,6 +50,21 @@ export function createProductionEditor(opts: EditorOptions) {
 
   watch(() => state.t, t => { session.t = t })
   watch(() => [state.selected, state.focus] as const, ([selected, focus]) => { session.selected = selected; session.focus = focus })
+
+  // ---- the playhead and the selection --------------------------------------------------
+  // Stopped, the selected item is always one the playhead is in, so the panel
+  // is about the picture on screen. Moving the playhead out of it selects the
+  // shot it lands in; a timeline that moves the item takes the playhead along.
+  // While playing the selection holds still: a control must not change shots
+  // under the pointer.
+
+  const onScreen = (it: TimelineItem | null) => !!it && holdsTime(it, state.t, state.timeline?.duration || 0)
+  function followPlayhead() {
+    if (state.playing || !state.timeline || onScreen(selectedItem.value)) return
+    const shot = shotAt(state.timeline, state.t)
+    if (shot) select(shot.id)
+  }
+  watch(() => [state.t, state.playing] as const, followPlayhead)
 
   // ---- the timeline --------------------------------------------------------------------
 
@@ -99,11 +114,24 @@ export function createProductionEditor(opts: EditorOptions) {
       p.setTimeline(doc)
       if (!p.playing) p.seek(state.t)
     }
-    if (reveal) {
+    const from = replay
+    replay = null
+    if (from && state.playing) {
+      reveal = null
+      playFrom(from)
+    } else if (reveal) {
       const id = reveal
       reveal = null
       revealItem(id)
-    }
+    } else if (!state.playing && state.selected && !onScreen(selectedItem.value)) revealItem(state.selected)
+    followPlayhead()
+  }
+
+  /** While playing, go on from an item's start: a take just picked is seen from its beginning. */
+  let replay: string | null = null
+  function playFrom(id: string) {
+    const it = allItems(state.timeline).find(i => i.id === id)
+    if (it) seek(it.start)
   }
 
   /** Bring the playhead into an item, unless it is already there. */
@@ -111,10 +139,12 @@ export function createProductionEditor(opts: EditorOptions) {
   function revealItem(id: string) {
     const it = allItems(state.timeline).find(i => i.id === id)
     if (!it) return
-    const lead = it.kind === 'text' ? it.fade_in || 0 : transitionOf(it).duration
-    if (state.t >= it.start + lead && state.t < itemEnd(it)) return
+    if (onScreen(it)) return
     player.value?.pause()
     const fps = state.timeline?.fps || 24
+    // Past its end (it got shorter), its last frame; else where it is fully there.
+    if (state.t >= itemEnd(it) && state.t - itemEnd(it) < 1) return seek(frameFloor(itemEnd(it) - 0.5 / fps, fps))
+    const lead = it.kind === 'text' ? it.fade_in || 0 : transitionOf(it).duration
     seek(frameFloor(Math.min(it.start + lead + 0.5 / fps, itemEnd(it) - 0.5 / fps), fps))
   }
 
@@ -181,9 +211,10 @@ export function createProductionEditor(opts: EditorOptions) {
   /**
    * Apply one hand edit: instant locally, then the timeline, then the stored
    * draft. Changes with the same `group` in quick succession are one undo
-   * step; `reveal` brings the playhead into that item once the timeline is back.
+   * step; `reveal` brings the playhead into that item once the timeline is back, and
+   * `replay` plays on from its start if the video is playing then.
    */
-  function edit(change: (e: Edits) => Edits, opts: { group?: string; reveal?: string | null } = {}) {
+  function edit(change: (e: Edits) => Edits, opts: { group?: string; reveal?: string | null; replay?: string | null } = {}) {
     const before = state.draft
     const next = change(before)
     if (sameEdits(before, next)) return
@@ -191,6 +222,7 @@ export function createProductionEditor(opts: EditorOptions) {
     commit(next)
     if (editedDuringLoad) editedDuringLoad = change(editedDuringLoad)
     if (opts.reveal) reveal = opts.reveal
+    if (opts.replay) replay = opts.replay
   }
 
   function commit(next: Edits) {
@@ -356,7 +388,7 @@ export function createProductionEditor(opts: EditorOptions) {
 
   return {
     state, session, player, items, selectedItem, dirty, canUndo, canRedo,
-    load, refresh, edit, undo, redo, reset, remove, restore, moveItem, revealItem, saveVersion, dispose, select, seek,
+    load, refresh, edit, undo, redo, reset, remove, restore, moveItem, revealItem, playFrom, saveVersion, dispose, select, seek,
     togglePlayback, setMuted, setLoop, stepFrames, stepSeconds, jumpCut, shuttleBack, stopShuttle, play, pause,
   }
 }
