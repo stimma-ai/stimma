@@ -1390,5 +1390,143 @@ async def test_prepare_teardown_during_live_session_discovery_rejects_none_sessi
         pp_slots._waiters.clear()
 
 
+@pytest.mark.asyncio
+async def test_suggest_route_survives_inflight_parse_cancel_under_base_http_middleware(monkeypatch):
+    """Canceling unified_parse's inflight task during scope reset must not leak CancelledError.
+
+    Starlette's BaseHTTPMiddleware turns an uncaught CancelledError from an endpoint into
+    ``RuntimeError('No response returned.')``. When ``clear_scope_state`` cancels
+    ``ParseState.inflight`` without marking the outer ``/suggest`` task in
+    ``_canceled_suggest_tasks`` (for example on a retired-chat rollover), ``ensure_parsed``
+    must raise ``StaleSessionError`` instead of leaking ``CancelledError`` into HTTP.
+    """
+    import httpx
+    from fastapi import FastAPI
+    from core.slowtrace import SlowtraceMiddleware
+    from prompt_programs import session as fluent_session, suggest as suggest_mod
+    from routes import prompt_programs as rp
+
+    profile = "p-cancel-crash"
+    scope = "tab-cancel-crash"
+    sid = "chat:41"
+    started = asyncio.Event()
+    fluent_session._observe_chat_id(profile, scope, 41)
+
+    async def fake_live_session_id(*_a, **_kw):
+        return sid
+
+    async def fake_model_name(_proj=None):
+        return "test-model"
+
+    def fake_parent_ask(*_a, **_kw):
+        async def _ask(*_ia, **_ikw):
+            started.set()
+            await asyncio.sleep(5)
+            return "{}"
+        return _ask
+
+    monkeypatch.setattr(rp, "get_current_profile", lambda: profile)
+    monkeypatch.setattr(fluent_session, "live_session_id", fake_live_session_id)
+    monkeypatch.setattr(fluent_session, "parent_ask", fake_parent_ask)
+    monkeypatch.setattr(suggest_mod, "model_name", fake_model_name)
+
+    app = FastAPI()
+    app.add_middleware(SlowtraceMiddleware)
+    app.include_router(rp.router)
+
+    async def _cancel_inflight():
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        # Cancel ParseState.inflight via clear_scope_state with retired_chat_id=41 while
+        # the active suggest task has not been bound to retired_chat_id=41.
+        fluent_session.clear_scope_state(scope, profile_id=profile, retired_chat_id=41)
+
+    canceler = asyncio.create_task(_cancel_inflight())
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                "/api/prompt-programs/suggest",
+                json={"prompt": "a farmer in rural Vietnam", "scope_key": scope},
+            )
+        await canceler
+        assert resp.status_code == 200
+        assert resp.json() == {"phrases": [], "adds": [], "canceled": True}
+    finally:
+        if not canceler.done():
+            canceler.cancel()
+        fluent_session.clear_scope_state(scope, profile_id=profile)
 
 
+@pytest.mark.asyncio
+async def test_ensure_parsed_raises_stale_session_when_inflight_task_canceled(monkeypatch):
+    """External cancellation of ParseState.inflight raises StaleSessionError, not CancelledError."""
+    from prompt_programs import session as fluent_session, unified_parse
+
+    profile = "p-ensure-cancel"
+    scope = "tab-ensure-cancel"
+    sid = "chat:42"
+    started = asyncio.Event()
+    fluent_session._observe_chat_id(profile, scope, 42)
+
+    async def fake_ask(*_a, **_kw):
+        started.set()
+        await asyncio.sleep(5)
+        return "{}"
+
+    async def _cancel_inflight():
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        fluent_session.clear_scope_state(scope, profile_id=profile, retired_chat_id=42)
+
+    canceler = asyncio.create_task(_cancel_inflight())
+    try:
+        with pytest.raises(fluent_session.StaleSessionError):
+            await unified_parse.ensure_parsed(
+                scope,
+                "a farmer in rural Vietnam",
+                profile_id=profile,
+                session_id=sid,
+                model="test-model",
+                ask=fake_ask,
+                for_suggest=True,
+            )
+        await canceler
+    finally:
+        if not canceler.done():
+            canceler.cancel()
+        fluent_session.clear_scope_state(scope, profile_id=profile)
+
+
+@pytest.mark.asyncio
+async def test_run_scoped_suggest_distinguishes_inner_and_outer_cancellation():
+    """Inner task cancellation returns (None, True); outer caller cancellation still propagates."""
+    from prompt_programs import session as fluent_session
+
+    # 1. Inner task raises CancelledError while outer caller is NOT canceled.
+    async def inner_cancels_self():
+        raise asyncio.CancelledError()
+
+    res, canceled = await fluent_session.run_scoped_suggest(
+        "tab-inner-cancel", inner_cancels_self, profile_id="p-cancel-scope"
+    )
+    assert res is None
+    assert canceled is True
+
+    # 2. Outer caller IS canceled -> inner task gets canceled and CancelledError propagates.
+    started = asyncio.Event()
+    inner_canceled = asyncio.Event()
+
+    async def slow_inner():
+        started.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            inner_canceled.set()
+            raise
+
+    outer = asyncio.create_task(
+        fluent_session.run_scoped_suggest("tab-outer-cancel", slow_inner, profile_id="p-cancel-scope")
+    )
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    outer.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await outer
+    await asyncio.wait_for(inner_canceled.wait(), timeout=2.0)

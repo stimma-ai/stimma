@@ -1565,6 +1565,15 @@ async def ensure_parsed(
             state.active_modes = dict(clean_modes)
         return _active_suggest_reply()
 
+    async def _await_inflight(inflight_task: asyncio.Task) -> Dict[str, Any]:
+        try:
+            return await asyncio.shield(inflight_task)
+        except asyncio.CancelledError:
+            cur = asyncio.current_task()
+            if inflight_task.cancelled() and (cur is None or cur.cancelling() == 0):
+                raise fluent_session.StaleSessionError("Fluent parse task was canceled") from None
+            raise
+
     # Canonical single-flight coalescing across /prepare and /suggest in EITHER order.
     existing_task = state.inflight.get(prompt_key)
     if existing_task is not None and not existing_task.done():
@@ -1574,7 +1583,7 @@ async def ensure_parsed(
             state.pending_modes[prompt_key] = my_pending_modes
             state.pending_img_count[prompt_key] = img_count
         try:
-            res = await asyncio.shield(existing_task)
+            res = await _await_inflight(existing_task)
         finally:
             if my_pending_modes is not None and state.pending_modes.get(prompt_key) is my_pending_modes:
                 state.pending_modes.pop(prompt_key, None)
@@ -2053,7 +2062,7 @@ async def ensure_parsed(
     task = asyncio.ensure_future(_run_locked())
     state.inflight[prompt_key] = task
     task.add_done_callback(_cleanup_task)
-    return await asyncio.shield(task)
+    return await _await_inflight(task)
 
 
 async def lookup_kind(

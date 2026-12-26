@@ -2361,7 +2361,7 @@ class TestSolRegressions:
         k_res = await suggest_mod.kind_of(
             "a woman in a red coat", 13, 21, scope_key="tab-r4-3", profile_id="p-r4-3", session_id=sid,
         )
-        assert s_res == {"phrases": [], "adds": []}
+        assert s_res == {"phrases": [], "adds": [], "canceled": True}
         assert k_res == ""
         assert parent_calls == 0
         assert opened == []
@@ -2381,7 +2381,7 @@ class TestSolRegressions:
 
         monkeypatch.setattr(scoped, "run_turn", retry_run_turn)
         s_retry = await suggest_mod.suggest("a woman in a red coat", scope_key="tab-r4-3-retry", profile_id="p-r4-3")
-        assert s_retry == {"phrases": [], "adds": []}
+        assert s_retry == {"phrases": [], "adds": [], "canceled": True}
         assert retry_turns == 1
         assert opened == []
 
