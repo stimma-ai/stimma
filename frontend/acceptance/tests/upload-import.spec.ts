@@ -69,7 +69,7 @@ test.describe('upload import acceptance', () => {
 
     await addMediaToCollection(page, collection.id, [uploaded.id]);
     const loadedCollection = await getCollection(page, collection.id);
-    expect(loadedCollection.sections.some((section) => section.items.some((item) => item.id === uploaded.id))).toBe(true);
+    expect(loadedCollection.sections.some((section) => section.items.some((item) => (item.media_id ?? item.id) === uploaded.id))).toBe(true);
 
     await trashMedia(page, uploaded.id);
     const trashed = await listTrash(page, { page: 1, page_size: 50 });
