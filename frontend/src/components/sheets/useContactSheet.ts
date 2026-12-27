@@ -70,6 +70,10 @@ export interface SheetContext {
   readonly: ComputedRef<boolean>
   mediaList: ComputedRef<SheetMediaEntry[]>
   member(mediaId: number | null | undefined): SheetMember | null
+  /** Width / height of a picture as it is shown. */
+  ratioOf(mediaId: number | null | undefined): number
+  /** The size a picture's uncropped thumbnail turned out to be. */
+  measure(mediaId: number, width: number, height: number): void
   refOf(componentId: string): string | null
   // new since you looked
   newIds: ComputedRef<Set<string>>
@@ -174,6 +178,22 @@ export function provideContactSheet(options: {
   function member(mediaId: number | null | undefined) {
     if (mediaId == null) return null
     return content.value?.members?.[String(mediaId)] ?? null
+  }
+
+  // A video's recorded size can be missing, or sideways for a rotated phone
+  // clip. Its thumbnail shows the true shape, so that wins when they disagree.
+  const measured = ref<Record<number, number>>({})
+  function ratioOf(mediaId: number | null | undefined) {
+    const known = mediaId == null ? undefined : measured.value[mediaId]
+    if (known) return known
+    const m = member(mediaId)
+    return m?.width && m?.height ? m.width / m.height : 4 / 3
+  }
+  function measure(mediaId: number, width: number, height: number) {
+    if (!width || !height) return
+    const actual = width / height
+    // Thumbnails round to whole pixels; only a real disagreement moves a tile.
+    if (Math.abs(actual / ratioOf(mediaId) - 1) > 0.05) measured.value = { ...measured.value, [mediaId]: actual }
   }
 
   // -- new since you looked --------------------------------------------------
@@ -492,7 +512,7 @@ export function provideContactSheet(options: {
 
   const openSheetSlideshow = inject(SHEET_SLIDESHOW, null)
   const context: SheetContext = {
-    content, root, assetId, chatId, readonly, mediaList, member,
+    content, root, assetId, chatId, readonly, mediaList, member, ratioOf, measure,
     refOf: id => refsById.value[id] ?? null,
     newIds, newCount, markSeen, flashIds, watchSeen,
     selected, toggleSelect, clearSelection,

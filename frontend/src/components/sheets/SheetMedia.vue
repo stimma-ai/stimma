@@ -10,7 +10,7 @@
       ref="pictureEl"
       class="relative block w-full cursor-pointer select-none overflow-hidden rounded-media bg-matte"
       :class="flashing ? 'ring-2 ring-accent ring-offset-2 ring-offset-base' : ''"
-      :style="rect ? { height: rect.h + 'px' } : { aspectRatio: aspectStyle }"
+      :style="rect ? { height: rect.h + 'px' } : { aspectRatio: ratio }"
       role="button"
       tabindex="0"
       :aria-label="at.caption || 'Open in slideshow'"
@@ -35,13 +35,15 @@
         container-class="h-full w-full"
         img-class="h-full w-full"
         :alt="at.caption || ''"
+        @load="onPictureLoad"
       />
       <div v-else class="flex h-full w-full items-center justify-center text-[11px] text-content-muted">Unavailable</div>
       <video
         v-if="isVideoMember && playing"
         :src="getMediaFileUrl(mediaId)"
         autoplay muted loop playsinline
-        class="pointer-events-none absolute inset-0 h-full w-full object-contain"
+        class="pointer-events-none absolute inset-0 h-full w-full"
+        :class="rect?.letterbox ? 'object-contain' : 'object-cover'"
       />
       <span v-if="selected" class="pointer-events-none absolute inset-0 z-chrome rounded-media ring-2 ring-inset ring-selection" />
       <span v-else-if="picked" class="pointer-events-none absolute inset-0 z-chrome rounded-media ring-2 ring-inset ring-accent" />
@@ -188,10 +190,7 @@ onMounted(async () => {
 const inGroup = computed(() => !!placement && props.node?.parentElement?.tagName === 'STIMMA-MEDIA-GROUP')
 const rect = computed(() => (inGroup.value ? placement!.value.rects[kid.value] ?? null : null))
 const small = computed(() => inGroup.value && groupSize?.value === 's')
-const ratio = computed(() => {
-  const w = member.value?.width, h = member.value?.height
-  return w && h ? w / h : 4 / 3
-})
+const ratio = computed(() => sheet.ratioOf(mediaId.value))
 const outerStyle = computed(() => {
   // A picture on its own is a featured one: larger than a group's tiles, but
   // still a sheet picture. Its full size is a click away in the slideshow.
@@ -199,10 +198,6 @@ const outerStyle = computed(() => {
   const r = rect.value
   if (!r) return { display: 'none' }
   return { position: 'absolute' as const, left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px` }
-})
-const aspectStyle = computed(() => {
-  const w = member.value?.width, h = member.value?.height
-  return w && h ? `${w} / ${h}` : '4 / 3'
 })
 const thumbnailSize = computed(() => {
   const longest = rect.value ? Math.max(rect.value.w, rect.value.h) : 900
@@ -254,6 +249,11 @@ function onClick(event: MouseEvent) {
 function comment(event: MouseEvent) {
   const r = (event.currentTarget as HTMLElement).getBoundingClientRect()
   sheet.commentFor.value = { id: kid.value, label: String(props.at.caption || 'this picture'), x: r.right, y: r.bottom + 6, mediaId: mediaId.value }
+}
+
+function onPictureLoad(event: Event) {
+  const img = event.target as HTMLImageElement
+  if (isVideoMember.value && mediaId.value != null) sheet.measure(mediaId.value, img.naturalWidth, img.naturalHeight)
 }
 
 const playing = ref(false)

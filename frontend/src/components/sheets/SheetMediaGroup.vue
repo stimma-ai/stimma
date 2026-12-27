@@ -28,8 +28,7 @@ const size = computed(() => parseSize(props.at.size))
 const items = computed(() => Array.from(props.node?.children || [])
   .filter(el => el.tagName === 'STIMMA-MEDIA' && el.id)
   .map(el => {
-    const member = sheet.member(mediaIdOfRef(el.getAttribute('ref')))
-    const ratio = member?.width && member?.height ? member.width / member.height : 4 / 3
+    const ratio = sheet.ratioOf(mediaIdOfRef(el.getAttribute('ref')))
     const caption = size.value !== 's' && (!!el.getAttribute('caption') || !sheet.readonly.value)
     return { id: el.id, ratio, caption: caption ? captionHeights.value[el.id] ?? true : false }
   }))
