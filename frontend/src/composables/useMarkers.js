@@ -14,6 +14,64 @@ let wsUnsubscribers = []
 
 // Bumped on a profile switch; reads begun before it are for the old profile.
 let generation = 0
+// Coalesce concurrent loadMarkersForMedia calls within the same frame into one
+// batch POST request, preventing 80-message chats from firing 80 marker POSTs.
+const pendingMarkerIds = new Set()
+const inFlightMarkerPromises = new Map() // mediaId -> Promise<void>
+let markerFlushTimer = null
+let markerWaiters = []
+
+async function flushPendingMarkers() {
+  markerFlushTimer = null
+  const waiters = markerWaiters
+  markerWaiters = []
+  const batchIds = [...pendingMarkerIds].filter(id => !(id in mediaMarkers.value) && !inFlightMarkerPromises.has(id))
+  pendingMarkerIds.clear()
+
+  if (batchIds.length === 0) {
+    for (const resolve of waiters) resolve()
+    return
+  }
+
+  const readFor = generation
+  const batchPromise = (async () => {
+    try {
+      const response = await fetch('/api/media/markers/batch-get', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(batchIds)
+      })
+      if (response.ok) {
+        const markersByMedia = await response.json()
+        if (readFor !== generation) return
+        if (markersByMedia && typeof markersByMedia === 'object' && !Array.isArray(markersByMedia)) {
+          mediaMarkers.value = {
+            ...mediaMarkers.value,
+            ...markersByMedia
+          }
+        }
+      }
+    } catch (err) {
+      console.error('Failed to load markers for media:', err)
+    } finally {
+      for (const id of batchIds) {
+        if (inFlightMarkerPromises.get(id) === batchPromise) {
+          inFlightMarkerPromises.delete(id)
+        }
+      }
+    }
+  })()
+
+  for (const id of batchIds) {
+    inFlightMarkerPromises.set(id, batchPromise)
+  }
+
+  try {
+    await batchPromise
+  } finally {
+    for (const resolve of waiters) resolve()
+  }
+}
 // The generation whose catalog was read; behind `generation` until a read lands
 // (a PIN-locked profile's read fails until unlock, and init reads again).
 let catalogGeneration = -1
@@ -103,6 +161,15 @@ if (typeof window !== 'undefined') {
     mediaMarkers.value = {}
     availableMarkers.value = []
     isInitialized.value = false
+    pendingMarkerIds.clear()
+    inFlightMarkerPromises.clear()
+    if (markerFlushTimer !== null) {
+      clearTimeout(markerFlushTimer)
+      markerFlushTimer = null
+    }
+    const waiters = markerWaiters
+    markerWaiters = []
+    for (const resolve of waiters) resolve()
     if (wanted) void initMarkers()
   })
 }
@@ -127,32 +194,36 @@ export function useMarkers() {
     return initMarkers()
   }
 
-  // Load markers for specific media IDs (batch)
+  // Load markers for specific media IDs (coalesced into a single batch request)
   async function loadMarkersForMedia(mediaIds) {
     if (!mediaIds || mediaIds.length === 0) return
 
     // Filter out media IDs we already have markers for
-    const missingIds = mediaIds.filter(id => !(id in mediaMarkers.value))
+    const missingIds = [...new Set(mediaIds.filter(id => id != null && !(id in mediaMarkers.value)))]
     if (missingIds.length === 0) return
 
-    const readFor = generation
-    try {
-      const response = await fetch('/api/media/markers/batch-get', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(missingIds)
-      })
-      if (response.ok) {
-        const markersByMedia = await response.json()
-        if (readFor !== generation) return
-        mediaMarkers.value = {
-          ...mediaMarkers.value,
-          ...markersByMedia
-        }
+    const waits = []
+    let needsSchedule = false
+    for (const id of missingIds) {
+      const existing = inFlightMarkerPromises.get(id)
+      if (existing) {
+        waits.push(existing)
+      } else {
+        pendingMarkerIds.add(id)
+        needsSchedule = true
       }
-    } catch (err) {
-      console.error('Failed to load markers for media:', err)
     }
+
+    if (needsSchedule) {
+      waits.push(new Promise((resolve) => {
+        markerWaiters.push(resolve)
+        if (markerFlushTimer === null) {
+          markerFlushTimer = setTimeout(() => { void flushPendingMarkers() }, 16)
+        }
+      }))
+    }
+
+    await Promise.all(waits)
   }
 
   // Get markers for a specific media item (reactive)

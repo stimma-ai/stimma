@@ -40,7 +40,8 @@
       <div v-else class="flex h-full w-full items-center justify-center text-[11px] text-content-muted">Unavailable</div>
       <video
         v-if="isVideoMember && playing"
-        :src="getMediaFileUrl(mediaId)"
+        ref="videoRef"
+        :src="getMediaFileUrl(member?.file_hash || mediaId)"
         autoplay muted loop playsinline
         class="pointer-events-none absolute inset-0 h-full w-full"
         :class="rect?.letterbox ? 'object-contain' : 'object-cover'"
@@ -163,6 +164,7 @@ import { MediaImage } from '../media'
 import { useMarkers } from '../../composables/useMarkers'
 import { useViewport } from '../../composables/useViewport'
 import { useMediaApi } from '../../composables/useMediaApi'
+import { useManagedMediaElement } from '../../composables/useMediaPlayback'
 import { sanitizeSvg } from '../../utils/sanitizeHtml'
 import { formatDuration, isVideo } from '../../utils/mediaTypes'
 import { mediaIdOfRef } from './sheetHtml'
@@ -257,6 +259,8 @@ function onPictureLoad(event: Event) {
 }
 
 const playing = ref(false)
+const videoRef = ref<HTMLVideoElement | null>(null)
+useManagedMediaElement(videoRef)
 function hover(on: boolean) {
   if (isVideoMember.value && !coarse.value) playing.value = on
 }

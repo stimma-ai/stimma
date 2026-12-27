@@ -1,69 +1,10 @@
 import { SegmentedLoopPlayback } from './segmentedLoopPlayback.js'
+import { appendBuffer, removeBuffer, mediaOperation } from './mseBuffers.js'
 
-const DEFAULT_INITIAL_LOOPS = 6
-const DEFAULT_APPEND_LOOPS = 4
-const DEFAULT_BUFFER_AHEAD_LOOPS = 3
-const DEFAULT_RETAIN_BEHIND_LOOPS = 4
-
-function waitForEvent(target, eventName) {
-  return new Promise((resolve, reject) => {
-    const onEvent = () => {
-      cleanup()
-      resolve()
-    }
-    const onError = () => {
-      cleanup()
-      reject(new Error(`MediaSource failed while waiting for ${eventName}`))
-    }
-    const cleanup = () => {
-      target.removeEventListener(eventName, onEvent)
-      target.removeEventListener('error', onError)
-    }
-    target.addEventListener(eventName, onEvent, { once: true })
-    target.addEventListener('error', onError, { once: true })
-  })
-}
-
-function appendBuffer(sourceBuffer, bytes) {
-  return new Promise((resolve, reject) => {
-    const onUpdateEnd = () => {
-      cleanup()
-      resolve()
-    }
-    const onError = () => {
-      cleanup()
-      reject(new Error('MSE SourceBuffer append failed'))
-    }
-    const cleanup = () => {
-      sourceBuffer.removeEventListener('updateend', onUpdateEnd)
-      sourceBuffer.removeEventListener('error', onError)
-    }
-    sourceBuffer.addEventListener('updateend', onUpdateEnd, { once: true })
-    sourceBuffer.addEventListener('error', onError, { once: true })
-    sourceBuffer.appendBuffer(bytes)
-  })
-}
-
-function removeBuffer(sourceBuffer, start, end) {
-  if (!(end > start)) return Promise.resolve()
-  return new Promise((resolve, reject) => {
-    const onUpdateEnd = () => {
-      cleanup()
-      resolve()
-    }
-    const onError = () => {
-      cleanup()
-      reject(new Error('MSE SourceBuffer removal failed'))
-    }
-    const cleanup = () => {
-      sourceBuffer.removeEventListener('updateend', onUpdateEnd)
-      sourceBuffer.removeEventListener('error', onError)
-    }
-    sourceBuffer.addEventListener('updateend', onUpdateEnd, { once: true })
-    sourceBuffer.addEventListener('error', onError, { once: true })
-    sourceBuffer.remove(start, end)
-  })
-}
+const DEFAULT_INITIAL_LOOPS = 3
+const DEFAULT_APPEND_LOOPS = 2
+const DEFAULT_BUFFER_AHEAD_LOOPS = 1.5
+const DEFAULT_RETAIN_BEHIND_LOOPS = 1
 
 export class MseLoopPlayback {
   constructor(video, urls, options = {}) {
@@ -100,9 +41,18 @@ export class MseLoopPlayback {
     this.segmentBytes = null
     this.operation = Promise.resolve()
     this.raf = null
+    this.revealTimer = null
+    this.revealVfcId = null
+    this.revealLoadedDataHandler = null
     this.maintenancePending = false
     this.abort = new AbortController()
     this.streamingPlayback = null
+    this.listenersAttached = false
+    this._onPlay = () => this._syncPump()
+    this._onPause = () => this._stopRaf()
+    this._onTimeUpdate = () => this._checkLoopAndMaintain()
+    this._onSeeking = () => this._checkLoopAndMaintain()
+    this._onVisibility = () => this._syncPump()
   }
 
   get logicalCurrentTime() {
@@ -169,41 +119,106 @@ export class MseLoopPlayback {
 
       this.mediaSource = new MediaSource()
       this.objectUrl = URL.createObjectURL(this.mediaSource)
-      this.video.src = this.objectUrl
-      await waitForEvent(this.mediaSource, 'sourceopen')
+      await mediaOperation(this.mediaSource, 'sourceopen', () => {
+        this.video.src = this.objectUrl
+      }, this.abort.signal)
       if (this.destroyed) return
 
       this.sourceBuffer = this.mediaSource.addSourceBuffer(manifest.mime_type)
       this.sourceBuffer.mode = 'sequence'
-      await appendBuffer(this.sourceBuffer, initBytes)
+      await appendBuffer(this.sourceBuffer, initBytes, this.abort.signal)
       await this._appendLoopBatch(this.initialLoops)
       if (this.destroyed) return
 
       this.lastObservedLoop = Math.floor(this.video.currentTime / this.duration)
-      this._tick()
+      this._attachPumpListeners()
+      this._syncPump()
       this.onReady?.(this)
       if (this.hidOpacity) this._revealOnFirstFrame()
       if (this.shouldPlay()) await this.video.play().catch(() => {})
+      if (!this.destroyed) this._syncPump()
     } catch (error) {
       if (!this.destroyed) this.onError?.(error)
       if (!this.destroyed) throw error
     }
   }
 
+  _attachPumpListeners() {
+    if (this.listenersAttached) return
+    this.listenersAttached = true
+    this.video.addEventListener('play', this._onPlay)
+    this.video.addEventListener('pause', this._onPause)
+    this.video.addEventListener('timeupdate', this._onTimeUpdate)
+    this.video.addEventListener('seeking', this._onSeeking)
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this._onVisibility)
+    }
+  }
+
+  _detachPumpListeners() {
+    if (!this.listenersAttached) return
+    this.listenersAttached = false
+    this.video.removeEventListener('play', this._onPlay)
+    this.video.removeEventListener('pause', this._onPause)
+    this.video.removeEventListener('timeupdate', this._onTimeUpdate)
+    this.video.removeEventListener('seeking', this._onSeeking)
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this._onVisibility)
+    }
+  }
+
+  _stopRaf() {
+    if (this.raf != null) {
+      cancelAnimationFrame(this.raf)
+      this.raf = null
+    }
+  }
+
+  _syncPump() {
+    if (this.destroyed) return
+    const hidden = typeof document !== 'undefined' && document.hidden
+    // Only run the 60fps loop while visibly playing. When paused, CPU usage
+    // is 0; when hidden but still playing (e.g. audible playback), timeupdate
+    // keeps the buffer topped up at ~4 Hz without burning rAF ticks.
+    if (!this.video.paused && !hidden) {
+      if (this.raf == null) this.raf = requestAnimationFrame(this._tick)
+    } else {
+      this._stopRaf()
+    }
+  }
+
+  _clearRevealHooks() {
+    if (this.revealTimer != null) {
+      clearTimeout(this.revealTimer)
+      this.revealTimer = null
+    }
+    if (this.revealVfcId != null) {
+      try { this.video.cancelVideoFrameCallback?.(this.revealVfcId) } catch { /* ignore */ }
+      this.revealVfcId = null
+    }
+    if (this.revealLoadedDataHandler) {
+      this.video.removeEventListener('loadeddata', this.revealLoadedDataHandler)
+      this.revealLoadedDataHandler = null
+    }
+  }
+
   _revealOnFirstFrame() {
+    this._clearRevealHooks()
     const reveal = () => {
+      this._clearRevealHooks()
       if (this.destroyed || !this.hidOpacity) return
       this.video.style.opacity = ''
       this.hidOpacity = false
     }
     if (typeof this.video.requestVideoFrameCallback === 'function') {
-      this.video.requestVideoFrameCallback(() => reveal())
+      this.revealVfcId = this.video.requestVideoFrameCallback(() => reveal())
       // Backstop in case frame callbacks are throttled — the thumbnail
       // matches the video framing, so a late reveal is invisible anyway.
-      setTimeout(reveal, 500)
+      this.revealTimer = setTimeout(reveal, 500)
     } else if (this.video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
       reveal()
     } else {
+      this.revealLoadedDataHandler = reveal
       this.video.addEventListener('loadeddata', reveal, { once: true })
     }
   }
@@ -213,63 +228,84 @@ export class MseLoopPlayback {
       if (this.destroyed) return
       // Give WebKit a fresh backing store for each repeated fragment so every
       // append is parsed as an independent sequence group.
-      await appendBuffer(this.sourceBuffer, this.segmentBytes.slice(0))
+      await appendBuffer(this.sourceBuffer, this.segmentBytes.slice(0), this.abort.signal)
       this.appendedLoops += 1
     }
   }
 
+  _needsMaintenance() {
+    if (!this.sourceBuffer || !(this.duration > 0)) return false
+    const buffered = this.sourceBuffer.buffered
+    const bufferedEnd = buffered.length ? buffered.end(buffered.length - 1) : 0
+    if (bufferedEnd - this.video.currentTime < this.duration * this.bufferAheadLoops) return true
+    const currentLoop = Math.floor(this.video.currentTime / this.duration)
+    const removeBefore = Math.max(0, (currentLoop - this.retainBehindLoops) * this.duration)
+    if (removeBefore > 0 && buffered.length && removeBefore > buffered.start(0)) return true
+    return false
+  }
+
   _queueMaintenance() {
     if (this.maintenancePending || this.destroyed || !this.sourceBuffer) return
+    if (!this._needsMaintenance()) return
     this.maintenancePending = true
     this.operation = this.operation.then(async () => {
-      if (this.destroyed) return
+      if (this.destroyed || !this.sourceBuffer) return
       const bufferedEnd = this.sourceBuffer.buffered.length
         ? this.sourceBuffer.buffered.end(this.sourceBuffer.buffered.length - 1)
         : 0
       if (bufferedEnd - this.video.currentTime < this.duration * this.bufferAheadLoops) {
         await this._appendLoopBatch(this.appendLoops)
       }
+      if (this.destroyed || !this.sourceBuffer) return
 
       const currentLoop = Math.floor(this.video.currentTime / this.duration)
       const removeBefore = Math.max(0, (currentLoop - this.retainBehindLoops) * this.duration)
       if (removeBefore > 0 && this.sourceBuffer.buffered.length) {
         const bufferedStart = this.sourceBuffer.buffered.start(0)
         if (removeBefore > bufferedStart) {
-          await removeBuffer(this.sourceBuffer, bufferedStart, removeBefore)
+          await removeBuffer(this.sourceBuffer, bufferedStart, removeBefore, this.abort.signal)
         }
       }
     }).catch((error) => {
-      if (!this.destroyed) this.onMaintenanceError?.(error)
+      if (!this.destroyed && error?.name !== 'AbortError') this.onMaintenanceError?.(error)
     }).finally(() => {
       this.maintenancePending = false
     })
   }
 
-  _tick = () => {
-    if (this.destroyed) return
-    if (this.duration > 0) {
-      const currentLoop = Math.floor(this.video.currentTime / this.duration)
-      if (currentLoop > this.lastObservedLoop) {
-        for (let loop = this.lastObservedLoop + 1; loop <= currentLoop; loop += 1) {
-          this.onBoundary?.({ loop, playback: this })
-        }
-        this.lastObservedLoop = currentLoop
-      } else if (currentLoop < this.lastObservedLoop) {
-        this.lastObservedLoop = currentLoop
+  _checkLoopAndMaintain() {
+    if (this.destroyed || !(this.duration > 0)) return
+    const currentLoop = Math.floor(this.video.currentTime / this.duration)
+    if (currentLoop > this.lastObservedLoop) {
+      for (let loop = this.lastObservedLoop + 1; loop <= currentLoop; loop += 1) {
+        this.onBoundary?.({ loop, playback: this })
       }
-      this._queueMaintenance()
+      this.lastObservedLoop = currentLoop
+    } else if (currentLoop < this.lastObservedLoop) {
+      this.lastObservedLoop = currentLoop
     }
-    this.raf = requestAnimationFrame(this._tick)
+    this._queueMaintenance()
+  }
+
+  _tick = () => {
+    this.raf = null
+    if (this.destroyed) return
+    this._checkLoopAndMaintain()
+    const hidden = typeof document !== 'undefined' && document.hidden
+    if (!this.destroyed && !this.video.paused && !hidden) {
+      this.raf = requestAnimationFrame(this._tick)
+    }
   }
 
   destroy() {
     if (this.destroyed) return
     this.destroyed = true
     this.abort.abort()
+    this._detachPumpListeners()
+    this._stopRaf()
+    this._clearRevealHooks()
     this.streamingPlayback?.destroy()
     this.streamingPlayback = null
-    if (this.raf != null) cancelAnimationFrame(this.raf)
-    this.raf = null
     this.video.pause()
 
     try {

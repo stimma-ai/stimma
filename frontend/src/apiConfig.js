@@ -10,8 +10,10 @@ import { desktop, isDesktop } from './desktop'
 import { getStartupWaitMessage, waitForBackendHealth } from './utils/backendStartup'
 
 let apiBaseUrl = '/api'
+let mediaApiBaseUrl = '/api'
 let wsBaseUrl = '/ws'
 let backendOrigin = '' // Empty for dev (relative URLs), 'http://127.0.0.1:PORT' for the native shell
+let mediaOrigin = '' // Optional dedicated bulk-media origin (separate HTTP/1.1 pool in Electron)
 let initialized = false
 let initPromise = null
 let updateStartupStatus = null
@@ -42,14 +44,16 @@ function isSidecarUrl(url) {
   if (typeof url !== 'string') return false
   if (url.startsWith('/')) return true
   if (backendOrigin && url.startsWith(backendOrigin)) return true
+  if (mediaOrigin && url.startsWith(mediaOrigin)) return true
   return false
 }
 
 function isBackendRequest(url) {
   try {
     const target = new URL(url, window.location.href)
-    return target.origin === (backendOrigin || window.location.origin)
-      && (target.pathname === '/api' || target.pathname.startsWith('/api/'))
+    const knownOrigin = target.origin === (backendOrigin || window.location.origin)
+      || (Boolean(mediaOrigin) && target.origin === mediaOrigin)
+    return knownOrigin && (target.pathname === '/api' || target.pathname.startsWith('/api/'))
   } catch { return false }
 }
 
@@ -158,7 +162,9 @@ export async function initApiConfig() {
       // document is on the computer's Vite origin, not the phone's loopback.
       const mobile = desktop.kind === 'ios' || desktop.kind === 'android'
       backendOrigin = mobile ? window.location.origin : `http://127.0.0.1:${port}`
+      mediaOrigin = backendOrigin
       apiBaseUrl = `${backendOrigin}/api`
+      mediaApiBaseUrl = apiBaseUrl
       wsBaseUrl = `${backendOrigin.replace(/^http/, 'ws')}/ws`
       axios.defaults.baseURL = backendOrigin
 
@@ -206,6 +212,14 @@ export async function initApiConfig() {
         console.log('[apiConfig] Active device unreachable; mounting anyway')
         startedUnreachable = true
       } else {
+        // When the Electron proxy advertises a dedicated loopback media port,
+        // route bulk media there so video streams and thumbnails get their own
+        // 6-connection HTTP/1.1 pool and never stall interactive API calls.
+        const advertisedMedia = !mobile ? response.headers?.get?.('x-stimma-media-origin')?.trim() : null
+        if (advertisedMedia && /^http:\/\/127\.0\.0\.1:\d+$/.test(advertisedMedia)) {
+          mediaOrigin = advertisedMedia
+          mediaApiBaseUrl = `${mediaOrigin}/api`
+        }
         const message = `[apiConfig] Health check response: ${response.status}`
         console.log(message)
         // consoleBridge only forwards warn/error (A7 privacy), so send this
@@ -237,6 +251,16 @@ export async function initApiConfig() {
  */
 export function getApiBase() {
   return apiBaseUrl
+}
+
+/**
+ * Get the bulk media API base URL.
+ * In Electron, points at the proxy's secondary loopback port so media transfers
+ * (videos, MSE segments, thumbnails, variants) have their own HTTP/1.1 socket
+ * pool separate from interactive JSON API calls. Everywhere else, equals getApiBase().
+ */
+export function getMediaApiBase() {
+  return mediaApiBaseUrl
 }
 
 /**

@@ -109,7 +109,7 @@
         v-if="videoStarted"
         :key="row.output.media_id"
         ref="videoRef"
-        :src="videoSrc"
+        :src="activeVideoSrc"
         playsinline
         :muted="videoPreview"
         :loop="videoPreview"
@@ -255,8 +255,9 @@
 </template>
 
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
-import { useManagedMediaElement, useMediaPlayback } from '../../composables/useMediaPlayback'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
+import { teardownMediaElement, useManagedMediaElement, useMediaPlayback } from '../../composables/useMediaPlayback'
+import { recomputeAmbientVideoSlots, useAmbientVideoSlot } from '../../composables/useAmbientVideoBudget'
 import { FilmIcon } from '@heroicons/vue/24/outline'
 import { createDragPreview, handleDragEnd } from '../../composables/useDragPreview'
 import { useViewport } from '../../composables/useViewport'
@@ -490,11 +491,19 @@ const { getMediaFileUrl, getThumbnailUrl } = useMediaApi()
 const videoMenu = useMediaContextMenu()
 const isPlayableVideo = computed(() => outputMediaType.value === 'video' && !isTrashed.value && !props.row.output.deleted && props.row.output.status === 'complete')
 const canPlayVideo = computed(() => props.playable && isPlayableVideo.value)
-const videoSrc = computed(() => getMediaFileUrl(props.row.output.media_id))
+const activeVideoSrc = ref('')
 let playbackRequest = 0
 let hoverTimer
+const isHovered = ref(false)
+// For hover-only videos (!props.playable), becomes true after the 150ms hover
+// dwell so hover playback goes through the same decoder budget + foreground
+// suspension (slideshow / hidden window / KeepAlive) as ambient playback.
+const hoverWanted = ref(false)
 async function playVideo(preview) {
   const request = ++playbackRequest
+  if (!videoStarted.value || !activeVideoSrc.value) {
+    activeVideoSrc.value = getMediaFileUrl(currentMediaState.value?.file_hash || props.row.output.media_id)
+  }
   videoPreview.value = preview
   videoStarted.value = true
   videoError.value = false
@@ -521,13 +530,22 @@ function onVideoError() {
   resetVideo()
 }
 function startAmbient() {
-  if (!canPlayVideo.value || videoFailed.value) return
+  if (!canPlayVideo.value || videoFailed.value || !ambientSlotGranted.value) return
   auditionActive.value = false
   auditionProgress.value = 0
   void playVideo(true)
 }
 async function audition() {
-  if (auditionActive.value) { startAmbient(); return }
+  if (auditionActive.value) { startAmbient(); recomputeAmbientVideoSlots(); return }
+  if (!isPlayableVideo.value || videoFailed.value) return
+  auditionActive.value = true
+  auditionProgress.value = 0
+  recomputeAmbientVideoSlots()
+  await nextTick()
+  if (!ambientSlotGranted.value) {
+    auditionActive.value = false
+    return
+  }
   const video = videoRef.value
   if (video) {
     // Back to the top at the right level before the sound comes on.
@@ -535,9 +553,10 @@ async function audition() {
     // The speaker's slider floor: a pass with sound is never silent.
     video.volume = Math.max(0.05, videoVolume.value)
   }
-  auditionActive.value = true
-  auditionProgress.value = 0
   await playVideo(false)
+  if (videoRef.value && auditionActive.value) {
+    videoRef.value.volume = Math.max(0.05, videoVolume.value)
+  }
   if (videoError.value) {
     videoError.value = false
     startAmbient()
@@ -564,23 +583,44 @@ function onVideoEnded() {
 }
 defineExpose({ audition, auditionActive, auditionProgress, hasAudio, canPlayVideo, videoFailed })
 // Outside a collection a video stays a still until the pointer rests on it.
+// Inside a collection hovering promotes the tile to the ambient playback cap.
 function startHoverVideo() {
-  if (props.playable || !isPlayableVideo.value || videoStarted.value) return
+  isHovered.value = true
+  if (props.playable) {
+    if (isPlayableVideo.value) recomputeAmbientVideoSlots()
+    return
+  }
+  if (!isPlayableVideo.value || hoverWanted.value) return
   if (isCoarsePointer.value) return
   // Same dwell as the browser: passing across a tile never opens a decoder.
-  hoverTimer = setTimeout(() => { void playVideo(true) }, 150)
+  clearTimeout(hoverTimer)
+  hoverTimer = setTimeout(() => {
+    hoverTimer = null
+    if (!isHovered.value || !viewActive.value || !isPlayableVideo.value) return
+    hoverWanted.value = true
+  }, 150)
 }
 function stopHoverVideo() {
+  isHovered.value = false
   clearTimeout(hoverTimer)
-  if (props.playable || !videoPreview.value) return
+  hoverTimer = null
+  if (props.playable) {
+    if (isPlayableVideo.value) recomputeAmbientVideoSlots()
+    return
+  }
+  hoverWanted.value = false
+  if (!videoPreview.value) return
   resetVideo()
 }
 function resetVideo() {
   clearTimeout(hoverTimer)
+  hoverTimer = null
   ++playbackRequest
+  hoverWanted.value = false
   auditionActive.value = false
   auditionProgress.value = 0
-  videoRef.value?.pause()
+  if (videoRef.value) teardownMediaElement(videoRef.value)
+  activeVideoSrc.value = ''
   videoStarted.value = false
   videoPlaying.value = false
   videoPreview.value = false
@@ -596,25 +636,54 @@ function onVideoDragStart(event) {
 function openVideoMenu(event) {
   videoMenu.show({ event, mediaId: props.row.output.media_id, assetId: props.row.output.asset_id })
 }
-watch(() => props.row.output.media_id, () => { resetVideo(); hasAudio.value = null; videoFailed.value = false; if (onScreen.value) startAmbient() })
+const viewActive = ref(true)
+onActivated(() => { viewActive.value = true })
+onDeactivated(() => { viewActive.value = false; resetVideo() })
 onBeforeUnmount(resetVideo)
-onDeactivated(resetVideo)
 
 watch(isPlayableVideo, playable => { if (!playable) resetVideo() })
-// The loop runs only while the picture is on screen, so a long chat of videos
-// never decodes more than it shows.
-// It starts as on screen: the observer's first report, which comes at once,
-// stops one that isn't, and a throttled observer never leaves a video still.
+// Every playback path (ambient loop, hover-only preview, and audible audition)
+// flows through one decoder budget so offscreen, hidden-window, and behind-
+// slideshow videos can never open or retain a decoder.
 const rootEl = ref(null)
-const onScreen = ref(true)
+const onScreen = ref(typeof IntersectionObserver === 'undefined')
 let screenObserver
 onMounted(() => {
   if (typeof IntersectionObserver === 'undefined') return
-  screenObserver = new IntersectionObserver(([entry]) => { onScreen.value = entry.isIntersecting }, { rootMargin: '200px' })
+  screenObserver = new IntersectionObserver(([entry]) => {
+    onScreen.value = entry.isIntersecting
+    if (entry.isIntersecting) recomputeAmbientVideoSlots()
+  }, { rootMargin: '50px' })
   if (rootEl.value) screenObserver.observe(rootEl.value)
 })
 onBeforeUnmount(() => screenObserver?.disconnect())
-watch(() => canPlayVideo.value && onScreen.value, play => (play ? startAmbient() : resetVideo()), { immediate: true })
+const wantsVideoSlot = computed(() =>
+  viewActive.value &&
+  !videoFailed.value &&
+  isPlayableVideo.value &&
+  ((canPlayVideo.value && onScreen.value) || (!props.playable && hoverWanted.value) || auditionActive.value),
+)
+const ambientSlotGranted = useAmbientVideoSlot(wantsVideoSlot, {
+  getEl: () => rootEl.value,
+  priority: () => (auditionActive.value || isHovered.value || hoverWanted.value ? 'high' : 'normal'),
+})
+watch(ambientSlotGranted, (granted) => {
+  if (granted) {
+    if (!videoStarted.value) {
+      if (auditionActive.value) void playVideo(false)
+      else if (props.playable) startAmbient()
+      else if (hoverWanted.value) void playVideo(true)
+    }
+  } else if (videoStarted.value || auditionActive.value) {
+    resetVideo()
+  }
+}, { immediate: true })
+watch(() => props.row.output.media_id, () => {
+  resetVideo()
+  hasAudio.value = null
+  videoFailed.value = false
+  if (ambientSlotGranted.value && props.playable) startAmbient()
+})
 
 function handleClick() {
   // Don't allow clicking on deleted or trashed images

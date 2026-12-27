@@ -1675,7 +1675,7 @@ const narrow = computed(() => !!props.embedded || !!props.docked)
 const route = useRoute()
 const { isCompact, keyboardOpen, dismissKeyboard } = useViewport()
 const router = useRouter()
-const { getMediaItem, getThumbnailUrl } = useMediaApi()
+const { getMediaItem, getMediaItemsBatch, getThumbnailUrl } = useMediaApi()
 const { listSkills: listSkillsApi } = useStimpacksApi()
 const { cloudBaseUrl, cloudUser } = useCloudAccount()
 const { privacyLockdownActive } = usePrivacyLockdown()
@@ -2034,13 +2034,20 @@ function parseHITLAction(item) {
   }
 }
 
+const mediaDisplayParseCache = new WeakMap()
+
 function parseMediaDisplayData(item) {
-  if (!item.item_metadata) return { rows: [], status: 'pending' }
+  if (!item?.item_metadata) return { rows: [], status: 'pending' }
+  const raw = item.item_metadata
+  const cached = mediaDisplayParseCache.get(item)
+  if (cached && cached.raw === raw) return cached.data
   try {
-    const metadata = typeof item.item_metadata === 'string'
-      ? JSON.parse(item.item_metadata)
-      : item.item_metadata
-    return metadata.display_data || { rows: [], status: 'pending' }
+    const metadata = typeof raw === 'string'
+      ? JSON.parse(raw)
+      : raw
+    const data = metadata.display_data || { rows: [], status: 'pending' }
+    mediaDisplayParseCache.set(item, { raw, data })
+    return data
   } catch (e) {
     console.error('Failed to parse media display data:', e)
     return { rows: [], status: 'pending' }
@@ -3335,14 +3342,16 @@ function openSheetSlideshow({ list, index, sheet }) {
   enterSlideshow({
     totalCount: list.length,
     startIndex: index,
-    pageProvider: async (pageNumber, pageSize) => Promise.all(
-      list.slice(pageNumber * pageSize, (pageNumber + 1) * pageSize).map(async entry => {
-        try {
-          return { ...await getMediaItem(entry.mediaId, { includeTrashed: true }), _slideshowItemKey: `sheet:${entry.mediaId}` }
-        } catch {
-          return { id: entry.mediaId, file_hash: null, _placeholder: true, _slideshowItemKey: `sheet:${entry.mediaId}` }
-        }
-      })),
+    pageProvider: async (pageNumber, pageSize) => {
+      const slice = list.slice(pageNumber * pageSize, (pageNumber + 1) * pageSize)
+      const itemsById = await getMediaItemsBatch(slice.map(entry => entry.mediaId), { includeTrashed: true })
+      return slice.map(entry => {
+        const item = itemsById.get(Number(entry.mediaId))
+        return item
+          ? { ...item, _slideshowItemKey: `sheet:${entry.mediaId}` }
+          : { id: entry.mediaId, file_hash: null, _placeholder: true, _slideshowItemKey: `sheet:${entry.mediaId}` }
+      })
+    },
     randomized: false,
     randomSeed: null,
   })
@@ -3418,14 +3427,16 @@ function enterEntrySlideshow(entries, index) {
   enterSlideshow({
     totalCount: entries.length,
     startIndex: index,
-    pageProvider: async (pageNumber, pageSize) => Promise.all(
-      entries.slice(pageNumber * pageSize, (pageNumber + 1) * pageSize).map(async entry => {
-        try {
-          return { ...await getMediaItem(entry.id, { includeTrashed: true }), _slideshowItemKey: entry.key }
-        } catch {
-          return { id: entry.id, file_hash: null, _placeholder: true, _slideshowItemKey: entry.key }
-        }
-      })),
+    pageProvider: async (pageNumber, pageSize) => {
+      const slice = entries.slice(pageNumber * pageSize, (pageNumber + 1) * pageSize)
+      const itemsById = await getMediaItemsBatch(slice.map(entry => entry.id), { includeTrashed: true })
+      return slice.map(entry => {
+        const item = itemsById.get(Number(entry.id))
+        return item
+          ? { ...item, _slideshowItemKey: entry.key }
+          : { id: entry.id, file_hash: null, _placeholder: true, _slideshowItemKey: entry.key }
+      })
+    },
     randomized: false,
     randomSeed: null,
   })
@@ -5422,21 +5433,19 @@ function openSlideshow(mediaId, itemId = null, slot = null) {
     const end = Math.min(start + pageSize, allEntries.length)
     const pageEntries = allEntries.slice(start, end)
 
-    // Fetch all items for this page in parallel (include trashed items)
-    const itemPromises = pageEntries.map(async ({ id, key }) => {
-      try {
-        return { ...await getMediaItem(id, { includeTrashed: true }), _slideshowItemKey: key }
-      } catch (error) {
-        // Return a placeholder for truly deleted items
-        return {
-          id: id,
-          file_hash: null,
-          _placeholder: true,
-          _slideshowItemKey: key
-        }
+    // Fetch the whole page in one batch HTTP call (include trashed items)
+    const itemsById = await getMediaItemsBatch(pageEntries.map(entry => entry.id), { includeTrashed: true })
+    return pageEntries.map(({ id, key }) => {
+      const item = itemsById.get(Number(id))
+      if (item) return { ...item, _slideshowItemKey: key }
+      // Return a placeholder for truly deleted items
+      return {
+        id: id,
+        file_hash: null,
+        _placeholder: true,
+        _slideshowItemKey: key
       }
     })
-    return await Promise.all(itemPromises)
   }
 
   enterSlideshow({

@@ -35,6 +35,7 @@ export class SegmentedLoopPlayback {
     this.objectUrl = null
     this.destroyed = false
     this.pending = false
+    this.requeueNeeded = false
     this.seekEpoch = 0
     this.bandwidth = 0
     this.samples = 0
@@ -47,8 +48,22 @@ export class SegmentedLoopPlayback {
     this.lastLoop = 0
     this.failedRequests = 0
     this.retryAt = 0
+    this.raf = null
     this.onSeek = () => { this.seekEpoch++; this.request?.abort(); this.queue() }
-    this.onVisibility = () => { if (document.hidden) this.request?.abort(); else this.queue() }
+    this.onPlay = () => { this.queue(); this.syncPump() }
+    this.onPause = () => this.stopRaf()
+    this.onTimeUpdate = () => this.checkLoopAndQueue()
+    this.onStartStreaming = () => this.queue()
+    this.onEndStreaming = () => this.request?.abort()
+    this.onVisibility = () => {
+      if (document.hidden) {
+        this.request?.abort()
+        this.stopRaf()
+      } else {
+        this.queue()
+        this.syncPump()
+      }
+    }
   }
 
   url(variant, part) { return playbackPartUrl(this.owner.urls.playback, variant, part) }
@@ -74,8 +89,8 @@ export class SegmentedLoopPlayback {
       // iPhone MMS requires an AirPlay alternative or remote playback disabled.
       this.previousRemotePlayback = this.video.disableRemotePlayback
       if (window.ManagedMediaSource) this.video.disableRemotePlayback = true
-      this.source.addEventListener('startstreaming', () => this.queue())
-      this.source.addEventListener('endstreaming', () => this.request?.abort())
+      this.source.addEventListener('startstreaming', this.onStartStreaming)
+      this.source.addEventListener('endstreaming', this.onEndStreaming)
       this.objectUrl = URL.createObjectURL(this.source)
       await mediaOperation(this.source, 'sourceopen', () => { this.video.src = this.objectUrl }, this.abort.signal)
       this.source.duration = Infinity
@@ -90,13 +105,17 @@ export class SegmentedLoopPlayback {
         await this.appendAt(0)
       }
       this.video.addEventListener('seeking', this.onSeek)
+      this.video.addEventListener('play', this.onPlay)
+      this.video.addEventListener('pause', this.onPause)
+      this.video.addEventListener('timeupdate', this.onTimeUpdate)
       document.addEventListener('visibilitychange', this.onVisibility)
-      this.tick()
+      this.syncPump()
     }
     if (this.destroyed) return
     this.owner.onReady?.(this.owner)
     if (this.owner.hidOpacity) this.owner._revealOnFirstFrame()
     if (this.owner.shouldPlay()) await this.video.play().catch(() => {})
+    if (!this.destroyed && !this.native) this.syncPump()
   }
 
   seekLogical(seconds) {
@@ -228,10 +247,27 @@ export class SegmentedLoopPlayback {
     return time
   }
 
+  needsMaintenance() {
+    if (!this.buffer) return false
+    const now = this.video.currentTime
+    const before = Math.max(0, now - RETAIN_BEHIND)
+    const ranges = this.buffer.buffered
+    if (ranges.length && ranges.start(0) < before) return true
+    if (ranges.length && ranges.end(ranges.length - 1) > now + BUFFER_AHEAD + this.manifest.segment_duration) return true
+    const end = this.bufferEnd(now)
+    return end - now < BUFFER_AHEAD
+  }
+
   queue() {
-    if (this.pending || this.destroyed || !this.buffer || document.hidden || performance.now() < this.retryAt) return
+    if (this.destroyed || !this.buffer || document.hidden || performance.now() < this.retryAt) return
     if (window.ManagedMediaSource && !this.source.streaming) return
+    if (this.pending) {
+      this.requeueNeeded = true
+      return
+    }
+    if (!this.needsMaintenance()) return
     this.pending = true
+    this.requeueNeeded = false
     void (async () => {
       const now = this.video.currentTime
       const before = Math.max(0, now - RETAIN_BEHIND)
@@ -258,28 +294,74 @@ export class SegmentedLoopPlayback {
       this.failedRequests++
       if (this.failedRequests >= 3) this.owner.onError?.(error)
       else this.owner.onMaintenanceError?.(error)
-    }).finally(() => { this.pending = false })
+    }).finally(() => {
+      this.pending = false
+      if (this.requeueNeeded && !this.destroyed) {
+        this.requeueNeeded = false
+        this.queue()
+      }
+    })
   }
 
-  tick = () => {
+  stopRaf() {
+    if (this.raf != null) {
+      cancelAnimationFrame(this.raf)
+      this.raf = null
+    }
+  }
+
+  syncPump() {
+    if (this.destroyed || this.native) return
+    if (!this.video.paused && !document.hidden) {
+      if (this.raf == null) this.raf = requestAnimationFrame(this.tick)
+    } else {
+      this.stopRaf()
+    }
+  }
+
+  checkLoopAndQueue() {
     if (this.destroyed) return
     const loop = Math.floor(this.video.currentTime / this.duration)
     if (loop > this.lastLoop) this.owner.onBoundary?.({ loop, playback: this.owner })
     this.lastLoop = loop
-    if (!this.destroyed) { this.queue(); this.raf = requestAnimationFrame(this.tick) }
+    if (!this.destroyed) this.queue()
+  }
+
+  tick = () => {
+    this.raf = null
+    if (this.destroyed) return
+    this.checkLoopAndQueue()
+    if (!this.destroyed && !this.video.paused && !document.hidden) {
+      this.raf = requestAnimationFrame(this.tick)
+    }
   }
 
   destroy() {
     this.destroyed = true
     this.abort.abort()
     this.request?.abort()
-    cancelAnimationFrame(this.raf)
+    this.stopRaf()
     this.video.removeEventListener('seeking', this.onSeek)
+    this.video.removeEventListener('play', this.onPlay)
+    this.video.removeEventListener('pause', this.onPause)
+    this.video.removeEventListener('timeupdate', this.onTimeUpdate)
     this.video.removeEventListener('ended', this.onNativeEnd)
     document.removeEventListener('visibilitychange', this.onVisibility)
+    if (this.source) {
+      this.source.removeEventListener('startstreaming', this.onStartStreaming)
+      this.source.removeEventListener('endstreaming', this.onEndStreaming)
+    }
+    try {
+      if (this.buffer?.updating) this.buffer.abort()
+      if (this.source?.readyState === 'open' && this.buffer) {
+        this.source.removeSourceBuffer(this.buffer)
+      }
+    } catch { /* teardown is best-effort */ }
     if (this.previousRemotePlayback !== undefined) this.video.disableRemotePlayback = this.previousRemotePlayback
     this.cache.clear()
     this.buffer = null
+    this.source = null
     if (this.objectUrl) URL.revokeObjectURL(this.objectUrl)
+    this.objectUrl = null
   }
 }

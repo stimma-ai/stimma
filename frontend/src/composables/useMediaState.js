@@ -10,14 +10,101 @@ const isInitialized = ref(false)
 // WebSocket unsubscribers
 let wsUnsubscribers = []
 
+// Generation counter bumped on profile switches so in-flight batches for an
+// older profile never overwrite the new profile's state.
+let stateGeneration = 0
+// Coalesce concurrent loadStateForMedia calls (e.g. 80 chat items mounting in
+// one frame) into a single batch HTTP request and a single reactive update.
+const pendingStateIds = new Set()
+const inFlightStatePromises = new Map() // mediaId -> Promise<void>
+let stateFlushTimer = null
+let stateWaiters = []
+let fetchBatchFn = null
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('profile-changed', () => {
+    stateGeneration++
+    mediaState.value = {}
+    pendingStateIds.clear()
+    inFlightStatePromises.clear()
+    if (stateFlushTimer !== null) {
+      clearTimeout(stateFlushTimer)
+      stateFlushTimer = null
+    }
+    const waiters = stateWaiters
+    stateWaiters = []
+    for (const resolve of waiters) resolve()
+  })
+}
+
+async function flushPendingMediaState() {
+  stateFlushTimer = null
+  const waiters = stateWaiters
+  stateWaiters = []
+  const batchIds = [...pendingStateIds].filter(id => !mediaState.value[id]?.file_hash && !inFlightStatePromises.has(id))
+  pendingStateIds.clear()
+
+  if (batchIds.length === 0 || !fetchBatchFn) {
+    for (const resolve of waiters) resolve()
+    return
+  }
+
+  const gen = stateGeneration
+  const batchPromise = (async () => {
+    try {
+      const itemsMap = await fetchBatchFn(batchIds, { includeTrashed: true })
+      if (gen !== stateGeneration) return
+      const updates = {}
+      for (const mediaId of batchIds) {
+        const media = itemsMap.get(Number(mediaId))
+        if (!media) continue
+        updates[mediaId] = {
+          ...mediaState.value[mediaId],
+          auto_delete_at: media.expires_at ?? media.auto_delete_at,
+          deleted_at: media.deleted_at,
+          file_format: media.file_format,
+          asset_id: media.asset_id,
+          // Pixel facts let chat pick a delivery tier (see utils/imageTiers).
+          file_hash: media.file_hash,
+          width: media.width,
+          height: media.height,
+          file_size: media.file_size,
+        }
+      }
+      if (Object.keys(updates).length > 0) {
+        mediaState.value = { ...mediaState.value, ...updates }
+      }
+    } catch (error) {
+      console.error('Error fetching media state batch:', error)
+    } finally {
+      for (const id of batchIds) {
+        if (inFlightStatePromises.get(id) === batchPromise) {
+          inFlightStatePromises.delete(id)
+        }
+      }
+    }
+  })()
+
+  for (const id of batchIds) {
+    inFlightStatePromises.set(id, batchPromise)
+  }
+
+  try {
+    await batchPromise
+  } finally {
+    for (const resolve of waiters) resolve()
+  }
+}
+
 /**
  * Composable for tracking media state (auto_delete_at, deleted_at).
  * Uses shared singleton state so all components see the same data.
  * Subscribes to WebSocket events for real-time updates.
  */
 export function useMediaState() {
-  const { getMediaItem } = useMediaApi()
+  const { getMediaItemsBatch } = useMediaApi()
   const { on: onWebSocketEvent } = useWebSocket()
+  fetchBatchFn = getMediaItemsBatch
 
   // Initialize WebSocket subscriptions (called once, shared across all uses)
   function init() {
@@ -144,40 +231,37 @@ export function useMediaState() {
     wsUnsubscribers.push(onWebSocketEvent('assets_restored', data => updateAssetLifecycle(data, { deleted_at: null })))
   }
 
-  // Load state for specific media IDs (batch)
+  // Load state for specific media IDs (coalesced into a single batch request)
   async function loadStateForMedia(mediaIds) {
     if (!mediaIds || mediaIds.length === 0) return
 
-    // Filter out media IDs we already have state for
+    // Filter out media IDs we already have complete state for
     // An entry without file_hash came from a partial update: still missing.
-    const missingIds = mediaIds.filter(id => !mediaState.value[id]?.file_hash)
+    const missingIds = [...new Set(mediaIds.filter(id => id != null && !mediaState.value[id]?.file_hash))]
     if (missingIds.length === 0) return
 
-    // Fetch each media item (could optimize with batch endpoint later)
-    const updates = {}
-    await Promise.all(
-      missingIds.map(async (mediaId) => {
-        try {
-          const media = await getMediaItem(mediaId, { includeTrashed: true })
-          updates[mediaId] = {
-            ...mediaState.value[mediaId],
-            auto_delete_at: media.expires_at ?? media.auto_delete_at,
-            deleted_at: media.deleted_at,
-            file_format: media.file_format,
-            asset_id: media.asset_id,
-            // Pixel facts let chat pick a delivery tier (see utils/imageTiers).
-            file_hash: media.file_hash,
-            width: media.width,
-            height: media.height,
-            file_size: media.file_size,
-          }
-        } catch (error) {
-          console.error(`Error fetching media state for ${mediaId}:`, error)
-        }
-      })
-    )
+    const waits = []
+    let needsSchedule = false
+    for (const id of missingIds) {
+      const existing = inFlightStatePromises.get(id)
+      if (existing) {
+        waits.push(existing)
+      } else {
+        pendingStateIds.add(id)
+        needsSchedule = true
+      }
+    }
 
-    mediaState.value = { ...mediaState.value, ...updates }
+    if (needsSchedule) {
+      waits.push(new Promise((resolve) => {
+        stateWaiters.push(resolve)
+        if (stateFlushTimer === null) {
+          stateFlushTimer = setTimeout(() => { void flushPendingMediaState() }, 16)
+        }
+      }))
+    }
+
+    await Promise.all(waits)
   }
 
   // Get state for a specific media item

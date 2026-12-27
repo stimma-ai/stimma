@@ -67,28 +67,47 @@ async def attach_sidecars(session, *, media, sidecars, profile_id, allow_interna
     await session.flush()
 
 
+def _build_companion_record(row, storage, profile_id, *, include_paths=True):
+    record = {**json.loads(row.info_json), "format": row.format, "format_version": row.format_version,
+              "descriptor": json.loads(row.descriptor_json)}
+    if row.mapping_json:
+        record["media_mapping"] = json.loads(row.mapping_json)
+    if storage is not None and storage.state == "available" and storage.deleted_at is None:
+        path = object_path(profile_id, storage.object_key)
+        if path.is_file():
+            record["status"] = "available"
+            if include_paths:
+                record["file"] = str(path)
+        else:
+            record.update(status="unavailable", unavailable_reason="local_missing")
+    else:
+        record.update(status="unavailable", unavailable_reason=record.get("unavailable_reason", "local_missing"))
+    return record
+
+
 async def companions_for_media(session, media_id, profile_id, *, include_paths=True):
     rows = (await session.execute(select(MediaSidecar, StorageObject).outerjoin(
         StorageObject, StorageObject.id == MediaSidecar.storage_object_id,
     ).where(MediaSidecar.media_id == media_id, MediaSidecar.deleted_at.is_(None)))).all()
-    records = []
-    for row, storage in rows:
-        record = {**json.loads(row.info_json), "format": row.format, "format_version": row.format_version,
-                  "descriptor": json.loads(row.descriptor_json)}
-        if row.mapping_json:
-            record["media_mapping"] = json.loads(row.mapping_json)
-        if storage is not None and storage.state == "available" and storage.deleted_at is None:
-            path = object_path(profile_id, storage.object_key)
-            if path.is_file():
-                record["status"] = "available"
-                if include_paths:
-                    record["file"] = str(path)
-            else:
-                record.update(status="unavailable", unavailable_reason="local_missing")
-        else:
-            record.update(status="unavailable", unavailable_reason=record.get("unavailable_reason", "local_missing"))
-        records.append(record)
-    return records
+    return [_build_companion_record(row, storage, profile_id, include_paths=include_paths) for row, storage in rows]
+
+
+async def companions_for_media_batch(session, media_ids, profile_id, *, include_paths=True):
+    unique_ids = list(dict.fromkeys(media_ids))
+    result = {media_id: [] for media_id in unique_ids}
+    if not unique_ids:
+        return result
+    from utils.sql_chunks import sql_in_chunks
+
+    for chunk in sql_in_chunks(unique_ids):
+        rows = (await session.execute(select(MediaSidecar, StorageObject).outerjoin(
+            StorageObject, StorageObject.id == MediaSidecar.storage_object_id,
+        ).where(MediaSidecar.media_id.in_(chunk), MediaSidecar.deleted_at.is_(None)))).all()
+        for row, storage in rows:
+            result[row.media_id].append(
+                _build_companion_record(row, storage, profile_id, include_paths=include_paths)
+            )
+    return result
 
 
 def trim_mapping(mapping, start_frame, end_frame, fps, *, offset_frames=0, preserved_streams=None):

@@ -36,8 +36,11 @@ interface Entry {
   safetyTimer: ReturnType<typeof setTimeout> | null
 }
 
-const MAX_INFLIGHT = 8
-const HERO_INFLIGHT = 2
+// Keep thumbnail concurrency strictly below Chromium's 6-connection HTTP/1.1
+// limit so hero images, video playback, and API calls always have headroom.
+// While a hero is actively loading, pause new thumbnail admissions entirely.
+const MAX_INFLIGHT = 4
+const HERO_INFLIGHT = 0
 const FAST_SCROLL_SETTLE_MS = 150
 // A slot held longer than this is assumed wedged (lost load event) and freed.
 const SLOT_SAFETY_MS = 30000

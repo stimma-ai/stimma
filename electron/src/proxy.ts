@@ -238,11 +238,13 @@ function transportFor(target: ProxyTarget) {
 }
 
 let server: http.Server | null = null
+let mediaServer: http.Server | null = null
 // Spliced websocket pairs. Upgrade sockets detach from the agent, so nothing
 // else tracks them — and they MUST be dropped when the target changes, or a
 // socket bound to the previous device would outlive a switch.
 const upgrades = new Set<net.Socket>()
 let listenPort: number | null = null
+let mediaListenPort: number | null = null
 let ready: Promise<number> | null = null
 let target: ProxyTarget | null = null
 let mediaCache: SurgicalMediaCache | null = null
@@ -349,6 +351,17 @@ function boundConnectionEstablishment(req: http.ClientRequest): void {
 
 export function getProxyPort(): number | null {
   return listenPort
+}
+
+/**
+ * Secondary loopback port dedicated to bulk media (thumbnails, images, video
+ * streams, MSE segments). Chromium caps HTTP/1.1 at 6 connections per origin;
+ * separating bulk media onto a second loopback port keeps interactive JSON API
+ * calls on their own 6-connection pool while sharing one SurgicalMediaCache
+ * and upstream agent inside main.
+ */
+export function getProxyMediaPort(): number | null {
+  return mediaListenPort
 }
 
 /** Resolves once the proxy is bound. Callers need the port, not the ordering. */
@@ -510,7 +523,11 @@ function isStalePooledSocket(proxied: http.ClientRequest, err: unknown): boolean
 export function isProxyHost(host: string | undefined): boolean {
   if (!host || listenPort === null) return false
   const value = host.trim().toLowerCase()
-  return value === `127.0.0.1:${listenPort}` || value === `localhost:${listenPort}`
+  if (value === `127.0.0.1:${listenPort}` || value === `localhost:${listenPort}`) return true
+  if (mediaListenPort !== null && (value === `127.0.0.1:${mediaListenPort}` || value === `localhost:${mediaListenPort}`)) {
+    return true
+  }
+  return false
 }
 
 const DB_GUID_PATH_RE = /^\/api\/db\/([a-zA-Z0-9_-]{1,128})\//
@@ -652,6 +669,22 @@ function forwardRequest(
       // the per-connection ones — Node frames this hop itself.
       const outHeaders = stripHopByHop(upstreamRes.headers)
 
+      // Advertise the dedicated media origin on health checks so the renderer
+      // can route bulk media onto a separate HTTP/1.1 connection pool without
+      // adding a new IPC method.
+      if (mediaListenPort !== null && req.method === 'GET' && pathname === '/') {
+        outHeaders['x-stimma-media-origin'] = `http://127.0.0.1:${mediaListenPort}`
+        const existingExpose = outHeaders['access-control-expose-headers']
+        const exposeList = Array.isArray(existingExpose)
+          ? existingExpose.join(', ')
+          : String(existingExpose ?? '')
+        if (!exposeList.toLowerCase().includes('x-stimma-media-origin')) {
+          outHeaders['access-control-expose-headers'] = exposeList
+            ? `${exposeList}, x-stimma-media-origin`
+            : 'x-stimma-media-origin'
+        }
+      }
+
       // Observe PIN mutations and profile listings BEFORE finishing the
       // response to the caller so subsequent media requests immediately see the
       // updated authorization state and evicted cache.
@@ -780,13 +813,21 @@ function forwardRequest(
           authorizedOpenDbGuids.add(cacheKey.dbGuid)
         }
       }
+      upstreamRes.on('error', () => {
+        if (!res.destroyed) res.destroy()
+      })
       res.writeHead(statusCode, outHeaders)
       upstreamRes.pipe(res)
     },
   )
   boundConnectionEstablishment(proxied)
 
+  let clientClosed = false
+
   proxied.on('error', (err) => {
+    // Renderer cancellations destroy `proxied` intentionally; never retry or
+    // count them as remote route failures.
+    if (clientClosed) return
     if (retryable && !res.headersSent && target === upstream && isStalePooledSocket(proxied, err)) {
       log.info('proxy', `Retrying ${req.method} ${loggableUrl(req.url)} on a fresh connection (pooled socket was closed)`)
       forwardRequest(req, res, upstream, false, cacheKey, writeToken)
@@ -814,9 +855,14 @@ function forwardRequest(
 
   // A renderer that cancels (scrubbing a video, leaving a grid) closes its
   // side; stop pulling from upstream rather than draining a stream nobody
-  // will read. After a completed exchange the request is already done and
-  // this is a no-op.
-  res.on('close', () => proxied.destroy())
+  // will read. Guard with !writableFinished so completed keep-alive exchanges
+  // never race-destroy a pooled socket.
+  res.on('close', () => {
+    if (!res.writableFinished) {
+      clientClosed = true
+      proxied.destroy()
+    }
+  })
 
   if (retryable) {
     // No body to stream, so a retry can rebuild the request from scratch.
@@ -932,20 +978,20 @@ function rememberPort(port: number): void {
   }
 }
 
-function listen(port: number): Promise<number> {
+function listenOn(srv: http.Server, port: number): Promise<number> {
   return new Promise((resolve, reject) => {
     const onError = (err: NodeJS.ErrnoException) => {
-      server?.removeListener('listening', onListening)
+      srv.removeListener('listening', onListening)
       reject(err)
     }
     const onListening = () => {
-      server?.removeListener('error', onError)
-      const address = server?.address()
+      srv.removeListener('error', onError)
+      const address = srv.address()
       resolve(typeof address === 'object' && address ? address.port : port)
     }
-    server?.once('error', onError)
-    server?.once('listening', onListening)
-    server?.listen(port, '127.0.0.1')
+    srv.once('error', onError)
+    srv.once('listening', onListening)
+    srv.listen(port, '127.0.0.1')
   })
 }
 
@@ -970,10 +1016,24 @@ async function bind(dataDir: string): Promise<number> {
   server = http.createServer(handleRequest)
   server.on('upgrade', handleUpgrade)
 
+  // Dedicated secondary listener for bulk media so video streams and thumbnail
+  // bursts never exhaust the 6 HTTP/1.1 sockets used by interactive API calls.
+  // Media uses Cache-Control: no-store + SurgicalMediaCache (keyed by dbGuid
+  // and fileHash, not port), so an ephemeral port has zero cache cost.
+  mediaServer = http.createServer(handleRequest)
+  try {
+    mediaListenPort = await listenOn(mediaServer, 0)
+    log.info('proxy', `Media listener on 127.0.0.1:${mediaListenPort}`)
+  } catch (err) {
+    log.warn('proxy', `Media listener unavailable (${err}); sharing primary port`)
+    mediaServer = null
+    mediaListenPort = null
+  }
+
   const remembered = readRememberedPort()
   if (remembered !== null) {
     try {
-      listenPort = await listen(remembered)
+      listenPort = await listenOn(server, remembered)
       log.info('proxy', `Listening on 127.0.0.1:${listenPort} (remembered)`)
       return listenPort
     } catch (err) {
@@ -981,7 +1041,7 @@ async function bind(dataDir: string): Promise<number> {
     }
   }
 
-  listenPort = await listen(0)
+  listenPort = await listenOn(server, 0)
   rememberPort(listenPort)
   log.info('proxy', `Listening on 127.0.0.1:${listenPort} (new)`)
   return listenPort
@@ -993,11 +1053,15 @@ export function stopProxy(): void {
   dropUpgrades()
   server?.closeAllConnections()
   server?.close()
+  mediaServer?.closeAllConnections()
+  mediaServer?.close()
   agent.destroy()
   tlsAgent?.destroy()
   tlsAgent = null
   server = null
+  mediaServer = null
   listenPort = null
+  mediaListenPort = null
   ready = null
   target = null
   authorizedOpenDbGuids.clear()
