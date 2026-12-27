@@ -192,6 +192,17 @@ async def build_messages(
     return messages, post_tokens["total"] + overhead_tokens
 
 
+def _shown_for_call(item: "ChatItem") -> Optional[str]:
+    """The ask_user call whose ``content`` this message shows the user (None for any other message)."""
+    raw = item.item_metadata
+    if not raw or "shown_for_call" not in str(raw):
+        return None
+    try:
+        return (json.loads(raw) if isinstance(raw, str) else raw).get("shown_for_call") or ""
+    except (json.JSONDecodeError, TypeError, AttributeError):
+        return None
+
+
 def _items_to_messages(items: List["ChatItem"], system_prompt: str) -> List[Dict[str, Any]]:
     """Map ChatItems to provider messages with well-formed tool call pairing."""
     messages: List[Dict[str, Any]] = [
@@ -200,7 +211,10 @@ def _items_to_messages(items: List["ChatItem"], system_prompt: str) -> List[Dict
 
     seen_provider_batches: set[str] = set()
     clock = _RunClock()
+    call_ids = {item.tool_call_id for item in items if item.item_type == "tool_call" and item.tool_call_id}
     for item in items:
+        if item.item_type == "assistant_message" and _shown_for_call(item) in call_ids:
+            continue  # what an ask_user call shows the user: replayed as the call's own arguments
         # A single assistant response can request several tools. ChatItems are
         # persisted call/result/call/result for execution/UI purposes, while
         # provider APIs require the original assistant batch exactly once.

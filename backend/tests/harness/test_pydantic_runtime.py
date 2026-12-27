@@ -484,9 +484,11 @@ async def test_stop_keep_generating_detaches(client, db_session, local_chat, eve
 async def test_ask_user_ends_the_turn_and_the_answer_starts_the_next(client, db_session, local_chat, events, fake):
     from agent_runtime.actor import actors
 
-    fake.script(Reply(tool_calls=[ToolCall("ask_user", {"question": "Square or wide?"})]), Reply(text="never asked"))
+    fake.script(Reply(tool_calls=[ToolCall("ask_user", {"question": "Square or wide?", "content": "BANNER COPY: Hi."})]),
+                Reply(text="never asked"))
     await send(client, local_chat, "make a banner")
     await events.wait(lambda: bool(events.created(local_chat, "hitl_request")))
+    assert "BANNER COPY: Hi." in replies(events, local_chat), "what the question is about is on screen"
     await asyncio.sleep(1)
     assert len(fake.main_requests()) and fake.pending() == 1, "the model was asked again while the card was up"
     # The backend "restarts": the actor is gone.
@@ -506,6 +508,7 @@ async def test_ask_user_ends_the_turn_and_the_answer_starts_the_next(client, db_
     # The question and its answer are paired in the replayed history.
     roles = [m["role"] for m in last.body["messages"]]
     assert "tool" in roles
+    assert "BANNER COPY: Hi." in json.dumps(last.body["messages"]), "the model still knows what it asked about"
 
 
 async def test_gated_bash_refuses_its_sibling_and_runs_exactly_the_approved_call(client, db_session, local_chat,

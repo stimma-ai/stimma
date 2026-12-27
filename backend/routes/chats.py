@@ -1556,6 +1556,12 @@ async def clear_chat(
         if isinstance(parsed, dict) and parsed.get("__view_image__"):
             purge_ephemeral_vision_path(parsed.get("path"))
 
+    from agent_runtime import admission
+    pause = await admission.open_pause(session, chat_id)
+    if pause is not None:
+        pause.state = "resolved"
+        pause.resolved_at = datetime.utcnow()
+
     # Delete all LLM traces and chat items for this chat
     await session.execute(
         delete(LLMTrace).where(LLMTrace.chat_id == chat_id)
@@ -2725,6 +2731,8 @@ async def delete_chat_item(
             )
         )
 
+    from agent_runtime import admission
+    await admission.close_deleted(session, item.chat_id, [item])
     await session.delete(item)
     await session.commit()
 
@@ -2814,6 +2822,8 @@ async def delete_items_from_here(
         if isinstance(pending, dict) and pending.get("tool_call_id") in deleted_call_ids:
             del settings[key]
             settings_changed = True
+    from agent_runtime import admission
+    await admission.close_deleted(session, chat_id, doomed)
 
     if settings_changed:
         chat.generation_settings = json.dumps(settings)
@@ -3720,7 +3730,8 @@ async def get_plan_status(
         gen = _json.loads(chat.generation_settings) if isinstance(chat.generation_settings, str) else (chat.generation_settings or {})
     except (TypeError, _json.JSONDecodeError):
         gen = {}
-    if gen.get("_v2_pending") or gen.get("_v2_ask_pending"):
+    from agent_runtime.admission import open_pause
+    if gen.get("_v2_pending") or gen.get("_v2_ask_pending") or await open_pause(session, chat_id) is not None:
         return {
             "has_plan": True,
             "status": "paused",

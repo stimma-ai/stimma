@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 
 from core.logging import get_logger
 
@@ -83,6 +83,23 @@ async def open_pause(session, chat_id: int):
         select(RuntimePause).where(RuntimePause.chat_id == chat_id, RuntimePause.state == "open",
                                    RuntimePause.deleted_at.is_(None)).order_by(RuntimePause.id.desc()).limit(1)
     )).scalar_one_or_none()
+
+
+async def close_deleted(session, chat_id: int, items: list) -> None:
+    """The chat's open pause ends when its card is among ``items``, which are being deleted."""
+    pause = await open_pause(session, chat_id)
+    if pause is None:
+        return
+    for item in items:
+        if item.item_type == "hitl_request" and pause.tool_use_id:
+            try:
+                card = json.loads(item.item_metadata or "{}")
+            except (TypeError, ValueError):
+                continue
+            if isinstance(card, dict) and card.get("tool_call_id") == pause.tool_use_id:
+                pause.state = "resolved"
+                pause.resolved_at = datetime.utcnow()
+                return
 
 
 async def _ask_card(session, chat, tool_use_id: str, args: dict, workspace_dir: Optional[str]) -> dict:
@@ -149,6 +166,23 @@ def _permission_card(name: str, args: dict, tool_use_id: str) -> dict:
     return permission_request(name, args, tool_use_id).to_dict()
 
 
+async def _already_shown(session, chat_id: int, content: str) -> bool:
+    """Whether the agent's message right above already has all of ``content``, whatever its Markdown."""
+    from database import ChatItem
+
+    def plain(text: str) -> str:
+        words = "".join(c for c in text if c not in "*_#>`\"“”").split()
+        return f" {' '.join(words)} "
+
+    latest = (await session.execute(
+        select(ChatItem.item_type, ChatItem.message_text).where(
+            ChatItem.chat_id == chat_id, ChatItem.item_type.in_(("assistant_message", "user_message", "hitl_response")),
+            ChatItem.parent_item_id.is_(None),  # a delegated task's messages aren't in the chat itself
+            or_(ChatItem.item_type == "hitl_response", func.coalesce(ChatItem.message_text, "") != ""))
+        .order_by(ChatItem.id.desc()).limit(1))).first()
+    return latest is not None and latest[0] == "assistant_message" and plain(content) in plain(latest[1])
+
+
 async def record_pause(session, ws_manager, chat, *, kind: str, tool_use_id: str, name: str, args: dict,
                        workspace_dir: Optional[str], generation: int):
     """Record a pause and its card, and the call's job row, in one transaction. Returns (pause, item)."""
@@ -161,6 +195,9 @@ async def record_pause(session, ws_manager, chat, *, kind: str, tool_use_id: str
     pause = RuntimePause(chat_id=chat.id, kind=kind, tool_use_id=tool_use_id, tool_name=name,
                          args_json=json.dumps(args, default=str), args_hash=args_hash(name, args), state="open")
     item = ChatItem(chat_id=chat.id, item_type="hitl_request", item_metadata=json.dumps(card))
+    # What the question is about shows as a message of its own above it, and stays there once answered.
+    content = args.get("content") if kind == "ask_user" else None
+    content = content.strip() if isinstance(content, str) else ""
     job = Ledger.new_row(chat.id, generation, tool_use_id, name, args, state="paused")
     job.receipt = Receipt.text(ASK_TEXT if kind == "ask_user" else PERMISSION_TEXT).to_json()
     added = [pause, item, job]
@@ -168,6 +205,10 @@ async def record_pause(session, ws_manager, chat, *, kind: str, tool_use_id: str
         # The question shows as a call; its answer becomes the call's result.
         added.insert(0, ChatItem(chat_id=chat.id, item_type="tool_call", tool_name=name, tool_call_id=tool_use_id,
                                  tool_args=json.dumps(args)))
+        if content and not await _already_shown(session, chat.id, content):
+            # For the user only: the model has it in the call's arguments (see conversation._items_to_messages).
+            added.insert(0, ChatItem(chat_id=chat.id, item_type="assistant_message", message_text=content,
+                                     item_metadata=json.dumps({"shown_for_call": tool_use_id})))
     session.add_all(added)
     await session.commit()
     for added_item in added:

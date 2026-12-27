@@ -19,6 +19,8 @@ import json
 from datetime import datetime
 from typing import Optional
 
+from sqlalchemy import func, select
+
 from core.logging import get_logger
 
 from . import inputs
@@ -52,15 +54,26 @@ async def record(session, ws_manager, chat, pause, request_item_id: Optional[int
         await session.flush()  # its id: a Stop before the approved call starts marks this card
     pause.answer = json.dumps(response)
     starts_turn = True
+    replaced = None
     if pause.kind == "ask_user":
         answer = response.get("answer")
         if answer is None and response.get("selected_media_ids"):
             answer = f"(selected media {response['selected_media_ids']})"
         pause.state = "resolved"
         pause.resolved_at = datetime.utcnow()
-        tool_result = ChatItem(chat_id=chat.id, item_type="tool_result", tool_call_id=pause.tool_use_id,
-                               tool_result=f"The user answered: {answer or ''}")
-        session.add(tool_result)
+        result_text = f"The user answered: {answer or ''}"
+        call_id = select(func.max(ChatItem.id)).where(
+            ChatItem.chat_id == chat.id, ChatItem.item_type == "tool_call",
+            ChatItem.tool_call_id == pause.tool_use_id).scalar_subquery()
+        replaced = (await session.execute(select(ChatItem).where(
+            ChatItem.chat_id == chat.id, ChatItem.item_type == "tool_result",
+            ChatItem.tool_call_id == pause.tool_use_id, ChatItem.id > call_id).limit(1))).scalar_one_or_none()
+        if replaced is not None:
+            # Earlier versions marked an open question as failed when its chat was reopened.
+            replaced.tool_result = result_text
+        else:
+            session.add(ChatItem(chat_id=chat.id, item_type="tool_result", tool_call_id=pause.tool_use_id,
+                                 tool_result=result_text))
         text = f"The user answered your question ({args.get('question', '')!s:.200}): {answer or ''}"
         session.add(inputs.new(chat.id, "answer", f"answer-{pause.id}", {"text": text, "pause_id": pause.id}))
     else:
@@ -94,6 +107,8 @@ async def record(session, ws_manager, chat, pause, request_item_id: Optional[int
     await session.commit()
     if item is not None:
         await ws_manager.broadcast("chat_item_created", {"chat_id": chat.id, "item": item.to_dict()})
+    if replaced is not None:
+        await ws_manager.broadcast("chat_item_updated", {"chat_id": chat.id, "item": replaced.to_dict()})
     return starts_turn
 
 
