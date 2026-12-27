@@ -246,6 +246,7 @@ async def _last_user_message_at(session: AsyncSession, chat_id: int) -> Optional
     """When the user (not a notification or timer) last wrote in the chat."""
     import json
     from database import ChatItem
+    from .background import is_notice
     rows = (await session.execute(
         select(ChatItem.created_at, ChatItem.item_metadata).where(
             ChatItem.chat_id == chat_id, ChatItem.item_type == "user_message",
@@ -256,7 +257,7 @@ async def _last_user_message_at(session: AsyncSession, chat_id: int) -> Optional
             m = json.loads(meta) if meta else {}
         except (ValueError, TypeError):
             m = {}
-        if not isinstance(m, dict) or not (m.get("background_task") or m.get("timer")):
+        if not isinstance(m, dict) or not is_notice(m):
             return created_at
     return None
 

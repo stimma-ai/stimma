@@ -740,6 +740,14 @@ def _clip(text: str, limit: Optional[int]) -> str:
     return text[:limit]
 
 
+def _written_in_chat():
+    """SQL: a message the user or the agent wrote, not a stop marker or Stimma's note to the agent."""
+    from agent.v2.background import NOTICE_KEYS
+
+    metadata = func.coalesce(ChatItem.item_metadata, '')
+    return and_(*(metadata.not_like(f'%"{key}":%') for key in (*NOTICE_KEYS, "stop_event")))
+
+
 async def build_chat_previews(
     session: AsyncSession,
     chats: list,
@@ -787,6 +795,7 @@ async def build_chat_previews(
             ChatItem.item_type.in_(['user_message', 'assistant_message']),
             ChatItem.message_text.isnot(None),
             ChatItem.message_text != '',
+            _written_in_chat(),
         )
         .subquery()
     )
@@ -941,6 +950,7 @@ async def get_chat_preview(
             ChatItem.item_type.in_(['user_message', 'assistant_message']),
             ChatItem.message_text.isnot(None),
             ChatItem.message_text != '',
+            _written_in_chat(),
         )
         .order_by(desc(ChatItem.id))
         .limit(1)

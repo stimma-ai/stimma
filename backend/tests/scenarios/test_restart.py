@@ -132,6 +132,8 @@ def test_restart_mid_generation(rig, driver, background):
     assert job["state"] in ("interrupted", "cancelled"), job["state"]
     notes = [r for r in rig.visible(chat, "user_message") if UNKNOWN_NOTE in (r["message_text"] or "")]
     assert len(notes) == 1, "the restart's notice is in the chat once"
+    # Marked as Stimma's, so the chat shows a short line and never the text as the user's.
+    assert notes[0]["meta"]["background_task"]["generations"] == 1
     if background:
         assert job["bg_id"] in notes[0]["message_text"]
     rig.release("rs1")

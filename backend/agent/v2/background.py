@@ -507,6 +507,18 @@ async def _watch(run: BackgroundRun, on_finished) -> None:
             log.error(f"Chat {run.chat_id}: background task {run.id} notification failed: {e}", exc_info=True)
 
 
+# Metadata keys of messages Stimma writes to the agent in the user's place.
+NOTICE_KEYS = ("background_task", "timer", "runtime_job")
+
+
+def is_notice(metadata: dict[str, Any]) -> bool:
+    """Whether a user message is Stimma's note to the agent rather than something the user wrote.
+
+    Judged by the key alone: notices saved by earlier versions can hold a null task.
+    """
+    return any(key in metadata for key in NOTICE_KEYS)
+
+
 def _quoted(label: str) -> str:
     return f' ("{label}")' if label else ""
 
