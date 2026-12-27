@@ -142,6 +142,8 @@ test('a download asked for while a version saves waits for it', async t => {
   await expect.poll(() => calls.revisions.length).toBe(1)
   await page.getByTestId('media-info-panel').getByRole('button', { name: /download|export/i }).first().click()
   await page.waitForTimeout(300)
+  // Nothing can change under the version being made.
+  await expect(page.locator('[inert] [data-param="pace"]')).toHaveCount(1)
   await expect(page.getByRole('dialog')).toHaveCount(0)
   finish()
   await expect(page.getByRole('dialog')).toBeVisible()

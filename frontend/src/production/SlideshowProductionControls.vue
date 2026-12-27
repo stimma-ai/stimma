@@ -9,7 +9,7 @@
       <IconButton title="Redo" aria-label="Redo" :disabled="!editor.canRedo.value || state.saving" @click="editor.redo()"><ArrowUturnRightIcon class="h-3.5 w-3.5" /></IconButton>
     </div>
     <div v-if="state.error || state.failure" class="break-words text-xs text-red-400" role="alert">{{ state.error ? `Couldn't update the video: ${state.error.error}` : state.failure }}</div>
-    <ControlsPanel />
+    <div :inert="state.saving || undefined"><ControlsPanel /></div>
   </div>
 </template>
 
