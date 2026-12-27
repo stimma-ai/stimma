@@ -39,6 +39,7 @@ export function createProductionEditor(opts: EditorOptions) {
     playing: false,
     loop: false,
     muted: false,
+    volume: 1,
   })
   const player = shallowRef<Player | null>(null)
 
@@ -354,10 +355,15 @@ export function createProductionEditor(opts: EditorOptions) {
     if (player.value) player.value.muted = value
   }
 
+  function setVolume(value: number) {
+    state.volume = value
+    if (player.value) player.value.volume = value
+  }
+
   return {
     state, session, player, items, selectedItem, dirty, canUndo, canRedo,
     load, refresh, edit, undo, redo, reset, remove, restore, moveItem, revealItem, saveVersion, dispose, select, seek,
-    togglePlayback, setMuted, setLoop, stepFrames, stepSeconds, jumpCut, shuttleBack, stopShuttle, play, pause,
+    togglePlayback, setMuted, setVolume, setLoop, stepFrames, stepSeconds, jumpCut, shuttleBack, stopShuttle, play, pause,
   }
 }
 

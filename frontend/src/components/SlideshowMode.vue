@@ -46,6 +46,8 @@
       :faces="faces"
       :chat-info="chatInfo"
       :chat-info-loading="chatInfoLoading"
+      :production-editor="!slideshowCompact && production.hasControls.value ? production.editor.value : null"
+      @save-production="saveProduction"
       @restore="handleRestoreCurrentItem"
       @permanent-delete="handlePermanentDeleteCurrentItem"
       @download="downloadMedia"
@@ -581,6 +583,18 @@
           class="absolute inset-0"
         />
 
+        <!-- A video built from clips, with unsaved changes: played live from
+             the clips. Its own clicks play and pause it. -->
+        <SlideshowProductionPicture
+          v-else-if="production.live.value"
+          :key="`production-${production.editor.value.key}`"
+          :editor="production.editor.value"
+          @pointerdown.stop
+          @click.stop
+          @wheel.stop
+          @contextmenu="handleContextMenu($event, displayItem)"
+        />
+
         <!-- Video -->
         <!-- MSE presents repeated A/V fragments on one forward-moving timeline,
              so loop boundaries never trigger a media-element seek. -->
@@ -775,7 +789,11 @@
       data-testid="slideshow-controls-deck"
     >
       <div class="min-h-0 flex-1 overflow-y-auto p-3 custom-scrollbar">
-        <ScalableControls :item="displayItem" :columns="slideshowRoomy ? 2 : 1" pin-save>
+        <template v-if="production.hasControls.value">
+          <div class="flex justify-end"><button type="button" class="-mr-1.5 flex h-8 w-8 items-center justify-center rounded-md text-content-secondary hover:bg-overlay-subtle hover:text-content coarse:h-11 coarse:w-11" aria-label="Close controls" data-testid="slideshow-controls-close" @click="compactControls = false"><ChevronDownIcon class="h-4 w-4" /></button></div>
+          <SlideshowProductionControls :key="production.editor.value.key" :editor="production.editor.value" @save="saveProduction" />
+        </template>
+        <ScalableControls v-else :item="displayItem" :columns="slideshowRoomy ? 2 : 1" pin-save>
           <template #header-end>
             <button type="button" class="-mr-1.5 flex h-8 w-8 items-center justify-center rounded-md text-content-secondary hover:bg-overlay-subtle hover:text-content coarse:h-11 coarse:w-11" aria-label="Close controls" data-testid="slideshow-controls-close" @click="compactControls = false"><ChevronDownIcon class="h-4 w-4" /></button>
           </template>
@@ -1038,7 +1056,7 @@
         <span ref="compactStart" class="flex flex-none items-center"><slot v-if="contextShown" name="context" part="start" v-bind="contextProps" /></span>
         <div class="min-w-0 flex-1" />
         <span ref="compactEnd" class="flex flex-none items-center"><slot v-if="contextShown" name="context" part="end" v-bind="contextProps" /></span>
-        <button v-if="heroControls.specs.value.length" @click="compactControls = true" class="compact-bar-btn relative" aria-label="Controls" data-testid="slideshow-controls-button"><AdjustmentsHorizontalIcon class="h-icon-canvas w-icon-canvas" /><span v-if="heroControls.dirty.value" class="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-accent-hi"></span></button>
+        <button v-if="heroControls.specs.value.length || production.hasControls.value" @click="compactControls = true" class="compact-bar-btn relative" aria-label="Controls" data-testid="slideshow-controls-button"><AdjustmentsHorizontalIcon class="h-icon-canvas w-icon-canvas" /><span v-if="heroControls.dirty.value || production.live.value" class="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-accent-hi"></span></button>
         <button @click="compactMoreOpen = true" class="compact-bar-btn" aria-label="More"><EllipsisHorizontalIcon class="h-icon-canvas w-icon-canvas" /></button>
       </template>
       <template v-else>
@@ -1329,7 +1347,8 @@
          Toggle with V. -->
     <VideoTransportBar
       v-if="isVideo && showVideoTransport && !(slideshowCompact && compactImmersive)"
-      :transport="videoTransport"
+      :key="production.live.value ? 'live' : 'saved'"
+      :transport="shownTransport"
       :class="slideshowCompact
         ? 'relative order-1 w-full shrink-0 bg-slideshow-matt px-2 py-1'
         : 'absolute bg-black/40 backdrop-blur-xl border border-white/10 rounded-lg px-3 py-1.5 shadow-[0_4px_20px_rgba(0,0,0,0.3)] w-[620px]'"
@@ -1442,6 +1461,9 @@ import { controlsPreviewUrl, onControlsSaved, useScalableControls } from '../com
 import ControlCompare from './scalable/ControlCompare.vue'
 import ControlRenderBar from './scalable/ControlRenderBar.vue'
 import ScalableControls from './scalable/ScalableControls.vue'
+import { useSlideshowProduction } from '../production/useSlideshowProduction'
+import SlideshowProductionPicture from '../production/SlideshowProductionPicture.vue'
+import SlideshowProductionControls from '../production/SlideshowProductionControls.vue'
 import { useAssetApi } from '../composables/useAssetApi'
 import { useAssetTrash } from '../composables/useAssetTrash'
 import { isPermanentDeleteEvent } from '../composables/usePermanentDeleteModifier'
@@ -1623,7 +1645,7 @@ const {
   revertContainerMembers,
 } = useAssetApi()
 const { on: onWebSocketEvent } = useWebSocket()
-const { cachedTools, fetchProvidersAndTools } = useProvidersApi()
+const { cachedTools, fetchProvidersAndTools, getProviderTool } = useProvidersApi()
 const { isDesktop, handleDragStart: desktopDragStart, prewarmDragSnapshot, revealMediaFile, openMediaFile } = useDesktopDrag()
 
 // Tooltip nudge for the (otherwise invisible) ⌥ drag-out modifier. Plain drag
@@ -2033,7 +2055,7 @@ const heroImageSrc = computed(() => controlsPreviewSrc.value || controlsSavedSrc
 const heroControls = useScalableControls(displayItem)
 // Phones: the controls deck under the picture.
 const compactControls = ref(false)
-const controlsDeckOpen = computed(() => slideshowCompact.value && compactControls.value && !compactImmersive.value && heroControls.specs.value.length > 0)
+const controlsDeckOpen = computed(() => slideshowCompact.value && compactControls.value && !compactImmersive.value && (heroControls.specs.value.length > 0 || production.hasControls.value))
 
 // Resolves once the hero has left its thumbnail, so neighbor preloads never
 // compete with the current slide's own sharp tier.
@@ -4360,7 +4382,45 @@ const videoTransport = useVideoTransport({
     : null),
   onControl: trackControl,
 })
-const videoPaused = videoTransport.paused
+// A video built from clips: its controls, and its unsaved changes played live.
+const production = useSlideshowProduction({
+  item: () => (isVideo.value && !displayItem.value?._placeholder && !displayItem.value?.deleted_at && !props.isTrashView ? displayItem.value : null),
+  ready: () => mediaLoaded.value,
+  muted: isMuted,
+  volume,
+  autoplay: () => mobileAutoplayAllowed.value,
+  transport: videoTransport,
+})
+const shownTransport = computed(() => (production.live.value ? production.transport : videoTransport))
+const videoPaused = computed(() => shownTransport.value.paused.value)
+// The live picture has no loop boundary to advance on: the dwell is counted again.
+watch(production.live, () => scheduleAdvance())
+
+// A save already on its way is waited for, not repeated.
+let productionSave = null
+function saveProduction() {
+  const editor = production.editor.value
+  if (!editor) return null
+  if (productionSave?.editor !== editor) {
+    const save = { editor, done: saveProductionVersion(editor).finally(() => { if (productionSave === save) productionSave = null }) }
+    productionSave = save
+  }
+  return productionSave.done
+}
+
+async function saveProductionVersion(editor) {
+  try {
+    const saved = await editor.saveVersion('Edited by hand')
+    if (!saved) return null
+    addToast(`Saved version ${saved.revision_number}`, 'success')
+    sourceViewStack.value = []
+    handleAssetCurrentRevisionChanged({ asset_id: saved.asset_id, media_id: saved.media_id })
+    return saved
+  } catch (error) {
+    addToast(error?.response?.data?.detail || "Couldn't save the version", 'error')
+    return false
+  }
+}
 
 function toggleVideoTransport() {
   showVideoTransport.value = !showVideoTransport.value
@@ -4819,7 +4879,7 @@ function handleKeydown(event) {
       // Frame step (video-editor convention). Pauses the video.
       if (isVideo.value) {
         event.preventDefault()
-        videoTransport.stepFrame(event.key === ',' ? -1 : 1)
+        shownTransport.value.stepFrame(event.key === ',' ? -1 : 1)
       }
       break
     case 't':
@@ -5173,7 +5233,7 @@ function handleDoubleTap(event) {
     if (toggleVideo || slideshowCompact.value) {
       singleTapTimer = setTimeout(() => {
         singleTapTimer = null
-        if (toggleVideo) videoTransport.togglePlayback()
+        if (toggleVideo) shownTransport.value.togglePlayback()
         else compactImmersive.value = !compactImmersive.value
       }, 300)
     }
@@ -5630,6 +5690,13 @@ async function handleDeleteCurrentItem({ permanent = false } = {}) {
 // repeated. Answers the new version to export, whatever is on screen by then;
 // null when nothing was saved; false when the save failed.
 async function saveControlsFirst() {
+  if (production.editor.value?.dirty.value) {
+    const pinned = currentPayloadItem.value
+    const saved = await saveProduction()
+    if (!saved) return saved
+    const fresh = await getMediaItem(saved.media_id).catch(() => null)
+    return { ...(fresh || pinned), id: saved.media_id }
+  }
   if (!heroControls.dirty.value) return null
   const pinned = currentPayloadItem.value
   const joined = heroControls.saving.value
@@ -5771,10 +5838,20 @@ function findSimilar() {
 
 // "Use these settings": open the step's tool with exactly what it ran with.
 // `settings` is a ProvenanceSettings from utils/mediaProvenance.
-function viewInTool(settings) {
+async function viewInTool(settings) {
   if (!settings?.toolId) return
 
   const toolId = settings.toolId
+  // A tool that is gone has no page to open: say so and stay on the picture.
+  // Any other failure is the tool page's own to show and retry.
+  try {
+    await getProviderTool(toolId, { fresh: true })
+  } catch (error) {
+    if (error?.response?.status === 404) {
+      addToast('That tool is no longer available', 'error')
+      return
+    }
+  }
   const params = settings.parameters || {}
 
   // A flat generation config in the /config-from-media shape that
@@ -6303,7 +6380,7 @@ function scheduleAdvance() {
   const elapsed = slideshowDwell.elapsed()
   const remaining = Math.max(0, floorMs - elapsed)
 
-  if (isVideo.value) {
+  if (isVideo.value && !production.live.value) {
     // Video: advance at the next logical MSE loop boundary, but never before the
     // floor. Below the floor the continuous timeline keeps looping in place.
     if (remaining <= 0) {

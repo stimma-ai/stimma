@@ -80,6 +80,7 @@ onMounted(() => {
     onState: (playing) => { editor.state.playing = playing },
   })
   p.muted = editor.state.muted
+  p.volume = editor.state.volume
   p.loop = editor.state.loop
   editor.player.value = p
   if (editor.state.timeline) {
@@ -92,7 +93,13 @@ onMounted(() => {
   }
   fit()
 })
-onBeforeUnmount(() => observer?.disconnect())
+onBeforeUnmount(() => {
+  observer?.disconnect()
+  // The editor can outlast the picture; its player must not play on unseen.
+  editor.player.value?.destroy()
+  editor.player.value = null
+  editor.state.playing = false
+})
 watch(() => [editor.state.timeline?.width, editor.state.timeline?.height], fit)
 
 // ---- direct manipulation --------------------------------------------------------------

@@ -267,6 +267,13 @@ test('public strings are capped', () => {
   assert.equal(pub?.steps[0].facts?.[0].value.length, 200)
 })
 
+test('steps with no tool page offer no "use these settings"', () => {
+  for (const tool_id of ['video_program', 'scalable_image', 'stimma:assistant-edit']) {
+    const p = buildProvenance({ id: 1, generation_metadata: { source: 'stimma', task_type: tool_id, tool_id, parameters: { pace: 1 } } }, { tools })
+    assert.equal(p.steps[0].settings, null, tool_id)
+  }
+})
+
 test('editor and agent-edit steps offer no "use these settings"', () => {
   const p = buildProvenance(generated(), { tools })
   assert.ok(p.steps[0].settings)

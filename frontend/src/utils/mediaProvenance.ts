@@ -683,10 +683,11 @@ function filledPromptOf(source: StepSource): { pieces: ProvenancePromptPiece[] |
 }
 
 /**
- * Steps that weren't a tool run you can reopen with settings: the editor, and
- * prints, which the agent draws and the Controls panel changes.
+ * Steps that weren't a tool run you can reopen with settings: the editor, an
+ * assistant's own edits, and prints and videos built from clips, which the
+ * agent writes and their Controls change. None of these has a tool page.
  */
-const NOT_REPLAYABLE_TOOLS = new Set(['builtin:stimma:image-editor', 'scalable_image'])
+const NOT_REPLAYABLE_TOOLS = new Set(['builtin:stimma:image-editor', 'stimma:assistant-edit', 'scalable_image', 'video_program'])
 
 /**
  * A print's recorded parameters are its program's internals (program name,
