@@ -3140,6 +3140,36 @@ class StimmaSDK:
             description=description if description is not None else base["description"],
         )
 
+    async def search_options(
+        self, tool, parameter: str, query: str = "", limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Look up the values a searchable tool parameter accepts, such as a voice.
+
+        ``tool`` is a tool function from stimma.tools, or a tool id. Each result
+        has ``value`` (what to pass to the tool) and ``label``, usually with a
+        ``description``. An empty query lists the first options.
+        """
+        from providers.registry import ProviderRegistry
+
+        tool_id = tool if isinstance(tool, str) else getattr(tool, "tool_id", None)
+        if not tool_id:
+            raise ValueError("Pass a tool function from stimma.tools, or a tool id.")
+        entry = ProviderRegistry.get_instance().get_tool(tool_id)
+        if not entry:
+            raise ValueError(f"Tool '{tool_id}' not found.")
+        provider, descriptor = entry
+        props = (descriptor.parameter_schema or {}).get("properties") or {}
+        if (props.get(parameter) or {}).get("x-search-options") is not True:
+            searchable = [k for k, v in props.items() if (v or {}).get("x-search-options") is True]
+            raise ValueError(
+                f"'{parameter}' has no searchable options on '{tool_id}'. "
+                + (f"Searchable: {', '.join(searchable)}." if searchable
+                   else "Its accepted values are in the tool's .stimma/tools file.")
+            )
+        return await provider.search_options(
+            descriptor.id, parameter, str(query or "")[:100], max(1, min(int(limit), 100)),
+        )
+
     async def refresh_catalog(self) -> dict[str, Any]:
         """Re-read the tool catalog from every provider and rewrite `.stimma/`.
 

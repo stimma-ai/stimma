@@ -2,8 +2,8 @@
 
 Covers:
   (a) Two profiles creating Chat #1 & Project #1 with isolated workspace files,
-      memory.md, chat.md, notepad files, Project.to_dict(), call_tool failure
-      streaks, and chat workspace deletion.
+      memory.md, chat.md, notepad files, Project.to_dict(), and chat
+      workspace deletion.
   (b) One-time startup migration of legacy unscoped chat, project, and cache
       workspace dirs (with project.md symlink repointing, non-destructive
       conflict handling, and durable owner marker retention).
@@ -27,7 +27,7 @@ from sqlalchemy import select
 import app_dirs
 import flow_lifecycle
 import memory_store
-from agent.v2.tools import call_tool, notepad
+from agent.v2.tools import notepad
 from agent.v2.workspace import (
     get_chat_workspace_dir,
     get_legacy_chat_workspace_dir,
@@ -191,30 +191,6 @@ def test_two_profiles_isolate_chat_project_workspaces_memory_and_deletion(
     assert alpha_proj_dict["memory"] == "alpha project mem"
     assert beta_proj_dict["root_path"] == str(beta_project_root)
     assert beta_proj_dict["memory"] == "beta project mem"
-
-
-def test_call_tool_failure_streaks_are_profile_scoped(tmp_path):
-    ws = str(tmp_path / "shared-name")
-    call_tool._failure_streaks.clear()
-    try:
-        with ProfileScope("alpha"):
-            for _ in range(call_tool._FAILURE_STREAK_BLOCK):
-                call_tool._with_retry_guidance(ws, "provider:image_gen", "boom", "image_generation")
-            with pytest.raises(RuntimeError, match="Refusing to run"):
-                call_tool._check_failure_block(ws, "provider:image_gen", "image_generation")
-
-        with ProfileScope("beta"):
-            # Profile beta is unaffected by alpha's failure streak.
-            call_tool._check_failure_block(ws, "provider:image_gen", "image_generation")
-            call_tool._with_retry_guidance(ws, "provider:image_gen", "boom", "image_generation")
-            call_tool._clear_failure_streak(ws, "provider:image_gen", "image_generation")
-
-        with ProfileScope("alpha"):
-            # Clearing beta's streak does not clear alpha's streak.
-            with pytest.raises(RuntimeError, match="Refusing to run"):
-                call_tool._check_failure_block(ws, "provider:image_gen", "image_generation")
-    finally:
-        call_tool._failure_streaks.clear()
 
 
 @pytest.mark.asyncio

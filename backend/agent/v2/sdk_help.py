@@ -653,6 +653,21 @@ pkg.add_file(source)""",
         group="image",
         is_async=True,
     ),
+    "search_options": SDKMethodHelp(
+        name="search_options",
+        signature='await stimma.search_options(tool, parameter, query="", limit=100) -> list[dict]',
+        summary="Look up the values a searchable tool parameter accepts, such as a voice.",
+        details="""\
+For parameters whose docstring in .stimma/tools says to search. `tool` is the
+imported tool function or its tool id. Each result has `value` (what to pass)
+and `label`, usually with a `description`. An empty query lists the first options.
+
+Example:
+  for v in await stimma.search_options(tts, "voice", "female american"):
+      print(v["value"], v["label"], v.get("description"))""",
+        group="core",
+        is_async=True,
+    ),
     "rasterize_svg": SDKMethodHelp(
         name="rasterize_svg",
         signature="await stimma.rasterize_svg(svg, *, width=None, height=None, out=None) -> Image | Path",
