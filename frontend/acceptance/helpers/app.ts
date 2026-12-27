@@ -11,6 +11,8 @@ type MediaItem = {
   id: number;
   /** The Asset the media is the head of; what the image editor route takes. */
   asset_id?: number;
+  /** The backing MediaItem id on asset-shaped payloads (e.g. GET /api/collections/:id). */
+  media_id?: number;
   file_hash?: string;
   file_path?: string;
   width?: number;

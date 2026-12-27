@@ -283,7 +283,7 @@ test.describe('media organization acceptance', () => {
     await waitFor(async () => {
       const loaded = await getCollection(page, collection.id);
       const hasMedia = loaded.sections.some((section) => (
-        section.items.some((item) => item.id === media.id)
+        section.items.some((item) => (item.media_id ?? item.id) === media.id)
       ));
       return hasMedia ? loaded : null;
     }, 30000);
@@ -300,7 +300,7 @@ test.describe('media organization acceptance', () => {
     await addMediaToCollection(page, collection.id, [media.id]);
     const loaded = await waitFor(async () => {
       const current = await getCollection(page, collection.id);
-      const section = current.sections.find((item) => item.items.some((entry) => entry.id === media.id));
+      const section = current.sections.find((item) => item.items.some((entry) => (entry.media_id ?? entry.id) === media.id));
       return section ? { current, section } : null;
     }, 30000);
 
@@ -308,7 +308,7 @@ test.describe('media organization acceptance', () => {
 
     await waitFor(async () => {
       const current = await getCollection(page, collection.id);
-      const stillPresent = current.sections.some((section) => section.items.some((item) => item.id === media.id));
+      const stillPresent = current.sections.some((section) => section.items.some((item) => (item.media_id ?? item.id) === media.id));
       return stillPresent ? null : current;
     }, 30000);
   });

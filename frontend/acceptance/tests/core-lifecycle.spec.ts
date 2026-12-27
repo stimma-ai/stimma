@@ -171,7 +171,7 @@ test.describe('core object lifecycle acceptance', () => {
 
     await addMediaToCollection(page, collection.id, [media.id]);
     const withMedia = await getCollection(page, collection.id);
-    const source = withMedia.sections.find((section) => section.items.some((item) => item.id === media.id));
+    const source = withMedia.sections.find((section) => section.items.some((item) => (item.media_id ?? item.id) === media.id));
     expect(source).toBeTruthy();
 
     await moveCollectionItem(page, collection.id, media.id, source!.id, target.id, 0);
@@ -179,7 +179,7 @@ test.describe('core object lifecycle acceptance', () => {
     await waitFor(async () => {
       const loaded = await getCollection(page, collection.id);
       const moved = loaded.sections.find((section) => section.id === target.id);
-      return moved?.items.some((item) => item.id === media.id) ? loaded : null;
+      return moved?.items.some((item) => (item.media_id ?? item.id) === media.id) ? loaded : null;
     }, 30000);
   });
 
@@ -196,13 +196,13 @@ test.describe('core object lifecycle acceptance', () => {
     await waitFor(async () => {
       const loaded = await getCollection(page, collection.id);
       const targetSection = loaded.sections.find((section) => section.id === target.id);
-      const ids = new Set(targetSection?.items.map((item) => item.id) ?? []);
+      const ids = new Set(targetSection?.items.map((item) => item.media_id ?? item.id) ?? []);
       return ids.has(first.id) && ids.has(second.id) ? loaded : null;
     }, 30000);
 
     await bulkRemoveCollectionItems(page, collection.id, [first.id, second.id]);
     const afterRemove = await getCollection(page, collection.id);
-    const remainingIds = new Set(afterRemove.sections.flatMap((section) => section.items.map((item) => item.id)));
+    const remainingIds = new Set(afterRemove.sections.flatMap((section) => section.items.map((item) => item.media_id ?? item.id)));
     expect(remainingIds.has(first.id)).toBe(false);
     expect(remainingIds.has(second.id)).toBe(false);
   });
