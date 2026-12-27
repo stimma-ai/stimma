@@ -139,7 +139,7 @@
               </button>
               <!-- Replay (user messages only) -->
               <button
-                v-if="item.item_type === 'user_message' && !backgroundNotice(item) && !timerNotice(item)"
+                v-if="item.item_type === 'user_message' && !isStopEvent(item) && !backgroundNotice(item) && !timerNotice(item)"
                 @click="replayFromHere(item)"
                 class="p-1 rounded debug-btn debug-btn-emerald"
                 title="Delete from here and resend this message"
@@ -5607,8 +5607,8 @@ function handleMediaPermanentDelete(mediaId: number) {
 // Delete from here and resend the message
 async function replayFromHere(item) {
   if (item.item_type !== 'user_message' || !item.message_text) return
-  // A note to the agent can't be resent as the person's own message.
-  if (backgroundNotice(item) || timerNotice(item)) return
+  // A stop marker or a note to the agent can't be resent as the person's own message.
+  if (isStopEvent(item) || backgroundNotice(item) || timerNotice(item)) return
 
   const parsed = parseMessageReferences(item.message_text)
   const message = parsed.refs.length > 0 ? parsed.text : item.message_text

@@ -711,6 +711,7 @@ test("Stimma's notes to the agent show as a line, never as the person's message"
     note(10, lost, { background_task: null }), // saved by an earlier version
     note(11, lost, { background_task: { state: 'interrupted', generations: 1 } }),
     note(12, 'The bash call toolu_1, still running when your turn ended, has finished.', { runtime_job: 7 }),
+    note(13, 'The user interrupted the current operation.', { stop_event: true }),
   ])
   await expect(view.page.getByText('Work was interrupted by a restart', { exact: true })).toBeVisible()
   await expect(view.page.getByText('A generation was interrupted by a restart', { exact: true })).toBeVisible()
@@ -720,9 +721,11 @@ test("Stimma's notes to the agent show as a line, never as the person's message"
 
   // The raw view shows their text, but never offers to resend it.
   await view.page.evaluate(() => { window.reconcileView.viewMode.value = 'raw' })
-  await expect(view.page.getByTitle('Copy JSON from here to clipboard')).toHaveCount(5)
+  await expect(view.page.getByTitle('Copy JSON from here to clipboard')).toHaveCount(6)
   await expect(view.page.getByTitle('Delete from here and resend this message')).toHaveCount(1)
-  await view.page.evaluate(() => window.reconcileView.replayFromHere(window.reconcileView.items.value.at(-1)))
-  assert.equal((await view.ids()).length, 5)
+  for (const index of [-1, -2]) {
+    await view.page.evaluate(i => window.reconcileView.replayFromHere(window.reconcileView.items.value.at(i)), index)
+  }
+  assert.equal((await view.ids()).length, 6)
   assert.deepEqual(view.errors, [])
 })
