@@ -1556,6 +1556,11 @@ async def clear_chat(
         if isinstance(parsed, dict) and parsed.get("__view_image__"):
             purge_ephemeral_vision_path(parsed.get("path"))
 
+    from agent_runtime import admission
+    cards = await session.scalars(
+        select(ChatItem).where(ChatItem.chat_id == chat_id, ChatItem.item_type == "hitl_request"))
+    await admission.close_deleted(session, chat_id, list(cards))
+
     # Delete all LLM traces and chat items for this chat
     await session.execute(
         delete(LLMTrace).where(LLMTrace.chat_id == chat_id)

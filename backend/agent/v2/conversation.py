@@ -211,7 +211,7 @@ def _items_to_messages(items: List["ChatItem"], system_prompt: str) -> List[Dict
 
     seen_provider_batches: set[str] = set()
     clock = _RunClock()
-    call_ids = {item.tool_call_id for item in items if item.item_type == "tool_call"}
+    call_ids = {item.tool_call_id for item in items if item.item_type == "tool_call" and item.tool_call_id}
     for item in items:
         if item.item_type == "assistant_message" and _shown_for_call(item) in call_ids:
             continue  # what an ask_user call shows the user: replayed as the call's own arguments
