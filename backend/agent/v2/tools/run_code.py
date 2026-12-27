@@ -21,6 +21,8 @@ from ..tools_registry import tool, ToolParameter
         "Let the runtime and provider manage concurrency so available GPUs stay busy. "
         "Wait between generations only when later work depends on earlier results. "
         "Batch: import the tool once, then `results = await asyncio.gather(*[<tool>(prompt=p) for p in prompts]); stimma.show(results, role='final')` "
+        "If the user asked to see something first (\"show me the script, then make the video\"), show it and call ask_user, "
+        "and generate what builds on it only after they answer, unless they said not to wait. "
         "If run_code already called stimma.show(), do NOT call the show tool again afterward — images are already visible. "
         + ALLOWED_MODULES_PROMPT_DESCRIPTION
         + " Invoked skills may provide additional importable modules — check the skills inventory."
