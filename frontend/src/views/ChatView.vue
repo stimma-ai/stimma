@@ -139,7 +139,7 @@
               </button>
               <!-- Replay (user messages only) -->
               <button
-                v-if="item.item_type === 'user_message'"
+                v-if="item.item_type === 'user_message' && !backgroundNotice(item) && !timerNotice(item)"
                 @click="replayFromHere(item)"
                 class="p-1 rounded debug-btn debug-btn-emerald"
                 title="Delete from here and resend this message"
@@ -5607,6 +5607,8 @@ function handleMediaPermanentDelete(mediaId: number) {
 // Delete from here and resend the message
 async function replayFromHere(item) {
   if (item.item_type !== 'user_message' || !item.message_text) return
+  // A note to the agent can't be resent as the person's own message.
+  if (backgroundNotice(item) || timerNotice(item)) return
 
   const parsed = parseMessageReferences(item.message_text)
   const message = parsed.refs.length > 0 ? parsed.text : item.message_text
@@ -6277,11 +6279,9 @@ watch(isAuthenticated, async (authed) => {
     // Check if the chat ended with an LLM setup error — if so, replay the last user message
     const lastItem = items.value[items.value.length - 1]
     const hasLLMError = lastItem?.item_type === 'error' && isLLMSetupError(lastItem)
-    const newest = hasLLMError
+    const lastUserMessage = hasLLMError
       ? [...items.value].reverse().find(item => item.item_type === 'user_message' && item.message_text)
       : null
-    // A notice to the agent can't be resent as the person's own message.
-    const lastUserMessage = newest && !backgroundNotice(newest) && !timerNotice(newest) ? newest : null
 
     clearLLMNotConfiguredErrors()
     invalidateModelCache()

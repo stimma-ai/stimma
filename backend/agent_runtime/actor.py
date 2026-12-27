@@ -2251,7 +2251,6 @@ async def _tell_lost(session, lost_job_ids: list[int], unknown: list) -> None:
             entry["parts"].append(bg.lost_notification_text(job.bg_id, label))
             entry["task"] = entry["task"] or {"id": job.bg_id, "label": label, "state": "interrupted"}
         else:
-            entry["task"] = entry["task"] or {"state": "interrupted"}
             entry["parts"].append(
                 f"<task-notification>\nThe {job.tool_name} call {job.tool_use_id or ''} was interrupted: the "
                 "Stimma server restarted while it was running, and it has no result. Check what's in the chat "
@@ -2262,10 +2261,11 @@ async def _tell_lost(session, lost_job_ids: list[int], unknown: list) -> None:
     for chat_id, found in by_chat.items():
         entry = chats.setdefault(chat_id, {"parts": [], "task": None})
         entry["parts"].append(f"<task-notification>\n{intents.describe_unknown(found)}\n</task-notification>")
-        # The chat shows a line built from this, never the text above, which is for the model.
         entry["task"] = {**(entry["task"] or {"state": "interrupted"}), "generations": len(found)}
     for chat_id, entry in chats.items():
-        item, row = add_notification(session, chat_id, {"text": "\n".join(entry["parts"]), "task": entry["task"]})
+        # The chat shows a line built from the task, never the text, which is for the model.
+        task = entry["task"] or {"state": "interrupted"}
+        item, row = add_notification(session, chat_id, {"text": "\n".join(entry["parts"]), "task": task})
         row.state = "held"
         await session.flush()
         row.source_item_id = item.id

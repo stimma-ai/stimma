@@ -2701,6 +2701,20 @@ async def test_a_restarts_foreground_call_notice_is_marked_as_one(db_session):
     assert json.loads(item.item_metadata)["background_task"] == {"state": "interrupted"}
 
 
+async def test_a_restarts_notice_names_the_background_task_lost_beside_a_call(db_session):
+    from agent_runtime.actor import _tell_lost
+
+    chat_id = await _chat(db_session)
+    call = await _runtime_job(db_session, chat_id)
+    background = await _runtime_job(db_session, chat_id, state="detached")
+    async with db_session() as session:
+        (await session.get(RuntimeJob, background)).bg_id = "bg-1"
+        await session.commit()
+        await _tell_lost(session, [call, background], [])
+    item = await _restart_notice(db_session, chat_id)
+    assert json.loads(item.item_metadata)["background_task"]["id"] == "bg-1"
+
+
 @pytest.mark.parametrize("metadata", [
     {"background_task": None}, {"background_task": {"state": "interrupted"}}, {"runtime_job": 7}, {"timer": {"id": "t"}}])
 async def test_notices_to_the_agent_are_never_a_chats_preview(db_session, metadata):
