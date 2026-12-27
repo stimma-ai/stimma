@@ -18,7 +18,7 @@ const expect = baseExpect.configure({ timeout: 30_000 })
 const CONDITION_TIMEOUT = 30_000
 
 const instrument = { name: 'chat-window-fixture', enforce: 'pre', transform(source, id) {
-  if (id.endsWith('/src/views/ChatView.vue')) return source.replace('</script>', 'window.reconcileView = { items, modelsFetched, messagesContainer, loadMore, hasMore, invokedSkillKeySet, messageInput, messageInputRef, liveChatMediaIds, openSlideshow, onSlideshowIndex, slideshowState, exitSlideshow, copyAllRawMessages, devModeRef, pagingState: () => ({ loadingMore, pageCursor, initialPositioning, observer: Boolean(loadMoreObserver.value), sentinel: Boolean(loadMoreSentinel.value) }) }; defineExpose({})\n</script>')
+  if (id.endsWith('/src/views/ChatView.vue')) return source.replace('</script>', 'window.reconcileView = { items, modelsFetched, messagesContainer, loadMore, hasMore, invokedSkillKeySet, messageInput, messageInputRef, liveChatMediaIds, openSlideshow, onSlideshowIndex, slideshowState, exitSlideshow, copyAllRawMessages, devModeRef, viewMode, replayFromHere, pagingState: () => ({ loadingMore, pageCursor, initialPositioning, observer: Boolean(loadMoreObserver.value), sentinel: Boolean(loadMoreSentinel.value) }) }; defineExpose({})\n</script>')
   if (id.endsWith('/tests/fixtures/chatReconcile.ts')) return `import { setCurrentProfileId as switchProfile } from '../../src/composables/useProfile'\nwindow.switchProfile = switchProfile\n${source}`
 } }
 const base = config({})
@@ -717,5 +717,12 @@ test("Stimma's notes to the agent show as a line, never as the person's message"
   await expect(view.page.getByText('Background work finished', { exact: true })).toBeVisible()
   await expect(view.page.getByText('Question 0', { exact: true })).toBeVisible()
   await expect(view.page.getByText(/task-notification|toolu_1/)).toHaveCount(0)
+
+  // The raw view shows their text, but never offers to resend it.
+  await view.page.evaluate(() => { window.reconcileView.viewMode.value = 'raw' })
+  await expect(view.page.getByTitle('Copy JSON from here to clipboard')).toHaveCount(5)
+  await expect(view.page.getByTitle('Delete from here and resend this message')).toHaveCount(1)
+  await view.page.evaluate(() => window.reconcileView.replayFromHere(window.reconcileView.items.value.at(-1)))
+  assert.equal((await view.ids()).length, 5)
   assert.deepEqual(view.errors, [])
 })
