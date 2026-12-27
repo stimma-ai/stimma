@@ -1,7 +1,7 @@
 <template>
   <div class="relative" :style="sizeVars">
     <!-- Main Prompt Editor -->
-    <div class="relative rounded-md border border-transparent bg-field focus-within:border-accent transition-colors [&_.cm-editor]:!bg-transparent">
+    <div data-keyboard-frame class="relative rounded-md border border-transparent bg-field focus-within:border-accent transition-colors [&_.cm-editor]:!bg-transparent">
       <div ref="editorMount"></div>
       <!-- Host-supplied extras: a row under the text. -->
       <slot name="below-editor" />
@@ -240,6 +240,8 @@
               </div>
             </Teleport>
           </div>
+          <!-- The host's own action, at the end of the row (Tool View's Run while typing). -->
+          <slot name="action" />
         </div>
       </div>
     </div>
@@ -348,7 +350,7 @@ const emit = defineEmits<{
 // Box height. Desktop rests at ~5 lines and grows to 408px; phones give the
 // prompt a few lines (more on a roomy inner screen) and let it grow a little,
 // so the parameters stay in view. 21px is one 14px line at 1.5.
-const { isCompact, isRoomy } = useViewport()
+const { isCompact, isRoomy, keyboardOpen } = useViewport()
 const sizeVars = computed(() => {
   // Desktop rests at about five lines and grows with the text up to the
   // editor's own cap; the controls below stay close to the placeholder.
@@ -358,7 +360,10 @@ const sizeVars = computed(() => {
     '--prompt-min-h': `${lines * 21 + 8}px`,
     // A phone with the keyboard up is short: the box scrolls inside before the drawer
     // has to push the hero and the queue strip away.
-    '--prompt-max-h': isRoomy.value ? '260px' : 'min(160px, 30dvh)',
+    // Roomy with the keyboard up: what it leaves, less the card's edges and this
+    // box's toolbar, so the text scrolls in one place.
+    '--prompt-max-h': !isRoomy.value ? 'min(160px, 30dvh)'
+      : keyboardOpen.value ? 'clamp(92px, calc(var(--keyboard-top, 100dvh) - 94px), 260px)' : '260px',
   }
 })
 

@@ -1314,10 +1314,18 @@ textarea,
 /* Phone drawer (DESIGN.md §1.11 Chrome): one curve for the drawer and the
    pushed app, both riding --drawer-x; no transition while a finger drags. */
 .compact-shell { --drawer-ease: cubic-bezier(0.32, 0.72, 0, 1); --drawer-ms: 340ms; }
-/* The shell is the window's height. useViewport sets --app-height to the
-   visible height only when a field the keyboard covers can't scroll into
-   view (a composer pinned to the bottom). */
-.compact-shell { height: var(--app-height, 100dvh); }
+/* The shell is the window's height. With the keyboard up on a roomy screen
+   useViewport holds it at its full height (--app-height) and may slide it up
+   (--app-shift), so nothing inside is squeezed. No transform at rest: it would
+   trap fixed children. */
+.compact-shell { height: var(--app-height, 100dvh); transition: transform 220ms cubic-bezier(0.32, 0.72, 0, 1); }
+[data-keyboard-slid] .compact-shell { transform: translateY(calc(-1 * var(--app-shift, 0px))); }
+@media (prefers-reduced-motion: reduce) { .compact-shell { transition: none; } }
+/* A composer pinned to the bottom (the tool's agent) shrinks the shell to what
+   the keyboard leaves: the picture stays, its strip and action row step aside. */
+[data-keyboard-lifted] [data-keyboard-hides] { display: none !important; }
+/* A narrow phone's drawer needs the height the remix banner takes. */
+[data-keyboard][data-width="narrow"] #tool-context-slot { display: none; }
 /* The track is drawer + app side by side, 276px wider than the screen; it is
    the one element that moves. */
 .compact-track {

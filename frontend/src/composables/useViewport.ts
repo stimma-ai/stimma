@@ -31,9 +31,8 @@
  * detail screen still has a useful width with the sidebar docked beside it.
  *
  * `keyboardOpen` is true while the software keyboard covers part of the
- * window. iOS overlays the keyboard instead of resizing the page the way
- * Android's adjustResize does; see "Keyboard tracking" for how a field stays
- * in view.
+ * window. A roomy layout never shrinks for it; see "Keyboard tracking" for how
+ * a field stays in view.
  *
  * On a desktop-sized window every flag is false and every code path is the
  * one that existed before mobile work started. That is the regression
@@ -87,6 +86,7 @@ const livePointer = ref<PointerKind>(coarseQuery?.matches ? 'coarse' : 'fine')
 const liveShort = ref(!!shortQuery?.matches)
 const liveDetailRail = ref(!!detailRailQuery?.matches)
 const liveKeyboard = ref(false)
+const liveSlid = ref(false)
 
 interface Override { tier?: ViewportTier; pointer?: PointerKind; width?: ViewportWidth }
 const override = ref<Override>(readOverride())
@@ -170,20 +170,30 @@ function editingText(): boolean {
  * well under it means the keyboard is up. A width change (rotation, folding)
  * starts over.
  *
- * Where the field is decides what moves, as in a native iOS app:
- * - In a scrolling area (tool controls, settings), the layout stays still and
- *   the keyboard covers the bottom of the screen. That area gets room under
- *   its content for the keyboard and scrolls just enough to keep the caret in
- *   view. Nothing resizes or reflows under the caret.
- * - Where scrolling can't bring it into view (a composer pinned to the bottom),
- *   the shell lifts instead: `--app-height` becomes the visible height and the
- *   compact shell sizes to it.
- * iOS pans the whole page to show the field; the shell undoes that pan.
+ * Platforms report the keyboard in two ways: the window itself shrinks (both
+ * phone shells: SwiftUI's keyboard avoidance, Android's adjustResize) or only
+ * the visual viewport does (Safari). Neither may squeeze a roomy layout: with
+ * 270px left, side-by-side panels collapse to nothing. So on a roomy screen the
+ * shell keeps its full height, the keyboard covers the bottom, and:
+ * - A field in a scrolling area scrolls just enough to keep the caret in view;
+ *   the area gets room under its content for the covered part.
+ * - If that area would be a sliver (header and banners above it), the whole
+ *   shell slides up so the area starts at the top of the screen
+ *   (`keyboardSlid`). Nothing changes size.
+ * - Where scrolling can't bring the field into view (a composer pinned to the
+ *   bottom) the shell does shrink to the visible height
+ *   (`data-keyboard-lifted`), and the screen hides what won't fit.
+ * Narrow phones follow the window: their tool drawer is built for that.
  */
 let fullHeight = 0
 let fullWidth = 0
 let lifted = false
+let shift = 0
+let closing: ReturnType<typeof setTimeout> | null = null
 const CARET_MARGIN = 16
+// Less room than this for the scrolling area and the shell slides up.
+const SLIVER = 260
+const SLIDE_MARGIN = 8
 // Scrolling areas given room for the keyboard: the element and its own bottom padding.
 const padded = new Map<HTMLElement, string>()
 
@@ -193,6 +203,26 @@ function visibleHeight(): number {
 function visibleBottom(): number {
   const vv = window.visualViewport
   return vv ? (vv.offsetTop || 0) + vv.height : window.innerHeight
+}
+
+function setRootVar(name: string, px: number | null) {
+  const style = document.documentElement.style
+  if (px == null) style?.removeProperty?.(name)
+  else style?.setProperty(name, `${px}px`)
+}
+
+/** How far the shell still has to travel up: rects read mid-slide are corrected to where they will land. */
+function slideLeft(): number {
+  const shell = document.querySelector?.('.compact-shell')
+  if (!shell) return 0
+  return shift + Math.round(shell.getBoundingClientRect().top)
+}
+
+function setShift(px: number) {
+  shift = px
+  liveSlid.value = px > 0
+  setRootVar('--app-shift', px || null)
+  document.documentElement.toggleAttribute?.('data-keyboard-slid', px > 0)
 }
 
 /** Where the caret is on screen: the selection in an editable, else the field itself. */
@@ -213,16 +243,17 @@ function caretRect(field: HTMLElement): { top: number, bottom: number } | null {
   return { top: rect.top, bottom: Math.min(rect.bottom, rect.top + 64) }
 }
 
-/** Scrolling areas around the field, outermost last. A code editor's own scroller doesn't count. */
+/** Scrolling areas around the field, innermost first. A code editor scrolls its own text, so it comes along but gets no padding. */
 function scrollersAround(field: HTMLElement): HTMLElement[] {
   const out: HTMLElement[] = []
-  let el = (field.closest('.cm-editor') as HTMLElement | null ?? field).parentElement
+  let el = field.parentElement
   while (el && el !== document.body) {
     if (/(auto|scroll)/.test(getComputedStyle(el).overflowY)) out.push(el)
     el = el.parentElement
   }
   return out
 }
+const isEditorScroller = (el: HTMLElement) => !!el.classList?.contains('cm-scroller')
 
 function unpad() {
   for (const [el, padding] of padded) el.style.paddingBottom = padding
@@ -231,53 +262,104 @@ function unpad() {
 
 function setLifted(next: boolean) {
   lifted = next
-  const root = document.documentElement
-  if (next) root.style?.setProperty('--app-height', `${visibleHeight()}px`)
-  else root.style?.removeProperty?.('--app-height')
+  if (next) setShift(0)
+  document.documentElement.toggleAttribute?.('data-keyboard-lifted', next)
+  setRootVar('--app-height', next ? visibleHeight() : isRoomy.value && liveKeyboard.value ? fullHeight : null)
 }
 
-/** Keep the caret above the keyboard by scrolling the area it sits in; lift the shell if that can't. */
-function keepCaretVisible() {
+/** Slide the shell up when the area the field scrolls in would only be a sliver. */
+function placeShell(field: HTMLElement) {
+  const area = scrollersAround(field).find((el) => !isEditorScroller(el))
+  if (!area?.closest?.('.compact-shell')) { setShift(0); return }
+  const visible = visibleHeight()
+  // Where the area starts with the shell at rest.
+  const top = Math.round(area.getBoundingClientRect().top - slideLeft() + shift)
+  // Starting near or under the keyboard, it is a dock at the bottom: that lifts.
+  if (visible - top >= SLIVER || top + 64 > visible) { setShift(0); return }
+  setShift(Math.max(0, Math.min(top - SLIDE_MARGIN, fullHeight - visible)))
+}
+
+/** Keep the caret above the keyboard by scrolling what it sits in; lift the shell if that can't. */
+function keepCaretVisible(reveal = false) {
   const field = document.activeElement as HTMLElement | null
   if (!liveKeyboard.value || !field) return
   if (lifted) { setLifted(true); return }
+  const left = slideLeft()
   const bottom = visibleBottom()
+  const viewTop = window.visualViewport?.offsetTop || 0
+  // The field with its own toolbar, where it has one.
+  const frame = field.closest?.('[data-keyboard-frame]') ?? null
   for (const scroller of scrollersAround(field)) {
-    const box = scroller.getBoundingClientRect()
-    const covered = Math.max(0, Math.round(box.bottom - bottom))
-    if (!padded.has(scroller)) padded.set(scroller, scroller.style.paddingBottom)
-    const base = padded.get(scroller)!
-    scroller.style.paddingBottom = base
-    if (covered) {
-      const own = parseFloat(getComputedStyle(scroller).paddingBottom) || 0
-      scroller.style.paddingBottom = `${own + covered}px`
+    const rect = scroller.getBoundingClientRect()
+    const box = { top: rect.top - left, bottom: rect.bottom - left }
+    const inner = isEditorScroller(scroller)
+    if (!inner) {
+      const covered = Math.max(0, Math.round(box.bottom - bottom))
+      if (!padded.has(scroller)) padded.set(scroller, scroller.style.paddingBottom)
+      const at = scroller.scrollTop
+      scroller.style.paddingBottom = padded.get(scroller)!
+      if (covered) {
+        const own = parseFloat(getComputedStyle(scroller).paddingBottom) || 0
+        scroller.style.paddingBottom = `${own + covered}px`
+      }
+      if (scroller.scrollTop !== at) scroller.scrollTop = at
+    }
+    const margin = inner ? 0 : CARET_MARGIN
+    const limit = Math.min(box.bottom, bottom) - margin
+    const top = Math.max(box.top, viewTop) + margin
+    // The keyboard just opened: show the whole frame if it fits.
+    if (reveal && !inner && frame) {
+      const f = frame.getBoundingClientRect()
+      const over = f.bottom - left - (limit + CARET_MARGIN - SLIDE_MARGIN)
+      const room = f.top - left - (top - CARET_MARGIN + SLIDE_MARGIN)
+      if (over > 0) scroller.scrollTop += Math.min(over, Math.max(0, room))
+      else if (room < 0) scroller.scrollTop += room
     }
     const caret = caretRect(field)
     if (!caret) return
-    const limit = Math.min(box.bottom, bottom) - CARET_MARGIN
-    const top = Math.max(box.top, window.visualViewport?.offsetTop || 0) + CARET_MARGIN
-    if (caret.bottom > limit) scroller.scrollTop += caret.bottom - limit
-    else if (caret.top < top) scroller.scrollTop -= top - caret.top
+    if (caret.bottom - left > limit) scroller.scrollTop += caret.bottom - left - limit
+    else if (caret.top - left < top) scroller.scrollTop -= top - (caret.top - left)
   }
   const caret = caretRect(field)
-  if (caret && caret.top > bottom - CARET_MARGIN) setLifted(true)
+  if (caret && caret.top - left > bottom - CARET_MARGIN) setLifted(true)
 }
 
 function refreshKeyboard() {
   const h = visibleHeight()
   const w = window.innerWidth
   const editing = editingText()
-  if (w !== fullWidth || !editing || h > fullHeight) {
-    // Without a focused field the window is whatever it is now.
+  if (w !== fullWidth || h > fullHeight) {
     fullWidth = w
-    fullHeight = editing ? Math.max(h, fullHeight) : h
+    fullHeight = h
+    if (closing) { clearTimeout(closing); closing = null }
+  } else if (!editing && h !== fullHeight && !closing) {
+    // Without a focused field the window is whatever it is now, once a closing
+    // keyboard has had time to give its space back.
+    if (h >= fullHeight - KEYBOARD_MIN || !liveKeyboard.value) fullHeight = h
+    else closing = setTimeout(() => { closing = null; if (!editingText()) fullHeight = visibleHeight(); refreshKeyboard() }, 600)
   }
-  liveKeyboard.value = editing && h < fullHeight - KEYBOARD_MIN
+  const covered = h < fullHeight - KEYBOARD_MIN
+  if (closing && (!covered || editing)) { clearTimeout(closing); closing = null }
+  liveKeyboard.value = covered && (editing || !!closing)
   document.documentElement.toggleAttribute?.('data-keyboard', liveKeyboard.value)
-  // The shell never scrolls itself; whatever needs to move is a scroller inside it.
-  if (editing && (window.scrollY !== 0 || window.scrollX !== 0)) window.scrollTo?.(0, 0)
-  if (liveKeyboard.value) keepCaretVisible()
-  else { unpad(); if (lifted) setLifted(false) }
+  // The page never scrolls itself; whatever needs to move is inside it.
+  if (window.scrollY !== 0 || window.scrollX !== 0) window.scrollTo?.(0, 0)
+  if (!liveKeyboard.value) {
+    unpad()
+    setShift(0)
+    if (lifted) setLifted(false)
+    setRootVar('--app-height', null)
+    setRootVar('--keyboard-top', null)
+    return
+  }
+  setRootVar('--keyboard-top', h)
+  // Closing: hold still until the space is back, so nothing squeezes on the way.
+  if (!editing) return
+  if (isRoomy.value && !lifted) {
+    setRootVar('--app-height', fullHeight)
+    placeShell(document.activeElement as HTMLElement)
+  }
+  keepCaretVisible(true)
 }
 
 let caretFrame = 0
@@ -290,6 +372,7 @@ if (hasWindow) {
   window.visualViewport?.addEventListener('resize', refreshKeyboard)
   window.visualViewport?.addEventListener('scroll', refreshKeyboard)
   window.addEventListener?.('resize', refreshKeyboard)
+  window.addEventListener?.('scroll', () => { if (liveKeyboard.value) window.scrollTo?.(0, 0) })
   // Focus moves before the keyboard animates; blur may not resize at all when
   // focus jumps between two fields, so re-read after the move settles. A new
   // field starts over: it may sit in a scroller where the last one didn't.
@@ -328,6 +411,8 @@ const isShort = computed(() => liveShort.value)
 const fitsRailBesideDetail = computed(() => liveDetailRail.value)
 /** The software keyboard is up over a text field. */
 const keyboardOpen = computed(() => liveKeyboard.value)
+/** The keyboard is up and the shell slid up under it: the header is off screen. */
+const keyboardSlid = computed(() => liveSlid.value)
 /** Browsing a touch surface should never summon the software keyboard. */
 const allowsAutofocus = computed(() => !isCompact.value && !isCoarsePointer.value)
 const hasOverride = computed(() => !!(override.value.tier || override.value.pointer || override.value.width))
@@ -374,6 +459,7 @@ export function useViewport() {
     isShort,
     fitsRailBesideDetail,
     keyboardOpen,
+    keyboardSlid,
     isCoarsePointer,
     hasOverride,
     allowsAutofocus,

@@ -144,7 +144,7 @@
              delivers nothing. -->
         <!-- Top gap lives INSIDE the teleported card's animated wrapper so it
              eases open/closed with the card instead of snapping. -->
-        <div id="tool-context-slot" class="flex-none mx-3 empty:hidden"></div>
+        <div id="tool-context-slot" data-keyboard-hides class="flex-none mx-3 empty:hidden"></div>
         <!-- Roomy (an unfolded foldable, a tablet in the phone shell): no drawer.
              Controls on the left; on the right the hero, with the phone's
              sideways strip of results (taller here) pegged to the bottom; the
@@ -412,6 +412,16 @@
               @mode="setDetailLevel"
               @help="(anchor) => openHelp(anchor)"
             /></template>
+            <!-- Typing slid the header (and its Run) off the screen: Run comes along. -->
+            <template v-if="roomyTool && keyboardSlid" #action>
+              <button
+                type="button"
+                class="ml-1.5 h-9 px-4 rounded-md border-none bg-accent text-accent-on text-[15px] font-semibold disabled:opacity-40"
+                :disabled="!canSubmit"
+                @mousedown.prevent
+                @click="runFromKeyboard"
+              >Run</button>
+            </template>
           </AIPromptEditor>
           <FluentSlotList
             class="mt-1"
@@ -996,6 +1006,7 @@
         <!-- Control bar beneath the image, the same order as a Studio tile: markers · auto-trash | time · volume · Fluent · remix · trash -->
         <div
           v-if="stageCurrentJob && !stageLiveShowing"
+          data-keyboard-hides
           class="flex-none flex items-center gap-1.5 pt-2 compact:pt-1"
           :class="[!heroArt || (heroColSize && heroArt.barW >= heroColSize.w) ? 'compact:px-2' : '', heroArt ? '' : 'w-full']"
           :style="heroArt ? { width: `${heroArt.barW + 2 * heroBarBleed}px` } : undefined"
@@ -1120,6 +1131,7 @@
       <div
         v-if="jobsManager"
         ref="railBoxEl"
+        data-keyboard-hides
         class="order-4 flex-none overflow-y-auto scrollbar-stable bg-matte border-l transition-[width,padding,border-color] duration-300 ease-out compact:order-2 compact:!w-full compact:h-[60px] compact:max-h-[60px] compact:!overflow-hidden compact:border-l-0 compact:border-t compact:border-surface compact:!px-2 compact:!py-0 roomy:col-start-2 roomy:row-start-2 roomy:!h-28 roomy:!max-h-28 roomy:!w-auto roomy:!pl-page roomy:!pr-0 roomy:!pt-0 roomy:!pb-2 roomy:border-t-0"
         :class="[
           layoutMode === 'stage' ? 'border-surface px-2 pt-3 pb-2' : 'border-transparent py-3 px-0 mb-3 roomy:mb-0',
@@ -1547,7 +1559,7 @@ import { useCloudAccount } from '../composables/useCloudAccount'
 const API_BASE = '/api'
 const router = useRouter()
 const route = useRoute()
-const { isCompact, isRoomy, isCoarsePointer } = useViewport()
+const { isCompact, isRoomy, isCoarsePointer, keyboardSlid } = useViewport()
 // Phone layouts: a narrow phone gets the bottom drawer; a roomy one (an
 // unfolded foldable) gets side-by-side columns like the desktop.
 const roomyTool = computed(() => isCompact.value && isRoomy.value)
@@ -1555,6 +1567,11 @@ const drawerMode = computed(() => isCompact.value && !isRoomy.value)
 // The agent folds back to the button when
 // focus leaves it with nothing typed, nothing running and settings closed.
 const agentOpen = ref(false)
+/** Run beside the prompt: put the keyboard away so the picture is in view as it arrives. */
+function runFromKeyboard() {
+  ;(document.activeElement as HTMLElement | null)?.blur?.()
+  submitJob()
+}
 const agentCapsuleEl = ref<HTMLElement | null>(null)
 const agentChatRef = ref<InstanceType<typeof PromptAgentChat> | null>(null)
 function openAgent() {

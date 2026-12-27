@@ -2,10 +2,11 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import 'vue'
 
-// iOS overlays the software keyboard instead of resizing the page: only the
-// visual viewport shrinks. A field in a scrolling area keeps the layout still
-// and scrolls above the keyboard; a field scrolling can't reach lifts the
-// shell (--app-height). An iPhone Duo's inner screen.
+// An iPhone Duo's inner screen. The phone shells shrink the whole window for
+// the keyboard; a browser shrinks only the visual viewport. Either way the
+// shell keeps its full height, a field in a scrolling area scrolls (or the
+// shell slides up) above the keyboard, and only a field scrolling can't reach
+// shrinks the shell.
 async function fixture(t, { width = 951, height = 669 } = {}) {
   const originals = ['window', 'document', 'getComputedStyle'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)])
   t.after(() => {
@@ -56,12 +57,13 @@ async function fixture(t, { width = 951, height = 669 } = {}) {
     style, attrs,
     focusTextarea() { doc.activeElement = { tagName: 'TEXTAREA' } },
     // A field at y=top in the content of a scroller filling the screen below a header.
-    focusInScroller(top) {
+    focusInScroller(top, areaTop = 20) {
       const scroller = {
         parentElement: body, scrollTop: 0, scrollHeight: 900, clientHeight: 609,
         style: { paddingBottom: '' },
         get computed() { return { overflowY: 'auto', paddingBottom: this.style.paddingBottom || '24px' } },
-        getBoundingClientRect: () => ({ top: 60, bottom: 669 }),
+        getBoundingClientRect: () => ({ top: areaTop, bottom: 669 }),
+        closest: () => ({}),
       }
       const field = {
         tagName: 'TEXTAREA', parentElement: scroller, closest: () => null,
@@ -76,6 +78,8 @@ async function fixture(t, { width = 951, height = 669 } = {}) {
     },
     blur() { doc.activeElement = null },
     visible(h) { visual.height = h; vvListeners.forEach(fn => fn()) },
+    // The phone shells: the window shrinks with the visual viewport.
+    resize(h) { globalThis.window.innerHeight = h; visual.height = h; vvListeners.forEach(fn => fn()) },
   }
 }
 
@@ -87,7 +91,8 @@ test('a field in a scrolling area: the layout stays, the area scrolls the field 
   f.visible(300)
   assert.equal(f.viewport.keyboardOpen.value, true)
   assert.ok(f.attrs.has('data-keyboard'))
-  assert.equal(f.style['--app-height'], undefined, 'nothing resizes')
+  assert.equal(f.style['--app-height'], '669px', 'nothing resizes')
+  assert.equal(f.viewport.keyboardSlid.value, false)
   // Room for the keyboard under the content: 669 - 300 covered, on top of its own 24px.
   assert.equal(scroller.style.paddingBottom, '393px')
   // The field's first lines (64px) end 16px above the keyboard.
@@ -97,6 +102,34 @@ test('a field in a scrolling area: the layout stays, the area scrolls the field 
   assert.equal(f.viewport.keyboardOpen.value, false)
   assert.ok(!f.attrs.has('data-keyboard'))
   assert.equal(scroller.style.paddingBottom, '', 'its own padding comes back')
+})
+
+test('a window the keyboard shrinks keeps the layout at full height, and gives it back after', async (t) => {
+  const f = await fixture(t)
+  f.focusInScroller(100)
+  f.resize(669)
+  f.resize(269)
+  assert.equal(f.style['--app-height'], '669px')
+  f.blur()
+  f.resize(269)
+  assert.equal(f.style['--app-height'], '669px', 'still held while the keyboard closes')
+  f.resize(669)
+  assert.equal(f.style['--app-height'], undefined)
+  assert.equal(f.viewport.keyboardOpen.value, false)
+})
+
+test('when headers leave the scrolling area a sliver, the shell slides up until it starts at the top', async (t) => {
+  const f = await fixture(t)
+  f.focusInScroller(190, 180)
+  f.resize(669)
+  f.resize(269)
+  assert.equal(f.viewport.keyboardSlid.value, true)
+  assert.equal(f.style['--app-shift'], '172px')
+  assert.equal(f.style['--app-height'], '669px')
+  f.blur()
+  f.resize(669)
+  assert.equal(f.viewport.keyboardSlid.value, false)
+  assert.equal(f.style['--app-shift'], undefined)
 })
 
 test('a field scrolling cannot reach lifts the shell to the visible height', async (t) => {
