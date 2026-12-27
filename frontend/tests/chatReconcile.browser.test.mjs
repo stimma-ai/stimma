@@ -622,3 +622,52 @@ test('confirmation that arrives while the provisional read is in flight still re
   await expect.poll(ids).toEqual([1, 2, 3, 4])
   assert.deepEqual(errors, [])
 })
+
+test('new activity never pulls a reader down, and follows again once they return to the end', async t => {
+  const { page, send } = await openChat(t, Array.from({ length: 30 }, (_, i) => user(i + 1, `Message ${i + 1}\n\nline\n\nline`)))
+  const below = () => page.evaluate(() => { const el = window.reconcileView.messagesContainer.value; return Math.round(el.scrollHeight - el.scrollTop - el.clientHeight) })
+  const top = () => page.evaluate(() => Math.round(window.reconcileView.messagesContainer.value.scrollTop))
+  const settle = () => page.waitForTimeout(150)
+  await expect.poll(below).toBeLessThanOrEqual(1)
+  await settle()
+
+  // At the end: new activity stays in view.
+  send('chat_item_created', { item: user(31) })
+  await expect(page.locator('[data-item-id="31"]')).toBeInViewport()
+
+  // A small scroll up is enough to stop following.
+  await page.locator('[data-chat-scroller]').hover()
+  await page.mouse.wheel(0, -50)
+  await expect.poll(below).toBeGreaterThan(16)
+  await settle()
+  const reading = await top()
+  for (let id = 32; id < 38; id++) send('chat_item_created', { item: user(id) })
+  await expect.poll(() => page.evaluate(() => window.reconcileView.items.value.at(-1).id)).toBe(37)
+  await settle()
+  assert.equal(await top(), reading)
+
+  // Back at the end, it follows again.
+  await page.mouse.wheel(0, 20000)
+  await expect.poll(below).toBeLessThanOrEqual(1)
+  await settle()
+  send('chat_item_created', { item: user(38) })
+  await expect(page.locator('[data-item-id="38"]')).toBeInViewport()
+})
+
+test('opening a long activity group is reading: new activity does not pull past it', async t => {
+  const steps = Array.from({ length: 40 }, (_, n) => [
+    { id: 10 + n * 2, chat_id: 1, created_at: '2026-01-01T00:00:00', item_type: 'tool_call', tool_name: 'bash', tool_call_id: `call-${n}`, tool_args: { command: `echo step ${n}` }, item_metadata: null },
+    { id: 11 + n * 2, chat_id: 1, created_at: '2026-01-01T00:00:00', item_type: 'tool_result', tool_call_id: `call-${n}`, tool_result: { output: `step ${n}` }, item_metadata: null },
+  ]).flat()
+  const { page, send } = await openChat(t, [user(1), ...steps, { id: 500, chat_id: 1, created_at: '2026-01-01T00:00:00', item_type: 'assistant_message', message_text: 'All done', item_metadata: null }])
+  await page.waitForTimeout(150)
+  await page.locator('.activity-summary').first().click()
+  await expect(page.locator('[data-scroll-anchor^="step:"]')).toHaveCount(40)
+  await page.waitForTimeout(400)
+  const top = () => page.evaluate(() => Math.round(window.reconcileView.messagesContainer.value.scrollTop))
+  const reading = await top()
+  send('chat_item_created', { item: user(501) })
+  await expect.poll(() => page.evaluate(() => window.reconcileView.items.value.at(-1).id)).toBe(501)
+  await page.waitForTimeout(150)
+  assert.equal(await top(), reading)
+})

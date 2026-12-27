@@ -75,6 +75,6 @@ const taskEvents = {
   stop: (id: string) => emit('stop', id),
   // The picture opens over the chat, so the sheet gets out of its way.
   view: (id: number) => { if (isCompact.value) open.value = false; emit('view', id) },
-  'view-list': (ids: number[], index: number) => { if (isCompact.value) open.value = false; emit('viewList', ids, index) },
+  viewList: (ids: number[], index: number) => { if (isCompact.value) open.value = false; emit('viewList', ids, index) },
 }
 </script>

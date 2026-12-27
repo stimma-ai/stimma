@@ -55,7 +55,7 @@
         <!-- Main chat area -->
         <div class="flex-1 flex flex-col min-w-0">
     <!-- Chat Messages Area -->
-    <div class="flex-1 min-h-0 overflow-y-auto px-page pt-4 pb-2 space-y-4 custom-scrollbar compact:pt-3 compact:pb-1" ref="messagesContainer" data-chat-scroller>
+    <div class="flex-1 min-h-0 overflow-y-auto px-page pt-4 pb-2 space-y-4 custom-scrollbar compact:pt-3 compact:pb-1" ref="messagesContainer" data-chat-scroller @scroll.passive="onTranscriptScroll" @click.capture="onTranscriptClick">
       <!-- Connection Error -->
       <ConnectionError
         v-if="loadError"
@@ -3820,7 +3820,7 @@ async function resyncItems() {
     void loadQueue(chatId.value)
     if (!result.changed) return
     const container = messagesContainer.value
-    const follow = !container || container.scrollHeight - container.scrollTop - container.clientHeight < 80
+    const follow = !container || following
     const anchor = follow ? null : captureScrollAnchor(container)
     items.value = result.items
     await nextTick()
@@ -6746,14 +6746,46 @@ async function toggleLock(param) {
   }
 }
 
+// Whether the transcript follows new activity. Anywhere the reader leaves it
+// but the end stops it, however much arrives below; coming back to the end
+// starts it again. It is remembered rather than measured when something
+// arrives: a growing reply also puts distance below someone who never scrolled.
+let following = true
+let lastScrollTop = 0
+let followedTo = -1 // where scrollToBottom put it: that scroll isn't the reader's
+const belowTranscript = (el) => el.scrollHeight - el.scrollTop - el.clientHeight
+function onTranscriptScroll() {
+  const el = messagesContainer.value
+  if (!el?.clientHeight) return
+  if (el.scrollTop !== followedTo) {
+    // Scrolling up lets go almost at once; coming down only has to get close.
+    following = belowTranscript(el) <= (el.scrollTop < lastScrollTop ? 16 : 80)
+    followedTo = -1
+  }
+  lastScrollTop = el.scrollTop
+}
+// Opening something long (an activity group, a code block) is reading too.
+// Bound in the capture phase, to measure before the click opens it.
+function onTranscriptClick() {
+  const el = messagesContainer.value
+  if (!el || !following) return
+  const before = belowTranscript(el)
+  // Measured once it has finished opening (180ms).
+  setTimeout(() => {
+    if (el === messagesContainer.value && belowTranscript(el) > Math.max(before, 0) + 80) following = false
+  }, 250)
+}
+
 // Scroll to bottom of messages
 function scrollToBottom() {
+  following = true
   if (messagesContainer.value) {
     // Use smooth scroll for better UX, but fall back to instant for initial load
     messagesContainer.value.scrollTo({
       top: messagesContainer.value.scrollHeight,
       behavior: 'instant'
     })
+    followedTo = messagesContainer.value.scrollTop
   }
 }
 
@@ -6766,7 +6798,7 @@ const transcriptResize = typeof ResizeObserver === 'undefined' ? null : new Resi
   if (!el?.clientHeight) return
   const before = transcriptHeight
   transcriptHeight = el.clientHeight
-  if (before > el.clientHeight && el.scrollHeight - el.scrollTop - before < 80) scrollToBottom()
+  if (before > el.clientHeight && following) scrollToBottom()
 })
 watch(messagesContainer, (el) => {
   transcriptResize?.disconnect()
@@ -6842,7 +6874,7 @@ function setupWebSocketSubscriptions() {
       }
       if (viewMode.value !== 'raw') {
         nextTick(() => {
-          scrollToBottom()
+          if (following) scrollToBottom()
         })
       }
     }

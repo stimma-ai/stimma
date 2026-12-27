@@ -19,6 +19,7 @@
  * `idPrefix`; nothing else may (DESIGN.md §1.11).
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useViewport } from '../../composables/useViewport'
 
 type Level = 'collapsed' | 'half' | 'full'
 
@@ -91,8 +92,18 @@ function heightFor(l: Level): number | null {
 // availableH() reads layout, which Vue can't track: the observer bumps this
 // when the parent or its chrome resizes (keyboard, fold, rotation).
 const layoutTick = ref(0)
+// Typing in a control below the prompt: the keyboard leaves too little for the
+// picture, the pinned prompt and that control, so the controls get all of it.
+const { keyboardOpen } = useViewport()
+const bodyFocused = ref(false)
+const typingInBody = computed(() => keyboardOpen.value && bodyFocused.value)
+function onFocusIn(e: FocusEvent) { bodyFocused.value = !!bodyEl.value?.contains(e.target as Node) }
+function onFocusOut(e: FocusEvent) {
+  if (!rootEl.value?.contains(e.relatedTarget as Node | null)) bodyFocused.value = false
+}
 const style = computed(() => {
   void layoutTick.value
+  if (typingInBody.value) return { height: '100%', transition: 'none' }
   if (dragPx.value !== null) return { height: `${dragPx.value}px`, transition: 'none' }
   const h = heightFor(level.value)
   if (h === null) return { height: `${collapsedPx.value ?? 112}px` }
@@ -304,11 +315,13 @@ defineExpose({
   <div
     ref="rootEl"
     class="tool-drawer relative z-chrome flex-none flex flex-col min-h-0 overflow-clip bg-surface border-t border-edge rounded-t-xl shadow-[0_-10px_30px] shadow-black/25 transition-[height] duration-200 ease-out"
-    :style="[style, { maxHeight: `calc(100% - ${heroReserve}px)`, minHeight: `min(${collapsedPx ?? COLLAPSED_MIN}px, 100%)` }]"
+    :style="[style, { maxHeight: typingInBody ? '100%' : `calc(100% - ${heroReserve}px)`, minHeight: `min(${collapsedPx ?? COLLAPSED_MIN}px, 100%)` }]"
     :data-level="level"
     @touchstart.passive="onTouchStart"
     @touchend="onTouchEnd"
     @touchcancel="onTouchEnd"
+    @focusin="onFocusIn"
+    @focusout="onFocusOut"
   >
     <div
       ref="handleEl"
@@ -328,7 +341,7 @@ defineExpose({
 
     <!-- Pinned prompt (filled by the tool view's prompt editor teleport, or
          the #pin slot). -->
-    <div ref="promptEl" :id="`${idPrefix}-prompt`" class="flex-none px-4 pb-3 empty:pb-0"><slot name="pin" /></div>
+    <div v-show="!typingInBody" ref="promptEl" :id="`${idPrefix}-prompt`" class="flex-none px-4 pb-3 empty:pb-0"><slot name="pin" /></div>
 
     <!-- Body (filled by the tool view's controls teleport, or the default slot). -->
     <div
