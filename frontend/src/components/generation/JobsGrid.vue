@@ -96,7 +96,6 @@
           :aspect="jobAspect(item.job)"
           :preview-url="jobProgress[item.job.id]?.previewUrl || ''"
           :progress="jobProgress[item.job.id]?.progress ?? null"
-          :time-left="jobProgress[item.job.id]?.timeLeft ?? null"
           :awaiting-first-preview="previewTiles && !jobProgress[item.job.id]?.previewUrl"
           :current="liveJobId != null && liveJobId === item.job.id"
           :clickable="liveSelectable"
@@ -399,7 +398,7 @@ interface Props {
   slotCount?: number | null
   // Live in-flight progress per job id: { progress: 0..1, stage, previewUrl }.
   // previewUrl is an ephemeral blob: URL of the latest diffusion preview frame.
-  jobProgress?: Record<number, { progress?: number, stage?: string, previewUrl?: string | null, timeLeft?: number | null }>
+  jobProgress?: Record<number, { progress?: number, stage?: string, previewUrl?: string | null }>
   // Job whose live preview currently drives the stage hero (ringed like the
   // current completed tile). Null outside stage mode.
   liveJobId?: number | null
