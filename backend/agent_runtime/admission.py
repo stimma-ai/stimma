@@ -171,7 +171,8 @@ async def _already_shown(session, chat_id: int, content: str) -> bool:
     from database import ChatItem
 
     def plain(text: str) -> str:
-        return " ".join("".join(c for c in text if c not in "*_#>`\"“”").split())
+        words = "".join(c for c in text if c not in "*_#>`\"“”").split()
+        return f" {' '.join(words)} "
 
     latest = (await session.execute(
         select(ChatItem.item_type, ChatItem.message_text).where(

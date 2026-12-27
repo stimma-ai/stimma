@@ -62,6 +62,7 @@ async def test_a_plain_question_adds_no_message(db_session, extra):
     (("assistant_message", "Here's the script."), 2),
     (("assistant_message", SCRIPT.replace("stare back.", "stare back!")), 2),
     (("assistant_message", SCRIPT.replace("I stare", "Istare")), 2),
+    (("assistant_message", f"Not{SCRIPT}"), 2),
     (("user_message", SCRIPT), 2),
 ])
 async def test_text_the_agent_just_wrote_is_not_shown_twice(db_session, said, messages):
@@ -120,7 +121,7 @@ async def test_a_call_without_an_id_leaves_ordinary_replies_in_replay():
     assert "Hello." in [m.get("content") for m in _items_to_messages(items, "system")]
 
 
-@pytest.mark.parametrize("how", ["tail", "card", "clear"])
+@pytest.mark.parametrize("how", ["tail", "card", "clear", "clear, card already gone"])
 async def test_deleting_an_open_question_ends_its_pause(client, db_session, how):
     chat_id = await _ask(db_session, {"question": "Go ahead?", "content": SCRIPT})
     message, _, card = await _items(db_session, chat_id)
@@ -129,6 +130,10 @@ async def test_deleting_an_open_question_ends_its_pause(client, db_session, how)
     elif how == "card":
         response = await client.delete(f"/api/chats/items/{card.id}")
     else:
+        if how != "clear":
+            async with db_session() as session:
+                await session.delete(await session.get(ChatItem, card.id))
+                await session.commit()
         response = await client.post(f"/api/chats/{chat_id}/clear")
     assert response.status_code == 200, response.text
     status = (await client.get(f"/api/chats/{chat_id}/plan-status")).json()
