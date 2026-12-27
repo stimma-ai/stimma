@@ -1,14 +1,25 @@
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
 
 import { evaluateVerdict, renderHtmlReport, renderMarkdownSummary } from '../lib/verdict.mjs'
 import {
+  compareReleaseVersions,
+  macDmgFilename,
   parseElectronYaml,
   resolveArtifactUrl,
+  resolveMacSameChannelBaseline,
   verifyMinisignEnvelope,
   verifyTargetFeed,
 } from '../lib/feeds.mjs'
+import {
+  formatChildDiagnostics,
+  readMacShipItDiagnostics,
+  snapshotMacShipItOffsets,
+} from '../lib/diagnostics.mjs'
 
 test('evaluateVerdict returns safe when all expected platforms pass with zero failures', () => {
   const result = evaluateVerdict({
@@ -311,4 +322,172 @@ test('verifyTargetFeed enforces expected headless signed revision', async () => 
   })
   const revCheck = mismatched.find((c) => c.name.includes('signed revision matches'))
   assert.equal(revCheck?.status, 'fail')
+})
+
+test('resolveMacSameChannelBaseline prefers download.json.previous and falls back cleanly', async () => {
+  assert.equal(compareReleaseVersions('1.0.19-beta.5', '1.0.20-beta.1'), -1)
+  assert.equal(compareReleaseVersions('1.0.20-canary.2810', '1.0.20-canary.2811'), -1)
+  assert.equal(compareReleaseVersions('1.0.19', '1.0.20'), -1)
+  assert.equal(macDmgFilename('beta', '1.0.19-beta.5'), 'Stimma Beta-1.0.19-beta.5-arm64.dmg')
+
+  const reachable = new Set([
+    'https://updates.stimma.ai/stimma/beta/darwin-aarch64/1.0.19-beta.5/Stimma%20Beta-1.0.19-beta.5-arm64.dmg',
+    'https://updates.stimma.ai/stimma/canary/darwin-aarch64/1.0.20-canary.2809/Stimma%20Canary-1.0.20-canary.2809-arm64.dmg',
+    'https://updates.stimma.ai/stimma/production/darwin-aarch64/1.0.19/Stimma-1.0.19-arm64.dmg',
+  ])
+  const fakeFetch = async (url, init = {}) => {
+    assert.equal(init.method, 'HEAD')
+    if (reachable.has(url)) {
+      return new Response(null, { status: 200, headers: { 'content-length': '123456' } })
+    }
+    return new Response(null, { status: 404 })
+  }
+
+  // 1. Direct download.json.previous pointer wins immediately.
+  const fromPrev = await resolveMacSameChannelBaseline({
+    channel: 'beta',
+    candidateMeta: {
+      version: '1.0.20-beta.1',
+      previous: {
+        version: '1.0.19-beta.5',
+        filename: 'Stimma Beta-1.0.19-beta.5-arm64.dmg',
+        url: 'https://updates.stimma.ai/stimma/beta/darwin-aarch64/1.0.19-beta.5/Stimma%20Beta-1.0.19-beta.5-arm64.dmg',
+      },
+    },
+    fetchImpl: fakeFetch,
+  })
+  assert.equal(fromPrev?.version, '1.0.19-beta.5')
+  assert.equal(fromPrev?.source, 'download.json.previous')
+
+  // 2. Beta without previous falls back across minor/patch bump via git tags.
+  const betaFallback = await resolveMacSameChannelBaseline({
+    channel: 'beta',
+    candidateMeta: { version: '1.0.20-beta.1' },
+    fetchImpl: fakeFetch,
+    listGitTags: () => ['v1.0.18-beta.1', 'v1.0.19', 'v1.0.19-beta.5', 'v1.0.20-beta.1'],
+  })
+  assert.equal(betaFallback?.version, '1.0.19-beta.5')
+  assert.equal(betaFallback?.source, 'git-tag-probe')
+
+  // 3. Canary without previous probes decrements and skips missing builds.
+  const canaryFallback = await resolveMacSameChannelBaseline({
+    channel: 'canary',
+    candidateMeta: { version: '1.0.20-canary.2811' },
+    fetchImpl: fakeFetch,
+    maxCanaryLookback: 5,
+  })
+  assert.equal(canaryFallback?.version, '1.0.20-canary.2809')
+  assert.equal(canaryFallback?.source, 'r2-canary-probe')
+
+  // 4. Production without previous resolves prior production tag.
+  const prodFallback = await resolveMacSameChannelBaseline({
+    channel: 'production',
+    candidateMeta: { version: '1.0.20' },
+    fetchImpl: fakeFetch,
+    listGitTags: () => ['v1.0.19-beta.5', 'v1.0.19', 'v1.0.20'],
+  })
+  assert.equal(prodFallback?.version, '1.0.19')
+  assert.equal(prodFallback?.source, 'git-tag-probe')
+
+  // 5. Rejects cross-channel previous URL and continues probing if pointer HEAD throws.
+  const crossChannelPrev = await resolveMacSameChannelBaseline({
+    channel: 'beta',
+    candidateMeta: {
+      version: '1.0.20-beta.1',
+      previous: {
+        version: '1.0.19',
+        filename: 'Stimma-1.0.19-arm64.dmg',
+        url: 'https://updates.stimma.ai/stimma/production/darwin-aarch64/1.0.19/Stimma-1.0.19-arm64.dmg',
+      },
+    },
+    fetchImpl: fakeFetch,
+    listGitTags: () => ['v1.0.19-beta.5'],
+  })
+  assert.equal(crossChannelPrev?.version, '1.0.19-beta.5')
+  assert.equal(crossChannelPrev?.source, 'git-tag-probe')
+
+  const throwingPrevFetch = async (url, init = {}) => {
+    if (url.includes('1.0.19-beta.4')) throw new Error('transient network error')
+    return fakeFetch(url, init)
+  }
+  const recoveredPrev = await resolveMacSameChannelBaseline({
+    channel: 'beta',
+    candidateMeta: {
+      version: '1.0.20-beta.1',
+      previous: {
+        version: '1.0.19-beta.4',
+        filename: 'Stimma Beta-1.0.19-beta.4-arm64.dmg',
+        url: 'https://updates.stimma.ai/stimma/beta/darwin-aarch64/1.0.19-beta.4/Stimma%20Beta-1.0.19-beta.4-arm64.dmg',
+      },
+    },
+    fetchImpl: throwingPrevFetch,
+    listGitTags: () => ['v1.0.19-beta.5'],
+  })
+  assert.equal(recoveredPrev?.version, '1.0.19-beta.5')
+  assert.equal(recoveredPrev?.source, 'git-tag-probe')
+
+  const throwingCanaryFetch = async (url, init = {}) => {
+    if (url.includes('1.0.20-canary.2810')) throw new Error('transient network error')
+    return fakeFetch(url, init)
+  }
+  const recoveredCanary = await resolveMacSameChannelBaseline({
+    channel: 'canary',
+    candidateMeta: {
+      version: '1.0.20-canary.2811',
+      previous: {
+        version: '1.0.20-canary.2810',
+        filename: 'Stimma Canary-1.0.20-canary.2810-arm64.dmg',
+        url: 'https://updates.stimma.ai/stimma/canary/darwin-aarch64/1.0.20-canary.2810/Stimma%20Canary-1.0.20-canary.2810-arm64.dmg',
+      },
+    },
+    fetchImpl: throwingCanaryFetch,
+    maxCanaryLookback: 5,
+  })
+  assert.equal(recoveredCanary?.version, '1.0.20-canary.2809')
+  assert.equal(recoveredCanary?.source, 'r2-canary-probe')
+
+  // 6. Fails closed (returns null) when no strictly older artifact is reachable.
+  const none = await resolveMacSameChannelBaseline({
+    channel: 'canary',
+    candidateMeta: { version: '1.0.20-canary.2805' },
+    fetchImpl: fakeFetch,
+    maxCanaryLookback: 5,
+  })
+  assert.equal(none, null)
+})
+
+test('formatChildDiagnostics preserves updater errors outside tail and reads only new ShipIt bytes', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stimma-diag-test-'))
+  try {
+    const shellLog = path.join(dir, 'Stimma-shell.log')
+    const updaterErr = '[2026-12-27T13:13:18.140Z][error][updater] Error: Could not locate update bundle'
+    const filler = Array.from({ length: 80 }, (_, i) => `[info][backend] tick ${i} ${'x'.repeat(30)}`).join('\n')
+    const lateUpdaterWarn = '[2026-12-27T13:16:00.000Z][warn][updater] Skipping install on quit'
+    fs.writeFileSync(shellLog, `${updaterErr}\n${filler}\n${lateUpdaterWarn}\n`)
+
+    const shipItDir = path.join(dir, 'Library', 'Caches', 'ai.stimma.stimma.ShipIt')
+    fs.mkdirSync(shipItDir, { recursive: true })
+    const shipItFile = path.join(shipItDir, 'ShipIt_stderr.log')
+    fs.writeFileSync(shipItFile, 'old stale ShipIt line from last month\n')
+
+    const offsets = snapshotMacShipItOffsets('ai.stimma.stimma', [dir])
+    assert.equal(readMacShipItDiagnostics(offsets), '')
+
+    fs.appendFileSync(shipItFile, 'new ShipIt failure line from this bake\n')
+    const shipItLog = readMacShipItDiagnostics(offsets)
+    assert.match(shipItLog, /new ShipIt failure line/)
+    assert.doesNotMatch(shipItLog, /old stale ShipIt line/)
+
+    const diag = formatChildDiagnostics(
+      { exitCode: 1, _bakeOutput: { stdout: 'out-line', stderr: 'err-line' } },
+      shellLog,
+      { shipItLog },
+    )
+    assert.match(diag, /shellLog:/)
+    assert.match(diag, /updaterLog:\n.*Could not locate update bundle/)
+    assert.match(diag, /shipItLog:\nnew ShipIt failure line/)
+    assert.match(diag, /exitCode=1/)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })
