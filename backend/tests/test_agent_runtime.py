@@ -2670,3 +2670,50 @@ async def test_a_reused_background_id_isnt_settled_by_an_earlier_runs_notice(db_
             select(RuntimeJob).where(RuntimeJob.id.in_([old_id, new_id])))).scalars()}
     assert states == {old_id: "done", new_id: "interrupted"}
     assert lost == [new_id]
+
+
+async def _restart_notice(db_session, chat_id: int) -> ChatItem:
+    async with db_session() as session:
+        return (await session.execute(select(ChatItem).where(
+            ChatItem.chat_id == chat_id, ChatItem.item_type == "user_message"))).scalar_one()
+
+
+async def test_a_restarts_generation_notice_is_marked_as_one(db_session):
+    """Only a generation was lost (its call had settled): the message still says it isn't the user's."""
+    from agent_runtime.actor import _tell_lost
+
+    chat_id = await _chat(db_session)
+    async with db_session() as session:
+        await _tell_lost(session, [], [RuntimeIntent(chat_id=chat_id, intent_id="i-1", generation_job_id=41)])
+    item = await _restart_notice(db_session, chat_id)
+    assert "were running when Stimma restarted" in item.message_text
+    assert json.loads(item.item_metadata)["background_task"] == {"state": "interrupted", "generations": 1}
+
+
+async def test_a_restarts_foreground_call_notice_is_marked_as_one(db_session):
+    from agent_runtime.actor import _tell_lost
+
+    chat_id = await _chat(db_session)
+    job_id = await _runtime_job(db_session, chat_id)
+    async with db_session() as session:
+        await _tell_lost(session, [job_id], [])
+    item = await _restart_notice(db_session, chat_id)
+    assert json.loads(item.item_metadata)["background_task"] == {"state": "interrupted"}
+
+
+@pytest.mark.parametrize("metadata", [
+    {"background_task": None}, {"background_task": {"state": "interrupted"}}, {"runtime_job": 7}, {"timer": {"id": "t"}}])
+async def test_notices_to_the_agent_are_never_a_chats_preview(db_session, metadata):
+    from agent.v2.background import is_notice
+    from routes.chats import build_chat_previews, get_chat_preview
+
+    assert is_notice(metadata)
+    chat_id = await _chat(db_session)
+    async with db_session() as session:
+        session.add(ChatItem(chat_id=chat_id, item_type="user_message", message_text="draw a fox"))
+        await session.flush()
+        session.add(ChatItem(chat_id=chat_id, item_type="user_message", message_text="<task-notification>",
+                             item_metadata=json.dumps(metadata)))
+        await session.commit()
+        assert (await build_chat_previews(session, [await session.get(Chat, chat_id)]))[0].last_message == "draw a fox"
+        assert (await get_chat_preview(chat_id, session))["last_message"] == "draw a fox"

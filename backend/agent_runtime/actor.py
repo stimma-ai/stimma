@@ -1886,7 +1886,9 @@ class ChatActor:
                 text = (f"The {run.tool_name} call {row.tool_use_id}, still running when your turn ended, has "
                         f"{'been stopped' if stopped else 'finished'}.")
                 item = ChatItem(chat_id=self.chat_id, item_type="user_message", message_text=text,
-                                item_metadata=json.dumps({"runtime_job": run.job_id}))
+                                item_metadata=json.dumps({
+                                    "runtime_job": run.job_id,
+                                    "background_task": {"state": "stopped" if stopped else "completed"}}))
                 session.add(item)
                 await session.flush()
                 session.add(inputs.new(self.chat_id, "notification", uid, {"text": text}, source_item_id=item.id))
@@ -2249,6 +2251,7 @@ async def _tell_lost(session, lost_job_ids: list[int], unknown: list) -> None:
             entry["parts"].append(bg.lost_notification_text(job.bg_id, label))
             entry["task"] = entry["task"] or {"id": job.bg_id, "label": label, "state": "interrupted"}
         else:
+            entry["task"] = entry["task"] or {"state": "interrupted"}
             entry["parts"].append(
                 f"<task-notification>\nThe {job.tool_name} call {job.tool_use_id or ''} was interrupted: the "
                 "Stimma server restarted while it was running, and it has no result. Check what's in the chat "
@@ -2257,8 +2260,10 @@ async def _tell_lost(session, lost_job_ids: list[int], unknown: list) -> None:
     for intent in unknown:
         by_chat.setdefault(intent.chat_id, []).append(intent)
     for chat_id, found in by_chat.items():
-        chats.setdefault(chat_id, {"parts": [], "task": None})["parts"].append(
-            f"<task-notification>\n{intents.describe_unknown(found)}\n</task-notification>")
+        entry = chats.setdefault(chat_id, {"parts": [], "task": None})
+        entry["parts"].append(f"<task-notification>\n{intents.describe_unknown(found)}\n</task-notification>")
+        # The chat shows a line built from this, never the text above, which is for the model.
+        entry["task"] = {**(entry["task"] or {"state": "interrupted"}), "generations": len(found)}
     for chat_id, entry in chats.items():
         item, row = add_notification(session, chat_id, {"text": "\n".join(entry["parts"]), "task": entry["task"]})
         row.state = "held"

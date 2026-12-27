@@ -1534,6 +1534,7 @@ import {
 import { useChatDock, chatOnScreen, setStageIntent, takeStageIntent } from '../composables/useChatDock'
 import { useUnseenActivity } from '../composables/useUnseenActivity'
 import ChatDockHeader from '../components/chat/ChatDockHeader.vue'
+import { backgroundNoticeText } from '../utils/chatNotices.js'
 import { turnOutputMediaIds, turnEndedWithReply, lastSentMediaIds } from '../utils/chatTurn'
 import SkillsMenuButton from '../components/chat/SkillsMenuButton.vue'
 import FlowRefChip from '../components/flow/FlowRefChip.vue'
@@ -6069,11 +6070,7 @@ function compactionNotice(item) {
 }
 
 function backgroundNotice(item) {
-  const task = getItemMetadata(item)?.background_task
-  if (!task) return null
-  const label = task.label && task.label !== 'Running code' ? `: ${task.label}` : ''
-  if (task.state === 'interrupted') return `Background work was interrupted by a restart${label}`
-  return task.state === 'failed' ? `Background work ended with an error${label}` : `Background work finished${label}`
+  return backgroundNoticeText(getItemMetadata(item))
 }
 
 // Agent control functions
@@ -6280,9 +6277,11 @@ watch(isAuthenticated, async (authed) => {
     // Check if the chat ended with an LLM setup error — if so, replay the last user message
     const lastItem = items.value[items.value.length - 1]
     const hasLLMError = lastItem?.item_type === 'error' && isLLMSetupError(lastItem)
-    const lastUserMessage = hasLLMError
+    const newest = hasLLMError
       ? [...items.value].reverse().find(item => item.item_type === 'user_message' && item.message_text)
       : null
+    // A notice to the agent can't be resent as the person's own message.
+    const lastUserMessage = newest && !backgroundNotice(newest) && !timerNotice(newest) ? newest : null
 
     clearLLMNotConfiguredErrors()
     invalidateModelCache()

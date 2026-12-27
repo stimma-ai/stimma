@@ -702,3 +702,20 @@ test('a live approval fits above the composer in a narrow chat', async t => {
   assert.ok(await card.evaluate(el => el.scrollWidth <= el.clientWidth))
   assert.deepEqual(view.errors, [])
 })
+
+test("Stimma's notes to the agent show as a line, never as the person's message", async t => {
+  const note = (id, message_text, item_metadata) => ({ id, chat_id: 1, created_at: at, item_type: 'user_message', message_text, item_metadata })
+  const lost = '<task-notification>\n1 generation(s) were running when Stimma restarted (generation jobs 41)\n</task-notification>'
+  const view = await openChat(t, [
+    ...turn(1, 0, 0),
+    note(10, lost, { background_task: null }), // saved by an earlier version
+    note(11, lost, { background_task: { state: 'interrupted', generations: 1 } }),
+    note(12, 'The bash call toolu_1, still running when your turn ended, has finished.', { runtime_job: 7 }),
+  ])
+  await expect(view.page.getByText('Work was interrupted by a restart', { exact: true })).toBeVisible()
+  await expect(view.page.getByText('A generation was interrupted by a restart', { exact: true })).toBeVisible()
+  await expect(view.page.getByText('Background work finished', { exact: true })).toBeVisible()
+  await expect(view.page.getByText('Question 0', { exact: true })).toBeVisible()
+  await expect(view.page.getByText(/task-notification|toolu_1/)).toHaveCount(0)
+  assert.deepEqual(view.errors, [])
+})

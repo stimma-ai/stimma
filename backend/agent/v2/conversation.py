@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import ChatItem
 from core.logging import get_logger
+from .background import is_notice
 from .vision_payload import encode_agent_jpeg
 
 log = get_logger(__name__)
@@ -284,7 +285,7 @@ class _RunClock:
         if item.item_type == "user_message":
             self.last_shown = at
             meta = _item_metadata(item)
-            if not (meta.get("background_task") or meta.get("timer")):
+            if not is_notice(meta):
                 self.last_user = at
             return
         if item.item_type != "tool_result":
