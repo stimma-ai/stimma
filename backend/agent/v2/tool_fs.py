@@ -409,6 +409,13 @@ def _render_params(
         if not inline and own_stem:
             ref = f"see .stimma/enums/{own_stem}.txt (grep it)"
             doc = f"{doc.rstrip('.') + '. ' if doc else ''}{ref}"
+        if prop.get("x-search-options") is True and inline:
+            ref = (
+                f'to see the choices, print(await stimma.search_options("{tool_id}", "{name}", "<words>")) '
+                "in run_code and pass a result's value. The default is only the first choice, not a "
+                "recommendation: pick one that fits"
+            )
+            doc = f"{doc.rstrip('.') + '. ' if doc else ''}{ref}"
         if nested_notes:
             doc = f"{doc.rstrip('.') + '. ' if doc else ''}" + "; ".join(nested_notes)
 
@@ -630,6 +637,10 @@ underscores (`text-to-image` -> `text_to_image`).
 A parameter with thousands of valid values (e.g. loras) is not inlined in the
 signature. Its docstring points to `.stimma/enums/<name>.txt`, one value per
 line — grep it.
+
+Some lists (e.g. voices) are searched live instead. The docstring gives the
+`stimma.search_options(...)` call; each result has the value to pass, a label
+and a description.
 
 ## LoRA notes
 `.stimma/lora-notes/` holds the user's trigger words and notes for their LoRAs,

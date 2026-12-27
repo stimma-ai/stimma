@@ -13,21 +13,6 @@ from unittest.mock import AsyncMock, patch
 from agent.v2.tools.call_tool import call_tool
 
 
-def test_retry_allowance_is_not_renewed_after_third_failure():
-    from agent.v2.tools.call_tool import _clear_failure_streak, _with_retry_guidance
-
-    workspace, tool = "retry-guidance-test", "test:remove-background"
-    try:
-        _with_retry_guidance(workspace, tool, "upload rejected")
-        second = _with_retry_guidance(workspace, tool, "upload rejected")
-        third = _with_retry_guidance(workspace, tool, "upload rejected")
-        assert "one more retry" in second
-        assert "STOP retrying" in third
-        assert "one more retry" not in third
-    finally:
-        _clear_failure_streak(workspace, tool)
-
-
 @pytest.mark.asyncio
 async def test_call_tool_lifts_tool_id_nested_under_parameters():
     """A model that puts tool_id inside ``parameters`` should still succeed —
@@ -167,9 +152,9 @@ async def test_call_tool_non_dict_parameters_returns_friendly_error():
 
 
 @pytest.mark.asyncio
-async def test_bad_batch_prompt_is_rejected_before_jobs_or_failure_streak(monkeypatch):
+async def test_bad_batch_prompt_is_rejected_before_jobs(monkeypatch):
     from types import SimpleNamespace
-    from agent.v2.tools.call_tool import execute_call_tool, _failure_streaks
+    from agent.v2.tools.call_tool import execute_call_tool
     import importlib
     module = importlib.import_module('agent.v2.tools.call_tool')
     descriptor = SimpleNamespace(name='Local image model', task_type='text-to-image', task_types=['text-to-image'],
@@ -177,13 +162,11 @@ async def test_bad_batch_prompt_is_rejected_before_jobs_or_failure_streak(monkey
     monkeypatch.setattr(module.ProviderRegistry, 'get_instance', lambda: SimpleNamespace(get_tool=lambda _: (object(), descriptor)))
     queued = []
     monkeypatch.setattr(module, 'get_generation_queue', lambda: queued.append(True))
-    before = dict(_failure_streaks)
     for _ in range(6):
         with pytest.raises(ValueError, match="parameter 'prompt' expects string; received tuple"):
             await execute_call_tool('test:image', parameters={'prompt': ('seed.png', 'A glowing seed')},
                                     session=object(), workspace_dir='bad-batch-test')
     assert queued == []
-    assert _failure_streaks == before
 
 
 def test_scalar_validation_preserves_media_and_optional_defaults():
