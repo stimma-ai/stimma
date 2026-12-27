@@ -192,6 +192,7 @@
            is the one section here you do things with. On a phone this sheet
            covers the picture, so they live in the slideshow's deck instead. -->
       <ScalableControls v-if="hasControls && !isInTrash && !isCompact" :item="currentItem" class="mb-6" />
+      <SlideshowProductionControls v-if="productionEditor && !isInTrash" :key="productionEditor.key" :editor="productionEditor" class="mb-6" @save="$emit('save-production')" />
 
       <!-- Chat source (if generated via chat) -->
       <div v-if="currentItem.chat_item_id" class="mb-4">
@@ -262,7 +263,7 @@
             <template #actions="{ step: { origin: step } }">
               <Tooltip v-if="step.settings && handles('view-in-tool')" :text="`Use these settings in ${step.tool}`">
                 <IconButton :aria-label="`Use these settings in ${step.tool}`" data-testid="use-step-settings" @click="$emit('view-in-tool', step.settings)">
-                  <AdjustmentsHorizontalIcon class="w-4 h-4" />
+                  <ArrowPathRoundedSquareIcon class="w-4 h-4" />
                 </IconButton>
               </Tooltip>
               <Tooltip v-if="step.mediaId" text="More actions">
@@ -552,7 +553,7 @@ import {
   TagIcon
 } from '@heroicons/vue/24/solid'
 import {
-  AdjustmentsHorizontalIcon,
+  ArrowPathRoundedSquareIcon,
   ArrowDownTrayIcon,
   ArrowPathIcon,
   ClipboardDocumentIcon,
@@ -584,6 +585,7 @@ import { getApiBase, isDesktop } from '../apiConfig'
 import { formatRelativeTime, getRemainingTimeColor } from '../utils/timeFormat'
 import { formatPhysicalSize, getScalableSource, isScalableInternalSidecar } from '../utils/scalableImage'
 import { isProductionSidecar } from '../production/detect'
+import SlideshowProductionControls from '../production/SlideshowProductionControls.vue'
 import { controlSpecs } from '../composables/useScalableControls'
 import { useViewport } from '../composables/useViewport'
 import ScalableControls from './scalable/ScalableControls.vue'
@@ -609,6 +611,11 @@ const { revealMediaFile } = useDesktopDrag()
 
 const props = defineProps({
   currentItem: {
+    type: Object,
+    default: null
+  },
+  // The editor of a video built from clips, when the host shows one.
+  productionEditor: {
     type: Object,
     default: null
   },
@@ -697,6 +704,8 @@ const emit = defineEmits([
   'compare-with-source',
   // A step's recorded settings (ProvenanceSettings), for "Use these settings".
   'view-in-tool',
+  // Keep the unsaved changes of a video built from clips.
+  'save-production',
   'view-lineage',
   'open-flow',
   'jump-to-chat',
