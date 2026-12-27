@@ -4387,6 +4387,8 @@ const production = useSlideshowProduction({
   item: () => (isVideo.value && !displayItem.value?._placeholder && !displayItem.value?.deleted_at && !props.isTrashView ? displayItem.value : null),
   ready: () => mediaLoaded.value,
   muted: isMuted,
+  volume,
+  autoplay: () => mobileAutoplayAllowed.value,
   transport: videoTransport,
 })
 const shownTransport = computed(() => (production.live.value ? production.transport : videoTransport))
@@ -4394,9 +4396,21 @@ const videoPaused = computed(() => shownTransport.value.paused.value)
 // The live picture has no loop boundary to advance on: the dwell is counted again.
 watch(production.live, () => scheduleAdvance())
 
-async function saveProduction() {
+// A save already on its way is waited for, not repeated.
+let productionSave = null
+function saveProduction() {
+  const editor = production.editor.value
+  if (!editor) return null
+  if (productionSave?.editor !== editor) {
+    const save = { editor, done: saveProductionVersion(editor).finally(() => { if (productionSave === save) productionSave = null }) }
+    productionSave = save
+  }
+  return productionSave.done
+}
+
+async function saveProductionVersion(editor) {
   try {
-    const saved = await production.editor.value?.saveVersion('Edited by hand')
+    const saved = await editor.saveVersion('Edited by hand')
     if (!saved) return null
     addToast(`Saved version ${saved.revision_number}`, 'success')
     sourceViewStack.value = []
@@ -5676,7 +5690,7 @@ async function handleDeleteCurrentItem({ permanent = false } = {}) {
 // repeated. Answers the new version to export, whatever is on screen by then;
 // null when nothing was saved; false when the save failed.
 async function saveControlsFirst() {
-  if (production.live.value) {
+  if (production.editor.value?.dirty.value) {
     const pinned = currentPayloadItem.value
     const saved = await saveProduction()
     if (!saved) return saved
@@ -5831,7 +5845,7 @@ async function viewInTool(settings) {
   // A tool that is gone has no page to open: say so and stay on the picture.
   // Any other failure is the tool page's own to show and retry.
   try {
-    await getProviderTool(toolId)
+    await getProviderTool(toolId, { fresh: true })
   } catch (error) {
     if (error?.response?.status === 404) {
       addToast('That tool is no longer available', 'error')

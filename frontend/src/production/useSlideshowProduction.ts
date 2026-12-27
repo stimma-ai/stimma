@@ -14,6 +14,9 @@ export interface SlideshowProductionOptions {
   /** The saved file has loaded: the live picture may take its place. */
   ready: () => boolean
   muted: Ref<boolean>
+  volume: Ref<number>
+  /** Videos start on their own here. */
+  autoplay: () => boolean
   /** The saved file's transport; the live picture carries on from it. */
   transport: VideoTransport
 }
@@ -22,7 +25,7 @@ export interface SlideshowProductionOptions {
 let editors = 0
 type KeyedEditor = ProductionEditor & { key: number }
 
-export function useSlideshowProduction({ item, ready, muted, transport: saved }: SlideshowProductionOptions) {
+export function useSlideshowProduction({ item, ready, muted, volume, autoplay, transport: saved }: SlideshowProductionOptions) {
   const editor = shallowRef<KeyedEditor | null>(null)
   let scope: EffectScope | null = null
 
@@ -50,10 +53,12 @@ export function useSlideshowProduction({ item, ready, muted, transport: saved }:
     const next = Object.assign(created, { key: ++editors })
     next.setLoop(true)
     next.setMuted(muted.value)
+    next.setVolume(volume.value)
     editor.value = next
     void next.load()
   }, { immediate: true })
   watch(muted, (value) => editor.value?.setMuted(value))
+  watch(volume, (value) => editor.value?.setVolume(value))
   onDeactivated(() => editor.value?.pause())
   onBeforeUnmount(close)
 
@@ -61,11 +66,12 @@ export function useSlideshowProduction({ item, ready, muted, transport: saved }:
   /** Unsaved changes are on screen instead of the saved file. */
   const live = computed(() => !!editor.value && editor.value.dirty.value && !!editor.value.state.timeline && ready())
 
-  // The live picture picks up where the saved file was, playing if it was.
+  // The live picture picks up where the saved file was, playing if it
+  // was or was about to.
   watch(live, (on) => {
     const current = editor.value
     if (!on || !current) return
-    const playing = !saved.paused.value
+    const playing = !saved.paused.value || (saved.currentTime.value === 0 && autoplay())
     current.seek(saved.currentTime.value)
     if (!playing) return
     const stop = watch(current.player, (player) => {

@@ -34,7 +34,7 @@ function timeline({ pace = 1, music = true } = {}) {
   }
 }
 
-async function open(t, { items = [video(100)], draft = null, viewport = { width: 1280, height: 760 } } = {}) {
+async function open(t, { items = [video(100)], draft = null, saving = null, viewport = { width: 1280, height: 760 } } = {}) {
   const browser = await chromium.launch()
   t.after(() => browser.close())
   const page = await browser.newPage({ viewport, colorScheme: 'dark' })
@@ -57,6 +57,7 @@ async function open(t, { items = [video(100)], draft = null, viewport = { width:
     if (path.endsWith('/draft')) return route.fulfill({ json: { edits: request.method() === 'GET' ? draft : null } })
     if (path.endsWith('/revision')) {
       calls.revisions.push(request.postDataJSON())
+      await saving
       head = video(101)
       return route.fulfill({ json: { asset_id: 1, revision_id: 101, media_id: 101, revision_number: 2 } })
     }
@@ -109,8 +110,9 @@ test('unsaved changes from the chat are there in the slideshow, and its transpor
   const { page } = await open(t, { draft: { overrides: {}, takes: {}, params: { pace: 1.5 } } })
   await expect(page.getByTestId('production-viewer')).toBeVisible()
   await expect(page.getByText('/ 0:03.0')).toBeVisible()
+  // It starts on its own, like every video here.
   const pause = page.getByTitle('Pause video')
-  if (await pause.count()) await pause.click()
+  await pause.click()
   await expect(page.getByTitle('Play video')).toBeVisible()
   await page.getByTitle('Play video').click()
   await expect(pause).toBeVisible()
@@ -130,4 +132,37 @@ test('settings of a tool that is gone keep the picture on screen', async t => {
   await expect.poll(() => page.evaluate(() => window.slideshow.toasts())).toContain('That tool is no longer available')
   assert.equal(await page.evaluate(() => window.slideshow.path()), '/')
   await expect(page.locator('video')).toHaveCount(1)
+})
+
+test('a download asked for while a version saves waits for it', async t => {
+  let finish
+  const saving = new Promise(resolve => { finish = resolve })
+  const { page, calls } = await open(t, { draft: { overrides: {}, takes: {}, params: { pace: 1.5 } }, saving })
+  await page.getByTestId('slideshow-production-save').click()
+  await expect.poll(() => calls.revisions.length).toBe(1)
+  await page.getByTestId('media-info-panel').getByRole('button', { name: /download|export/i }).first().click()
+  await page.waitForTimeout(300)
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  finish()
+  await expect(page.getByRole('dialog')).toBeVisible()
+  assert.equal(calls.revisions.length, 1)
+})
+
+test('the live picture follows the volume, and undoing the last change lets it go', async t => {
+  const { page } = await open(t)
+  const controls = page.getByTestId('slideshow-production-controls')
+  await page.evaluate(() => {
+    window.contexts = []
+    const Context = window.AudioContext
+    window.AudioContext = class extends Context { constructor() { super(); window.contexts.push(this) } createGain() { const gain = super.createGain(); this.first ??= gain; return gain } }
+  })
+  await controls.locator('[data-param="music"]').getByRole('switch').click()
+  await expect(page.getByTestId('production-viewer')).toBeVisible()
+  await page.keyboard.press('m')
+  await page.locator('button[title^="Mute/unmute"]').hover()
+  await page.locator('.volume-slider-vertical').first().evaluate(input => { input.value = '0.3'; input.dispatchEvent(new Event('input', { bubbles: true })) })
+  await expect.poll(() => page.evaluate(() => Math.round(window.contexts[0].first.gain.value * 100))).toBe(30)
+  await controls.getByRole('button', { name: 'Undo' }).click()
+  await expect(page.getByTestId('production-viewer')).toHaveCount(0)
+  await expect.poll(() => page.evaluate(() => window.contexts.map(c => c.state))).toEqual(['closed'])
 })

@@ -69,6 +69,7 @@ export class Player {
   private t0 = 0
   private c0 = 0
   private _muted = false
+  private _volume = 1
   private preview: { id: string; src: number; until?: number | null } | null = null
   private boxes = new Map<string, Rect>()
   private textShift = new Map<string, [number, number]>()
@@ -196,7 +197,14 @@ export class Player {
   get muted() { return this._muted }
   set muted(value: boolean) {
     this._muted = value
-    if (this.master) this.master.gain.value = value ? 0 : 1
+    if (this.master) this.master.gain.value = value ? 0 : this._volume
+  }
+
+  /** How loud the whole video plays, 0 to 1. */
+  get volume() { return this._volume }
+  set volume(value: number) {
+    this._volume = value
+    if (this.master) this.master.gain.value = this._muted ? 0 : value
   }
 
   // ---- editing aids --------------------------------------------------------------------
@@ -590,7 +598,7 @@ export class Player {
     const silent = this._muted || !this.playing || held || !!it.mute || it.has_audio === false
     if (v.muted !== silent) v.muted = silent
     if (!silent) {
-      const vol = clamp(dbToGain(it.volume_db || 0) * this.soundFade(it, t), 0, 1)
+      const vol = clamp(dbToGain(it.volume_db || 0) * this.soundFade(it, t), 0, 1) * this._volume
       if (Math.abs(v.volume - vol) > 0.005) v.volume = vol
     }
     if (this.playing && !held) {
