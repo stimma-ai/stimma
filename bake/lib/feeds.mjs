@@ -147,6 +147,169 @@ export function resolveArtifactUrl(prefixUrl, relativeOrAbsolute) {
   return `${base}${encoded}`
 }
 
+const RELEASE_VERSION_RE = /^(\d+)\.(\d+)\.(\d+)(?:-(canary|beta)\.(\d+))?$/
+const CHANNEL_RANK = { canary: 1, beta: 2, production: 3 }
+
+export function parseReleaseVersion(version) {
+  const m = RELEASE_VERSION_RE.exec(String(version || '').trim())
+  if (!m) return null
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    channel: m[4] || 'production',
+    pre: Number(m[5] || '0'),
+  }
+}
+
+export function compareReleaseVersions(a, b) {
+  const pa = parseReleaseVersion(a)
+  const pb = parseReleaseVersion(b)
+  if (!pa || !pb) return 0
+  for (const [va, vb] of [
+    [pa.major, pb.major],
+    [pa.minor, pb.minor],
+    [pa.patch, pb.patch],
+    [CHANNEL_RANK[pa.channel] || 0, CHANNEL_RANK[pb.channel] || 0],
+    [pa.pre, pb.pre],
+  ]) {
+    if (va !== vb) return va < vb ? -1 : 1
+  }
+  return 0
+}
+
+export function macDmgFilename(channel, version) {
+  const product = channel === 'beta' ? 'Stimma Beta' : channel === 'canary' ? 'Stimma Canary' : 'Stimma'
+  return `${product}-${version}-arm64.dmg`
+}
+
+/**
+ * Resolve a reachable strictly-older macOS installer on the same release channel.
+ *
+ * Squirrel.Mac requires the updated bundle to match the running app's
+ * CFBundleIdentifier and codesign designated requirement, so macOS upgrades
+ * cannot cross channels (ai.stimma.stimma vs .beta vs .canary).
+ */
+export async function resolveMacSameChannelBaseline({
+  channel,
+  candidateMeta,
+  baseUrl = DEFAULT_UPDATE_BASE_URL,
+  fetchImpl = fetch,
+  listGitTags = null,
+  maxCanaryLookback = 50,
+  maxTagProbes = 15,
+}) {
+  const candidateVersion = candidateMeta?.version
+  if (!candidateVersion || !parseReleaseVersion(candidateVersion)) return null
+  const prefix = `${baseUrl.replace(/\/$/, '')}/stimma/${channel}/${TARGET_SPEC['macos-arm64'].feedTarget}`
+
+  const triedUrls = new Set()
+  const prev = candidateMeta?.previous
+  const prevParsed = prev && typeof prev.version === 'string' ? parseReleaseVersion(prev.version) : null
+  if (
+    prev &&
+    prevParsed &&
+    prevParsed.channel === channel &&
+    typeof prev.url === 'string' &&
+    compareReleaseVersions(prev.version, candidateVersion) < 0
+  ) {
+    let validPrevUrl = false
+    try {
+      const prefixUrl = new URL(`${prefix}/`)
+      const prevUrl = new URL(prev.url)
+      const prevPathname = decodeURIComponent(prevUrl.pathname)
+      const expectedVersionPrefix = `${decodeURIComponent(prefixUrl.pathname)}${prev.version}/`
+      validPrevUrl =
+        prevUrl.origin === prefixUrl.origin &&
+        prevPathname.startsWith(expectedVersionPrefix) &&
+        prevPathname.toLowerCase().endsWith('.dmg')
+    } catch {
+      validPrevUrl = false
+    }
+    if (validPrevUrl) {
+      triedUrls.add(prev.url)
+      let head = null
+      try {
+        head = await headUrl(fetchImpl, prev.url)
+      } catch {
+        head = null
+      }
+      if (head?.ok && head.size > 0) {
+        const filename =
+          typeof prev.filename === 'string' && prev.filename
+            ? prev.filename
+            : macDmgFilename(channel, prev.version)
+        return {
+          version: prev.version,
+          filename,
+          url: prev.url,
+          source: 'download.json.previous',
+        }
+      }
+    }
+  }
+
+  const candidateVersions = []
+  const seen = new Set()
+  const addCandidate = (ver) => {
+    if (!ver || seen.has(ver)) return
+    if (compareReleaseVersions(ver, candidateVersion) >= 0) return
+    seen.add(ver)
+    candidateVersions.push(ver)
+  }
+
+  const parsed = parseReleaseVersion(candidateVersion)
+  if (channel === 'canary' && parsed.channel === 'canary') {
+    const floor = Math.max(1, parsed.pre - maxCanaryLookback)
+    for (let n = parsed.pre - 1; n >= floor; n -= 1) {
+      addCandidate(`${parsed.major}.${parsed.minor}.${parsed.patch}-canary.${n}`)
+    }
+  } else if (channel === 'beta' || channel === 'production') {
+    if (channel === 'beta' && parsed.channel === 'beta') {
+      for (let n = parsed.pre - 1; n >= 1; n -= 1) {
+        addCandidate(`${parsed.major}.${parsed.minor}.${parsed.patch}-beta.${n}`)
+      }
+    }
+    const rawTags = typeof listGitTags === 'function' ? await listGitTags() : []
+    const tagRe = channel === 'beta' ? /^v(\d+\.\d+\.\d+-beta\.\d+)$/ : /^v(\d+\.\d+\.\d+)$/
+    const tagVersions = []
+    for (const tag of rawTags || []) {
+      const m = tagRe.exec(String(tag || '').trim())
+      if (m && compareReleaseVersions(m[1], candidateVersion) < 0) {
+        tagVersions.push(m[1])
+      }
+    }
+    tagVersions.sort((a, b) => compareReleaseVersions(b, a))
+    for (const ver of tagVersions.slice(0, maxTagProbes)) {
+      addCandidate(ver)
+    }
+    candidateVersions.sort((a, b) => compareReleaseVersions(b, a))
+  }
+
+  for (const ver of candidateVersions) {
+    const filename = macDmgFilename(channel, ver)
+    const url = resolveArtifactUrl(prefix, `${ver}/${filename}`)
+    if (triedUrls.has(url)) continue
+    triedUrls.add(url)
+    let head = null
+    try {
+      head = await headUrl(fetchImpl, url)
+    } catch {
+      continue
+    }
+    if (head.ok && head.size > 0) {
+      return {
+        version: ver,
+        filename,
+        url,
+        source: channel === 'canary' ? 'r2-canary-probe' : 'git-tag-probe',
+      }
+    }
+  }
+
+  return null
+}
+
 async function fetchText(fetchImpl, url) {
   const response = await fetchImpl(url, { redirect: 'follow' })
   if (!response.ok) {

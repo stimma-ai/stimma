@@ -551,18 +551,94 @@ jobs:
           # manifests always describe the same candidate version.
           aws s3 cp "$LATEST_MAC_YML" "s3://${BUCKET}/${PLATFORM_PREFIX}/latest-mac.yml" --content-type text/yaml --cache-control "no-cache" --endpoint-url "$R2_S3_ENDPOINT"
 
-          cat > download.json <<JSON
-          {
-            "version": "${VERSION}",
-            "channel": "${CHANNEL}",
-            "platform": "darwin-aarch64",
-            "filename": "${DMG_BASENAME}",
-            "url": "${DOWNLOAD_URL}",
-            "size": ${DOWNLOAD_SIZE},
-            "sha256": "${DOWNLOAD_SHA256}",
-            "pub_date": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          EXISTING_DOWNLOAD="existing-download.json"
+          set +e
+          aws s3 cp "s3://${BUCKET}/stimma/${CHANNEL}/darwin-aarch64/download.json" "$EXISTING_DOWNLOAD" --endpoint-url "$R2_S3_ENDPOINT"
+          existing_dl_code=$?
+          set -e
+          if [ "$existing_dl_code" -ne 0 ]; then
+            rm -f "$EXISTING_DOWNLOAD"
+          fi
+
+          VERSION="$VERSION" CHANNEL="$CHANNEL" DMG_BASENAME="$DMG_BASENAME" DOWNLOAD_URL="$DOWNLOAD_URL" \
+            DOWNLOAD_SIZE="$DOWNLOAD_SIZE" DOWNLOAD_SHA256="$DOWNLOAD_SHA256" \
+            EXISTING_DOWNLOAD="$EXISTING_DOWNLOAD" BUCKET="$BUCKET" R2_S3_ENDPOINT="$R2_S3_ENDPOINT" \
+            python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import re
+          import subprocess
+          from urllib.parse import unquote, urlsplit
+
+          def version_key(version: str):
+              m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:-(?:(canary|beta)\.)?(\d+))?$", str(version or ""))
+              if not m:
+                  return None
+              core = tuple(int(m.group(i)) for i in range(1, 4))
+              ch = m.group(4) or os.environ["CHANNEL"]
+              n = int(m.group(5) or 0)
+              rank = {"canary": 1, "beta": 2, "production": 3}.get(ch, 0)
+              return (*core, rank, n)
+
+          candidate = os.environ["VERSION"]
+          channel = os.environ["CHANNEL"]
+          cand_key = version_key(candidate)
+          prefix = f"stimma/{channel}/darwin-aarch64/"
+
+          previous = None
+          existing_path = os.environ["EXISTING_DOWNLOAD"]
+          if os.path.exists(existing_path):
+              try:
+                  with open(existing_path, encoding="utf-8") as fh:
+                      existing = json.load(fh)
+                  prev_src = None
+                  ex_key = version_key(existing.get("version"))
+                  if cand_key and ex_key and ex_key < cand_key:
+                      prev_src = existing
+                  elif existing.get("version") == candidate and isinstance(existing.get("previous"), dict):
+                      p = existing["previous"]
+                      p_key = version_key(p.get("version"))
+                      if cand_key and p_key and p_key < cand_key:
+                          prev_src = p
+                  if prev_src and isinstance(prev_src.get("url"), str) and isinstance(prev_src.get("filename"), str):
+                      prev_key = unquote(urlsplit(prev_src["url"]).path).lstrip("/")
+                      if prev_key.startswith(prefix):
+                          head = subprocess.run(
+                              [
+                                  "aws", "s3api", "head-object",
+                                  "--bucket", os.environ["BUCKET"],
+                                  "--key", prev_key,
+                                  "--endpoint-url", os.environ["R2_S3_ENDPOINT"],
+                              ],
+                              stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL,
+                          )
+                          if head.returncode == 0:
+                              previous = {
+                                  "version": prev_src["version"],
+                                  "filename": prev_src["filename"],
+                                  "url": prev_src["url"],
+                              }
+              except Exception as exc:
+                  print(f"Skipping previous download pointer: {exc}")
+
+          payload = {
+              "version": candidate,
+              "channel": channel,
+              "platform": "darwin-aarch64",
+              "filename": os.environ["DMG_BASENAME"],
+              "url": os.environ["DOWNLOAD_URL"],
+              "size": int(os.environ["DOWNLOAD_SIZE"]),
+              "sha256": os.environ["DOWNLOAD_SHA256"],
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
           }
-          JSON
+          if previous:
+              payload["previous"] = previous
+          with open("download.json", "w", encoding="utf-8") as fh:
+              json.dump(payload, fh, indent=2)
+              fh.write("\n")
+          PY
 
           aws s3 cp download.json "s3://${BUCKET}/stimma/${CHANNEL}/darwin-aarch64/download.json" --content-type application/json --cache-control "no-cache" --endpoint-url "$R2_S3_ENDPOINT"
 

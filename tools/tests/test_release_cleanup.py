@@ -114,6 +114,26 @@ class RetentionTests(unittest.TestCase):
         old = obj(prefix + 'Stimma Beta-1.0.1-beta.1-arm64.dmg')
         self.assertEqual(plan(current + [old], [latest('beta', 5, 'darwin-aarch64')]), [old])
 
+    def test_download_manifest_previous_pointer_protects_prior_macos_baseline(self):
+        prefix = 'stimma/beta/darwin-aarch64/'
+        current = obj(prefix + '1.0.2-beta.1/Stimma Beta-1.0.2-beta.1-arm64.dmg')
+        prev = obj(prefix + '1.0.1-beta.5/Stimma Beta-1.0.1-beta.5-arm64.dmg')
+        older = obj(prefix + '1.0.1-beta.4/Stimma Beta-1.0.1-beta.4-arm64.dmg')
+        latest_feed = (prefix + 'latest.json', {'etag': '"l"', 'manifest': {
+            'version': '1.0.2-beta.1',
+            'platforms': {'darwin-aarch64': {'url': f'https://updates.example/{current["Key"]}'}},
+        }})
+        download_feed = (prefix + 'download.json', {'etag': '"d"', 'manifest': {
+            'version': '1.0.2-beta.1',
+            'url': f'https://updates.example/{current["Key"]}',
+            'previous': {
+                'version': '1.0.1-beta.5',
+                'filename': 'Stimma Beta-1.0.1-beta.5-arm64.dmg',
+                'url': f'https://updates.example/{prev["Key"]}',
+            },
+        }})
+        self.assertEqual(plan([current, prev, older], [latest_feed, download_feed]), [older])
+
     def test_unknown_keys_preserved_and_missing_or_broken_feeds_abort(self):
         unknown = obj('stimma/canary/linux-x86_64/keep-me.txt')
         self.assertEqual(plan([unknown], []), [])

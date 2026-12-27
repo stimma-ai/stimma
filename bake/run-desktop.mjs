@@ -16,7 +16,12 @@ import path from 'node:path'
 import { execSync, spawn, spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
-import { DEFAULT_UPDATE_BASE_URL, TARGET_SPEC } from './lib/feeds.mjs'
+import { DEFAULT_UPDATE_BASE_URL, resolveMacSameChannelBaseline, TARGET_SPEC } from './lib/feeds.mjs'
+import {
+  formatChildDiagnostics,
+  readMacShipItDiagnostics,
+  snapshotMacShipItOffsets,
+} from './lib/diagnostics.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '..')
@@ -62,12 +67,18 @@ const started = Date.now()
 const runId = `bake-${process.pid}-${Date.now()}`
 const checks = []
 let scratch = ''
+let preserveScratch = false
+let activeMacShipItBundleId = null
 
 function sanitizeDetail(text) {
   let out = String(text ?? '')
   const home = os.homedir()
   if (scratch) out = out.split(scratch).join('<scratch>')
-  if (home) out = out.split(home).join('<home>')
+  if (home) {
+    out = out.split(home).join('<home>')
+    const encodedHome = encodeURI(home)
+    if (encodedHome !== home) out = out.split(encodedHome).join('<home>')
+  }
   return out
 }
 
@@ -211,9 +222,11 @@ function installArtifact(artifactPath, installDir, ch) {
     const bundleDest = path.join(installDir, appName)
     runCmd('ditto', [path.join(mountPoint, appName), bundleDest])
     const execName = runCmd('defaults', ['read', path.join(bundleDest, 'Contents', 'Info.plist'), 'CFBundleExecutable']).stdout.trim()
+    const bundleId = runCmd('defaults', ['read', path.join(bundleDest, 'Contents', 'Info.plist'), 'CFBundleIdentifier'], { allowFailure: true }).stdout.trim()
     return {
       binary: path.join(bundleDest, 'Contents', 'MacOS', execName),
       bundle: bundleDest,
+      bundleId: bundleId || null,
       root: installDir,
       appUpdateYml: path.join(bundleDest, 'Contents', 'Resources', 'app-update.yml'),
       channel: ch,
@@ -724,6 +737,48 @@ async function runUiCdpSmoke(cdpPort, expectedVer, stageName) {
   }
 }
 
+function listRepoReleaseTags() {
+  const tags = new Set()
+  const local = runCmd('git', ['tag', '--list', 'v*'], { cwd: REPO_ROOT, allowFailure: true })
+  if (local.status === 0) {
+    for (const line of local.stdout.split(/\r?\n/)) {
+      const t = line.trim()
+      if (t) tags.add(t)
+    }
+  }
+  const remote = runCmd('git', ['ls-remote', '--tags', '--refs', 'origin', 'refs/tags/v*'], {
+    cwd: REPO_ROOT,
+    allowFailure: true,
+  })
+  if (remote.status === 0) {
+    for (const line of remote.stdout.split(/\r?\n/)) {
+      const m = /\brefs\/tags\/(v\S+)$/.exec(line.trim())
+      if (m) tags.add(m[1])
+    }
+  }
+  return [...tags]
+}
+
+function isMacShipItRunning(bundleId) {
+  if (platform !== 'macos-arm64' || !bundleId) return false
+  const res = runCmd('ps', ['-axo', 'args='], { allowFailure: true })
+  // Fail closed: if process inspection fails, assume ShipIt may still be active
+  // rather than proceeding with cleanup or scratch deletion.
+  if (res.status !== 0) return true
+  const needle = `${bundleId}.ShipIt`
+  return res.stdout.split(/\r?\n/).some((line) => line.includes('ShipIt') && line.includes(needle))
+}
+
+async function waitForMacShipItIdle(bundleId, timeoutMs = 30_000) {
+  if (platform !== 'macos-arm64' || !bundleId) return true
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (!isMacShipItRunning(bundleId)) return true
+    await new Promise((r) => setTimeout(r, 500))
+  }
+  return false
+}
+
 function attachOutputCapture(child) {
   const cap = { stdout: '', stderr: '' }
   const append = (key, chunk) => {
@@ -733,24 +788,6 @@ function attachOutputCapture(child) {
   child.stderr?.on('data', (chunk) => append('stderr', chunk))
   child._bakeOutput = cap
   return child
-}
-
-function formatChildDiagnostics(child, shellLogPath) {
-  const parts = []
-  if (fs.existsSync(shellLogPath)) {
-    const tail = fs.readFileSync(shellLogPath, 'utf8').slice(-1500).trim()
-    if (tail) parts.push(`shellLog:\n${tail}`)
-  } else {
-    parts.push('(no shell log)')
-  }
-  if (child?.exitCode !== null && child?.exitCode !== undefined) {
-    parts.push(`exitCode=${child.exitCode}`)
-  }
-  const stderr = child?._bakeOutput?.stderr?.trim()
-  const stdout = child?._bakeOutput?.stdout?.trim()
-  if (stderr) parts.push(`stderr:\n${stderr.slice(-1500)}`)
-  if (stdout) parts.push(`stdout:\n${stdout.slice(-1000)}`)
-  return parts.join('\n')
 }
 
 function launchPackaged(binary, dataDir, cacheDir, homeDir, sandboxName, cdpPort) {
@@ -994,24 +1031,57 @@ try {
     }
 
     let priorMeta = null
+    let effectiveFromChannel = fromChannel
+    let baselineNote = ''
     if (preUpgradeReady) {
-      try {
-        priorMeta = await fetchJson(`${baseUrl.replace(/\/$/, '')}/stimma/${fromChannel}/${spec.feedTarget}/download.json`)
-      } catch (err) {
-        record('update', `resolve ${fromChannel} baseline installer`, 'fail', String(err?.message || err))
+      if (platform === 'macos-arm64') {
+        // Squirrel.Mac locates and verifies updates by matching the running app's
+        // CFBundleIdentifier and codesign designated requirement, which differ per
+        // channel (ai.stimma.stimma vs .beta vs .canary). Always exercise a real
+        // same-channel prior -> candidate upgrade on macOS.
+        effectiveFromChannel = channel
+        try {
+          priorMeta = await resolveMacSameChannelBaseline({
+            channel,
+            candidateMeta: dlMeta,
+            baseUrl,
+            listGitTags: listRepoReleaseTags,
+          })
+          if (!priorMeta) {
+            record(
+              'update',
+              `resolve ${channel} same-channel macOS baseline installer`,
+              'fail',
+              `no reachable strictly-older ${channel} macOS DMG found before ${dlMeta.version}`,
+            )
+          } else {
+            baselineNote =
+              fromChannel !== channel
+                ? `same-channel macOS baseline (${priorMeta.source}; requested from_channel=${fromChannel})`
+                : `same-channel macOS baseline (${priorMeta.source})`
+          }
+        } catch (err) {
+          record('update', `resolve ${channel} same-channel macOS baseline installer`, 'fail', String(err?.message || err))
+        }
+      } else {
+        try {
+          priorMeta = await fetchJson(`${baseUrl.replace(/\/$/, '')}/stimma/${fromChannel}/${spec.feedTarget}/download.json`)
+        } catch (err) {
+          record('update', `resolve ${fromChannel} baseline installer`, 'fail', String(err?.message || err))
+        }
       }
     }
 
     if (priorMeta && priorMeta.version === dlMeta.version) {
-      record('update', `${fromChannel} -> ${channel} upgrade`, 'fail', `baseline and candidate have same version (${dlMeta.version})`)
+      record('update', `${effectiveFromChannel} -> ${channel} upgrade`, 'fail', `baseline and candidate have same version (${dlMeta.version})`)
     } else if (priorMeta) {
       const priorPath = path.join(scratch, `prior-${priorMeta.filename}`)
       await downloadFile(priorMeta.url, priorPath)
       const priorDir = path.join(scratch, 'prior-app')
-      const priorInstalled = installArtifact(priorPath, priorDir, fromChannel)
+      const priorInstalled = installArtifact(priorPath, priorDir, effectiveFromChannel)
       installedEntries.push(priorInstalled)
 
-      const needsOverride = fromChannel !== channel
+      const needsOverride = effectiveFromChannel !== channel
       const supportsOverride = !needsOverride || probeOverrideSeam(priorInstalled, scratch)
 
       if (needsOverride && !supportsOverride) {
@@ -1019,7 +1089,7 @@ try {
           'update',
           'cross-channel upgrade requires update-feed-override.txt seam',
           'fail',
-          `prior release ${priorMeta.version} (${fromChannel}) predates update-feed-override.txt seam`,
+          `prior release ${priorMeta.version} (${effectiveFromChannel}) predates update-feed-override.txt seam`,
         )
       } else {
         const updDataDir = path.join(scratch, 'upd-data')
@@ -1032,9 +1102,9 @@ try {
           fs.writeFileSync(path.join(updDataDir, 'update-feed-override.txt'), `${channel}\n`)
         }
 
-        // Seed a sentinel file in a peer channel distinct from BOTH fromChannel and channel.
+        // Seed a sentinel file in a peer channel distinct from BOTH effectiveFromChannel and channel.
         const peerChannel =
-          ['production', 'beta', 'canary'].find((c) => c !== fromChannel && c !== channel) || 'debug'
+          ['production', 'beta', 'canary'].find((c) => c !== effectiveFromChannel && c !== channel) || 'debug'
         const osCacheBase = platform.startsWith('linux-')
           ? path.join(updHomeDir, '.cache')
           : process.platform === 'win32'
@@ -1046,6 +1116,14 @@ try {
         const peerSentinel = path.join(peerPendingDir, `bake-sentinel-${runId}.txt`)
         fs.writeFileSync(peerSentinel, sentinelToken)
 
+        // Snapshot macOS ShipIt logs before launch so diagnostics only include this run.
+        // Foundation's NSCachesDirectory uses getpwuid (real home) rather than $HOME.
+        activeMacShipItBundleId = platform === 'macos-arm64' ? priorInstalled.bundleId : null
+        const shipItOffsets =
+          platform === 'macos-arm64'
+            ? snapshotMacShipItOffsets(priorInstalled.bundleId, [os.homedir(), updHomeDir])
+            : null
+
         const updPort = await getFreePort()
         const updLog = path.join(updDataDir, 'Logs', 'Stimma-shell.log')
         const child = launchPackaged(priorInstalled.binary, updDataDir, updCacheDir, updHomeDir, `${runId}-upd`, updPort)
@@ -1055,7 +1133,9 @@ try {
         let browser
         try {
           const readyLog = await waitForLog(updLog, 'Health check response: 200', child, 120_000)
-          if (!readyLog) throw new Error('Prior release failed to boot before update')
+          if (!readyLog) {
+            throw new Error('Prior release failed to boot before update')
+          }
 
           const conn = await connectCdp(updPort)
           browser = conn.browser
@@ -1067,7 +1147,15 @@ try {
 
           const pill = page.locator('[data-update-controls] button').first()
           const pillVisible = await pill.isVisible().catch(() => false)
-          if (pillVisible) {
+          const pillLabel = pillVisible
+            ? ((await pill.getAttribute('aria-label').catch(() => '')) ||
+                (await pill.innerText().catch(() => '')) ||
+                '').trim()
+            : ''
+          // Clicking the pill while it shows "Updating …" only opens Settings
+          // instead of triggering download/relaunch; only click when actionable.
+          const pillActionable = pillVisible && /^Update\b/i.test(pillLabel) && !pillLabel.includes('…')
+          if (pillActionable) {
             await pill.click()
           } else {
             const found = await page.evaluate(async () => {
@@ -1119,17 +1207,22 @@ try {
           if (onDiskVer !== dlMeta.version) {
             throw new Error(`On-disk version after update is ${onDiskVer}, expected ${dlMeta.version}`)
           }
-          record('update', `on-disk binary replaced (${priorMeta.version} -> ${dlMeta.version})`, 'pass')
+          record('update', `on-disk binary replaced (${priorMeta.version} -> ${dlMeta.version})`, 'pass', baselineNote)
 
-          // On macOS, cross-channel bundle swaps can change CFBundleExecutable (e.g. Stimma -> Stimma Beta).
+          // On macOS, wait for ShipIt to finish post-swap launch/cleanup and refresh CFBundleExecutable.
           if (platform === 'macos-arm64') {
+            const shipItIdle = await waitForMacShipItIdle(priorInstalled.bundleId)
+            if (!shipItIdle) {
+              preserveScratch = true
+              throw new Error(`macOS ShipIt (${priorInstalled.bundleId}.ShipIt) did not exit before timeout`)
+            }
             refreshMacBundleExecutable(targetInstalled)
           }
 
           // On Windows, NSIS replaces the main EXE before finishing portable backend
           // extraction; wait for the pending installer process to exit before relaunching.
           if (process.platform === 'win32') {
-            const cacheDirs = [...new Set([expectedCacheDirName(fromChannel), expectedCacheDirName(channel)])]
+            const cacheDirs = [...new Set([expectedCacheDirName(effectiveFromChannel), expectedCacheDirName(channel)])]
             const extractDeadline = Date.now() + 180_000
             let updaterState = isWindowsUpdaterRunning(cacheDirs)
             while (Date.now() < extractDeadline && updaterState.ok && updaterState.running) {
@@ -1172,16 +1265,12 @@ try {
 
           const postPortLog = await waitForLog(updLog, 'Detected port:', relaunchedChild, 120_000, postOffset)
           if (!postPortLog) {
-            throw new Error(
-              `Updated candidate failed to start backend after relaunch\n${formatChildDiagnostics(relaunchedChild, updLog)}`,
-            )
+            throw new Error('Updated candidate failed to start backend after relaunch')
           }
           const postBackendPort = Number(postPortLog.match(/Detected port: (\d+)/)?.[1] || '0')
           const postHealthLog = await waitForLog(updLog, 'Health check response: 200', relaunchedChild, 120_000, postOffset)
           if (!postHealthLog) {
-            throw new Error(
-              `Updated candidate renderer health check did not return 200\n${formatChildDiagnostics(relaunchedChild, updLog)}`,
-            )
+            throw new Error('Updated candidate renderer health check did not return 200')
           }
 
           await runUiCdpSmoke(postCdpPort, dlMeta.version, 'update')
@@ -1189,7 +1278,20 @@ try {
             await verifyMigratedProfilesAndApi(updDataDir, postBackendPort, 'update')
           }
         } catch (err) {
-          record('update', `upgrade ${priorMeta.version} -> ${dlMeta.version}`, 'fail', String(err?.message || err))
+          const baseMessage = String(err?.message || err)
+          let diag = ''
+          try {
+            const shipItLog = shipItOffsets ? readMacShipItDiagnostics(shipItOffsets) : ''
+            diag = formatChildDiagnostics(relaunchedChild || child, updLog, { shipItLog })
+          } catch {
+            // Preserve the original failure message if diagnostic capture throws.
+          }
+          record(
+            'update',
+            `upgrade ${priorMeta.version} -> ${dlMeta.version}`,
+            'fail',
+            diag ? `${baseMessage}\n${diag}` : baseMessage,
+          )
         } finally {
           await browser?.close().catch(() => {})
           if (relaunchedChild) {
@@ -1214,10 +1316,12 @@ try {
     }
   }
   unmountUnder(scratch)
-  try {
-    fs.rmSync(scratch, { recursive: true, force: true })
-  } catch {
-    // never let cleanup suppress results.json output
+  if (!preserveScratch && !isMacShipItRunning(activeMacShipItBundleId)) {
+    try {
+      fs.rmSync(scratch, { recursive: true, force: true })
+    } catch {
+      // never let cleanup suppress results.json output
+    }
   }
 }
 
