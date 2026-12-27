@@ -60,6 +60,7 @@ async def test_a_plain_question_adds_no_message(db_session, extra):
 @pytest.mark.parametrize("said,messages", [
     (("assistant_message", "Here's the script:\n\n> **Okay, let's talk about it.**\n>\n> People stare. I stare back."), 1),
     (("assistant_message", "Here's the script."), 2),
+    (("assistant_message", SCRIPT.replace("stare back.", "stare back!")), 2),
     (("user_message", SCRIPT), 2),
 ])
 async def test_text_the_agent_just_wrote_is_not_shown_twice(db_session, said, messages):
@@ -102,10 +103,23 @@ async def test_text_only_a_delegated_task_wrote_is_still_shown(db_session):
         assert not await _already_shown(session, chat.id, SCRIPT)
 
 
-async def test_deleting_an_open_question_ends_its_pause(client, db_session):
+async def test_a_branch_made_at_the_script_still_tells_the_model_about_it(db_session):
+    from agent.v2.conversation import _items_to_messages
+
     chat_id = await _ask(db_session, {"question": "Go ahead?", "content": SCRIPT})
-    first = (await _items(db_session, chat_id))[0]
-    assert (await client.post(f"/api/chats/{chat_id}/items/{first.id}/delete-from-here")).status_code == 200
+    message = (await _items(db_session, chat_id))[0]
+    assert _items_to_messages([message], "system")[-1] == {"role": "assistant", "content": SCRIPT}
+
+
+@pytest.mark.parametrize("whole_tail", [True, False])
+async def test_deleting_an_open_question_ends_its_pause(client, db_session, whole_tail):
+    chat_id = await _ask(db_session, {"question": "Go ahead?", "content": SCRIPT})
+    message, _, card = await _items(db_session, chat_id)
+    if whole_tail:
+        response = await client.post(f"/api/chats/{chat_id}/items/{message.id}/delete-from-here")
+    else:
+        response = await client.delete(f"/api/chats/items/{card.id}")
+    assert response.status_code == 200, response.text
     status = (await client.get(f"/api/chats/{chat_id}/plan-status")).json()
     assert (status["has_plan"], status["hitl_paused"]) == (False, False)
 
