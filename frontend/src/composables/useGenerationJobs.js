@@ -1,4 +1,3 @@
-import { estimateTimeLeft, nextProgressAnchor } from '../utils/runTime'
 import { isVersionJob } from './useSaveAsVersion'
 import { mobileRecoveryEnabled } from './useMobileRecovery.js'
 import { sharedRead } from '../utils/sharedRead.js'
@@ -535,8 +534,6 @@ export function useGenerationJobs(options = {}) {
 
     const prev = jobProgress.value[job_id]
     const previewUrl = prev?.previewUrl || null
-    const now = Date.now()
-    const anchor = nextProgressAnchor(prev, progress, now)
     // Progress/stage apply immediately; the frame swaps in only once decoded.
     jobProgress.value = {
       ...jobProgress.value,
@@ -544,8 +541,6 @@ export function useGenerationJobs(options = {}) {
         progress,
         stage,
         previewUrl,
-        anchor,
-        timeLeft: estimateTimeLeft(anchor, progress, now),
       },
     }
 
