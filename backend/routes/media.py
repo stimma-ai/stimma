@@ -906,6 +906,70 @@ async def check_media_existence(
     return {"existing_ids": existing_ids, "missing_ids": missing_ids}
 
 
+class BatchGetMediaRequest(BaseModel):
+    media_ids: List[int] = Field(default_factory=list)
+    include_trashed: bool = False
+
+
+@router.post("/api/media/batch-get")
+async def batch_get_media_items(
+    request: BatchGetMediaRequest,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Fetch multiple media items in one query, mirroring GET /api/media/{media_id}."""
+    unique_ids = list(dict.fromkeys(int(mid) for mid in request.media_ids if mid is not None))
+    if not unique_ids:
+        return {"items": {}}
+
+    from utils.sql_chunks import sql_in_chunks
+
+    fetched: list[MediaItem] = []
+    for chunk in sql_in_chunks(unique_ids):
+        query = select(MediaItem).where(
+            MediaItem.id.in_(chunk),
+            MediaItem.ephemeral_run_id.is_(None),
+            MediaItem.deletion_pending_at.is_(None),
+        )
+        if not request.include_trashed:
+            query = query.where(
+                MediaItem.deleted_at.is_(None),
+                not_due_for_autodelete(),
+            )
+        result = await session.execute(query)
+        fetched.extend(result.scalars().all())
+
+    if not fetched:
+        return {"items": {}}
+
+    projections = await media_compatibility_projections(session, fetched)
+    visible: list[dict] = []
+    for item_dict in projections:
+        if (
+            item_dict.get("asset_state") is not None
+            and item_dict["asset_state"] != "active"
+            and not request.include_trashed
+        ):
+            continue
+        visible.append(item_dict)
+
+    if not visible:
+        return {"items": {}}
+
+    from media_sidecars import companions_for_media_batch
+    from core.profile_context import get_current_profile
+
+    visible_ids = [item_dict["id"] for item_dict in visible]
+    sidecars_by_media = await companions_for_media_batch(
+        session, visible_ids, get_current_profile(), include_paths=False
+    )
+    items_by_id = {}
+    for item_dict in visible:
+        item_dict["sidecars"] = sidecars_by_media.get(item_dict["id"], [])
+        items_by_id[str(item_dict["id"])] = MediaItemResponse(**item_dict)
+
+    return {"items": items_by_id}
+
+
 @router.get("/api/media/{media_id}", response_model=MediaItemResponse)
 async def get_media_item(
     media_id: int,

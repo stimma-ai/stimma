@@ -1,6 +1,6 @@
 import axios from 'axios'
 import { getCurrentProfileId, getCurrentDbGuid } from './useProfile'
-import { getApiBase } from '../apiConfig'
+import { getApiBase, getMediaApiBase } from '../apiConfig'
 import { getCachedPin } from './usePinLock'
 import { useDesktopDownload } from './useDesktopDownload'
 import { useTheme } from './useTheme'
@@ -11,6 +11,10 @@ import { isRemoteBackend } from './useImageDelivery'
 // Use dynamic API base - will be '/api' in dev, 'http://127.0.0.1:PORT/api' in Tauri
 function getAPIBase() {
   return getApiBase()
+}
+
+function getMediaBase() {
+  return getMediaApiBase()
 }
 
 export function useMediaApi() {
@@ -31,6 +35,71 @@ export function useMediaApi() {
     }
     const response = await axios.get(`${getAPIBase()}/media/${id}`, { params })
     return response.data
+  }
+
+  /**
+   * Fetch multiple media items in one HTTP call. Returns a Map<number, item>
+   * for items that exist. Falls back to individual GETs when talking to an
+   * older remote backend or mock that does not serve POST /api/media/batch-get.
+   */
+  async function getMediaItemsBatch(ids, options = {}) {
+    const uniqueIds = [...new Set((ids || []).map(Number).filter(id => Number.isFinite(id) && id > 0))]
+    const result = new Map()
+    if (!uniqueIds.length) return result
+
+    const includeTrashed = Boolean(options.includeTrashed)
+    // Bounded fallback when talking to an older remote backend that predates
+    // POST /api/media/batch-get. Only 404 means missing; transient errors
+    // propagate so callers retry rather than caching a page of placeholders.
+    const fallbackOneByOne = async (batchIds) => {
+      const CONCURRENCY = 6
+      let cursor = 0
+      const workers = Array.from({ length: Math.min(CONCURRENCY, batchIds.length) }, async () => {
+        while (cursor < batchIds.length) {
+          const id = batchIds[cursor++]
+          try {
+            const item = await getMediaItem(id, { includeTrashed })
+            if (item) result.set(id, item)
+          } catch (err) {
+            if (err?.response?.status === 404) continue
+            throw err
+          }
+        }
+      })
+      await Promise.all(workers)
+    }
+
+    const CHUNK = 100
+    for (let i = 0; i < uniqueIds.length; i += CHUNK) {
+      const chunk = uniqueIds.slice(i, i + CHUNK)
+      let needsFallback = false
+      try {
+        const response = await axios.post(`${getAPIBase()}/media/batch-get`, {
+          media_ids: chunk,
+          include_trashed: includeTrashed,
+        })
+        const items = response?.data?.items
+        if (items && typeof items === 'object' && !Array.isArray(items)) {
+          for (const [rawId, item] of Object.entries(items)) {
+            const numId = Number(rawId)
+            if (item && Number.isFinite(numId)) result.set(numId, item)
+          }
+        } else {
+          needsFallback = true
+        }
+      } catch (error) {
+        const status = error?.response?.status
+        if (status === 404 || status === 405 || status === 501) {
+          needsFallback = true
+        } else {
+          throw error
+        }
+      }
+      if (needsFallback) {
+        await fallbackOneByOne(chunk)
+      }
+    }
+    return result
   }
 
   async function findMediaIndex(mediaId, params) {
@@ -98,9 +167,9 @@ export function useMediaApi() {
       urlParams.append('theme', resolvedTheme.value)
       const params = `?${urlParams.toString()}`
       if (isMediaId) {
-        return withPin(`${getAPIBase()}/db/${dbGuid}/media/${fileHashOrMediaId}/thumbnail${params}`)
+        return withPin(`${getMediaBase()}/db/${dbGuid}/media/${fileHashOrMediaId}/thumbnail${params}`)
       }
-      return withPin(`${getAPIBase()}/db/${dbGuid}/thumbnail/${fileHashOrMediaId}${params}`)
+      return withPin(`${getMediaBase()}/db/${dbGuid}/thumbnail/${fileHashOrMediaId}${params}`)
     }
     // Fallback to old format if db_guid not yet loaded
     const profileId = getCurrentProfileId()
@@ -113,9 +182,9 @@ export function useMediaApi() {
     if (mode !== 'crop') urlParams.append('mode', mode)
     urlParams.append('theme', resolvedTheme.value)
     if (isMediaId) {
-      return withPin(`${getAPIBase()}/media/${fileHashOrMediaId}/thumbnail?${urlParams.toString()}`)
+      return withPin(`${getMediaBase()}/media/${fileHashOrMediaId}/thumbnail?${urlParams.toString()}`)
     }
-    return withPin(`${getAPIBase()}/thumbnail/${fileHashOrMediaId}?${urlParams.toString()}`)
+    return withPin(`${getMediaBase()}/thumbnail/${fileHashOrMediaId}?${urlParams.toString()}`)
   }
 
   function getMediaFileUrl(fileHashOrMediaId) {
@@ -125,16 +194,16 @@ export function useMediaApi() {
     if (dbGuid) {
       // New db_guid URL format (globally unique, cache-safe)
       if (isMediaId) {
-        return withPin(withCacheVersion(`${getAPIBase()}/db/${dbGuid}/media/${fileHashOrMediaId}/file`))
+        return withPin(withCacheVersion(`${getMediaBase()}/db/${dbGuid}/media/${fileHashOrMediaId}/file`))
       }
-      return withPin(withCacheVersion(`${getAPIBase()}/db/${dbGuid}/media/by-hash/${fileHashOrMediaId}/file`))
+      return withPin(withCacheVersion(`${getMediaBase()}/db/${dbGuid}/media/by-hash/${fileHashOrMediaId}/file`))
     }
     // Fallback to old format if db_guid not yet loaded
     const profileId = getCurrentProfileId()
     if (isMediaId) {
-      return withPin(withCacheVersion(`${getAPIBase()}/media/${fileHashOrMediaId}/file?profile=${profileId}`))
+      return withPin(withCacheVersion(`${getMediaBase()}/media/${fileHashOrMediaId}/file?profile=${profileId}`))
     }
-    return withPin(withCacheVersion(`${getAPIBase()}/media/by-hash/${fileHashOrMediaId}/file?profile=${profileId}`))
+    return withPin(withCacheVersion(`${getMediaBase()}/media/by-hash/${fileHashOrMediaId}/file?profile=${profileId}`))
   }
 
   // A named delivery variant ('screen' | 'full') of an image, by hash. The
@@ -144,8 +213,8 @@ export function useMediaApi() {
   function getImageVariantUrl(fileHash, tier) {
     const dbGuid = getCurrentDbGuid()
     const version = `v=${IMAGE_VARIANT_URL_VERSION}&cv=${MEDIA_CACHE_POLICY_VERSION}`
-    if (dbGuid) return withPin(`${getAPIBase()}/db/${dbGuid}/media/by-hash/${fileHash}/variant/${tier}?${version}`)
-    return withPin(`${getAPIBase()}/media/by-hash/${fileHash}/variant/${tier}?profile=${getCurrentProfileId()}&${version}`)
+    if (dbGuid) return withPin(`${getMediaBase()}/db/${dbGuid}/media/by-hash/${fileHash}/variant/${tier}?${version}`)
+    return withPin(`${getMediaBase()}/media/by-hash/${fileHash}/variant/${tier}?profile=${getCurrentProfileId()}&${version}`)
   }
 
   /**
@@ -171,29 +240,29 @@ export function useMediaApi() {
   function getSvgDocumentUrl(mediaId) {
     const dbGuid = getCurrentDbGuid()
     if (dbGuid) {
-      return withPin(withCacheVersion(`${getAPIBase()}/db/${dbGuid}/media/${mediaId}/svg`))
+      return withPin(withCacheVersion(`${getMediaBase()}/db/${dbGuid}/media/${mediaId}/svg`))
     }
-    return withPin(withCacheVersion(`${getAPIBase()}/media/${mediaId}/svg?profile=${getCurrentProfileId()}`))
+    return withPin(withCacheVersion(`${getMediaBase()}/media/${mediaId}/svg?profile=${getCurrentProfileId()}`))
   }
 
   function getMseLoopUrls(fileHash) {
     const dbGuid = getCurrentDbGuid()
     if (dbGuid) {
-      const base = `${getAPIBase()}/db/${dbGuid}/media/by-hash/${fileHash}/mse-loop`
+      const base = `${getMediaBase()}/db/${dbGuid}/media/by-hash/${fileHash}/mse-loop`
       // The playback URL's query rides into its HLS playlists and parts.
       return {
         manifest: withPin(withCacheVersion(base)),
-        playback: withPin(withCacheVersion(`${getAPIBase()}/db/${dbGuid}/media/by-hash/${fileHash}/playback`)),
+        playback: withPin(withCacheVersion(`${getMediaBase()}/db/${dbGuid}/media/by-hash/${fileHash}/playback`)),
         init: withPin(withCacheVersion(`${base}/init`)),
         segment: withPin(withCacheVersion(`${base}/segment`)),
       }
     }
     const profileId = getCurrentProfileId()
-    const base = `${getAPIBase()}/media/by-hash/${fileHash}/mse-loop`
+    const base = `${getMediaBase()}/media/by-hash/${fileHash}/mse-loop`
     const query = withPin(withCacheVersion(`?profile=${encodeURIComponent(profileId)}`))
     return {
       manifest: `${base}${query}`,
-      playback: `${getAPIBase()}/media/by-hash/${fileHash}/playback${query}`,
+      playback: `${getMediaBase()}/media/by-hash/${fileHash}/playback${query}`,
       init: `${base}/init${query}`,
       segment: `${base}/segment${query}`,
     }
@@ -631,6 +700,7 @@ export function useMediaApi() {
     fetchMedia,
     fetchMediaIds,
     getMediaItem,
+    getMediaItemsBatch,
     findMediaIndex,
     searchSimilarMedia,
     getStats,

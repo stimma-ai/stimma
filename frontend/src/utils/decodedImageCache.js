@@ -52,42 +52,85 @@ function retain(url, entry) {
 
 /**
  * Fetch and decode `url`, keeping it warm. Resolves true once it can paint
- * without a blank frame, false on error. `heavy`: the URL is an original
- * rather than a `screen` variant or thumbnail.
+ * without a blank frame, false on error or cancellation. `heavy`: the URL is
+ * an original rather than a `screen` variant or thumbnail. When `signal` is
+ * provided, aborting cancels the in-flight load only if no other caller is
+ * waiting on the same URL.
  */
-export function preloadAndDecodeImage(url, { heavy = false, priority = 'low' } = {}) {
-  if (!url) return Promise.resolve(false)
+export function preloadAndDecodeImage(url, { heavy = false, priority = 'low', signal = null } = {}) {
+  if (!url || signal?.aborted) return Promise.resolve(false)
+  const attachCaller = (entry) => {
+    if (!signal) {
+      entry.pinned = true
+      return entry.promise
+    }
+    if (entry.settled) return Promise.resolve(entry.ready)
+    return new Promise((resolve) => {
+      entry.cancellableWaiters += 1
+      let done = false
+      const finishCaller = (loaded) => {
+        if (done) return
+        done = true
+        signal.removeEventListener('abort', onAbort)
+        entry.waiters.delete(finishCaller)
+        entry.cancellableWaiters = Math.max(0, entry.cancellableWaiters - 1)
+        resolve(loaded)
+      }
+      const onAbort = () => {
+        finishCaller(false)
+        if (!entry.ready && !entry.pinned && entry.cancellableWaiters === 0 && cache.get(url) === entry) {
+          evict(url)
+        }
+      }
+      entry.waiters.add(finishCaller)
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
+  }
+
   const cached = cache.get(url)
   if (cached) {
     retain(url, cached)
-    return cached.promise
+    return attachCaller(cached)
   }
 
   let image = new Image()
   image.fetchPriority = priority
-  const entry = { image, promise: null, ready: false, heavy, cancel: null }
+  const entry = {
+    image,
+    promise: null,
+    ready: false,
+    settled: false,
+    heavy,
+    pinned: false,
+    cancellableWaiters: 0,
+    waiters: new Set(),
+    cancel: null,
+  }
   entry.promise = new Promise((resolve) => {
-    let settled = false
+    const notifyWaiters = (loaded) => {
+      entry.settled = true
+      for (const fn of [...entry.waiters]) fn(loaded)
+      entry.waiters.clear()
+      resolve(loaded)
+    }
     const finish = async (loaded) => {
-      if (settled) return
+      if (entry.settled) return
       image.onload = null
       image.onerror = null
       if (loaded && typeof image.decode === 'function') {
         try { await image.decode() } catch { /* load succeeded; decode may already be complete */ }
       }
-      if (settled) return
-      settled = true
+      if (entry.settled) return
       if (!loaded && cache.get(url) === entry) cache.delete(url)
       entry.ready = loaded
-      resolve(loaded)
+      notifyWaiters(loaded)
     }
     entry.cancel = () => {
       image.onload = null
       image.onerror = null
-      if (!settled) {
+      if (!entry.settled) {
         image.src = ''
-        settled = true
-        resolve(false)
+        notifyWaiters(false)
       }
       entry.image = null
       image = null
@@ -97,7 +140,7 @@ export function preloadAndDecodeImage(url, { heavy = false, priority = 'low' } =
     image.src = url
   })
   retain(url, entry)
-  return entry.promise
+  return attachCaller(entry)
 }
 
 /** True when `url` is decoded and ready to paint. */

@@ -10,6 +10,7 @@ import {
   DEVICE_SESSION_HEADER,
   evictProxyMediaCacheHashes,
   forwardHeaders,
+  getProxyMediaPort,
   getProxyPort,
   invalidateProxyMediaCacheWrites,
   listProxyMediaCacheHashes,
@@ -788,6 +789,53 @@ test('S23: open-profile response without x-stimma-media-cacheable is not cached 
     assert.equal(v3.headers['x-stimma-media-cache'], 'HIT')
     assert.equal(v3.body, 'generated-screen-variant')
     assert.equal(variantHits, 2)
+  } finally {
+    stopProxy()
+    await closeUpstream(up)
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('advertises a dedicated media listener port sharing the surgical media cache', async () => {
+  const dir = tmpDir()
+  let upstreamHits = 0
+  const up = await upstream((req, res) => {
+    if (req.url === '/') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{"status":"ok"}')
+      return
+    }
+    upstreamHits++
+    res.writeHead(200, {
+      'content-type': 'image/jpeg',
+      'x-stimma-profile-open': '1',
+      'x-stimma-media-cacheable': '1',
+    })
+    res.end(`thumb-bytes-${upstreamHits}`)
+  })
+
+  try {
+    const port = await startProxy(dir)
+    const mediaPort = getProxyMediaPort()
+    assert.ok(mediaPort !== null && mediaPort !== port, 'media listener uses its own loopback port')
+    setProxyTarget({ host: '127.0.0.1', port: up.port })
+
+    const health = await get(port, '/', { origin: 'app://stimma' })
+    assert.equal(health.status, 200)
+    assert.equal(health.headers['x-stimma-media-origin'], `http://127.0.0.1:${mediaPort}`)
+    assert.match(String(health.headers['access-control-expose-headers'] ?? ''), /x-stimma-media-origin/i)
+
+    // Warm via mediaPort, verify cache hit from primary port and vice versa.
+    const first = await get(mediaPort!, '/api/db/guid_media_port/thumbnail/hash_mp1?size=256')
+    assert.equal(first.status, 200)
+    assert.equal(first.body, 'thumb-bytes-1')
+    assert.equal(upstreamHits, 1)
+
+    const second = await get(port, '/api/db/guid_media_port/thumbnail/hash_mp1?size=256')
+    assert.equal(second.status, 200)
+    assert.equal(second.headers['x-stimma-media-cache'], 'HIT')
+    assert.equal(second.body, 'thumb-bytes-1')
+    assert.equal(upstreamHits, 1)
   } finally {
     stopProxy()
     await closeUpstream(up)

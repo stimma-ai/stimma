@@ -262,6 +262,7 @@ import { createDragPreview, preloadDragPreview, handleDragEnd as dragPreviewHand
 import { getMediaType, isVideo as isVideoType, isAudio, getBadgeConfig, formatDuration as formatMediaDuration } from '../utils/mediaTypes'
 import { makeProfileKey } from '../utils/storageKeys'
 import { MseLoopPlayback } from '../utils/mseLoopPlayback'
+import { useTabNavigation } from '../composables/useTabNavigation'
 import { assetIdOf, mediaIdOf } from '../utils/assetIdentity'
 import { tileColumns, tileWidth } from '../utils/tileGrid'
 import { editorLivePreview } from '../imageEditor/liveEditorPreview'
@@ -366,6 +367,7 @@ let autoMarkersSyncedHandler = null
 const emit = defineEmits(['item-click', 'item-find-similar', 'toggle-selection', 'shift-click-range', 'context-menu-action', 'empty-space-action', 'items-removed'])
 
 const { getThumbnailUrl, getMseLoopUrls } = useMediaApi()
+const { slideshowActive } = useTabNavigation()
 const mediaContextMenu = useMediaContextMenu()
 
 // Refs
@@ -696,6 +698,7 @@ const FAST_SCROLL_PX_PER_MS = 2.5
 
 function handleScroll() {
   if (!scroller.value) return
+  stopAllVideoPlaybacks()
   // A hidden grid (cached view in the background, slideshow over it) reads
   // scrollTop as 0. Recording that would lose the real position when a live
   // update lands while it's hidden; activation re-runs this once it's shown.
@@ -878,16 +881,55 @@ function formatDuration(seconds) {
   return `${mins}:${secs.toString().padStart(2, '0')}`
 }
 
+// Pending video hover timers keyed by item ID
+const videoHoverTimers = new Map()
+
+function stopVideoPlaybackFor(itemId) {
+  const timerId = videoHoverTimers.get(itemId)
+  if (timerId) {
+    clearTimeout(timerId)
+    videoHoverTimers.delete(itemId)
+  }
+  const playback = videoPlaybacks.get(itemId)
+  if (playback) {
+    playback.destroy()
+    videoPlaybacks.delete(itemId)
+  }
+  const video = videoRefs.value.get(itemId)
+  if (video) video.classList.add('hidden')
+}
+
+function stopAllVideoPlaybacks() {
+  for (const timerId of videoHoverTimers.values()) clearTimeout(timerId)
+  videoHoverTimers.clear()
+  for (const playback of videoPlaybacks.values()) playback.destroy()
+  videoPlaybacks.clear()
+  for (const video of videoRefs.value.values()) {
+    if (video) video.classList.add('hidden')
+  }
+}
+
 function setVideoRef(itemId, el) {
   if (el) {
     videoRefs.value.set(itemId, el)
   } else {
+    // RecycleScroller reuses/unmounts rows without firing mouseleave — tear
+    // down any active hover decoder before dropping the ref so it never leaks.
+    stopVideoPlaybackFor(itemId)
     videoRefs.value.delete(itemId)
   }
 }
 
-// Pending video hover timers keyed by item ID
-const videoHoverTimers = new Map()
+watch(slideshowActive, (active) => {
+  if (active) stopAllVideoPlaybacks()
+})
+
+function handleVisibilityChange() {
+  if (document.hidden) stopAllVideoPlaybacks()
+}
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', handleVisibilityChange)
+}
 
 function handleMouseEnter(event, item) {
   // Preload drag preview thumbnail on hover
@@ -897,20 +939,26 @@ function handleMouseEnter(event, item) {
 
   // Only play video on hover for actual video files (not audio or structured types)
   if (isVideo(item) && getMediaType(item) === 'video') {
+    if (slideshowActive.value || (typeof document !== 'undefined' && document.hidden)) return
     const assetId = assetIdOf(item)
+    const existingTimer = videoHoverTimers.get(assetId)
+    if (existingTimer) clearTimeout(existingTimer)
     // Delay video loading to avoid firing on rapid mouse movement
     const timerId = setTimeout(() => {
       videoHoverTimers.delete(assetId)
+      if (slideshowActive.value || (typeof document !== 'undefined' && document.hidden)) return
       const video = videoRefs.value.get(assetId)
       if (video) {
-        videoPlaybacks.get(assetId)?.destroy()
+        // Never allow more than one active hover decoder in the grid.
+        stopAllVideoPlaybacks()
         video.classList.remove('hidden')
         const playback = new MseLoopPlayback(video, getMseLoopUrls(item.file_hash), {
           applyFaceCrop: true,
-          initialLoops: 3,
+          initialLoops: 2,
           appendLoops: 2,
           bufferAheadLoops: 1,
           retainBehindLoops: 1,
+          shouldPlay: () => !slideshowActive.value && !(typeof document !== 'undefined' && document.hidden),
           onError: (error) => {
             if (videoPlaybacks.get(assetId) === playback) {
               console.warn('Video hover preview failed:', error)
@@ -964,18 +1012,7 @@ function handleGridDragEnd() {
 function handleMouseLeave(event, item) {
   if (isVideo(item)) {
     const assetId = assetIdOf(item)
-    // Cancel pending hover timer if mouse leaves before delay
-    const timerId = videoHoverTimers.get(assetId)
-    if (timerId) {
-      clearTimeout(timerId)
-      videoHoverTimers.delete(assetId)
-    }
-    const video = videoRefs.value.get(assetId)
-    if (video) {
-      videoPlaybacks.get(assetId)?.destroy()
-      videoPlaybacks.delete(assetId)
-      video.classList.add('hidden')
-    }
+    stopVideoPlaybackFor(assetId)
   }
 }
 
@@ -1009,6 +1046,7 @@ function handleItemClick(itemId, index, event) {
     emit('toggle-selection', itemId, index)
     lastClickedIndex.value = index
   } else {
+    stopAllVideoPlaybacks()
     // Emit both item ID and index
     // ID is used for stable lookups when DB changes
     // Index is used as fallback for similarity search (which can't use find-index API)
@@ -1915,21 +1953,19 @@ onUnmounted(() => {
   if (autoMarkersSyncedHandler) {
     window.removeEventListener('auto-markers-synced', autoMarkersSyncedHandler)
   }
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', handleVisibilityChange)
+  }
   // Clean up video refs - pause any playing videos and clear the map
-  for (const playback of videoPlaybacks.values()) playback.destroy()
-  videoPlaybacks.clear()
+  stopAllVideoPlaybacks()
   for (const video of videoRefs.value.values()) {
     if (video) {
       video.pause()
-      video.src = ''
+      video.removeAttribute('src')
+      video.load()
     }
   }
   videoRefs.value.clear()
-  // Cancel any pending video hover timers
-  for (const timerId of videoHoverTimers.values()) {
-    clearTimeout(timerId)
-  }
-  videoHoverTimers.clear()
   // Clear long press timer
   if (longPressTimer.value) {
     clearTimeout(longPressTimer.value)
@@ -1949,6 +1985,7 @@ onUnmounted(() => {
 
 // Save scroll position when component is deactivated (navigating away)
 onDeactivated(() => {
+  stopAllVideoPlaybacks()
   if (scroller.value?.$el) {
     const scrollerEl = scroller.value.$el
     const isHidden = scrollerEl.offsetParent === null

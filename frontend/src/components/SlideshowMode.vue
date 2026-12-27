@@ -605,6 +605,7 @@
           @dragend="handleDragEnd"
           @loadedmetadata="handleMediaLoad"
           @ended="handleNativeVideoEnded"
+          @error="handleNativeVideoError"
         >
         </video>
 
@@ -1993,7 +1994,21 @@ const VIDEO_PRELOAD_LIMIT = 2
 const WARMED_VIDEO_CACHE_LIMIT = 3
 const warmedVideoCache = new Map() // file hash -> preload promise
 let mediaPreloadEpoch = 0
+let mediaPreloadAbort = null
+let mediaPreloadVideoTimer = null
 let preloadDirection = 1
+
+function cancelMediaPreloads() {
+  mediaPreloadEpoch++
+  if (mediaPreloadVideoTimer !== null) {
+    clearTimeout(mediaPreloadVideoTimer)
+    mediaPreloadVideoTimer = null
+  }
+  if (mediaPreloadAbort) {
+    mediaPreloadAbort.abort()
+    mediaPreloadAbort = null
+  }
+}
 
 // The hero image: thumb (instant, same box) → screen → full/original on zoom.
 const heroImageItem = computed(() => {
@@ -2035,7 +2050,7 @@ function heroSharpSettled(timeoutMs = 4000) {
   })
 }
 
-function preloadSmallVideo(fileHash) {
+function preloadSmallVideo(fileHash, signal) {
   const cached = warmedVideoCache.get(fileHash)
   if (cached) return cached
 
@@ -2043,14 +2058,15 @@ function preloadSmallVideo(fileHash) {
   const promise = (async () => {
     // Preparing the manifest may run ffmpeg on the server the first time. Do
     // that ahead of navigation, then fully consume the immutable init/segment
-    // responses so Chromium's HTTP cache owns the bytes MseLoopPlayback needs.
-    const response = await fetch(urls.playback || urls.manifest)
+    // responses so the media cache owns the bytes MseLoopPlayback needs.
+    const response = await fetch(urls.playback || urls.manifest, { signal })
     if (!response.ok) throw new Error(`video manifest preload failed (${response.status})`)
     const manifest = await response.json()
+    if (signal?.aborted) throw new DOMException('Preload cancelled', 'AbortError')
     const parts = manifest.streaming
       ? ['init.mp4', 'segment-0.m4s'].map(part => playbackPartUrl(urls.playback, startupRendition(manifest).id, part))
       : [urls.init, urls.segment]
-    const responses = await Promise.all(parts.map(url => fetch(url)))
+    const responses = await Promise.all(parts.map(url => fetch(url, { signal })))
     if (responses.some(response => !response.ok)) throw new Error('video segment preload failed')
     await Promise.all(responses.map(response => response.arrayBuffer()))
     return true
@@ -2066,13 +2082,16 @@ function preloadSmallVideo(fileHash) {
   return promise
 }
 
-// While the hero (full-res main image) is loading, throttle thumbnail
+// While the hero (full-res main image or video) is loading, throttle thumbnail
 // admissions so the filmstrip and any grids underneath don't starve it of
-// connections. beginHeroLoad self-releases on a safety timeout if a load
-// event is ever lost.
+// connections. Skip placeholders, non-hero types, and terminal load errors so
+// filmstrip thumbnails never stall waiting for the 30-second safety timer.
+const videoElement = ref(null)
+const imageLoadFailed = ref(false)
 let releaseHeroLoad = null
-watch([displayItem, mediaLoaded], ([item, loadedNow]) => {
-  const heroPending = !!item && !loadedNow
+watch([displayItem, mediaLoaded, imageLoadFailed], ([item, loadedNow, failedNow]) => {
+  const kind = item && !item._placeholder ? getMediaType(item) : null
+  const heroPending = (kind === 'image' || kind === 'video') && !loadedNow && !failedNow
   if (heroPending && !releaseHeroLoad) {
     releaseHeroLoad = beginHeroLoad()
   } else if (!heroPending && releaseHeroLoad) {
@@ -2096,8 +2115,6 @@ const DURATIONS = [1, 2, 5, 10, 15, 20, 30, 60]
 const currentDurationIndex = ref(savedSettings.durationIndex ?? 3) // Default to 10s
 const slideshowTimer = ref(null)
 
-const videoElement = ref(null)
-const imageLoadFailed = ref(false)
 const imageRecoveryRevision = ref(0)
 let stopImageRecovery = null
 let resumeVideoPending = false
@@ -2746,9 +2763,14 @@ function applyDisplayItem(newItem) {
 }
 
 watch(displayItem, (next, previous) => {
-  if (!next) displayIndex.value = null
-  else if (!previous || itemIdentity(next) !== itemIdentity(previous) || getLiveItemKey(next) !== getLiveItemKey(previous)) {
+  if (!next) {
+    displayIndex.value = null
+    cancelMediaPreloads()
+  } else if (!previous || itemIdentity(next) !== itemIdentity(previous) || getLiveItemKey(next) !== getLiveItemKey(previous)) {
     displayIndex.value = currentIndex.value
+    // Abort speculative preloads whenever the displayed media changes
+    // (including stepping inside a set, where outer currentIndex stays fixed).
+    cancelMediaPreloads()
   }
 }, { flush: 'sync', immediate: true })
 
@@ -3391,31 +3413,62 @@ async function ensureItemLoaded(index) {
   const pageSize = 50
   const pageNumber = Math.floor(index / pageSize)
 
-  for (let attempt = 0; attempt < 3; attempt++) {
+  // Live chats can shift liveItemIds while a page is in flight (new media
+  // completing or older chat media paging in). Bounded transient-error retries
+  // live inside the shared page promise so concurrent callers awaiting the
+  // same page all receive the retried result instead of rejecting early.
+  let revisionHops = 0
+  while (revisionHops < 8) {
+    if (!slideshowViewActive) return
     // If item is already cached, return immediately
     if (itemsCache.value.has(index)) {
       return
     }
 
-    // If page is already being loaded, wait for it. It may have been invalidated
-    // by a live list shift, so fall through and retry when it resolves without the item.
+    // If page is already being loaded, wait for it. Retry only if it was
+    // invalidated by a live list shift ('stale'), never on a clean short page.
     const existingLoad = loadingPages.value.get(pageNumber)
     if (existingLoad) {
-      await existingLoad
+      const outcome = await existingLoad
       if (itemsCache.value.has(index)) return
+      if (outcome !== 'stale') return
+      revisionHops++
       continue
     }
 
     const requestRevision = pageProviderCacheRevision
 
-    // Start loading the page
-    const loadPromise = Promise.resolve().then(async () => {
+    // Start loading the page with bounded transient-error retries inside the
+    // shared promise.
+    const loadPromise = (async () => {
       try {
-        const items = await props.pageProvider(pageNumber, pageSize)
+        let items = null
+        let lastError = null
+        for (let attempt = 0; attempt < 3; attempt++) {
+          if (!slideshowViewActive) return 'cancelled'
+          if (requestRevision !== pageProviderCacheRevision) return 'stale'
+          try {
+            items = await props.pageProvider(pageNumber, pageSize)
+            lastError = null
+            break
+          } catch (error) {
+            lastError = error
+            if (!slideshowViewActive) return 'cancelled'
+            if (requestRevision !== pageProviderCacheRevision) return 'stale'
+            if (attempt < 2) {
+              await new Promise(resolve => setTimeout(resolve, 150 * (attempt + 1)))
+            }
+          }
+        }
+        if (!slideshowViewActive) return 'cancelled'
+        if (lastError) {
+          console.error(`Failed to load page ${pageNumber}:`, lastError)
+          throw lastError
+        }
 
         if (requestRevision !== pageProviderCacheRevision) {
           console.debug(`Slideshow: Ignoring stale page ${pageNumber} load after live list shift`)
-          return
+          return 'stale'
         }
 
         const startIndex = pageNumber * pageSize
@@ -3439,18 +3492,23 @@ async function ensureItemLoaded(index) {
             }
           }
         }
-      } catch (error) {
-        console.error(`Failed to load page ${pageNumber}:`, error)
-        throw error
+        return 'ok'
       } finally {
         if (loadingPages.value.get(pageNumber) === loadPromise) {
           loadingPages.value.delete(pageNumber)
         }
       }
-    })
+    })()
 
     loadingPages.value.set(pageNumber, loadPromise)
-    await loadPromise
+    const outcome = await loadPromise
+    if (itemsCache.value.has(index)) return
+    if (outcome === 'stale') {
+      revisionHops++
+      continue
+    }
+    // Page resolved cleanly without this index (e.g. out of range) — stop.
+    return
   }
 }
 
@@ -3472,9 +3530,12 @@ function itemAtDisplayIndex(displayIndex) {
 // preloading alone is not enough over Wi-Fi: without this, changing the index
 // creates the next media element before Chromium has fetched its source.
 async function preloadNearbyMedia(displayIndex) {
-  const epoch = ++mediaPreloadEpoch
+  cancelMediaPreloads()
+  const epoch = mediaPreloadEpoch
+  const abort = new AbortController()
+  mediaPreloadAbort = abort
   await heroSharpSettled()
-  if (epoch !== mediaPreloadEpoch || !slideshowViewActive) return
+  if (epoch !== mediaPreloadEpoch || !slideshowViewActive || abort.signal.aborted) return
   const indices = nearbyPreloadIndices(
     isViewingSet.value ? setViewIndex.value : displayIndex,
     isViewingSet.value ? currentSetView.value.items.length : localTotalCount.value,
@@ -3482,24 +3543,38 @@ async function preloadNearbyMedia(displayIndex) {
     MEDIA_PRELOAD_LIMIT,
   )
 
+  // Dwell promise shared by neighbor video warmups so video thumbnails and
+  // bytes start independently of image decodes while still skipping rapid paging.
+  const videoDwell = new Promise((resolve) => {
+    mediaPreloadVideoTimer = setTimeout(() => {
+      mediaPreloadVideoTimer = null
+      resolve()
+    }, 220)
+    abort.signal.addEventListener('abort', () => resolve(), { once: true })
+  })
+
   await Promise.all(indices.map(async (nearbyIndex, order) => {
-    if (epoch !== mediaPreloadEpoch || !slideshowViewActive) return
+    if (epoch !== mediaPreloadEpoch || !slideshowViewActive || abort.signal.aborted) return
     const actualIndex = getActualIndex(nearbyIndex)
     if (!props.items && !isViewingSet.value) await ensureItemLoaded(actualIndex).catch(() => {})
-    if (epoch !== mediaPreloadEpoch || !slideshowViewActive) return
+    if (epoch !== mediaPreloadEpoch || !slideshowViewActive || abort.signal.aborted) return
 
     const item = isViewingSet.value ? currentSetView.value.items[nearbyIndex] : itemAtDisplayIndex(nearbyIndex)
     if (!item?.file_hash || isAudioType(item) || isStructuredType(item)) return
     if (isVideoType(item)) {
       if (order >= VIDEO_PRELOAD_LIMIT) return
-      await preloadAndDecodeImage(getThumbnailUrl(item.file_hash, 1024, { mode: 'fit' }))
-      if (epoch !== mediaPreloadEpoch || !slideshowViewActive) return
-      if (shouldPreloadVideoBytes(item.file_size)) await preloadSmallVideo(item.file_hash)
+      await videoDwell
+      if (epoch !== mediaPreloadEpoch || !slideshowViewActive || abort.signal.aborted) return
+      await preloadAndDecodeImage(getThumbnailUrl(item.file_hash, 1024, { mode: 'fit' }), { signal: abort.signal })
+      if (epoch !== mediaPreloadEpoch || !slideshowViewActive || abort.signal.aborted) return
+      if (shouldPreloadVideoBytes(item.file_size)) {
+        await preloadSmallVideo(item.file_hash, abort.signal)
+      }
       return
     }
     const heavy = tierServesOriginal(item, 'screen')
     if (heavy && order >= ORIGINAL_PRELOAD_LIMIT) return
-    await preloadAndDecodeImage(getImageTierUrl(item, 'screen'), { heavy })
+    await preloadAndDecodeImage(getImageTierUrl(item, 'screen'), { heavy, signal: abort.signal })
   }))
 }
 
@@ -6281,6 +6356,10 @@ function onVideoEnded() {
   }
 }
 
+function handleNativeVideoError() {
+  if (!msePlayback) mediaLoaded.value = true
+}
+
 // Native fallback has real media ends instead of MSE logical boundaries.
 // Keep looping while no slideshow advance is armed; once armed, the same end
 // becomes the handoff point to the next item.
@@ -6716,7 +6795,7 @@ onUnmounted(() => {
   void updateNativeKeepAwake(false)
   setScreenWakeLock(false)
   if (singleTapTimer) { clearTimeout(singleTapTimer); singleTapTimer = null }
-  mediaPreloadEpoch++
+  cancelMediaPreloads()
   // Late preloads (live follow, neighbors) check this before starting.
   slideshowViewActive = false
   warmedVideoCache.clear()
@@ -6753,7 +6832,7 @@ onDeactivated(() => {
   if (slideshowCompact.value) showSidebar.value = false
   compactMoreOpen.value = false
   resetGalleryDrag()
-  mediaPreloadEpoch++
+  cancelMediaPreloads()
   slideshowViewActive = false
   slideshowDwell.pause()
   stopSlideshowTimer()
@@ -6794,6 +6873,17 @@ onActivated(() => {
   } else {
     deactivatedVideoState = null
   }
+  if (!props.items) {
+    const actualIndex = getActualIndex(currentIndex.value)
+    const missing = props.mediaList
+      ? !props.mediaList.getItem(actualIndex)
+      : !itemsCache.value.has(actualIndex)
+    if (missing) {
+      void ensureItemLoaded(actualIndex)
+        .then(() => { if (slideshowViewActive) preloadNearbyItems(currentIndex.value) })
+        .catch(() => {})
+    }
+  }
   if (mediaLoaded.value) void preloadNearbyMedia(currentIndex.value)
 })
 
@@ -6820,6 +6910,9 @@ watch(mediaContainerRef, (newRef, oldRef) => {
 
 // Watch for item changes
 watch(currentIndex, async (newIndex) => {
+  // Abort speculative preloads from the previous slide immediately so the new
+  // slide owns the connection pool and backend workers.
+  cancelMediaPreloads()
   // Load current and nearby items (preloadNearbyItems handles actual index mapping)
   const actualIndex = getActualIndex(newIndex)
   await ensureItemLoaded(actualIndex)

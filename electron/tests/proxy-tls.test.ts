@@ -279,6 +279,39 @@ test('reports an active remote route after two connection-level failures', { ski
   await failed
 })
 
+test('does not report route failure when downstream cancels TLS requests before headers', { skip }, async () => {
+  const dir = tmpDir()
+  const id = selfSigned(dir, 'slow-cancel')
+  const up = await tlsUpstream(id, (_req, res) => {
+    setTimeout(() => {
+      if (!res.destroyed) {
+        res.writeHead(200)
+        res.end('ok')
+      }
+    }, 150)
+  })
+
+  const port = await startProxy(dir)
+  let failures = 0
+  setProxyFailureListener(() => { failures++ })
+  setProxyTarget({ host: '127.0.0.1', port: up.port, tls: true, certFingerprint: id.fingerprint })
+
+  const cancelBeforeHeaders = () => new Promise<void>((resolve) => {
+    const req = http.request({ host: '127.0.0.1', port, path: '/api/media/by-hash/abc/file' })
+    req.on('error', () => resolve())
+    req.end()
+    setTimeout(() => { req.destroy(); resolve() }, 25)
+  })
+
+  await cancelBeforeHeaders()
+  await cancelBeforeHeaders()
+  await new Promise((resolve) => setTimeout(resolve, 120))
+  assert.equal(failures, 0, 'downstream cancellations must not trigger remote route recovery')
+
+  stopProxy()
+  await closeUpstream(up)
+})
+
 test('refuses a TLS upstream when the target carries no fingerprint at all', { skip }, async () => {
   const dir = tmpDir()
   const id = selfSigned(dir, 'unpinned')

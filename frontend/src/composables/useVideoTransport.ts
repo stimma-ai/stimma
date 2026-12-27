@@ -10,7 +10,7 @@
  */
 import { ref, computed, watch, onBeforeUnmount, onActivated, onDeactivated, type Ref } from 'vue'
 import axios from 'axios'
-import { getApiBase } from '../apiConfig'
+import { getApiBase, getMediaApiBase } from '../apiConfig'
 import { getCurrentProfileId } from './useProfile'
 import { getCachedPin } from './usePinLock'
 import { makeProfileKey } from '../utils/storageKeys'
@@ -49,14 +49,59 @@ export function useVideoTransport(opts: VideoTransportOptions) {
   } catch { /* default to time */ }
 
   const filePath = computed(() => opts.source()?.filePath || '')
+  // Debounce server-side ffprobe/ffmpeg work (video-info + frame-strip) so
+  // rapidly stepping through videos in a slideshow never spawns a burst of
+  // backend probes or saturates the connection pool for intermediate slides.
+  const settledFilePath = ref('')
+  let probeTimer: ReturnType<typeof setTimeout> | null = null
+  let probeAbort: AbortController | null = null
+  let probeCompletedFor = ''
+  const PROBE_DEBOUNCE_MS = 180
+
+  function cancelPendingProbe() {
+    if (probeTimer !== null) {
+      clearTimeout(probeTimer)
+      probeTimer = null
+    }
+    if (probeAbort) {
+      probeAbort.abort()
+      probeAbort = null
+    }
+  }
+
+  function scheduleProbe(fp: string) {
+    cancelPendingProbe()
+    if (!fp || !active) return
+    probeTimer = setTimeout(async () => {
+      probeTimer = null
+      if (!active || filePath.value !== fp) return
+      settledFilePath.value = fp
+      const abort = new AbortController()
+      probeAbort = abort
+      try {
+        const { data } = await axios.get('/api/generate/video-info', {
+          params: { source_path: fp },
+          signal: abort.signal,
+        })
+        if (abort.signal.aborted || filePath.value !== fp) return // navigated away mid-probe
+        if (data.fps > 0) fps.value = data.fps
+        if (data.duration > 0 && !(duration.value > 0)) duration.value = data.duration
+        probeCompletedFor = fp
+      } catch {
+        if (!abort.signal.aborted && filePath.value === fp) probeCompletedFor = fp
+      } finally {
+        if (probeAbort === abort) probeAbort = null
+      }
+    }, PROBE_DEBOUNCE_MS)
+  }
 
   // The track is the same server-rendered frame-strip montage the prep frame
   // picker uses; profile/pin ride along as query params because it loads via <img>.
   const stripUrl = computed(() => {
-    if (!filePath.value) return ''
+    if (!settledFilePath.value) return ''
     const profileId = getCurrentProfileId()
     const pin = getCachedPin(profileId)
-    let u = `${getApiBase()}/generate/frame-strip?source_path=${encodeURIComponent(filePath.value)}&count=12&w=96&profile=${encodeURIComponent(profileId)}`
+    let u = `${getMediaApiBase()}/generate/frame-strip?source_path=${encodeURIComponent(settledFilePath.value)}&count=12&w=96&profile=${encodeURIComponent(profileId)}`
     if (pin) u += `&pin=${encodeURIComponent(pin)}`
     return u
   })
@@ -163,23 +208,43 @@ export function useVideoTransport(opts: VideoTransportOptions) {
     document.body.style.userSelect = ''
   }
 
-  // Keep playhead/timecode live off the element itself (a rAF poll survives
-  // keyed <video> remounts without re-wiring event listeners each swap).
+  // Keep playhead/timecode live while the video is visibly playing. When
+  // paused or hidden, stop the rAF loop so idle videos use 0% renderer CPU;
+  // media events still keep time/duration/paused synchronized.
   let raf: number | null = null
-  function tick() {
+  let active = true
+
+  function sample() {
     const v = opts.video.value
-    if (v) {
-      const playback = opts.playback()
-      if (!scrubbing.value) currentTime.value = playback?.logicalCurrentTime ?? v.currentTime ?? 0
-      if ((playback?.duration ?? 0) > 0) duration.value = playback!.duration
-      else if (Number.isFinite(v.duration) && v.duration > 0) duration.value = v.duration
-      paused.value = v.paused
+    if (!v) return
+    const playback = opts.playback()
+    if (!scrubbing.value) currentTime.value = playback?.logicalCurrentTime ?? v.currentTime ?? 0
+    if ((playback?.duration ?? 0) > 0) duration.value = playback!.duration
+    else if (Number.isFinite(v.duration) && v.duration > 0) duration.value = v.duration
+    paused.value = v.paused
+  }
+
+  function tick() {
+    raf = null
+    const v = opts.video.value
+    if (!v || !active) return
+    sample()
+    const hidden = typeof document !== 'undefined' && document.hidden
+    if ((!v.paused || scrubbing.value) && !hidden) {
+      raf = requestAnimationFrame(tick)
     }
-    raf = requestAnimationFrame(tick)
   }
-  function startPolling() {
-    if (opts.video.value && raf == null) raf = requestAnimationFrame(tick)
+
+  function syncPolling() {
+    const v = opts.video.value
+    const hidden = typeof document !== 'undefined' && document.hidden
+    if (v && active && (!v.paused || scrubbing.value) && !hidden) {
+      if (raf == null) raf = requestAnimationFrame(tick)
+    } else {
+      stopPolling()
+    }
   }
+
   function stopPolling() {
     if (raf != null) {
       cancelAnimationFrame(raf)
@@ -187,31 +252,79 @@ export function useVideoTransport(opts: VideoTransportOptions) {
     }
   }
 
+  function onMediaEvent() {
+    sample()
+    syncPolling()
+  }
+
+  function onVisibilityChange() {
+    if (typeof document !== 'undefined' && !document.hidden) sample()
+    syncPolling()
+  }
+
+  let wiredVideo: HTMLVideoElement | null = null
+  function unwireVideo() {
+    if (!wiredVideo) return
+    for (const ev of ['play', 'pause', 'ended', 'seeked', 'loadedmetadata', 'durationchange', 'timeupdate']) {
+      wiredVideo.removeEventListener(ev, onMediaEvent)
+    }
+    wiredVideo = null
+  }
+  function wireVideo(v: HTMLVideoElement | null) {
+    unwireVideo()
+    if (!v) return
+    wiredVideo = v
+    for (const ev of ['play', 'pause', 'ended', 'seeked', 'loadedmetadata', 'durationchange', 'timeupdate']) {
+      v.addEventListener(ev, onMediaEvent)
+    }
+    sample()
+    syncPolling()
+  }
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityChange)
+  }
+
   watch(opts.video, (v) => {
-    if (v) startPolling()
-    else stopPolling()
+    wireVideo(v)
   }, { immediate: true })
-  onActivated(startPolling)
-  onDeactivated(stopPolling)
-  onBeforeUnmount(() => {
+  onActivated(() => {
+    active = true
+    sample()
+    syncPolling()
+    // Resume unfinished probe work cancelled during KeepAlive deactivation.
+    if (filePath.value && probeCompletedFor !== filePath.value) {
+      scheduleProbe(filePath.value)
+    }
+  })
+  onDeactivated(() => {
+    active = false
     stopPolling()
+    cancelPendingProbe()
+  })
+  onBeforeUnmount(() => {
+    active = false
+    stopPolling()
+    cancelPendingProbe()
+    unwireVideo()
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
     // Undo a mid-scrub userSelect lock.
     if (scrubbing.value) document.body.style.userSelect = ''
   })
 
   // fps comes from a one-shot server probe (media rows only carry duration);
   // frames mode falls back to time until it arrives.
-  watch(filePath, async (fp) => {
+  watch(filePath, (fp) => {
+    cancelPendingProbe()
     fps.value = 0
     currentTime.value = 0
     duration.value = opts.source()?.duration || 0
+    settledFilePath.value = ''
+    probeCompletedFor = ''
     if (!fp) return
-    try {
-      const { data } = await axios.get('/api/generate/video-info', { params: { source_path: fp } })
-      if (filePath.value !== fp) return // navigated away mid-probe
-      if (data.fps > 0) fps.value = data.fps
-      if (data.duration > 0 && !(duration.value > 0)) duration.value = data.duration
-    } catch { /* readout degrades to element-reported time */ }
+    scheduleProbe(fp)
   }, { immediate: true })
 
   return {

@@ -111,9 +111,13 @@ const isCompact = ref(true)
 const ITEMS_PER_LOAD = 18
 const visibleCount = ref(ITEMS_PER_LOAD)
 
-// Initialize local rows from props
+// Initialize local rows from props (skip cloning when rows have not changed)
+let lastSerializedRows = ''
 watch(() => props.displayData.rows, (newRows) => {
-  localRows.value = JSON.parse(JSON.stringify(newRows || []))
+  const serialized = JSON.stringify(newRows || [])
+  if (serialized === lastSerializedRows) return
+  lastSerializedRows = serialized
+  localRows.value = JSON.parse(serialized)
 }, { immediate: true, deep: true })
 
 // Computed status - use localRows but fall back to props for initial render
