@@ -536,6 +536,8 @@ def _item_to_message(item: ChatItem) -> Dict[str, Any] | None:
     if item.item_type == "assistant_message":
         if not (item.message_text or "").strip():
             return None
+        if '"shown_for_call"' in str(item.item_metadata or ""):
+            return None  # what an ask_user call shows the user: replayed as the call's own arguments
         return {"role": "assistant", "content": item.message_text or ""}
 
     if item.item_type == "tool_call":

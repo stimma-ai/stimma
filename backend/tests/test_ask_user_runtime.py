@@ -47,7 +47,7 @@ async def test_what_a_question_is_about_is_a_message_above_it(db_session):
                                       "options": [{"label": "Go ahead", "description": "Make it."}]})
     message, call, card = await _items(db_session, chat_id)
     assert (message.item_type, message.message_text) == ("assistant_message", SCRIPT)
-    assert call.item_type == "tool_call" and "content" not in json.loads(call.tool_args)
+    assert call.item_type == "tool_call"
     assert card.item_type == "hitl_request" and json.loads(card.item_metadata)["prompt"] == "Go ahead as written?"
 
 
@@ -73,3 +73,56 @@ async def test_reopening_the_chat_leaves_an_open_question_open(client, db_sessio
     status = (await client.get(f"/api/chats/{chat_id}/plan-status")).json()
     assert (status["status"], status["hitl_paused"], status["is_stale"]) == ("paused", True, False)
     assert [i.item_type for i in await _items(db_session, chat_id)] == ["tool_call", "hitl_request"]
+
+
+async def test_the_message_is_left_out_of_replay_and_the_script_stays_in_the_call(db_session):
+    from agent.v2.conversation import _items_to_messages
+
+    chat_id = await _ask(db_session, {"question": "Go ahead?", "content": SCRIPT})
+    message, call, _ = await _items(db_session, chat_id)
+    replayed = _items_to_messages([message, call], "system")
+    assert [m["role"] for m in replayed if m["role"] == "assistant"] == ["assistant"]
+    asked = next(m for m in replayed if m.get("tool_calls"))
+    assert json.loads(asked["tool_calls"][0]["function"]["arguments"])["content"] == SCRIPT
+
+
+async def test_text_only_a_delegated_task_wrote_is_still_shown(db_session):
+    from agent_runtime.admission import _already_shown
+
+    async with db_session() as session:
+        chat = Chat(name="Delegates")
+        session.add(chat)
+        await session.flush()
+        parent = ChatItem(chat_id=chat.id, item_type="tool_call", tool_name="delegate", tool_call_id="toolu_d")
+        session.add(parent)
+        await session.flush()
+        session.add(ChatItem(chat_id=chat.id, item_type="assistant_message", message_text=SCRIPT,
+                             parent_item_id=parent.id))
+        await session.commit()
+        assert not await _already_shown(session, chat.id, SCRIPT)
+
+
+async def test_deleting_an_open_question_ends_its_pause(client, db_session):
+    chat_id = await _ask(db_session, {"question": "Go ahead?", "content": SCRIPT})
+    first = (await _items(db_session, chat_id))[0]
+    assert (await client.post(f"/api/chats/{chat_id}/items/{first.id}/delete-from-here")).status_code == 200
+    status = (await client.get(f"/api/chats/{chat_id}/plan-status")).json()
+    assert (status["has_plan"], status["hitl_paused"]) == (False, False)
+
+
+async def test_answering_a_question_an_earlier_version_marked_failed_replaces_the_failure(client, db_session,
+                                                                                          monkeypatch):
+    from agent_runtime import chats
+
+    monkeypatch.setattr(chats, "signal", lambda *a, **k: None)
+    chat_id = await _ask(db_session, {"question": "Go ahead?"})
+    async with db_session() as session:
+        session.add(ChatItem(chat_id=chat_id, item_type="tool_result", tool_call_id="toolu_ask",
+                             tool_result=json.dumps({"error": "The previous operation ended."})))
+        await session.commit()
+    card = next(i for i in await _items(db_session, chat_id) if i.item_type == "hitl_request")
+    response = await client.post(f"/api/chats/{chat_id}/human-response",
+                                 json={"answer": "Go ahead", "request_item_id": card.id})
+    assert response.status_code == 200, response.text
+    results = [i.tool_result for i in await _items(db_session, chat_id) if i.item_type == "tool_result"]
+    assert results == ["The user answered: Go ahead"]

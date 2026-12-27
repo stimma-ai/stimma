@@ -159,6 +159,7 @@ async def _already_shown(session, chat_id: int, content: str) -> bool:
     latest = (await session.execute(
         select(ChatItem.item_type, ChatItem.message_text).where(
             ChatItem.chat_id == chat_id, ChatItem.item_type.in_(("assistant_message", "user_message")),
+            ChatItem.parent_item_id.is_(None),  # a delegated task's messages aren't in the chat itself
             ChatItem.message_text.is_not(None), ChatItem.message_text != "")
         .order_by(ChatItem.id.desc()).limit(1))).first()
     return latest is not None and latest[0] == "assistant_message" and plain(content) in plain(latest[1])
@@ -184,11 +185,12 @@ async def record_pause(session, ws_manager, chat, *, kind: str, tool_use_id: str
     added = [pause, item, job]
     if kind == "ask_user":
         # The question shows as a call; its answer becomes the call's result.
-        shown = {k: v for k, v in args.items() if k != "content"} if content else args
         added.insert(0, ChatItem(chat_id=chat.id, item_type="tool_call", tool_name=name, tool_call_id=tool_use_id,
-                                 tool_args=json.dumps(shown)))
+                                 tool_args=json.dumps(args)))
         if content and not await _already_shown(session, chat.id, content):
-            added.insert(0, ChatItem(chat_id=chat.id, item_type="assistant_message", message_text=content))
+            # For the user only: the model has it in the call's arguments (see conversation._item_to_message).
+            added.insert(0, ChatItem(chat_id=chat.id, item_type="assistant_message", message_text=content,
+                                     item_metadata=json.dumps({"shown_for_call": tool_use_id})))
     session.add_all(added)
     await session.commit()
     for added_item in added:

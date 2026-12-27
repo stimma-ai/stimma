@@ -2770,10 +2770,16 @@ async def delete_items_from_here(
 
     deleted_ids = []
     deleted_call_ids = set()
+    deleted_cards = set()
     earliest_created_at = None
     for item in doomed:
         if item.tool_call_id:
             deleted_call_ids.add(item.tool_call_id)
+        if item.item_type == "hitl_request":
+            try:
+                deleted_cards.add((json.loads(item.item_metadata or "{}") or {}).get("tool_call_id"))
+            except (json.JSONDecodeError, TypeError, AttributeError):
+                pass
         if item.created_at is not None and (
             earliest_created_at is None or item.created_at < earliest_created_at
         ):
@@ -2814,6 +2820,11 @@ async def delete_items_from_here(
         if isinstance(pending, dict) and pending.get("tool_call_id") in deleted_call_ids:
             del settings[key]
             settings_changed = True
+    from agent_runtime.admission import open_pause
+    pause = await open_pause(session, chat_id)
+    if pause is not None and pause.tool_use_id in deleted_cards:
+        pause.state = "resolved"
+        pause.resolved_at = datetime.utcnow()
 
     if settings_changed:
         chat.generation_settings = json.dumps(settings)
