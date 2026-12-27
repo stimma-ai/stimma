@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { backgroundTaskLine, shortDuration } from './backgroundTaskLine.ts'
+import { activitySummary, backgroundTaskLine, shortDuration } from './backgroundTaskLine.ts'
 
 const counts = (c: Record<string, number>) => ({
   done: 0, failed: 0, cancelled: 0, generating: 0, queued: 0, preparing: 0, waiting: 0, ...c,
@@ -69,4 +69,15 @@ test('durations', () => {
 test('a task whose code waits on another chat says so', () => {
   const line = backgroundTaskLine({ label: 'Anchor stills', counts: counts({}), waiting_for: "another chat's code to finish" })
   assert.deepEqual(line, { title: 'Anchor stills', summary: "Waiting for another chat's code to finish", fraction: null })
+})
+
+test('many jobs add up to one line, mixing counted and declared work', () => {
+  const tasks = [
+    { counts: counts({ done: 4, queued: 1 }), items: videos(5) },
+    { counts: counts({ done: 1, failed: 1 }), progress: { total: 6, done: 5, failed: 1 } },
+    { counts: counts({ generating: 1 }), items: videos(1) },
+  ]
+  assert.deepEqual(activitySummary(tasks), { title: '3 jobs running', detail: '9 done · 1 failed' })
+  assert.deepEqual(activitySummary(tasks.slice(2), 2), { title: '1 job running', detail: '2 more check-ins' })
+  assert.deepEqual(activitySummary([], 1), { title: '1 more check-in', detail: '' })
 })

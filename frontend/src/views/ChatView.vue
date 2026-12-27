@@ -1271,15 +1271,12 @@
       <!-- Strips docked on the composer form one stack: rounded once at the top,
            and one hairline between every strip and above the composer. -->
       <div v-if="composerDocked" class="rounded-t-lg overflow-hidden divide-y divide-edge-subtle">
-        <AgentTimersBar
-          v-if="agentTimers.length > 0"
+        <ChatActivityStrip
+          v-if="activityDocked"
           :timers="agentTimers"
-          @cancel="cancelAgentTimer"
-        />
-        <BackgroundTasksBar
-          v-if="runningBackgroundTasks.length > 0"
           :tasks="runningBackgroundTasks"
           :chat-id="chatId"
+          @cancel-timer="cancelAgentTimer"
           @stop="stopBackgroundTask"
           @view="mediaId => openSlideshow(mediaId)"
           @view-list="openMemberSlideshow"
@@ -1523,8 +1520,9 @@ import Button from '../components/ui/Button.vue'
 import { manageUsageUrl, openManageUsage, useAIConnections } from '../composables/useAIConnections'
 import { formatResetTime } from '../components/settings/connections/planVendors'
 import PendingUserMessages from '../components/chat/PendingUserMessages.vue'
-import BackgroundTasksBar, { type BackgroundTask } from '../components/chat/BackgroundTasksBar.vue'
-import AgentTimersBar, { type AgentTimer } from '../components/chat/AgentTimersBar.vue'
+import ChatActivityStrip from '../components/chat/ChatActivityStrip.vue'
+import type { BackgroundTask } from '../components/chat/BackgroundTasksBar.vue'
+import type { AgentTimer } from '../components/chat/AgentTimersBar.vue'
 import StopGeneratingDialog from '../components/chat/StopGeneratingDialog.vue'
 import {
   applyQueueSnapshot,
@@ -1674,7 +1672,7 @@ const props = defineProps<{
 const narrow = computed(() => !!props.embedded || !!props.docked)
 
 const route = useRoute()
-const { isCompact } = useViewport()
+const { isCompact, keyboardOpen, dismissKeyboard } = useViewport()
 const router = useRouter()
 const { getMediaItem, getThumbnailUrl } = useMediaApi()
 const { listSkills: listSkillsApi } = useStimpacksApi()
@@ -1877,11 +1875,13 @@ watch(() => pendingMessages.value.map(m => m.id), (ids, previous) => {
 const pendingStopAction = ref<null | { chatId: number | string; scope: string }>(null)
 let stopLookupEpoch = 0
 const hasRecalledSelectedMedia = computed(() => (composerDraft.value.recalledSelectedMediaIds?.length ?? 0) > 0)
+// The agent's wake-ups and running work. It steps aside while the phone's
+// keyboard is up: that space is the conversation's.
+const activityDocked = computed(() =>
+  (agentTimers.value.length > 0 || runningBackgroundTasks.value.length > 0)
+  && !(isCompact.value && keyboardOpen.value))
 // Any strip docked on top of the composer (it drops its top corners to match).
-const composerDocked = computed(() =>
-  agentTimers.value.length > 0
-  || runningBackgroundTasks.value.length > 0
-  || mediaCollections.selection.selecting.value)
+const composerDocked = computed(() => activityDocked.value || mediaCollections.selection.selecting.value)
 // uploadInput is now managed by ChatInputBox
 
 // WebSocket - use shared singleton composable
@@ -4189,6 +4189,9 @@ function takeComposerSubmission() {
     addToast(`${model.name} can't use images. Choose another model.`, 'error')
     return null
   }
+
+  // It's on its way: give the screen back to the conversation.
+  dismissKeyboard()
 
   const sendingChatId = chatId.value
   const sendingScope = chatLiveScope()
@@ -6753,6 +6756,24 @@ function scrollToBottom() {
     })
   }
 }
+
+// The transcript shares its height with the composer, the strips on it and the
+// phone's keyboard. Someone reading the newest message keeps it in view as
+// those come and go.
+let transcriptHeight = 0
+const transcriptResize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => {
+  const el = messagesContainer.value
+  if (!el?.clientHeight) return
+  const before = transcriptHeight
+  transcriptHeight = el.clientHeight
+  if (before > el.clientHeight && el.scrollHeight - el.scrollTop - before < 80) scrollToBottom()
+})
+watch(messagesContainer, (el) => {
+  transcriptResize?.disconnect()
+  transcriptHeight = 0
+  if (el) transcriptResize?.observe(el)
+}, { flush: 'post' })
+onUnmounted(() => transcriptResize?.disconnect())
 
 // Set up WebSocket event subscriptions for real-time updates
 // Uses the shared singleton WebSocket composable (profile filtering is handled by the composable)

@@ -209,6 +209,7 @@ import { useAuth } from '../../composables/useAuth'
 import { useCloudAccount } from '../../composables/useCloudAccount'
 import { useAgentModelAvailability } from '../../composables/useAgentModelAvailability'
 import { isDesktop } from '../../apiConfig'
+import { dismissKeyboard } from '../../composables/useViewport'
 
 interface Props {
   /** Current prompt text. */
@@ -485,6 +486,8 @@ function enhance() {
   tempFeedback.value = ''
   // Agent owns the run (undo snapshot, loop, state). Slash commands handled internally.
   agent.send(text)
+  // After it starts, so the host doesn't fold an idle chat away.
+  dismissKeyboard()
 }
 
 // While the assistant works the button stops it; Enter still queues what's typed.

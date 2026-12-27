@@ -86,6 +86,24 @@ export function backgroundTaskLine(task: TaskLike): BackgroundTaskLine {
   return { title, summary: parts.join(' · '), fraction: null }
 }
 
+/** One line for all the work past what the strip lists: how many jobs, and what they add up to. */
+export function activitySummary(tasks: TaskLike[], moreTimers = 0): { title: string; detail: string } {
+  const timers = moreTimers ? `${moreTimers} more ${moreTimers === 1 ? 'check-in' : 'check-ins'}` : ''
+  if (!tasks.length) return { title: timers, detail: '' }
+  let done = 0
+  let failed = 0
+  for (const { progress: p, counts: c } of tasks) {
+    const declared = p && !p.open && n(p.total) > 0
+    done += declared ? n(p.done) : n(c?.done)
+    failed += declared ? n(p.failed) : n(c?.failed)
+  }
+  const parts: string[] = []
+  if (done) parts.push(`${done} done`)
+  if (failed) parts.push(`${failed} failed`)
+  if (timers) parts.push(timers)
+  return { title: `${tasks.length} ${tasks.length === 1 ? 'job' : 'jobs'} running`, detail: parts.join(' · ') }
+}
+
 /** "4m", "1h 12m": how long an item has been generating. */
 export function shortDuration(seconds: number | undefined): string {
   const s = Math.max(0, Math.floor(seconds || 0))

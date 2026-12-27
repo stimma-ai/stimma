@@ -8,7 +8,7 @@ import 'vue'
 // shell slides up) above the keyboard, and only a field scrolling can't reach
 // shrinks the shell.
 async function fixture(t, { width = 951, height = 669 } = {}) {
-  const originals = ['window', 'document', 'getComputedStyle'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)])
+  const originals = ['window', 'document', 'getComputedStyle', 'requestAnimationFrame'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)])
   t.after(() => {
     for (const [key, descriptor] of originals) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor)
@@ -31,6 +31,7 @@ async function fixture(t, { width = 951, height = 669 } = {}) {
   }
   const body = { parentElement: null }
   doc.body = body
+  Object.defineProperty(globalThis, 'requestAnimationFrame', { configurable: true, value: () => 0 })
   Object.defineProperty(globalThis, 'getComputedStyle', { configurable: true, value: (el) => el.computed ?? { overflowY: 'visible', paddingBottom: '0px' } })
   Object.defineProperty(globalThis, 'window', { configurable: true, value: {
     screen: { width, height }, innerWidth: width, innerHeight: height, scrollX: 0, scrollY: 0,
@@ -73,8 +74,8 @@ async function fixture(t, { width = 951, height = 669 } = {}) {
       return scroller
     },
     // A composer pinned to the bottom, outside any scroller.
-    focusPinned() {
-      doc.activeElement = { tagName: 'TEXTAREA', parentElement: body, closest: () => null, getBoundingClientRect: () => ({ top: 600, bottom: 650 }) }
+    focusPinned(top = 600) {
+      doc.activeElement = { tagName: 'TEXTAREA', parentElement: body, closest: () => null, getBoundingClientRect: () => ({ top, bottom: 650 }) }
     },
     blur() { doc.activeElement = null },
     visible(h) { visual.height = h; vvListeners.forEach(fn => fn()) },
@@ -142,6 +143,26 @@ test('a field scrolling cannot reach lifts the shell to the visible height', asy
   f.blur()
   f.visible(669)
   assert.equal(f.style['--app-height'], undefined)
+})
+
+test('a tall draft pinned to the bottom lifts the shell though its first line still shows', async (t) => {
+  const f = await fixture(t)
+  f.focusPinned(200)
+  f.resize(669)
+  f.resize(300)
+  assert.ok(f.attrs.has('data-keyboard-lifted'))
+})
+
+test('a dock at the bottom that scrolls itself lifts the shell, and gets no keyboard padding on top', async (t) => {
+  const f = await fixture(t)
+  // Its area starts below the keyboard line, with nothing left to scroll.
+  const dock = f.focusInScroller(560, 540)
+  Object.defineProperty(dock, 'scrollTop', { get: () => 0, set() {} })
+  f.resize(669)
+  f.resize(300)
+  assert.ok(f.attrs.has('data-keyboard-lifted'))
+  assert.equal(f.style['--app-height'], '300px')
+  assert.equal(dock.style.paddingBottom, '')
 })
 
 test('a smaller window without a focused field is not a keyboard', async (t) => {

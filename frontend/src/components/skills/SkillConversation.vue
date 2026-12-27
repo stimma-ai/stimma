@@ -8,6 +8,7 @@ import Button from '../ui/Button.vue'
 import IconButton from '../ui/IconButton.vue'
 import ActionMenu from '../ActionMenu.vue'
 import { getChatDraft } from '../../composables/useChatDraft'
+import { dismissKeyboard } from '../../composables/useViewport'
 import { reportActionError } from '../../composables/useToasts'
 import { endpoint, type Skill, type Thread } from './workspace'
 
@@ -77,6 +78,7 @@ async function send(promote = false) {
     current.value = data.chat_id
     opened.value = true
     text.value = ''
+    dismissKeyboard()
     emit('changed')
     await refresh()
   } catch (error) {

@@ -528,6 +528,16 @@ that a desktop-sized window never trips.
   or the library toolbar. While selecting: a tap toggles, a sideways slide
   picks across tiles (`useSlideSelect`), a hold on a picked tile acts on or
   drags all of them. X, Back or unpicking the last one leaves.
+- **Short screens.** An iPhone Duo leaves the app 867×635 open and 466×585
+  closed, and with the keyboard up about 370 and 300 tall. Design for that
+  height: what someone is typing and what it is about must both be visible.
+  Strips docked on a composer take two lines at most, then fold into one
+  summary line that opens a sheet (`ChatActivityStrip`), and step aside while
+  the keyboard is up. No fixed or minimum height over 200px on compact without
+  a scroller around it. Every screen lets go of the keyboard: a tap on empty
+  space, a pull down outside the text, and sending a message all close it
+  (`useViewport().dismissKeyboard`). `phone-short-screens.spec.ts` checks both
+  sizes; add a screen's route there when it gains a text field.
 - **Menus and modals.** The ContextMenu shell renders a bottom sheet on
   coarse pointers; submenus stack as a second sheet with a back caret.
   Modal renders as a full-screen sheet on compact. Both keep their z-tier.

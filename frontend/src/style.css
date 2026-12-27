@@ -1324,6 +1324,8 @@ textarea,
 /* A composer pinned to the bottom (the tool's agent) shrinks the shell to what
    the keyboard leaves: the picture stays, its strip and action row step aside. */
 [data-keyboard-lifted] [data-keyboard-hides] { display: none !important; }
+/* What the keyboard leaves is little enough: a sheet with a field may fill it. */
+:root[data-keyboard] { --sheet-menu-max-h: 94dvh; --sheet-panel-max-h: 94dvh; }
 /* A narrow phone's drawer needs the height the remix banner takes. */
 [data-keyboard][data-width="narrow"] #tool-context-slot { display: none; }
 /* The track is drawer + app side by side, 276px wider than the screen; it is

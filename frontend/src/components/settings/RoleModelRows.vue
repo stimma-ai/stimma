@@ -192,18 +192,19 @@ onMounted(() => fetchModels(props.projectId ?? null, true))
 </script>
 
 <template>
-  <div>
+  <!-- Under 512px the pickers go below their label instead of over it. -->
+  <div class="@container/roles">
     <div
       v-for="role in ROLES"
       :key="role.key"
       :data-model-slot="role.key"
-      class="flex items-center justify-between gap-1 border-b border-edge-subtle py-2.5 last:border-b-0"
+      class="flex flex-col gap-2 @lg/roles:flex-row @lg/roles:items-center @lg/roles:justify-between @lg/roles:gap-1 border-b border-edge-subtle py-2.5 last:border-b-0"
     >
       <span class="min-w-0">
         <span class="block text-[13px] text-content">{{ role.label }}</span>
         <span class="mt-0.5 block text-[11.5px] text-content-tertiary">{{ role.description }}</span>
       </span>
-      <span class="flex shrink-0 items-center gap-1.5">
+      <span class="flex items-center gap-1.5 @lg/roles:shrink-0">
         <!-- Provider and cost live in the menu, where you compare models. On the
              trigger they cost ~104px that the description needs, and by then you
              have already chosen. -->
@@ -211,7 +212,7 @@ onMounted(() => fetchModels(props.projectId ?? null, true))
           control
           fill
           hide-trigger-details
-          class="w-[302px]"
+          class="min-w-0 flex-1 @lg/roles:w-[302px] @lg/roles:flex-none"
           :menu-width="340"
           :more-label="role.key === 'fast' ? 'More models' : undefined"
           :marked="isExplicit(role.key)"
@@ -235,7 +236,7 @@ onMounted(() => fetchModels(props.projectId ?? null, true))
           :options="effortOptionsFor(role.key)"
           @update:model-value="level => emit('update:effort', role.key, level)"
         />
-        <span v-else class="w-[100px] shrink-0" />
+        <span v-else class="hidden w-[100px] shrink-0 @lg/roles:block" />
       </span>
     </div>
   </div>

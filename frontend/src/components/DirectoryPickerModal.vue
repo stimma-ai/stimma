@@ -283,7 +283,7 @@ watch(open, (isOpen) => {
       </div>
     </template>
 
-    <div class="flex h-[60vh] max-h-[560px] min-h-[320px] flex-col">
+    <div class="flex h-[60vh] max-h-[560px] min-h-[320px] compact:min-h-0 flex-col">
       <!-- History + breadcrumbs / typed path -->
       <div class="flex shrink-0 items-center gap-1 border-b border-edge-subtle px-3 py-2">
         <IconButton aria-label="Back" :disabled="!backStack.length" @click="goBack">

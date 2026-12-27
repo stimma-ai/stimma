@@ -63,7 +63,13 @@ const DETAIL_RAIL_MIN = 1100
 // The visible height has to drop by at least this much for it to be a keyboard
 // and not a browser toolbar sliding away.
 const KEYBOARD_MIN = 120
-const TAP_TARGETS = 'input, textarea, select, button, a, label, [contenteditable], [role], [tabindex], [draggable="true"]'
+const TAP_TARGETS = 'input, textarea, select, button, a, label, summary, [contenteditable], [tabindex]:not([tabindex="-1"]), [draggable="true"], '
+  + ['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'option', 'slider', 'combobox', 'textbox', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'treeitem', 'gridcell']
+    .map((role) => `[role="${role}"]`).join(', ')
+// A finger moving on these is working them, not putting the keyboard away.
+const DRAG_TARGETS = 'input[type="range"], canvas, [role="slider"], [draggable="true"], [data-sheet-no-drag]'
+// Pulling down this far puts the keyboard away.
+const DISMISS_PULL = 24
 
 const hasWindow = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
 // A landscape phone is still a phone. Changing chrome tiers would destroy
@@ -262,7 +268,9 @@ function unpad() {
 
 function setLifted(next: boolean) {
   lifted = next
-  if (next) setShift(0)
+  // The shrunken shell already makes the room: padding as well would push the
+  // field back out of view.
+  if (next) { setShift(0); unpad() }
   document.documentElement.toggleAttribute?.('data-keyboard-lifted', next)
   setRootVar('--app-height', next ? visibleHeight() : isRoomy.value && liveKeyboard.value ? fullHeight : null)
 }
@@ -320,8 +328,14 @@ function keepCaretVisible(reveal = false) {
     if (caret.bottom - left > limit) scroller.scrollTop += caret.bottom - left - limit
     else if (caret.top - left < top) scroller.scrollTop -= top - (caret.top - left)
   }
+  // Nothing around it scrolls: any of it under the keyboard stays there, so a
+  // tall draft counts by its bottom edge, not by a first line that still shows.
+  const pinned = !scrollersAround(field).some((el) => !isEditorScroller(el))
   const caret = caretRect(field)
-  if (caret && caret.top - left > bottom - CARET_MARGIN) setLifted(true)
+  const hidden = pinned
+    ? field.getBoundingClientRect().bottom - left > bottom
+    : !!caret && caret.top - left > bottom - CARET_MARGIN
+  if (hidden) setLifted(true)
 }
 
 function refreshKeyboard() {
@@ -360,6 +374,14 @@ function refreshKeyboard() {
     placeShell(document.activeElement as HTMLElement)
   }
   keepCaretVisible(true)
+  // Screens rearrange for the keyboard (strips step aside, a draft gets
+  // shorter), which can move the field once more.
+  onCaretMove()
+}
+
+/** Put the software keyboard away. Does nothing when it isn't up, so a hardware keyboard keeps its focus. */
+export function dismissKeyboard() {
+  if (liveKeyboard.value) (document.activeElement as HTMLElement | null)?.blur?.()
 }
 
 let caretFrame = 0
@@ -390,8 +412,29 @@ if (hasWindow) {
   document.addEventListener?.('pointerup', (event) => {
     if (!liveKeyboard.value || !(event.target instanceof Element)) return
     if (event.target.closest(TAP_TARGETS)) return
-    ;(document.activeElement as HTMLElement | null)?.blur?.()
+    dismissKeyboard()
   }, true)
+  // Pulling down anywhere outside the text also closes it, as native lists and
+  // chats do, so a screen full of buttons can't trap anyone in the keyboard.
+  let pull: { id: number, x: number, y: number } | null = null
+  document.addEventListener?.('touchstart', (event) => {
+    const touch = event.touches[0]
+    const target = event.target
+    pull = liveKeyboard.value && event.touches.length === 1 && target instanceof Element
+      && !document.activeElement?.contains(target) && !target.closest(DRAG_TARGETS)
+      ? { id: touch.identifier, x: touch.clientX, y: touch.clientY }
+      : null
+  }, { passive: true, capture: true })
+  document.addEventListener?.('touchmove', (event) => {
+    if (!pull) return
+    const touch = Array.from(event.changedTouches).find((t) => t.identifier === pull!.id)
+    if (!touch) return
+    const dy = touch.clientY - pull.y
+    const dx = Math.abs(touch.clientX - pull.x)
+    if (dy < DISMISS_PULL && dx < DISMISS_PULL) return
+    if (dy >= DISMISS_PULL && dy > dx) dismissKeyboard()
+    pull = null
+  }, { passive: true, capture: true })
   refreshKeyboard()
 }
 
@@ -460,6 +503,7 @@ export function useViewport() {
     fitsRailBesideDetail,
     keyboardOpen,
     keyboardSlid,
+    dismissKeyboard,
     isCoarsePointer,
     hasOverride,
     allowsAutofocus,

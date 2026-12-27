@@ -8,6 +8,7 @@
   "phone-project-saved-views.spec.ts": 13,
   "phone-provider-drawers.spec.ts": 8,
   "phone-routes.spec.ts": 44,
+  "phone-short-screens.spec.ts": 45,
   "phone-working-context.spec.ts": 6,
   "phone-workspace-migration.spec.ts": 76
 }

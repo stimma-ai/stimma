@@ -2,7 +2,7 @@
   <Modal
     :show="true"
     size="custom"
-    custom-class="max-w-[900px] w-full max-h-[85vh] flex flex-col"
+    custom-class="max-w-[900px] w-full max-h-[85vh] compact:h-[92dvh] flex flex-col"
     @close="close"
   >
     <template #header>
@@ -16,14 +16,14 @@
       </div>
     </template>
 
-    <div class="flex-1 p-6 overflow-hidden flex flex-col">
+    <div class="flex min-h-0 flex-1 flex-col overflow-hidden p-6 compact:p-4">
       <textarea
         ref="textareaRef"
         v-model="localValue"
         :placeholder="placeholder"
-        class="flex-1 w-full min-h-[450px] bg-surface text-content text-sm border border-edge rounded-lg px-4 py-3 focus:outline-none focus:border-accent resize-none"
+        class="flex-1 w-full min-h-[450px] compact:min-h-0 bg-surface text-content text-sm border border-edge rounded-lg px-4 py-3 focus:outline-none focus:border-accent resize-none"
       />
-      <p v-if="hint" class="text-xs text-content-muted mt-3 leading-relaxed">
+      <p v-if="hint && !keyboardOpen" class="text-xs text-content-muted mt-3 leading-relaxed">
         {{ hint }}
       </p>
     </div>
@@ -44,6 +44,10 @@ import { ref, onMounted, watch } from 'vue'
 import Modal from '../ui/Modal.vue'
 import Button from '../ui/Button.vue'
 import IconButton from '../ui/IconButton.vue'
+import { useViewport } from '../../composables/useViewport'
+
+// The hint gives way to the text while the phone's keyboard is up.
+const { keyboardOpen } = useViewport()
 
 const props = defineProps<{
   modelValue: string

@@ -68,6 +68,8 @@ export function installSheetSwipeDismiss() {
 
   document.addEventListener('touchstart', (e) => {
     if (g || e.touches.length !== 1) return
+    // With the keyboard up, the first pull only puts that away (useViewport).
+    if (document.documentElement.hasAttribute('data-keyboard')) return
     const target = e.target as Element
     if (!(target instanceof Element) || target.closest(NO_DRAG)) return
     const sheet = sheetFor(target)

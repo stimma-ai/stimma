@@ -10,7 +10,7 @@
       :style="panelStyle"
     >
       <!-- Header: where to look (flat tabs) · narrow it (markers, prompt filter) · order -->
-      <div class="flex items-center gap-4 px-3 border-b border-edge-subtle">
+      <div class="flex items-center gap-4 px-3 border-b border-edge-subtle compact:flex-wrap compact:gap-y-0">
         <button
           v-for="tab in PICKER_FEEDS"
           :key="tab.key"
@@ -24,7 +24,7 @@
           {{ tab.label }}
         </button>
 
-        <div class="ml-auto flex items-center gap-1 min-w-0">
+        <div class="ml-auto flex items-center gap-1 min-w-0 compact:-mx-2 compact:w-[calc(100%+1rem)]">
           <!-- Marker toggles: off = gray outline icon, no fill. On = filled in the
                marker's color, with a tinted fill and ring. Several on = any of them. -->
           <button

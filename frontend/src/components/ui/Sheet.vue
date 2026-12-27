@@ -8,6 +8,10 @@
 import { computed, nextTick, onBeforeUnmount, onUpdated, ref, watch } from 'vue'
 import { ChevronDownIcon } from '@heroicons/vue/24/outline'
 import { consumeEscape, isTopmostEscapeLayer } from '../../utils/escapeLayers'
+import { useViewport } from '../../composables/useViewport'
+
+// An open keyboard leaves too little for three quarters of it: take it all.
+const { keyboardOpen } = useViewport()
 
 const props = withDefaults(defineProps<{
   show: boolean
@@ -49,7 +53,7 @@ let ignoreClickUntil = 0
 const availableHeight = 'calc(100dvh - var(--safe-top, 0px))'
 const panelStyle = computed(() => ({
   maxHeight: props.expandable ? availableHeight : `min(${props.maxHeight}, ${availableHeight})`,
-  height: props.expandable ? dragHeight.value !== null ? `${dragHeight.value}px` : expanded.value ? availableHeight : 'var(--sheet-drawer-h)' : undefined,
+  height: props.expandable ? dragHeight.value !== null ? `${dragHeight.value}px` : expanded.value || keyboardOpen.value ? availableHeight : 'var(--sheet-drawer-h)' : undefined,
 }))
 function startResize(event: PointerEvent) {
   if (!event.isPrimary || event.button !== 0 || !panelRef.value) return

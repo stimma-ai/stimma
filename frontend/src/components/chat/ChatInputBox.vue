@@ -157,6 +157,7 @@ import SendButton from '../ui/SendButton.vue'
 import { useOwnerProject } from '../../composables/useProjectScope'
 import { appendProjectId } from '../../utils/projectScope'
 import { limitUpload } from '../../utils/uploadLimit'
+import { useViewport } from '../../composables/useViewport'
 
 const props = defineProps({
   modelValue: { type: String, default: '' },
@@ -190,6 +191,7 @@ const emit = defineEmits([
   'update:attachments'
 ])
 
+const { keyboardOpen } = useViewport()
 const textareaRef = ref(null)
 // Keep the exposed scrolling element available to existing hosts.
 const scrollWrapRef = textareaRef
@@ -270,7 +272,12 @@ function resizeTextarea() {
   el.style.height = 'auto'
   const lineHeight = parseFloat(getComputedStyle(el).lineHeight || '24')
   const minHeight = el.rows * lineHeight
-  el.style.height = Math.min(10 * lineHeight, Math.max(minHeight, el.scrollHeight)) + 'px'
+  // With the phone's keyboard up, a long message takes at most about a quarter
+  // of what is left and scrolls, so the conversation above it stays in view.
+  const maxHeight = keyboardOpen.value
+    ? Math.min(10 * lineHeight, Math.max(2 * lineHeight, window.innerHeight * 0.28))
+    : 10 * lineHeight
+  el.style.height = Math.min(maxHeight, Math.max(minHeight, el.scrollHeight)) + 'px'
   el.scrollTop = scrollTop
 }
 
@@ -442,5 +449,5 @@ watch(() => props.agentUnavailable, unavailable => {
 })
 
 // Includes programmatic changes (history navigation, send/restore, dictation).
-watch(inputText, autoResize, { flush: 'post' })
+watch([inputText, keyboardOpen], autoResize, { flush: 'post' })
 </script>
