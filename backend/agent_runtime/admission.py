@@ -149,6 +149,21 @@ def _permission_card(name: str, args: dict, tool_use_id: str) -> dict:
     return permission_request(name, args, tool_use_id).to_dict()
 
 
+async def _already_shown(session, chat_id: int, content: str) -> bool:
+    """Whether the agent's latest message already has all of ``content``, whatever its Markdown."""
+    from database import ChatItem
+
+    def plain(text: str) -> str:
+        return "".join(c for c in text if c.isalnum())
+
+    latest = (await session.execute(
+        select(ChatItem.item_type, ChatItem.message_text).where(
+            ChatItem.chat_id == chat_id, ChatItem.item_type.in_(("assistant_message", "user_message")),
+            ChatItem.message_text.is_not(None), ChatItem.message_text != "")
+        .order_by(ChatItem.id.desc()).limit(1))).first()
+    return latest is not None and latest[0] == "assistant_message" and plain(content) in plain(latest[1])
+
+
 async def record_pause(session, ws_manager, chat, *, kind: str, tool_use_id: str, name: str, args: dict,
                        workspace_dir: Optional[str], generation: int):
     """Record a pause and its card, and the call's job row, in one transaction. Returns (pause, item)."""
@@ -161,13 +176,19 @@ async def record_pause(session, ws_manager, chat, *, kind: str, tool_use_id: str
     pause = RuntimePause(chat_id=chat.id, kind=kind, tool_use_id=tool_use_id, tool_name=name,
                          args_json=json.dumps(args, default=str), args_hash=args_hash(name, args), state="open")
     item = ChatItem(chat_id=chat.id, item_type="hitl_request", item_metadata=json.dumps(card))
+    # What the question is about shows as a message of its own above it, and stays there once answered.
+    content = args.get("content") if kind == "ask_user" else None
+    content = content.strip() if isinstance(content, str) else ""
     job = Ledger.new_row(chat.id, generation, tool_use_id, name, args, state="paused")
     job.receipt = Receipt.text(ASK_TEXT if kind == "ask_user" else PERMISSION_TEXT).to_json()
     added = [pause, item, job]
     if kind == "ask_user":
         # The question shows as a call; its answer becomes the call's result.
+        shown = {k: v for k, v in args.items() if k != "content"} if content else args
         added.insert(0, ChatItem(chat_id=chat.id, item_type="tool_call", tool_name=name, tool_call_id=tool_use_id,
-                                 tool_args=json.dumps(args)))
+                                 tool_args=json.dumps(shown)))
+        if content and not await _already_shown(session, chat.id, content):
+            added.insert(0, ChatItem(chat_id=chat.id, item_type="assistant_message", message_text=content))
     session.add_all(added)
     await session.commit()
     for added_item in added:

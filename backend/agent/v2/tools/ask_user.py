@@ -9,6 +9,8 @@ from ..tools_registry import tool, ToolParameter
         "Ask the user a structured multiple-choice question. "
         "Always provide 2-4 clear options with short labels and descriptions. "
         "The user can also type a free-form answer instead of picking an option. "
+        "When the question is about something you wrote (a script, lyrics, a plan, a draft), put all of it in `content`: "
+        "the user can't see your thinking or your files, so anything left out of it is invisible to them. "
         "For visual decisions, attach a picture to every option: `media_id` for existing library media, "
         "or `path` for a workspace image. Use the candidate itself, or preview the actual artwork with "
         "each proposed color, background or treatment, so the user can judge what changes. "
@@ -21,6 +23,13 @@ from ..tools_registry import tool, ToolParameter
             name="question",
             type="string",
             description="The question to ask the user. Should be clear and specific.",
+        ),
+        ToolParameter(
+            name="content",
+            type="string",
+            description="The full text the question is about (the script, lyrics, plan or draft), in Markdown. "
+                        "Shown to the user as a message above the question. Don't repeat it in your own message.",
+            required=False,
         ),
         ToolParameter(
             name="options",

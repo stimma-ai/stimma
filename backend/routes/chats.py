@@ -3720,7 +3720,8 @@ async def get_plan_status(
         gen = _json.loads(chat.generation_settings) if isinstance(chat.generation_settings, str) else (chat.generation_settings or {})
     except (TypeError, _json.JSONDecodeError):
         gen = {}
-    if gen.get("_v2_pending") or gen.get("_v2_ask_pending"):
+    from agent_runtime.admission import open_pause
+    if gen.get("_v2_pending") or gen.get("_v2_ask_pending") or await open_pause(session, chat_id) is not None:
         return {
             "has_plan": True,
             "status": "paused",

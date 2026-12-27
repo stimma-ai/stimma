@@ -866,7 +866,7 @@ async def _pause_for_ask_user(
     """Pause execution and create a HITL request for ask_user."""
     from ..hitl import HumanActionRequest
 
-    question = question_args.get("question", "")
+    question = "\n\n".join(str(p) for p in (question_args.get("content"), question_args.get("question")) if p)
     ask_options = await _resolve_ask_option_media(
         question_args.get("options"), workspace_dir, session, chat.id,
         project_workspace_dir,
