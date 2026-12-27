@@ -306,6 +306,31 @@ def test_h3_opening_line_is_the_last_line_of_the_task_guidance(task):
     assert last.startswith(("For the target video", "How the reference pictures align"))
 
 
+@pytest.mark.parametrize("task", ["i2va", "fl2va", "l2va"])
+def test_h3_improver_guidance_leaves_the_opening_line_to_code(task):
+    guidance = _h3_task_guidance(task, 8, line_written_for_you=True)
+    assert "For the target video" not in guidance
+    assert "How the reference pictures align" not in guidance
+    assert "Begin your prompt directly with integrated_multimodal_description:" in guidance
+
+
+def test_h3_dialogue_guidance_lists_the_lines_to_copy():
+    from routes.prompt_enhancement import _h3_dialogue_guidance
+
+    prompt = 'She leans in and whispers "Don\'t tell anyone." Then she says "It\'s our secret."\nGIRL: Fine.'
+    guidance = _h3_dialogue_guidance(prompt, list_lines=True)
+    assert "- Don't tell anyone.\n- It's our secret.\n- Fine." in guidance
+    assert "- Don't tell anyone." not in _h3_dialogue_guidance(prompt)
+
+
+def test_h3_talking_without_words_is_visible_performance():
+    from routes.prompt_enhancement import _h3_dialogue_guidance
+
+    guidance = _h3_dialogue_guidance("a baker speaks to the camera about the bread")
+    assert guidance.startswith("NO WORDS GIVEN")
+    assert "PRESERVING DIALOGUE" not in guidance
+
+
 def test_h3_reference_guidance_preserves_exact_model_order_and_roles():
     manifest = [
         {"label": "Picture 1", "kind": "image", "index": 0},

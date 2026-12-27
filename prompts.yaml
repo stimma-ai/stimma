@@ -733,13 +733,13 @@ prompt_enhancement:
 
     Write the fields in English. Preserve visible on-screen text verbatim, in English double quotation marks.
 
-    {h3_dialogue_guidance}
-
-    - integrated_multimodal_description: the user's request as a timeline in playback order under [Shot 1], untimestamped. Name the visual style and camera behavior once at the start ("Static Shot" unless the user asked for a move). Add cuts, as "[Shot 2] At 00:03.500, the camera cuts to...", only when the user asked for them.
+    - integrated_multimodal_description: the user's request as a timeline in playback order under [Shot 1], untimestamped, with every line the user gives to speak or sing in its dialogue block at the moment it is said. Name the visual style and camera behavior once at the start ("Static Shot" unless the user asked for a move). Add cuts, as "[Shot 2] At 00:03.500, the camera cuts to...", only when the user asked for them.
     - overall_soundscape: one sentence naming the sounds the requested action makes. N/A only for explicit silence or when audio generation is disabled.
     - non_diegetic_music: N/A unless the user asked for a score; then one sentence of instrumentation and tempo.
 
     Add no events, subjects, dialogue, cuts or camera moves the user didn't ask for.
+
+    {h3_dialogue_guidance}
 
     {h3_audio_guidance}
 

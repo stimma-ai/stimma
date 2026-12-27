@@ -477,9 +477,75 @@ def _h3_pins_guidance(seconds: float, reference_manifest: Optional[List[Dict[str
     )
 
 
-def _h3_opening_line(line: str, fill: str = "") -> str:
+def h3_alignment_line(task: Optional[str], duration: Optional[float], final_shot: Optional[int] = None) -> str:
+    """The fixed line an image-anchored H3 prompt opens with ("" for T2VA and REF2VA).
+    `final_shot` fills the last shot's number; None leaves it as N, for guidance."""
+    shot = "N" if final_shot is None else str(final_shot)
+    end_time = f"{max(0.0, float(duration or 0.0)):.2f}"
+    if task == "i2va":
+        return ("For the target video, at 0.00 seconds into the target video, <Picture 1> "
+                "(from [Shot 1]) is fully referenced.")
+    if task == "fl2va":
+        return ("How the reference pictures align with the target video — Picture 1 (from Shot 1) aligns "
+                f"with the 0.00-second mark of the target video; Picture 2 (from Shot {shot}) aligns with the "
+                f"{end_time}-second mark of the target video.")
+    if task == "l2va":
+        return (f"How the reference pictures align with the target video — <Picture 1> (from [Shot {shot}]) "
+                f"aligns with the {end_time}-second mark of the target video.")
+    return ""
+
+
+_H3_FIRST_FIELD = "integrated_multimodal_description:"
+
+
+_H3_BLOCK_PARTS_RE = re.compile(r"<d>(.*?)</d>", re.IGNORECASE | re.DOTALL)
+_H3_SPEAKER_RE = re.compile(r"^\(S\d+\)\s*")
+_H3_LANGUAGE_RE = re.compile(r"^\[[^\[\]\n]+\]\s*")
+
+
+def _h3_tidy_dialogue_block(match: "re.Match") -> str:
+    """One <d> block as H3 reads it: a speaker ID the model put inside moves in front,
+    and quote marks around the whole line go (the block already marks the words)."""
+    inner = match.group(1).strip()
+    speaker = language = ""
+    for _ in range(2):  # either order: (S1) [English] or [English] (S1)
+        if not speaker and (m := _H3_SPEAKER_RE.match(inner)):
+            speaker, inner = m.group(0).strip(), inner[m.end():]
+        if not language and (m := _H3_LANGUAGE_RE.match(inner)):
+            language, inner = m.group(0).strip(), inner[m.end():]
+    words = inner.strip()
+    if (len(words) >= 2 and words[0] in "\"\u201c" and words[-1] in "\"\u201d"
+            and not re.search(r'["\u201c\u201d]', words[1:-1])):
+        words = words[1:-1].strip()
+    block = "<d>" + (f"{language} " if language else "") + words + "</d>"
+    return f"{speaker} {block}" if speaker else block
+
+
+def h3_tidy_rewrite(prompt: str, task: Optional[str], duration: Optional[float]) -> str:
+    """The rewrite from its first field on, behind the task's fixed opening line, with
+    its dialogue blocks tidied. Whatever the model wrote before the first field (its own
+    try at the line, a stray fence label, copied instructions) goes. Unchanged when the
+    field is missing."""
+    start = prompt.find(_H3_FIRST_FIELD)
+    if start < 0:
+        return prompt
+    body = _H3_BLOCK_PARTS_RE.sub(_h3_tidy_dialogue_block, prompt[start:].strip())
+    shots = [int(n) for n in re.findall(r"\[Shot\s+(\d+)\]", body)]
+    line = h3_alignment_line(task, duration, max(shots, default=1))
+    return f"{line}\n\n{body}" if line else body
+
+
+def _h3_opening_line(line: str, fill: str = "", *, written_for_you: bool = False) -> str:
     """The required first line, last and set apart. Instructions written right
-    under it read as more of the line, and the model copied them into prompts."""
+    under it read as more of the line, and the model copied them into prompts.
+    written_for_you: the improver adds the line itself after the rewrite, so the
+    writer begins at integrated_multimodal_description: (models left it out or
+    mangled it, and the prompt went to H3 unimproved)."""
+    if written_for_you:
+        return (
+            "\n\nBegin your prompt directly with integrated_multimodal_description:. The line that aligns "
+            "the pictures with the video is added in front of it for you; do not write it."
+        )
     return (
         "\n\nThe prompt you write MUST begin with the opening line below, then one blank line, then "
         "integrated_multimodal_description:. Copy only that one line; nothing in these instructions "
@@ -491,10 +557,16 @@ def _h3_task_guidance(
     task: Optional[str],
     duration: Optional[float],
     reference_manifest: Optional[List[Dict[str, Any]]] = None,
+    *,
+    line_written_for_you: bool = False,
 ) -> str:
-    """Exact MiniMax H3 Context-IR alignment rules for the active task."""
+    """Exact MiniMax H3 Context-IR alignment rules for the active task.
+    line_written_for_you: the improver adds the opening line itself (_h3_opening_line)."""
     seconds = max(0.0, float(duration or 0.0))
-    end_time = f"{seconds:.2f}"
+
+    def opening(fill: str = "") -> str:
+        return _h3_opening_line(h3_alignment_line(task, duration), fill, written_for_you=line_written_for_you)
+
     pins = _h3_pins_guidance(seconds, reference_manifest)
     if task == "ref2va":
         entries = []
@@ -538,10 +610,7 @@ def _h3_task_guidance(
             "composition. Start Shot 1 from it by referring to what it shows, as in \"the woman in "
             "Picture 1\", then describe what changes from it: action onset, continuous development, and "
             "the result or reaction, and how the camera behaves. " + _H3_DONT_REDESCRIBE + pins
-            + _h3_opening_line(
-                "For the target video, at 0.00 seconds into the target video, <Picture 1> "
-                "(from [Shot 1]) is fully referenced."
-            )
+            + opening()
         )
     if task == "fl2va":
         return (
@@ -549,21 +618,13 @@ def _h3_task_guidance(
             "the observable path from Picture 1 through intermediate changes until pose, objects, "
             "composition, camera, and lighting land on Picture 2 at the end; do not merely describe two "
             "static images. " + _H3_DONT_REDESCRIBE + pins
-            + _h3_opening_line(
-                "How the reference pictures align with the target video — Picture 1 (from Shot 1) aligns "
-                f"with the 0.00-second mark of the target video; Picture 2 (from Shot N) aligns with the {end_time}-second mark of the target video.",
-                "Replace N with the actual final shot number (normally 1).",
-            )
+            + opening("Replace N with the actual final shot number (normally 1).")
         )
     if task == "l2va":
         return (
             "This is L2VA. Infer a plausible preceding state and describe a continuous path that "
             "converges on Picture 1's exact final composition. " + _H3_DONT_REDESCRIBE + pins
-            + _h3_opening_line(
-                "How the reference pictures align with the target video — <Picture 1> (from [Shot N]) "
-                f"aligns with the {end_time}-second mark of the target video.",
-                "Replace N with the actual final shot number.",
-            )
+            + opening("Replace N with the actual final shot number.")
         )
     return (
         "This is T2VA. Do not add an image-alignment instruction; begin directly with "
@@ -616,6 +677,31 @@ def _h3_input_has_dialogue(prompt: str) -> bool:
     )
 
 
+def _h3_input_has_spoken_words(prompt: str) -> bool:
+    """Whether the input supplies actual words to speak: quoted lines, <d> blocks or
+    script lines. "She speaks to the camera" asks for talking but supplies none."""
+    return bool(_DIALOGUE_QUOTE_RE.search(prompt) or _H3_DIALOGUE_BLOCK_RE.search(prompt)
+                or _H3_SCRIPT_LINE_RE.search(prompt))
+
+
+def _h3_supplied_lines(prompt: str) -> List[str]:
+    """The words the input gives to speak, in order: quoted lines, <d> blocks, script lines."""
+    lines: List[Tuple[int, str]] = []
+    for m in _DIALOGUE_QUOTE_RE.finditer(prompt):
+        lines.append((m.start(), m.group(0)[1:-1].strip()))
+    for m in _H3_BLOCK_PARTS_RE.finditer(prompt):
+        lines.append((m.start(), _H3_LANGUAGE_RE.sub("", _H3_SPEAKER_RE.sub("", m.group(1).strip())).strip()))
+    for m in _H3_SCRIPT_LINE_RE.finditer(prompt):
+        lines.append((m.start(), m.group(0).split(":", 1)[1].strip()))
+    seen, out = set(), []
+    for _, line in sorted(lines):
+        line = line.strip("\"\u201c\u201d ")
+        if line and line not in seen:
+            seen.add(line)
+            out.append(line)
+    return out
+
+
 def _h3_pinned_sound(reference_manifest: Optional[List[Dict[str, Any]]]) -> List[Tuple[float, float]]:
     """(start, end) seconds of every span whose sound is pinned without a picture."""
     spans = []
@@ -626,7 +712,13 @@ def _h3_pinned_sound(reference_manifest: Optional[List[Dict[str, Any]]]) -> List
     return spans
 
 
-def _h3_dialogue_guidance(prompt: str, reference_manifest: Optional[List[Dict[str, Any]]] = None) -> str:
+def _h3_dialogue_guidance(
+    prompt: str,
+    reference_manifest: Optional[List[Dict[str, Any]]] = None,
+    *,
+    list_lines: bool = False,
+) -> str:
+    """list_lines: name the request's own lines, so the writer has each one to copy."""
     spans = _h3_pinned_sound(reference_manifest)
     if spans:
         times = ", ".join(
@@ -647,6 +739,12 @@ def _h3_dialogue_guidance(prompt: str, reference_manifest: Optional[List[Dict[st
             "narrated, or voiceover words explicitly supplied by the user, word for word, inside "
             "<d>[Language] ...</d>, and never compose a line."
         )
+    if _h3_input_has_dialogue(prompt) and not _h3_input_has_spoken_words(prompt):
+        return (
+            "NO WORDS GIVEN: The user asks for talking, singing or narration but supplies no words. "
+            "Show it as visible performance only: who talks, to whom, their expression, gestures and "
+            "mouth movement. Write no <d> blocks, speaker IDs or quoted words, and never compose a line."
+        )
     if not _h3_input_has_dialogue(prompt):
         return (
             "NO DIALOGUE: The user's input contains no requested spoken, sung, narrated, or "
@@ -665,6 +763,18 @@ def _h3_dialogue_guidance(prompt: str, reference_manifest: Optional[List[Dict[st
         "off-screen voiceover\" and immediately state that the corresponding on-screen character's "
         "lips remain completely closed. Use <scenetrans> for a supplied line continuing across a cut "
         "and <cutoff> when supplied speech is truncated by the video ending."
+        + _h3_lines_to_copy(prompt if list_lines else "")
+    )
+
+
+def _h3_lines_to_copy(prompt: str) -> str:
+    lines = _h3_supplied_lines(prompt)
+    if not lines:
+        return ""
+    return (
+        "\nThe lines to speak, each copied word for word into its own dialogue block, once, at the "
+        "moment it is said, as in: The woman in Picture 1 (S1) smiles and says <d>[English] See you "
+        "tomorrow.</d>\n" + "\n".join(f"- {line}" for line in lines)
     )
 
 # Raster formats we can hand to a VLM. Source frames in other formats (or video)
@@ -683,7 +793,7 @@ _DIALOGUE_QUOTE_RE = re.compile(r'["“][^"“”]+["”]')
 
 def _protected_text_guidance(
     prompt: str, *, keyword_mode: bool = False, cinematography: bool = False,
-    audio_conditioned: bool = False, audio_disabled: bool = False, marked: bool = False,
+    audio_conditioned: bool = False, marked: bool = False,
     translate: bool = False,
 ) -> str:
     """Build the 'PRESERVING PROTECTED TEXT' block for the spans actually present.
@@ -734,13 +844,7 @@ def _protected_text_guidance(
                            "it into smaller tags or retag its parts. Add your tags around it.")
         bullets.append(bullet)
     if cinematography and _DIALOGUE_QUOTE_RE.search(prompt):
-        if audio_disabled:
-            bullets.append(
-                '- Quoted dialogue (e.g. she says, "..."): keep the words exactly as written and '
-                "attribute them to the speaker as a visible performance cue, but do not claim the "
-                "audio-disabled model will voice them."
-            )
-        elif audio_conditioned:
+        if audio_conditioned:
             bullets.append(
                 '- Quoted dialogue (e.g. she says, "..."): keep the spoken words exactly as '
                 "written and attribute them to the speaker — they mark what is being said in "
@@ -1193,14 +1297,16 @@ async def style_guide(request: "ImprovePromptRequest", session,
     )
     system_prompt = system_prompt.replace(
         "{h3_task_guidance}", _h3_task_guidance(
-            request.h3_task, request.h3_duration, request.h3_reference_manifest
+            request.h3_task, request.h3_duration, request.h3_reference_manifest,
+            line_written_for_you=True,
         )
     )
     system_prompt = system_prompt.replace(
         "{h3_audio_guidance}", _h3_audio_guidance(request.h3_generate_audio)
     )
     system_prompt = system_prompt.replace(
-        "{h3_dialogue_guidance}", _h3_dialogue_guidance(request.prompt, request.h3_reference_manifest)
+        "{h3_dialogue_guidance}", _h3_dialogue_guidance(
+            request.prompt, request.h3_reference_manifest, list_lines=True)
     )
     system_prompt = system_prompt.replace(
         "{protected_text_guidance}",
@@ -1208,9 +1314,9 @@ async def style_guide(request: "ImprovePromptRequest", session,
             request.prompt,
             keyword_mode=(mode == "keyword"),
             marked=request.marked and not (request.target_language and request.drawn_values),
-            cinematography=(mode in {"cinematography", "minimax-h3", "ltx-2.5"}),
+            # H3's dialogue guidance says where its lines go (<d> blocks).
+            cinematography=(mode in {"cinematography", "ltx-2.5"}),
             audio_conditioned=request.audio_conditioned,
-            audio_disabled=(mode == "minimax-h3" and not request.h3_generate_audio),
             translate=bool(request.target_language and request.target_language.strip()),
         ),
     )
@@ -1773,6 +1879,9 @@ async def improve_prompt(request: ImprovePromptRequest, session: AsyncSession = 
                     temperature=0.7,
                 )
                 improved_prompt = _unwrap_fenced_text(raw_improved)
+                if mode == "minimax-h3":
+                    improved_prompt = h3_tidy_rewrite(
+                        improved_prompt, request.h3_task, request.h3_duration)
 
                 # Strip placeholder tokens the input never supplied.
                 improved_prompt = _strip_hallucinated_placeholders(improved_prompt, request.prompt)

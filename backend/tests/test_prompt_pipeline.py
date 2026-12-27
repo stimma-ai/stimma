@@ -286,11 +286,11 @@ class TestRunPromptPipeline:
         assert attempts[0].instructions is None
         assert "did not supply" in attempts[1].instructions
 
-    async def test_h3_talking_scene_without_words_sends_the_prompt_after_one_attempt(
+    async def test_h3_talking_scene_without_words_is_shown_not_voiced(
         self, generation_app, generation_db_session, monkeypatch
     ):
-        """Speech asked for with no words given: no rewrite can quote lines that don't
-        exist, so the caller's prompt goes at once instead of after every retry."""
+        """Talking asked for with no words given is shown, not voiced: a rewrite with no
+        dialogue blocks keeps the request, so it is used."""
         import routes.prompt_enhancement as pe
 
         attempts = []
@@ -317,9 +317,8 @@ class TestRunPromptPipeline:
             outcome=outcome,
         )
         assert len(attempts) == 1
-        assert out == original
-        assert outcome["improved"] == "fallback"
-        assert outcome["reason"] == "the prompt asks for speech but gives no words to say"
+        assert out.startswith("integrated_multimodal_description: [Shot 1] A baker talks warmly")
+        assert outcome["improved"] == "true"
 
     async def test_h3_retries_dropped_lines_when_words_were_given(
         self, generation_app, generation_db_session, monkeypatch
@@ -400,7 +399,7 @@ class TestRunPromptPipeline:
         assert "PRESERVING DIALOGUE" not in guidance
         assert "music" in guidance and "lip-syncs" not in guidance
 
-    async def test_h3_one_attempt_failure_names_the_attempt_count(
+    async def test_h3_failure_names_the_attempt_count(
         self, generation_app, generation_db_session, monkeypatch
     ):
         """Classic Improve without an outcome still learns why, in plain words."""
@@ -416,14 +415,14 @@ class TestRunPromptPipeline:
         monkeypatch.setattr(pe, "improve_prompt", fake_improve)
         with pytest.raises(HTTPException) as raised:
             await pp._improve_with_verbatim_protection(
-                _db(generation_db_session), "a baker speaks", instructions=None, model="minimax-h3-t2v",
-                is_video=True, is_audio=False, input_image_count=0, audio_conditioned=False, media_id=None,
-                h3_task="t2va", h3_duration=5, h3_media_ids=None, h3_reference_manifest=None,
-                h3_generate_audio=True, project_id=None,
+                _db(generation_db_session), 'a baker says "fresh bread"', instructions=None,
+                model="minimax-h3-t2v", is_video=True, is_audio=False, input_image_count=0,
+                audio_conditioned=False, media_id=None, h3_task="t2va", h3_duration=5, h3_media_ids=None,
+                h3_reference_manifest=None, h3_generate_audio=True, project_id=None,
             )
         message = raised.value.detail["message"]
-        assert message.startswith("Prompt enhancement failed after 1 attempt: the prompt asks for speech")
-        assert pp._unusable_reply_reason(raised.value) == "the prompt asks for speech but gives no words to say"
+        assert message.startswith("Prompt enhancement failed after 3 attempts: the rewrite dropped the spoken lines")
+        assert pp._unusable_reply_reason(raised.value) == "the rewrite dropped the spoken lines"
 
     async def test_h3_preserves_structure_but_unwraps_user_verbatim(
         self, generation_app, generation_db_session, monkeypatch
@@ -1140,8 +1139,11 @@ class TestModelReplyFallbacks:
         assert out == "a red fox in the snow"
 
 
-def test_h3_text_echoed_under_the_opening_line_is_dropped():
-    import prompt_pipeline as pp
+def test_h3_rewrite_gets_the_fixed_opening_line_from_code():
+    """The model starts at the first field; the task's opening line is ours to add.
+    Whatever came before the field (its own try at the line, copied instructions, a
+    stray fence label) is dropped."""
+    from routes.prompt_enhancement import h3_tidy_rewrite
 
     opening = (
         "For the target video, at 0.00 seconds into the target video, <Picture 1> "
@@ -1155,7 +1157,43 @@ def test_h3_text_echoed_under_the_opening_line_is_dropped():
         f"{opening}\nPicture 1 already sets the style, the subjects, the place.\n\n"
         "Do not describe what the pictures show.\n\n" + body
     )
-    assert pp._h3_drop_text_after_opening_line(echoed, "i2va") == f"{opening}\n\n{body}"
-    clean = f"{opening}\n\n{body}"
-    assert pp._h3_drop_text_after_opening_line(clean, "i2va") == clean
-    assert pp._h3_drop_text_after_opening_line(body, "t2va") == body
+    assert h3_tidy_rewrite(echoed, "i2va", 5) == f"{opening}\n\n{body}"
+    assert h3_tidy_rewrite(f"{opening}\n\n{body}", "i2va", 5) == f"{opening}\n\n{body}"
+    assert h3_tidy_rewrite(body, "i2va", 5) == f"{opening}\n\n{body}"
+    assert h3_tidy_rewrite("text\n" + body, "i2va", 5) == f"{opening}\n\n{body}"
+    assert h3_tidy_rewrite("Here it is:\n" + body, "t2va", 5) == body
+    assert h3_tidy_rewrite("no fields at all", "i2va", 5) == "no fields at all"
+
+
+def test_h3_opening_line_names_the_final_shot():
+    import prompt_pipeline as pp
+    from routes.prompt_enhancement import h3_tidy_rewrite
+
+    body = (
+        "integrated_multimodal_description: [Shot 1] She turns. [Shot 2] At 00:03.000, the camera cuts "
+        "to her hands.\n\noverall_soundscape: N/A\n\nnon_diegetic_music: N/A"
+    )
+    out = h3_tidy_rewrite(body, "fl2va", 8)
+    assert "Picture 2 (from Shot 2) aligns with the 8.00-second mark" in out
+    assert pp._h3_context_ir_problem(out, "fl2va", 8) is None
+    out = h3_tidy_rewrite(body, "l2va", 6.5)
+    assert "<Picture 1> (from [Shot 2]) aligns with the 6.50-second mark" in out
+    assert pp._h3_context_ir_problem(out, "l2va", 6.5) is None
+
+
+def test_h3_dialogue_blocks_are_tidied():
+    """A speaker ID inside the block moves in front of it; quote marks around the line go."""
+    import prompt_pipeline as pp
+    from routes.prompt_enhancement import h3_tidy_rewrite
+
+    body = (
+        'integrated_multimodal_description: [Shot 1] She says <d>[English] (S1) "hello there"</d> and '
+        'he answers <d>(S2) [English] Hi.</d> She adds <d>[English] He said "no" twice.</d>\n\n'
+        "overall_soundscape: N/A\n\nnon_diegetic_music: N/A"
+    )
+    out = h3_tidy_rewrite(body, "t2va", 5)
+    assert "She says (S1) <d>[English] hello there</d>" in out
+    assert "he answers (S2) <d>[English] Hi.</d>" in out
+    assert '<d>[English] He said "no" twice.</d>' in out
+    source = 'she says "hello there", he says "Hi." and she says "He said no twice."'
+    assert pp._h3_dialogue_problem(out, source) is None

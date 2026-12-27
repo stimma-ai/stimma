@@ -645,7 +645,8 @@ async def _improve_with_verbatim_protection(
                 continue
             candidate = unmarked
         if h3_task is not None:
-            candidate = _h3_drop_text_after_opening_line(candidate, h3_task)
+            from routes.prompt_enhancement import h3_tidy_rewrite
+            candidate = h3_tidy_rewrite(candidate, h3_task, h3_duration)
         problem = (
             _h3_context_ir_problem(
                 candidate,
@@ -669,12 +670,6 @@ async def _improve_with_verbatim_protection(
             )
             if translated_drawn_json:
                 retry_hint = f"{retry_hint} {json_retry_reminder}"
-            if problem == "dialogue_missing" and not _h3_source_has_spoken_words(prompt_with_placeholders):
-                # Speech asked for with no words given: no rewrite can quote lines that
-                # don't exist, so retrying only costs time. Fail now; callers send the
-                # prompt as given (_improve_or_as_filled).
-                failure_reason, failure_advice = _H3_NO_WORDS_FEEDBACK
-                break
             continue
         if values and not translated_drawn_json:
             if target_language:
@@ -781,22 +776,6 @@ _H3_PROBLEM_FEEDBACK: Dict[str, Tuple[str, str, str]] = {
 }
 
 
-_H3_NO_WORDS_FEEDBACK = (
-    "the prompt asks for speech but gives no words to say",
-    "Put each line the character should say in double quotes, written exactly as it should "
-    "be spoken. Then retry.",
-)
-
-
-def _h3_source_has_spoken_words(source_prompt: str) -> bool:
-    """Whether the input supplies actual words to speak: quoted lines, <d> blocks or
-    script lines. "She speaks to the camera" asks for speech but supplies none."""
-    from routes.prompt_enhancement import _H3_DIALOGUE_BLOCK_RE, _H3_SCRIPT_LINE_RE
-
-    return bool(_SOURCE_QUOTE_RE.search(source_prompt) or _H3_DIALOGUE_BLOCK_RE.search(source_prompt)
-                or _H3_SCRIPT_LINE_RE.search(source_prompt))
-
-
 def _with_retry_hint(instructions: Optional[str], hint: Optional[str]) -> Optional[str]:
     parts = [p for p in ((instructions or "").strip(), hint) if p]
     return "\n\n".join(parts) or None
@@ -843,24 +822,6 @@ def _valid_h3_context_ir(
     return _h3_context_ir_problem(
         prompt, task, duration, reference_manifest, source_prompt=source_prompt
     ) is None
-
-
-_H3_OPENING_LINE_TASKS = {"i2va", "fl2va", "l2va"}
-
-
-def _h3_drop_text_after_opening_line(prompt: str, task: str) -> str:
-    """Keep only the opening line before integrated_multimodal_description:.
-
-    The H3 layout allows nothing between the two; whatever lands there is the
-    model copying its own instructions, so drop it rather than send it to H3."""
-    if task not in _H3_OPENING_LINE_TASKS:
-        return prompt
-    stripped = prompt.strip()
-    opening, _, rest = stripped.partition("\n")
-    field = rest.find("integrated_multimodal_description:")
-    if field < 0 or not rest[:field].strip():
-        return prompt
-    return f"{opening.rstrip()}\n\n{rest[field:]}"
 
 
 def _h3_context_ir_problem(
@@ -946,11 +907,13 @@ def _h3_dialogue_problem(
 
     With speech pinned as sound, the recording carries the words: leaving lines
     out is right, and any line written must still come from the user."""
-    from routes.prompt_enhancement import _h3_input_has_dialogue, _h3_pinned_sound
+    from routes.prompt_enhancement import _h3_input_has_dialogue, _h3_input_has_spoken_words, _h3_pinned_sound
 
     blocks = _H3_DIALOGUE_CONTENT_RE.findall(candidate)
     speech_pinned = bool(_h3_pinned_sound(reference_manifest))
-    if not _h3_input_has_dialogue(source_prompt):
+    # Talking asked for with no words given ("she speaks to the camera") is shown,
+    # not voiced: no lines to keep, and any line written was invented.
+    if not _h3_input_has_dialogue(source_prompt) or not _h3_input_has_spoken_words(source_prompt):
         if not blocks:
             return None
         return "dialogue_over_pinned_speech" if speech_pinned else "dialogue_invented"
