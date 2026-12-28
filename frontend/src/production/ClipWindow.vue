@@ -76,7 +76,7 @@ const tiles = computed(() => {
   const n = Math.ceil(width.value / w)
   return Array.from({ length: n }, (_, i) => {
     const frame = clamp(Math.floor((((i + 0.5) * w) / width.value) * COUNT), 0, COUNT - 1)
-    return { width: `${w}px`, backgroundImage: `url("${framesUrl(it.media_id, COUNT, 64)}")`, backgroundSize: `${w * COUNT}px ${H}px`, backgroundPosition: `${-frame * w}px 0` }
+    return { width: `${Math.min(w, width.value - i * w)}px`, backgroundImage: `url("${framesUrl(it.media_id, COUNT, 64)}")`, backgroundSize: `${w * COUNT}px ${H}px`, backgroundPosition: `${-frame * w}px 0` }
   })
 })
 
