@@ -67,7 +67,8 @@ def beats_of(samples) -> dict | None:
         return np.interp(lag, np.arange(n), again)
 
     # A beat also comes back after two and four of them; people tap nearest to 120 a minute.
-    score = (at(lags) + 0.5 * at(2 * lags) + 0.25 * at(4 * lags)) * np.exp(-0.5 * (np.log2(per_minute / lags / 120.0) / 0.7) ** 2)
+    both = np.sqrt(np.maximum(at(lags), 0.0) * np.maximum(at(2 * lags), 0.0))
+    score = (0.9 * at(lags) + 2.0 * both + 0.5 * at(4 * lags)) * np.exp(-0.5 * (np.log2(per_minute / lags / 120.0) / 0.7) ** 2)
     lag = int(lags[int(np.argmax(score))])
     if max(at(lag), at(2 * lag)) < STEADY:
         return None
@@ -78,7 +79,7 @@ def beats_of(samples) -> dict | None:
     # The path through the strongest onsets that keeps to the period.
     smooth = np.convolve(curve, np.exp(-0.5 * (np.arange(-3, 4) / 1.5) ** 2), mode="same")
     back = np.arange(int(round(period / 2)), int(round(period * 2)) + 1)
-    cost = -120.0 * np.log(back / period) ** 2
+    cost = -500.0 * np.log(back / period) ** 2
     total, before = smooth.copy(), np.full(n, -1)
     for i in range(int(back[0]), n):
         reach = back[back <= i]
