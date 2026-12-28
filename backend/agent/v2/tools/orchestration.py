@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import uuid
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 
 from agent_runtime import admission, chat_access as access, chat_tasks as tasks, chats, inputs
 from database import Chat, ChatItem, ChatTask
@@ -164,10 +164,7 @@ async def _answer(session, caller, dest, answer_to, message):
         if (not task or task.requester_id != caller.id or not pause or pause.kind != "ask_user"
                 or pause.id != answer_to or task.pause_id != answer_to):
             raise ValueError("No matching open question on your assignment. Only the user can grant permission.")
-        card = await session.scalar(select(ChatItem.id).where(
-            ChatItem.chat_id == dest.id, ChatItem.item_type == "hitl_request",
-            func.json_extract(ChatItem.item_metadata, "$.tool_call_id") == pause.tool_use_id
-        ).order_by(ChatItem.id.desc()).limit(1))
+        card = await admission.pause_card_id(session, dest.id, pause.tool_use_id)
         if card is None:
             raise ValueError("The question is no longer available.")
         await tasks.acknowledge(session, task, caller.id)

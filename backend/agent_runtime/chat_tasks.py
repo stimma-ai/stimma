@@ -263,6 +263,7 @@ async def _finish(session, chat, task, status, result, *, wake=True, recovering=
 async def permission_card(session_maker, chat_id, card_id=None):
     """A call inside code can wait for permission without ending the turn."""
     from agent.v2.tool_permission_gate import waiting_for_permission
+    from . import chats
 
     async with session_maker() as session:
         task = await current(session, chat_id)
@@ -275,7 +276,12 @@ async def permission_card(session_maker, chat_id, card_id=None):
             if await _transition(session, task, status="waiting_for_user", result=result):
                 await _announce(session, chat, task)
         elif task.status == "waiting_for_user" and not waiting_for_permission(chat_id):
-            if await _transition(session, task, status="working", result=None):
+            # Detached code closes its card before delivering its receipt. An
+            # idle child must still settle when that last run is stopped.
+            idle = (not chats.is_running(chat_id) and await _has_work(session, chat_id)
+                    and not await inputs.queued(session, chat_id))
+            status = "waiting_for_children" if idle else "working"
+            if await _transition(session, task, status=status, result=None):
                 await session.commit()
                 await changed(chat, task)
 
@@ -320,6 +326,10 @@ async def _settle(session, chat, task, *, error=None, recovering=False):
     if error:
         await _finish(session, chat, task, "failed", {"summary": error}, recovering=recovering)
         return
+    if task.status == "waiting_for_user" and not recovering:
+        from agent.v2.tool_permission_gate import waiting_for_permission
+        if waiting_for_permission(chat.id):
+            return  # The turn ended while detached code was still asking.
     if await _has_work(session, chat.id):
         if await inputs.queued(session, chat.id):
             return
@@ -370,7 +380,9 @@ async def removed_pause(session, chat_id, pause_id, reason="The pending request 
     if pause_id is None and card is None:
         return False
     task = await current(session, chat_id)
-    if not task or task.pause_id not in (None, pause_id):
+    # A live permission in detached code can coexist with a different
+    # foreground question. Only a persisted pause is matched by pause_id.
+    if not task or (card is None and task.pause_id not in (None, pause_id)):
         return False
     if card and (card.id <= task.start_item_id or card.created_at < task.created_at):
         return False  # A late answer to an older card must not stop a later assignment.

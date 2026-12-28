@@ -85,6 +85,17 @@ async def open_pause(session, chat_id: int):
     )).scalar_one_or_none()
 
 
+async def pause_card_id(session, chat_id: int, tool_use_id: str) -> Optional[int]:
+    """A permission request from detached code may be newer than this pause."""
+    from database import ChatItem
+
+    raw = ChatItem.item_metadata
+    return await session.scalar(select(ChatItem.id).where(
+        ChatItem.chat_id == chat_id, ChatItem.item_type == "hitl_request",
+        func.json_extract(func.iif(func.json_valid(raw), raw, "{}"), "$.tool_call_id") == tool_use_id
+    ).order_by(ChatItem.id.desc()).limit(1))
+
+
 async def close_deleted(session, chat_id: int, items: list) -> Optional[int]:
     """The chat's open pause ends when its card is among ``items``, which are being deleted."""
     pause = await open_pause(session, chat_id)

@@ -1977,9 +1977,7 @@ class ChatActor:
         created = []
         for pause in open_rows:
             pause.resolve()
-            request = (await session.execute(select(ChatItem.id).where(
-                ChatItem.chat_id == self.chat_id, ChatItem.item_type == "hitl_request")
-                .order_by(ChatItem.id.desc()).limit(1))).scalar_one_or_none()
+            request = await admission.pause_card_id(session, self.chat_id, pause.tool_use_id)
             meta = ({"answer": "", "interrupted": True} if pause.kind == "ask_user"
                     else {"approved": approved, "scope": "once"})
             if request is not None:

@@ -390,7 +390,7 @@ async def test_recovery_does_not_report_progress_as_a_final_result(db_session, s
         assert task.status == "failed" and "restart" in json.loads(task.result)["summary"]
 
 
-@pytest.mark.parametrize("action", ["stop", "decline", "delete", "range", "approve"])
+@pytest.mark.parametrize("action", ["stop", "decline", "delete", "range", "approve", "decline_paused", "delete_paused"])
 async def test_permission_inside_code_wakes_requester_and_closes_on_stop(db_session, client, signals, monkeypatch, action):
     from agent.v2 import tool_permission_gate as gate
 
@@ -402,14 +402,37 @@ async def test_permission_inside_code_wakes_requester_and_closes_on_stop(db_sess
         root = await make(session)
         child, task = await delegate(session, root)
         _, nested = await delegate(session, child)
+        paused = action.endswith("_paused")
+        if paused:
+            action = action.removesuffix("_paused")
+            pause = RuntimePause(chat_id=child.id, kind="ask_user", tool_name="ask_user", tool_use_id="q",
+                                 args_json='{"question":"Which?"}', args_hash="h")
+            question = ChatItem(chat_id=child.id, item_type="hitl_request", item_metadata='{"tool_call_id":"q"}')
+            session.add_all([pause, question])
+            await session.commit()
+            await tasks._settle(session, child, task)
+            shown = asyncio.Queue()
+            notify = gate._notify_requester
+
+            async def capture(maker, chat_id, card_id=None):
+                await notify(maker, chat_id, card_id)
+                if card_id:
+                    shown.put_nowait(card_id)
+
+            monkeypatch.setattr(gate, "_notify_requester", capture)
         pending = asyncio.create_task(gate.ensure_tool_permission(
             chat_id=child.id, tool_id="test.tool", kwargs={}, run_cache={}, session_maker=db_session))
         try:
-            assert not await tasks.wait(child.id, 3)
-            await session.refresh(task)
-            assert json.loads(task.result)["needs_approval"]
+            if paused:
+                card = await asyncio.wait_for(shown.get(), 3)
+                await session.refresh(task)
+                assert task.pause_id == pause.id
+            else:
+                assert not await tasks.wait(child.id, 3)
+                await session.refresh(task)
+                assert json.loads(task.result)["needs_approval"]
+                card = json.loads(task.result)["approval_card_id"]
             assert task.status == "waiting_for_user" and gate.waiting_for_permission(child.id)
-            card = json.loads(task.result)["approval_card_id"]
             if action == "stop":
                 assert (await tasks.cancel(task.id, root.id))["status"] == "cancelled"
             elif action == "delete":
@@ -432,6 +455,12 @@ async def test_permission_inside_code_wakes_requester_and_closes_on_stop(db_sess
             await session.refresh(task)
             await session.refresh(nested)
             assert task.status == nested.status == "cancelled"
+            if paused:
+                await session.refresh(pause)
+                assert pause.state != "open"
+                answers = await session.scalars(select(ChatItem.item_metadata).where(
+                    ChatItem.chat_id == child.id, ChatItem.item_type == "hitl_response"))
+                assert any(json.loads(a).get("request_item_id") == question.id for a in answers)
             expected = ["dropped"] if action == "stop" else ["dropped", "queued"]
             assert [r.state for r in await notices(session, root)] == expected
         finally:
@@ -479,14 +508,25 @@ async def test_retry_of_failed_revision_keeps_requester(db_session, client, sign
         assert previous.status == "failed" and json.loads(retry.result)["summary"] == "Revised."
 
 
-@pytest.mark.parametrize("count", [1, 2])
-async def test_stop_last_background_run_settles_assignment(db_session, client, signals, count):
-    from agent.v2 import background, service
+@pytest.mark.parametrize(("count", "permission"), [(1, None), (2, None), (1, "during_turn"), (1, "after_turn")])
+async def test_stop_last_background_run_settles_assignment(db_session, client, signals, monkeypatch, count, permission):
+    from agent.v2 import background, service, tool_permission_gate as gate
 
     async with db_session() as session:
         root = await make(session)
         child, task = await delegate(session, root)
         finished = asyncio.Queue()
+        generate = asyncio.Event()
+
+        async def ask(*args):
+            return "ask"
+
+        monkeypatch.setattr(gate, "_configured_decision", ask)
+
+        async def work():
+            await generate.wait()
+            await gate.ensure_tool_permission(chat_id=child.id, tool_id="test.tool", kwargs={},
+                                              run_cache={}, session_maker=db_session)
 
         async def receipt(run, output):
             await service._on_background_finished(run, output)
@@ -494,14 +534,21 @@ async def test_stop_last_background_run_settles_assignment(db_session, client, s
 
         runs = [background.detach(
             child.id, background.ForegroundRun(control=background.RunControl(session_maker=db_session), label="Generating"),
-            asyncio.create_task(asyncio.Event().wait()), reason="long", wake=True, on_finished=receipt,
+            asyncio.create_task(work()), reason="long", wake=True, on_finished=receipt,
         ) for _ in range(count)]
         try:
-            await finish(session, child, "Generating.")
+            if permission != "during_turn":
+                await finish(session, child, "Generating.")
+            if permission:
+                generate.set()
+                assert not await tasks.wait(child.id, 3)
+            if permission == "during_turn":
+                await session.refresh(task)
+                await finish(session, child, "Generating.")
             signals.clear()
             for run in runs:
                 await session.refresh(task)
-                assert task.status == "waiting_for_children" and not signals
+                assert task.status == ("waiting_for_user" if permission else "waiting_for_children") and not signals
                 assert (await client.post(f"/api/chats/{child.id}/background/{run.id}/cancel")).status_code == 200
                 assert run.control.stop_requested and not run.wake
                 run.task.cancel()
@@ -511,7 +558,7 @@ async def test_stop_last_background_run_settles_assignment(db_session, client, s
                 run.task.cancel()
         await session.refresh(task)
         assert task.status == "cancelled" and signals == [root.id]
-        assert len(await notices(session, root)) == 1
+        assert [r.state for r in await notices(session, root)] == (["dropped", "queued"] if permission else ["queued"])
         assert not await tasks.inputs.queued(session, child.id)
 
 
